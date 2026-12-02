@@ -7,51 +7,34 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/request-size";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_BASE_URL } from "@oh-my-pi/pi-catalog/wire/codex";
-
-/** The configured endpoint's classification; request-time env reroutes are pi-ai's to apply. */
-function configuredOfficial(model: Model): boolean {
-	return !!model.compat && "officialEndpoint" in model.compat && model.compat.officialEndpoint === true;
-}
-
-function imageCountBudget(model: Model): number | undefined {
-	return resolveImageCountBudget(model, configuredOfficial(model));
-}
-
-function inlineImageByteBudget(model: Model): number | undefined {
-	return resolveInlineImageByteBudget(model, configuredOfficial(model));
-}
-
-/**
- * An image model built from a spec, so each budget comes from the KDL rules rather than bundled rows. The window is
- * the same for every fixture: the 100-image rule is keyed on Claude revision, not on the window.
- */
-function imageModel(provider: string, api: Api, baseUrl: string, id: string): Model {
-	return buildModel({
-		id,
-		name: id,
-		api,
-		provider,
-		baseUrl,
-		reasoning: true,
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 1_000_000,
-		maxTokens: 64_000,
-	});
-}
+import { spec } from "./helpers/ucatalog2";
 
 const ANTHROPIC_API = "https://api.anthropic.com";
 const XAI_URL = "https://api.x.ai/v1";
 const CURSOR_URL = "https://api2.cursor.sh";
 
-function codex(baseUrl = CODEX_BASE_URL): Model {
-	return imageModel("openai-codex", "openai-codex-responses", baseUrl, "gpt-6.1-sol");
+/** The configured endpoint's classification; request-time env reroutes are pi-ai's to apply. */
+const configuredOfficial = (model: Model) =>
+	!!model.compat && "officialEndpoint" in model.compat && model.compat.officialEndpoint === true;
+/** Image, byte, and body budgets for a spec-built image model (budgets come from the KDL rules). */
+function budgets(provider: string, api: Api, baseUrl: string, id: string) {
+	const model = buildModel(
+		spec(api, provider, id, { baseUrl, reasoning: true, input: ["text", "image"], contextWindow: 1_000_000 }),
+	);
+	const official = configuredOfficial(model);
+	return {
+		official,
+		images: resolveImageCountBudget(model, official),
+		bytes: resolveInlineImageByteBudget(model, official),
+		body: resolveRequestBodyByteLimit(model, official),
+	};
 }
+const anthropic = (id: string, baseUrl = ANTHROPIC_API) => budgets("anthropic", "anthropic-messages", baseUrl, id);
+const codex = (baseUrl = CODEX_BASE_URL) => budgets("openai-codex", "openai-codex-responses", baseUrl, "gpt-6.1-sol");
 
 describe("image-count-budget", () => {
 	test.each([
 		["claude-opus-4-5", 100],
-		["claude-sonnet-4-5", 100],
 		["claude-haiku-4-5", 100],
 		["claude-opus-45", 100],
 		["claude-opus-4-6", 600],
@@ -59,8 +42,8 @@ describe("image-count-budget", () => {
 		["claude-opus-5-5", 600],
 	] as const)(
 		"the Anthropic API allows %s %d images: 100 before Claude 4.6, collapsed revisions included",
-		(id, budget) => {
-			expect(imageCountBudget(imageModel("anthropic", "anthropic-messages", ANTHROPIC_API, id))).toBe(budget);
+		(id, images) => {
+			expect(anthropic(id).images).toBe(images);
 		},
 	);
 
@@ -69,19 +52,15 @@ describe("image-count-budget", () => {
 		["anthropic", "claude-opus-4-5", 100, 90, "anthropic-messages", ANTHROPIC_API],
 		["openai-codex", "gpt-6.1-sol", 2000, 200, "openai-codex-responses", CODEX_BASE_URL],
 	] as const)(
-		"%s %s allows %d images on its official endpoint and %d through a custom baseUrl",
-		(provider, id, official, custom, api, officialUrl) => {
-			for (const [baseUrl, budget] of [
-				[officialUrl, official],
-				["", official],
-				[`${officialUrl}/`, official],
-				["https://llm-proxy.example/v1", custom],
-			] as const) {
-				expect({ baseUrl, budget: imageCountBudget(imageModel(provider, api, baseUrl, id)) }).toEqual({
-					baseUrl,
-					budget,
-				});
-			}
+		"%s %s allows %d images officially and %d through a custom baseUrl",
+		(provider, id, official, custom, api, url) => {
+			const at = (baseUrl: string) => budgets(provider, api, baseUrl, id).images;
+			expect([url, "", `${url}/`, "https://llm-proxy.example/v1"].map(at)).toEqual([
+				official,
+				official,
+				official,
+				custom,
+			]);
 		},
 	);
 
@@ -98,67 +77,36 @@ describe("image-count-budget", () => {
 		["xai-oauth", "openai-responses", XAI_URL, "grok-4.7", 60],
 		["xai", "openai-responses", XAI_URL, "grok-4.6", 60],
 		["cursor", "cursor-agent", CURSOR_URL, "gpt-5.5", 60],
-	] as const)("%s carries its budget", (provider, api, baseUrl, id, budget) => {
-		expect(imageCountBudget(imageModel(provider, api, baseUrl, id))).toBe(budget);
-	});
-
-	test("Claude on Cursor, and Cursor's default route, carry Claude's 20-image many-image limit", () => {
-		for (const [provider, api, baseUrl, id] of [
-			["cursor", "cursor-agent", CURSOR_URL, "claude-opus-5-high"],
-			["cursor", "cursor-agent", CURSOR_URL, "claude-4.5-sonnet"],
-			["cursor", "cursor-agent", CURSOR_URL, "default"],
-		] as const) {
-			expect({ provider, id, budget: imageCountBudget(imageModel(provider, api, baseUrl, id)) }).toEqual({
-				provider,
-				id,
-				budget: 20,
-			});
-		}
-	});
-
-	test("an unlisted host has no budget", () => {
-		expect(
-			imageCountBudget(imageModel("ramp", "anthropic-messages", ANTHROPIC_API, "claude-opus-5-5")),
-		).toBeUndefined();
+		// Claude on Cursor, and Cursor's default route, carry Claude's 20-image many-image limit.
+		["cursor", "cursor-agent", CURSOR_URL, "claude-opus-5-high", 20],
+		["cursor", "cursor-agent", CURSOR_URL, "claude-4.5-sonnet", 20],
+		["cursor", "cursor-agent", CURSOR_URL, "default", 20],
+		["ramp", "anthropic-messages", ANTHROPIC_API, "claude-opus-5-5", undefined],
+	] as const)("%s %s/%s carries %p images", (provider, api, baseUrl, id, images) => {
+		expect(budgets(provider, api, baseUrl, id).images).toBe(images);
 	});
 });
 
 describe("inline-image-byte-budget", () => {
 	test("the Anthropic API carries 120 MB of images under its 128 MB body; a custom baseUrl carries neither", () => {
-		const opus = imageModel("anthropic", "anthropic-messages", ANTHROPIC_API, "claude-opus-5-5");
-		expect(configuredOfficial(opus)).toBe(true);
-		expect(inlineImageByteBudget(opus)).toBe(120_000_000);
-		expect(resolveRequestBodyByteLimit(opus, configuredOfficial(opus))).toBe(128_000_000);
-		const proxied = imageModel(
-			"anthropic",
-			"anthropic-messages",
-			"https://anthropic-proxy.example",
-			"claude-opus-5-5",
-		);
-		expect(configuredOfficial(proxied)).toBe(false);
-		expect(inlineImageByteBudget(proxied)).toBeUndefined();
-		expect(resolveRequestBodyByteLimit(proxied, configuredOfficial(proxied))).toBeUndefined();
+		expect(anthropic("claude-opus-5-5")).toMatchObject({ official: true, bytes: 120_000_000, body: 128_000_000 });
+		expect(anthropic("claude-opus-5-5", "https://anthropic-proxy.example")).toMatchObject({
+			official: false,
+			bytes: undefined,
+			body: undefined,
+		});
 	});
 
-	test("the Codex backend carries 24 MB; a rerouted Codex baseUrl carries none", () => {
-		const sol = codex();
-		expect(configuredOfficial(sol)).toBe(true);
-		expect(inlineImageByteBudget(sol)).toBe(24_000_000);
-		expect(inlineImageByteBudget(codex("https://chatgpt.com/backend-api/"))).toBe(24_000_000);
-		const proxied = codex("https://codex-proxy.example/backend-api");
-		expect(configuredOfficial(proxied)).toBe(false);
-		expect(inlineImageByteBudget(proxied)).toBeUndefined();
-	});
-
-	test("a Codex baseUrl naming the backend's /codex or /codex/responses path keeps the official budgets", () => {
-		for (const baseUrl of [`${CODEX_BASE_URL}/codex`, `${CODEX_BASE_URL}/codex/responses/`]) {
-			const model = codex(baseUrl);
-			expect({ baseUrl, images: imageCountBudget(model), bytes: inlineImageByteBudget(model) }).toEqual({
-				baseUrl,
-				images: 2000,
-				bytes: 24_000_000,
-			});
+	test("the Codex backend, including its /codex paths, carries 24 MB; a rerouted Codex baseUrl carries none", () => {
+		for (const baseUrl of [
+			CODEX_BASE_URL,
+			"https://chatgpt.com/backend-api/",
+			`${CODEX_BASE_URL}/codex`,
+			`${CODEX_BASE_URL}/codex/responses/`,
+		]) {
+			expect(codex(baseUrl)).toMatchObject({ official: true, images: 2000, bytes: 24_000_000 });
 		}
-		expect(configuredOfficial(codex("https://chatgpt.com/backend-api-proxy"))).toBe(false);
+		expect(codex("https://codex-proxy.example/backend-api")).toMatchObject({ official: false, bytes: undefined });
+		expect(codex("https://chatgpt.com/backend-api-proxy").official).toBe(false);
 	});
 });

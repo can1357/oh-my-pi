@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { Effort, type Context } from "@oh-my-pi/pi-ai";
+import { type Api, Effort, type Context, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import {
 	clearGitLabDuoDirectAccessCache,
 	getGitLabDuoModels,
@@ -21,6 +21,44 @@ afterEach(() => {
 	mock.restore();
 });
 
+function duoModel(alias: string) {
+	const model = getGitLabDuoModels().find(candidate => candidate.id === alias);
+	if (!model) throw new Error(`GitLab Duo model ${alias} is missing`);
+	return model;
+}
+
+/** Duo alias, the transport the catalog routes it to, and the API that transport speaks. */
+type Route = readonly [string, "streamAnthropic" | "streamOpenAICompletions" | "streamOpenAIResponses", Api];
+const ANTHROPIC: Route = ["duo-chat-sonnet-4-5", "streamAnthropic", "anthropic-messages"];
+const COMPLETIONS: Route = ["duo-chat-gpt-5-1", "streamOpenAICompletions", "openai-completions"];
+const RESPONSES: Route = ["duo-chat-gpt-5-codex", "streamOpenAIResponses", "openai-responses"];
+
+/**
+ * Streams the route's alias against a stubbed direct-access endpoint and returns the options the selected
+ * transport received; the default payload hook throws so no proxy request is made.
+ */
+async function dispatch([alias, transport, api]: Route, options: SimpleStreamOptions = {}) {
+	const spy = spyOn(registerBuiltins, transport);
+	await streamGitLabDuo(duoModel(alias), context, {
+		apiKey: "gitlab-token",
+		fetch: async input => {
+			if (String(input).includes("/direct_access"))
+				return Response.json({ token: "direct-access-token", headers: {} });
+			throw new Error("the payload hook should stop the proxy request before fetch");
+		},
+		onPayload: () => {
+			throw new Error("stop after dispatch capture");
+		},
+		...options,
+	}).result();
+	expect(spy).toHaveBeenCalledTimes(1);
+	const [model, , streamOptions] = spy.mock.calls[0] ?? [];
+	spy.mockRestore();
+	// The selected transport receives the catalog's upstream model id, not the Duo alias.
+	expect(model).toMatchObject({ id: resolveGitLabDuoModelIdentity(alias)?.upstreamModelId, api });
+	return streamOptions;
+}
+
 describe("GitLab Duo catalog mapping", () => {
 	it("builds the complete alias roster from canonical metadata and KDL routes", () => {
 		const expectedUpstreamIds: Readonly<Record<string, string>> = {
@@ -35,18 +73,14 @@ describe("GitLab Duo catalog mapping", () => {
 			"duo-chat-gpt-5-codex": "gpt-5-codex",
 			"duo-chat-gpt-5-2-codex": "gpt-5.2-codex",
 		};
-		const models = getGitLabDuoModels();
-		expect(models).toHaveLength(10);
+		expect(getGitLabDuoModels()).toHaveLength(10);
 
 		for (const alias in expectedUpstreamIds) {
-			const model = models.find(candidate => candidate.id === alias);
+			const model = duoModel(alias);
 			const identity = resolveGitLabDuoModelIdentity(alias);
-			expect(model).toBeDefined();
 			expect(identity?.upstreamModelId).toBe(expectedUpstreamIds[alias]);
-			if (!model || !identity) continue;
-
+			if (!identity) continue;
 			const reference = getBundledModel(identity.referenceProvider, identity.referenceModelId);
-			expect(reference).toBeDefined();
 			expect(apiRouteFor("gitlab-duo", alias)?.api).toBe(model.api);
 			expect(model).toMatchObject({
 				reasoning: reference.reasoning,
@@ -63,176 +97,50 @@ describe("GitLab Duo reasoning-off dispatch", () => {
 	it("honors disableReasoning for capped Anthropic-routed requests", async () => {
 		// Budget-mode thinking is the case that raises `max_tokens` from a
 		// thinking budget, so the cap assertion has to run on this route.
-		const model = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-sonnet-4-5");
-		if (!model) throw new Error("GitLab Duo Anthropic model is missing");
-		const anthropicSpy = spyOn(registerBuiltins, "streamAnthropic");
-		let payload: { max_tokens?: number; thinking?: { type?: string } } | undefined;
+		let payload: unknown;
 		const controller = new AbortController();
-
-		await streamGitLabDuo(model, context, {
-			apiKey: "gitlab-thinking-token",
+		await dispatch(ANTHROPIC, {
 			maxTokens: 32,
 			reasoning: Effort.Medium,
 			disableReasoning: true,
 			signal: controller.signal,
-			fetch: async input => {
-				if (String(input).includes("/direct_access")) {
-					return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
-						status: 200,
-						headers: { "content-type": "application/json" },
-					});
-				}
-				throw new Error("the payload hook should stop the proxy request before fetch");
-			},
 			onPayload: captured => {
-				payload = captured as { max_tokens?: number; thinking?: { type?: string } };
+				payload = captured;
 				controller.abort();
 				return undefined;
 			},
-		}).result();
-
-		expect(anthropicSpy).toHaveBeenCalledTimes(1);
-		if (!payload) throw new Error("the capped Anthropic request payload was not captured");
-		expect(payload.max_tokens).toBe(32);
-		expect(payload.thinking).toEqual({ type: "disabled" });
+		});
+		expect(payload).toMatchObject({ max_tokens: 32, thinking: { type: "disabled" } });
 	});
 
-	it("forwards reasoning-off flags to the OpenAI-routed transports", async () => {
-		const completionsModel = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-gpt-5-1");
-		const responsesModel = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-gpt-5-codex");
-		if (!completionsModel || !responsesModel) throw new Error("GitLab Duo OpenAI fixtures are missing");
-		const fetchStub = async (input: string | Request | URL) => {
-			if (String(input).includes("/direct_access")) {
-				return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
-					status: 200,
-					headers: { "content-type": "application/json" },
-				});
-			}
-			throw new Error("the payload hook should stop the proxy request before fetch");
-		};
-		const stop = () => {
-			throw new Error("stop after dispatch capture");
-		};
-
-		const completionsSpy = spyOn(registerBuiltins, "streamOpenAICompletions");
-		await streamGitLabDuo(completionsModel, context, {
-			apiKey: "gitlab-thinking-token",
-			reasoning: Effort.Medium,
-			disableReasoning: true,
-			fetch: fetchStub,
-			onPayload: stop,
-		}).result();
-		expect(completionsSpy).toHaveBeenCalledTimes(1);
-		expect(completionsSpy.mock.calls[0]?.[2]).toMatchObject({
-			reasoning: Effort.Medium,
-			disableReasoning: true,
-		});
-		completionsSpy.mockRestore();
-
+	it.each([
+		[COMPLETIONS, { disableReasoning: true }, { disableReasoning: true }],
 		// forceReasoningOff has no completions-native field; the wrapper folds it.
-		const foldedSpy = spyOn(registerBuiltins, "streamOpenAICompletions");
-		await streamGitLabDuo(completionsModel, context, {
-			apiKey: "gitlab-thinking-token",
-			reasoning: Effort.Medium,
-			forceReasoningOff: true,
-			fetch: fetchStub,
-			onPayload: stop,
-		}).result();
-		expect(foldedSpy).toHaveBeenCalledTimes(1);
-		expect(foldedSpy.mock.calls[0]?.[2]).toMatchObject({ disableReasoning: true });
-		foldedSpy.mockRestore();
-
-		const responsesSpy = spyOn(registerBuiltins, "streamOpenAIResponses");
-		await streamGitLabDuo(responsesModel, context, {
-			apiKey: "gitlab-thinking-token",
-			reasoning: Effort.Medium,
-			disableReasoning: true,
-			forceReasoningOff: true,
-			fetch: fetchStub,
-			onPayload: stop,
-		}).result();
-		expect(responsesSpy).toHaveBeenCalledTimes(1);
-		expect(responsesSpy.mock.calls[0]?.[2]).toMatchObject({
-			reasoning: Effort.Medium,
-			disableReasoning: true,
-			forceReasoningOff: true,
-		});
+		[COMPLETIONS, { forceReasoningOff: true }, { disableReasoning: true }],
+		[
+			RESPONSES,
+			{ disableReasoning: true, forceReasoningOff: true },
+			{ disableReasoning: true, forceReasoningOff: true },
+		],
+	])("forwards reasoning-off flags via %p (%o)", async (route, flags, expected) => {
+		const streamOptions = await dispatch(route, { reasoning: Effort.Medium, ...flags });
+		expect(streamOptions).toMatchObject({ reasoning: Effort.Medium, ...expected });
 	});
 });
 
 describe("GitLab Duo prompt cache affinity", () => {
-	it("dispatches Anthropic and chat aliases to their catalog-selected transports and upstream ids", async () => {
-		const models = getGitLabDuoModels();
-		const anthropicModel = models.find(candidate => candidate.id === "duo-chat-sonnet-4-5");
-		const completionsModel = models.find(candidate => candidate.id === "duo-chat-gpt-5-1");
-		if (!anthropicModel || !completionsModel) throw new Error("GitLab Duo dispatch fixtures are missing");
-
-		const anthropicSpy = spyOn(registerBuiltins, "streamAnthropic");
-		const completionsSpy = spyOn(registerBuiltins, "streamOpenAICompletions");
-		const options = {
-			apiKey: "gitlab-dispatch-token",
-			fetch: async (input: string | Request | URL) => {
-				if (String(input).includes("/direct_access")) {
-					return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
-						status: 200,
-						headers: { "content-type": "application/json" },
-					});
-				}
-				throw new Error("the payload hook should stop the proxy request before fetch");
-			},
-			onPayload: () => {
-				throw new Error("stop after dispatch capture");
-			},
-		};
-
-		await streamGitLabDuo(anthropicModel, context, options).result();
-		await streamGitLabDuo(completionsModel, context, options).result();
-
-		expect(anthropicSpy).toHaveBeenCalledTimes(1);
-		expect(anthropicSpy.mock.calls[0]?.[0]).toMatchObject({
-			id: "claude-sonnet-4-5-20250929",
-			api: "anthropic-messages",
-		});
-		expect(completionsSpy).toHaveBeenCalledTimes(1);
-		expect(completionsSpy.mock.calls[0]?.[0]).toMatchObject({
-			id: "gpt-5.1-2025-11-13",
-			api: "openai-completions",
-		});
-	});
-
 	it("forwards explicit cache affinity and disabled Responses chaining to the proxy", async () => {
-		const model = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-gpt-5-codex");
-		if (!model) throw new Error("GitLab Duo Responses model is missing");
 		const cacheKey = "gitlab-duo-cache-key";
-		let payload: Record<string, unknown> | undefined;
-		const responsesSpy = spyOn(registerBuiltins, "streamOpenAIResponses");
-		const stream = streamGitLabDuo(model, context, {
-			apiKey: "gitlab-access-token",
+		let payload: unknown;
+		const streamOptions = await dispatch(RESPONSES, {
 			promptCacheKey: cacheKey,
 			statefulResponses: false,
-			fetch: async input => {
-				if (String(input).includes("/direct_access")) {
-					return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
-						status: 200,
-						headers: { "content-type": "application/json" },
-					});
-				}
-				throw new Error("the payload hook should stop the proxy request before fetch");
-			},
 			onPayload: body => {
-				payload = body as Record<string, unknown>;
+				payload = body;
 				throw new Error("stop after payload capture");
 			},
 		});
-
-		await stream.result();
-
-		expect(responsesSpy).toHaveBeenCalledTimes(1);
-		expect(responsesSpy.mock.calls[0]?.[0].id).toBe("gpt-5-codex");
-		expect(responsesSpy.mock.calls[0]?.[2]).toMatchObject({
-			promptCacheKey: cacheKey,
-			statefulResponses: false,
-		});
-		expect(payload?.prompt_cache_key).toBe(cacheKey);
+		expect(streamOptions).toMatchObject({ promptCacheKey: cacheKey, statefulResponses: false });
+		expect(payload).toMatchObject({ prompt_cache_key: cacheKey });
 	});
 });

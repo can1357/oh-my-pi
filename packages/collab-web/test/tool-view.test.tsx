@@ -1,454 +1,181 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ToolView } from "../src/tool-render/ToolView";
+import { ToolView, type ToolViewProps } from "../src/tool-render/ToolView";
 
-it("renders just the intent label before and after execution metadata arrives", () => {
-	const raw = "Checking http.py:42: Did Retry-After override the timer?";
+function render(name: string, props: Omit<ToolViewProps, "name"> = {}): string {
+	return renderToStaticMarkup(<ToolView name={name} defaultOpen {...props} />);
+}
+
+function result(details: unknown, text?: string): NonNullable<ToolViewProps["result"]> {
+	return { details, content: text ? [{ type: "text", text }] : [] };
+}
+
+it("shows only the intent label whether it comes from args or completed execution metadata", () => {
+	const intent = "Checking http.py:42: Did Retry-After override the timer?";
 	for (const props of [
-		{ args: { i: raw }, running: true },
-		{ intent: raw, result: { content: [] } },
+		{ args: { i: intent }, running: true },
+		{ intent, result: result({}) },
 	]) {
-		const html = renderToStaticMarkup(<ToolView name="bash" defaultOpen {...props} />);
+		const html = render("bash", props);
 		expect(html).toContain('class="tv-intent">Checking http.py:42</div>');
 		expect(html).not.toContain("Retry-After");
 	}
 });
 
-describe("ToolView bash tool commands", () => {
-	it("renders one nested view per execute record beside the bash card", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="bash"
-				defaultOpen
-				args={{ command: "generate_image 'alpine lake' && resolve 'ok'" }}
-				result={{
-					content: [],
-					details: {
-						toolCommands: [
-							{
-								tool: "generate_image",
-								mode: "execute",
-								exitCode: 0,
-								args: { subject: "alpine lake" },
-								inner: { images: [{ data: "aW1hZ2U=", mimeType: "image/png" }] },
-							},
-							{
-								tool: "resolve",
-								mode: "execute",
-								exitCode: 0,
-								args: { reason: "ok" },
-								inner: {
-									action: "apply",
-									reason: "ok",
-									sourceToolName: "ast_edit",
-									label: "ast_edit: edit foo.ts",
-								},
-							},
-						],
-					},
-				}}
-			/>,
-		);
+const image = { data: "aW1hZ2U=", mimeType: "image/png" };
+const art = {
+	tool: "generate_image",
+	mode: "execute",
+	exitCode: 0,
+	args: { subject: "alpine lake" },
+	inner: { images: [image] },
+};
+const proposal = { sourceToolName: "ast_edit", label: "ast_edit: edit foo.ts" };
 
-		expect(html).toContain('class="tv-name">bash<');
-		expect(html).toContain('class="tv-name">generate_image<');
-		expect(html).toContain('class="tv-name">resolve<');
-		// Each nested card is fed its own record: the summary reads `args`, the card model `inner`.
-		expect(html).toContain("alpine lake");
-		expect(html).toContain("tv-badge--ok");
+it("renders execute records as separate bash child cards, but prints a help record inline", () => {
+	const resolve = { tool: "resolve", mode: "execute", exitCode: 0, inner: { ...proposal, action: "apply" } };
+	const help = { tool: "propose", mode: "help", exitCode: 0 };
+	const html = render("bash", { result: result({ toolCommands: [art, resolve, help] }) });
+	for (const name of ["bash", "generate_image", "resolve"]) expect(html).toContain(`class="tv-name">${name}<`);
+	expect(html).toContain("alpine lake");
+	expect(html).toContain("tv-badge--ok");
+	expect(html).toContain("propose --help");
+	expect(html).not.toContain('class="tv-name">propose<');
+});
+
+it("ignores stray command records on non-bash cards", () => {
+	const html = render("write", {
+		args: { path: "src/out.ts", content: "x" },
+		result: result({ toolCommands: [art] }),
 	});
+	expect(html).toContain('class="tv-name">write<');
+	expect(html).toContain("src/out.ts");
+	expect(html).not.toContain("generate_image");
+	expect(html).not.toContain("alpine lake");
+	expect(html).not.toContain("data:image/png;base64");
+});
 
-	it("renders a help record as a one-line command", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="bash"
-				defaultOpen
-				args={{ command: "ls" }}
-				result={{
-					content: [],
-					details: { toolCommands: [{ tool: "generate_image", mode: "help", exitCode: 0 }] },
-				}}
-			/>,
-		);
+it("renders a generate_image record's inline image and a propose record's plan path", () => {
+	const artHtml = render(art.tool, { args: art.args, result: result(art.inner) });
+	expect(artHtml).toContain("alpine lake");
+	expect(artHtml).toContain('src="data:image/png;base64,aW1hZ2U="');
 
-		expect(html).toContain("generate_image --help");
-		expect(html).not.toContain('class="tv-name">generate_image<');
-	});
+	const plan = { planFilePath: "local://ship-it-plan.md", title: "ship it", planExists: true };
+	const planHtml = render("propose", { result: result(plan) });
+	expect(planHtml).toContain("plan proposed");
+	expect(planHtml).toContain(plan.planFilePath);
+});
 
-	it("renders a write card plainly when its details carry stray toolCommands", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="write"
-				defaultOpen
-				args={{ path: "src/out.ts", content: "x" }}
-				result={{
-					content: [],
-					details: {
-						toolCommands: [
-							{
-								tool: "generate_image",
-								mode: "execute",
-								exitCode: 0,
-								args: { subject: "should not render" },
-								inner: { images: [{ data: "aW1hZ2U=", mimeType: "image/png" }] },
-							},
-						],
-					},
-				}}
-			/>,
-		);
-
-		expect(html).toContain('class="tv-name">write<');
-		expect(html).toContain("src/out.ts");
-		expect(html).not.toContain("generate_image");
-		expect(html).not.toContain("should not render");
-		expect(html).not.toContain("data:image/png;base64");
-	});
-
-	it("defaults a running reject call to discard before details arrive", () => {
-		const html = renderToStaticMarkup(<ToolView name="reject" defaultOpen running args={{ reason: "" }} />);
-
-		expect(html).toContain("proposed → rejected");
-	});
-
-	it("keeps historical top-level resolve cards working from args.action", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="resolve"
-				defaultOpen
-				args={{ action: "apply", reason: "ok" }}
-				result={{ content: [], details: { sourceToolName: "ast_edit", label: "edit foo.ts" } }}
-			/>,
-		);
-
+it("resolves from completed details or historical args, and defaults a running reject to discard", () => {
+	for (const props of [
+		{ result: result({ ...proposal, action: "apply" }) },
+		{ args: { action: "apply" }, result: result(proposal) },
+	]) {
+		const html = render("resolve", props);
 		expect(html).toContain("proposed → resolved");
 		expect(html).toContain("tv-badge--ok");
-	});
+		expect(html).toContain(proposal.label);
+	}
+	expect(render("reject", { running: true })).toContain("proposed → rejected");
+	const rejected = render("reject", { result: result({ action: "discard", sourceToolName: "edit" }) });
+	expect(rejected).toContain("proposed → rejected");
+	expect(rejected).toContain("tv-badge--warn");
+	expect(rejected).not.toContain("tv-out-title");
 });
 
-/** The card each record's inner details feeds when its nested view is expanded. */
-describe("ToolView tool command record cards", () => {
-	it("renders a generate_image record's inner images", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="generate_image"
-				defaultOpen
-				args={{ subject: "alpine lake" }}
-				result={{ content: [], details: { images: [{ data: "aW1hZ2U=", mimeType: "image/png" }] } }}
-			/>,
-		);
-
-		expect(html).toContain("alpine lake");
-		expect(html).toContain('src="data:image/png;base64,aW1hZ2U="');
-	});
-
-	it("renders a resolve record's inner apply details", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="resolve"
-				defaultOpen
-				args={{ reason: "looks correct" }}
-				result={{
-					content: [{ type: "text", text: "Applied 1 replacement in 1 file." }],
-					details: {
-						action: "apply",
-						reason: "looks correct",
-						sourceToolName: "ast_edit",
-						label: "ast_edit: edit foo.ts",
-					},
-				}}
-			/>,
-		);
-
-		expect(html).toContain("proposed → resolved");
-		expect(html).toContain("tv-badge--ok");
-		expect(html).toContain("ast_edit: edit foo.ts");
-		// The historical args-only path once left the badge as a warn "?".
-		expect(html).not.toContain('tv-badge--warn">?');
-	});
-
-	it("renders a reject record's inner discard details", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="reject"
-				defaultOpen
-				args={{ reason: "not right" }}
-				result={{
-					content: [{ type: "text", text: "Discarded pending action." }],
-					details: { action: "discard", reason: "not right", sourceToolName: "edit" },
-				}}
-			/>,
-		);
-
-		expect(html).toContain("proposed → rejected");
-		expect(html).toContain("tv-badge--warn");
-		// Not the generic JSON dump.
-		expect(html).not.toContain("tv-out-title");
-	});
-
-	it("renders a propose record's inner plan metadata", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="propose"
-				defaultOpen
-				args={{ title: "ship it" }}
-				result={{
-					content: [{ type: "text", text: "Plan ready for review." }],
-					details: { planFilePath: "local://ship-it-plan.md", title: "ship it", planExists: true },
-				}}
-			/>,
-		);
-
-		expect(html).toContain("plan proposed");
-		expect(html).toContain("local://ship-it-plan.md");
-	});
+it("shows every wait message and settled job output without dumping JSON", () => {
+	const waited = [
+		{ id: "42", from: "Worker", to: "Main", body: "ready", ts: 0 },
+		{ id: "43", from: "Reviewer", to: "Main", body: "looks good", ts: 1 },
+	];
+	const messages = render("wait", { result: result({ op: "wait", waited }, "fallback text") });
+	for (const { from, body } of waited) {
+		expect(messages).toContain(`← ${from}`);
+		expect(messages).toContain(body);
+	}
+	expect(messages).not.toContain("tv-out-title");
+	const jobs = [{ id: "job", type: "bash", status: "completed", label: "build", resultText: "Built" }];
+	const settled = render("wait", { result: result({ op: "wait", jobs }) });
+	expect(settled).toContain("Built");
+	expect(settled).toContain("1 done");
 });
 
-describe("ToolView wait renderer", () => {
-	it("renders every received wait message without falling back to JSON", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="wait"
-				defaultOpen
-				args={{}}
-				result={{
-					content: [{ type: "text", text: "[42] Worker: ready\n\n[43] Reviewer: looks good" }],
-					details: {
-						op: "wait",
-						waited: [
-							{ id: "42", from: "Worker", to: "Main", body: "ready", ts: 0 },
-							{ id: "43", from: "Reviewer", to: "Main", body: "looks good", ts: 1 },
-						],
-					},
-				}}
-			/>,
-		);
-		expect(html).toContain("← Worker");
-		expect(html).toContain("ready");
-		expect(html).toContain("← Reviewer");
-		expect(html).toContain("looks good");
-		expect(html).not.toContain("tv-out-title");
+it("renders batch tasks and numbered steps and labels an unnamed flat spawn by its first line", () => {
+	const args = {
+		tasks: [
+			{ name: "Fixer", agent: "task", task: "Patch the parser." },
+			{ name: "Auditor", agent: "scout", steps: ["Map the callers.", "Report risky ones."] },
+		],
+	};
+	const batch = render("task", { args });
+	for (const token of [
+		"Fixer",
+		"Patch the parser.",
+		"Auditor",
+		"step 1/2",
+		"Map the callers.",
+		"step 2/2",
+		"Report risky ones.",
+		"2 tasks",
+	]) {
+		expect(batch).toContain(token);
+	}
+	const flat = render("task", {
+		defaultOpen: false,
+		args: { agent: "task", steps: ["\n  Read the spec.\nThen more", "Write it."] },
 	});
-
-	it("renders settled wait job output", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="wait"
-				defaultOpen
-				args={{}}
-				result={{
-					content: [],
-					details: {
-						op: "wait",
-						jobs: [
-							{
-								id: "a1b2",
-								type: "bash",
-								status: "completed",
-								label: "build",
-								durationMs: 25,
-								resultText: "Built",
-								errorText: "",
-							},
-						],
-					},
-				}}
-			/>,
-		);
-		expect(html).toContain("Built");
-		expect(html).toContain("1 done");
-	});
+	expect(flat).toContain("Read the spec.");
+	expect(flat).not.toContain("Then more");
 });
 
-describe("ToolView task renderer", () => {
-	it("renders batch items by name with their task or numbered steps", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="task"
-				defaultOpen
-				args={{
-					context: "# Goal\nship it",
-					tasks: [
-						{ name: "Fixer", agent: "task", task: "Patch the parser.", solutionSpace: "one fix" },
-						{
-							name: "Auditor",
-							agent: "scout",
-							steps: ["Map the callers.", "Report risky ones."],
-							solutionSpace: "open",
-						},
-					],
-				}}
-			/>,
-		);
-
-		expect(html).toContain("Fixer");
-		expect(html).toContain("Patch the parser.");
-		expect(html).toContain("2 steps");
-		expect(html).toContain("step 1/2");
-		expect(html).toContain("Map the callers.");
-		expect(html).toContain("step 2/2");
-		expect(html).toContain("Report risky ones.");
-		expect(html).toContain("2 tasks");
-	});
-
-	it("labels a flat stepped spawn by its first step when unnamed", () => {
-		const html = renderToStaticMarkup(
-			<ToolView name="task" args={{ agent: "task", steps: ["\n  Read the spec.\nThen more", "Write it."] }} />,
-		);
-
-		expect(html).toContain("Read the spec.");
-		expect(html).not.toContain("Then more");
-	});
-});
-
-describe("ToolView ask renderer", () => {
-	const form = `<form>
-<fieldset><legend>Storage backend</legend>
-<label><input type="radio" name="db" value="sqlite" checked> SQLite</label>
-<label><input type="radio" name="db" value="pg"> Postgres</label>
-</fieldset>
+it("outlines pending ask fields by legend and falls back to result text if no answers arrive", () => {
+	const html = `<form>
+<fieldset><legend>Storage</legend><input type="radio" name="db" value="sqlite"><input type="radio" name="db" value="pg"></fieldset>
 <fieldset><legend>Notes &amp; caveats</legend><textarea name="notes"></textarea></fieldset>
 </form>`;
-
-	it("outlines a pending form by its legends and named field count", () => {
-		const html = renderToStaticMarkup(<ToolView name="ask" defaultOpen args={{ html: form }} />);
-
-		expect(html).toContain("Storage backend");
-		expect(html).toContain("Notes &amp; caveats");
-		expect(html).toContain("2 fields");
-	});
-
-	it("pairs each question with its answer and flags timed-out submissions", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="ask"
-				defaultOpen
-				args={{ html: form }}
-				result={{
-					content: [{ type: "text", text: 'User answers:\n{"db":"pg","notes":""}' }],
-					details: {
-						answers: [
-							{ name: "db", question: "Storage backend", answer: "Postgres" },
-							{ name: "notes", question: "Notes & caveats", answer: "" },
-						],
-						timedOut: true,
-					},
-				}}
-			/>,
-		);
-
-		expect(html).toContain("<span>Postgres</span>");
-		expect(html).toContain("(no answer)");
-		expect(html).toContain("auto-selected after timeout");
-	});
-
-	it("renders selected option notes under the matching answer", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="ask"
-				defaultOpen
-				args={{ html: form }}
-				result={{
-					content: [],
-					details: {
-						answers: [
-							{ name: "notes", question: "Notes & caveats", answer: "none" },
-							{ name: "db", question: "Storage backend", answer: "SQLite, Postgres, managed" },
-						],
-						notes: [
-							{ name: "db", question: "Storage backend", option: "Postgres, managed", text: "Team standard" },
-							{ name: "db", question: "Storage backend", option: 12, text: "ignored malformed note" },
-						],
-					},
-				}}
-			/>,
-		);
-
-		expect(html).toContain("✎ Postgres, managed: Team standard");
-		expect(html.indexOf("Team standard")).toBeGreaterThan(html.lastIndexOf("Storage backend"));
-		expect(html).not.toContain("ignored malformed note");
-	});
-
-	it("falls back to the result text when details carry no answers", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="ask"
-				defaultOpen
-				args={{ html: "<form></form>" }}
-				result={{ content: [{ type: "text", text: "The form needs at least one named control." }], isError: true }}
-			/>,
-		);
-
-		expect(html).toContain("at least one named control");
-	});
+	const pending = render("ask", { args: { html } });
+	for (const label of ["Storage", "Notes &amp; caveats", "2 fields"]) expect(pending).toContain(label);
+	const missing = render("ask", { result: { ...result({}, "The form needs a named control."), isError: true } });
+	expect(missing).toContain("The form needs a named control.");
 });
 
-describe("ToolView web_search renderer", () => {
-	it("shows each source's cleaned excerpt instead of the numbered listing when there is no answer", () => {
-		const html = renderToStaticMarkup(
-			<ToolView
-				name="web_search"
-				defaultOpen
-				args={{ query: "bun expect" }}
-				result={{
-					content: [{ type: "text", text: "[1] Src One\n    https://example.com/a\n    LISTING_ONLY_MARKER" }],
-					details: {
-						response: {
-							provider: "parallel",
-							sources: [
-								{ title: "Src One", url: "https://example.com/a", snippet: "\n  first\t excerpt\n```\nsecond" },
-							],
-						},
-					},
-				}}
-			/>,
-		);
-
-		expect(html).not.toContain("LISTING_ONLY_MARKER");
-		expect(html).toContain('<span class="tv-excerpt">first excerpt</span><span class="tv-excerpt">second</span>');
-	});
+it("shows timed-out ask answers, matching option notes and an explicit empty answer", () => {
+	const answers = [
+		{ name: "notes", question: "Notes & caveats", answer: "" },
+		{ name: "db", question: "Storage backend", answer: "SQLite, Postgres, managed" },
+	];
+	const note = { name: "db", question: "Storage backend", option: "Postgres, managed", text: "Team standard" };
+	const notes = [note, { ...note, option: 12, text: "ignored malformed note" }];
+	const html = render("ask", { result: result({ answers, notes, timedOut: true }) });
+	expect(html).toContain("<span>SQLite, Postgres, managed</span>");
+	expect(html).toContain("(no answer)");
+	expect(html).toContain("auto-selected after timeout");
+	expect(html).toContain("✎ Postgres, managed: Team standard");
+	expect(html.indexOf("Team standard")).toBeGreaterThan(html.lastIndexOf("Storage backend"));
+	expect(html).not.toContain("ignored malformed note");
 });
 
-describe("ToolView edit checkoutNotice", () => {
-	it("renders checkoutNotice on single-file and multi-file edit cards", () => {
-		const single = renderToStaticMarkup(
-			<ToolView
-				name="edit"
-				defaultOpen
-				args={{ path: "/repo/linked/lesson.txt" }}
-				result={{
-					content: [],
-					details: {
-						path: "/repo/linked/lesson.txt",
-						checkoutNotice: "Edited worktree: preview (session: main)",
-						diff: "-before\n+after",
-					},
-				}}
-			/>,
-		);
-		expect(single).toContain("Edited worktree: preview (session: main)");
-
-		const multi = renderToStaticMarkup(
-			<ToolView
-				name="edit"
-				defaultOpen
-				args={{ input: "" }}
-				result={{
-					content: [],
-					details: {
-						diff: "-a\n+b",
-						perFileResults: [
-							{ path: "/repo/main/local.txt", diff: "-a\n+b" },
-							{
-								path: "/repo/linked/lesson.txt",
-								checkoutNotice: "Edited worktree: preview (session: main)",
-								diff: "-before\n+after",
-							},
-						],
-					},
-				}}
-			/>,
-		);
-		expect(multi).toContain("Edited worktree: preview (session: main)");
+it("shows clean source excerpts instead of the numbered fallback listing when search has no answer", () => {
+	const sources = [{ title: "Src", url: "https://example.com/a", snippet: "\n  first\t excerpt\n```\nsecond" }];
+	const html = render("web_search", {
+		result: result({ response: { provider: "parallel", sources } }, "LISTING_ONLY_MARKER"),
 	});
+	expect(html).not.toContain("LISTING_ONLY_MARKER");
+	expect(html).toContain('<span class="tv-excerpt">first excerpt</span><span class="tv-excerpt">second</span>');
+});
+
+it("shows checkout notices for both a single edit result and individual files in a batch", () => {
+	const checkout = {
+		path: "/repo/linked/lesson.txt",
+		checkoutNotice: "Edited worktree: preview (session: main)",
+		diff: "-before\n+after",
+	};
+	for (const details of [
+		checkout,
+		{ diff: "-a\n+b", perFileResults: [{ path: "/repo/local.txt", diff: "-a\n+b" }, checkout] },
+	]) {
+		expect(render("edit", { args: { path: checkout.path }, result: result(details) })).toContain(
+			checkout.checkoutNotice,
+		);
+	}
 });

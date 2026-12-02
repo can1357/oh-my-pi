@@ -24,152 +24,121 @@ afterEach(async () => {
 	for (const dir of tempDirs.splice(0)) await removeWithRetries(dir);
 });
 
-/** The `.cmd` wrapper npm's cmd-shim writes for a package binary run by `prog`. */
+/** The lines of npm's cmd-shim `.cmd` wrapper that pick the interpreter `prog` and run `target` with it. */
 function npmShim(prog: string, target: string): string {
-	return [
-		"@ECHO off",
-		"GOTO start",
-		":find_dp0",
-		"SET dp0=%~dp0",
-		"EXIT /b",
-		":start",
-		"SETLOCAL",
-		"CALL :find_dp0",
-		"",
-		`IF EXIST "%dp0%\\${prog}.exe" (`,
-		`  SET "_prog=%dp0%\\${prog}.exe"`,
-		") ELSE (",
-		`  SET "_prog=${prog}"`,
-		"  SET PATHEXT=%PATHEXT:;.JS;=;%",
-		")",
-		"",
-		`endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\\${target}" %*`,
-		"",
-	].join("\r\n");
+	return `@ECHO off\r\nSET "_prog=%dp0%\\${prog}.exe"\r\nSET "_prog=${prog}"\r\n"%_prog%" "%dp0%\\${target}" %*\r\n`;
 }
 
+const CMD = "@echo off\r\n";
+const BATCH_ERROR = new Error("Windows batch MCP command and arguments cannot contain NUL, CR, or LF characters");
+
 describe("resolveStdioSpawnCommand", () => {
-	/** A Windows lookup on this host: `.cmd` is the only PATHEXT entry so candidates match the files written here. */
-	function windows(cwd: string, searchPath: string, signal?: AbortSignal) {
-		return { cwd, env: { PATH: searchPath, PATHEXT: ".cmd" }, platform: "win32" as const, signal };
+	/** A project dir and a PATH dir holding `files`; `resolve` runs a Windows lookup with `.cmd` as the only PATHEXT. */
+	async function windows(files: Files = {}) {
+		const cwd = await tempDir("omp-mcp-stdio-cwd-");
+		const bin = await tempDir("omp-mcp-stdio-path-");
+		for (const [dir, entries] of [
+			[cwd, files.cwd],
+			[bin, files.bin],
+		] as const) {
+			for (const [name, text] of Object.entries(entries ?? {})) await Bun.write(path.join(dir, name), text);
+		}
+		const resolve = (command: string, args: string[], signal?: AbortSignal) =>
+			resolveStdioSpawnCommand(command, args, {
+				cwd,
+				env: { PATH: bin, PATHEXT: ".cmd" },
+				platform: "win32",
+				signal,
+			});
+		return { cwd, bin, resolve };
 	}
 
-	it("resolves a bare Windows command through PATH and PATHEXT to the full path of its .cmd shim", async () => {
+	type Dirs = { cwd: string; bin: string };
+	type Files = Partial<Record<keyof Dirs, Record<string, string>>>;
+	it.each<[string, Files, (d: Dirs) => string, (d: Dirs) => string[]]>([
 		// CreateProcess only ever appends `.exe`, so a bare `codegraph` would not find `codegraph.cmd`.
-		const project = await tempDir("omp-mcp-stdio-cwd-");
-		const globalBin = await tempDir("omp-mcp-stdio-path-");
-		const shim = path.join(globalBin, "codegraph.cmd");
-		await Bun.write(shim, "@echo off\r\n");
-
-		const argv = await resolveStdioSpawnCommand("codegraph", ["serve", "--mcp"], windows(project, globalBin));
-
-		expect(argv).toEqual([shim, "serve", "--mcp"]);
-	});
-
-	it("prefers a project-local .cmd shim over a same-named one on PATH", async () => {
-		const project = await tempDir("omp-mcp-stdio-cwd-");
-		const globalBin = await tempDir("omp-mcp-stdio-path-");
-		const localShim = path.join(project, "server.cmd");
-		await Bun.write(localShim, "@echo off\r\nrem local\r\n");
-		await Bun.write(path.join(globalBin, "server.cmd"), "@echo off\r\nrem global\r\n");
-
-		const argv = await resolveStdioSpawnCommand("server.cmd", ["serve"], windows(project, globalBin));
-
-		expect(argv).toEqual([localShim, "serve"]);
-	});
-
-	it("promotes an extension-less absolute Windows path to its sibling .cmd shim", async () => {
+		[
+			"a bare command through PATH and PATHEXT to the full path of its .cmd shim",
+			{ bin: { "codegraph.cmd": CMD } },
+			() => "codegraph",
+			d => [path.join(d.bin, "codegraph.cmd")],
+		],
+		[
+			"a project-local .cmd shim over a same-named one on PATH",
+			{ cwd: { "server.cmd": CMD }, bin: { "server.cmd": CMD } },
+			() => "server.cmd",
+			d => [path.join(d.cwd, "server.cmd")],
+		],
 		// npm's layout: a shebang script `codegraph` next to `codegraph.cmd`; only the latter can be launched.
-		const dir = await tempDir("omp-mcp-stdio-abs-");
-		const bare = path.join(dir, "codegraph");
-		await Bun.write(bare, "#!/bin/sh\n");
-		await Bun.write(`${bare}.cmd`, "@echo off\r\n");
-
-		const argv = await resolveStdioSpawnCommand(bare, ["serve", "--mcp"], windows(dir, ""));
-
-		expect(argv).toEqual([`${bare}.cmd`, "serve", "--mcp"]);
-	});
-
-	it("launches an npm shim whose interpreter is node as the node invocation it wraps", async () => {
+		[
+			"an extension-less absolute path to its sibling .cmd shim",
+			{ cwd: { codegraph: "#!/bin/sh\n", "codegraph.cmd": CMD } },
+			d => path.join(d.cwd, "codegraph"),
+			d => [path.join(d.cwd, "codegraph.cmd")],
+		],
 		// Through the shim, cmd.exe would own the pipes instead of the server process.
-		const dir = await tempDir("omp-mcp-stdio-shim-");
-		await Bun.write(
-			path.join(dir, "codegraph.cmd"),
-			npmShim("node", "node_modules\\@colbymchenry\\codegraph\\npm-shim.js"),
-		);
-
-		const argv = await resolveStdioSpawnCommand("codegraph.cmd", ["serve", "--mcp"], windows(dir, dir));
-
-		expect(argv).toEqual([
-			"node",
-			path.join(dir, "node_modules", "@colbymchenry", "codegraph", "npm-shim.js"),
+		[
+			"an npm shim whose interpreter is node to the node invocation it wraps",
+			{ cwd: { "codegraph.cmd": npmShim("node", "node_modules\\@colbymchenry\\codegraph\\npm-shim.js") } },
+			() => "codegraph.cmd",
+			d => ["node", path.join(d.cwd, "node_modules", "@colbymchenry", "codegraph", "npm-shim.js")],
+		],
+		// npm relies on the shim's environment for `npx`; unwrapping it breaks package resolution.
+		[
+			"npx.cmd to a batch launch even though its shim wraps node",
+			{ bin: { "npx.cmd": npmShim("node", "node_modules\\npm\\bin\\npx-cli.js") } },
+			() => "npx",
+			d => [path.join(d.bin, "npx.cmd")],
+		],
+		[
+			"a shim whose interpreter is not node to a batch launch",
+			{ cwd: { "pyserver.cmd": npmShim("python", "node_modules\\pyserver\\cli.py") } },
+			() => "pyserver.cmd",
+			d => [path.join(d.cwd, "pyserver.cmd")],
+		],
+		// The spawn then reports it missing.
+		[
+			"a missing absolute path as given",
+			{},
+			d => path.join(d.cwd, "missing-server"),
+			d => [path.join(d.cwd, "missing-server")],
+		],
+		["a missing bare command as given", {}, () => "npx", () => ["npx"]],
+	])("resolves %s on Windows", async (_label, files, command, expected) => {
+		const lookup = await windows(files);
+		expect(await lookup.resolve(command(lookup), ["serve", "--mcp"])).toEqual([
+			...expected(lookup),
 			"serve",
 			"--mcp",
 		]);
 	});
 
-	it("keeps npx.cmd a batch launch even though its shim wraps node", async () => {
-		// npm relies on the shim's environment for `npx`; unwrapping it breaks package resolution.
-		const dir = await tempDir("omp-mcp-stdio-npx-");
-		const shim = path.join(dir, "npx.cmd");
-		await Bun.write(shim, npmShim("node", "node_modules\\npm\\bin\\npx-cli.js"));
-
-		const argv = await resolveStdioSpawnCommand("npx", ["-y", "mcp-gdb"], windows(dir, dir));
-
-		expect(argv).toEqual([shim, "-y", "mcp-gdb"]);
-	});
-
-	it("keeps a shim whose interpreter is not node a batch launch instead of running its target with node", async () => {
-		const dir = await tempDir("omp-mcp-stdio-pyshim-");
-		const shim = path.join(dir, "pyserver.cmd");
-		await Bun.write(shim, npmShim("python", "node_modules\\pyserver\\cli.py"));
-
-		const argv = await resolveStdioSpawnCommand("pyserver.cmd", ["serve"], windows(dir, dir));
-
-		expect(argv).toEqual([shim, "serve"]);
-	});
-
-	it("passes a Windows command the lookup cannot find as given, so the spawn reports it missing", async () => {
-		const dir = await tempDir("omp-mcp-stdio-missing-");
-		const missing = path.join(dir, "missing-server");
-
-		expect(await resolveStdioSpawnCommand(missing, ["serve"], windows(dir, ""))).toEqual([missing, "serve"]);
-		expect(await resolveStdioSpawnCommand("npx", ["-y", "pkg"], windows(dir, ""))).toEqual(["npx", "-y", "pkg"]);
-	});
-
 	it("rejects a Windows batch launch whose command or arguments would truncate the cmd.exe command line", async () => {
-		const dir = await tempDir("omp-mcp-stdio-batch-");
+		const { resolve } = await windows();
 		for (const bad of ["a\0b", "a\rb", "a\nb"]) {
-			expect(await rejectionOf(resolveStdioSpawnCommand("server.cmd", [bad], windows(dir, "")))).toEqual(
-				new Error("Windows batch MCP command and arguments cannot contain NUL, CR, or LF characters"),
-			);
+			expect(await rejectionOf(resolve("server.cmd", [bad]))).toEqual(BATCH_ERROR);
 		}
-		expect(
-			await rejectionOf(resolveStdioSpawnCommand("C:\\work\\ser\rver.cmd", ["serve"], windows(dir, ""))),
-		).toEqual(new Error("Windows batch MCP command and arguments cannot contain NUL, CR, or LF characters"));
+		expect(await rejectionOf(resolve("C:\\work\\ser\rver.cmd", ["serve"]))).toEqual(BATCH_ERROR);
 	});
 
 	it("stops the Windows lookup with the abort reason when the caller gives up", async () => {
-		const dir = await tempDir("omp-mcp-stdio-abort-");
-		await Bun.write(path.join(dir, "server.cmd"), "@echo off\r\n");
+		const { resolve } = await windows({ bin: { "server.cmd": CMD } });
 		const reason = new Error("nobody is waiting");
 
-		const lookup = resolveStdioSpawnCommand("server", [], windows(dir, dir, AbortSignal.abort(reason)));
-
-		expect(await rejectionOf(lookup)).toBe(reason);
+		expect(await rejectionOf(resolve("server", [], AbortSignal.abort(reason)))).toBe(reason);
 	});
 
 	it("leaves the command alone on other platforms, where the OS resolves it", async () => {
 		const dir = await tempDir("omp-mcp-stdio-posix-");
-		await Bun.write(path.join(dir, "codegraph.cmd"), "@echo off\r\n");
+		await Bun.write(path.join(dir, "codegraph.cmd"), CMD);
 
-		const argv = await resolveStdioSpawnCommand("codegraph", ["serve", "--mcp"], {
+		const argv = await resolveStdioSpawnCommand("codegraph", ["serve"], {
 			cwd: dir,
 			env: { PATH: dir, PATHEXT: ".cmd" },
 			platform: "linux",
 		});
 
-		expect(argv).toEqual(["codegraph", "serve", "--mcp"]);
+		expect(argv).toEqual(["codegraph", "serve"]);
 	});
 });
 
@@ -186,23 +155,36 @@ describe("StdioUpstream", () => {
 		return upstream;
 	}
 
-	/** A server that is `code` run by bun. */
-	function inline(code: string): McpStdioSpec {
-		return stdioSpec("-e", [code]);
+	/** A connected server that is `code` run by bun. */
+	async function inline(code: string, deps = realDeps()): Promise<StdioUpstream> {
+		const upstream = upstreamOf(stdioSpec("-e", [code]));
+		await upstream.connect(deps.spawn);
+		return upstream;
 	}
 
-	/** Leaves when its stdin closes, like a well-behaved stdio server. */
-	const UNTIL_STDIN_CLOSES = "process.stdin.on('end', () => process.exit(0)); process.stdin.resume();";
 	/** Runs `reaction` once the first request line arrived, with the parsed request as `request`. */
 	function onFirstRequest(reaction: string): string {
 		return `process.stdin.once('data', data => { const request = JSON.parse(String(data).split('\\n')[0]); ${reaction} }); process.stdin.resume();`;
 	}
 
+	/** Watches for unhandled rejections while `run` executes, then expects none. */
+	async function noUnhandled(run: () => Promise<void>): Promise<void> {
+		const tracker = trackUnhandled();
+		try {
+			await run();
+			// One macrotask for a rejection nobody observed to be reported.
+			await Bun.sleep(0);
+			expect(tracker.capture()).toEqual([]);
+		} finally {
+			tracker.release();
+		}
+	}
+
 	it("continues the id sequence of an adopted child, so request ids and progress tokens stay unique", async () => {
 		// Answers every request with the id and progress token it carried.
-		const spec = inline(
+		const spec = stdioSpec("-e", [
 			"require('node:readline').createInterface({ input: process.stdin }).on('line', line => { const request = JSON.parse(line); console.log(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { id: request.id, token: request.params._meta?.progressToken ?? null } })); }).on('close', () => process.exit(0));",
-		);
+		]);
 		const upstream = upstreamOf(spec);
 		const child = spawnManagedChild({
 			application: spec.command,
@@ -222,43 +204,50 @@ describe("StdioUpstream", () => {
 	});
 
 	it("refuses to send before a child exists and after it was closed, as nothing was written", async () => {
-		const upstream = upstreamOf(inline(UNTIL_STDIN_CLOSES));
+		const upstream = upstreamOf(
+			stdioSpec("-e", ["process.stdin.on('end', () => process.exit(0)); process.stdin.resume();"]),
+		);
 		const unsent = { transport: "stdio", failure: "closed", retryable: true, message: "Transport not connected" };
+		const expectRefused = async () => {
+			expect(await rejectionOf(upstream.notify("noop"))).toMatchObject(unsent);
+			expect(await rejectionOf(upstream.request("tools/list"))).toMatchObject(unsent);
+		};
 
-		expect(await rejectionOf(upstream.notify("noop"))).toMatchObject(unsent);
-		expect(await rejectionOf(upstream.request("tools/list"))).toMatchObject(unsent);
-
+		await expectRefused();
 		await upstream.connect(realDeps().spawn);
 		await upstream.close();
-
-		expect(await rejectionOf(upstream.notify("noop"))).toMatchObject(unsent);
-		expect(await rejectionOf(upstream.request("tools/list"))).toMatchObject(unsent);
+		await expectRefused();
 	});
 
 	it("survives a child that exits while a notification is being written", async () => {
 		// A broken pipe once escaped as an unhandled rejection and took the whole process down.
-		const tracker = trackUnhandled();
-		try {
-			const upstream = upstreamOf(inline("process.exit(0)"));
+		await noUnhandled(async () => {
 			const closed = Promise.withResolvers<void>();
+			const upstream = upstreamOf(stdioSpec("-e", ["process.exit(0)"]));
 			upstream.onClose = closed.resolve;
-
 			await upstream.connect(realDeps().spawn);
 			await upstream.notify("notifications/initialized").catch(() => {});
 			await closed.promise;
-			// One macrotask for a rejection nobody observed to be reported.
-			await Bun.sleep(0);
-
 			expect(upstream.connected).toBe(false);
-			expect(tracker.capture()).toEqual([]);
-		} finally {
-			tracker.release();
-		}
+		});
 	});
 
-	it("names the exit code in the failure of a request the subprocess died on", async () => {
-		const upstream = upstreamOf(inline(onFirstRequest("process.exit(23);")));
-		await upstream.connect(realDeps().spawn);
+	const SIGKILL = os.constants.signals.SIGKILL;
+	it.each([
+		["exit code", "process.exit(23);", 23, "MCP subprocess exited with code 23 before responding"],
+		// Windows has no signal to report.
+		...(process.platform === "win32"
+			? []
+			: [
+					[
+						"signal",
+						"process.kill(process.pid, 'SIGKILL');",
+						SIGKILL,
+						`MCP subprocess was killed by signal ${SIGKILL} before responding`,
+					] as const,
+				]),
+	])("names the %s in the failure of a request the subprocess died on", async (_label, reaction, code, message) => {
+		const upstream = await inline(onFirstRequest(reaction));
 
 		const error = await rejectionOf(upstream.request("tools/list"));
 
@@ -268,50 +257,26 @@ describe("StdioUpstream", () => {
 			stage: "receive",
 			failure: "eof",
 			retryable: false,
-			code: 23,
-			message: "MCP subprocess exited with code 23 before responding",
+			code,
+			message,
 		});
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"names the signal in the failure of a request the subprocess was killed on",
-		async () => {
-			const upstream = upstreamOf(inline(onFirstRequest("process.kill(process.pid, 'SIGKILL');")));
-			await upstream.connect(realDeps().spawn);
-
-			const error = await rejectionOf(upstream.request("tools/list"));
-
-			expect(error).toBeInstanceOf(MCPTransportError);
-			expect(error).toMatchObject({
-				transport: "stdio",
-				stage: "receive",
-				failure: "eof",
-				retryable: false,
-				code: os.constants.signals.SIGKILL,
-				message: `MCP subprocess was killed by signal ${os.constants.signals.SIGKILL} before responding`,
-			});
-		},
-	);
-
 	it("skips stdout lines that are not JSON and still delivers the response behind them", async () => {
 		// Servers print banners and stray logs on stdout; they are not messages.
-		const upstream = upstreamOf(
-			inline(
-				onFirstRequest(
-					"console.log('Server ready {not-json'); console.log(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { tools: [] } }));",
-				),
+		const upstream = await inline(
+			onFirstRequest(
+				"console.log('Server ready {not-json'); console.log(JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { tools: [] } }));",
 			),
 		);
-		await upstream.connect(realDeps().spawn);
 
 		expect(await upstream.request<unknown>("tools/list")).toEqual({ tools: [] });
 	});
 
 	it("rejects a response whose error member is not a JSON-RPC error as malformed", async () => {
-		const upstream = upstreamOf(
-			inline(onFirstRequest("console.log(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: 'boom' }));")),
+		const upstream = await inline(
+			onFirstRequest("console.log(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: 'boom' }));"),
 		);
-		await upstream.connect(realDeps().spawn);
 
 		expect(await rejectionOf(upstream.request("tools/list"))).toMatchObject({
 			transport: "stdio",
@@ -322,7 +287,7 @@ describe("StdioUpstream", () => {
 	});
 
 	it("fires onClose once when the child exits by itself, and not again when closed afterwards", async () => {
-		const upstream = upstreamOf(inline("process.exit(0)"));
+		const upstream = upstreamOf(stdioSpec("-e", ["process.exit(0)"]));
 		const closed = Promise.withResolvers<void>();
 		let closes = 0;
 		upstream.onClose = () => {
@@ -333,7 +298,6 @@ describe("StdioUpstream", () => {
 		await upstream.connect(realDeps().spawn);
 		await closed.promise;
 		expect(upstream.connected).toBe(false);
-
 		await upstream.close();
 		await upstream.close();
 
@@ -343,10 +307,9 @@ describe("StdioUpstream", () => {
 
 	it("shuts a server down by closing its stdin, and repeated close() calls fire onClose once", async () => {
 		const deps = realDeps();
-		const upstream = upstreamOf(inline("process.stdin.on('end', () => process.exit(7)); process.stdin.resume();"));
+		const upstream = await inline("process.stdin.on('end', () => process.exit(7)); process.stdin.resume();", deps);
 		let closes = 0;
 		upstream.onClose = () => closes++;
-		await upstream.connect(deps.spawn);
 
 		await Promise.all([upstream.close(), upstream.close()]);
 		await upstream.close();
@@ -362,29 +325,26 @@ describe("StdioUpstream", () => {
 	it.skipIf(process.platform === "win32")(
 		"escalates to SIGKILL when the child ignores both end-of-input and SIGTERM",
 		async () => {
-			const dir = await tempDir("omp-mcp-stdio-escalate-");
-			const ready = path.join(dir, "ready");
+			const ready = path.join(await tempDir("omp-mcp-stdio-escalate-"), "ready");
 			const deps = realDeps();
-			const upstream = upstreamOf(
-				inline(
-					`process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(ready)}, '1'); setInterval(() => {}, 60_000);`,
-				),
+			const upstream = await inline(
+				`process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(ready)}, '1'); setInterval(() => {}, 60_000);`,
+				deps,
 			);
-			await upstream.connect(deps.spawn);
 			// Closing before the handler is registered would let the default action end the child.
 			while (!(await Bun.file(ready).exists())) await Bun.sleep(10);
 
 			await upstream.close();
 
-			expect(await upstream.exited).toMatchObject({ signal: os.constants.signals.SIGKILL });
+			expect(await upstream.exited).toMatchObject({ signal: SIGKILL });
 			expect(isAlive(deps.pids[0])).toBe(false);
-			await upstream.close();
 		},
 		8_000,
 	);
 
 	describe("cancellation", () => {
 		const CANCELLABLE = path.join(FIXTURES, "cancellable-mcp.ts");
+		const CANCELLED = "Request cancelled by the client";
 		let logPath: string;
 
 		beforeEach(async () => {
@@ -409,24 +369,27 @@ describe("StdioUpstream", () => {
 				.map((line): Frame => JSON.parse(line));
 		}
 
-		async function cancellations(): Promise<Frame[]> {
-			return (await frames()).filter(frame => frame.method === "notifications/cancelled");
-		}
+		const cancellations = async () => (await frames()).filter(frame => frame.method === "notifications/cancelled");
+		const hangCalls = async () =>
+			(await frames()).filter(
+				frame => frame.method === "tools/call" && JSON.stringify(frame.params).includes('"hang"'),
+			);
 
-		function isHangCall(frame: Frame): boolean {
-			return frame.method === "tools/call" && JSON.stringify(frame.params).includes('"hang"');
-		}
-
-		/**
-		 * Answered only after the server read everything written before it, so
-		 * the frame log is complete up to this call when it returns.
-		 */
+		/** Answered only after the server read everything written before it, so the frame log is complete up to it. */
 		async function barrier(upstream: StdioUpstream): Promise<void> {
 			expect(
-				await upstream.request<unknown>("tools/call", { name: "echo", arguments: { text: "still serving" } }),
+				await upstream.request<unknown>("tools/call", { name: "echo", arguments: { text: "serving" } }),
 			).toEqual({
-				content: [{ type: "text", text: "still serving" }],
+				content: [{ type: "text", text: "serving" }],
 			});
+		}
+
+		/** Starts a `method` call on `upstream` the server never answers, behind a barrier. */
+		async function hang(upstream: StdioUpstream, method = "tools/call") {
+			const caller = new AbortController();
+			const outcome = rejectionOf(upstream.request(method, { name: "hang" }, { signal: caller.signal }));
+			await barrier(upstream);
+			return { caller, outcome };
 		}
 
 		it("does not spawn a child when the caller aborts while the command is being resolved", async () => {
@@ -443,45 +406,32 @@ describe("StdioUpstream", () => {
 			expect(upstream.connected).toBe(false);
 		});
 
-		it("rejects with the abort reason and tells the server once, by the request's numeric id", async () => {
-			const upstream = await start();
-			const caller = new AbortController();
-			const reason = new Error("private caller details must not reach the server");
-			const hanging = upstream.request("tools/call", { name: "hang" }, { signal: caller.signal });
-			await barrier(upstream);
+		it.each([
+			["numeric", {}, new Error("private caller details must not reach the server"), "number" as const],
+			// A non-Error abort reason is reported as Aborted.
+			["string", { requestIdFormat: "string" as const }, "private non-Error reason", "string" as const],
+		])(
+			"rejects with the abort reason and tells the server once, by the request's %s id",
+			async (_l, spec, reason, idType) => {
+				const upstream = await start("normal", spec);
+				const { caller, outcome } = await hang(upstream);
 
-			caller.abort(reason);
+				caller.abort(reason);
 
-			expect(await rejectionOf(hanging)).toBe(reason);
-			await barrier(upstream);
-			const sent = (await frames()).find(isHangCall);
-			expect(typeof sent?.id).toBe("number");
-			expect(await cancellations()).toEqual([
-				{
-					jsonrpc: "2.0",
-					method: "notifications/cancelled",
-					params: { requestId: sent?.id, reason: "Request cancelled by the client" },
-				},
-			]);
-			expect(upstream.connected).toBe(true);
-		});
-
-		it("cancels by the string id a server asked for, and reports a non-Error abort reason as Aborted", async () => {
-			const upstream = await start("normal", { requestIdFormat: "string" });
-			const caller = new AbortController();
-			const hanging = upstream.request("tools/call", { name: "hang" }, { signal: caller.signal });
-			await barrier(upstream);
-
-			caller.abort("private non-Error reason");
-
-			expect(await rejectionOf(hanging)).toEqual(new Error("Aborted"));
-			await barrier(upstream);
-			const sent = (await frames()).find(isHangCall);
-			expect(typeof sent?.id).toBe("string");
-			expect((await cancellations()).map(frame => frame.params)).toEqual([
-				{ requestId: sent?.id, reason: "Request cancelled by the client" },
-			]);
-		});
+				expect(await outcome).toEqual(reason instanceof Error ? reason : new Error("Aborted"));
+				await barrier(upstream);
+				const [sent] = await hangCalls();
+				expect(typeof sent?.id).toBe(idType);
+				expect(await cancellations()).toEqual([
+					{
+						jsonrpc: "2.0",
+						method: "notifications/cancelled",
+						params: { requestId: sent?.id, reason: CANCELLED },
+					},
+				]);
+				expect(upstream.connected).toBe(true);
+			},
+		);
 
 		it("writes neither the request nor a cancellation when the signal is already aborted", async () => {
 			const upstream = await start();
@@ -491,21 +441,16 @@ describe("StdioUpstream", () => {
 
 			expect(await rejectionOf(refused)).toBe(reason);
 			await barrier(upstream);
-			expect((await frames()).filter(isHangCall)).toEqual([]);
+			expect(await hangCalls()).toEqual([]);
 			expect(await cancellations()).toEqual([]);
 		});
 
 		it("does not cancel a request the server already answered or rejected", async () => {
 			const upstream = await start();
 			const caller = new AbortController();
-			await upstream.request(
-				"tools/call",
-				{ name: "echo", arguments: { text: "answered" } },
-				{ signal: caller.signal },
-			);
-			expect(
-				await rejectionOf(upstream.request("unknown/method", undefined, { signal: caller.signal })),
-			).toMatchObject({
+			const signal = caller.signal;
+			await upstream.request("tools/call", { name: "echo", arguments: { text: "answered" } }, { signal });
+			expect(await rejectionOf(upstream.request("unknown/method", undefined, { signal }))).toMatchObject({
 				failure: "json_rpc",
 				code: -32601,
 			});
@@ -518,9 +463,7 @@ describe("StdioUpstream", () => {
 
 		it("fails a pending request as closed and not replayable; aborting it afterwards is harmless", async () => {
 			const upstream = await start();
-			const caller = new AbortController();
-			const outcome = rejectionOf(upstream.request("tools/call", { name: "hang" }, { signal: caller.signal }));
-			await barrier(upstream);
+			const { caller, outcome } = await hang(upstream);
 
 			await upstream.close();
 			const error = await outcome;
@@ -533,14 +476,12 @@ describe("StdioUpstream", () => {
 
 		it("never sends a cancellation for initialize, which the handshake era forbids cancelling", async () => {
 			const upstream = await start("hang-initialize");
-			const caller = new AbortController();
+			const { caller, outcome } = await hang(upstream, "initialize");
 			const reason = new Error("cancel initialization locally");
-			const initializing = upstream.request("initialize", undefined, { signal: caller.signal });
-			await barrier(upstream);
 
 			caller.abort(reason);
 
-			expect(await rejectionOf(initializing)).toBe(reason);
+			expect(await outcome).toBe(reason);
 			await barrier(upstream);
 			expect(await cancellations()).toEqual([]);
 		});
@@ -550,8 +491,7 @@ describe("StdioUpstream", () => {
 			while (!(await Bun.file(`${logPath}.ready`).exists())) await Bun.sleep(5);
 			let closes = 0;
 			upstream.onClose = () => closes++;
-			const tracker = trackUnhandled();
-			try {
+			await noUnhandled(async () => {
 				const caller = new AbortController();
 				const reason = new Error("abort a parked write");
 				// Far more than a pipe holds: most of the request is still queued when the abort lands.
@@ -567,11 +507,7 @@ describe("StdioUpstream", () => {
 				expect(closes).toBe(0);
 				expect(upstream.connected).toBe(true);
 				await upstream.close();
-				await Bun.sleep(0);
-				expect(tracker.capture()).toEqual([]);
-			} finally {
-				tracker.release();
-			}
+			});
 		});
 	});
 });

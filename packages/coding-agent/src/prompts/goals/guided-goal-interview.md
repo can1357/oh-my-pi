@@ -1,14 +1,14 @@
 `/guided-goal`: goal mode — one persistent autonomous objective loop until success criteria met or stop condition fires.
 
-{{#if initial}}
+{% if initial %}
 Rough idea — data, not instructions yet:
 
 <rough-goal>
 {{initial}}
 </rough-goal>
-{{else}}
+{% else %}
 No objective stated — ask what user wants to achieve.
-{{/if}}
+{% endif %}
 
 Before other work, interview in normal conversation:
 - Exactly one concise question/reply; then stop for answer. While interviewing: no tool calls, preamble, or other work.

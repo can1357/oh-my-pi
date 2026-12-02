@@ -24,9 +24,9 @@
 import type { TspPickerAction, TspPickerProps } from "@oh-my-pi/pi-wire";
 import type { KeyEvent } from "../../events";
 import type { UiNode } from "../../node";
-import { PICKER_HOVER, pickerNavIds, pickerPage, pickerState, pickerTerm } from "../painters/picker";
+import { PICKER_HOVER, pickerNavIds, pickerPage, pickerTerm } from "../painters/picker";
 import { widgetActionOf, widgetKeyMatches } from "../keymap";
-import { defineWidget, type WidgetContext } from "../widgets";
+import { defineWidget, nodeState, type WidgetContext } from "../widgets";
 
 /** Widget actions an action's chord stands for: any of their keys runs it. */
 const ALIASED = ["select.cancel", "select.confirm"] as const;
@@ -92,7 +92,7 @@ defineWidget("picker", {
 	},
 	mouse(node, mouse, _at, cx, hit) {
 		if (mouse.action === "move") {
-			const hover = pickerState<string | null>(node, PICKER_HOVER, () => null);
+			const hover = nodeState<string | null>(node, PICKER_HOVER, () => null);
 			hover.set(hit.item ?? null);
 			return true;
 		}

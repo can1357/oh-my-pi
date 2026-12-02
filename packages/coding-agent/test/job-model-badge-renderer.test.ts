@@ -38,6 +38,22 @@ function rowWith(text: string, needle: string): string {
 	return row;
 }
 
+type Job = Partial<Record<keyof JobSnapshot, unknown>>;
+const architect = {
+	id: "Architect",
+	label: "Architect",
+	type: "task",
+	status: "completed",
+	durationMs: 1_234,
+	resultText: "done",
+} satisfies Job;
+const high = {
+	resolvedModel: "p/model:high",
+	resolvedModelIdentity: "p/model",
+	resolvedThinkingLevel: ThinkingLevel.High,
+	advisor: true,
+};
+
 function badgeOn(enabled: boolean): void {
 	cfgTaskShowResolvedModelBadge.override(settings, enabled);
 }
@@ -57,15 +73,11 @@ describe("resolved model badges", () => {
 			const identity = "p/model:high";
 			const text = waitText([
 				{
-					id: "Architect",
-					type: "task",
-					status: "completed",
-					label: "Architect",
-					durationMs: 1_234,
-					resultText: "done",
+					...architect,
+					...high,
 					resolvedModel: `${identity}:high`,
 					resolvedModelIdentity: identity,
-					resolvedThinkingLevel: ThinkingLevel.High,
+					advisor: false,
 				},
 			]);
 
@@ -77,18 +89,15 @@ describe("resolved model badges", () => {
 
 		it("fits a long model badge around the agent name and duration at 60 columns", () => {
 			badgeOn(true);
+			const identity = "provider/a-very-long-model-name-with-a-distinctive-tail";
 			const text = waitText(
 				[
 					{
-						id: "Architect",
-						type: "task",
+						...architect,
+						...high,
 						status: "running",
-						label: "Architect",
-						durationMs: 1_234,
-						resolvedModel: "provider/a-very-long-model-name-with-a-distinctive-tail:high",
-						resolvedModelIdentity: "provider/a-very-long-model-name-with-a-distinctive-tail",
-						resolvedThinkingLevel: ThinkingLevel.High,
-						advisor: true,
+						resolvedModel: `${identity}:high`,
+						resolvedModelIdentity: identity,
 					},
 				],
 				{ width: 60, live: true },
@@ -148,79 +157,28 @@ describe("resolved model badges", () => {
 
 		it("shows a legacy selector as given without inferring a thinking glyph", () => {
 			badgeOn(true);
-			const text = waitText([
-				{
-					id: "Legacy",
-					type: "task",
-					status: "completed",
-					label: "Legacy",
-					durationMs: 0,
-					resolvedModel: "p/model:high",
-				},
-			]);
+			const text = waitText([{ ...architect, resolvedModel: "p/model:high" }]);
 
-			expect(text).toContain("p/model:high Legacy");
+			expect(text).toContain("p/model:high Architect");
 			expect(text).not.toContain(thinking("high"));
 		});
 
-		it("hides a task job's model when the badge setting is off", () => {
-			badgeOn(false);
-			const text = waitText([
-				{
-					id: "Architect",
-					type: "task",
-					status: "completed",
-					label: "Architect",
-					durationMs: 1_234,
-					resultText: "done",
-					resolvedModel: "p/model:high",
-					resolvedThinkingLevel: ThinkingLevel.High,
-					advisor: true,
-				},
-			]);
-
+		it.each(["disabled setting", "bash job"] as const)("omits model badges for a %s", scenario => {
+			const bash = scenario === "bash job";
+			badgeOn(bash);
+			const text = waitText([{ ...architect, ...high, type: bash ? "bash" : "task" }]);
 			expect(text).toContain("Architect");
 			expect(text).not.toContain("p/model");
 			expect(text).not.toContain(thinking("high"));
 			expect(text).not.toContain(advisorIcon());
 		});
 
-		it("never badges bash job rows", () => {
-			badgeOn(true);
-			const text = waitText([
-				{
-					id: "shell-1",
-					type: "bash",
-					status: "completed",
-					label: "bun test",
-					durationMs: 1_234,
-					resultText: "ok",
-					resolvedModel: "p/model:high",
-					advisor: true,
-				},
-			]);
-
-			expect(text).toContain("shell-1");
-			expect(text).not.toContain("p/model");
-			expect(text).not.toContain(advisorIcon());
-		});
-
 		it("draws model-bearing task jobs without a badge before settings load", async () => {
 			resetSettingsForTest();
 			try {
-				const text = waitText([
-					{
-						id: "ColdStart",
-						type: "task",
-						status: "failed",
-						label: "ColdStart",
-						durationMs: 0,
-						resolvedModelIdentity: "provider/model",
-						advisor: true,
-					},
-				]);
-				expect(text).toContain("ColdStart");
-				expect(text).not.toContain("provider/model");
+				const text = waitText([{ ...architect, ...high, status: "failed" }]);
+				expect(text).toContain("Architect");
+				expect(text).not.toContain("p/model");
 				expect(text).not.toContain(advisorIcon());
 			} finally {
 				await Settings.init({ inMemory: true });
@@ -232,20 +190,9 @@ describe("resolved model badges", () => {
 				badgeOn(enabled);
 				for (const width of [40, 120]) {
 					const id = `LongWorker${"界".repeat(40)}`;
-					const text = waitText(
-						[
-							{
-								id,
-								type: "task",
-								status: "failed",
-								label: id,
-								durationMs: 1000,
-								resolvedModelIdentity: "provider/model",
-								advisor: true,
-							},
-						],
-						{ width },
-					);
+					const text = waitText([{ ...architect, ...high, id, label: id, status: "failed", durationMs: 1000 }], {
+						width,
+					});
 					const row = rowWith(text, "LongWorker");
 					expect(row.trimEnd()).toEndWith(formatDuration(1000));
 					expect(row).toContain("task");
@@ -256,30 +203,15 @@ describe("resolved model badges", () => {
 
 		it("draws no badge from missing or malformed model metadata", () => {
 			badgeOn(true);
-			const jobs: Partial<Record<keyof JobSnapshot, unknown>>[] = [
-				{ id: "NoModel", type: "task", status: "completed", label: "missing model metadata", durationMs: 0 },
-				{
-					id: "NumericModel",
-					type: "task",
-					status: "completed",
-					label: "numeric model metadata",
-					durationMs: 0,
-					resolvedModel: 9_001,
-				},
-				{
-					id: "ObjectModel",
-					type: "task",
-					status: "completed",
-					label: "object model metadata",
-					durationMs: 0,
-					resolvedModel: { selector: "not-a-renderable-selector" },
-				},
-			];
+			const models = [undefined, 9_001, { selector: "not-a-renderable-selector" }];
+			const jobs = models.map((resolvedModel, i) => ({
+				...architect,
+				id: `Worker${i}`,
+				label: `Worker${i}`,
+				resolvedModel,
+			}));
 			const text = waitText(jobs);
-
-			expect(text).toContain("missing model metadata");
-			expect(text).toContain("numeric model metadata");
-			expect(text).toContain("object model metadata");
+			for (const { label } of jobs) expect(text).toContain(label);
 			expect(text).not.toContain("9001");
 			expect(text).not.toContain("[object Object]");
 			expect(text).not.toContain("not-a-renderable-selector");
@@ -316,12 +248,7 @@ describe("resolved model badges", () => {
 		}
 
 		it("leads a settled agent's name with its thinking glyph, model and advisor while the setting is on", () => {
-			const settled = result({
-				resolvedModel: "p/model:high",
-				resolvedModelIdentity: "p/model",
-				resolvedThinkingLevel: ThinkingLevel.High,
-				advisor: true,
-			});
+			const settled = result(high);
 			badgeOn(true);
 			expect(rowWith(taskText([settled]), "Architect")).toContain(
 				`${thinking("high")} p/model ${advisorIcon()} Architect`,

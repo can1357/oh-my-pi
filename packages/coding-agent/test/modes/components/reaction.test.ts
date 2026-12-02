@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AssistantView, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { splitReaction } from "@oh-my-pi/pi-coding-agent/session/transcript/reaction";
@@ -8,35 +7,15 @@ import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { blockText } from "../../helpers/transcript-text";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { assistantMessage } from "../../helpers/ucodingagen12";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
 const W = 60;
 
-function msg(text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "m",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: 0,
-	};
-}
-
-function user(text: string, extra: Record<string, unknown> = {}): AgentMessage {
-	return { role: "user", content: text, timestamp: 0, ...extra } as AgentMessage;
-}
+const msg = (text: string) => assistantMessage([{ type: "text", text }], { model: "m" });
+const user = (text: string) => ({ role: "user", content: text, timestamp: 0 }) as AgentMessage;
 
 /** A transcript over a fixture context: messages drawn by the real presenter. */
 function transcript(): {
@@ -56,26 +35,25 @@ function transcript(): {
 	};
 }
 
-describe("splitReaction", () => {
-	it("lifts an opening emoji and consumes following whitespace", () => {
-		expect(splitReaction("👍\nSure.")).toEqual({ emoji: "👍", body: "Sure.", pending: false });
-		expect(splitReaction("👍 Sure.")).toEqual({ emoji: "👍", body: "Sure.", pending: false });
-		expect(splitReaction("👍   Sure.")).toEqual({ emoji: "👍", body: "Sure.", pending: false });
-		expect(splitReaction("👍Sure.")).toEqual({ emoji: "👍", body: "Sure.", pending: false });
-		expect(splitReaction("👨‍👩‍👧‍👦 \n\nok")).toEqual({ emoji: "👨‍👩‍👧‍👦", body: "\nok", pending: false });
-		expect(splitReaction("👍🏽")).toEqual({ emoji: "👍🏽", body: "", pending: false });
-		expect(splitReaction("👍 done\nmore")).toEqual({ emoji: "👍", body: "done\nmore", pending: false });
-		expect(splitReaction("🙂🙂\n")).toEqual({ emoji: "🙂", body: "🙂\n", pending: false });
-		expect(splitReaction("")).toEqual({ body: "", pending: true });
-		expect(splitReaction("   ")).toEqual({ body: "   ", pending: true });
-		expect(splitReaction("🇺")).toEqual({ body: "🇺", pending: true });
-		expect(splitReaction("👨\u200D")).toEqual({ body: "👨\u200D", pending: true });
-	});
-
-	it("treats non-emoji text as prose", () => {
-		expect(splitReaction("Hello")).toEqual({ body: "Hello", pending: false });
-		expect(splitReaction("1. First")).toEqual({ body: "1. First", pending: false });
-	});
+it.each([
+	// An opening emoji lifts out, consuming the whitespace after it.
+	["👍\nSure.", { emoji: "👍", body: "Sure.", pending: false }],
+	["👍   Sure.", { emoji: "👍", body: "Sure.", pending: false }],
+	["👍Sure.", { emoji: "👍", body: "Sure.", pending: false }],
+	["👨‍👩‍👧‍👦 \n\nok", { emoji: "👨‍👩‍👧‍👦", body: "\nok", pending: false }],
+	["👍🏽", { emoji: "👍🏽", body: "", pending: false }],
+	["👍 done\nmore", { emoji: "👍", body: "done\nmore", pending: false }],
+	["🙂🙂\n", { emoji: "🙂", body: "🙂\n", pending: false }],
+	// Nothing decided yet: empty, blank, or an incomplete sequence.
+	["", { body: "", pending: true }],
+	["   ", { body: "   ", pending: true }],
+	["🇺", { body: "🇺", pending: true }],
+	["👨\u200D", { body: "👨\u200D", pending: true }],
+	// Non-emoji text is prose.
+	["Hello", { body: "Hello", pending: false }],
+	["1. First", { body: "1. First", pending: false }],
+])("splitReaction(%p)", (text, expected) => {
+	expect(splitReaction(text)).toEqual(expected);
 });
 
 describe("agent reactions in the transcript", () => {

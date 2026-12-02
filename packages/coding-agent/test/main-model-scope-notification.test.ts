@@ -1,60 +1,33 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import type { ScopedModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { buildModelScopeNotification, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 import { stopPendingStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
-import {
-	cfgMarketplaceAutoUpdate,
-	cfgStartupChangelogMode,
-	cfgStartupCheckUpdate,
-	cfgStartupSetupWizard,
-	cfgStartupShowSplash,
-} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
-import {
-	__resetDirsFromEnvForTests,
-	getProjectDir,
-	isInteractiveHost,
-	setAgentDir,
-	setInteractiveHost,
-	setProjectDir,
-} from "@oh-my-pi/pi-utils";
+import { isInteractiveHost, setAgentDir, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { disableStartupChrome } from "./helpers/Ucodingagen27";
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { createTestSession, type TestSessionContext } from "./utilities";
 import { initTheme } from "../src/ui/theme/service";
 
 function scopedModel(id: string): ScopedModel {
-	return {
-		model: buildModel({
-			id,
-			name: id,
-			api: "anthropic-messages",
-			provider: "anthropic",
-			baseUrl: "https://api.anthropic.com",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 8_192,
-		}),
-		explicitThinkingLevel: false,
-	};
+	const base = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!base) throw new Error("expected bundled Anthropic model");
+	return { model: { ...base, id }, explicitThinkingLevel: false };
 }
 
 function setSessionModel(session: TestSessionContext["session"], model: Model | undefined): void {
@@ -63,41 +36,33 @@ function setSessionModel(session: TestSessionContext["session"], model: Model | 
 }
 
 describe("buildModelScopeNotification", () => {
-	it("does not emit startup model scope chrome while startup.quiet is enabled", () => {
+	it("does not emit startup model scope chrome while suppressed", () => {
 		expect(buildModelScopeNotification([scopedModel("claude-sonnet-4-5")], true)).toBeNull();
 	});
 });
 
 const NO_MODEL_WARNING = "No default model selected. Use /login.";
 const FALLBACK_NOTICE = "Model claude-missing not found. Using anthropic/claude-3-5-haiku";
-const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
 
 // The startup model fallback notice is computed before the first-run setup runs; the setup
 // may select a model before the startup notices are shown (issue #8053).
 describe("startup model fallback notice after first-run setup", () => {
-	let tmp: string;
+	let tmp: TempDir;
 	let settings: Settings;
 	let testSession: TestSessionContext;
 	let mode: InteractiveMode | undefined;
-	let originalProject: string;
+	let original: SettingsTestState;
 	let savedInteractiveHost: boolean;
-	const savedEnv = new Map<string, string | undefined>();
 
 	beforeEach(async () => {
-		for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
+		original = beginSettingsTest();
 		savedInteractiveHost = isInteractiveHost();
-		tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-startup-warning-"));
-		setAgentDir(path.join(tmp, "agent"));
-		originalProject = getProjectDir();
-		setProjectDir(tmp);
-		resetSettingsForTest();
+		tmp = TempDir.createSync("@omp-startup-warning-");
+		setAgentDir(tmp.join("agent"));
+		setProjectDir(tmp.path());
 		initTheme();
-		settings = await Settings.init({ inMemory: true, cwd: tmp });
-		cfgStartupCheckUpdate.override(settings, false);
-		cfgStartupChangelogMode.override(settings, "hidden");
-		cfgStartupSetupWizard.override(settings, false);
-		cfgStartupShowSplash.override(settings, false);
-		cfgMarketplaceAutoUpdate.override(settings, "off");
+		settings = await Settings.init({ inMemory: true, cwd: tmp.path() });
+		disableStartupChrome(settings);
 		testSession = await createTestSession({ inMemory: true });
 		// The launch has no default model: sdk.ts starts its agent with an undefined initial model.
 		setSessionModel(testSession.session, undefined);
@@ -108,17 +73,9 @@ describe("startup model fallback notice after first-run setup", () => {
 		mode = undefined;
 		stopPendingStartupComposer();
 		await testSession.cleanup();
-		vi.restoreAllMocks();
 		clearOmpExtensionCliRoots();
-		resetSettingsForTest();
-		setProjectDir(originalProject);
+		restoreSettingsTestState(original);
 		setInteractiveHost(savedInteractiveHost);
-		for (const key of ENV_KEYS) {
-			const value = savedEnv.get(key);
-			if (value === undefined) delete process.env[key];
-			else process.env[key] = value;
-		}
-		__resetDirsFromEnvForTests();
 		// The startup opened process-wide agent, history, session-index and model databases under tmp.
 		AgentStorage.close();
 		// startup-composer.test.ts leaves the process-wide history database open on its deleted
@@ -133,13 +90,9 @@ describe("startup model fallback notice after first-run setup", () => {
 		}
 		closeSessionIndex();
 		closeModelCache();
-		await fs.rm(tmp, { recursive: true, force: true });
+		await tmp.remove();
 	});
 
-	/**
-	 * Runs the real interactive startup with `fallbackMessage` as the session's fallback notice and returns the
-	 * warnings shown before the first prompt. `setupModelId`, when given, is the model the stubbed setup selects.
-	 */
 	async function startupWarnings(fallbackMessage: string, setupModelId?: string): Promise<string[]> {
 		const interrupted = new Error("stop at the first prompt");
 		const shown: string[] = [];
@@ -179,7 +132,7 @@ describe("startup model fallback notice after first-run setup", () => {
 		});
 		const originalIsTTY = process.stdin.isTTY;
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-		const authStorage = await AuthStorage.create(path.join(tmp, "auth.db"));
+		const authStorage = await AuthStorage.create(tmp.join("auth.db"));
 		try {
 			const rawArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--no-lsp"];
 			await expect(
@@ -206,21 +159,13 @@ describe("startup model fallback notice after first-run setup", () => {
 		return shown;
 	}
 
-	it("does not show the no-model warning once setup has selected a model", async () => {
-		expect(await startupWarnings(NO_MODEL_WARNING, "claude-sonnet-4-5")).not.toContain(NO_MODEL_WARNING);
-	});
-
-	it("keeps the no-model warning when setup leaves the session without a model", async () => {
-		expect(await startupWarnings(NO_MODEL_WARNING)).toContain(NO_MODEL_WARNING);
-	});
-
-	it("keeps a model fallback notice when setup leaves the session's model unchanged", async () => {
-		setSessionModel(testSession.session, scopedModel("claude-3-5-haiku").model);
-		expect(await startupWarnings(FALLBACK_NOTICE)).toContain(FALLBACK_NOTICE);
-	});
-
-	it("does not show a model fallback notice once setup has selected a different model", async () => {
-		setSessionModel(testSession.session, scopedModel("claude-3-5-haiku").model);
-		expect(await startupWarnings(FALLBACK_NOTICE, "claude-sonnet-4-5")).not.toContain(FALLBACK_NOTICE);
+	it.each([
+		["no model chosen", NO_MODEL_WARNING, undefined, undefined, true],
+		["setup chose the first model", NO_MODEL_WARNING, undefined, "claude-sonnet-4-5", false],
+		["fallback unchanged", FALLBACK_NOTICE, "claude-3-5-haiku", undefined, true],
+		["setup replaced fallback", FALLBACK_NOTICE, "claude-3-5-haiku", "claude-sonnet-4-5", false],
+	] as const)("shows only current notices: %s", async (_name, warning, initial, selected, visible) => {
+		if (initial) setSessionModel(testSession.session, scopedModel(initial).model);
+		expect((await startupWarnings(warning, selected)).includes(warning)).toBe(visible);
 	});
 });

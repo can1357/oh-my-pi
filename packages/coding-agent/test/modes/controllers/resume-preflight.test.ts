@@ -2,18 +2,17 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createRoot } from "@oh-my-pi/pi-tui";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import * as SessionSelectorScreen from "../../../src/ui/overlays/pickers/session-selector";
-import { initTheme } from "../../../src/ui/theme/service";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { createRoot } from "@oh-my-pi/pi-tui";
+import * as SessionSelectorScreen from "../../../src/ui/overlays/pickers/session-selector";
+import { initTheme } from "../../../src/ui/theme/service";
 
-beforeAll(() => {
-	initTheme();
-});
+beforeAll(() => initTheme());
+afterEach(() => vi.restoreAllMocks());
 
 /** Calls to `mock` from now on, as a promise of the next one (the picker's resume runs detached from its pick). */
 function nextCall(mock: { mockImplementationOnce(fn: () => void): unknown }): Promise<void> {
@@ -22,13 +21,7 @@ function nextCall(mock: { mockImplementationOnce(fn: () => void): unknown }): Pr
 	return called.promise;
 }
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
-
-type ResumeSwitchOptions = {
-	onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean>;
-};
+type ResumeSwitchOptions = { onCwdChange?: (newCwd: string, previousCwd: string) => Promise<boolean> };
 
 function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; previousSessionFile?: string } = {}) {
 	const sourceCwd = opts.sourceCwd ?? "/tmp/source-project";
@@ -88,6 +81,23 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 			},
 		},
 	} as unknown as InteractiveModeContext;
+	/** Has `switchSession` move to `targetCwd` and apply it, rolling back to the source when that fails. */
+	const switchesTo = (targetCwd: string) =>
+		switchSession.mockImplementation(async (_sessionPath, options) => {
+			state.cwd = targetCwd;
+			const applied = options?.onCwdChange ? await options.onCwdChange(targetCwd, sourceCwd) : true;
+			if (!applied) state.cwd = sourceCwd;
+			return applied;
+		});
+	/** Opens the session picker listing `session` and returns its props. */
+	const openPicker = async (session: SessionInfo) => {
+		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
+			sessions: [session],
+			complete: Promise.resolve([session]),
+		});
+		await new SelectorController(ctx).showSessionSelector();
+		return picker!;
+	};
 	return {
 		ctx,
 		switchSession,
@@ -97,177 +107,125 @@ function createResumeContext(opts: { flushFails?: boolean; sourceCwd?: string; p
 		close,
 		focus,
 		flush,
-		getPicker: () => picker,
+		switchesTo,
+		openPicker,
+		resume: (sessionPath: string, options?: { settingsFlushed?: boolean }) =>
+			new SelectorController(ctx).handleResumeSession(sessionPath, options),
 	};
 }
 
+/** Runs `body` with real source and target directories, cleaned up afterwards. */
+async function withDirs(body: (sourceCwd: string, targetCwd: string) => Promise<void>): Promise<void> {
+	const sourceCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-source-"));
+	const targetCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-target-"));
+	try {
+		await body(sourceCwd, targetCwd);
+	} finally {
+		await fs.rm(sourceCwd, { recursive: true, force: true });
+		await fs.rm(targetCwd, { recursive: true, force: true });
+	}
+}
+
+const pickerSession = (id: string): SessionInfo => ({
+	path: `/tmp/${id}.jsonl`,
+	id,
+	cwd: "/tmp",
+	title: id,
+	created: new Date("2026-01-01T00:00:00Z"),
+	modified: new Date("2026-01-02T00:00:00Z"),
+	messageCount: 1,
+	size: 1,
+	firstMessage: "first",
+	allMessagesText: "first",
+});
+
 describe("SelectorController.handleResumeSession preflight flush", () => {
 	it("aborts resume and returns false when flush fails, leaving session untouched", async () => {
-		const { ctx, switchSession, applyCwdChange } = createResumeContext({ flushFails: true });
-		const controller = new SelectorController(ctx);
-
-		const result = await controller.handleResumeSession("/tmp/some-session.jsonl");
-
-		expect(result).toBe(false);
+		const { ctx, switchSession, applyCwdChange, resume } = createResumeContext({ flushFails: true });
+		expect(await resume("/tmp/some-session.jsonl")).toBe(false);
 		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("disk full"));
-		expect(ctx.prepareSessionSwitch).not.toHaveBeenCalled();
-		expect(ctx.resetObserverRegistry).not.toHaveBeenCalled();
-		expect(ctx.clearTransientSessionUi).not.toHaveBeenCalled();
-		expect(switchSession).not.toHaveBeenCalled();
-		expect(applyCwdChange).not.toHaveBeenCalled();
-		expect(ctx.showStatus).not.toHaveBeenCalled();
-	});
-
-	it("proceeds and returns true when flush succeeds", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-preflight-"));
-		try {
-			const { ctx, switchSession, applyCwdChange, state } = createResumeContext({ sourceCwd: tmpDir });
-			const targetCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-target-"));
-			switchSession.mockImplementation(async (_sessionPath, options) => {
-				state.cwd = targetCwd;
-				return options?.onCwdChange ? options.onCwdChange(targetCwd, tmpDir) : true;
-			});
-			const controller = new SelectorController(ctx);
-
-			const result = await controller.handleResumeSession("/tmp/some-session.jsonl");
-
-			expect(result).toBe(true);
-			expect(ctx.settings.flush).toHaveBeenCalled();
-			expect(ctx.clearTransientSessionUi).toHaveBeenCalled();
-			expect(switchSession).toHaveBeenCalledWith(
-				"/tmp/some-session.jsonl",
-				expect.objectContaining({ onCwdChange: expect.any(Function) }),
-			);
-			expect(applyCwdChange).toHaveBeenCalledWith(targetCwd, expect.objectContaining({ restore: false }));
-			expect(ctx.showError).not.toHaveBeenCalled();
-			expect(ctx.showStatus).toHaveBeenCalled();
-
-			await fs.rm(targetCwd, { recursive: true, force: true });
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
+		for (const untouched of [
+			ctx.prepareSessionSwitch,
+			ctx.resetObserverRegistry,
+			ctx.clearTransientSessionUi,
+			switchSession,
+			applyCwdChange,
+			ctx.showStatus,
+		]) {
+			expect(untouched).not.toHaveBeenCalled();
 		}
 	});
 
-	it("restores an in-memory source when cwd application fails", async () => {
-		const sourceCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-memory-source-"));
-		const targetCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-memory-target-"));
-		try {
-			const { ctx, switchSession, applyCwdChange, moveTo, state } = createResumeContext({ sourceCwd });
-			applyCwdChange.mockResolvedValue(false);
-			switchSession.mockImplementation(async (_sessionPath, options) => {
-				state.cwd = targetCwd;
-				const applied = options?.onCwdChange ? await options.onCwdChange(targetCwd, sourceCwd) : true;
-				if (!applied) state.cwd = sourceCwd;
-				return applied;
+	it.each([false, true])(
+		"flushes unless already flushed (settingsFlushed=%p), then switches and applies the cwd",
+		async settingsFlushed => {
+			await withDirs(async (sourceCwd, targetCwd) => {
+				const { ctx, switchSession, applyCwdChange, switchesTo, resume } = createResumeContext({ sourceCwd });
+				switchesTo(targetCwd);
+				expect(await resume("/tmp/some-session.jsonl", { settingsFlushed })).toBe(true);
+				expect(ctx.settings.flush).toHaveBeenCalledTimes(settingsFlushed ? 0 : 1);
+				expect(ctx.clearTransientSessionUi).toHaveBeenCalled();
+				expect(switchSession).toHaveBeenCalledWith(
+					"/tmp/some-session.jsonl",
+					expect.objectContaining({ onCwdChange: expect.any(Function) }),
+				);
+				expect(applyCwdChange).toHaveBeenCalledWith(targetCwd, expect.objectContaining({ restore: false }));
+				expect(ctx.showError).not.toHaveBeenCalled();
+				expect(ctx.showStatus).toHaveBeenCalled();
 			});
-			const controller = new SelectorController(ctx);
+		},
+	);
 
-			const result = await controller.handleResumeSession("/tmp/memory-session.jsonl");
-
-			expect(result).toBe(false);
+	it("restores an in-memory source when cwd application fails", async () => {
+		await withDirs(async (sourceCwd, targetCwd) => {
+			const { ctx, applyCwdChange, moveTo, state, switchesTo, resume } = createResumeContext({ sourceCwd });
+			applyCwdChange.mockResolvedValue(false);
+			switchesTo(targetCwd);
+			expect(await resume("/tmp/memory-session.jsonl")).toBe(false);
 			expect(state.cwd).toBe(sourceCwd);
 			expect(moveTo).not.toHaveBeenCalled();
 			expect(ctx.clearTransientSessionUi).not.toHaveBeenCalled();
 			// The source session stays active, and so do its subagents in the tray.
 			expect(state.resets).toEqual([]);
 			expect(ctx.showStatus).not.toHaveBeenCalled();
-		} finally {
-			await fs.rm(sourceCwd, { recursive: true, force: true });
-			await fs.rm(targetCwd, { recursive: true, force: true });
-		}
+		});
 	});
 
 	it("points the subagent registry at the resumed session, not the one it left", async () => {
-		const { ctx, switchSession, state } = createResumeContext({
+		const { switchSession, state, resume } = createResumeContext({
 			previousSessionFile: "/tmp/with-subagents.jsonl",
 		});
 		switchSession.mockImplementation(async sessionPath => {
 			state.file = sessionPath;
 			return true;
 		});
-		const controller = new SelectorController(ctx);
-
-		expect(await controller.handleResumeSession("/tmp/without-subagents.jsonl")).toBe(true);
-
+		expect(await resume("/tmp/without-subagents.jsonl")).toBe(true);
 		expect(state.resets).toEqual(["/tmp/without-subagents.jsonl"]);
 	});
 
 	it("does not retry a cancelled rollback switch", async () => {
-		const sourceCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-cancel-source-"));
-		const targetCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-cancel-target-"));
-		try {
-			const { ctx, switchSession, applyCwdChange, moveTo, state } = createResumeContext({
+		await withDirs(async (sourceCwd, targetCwd) => {
+			const { switchSession, applyCwdChange, moveTo, state, switchesTo, resume } = createResumeContext({
 				sourceCwd,
 				previousSessionFile: "/tmp/source-session.jsonl",
 			});
 			applyCwdChange.mockResolvedValue(false);
-			switchSession.mockImplementation(async (sessionPath, options) => {
-				if (sessionPath === "/tmp/source-session.jsonl") return false;
-				state.cwd = targetCwd;
-				const applied = options?.onCwdChange ? await options.onCwdChange(targetCwd, sourceCwd) : true;
-				if (!applied) state.cwd = sourceCwd;
-				return applied;
-			});
-			const controller = new SelectorController(ctx);
-
-			const result = await controller.handleResumeSession("/tmp/target-session.jsonl");
-
-			expect(result).toBe(false);
+			const toTarget = switchesTo(targetCwd).getMockImplementation()!;
+			switchSession.mockImplementation(async (sessionPath, options) =>
+				sessionPath === "/tmp/source-session.jsonl" ? false : toTarget(sessionPath, options),
+			);
+			expect(await resume("/tmp/target-session.jsonl")).toBe(false);
 			expect(switchSession).toHaveBeenCalledTimes(1);
 			expect(moveTo).not.toHaveBeenCalled();
 			expect(state.cwd).toBe(sourceCwd);
-		} finally {
-			await fs.rm(sourceCwd, { recursive: true, force: true });
-			await fs.rm(targetCwd, { recursive: true, force: true });
-		}
-	});
-
-	it("skips flush when settingsFlushed option is true", async () => {
-		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-preflight-skip-"));
-		try {
-			const { ctx, switchSession, state } = createResumeContext({ sourceCwd: tmpDir });
-			const targetCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-resume-target-skip-"));
-			switchSession.mockImplementation(async (_sessionPath, options) => {
-				state.cwd = targetCwd;
-				return options?.onCwdChange ? options.onCwdChange(targetCwd, tmpDir) : true;
-			});
-			const controller = new SelectorController(ctx);
-
-			const result = await controller.handleResumeSession("/tmp/some-session.jsonl", { settingsFlushed: true });
-
-			expect(result).toBe(true);
-			expect(ctx.settings.flush).not.toHaveBeenCalled();
-			expect(switchSession).toHaveBeenCalled();
-			await fs.rm(targetCwd, { recursive: true, force: true });
-		} finally {
-			await fs.rm(tmpDir, { recursive: true, force: true });
-		}
+		});
 	});
 
 	it("keeps the selector open and unlocked for retry when the settings flush fails", async () => {
-		const session: SessionInfo = {
-			path: "/tmp/canceled-picker-resume.jsonl",
-			id: "canceled-picker-resume",
-			cwd: "/tmp",
-			title: "Canceled picker resume",
-			created: new Date("2026-01-01T00:00:00Z"),
-			modified: new Date("2026-01-02T00:00:00Z"),
-			messageCount: 1,
-			size: 1,
-			firstMessage: "first",
-			allMessagesText: "first",
-		};
-		const listed = [session];
-		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
-			sessions: listed,
-			complete: Promise.resolve(listed),
-		});
-		const { ctx, switchSession, close, focus, flush, getPicker } = createResumeContext();
+		const session = pickerSession("canceled-picker-resume");
+		const { ctx, switchSession, close, focus, flush, openPicker } = createResumeContext();
 		flush.mockRejectedValueOnce(new Error("disk full"));
-		const controller = new SelectorController(ctx);
-		await controller.showSessionSelector();
-		const picker = getPicker();
-		if (!picker) throw new Error("Expected the session picker");
+		const picker = await openPicker(session);
 
 		const failed = nextCall(ctx.showError as never);
 		picker.onSelect(session);
@@ -276,7 +234,6 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 		// The failed resume settles before the picker unlocks.
 		await Promise.resolve();
 		expect(picker.locked?.()).toBe(false);
-
 		expect(close).not.toHaveBeenCalled();
 		expect(focus).not.toHaveBeenCalled();
 		expect(switchSession).not.toHaveBeenCalled();
@@ -289,35 +246,14 @@ describe("SelectorController.handleResumeSession preflight flush", () => {
 	});
 
 	it("closes the selector and restores editor focus when switching rejects after preflight", async () => {
-		const session: SessionInfo = {
-			path: "/tmp/rejected-resume.jsonl",
-			id: "rejected-resume",
-			cwd: "/tmp",
-			title: "Rejected resume",
-			created: new Date("2026-01-01T00:00:00Z"),
-			modified: new Date("2026-01-02T00:00:00Z"),
-			messageCount: 1,
-			size: 1,
-			firstMessage: "first",
-			allMessagesText: "first",
-		};
-		const listed = [session];
-		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
-			sessions: listed,
-			complete: Promise.resolve(listed),
-		});
-		const { ctx, switchSession, close, focus, getPicker } = createResumeContext();
-		const switchError = new Error("switch failed");
-		switchSession.mockRejectedValue(switchError);
-		const controller = new SelectorController(ctx);
-		await controller.showSessionSelector();
-		const picker = getPicker();
-		if (!picker) throw new Error("Expected the session picker");
+		const session = pickerSession("rejected-resume");
+		const { ctx, switchSession, close, focus, openPicker } = createResumeContext();
+		switchSession.mockRejectedValue(new Error("switch failed"));
+		const picker = await openPicker(session);
 
 		const closed = nextCall(close);
 		picker.onSelect(session);
 		await closed;
-
 		expect(ctx.showError).toHaveBeenCalledWith("switch failed");
 		expect(ctx.settings.flush).toHaveBeenCalledTimes(1);
 		expect(switchSession).toHaveBeenCalledWith(

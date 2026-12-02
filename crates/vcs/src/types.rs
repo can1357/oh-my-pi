@@ -267,8 +267,23 @@ pub struct CommitOptions {
 	/// unless HEAD (the commit being amended, for `amend`) resolves to this
 	/// revision.
 	pub expected_head: Option<String>,
-	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`).
+	/// Skip the `pre-commit` and `commit-msg` hooks (`git commit --no-verify`);
+	/// with `hook_session`, `prepare-commit-msg` still runs, as under Git.
 	pub no_verify:     bool,
+	/// Session identity exported only to the commit hooks. Also makes the
+	/// commit behave as `git commit -m` for hooks: `prepare-commit-msg` runs,
+	/// hooks get `GIT_EDITOR=:` and the agent markers, the stored message ends
+	/// with a newline, and a message left blank by the hooks is refused.
+	/// Without it none of that happens.
+	pub hook_session:  Option<CommitHookSession>,
+}
+
+/// OMP metadata passed to commit hooks without changing the host environment.
+#[derive(Debug, Clone)]
+pub struct CommitHookSession {
+	pub session_id:   String,
+	pub session_file: String,
+	pub tool_call_id: String,
 }
 
 /// Which hunks of a file a selection covers.

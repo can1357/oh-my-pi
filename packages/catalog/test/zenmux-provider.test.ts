@@ -1,122 +1,61 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { zenmuxModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { discoverById, listFetch, restoreEnvAfterEach } from "./helpers/ucatalog2";
 
-const originalZenMuxApiKey = Bun.env.ZENMUX_API_KEY;
+restoreEnvAfterEach("ZENMUX_API_KEY");
 
-afterEach(() => {
-	if (originalZenMuxApiKey === undefined) {
-		delete Bun.env.ZENMUX_API_KEY;
-	} else {
-		Bun.env.ZENMUX_API_KEY = originalZenMuxApiKey;
-	}
-	vi.restoreAllMocks();
-});
+const price = (value: number) => [{ value, unit: "perMTokens", currency: "USD" }];
 
 describe("zenmux provider support", () => {
-	test("routes Anthropic-owned models to anthropic-messages", async () => {
-		const fetchMock: FetchImpl = vi.fn(
-			async () =>
-				new Response(
-					JSON.stringify({
-						data: [
-							{
-								id: "anthropic/claude-opus-4.6",
-								display_name: "Anthropic: Claude Opus 4.6",
-								owned_by: "anthropic",
-								input_modalities: ["text", "image"],
-								capabilities: { reasoning: true },
-								context_length: 200000,
-								pricings: {
-									prompt: [{ value: 15, unit: "perMTokens", currency: "USD" }],
-									completion: [{ value: 75, unit: "perMTokens", currency: "USD" }],
-									input_cache_read: [{ value: 1.5, unit: "perMTokens", currency: "USD" }],
-									input_cache_write_1_h: [{ value: 18.75, unit: "perMTokens", currency: "USD" }],
-								},
-							},
-							{
-								id: "openai/gpt-5.2",
-								display_name: "OpenAI: GPT-5.2",
-								owned_by: "openai",
-								input_modalities: ["text"],
-								capabilities: { reasoning: true },
-								context_length: 400000,
-								pricings: {
-									prompt: [{ value: 1.25, unit: "perMTokens", currency: "USD" }],
-									completion: [{ value: 10, unit: "perMTokens", currency: "USD" }],
-								},
-							},
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				),
-		) as unknown as typeof fetch;
-
-		const options = zenmuxModelManagerOptions({ apiKey: "zenmux-test-key", fetch: fetchMock });
+	test("routes Anthropic-owned models to anthropic-messages and the rest to openai-completions", async () => {
+		const { fetch, calls } = listFetch([
+			{
+				id: "anthropic/claude-opus-4.6",
+				owned_by: "anthropic",
+				input_modalities: ["text", "image"],
+				capabilities: { reasoning: true },
+				pricings: {
+					prompt: price(15),
+					completion: price(75),
+					input_cache_read: price(1.5),
+					input_cache_write_1_h: price(18.75),
+				},
+			},
+			{ id: "openai/gpt-5.2", owned_by: "openai", pricings: { prompt: price(1.25), completion: price(10) } },
+		]);
+		const options = zenmuxModelManagerOptions({ apiKey: "zenmux-test-key", fetch });
 		expect(options.providerId).toBe("zenmux");
-		expect(options.fetchDynamicModels).toBeDefined();
+		const models = await discoverById(options);
 
-		const models = await options.fetchDynamicModels?.();
-		expect(models).not.toBeNull();
-		expect(fetchMock).toHaveBeenCalledWith(
-			"https://zenmux.ai/api/v1/models",
-			expect.objectContaining({ method: "GET" }),
-		);
-
-		const anthropic = models?.find(model => model.id === "anthropic/claude-opus-4.6");
-		expect(anthropic?.api).toBe("anthropic-messages");
-		expect(anthropic?.baseUrl).toBe("https://zenmux.ai/api/anthropic");
-		expect(anthropic?.input).toEqual(["text", "image"]);
-		expect(anthropic?.cost.input).toBe(15);
-		expect(anthropic?.cost.cacheWrite).toBe(18.75);
-
-		const openai = models?.find(model => model.id === "openai/gpt-5.2");
-		expect(openai?.api).toBe("openai-completions");
-		expect(openai?.baseUrl).toBe("https://zenmux.ai/api/v1");
-		expect(openai?.cost.output).toBe(10);
+		expect(calls[0]?.url).toBe("https://zenmux.ai/api/v1/models");
+		expect(models.get("anthropic/claude-opus-4.6")).toMatchObject({
+			api: "anthropic-messages",
+			baseUrl: "https://zenmux.ai/api/anthropic",
+			input: ["text", "image"],
+			cost: { input: 15, cacheWrite: 18.75 },
+		});
+		expect(models.get("openai/gpt-5.2")).toMatchObject({
+			api: "openai-completions",
+			baseUrl: "https://zenmux.ai/api/v1",
+			cost: { output: 10 },
+		});
 	});
 
 	test("discovers models without an API key and sends no Authorization header", async () => {
 		delete Bun.env.ZENMUX_API_KEY;
-		let sentHeaders: RequestInit["headers"];
-		const fetchMock: FetchImpl = vi.fn(
-			async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-				sentHeaders = init?.headers;
-				return new Response(
-					JSON.stringify({
-						data: [
-							{
-								id: "anthropic/claude-fable-5-free",
-								display_name: "Anthropic: Claude Fable 5 (Free)",
-								owned_by: "anthropic",
-								input_modalities: ["text", "image"],
-								capabilities: { reasoning: true },
-								context_length: 200000,
-								pricings: {
-									prompt: [{ value: 0, unit: "perMTokens", currency: "USD" }],
-									completion: [{ value: 0, unit: "perMTokens", currency: "USD" }],
-								},
-							},
-						],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
+		const { fetch, calls } = listFetch([
+			{
+				id: "anthropic/claude-fable-5-free",
+				owned_by: "anthropic",
+				pricings: { prompt: price(0), completion: price(0) },
 			},
-		);
-
-		const options = zenmuxModelManagerOptions({ fetch: fetchMock });
-		expect(options.fetchDynamicModels).toBeDefined();
-
-		const models = await options.fetchDynamicModels?.();
-		expect(fetchMock).toHaveBeenCalledWith(
-			"https://zenmux.ai/api/v1/models",
-			expect.objectContaining({ method: "GET" }),
-		);
-		expect(sentHeaders).not.toHaveProperty("Authorization");
-
-		const free = models?.find(model => model.id === "anthropic/claude-fable-5-free");
-		expect(free?.api).toBe("anthropic-messages");
-		expect(free?.baseUrl).toBe("https://zenmux.ai/api/anthropic");
-		expect(free?.cost.input).toBe(0);
+		]);
+		const models = await discoverById(zenmuxModelManagerOptions({ fetch }));
+		expect(calls).toMatchObject([{ url: "https://zenmux.ai/api/v1/models", authorization: null }]);
+		expect(models.get("anthropic/claude-fable-5-free")).toMatchObject({
+			api: "anthropic-messages",
+			baseUrl: "https://zenmux.ai/api/anthropic",
+			cost: { input: 0 },
+		});
 	});
 });

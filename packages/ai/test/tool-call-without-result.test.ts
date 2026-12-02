@@ -1,249 +1,108 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { complete } from "@oh-my-pi/pi-ai/stream";
-import type { Api, Context, Model, OptionsForApi, Tool } from "@oh-my-pi/pi-ai/types";
+import type { Api, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
-// Resolve OAuth tokens at module level (async, runs before tests)
-const oauthTokens = await Promise.all([
+const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = await Promise.all([
 	resolveApiKey("anthropic"),
 	resolveApiKey("github-copilot"),
 	resolveApiKey("openai-codex"),
 ]);
-const [anthropicOAuthToken, githubCopilotToken, openaiCodexToken] = oauthTokens;
 
-// Simple calculate tool
-const calculateSchema = type({
-	expression: "string",
-});
-
-const calculateTool: Tool = {
-	name: "calculate",
-	description: "Evaluate mathematical expressions",
-	parameters: calculateSchema,
-};
-
-async function testToolCallWithoutResult<TApi extends Api>(
-	model: Model<TApi>,
-	options: OptionsForApi<TApi> = {} as OptionsForApi<TApi>,
-) {
-	// Step 1: Create context with the calculate tool
+/** A follow-up user message that ignores a pending tool call must not 400 on the orphaned call. */
+async function testToolCallWithoutResult(model: Model<Api>, apiKey?: string) {
+	const options = apiKey ? { apiKey } : {};
 	const context: Context = {
 		systemPrompt: ["You are a helpful assistant. Use the calculate tool when asked to perform calculations."],
-		messages: [],
-		tools: [calculateTool],
+		messages: [
+			{ role: "user", content: "Please calculate 25 * 18 using the calculate tool.", timestamp: Date.now() },
+		],
+		tools: [
+			{
+				name: "calculate",
+				description: "Evaluate mathematical expressions",
+				parameters: type({ expression: "string" }),
+			},
+		],
 	};
+	const first = await complete(model, context, options);
+	expect(first.content.some(block => block.type === "toolCall")).toBe(true);
 
-	// Step 2: Ask the LLM to make a tool call
-	context.messages.push({
-		role: "user",
-		content: "Please calculate 25 * 18 using the calculate tool.",
-		timestamp: Date.now(),
-	});
-
-	// Step 3: Get the assistant's response (should contain a tool call)
-	const firstResponse = await complete(model, context, options);
-	context.messages.push(firstResponse);
-
-	console.log("First response:", JSON.stringify(firstResponse, null, 2));
-
-	// Verify the response contains a tool call
-	const hasToolCall = firstResponse.content.some(block => block.type === "toolCall");
-	expect(hasToolCall).toBe(true);
-
-	if (!hasToolCall) {
-		throw new Error("Expected assistant to make a tool call, but none was found");
-	}
-
-	// Step 4: Send a user message WITHOUT providing tool result
-	// This simulates the scenario where a tool call was aborted/cancelled
-	context.messages.push({
+	context.messages.push(first, {
 		role: "user",
 		content: "Never mind, just tell me what is 2+2?",
 		timestamp: Date.now(),
 	});
-
-	// Step 5: The fix should filter out the orphaned tool call, and the request should succeed
-	const secondResponse = await complete(model, context, options);
-	console.log("Second response:", JSON.stringify(secondResponse, null, 2));
-
-	// The request should succeed (not error) - that's the main thing we're testing
-	expect(secondResponse.stopReason).not.toBe("error");
-
-	// Should have some content in the response
-	expect(secondResponse.content.length).toBeGreaterThan(0);
-
-	// The LLM may choose to answer directly or make a new tool call - either is fine
-	// The important thing is it didn't fail with the orphaned tool call error
-	const textContent = secondResponse.content
-		.filter(block => block.type === "text")
-		.map(block => (block.type === "text" ? block.text : ""))
-		.join(" ");
-	const toolCalls = secondResponse.content.filter(block => block.type === "toolCall").length;
-	expect(toolCalls || textContent.length).toBeGreaterThan(0);
-	console.log("Answer:", textContent);
-
-	// Verify the stop reason is either "stop" or "toolUse" (new tool call)
-	expect(["stop", "toolUse"]).toContain(secondResponse.stopReason);
+	const second = await complete(model, context, options);
+	expect(["stop", "toolUse"]).toContain(second.stopReason);
+	expect(second.content.length).toBeGreaterThan(0);
 }
 
+const openaiCompletionsModel = (): Model<Api> => ({
+	...(getBundledModel("openai", "gpt-4o-mini") as Model<"openai-completions">),
+	api: "openai-completions",
+});
+
+const cases: { name: string; enabled: unknown; model: () => Model<Api>; apiKey?: string }[] = [
+	{ name: "Google", enabled: e2eApiKey("GEMINI_API_KEY"), model: () => getBundledModel("google", "gemini-2.5-flash") },
+	{ name: "OpenAI Completions", enabled: e2eApiKey("OPENAI_API_KEY"), model: openaiCompletionsModel },
+	{
+		name: "OpenAI Responses",
+		enabled: e2eApiKey("OPENAI_API_KEY"),
+		model: () => getBundledModel("openai", "gpt-5-mini"),
+	},
+	{
+		name: "Anthropic",
+		enabled: e2eApiKey("ANTHROPIC_API_KEY"),
+		model: () => getBundledModel("anthropic", "claude-haiku-4-5-20251001"),
+	},
+	{ name: "xAI", enabled: e2eApiKey("XAI_API_KEY"), model: () => getBundledModel("xai", "grok-3-fast") },
+	{ name: "Groq", enabled: e2eApiKey("GROQ_API_KEY"), model: () => getBundledModel("groq", "openai/gpt-oss-20b") },
+	{
+		name: "Cerebras",
+		enabled: e2eApiKey("CEREBRAS_API_KEY"),
+		model: () => getBundledModel("cerebras", "gpt-oss-120b"),
+	},
+	{ name: "zAI", enabled: e2eApiKey("ZAI_API_KEY"), model: () => getBundledModel("zai", "glm-4.5-flash") },
+	{
+		name: "Mistral",
+		enabled: e2eApiKey("MISTRAL_API_KEY"),
+		model: () => getBundledModel("mistral", "devstral-medium-latest"),
+	},
+	{
+		name: "Anthropic OAuth",
+		enabled: anthropicOAuthToken,
+		apiKey: anthropicOAuthToken,
+		model: () => getBundledModel("anthropic", "claude-haiku-4-5-20251001"),
+	},
+	{
+		name: "GitHub Copilot gpt-4o",
+		enabled: githubCopilotToken,
+		apiKey: githubCopilotToken,
+		model: () => getBundledModel("github-copilot", "gpt-4o"),
+	},
+	{
+		name: "GitHub Copilot claude-sonnet-4",
+		enabled: githubCopilotToken,
+		apiKey: githubCopilotToken,
+		model: () => getBundledModel("github-copilot", "claude-sonnet-4"),
+	},
+	{
+		name: "OpenAI Codex gpt-5.2-codex",
+		enabled: openaiCodexToken,
+		apiKey: openaiCodexToken,
+		model: () => getBundledModel("openai-codex", "gpt-5.2-codex"),
+	},
+];
+
 describe("Tool Call Without Result Tests", () => {
-	// =========================================================================
-	// API Key-based providers
-	// =========================================================================
-
-	describe.skipIf(!e2eApiKey("GEMINI_API_KEY"))("Google Provider", () => {
-		const model = getBundledModel("google", "gemini-2.5-flash");
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
+	for (const { name, enabled, model, apiKey } of cases) {
+		it.skipIf(!enabled)(
+			`${name}: filters out tool calls without corresponding tool results`,
+			() => testToolCallWithoutResult(model(), apiKey),
 			{ retry: 3, timeout: 30000 },
 		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("OpenAI Completions Provider", () => {
-		const model: Model<"openai-completions"> = {
-			...(getBundledModel("openai", "gpt-4o-mini") as Model<"openai-completions">)!,
-			api: "openai-completions",
-		};
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("OPENAI_API_KEY"))("OpenAI Responses Provider", () => {
-		const model = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">;
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Anthropic Provider", () => {
-		const model = getBundledModel("anthropic", "claude-haiku-4-5-20251001");
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("XAI_API_KEY"))("xAI Provider", () => {
-		const model = getBundledModel("xai", "grok-3-fast");
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("GROQ_API_KEY"))("Groq Provider", () => {
-		const model = getBundledModel("groq", "openai/gpt-oss-20b");
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("CEREBRAS_API_KEY"))("Cerebras Provider", () => {
-		const model = getBundledModel("cerebras", "gpt-oss-120b");
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("ZAI_API_KEY"))("zAI Provider", () => {
-		const model = getBundledModel("zai", "glm-4.5-flash");
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))("Mistral Provider", () => {
-		const model = getBundledModel("mistral", "devstral-medium-latest");
-
-		it(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model);
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("Anthropic OAuth Provider", () => {
-		const model = getBundledModel("anthropic", "claude-haiku-4-5-20251001");
-
-		it.skipIf(!anthropicOAuthToken)(
-			"should filter out tool calls without corresponding tool results",
-			async () => {
-				await testToolCallWithoutResult(model, { apiKey: anthropicOAuthToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("GitHub Copilot Provider", () => {
-		it.skipIf(!githubCopilotToken)(
-			"gpt-4o - should filter out tool calls without corresponding tool results",
-			async () => {
-				const model = getBundledModel("github-copilot", "gpt-4o");
-				await testToolCallWithoutResult(model, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-
-		it.skipIf(!githubCopilotToken)(
-			"claude-sonnet-4 - should filter out tool calls without corresponding tool results",
-			async () => {
-				const model = getBundledModel("github-copilot", "claude-sonnet-4");
-				await testToolCallWithoutResult(model, { apiKey: githubCopilotToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
-
-	describe("OpenAI Codex Provider", () => {
-		it.skipIf(!openaiCodexToken)(
-			"gpt-5.2-codex - should filter out tool calls without corresponding tool results",
-			async () => {
-				const model = getBundledModel("openai-codex", "gpt-5.2-codex");
-				await testToolCallWithoutResult(model, { apiKey: openaiCodexToken });
-			},
-			{ retry: 3, timeout: 30000 },
-		);
-	});
+	}
 });

@@ -2,7 +2,7 @@ import type { SpotlightRequestParams } from "../tools/details/spotlight";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { SpotlightClient, SpotlightRequest } from "./client";
 import { SpotlightError } from "./client";
-import { SHAPE_PROBE } from "./shape";
+import { shapeProbeFor } from "./shape";
 import type { CallContext, Scorer, SpotlightThinking } from "./types";
 
 /** Prompt tokens one request may spend on its items; Spotlight takes ≤32,768 per question, state included. */
@@ -55,10 +55,11 @@ export class RecordingScorer implements Scorer {
 	async score(items: readonly string[], ctx: CallContext, signal?: AbortSignal): Promise<number[] | null> {
 		if (items.length === 0) return [];
 		const state = { task: ctx.task, commands: ctx.commands, said: ctx.said, intent: ctx.intent };
+		const probe = shapeProbeFor(ctx.intent);
 		this.params ??= {
 			...state,
 			source: ctx.source,
-			probe: SHAPE_PROBE,
+			probe,
 			model: this.#client.model,
 			thinking: this.#thinking,
 		};
@@ -91,7 +92,7 @@ export class RecordingScorer implements Scorer {
 					state,
 					source: ctx.source,
 					items: batchItems,
-					questions: { line: SHAPE_PROBE },
+					questions: { line: probe },
 					thinking: this.#thinking,
 				};
 				this.usage.calls++;

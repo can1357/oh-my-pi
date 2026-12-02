@@ -24,10 +24,11 @@
  *   its lanes from main's, so every thread shares one state per account.
  */
 import { AuthStorage, type SessionRestrictionLease, type UsageProvider } from "@oh-my-pi/pi-ai";
-import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "@oh-my-pi/pi-ai/auth-broker";
 import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import {
 	ApiKeyRequiredError,
+	AuthBrokerError,
+	AuthBrokerStreamUnsupportedError,
 	ConfigurationError,
 	LoginCancelledError,
 	MissingApiKeyError,
