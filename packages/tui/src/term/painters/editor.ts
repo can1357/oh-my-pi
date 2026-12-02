@@ -17,6 +17,7 @@
  */
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspEditorDecoration, TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import { caretGlyphOf } from "../../field";
 import type { UiNode } from "../../node";
 import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
@@ -533,7 +534,9 @@ function paintRow(
 export function paintField(node: UiNode, cx: PaintContext, options?: { wrap?: boolean }): Block {
 	const props = node.props() as EditorProps;
 	const theme = cx.theme;
-	const term = props.term;
+	// The program's own glyph wins; else the one dictation shows in this field (see `caretGlyphOf`).
+	const dictated = props.term?.caretGlyph === undefined ? caretGlyphOf(node) : undefined;
+	const term = dictated === undefined ? props.term : { ...props.term, caretGlyph: dictated };
 	const text = props.text ?? "";
 	const caret = caretOf(props);
 	const focused = cx.focused(node);

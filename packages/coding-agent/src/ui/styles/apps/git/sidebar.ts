@@ -6,7 +6,7 @@
  * description, commit button). The selected row carries an accent bar or,
  * while the sidebar has the keyboard, the selection band.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import { caretGlyphOf, type UiNode } from "@oh-my-pi/pi-tui";
 import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { padTo, spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -40,8 +40,8 @@ export const KIND_TONE: Readonly<Record<ChangedFile["kind"], "warning" | "succes
 
 const nerd = (theme: Theme): boolean => theme.symbols.preset === "nerd";
 
-/** A one-line field: the text with an inverse caret cell, scrolled to keep the caret in `width`. */
-export function fieldLine(theme: Theme, line: LineState, width: number): string {
+/** A one-line field: the text with an inverse caret cell (the dictation mic past the end, when one is showing and the field `selected` has the typing), scrolled to keep the caret in `width`. */
+export function fieldLine(theme: Theme, line: LineState, width: number, selected: boolean): string {
 	const graphemes = [...segmentGraphemes(line.text)].map(part => ({
 		text: part.segment,
 		start: part.index,
@@ -63,7 +63,8 @@ export function fieldLine(theme: Theme, line: LineState, width: number): string 
 			caretDrawn = true;
 		} else out += g.text;
 	}
-	if (!caretDrawn && caretCol - start < width) out += theme.style("inverse", " ");
+	if (!caretDrawn && caretCol - start < width)
+		out += (selected ? caretGlyphOf() : undefined) ?? theme.style("inverse", " ");
 	return padTo(out, width);
 }
 
@@ -129,10 +130,10 @@ function sectionRow(theme: Theme, row: Extract<SidebarRow, { kind: "section" }>,
 	return ` ${theme.style("strong", label)}${spaces(pad)}${pills.join(" ")} `;
 }
 
-function editorLine(theme: Theme, text: string, caret: number | undefined): string {
+function editorLine(theme: Theme, text: string, caret: number | undefined, selected: boolean): string {
 	const tint = (value: string): string => (value ? theme.fgResolved("text", value) : "");
 	if (caret === undefined) return tint(text);
-	if (caret >= text.length) return tint(`${text}▏`);
+	if (caret >= text.length) return tint(`${text}${(selected ? caretGlyphOf() : undefined) ?? "▏"}`);
 	const chars = Array.from(text.slice(caret));
 	const under = chars.shift()!;
 	return `${tint(text.slice(0, caret))}${tint(theme.style("inverse", under))}${tint(chars.join(""))}`;
@@ -166,7 +167,7 @@ function rowText(theme: Theme, row: SidebarRow, width: number): string {
 		}
 		case "ai": {
 			const field = row.line
-				? fieldLine(theme, row.line, Math.max(1, width - 4))
+				? fieldLine(theme, row.line, Math.max(1, width - 4), row.selected)
 				: theme.fg("dim", "What should we stage?");
 			return ` ${fieldBar(theme, row.selected)}${field}`;
 		}
@@ -185,9 +186,9 @@ function rowText(theme: Theme, row: SidebarRow, width: number): string {
 			return ` ${label}${spaces(Math.max(1, width - 2 - visibleWidth(label) - visibleWidth(counter)))}${counter}`;
 		}
 		case "summary":
-			return ` ${fieldBar(theme, row.selected)}${fieldLine(theme, row.line, Math.max(1, width - 4))}`;
+			return ` ${fieldBar(theme, row.selected)}${fieldLine(theme, row.line, Math.max(1, width - 4), row.selected)}`;
 		case "description":
-			return ` ${fieldBar(theme, row.selected)}${row.text === undefined ? theme.fg("dim", "Description") : editorLine(theme, row.text, row.caret)}`;
+			return ` ${fieldBar(theme, row.selected)}${row.text === undefined ? theme.fg("dim", "Description") : editorLine(theme, row.text, row.caret, row.selected)}`;
 		case "button": {
 			const pad = spaces(Math.max(0, Math.floor((width - 4 - visibleWidth(row.label)) / 2)));
 			return ` ${pill(theme, `${pad}${row.label}${pad}`, theme.hex("accent"), { dim: !row.enabled, selected: row.highlight })}`;

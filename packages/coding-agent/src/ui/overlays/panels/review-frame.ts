@@ -3,6 +3,7 @@
  * rounded box (optionally split by a sidebar), the scrolled body with its
  * scrollbar, note callouts, the note editor and key hints.
  */
+import { caretGlyphOf } from "@oh-my-pi/pi-tui";
 import { padTo, replaceTabs, truncate, visibleWidth, wrapChars } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -53,7 +54,7 @@ export function callout(theme: Theme, note: string, width: number, label = "note
 	});
 }
 
-/** The note draft's rows (`> ` gutter, `caret` drawn at the cursor), the caret row kept in the last `rows`. */
+/** The note draft's rows (`> ` gutter, `caret` or the dictation mic drawn at the cursor), the caret row kept in the last `rows`. */
 export function editorRows(
 	draft: { readonly text: string; readonly cursor: number },
 	width: number,
@@ -85,7 +86,7 @@ export function editorRows(
 		let line = entry.line;
 		if (first + i === caretRow) {
 			const at = Math.max(0, entry.caret);
-			line = `${line.slice(0, at)}${caret}${line.slice(at)}`;
+			line = `${line.slice(0, at)}${caretGlyphOf() ?? caret}${line.slice(at)}`;
 		}
 		return `${first + i === 0 ? "> " : "  "}${paint(line)}`;
 	});

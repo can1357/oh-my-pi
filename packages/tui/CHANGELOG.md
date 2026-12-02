@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `Surface.editableField()`, the text field the focused node types into, and `caretGlyphOf()`, the glyph (the dictation mic) drawn in place of its caret
+
 ### Fixed
 
 - Multi-line pastes under tmux with `extended-keys` now keep their line breaks instead of inserting `[106;5u` text and corrupting the screen ([#21159](https://github.com/can1357/oh-my-pi/issues/21159)).

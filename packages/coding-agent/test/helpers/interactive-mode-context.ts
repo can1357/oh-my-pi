@@ -52,6 +52,7 @@ import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPDroppedServer } from "@oh-my-pi/pi-coding-agent/mcp/transforms";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AppFrame } from "../../src/modes/interactive/frame";
+import { focusedField } from "../../src/modes/focused-field";
 import { TranscriptPresenter } from "../../src/modes/interactive/transcript";
 import { OAuthManualInputManager } from "@oh-my-pi/pi-coding-agent/modes/oauth-manual-input";
 import { cfgTerminalShowImages, type ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -70,7 +71,7 @@ import type { OverlayHandle } from "../../src/ui/shell/overlays";
 import { ViewList } from "../../src/ui/shell/views";
 import type { StatusFacts, StatusLineSettings } from "@oh-my-pi/pi-coding-agent/ui/status/facts";
 import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
-import { type JSXNode, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { type EditableField, type JSXNode, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 
@@ -424,6 +425,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		mcpTestEscapeHandlers: new Set<() => void>(),
 		keybindings: KeybindingsManager.inMemory(),
 		dictationSpaceHold: vi.fn(),
+		focusedField: (): EditableField | null => focusedField(ctx as unknown as InteractiveModeContext),
 		hookSelector: undefined,
 		hookInput: undefined,
 		hookEditor: undefined,

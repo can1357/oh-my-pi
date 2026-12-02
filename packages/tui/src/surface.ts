@@ -11,6 +11,7 @@
  * describe.
  */
 import { resolveChildren } from "./children";
+import { type EditableField, editableFieldOf } from "./field";
 import type { UiNode } from "./node";
 import { type Accessor, createRoot, type Signal, signal } from "./reactive";
 import type { JSXNode } from "./types";
@@ -56,6 +57,11 @@ export interface Surface {
 	readonly focused: Accessor<UiNode | null>;
 	/** Move keyboard focus (both backends draw the caret/focus ring there and route keys to it). */
 	focus(node: UiNode | null): void;
+	/**
+	 * The editable field the keys sent to `from` (default: the focused node) type into, or null
+	 * (see {@link EditableField}).
+	 */
+	editableField(from?: UiNode | null): EditableField | null;
 	/** Tear the UI down (disposes every node the template built). */
 	dispose(): void;
 }
@@ -65,12 +71,17 @@ export function createSurface(template: () => SurfaceTemplate): Surface {
 	return createRoot(dispose => {
 		const regions = template();
 		const focused = signal<UiNode | null>(null);
+		const main = resolveChildren(regions.main);
+		const dock = resolveChildren(regions.dock);
+		const layer = resolveChildren(regions.layer);
+		const roots = (): readonly UiNode[] => [...layer(), ...dock(), ...main()];
 		return {
-			main: resolveChildren(regions.main),
-			dock: resolveChildren(regions.dock),
-			layer: resolveChildren(regions.layer),
+			main,
+			dock,
+			layer,
 			focused,
 			focus: node => focused.set(node),
+			editableField: (from = focused()) => editableFieldOf(roots, from),
 			dispose,
 		};
 	});

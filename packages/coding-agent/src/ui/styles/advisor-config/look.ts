@@ -12,7 +12,7 @@
  * events (`click:<row>`, `wheel:<±1>`, `pick:<model>`) on the node; the
  * preview's scroll offset is terminal state.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import { caretGlyphOf, type UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine, selectList } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
@@ -365,7 +365,7 @@ function editorRows(theme: Theme, screen: Extract<AdvisorScreenLook, { k: "edito
 			screen.cursor >= row.start && (screen.cursor < row.end || (screen.cursor === row.end && row.last));
 		if (caretHere) {
 			const at = Math.min(screen.cursor, row.textEnd) - row.start;
-			text = `${text.slice(0, at)}▏${text.slice(at)}`;
+			text = `${text.slice(0, at)}${caretGlyphOf() ?? "▏"}${text.slice(at)}`;
 		}
 		const shown = theme.fgResolved("text", text);
 		const fill = " ".repeat(Math.max(0, textWidth - visibleWidth(text)));

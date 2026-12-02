@@ -1963,25 +1963,31 @@ export class Composer {
 		return true;
 	}
 
+	/**
+	 * Push-to-talk's hold on `key`: true when the gesture took it (a recognized hold swallows it; a press
+	 * that may start one types now). Dialogs that hand their typing to the composer feed it every key.
+	 */
+	holdKey(key: KeyEvent): boolean {
+		const hold = this.#spaceHold;
+		if (!hold || key.kind === "release") return false;
+		const typed = holdText(key);
+		const step = hold.process(key.id, typed?.length ?? 0);
+		if (step === "swallow") return true;
+		if (step !== "type" || typed === undefined) return false;
+		const cursor = this.#cursor();
+		const selection = this.field.fieldSelection!;
+		const { from, to } = selection.range(cursor) ?? { from: cursor, to: cursor };
+		selection.anchor = null;
+		const len = this.#text().length;
+		const took = this.#onEdit({ from, to, text: typed, cursor: from + typed.length, len });
+		hold.recordTyped(took ? typed.length : 0);
+		return true;
+	}
+
 	#onKey(key: KeyEvent): boolean {
 		if (key.kind === "release") return false;
 		if (this.#options.dictating?.() && getKeybindings().matches(key, "tui.input.submit")) return true;
-		const hold = this.#spaceHold;
-		if (hold) {
-			const typed = holdText(key);
-			const step = hold.process(key.id, typed?.length ?? 0);
-			if (step === "swallow") return true;
-			if (step === "type" && typed !== undefined) {
-				const cursor = this.#cursor();
-				const selection = this.field.fieldSelection!;
-				const { from, to } = selection.range(cursor) ?? { from: cursor, to: cursor };
-				selection.anchor = null;
-				const len = this.#text().length;
-				const took = this.#onEdit({ from, to, text: typed, cursor: from + typed.length, len });
-				hold.recordTyped(took ? typed.length : 0);
-				return true;
-			}
-		}
+		if (this.holdKey(key)) return true;
 		// An invisible, pending lookup must not reopen a popup after the user cancelled it.
 		if (this.#completionRequest && !this.completing() && getKeybindings().matches(key, "tui.select.cancel"))
 			this.#closeCompletion();

@@ -12,7 +12,7 @@
  * highlighted row in view and moving as little as it can. Collapsed (alt+h)
  * the card is one line.
  */
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import { caretGlyphOf, type UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { columnOf, type EditorRow, layoutText, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
@@ -123,6 +123,8 @@ interface View {
 	readonly focused: boolean;
 	/** Whether editors draw their caret; off while the terminal's own cursor marks it (`showHardwareCursor`). */
 	readonly drawCaret: boolean;
+	/** Push-to-talk's mic, drawn in place of the caret at the end of the open field's text (dictation is into it). */
+	readonly mic: string | undefined;
 }
 
 /** A column of rows, the highlighted row's range, and overlays to draw over it. */
@@ -174,13 +176,14 @@ function caretRows(
 	cursor: number,
 	width: number,
 	draw: boolean,
+	mic: string | undefined,
 	placeholder?: string,
 	selection?: { readonly from: number; readonly to: number } | null,
 ): { rows: string[]; caret: { row: number; col: number } } {
 	const flat = text.replace(/[\n\r\t]/g, " ");
 	if (!flat) {
 		const hint = placeholder ? theme.fg("dim", truncate(placeholder, Math.max(0, width - 1), "…")) : "";
-		return { rows: [`${draw ? theme.style("inverse", " ") : " "}${hint}`], caret: { row: 0, col: 0 } };
+		return { rows: [`${draw ? (mic ?? theme.style("inverse", " ")) : " "}${hint}`], caret: { row: 0, col: 0 } };
 	}
 	const at = Math.max(0, Math.min(cursor, flat.length));
 	const layout = textareaRows(layouts, flat, editorWrapWidth(width, 0));
@@ -198,7 +201,8 @@ function caretRows(
 		}
 		if (r !== caretRow || !draw) return part(row.start, row.textEnd);
 		const ch = grapheme?.segment ?? " ";
-		return `${part(row.start, start)}${theme.style("inverse", ch)}${grapheme ? part(start + ch.length, row.textEnd) : ""}`;
+		const cell = mic !== undefined && !grapheme ? mic : theme.style("inverse", ch);
+		return `${part(row.start, start)}${cell}${grapheme ? part(start + ch.length, row.textEnd) : ""}`;
 	});
 	return { rows, caret: { row: caretRow, col: caretColumn(flat, layout[caretRow]!, at) } };
 }
@@ -214,10 +218,16 @@ function caretColumn(text: string, row: EditorRow, caret: number): number {
 }
 
 /** Paint the caret after wrapping so moving it cannot change word breaks. */
-function paintEditorRow(theme: Theme, text: string, row: EditorRow, caret: number | undefined): string {
+function paintEditorRow(
+	theme: Theme,
+	text: string,
+	row: EditorRow,
+	caret: number | undefined,
+	mic: string | undefined,
+): string {
 	const part = text.slice(row.start, row.textEnd);
 	if (caret === undefined) return theme.fgResolved("text", part);
-	if (caret >= row.textEnd) return theme.fgResolved("text", `${part}▏`);
+	if (caret >= row.textEnd) return theme.fgResolved("text", `${part}${mic ?? "▏"}`);
 	const { index, segment } = segmentGraphemes(part).containing(caret - row.start)!;
 	return theme.fgResolved(
 		"text",
@@ -236,6 +246,7 @@ function appendWrappedEditorRows(
 	width: number,
 	layouts: TextareaLayouts,
 	draw: boolean,
+	mic: string | undefined,
 ): { end: number; caret: { line: number; col: number } } {
 	const { text, cursor } = line;
 	const indent = Math.min(4, Math.max(0, width - 3));
@@ -244,7 +255,7 @@ function appendWrappedEditorRows(
 	const caretRow = rowOf(rows, cursor);
 	const caret = { line: lines.length + caretRow, col: indent + caretColumn(text, rows[caretRow]!, cursor) };
 	for (let i = 0; i < rows.length; i++) {
-		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, i === caretRow && draw ? cursor : undefined));
+		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, i === caretRow && draw ? cursor : undefined, mic));
 	}
 	return { end: caret.line + 1, caret };
 }
@@ -448,6 +459,7 @@ function optionRows(
 					answer.other.cursor,
 					width - indent,
 					view.drawCaret,
+					view.mic,
 					"type your own",
 					model.vim({ kind: "other", field: index })?.selection(),
 				);
@@ -483,7 +495,7 @@ function optionRows(
 		if (view.note && view.note.field === index && view.note.option === row) {
 			const label = flattenLine(spansText(field.options[row]!.label));
 			lines.push(clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width));
-			const note = appendWrappedEditorRows(lines, theme, view.note, width, layouts, view.drawCaret);
+			const note = appendWrappedEditorRows(lines, theme, view.note, width, layouts, view.drawCaret, view.mic);
 			column.focusEnd = note.end;
 			column.caret = note.caret;
 		}
@@ -579,7 +591,7 @@ function openFieldLines(
 		if (view.note && view.note.field === index) {
 			const label = flattenLine(spansText(field.options[view.note.option]!.label));
 			const rows = [clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width)];
-			const note = appendWrappedEditorRows(rows, theme, view.note, width, layouts, view.drawCaret);
+			const note = appendWrappedEditorRows(rows, theme, view.note, width, layouts, view.drawCaret, view.mic);
 			column.focusEnd = lines.length + note.end;
 			column.caret = { line: lines.length + note.caret.line, col: note.caret.col };
 			column.overlay = { at: lines.length, rows };
@@ -599,14 +611,20 @@ function openFieldLines(
 				const row = rows[r];
 				const onCaret = r === caretRow;
 				let content = row
-					? paintEditorRow(theme, text, row, onCaret && view.focused && view.drawCaret ? cursor : undefined)
+					? paintEditorRow(
+							theme,
+							text,
+							row,
+							onCaret && view.focused && view.drawCaret ? cursor : undefined,
+							view.mic,
+						)
 					: theme.fgResolved("text", "");
 				if (onCaret) column.caret = { line: lines.length, col: 4 + (row ? caretColumn(text, row, cursor) : 0) };
 				if (r === 0 && text === "") {
 					// The placeholder sits at the right edge, a cell in from it; it goes when it does not fit.
 					const placeholder = field.placeholder ?? "";
 					const gap = room - 1 - visibleWidth(placeholder);
-					const caret = view.drawCaret ? "▏" : " ";
+					const caret = view.drawCaret ? (view.mic ?? "▏") : " ";
 					content = theme.fgResolved("text", `${caret}${gap >= 1 ? `${" ".repeat(gap)}${placeholder}` : ""}`);
 				}
 				lines.push(truncate(`  ${bar} ${content}`, width, "…"));
@@ -630,7 +648,7 @@ function openFieldLines(
 					text = "•".repeat(Array.from(text).length);
 				}
 				const placeholder = field.placeholder || undefined;
-				const box = caretRows(theme, layouts, text, cursor, room, view.drawCaret, placeholder, selection);
+				const box = caretRows(theme, layouts, text, cursor, room, view.drawCaret, view.mic, placeholder, selection);
 				column.caret = { line: lines.length + box.caret.row, col: indent + box.caret.col };
 				for (const row of box.rows) lines.push(head + row);
 			}
@@ -769,13 +787,16 @@ function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
 
 function currentView(model: HtmlFormModel, drawCaret: boolean): View {
 	const note = model.note();
+	// While the form holds the keys, dictation's mic stands in for the caret; the terminal's own cursor hides.
+	const mic = model.focused() ? caretGlyphOf() : undefined;
 	return {
 		active: model.active(),
 		row: model.row(),
 		dropdown: model.dropdown(),
 		note: note ? { field: note.field, option: note.option, ...noteDisplayLine(note.line) } : undefined,
 		focused: model.focused(),
-		drawCaret,
+		drawCaret: drawCaret || mic !== undefined,
+		mic,
 	};
 }
 
@@ -898,7 +919,7 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	const head = title(look);
 	// The caret as the hardware cursor: past the top border, past `│ ` on its row, and left of a scroll bar. Only
 	// while the form holds the keys and the card the terminal's focus: an overlay holding them keeps its own cursor.
-	const caret = view.focused && cx.focused(node) ? column.caret : undefined;
+	const caret = view.focused && cx.focused(node) && view.mic === undefined ? column.caret : undefined;
 	const caretAt = caret ? caret.line - offset : -1;
 	const cursor =
 		caret && caretAt >= 0 && caretAt < rows

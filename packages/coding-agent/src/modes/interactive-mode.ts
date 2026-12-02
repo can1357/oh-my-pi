@@ -21,7 +21,7 @@ import { type FleetRow, FleetThreads } from "./fleet-threads";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
-import { actionKey } from "../ui/keys/hints";
+import { actionKey, actionKeyId } from "../ui/keys/hints";
 
 import { type TspText } from "@oh-my-pi/pi-wire";
 import {
@@ -143,7 +143,15 @@ import type { ShakeMode } from "../session/shake-types";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "./view-model/chrome/format";
-import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
+import {
+	type DictationTarget,
+	FieldDictationTarget,
+	FocusedDictationTarget,
+	MicCursor,
+	type SttCallbacks,
+	STTController,
+	type SttState,
+} from "../stt";
 import type { SpaceHoldHandler } from "../config/keybindings/space-hold";
 
 import {
@@ -255,6 +263,7 @@ import {
 } from "./loop-limit";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import { OAuthManualInputManager } from "./oauth-manual-input";
+import { focusedField } from "./focused-field";
 import { formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
 import {
@@ -418,6 +427,7 @@ import {
 	type Accessor,
 	batch,
 	createRoot,
+	type EditableField,
 	effect,
 	type JSXNode,
 	jsx,
@@ -1510,6 +1520,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#sttController: STTController | undefined;
 	#dictationStarting = false;
 	#micCursor: MicCursor | undefined;
+	/** Dictation targets of the fields other than the composer, one per field (each holds its volatile text). */
+	readonly #fieldTargets = new WeakMap<EditableField, FieldDictationTarget>();
 	#observerRegistry: SessionObserverRegistry;
 	/** Click override for the pinned jump-list density; undefined follows `display.pinnedAgents`. */
 	#pinnedHudOverride: boolean | undefined;
@@ -7117,8 +7129,39 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleMemoryCommand(text);
 	}
 
+	focusedField(): EditableField | null {
+		return focusedField(this);
+	}
+
+	/** The dictation target of `field`: the composer's own, else one that edits the field's text. */
+	#dictationTarget(field: EditableField): DictationTarget {
+		if (field.node === this.composer.field) return this.composer;
+		let target = this.#fieldTargets.get(field);
+		if (!target) {
+			target = new FieldDictationTarget(field, () => {
+				// A spoken submit command presses the submit key where the words went, only while the field still has the typing.
+				if (this.focusedField() !== field) return;
+				const id = actionKeyId("tui.input.submit", "enter", this.keybindings);
+				this.shell.input({ type: "key", key: { id, kind: "press", raw: "\r" } });
+			});
+			this.#fieldTargets.set(field, target);
+		}
+		return target;
+	}
+
 	async handleSTTToggle(): Promise<void> {
-		await this.#readySTTController()?.toggle(this.composer, this.#dictationCallbacks(this.composer));
+		const controller = this.#readySTTController();
+		if (!controller) return;
+		if (controller.state === "idle" && !this.focusedField()) {
+			this.showStatus("Focus a text field to dictate into it.");
+			return;
+		}
+		// The words go to the field with the keyboard focus as each arrives; the composer takes them once none has it.
+		const target = new FocusedDictationTarget(() => {
+			const field = this.focusedField();
+			return field && this.#dictationTarget(field);
+		}, this.composer);
+		await controller.toggle(target, this.#dictationCallbacks(target));
 	}
 
 	/** The composer microphone: start a draft-only capture, or stop (or cancel the start of) the running one. */
