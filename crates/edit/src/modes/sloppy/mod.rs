@@ -12,7 +12,9 @@ mod update_patch;
 pub use types::{InlineSloppyRegion, SloppySection};
 
 use self::{
-	apply::{Applied, ApplyContext, ApplyPass, apply_sloppy, join_failures, remessage},
+	apply::{
+		Applied, ApplyContext, ApplyPass, apply_section, apply_sloppy, join_failures, remessage,
+	},
 	parse::split_sloppy_sections,
 	types::PARTIAL_NOTICE,
 };
@@ -213,21 +215,20 @@ impl ModeEngine for SloppyEngine {
 				}
 			})?;
 			let mut notes = Vec::new();
-			// A section that does not parse fails the whole payload.
-			let applied = apply_sloppy(&read.text, &section.body, ApplyContext {
+			let context = ApplyContext {
 				path: &read.resolved.display,
 				notes: &mut notes,
 				store,
 				canonical: &read.canonical,
 				pass: ApplyPass::Stage,
-			})
-			.map_err(|error| {
-				if multi_file {
-					EditError::InFile { path: read.resolved.display.clone(), source: Box::new(error) }
-				} else {
-					error
-				}
-			})?;
+			};
+			// A section that does not parse fails a single-file payload; in a
+			// multi-file one it is that file's rejection.
+			let applied = if multi_file {
+				apply_section(&read.text, &section.body, context)
+			} else {
+				apply_sloppy(&read.text, &section.body, context)?
+			};
 			let mut file = match applied {
 				Applied::Changed { text, rejected } => {
 					let mut file = stage_update(&read, text)?;
@@ -278,7 +279,10 @@ impl ModeEngine for SloppyEngine {
 			entries:  sections
 				.into_iter()
 				.filter(|section| !section.body.is_empty())
-				.map(|section| (section.path, section.body))
+				.map(|section| {
+					let digest = parse::digest_body(&section.body).to_owned();
+					(section.path, digest)
+				})
 				.collect(),
 			file_ops: Vec::new(),
 		}

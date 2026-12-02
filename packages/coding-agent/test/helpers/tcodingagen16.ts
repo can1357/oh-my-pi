@@ -194,6 +194,7 @@ export function createInputContext<C extends object = object, S extends object =
 		clearEditor: vi.fn(),
 		shutdown: vi.fn(async () => {}),
 		showStatus: vi.fn((_message: string) => {}),
+		showCommandReport: vi.fn((_options: { title: string; body: () => unknown }) => {}),
 		showError: vi.fn((_message: string) => {}),
 		showWarning: vi.fn((_message: string) => {}),
 		showModelSelector: vi.fn(),
@@ -231,6 +232,7 @@ export function createInputContext<C extends object = object, S extends object =
 		dismissDeferredCommandOutput: vi.fn(() => false),
 		isGuidedGoalInterviewActive: vi.fn(() => false),
 		focusAsk: () => false,
+		cancelAsk: () => false,
 	};
 	const merged = Object.assign(fn, options.ctx) as Merge<typeof fn, C>;
 	const ctx = fn as unknown as InteractiveModeContext;

@@ -21,6 +21,7 @@ export function useTruecolorTheme(): void {
 				dark: true,
 				emoji: CONSERVATIVE_EMOJI,
 				styledUnderlines: false,
+				italics: true,
 			},
 		});
 	});

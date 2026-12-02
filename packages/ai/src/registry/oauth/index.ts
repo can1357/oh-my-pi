@@ -2,8 +2,13 @@
 // High-level API
 // ============================================================================
 
-import { authPolicyFor, providerDisabledReason, providerLoginWarning } from "@oh-my-pi/pi-catalog/compat/auth";
-import type { OAuthRefreshReason } from "../../auth/types";
+import {
+	authPolicyFor,
+	providerDisabledReason,
+	providerListedFrom,
+	providerLoginWarning,
+} from "@oh-my-pi/pi-catalog/compat/auth";
+import type { CredentialsApi, OAuthRefreshReason } from "../../auth/types";
 import * as AIError from "../../error";
 import { jwtExpiryMs, NEVER_EXPIRES } from "../engine/common";
 import { getProviderDefinition, PROVIDER_REGISTRY } from "../registry";
@@ -110,6 +115,23 @@ export function assertProviderEnabled(provider: string): void {
  */
 export function loginRiskWarning(provider: string): string | undefined {
 	return customOAuthProviders.has(provider) ? undefined : providerLoginWarning(provider);
+}
+
+/**
+ * Whether login pickers offer `provider` now. A built-in login whose
+ * `listed-from` auth rule is still ahead stays out of them unless `credentials`
+ * already holds a login for it; either way it is reachable by id
+ * (`/login <id>`) and its stored logins keep serving requests. An extension
+ * login under the id is listed at once.
+ */
+export function isLoginListed(provider: OAuthProviderInfo, credentials?: Pick<CredentialsApi, "has">): boolean {
+	if (customOAuthProviders.has(provider.id)) return true;
+	const listedFrom = providerListedFrom(provider.id);
+	return (
+		listedFrom === undefined ||
+		listedFrom <= Date.now() ||
+		credentials?.has(provider.storeCredentialsAs ?? provider.id) === true
+	);
 }
 
 /**

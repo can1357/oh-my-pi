@@ -171,8 +171,10 @@ export interface EquivalentPathOptions {
 
 export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
 	const resolvedPath = path.resolve(inputPath);
+	// Windows 8.3 aliases survive `realpathSync`; expand them so short and long spellings agree.
+	// Only an existing path can be expanded, so a missing suffix is joined after its ancestor's expansion.
 	try {
-		return fs.realpathSync(resolvedPath);
+		return expandWindowsLongPath(fs.realpathSync(resolvedPath));
 	} catch {
 		if (!options?.throughMissing) return resolvedPath;
 	}
@@ -184,7 +186,7 @@ export function resolveEquivalentPath(inputPath: string, options?: EquivalentPat
 		missing.unshift(path.basename(current));
 		current = parent;
 		try {
-			return path.join(fs.realpathSync(current), ...missing);
+			return path.join(expandWindowsLongPath(fs.realpathSync(current)), ...missing);
 		} catch {
 			// Keep walking: a higher ancestor may exist.
 		}
@@ -607,6 +609,36 @@ export function __resetDirsFromEnvForTests(): void {
 	activeProfile = readProfileFromEnvSafe();
 	__resetProfileSnapshotForTests();
 	refreshDirsFromEnv();
+}
+
+/** `process.env` keys {@link setAgentDir} and {@link setProfile} write. */
+const AGENT_DIR_ENV_KEYS = ["PI_CODING_AGENT_DIR", ...PROFILE_ENV_KEYS] as const;
+
+/**
+ * Test-only: capture the profile + directory state — the active profile, the
+ * resolver, the pre-profile `PI_CODING_AGENT_DIR` snapshot, and the
+ * `PI_CODING_AGENT_DIR`/`OMP_PROFILE`/`PI_PROFILE` env values — and return a
+ * function that puts exactly that state back (an absent env value stays
+ * absent). Unlike {@link __resetDirsFromEnvForTests}, the restore derives
+ * nothing from the environment: the env cannot tell the active profile from an
+ * `OMP_PROFILE` written after module load, and it does not hold the pre-profile
+ * agent dir `setProfile(undefined)` returns to. Production code MUST NOT call
+ * this.
+ */
+export function __saveDirsForTests(): () => void {
+	const savedProfile = activeProfile;
+	const savedDirs = dirs;
+	const savedPreProfileAgentDirEnv = preProfileAgentDirEnv;
+	const savedEnv = AGENT_DIR_ENV_KEYS.map(key => [key, process.env[key]] as const);
+	return () => {
+		activeProfile = savedProfile;
+		dirs = savedDirs;
+		preProfileAgentDirEnv = savedPreProfileAgentDirEnv;
+		for (const [key, value] of savedEnv) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	};
 }
 
 /** Activate a named profile. Passing undefined or "default" returns to the default profile. */
@@ -1034,6 +1066,17 @@ export function getLastChangelogVersionPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "last-changelog-version", "state");
 }
 
+/**
+ * Get the foreign config review marker (~/.omp/agent/foreign-config-reviewed; XDG default:
+ * $XDG_STATE_HOME/omp/foreign-config-reviewed). Copies a legacy agent-dir marker to the XDG
+ * path on first resolve, so a review answered before enabling XDG is not asked again.
+ */
+export function getForeignConfigReviewedPath(agentDir?: string): string {
+	const marker = dirs.agentSubdir(agentDir, "foreign-config-reviewed", "state");
+	adoptLegacyFile(path.join(agentDir ?? dirs.agentDir, "foreign-config-reviewed"), marker);
+	return marker;
+}
+
 /** Get the path to history.db (SQLite database for session history). */
 export function getHistoryDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "history.db", "data");
@@ -1062,6 +1105,12 @@ export function getDocumentConversionCacheDir(agentDir?: string): string {
 export function getComposerCacheDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, path.join("cache", "composer.db"), "cache");
 }
+
+/** Get the parsed task-agent cache (~/.omp/agent/cache/task-agents.bin; XDG default: $XDG_CACHE_HOME/omp/cache/task-agents.bin). */
+export function getTaskAgentsCachePath(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, path.join("cache", "task-agents.bin"), "cache");
+}
+
 /** Get the skill descriptions database (~/.omp/agent/skill-descriptions.db; XDG default: $XDG_DATA_HOME/omp/skill-descriptions.db). */
 export function getSkillDescriptionsDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "skill-descriptions.db", "data");

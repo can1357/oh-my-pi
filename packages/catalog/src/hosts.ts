@@ -11,6 +11,8 @@
  * parse the URL and compare the hostname themselves.
  */
 
+import { $env } from "@oh-my-pi/pi-utils";
+
 interface HostClassSpec {
 	/** Provider ids that imply this host class regardless of baseUrl. */
 	readonly providers?: readonly string[];
@@ -75,8 +77,6 @@ export const KNOWN_HOSTS = {
 	/** ZenMux's Anthropic-compatible proxy (`zenmux.ai/api/anthropic`) forwards to signature-enforcing Anthropic. */
 	zenmux: { providers: ["zenmux"], urlMarkers: ["zenmux.ai"] },
 	chutes: { urlMarkers: ["chutes.ai"] },
-	/** Morph (`api.morphllm.com`). Reached only through custom providers, so the URL is its sole identity. */
-	morph: { urlMarkers: ["api.morphllm.com"] },
 } as const satisfies Record<string, HostClassSpec>;
 
 export type KnownHost = keyof typeof KNOWN_HOSTS;
@@ -181,6 +181,33 @@ export function resolveVertexEndpointHost(location: string): string {
 	if (location === "global") return "aiplatform.googleapis.com";
 	if (location === "eu" || location === "us") return `aiplatform.${location}.rep.googleapis.com`;
 	return `${location}-aiplatform.googleapis.com`;
+}
+
+/**
+ * Whether `baseUrl` still names a Vertex `{project}` or `{location}`, raw or
+ * percent-encoded. A catalog row for a partner model on Vertex (Anthropic's
+ * Messages route) carries its address as such a template.
+ */
+export function hasVertexUrlTemplate(baseUrl: string | undefined): boolean {
+	if (!baseUrl) return false;
+	return (
+		baseUrl.includes("{project}") ||
+		baseUrl.includes("{location}") ||
+		baseUrl.includes("%7Bproject%7D") ||
+		baseUrl.includes("%7Blocation%7D")
+	);
+}
+
+/**
+ * The project and location that fill a Vertex URL template, from the only
+ * variables that fill it, or `undefined` when either is unset: a template no
+ * value fills is sent as it stands, and `{location}-aiplatform.googleapis.com`
+ * resolves to no host.
+ */
+export function vertexUrlTemplateValues(): { project: string; location: string } | undefined {
+	const project = $env.GOOGLE_CLOUD_PROJECT || $env.GCP_PROJECT || $env.GCLOUD_PROJECT;
+	const location = $env.GOOGLE_VERTEX_LOCATION || $env.GOOGLE_CLOUD_LOCATION || $env.VERTEX_LOCATION;
+	return project && location ? { project, location } : undefined;
 }
 
 /** Vertex AI express-mode OpenAI-compatible endpoint (`…/endpoints/openapi`). */

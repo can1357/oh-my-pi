@@ -56,11 +56,20 @@ export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages:
 				const summary = deob(message.summary);
 				const shortSummary = message.shortSummary === undefined ? undefined : deob(message.shortSummary);
 				const blocks = message.blocks === undefined ? undefined : deobfuscateTextBlocks(obfuscator, message.blocks);
-				if (summary === message.summary && shortSummary === message.shortSummary && blocks === message.blocks) {
+				const retainedPrompts =
+					message.retainedPrompts === undefined
+						? undefined
+						: deobfuscateTextBlocks(obfuscator, message.retainedPrompts);
+				if (
+					summary === message.summary &&
+					shortSummary === message.shortSummary &&
+					blocks === message.blocks &&
+					retainedPrompts === message.retainedPrompts
+				) {
 					return message;
 				}
 				changed = true;
-				return { ...message, summary, shortSummary, blocks };
+				return { ...message, summary, shortSummary, blocks, retainedPrompts };
 			}
 			default:
 				return message;
@@ -528,12 +537,9 @@ export function obfuscateTextBlocks<C extends readonly (TextContent | ImageConte
 }
 
 /** Restore placeholders in `text` blocks of a content array; image and other blocks pass through. */
-function deobfuscateTextBlocks(
-	obfuscator: SecretObfuscator,
-	content: (TextContent | ImageContent)[],
-): (TextContent | ImageContent)[] {
+function deobfuscateTextBlocks<T extends TextContent | ImageContent>(obfuscator: SecretObfuscator, content: T[]): T[] {
 	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
+	const result = content.map((block): T => {
 		if (block.type !== "text") return block;
 		const text = obfuscator.deobfuscate(block.text);
 		if (text === block.text) return block;

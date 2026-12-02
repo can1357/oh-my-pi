@@ -989,6 +989,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 				collapsible
 				collapsed
 				role="omp.tool.read"
+				at={entries[0]?.timestamp}
 				target={compact.label ?? head.target}
 				targetKind={compact.label !== undefined ? "text" : head.targetKind}
 				href={compact.label !== undefined ? undefined : head.href}
@@ -1015,6 +1016,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			collapsed={collapsible ? !entries.some(entry => entry.expanded) : undefined}
 			preview={collapsible ? TRIMMED_BODY_PREVIEW : undefined}
 			role="omp.tool.read"
+			at={entries[0]?.timestamp}
 			target={head.target}
 			targetKind={head.targetKind}
 			href={head.href}
@@ -1154,7 +1156,7 @@ export function ReadGroupBlock(props: { readonly group: ReadGroup }): Accessor<J
 			}
 		});
 		return (
-			<col role="omp.tool.read" hidden={hidden}>
+			<col role="omp.tool.read" at={entries[0]?.timestamp} hidden={hidden}>
 				{children}
 			</col>
 		);
