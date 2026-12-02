@@ -27,3 +27,4 @@ fix/custom-editor-key-dispatch
 feat/hook-timeout-5m
 feat/omp-session-alias
 fix/paste-recollapse
+feat/native-composer-draft-stash
