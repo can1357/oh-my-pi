@@ -24,7 +24,7 @@ import {
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
@@ -133,6 +133,8 @@ interface VibeTurn {
 	trace: VibeTraceEntry[];
 	/** Total completed tool calls (trace may be narrower than this). */
 	toolCount: number;
+	/** The run returned but the worker still streams a continuation; `vibe_send` queues instead of steering. */
+	settling?: boolean;
 }
 
 interface VibeRecord {
@@ -911,7 +913,8 @@ export class VibeSessionRegistry {
 
 		if (record.turn) {
 			const live = registered?.session;
-			if (live?.isStreaming) {
+			// Steer only into the run this turn drives; a settling turn is waiting out a continuation.
+			if (live?.isStreaming && !record.turn.settling) {
 				await live.steer(message, undefined, { attribution: "agent" });
 				record.lastActivityAt = Date.now();
 				return { id: record.id, mode: "steered" };
@@ -1447,10 +1450,10 @@ export class VibeSessionRegistry {
 								subagentEventBus: session.subagentEventBus,
 								artifactsDir: session.getSessionFile()?.slice(0, -6),
 							});
-					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result);
+					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result, signal);
 				} catch (error) {
 					if (error instanceof VibeTurnError) throw error;
-					await this.#finishTurn(session, manager, record, ownJobId);
+					await this.#finishTurn(session, manager, record, ownJobId, signal);
 					const reason = error instanceof Error ? error.message : String(error);
 					record.lastActivity = firstLine(`turn failed: ${reason}`);
 					throw new VibeTurnError(
@@ -1471,7 +1474,27 @@ export class VibeSessionRegistry {
 		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		settledJobId: string,
+		signal: AbortSignal,
 	): Promise<void> {
+		// A message injected as the run ended (a peer message, an advisor note) can leave the worker
+		// streaming a continuation; judged mid-stream, its `running` ref reads as unrecoverable (#16490).
+		const continuing = record.killed || record.suspended ? undefined : this.#registeredAgent(record);
+		const live = continuing?.status === "running" ? continuing.session : undefined;
+		if (live) {
+			const idle = Promise.withResolvers<void>();
+			const unsubscribe = live.subscribeRunState(state => {
+				if (state === "idle") idle.resolve();
+			});
+			try {
+				if (live.isStreaming) {
+					if (record.turn) record.turn.settling = true;
+					// Cancelled (kill, shutdown): judge the worker as it stands.
+					await untilAborted(signal, () => idle.promise).catch(() => undefined);
+				}
+			} finally {
+				unsubscribe();
+			}
+		}
 		record.lastJobId = settledJobId;
 		record.turn = undefined;
 		record.live = undefined;
@@ -1523,8 +1546,9 @@ export class VibeSessionRegistry {
 		settledJobId: string,
 		turnIndex: number,
 		result: SingleResult,
+		signal: AbortSignal,
 	): Promise<AsyncJobRunResult> {
-		await this.#finishTurn(session, manager, record, settledJobId);
+		await this.#finishTurn(session, manager, record, settledJobId, signal);
 		const failed = result.exitCode !== 0 || result.aborted === true;
 		const status = result.aborted ? "aborted" : failed ? "failed" : "completed";
 		record.lastActivity = firstLine(
