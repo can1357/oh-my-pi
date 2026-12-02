@@ -266,13 +266,16 @@ describe("ExtensionUiController image paste into prompts", () => {
 	}
 
 	/** Opens the dialog's note prompt and pastes the clipboard image into it. */
-	async function pasteImage(h: {
-		ctx: InteractiveModeContext;
-		press(key: string): void;
-		term: { paste(text: string): void };
-		screen(): string;
-	}) {
-		h.press("n");
+	async function pasteImage(
+		h: {
+			ctx: InteractiveModeContext;
+			press(key: string): void;
+			term: { paste(text: string): void };
+			screen(): string;
+		},
+		noteKey = "n",
+	) {
+		h.press(noteKey);
 		await flushMicrotasks();
 		expect(h.ctx.promptPasteTarget).toBeDefined();
 		h.term.paste("");
@@ -305,6 +308,29 @@ describe("ExtensionUiController image paste into prompts", () => {
 		const result = await pending;
 		expect(result?.notes?.[0]?.text).toMatch(/^\[Image #1[^\]]*\]$/);
 		expect(result?.notes?.[0]?.images).toHaveLength(1);
+	});
+
+	it("sends a pasted image with a skipped card's note, without submitting a verdict", async () => {
+		const h = imageHarness();
+		const pending = h.controller.showFormDialog(
+			'<form><booldeck><card name="schema"><p>Change the schema?</p></card></booldeck></form>',
+			{ acceptImages: true },
+		);
+		await pasteImage(h, "alt+n");
+		h.press("enter", "up", "enter");
+		expect(await pending).toEqual({
+			data: {},
+			notes: [
+				{
+					name: "schema",
+					question: "Change the schema?",
+					option: "Skipped",
+					value: "",
+					text: expect.stringMatching(/^\[Image #1[^\]]*\]$/),
+					images: [expect.objectContaining({ type: "image", mimeType: expect.stringMatching(/^image\//) })],
+				},
+			],
+		});
 	});
 });
 

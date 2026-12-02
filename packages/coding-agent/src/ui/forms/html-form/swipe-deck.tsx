@@ -12,14 +12,15 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatCount } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { cardTitle } from "../../../tools/html-form/data";
-import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
+import { actionKeyId, confirmKbd } from "../../keys/hints";
 import { ActionButton } from "../../overlays/panels/common";
 import "../../styles/forms";
-import { NOTE_EDIT_HINT, type SwipeDeckLook } from "../../styles/forms/swipe-deck";
+import type { SwipeDeckLook } from "../../styles/forms/swipe-deck";
 import { keyTitle } from "../../styles/panels/common";
 import { idleCountdown } from "./countdown";
 import { Block, tspSpans } from "./html-form";
 import { type MediaState, pictureRowLimit } from "./media";
+import { NoteActions, NoteField, noteEditHint } from "./note-controls";
 import { deckNoteKeys, type SwipeDeckModel, type Verdict } from "./swipe-model";
 
 export interface SwipeDeckProps {
@@ -158,27 +159,24 @@ function Deck(props: {
  * Under the deck: the note being written on the top card, else the note saved on it. Only opening or closing a
  * note rebuilds it; typing updates the editor in place.
  */
-function NoteArea(model: SwipeDeckModel, noteCard: () => number | undefined, restart: () => void): JSXNode {
+function NoteArea(props: {
+	readonly model: SwipeDeckModel;
+	readonly target: () => { readonly card: number } | undefined;
+}): JSXNode {
+	const { model } = props;
 	return () => {
-		const card = noteCard();
-		if (card !== undefined)
+		const target = props.target();
+		if (target)
 			return (
 				<col key="note" role="omp.swipe.note" gap="xs">
-					<text role="omp.ask.note" wrap="word" text={`Note for ${model.questions[card]}`} />
-					<col role="omp.field">
-						<editor
-							key={`note-input-${card}`}
-							sendable={false}
-							maxLines={3}
-							placeholder="What to change, or keep in mind"
-							text={() => model.note()?.line.text ?? ""}
-							cursor={() => model.note()?.line.cursor ?? 0}
-							onEdit={edit => {
-								restart();
-								model.edit(edit);
-							}}
-						/>
-					</col>
+					<text role="omp.ask.note" wrap="word" text={`Note for ${model.questions[target.card]}`} />
+					<NoteField
+						editor={model.noteEditor}
+						target={target}
+						nodeKey={`note-input-${target.card}`}
+						maxLines={3}
+						placeholder="What to change, or keep in mind"
+					/>
 				</col>
 			);
 		const saved = model.noteOf(model.current());
@@ -207,7 +205,8 @@ function pipSpans(model: SwipeDeckModel): TspSpan[] {
 }
 
 /** The round buttons under the stack (Tern centres them): undo, no, skip, yes, note. */
-function Buttons(model: SwipeDeckModel, writing: boolean): JSXNode {
+function Buttons(props: { readonly model: SwipeDeckModel; readonly writing: boolean }): JSXNode {
+	const { model, writing } = props;
 	const index = model.current();
 	const top = model.cards[index];
 	const done = top === undefined ? "Every card is decided" : undefined;
@@ -251,24 +250,7 @@ function Actions(props: {
 	readonly writing: boolean;
 	readonly remaining?: number;
 }): JSXNode {
-	if (props.writing)
-		return (
-			<row key="actions" role="omp.actions" align="center" gap="sm">
-				<text role="omp.ask.note" text={NOTE_EDIT_HINT} />
-				<ActionButton
-					id="keep-note"
-					label="Keep"
-					title={`Keep  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
-					keys={cancelKbd()}
-				/>
-				<ActionButton
-					id="save-note"
-					label="Save"
-					title={`Save  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
-					keys={actionKbd("tui.input.submit", "enter")}
-				/>
-			</row>
-		);
+	if (props.writing) return <NoteActions keepId="keep-note" hint={noteEditHint()} />;
 
 	const finished = props.model.finished();
 	return (
@@ -298,8 +280,13 @@ function Actions(props: {
 /** The deck dialog; see the module docs. */
 export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 	const model = props.model;
-	const noteCard = computed(() => model.note()?.card);
-	const { remaining, restart } = idleCountdown(props.timeout, props.now ?? Date.now, () => model.timeout());
+	const noteTarget = computed(() => model.note()?.target);
+	const { remaining, restart } = idleCountdown(
+		props.timeout,
+		props.now ?? Date.now,
+		() => model.timeout(),
+		model.note,
+	);
 	const pictureRows = (): number => pictureRowLimit(props.terminalRows?.() ?? 40);
 	const look = (): SwipeDeckLook => ({
 		look: "omp.swipe-deck",
@@ -357,9 +344,9 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 						Deck({ model, media, pictureRows: rows }),
 					];
 				}}
-				{NoteArea(model, noteCard, restart)}
+				<NoteArea model={model} target={noteTarget} />
 				{() => <text key="pips" role="omp.swipe.pips" spans={pipSpans(model)} />}
-				{() => Buttons(model, noteCard() !== undefined)}
+				{() => <Buttons model={model} writing={noteTarget() !== undefined} />}
 			</col>
 			{() => {
 				const notice = props.skipNotice?.();
@@ -372,7 +359,7 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 					/>
 				) : null;
 			}}
-			{() => Actions({ model, writing: noteCard() !== undefined, remaining: remaining() })}
+			{() => Actions({ model, writing: noteTarget() !== undefined, remaining: remaining() })}
 		</col>
 	);
 }

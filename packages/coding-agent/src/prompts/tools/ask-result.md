@@ -3,6 +3,6 @@
 {% if notes %}
 {% if cardDeck %}Card notes:{% else %}Option notes:{% endif %}
 {% for note in notes %}
-- {{ note.question }}: {{ note.option }} [{{ note.name }}{% if note.value is defined %}={{ note.value | tojson }}{% endif %}] — {{ note.text }}
+- {{ note.question }}: {{ note.option }} [{{ note.name }}{% if cardDeck %}{% if note.value %}={{ note.value }}{% endif %}{% else %}={{ note.value | tojson }}{% endif %}] — {{ note.text }}
 {% endfor %}
 {% endif %}

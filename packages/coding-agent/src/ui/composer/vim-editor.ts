@@ -287,6 +287,7 @@ export class VimEditor {
 	 * Hosts call it when Vim turns on and for every new prompt.
 	 */
 	begin(): void {
+		this.#keySerial++; // A delayed clipboard insertion belongs to the prompt that requested it.
 		const vim = this.#vim;
 		const history = this.#host.history;
 		this.#session = null;

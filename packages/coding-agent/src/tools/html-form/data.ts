@@ -43,10 +43,10 @@ export interface OptionNote {
 	/** The option's shown label; for a card, the side it went to, else `Skipped` or `Undecided`. */
 	option: string;
 	/**
-	 * The answer's submitted value, as it appears in the form data: the option's value, a card's `true`/`false`;
-	 * absent for a card the data omits (skipped or undecided).
+	 * The option's submitted value. For a card, `"true"` or `"false"` for its verdict, or an empty
+	 * string if skipped or undecided. The actual form data keeps boolean verdicts.
 	 */
-	value?: string | boolean;
+	value: string;
 	/**
 	 * In a form-dialog result, `[Image #N, WxH]` markers are numbered 1..K in order of appearance within this
 	 * note; `images[N-1]` is marker N's image.

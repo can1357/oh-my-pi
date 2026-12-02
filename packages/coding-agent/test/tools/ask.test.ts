@@ -144,8 +144,8 @@ describe("AskTool form dialog", () => {
 		</booldeck></form>`;
 		const data = { cache: false };
 		const notes = [
-			{ name: "cache", question: "Use a cache?", option: "No", value: false, text: "Only for reads." },
-			{ name: "queue", question: "Use a queue?", option: "Skipped", text: "Revisit later." },
+			{ name: "cache", question: "Use a cache?", option: "No", value: "false", text: "Only for reads." },
+			{ name: "queue", question: "Use a queue?", option: "Skipped", value: "", text: "Revisit later." },
 		];
 		const result = await ask({ formDialog: async () => ({ data, notes }) }, html);
 		expect(text(result)).toContain(

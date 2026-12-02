@@ -26,6 +26,7 @@ import type { ChoiceField, FormBlock, FormField, FormSpan } from "../../../tools
 import { spansText } from "../../../tools/html-form/parse";
 import { type FormPart, isFoldCaption } from "../../forms/html-form/layout";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
+import { noteEditHint } from "../../forms/html-form/note-controls";
 import { rasterLabel } from "../../transcript/figures/svg";
 import { type Active, CANCEL_ENTRY, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
 import type { LineState } from "../../overlays/settings/line-edit";
@@ -53,10 +54,10 @@ const HEIGHT_RATIO = 0.7;
 const CHROME_ROWS = 2;
 
 /** The open note's key hints; a note on an unchosen option is kept but not submitted. */
-export function noteEditHint(model: HtmlFormModel): string {
-	const note = model.note();
-	const chosen = note !== undefined && model.answer(note.field).checked.has(note.option);
-	return `enter save · blank removes · esc keep${chosen ? "" : " · sent only if chosen"}`;
+export function optionNoteHint(model: HtmlFormModel): string {
+	const target = model.note()?.target;
+	const chosen = target !== undefined && model.answer(target.field).checked.has(target.option);
+	return noteEditHint(chosen ? "" : " · sent only if chosen");
 }
 
 /**
@@ -65,7 +66,7 @@ export function noteEditHint(model: HtmlFormModel): string {
  * dropdown's keys while one is open.
  */
 export function htmlFormKeyHints(model: HtmlFormModel): string {
-	if (model.note()) return noteEditHint(model);
+	if (model.note()) return optionNoteHint(model);
 	const hide = actionKey("app.ask.hide");
 	const cancel = actionKey("tui.select.cancel");
 	const active = model.active();
@@ -242,7 +243,8 @@ export function appendWrappedEditorRows(
 	const gutter = spaces(indent);
 	const rows = textareaRows(layouts, text, editorWrapWidth(width, indent));
 	const caretRow = rowOf(rows, cursor);
-	const caret = { line: lines.length + caretRow, col: indent + caretColumn(text, rows[caretRow]!, cursor) };
+	const col = indent + caretColumn(text, rows[caretRow]!, cursor);
+	const caret = { line: lines.length + caretRow, col: Math.min(col, width - 1) };
 	for (let i = 0; i < rows.length; i++) {
 		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, i === caretRow && draw ? cursor : undefined));
 	}
@@ -482,7 +484,7 @@ function optionRows(
 		if (selected) column.focusEnd = caretEnd ?? lines.length;
 		if (view.note && view.note.field === index && view.note.option === row) {
 			const label = flattenLine(spansText(field.options[row]!.label));
-			lines.push(clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width));
+			lines.push(clip(`    ${theme.fg("muted", `Note for ${label} · ${optionNoteHint(model)}`)}`, width));
 			const note = appendWrappedEditorRows(lines, theme, view.note, width, layouts, view.drawCaret);
 			column.focusEnd = note.end;
 			column.caret = note.caret;
@@ -578,7 +580,7 @@ function openFieldLines(
 		column.focusEnd = lines.length;
 		if (view.note && view.note.field === index) {
 			const label = flattenLine(spansText(field.options[view.note.option]!.label));
-			const rows = [clip(`    ${theme.fg("muted", `Note for ${label} · ${noteEditHint(model)}`)}`, width)];
+			const rows = [clip(`    ${theme.fg("muted", `Note for ${label} · ${optionNoteHint(model)}`)}`, width)];
 			const note = appendWrappedEditorRows(rows, theme, view.note, width, layouts, view.drawCaret);
 			column.focusEnd = lines.length + note.end;
 			column.caret = { line: lines.length + note.caret.line, col: note.caret.col };
@@ -745,7 +747,8 @@ function buildColumn(
 const NOTE_CONTROL = /[\r\t]/g;
 
 /** Prepare a caret-relative excerpt once per paint, without changing the draft or its offsets. */
-export function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
+export function noteDisplayLine({ text, cursor: offset }: LineState): NoteDisplayLine {
+	const cursor = Math.max(0, Math.min(offset, text.length));
 	if (text.length <= NOTE_LAYOUT_LIMIT)
 		return { text: text.replace(NOTE_CONTROL, " "), cursor, omittedBefore: false, omittedAfter: false };
 
@@ -767,13 +770,22 @@ export function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
 	return { text: sample.slice(from, to).replace(NOTE_CONTROL, " "), cursor: at - from, omittedBefore, omittedAfter };
 }
 
+/** Mark the sides of a note that are outside the terminal editor's display. */
+export function noteOmissionTitle(
+	head: string,
+	omitted: Pick<NoteDisplayLine, "omittedBefore" | "omittedAfter"> | undefined,
+): string {
+	const marks = `${omitted?.omittedBefore ? "‹" : ""}${omitted?.omittedAfter ? "›" : ""}`;
+	return marks ? `${marks} ${head}` : head;
+}
+
 function currentView(model: HtmlFormModel, drawCaret: boolean): View {
 	const note = model.note();
 	return {
 		active: model.active(),
 		row: model.row(),
 		dropdown: model.dropdown(),
-		note: note ? { field: note.field, option: note.option, ...noteDisplayLine(note.line) } : undefined,
+		note: note ? { ...note.target, ...noteDisplayLine(note.line) } : undefined,
 		focused: model.focused(),
 		drawCaret,
 	};
@@ -894,8 +906,7 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		}
 	}
 	content.push(...skip);
-	const omissions = `${view.note?.omittedBefore ? "‹" : ""}${view.note?.omittedAfter ? "›" : ""}`;
-	const head = title(look);
+	const head = noteOmissionTitle(title(look), view.note);
 	// The caret as the hardware cursor: past the top border, past `│ ` on its row, and left of a scroll bar. Only
 	// while the form holds the keys and the card the terminal's focus: an overlay holding them keeps its own cursor.
 	const caret = view.focused && cx.focused(node) ? column.caret : undefined;
@@ -905,7 +916,7 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 			? { row: 1 + caretAt, col: 2 + Math.min(caret.col, inner - 1 - Number(scrolls)) }
 			: undefined;
 	return {
-		rows: boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width),
+		rows: boxRows(theme, head, content, cx.width),
 		...(cursor ? { cursor } : {}),
 	};
 }

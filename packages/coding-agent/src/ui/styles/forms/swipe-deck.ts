@@ -17,12 +17,20 @@ import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { hexToRgb } from "@oh-my-pi/pi-utils/color";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
+import { noteEditHint } from "../../forms/html-form/note-controls";
 import { type Decision, deckNoteKeys, type SwipeDeckModel, type Verdict } from "../../forms/html-form/swipe-model";
 import { actionKey, formatKeyHint } from "../../keys/hints";
 import { defineAskCardLook } from "../panels/ask-dialog";
 import { boxRows, termOf } from "../panels/common";
 import { CardCanvas, type Face, type Pose, type Surface } from "./card-raster";
-import { appendWrappedEditorRows, blockLines, hiddenAskRow, noteDisplayLine, styled } from "./html-form";
+import {
+	appendWrappedEditorRows,
+	blockLines,
+	hiddenAskRow,
+	noteDisplayLine,
+	noteOmissionTitle,
+	styled,
+} from "./html-form";
 import {
 	type CardLayout,
 	cardFace,
@@ -76,11 +84,9 @@ const COLOR: Record<Verdict, string> = { yes: "success", no: "error", skip: "mut
 /** Glyph of each verdict, as its button shows it. */
 const GLYPH: Record<Verdict, string> = { yes: "♥", no: "✕", skip: "↑" };
 
-export const NOTE_EDIT_HINT = "Enter saves · blank removes · Esc discards changes";
-
 /** The keys deciding the top card (sending once every card is decided) and undoing the last verdict. */
 function deckKeys(model: SwipeDeckModel): string[] {
-	if (model.note()) return [NOTE_EDIT_HINT];
+	if (model.note() && !model.hidden()) return [noteEditHint()];
 	const top = model.cards[model.current()];
 	const keys = top
 		? [`${formatKeyHint("left")} ${top.no}`, `${formatKeyHint("right")} ${top.yes}`, `${formatKeyHint("up")} skip`]
@@ -96,7 +102,7 @@ function deckKeys(model: SwipeDeckModel): string[] {
  * card (or sending), undo, the composer and hiding.
  */
 export function swipeDeckKeyHints(model: SwipeDeckModel): string {
-	if (model.note() && !model.hidden()) return NOTE_EDIT_HINT;
+	if (model.note() && !model.hidden()) return noteEditHint();
 	const hide = actionKey("app.ask.hide");
 	const composer = `${actionKey("tui.select.cancel")} composer${hide ? ` · ${hide} hide` : ""}`;
 	return [...deckKeys(model), composer].join(" · ");
@@ -334,7 +340,7 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const terminalRows = look.terminalRows ?? 40;
 	const index = model.current();
-	const head = title(model, look.remaining);
+	let head = title(model, look.remaining);
 	if (model.hidden()) {
 		const left = model.cards.length - index;
 		const summary =
@@ -352,18 +358,24 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 	const focused = model.focused() && cx.focused(node);
 	let caret: { row: number; col: number } | undefined;
 	if (draft) {
+		const display = noteDisplayLine(draft.line);
 		const editor: string[] = [];
 		const { caret: position } = appendWrappedEditorRows(
 			editor,
 			theme,
-			noteDisplayLine(draft.line),
+			display,
 			inner,
 			new Map(),
 			focused && !look.terminalCursor,
 		);
 		const count = Math.min(3, limit);
 		const start = Math.max(0, position.line - count + 1);
-		noteRows.push(...editor.slice(start, start + count));
+		const end = start + count;
+		noteRows.push(...editor.slice(start, end));
+		head = noteOmissionTitle(head, {
+			omittedBefore: display.omittedBefore || start > 0,
+			omittedAfter: display.omittedAfter || end < editor.length,
+		});
 		if (focused) caret = { row: 1 + position.line - start, col: 2 + position.col };
 	} else if (saved !== undefined) {
 		noteRows.push(theme.fg("muted", truncate(`✎ ${flattenLine(saved)}`, inner, "…")));

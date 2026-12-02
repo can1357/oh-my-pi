@@ -13,7 +13,7 @@ import type { ChoiceField, FormBlock, FormField, FormSpan, FormSpanStyle } from 
 import { spansText } from "../../../tools/html-form/parse";
 import { keyLabel } from "../../setup/scenes/choice";
 import "../../styles/forms";
-import { type HtmlFormLook, noteEditHint } from "../../styles/forms/html-form";
+import { type HtmlFormLook, optionNoteHint } from "../../styles/forms/html-form";
 import { type FormGroup, type FormPart, isFoldCaption } from "./layout";
 import {
 	ACTION_ACT,
@@ -26,7 +26,8 @@ import {
 } from "./model";
 import { idleCountdown } from "./countdown";
 import { type MediaState, pictureRowLimit } from "./media";
-import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
+import { NoteActions, NoteField, vimInputProps } from "./note-controls";
+import { actionKeyId, confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { FoldSummaryNode } from "../../overlays/panels/ask-dialog";
 import { ActionButton } from "../../overlays/panels/common";
@@ -64,16 +65,7 @@ function mask(text: string): string {
 
 /** A text box's Vim state as Tern shows it: the mode badge and, in Visual modes, the selection's anchor. */
 function vimProps(model: HtmlFormModel, box: TextBox, cursor: number): { mode?: string; anchor?: number } {
-	const vim = model.vim(box);
-	if (!vim) return {};
-	const mode = vim.mode();
-	if (mode === "normal") return { mode: "NORMAL" };
-	const anchor = vim.anchorOffset();
-	const selection = vim.selection();
-	if (anchor === null || selection === null) return {};
-	// Tern selects from the anchor to the caret; Visual line mode reaches the far end of the anchor's line.
-	if (mode === "visual") return { mode: "VISUAL", anchor };
-	return { mode: "VISUAL", anchor: anchor <= cursor ? selection.from : selection.to };
+	return vimInputProps(model.vim(box), cursor);
 }
 
 /** A content block (`c<section>.<block>`, or `k<card>.<block>` of a card). */
@@ -275,25 +267,15 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 				{...vimProps(model, { kind: "other", field: index }, answer.other.cursor)}
 			/>,
 		);
-	const note = model.note();
-	if (note && note.field === index) {
+	const target = model.note()?.target;
+	if (target?.field === index) {
 		out.push(
 			<text
 				role="omp.ask.note"
 				wrap="word"
-				text={`Note for ${flattenLine(spansText(field.options[note.option]!.label))}`}
+				text={`Note for ${flattenLine(spansText(field.options[target.option]!.label))}`}
 			/>,
-			<col role="omp.field">
-				<editor
-					key="input"
-					sendable={false}
-					maxLines={dropdown ? 3 : 1}
-					text={note.line.text}
-					cursor={note.line.cursor}
-					onEdit={edit => model.edit({ kind: "note" }, edit)}
-					{...vimProps(model, { kind: "note" }, note.line.cursor)}
-				/>
-			</col>,
+			<NoteField editor={model.noteEditor} target={target} nodeKey="input" maxLines={dropdown ? 3 : 1} />,
 		);
 	}
 	return out;
@@ -426,24 +408,7 @@ function Group(
 
 function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: number }): JSXNode {
 	const model = props.model;
-	if (model.note())
-		return (
-			<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
-				<text role="omp.ask.note" text={noteEditHint(model)} />
-				<ActionButton
-					id="cancel"
-					label="Keep"
-					title={`Keep  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
-					keys={cancelKbd()}
-				/>
-				<ActionButton
-					id="save-note"
-					label="Save"
-					title={`Save  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
-					keys={actionKbd("tui.input.submit", "enter")}
-				/>
-			</row>
-		);
+	if (model.note()) return <NoteActions keepId="cancel" hint={optionNoteHint(model)} />;
 	const active = model.active();
 	const field = typeof active === "number" ? model.field(active) : undefined;
 	const noteKeys =
@@ -517,8 +482,12 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 		last = group;
 		reveal.set(untrack(reveal) + 1);
 	});
-	// The countdown restarts on every key; when it runs out the draft is sent as it is.
-	const { remaining, restart } = idleCountdown(props.timeout, props.now ?? Date.now, () => model.timeout());
+	const { remaining, restart } = idleCountdown(
+		props.timeout,
+		props.now ?? Date.now,
+		() => model.timeout(),
+		model.note,
+	);
 	const look = (): HtmlFormLook => ({
 		look: "omp.html-form",
 		model,
@@ -541,6 +510,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 				return model.key(key);
 			}}
 			onPaste={paste => {
+				restart();
 				model.paste(paste.text);
 				return true;
 			}}
