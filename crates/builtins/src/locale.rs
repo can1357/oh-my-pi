@@ -58,6 +58,41 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
+/// Whether the shell's `LC_CTYPE` loads with Turkish case rules, whose
+/// upper case of `i` is `İ`, so the dotless `ı` is a case of `I` alone. The
+/// loaded locale is asked, through `newlocale` and `towupper_l`, since a name
+/// does not tell: in glibc, `crh_UA` and `ku_TR` have these rules and `az_IR`
+/// has not. No locale from the shell, or one the system cannot load, is the C
+/// locale, which has not.
+#[cfg(unix)]
+pub(crate) fn ctype_is_turkic(host: &Host) -> bool {
+	unsafe extern "C" {
+		// The libc crate binds neither `towupper_l` nor its `wint_t`, a 32-bit
+		// integer on these systems.
+		fn towupper_l(wc: u32, locale: libc::locale_t) -> u32;
+	}
+	let Some(name) = shell_locale(host, "LC_CTYPE").and_then(|name| std::ffi::CString::new(name).ok()) else {
+		return false;
+	};
+	// SAFETY: `name` is a valid NUL-terminated string; a non-null result is
+	// a fresh locale object owned here, read once and freed.
+	unsafe {
+		let handle = libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut());
+		if handle.is_null() {
+			return false;
+		}
+		let turkic = towupper_l(u32::from('i'), handle) == u32::from('İ');
+		libc::freelocale(handle);
+		turkic
+	}
+}
+
+/// Windows has no system locale to load, so no Turkish case rules.
+#[cfg(not(unix))]
+pub(crate) fn ctype_is_turkic(_host: &Host) -> bool {
+	false
+}
+
 /// Whether the shell's locale is a UTF-8 one as GNU grep reads it. GNU sets
 /// its locale once with `setlocale(LC_ALL, "")`, which changes nothing when
 /// any category the environment names fails to load: the process then stays
