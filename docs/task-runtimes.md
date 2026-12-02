@@ -293,10 +293,10 @@ states map onto the same handle contract with `workspaceIsolation: "none"`,
 
 ## Reference implementation
 
-The ACP/`agy` reference adaptor is a separate repository (publication
-pending), built strictly against this contract (transport mapping only; no new
-capabilities). It is **not** part of this core PR and must not be assumed
-present. That implementation is blocked on this API landing.
+The ACP/`agy` reference adaptor lives in a separate repository; its link is
+provided in the PR description, never in core code or docs. It is built
+strictly against this contract (transport mapping only; no new capabilities).
+It is **not** part of this core PR and must not be assumed present.
 
 ## Dependency sequencing
 
