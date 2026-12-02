@@ -545,7 +545,10 @@ function responsesCacheWriteTokens(
 	ttlDetails: ResponsesCacheWriteTtlDetails | null | undefined,
 ): number | undefined {
 	if (typeof cacheWriteTokens === "number") return cacheWriteTokens;
-	const total = (ttlDetails?.ttl_30m_tokens ?? 0) + (ttlDetails?.ttl_12h_tokens ?? 0);
+	// The Responses payload is unvalidated JSON: a non-number bucket counts as absent.
+	const ttl30m = ttlDetails?.ttl_30m_tokens;
+	const ttl12h = ttlDetails?.ttl_12h_tokens;
+	const total = (typeof ttl30m === "number" ? ttl30m : 0) + (typeof ttl12h === "number" ? ttl12h : 0);
 	return total > 0 ? total : undefined;
 }
 
