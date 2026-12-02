@@ -457,6 +457,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
+			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
+			cacheWarming: "streaming",
 			toolNames: init.tools,
 			// The persisted enabled set includes tool commands: keep them as commands,
 			// or they come back as top-level tools and change the replayed tool list.
