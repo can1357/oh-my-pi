@@ -1471,6 +1471,11 @@ function convertMessages(
 				// Bedrock rejects messages with empty content arrays
 				if (m.content.length === 0) continue;
 				const contentBlocks: AssistantContent[] = [];
+				// A turn can carry both a readable summary and an encrypted reasoning
+				// block for the same reasoning (Ergo does). Replay the native encrypted
+				// form instead of also sending the summary: an unsigned summary is
+				// demoted to text, and sending both suppresses the model's answer.
+				const replayRedacted = m.content.some(block => block.type === "redactedThinking" && block.data.length > 0);
 				for (const c of m.content) {
 					switch (c.type) {
 						case "text":
@@ -1491,6 +1496,9 @@ function convertMessages(
 							contentBlocks.push({ reasoningContent: { redactedContent: c.data } });
 							break;
 						case "thinking":
+							// The encrypted sibling is the canonical replay form; do not also
+							// send an unsigned summary as plain text.
+							if (replayRedacted && !c.thinkingSignature) continue;
 							// Hidden thinking has empty display text but a load-bearing signature.
 							if (c.thinking.trim().length === 0 && !c.thinkingSignature) continue;
 							// A captured signature is authoritative even when the model id is an opaque ARN:
