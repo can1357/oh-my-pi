@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- Read-only bash commands that only quote rm text, such as `grep 'rm -rf /' docs`, are no longer refused as critical deletes ([#20426](https://github.com/can1357/oh-my-pi/pull/20426) by [@JamieJ5926](https://github.com/JamieJ5926)); quoted root deletes such as `rm -rf "/"` are refused now; `--` ends option parsing in critical rm detection, so `nice rm -- '--no-preserve-root'` is not refused
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
 - A hashline edit rejected for a stale tag now shows the anchored lines where they sit in the current file, naming moved lines (`20→25`) and lines another writer changed or removed along with the nearest current rows. Under the new tag, an edit at an old number that now holds a different line is refused instead of overwriting it, while an edit at a moved line's new number, or at a line rewritten in place, is accepted ([#17874](https://github.com/can1357/oh-my-pi/issues/17874))
@@ -197,7 +198,6 @@
 - `--offline` reads X URLs with the active provider ([#21058](https://github.com/can1357/oh-my-pi/pull/21058) by [@Dangerboi](https://github.com/Dangerboi))
 - `/rewind` opens on the cancelled prompt ([#20867](https://github.com/can1357/oh-my-pi/issues/20867))
 - LSP reports server exits instead of timing out, `lsp reload` restarts TypeScript analysis, and references work across symlinked checkouts ([#19238](https://github.com/can1357/oh-my-pi/issues/19238), [#20459](https://github.com/can1357/oh-my-pi/pull/20459) by [@J4ck1e2000](https://github.com/J4ck1e2000), [#20402](https://github.com/can1357/oh-my-pi/pull/20402) by [@alphastorm](https://github.com/alphastorm))
-- Read-only bash commands that only quote rm text, such as `grep 'rm -rf /' docs`, are no longer refused as critical deletes ([#20426](https://github.com/can1357/oh-my-pi/pull/20426) by [@JamieJ5926](https://github.com/JamieJ5926)); quoted root deletes such as `rm -rf "/"` are refused now; `--` ends option parsing in critical rm detection, so `nice rm -- '--no-preserve-root'` is not refused
 - Isolated task merge-back no longer fails on a root runtime lock ([#12328](https://github.com/can1357/oh-my-pi/issues/12328), [#20414](https://github.com/can1357/oh-my-pi/pull/20414) by [@JamieJ5926](https://github.com/JamieJ5926))
 - RPC stdin rejects commands over 64 MiB and commands that are not valid UTF-8 ([#20410](https://github.com/can1357/oh-my-pi/pull/20410) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Switching away from an OpenAI model after a remote compaction no longer fails on long sessions ([#20099](https://github.com/can1357/oh-my-pi/issues/20099), [#20342](https://github.com/can1357/oh-my-pi/pull/20342) by [@lemonleks](https://github.com/lemonleks))
