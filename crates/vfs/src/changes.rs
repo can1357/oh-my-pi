@@ -200,7 +200,15 @@ impl ChangeScope {
 
 impl Drop for ChangeScope {
 	fn drop(&mut self) {
-		let Touched { paths, seen, .. } = std::mem::take(self.touched.get_mut());
+		self.flush();
+	}
+}
+
+impl ChangeScope {
+	/// Reports every path touched so far that changed, and forgets them; the
+	/// lock is released before any disk I/O so concurrent touches never stall.
+	pub(crate) fn flush(&self) {
+		let Touched { paths, seen, .. } = std::mem::take(&mut *self.touched.lock());
 		for (path, before) in paths {
 			match (before, State::of(&path, MAX_FILE_BYTES)) {
 				(State::Opaque | State::Directory, _) | (_, State::Opaque) => {},
@@ -231,6 +239,29 @@ pub struct ChangeGuard {
 	_scope: Arc<ChangeScope>,
 }
 
+/// A live handle to a [`ChangeScope`] for external tracers (such as Linux
+/// `seccomp_unotify`) that record paths before a child process writes them
+/// and flush the scope when the child exits.
+#[derive(Clone)]
+pub struct ChangeCollector {
+	scope: Arc<ChangeScope>,
+}
+
+impl ChangeCollector {
+	/// Records what host `path` holds before it changes (or every regular
+	/// file below it if `path` is a directory), gated by the sink.
+	pub fn touch(&self, path: &Path) {
+		self.scope.touch(path);
+	}
+
+	/// Compares every path touched so far against disk, reports the ones
+	/// that changed to the sink, and clears the touched set so later
+	/// touches start fresh (and dropping this collector does not duplicate).
+	pub fn flush(&self) {
+		self.scope.flush();
+	}
+}
+
 /// Change reporting of a facade view: the installed sink, and the scope that
 /// remembers what the view is about to change.
 #[derive(Clone, Default)]
@@ -249,6 +280,19 @@ impl fmt::Debug for Changes {
 }
 
 impl Changes {
+	/// Whether a sink is installed.
+	pub(crate) fn has_sink(&self) -> bool {
+		self.sink.is_some()
+	}
+
+	/// A collector over a fresh scope; nothing without a sink.
+	pub(crate) fn collector(&self) -> Option<ChangeCollector> {
+		self
+			.sink
+			.as_ref()
+			.map(|sink| ChangeCollector { scope: Arc::new(ChangeScope::new(Arc::clone(sink))) })
+	}
+
 	/// Reports to `sink`, with no scope begun.
 	pub(crate) fn to(sink: Arc<dyn ChangeSink>) -> Self {
 		Self { sink: Some(sink), scope: None }

@@ -6,11 +6,16 @@
  * to the schema and checked against it, the one authority on what the server
  * accepts. Answers that break it reopen the form as the user left it, with the
  * problem stated in it. Choice fields are selects, so the user picks among the
- * server's values and never types an answer the schema does not allow.
+ * server's values and never types an answer the schema does not allow. A choice
+ * wears the label the schema gives it — a `oneOf` entry's title, or the
+ * `enumNames` entry at its index in the spec's legacy enums — and the server's
+ * `message` is drawn as the Markdown it was written as.
  */
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { fromJsonSchema, type } from "@oh-my-pi/omptype";
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import { Lexer, type Token } from "@oh-my-pi/pi-utils/marked";
+import { decodeEntities } from "@oh-my-pi/pi-tui/text/markdown/inline";
 import type {
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
@@ -118,7 +123,7 @@ function elicitationFormHtml(
 	problem: string | undefined,
 ): string {
 	const { properties, required = [] } = request.requestedSchema;
-	const parts = ["<form>", `<p><strong>${esc(serverName)}</strong> asks:</p>`, paragraph(request.message)];
+	const parts = ["<form>", `<p><strong>${esc(serverName)}</strong> asks:</p>`, markdownParagraph(request.message)];
 	if (problem) parts.push(`<p><strong>Please fix:</strong> ${esc(problem)}</p>`);
 	for (const name of Object.keys(properties)) {
 		// Once the user submitted, a field missing from the draft was left empty (hosts may omit empty fields):
@@ -218,7 +223,7 @@ function controlHtml(
 		}
 		case "array": {
 			const chosen = shown === undefined ? (schema.default ?? []) : Array.isArray(shown) ? shown : [String(shown)];
-			const opts = choices(schema.items.anyOf, schema.items.enum).map(option =>
+			const opts = choices(schema.items.anyOf, schema.items.enum, schema.items.enumNames).map(option =>
 				optionHtml(option, chosen.includes(option.value)),
 			);
 			// HTML `required` demands a pick; a required list may still allow an empty one.
@@ -236,7 +241,7 @@ function controlHtml(
 		}
 		case "string": {
 			const value = shown === undefined ? schema.default : String(shown);
-			const options = choices(schema.oneOf, schema.enum);
+			const options = choices(schema.oneOf, schema.enum, schema.enumNames);
 			if (options.length > 0) return selectHtml(nameAttr, requiredAttr, options, value, !required);
 			const attrs = [nameAttr, ...TEXT_FORMAT_ATTRS[schema.format ?? "text"]];
 			if (schema.minLength !== undefined) attrs.push(`minlength="${schema.minLength}"`);
@@ -261,10 +266,23 @@ interface Choice {
 	label: string;
 }
 
-/** Choices from titled `oneOf`/`anyOf` entries, else from untitled `enum` values. */
-function choices(titled: { const: string; title?: string }[] | undefined, values: string[] | undefined): Choice[] {
+/**
+ * Choices from titled `oneOf`/`anyOf` entries, else from `enum` values, each
+ * shown as the `enumNames` entry at its index when the server pairs one with it.
+ *
+ * `enumNames` is the spec's legacy titled enum (SEP-1330 keeps it working
+ * through the migration), and Google's Workspace servers still send the pair:
+ * `ALLOW_ONCE` should read "Allow once". Names that do not line up with the
+ * values are not labels, so the value shows instead.
+ */
+function choices(
+	titled: { const: string; title?: string }[] | undefined,
+	values: string[] | undefined,
+	names: string[] | undefined,
+): Choice[] {
 	if (titled) return titled.map(entry => ({ value: entry.const, label: entry.title ?? entry.const }));
-	return (values ?? []).map(value => ({ value, label: value }));
+	const labels = names?.length === values?.length ? names : undefined;
+	return (values ?? []).map((value, index) => ({ value, label: labels?.[index] || value }));
 }
 
 /**
@@ -293,6 +311,71 @@ function optionHtml(option: Choice, selected: boolean): string {
 /** Text as a paragraph, its line breaks kept. */
 function paragraph(text: string): string {
 	return `<p>${esc(text).replaceAll("\n", "<br>")}</p>`;
+}
+
+/**
+ * Markdown as a paragraph: the server's `message`, drawn as the emphasis and
+ * code spans the form dialect has rather than the symbols it was written with.
+ *
+ * Google's Workspace servers write the elicitation `message` as Markdown and
+ * ask clients to "render `message` directly with a safe Markdown renderer
+ * rather than displaying raw Markdown symbols"
+ * (developers.google.com/workspace/guides/mcp-elicitation, recommendation 2).
+ *
+ * Markdown beyond a paragraph's inline spans — lists, quotes, headings — is
+ * not drawn: a form's prose is a run of lines.
+ */
+function markdownParagraph(markdown: string): string {
+	return `<p>${inlineMarkdown(markdown).replaceAll("\n", "<br>")}</p>`;
+}
+
+/** A container token's children as markup; leaf tokens (`br`, `text`, …) simply have none. */
+function childrenMarkupOf(token: Token): string {
+	return ("tokens" in token ? (token.tokens ?? []) : []).map(formMarkupOf).join("");
+}
+
+/** One inline token of the shared engine's output as the markup the form dialect draws it with. */
+function formMarkupOf(token: Token): string {
+	switch (token.type) {
+		case "strong":
+			return `<strong>${childrenMarkupOf(token)}</strong>`;
+		case "em":
+			return `<em>${childrenMarkupOf(token)}</em>`;
+		case "codespan":
+			return `<code>${esc(decodeEntities(token.text))}</code>`;
+		case "del":
+			// The dialect has no strike style, so the struck text is all that can be drawn.
+			return childrenMarkupOf(token);
+		case "link": {
+			// The dialect has no anchor style, so a target survives as text — unless the
+			// label already is the target, as in a GFM autolink: `bob@corp.com` links to
+			// `mailto:bob@corp.com`, and spelling that out reads like a second address.
+			const label = childrenMarkupOf(token);
+			const bare = token.text === token.href || token.href === `mailto:${token.text}`;
+			return bare ? label : `${label} (${esc(token.href)})`;
+		}
+		case "br":
+			return "\n";
+		case "escape":
+		case "text":
+			// Character references arrive encoded, as they do in the transcript's tokens.
+			return esc(decodeEntities(token.text));
+		default:
+			// `html`, `image` and anything else: literal source text, escaped.
+			return esc(token.raw);
+	}
+}
+
+/**
+ * Inline Markdown as the markup the form dialect draws: the shared
+ * `@oh-my-pi/pi-utils/marked` engine the transcript renders through, so
+ * emphasis, code spans, escapes and entities read the same in a form as in the
+ * conversation. Only the omp-dialect extensions a form cannot draw (math,
+ * box-ruled breaks, bounded autolinks, strict strike) are left out, and no
+ * server HTML is passed through.
+ */
+function inlineMarkdown(text: string): string {
+	return Lexer.lexInline(text).map(formMarkupOf).join("");
 }
 
 function esc(text: string): string {

@@ -45,6 +45,7 @@ import {
 	parseMCPNamespaceCall,
 } from "../../mcp/eval-namespaces";
 import type { JsStatusEvent } from "./shared/types";
+import type { FileChange } from "../../tools/file-changes";
 
 const NO_REPLY_SINK =
 	"out:// replies do not reach the user from here; write to out:// from a foreground eval cell or reply in your final message.";
@@ -64,6 +65,10 @@ export interface ToolBridgeOptions {
 	 * would draw them, so such calls fail instead of reporting a reply nobody sees.
 	 */
 	onReply?: (text: string) => void;
+	/** Each file the `sh()` and `write()` helpers change, for the eval card (`details.changes`). */
+	onFileChange?: (change: FileChange) => void;
+	/** Journal the cell's deferred file changes so far ({@link EvalPreludeContext.syncFileChanges}). */
+	syncFileChanges?: () => Promise<void>;
 }
 
 type ToolValue =
@@ -228,6 +233,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 					signal: options.signal,
 					cellTimeoutMs: options.cellTimeoutMs,
 					context: options.session.getToolContext?.(),
+					syncFileChanges: options.syncFileChanges,
 				}),
 			);
 			return bridgeValueFromToolResult(
