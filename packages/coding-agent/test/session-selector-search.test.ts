@@ -131,6 +131,16 @@ describe("session picker search", () => {
 		expect(narrow).not.toContain("claude-sonnet-4-5-20261015-extended-1955-very-long-name");
 	});
 
+	it("keeps a readable title beside the model on a narrow row", () => {
+		const harness = makeHarness([
+			makeSession("a", { firstMessage: "fix the session parser", model: "anthropic/claude-sonnet-4-5" }),
+		]);
+
+		// A regression lets the model take the title's columns, cutting it to a few characters.
+		expect(harness.selector.text(50)).toContain("fix the session parser");
+		expect(harness.selector.text(40)).toContain("fix the session parser");
+	});
+
 	it("follows the latest query when it changes mid-typing", () => {
 		const sessions = makeCorpus();
 		const harness = makeHarness(sessions);
