@@ -203,12 +203,13 @@ export interface TaskRuntimeAgentDeliveryResult {
 export interface TaskRuntimeAgentSendRequest {
 	readonly agentId: string;
 	readonly message: string;
-	/** `aside`/`followUp` queue delivery; `steer` may cancel and re-prompt. Default `aside`. */
-	readonly mode?: "steer" | "aside" | "followUp";
 }
 
 export interface TaskRuntimeAgentWaitRequest {
-	/** Defaults to the calling external agent. Only agents in the granted task tree are accepted. */
+	/**
+	 * The calling external agent. Naming any other agent is rejected: a wait
+	 * reads only the caller's own mailbox, never a sibling's or parent's.
+	 */
 	readonly agentId?: string;
 	/** Only accept messages from this agent id. */
 	readonly from?: string;
@@ -223,7 +224,6 @@ export interface TaskRuntimeAgentWaitResult {
 
 export interface TaskRuntimeAgentCancelRequest {
 	readonly agentId: string;
-	readonly reason?: string;
 }
 
 export interface TaskRuntimeAgentCancelResult {
@@ -269,6 +269,7 @@ export interface TaskRuntimeHost {
 	/** Per-spawn artifacts directory, when the caller retains artifacts. */
 	readonly artifactsDir?: string;
 	readonly parentAgentId?: string;
+	/** Absolute task depth of this external agent (its OMP spawner's depth + 1). */
 	readonly taskDepth: number;
 	readonly runtimeId: string;
 	readonly profileId?: string;
@@ -282,7 +283,7 @@ export interface TaskRuntimeHost {
 	readonly agents: TaskRuntimeAgentControl;
 }
 
-/** One turn's prompt. The prompt is exactly the caller's text (batch context is plain text, not a system prompt). */
+/** One turn's prompt: the core-generated task prompt (batch context is plain text, not a system prompt). */
 export interface TaskRuntimeTurnInput {
 	readonly prompt: string;
 	readonly turn: "initial" | "follow-up";
@@ -386,7 +387,11 @@ export interface TaskRuntimeSpawnRequest {
 	readonly profileId?: string;
 	readonly options: Readonly<Record<string, unknown>>;
 	readonly runtimeModel?: string;
-	/** Exact caller prompt. Never an OMP system prompt, skills, rules, history, or tool schema. */
+	/**
+	 * Core-generated task prompt (the caller's assignment plus batch context as
+	 * plain text), forwarded verbatim. Never an OMP system prompt, skills,
+	 * rules, history, context files, or tool schema.
+	 */
 	readonly prompt: string;
 	readonly signal: AbortSignal;
 	readonly host: TaskRuntimeHost;

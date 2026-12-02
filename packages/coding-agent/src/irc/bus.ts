@@ -29,6 +29,13 @@ export interface IrcWaitFilter {
 	/** Only messages from this agent. */
 	from?: string;
 	/**
+	 * Only accept messages from these agents. The external agent-control
+	 * plane passes the caller's live task-tree scope so a wait can never
+	 * consume mail from an agent outside its grant (including when `from`
+	 * is omitted).
+	 */
+	senders?: readonly string[];
+	/**
 	 * Skip broadcast legs and progress notes, which ask the waiter nothing: they
 	 * reach it through ordinary delivery, a non-interrupting aside when it is busy.
 	 */
@@ -44,6 +51,7 @@ export interface IrcWaitFilter {
 /** Whether a bus wait under `filter` consumes `msg`. */
 function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage): boolean {
 	if (filter.from !== undefined && msg.from !== filter.from) return false;
+	if (filter.senders !== undefined && !filter.senders.includes(msg.from)) return false;
 	if (!filter.directOnly || (!msg.broadcast && !msg.progress)) return true;
 	return !msg.progress && (filter.repliesFrom?.includes(msg.from) ?? false);
 }

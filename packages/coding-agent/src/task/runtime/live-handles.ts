@@ -37,3 +37,8 @@ export function registerLiveExternalAgent(entry: LiveExternalAgent): () => void 
 export function getLiveExternalAgent(agentId: string): LiveExternalAgent | undefined {
 	return live.get(agentId);
 }
+
+/** Test-only: drop every registered handle without running its dispose. */
+export function resetLiveExternalAgentsForTests(): void {
+	live.clear();
+}

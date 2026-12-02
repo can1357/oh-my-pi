@@ -47,6 +47,49 @@ export interface ExternalRuntimeRunOptions {
 	readonly artifactsDir: string;
 	readonly maxRuntimeMs: number;
 	readonly agentControl: TaskRuntimeAgentControl;
+	/**
+	 * Lifetime controller shared with the agent-control plane. The driver
+	 * aborts it on parent cancel and `task.maxRuntimeMs`; callers that build
+	 * the control plane pass the same instance so control admission and
+	 * in-flight waits close with the runtime.
+	 */
+	readonly lifetime?: AbortController;
+	/** Cooperative cancel grace before the driver settles a stalled runtime; tests shorten it. */
+	readonly cancelGraceMs?: number;
+}
+
+const ABORTED = Symbol("aborted");
+
+/** Bun may type a timer as a number; the Node Timeout's `unref` keeps a pending TTL off the event loop. */
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+	const handle = timer as unknown as { unref?: () => void };
+	handle.unref?.();
+}
+
+/**
+ * Resolve with {@link ABORTED} once `signal` aborts, after `graceMs` so a
+ * cooperative cancel can still win the race with its own settlement.
+ */
+function abortRace(signal: AbortSignal, graceMs: number): { promise: Promise<typeof ABORTED>; dispose: () => void } {
+	const { promise, resolve } = Promise.withResolvers<typeof ABORTED>();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const onAbort = () => {
+		if (graceMs <= 0) {
+			resolve(ABORTED);
+			return;
+		}
+		timer = setTimeout(() => resolve(ABORTED), graceMs);
+		unrefTimer(timer);
+	};
+	if (signal.aborted) onAbort();
+	else signal.addEventListener("abort", onAbort, { once: true });
+	return {
+		promise,
+		dispose: () => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", onAbort);
+		},
+	};
 }
 
 function toUsage(report: TaskRuntimeUsageReport | undefined): Usage | undefined {
@@ -196,7 +239,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const prompt = externalPrompt(request);
 	const assignment = request.assignment.trim();
 	const caps = policy.runtimeCapabilities;
-	const controller = new AbortController();
+	const controller = options.lifetime ?? new AbortController();
 	let abortReason: string | undefined;
 	const abort = (reason: string) => {
 		abortReason ??= reason;
@@ -216,37 +259,71 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			: undefined;
 
 	const parentAgentId = request.session.getAgentId?.() ?? MAIN_AGENT_ID;
-	const taskDepth = request.session.taskDepth ?? 0;
+	// This external agent is a child of the spawning OMP session: its absolute
+	// depth is that session's depth + 1, not the session's own depth.
+	const taskDepth = (request.session.taskDepth ?? 0) + 1;
+	const cancelGraceMs = options.cancelGraceMs ?? EXTERNAL_CANCEL_GRACE_MS;
 
 	const keepAlive = request.keepAlive !== false;
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
+	let turnSettled = false;
 	let releaseLive: (() => void) | undefined;
 	let disposed = false;
 	let handle: TaskRuntimeHandle | undefined;
 	let ref: AgentRef | undefined;
+	const clearIdleTimer = (): void => {
+		if (idleTimer === undefined) return;
+		clearTimeout(idleTimer);
+		idleTimer = undefined;
+	};
+	/** Arm the idle TTL only from a genuine idle edge, never from a busy follow-up. */
+	const scheduleIdleTtl = (): void => {
+		clearIdleTimer();
+		if (!keepAlive || !turnSettled || disposed || !ref) return;
+		const idleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(request.session.settings)) || 0);
+		if (idleTtlMs <= 0) return;
+		idleTimer = setTimeout(() => void disposeExternal("Idle TTL elapsed"), idleTtlMs);
+		unrefTimer(idleTimer);
+	};
+	/** A follow-up accepted or a runtime `running` edge suspends the idle reaper. */
+	const markBusy = (): void => {
+		clearIdleTimer();
+		if (ref && !disposed) AgentRegistry.global().setStatus(id, "running", ref);
+	};
+	/** A runtime that reports failure/disposal after a follow-up leaves nothing to keep alive. */
+	const retireIfTerminal = (): void => {
+		if (!turnSettled) return;
+		const status = handle?.status;
+		if (status === "failed" || status === "cancelled" || status === "disposed") {
+			void disposeExternal(`Runtime handle ${status}`);
+		}
+	};
+	/** Cancel then dispose one handle; each step is independently best-effort. */
+	const retireHandle = async (target: TaskRuntimeHandle, reason: string | undefined): Promise<void> => {
+		try {
+			await target.cancel(reason);
+		} catch (error) {
+			logger.debug("External runtime cancel failed", {
+				agentId: id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		try {
+			await target.dispose();
+		} catch (error) {
+			logger.debug("External runtime dispose failed", {
+				agentId: id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	};
 	const disposeExternal = async (reason?: string): Promise<void> => {
 		if (disposed) return;
 		disposed = true;
-		clearTimeout(idleTimer);
+		if (!controller.signal.aborted) controller.abort();
+		clearIdleTimer();
 		releaseLive?.();
-		if (handle) {
-			try {
-				await handle.cancel(reason);
-			} catch (error) {
-				logger.debug("External runtime cancel failed", {
-					agentId: id,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-			try {
-				await handle.dispose();
-			} catch (error) {
-				logger.debug("External runtime dispose failed", {
-					agentId: id,
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-		}
+		if (handle) await retireHandle(handle, reason);
 		if (ref) AgentRegistry.global().unregister(id, ref);
 	};
 	let outputBuffer = "";
@@ -380,8 +457,15 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 				onModel(event.display, event.identity);
 				break;
 			case "status":
+				if (event.status === "idle") {
+					if (ref && !disposed) AgentRegistry.global().setStatus(id, "idle", ref);
+					scheduleIdleTtl();
+				} else {
+					markBusy();
+				}
 				break;
 		}
+		if (turnSettled) retireIfTerminal();
 		publish();
 	};
 
@@ -433,7 +517,30 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			signal: controller.signal,
 			host,
 		};
-		handle = await runtime.spawn(spawnRequest);
+		const spawnPromise = runtime.spawn(spawnRequest);
+		const spawnAbort = abortRace(controller.signal, 0);
+		try {
+			const raced = await Promise.race([
+				spawnPromise.then(spawned => ({ admitted: true as const, spawned })),
+				spawnAbort.promise.then(() => ({ admitted: false as const })),
+			]);
+			if (!raced.admitted) {
+				// The runtime may still hand back a handle after we stopped
+				// waiting for it; retire it instead of leaking the remote session.
+				void spawnPromise
+					.then(late => retireHandle(late, abortReason ?? "Cancelled before start"))
+					.catch(error =>
+						logger.debug("External runtime spawn rejected after cancellation", {
+							agentId: id,
+							error: error instanceof Error ? error.message : String(error),
+						}),
+					);
+				throw new TaskRuntimeError("cancelled", abortReason ?? "Cancelled before start");
+			}
+			handle = raced.spawned;
+		} finally {
+			spawnAbort.dispose();
+		}
 		publish();
 		releaseLive = registerLiveExternalAgent({
 			agentId: id,
@@ -447,25 +554,44 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 						error: `Runtime "${policy.runtimeId}" does not implement deliverMessage.`,
 					};
 				}
-				const delivery = await handle.deliverMessage(message, mode);
-				if (delivery.outcome !== "rejected" && ref) {
-					AgentRegistry.global().setStatus(id, "running", ref);
+				if (controller.signal.aborted) {
+					return { outcome: "rejected", error: abortReason ?? "Cancelled" };
 				}
-				return delivery;
+				try {
+					const delivery = await handle.deliverMessage(message, mode);
+					if (delivery.outcome === "rejected") retireIfTerminal();
+					else markBusy();
+					return delivery;
+				} catch (error) {
+					retireIfTerminal();
+					throw error;
+				}
 			},
 			dispose: reason => disposeExternal(reason),
 		});
 		const turnPromise = handle.runTurn({ prompt, turn: "initial", signal: controller.signal });
-		turn = await (controller.signal.aborted
-			? Promise.race([
-					turnPromise,
-					Bun.sleep(EXTERNAL_CANCEL_GRACE_MS).then((): TaskRuntimeTurnResult => ({
-						outcome: "cancelled",
-						output: "",
-						error: abortReason ?? "Cancelled",
-					})),
-				])
-			: turnPromise);
+		const turnAbort = abortRace(controller.signal, cancelGraceMs);
+		try {
+			const raced = await Promise.race([
+				turnPromise.then(settled => ({ settled: true as const, result: settled })),
+				turnAbort.promise.then(() => ({ settled: false as const })),
+			]);
+			if (raced.settled) {
+				turn = raced.result;
+			} else {
+				// The runtime ignored cancel, its signal, or both: settle the run
+				// now and let disposal close the abandoned turn.
+				turn = { outcome: "cancelled", output: "", error: abortReason ?? "Cancelled" };
+				void turnPromise.catch(error =>
+					logger.debug("External runtime turn rejected after cancellation", {
+						agentId: id,
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+			}
+		} finally {
+			turnAbort.dispose();
+		}
 	} catch (error) {
 		failure = error instanceof Error ? error.message : String(error);
 		if (controller.signal.aborted && turn === undefined) {
@@ -475,6 +601,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		clearTimeout(timer);
 		request.signal?.removeEventListener("abort", onParentAbort);
 	}
+	turnSettled = true;
 
 	const outcome = turn?.outcome ?? (controller.signal.aborted ? "cancelled" : "failed");
 	const aborted = outcome === "cancelled" || (controller.signal.aborted && outcome !== "completed");
@@ -490,11 +617,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const keepLive = keepAlive && !aborted && outcome === "completed" && handle !== undefined;
 	if (keepLive) {
 		if (ref) AgentRegistry.global().setStatus(id, "idle", ref);
-		const idleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(request.session.settings)) || 0);
-		if (idleTtlMs > 0) {
-			idleTimer = setTimeout(() => void disposeExternal("Idle TTL elapsed"), idleTtlMs);
-			(idleTimer as { unref?: () => void }).unref?.();
-		}
+		scheduleIdleTtl();
 	} else {
 		await disposeExternal(aborted ? (turn?.error ?? abortReason) : undefined);
 	}

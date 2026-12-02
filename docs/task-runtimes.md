@@ -60,10 +60,10 @@ agent-control plane** in both directions:
 | Semantic operation | Direction | Behavior |
 | --- | --- | --- |
 | `list` | external → OMP | Agents in the granted task tree only (no arbitrary discovery) |
-| `task` | external → OMP | Spawn a **native OMP** agent; returns its id; depth/cycle guarded |
-| `send` | external → OMP | Message a scoped agent through OMP's IRC bus |
-| `wait` | external → OMP | Wait for a scoped message (bounded timeout, caller signal) |
-| `cancel` | external → OMP | Kill a scoped descendant |
+| `task` | external → OMP | Spawn a **native OMP** agent; reports `spawned` only after the child passes preflight/admission; carries the caller's parentage, absolute depth, and agent ancestry |
+| `send` | external → OMP | Message a scoped agent through OMP's IRC bus; OMP chooses `followUp`/`aside` from the target's state (no caller-selected mode) |
+| `wait` | external → OMP | Wait on the **caller's own** mailbox for a message from a scoped sender (bounded timeout, caller lifetime) |
+| `cancel` | external → OMP | Kill a scoped descendant under OMP's standard parent-kill label |
 | `status` | external → OMP | Status/running/activity for a scoped agent |
 | `runTurn`, `deliverMessage`, `cancel`, `status`, progress/usage | OMP → external | Handle contract below |
 
@@ -95,7 +95,8 @@ const runtime: TaskRuntime = {
     // Side-effect-free: binary availability, selector syntax, unsupported flags.
   },
   async spawn(request) {
-    // Start the remote session. `request.prompt` is the exact caller prompt.
+    // Start the remote session. `request.prompt` is the core-generated task
+    // prompt (assignment plus batch context), forwarded exactly as core wrote it.
     // request.host has: emit(event), signal, requestCancel(), agents (control plane).
     return {
       runtimeId: "my-external",
@@ -195,15 +196,39 @@ External runtimes reject unless explicitly supported:
 - **External → OMP:** `host.agents` provides the scoped semantic operations
   above. Every call is authorized at invocation; scope is the task tree rooted
   at the OMP agent that spawned the external runtime. Depth is capped
-  (`AGENT_CONTROL_MAX_DEPTH`) and `task` refuses to spawn another external
-  runtime (cycle guard: external → OMP → external).
+  (`AGENT_CONTROL_MAX_DEPTH`), a spawned native child inherits the remote
+  caller's absolute depth and parent id, and `task` refuses to spawn another
+  external runtime or re-enter an agent already in the carried ancestry
+  (cycle guard: external → OMP → external).
+- **Wait is caller-bound.** `wait` reads only the calling external agent's
+  mailbox and accepts only senders in its live task-tree scope, even when
+  `from` is omitted; it can never drain a parent's or sibling's mail.
+- **One lifetime.** The control plane shares the runtime driver's abort
+  signal: once `task.maxRuntimeMs` expires or the parent cancels, new control
+  calls are refused, in-flight waits abort, and a handle that arrives from a
+  stalled `spawn()` is disposed instead of leaked.
+- **Follow-up lifecycle.** Accepted `deliverMessage` calls and runtime
+  `running` status events suspend the idle TTL; a genuine `idle` status re-arms
+  it; a failed/disposed handle is retired immediately.
 - Hub parity is optional. Hub focus is never promised for an external handle;
   an adaptor may expose its own UI while the protocol stays transport-neutral.
+
+## Prompt forwarding
+
+`TaskRuntimeSpawnRequest.prompt` is exactly the task prompt core generates
+from the caller's assignment and plain-text batch context. An adaptor forwards
+that string exactly; it is not a byte-identical copy of any original user
+input, and it never contains OMP system prompts, skills, rules, history,
+context files, or tool schemas.
 
 ## Safety rules
 
 - Parent/child and same-task-tree scoping only; no arbitrary agent discovery.
 - Depth limit and cycle detection on `agent_task`; external targets rejected.
+  A remote-spawned native child carries the remote caller's registry parent,
+  absolute depth, and agent ancestry rather than the OMP parent session's.
+- `wait` reads only the caller's own mailbox and filters senders by the live
+  task-tree scope; a remote agent cannot consume a sibling's or parent's mail.
 - Session-bound control object: the grant is created per live external handle,
   not a reusable bearer token across sessions.
 - Incoming event payloads are bounded by core; adaptors must bound their own

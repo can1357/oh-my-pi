@@ -87,6 +87,14 @@ function scopeTree(rootId: string, selfId: string): ScopeTree {
 export function createExternalAgentControl(services: ExternalAgentControlServices): TaskRuntimeAgentControl {
 	const { session, selfId, parentAgentId, signal } = services;
 
+	const assertLive = (): void => {
+		if (signal.aborted) {
+			throw new TaskRuntimeError(
+				"cancelled",
+				`External agent "${selfId}" is no longer live; agent-control operations are closed.`,
+			);
+		}
+	};
 	const tree = () => scopeTree(parentAgentId, selfId);
 	const assertInScope = (agentId: string): void => {
 		if (agentId === selfId) return;
@@ -119,6 +127,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 	return {
 		grant,
 		async list() {
+			assertLive();
 			const allowed = tree().ids;
 			const rows: TaskRuntimeAgentSummary[] = [];
 			for (const ref of AgentRegistry.global().list()) {
@@ -129,6 +138,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			return rows;
 		},
 		async task(request: TaskRuntimeAgentTaskRequest) {
+			assertLive();
 			const agent = request.agent?.trim();
 			const task = request.task?.trim();
 			if (!agent) throw new TaskRuntimeError("preflight", "agent_task requires a non-empty agent name.");
@@ -143,6 +153,9 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			return { id: spawned.id, agent: spawned.agent, status: "spawned" as const };
 		},
 		async send(request: TaskRuntimeAgentSendRequest) {
+			if (signal.aborted) {
+				return { outcome: "rejected", error: `External agent "${selfId}" is no longer live.` };
+			}
 			const target = request.agentId?.trim();
 			const body = request.message?.trim();
 			if (!target) return { outcome: "rejected", error: "agent_send requires an agentId." };
@@ -159,25 +172,30 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			}
 		},
 		async wait(request: TaskRuntimeAgentWaitRequest = {}): Promise<TaskRuntimeAgentWaitResult> {
-			const agentId = request.agentId?.trim() || selfId;
-			assertInScope(agentId);
+			assertLive();
+			const requested = request.agentId?.trim();
+			if (requested && requested !== selfId) {
+				throw new TaskRuntimeError(
+					"preflight",
+					`agent_wait reads only the calling agent's own mailbox (${selfId}); "${requested}" is another agent's mail.`,
+				);
+			}
 			const timeoutMs = Math.min(
 				MAX_WAIT_TIMEOUT_MS,
 				Math.max(0, Math.trunc(request.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS)),
 			);
 			const from = request.from?.trim();
 			if (from) assertInScope(from);
-			const message = await IrcBus.global().wait(
-				agentId,
-				from ? { from, directOnly: true } : { directOnly: true },
-				timeoutMs,
-				signal,
-			);
+			// Scope every accepted sender, not just an explicit `from`: a
+			// message from outside the task tree must never satisfy this wait.
+			const senders = from ? [from] : [...tree().ids];
+			const message = await IrcBus.global().wait(selfId, { directOnly: true, senders }, timeoutMs, signal);
 			return message
 				? { message: { from: message.from, body: message.body, ts: message.ts }, timedOut: false }
 				: { timedOut: true };
 		},
 		async cancel(request: TaskRuntimeAgentCancelRequest): Promise<TaskRuntimeAgentCancelResult> {
+			assertLive();
 			const target = request.agentId?.trim();
 			if (!target) throw new TaskRuntimeError("preflight", "agent_cancel requires an agentId.");
 			assertInScope(target);
@@ -185,6 +203,7 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			return cancelAgentRegistration(session, selfId, target, AGENT_KILL_LABEL);
 		},
 		async status(request: { agentId: string }) {
+			assertLive();
 			const target = request.agentId?.trim();
 			if (!target) throw new TaskRuntimeError("preflight", "agent_status requires an agentId.");
 			assertInScope(target);

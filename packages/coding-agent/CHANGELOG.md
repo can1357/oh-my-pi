@@ -29,6 +29,7 @@
 ### Added
 
 - Added a generic external task-runtime API so extensions can register a runtime with `pi.registerTaskRuntime` and agents can select it with `runtime` frontmatter or `task.agentRuntimeOverrides`. External runtimes receive only the exact task prompt plus scoped progress/cancel/agent-control callbacks: no OMP system prompt, tools, history, skills, MCP servers, or ModelRegistry routing. See [Task runtimes](../../docs/task-runtimes.md)
+- Added a generic external task-runtime API so extensions can register a runtime with `pi.registerTaskRuntime` and agents can select it with `runtime` frontmatter or `task.agentRuntimeOverrides`. External runtimes receive only the core-generated task prompt (assignment plus plain-text batch context) plus scoped progress/cancel/agent-control callbacks: no OMP system prompt, tools, history, skills, MCP servers, or ModelRegistry routing. See [Task runtimes](../../docs/task-runtimes.md)
 
 ## [19.4.1] - 2026-12-01
 

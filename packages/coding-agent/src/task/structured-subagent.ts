@@ -182,6 +182,31 @@ export interface StructuredSubagentRequest {
 	isolation?: StructuredSubagentIsolationControls;
 	/** The parent agent name forbidden from recursively spawning itself. */
 	blockedAgent?: string;
+	/**
+	 * Registry id of the spawner when it is not `session`'s own agent. A
+	 * remote runtime dispatching a native child sets this to its live agent
+	 * id so the child's registry parent reflects the authenticated caller.
+	 */
+	parentAgentId?: string;
+	/**
+	 * Absolute task depth of the spawner when it is not `session.taskDepth`.
+	 * A remote runtime passes its own depth so the native depth guard counts
+	 * the remote generation instead of restarting from its OMP parent.
+	 */
+	taskDepth?: number;
+	/**
+	 * Agent-name chain from the task-tree root to the spawner. Used to reject
+	 * a spawn that would re-enter an agent already in the chain, including
+	 * across the external → native boundary where no process environment
+	 * records the recursion label.
+	 */
+	agentAncestry?: readonly string[];
+	/**
+	 * Called once this spawn passed preflight, owns an id, and is about to
+	 * dispatch. A caller reporting admission (agent-control `task`) resolves
+	 * `spawned` here; any earlier rejection rejects the spawn instead.
+	 */
+	onAdmitted?: () => void;
 	/** Preserve a completed temporary artifacts directory for an agent:// handle. */
 	retainArtifacts?: boolean;
 	/**
@@ -521,7 +546,13 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
 	assertPlanControlsAllowed(request, planMode);
-	const denial = spawnDenial(request.session, agentName, request.blockedAgent);
+	if (request.agentAncestry?.includes(agentName)) {
+		throw new StructuredSubagentError(
+			"preflight",
+			`Cannot spawn "${agentName}": it is already in this task's agent chain (recursion prevention). Use a different agent type.`,
+		);
+	}
+	const denial = spawnDenial(request.session, agentName, request.blockedAgent, request.taskDepth);
 	if (denial) throw new StructuredSubagentError("preflight", denial);
 
 	const discovery = await discoverAgentsShared(request.session.cwd, request.session.effectiveExtensionRoots?.());
@@ -667,7 +698,7 @@ export async function resolveEffectiveSubagentPolicy(
 			: !planMode &&
 				(request.enableIrc ??
 					(request.session.enableIrc !== false &&
-						isIrcEnabled(request.session.settings, request.session.taskDepth ?? 0))),
+						isIrcEnabled(request.session.settings, request.taskDepth ?? request.session.taskDepth ?? 0))),
 		effort: userTaggedEffort ? undefined : request.effort,
 		runtimeId: selection.runtimeId,
 		runtimeProfile: selection.profile,
@@ -822,7 +853,7 @@ function buildExecutorOptions(
 		parentToolCallId: request.parentToolCallId,
 		detached: request.detached,
 		id,
-		taskDepth: session.taskDepth ?? 0,
+		taskDepth: request.taskDepth ?? session.taskDepth ?? 0,
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
@@ -896,7 +927,7 @@ function buildExecutorOptions(
 		parentHindsightSessionState: session.getHindsightSessionState?.(),
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 		parentTelemetry: session.getTelemetry?.(),
-		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+		parentAgentId: request.parentAgentId ?? session.getAgentId?.() ?? MAIN_AGENT_ID,
 		rootSessionId: spawnRootSessionId(session),
 		parentSessionKey: session.getAgentSession?.()?.instanceKey,
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
@@ -1106,6 +1137,13 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					)
 				: undefined;
 		let result: SingleResult;
+		// One lifetime for the remote driver and its control plane: the
+		// deadline/cancel abort closes both, so a stalled runtime cannot keep
+		// admitting agent-control calls or holding a wait that outlives it.
+		const lifetime = new AbortController();
+		const externalDepth = (baseOptions.taskDepth ?? 0) + 1;
+		const ancestry = [...(request.agentAncestry ?? []), policy.agent.name];
+		request.onAdmitted?.();
 		try {
 			if (policy.external) {
 				const agentControl = createExternalAgentControl({
@@ -1113,7 +1151,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					selfId: id,
 					parentAgentId: baseOptions.parentAgentId ?? MAIN_AGENT_ID,
 					runtimeId: policy.runtimeId,
-					signal: request.signal ?? new AbortController().signal,
+					signal: lifetime.signal,
 					spawnNativeAgent: async spawn => {
 						const discovery = await discoverAgentsShared(
 							request.session.cwd,
@@ -1137,6 +1175,10 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 							);
 						}
 						const childId = await reserveStructuredSubagentId(request.session, { label: spawn.name });
+						// Admission, not dispatch: the caller learns "spawned" only
+						// after the child cleared policy/id allocation, and a blocked
+						// launch rejects instead of returning an unused id.
+						const admitted = Promise.withResolvers<{ id: string; agent: string }>();
 						void runStructuredSubagent({
 							session: request.session,
 							invocationKind: "task",
@@ -1146,8 +1188,13 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 							identity: { id: childId, label: spawn.name },
 							detached: true,
 							keepAlive: true,
-							signal: request.signal,
+							signal: lifetime.signal,
+							parentAgentId: id,
+							taskDepth: externalDepth,
+							agentAncestry: ancestry,
+							onAdmitted: () => admitted.resolve({ id: childId, agent: target.name }),
 						}).catch(error => {
+							admitted.reject(error);
 							logger.warn("Agent-control spawn failed", {
 								parent: id,
 								childId,
@@ -1155,7 +1202,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 								error: error instanceof Error ? error.message : String(error),
 							});
 						});
-						return { id: childId, agent: target.name };
+						return admitted.promise;
 					},
 				});
 				result = await runExternalSubagent({
@@ -1164,6 +1211,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					id,
 					artifactsDir: lease.artifactsDir,
 					agentControl,
+					lifetime,
 					maxRuntimeMs: Math.max(
 						0,
 						Math.trunc(Number(request.maxRuntimeMs ?? cfgTaskMaxRuntimeMs.get(request.session.settings)) || 0),
@@ -1211,7 +1259,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				repoRoot: isolationContext.repoRoot,
 				mergeMode: policy.mergeMode,
 				recordFileChange: change => request.session.recordFileChange?.(change),
-				parentAgentId: request.session.getAgentId?.() ?? MAIN_AGENT_ID,
+				parentAgentId: request.parentAgentId ?? request.session.getAgentId?.() ?? MAIN_AGENT_ID,
 			});
 			mergeSummary = outcome.summary;
 			changesApplied = outcome.changesApplied;
