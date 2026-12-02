@@ -129,7 +129,7 @@ Core methods:
 - `registerComposerShape`
 - `setLabel`, `getFlag`
 - `sendMessage`, `sendUserMessage`, `appendEntry`, `exec`
-- `getActiveTools`, `getAllTools`, `setActiveTools`
+- `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
 - `getCommands`
 - `getSessionName`, `setSessionName`
 - `setModel`, `getThinkingLevel`, `setThinkingLevel` (`getThinkingLevel()` returns `undefined` when no concrete effort applies, e.g. a model limited to off/auto with `auto` selected — not only before the session is initialized)
@@ -460,7 +460,7 @@ Handlers and tool `execute` receive `ctx` with:
 
 - `getSystemPrompt()`
 - `isProjectTrusted()` — always `true`; OMP does not ask for per-directory trust before loading project inputs
-- `agent` — the agent this session runs: `{ kind: "main" | "sub", id, name, depth, parentId? }`. Factories are rebound to every subagent session (task tool, eval `agent()`, `/tan` clones), so a handler can check `ctx.agent.kind === "sub"` or the lowercased agent definition `name` (for example `"explore"`) to act only in subagents. Use `kind`, not `depth`: `depth` counts `task` nesting only, so `/tan` clones are subagents at depth 0 and report `name: "sub"`. An advisor's own tool calls reach the session's `tool_call`/`tool_result` handlers with `{ kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId }`, so `kind === "main"` also excludes advisor activity
+- `agent` — the agent this session runs: `{ kind: "main" | "sub", id, name, depth, parentId? }`. Always populated, on every context (event handlers including `tool_call`/`tool_result`, commands, tool `execute`) in every session: main, task subagents, eval agents, `/tan` clones, and revived subagents, so a deny-by-default `tool_call` gate on `ctx.agent.kind` is supported. Factories are rebound to every subagent session (task tool, eval `agent()`, `/tan` clones), so a handler can check `ctx.agent.kind === "sub"` or the lowercased agent definition `name` (for example `"explore"`) to act only in subagents. Use `kind`, not `depth`: `depth` counts `task` nesting only, so `/tan` clones are subagents at depth 0 and report `name: "sub"`. An advisor's own tool calls reach the session's `tool_call`/`tool_result` handlers with `{ kind: "sub", id: "advisor", name: "advisor", depth: 0, parentId }`, so `kind === "main"` also excludes advisor activity
 - `runEphemeralTurn(...)` (optional; see below)
 - `startLive(...)` (optional; interactive mode only; see below)
 - `memory` (optional structured memory runtime — status/search/save across the configured backend)
@@ -793,7 +793,9 @@ Prefer registration in the factory, but tools discovered later (for example in
 `session_start`) are also mounted into the live registry. Registrations made
 inside a dispatched event handler are flushed before that handler completes;
 `await pi.setActiveTools(...)` also waits for pending registration. Restricted
-children do not admit extension tools, including late registrations. Host-RPC
+sessions do not admit extension tools, including late registrations, unless the
+host sets `allowRestrictedExtensionTools: true`; admitted tools (and same-name
+overrides) start active only when the host's `toolNames` names them. Host-RPC
 and SDK custom tools retain precedence over conflicting extension tools.
 
 Current `execute` signature:
