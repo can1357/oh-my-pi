@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- `/pause` now shows “ready to suspend” when `vibe_wait` is only waiting on paused workers and no other work is active ([#17381](https://github.com/can1357/oh-my-pi/issues/17381), [#21143](https://github.com/can1357/oh-my-pi/pull/21143) by [@J4ck1e2000](https://github.com/J4ck1e2000))
 - A subagent revived from its stored session no longer keeps sending prompt-cache warming requests after it finishes; like a fresh task subagent, it warms only while running ([#21385](https://github.com/can1357/oh-my-pi/issues/21385))
 - The foreign config migration marker and task-agent cache now use their XDG state and cache directories when enabled, preserving completed migration reviews ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
 - The first snapcompact compaction in a process no longer freezes the TUI while it scans installed fonts (about 28 s on macOS) ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
@@ -190,9 +191,6 @@
 - `/models` explains why a role or preset name is refused, and Tern shows the naming rule beside the field ([#21226](https://github.com/can1357/oh-my-pi/pull/21226) by [@peterrauscher](https://github.com/peterrauscher))
 - Mnemopi first-turn auto-recall no longer holds the first prompt while the embedder is busy; after 10 seconds it recalls by keyword instead ([#21173](https://github.com/can1357/oh-my-pi/issues/21173))
 - `timeout` in the bash tool waits for commands that handle its signal, and sends `KILL` only with `-k`, as GNU `timeout` does ([#21166](https://github.com/can1357/oh-my-pi/issues/21166))
-### Fixed
-
-- `/pause` now shows “ready to suspend” when `vibe_wait` is only waiting on paused workers and no other work is active ([#21143](https://github.com/can1357/oh-my-pi/pull/21143) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 
 ## [19.4.0] - 2026-11-30
 
