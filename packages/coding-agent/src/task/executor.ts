@@ -2405,6 +2405,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						endsRun &&
 						event.toolName === "yield" &&
 						!forcedFinalYield &&
+						// An aborting run injects nothing more: keep the yield it already delivered.
+						!abortSignal.aborted &&
 						// A completed work pool has no item left to submit after a steer.
 						!(
 							isRecord(event.result) &&
