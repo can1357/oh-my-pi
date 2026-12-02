@@ -46,6 +46,9 @@ function deliver(node: UiNode, event: UiEvent): boolean {
 		case "activate":
 			if (h.onActivate) return (h.onActivate(event.item, event), true);
 			break;
+		case "range":
+			if (h.onRange) return (h.onRange(event.from, event.to, event), true);
+			break;
 		case "action":
 			if (h.onAction) return (h.onAction(event.act, event), true);
 			break;

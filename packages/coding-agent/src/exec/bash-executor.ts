@@ -13,6 +13,7 @@ import {
 	RunTrace,
 	Shell,
 	type ShellCommands,
+	type ShellDeadline,
 	type ShellFilesystem,
 	type ShellRunResult,
 	type ShellSpeech,
@@ -69,6 +70,12 @@ export interface BashExecutorOptions {
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
+	/**
+	 * The run's deadline, built from `timeout` by the caller so it can pause it while the run waits
+	 * on the user ({@link ShellDeadline.pause}); the embedded shell then counts only the rest. Only
+	 * with a positive `timeout`.
+	 */
+	deadline?: ShellDeadline;
 	onChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
@@ -986,7 +993,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const fallbackTimeoutMs = nativeOwnsTimeout
 			? deadlineTimeoutMs + NATIVE_TIMEOUT_FALLBACK_GRACE_MS
 			: deadlineTimeoutMs;
-		const fallbackAt = performance.now() + fallbackTimeoutMs;
+		let fallbackAt = performance.now() + fallbackTimeoutMs;
 		const onDeadline = (): void => {
 			// A timer can fire early by the clock the deadline and wall time use: after the
 			// host slept, timers count the sleep while the native deadline does not. Wait out
@@ -995,6 +1002,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			const remainingMs = fallbackAt - performance.now();
 			if (remainingMs > 0) {
 				timeoutTimer = setTimeout(onDeadline, remainingMs);
+				return;
+			}
+			// A paused deadline is still running for the native shell: re-check after the grace while
+			// it is paused, and once it runs again, at its own end plus the grace.
+			const deadlineLeftMs = options?.deadline ? options.deadline.remainingMs() : 0;
+			if (deadlineLeftMs !== 0) {
+				const nextMs = (deadlineLeftMs ?? 0) + NATIVE_TIMEOUT_FALLBACK_GRACE_MS;
+				fallbackAt = performance.now() + nextMs;
+				timeoutTimer = setTimeout(onDeadline, nextMs);
 				return;
 			}
 			// Explicit timeouts are enforced inside omp-natives via `timeoutMs`.
@@ -1029,6 +1045,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				cwd: commandCwd,
 				env: commandEnv,
 				timeoutMs: nativeTimeoutMs,
+				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
 				filesystem: options?.filesystem,
 				speech: options?.speech,
