@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import {
@@ -18,9 +19,13 @@ import {
 	createNativeSecurityProvenance,
 	DEFAULT_SECURITY_GIT_ADAPTER,
 	SecurityCoordinator,
+	type SecurityCoordinatorDependencies,
+	type SecurityCoordinatorHost,
 	type SecurityGitAdapter,
 	type SecurityScanBundle,
+	type SecurityScanSession,
 	SecurityStore,
+	type SecurityTargetRequest,
 } from "../../src/security";
 import { SessionManager } from "../../src/session/session-manager";
 
@@ -113,60 +118,60 @@ const FIXTURE_PUBLICATION = {
 	report: "# Fixture security report\n\nOne validated finding.\n",
 };
 
-function coordinatorWithMockSession(responses: MockResponseSource, handler?: MockHandler) {
-	const mock = createMockModel({
-		id: "security-mock",
-		provider: "openai-codex",
-		responses,
-		handler,
-	});
-	const coordinator = new SecurityCoordinator(
-		{
-			cwd: repositoryRoot,
-			settings,
-			authStorage,
-			modelRegistry,
-			activeModel: mock.model,
-			sessionId: "parent-session",
-			agentId: "Main",
-		},
-		{ openStore: storeFactory, gitAdapter },
+/** A coordinator for the fixture repository whose active model is `activeModel`. */
+function coordinator(
+	activeModel: Model,
+	deps: SecurityCoordinatorDependencies = {},
+	host: Partial<SecurityCoordinatorHost> = {},
+) {
+	return new SecurityCoordinator(
+		{ cwd: repositoryRoot, settings, authStorage, modelRegistry, activeModel, ...host },
+		{ openStore: storeFactory, gitAdapter, ...deps },
 	);
-	return { coordinator, mock };
 }
+
+/** A review session whose `prompt` is `prompt` and whose other lifecycle calls do nothing. */
+function fakeSession(
+	prompt: (text: string) => Promise<boolean>,
+	abort: () => Promise<void> = async () => {},
+): SecurityScanSession {
+	return {
+		prompt,
+		waitForIdle: async () => undefined,
+		waitForRunEnd: async () => undefined,
+		abort,
+		dispose: async () => undefined,
+	};
+}
+
+const mockModel = (responses?: MockResponseSource, handler?: MockHandler) =>
+	createMockModel({ id: "security-mock", provider: "openai-codex", responses, handler });
+
+/** Preflights, starts, and waits for one scan on `mock`'s model. */
+async function runScan(subject: SecurityCoordinator, mock: { model: Model }, target?: SecurityTargetRequest) {
+	const plan = await subject.preflight({ credentialId, model: mock.model, target });
+	const started = await subject.start({ planId: plan.id });
+	return { started, terminal: await subject.wait(started.operationId) };
+}
+
+const MAIN = { sessionId: "parent-session", agentId: "Main" };
+const publishCall = { type: "toolCall", name: "security_publish", arguments: FIXTURE_PUBLICATION } as const;
 
 describe("native security coordinator", () => {
 	test("preflight accepts provider-owned Bedrock auth without an OAuth row", async () => {
 		const bedrockModel = getBundledModel("amazon-bedrock", "us.anthropic.claude-opus-4-8");
 		if (!bedrockModel) throw new Error("Expected bundled Bedrock model");
-		const coordinator = new SecurityCoordinator(
-			{
-				cwd: repositoryRoot,
-				settings,
-				authStorage,
-				modelRegistry,
-				activeModel: bedrockModel,
-			},
-			{ openStore: storeFactory, gitAdapter },
-		);
-		const plan = await coordinator.preflight();
+		const plan = await coordinator(bedrockModel).preflight();
 		expect(plan.account).toEqual({ provider: "amazon-bedrock", api: "bedrock-converse-stream" });
 	});
 
 	test("scripted mock model publishes a canonical completed scan and restartable session", async () => {
-		const { coordinator, mock } = coordinatorWithMockSession([
-			{ content: [{ type: "toolCall", name: "security_publish", arguments: FIXTURE_PUBLICATION }] },
-			{ content: ["Security publication completed."] },
-		]);
-		const createdPlan = await coordinator.preflight({ credentialId, model: mock.model });
-		const started = await coordinator.start({ planId: createdPlan.id });
-		const terminal = await coordinator.wait(started.operationId);
-		expect(terminal.phase).toBe("completed");
-		expect(terminal.findingCount).toBe(1);
+		const mock = mockModel([{ content: [publishCall] }, { content: ["Security publication completed."] }]);
+		const { terminal } = await runScan(coordinator(mock.model, {}, MAIN), mock);
+		expect(terminal).toMatchObject({ phase: "completed", findingCount: 1 });
 		const bundle = await (await storeFactory()).getBundle(terminal.scanId);
 		expect(bundle?.scan.status).toBe("completed");
 		expect(bundle?.findings).toHaveLength(1);
-		expect(terminal.sessionFile).toBeDefined();
 		if (!terminal.sessionFile) throw new Error("expected persisted security session");
 		const reopened = await SessionManager.open(terminal.sessionFile, undefined, undefined, {
 			initialCwd: repositoryRoot,
@@ -175,19 +180,14 @@ describe("native security coordinator", () => {
 	});
 
 	test("waits for background security-reviewer workers before ending the scan", async () => {
-		// Coordinator delegates, ends its turn while the worker runs as a background
-		// job, and publishes only once the worker's result is delivered back.
-		const { coordinator, mock } = coordinatorWithMockSession([], context => {
+		// The coordinator delegates, ends its turn while the worker runs as a background job, and publishes only once
+		// the worker's result is delivered back.
+		const mock = mockModel([], context => {
 			if (context.tools?.some(tool => tool.name === "yield")) {
+				const data = { coverage_summary: "Reviewed src/app.ts" };
 				return {
 					delayMs: 200,
-					content: [
-						{
-							type: "toolCall",
-							name: "yield",
-							arguments: { type: "result", data: { coverage_summary: "Reviewed src/app.ts" } },
-						},
-					],
+					content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data } }],
 				};
 			}
 			const toolResults = context.messages.filter(message => message.role === "toolResult");
@@ -195,54 +195,33 @@ describe("native security coordinator", () => {
 				return { content: ["Security publication completed."] };
 			}
 			if (!toolResults.some(message => message.toolName === "task")) {
-				return {
-					content: [
-						{
-							type: "toolCall",
-							name: "task",
-							arguments: {
-								context: "Review the fixture repository.",
-								tasks: [{ task: "Review src/app.ts", solutionSpace: "open" }],
-							},
-						},
-					],
-				};
+				const tasks = [{ task: "Review src/app.ts", solutionSpace: "open" }];
+				const args = { context: "Review the fixture repository.", tasks };
+				return { content: [{ type: "toolCall", name: "task", arguments: args }] };
 			}
 			if (context.messages.at(-1)?.role === "toolResult") {
 				return { content: ["Waiting for the security-reviewer result."] };
 			}
-			return { content: [{ type: "toolCall", name: "security_publish", arguments: FIXTURE_PUBLICATION }] };
+			return { content: [publishCall] };
 		});
-		const plan = await coordinator.preflight({ credentialId, model: mock.model });
-		const started = await coordinator.start({ planId: plan.id });
-		const terminal = await coordinator.wait(started.operationId);
+		const { terminal } = await runScan(coordinator(mock.model, {}, MAIN), mock);
 		expect(terminal).toMatchObject({ phase: "completed", findingCount: 1 });
 	});
 
 	test("records a terminal failure when initial scan persistence fails", async () => {
-		const mock = createMockModel({ id: "security-mock", provider: "openai-codex" });
+		const mock = mockModel();
 		const store = await storeFactory();
-		const coordinator = new SecurityCoordinator(
-			{
-				cwd: repositoryRoot,
-				settings,
-				authStorage,
-				modelRegistry,
-				activeModel: mock.model,
+		const subject = coordinator(mock.model, {
+			openStore: async () => store,
+			createSession: async () => {
+				throw new Error("session must not launch when persistence fails");
 			},
-			{
-				openStore: async () => store,
-				gitAdapter,
-				createSession: async () => {
-					throw new Error("session must not launch when persistence fails");
-				},
-			},
-		);
-		const plan = await coordinator.preflight({ credentialId, model: mock.model });
+		});
+		const plan = await subject.preflight({ credentialId, model: mock.model });
 		vi.spyOn(store, "putBundle").mockRejectedValue(new Error("security store unavailable"));
-		const started = await coordinator.start({ planId: plan.id });
-		await expect(coordinator.wait(started.operationId)).rejects.toThrow("security store unavailable");
-		expect(await coordinator.status(started.operationId)).toMatchObject({
+		const started = await subject.start({ planId: plan.id });
+		await expect(subject.wait(started.operationId)).rejects.toThrow("security store unavailable");
+		expect(await subject.status(started.operationId)).toMatchObject({
 			phase: "failed",
 			error: "security store unavailable",
 		});
@@ -250,132 +229,94 @@ describe("native security coordinator", () => {
 
 	test("cancellation before session launch has no inference side effects", async () => {
 		let sessionCreations = 0;
-		const mock = createMockModel({ id: "security-mock", provider: "openai-codex" });
-		const coordinator = new SecurityCoordinator(
+		const mock = mockModel();
+		const subject = coordinator(
+			mock.model,
 			{
-				cwd: repositoryRoot,
-				settings,
-				authStorage,
-				modelRegistry,
-				activeModel: mock.model,
-				sessionId: "parent-session",
-			},
-			{
-				openStore: storeFactory,
-				gitAdapter,
 				createSession: async () => {
 					sessionCreations++;
 					throw new Error("session must not launch after cancellation");
 				},
 			},
+			{ sessionId: "parent-session" },
 		);
-		const createdPlan = await coordinator.preflight({ credentialId, model: mock.model });
-		const started = await coordinator.start({ planId: createdPlan.id });
-		expect(await coordinator.cancel(started.operationId)).toBeTrue();
-		const terminal = await coordinator.wait(started.operationId);
+		const plan = await subject.preflight({ credentialId, model: mock.model });
+		const started = await subject.start({ planId: plan.id });
+		expect(await subject.cancel(started.operationId)).toBeTrue();
+		const terminal = await subject.wait(started.operationId);
 		expect(terminal.phase).toBe("cancelled");
 		expect(sessionCreations).toBe(0);
 		expect(mock.calls).toHaveLength(0);
-		const bundle = await (await storeFactory()).getBundle(terminal.scanId);
-		expect(bundle?.scan.status).toBe("cancelled");
+		expect((await (await storeFactory()).getBundle(terminal.scanId))?.scan.status).toBe("cancelled");
 	});
 
 	test("mid-review cancellation aborts the session and retains an honest partial record", async () => {
 		const promptStarted = Promise.withResolvers<void>();
 		const promptFinished = Promise.withResolvers<void>();
 		let abortCalls = 0;
-		const mock = createMockModel({ id: "security-mock", provider: "openai-codex" });
-		const coordinator = new SecurityCoordinator(
+		const mock = mockModel();
+		const subject = coordinator(
+			mock.model,
 			{
-				cwd: repositoryRoot,
-				settings,
-				authStorage,
-				modelRegistry,
-				activeModel: mock.model,
-				sessionId: "parent-session",
+				createSession: async () =>
+					fakeSession(
+						async () => {
+							promptStarted.resolve();
+							await promptFinished.promise;
+							throw new Error("review interrupted");
+						},
+						async () => {
+							abortCalls++;
+							promptFinished.resolve();
+						},
+					),
 			},
-			{
-				openStore: storeFactory,
-				gitAdapter,
-				createSession: async () => ({
-					prompt: async () => {
-						promptStarted.resolve();
-						await promptFinished.promise;
-						throw new Error("review interrupted");
-					},
-					waitForIdle: async () => undefined,
-					waitForRunEnd: async () => undefined,
-					abort: async () => {
-						abortCalls++;
-						promptFinished.resolve();
-					},
-					dispose: async () => undefined,
-				}),
-			},
+			{ sessionId: "parent-session" },
 		);
-		const createdPlan = await coordinator.preflight({ credentialId, model: mock.model });
-		const started = await coordinator.start({ planId: createdPlan.id });
+		const plan = await subject.preflight({ credentialId, model: mock.model });
+		const started = await subject.start({ planId: plan.id });
 		await promptStarted.promise;
-		expect(await coordinator.cancel(started.operationId)).toBeTrue();
-		const terminal = await coordinator.wait(started.operationId);
+		expect(await subject.cancel(started.operationId)).toBeTrue();
+		const terminal = await subject.wait(started.operationId);
 		expect(terminal.phase).toBe("cancelled");
 		expect(abortCalls).toBe(1);
 		const bundle = await (await storeFactory()).getBundle(terminal.scanId);
 		expect(bundle?.scan.status).toBe("cancelled");
 		expect(bundle?.findings).toEqual([]);
 	});
+
 	test("ref-diff execution checks out the immutable head and supplies the exact diff", async () => {
-		await $`git init --initial-branch=main`.cwd(repositoryRoot).quiet();
-		await $`git config user.name Fixture`.cwd(repositoryRoot).quiet();
-		await $`git config user.email fixture@example.invalid`.cwd(repositoryRoot).quiet();
-		// The checked-out head is compared byte-for-byte; Git for Windows'
-		// system `core.autocrlf=true` would check it out as CRLF.
-		await $`git config core.autocrlf false`.cwd(repositoryRoot).quiet();
-		await $`git add src/app.ts`.cwd(repositoryRoot).quiet();
-		await $`git commit -m base`.cwd(repositoryRoot).quiet();
-		const baseRevision = (await $`git rev-parse HEAD`.cwd(repositoryRoot).text()).trim();
+		const git = (...args: string[]) => $`git ${args}`.cwd(repositoryRoot).quiet();
+		const commit = async (message: string) => {
+			await git("add", "src/app.ts");
+			await git("commit", "-m", message);
+			return (await $`git rev-parse HEAD`.cwd(repositoryRoot).text()).trim();
+		};
+		await git("init", "--initial-branch=main");
+		await git("config", "user.name", "Fixture");
+		await git("config", "user.email", "fixture@example.invalid");
+		// The checked-out head is compared byte-for-byte; Git for Windows' system `core.autocrlf=true` would
+		// check it out as CRLF.
+		await git("config", "core.autocrlf", "false");
+		const baseRevision = await commit("base");
 		await Bun.write(path.join(repositoryRoot, "src", "app.ts"), "export const app = 'head';\n");
-		await $`git add src/app.ts`.cwd(repositoryRoot).quiet();
-		await $`git commit -m head`.cwd(repositoryRoot).quiet();
-		const headRevision = (await $`git rev-parse HEAD`.cwd(repositoryRoot).text()).trim();
-		const mock = createMockModel({ id: "security-mock", provider: "openai-codex" });
+		const headRevision = await commit("head");
+		const mock = mockModel();
 		let executionRoot = "";
 		let request = "";
 		let reviewedContent = "";
-		const coordinator = new SecurityCoordinator(
-			{
-				cwd: repositoryRoot,
-				settings,
-				authStorage,
-				modelRegistry,
-				activeModel: mock.model,
+		const subject = coordinator(mock.model, {
+			gitAdapter: DEFAULT_SECURITY_GIT_ADAPTER,
+			createSession: async input => {
+				executionRoot = input.executionRoot;
+				return fakeSession(async text => {
+					request = text;
+					reviewedContent = await Bun.file(path.join(input.executionRoot, "src", "app.ts")).text();
+					return true;
+				});
 			},
-			{
-				openStore: storeFactory,
-				gitAdapter: DEFAULT_SECURITY_GIT_ADAPTER,
-				createSession: async input => {
-					executionRoot = input.executionRoot;
-					return {
-						prompt: async text => {
-							request = text;
-							reviewedContent = await Bun.file(path.join(input.executionRoot, "src", "app.ts")).text();
-							return true;
-						},
-						waitForIdle: async () => undefined,
-						waitForRunEnd: async () => undefined,
-						abort: async () => undefined,
-						dispose: async () => undefined,
-					};
-				},
-			},
-		);
-		const plan = await coordinator.preflight({
-			credentialId,
-			model: mock.model,
-			target: { kind: "ref_diff", baseRevision, headRevision },
 		});
-		const started = await coordinator.start({ planId: plan.id });
-		const terminal = await coordinator.wait(started.operationId);
+		const { terminal } = await runScan(subject, mock, { kind: "ref_diff", baseRevision, headRevision });
 		expect(terminal.phase).toBe("partial");
 		expect(executionRoot).not.toBe(repositoryRoot);
 		expect(reviewedContent).toBe("export const app = 'head';\n");
@@ -385,8 +326,8 @@ describe("native security coordinator", () => {
 	});
 
 	test("restart recovery reconciles an interrupted persisted operation", async () => {
-		const { coordinator, mock } = coordinatorWithMockSession([]);
-		const plan = await coordinator.preflight({ credentialId, model: mock.model });
+		const mock = mockModel([]);
+		const plan = await coordinator(mock.model, {}, MAIN).preflight({ credentialId, model: mock.model });
 		const store = await storeFactory();
 		const operationId = "secop_restart_fixture";
 		const scanId = "secscan_restartfixture";
@@ -425,26 +366,10 @@ describe("native security coordinator", () => {
 			findings: [],
 		};
 		await store.putBundle(interrupted);
-		const restarted = new SecurityCoordinator(
-			{
-				cwd: repositoryRoot,
-				settings,
-				authStorage,
-				modelRegistry,
-				activeModel: mock.model,
-			},
-			{ openStore: storeFactory, gitAdapter },
-		);
-		expect(await restarted.status(operationId)).toMatchObject({
-			operationId,
-			scanId,
-			phase: "failed",
-			error: "Security scan was interrupted by a process restart",
-		});
-		expect((await store.getBundle(scanId))?.scan).toMatchObject({
-			status: "failed",
-			error: "Security scan was interrupted by a process restart",
-		});
+		const restarted = coordinator(mock.model);
+		const error = "Security scan was interrupted by a process restart";
+		expect(await restarted.status(operationId)).toMatchObject({ operationId, scanId, phase: "failed", error });
+		expect((await store.getBundle(scanId))?.scan).toMatchObject({ status: "failed", error });
 		expect((await restarted.listOperations()).map(operation => operation.operationId)).toContain(operationId);
 	});
 });

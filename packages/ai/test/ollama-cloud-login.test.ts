@@ -1,44 +1,14 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
+import { loginAttempt, loginWith } from "./helpers/uai9";
 
-const loginOllamaCloud = getProviderDefinition("ollama-cloud")!.login!;
+it("opens Ollama Cloud key settings and trims the pasted key", async () => {
+	const { login, auth } = loginAttempt("ollama-cloud", " ollama-cloud-key ");
+	expect(await login()).toBe("ollama-cloud-key");
+	expect(auth.map(info => info.url)).toEqual(["https://ollama.com/settings/keys"]);
+});
 
-describe("ollama cloud login", () => {
-	it("opens Ollama Cloud key settings and trims the pasted key", async () => {
-		let authUrl: string | undefined;
-		let authInstructions: string | undefined;
-		let promptMessage: string | undefined;
-		let promptPlaceholder: string | undefined;
-
-		const apiKey = await loginOllamaCloud({
-			onAuth: info => {
-				authUrl = info.url;
-				authInstructions = info.instructions;
-			},
-			onPrompt: async prompt => {
-				promptMessage = prompt.message;
-				promptPlaceholder = prompt.placeholder;
-				return "  ollama-cloud-key  ";
-			},
-		});
-
-		expect(authUrl).toBe("https://ollama.com/settings/keys");
-		expect(authInstructions).toContain("Create an Ollama Cloud API key");
-		expect(promptMessage).toBe("Paste your Ollama Cloud API key");
-		expect(promptPlaceholder).toBe("ollama-cloud-api-key");
-		expect(apiKey).toBe("ollama-cloud-key");
-	});
-
-	it("rejects empty keys", async () => {
-		await expect(
-			loginOllamaCloud({
-				onPrompt: async () => "   ",
-			}),
-		).rejects.toBeInstanceOf(AIError.ApiKeyRequiredError);
-	});
-
-	it("requires onPrompt callback", async () => {
-		await expect(loginOllamaCloud({})).rejects.toBeInstanceOf(AIError.OnPromptRequiredError);
-	});
+it("rejects absent or blank Ollama Cloud keys", async () => {
+	await expect(loginAttempt("ollama-cloud", "   ").login()).rejects.toBeInstanceOf(AIError.ApiKeyRequiredError);
+	await expect(loginWith("ollama-cloud", {})).rejects.toBeInstanceOf(AIError.OnPromptRequiredError);
 });

@@ -1,8 +1,8 @@
 import "../../../src/ui/styles/tools/todo";
 import { todoPresenter } from "../../../src/ui/tools/todo";
-import { type ToolScreen, toolScreenSuite } from "./screens";
+import { toolScreenSuite } from "./screens";
 
-export const todoScreen: ToolScreen = {
+toolScreenSuite({
 	dir: "tools/todo",
 	name: "todo",
 	presenter: todoPresenter,
@@ -13,6 +13,4 @@ export const todoScreen: ToolScreen = {
 		"strike frame 14": 14,
 		"strike done": undefined,
 	},
-};
-
-toolScreenSuite(todoScreen);
+});

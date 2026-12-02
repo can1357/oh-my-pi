@@ -303,56 +303,49 @@ describe("download rows", () => {
 		paint(() => <ProgressHud model={model} />, width).rows.join("\n");
 	const hud = (): ProgressHudModel => new ProgressHudModel(new BackgroundCompactionModel(), () => false);
 
-	test("a download that finishes inside the reveal window never shows", () => {
+	test("a download that finishes inside the reveal window never shows; one that outlasts it shows bytes", () => {
 		const model = hud();
 		model.downloads.update(activity({ loaded: 0, total: 100 }), NOW);
 		model.downloads.update(activity({ state: "done" }), NOW + 50);
 		expect(rows(model)).toBe("");
-		model.downloads.dispose();
-	});
-
-	test("one that outlasts the window shows byte progress", () => {
-		const model = hud();
-		model.downloads.update(activity({ loaded: 0, total: 271_165_812, detail: "model.safetensors" }), NOW);
+		const file = { id: 2, total: 271_165_812, detail: "model.safetensors" };
+		model.downloads.update(activity({ ...file, loaded: 0 }), NOW);
 		expect(rows(model)).toBe("");
-		model.downloads.update(
-			activity({ loaded: 135_582_906, total: 271_165_812, detail: "model.safetensors" }),
-			NOW + 200,
-		);
-		const row = rows(model);
-		expect(row).toContain("SmolLM2-135M · model.safetensors");
-		expect(row).toMatch(/129\.\d+MB \/ 258\.\d+MB$/);
+		model.downloads.update(activity({ ...file, loaded: 135_582_906 }), NOW + 200);
+		expect(rows(model)).toContain("SmolLM2-135M · model.safetensors");
+		expect(rows(model)).toMatch(/129\.\d+MB \/ 258\.\d+MB$/);
 		model.downloads.dispose();
 	});
 
-	test("a failure stays with its reason", () => {
+	test.each([
+		[
+			"a failure stays with its reason",
+			{ label: "Chromium", total: 150_000_000, loaded: 1 },
+			{ label: "Chromium", state: "failed", error: "GET https://storage.googleapis.com: 403" },
+			"Chromium failed: GET https://storage.googleapis.com: 403",
+			undefined,
+		],
+		[
+			"step progress shows counts, not byte sizes",
+			{ label: "Optimizing skills", unit: "steps", loaded: 0, total: 12 },
+			{ label: "Optimizing skills", unit: "steps", loaded: 3, total: 12 },
+			" 3/12",
+			"MB",
+		],
+		[
+			"a lone step shows under its label without calling it a download",
+			{ label: "Optimizing MCP: github", unit: "steps" },
+			{ label: "Optimizing MCP: github", unit: "steps" },
+			"Optimizing MCP: github",
+			"downloading",
+		],
+	] as const)("%s", (_name, first, second, shown, hidden) => {
 		const model = hud();
-		model.downloads.update(activity({ label: "Chromium", total: 150_000_000, loaded: 1 }), NOW);
-		model.downloads.update(
-			activity({ label: "Chromium", state: "failed", error: "GET https://storage.googleapis.com: 403" }),
-			NOW + 200,
-		);
-		expect(rows(model, 120)).toContain("Chromium failed: GET https://storage.googleapis.com: 403");
-		model.downloads.dispose();
-	});
-
-	test("step progress shows counts, not byte sizes", () => {
-		const model = hud();
-		model.downloads.update(activity({ label: "Optimizing skills", unit: "steps", loaded: 0, total: 12 }), NOW);
-		model.downloads.update(activity({ label: "Optimizing skills", unit: "steps", loaded: 3, total: 12 }), NOW + 200);
-		const row = rows(model);
-		expect(row).toContain("Optimizing skills");
-		expect(row).toMatch(/ 3\/12$/);
-		model.downloads.dispose();
-	});
-
-	test("a lone step shows under its label without calling it a download", () => {
-		const model = hud();
-		model.downloads.update(activity({ label: "Optimizing MCP: github", unit: "steps" }), NOW);
-		model.downloads.update(activity({ label: "Optimizing MCP: github", unit: "steps" }), NOW + 200);
-		const row = rows(model);
-		expect(row).toContain("Optimizing MCP: github");
-		expect(row).not.toContain("downloading");
+		model.downloads.update(activity(first), NOW);
+		model.downloads.update(activity(second), NOW + 200);
+		const row = rows(model, 120);
+		expect(row).toContain(shown);
+		if (hidden) expect(row).not.toContain(hidden);
 		model.downloads.dispose();
 	});
 });

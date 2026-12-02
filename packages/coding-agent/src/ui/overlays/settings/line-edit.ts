@@ -35,6 +35,16 @@ function wordBefore(text: string, at: number): number {
 	return i;
 }
 
+/** `text` without `[from, cursor)`, the caret at `from`. */
+function deleteBack(text: string, cursor: number, from: number): LineState {
+	return { text: text.slice(0, from) + text.slice(cursor), cursor: from };
+}
+
+/** `text` without `[cursor, to)`, the caret kept. */
+function deleteAhead(text: string, cursor: number, to: number): LineState {
+	return { text: text.slice(0, cursor) + text.slice(to), cursor };
+}
+
 function wordAfter(text: string, at: number): number {
 	let i = at;
 	while (i < text.length && /\s/.test(text[i]!)) i++;
@@ -43,59 +53,46 @@ function wordAfter(text: string, at: number): number {
 }
 
 /** Line edits, in the order a key bound to several resolves. */
-const LINE_EDITS = [
-	"tui.editor.cursorLeft",
-	"tui.editor.cursorRight",
-	"tui.editor.cursorLineStart",
-	"tui.editor.cursorLineEnd",
-	"tui.editor.cursorWordLeft",
-	"tui.editor.cursorWordRight",
-	"tui.editor.deleteCharBackward",
-	"tui.editor.deleteCharForward",
-	"tui.editor.deleteWordBackward",
-	"tui.editor.deleteWordForward",
-	"tui.editor.deleteToLineStart",
-	"tui.editor.deleteToLineEnd",
-] as const satisfies readonly Keybinding[];
+const LINE_EDITS: ReadonlyArray<readonly [Keybinding, (text: string, cursor: number, line: LineState) => LineState]> = [
+	["tui.editor.cursorLeft", (text, cursor) => ({ text, cursor: graphemeBefore(text, cursor) })],
+	["tui.editor.cursorRight", (text, cursor) => ({ text, cursor: graphemeAfter(text, cursor) })],
+	["tui.editor.cursorLineStart", text => ({ text, cursor: 0 })],
+	["tui.editor.cursorLineEnd", text => ({ text, cursor: text.length })],
+	["tui.editor.cursorWordLeft", (text, cursor) => ({ text, cursor: wordBefore(text, cursor) })],
+	["tui.editor.cursorWordRight", (text, cursor) => ({ text, cursor: wordAfter(text, cursor) })],
+	[
+		"tui.editor.deleteCharBackward",
+		(text, cursor, line) => (cursor === 0 ? line : deleteBack(text, cursor, graphemeBefore(text, cursor))),
+	],
+	[
+		"tui.editor.deleteCharForward",
+		(text, cursor, line) => (cursor >= text.length ? line : deleteAhead(text, cursor, graphemeAfter(text, cursor))),
+	],
+	["tui.editor.deleteWordBackward", (text, cursor) => deleteBack(text, cursor, wordBefore(text, cursor))],
+	["tui.editor.deleteWordForward", (text, cursor) => deleteAhead(text, cursor, wordAfter(text, cursor))],
+	["tui.editor.deleteToLineStart", (text, cursor) => deleteBack(text, cursor, 0)],
+	["tui.editor.deleteToLineEnd", (text, cursor) => deleteAhead(text, cursor, text.length)],
+];
 
 /** `key` applied to `line`; `undefined` when the key is not a line edit. */
 export function editLine(line: LineState, key: KeyEvent): LineState | undefined {
 	const { text, cursor } = line;
 	const keybindings = getKeybindings();
-	switch (LINE_EDITS.find(action => keybindings.matches(key, action))) {
-		case "tui.editor.cursorLeft":
-			return { text, cursor: graphemeBefore(text, cursor) };
-		case "tui.editor.cursorRight":
-			return { text, cursor: graphemeAfter(text, cursor) };
-		case "tui.editor.cursorLineStart":
-			return { text, cursor: 0 };
-		case "tui.editor.cursorLineEnd":
-			return { text, cursor: text.length };
-		case "tui.editor.cursorWordLeft":
-			return { text, cursor: wordBefore(text, cursor) };
-		case "tui.editor.cursorWordRight":
-			return { text, cursor: wordAfter(text, cursor) };
-		case "tui.editor.deleteCharBackward": {
-			if (cursor === 0) return line;
-			const from = graphemeBefore(text, cursor);
-			return { text: text.slice(0, from) + text.slice(cursor), cursor: from };
-		}
-		case "tui.editor.deleteCharForward": {
-			if (cursor >= text.length) return line;
-			return { text: text.slice(0, cursor) + text.slice(graphemeAfter(text, cursor)), cursor };
-		}
-		case "tui.editor.deleteWordBackward": {
-			const from = wordBefore(text, cursor);
-			return { text: text.slice(0, from) + text.slice(cursor), cursor: from };
-		}
-		case "tui.editor.deleteWordForward":
-			return { text: text.slice(0, cursor) + text.slice(wordAfter(text, cursor)), cursor };
-		case "tui.editor.deleteToLineStart":
-			return { text: text.slice(cursor), cursor: 0 };
-		case "tui.editor.deleteToLineEnd":
-			return { text: text.slice(0, cursor), cursor };
-	}
+	const edit = LINE_EDITS.find(([action]) => keybindings.matches(key, action));
+	if (edit) return edit[1](text, cursor, line);
 	const typed = key.text;
 	if (typed === undefined || typed === "" || /[\x00-\x1f\x7f]/.test(typed)) return undefined;
 	return { text: text.slice(0, cursor) + typed + text.slice(cursor), cursor: cursor + typed.length };
+}
+
+/**
+ * `key` applied to a type-to-search field; `undefined` when it is not a line edit or would only pad an empty
+ * query (Backspace, a leading space), so a list's own bindings get those keys.
+ */
+export function editSearchLine(line: LineState, key: KeyEvent): LineState | undefined {
+	if (line.text.length === 0) {
+		if (key.id === "backspace") return undefined;
+		if (key.text !== undefined && key.text.trim().length === 0) return undefined;
+	}
+	return editLine(line, key);
 }

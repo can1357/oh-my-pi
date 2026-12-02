@@ -634,13 +634,3 @@ export function getServerForFile(config: LspConfig, filePath: string): [string, 
 	const servers = getServersForFile(config, filePath);
 	return servers.length > 0 ? servers[0] : null;
 }
-
-/**
- * Check if a server has a specific capability
- */
-export function hasCapability(
-	config: ServerConfig,
-	capability: keyof NonNullable<ServerConfig["capabilities"]>,
-): boolean {
-	return config.capabilities?.[capability] === true;
-}

@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
+import { until } from "../../helpers/fake-clock";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const restoreTheme = currentTheme();
@@ -29,6 +30,35 @@ describe("session selector mouse", () => {
 			expect(picker.picked).toEqual([]);
 			picker.term.mouse({ row, col: 6, button: "left", action: "press", mods: [] });
 			expect(picker.picked.map(s => s.id)).toEqual(["bbbb"]);
+		} finally {
+			picker.term.dispose();
+		}
+	});
+
+	it("resumes the session owning a clicked folder and excerpt line", async () => {
+		const first = sessionEntry("first", "Shared notes", "2024-01-03", { cwd: "/work/first-project" });
+		const other = sessionEntry("other", "Incident", "2024-01-02", {
+			cwd: "/work/other-project",
+			allMessagesText: "Opening question\nA shared symptom in the final prompt",
+		});
+		const picker = mountSessionSelector({
+			sessions: [first],
+			loadAllSessions: async () => ({ sessions: [first, other] }),
+		});
+		try {
+			picker.press("tab");
+			await Promise.resolve();
+			picker.term.type("shared");
+			await until(() => picker.screen().includes("shared symptom"), "the matching passage");
+			const click = (needle: string) => {
+				picker.term.mouse({ row: rowOf(picker.term, needle), col: 8, button: "left", action: "press", mods: [] });
+			};
+			const line = picker.term.screen()[rowOf(picker.term, "shared symptom")]!;
+			expect(line).toContain("other-project");
+			click("shared symptom");
+			expect(picker.picked).toEqual([]);
+			click("shared symptom");
+			expect(picker.picked.map(s => s.id)).toEqual(["other"]);
 		} finally {
 			picker.term.dispose();
 		}

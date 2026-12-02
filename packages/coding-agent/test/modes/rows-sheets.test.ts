@@ -31,31 +31,19 @@ describe("sheets in terminal rows", () => {
 		initTheme();
 	});
 
-	it("draws an extension overlay without a frame over the bottom rows, at the screen's width", () =>
+	it.each([false, true])("places extension overlay docked or centered (fullscreen: %s)", fullscreen =>
 		withTerminal(async term => {
-			term.frame.composer.setText("draft under the overlay");
-			await term.waitFor(screen => screen.some(row => row.includes("draft under the overlay")));
-			term.frame.shell.overlays.show(() => extensionOverlay(twoRows(), false, false));
+			if (!fullscreen) {
+				term.frame.composer.setText("draft under the overlay");
+				await term.waitFor(screen => screen.some(row => row.includes("draft under the overlay")));
+			}
+			term.frame.shell.overlays.show(() => extensionOverlay(twoRows(), fullscreen, false));
 			await term.waitFor(screen => screen.some(row => row.includes("Parity overlay")));
-
-			// Its rows are the screen's last ones, whole: nothing of the composer shows beside them.
-			expect(
-				term
-					.screen()
-					.slice(-2)
-					.map(row => row.trimEnd()),
-			).toEqual(["Parity overlay", "Escape closes it"]);
-		}));
-
-	it("centers a fullscreen extension overlay on an otherwise empty screen", () =>
-		withTerminal(async term => {
-			term.frame.shell.overlays.show(() => extensionOverlay(twoRows(), true, false));
-			await term.waitFor(screen => screen.some(row => row.includes("Parity overlay")));
-
 			const screen = term.screen().map(row => row.trimEnd());
-			expect(screen.slice(0, 5)).toEqual(["", "", "", "", ""]);
-			expect(screen.slice(5)).toEqual(["Parity overlay", "Escape closes it"]);
-		}));
+			expect(screen.slice(fullscreen ? 5 : -2)).toEqual(["Parity overlay", "Escape closes it"]);
+			if (fullscreen) expect(screen.slice(0, 5)).toEqual(["", "", "", "", ""]);
+		}),
+	);
 
 	it("draws the interactive console as one box: status head, the PTY screen, the force-kill foot", async () => {
 		const model = new PtyConsoleModel("printf ready", PtyConsoleModel.gridFor(60, 20), {

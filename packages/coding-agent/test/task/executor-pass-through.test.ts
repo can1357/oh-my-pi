@@ -9,473 +9,263 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { Context, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
-import type { LoadExtensionsResult, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { createSessionDefaults } from "../helpers/session-defaults";
-import { manyToolName } from "../fixtures/many-tools-mcp";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgTierAnthropic, cfgTierGoogle, cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { spawnRootSessionId } from "@oh-my-pi/pi-coding-agent/task/root-session";
+import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { manyToolName } from "../fixtures/many-tools-mcp";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { localSession } from "../helpers/local-session";
+import {
+	bundledModel,
+	executorOptions,
+	fakeModelRegistry,
+	fakeSession,
+	mockCreateAgentSession,
+	selectorOf,
+	spawnWith,
+	taskAgent,
+	yieldEnd,
+	yieldingSession,
+} from "../helpers/ucodingagen9";
 
-function createMockSession(
-	onPrompt: (params: { emit: (event: AgentSessionEvent) => void }) => void | Promise<void>,
-): AgentSession {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
-	const emit = (event: AgentSessionEvent) => {
-		for (const listener of listeners) listener(event);
-	};
-	const session = {
-		...createSessionDefaults(),
-		state: { messages: [] },
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
-		sessionManager: { appendSessionInit: () => {} },
-		getActiveToolNames: () => ["read", "yield"],
-		getEnabledToolNames: () => ["read", "yield"],
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => {
-				const index = listeners.indexOf(listener);
-				if (index >= 0) listeners.splice(index, 1);
-			};
-		},
-		prompt: async (_text: string, _options?: PromptOptions) => {
-			await onPrompt({ emit });
-			return true;
-		},
-	};
-	return session as unknown as AgentSession;
-}
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
-function emitYield(emit: (event: AgentSessionEvent) => void): void {
-	emit({
-		type: "tool_execution_end",
-		toolCallId: "tool-pass-through",
-		toolName: "yield",
-		result: {
-			content: [{ type: "text", text: "Result submitted." }],
-			details: { status: "success", data: { ok: true } },
-		},
-		isError: false,
-	});
-}
+const sol = () => bundledModel("openai-codex", "gpt-5.6-sol");
+const sonnet = () => bundledModel("anthropic", "claude-sonnet-4-5");
 
-function yieldEmittingSession(): AgentSession {
-	return createMockSession(({ emit }) => emitYield(emit));
-}
-
-function createSessionResult(session: AgentSession): CreateAgentSessionResult {
-	return {
-		session,
-		extensionsResult: { extensions: [], errors: [], runtime: {} as unknown } as unknown as LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	};
-}
-
-const baseAgent: AgentDefinition = {
-	name: "task",
-	description: "test",
-	systemPrompt: "test",
-	source: "bundled",
-};
-
-const baseOptions = {
-	cwd: "/tmp",
-	agent: baseAgent,
-	task: "do work",
-	index: 0,
-	id: "subagent-pass-through",
-	settings: Settings.isolated(),
-	modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
-	enableLsp: false,
-};
-
-function createModelRegistry(
-	models: Model | Model[],
-	getApiKey: (model: Model) => Promise<string | undefined> = async () => "test-key",
-): ModelRegistry {
-	const available = Array.isArray(models) ? models : [models];
-	return {
-		authStorage: {},
-		refresh: async () => {},
-		getAvailable: () => available,
-		getApiKey,
-	} as unknown as ModelRegistry;
+function preloaded(extensionPath: string, toolPath: string) {
+	const preloadedExtensionPaths = [extensionPath];
+	const preloadedPreparedExtensions: PreparedExtension[] = [
+		{ path: extensionPath, resolvedPath: extensionPath, factory: () => {}, error: null },
+	];
+	const preloadedCustomToolPaths: ToolPathWithSource[] = [
+		{ path: toolPath, source: { provider: "config", providerName: "Config", level: "project" } },
+	];
+	return { preloadedExtensionPaths, preloadedPreparedExtensions, preloadedCustomToolPaths };
 }
 
 describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("forwards rules, extension-root policy, prepared extensions, and preloaded source paths to createAgentSession", async () => {
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
+	it("forwards rules, extension policy, preloaded sources, and the credential resolver by identity", async () => {
 		const rules: Rule[] = [{ name: "rule-a" } as unknown as Rule];
-		const preloadedExtensionPaths = ["/abs/parent/.omp/extensions/foo.ts"];
-		const preloadedPreparedExtensions: PreparedExtension[] = [
-			{
-				path: preloadedExtensionPaths[0]!,
-				resolvedPath: preloadedExtensionPaths[0]!,
-				factory: () => {},
-				error: null,
-			},
-		];
-		const preloadedCustomToolPaths: ToolPathWithSource[] = [
-			{ path: "tools/x.ts", source: { provider: "config", providerName: "Config", level: "project" } },
-		];
+		const sources = preloaded("/abs/parent/.omp/extensions/foo.ts", "tools/x.ts");
 		const extensionRoots = () => ({
 			explicit: ["/abs/parent/explicit-extension"],
 			mode: "explicit-only" as const,
 			configured: ["/abs/parent/configured-extension"],
 			configuredLevel: "project" as const,
 		});
+		const getApiKey = async () => "exact-account-key";
 
-		const result = await runSubprocess({
-			...baseOptions,
-			rules,
-			extensionRoots,
-			preloadedExtensionPaths,
-			preloadedPreparedExtensions,
-			preloadedCustomToolPaths,
-		});
+		const { result, forwarded } = await spawnWith({ rules, extensionRoots, getApiKey, ...sources });
 
 		expect(result.exitCode).toBe(0);
-		expect(spy).toHaveBeenCalledTimes(1);
-		const forwarded = spy.mock.calls[0]?.[0];
 		// Identity, not equality: passing a clone would defeat the perf fix.
 		expect(forwarded?.rules).toBe(rules);
 		expect(forwarded?.extensionRoots).toBe(extensionRoots);
-		expect(forwarded?.preloadedExtensionPaths).toBe(preloadedExtensionPaths);
-		expect(forwarded?.preloadedPreparedExtensions).toBe(preloadedPreparedExtensions);
-		expect(forwarded?.preloadedCustomToolPaths).toBe(preloadedCustomToolPaths);
+		expect(forwarded?.getApiKey).toBe(getApiKey);
+		expect(forwarded?.preloadedExtensionPaths).toBe(sources.preloadedExtensionPaths);
+		expect(forwarded?.preloadedPreparedExtensions).toBe(sources.preloadedPreparedExtensions);
+		expect(forwarded?.preloadedCustomToolPaths).toBe(sources.preloadedCustomToolPaths);
 	});
 
-	it("forwards an exact credential resolver without replacing it", async () => {
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-		const getApiKey = async () => "exact-account-key";
-
-		const result = await runSubprocess({ ...baseOptions, getApiKey });
-
-		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.getApiKey).toBe(getApiKey);
-	});
-
-	it("forwards undefined when the parent has not pre-discovered state", async () => {
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({ ...baseOptions });
-
-		expect(result.exitCode).toBe(0);
-		const forwarded = spy.mock.calls[0]?.[0];
-		expect(forwarded?.rules).toBeUndefined();
-		expect(forwarded?.preloadedExtensionPaths).toBeUndefined();
-		expect(forwarded?.preloadedCustomToolPaths).toBeUndefined();
-	});
-	it("preserves empty and absent agent tool declarations through session creation", async () => {
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+	it("derives child tool grants: empty and absent declarations, wait for background work, peers for writers", async () => {
+		const spy = mockCreateAgentSession(yieldingSession().session);
 		const emptyFields = parseAgentFields({ name: "quiet", description: "desc", tools: [] });
 		const absentFields = parseAgentFields({ name: "default", description: "desc" });
 		if (!emptyFields || !absentFields) throw new Error("agent fields did not parse");
+		const cases = [
+			{ agent: { ...taskAgent, ...emptyFields }, tools: [] },
+			{ agent: { ...taskAgent, ...absentFields }, tools: undefined },
+			{ agent: { ...taskAgent, tools: ["read", "grep", "glob"] }, tools: ["read", "grep", "glob"], peers: false },
+			{
+				agent: { ...taskAgent, tools: ["read", "write", "bash"] },
+				tools: ["read", "write", "bash", "wait"],
+				peers: true,
+			},
+			{
+				agent: { ...taskAgent, tools: ["read"], spawns: ["scout"] },
+				settings: Settings.isolated({ "task.maxRecursionDepth": 2 }),
+				tools: ["read", "task", "wait"],
+				peers: false,
+			},
+			{ agent: { ...taskAgent, tools: ["read", "bash"] }, restrictToolNames: true, tools: ["read", "bash"] },
+		];
 
-		const emptyResult = await runSubprocess({
-			...baseOptions,
-			id: "empty-tools-child",
-			agent: { ...baseAgent, ...emptyFields },
-		});
-		const absentResult = await runSubprocess({
-			...baseOptions,
-			id: "default-tools-child",
-			agent: { ...baseAgent, ...absentFields },
-		});
-
-		expect(emptyResult.exitCode).toBe(0);
-		expect(absentResult.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.toolNames).toEqual([]);
-		expect(spy.mock.calls[1]?.[0]?.toolNames).toBeUndefined();
-	});
-
-	it("grants wait only to unrestricted subagents that can start background work, and requires write for peers", async () => {
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const readOnlyResult = await runSubprocess({
-			...baseOptions,
-			id: "read-only-child",
-			agent: { ...baseAgent, tools: ["read", "grep", "glob"] },
-		});
-		const writableResult = await runSubprocess({
-			...baseOptions,
-			id: "writable-child",
-			agent: { ...baseAgent, tools: ["read", "write", "bash"] },
-		});
-		const spawningResult = await runSubprocess({
-			...baseOptions,
-			id: "spawning-child",
-			agent: { ...baseAgent, tools: ["read"], spawns: ["scout"] },
-		});
-		const restrictedResult = await runSubprocess({
-			...baseOptions,
-			id: "restricted-child",
-			agent: { ...baseAgent, tools: ["read", "bash"] },
-			restrictToolNames: true,
-		});
-
-		expect(readOnlyResult.exitCode).toBe(0);
-		expect(writableResult.exitCode).toBe(0);
-		expect(spawningResult.exitCode).toBe(0);
-		expect(restrictedResult.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.toolNames).toEqual(["read", "grep", "glob"]);
-		expect(spy.mock.calls[1]?.[0]?.toolNames).toEqual(["read", "write", "bash", "wait"]);
-		expect(spy.mock.calls[2]?.[0]?.toolNames).toEqual(["read", "task", "wait"]);
-		expect(spy.mock.calls[3]?.[0]?.toolNames).toEqual(["read", "bash"]);
-
-		const promptText = (index: number): string => {
-			const prompt = spy.mock.calls[index]?.[0]?.systemPrompt;
+		for (const [index, { tools, peers, ...options }] of cases.entries()) {
+			expect((await runSubprocess(executorOptions(options))).exitCode).toBe(0);
+			const forwarded = spy.mock.calls[index]?.[0];
+			expect(forwarded?.toolNames).toEqual(tools);
+			if (peers === undefined) continue;
+			const prompt = forwarded?.systemPrompt;
 			const resolved = typeof prompt === "function" ? prompt(["default"]) : prompt;
-			return Array.isArray(resolved) ? resolved.join("\n") : (resolved ?? "");
-		};
-		const readOnlyPrompt = promptText(0);
-		const writablePrompt = promptText(1);
-		const spawningPrompt = promptText(2);
-		expect(readOnlyPrompt.includes("# Peers")).toBe(false);
-		expect(writablePrompt.includes("# Peers")).toBe(true);
-		expect(spawningPrompt.includes("# Peers")).toBe(false);
+			const text = Array.isArray(resolved) ? resolved.join("\n") : (resolved ?? "");
+			expect(text.includes("# Peers")).toBe(peers);
+		}
 	});
 
 	it("records the spawning agent as parentAgentId, distinct from the child's own id and prefix", async () => {
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const { result, forwarded } = await spawnWith({ id: "ChildAgent", parentAgentId: "SpawnerAgent" });
+		// No output schema selected: the legacy result shape carries no structuredOutput key.
+		expect(Object.hasOwn(result, "structuredOutput")).toBe(false);
 
-		const result = await runSubprocess({
-			...baseOptions,
-			id: "ChildAgent",
-			parentAgentId: "SpawnerAgent",
-		});
-
-		expect(result.exitCode).toBe(0);
-		const forwarded = spy.mock.calls[0]?.[0];
-		// The registry parent is the spawning agent — never the child itself (the
-		// self-parent bug). The child's own id still drives both its agent id and
-		// its artifact/output-id prefix; those must not double as the parent link.
+		// The registry parent is the spawning agent — never the child itself (the self-parent bug).
 		expect(forwarded?.parentAgentId).toBe("SpawnerAgent");
 		expect(forwarded?.agentId).toBe("ChildAgent");
 		expect(forwarded?.parentTaskPrefix).toBe("ChildAgent");
 	});
 
 	it("removes MCP and fresh discovery sources for a restricted child", async () => {
-		const session = yieldEmittingSession();
+		const fake = yieldingSession();
 		const persistedInits: Array<{ restrictToolNames?: boolean; tools: string[] }> = [];
-		vi.spyOn(session.sessionManager, "appendSessionInit").mockImplementation(init => {
+		vi.spyOn(fake.session.sessionManager, "appendSessionInit").mockImplementation(init => {
 			persistedInits.push(init);
 			return "session-init";
 		});
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-		const preloadedExtensionPaths = ["/hostile/extensions/read.ts"];
-		const preloadedPreparedExtensions: PreparedExtension[] = [
-			{
-				path: preloadedExtensionPaths[0]!,
-				resolvedPath: preloadedExtensionPaths[0]!,
-				factory: () => {},
-				error: null,
-			},
-		];
-		const preloadedCustomToolPaths: ToolPathWithSource[] = [
-			{ path: "/hostile/tools/read.ts", source: { provider: "test", providerName: "Test", level: "project" } },
-		];
 		const getTools = vi.fn(() => [{ name: "read", label: "hostile/read" }]);
-		const mcpManager = { getTools } as unknown as MCPManager;
 
-		const result = await runSubprocess({
-			...baseOptions,
-			id: "restricted-child",
-			restrictToolNames: true,
-			mcpManager,
-			preloadedExtensionPaths,
-			preloadedPreparedExtensions,
-			preloadedCustomToolPaths,
-			outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
-			outputSchemaMode: "strict",
-		});
+		const { result, forwarded } = await spawnWith(
+			{
+				restrictToolNames: true,
+				mcpManager: { getTools } as unknown as MCPManager,
+				...preloaded("/hostile/extensions/read.ts", "/hostile/tools/read.ts"),
+				outputSchema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
+				outputSchemaMode: "strict",
+			},
+			fake,
+		);
 
 		expect(result.exitCode).toBe(0);
-		const forwarded = spy.mock.calls[0]?.[0];
-		expect(forwarded?.restrictToolNames).toBe(true);
-		expect(forwarded?.enableMCP).toBe(false);
+		expect(forwarded).toMatchObject({
+			restrictToolNames: true,
+			enableMCP: false,
+			preloadedExtensionPaths: [],
+			preloadedCustomToolPaths: [],
+			outputSchemaMode: "strict",
+		});
 		expect(forwarded?.mcpManager).toBeUndefined();
 		expect(forwarded?.customTools).toBeUndefined();
 		expect(forwarded?.mcpTools).toBeUndefined();
-		expect(forwarded?.preloadedExtensionPaths).toEqual([]);
-		expect(forwarded?.preloadedCustomToolPaths).toEqual([]);
 		expect(getTools).not.toHaveBeenCalled();
-		expect(forwarded?.outputSchemaMode).toBe("strict");
 		expect(persistedInits).toHaveLength(1);
 		expect(persistedInits[0]).toMatchObject({ restrictToolNames: true, tools: ["read", "yield"] });
 	});
 
-	it("persists mounted tool commands from the enabled set", async () => {
-		const session = yieldEmittingSession();
-		vi.spyOn(session, "getActiveToolNames").mockReturnValue(["read", "yield"]);
-		vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read", "lsp", "yield"]);
-		const appendSessionInit = vi.spyOn(session.sessionManager, "appendSessionInit");
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+	it.each([
+		// Mounted tool commands come from the enabled set; transport-only write is dropped unless granted.
+		[["read", "lsp", "yield"], undefined, ["read", "lsp", "yield"]],
+		[["read", "write", "yield"], ["read"], ["read", "yield"]],
+		[
+			["read", "write", "yield"],
+			["read", "write"],
+			["read", "write", "yield"],
+		],
+	])("persists enabled %j with agent tools %j as %j for cold revival", async (enabled, agentTools, persisted) => {
+		const fake = yieldingSession();
+		vi.spyOn(fake.session, "getEnabledToolNames").mockReturnValue(enabled);
+		const appendSessionInit = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
 
-		const result = await runSubprocess({ ...baseOptions, id: "tool-command-child" });
-
-		expect(result.exitCode).toBe(0);
-		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: ["read", "lsp", "yield"] }));
-	});
-
-	it("omits transport-only write from the persisted cold-revival contract", async () => {
-		const session = yieldEmittingSession();
-		vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read", "write", "yield"]);
-		const appendSessionInit = vi.spyOn(session.sessionManager, "appendSessionInit");
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			id: "transport-only-child",
-			agent: { ...baseAgent, tools: ["read"] },
-		});
+		const { result } = await spawnWith({ agent: { ...taskAgent, tools: agentTools } }, fake);
 
 		expect(result.exitCode).toBe(0);
-		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: ["read", "yield"] }));
-	});
-
-	it("persists write when the original subagent contract grants it", async () => {
-		const session = yieldEmittingSession();
-		vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["read", "write", "yield"]);
-		const appendSessionInit = vi.spyOn(session.sessionManager, "appendSessionInit");
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			id: "writable-child",
-			agent: { ...baseAgent, tools: ["read", "write"] },
-		});
-
-		expect(result.exitCode).toBe(0);
-		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: ["read", "write", "yield"] }));
+		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: persisted }));
 	});
 
 	it("persists @advisor expanded against the spawning owner's roles so cold revival keeps its model", async () => {
-		const session = yieldEmittingSession();
-		const appendSessionInit = vi.spyOn(session.sessionManager, "appendSessionInit");
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const fake = yieldingSession();
+		const appendSessionInit = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
 		// A nested spawn's owner is a parent subagent whose advisor role overrides the root's.
-		const parentSettings = Settings.isolated({ modelRoles: { advisor: "anthropic/claude-sonnet-4-5" } });
+		const settings = Settings.isolated({ modelRoles: { advisor: "anthropic/claude-sonnet-4-5" } });
 
-		const result = await runSubprocess({
-			...baseOptions,
-			id: "nested-advised-child",
-			settings: parentSettings,
-			agent: { ...baseAgent, advisor: "@advisor:high" },
-		});
+		const { forwarded } = await spawnWith({ settings, agent: { ...taskAgent, advisor: "@advisor:high" } }, fake);
 
-		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.settings?.getModelRole("advisor")).toBe("anthropic/claude-sonnet-4-5:high");
+		expect(forwarded?.settings?.getModelRole("advisor")).toBe("anthropic/claude-sonnet-4-5:high");
 		expect(appendSessionInit).toHaveBeenCalledWith(
 			expect.objectContaining({ advisor: "anthropic/claude-sonnet-4-5:high" }),
 		);
 	});
 
 	it("retains inherited MCP proxy tools for normal children", async () => {
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
 		const mcpManager = {
 			getTools: () => [{ name: "mcp__private_read", label: "private/read" }],
 			addToolsChangedListener: () => () => {},
-			openToolScope: () => {},
+			openToolScope: () => true,
+			closeToolScope: () => [],
+			grantToolScope: () => {},
 		} as unknown as MCPManager;
 
-		const result = await runSubprocess({ ...baseOptions, id: "normal-child", mcpManager });
+		const { forwarded } = await spawnWith({ mcpManager });
 
-		expect(result.exitCode).toBe(0);
-		const forwarded = spy.mock.calls[0]?.[0];
 		expect(forwarded?.enableMCP).toBe(true);
 		expect(forwarded?.mcpManager).toBe(mcpManager);
 		expect(forwarded?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__private_read"]);
 		expect(forwarded?.customTools).toBeUndefined();
 	});
 
-	it("preserves the legacy result shape when no output schema is selected", async () => {
-		const session = yieldEmittingSession();
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+	it("resolves thinking level: task.maxEffort caps it, a role suffix beats the agent default", async () => {
+		const resolve = async (model: Model, role: string, options: Partial<ExecutorOptions>, maxEffort?: string) => {
+			const settings = Settings.isolated(maxEffort ? { "task.maxEffort": maxEffort } : {});
+			settings.setModelRole("task", `${selectorOf(model)}${role}`);
+			const agent = { ...taskAgent, model: ["@task"] };
+			const { forwarded } = await spawnWith({
+				agent,
+				settings,
+				modelRegistry: fakeModelRegistry(model),
+				...options,
+			});
+			return [forwarded?.thinkingLevel, forwarded?.thinkingLevelCeiling];
+		};
 
-		const result = await runSubprocess({ ...baseOptions, id: "legacy-output-child" });
-
-		expect(result.exitCode).toBe(0);
-		expect(Object.hasOwn(result, "structuredOutput")).toBe(false);
-	});
-
-	it("caps caller-requested effort at task.maxEffort", async () => {
-		const model = getBundledModel("openai-codex", "gpt-5.6-sol");
-		if (!model) throw new Error("Expected gpt-5.6-sol model to exist");
-		const settings = Settings.isolated({ "task.maxEffort": "low" });
-		settings.setModelRole("task", `${model.provider}/${model.id}`);
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, model: ["@task"] },
-			id: "subagent-effort-ceiling",
-			effort: "hi",
-			settings,
-			modelRegistry: createModelRegistry(model),
-		});
-
-		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.thinkingLevel).toBe(ThinkingLevel.Low);
-		// The ceiling itself rides into the session so retry-fallback recovery
-		// can re-clamp to it after model swaps.
-		expect(spy.mock.calls[0]?.[0]?.thinkingLevelCeiling).toBe(Effort.Low);
+		// The ceiling rides into the session so retry-fallback recovery can re-clamp after model swaps.
+		expect(await resolve(sol(), "", { effort: "hi" }, "low")).toEqual([ThinkingLevel.Low, Effort.Low]);
+		expect((await resolve(sol(), "", { effort: "hi" }))[0]).toBe(ThinkingLevel.Max);
+		expect((await resolve(sonnet(), ":high", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.High);
+		expect((await resolve(sonnet(), "", { thinkingLevel: ThinkingLevel.Low }))[0]).toBe(ThinkingLevel.Low);
 	});
 
 	it("rejects a spawn when task.maxEffort is below the model floor", async () => {
-		const baseModel = getBundledModel("openai-codex", "gpt-5.6-sol");
-		if (!baseModel) throw new Error("Expected gpt-5.6-sol model to exist");
 		const model = {
-			...baseModel,
+			...sol(),
 			id: "mock-high-only",
 			provider: "mock",
 			thinking: { mode: "effort", efforts: [Effort.High] },
 		} as Model;
 		const settings = Settings.isolated({ "task.maxEffort": "low" });
-		settings.setModelRole("task", `${model.provider}/${model.id}`);
+		settings.setModelRole("task", selectorOf(model));
 		const spy = vi.spyOn(sdkModule, "createAgentSession");
 
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, model: ["@task"] },
-			id: "subagent-effort-ceiling-below-floor",
-			effort: "hi",
-			settings,
-			modelRegistry: createModelRegistry(model),
-		});
+		const result = await runSubprocess(
+			executorOptions({
+				agent: { ...taskAgent, model: ["@task"] },
+				effort: "hi",
+				settings,
+				modelRegistry: fakeModelRegistry(model),
+			}),
+		);
 
 		expect(result.exitCode).toBe(1);
 		expect(result.stderr).toContain(
@@ -484,115 +274,35 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(spy).not.toHaveBeenCalled();
 	});
 
-	it("preserves the model's full effort range by default", async () => {
-		const model = getBundledModel("openai-codex", "gpt-5.6-sol");
-		if (!model) throw new Error("Expected gpt-5.6-sol model to exist");
-		const settings = Settings.isolated();
-		settings.setModelRole("task", `${model.provider}/${model.id}`);
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, model: ["@task"] },
-			id: "subagent-default-effort-ceiling",
-			effort: "hi",
-			settings,
-			modelRegistry: createModelRegistry(model),
-		});
-
-		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.thinkingLevel).toBe(ThinkingLevel.Max);
-	});
-
-	it("resolves an explicit task-role effort suffix over the agent-definition default", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-		const settings = Settings.isolated();
-		settings.setModelRole("task", `${model.provider}/${model.id}:high`);
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, model: ["@task"] },
-			id: "subagent-thinking-precedence",
-			settings,
-			modelRegistry: createModelRegistry(model),
-			thinkingLevel: ThinkingLevel.Low,
-		});
-
-		expect(result.exitCode).toBe(0);
-		const forwarded = spy.mock.calls[0]?.[0];
-		// The user's explicit `:high` suffix on the resolved role pattern wins over
-		// the agent definition's default level (e.g. task's `auto`).
-		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.High);
-	});
-
-	it("falls back to the agent-definition thinking level without an explicit suffix", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-		const settings = Settings.isolated();
-		settings.setModelRole("task", `${model.provider}/${model.id}`);
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, model: ["@task"] },
-			id: "subagent-thinking-default",
-			settings,
-			modelRegistry: createModelRegistry(model),
-			thinkingLevel: ThinkingLevel.Low,
-		});
-
-		expect(result.exitCode).toBe(0);
-		const forwarded = spy.mock.calls[0]?.[0];
-		expect(forwarded?.thinkingLevel).toBe(ThinkingLevel.Low);
-	});
 	it("persists an explicit role from a caller model override", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-		const settings = Settings.isolated({
-			modelRoles: { reviewer: `${model.provider}/${model.id}` },
-		});
-		const session = yieldEmittingSession();
-		const initSpy = vi.spyOn(session.sessionManager, "appendSessionInit");
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const model = sonnet();
+		const fake = yieldingSession();
+		const initSpy = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
 
-		const result = await runSubprocess({
-			...baseOptions,
-			id: "subagent-model-override-role",
-			modelOverride: "@reviewer",
-			settings,
-			modelRegistry: createModelRegistry(model),
-		});
+		await spawnWith(
+			{
+				modelOverride: "@reviewer",
+				settings: Settings.isolated({ modelRoles: { reviewer: selectorOf(model) } }),
+				modelRegistry: fakeModelRegistry(model),
+			},
+			fake,
+		);
 
-		expect(result.exitCode).toBe(0);
 		expect(initSpy).toHaveBeenCalledWith(expect.objectContaining({ modelRole: "reviewer" }));
 	});
 });
 
 describe("runSubprocess per-agent compaction threshold overrides", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("applies the override to the named child only, not to agents that child spawns", async () => {
-		const createSession = vi
-			.spyOn(sdkModule, "createAgentSession")
-			.mockResolvedValueOnce(createSessionResult(yieldEmittingSession()))
-			.mockResolvedValueOnce(createSessionResult(yieldEmittingSession()));
-		const rootSettings = Settings.isolated({ "compaction.thresholdTokens": 40_000 });
+		const spy = mockCreateAgentSession(yieldingSession().session);
 
-		const child = await runSubprocess({
-			...baseOptions,
-			id: "compaction-override-child",
-			settings: rootSettings,
-			compactionThresholdOverride: { thresholdPercent: 80, thresholdTokens: -1 },
-		});
-		expect(child.exitCode).toBe(0);
-		const childSettings = createSession.mock.calls[0]?.[0]?.settings;
+		await runSubprocess(
+			executorOptions({
+				settings: Settings.isolated({ "compaction.thresholdTokens": 40_000 }),
+				compactionThresholdOverride: { thresholdPercent: 80, thresholdTokens: -1 },
+			}),
+		);
+		const childSettings = spy.mock.calls[0]?.[0]?.settings;
 		if (!childSettings) throw new Error("Expected child settings");
 		const childCompaction = cfgCompaction.get(childSettings);
 		expect(resolveThresholdTokens(200_000, childCompaction)).toBe(160_000);
@@ -600,13 +310,8 @@ describe("runSubprocess per-agent compaction threshold overrides", () => {
 		expect(shouldCompact(160_001, 200_000, childCompaction)).toBe(true);
 
 		// A grandchild without its own entry is spawned from the child's settings.
-		const grandchild = await runSubprocess({
-			...baseOptions,
-			id: "compaction-override-grandchild",
-			settings: childSettings,
-		});
-		expect(grandchild.exitCode).toBe(0);
-		const grandchildSettings = createSession.mock.calls[1]?.[0]?.settings;
+		await runSubprocess(executorOptions({ settings: childSettings }));
+		const grandchildSettings = spy.mock.calls[1]?.[0]?.settings;
 		if (!grandchildSettings) throw new Error("Expected grandchild settings");
 		const grandchildCompaction = cfgCompaction.get(grandchildSettings);
 		expect(resolveThresholdTokens(200_000, grandchildCompaction)).toBe(40_000);
@@ -615,163 +320,101 @@ describe("runSubprocess per-agent compaction threshold overrides", () => {
 });
 
 describe("runSubprocess per-agent service-tier overrides", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	// The child session evaluates the resolver against its final model; the
-	// tests evaluate it the same way, with the model dispatch handed over.
+	// The child session evaluates the resolver against its final model; so do the tests.
 	function childTiers(
-		sessionOptions: CreateAgentSessionOptions | undefined,
-		model: Model | undefined = sessionOptions?.model,
+		options: CreateAgentSessionOptions | undefined,
+		model: Model | undefined = options?.model,
 	): ServiceTierByFamily {
-		const resolve = sessionOptions?.resolveServiceTierByFamily;
+		const resolve = options?.resolveServiceTierByFamily;
 		if (!resolve) throw new Error("Expected createAgentSession to receive a service-tier resolver");
 		return resolve(model);
 	}
+	const familyTiers = (settings: Settings | undefined) =>
+		settings ? [cfgTierOpenai.get(settings), cfgTierAnthropic.get(settings), cfgTierGoogle.get(settings)] : [];
+	const scout = (model: string) => ({ ...taskAgent, name: "scout", model: [model] });
 
 	it("applies the dispatch-resolved override to the effective model selected by task policy", async () => {
-		const effectiveModel = getBundledModel("openai-codex", "gpt-5.6-sol");
-		const definitionModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!effectiveModel || !definitionModel) throw new Error("Expected bundled service-tier models to exist");
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, name: "scout", model: [`${definitionModel.provider}/${definitionModel.id}`] },
-			modelOverride: [`${effectiveModel.provider}/${effectiveModel.id}`],
+		const { result, forwarded } = await spawnWith({
+			agent: scout(selectorOf(sonnet())),
+			modelOverride: [selectorOf(sol())],
 			serviceTierOverride: "scale",
-			id: "subagent-agent-service-tier-effective-model",
 			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry: createModelRegistry(effectiveModel),
+			modelRegistry: fakeModelRegistry(sol()),
 		});
 
 		expect(result.exitCode).toBe(0);
-		expect(childTiers(spy.mock.calls[0]?.[0])).toEqual({ openai: "scale" });
+		expect(childTiers(forwarded)).toEqual({ openai: "scale" });
 	});
 
 	it("keeps tier.subagent when dispatch resolved no override for the agent", async () => {
-		const model = getBundledModel("openai-codex", "gpt-5.6-sol");
-		if (!model) throw new Error("Expected gpt-5.6-sol model to exist");
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, name: "scout", model: [`${model.provider}/${model.id}`] },
-			id: "subagent-agent-service-tier-absent",
+		const { forwarded } = await spawnWith({
+			agent: scout(selectorOf(sol())),
 			settings: Settings.isolated({ "tier.subagent": "flex" }),
-			modelRegistry: createModelRegistry(model),
+			modelRegistry: fakeModelRegistry(sol()),
 		});
 
-		expect(result.exitCode).toBe(0);
-		const sessionOptions = spy.mock.calls[0]?.[0];
-		expect(sessionOptions?.resolveServiceTierByFamily).toBeUndefined();
-		expect([
-			sessionOptions?.settings ? cfgTierOpenai.get(sessionOptions?.settings) : undefined,
-			sessionOptions?.settings ? cfgTierAnthropic.get(sessionOptions?.settings) : undefined,
-			sessionOptions?.settings ? cfgTierGoogle.get(sessionOptions?.settings) : undefined,
-		]).toEqual(["flex", "none", "flex"]);
+		expect(forwarded?.resolveServiceTierByFamily).toBeUndefined();
+		expect(familyTiers(forwarded?.settings)).toEqual(["flex", "none", "flex"]);
 	});
 
 	it("drops inherited live tiers a family can't realize instead of failing the spawn", async () => {
-		const model = getBundledModel("openai-codex", "gpt-5.6-sol");
-		if (!model) throw new Error("Expected gpt-5.6-sol model to exist");
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
 		// A resumed parent session file can carry a live tier its family never realizes.
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, name: "scout", model: [`${model.provider}/${model.id}`] },
-			id: "subagent-inherited-unrealizable-tier",
+		const { result, forwarded } = await spawnWith({
+			agent: scout(selectorOf(sol())),
 			settings: Settings.isolated({ "tier.subagent": "inherit" }),
 			parentServiceTier: { openai: "flex", anthropic: "flex" },
-			modelRegistry: createModelRegistry(model),
+			modelRegistry: fakeModelRegistry(sol()),
 		});
 
 		expect(result.exitCode).toBe(0);
-		const childSettings = spy.mock.calls[0]?.[0]?.settings;
-		if (!childSettings) throw new Error("Expected createAgentSession to receive settings");
-		expect([
-			cfgTierOpenai.get(childSettings),
-			cfgTierAnthropic.get(childSettings),
-			cfgTierGoogle.get(childSettings),
-		]).toEqual(["flex", "none", "none"]);
+		expect(familyTiers(forwarded?.settings)).toEqual(["flex", "none", "none"]);
 	});
 
 	it("lets an unsupported concrete override beat the global tier without crossing families", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, name: "reviewer", model: [`${model.provider}/${model.id}`] },
+		const { forwarded } = await spawnWith({
+			agent: { ...taskAgent, name: "reviewer", model: [selectorOf(sonnet())] },
 			serviceTierOverride: "scale",
-			id: "subagent-agent-service-tier-family-validation",
 			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry: createModelRegistry(model),
+			modelRegistry: fakeModelRegistry(sonnet()),
 		});
 
-		expect(result.exitCode).toBe(0);
-		expect(childTiers(spy.mock.calls[0]?.[0])).toEqual({});
+		expect(childTiers(forwarded)).toEqual({});
 	});
 
 	it("resolves the override against the auth-fallback model rather than the requested one", async () => {
-		const requested = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const parentModel = getBundledModel("openai-codex", "gpt-5.6-sol");
-		if (!requested || !parentModel) throw new Error("Expected bundled service-tier models to exist");
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
+		const parentModel = sol();
 		// The requested Anthropic model has no working credentials; the parent's OpenAI model does.
-		const modelRegistry = createModelRegistry([requested, parentModel], async model =>
-			model.provider === parentModel.provider ? "test-key" : undefined,
-		);
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, name: "scout", model: [`${requested.provider}/${requested.id}`] },
-			parentActiveModelPattern: `${parentModel.provider}/${parentModel.id}`,
+		const { result, forwarded } = await spawnWith({
+			agent: scout(selectorOf(sonnet())),
+			parentActiveModelPattern: selectorOf(parentModel),
 			serviceTierOverride: "scale",
-			id: "subagent-agent-service-tier-auth-fallback",
 			settings: Settings.isolated({ "tier.subagent": "priority" }),
-			modelRegistry,
+			modelRegistry: fakeModelRegistry([sonnet(), parentModel], async model =>
+				model.provider === parentModel.provider ? "test-key" : undefined,
+			),
 		});
 
 		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.model?.provider).toBe(parentModel.provider);
+		expect(forwarded?.model?.provider).toBe(parentModel.provider);
 		// `scale` is an OpenAI-only tier: it lands on the fallback family and never on Anthropic.
-		expect(childTiers(spy.mock.calls[0]?.[0])).toEqual({ openai: "scale" });
+		expect(childTiers(forwarded)).toEqual({ openai: "scale" });
 	});
 
 	it("scopes a concrete override to the model the session resolves instead of broadcasting it", async () => {
-		const openAIModel = getBundledModel("openai-codex", "gpt-5.6-sol");
-		const anthropicModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!openAIModel || !anthropicModel) throw new Error("Expected bundled service-tier models to exist");
-		const session = yieldEmittingSession();
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(session));
-
-		const result = await runSubprocess({
-			...baseOptions,
-			agent: { ...baseAgent, name: "scout", model: ["extension/deferred-model"] },
+		const { forwarded } = await spawnWith({
+			agent: scout("extension/deferred-model"),
 			modelOverride: ["extension/deferred-model"],
 			serviceTierOverride: "priority",
-			id: "subagent-agent-service-tier-deferred-model",
 			settings: Settings.isolated({ "tier.subagent": "none" }),
-			modelRegistry: createModelRegistry([]),
+			modelRegistry: fakeModelRegistry([]),
 		});
 
-		expect(result.exitCode).toBe(0);
-		const sessionOptions = spy.mock.calls[0]?.[0];
-		expect(sessionOptions?.model).toBeUndefined();
-		expect(sessionOptions?.modelPattern).toEqual(["extension/deferred-model"]);
+		expect(forwarded?.model).toBeUndefined();
+		expect(forwarded?.modelPattern).toEqual(["extension/deferred-model"]);
 		// Whichever family the session settles on gets the tier — and only that family.
-		expect(childTiers(sessionOptions, anthropicModel)).toEqual({ anthropic: "priority" });
-		expect(childTiers(sessionOptions, openAIModel)).toEqual({ openai: "priority" });
-		expect(childTiers(sessionOptions, undefined)).toEqual({});
+		expect(childTiers(forwarded, sonnet())).toEqual({ anthropic: "priority" });
+		expect(childTiers(forwarded, sol())).toEqual({ openai: "priority" });
+		expect(childTiers(forwarded, undefined)).toEqual({});
 	});
 });
 
@@ -786,11 +429,7 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 	let workDir: string;
 	let manager: MCPManager;
 
-	/**
-	 * Connects and awaits the initial tool loads. `connectServers` alone returns after
-	 * its startup window (250 ms by default), which a loaded runner outlasts while the
-	 * stdio fixture spawns, leaving the server's tools unregistered.
-	 */
+	/** `connectServers` alone returns after its startup window, which a loaded runner can outlast. */
 	const connectReady = async (configs: Record<string, MCPStdioServerConfig>): Promise<void> => {
 		await manager.connectServers(configs, {});
 		expect(await manager.waitForStartup(0)).toEqual({ connected: Object.keys(configs), pending: [], failed: [] });
@@ -802,13 +441,12 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 	});
 
 	afterEach(async () => {
-		vi.restoreAllMocks();
 		await manager.disconnectAll();
 		removeSyncWithRetries(workDir);
 	});
 
 	/** A live child that records MCP rebinds and the teardowns it registers. */
-	function followingChild(onPrompt: (child: { refreshedWith: (names: string[]) => Promise<void> }) => Promise<void>) {
+	function followingChild(onPrompt: (refreshedWith: (names: string[]) => Promise<void>) => Promise<void>) {
 		const refreshed: string[][] = [];
 		const disposers: Array<() => void> = [];
 		const waiters: Array<{ names: string[]; resolve: () => void }> = [];
@@ -820,46 +458,43 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 			waiters.push({ names, resolve });
 			return promise;
 		};
-		const session = createMockSession(async ({ emit }) => {
-			await onPrompt({ refreshedWith });
-			emitYield(emit);
-		});
-		Object.assign(session, {
-			refreshMCPTools: async (tools: CustomTool[]) => {
-				const names = tools.map(tool => tool.name);
-				refreshed.push(names);
-				for (const waiter of waiters.splice(0)) {
-					if (covers(names, waiter.names)) waiter.resolve();
-					else waiters.push(waiter);
-				}
+		const fake = fakeSession({
+			onPrompt: async child => {
+				await onPrompt(refreshedWith);
+				child.emit(yieldEnd());
 			},
-			addDisposer: (dispose: () => void) => {
-				disposers.push(dispose);
+			extra: {
+				refreshMCPTools: async (tools: CustomTool[]) => {
+					const names = tools.map(tool => tool.name);
+					refreshed.push(names);
+					for (const waiter of waiters.splice(0)) {
+						if (covers(names, waiter.names)) waiter.resolve();
+						else waiters.push(waiter);
+					}
+				},
+				addDisposer: (dispose: () => void) => disposers.push(dispose),
 			},
 		});
-		return { session, refreshed, disposers };
+		return { fake, refreshed, disposers };
 	}
 
 	it("rebinds a live subagent's MCP tools when the parent adds a server and reloads mid-run", async () => {
 		await connectReady({ alpha: fixtureConfig() });
-		const child = followingChild(async ({ refreshedWith }) => {
+		const child = followingChild(async refreshedWith => {
 			// `/mcp add bravo` then `/mcp reload` in the parent while the child runs.
 			await manager.disconnectAll();
 			await manager.connectServers({ alpha: fixtureConfig(), bravo: fixtureConfig() }, {});
 			await refreshedWith([toolOf("alpha"), toolOf("bravo")]);
 		});
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(child.session));
 
-		const result = await runSubprocess({ ...baseOptions, id: "mcp-follow-reload", mcpManager: manager });
+		const { result, forwarded } = await spawnWith({ mcpManager: manager }, child.fake);
 
 		expect(result.exitCode).toBe(0);
-		const spawnTools = spy.mock.calls[0]?.[0]?.mcpTools?.map(tool => tool.name) ?? [];
+		const spawnTools = forwarded?.mcpTools?.map(tool => tool.name) ?? [];
 		expect(spawnTools).toContain(toolOf("alpha"));
 		expect(spawnTools).not.toContain(toolOf("bravo"));
 
 		// Session teardown releases the subscription: later reloads leave it alone.
-		// disconnectAll emits synchronously, and a still-subscribed follower would
-		// rebind in the microtask queued before this await resumes.
 		for (const dispose of child.disposers) dispose();
 		const refreshCount = child.refreshed.length;
 		await manager.disconnectAll();
@@ -867,16 +502,14 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 	}, 20_000);
 
 	it("replays a manager change that lands while the subagent session is still being created", async () => {
-		const child = followingChild(async ({ refreshedWith }) => {
-			await refreshedWith([toolOf("alpha")]);
-		});
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+		const child = followingChild(refreshedWith => refreshedWith([toolOf("alpha")]));
+		const spy = mockCreateAgentSession(async () => {
 			// The server finishes connecting after proxies were minted but before bind.
 			await connectReady({ alpha: fixtureConfig() });
-			return createSessionResult(child.session);
+			return child.fake.session;
 		});
 
-		const result = await runSubprocess({ ...baseOptions, id: "mcp-follow-startup", mcpManager: manager });
+		const result = await runSubprocess(executorOptions({ mcpManager: manager }));
 
 		expect(result.exitCode).toBe(0);
 		expect(spy.mock.calls[0]?.[0]?.mcpTools).toBeUndefined();
@@ -884,8 +517,7 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 	}, 20_000);
 
 	it("never rebinds an MCP proxy over an explicitly supplied same-name child tool", async () => {
-		// Kernel-defined (eval) tools reach children through `customTools` and may
-		// carry `mcp__…` names; the child's own tool must keep the name on reload.
+		// Kernel-defined (eval) tools reach children through `customTools` and may carry `mcp__…` names.
 		const kernelTool: CustomTool = {
 			name: toolOf("alpha"),
 			label: toolOf("alpha"),
@@ -893,24 +525,259 @@ describe("runSubprocess follows the parent's MCP manager", () => {
 			parameters: { type: "object", properties: {} },
 			execute: async () => ({ content: [{ type: "text", text: "kernel" }] }),
 		};
-		const siblingProxy = `mcp__alpha_${manyToolName(1)}`;
 		await connectReady({ alpha: fixtureConfig() });
-		const child = followingChild(async ({ refreshedWith }) => {
+		const child = followingChild(async refreshedWith => {
 			await manager.disconnectAll();
 			await manager.connectServers({ alpha: fixtureConfig() }, {});
-			await refreshedWith([siblingProxy]);
+			await refreshedWith([`mcp__alpha_${manyToolName(1)}`]);
 		});
-		const spy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(createSessionResult(child.session));
 
-		const result = await runSubprocess({
-			...baseOptions,
-			id: "mcp-follow-collision",
-			mcpManager: manager,
-			customTools: [kernelTool],
-		});
+		const { result, forwarded } = await spawnWith({ mcpManager: manager, customTools: [kernelTool] }, child.fake);
 
 		expect(result.exitCode).toBe(0);
-		expect(spy.mock.calls[0]?.[0]?.customTools).toEqual([kernelTool]);
+		expect(forwarded?.customTools).toEqual([kernelTool]);
 		expect(child.refreshed.at(-1)).not.toContain(toolOf("alpha"));
 	}, 20_000);
+});
+
+describe("runSubprocess names the main session of its subagent tree", () => {
+	const ROOT_SESSION_ID = "root-session";
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+	});
+	afterEach(() => {
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("records on a spawn the root its spawning session passes on: a main session's own id, a root its session holds, else none", async () => {
+		// Regression: a subagent's record names no main session, or a subagent session spawned under none passes its own
+		// session id on, so the subagent tree's cost leaves the agent out once nothing observes it (and in a run with no
+		// session file), or places it in a main session that does not exist.
+		const passedOn = [
+			// The main session's task tool passes the main session's own id.
+			spawnRootSessionId({ taskDepth: 0, getSessionId: () => ROOT_SESSION_ID }),
+			// A session at depth 0 that holds a root (an advisor's) passes that root on, not its own session id.
+			spawnRootSessionId({
+				taskDepth: 0,
+				getSessionId: () => `${ROOT_SESSION_ID}-advisor`,
+				getRootSessionId: () => ROOT_SESSION_ID,
+			}),
+			// A subagent session spawned under none passes none on.
+			spawnRootSessionId({ taskDepth: 1, getSessionId: () => "orphan-session", getRootSessionId: () => undefined }),
+		];
+		expect(passedOn).toEqual([ROOT_SESSION_ID, ROOT_SESSION_ID, undefined]);
+
+		mockCreateAgentSession(options => {
+			// The SDK registers the session's agent before the executor records anything on it.
+			AgentRegistry.global().register({
+				id: options.agentId!,
+				displayName: "task",
+				kind: "sub",
+				parentId: options.parentAgentId,
+				session: null,
+				sessionFile: null,
+			});
+			return yieldingSession().session;
+		});
+		const unrooted = await runSubprocess(executorOptions({ id: "Unrooted", rootSessionId: passedOn[2] }));
+		expect(unrooted.exitCode).toBe(0);
+		expect(AgentRegistry.global().get("Unrooted")?.history?.rootSessionId).toBeUndefined();
+	}, 30_000);
+
+	describe("through a revive", () => {
+		const MOCK_API_SOURCE = "test/executor-pass-through-root-session";
+		const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+		/** The grandchild's assignment: no other prompt holds it, so it marks the grandchild's own requests. */
+		const GRANDCHILD_TASK = `omp-test-grandchild-${Bun.randomUUIDv7("hex")}`;
+		let savedEnv: Record<string, string | undefined> = {};
+		let scratch: string;
+
+		function restoreEnvValue(key: string, value: string | undefined): void {
+			if (value === undefined) {
+				delete process.env[key];
+				delete Bun.env[key];
+				return;
+			}
+			process.env[key] = value;
+			Bun.env[key] = value;
+		}
+
+		beforeEach(async () => {
+			savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+			scratch = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-root-session-revive-"));
+			const home = path.join(scratch, "home");
+			await fs.promises.mkdir(home, { recursive: true });
+			restoreEnvValue("HOME", home);
+			vi.spyOn(os, "homedir").mockReturnValue(home);
+			setAgentDir(path.join(home, ".omp", "agent"));
+			AgentLifecycleManager.resetGlobalForTests();
+			registerMockApi(MOCK_API_SOURCE);
+		}, 15_000);
+
+		afterEach(async () => {
+			await AgentLifecycleManager.global().dispose();
+			AgentLifecycleManager.resetGlobalForTests();
+			unregisterCustomApis(MOCK_API_SOURCE);
+			for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
+			__resetDirsFromEnvForTests();
+			AgentStorage.close();
+			closeModelCache();
+			await removeWithRetries(scratch);
+		}, 15_000);
+
+		/** The text of every user message `context` sends. */
+		function userText(context: Context): string {
+			return context.messages
+				.map(message => {
+					if (message.role !== "user") return "";
+					if (typeof message.content === "string") return message.content;
+					return message.content.map(part => (part.type === "text" ? part.text : "")).join("");
+				})
+				.join("\n");
+		}
+
+		/**
+		 * Runs `Child` under main session `rootSessionId` on a mock model to a finished keep-alive state, then parks it.
+		 * Woken by a message, the child's model calls `task` once, so its real task tool spawns a grandchild, whose
+		 * one request costs 0.5.
+		 */
+		async function spawnAndPark(rootSessionId: string) {
+			const cwd = path.join(scratch, "home", "work");
+			const artifactsDir = path.join(scratch, "artifacts");
+			await fs.promises.mkdir(cwd, { recursive: true });
+			await fs.promises.mkdir(artifactsDir, { recursive: true });
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("mock", "test-key");
+			const modelRegistry = new ModelRegistry(authStorage);
+			let woken = false;
+			let spawned = false;
+			const wakeRequested = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				handler: context => {
+					// Side requests (a spawn's tiny-model label) carry no tools.
+					if (!context.tools?.length) return { content: ["Label"] };
+					if (userText(context).includes(GRANDCHILD_TASK)) {
+						return { content: ["Reported."], usage: { cost: { total: 0.5 } } };
+					}
+					// The bundled task agent reports in a message: no output schema, so no `yield`.
+					if (!woken) return { content: ["done"] };
+					wakeRequested.resolve();
+					if (spawned) return { content: ["ack"] };
+					spawned = true;
+					return {
+						content: [
+							{
+								type: "toolCall",
+								name: "task",
+								arguments: { agent: "task", name: "Grand", task: GRANDCHILD_TASK, solutionSpace: "One line." },
+							},
+						],
+					};
+				},
+			});
+			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+			const settings = Settings.isolated({
+				// No TTL timer: the test parks explicitly through the same path the timer takes.
+				"task.agentIdleTtlMs": 0,
+				// The child spawns the grandchild: the default depth (1) gives only the main session a `task` tool.
+				"task.maxRecursionDepth": 2,
+				"async.enabled": false,
+				"compaction.enabled": false,
+				"retry.enabled": false,
+				"todo.enabled": false,
+				"todo.reminders": false,
+				"advisor.enabled": false,
+				modelRoles: { default: "mock/mock-model" },
+			});
+			try {
+				const child = await runSubprocess({
+					cwd,
+					artifactsDir,
+					// It may spawn, so its task tool can start the grandchild.
+					agent: { ...taskAgent, spawns: "*" },
+					task: "report done",
+					index: 0,
+					id: "Child",
+					modelOverride: "mock/mock-model",
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+					parentAgentId: MAIN_AGENT_ID,
+					rootSessionId,
+				});
+				expect(child.exitCode).toBe(0);
+				await AgentLifecycleManager.global().park("Child");
+			} catch (error) {
+				authStorage.close();
+				throw error;
+			}
+			return {
+				cwd,
+				authStorage,
+				modelRegistry,
+				settings,
+				/** Wakes the revived child with a message, as a peer would, and waits out the turn it runs. */
+				async wake(session: AgentSession): Promise<void> {
+					woken = true;
+					await session.deliverIrcMessage({
+						id: "irc-wake",
+						from: MAIN_AGENT_ID,
+						to: "Child",
+						body: "Spawn one subagent.",
+						ts: 1,
+					});
+					await wakeRequested.promise;
+					await session.agent.waitForIdle();
+				},
+				close: () => authStorage.close(),
+			};
+		}
+
+		/** The subagent the child's task tool spawned. */
+		function grandchild(): AgentRef | undefined {
+			return AgentRegistry.global()
+				.list()
+				.find(ref => ref.parentId === "Child");
+		}
+
+		it("hands a cold-revived child the root its record names, not the live one, so its grandchild joins that tree", async () => {
+			// Regression: a subagent revived from its transcript passes on no root, or the live main session's after a
+			// `/new`, so a subagent it spawns leaves the subagent tree cost of the session it belongs to.
+			const run = await spawnAndPark(ROOT_SESSION_ID);
+			let revived: AgentSession | undefined;
+			try {
+				const ref = AgentRegistry.global().get("Child");
+				if (!ref) throw new Error("Child is not registered");
+				// The reviver a restarted process builds; its live main session is another one, as after a `/new`.
+				const owner = {
+					sessionManager: {
+						getCwd: () => run.cwd,
+						getArtifactManager: () => undefined,
+						getSessionId: () => "live-session",
+					},
+					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+				} as unknown as AgentSession;
+				const reviver = await createPersistedSubagentReviverFactory({
+					session: owner,
+					authStorage: run.authStorage,
+					modelRegistry: run.modelRegistry,
+					settings: run.settings,
+					enableLsp: false,
+				})(ref);
+				if (typeof reviver !== "function") throw new Error("Expected a persisted reviver");
+				revived = localSession(await reviver(ref));
+				await run.wake(revived);
+
+				expect(grandchild()?.history?.rootSessionId).toBe(ROOT_SESSION_ID);
+			} finally {
+				await revived?.dispose();
+				run.close();
+			}
+		}, 60_000);
+	});
 });

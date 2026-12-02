@@ -17,33 +17,16 @@ export function parseAriaRefSelector(selector: string): string | null {
 
 export { cmuxSnapshotToObservation, mapWaitUntil, resolveCmuxKind, serializeEval } from "./browser/cmux/rpc";
 export { CmuxSocketClient } from "./browser/cmux/socket-client";
-export {
-	extractMarkdownOutline,
-	extractReadableFromHtml,
-	filterMarkdownSections,
-	type ReadableExtractOptions,
-	type ReadableFormat,
-	type ReadableResult,
-} from "./browser/readable";
-export {
-	ariaSnapshotBaselineKey,
-	collectAriaSnapshotRefs,
-	diffAriaSnapshot,
-	postProcessAriaSnapshot,
-	type AriaSnapshotBaseline,
-	type AriaSnapshotDiffResult,
-	type SnapshotPostProcessOptions,
-} from "./browser/snapshot-plus";
+export * from "./browser/readable";
+export * from "./browser/snapshot-plus";
 export { isRelayOnly, type RelayKind, resolveRelayKind } from "./browser/relay/kind";
 export { type TernKind, resolveTernKind } from "./browser/tern/kind";
 export { resolveWebKitKind, type WebKitKind } from "./browser/webkit/kind";
 export type { Observation, ObservationEntry } from "./browser/tab-protocol";
 
 /**
- * Apply a change of the browser mode (`/browser headless|visible`). WebKit
- * tabs change now: each gains or loses its window, the page going on
- * untouched. A Chromium cannot change mode while it runs, so its headless
- * tabs are dropped and the next open launches it in the new mode.
+ * Apply `/browser headless|visible`: WebKit tabs gain or lose their window in place; a running Chromium
+ * cannot switch, so its headless tabs are dropped and the next open launches in the new mode.
  */
 export async function applyBrowserModeChange(headless: boolean): Promise<void> {
 	try {
