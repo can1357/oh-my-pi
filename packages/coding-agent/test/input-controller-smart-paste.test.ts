@@ -53,7 +53,7 @@ function createContext(clipboard?: Clipboard) {
 
 async function withImageSettings() {
 	resetSettingsForTest();
-	await Settings.init({ inMemory: true, overrides: { "images.autoResize": false } });
+	await Settings.init({ inMemory: true, overrides: { "images.noAutoResize": true } });
 }
 
 afterEach(() => {

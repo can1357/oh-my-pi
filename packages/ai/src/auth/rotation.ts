@@ -1,4 +1,6 @@
 import { scheduler } from "node:timers/promises";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
+import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
 import { isModelScopedLimitText, isUsageLimitOutcome } from "../error/rate-limit";
 import type { ServiceTier } from "../types";
@@ -24,6 +26,7 @@ import type { CredentialPool } from "./pool";
 import type { AuthCredentialStore } from "./store";
 import {
 	type AuthCredential,
+	type CredentialBlockStatus,
 	type CredentialRotation,
 	type InvalidateCredentialMatchingOptions,
 	type LimitsApi,
@@ -80,6 +83,48 @@ export class RateLimits implements LimitsApi {
 
 	constructor(deps: RateLimitsDeps) {
 		this.#deps = deps;
+	}
+
+	credentialBlocks(provider: string, sessionId: string | undefined, modelId: string): CredentialBlockStatus[] {
+		const { affinity, blocks, overrides, pool } = this.#deps;
+		const restricted = affinity.isRestricted(provider, sessionId);
+		if (overrides.suppressesOAuth(provider, restricted)) return [];
+		const oauthRouting = this.#credentialBlockRouting(provider, "oauth", modelId);
+		const apiKeyRouting = this.#credentialBlockRouting(provider, "api_key", modelId);
+		const login = authPolicyFor(provider)?.login;
+		const keyless = login?.kind === "api-key" ? login.emptyFallback : undefined;
+		const entries = pool.entries(provider);
+		const result: CredentialBlockStatus[] = [];
+		let priority = Infinity;
+		for (const [index, { id, credential }] of entries.entries()) {
+			if (!affinity.allows(provider, sessionId, credential)) continue;
+			let rank: number;
+			if (credential.type === "oauth") {
+				if (!credential.access && !credential.refresh) continue;
+				rank = 0;
+			} else {
+				if (!credential.key || credential.key === keyless) continue;
+				if (credential.source === "login") rank = 1;
+				else if (overrides.fallbackKey(provider) !== undefined || getEnvApiKey(provider)) continue;
+				else rank = 2;
+			}
+			if (rank > priority) continue;
+			if (rank < priority) {
+				// Selection can fall back to a blocked credential from a higher
+				// priority auth source before it ever tries a lower one.
+				priority = rank;
+				result.length = 0;
+			}
+			const { providerKey, siblingBlockScopes } = credential.type === "oauth" ? oauthRouting : apiKeyRouting;
+			const blockedUntilMs = blocks.blockedUntil(provider, providerKey, index, siblingBlockScopes);
+			result.push({
+				credentialId: id,
+				blockedUntilMs,
+				providerTimed:
+					blockedUntilMs !== undefined && blocks.isTimed(providerKey, siblingBlockScopes, id, blockedUntilMs),
+			});
+		}
+		return result;
 	}
 
 	/** Replaces the provider's pool entries with the store's current rows. */

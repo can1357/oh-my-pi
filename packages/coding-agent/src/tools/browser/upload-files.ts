@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { hasFsCode, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { throwIfAborted, ToolError } from "../tool-errors";
 import type { BunFile } from "bun";
-import type { ElementHandle, Page, Realm } from "puppeteer-core";
+import type { ElementHandle, Page } from "puppeteer-core";
 
 declare module "puppeteer-core" {
 	interface Frame {

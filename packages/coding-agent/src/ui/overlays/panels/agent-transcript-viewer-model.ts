@@ -24,7 +24,8 @@ import type {
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
-import { ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
+import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 
@@ -576,6 +577,12 @@ export class AgentTranscriptViewerModel {
 						false,
 					);
 					call.seal();
+					for (const change of fileChangeCalls(message.toolCallId, message.toolName, message.details)) {
+						const card = fileChangeToolCall(change, message.timestamp);
+						card.setExpanded(untrack(this.expanded));
+						this.#tools.set(change.id, card);
+						added.push({ kind: "tool", id: change.id, call: card });
+					}
 					break;
 				}
 				case "compactionSummary":

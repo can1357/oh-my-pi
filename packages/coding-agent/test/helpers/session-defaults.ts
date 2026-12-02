@@ -12,6 +12,7 @@ export function createSessionDefaults() {
 		getLastAssistantMessage: () => undefined,
 		isRunActive: false,
 		wakeSources: undefined,
+		hasQueuedSteering: () => false,
 		waitForRunEnd: async () => {},
 		waitForTurnObservations: async () => {},
 		abort: async () => {},

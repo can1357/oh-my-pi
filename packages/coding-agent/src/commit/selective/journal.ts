@@ -3,12 +3,12 @@
  *
  * The journal lives beside the session artifacts (`<artifacts>/changes.jsonl`, large payloads under
  * `<artifacts>/blobs/`). Subagents adopt the root's artifact manager, so one journal covers the
- * whole agent tree. Edit tools append a {@link ChangeRecord} per write; the selective commit flow
- * appends a {@link CommitRecord} per commit it creates. Nothing else is recorded: what scripts,
- * formatters, and other processes change shows up only as the difference between recorded writes.
+ * whole agent tree. Edit tools append a {@link ChangeRecord} per write. Nothing else is recorded: what
+ * other programs, formatters, and processes change shows up only as the difference between recorded writes.
  *
  * The embedded shell reports what its own builtins and redirections wrote ({@link shellChangeSnapshots}),
- * so `sed -i`, `mv`, `rm` and `cat > file` are recorded like an edit tool's write.
+ * so `sed -i`, `mv`, `rm` and `cat > file` are recorded like an edit tool's write, and so is what
+ * the Python, Node and Bun it launches wrote; the eval kernels report each cell's writes (`eval/touch-log.ts`).
  *
  * A file is stored whole once, as it was before its first recorded write. Every later record holds
  * line changes against the content the previous record left ({@link ChangeRecord.gap},
@@ -80,17 +80,6 @@ export interface ChangeRecord extends JournalAgent {
 	/** Hash of the content after the write, checked on replay. */
 	sum?: string;
 }
-
-/** A commit created by the selective commit flow. */
-export interface CommitRecord extends JournalAgent {
-	type: "commit";
-	at: number;
-	sha: string;
-	/** Repo-relative paths the commit changed. */
-	paths: string[];
-}
-
-export type JournalRecord = ChangeRecord | CommitRecord;
 
 /** Content snapshot passed to {@link ChangeJournal.recordChange}; `null` = file absent. */
 export interface ChangeInput extends JournalAgent {
@@ -247,19 +236,13 @@ export class ChangeJournal {
 		});
 	}
 
-	/** Record a commit created by the selective commit flow; resolves once it is on disk. */
-	recordCommit(record: Omit<CommitRecord, "type" | "at">): Promise<void> {
-		this.#enqueue(() => this.#append({ type: "commit", at: Date.now(), ...record }));
-		return this.flush();
-	}
-
 	/** Resolve once every queued record is on disk. */
 	flush(): Promise<void> {
 		return this.#queue;
 	}
 
 	/** Every record, oldest first. Waits for queued appends. */
-	async read(): Promise<JournalRecord[]> {
+	async read(): Promise<ChangeRecord[]> {
 		await this.flush();
 		let text: string;
 		try {
@@ -268,11 +251,13 @@ export class ChangeJournal {
 			if (isEnoent(error)) return [];
 			throw error;
 		}
-		const records: JournalRecord[] = [];
+		const records: ChangeRecord[] = [];
 		for (const line of text.split("\n")) {
 			if (!line) continue;
 			try {
-				records.push(JSON.parse(line) as JournalRecord);
+				const record = JSON.parse(line) as ChangeRecord;
+				// Journals of older versions also hold commit records.
+				if (record.type === "change") records.push(record);
 			} catch {
 				// A torn final line from a crash mid-append; earlier records stay valid.
 			}
@@ -323,7 +308,7 @@ export class ChangeJournal {
 		});
 	}
 
-	async #append(record: JournalRecord): Promise<void> {
+	async #append(record: ChangeRecord): Promise<void> {
 		await this.#ensureDir();
 		await fs.appendFile(path.join(this.dir, JOURNAL_FILE), `${JSON.stringify(record)}\n`);
 	}

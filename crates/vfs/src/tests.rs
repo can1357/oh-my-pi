@@ -1102,3 +1102,133 @@ fn views_without_a_begun_scope_report_nothing() {
 	drop(fs);
 	assert!(log.0.lock().is_empty());
 }
+
+/// Connects to a touch server's channel at `path`.
+#[cfg(unix)]
+fn touch_client(path: &Path) -> std::os::unix::net::UnixStream {
+	let stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+	stream
+		.set_read_timeout(Some(Duration::from_secs(5)))
+		.unwrap();
+	stream
+}
+
+/// Connects to a touch server's channel at `path`.
+#[cfg(windows)]
+fn touch_client(path: &Path) -> std::fs::File {
+	std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(path)
+		.unwrap()
+}
+
+/// Sends `path\0` and waits for the server's ACK.
+fn touch_over(stream: &mut (impl Read + Write), path: &Path) {
+	stream
+		.write_all(&[path.as_os_str().as_encoded_bytes(), b"\0"].concat())
+		.unwrap();
+	let mut ack = [0u8; 1];
+	stream.read_exact(&mut ack).unwrap();
+	assert_eq!(ack, [1]);
+}
+
+#[test]
+fn touch_server_snapshots_before_write_and_acks() {
+	let dir = TempDir::new("touch-server");
+	let file = dir.0.join("file");
+	std::fs::write(&file, "old").unwrap();
+	let log = Arc::new(ChangeLog::default());
+	let collector = Fs::native()
+		.with_change_sink(log.clone())
+		.change_collector()
+		.unwrap();
+	let drain = || std::mem::take(&mut *log.0.lock());
+
+	let server = TouchServer::start(collector).unwrap();
+	let sock = server.socket_path().to_path_buf();
+	#[cfg(unix)]
+	assert!(sock.exists());
+	let mut stream = touch_client(&sock);
+
+	touch_over(&mut stream, &file);
+	std::fs::write(&file, "new").unwrap();
+	server.flush();
+	assert_eq!(drain(), ["file: old -> new"]);
+
+	touch_over(&mut stream, &file);
+	std::fs::write(&file, "newer").unwrap();
+	server.close();
+	assert_eq!(drain(), ["file: new -> newer"]);
+	#[cfg(unix)]
+	assert!(!sock.exists());
+	// The server hung up: the client sees end of stream.
+	let mut rest = Vec::new();
+	assert_eq!(stream.read_to_end(&mut rest).map_or(0, |_| rest.len()), 0);
+}
+
+#[test]
+fn touch_server_handles_multiple_clients_and_directories() {
+	let dir = TempDir::new("touch-server-multi");
+	std::fs::create_dir_all(dir.0.join("tree/sub")).unwrap();
+	std::fs::write(dir.0.join("tree/a"), "a").unwrap();
+	std::fs::write(dir.0.join("tree/sub/b"), "b").unwrap();
+	std::fs::write(dir.0.join("lone"), "x").unwrap();
+	let log = Arc::new(ChangeLog::default());
+	let collector = Fs::native()
+		.with_change_sink(log.clone())
+		.change_collector()
+		.unwrap();
+
+	let server = TouchServer::start(collector).unwrap();
+	let mut one = touch_client(server.socket_path());
+	let mut two = touch_client(server.socket_path());
+	let tree = dir.0.join("tree");
+	let lone = dir.0.join("lone");
+	let threads = [
+		std::thread::spawn(move || {
+			touch_over(&mut one, &tree);
+			std::fs::remove_dir_all(&tree).unwrap();
+		}),
+		std::thread::spawn(move || {
+			touch_over(&mut two, &lone);
+			std::fs::write(&lone, "y").unwrap();
+		}),
+	];
+	for thread in threads {
+		thread.join().unwrap();
+	}
+	drop(server);
+
+	let mut lines = std::mem::take(&mut *log.0.lock());
+	lines.sort();
+	assert_eq!(lines, ["a: a -> -", "b: b -> -", "lone: x -> y"]);
+}
+
+#[test]
+fn change_collector_reports_each_flush_once() {
+	assert!(!Fs::native().has_change_sink());
+	assert!(Fs::native().change_collector().is_none());
+
+	let dir = TempDir::new("collector");
+	let file = dir.0.join("file");
+	std::fs::write(&file, "one").unwrap();
+	let log = Arc::new(ChangeLog::default());
+	let fs = Fs::native().with_change_sink(log.clone());
+	assert!(fs.has_change_sink());
+	let collector = fs.change_collector().unwrap();
+	let drain = || std::mem::take(&mut *log.0.lock());
+
+	collector.touch(&file);
+	std::fs::write(&file, "two").unwrap();
+	collector.flush();
+	assert_eq!(drain(), ["file: one -> two"]);
+
+	collector.touch(&file);
+	std::fs::write(&file, "three").unwrap();
+	collector.flush();
+	assert_eq!(drain(), ["file: two -> three"]);
+
+	drop(collector);
+	assert!(drain().is_empty());
+}

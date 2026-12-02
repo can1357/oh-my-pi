@@ -4,7 +4,7 @@
  * Guest promise rejections are attributed to the run whose guest file appears in their stack.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { errorMessage, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { callSessionTool } from "../../eval/js/tool-bridge";
 import type { ToolSession } from "../index";
@@ -19,7 +19,7 @@ import {
 	withBrowserPromiseCombinatorTracking,
 } from "../run-scope";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tool-errors";
-import { cloneSafe, RunOutput } from "./run-output";
+import { cloneSafe, describeThrown, RunOutput } from "./run-output";
 import { materializeTabCallArgs, type ParsedTabCall, parseTabCall, type TabCallStep } from "./tab-call";
 import type { RunResultOk, ScreenshotResult, SessionSnapshot } from "./tab-protocol";
 
@@ -312,7 +312,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 	let hasFloatingFailure = false;
 	const recordFloatingFailure = (reason: unknown): void => {
 		if (hasFloatingFailure || postmortem.isExpectedCleanupError(reason)) return;
-		const message = errorMessage(reason);
+		const message = describeThrown(reason);
 		if (!runActive) {
 			logger.warn("Unhandled rejection after browser run ended", { runId, error: message });
 			return;
@@ -426,10 +426,10 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 			for (const reason of activeRun.floatingRejections) {
 				logger.warn("Unhandled rejection accompanied a failed in-process browser run", { filename, error: reason });
 			}
-			throw runError;
+			throw runError instanceof Error ? runError : new Error(describeThrown(runError), { cause: runError });
 		}
 		if (activeRun.floatingRejections.length > 0) {
-			const messages = activeRun.floatingRejections.map(errorMessage);
+			const messages = activeRun.floatingRejections.map(describeThrown);
 			throw new ToolError(`Unhandled rejection (missing await?): ${messages.join("\n[unhandled rejection] ")}`, {
 				rejections: activeRun.floatingRejections,
 			});

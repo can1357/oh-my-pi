@@ -140,7 +140,7 @@ export interface BashToolOptions {
 }
 
 export interface ReadToolOptions {
-	/** Auto-resize large images; maps onto the `images.autoResize` setting. Default: true. */
+	/** Auto-resize large images; `false` sets `images.noAutoResize`. Default: true. */
 	autoResizeImages?: boolean;
 }
 
@@ -481,7 +481,7 @@ export function createReadToolDefinition(cwd: string, options?: ReadToolOptions)
 	const tool = createRegistryTool(
 		cwd,
 		"read",
-		options?.autoResizeImages === undefined ? undefined : { "images.autoResize": options.autoResizeImages },
+		options?.autoResizeImages === undefined ? undefined : { "images.noAutoResize": !options.autoResizeImages },
 	);
 	return markToolDefinition({
 		name: "read",

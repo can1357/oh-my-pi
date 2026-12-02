@@ -414,6 +414,56 @@ describe("jfind cascade", () => {
 		expect(result.coverage).toBe("complete");
 	});
 
+	/** Cascades over `body` as one explicitly named file; verification hits passages naming the owner. */
+	async function namedFile(body: string) {
+		const dir = await tree({ "authority.md": body });
+		const judge = new FakeJudge((request, key) =>
+			waveOf(request) === "file" &&
+			(stateOf(request).passages as Record<string, string>)[key]!.includes("Production Planning team")
+				? 0.9
+				: 0.1,
+		);
+		const search = runCascade({
+			root: { path: path.join(dir, "authority.md"), type: "file", size: Buffer.byteLength(body) },
+			filesystem: urlFs(dir),
+			query: "who is in charge of the quarterly rollout?",
+			extraKeywords: [],
+			judge,
+			includeHidden: false,
+		});
+		return { judge, search };
+	}
+
+	it("verifies every passage of an explicitly named file, so one deep in it is found without sketches", async () => {
+		// 30 one-line windows; the answer sits in the last, far past a directory file's window share.
+		const body = Array.from({ length: 30 }, (_, i) =>
+			i === 29 ? "The Production Planning team signs off on the release." : `section ${i}: ${"x".repeat(4090)}`,
+		).join("\n");
+		const { judge, search } = await namedFile(body);
+		const result = await search;
+		expect(result.hits).toHaveLength(1);
+		expect(result.hits[0]!.contentScore).toBe(0.9);
+		expect(judge.requests.every(request => waveOf(request) === "file")).toBe(true);
+	});
+
+	it.each([
+		{
+			name: "too many passages",
+			body: Array.from({ length: 60 }, (_, i) => `section ${i}: ${"x".repeat(4090)}`).join("\n"),
+			error: "60 passages exceed the 40-passage budget",
+		},
+		{
+			name: "a line past the passage limit",
+			body: `short\n${"y".repeat(9000)}\n`,
+			error: "a line exceeds the 8.0KB passage limit",
+		},
+		{ name: "past the read limit", body: "line of text\n".repeat(30_000), error: "read limit" },
+	])("refuses an explicitly named file with $name instead of reporting a partial miss", async ({ body, error }) => {
+		const { judge, search } = await namedFile(body);
+		await expect(search).rejects.toThrow(error);
+		expect(judge.requests).toHaveLength(0);
+	});
+
 	it("keeps only files whose best verified passage reaches the caller's threshold", async () => {
 		const dir = await tree({
 			"src/parse.ts": 'export function parseToken(text: string) { return text.split("."); }\n',

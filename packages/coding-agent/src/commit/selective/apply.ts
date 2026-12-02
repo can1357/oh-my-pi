@@ -12,7 +12,6 @@ import type { VcsCommitHookSession, VcsGitRepo, VcsReconciledCommit } from "@oh-
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { shortenPath } from "../../utils/render-utils";
 import { assertNotColocatedJj, type Draft, type SelectedChange } from "./draft";
-import type { ChangeJournal, JournalAgent } from "./journal";
 import { formatTextPatch } from "./patch";
 
 /** One selected path's patch, also used to diagnose a conflicting HEAD move. */
@@ -32,7 +31,7 @@ export interface CommitRequest {
 	body?: string | readonly string[];
 	/** Issue references appended as `Fixes #N` lines (`123`, `"#123"`, `"owner/repo#123"`). */
 	fixes?: number | string | ReadonlyArray<number | string>;
-	/** Replace HEAD instead of adding a commit; only allowed when this session's selective commit made HEAD. */
+	/** Replace HEAD, the commit the draft was made on, with it plus this selection instead of adding a commit. */
 	amend?: boolean;
 	/** Skip the `pre-commit` and `commit-msg` hooks, like `git commit --no-verify`. */
 	noVerify?: boolean;
@@ -103,16 +102,14 @@ async function patchFor(repo: VcsGitRepo, change: SelectedChange, signal?: Abort
  * Commit the draft's selection on top of the current HEAD.
  * @throws when a merge, cherry-pick, revert, rebase, or git am is in progress, or the index has
  * unresolved conflicts; when nothing is selected;
- * on `amend` when HEAD is not a selective commit of this session; when HEAD moved onto changes
- * that conflict with the selection; when a hook fails; when the shared index cannot be prepared;
+ * on `amend` when the branch has no commit yet or HEAD moved since the draft; when HEAD moved onto
+ * changes that conflict with the selection; when a hook fails; when the shared index cannot be prepared;
  * or when the checkout is colocated with Jujutsu.
  */
 export async function commitSelection(
 	draft: Draft,
 	request: CommitRequest,
 	context: {
-		journal: ChangeJournal | null;
-		agent: JournalAgent;
 		hookSession?: VcsCommitHookSession;
 		signal?: AbortSignal;
 	},
@@ -145,13 +142,7 @@ export async function commitSelection(
 		if (patch) patches.push({ path: change.path, patch });
 	}
 	if (patches.length === 0) throw new Error("The selection matches HEAD; nothing to commit.");
-	const ownCommits = request.amend
-		? new Set(
-				(context.journal ? await context.journal.read() : []).flatMap(record =>
-					record.type === "commit" ? [record.sha] : [],
-				),
-			)
-		: undefined;
+	if (request.amend && draft.head === null) throw new Error("Nothing to amend: the branch has no commits yet.");
 	const joined = vcs.joinPatches(patches.map(entry => entry.patch));
 	const indexPath = path.join(
 		gitDir,
@@ -164,8 +155,11 @@ export async function commitSelection(
 		for (let attempt = 1; committed === undefined; attempt++) {
 			context.signal?.throwIfAborted();
 			const head = (await repo.headSha(context.signal)) ?? null;
-			if (ownCommits && (head === null || !ownCommits.has(head))) {
-				throw new Error(`HEAD ${shortSha(head)} was not made by this session's commit flow; refusing to amend it.`);
+			// An amend replaces exactly the commit the draft named, never one that landed after it.
+			if (request.amend && head !== draft.head) {
+				throw new Error(
+					`HEAD moved from ${shortSha(draft.head)} to ${shortSha(head)} since the draft; build a new draft to amend ${shortSha(head)}.`,
+				);
 			}
 			// Hooks see this index; preserve HEAD's sparse exclusions from the shared index.
 			if (head === null) await fs.rm(indexPath, { force: true });
@@ -206,13 +200,7 @@ export async function commitSelection(
 	const { sha, indexNotes } = committed;
 
 	const selected = patches.map(entry => entry.path);
-	await context.journal?.recordCommit({
-		agent: context.agent.agent,
-		parent: context.agent.parent,
-		sha,
-		paths: selected,
-	});
-	// The commit exists and is recorded: the reads below describe it and are not cancelled.
+	// The commit exists: the reads below describe it and are not cancelled.
 	const details = await repo.commitDetails(sha);
 	const subject = details.message.split("\n", 1)[0];
 	if (!request.amend) return { sha, subject, paths: selected, parent: base, indexNotes };

@@ -197,6 +197,10 @@ describe("the setup page in Tern", () => {
 		ui.type(ENTER);
 		await settle();
 
+		// The first row is a vendor group: Enter opens its sign-in methods, Enter again starts the first.
+		ui.type(ENTER);
+		await settle();
+		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
 		ui.type(ENTER);
 		await settle();
 		expect(names(region(ui.page(), "layer"))).toEqual(["overlay:omp.overlay.login"]);
