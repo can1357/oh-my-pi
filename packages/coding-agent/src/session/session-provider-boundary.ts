@@ -325,7 +325,7 @@ export class SessionProviderBoundary {
 	}
 
 	/**
-	 * Normalizes image payloads for the active model. `autoResize` is `images.autoResize`; only
+	 * Normalizes image payloads for the active model. `autoResize` is the inverse of `images.noAutoResize`; only
 	 * attached-file messages pass it, so every other caller keeps the default cap.
 	 */
 	normalizeImagesForModel(images: ImageContent[] | undefined, autoResize = true): Promise<ImageContent[] | undefined> {
@@ -334,7 +334,7 @@ export class SessionProviderBoundary {
 
 	/**
 	 * Normalizes every image embedded in an agent message. `autoResize` defaults to the cap; only
-	 * an attached-file message passes `images.autoResize`.
+	 * an attached-file message passes the inverse of `images.noAutoResize`.
 	 */
 	async normalizeAgentMessageImages<T extends AgentMessage>(message: T, autoResize = true): Promise<T> {
 		if (!("content" in message)) return message;

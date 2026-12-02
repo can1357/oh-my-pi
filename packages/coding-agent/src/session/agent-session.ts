@@ -635,7 +635,7 @@ import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
 import { cfgEvalJs, cfgEvalPy, cfgEvalToolsEnabled, cfgEvalWorkpoolFreshAgents } from "../eval/settings";
 import { cfgExtensions, type SkillsSettings } from "../extensibility/settings";
 import {
-	cfgImagesAutoResize,
+	cfgImagesNoAutoResize,
 	cfgMagicKeyword,
 	cfgMagicKeywordsEnabled,
 	cfgThemeDark,
@@ -9557,7 +9557,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
 		return normalizeModelContextImages(images, {
 			model: this.model,
-			autoResize: cfgImagesAutoResize.get(this.settings),
+			autoResize: !cfgImagesNoAutoResize.get(this.settings),
 		});
 	}
 
@@ -10646,7 +10646,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Auto-read @filepath mentions
 			const fileMentions = extractFileMentions(expandedText);
 			if (fileMentions.length > 0) {
-				const autoResizeImages = cfgImagesAutoResize.get(this.settings);
+				const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
 					autoResizeImages,
 					useHashLines: resolveFileDisplayMode(this).hashLines,
@@ -10657,7 +10657,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: (this.editStore ??= new EditStore()),
 					signal: setupAbort.signal,
 				});
-				// Attached-file images follow images.autoResize for the WebP pass too; other payloads keep the cap.
+				// Attached-file images follow images.noAutoResize for the WebP pass too; other payloads keep the cap.
 				for (const fileMentionMessage of fileMentionMessages) {
 					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage, autoResizeImages));
 				}

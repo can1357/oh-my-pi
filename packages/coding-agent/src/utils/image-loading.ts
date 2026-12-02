@@ -250,7 +250,7 @@ export interface NormalizeModelContextImagesOptions {
 	/** Model the images are bound for; used to derive encoder constraints (WebP exclusion for Ollama). */
 	model?: Model;
 	resize?: ImageResizeOptions;
-	/** `images.autoResize`. When false, images keep their size except WebP for models that cannot decode it. */
+	/** Inverse of `images.noAutoResize`. When false, images keep their size except WebP for models that cannot decode it. */
 	autoResize: boolean;
 }
 
@@ -313,7 +313,7 @@ export async function normalizeModelContextImages(
  * Rewrites historical/resumed WebP blocks in the ephemeral provider request.
  * Persisted session messages remain untouched, while STB-backed local servers
  * never receive a format they cannot decode.
- * `autoResize` is `images.autoResize`: off keeps the re-encoded WebP at full size, as admission does.
+ * `autoResize` is the inverse of `images.noAutoResize`: false keeps the re-encoded WebP at full size, as admission does.
  */
 export async function normalizeModelContextMessages(
 	messages: Message[],

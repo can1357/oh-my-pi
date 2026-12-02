@@ -1043,7 +1043,7 @@ describe("Coding Agent Tools", () => {
 
 			const pixels = await toolWith(
 				ReadTool,
-				{ "images.autoResize": false },
+				{ "images.noAutoResize": true },
 				{ getActiveModel: () => visionModel },
 			).execute("read", { path: testFile });
 			expect(pixels.content[0]?.type).toBe("text");
