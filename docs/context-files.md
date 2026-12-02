@@ -190,7 +190,7 @@ Context files for directories below the working directory, loaded because a tool
 - A file loads once while its message stays whole in the conversation. If compaction, a rewind, or `/shake` removes or shortens the message, the next touch loads the file again; resuming a session does not repeat it.
 - Files at or above the working directory are never loaded this way; they are already in `<repo-rules>`.
 - `node_modules`, hidden directories (`.git`, `.venv`, ...), and everything below them are skipped.
-- `--no-context-files` turns nested loading off too. Task subagents skip nested `AGENTS.md` files, as they do at startup, and still load `CLAUDE.md`.
+- `--no-context-files` turns nested loading off too. Task subagents drop nested files named `AGENTS.md`, as they do at startup. The filter runs after shadowing, so a `CLAUDE.md` beside an `AGENTS.md` does not load either.
 - `bash`, `grep`, and `find` calls do not trigger loading, and neither do tool calls made from inside `eval`.
 - The files arrive after the call that touched the directory, so the first edit there is made without them.
 - A context file created or changed after its directory was first loaded is picked up only after `/new` or `/clear`.
