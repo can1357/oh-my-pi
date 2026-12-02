@@ -69,13 +69,15 @@ test("emits complete OSC 133 zones only on first retirement, not during viewport
 	const first = { text: "first prompt", promptZoneKey: {} };
 	const surface = createSurface(() => ({
 		main: () =>
-			rebuilt()
-				? [
-						<UserMessage key="rebuilt" model={first} />,
-						<UserMessage key="suppressed" model={{ text: "unmarked prompt", promptZones: false }} />,
-						<UserMessage key="new" model={{ text: "next prompt" }} />,
-					]
-				: <UserMessage key="original" model={first} />,
+			rebuilt() ? (
+				[
+					<UserMessage key="rebuilt" model={first} />,
+					<UserMessage key="suppressed" model={{ text: "unmarked prompt", promptZones: false }} />,
+					<UserMessage key="new" model={{ text: "next prompt" }} />,
+				]
+			) : (
+				<UserMessage key="original" model={first} />
+			),
 		dock: <rows lines={dock} />,
 	}));
 	const backend = new TermBackend({ surface, driver, theme: () => PLAIN_THEME });

@@ -97,24 +97,38 @@ function render(v: Json, indent: string): string[] {
 	return out.length ? out : [`${indent}{}`];
 }
 
-/** Index just past the bracket closing the one at `start`, string-aware; -1 if unbalanced. */
-function matchBracket(text: string, start: number): number {
-	let depth = 0;
-	let quote = "";
-	for (let i = start; i < text.length; i++) {
-		const c = text[i];
-		if (quote) {
-			if (c === "\\") i++;
-			else if (c === quote) quote = "";
-			continue;
-		}
-		if (c === '"') quote = c;
-		else if (c === "{" || c === "[") depth++;
-		else if (c === "}" || c === "]") {
-			depth--;
-			if (depth === 0) return i + 1;
-		}
+/** ASCII that strict JSON allows outside strings: whitespace, punctuation, number chars, letters of true/false/null. */
+const JSON_BARE = new Uint8Array(128);
+for (const c of ' \t\n\r{}[]:,"0123456789+-.eEtrufalsn') JSON_BARE[c.charCodeAt(0)] = 1;
+
+/**
+ * Index just past the strict-JSON array/object opening at `start`, or -1 when the text there can't be one: unbalanced
+ * or mismatched brackets, a bare non-JSON character, a raw control character in a string. Any end it returns is the
+ * matching bracket's. A scan settles every bracket it opens on the way into `ends`, so nested blocks are never rescanned.
+ */
+function jsonEnd(text: string, start: number, ends: Map<number, number>): number {
+	const known = ends.get(start);
+	if (known !== undefined) return known;
+	const stack: number[] = [];
+	scan: for (let i = start; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c === 0x22) {
+			for (i++; ; i++) {
+				if (i >= text.length) break scan;
+				const s = text.charCodeAt(i);
+				if (s === 0x22) break;
+				if (s < 0x20) break scan;
+				if (s === 0x5c) i++;
+			}
+		} else if (c === 0x7b || c === 0x5b) stack.push(i);
+		else if (c === 0x7d || c === 0x5d) {
+			// `{` + 2 is `}`, `[` + 2 is `]`.
+			if (text.charCodeAt(stack[stack.length - 1]) + 2 !== c) break;
+			ends.set(stack.pop()!, i + 1);
+			if (stack.length === 0) return i + 1;
+		} else if (c >= 128 || !JSON_BARE[c]) break;
 	}
+	for (const open of stack) ends.set(open, -1);
 	return -1;
 }
 
@@ -187,6 +201,7 @@ export function densify(text: string, strict: boolean): { text: string; blocks: 
 	const out: string[] = [];
 	let blocks = 0;
 	const starts: number[] = [];
+	const ends = new Map<number, number>();
 	let off = 0;
 	for (const line of lines) {
 		starts.push(off);
@@ -197,7 +212,7 @@ export function densify(text: string, strict: boolean): { text: string; blocks: 
 		const trimmed = line.trimEnd();
 		if (trimmed.endsWith("{") || trimmed.endsWith("[")) {
 			const open = starts[i] + trimmed.length - 1;
-			const end = matchBracket(text, open);
+			const end = jsonEnd(text, open, ends);
 			if (end > 0 && end - open > 300) {
 				const src = text.slice(open, end);
 				const value = tryParse(src, false);

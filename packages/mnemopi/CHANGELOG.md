@@ -2,14 +2,40 @@
 
 ## [Unreleased]
 
-### Removed
+### Fixed
 
-- Removed unused public configuration exports from @oh-my-pi/pi-mnemopi/config.
+- Fixed one memory that a hosted embedding provider refuses (e.g. NVIDIA NIM rejecting any text containing `<img`) leaving every other memory in its batch without a vector, blocking embedding-model switches, and being re-sent on every start. The other memories now embed, and the refused one stays on keyword recall until its text or the embedding model changes ([#21162](https://github.com/can1357/oh-my-pi/issues/21162)).
+
+## [19.4.1] - 2026-12-01
+
+### Added
+
+- Added `Mnemopi.embedQuery()`, which returns the query embedding that `recallEnhanced()` would compute. Pass it to `recallEnhanced()` as `queryEmbedding` to limit how long recall waits for embeddings ([#21173](https://github.com/can1357/oh-my-pi/issues/21173)).
 
 ### Fixed
 
-- Fixed local embedding rebuilds repeatedly timing out on large memory backlogs by splitting local requests into smaller batches ([#18559](https://github.com/can1357/oh-my-pi/issues/18559))
-- Fixed working memory growing past its configured limit and keeping expired memories in some recovered memory databases ([#20808](https://github.com/can1357/oh-my-pi/pull/20808) by [@sjawhar](https://github.com/sjawhar))
+- Fixed recall previews of long memories showing only the first 500 characters. Previews now show the part of the memory that best matches the query. If no later part matches better, they show the beginning ([#21203](https://github.com/can1357/oh-my-pi/pull/21203) by [@itskaism](https://github.com/itskaism)).
+- Fixed sleep consolidation changing transcripts and other free-form text. Commands and punctuation are now kept, and Unicode characters are no longer split when episode size is limited ([#21142](https://github.com/can1357/oh-my-pi/pull/21142) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+
+## [19.4.0] - 2026-11-30
+
+### Fixed
+
+- Fixed hosted embedding rebuilds looping forever when the server rejects an input as too long. The input is now clipped again and the rest of the batch still gets embedded. Over-limit errors are no longer retried, and large batches get a longer timeout ([#20450](https://github.com/can1357/oh-my-pi/issues/20450)).
+- Fixed memory stores failing to open, and embedding rebuilds stopping after a model change, when a memory has non-text content or no text ID. These memories are now skipped with a warning ([#20613](https://github.com/can1357/oh-my-pi/pull/20613) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed interrupted embedding rebuilds failing to resume when a stored embedding is missing its memory ID ([#20613](https://github.com/can1357/oh-my-pi/pull/20613) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed "database is locked" errors when opening a memory bank while another process is writing to it ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- Removed unused public exports from `@oh-my-pi/pi-mnemopi/config`.
+
+### Fixed
+
+- Fixed repeated timeouts when rebuilding local embeddings for large memory backlogs ([#18559](https://github.com/can1357/oh-my-pi/issues/18559)).
+- Fixed an issue where some recovered memory databases could exceed the configured working memory limit and retain expired memories ([#20808](https://github.com/can1357/oh-my-pi/pull/20808) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.1.0] - 2026-11-21
 

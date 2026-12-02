@@ -30,6 +30,7 @@ import {
 	rowHint,
 	snapshotTools,
 	type ToolRuntimeSource,
+	type ToolSnapshot,
 } from "./extensions-data";
 import { selectKeyId } from "../../../config/keybindings/matchers";
 
@@ -376,7 +377,7 @@ export class ExtensionListModel {
 	#pickerItem(
 		row: Exclude<ListRow, { type: "kind-header" }>,
 		masterOff: boolean,
-		tools: ToolRuntimeSource | undefined,
+		tools: ToolSnapshot | undefined,
 	): TspPickerItem {
 		const id = rowId(row);
 		if (row.type === "master") {

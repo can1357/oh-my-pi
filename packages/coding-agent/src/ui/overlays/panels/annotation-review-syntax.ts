@@ -11,6 +11,7 @@ import type {
 /** One span row per logical source line; an absent row keeps its plain rendering. */
 type ReviewSyntax = readonly (HighlightedLine | undefined)[];
 
+/** Spans per line; undefined when the language is unsupported or highlighting altered the text. */
 function highlightLines(
 	lines: readonly string[],
 	language: string | undefined,
@@ -18,22 +19,15 @@ function highlightLines(
 	if (!language || !supportsLanguage(language) || lines.length === 0) return undefined;
 	const display = lines.map(line => replaceTabs(sanitizeText(line)));
 	const spans = highlightSpans(display.join("\n"), language);
-	if (
-		spans.length === display.length &&
-		spans.every((line, index) => line.map(span => span.t).join("") === display[index])
-	)
-		return spans;
-	return undefined;
-}
-
-function languageForText(source: TextReviewSource): string | undefined {
-	if (source.provenance?.kind === "file") return languageFromPath(source.provenance.path);
-	return source.language;
+	const intact =
+		spans.length === display.length && spans.every((line, i) => line.map(span => span.t).join("") === display[i]);
+	return intact ? spans : undefined;
 }
 
 /** Style the display copy only; note quotes still come from the original source. */
 export function highlightReviewText(source: TextReviewSource, lines: readonly string[]): ReviewSyntax | undefined {
-	return highlightLines(lines, languageForText(source));
+	const { provenance } = source;
+	return highlightLines(lines, provenance?.kind === "file" ? languageFromPath(provenance.path) : source.language);
 }
 
 /** Tokenize the two sides of each hunk independently, then restore visible row order. */
@@ -45,26 +39,25 @@ export function highlightReviewDiff(file: ReviewDiffFile): ReviewSyntax | undefi
 
 	const syntax: (HighlightedLine | undefined)[] = [];
 	const hunk: ReviewSourceRow[] = [];
-	function flush(): void {
-		if (hunk.length === 0) return;
+	const flush = (): void => {
+		const oldRows = hunk.filter(row => row.kind !== "added");
+		const newRows = hunk.filter(row => row.kind !== "removed");
 		const oldLines = highlightLines(
-			hunk.filter(row => row.kind !== "added").map(row => row.content),
+			oldRows.map(row => row.content),
 			oldLanguage,
 		);
 		const newLines = highlightLines(
-			hunk.filter(row => row.kind !== "removed").map(row => row.content),
+			newRows.map(row => row.content),
 			newLanguage,
 		);
 		let oldIndex = 0;
 		let newIndex = 0;
 		for (const row of hunk) {
 			const before = row.kind !== "added" ? oldLines?.[oldIndex++] : undefined;
-			const after = row.kind !== "removed" ? newLines?.[newIndex++] : undefined;
-			syntax.push(after ?? before);
+			syntax.push(row.kind !== "removed" ? (newLines?.[newIndex++] ?? before) : before);
 		}
 		hunk.length = 0;
-	}
-
+	};
 	for (const row of file.rows) {
 		if (row.kind === "hunk") flush();
 		else if (row.kind !== "no-newline") hunk.push(row);

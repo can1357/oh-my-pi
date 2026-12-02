@@ -37,6 +37,7 @@ import {
 	useContext,
 } from "@oh-my-pi/pi-tui";
 import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import type { ReplayOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { mountNode, type ViewEntry, ViewList } from "./views";
@@ -56,6 +57,16 @@ export interface TranscriptBlock extends ViewEntry {
 	 * edge-trimming wrapper, or an inline block's children (see {@link BlockOptions.inline}).
 	 */
 	readonly native: Accessor<readonly UiNode[]>;
+}
+
+/**
+ * Whether `node` draws something: a layout `col`/`row` only through a child that does. Selectors
+ * over transcript turns (`/rewind`) step over a turn whose blocks draw nothing, such as the empty
+ * reply a user interrupt leaves.
+ */
+export function showsAnything(node: UiNode): boolean {
+	if (node.kind !== "col" && node.kind !== "row") return true;
+	return node.children().some(showsAnything);
 }
 
 /** Options of {@link Transcript.append}. */
@@ -87,7 +98,7 @@ export interface TranscriptHost {
 	/** Whether the terminal acknowledged rows of `node`'s own content in scrollback, not only its separator. */
 	contentInHistory(node: UiNode): boolean;
 	/** Rebuild terminal scrollback from the current main region. */
-	replayHistory(): void;
+	replayHistory(options?: ReplayOptions): void;
 	/** Describe again the settled block holding `node` (Tern dropped its description). */
 	redescribe(node: UiNode): void;
 }
@@ -143,8 +154,11 @@ export class Transcript {
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
-	/** An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row). */
-	onAction: ((act: string) => void) | undefined;
+	/**
+	 * An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row,
+	 * a fleet button's `tray.stop`), with the value Tern split off it (`act=value` arrives as both).
+	 */
+	onAction: ((act: string, value: string | undefined) => void) | undefined;
 
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();
@@ -230,7 +244,7 @@ export class Transcript {
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
 		this.#blocks.retain(block => keep.has(block));
-		if (retired) this.#host?.replayHistory();
+		if (retired) this.#host?.replayHistory({ preserveDock: true });
 	}
 
 	/** Mount a block before `anchor` (at the end when it is gone). */
@@ -371,7 +385,7 @@ export class Transcript {
 	#fallback(node: UiNode): void {
 		const handlers = node.handlers as UiHandlers;
 		handlers.onSelect ??= item => this.onSelect?.(item);
-		handlers.onAction ??= act => this.onAction?.(act);
+		handlers.onAction ??= (act, event) => this.onAction?.(act, event.value);
 	}
 
 	#compact(node: UiNode): boolean {

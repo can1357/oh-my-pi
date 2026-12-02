@@ -54,9 +54,10 @@ provider "devin" {
 	catalog-endpoint-budgets #true
 
 	// Enterprise (ACUs) fallback prices: https://docs.devin.ai/desktop/models
-	// (as of 2026-11-05). Seed only when upstream reports no token price.
+	// (as of 2026-11-30). Seed only when upstream reports no token price.
 	// Self-serve SWE-2 Flash is free until 2026-12-04 18:00 UTC; SWE-2 in
-	// Desktop/CLI through 2026-11-30. Account-specific token rates stay intact.
+	// Desktop/CLI through 2026-11-30, SWE-2.1 through 2026-12-08 (Pacific).
+	// Account-specific token rates stay intact.
 
 	// SWE-2 promo ends at 2027-01-01 08:00 UTC (midnight Pacific after 2026-12-31).
 	// residue: the family's logical id plus its raw effort uids, which stay
@@ -73,6 +74,26 @@ provider "devin" {
 					input 3
 					output 15
 					cache-read 0.3
+					cache-write 0
+				}
+			}
+		}
+	}
+
+	// SWE-2.1 promo ends at 2027-01-31 08:00 UTC (midnight Pacific after 2027-01-30).
+	// residue: the logical id plus its raw effort uids, as for SWE-2 above.
+	models "swe-2-1" "swe-2-1-low" "swe-2-1-medium" "swe-2-1-high" "swe-2-1-xhigh" "swe-2-1-max" {
+		cost-fallback {
+			input 0.5
+			output 2.5
+			cache-read 0.05
+			cache-write 0
+			effective-rates {
+				list-price {
+					effective-from "2027-01-31T08:00:00Z"
+					input 2
+					output 10
+					cache-read 0.2
 					cache-write 0
 				}
 			}

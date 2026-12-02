@@ -31,7 +31,7 @@ use std::{
 	future::{self, Future},
 	panic::{AssertUnwindSafe, catch_unwind},
 	pin::pin,
-	sync::LazyLock,
+	sync::{Arc, LazyLock},
 };
 
 use futures::FutureExt;
@@ -80,7 +80,20 @@ pub fn signal_aborted(signal: &Unknown) -> bool {
 impl CancelToken {
 	/// Create a new cancel token from optional timeout and abort signal.
 	pub fn new(timeout_ms: Option<u32>, signal: Option<Unknown>) -> Self {
-		let mut result = Self { core: core_cancel::CancelToken::new(timeout_ms) };
+		Self::with_core(core_cancel::CancelToken::new(timeout_ms), signal)
+	}
+
+	/// A cancel token bounded by a deadline its owner may pause, and an optional
+	/// abort signal.
+	pub fn with_deadline(
+		deadline: Option<Arc<core_cancel::Deadline>>,
+		signal: Option<Unknown>,
+	) -> Self {
+		Self::with_core(core_cancel::CancelToken::with_deadline(deadline), signal)
+	}
+
+	fn with_core(core: core_cancel::CancelToken, signal: Option<Unknown>) -> Self {
+		let mut result = Self { core };
 		if let Some(raw_signal) = signal {
 			// `on_abort` only fires for a future JS `abort` event. Do not wrap an
 			// already-aborted signal: napi's wrapper replaces its `onabort`
@@ -511,7 +524,8 @@ where
 	Ok(PromiseRaw::new(env.raw(), promise.raw()))
 }
 
-/// The runtime every filesystem walk runs on.
+/// The runtime every filesystem walk runs on, and the shell's in-process
+/// utilities with it ([`filesystem_runtime`]).
 ///
 /// Separate from the addon's scheduler pool on purpose, and the separation has
 /// to be a *runtime* rather than a thread: the walkers spawn their own tasks
@@ -533,6 +547,14 @@ static FS_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 		.build()
 		.expect("filesystem runtime")
 });
+
+/// [`FS_RUNTIME`]'s handle, where a shell runs its in-process utilities: they
+/// walk and read files like the callers below, and on the scheduler pool a
+/// long `fd` or `grep` would leave no worker for the shell's own timers and
+/// every other native call.
+pub(crate) fn filesystem_runtime() -> tokio::runtime::Handle {
+	FS_RUNTIME.handle().clone()
+}
 
 /// Drive the work future until it settles or its caller cancels.
 ///
@@ -560,10 +582,10 @@ where
 	let fs = fs.with_cancellation(cancellation.clone());
 	// Set from this frame, on the caller's runtime, when it returns or is
 	// dropped. The aborts below land only when an `FS_RUNTIME` worker next
-	// polls the aborted task, and with a few walks in flight every worker is
-	// in a walker's listing loop, so none ever does: the walks ran over the
-	// whole tree after their callers had timed out. Every walk the work
-	// starts reads this flag at its next directory instead.
+	// polls the aborted task, which workers blocked in slow listings may not
+	// do for long, so the walks ran on after their callers had timed out.
+	// Every walk the work starts reads this flag at its next directory
+	// instead.
 	let stop = omp_xfs::walk::Stop::new();
 	let _stop_on_exit = stop.clone().on_drop();
 	let spawned = FS_RUNTIME.spawn(async move {
@@ -813,6 +835,10 @@ mod tests {
 	/// runtime, and a bare `JoinHandle` would detach on drop. Covers a walk
 	/// that yields between directories; one parked in a stalled syscall is
 	/// bounded by the device.
+	///
+	/// The start is a handshake rather than a sleep, so a slow scheduler
+	/// cannot fail it; only the span between the drop and the walk's own
+	/// completion is a wait, and it is generous.
 	#[test]
 	fn dropping_the_caller_stops_the_walk() {
 		use std::{
@@ -828,9 +854,8 @@ mod tests {
 			.enable_all()
 			.build()
 			.unwrap();
-		let started = Arc::new(AtomicBool::new(false));
+		let (started_tx, started_rx) = flume::bounded::<()>(1);
 		let ran_on = Arc::new(AtomicBool::new(false));
-		let started_probe = Arc::clone(&started);
 		let ran_on_probe = Arc::clone(&ran_on);
 
 		host.block_on(async move {
@@ -839,23 +864,22 @@ mod tests {
 				CancelToken::new(None, None),
 				Fs::native(),
 				move |_fs| async move {
-					started_probe.store(true, Ordering::SeqCst);
+					let _ = started_tx.send(());
 					// The yield point a walker has between directories.
-					tokio::time::sleep(Duration::from_millis(200)).await;
+					tokio::time::sleep(Duration::from_secs(2)).await;
 					ran_on_probe.store(true, Ordering::SeqCst);
 					Ok(1_u32)
 				},
 			));
 			let mut walk = Some(walk);
-			// Start it, then let go while the work is still in flight.
+			// Let go the moment the walk is in flight.
 			tokio::select! {
 				_ = walk.as_mut().unwrap() => panic!("the walk finished before it was dropped"),
-				() = tokio::time::sleep(Duration::from_millis(60)) => {},
+				started = started_rx.recv_async() => started.expect("the walk never started"),
 			}
-			assert!(started.load(Ordering::SeqCst), "the walk never started");
 			drop(walk.take());
 
-			tokio::time::sleep(Duration::from_millis(400)).await;
+			tokio::time::sleep(Duration::from_secs(3)).await;
 			assert!(
 				!ran_on.load(Ordering::SeqCst),
 				"the walk ran on after its caller was dropped, so a torn-down host leaves filesystem \

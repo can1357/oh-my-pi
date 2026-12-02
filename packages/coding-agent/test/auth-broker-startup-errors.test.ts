@@ -1,17 +1,9 @@
 /**
- * A configured-but-unreachable auth broker must not crash startup with a raw
- * uncaught `AuthBrokerError` stack trace. Startup auth discovery is wrapped so
- * the failure surfaces as an actionable stderr message and a clean
- * `process.exit(1)`, mirroring the other startup error paths (session
- * resolution, model resolution, export).
- *
- * The broker deliberately replaces the local credential store when configured,
- * so an unreachable broker stays fatal — the contract is the recovery guidance,
- * not a silent fallback to local credentials.
+ * A configured-but-unreachable auth broker stays fatal (it replaces the local credential store), but startup must
+ * surface recovery guidance and a clean `process.exit(1)`, not a raw uncaught `AuthBrokerError`.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { AuthBrokerError } from "@oh-my-pi/pi-ai/auth-broker";
-import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
+import { AuthBrokerError, MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
@@ -26,30 +18,21 @@ class ProcessExitSignal extends Error {
 }
 
 // `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
-afterEach(() => {
-	clearOmpExtensionCliRoots();
-});
+afterEach(() => clearOmpExtensionCliRoots());
 
 describe("describeAuthBrokerStartupError", () => {
-	it("turns a broker connection failure into recovery guidance", async () => {
+	it("turns a broker connection failure into recovery guidance and leaves other errors to the caller", async () => {
 		const message = await describeAuthBrokerStartupError(
 			new AuthBrokerError("Auth broker request failed after 2 attempt(s)"),
 		);
-		expect(message).not.toBeNull();
 		expect(message).toContain("Auth broker request failed after 2 attempt(s)");
 		// Both recovery routes: start it, or disable it.
 		expect(message).toContain("omp auth-broker serve");
 		expect(message).toContain("omp config reset auth.broker.url");
 		expect(message).toContain("OMP_AUTH_BROKER_URL");
-	});
-
-	it("passes through a missing-token message unchanged", async () => {
+		// A missing-token message passes through unchanged; unrelated errors return null so the caller rethrows.
 		const err = new MissingApiKeyError(undefined, "OMP_AUTH_BROKER_URL is set but no bearer token is available.");
 		expect(await describeAuthBrokerStartupError(err)).toBe(err.message);
-	});
-
-	it("returns null for unrelated errors so the caller rethrows them", async () => {
-		expect(await describeAuthBrokerStartupError(new Error("boom"))).toBeNull();
 		expect(await describeAuthBrokerStartupError(new TypeError("nope"))).toBeNull();
 	});
 });

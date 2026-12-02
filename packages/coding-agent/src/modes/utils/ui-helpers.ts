@@ -1,13 +1,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import { settings } from "../../config/settings";
+import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
+import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
 import { isUserTurnInitiator } from "../../session/messages";
 import type { SessionContext, StrippedToolCallsMarker } from "../../session/session-context";
@@ -452,6 +454,8 @@ export class UiHelpers {
 		}
 
 		const linkTargets = getAssistantMessageLinkTargets(ctx);
+		// When each replayed call began running: with its result's time it dates the card's run, as live.
+		const toolStarts = toolExecutionStartTimes(ctx.viewSession.sessionManager.getEntries());
 		let readGroup: PendingTool | null = null;
 		const sealReadGroup = (): void => {
 			readGroup?.seal();
@@ -463,6 +467,8 @@ export class UiHelpers {
 		};
 		const readToolCallArgs = new Map<string, Record<string, unknown>>();
 		const readToolCallAssistants = new Map<string, AssistantView>();
+		// Calls shown with their turn's error: one that ran inside the stream (Cursor) can still have a real result.
+		const erroredCalls = new Map<string, PendingTool>();
 		// Defer per-turn metrics until the turn's tool results have materialized.
 		// Read-only invisible turns attach the metrics to their shared compact
 		// group; every other turn keeps the standalone row below its tool blocks.
@@ -615,6 +621,8 @@ export class UiHelpers {
 								false,
 								content.id,
 							);
+							erroredCalls.set(content.id, group);
+							readToolCallAssistants.set(content.id, assistant);
 						} else if (afterToolSegment) {
 							const group = ensureReadGroup();
 							group.updateArgs(content.arguments, content.id, message.timestamp);
@@ -661,6 +669,7 @@ export class UiHelpers {
 							false,
 							content.id,
 						);
+						erroredCalls.set(content.id, pending);
 					} else {
 						ctx.pendingTools.set(content.id, pending);
 					}
@@ -694,6 +703,10 @@ export class UiHelpers {
 					: undefined;
 			} else if (message.role === "toolResult") {
 				if (options.preservedLiveToolCallIds?.has(message.toolCallId)) continue;
+				const errored = erroredCalls.get(message.toolCallId);
+				// The placeholder for a call that never ran keeps the turn's error.
+				if (errored && isSyntheticToolResultMessage(message)) continue;
+				if (errored) ctx.pendingTools.set(message.toolCallId, errored);
 				const pendingRead = ctx.pendingTools.get(message.toolCallId);
 				// Mirror the call side: resolve the wire toolName through the registry
 				// so aliased results route under the canonical name their call used.
@@ -758,7 +771,11 @@ export class UiHelpers {
 					} else if (frame && isBackground) {
 						pending.updateResult(frame, partial, message.toolCallId);
 					} else {
-						pending.updateResult(message, partial, message.toolCallId);
+						// History dates the run, from its persisted start to its result (a call shown with its
+						// turn's error settled when it was drawn).
+						const startedAt = errored ? undefined : toolStarts.get(message.toolCallId);
+						if (startedAt !== undefined) pending.setExecutionStarted(message.toolCallId, startedAt);
+						pending.updateResult(message, partial, message.toolCallId, message.timestamp);
 					}
 					if (isBackground && !settled) {
 						pending.parkAsBackground();
@@ -864,7 +881,8 @@ export class UiHelpers {
 		if (ctx.viewSession.isStreaming) {
 			for (const [toolCallId, pending] of ctx.pendingTools) {
 				pending.setArgsComplete(toolCallId);
-				if (ctx.eventController?.hasToolExecutionStarted(toolCallId)) pending.setExecutionStarted(toolCallId);
+				if (ctx.eventController?.hasToolExecutionStarted(toolCallId))
+					pending.setExecutionStarted(toolCallId, toolStarts.get(toolCallId));
 			}
 		} else {
 			for (const [toolCallId, pending] of ctx.pendingTools) {
@@ -1043,16 +1061,6 @@ export class UiHelpers {
 			this.#lastStatus = undefined;
 			committed = true;
 			options.onCommit?.(context);
-
-			// Show compaction info if session was compacted.
-			let compactionCount = 0;
-			for (const entry of ctx.viewSession.sessionManager.getEntries()) {
-				if (entry.type === "compaction") compactionCount++;
-			}
-			if (compactionCount > 0) {
-				const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
-				ctx.showStatus(`Session compacted ${times}`);
-			}
 		} finally {
 			if (!committed) {
 				transcript.abort();
@@ -1094,7 +1102,7 @@ export class UiHelpers {
 				rows: [
 					{
 						parts: [{ text, color: "dim" }],
-						native: { tone: "info", icon: `provider:${model.provider}`, message: [{ t: text, s: "dim" }] },
+						native: { tone: "info", icon: logoIcon(model.provider), message: [{ t: text, s: "dim" }] },
 					},
 				],
 			}),

@@ -13,6 +13,7 @@ import {
 	RunTrace,
 	Shell,
 	type ShellCommands,
+	type ShellDeadline,
 	type ShellFilesystem,
 	type ShellRunResult,
 	type ShellSpeech,
@@ -23,6 +24,7 @@ import { formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "../tools/streaming-output";
@@ -51,12 +53,16 @@ import {
  * Environment naming the agent session a command runs for: `PI_SESSION_ID` and
  * `PI_SESSION_FILE` (its transcript's absolute path). Every command omp runs
  * for a session carries it (bash tool calls and their services, eval `sh()`,
- * `!` commands, loop conditions, autoresearch runs), so programs such as
+ * `!` commands, loop conditions, autoresearch runs, Git hooks run by the eval
+ * `commit` helper), so programs such as
  * `ovnfs new` can tie what they create to the session. Both keys are always
  * set: an empty value replaces a stale one inherited from a parent omp
  * process, since an env overlay cannot unset.
  */
-export function sessionShellEnv(session: { id?: string | null; file?: string | null }): Record<string, string> {
+export function sessionShellEnv(session: { id?: string | null; file?: string | null }): {
+	PI_SESSION_ID: string;
+	PI_SESSION_FILE: string;
+} {
 	return { PI_SESSION_ID: session.id ?? "", PI_SESSION_FILE: session.file ?? "" };
 }
 
@@ -64,6 +70,12 @@ export interface BashExecutorOptions {
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
+	/**
+	 * The run's deadline, built from `timeout` by the caller so it can pause it while the run waits
+	 * on the user ({@link ShellDeadline.pause}); the embedded shell then counts only the rest. Only
+	 * with a positive `timeout`.
+	 */
+	deadline?: ShellDeadline;
 	onChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
@@ -164,6 +176,8 @@ export interface BashResult extends OutputSummary {
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
@@ -710,6 +724,11 @@ async function executeUserShellPty(run: {
 }): Promise<BashResult> {
 	const session = new PtySession();
 	const newlines = new StreamNewlineNormalizer();
+	// Nothing plays terminal behind this PTY, so a probing program (gh, termenv)
+	// waits out its reply timeout (#10214). Answer its queries from the output.
+	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
+	// so that one query stays unanswered on Windows.
+	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
 	const result = await session.startArgv(
 		{
 			application: run.shell,
@@ -723,6 +742,14 @@ async function executeUserShellPty(run: {
 		},
 		(err, chunk) => {
 			if (err || !chunk) return;
+			const reply = responder.feed(chunk);
+			if (reply) {
+				try {
+					session.write(reply);
+				} catch {
+					// The command exited between its output and the reply.
+				}
+			}
 			run.pty.onChunk(chunk);
 			// Preserve raw bytes for the terminal display, but extract graphics
 			// before the transcript sink sanitizes or truncates the clean text.
@@ -966,7 +993,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const fallbackTimeoutMs = nativeOwnsTimeout
 			? deadlineTimeoutMs + NATIVE_TIMEOUT_FALLBACK_GRACE_MS
 			: deadlineTimeoutMs;
-		const fallbackAt = performance.now() + fallbackTimeoutMs;
+		let fallbackAt = performance.now() + fallbackTimeoutMs;
 		const onDeadline = (): void => {
 			// A timer can fire early by the clock the deadline and wall time use: after the
 			// host slept, timers count the sleep while the native deadline does not. Wait out
@@ -975,6 +1002,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			const remainingMs = fallbackAt - performance.now();
 			if (remainingMs > 0) {
 				timeoutTimer = setTimeout(onDeadline, remainingMs);
+				return;
+			}
+			// A paused deadline is still running for the native shell: re-check after the grace while
+			// it is paused, and once it runs again, at its own end plus the grace.
+			const deadlineLeftMs = options?.deadline ? options.deadline.remainingMs() : 0;
+			if (deadlineLeftMs !== 0) {
+				const nextMs = (deadlineLeftMs ?? 0) + NATIVE_TIMEOUT_FALLBACK_GRACE_MS;
+				fallbackAt = performance.now() + nextMs;
+				timeoutTimer = setTimeout(onDeadline, nextMs);
 				return;
 			}
 			// Explicit timeouts are enforced inside omp-natives via `timeoutMs`.
@@ -1009,6 +1045,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				cwd: commandCwd,
 				env: commandEnv,
 				timeoutMs: nativeTimeoutMs,
+				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
 				filesystem: options?.filesystem,
 				speech: options?.speech,
@@ -1130,6 +1167,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			workingDir: winner.result.workingDir,
 			...(winner.result.movedCwd ? { movedCwd: true } : {}),
 			...(winner.result.errexit ? { errexit: true } : {}),
+			...(winner.result.exited ? { exited: true } : {}),
 			...(minimizedMeta ? { minimized: minimizedMeta } : {}),
 			...settleTrace(),
 			...(await settleFork()),

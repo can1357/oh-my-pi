@@ -45,6 +45,8 @@ import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
 import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
+import { USER_INTERRUPT_LABEL } from "../../session/messages";
+import { announceSessionMove } from "../../session/session-move-notice";
 import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
@@ -263,6 +265,7 @@ export class CommandController {
 		const { focus, ...frame } = options;
 		const sheet = this.ctx.shell.overlays.show(() => reportSheetView(content, frame), {
 			focus: root => focus ?? root,
+			mouse: "off",
 			// Closed from outside the report (the overlay stack was cleared): forget it.
 			onClose: () => {
 				if (this.#report?.sheet !== sheet) return;
@@ -276,7 +279,8 @@ export class CommandController {
 	/**
 	 * Show a read-only report, replacing the previous one. In text mode one that
 	 * fits the rows above the editor shows there like `/btw`: the editor keeps
-	 * focus and its Esc takes the report away. A taller one opens as a
+	 * focus and its Esc takes the report away. A taller one (any one in
+	 * fullscreen mode, which leaves it no rows there) opens as a
 	 * full-screen page on the terminal's alternate screen, scrolled with the
 	 * arrow/page keys and the wheel, so the main screen is never touched and
 	 * Esc returns to it as it was. Natively it is a focused sheet like
@@ -1345,6 +1349,7 @@ export class CommandController {
 					recallTagsMatch: state.recallTagsMatch,
 				},
 				config.scoping,
+				config.mentalModelMaxTokens,
 			);
 			if (seeds.length === 0) {
 				this.ctx.showStatus(`No built-in seeds apply to scoping=${config.scoping}.`);
@@ -1717,13 +1722,10 @@ export class CommandController {
 	 * If the target directory does not exist, the user is asked whether to create
 	 * it. The active session file and artifacts are moved into the target
 	 * directory's session bucket so `/resume` from that directory can find it.
+	 * A running turn is interrupted first (see `#relocateSession`), and the move
+	 * leaves a notice in the transcript for the model.
 	 */
 	async handleMoveCommand(targetPath?: string): Promise<void> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before moving.");
-			return;
-		}
-
 		let input: string | undefined = targetPath?.trim() || undefined;
 
 		// No argument in TUI mode: open the path autocomplete overlay.
@@ -1781,10 +1783,17 @@ export class CommandController {
 					return false;
 				}
 			}
+			// A turn still running would keep issuing tool calls against the directory
+			// being left, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the old cwd while the move lands.
+			if (this.ctx.session.isStreaming) {
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
 			return this.#relocateSession(resolvedPath);
 		});
 		if (moved) {
 			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
+			await announceSessionMove(this.ctx.session, { fromCwd: cwd, cwd: resolvedPath });
 		}
 	}
 
@@ -1793,20 +1802,25 @@ export class CommandController {
 	 * checkout when ovnfs is found, else a linked git worktree) on
 	 * `branch` (default `wt/<timestamp>`), carrying uncommitted changes along
 	 * unless `keepChanges` is false, then relocate the session there like `/move`.
-	 * Returns the worktree only when the session now lives in it.
+	 * A running turn is interrupted first — creating the worktree and cleaning the
+	 * source checkout rewrite the directory it is working in — and the move leaves
+	 * a notice in the transcript. Returns the worktree only when the session now
+	 * lives in it.
 	 */
 	async handleWorktreeCommand(
 		branch?: string,
 		options: { keepChanges?: boolean } = {},
 	): Promise<SessionWorktree | undefined> {
-		if (this.ctx.session.isStreaming) {
-			this.ctx.showWarning("Wait for the current response to finish or abort it before creating a worktree.");
-			return undefined;
-		}
 		let created: SessionWorktree | undefined;
 		await this.#withSessionMove(async () => {
 			const branchName = branch?.trim() || defaultSessionWorktreeBranch();
 			const cwd = this.ctx.sessionManager.getCwd();
+			// Creating the worktree and cleaning the source checkout rewrite the directory a
+			// running turn works in, so stop it first; the paused drain keeps its withdrawn
+			// messages from restarting a turn in the source checkout while the move lands.
+			if (this.ctx.session.isStreaming) {
+				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
+			}
 			this.ctx.showWorking("maintenance", { label: `Creating worktree on ${branchName}…`, startedAt: Date.now() });
 			let worktree: SessionWorktree;
 			try {
@@ -1837,6 +1851,7 @@ export class CommandController {
 			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
 			return true;
 		});
+		if (created) await announceSessionMove(this.ctx.session, { fromCwd: created.sourceCwd, cwd: created.path });
 		return created;
 	}
 
@@ -2303,7 +2318,7 @@ export class CommandController {
 				if (background) this.ctx.showStatus("Compaction complete");
 				// Rebuilding resets the transcript's emission ledger. Clear terminal
 				// scrollback before re-emitting its blocks (#12140).
-				this.ctx.shell.host?.replayHistory();
+				this.ctx.shell.host?.replayHistory({ preserveDock: true });
 			}
 		} catch (error) {
 			if (error instanceof CompactionCancelledError) {

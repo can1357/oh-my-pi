@@ -3,7 +3,18 @@
  * styling, symbols.
  */
 import { adjustHsv, mixHex } from "@oh-my-pi/pi-utils/color";
-import { BG_DEFAULT, type ColorDepth, colorHex, FG_DEFAULT, fgSgr, bgSgr, isLightColor, normalizeHex } from "./color";
+import {
+	BG_DEFAULT,
+	type ColorDepth,
+	colorHex,
+	FG_DEFAULT,
+	fgSgr,
+	bgSgr,
+	isLightColor,
+	normalizeHex,
+	UNDERLINE_COLOR_DEFAULT,
+	underlineSgr,
+} from "./color";
 import type { EmojiSupport, Theme } from "./contract";
 import {
 	BACKGROUND_KEYS,
@@ -25,6 +36,10 @@ export interface ThemeOptions {
 	readonly colorBlindMode?: boolean;
 	/** How the terminal draws emoji-capable glyphs; picks their form in the symbol table (default conservative). */
 	readonly emoji?: EmojiSupport;
+	/** The terminal draws styled underlines: `typo` becomes a curly underline in the `error` color (default off). */
+	readonly styledUnderlines?: boolean;
+	/** The terminal draws SGR 3 as italic rather than standout/reverse video (default true). */
+	readonly italics?: boolean;
 }
 
 /** TSP tones → the theme color that draws them. */
@@ -64,17 +79,19 @@ const ITALIC: Attribute = { open: "\x1b[3m", close: "\x1b[23m" };
 const UNDERLINE: Attribute = { open: "\x1b[4m", close: "\x1b[24m" };
 const INVERSE: Attribute = { open: "\x1b[7m", close: "\x1b[27m" };
 const STRIKE: Attribute = { open: "\x1b[9m", close: "\x1b[29m" };
+/** Curly underline; the color follows it. Closed by `CSI 24 m`, never `CSI 4:0 m`, which some terminals paint as a bar. */
+const CURLY_UNDERLINE_ON = "\x1b[4:3m";
 
-/** Attribute tokens, innermost first. */
+/** Attribute tokens other than `typo`, which each theme resolves (see {@link ThemeOptions.styledUnderlines}). */
 const ATTRIBUTE_TOKENS: Readonly<Record<string, Attribute>> = {
 	strong: BOLD,
 	em: ITALIC,
 	underline: UNDERLINE,
-	typo: UNDERLINE,
 	strike: STRIKE,
 	inverse: INVERSE,
 	faint: FAINT,
 };
+/** Attributes, innermost first. */
 const ATTRIBUTE_ORDER: readonly Attribute[] = [ITALIC, UNDERLINE, STRIKE, INVERSE, FAINT, BOLD];
 
 /**
@@ -134,6 +151,8 @@ export class ResolvedTheme implements Theme {
 	readonly name: string;
 	readonly dark: boolean;
 	readonly depth: ColorDepth;
+	/** Whether `em` emits SGR 3 (`CSI 3 m`); false where `screen*` terminfo renders SGR 3 as reverse video. */
+	readonly italics: boolean;
 	readonly symbols: ThemeSymbols;
 	/** The file the theme came from (for exports and previews). */
 	readonly json: ThemeJson;
@@ -143,6 +162,10 @@ export class ResolvedTheme implements Theme {
 	readonly #fgResolved: Record<string, string> = {};
 	readonly #palette: readonly string[];
 	readonly #paletteHex: readonly (string | undefined)[];
+	/** Per-theme attribute table: `em` is omitted when italics are unsupported; `typo` uses curly underline when supported. */
+	readonly #attributes: Readonly<Record<string, Attribute | undefined>>;
+	/** {@link ATTRIBUTE_ORDER} with a styled `typo` innermost, so a plain underline around it outlives its close. */
+	readonly #attributeOrder: readonly Attribute[];
 
 	constructor(json: ThemeJson, options: ThemeOptions = {}) {
 		const depth = options.depth ?? "truecolor";
@@ -171,6 +194,7 @@ export class ResolvedTheme implements Theme {
 			colors.mdExtensionLink = mixHex(intended(colors.text), intended(colors.mdLink), EXTENSION_LINK_TINT);
 		}
 		colors.thinkingMax ??= colors.thinkingXhigh ?? "";
+		colors.btwMode ??= colors.accent ?? "";
 
 		this.name = json.name;
 		this.json = json;
@@ -192,6 +216,20 @@ export class ResolvedTheme implements Theme {
 			const value = ansi?.[slot];
 			return value === undefined || value === "" ? undefined : colorHex(value, light);
 		});
+		const italics = options.italics !== false;
+		const typo = options.styledUnderlines
+			? {
+					open: `${CURLY_UNDERLINE_ON}${underlineSgr(colors.error ?? "", depth)}`,
+					close: `${UNDERLINE.close}${UNDERLINE_COLOR_DEFAULT}`,
+				}
+			: UNDERLINE;
+		this.italics = italics;
+		this.#attributes = {
+			...ATTRIBUTE_TOKENS,
+			em: italics ? ITALIC : undefined,
+			typo,
+		};
+		this.#attributeOrder = typo === UNDERLINE ? ATTRIBUTE_ORDER : [typo, ...ATTRIBUTE_ORDER];
 		this.symbols = new ThemeSymbols({
 			preset: options.symbolPreset ?? json.symbols?.preset ?? "unicode",
 			overrides: json.symbols?.overrides,
@@ -275,7 +313,7 @@ export class ResolvedTheme implements Theme {
 		for (const token of tokens.split(" ")) {
 			if (token === "") continue;
 			if (token === "hide") return "";
-			const attribute = ATTRIBUTE_TOKENS[token];
+			const attribute = this.#attributes[token];
 			if (attribute !== undefined) (attributes ??= []).push(attribute);
 			else if (this.#fg[token] !== undefined) color = token;
 			else if (TONE_COLORS[token] !== undefined) color = TONE_COLORS[token];
@@ -288,7 +326,7 @@ export class ResolvedTheme implements Theme {
 		}
 		let out = text;
 		if (attributes !== undefined) {
-			for (const attribute of ATTRIBUTE_ORDER)
+			for (const attribute of this.#attributeOrder)
 				if (attributes.includes(attribute)) out = withAttribute(attribute, out);
 		}
 		color ??= semantic?.color;

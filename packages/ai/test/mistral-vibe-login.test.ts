@@ -1,12 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { removeWithRetries } from "../../utils/src/temp";
+import { diskAuthFixture } from "./helpers/uai1";
 
 const SIGN_IN_URL = "https://console.mistral.ai/api/vibe/sign-in";
 const POLL_URL = "https://console.mistral.ai/api/vibe/sign-in/proc-1";
@@ -17,7 +13,7 @@ const loginMistral = getProviderDefinition("mistral")?.login;
 if (!loginMistral) throw new Error("Mistral login is not registered");
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
-	return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
+	return Response.json(body, { status, headers });
 }
 
 const completed = () => json({ status: "completed", exchange_token: "xt-1" });
@@ -185,31 +181,19 @@ describe("mistral vibe browser sign-in", () => {
 });
 
 describe("mistral vibe sign-in persistence", () => {
-	let tempDir = "";
-	let store: SqliteAuthCredentialStore | undefined;
-
-	afterEach(async () => {
-		store?.close();
-		store = undefined;
-		if (tempDir) await removeWithRetries(tempDir);
-		tempDir = "";
-	});
+	const fixture = diskAuthFixture();
 
 	it("stores the minted key as a plain API-key credential, not an OAuth row", async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-mistral-vibe-login-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
 		const mistral = mockConsole({ polls: [completed()] });
-
-		const outcome = await new AuthStorage(store).oauth.login("mistral", {
+		const outcome = await fixture.auth.oauth.login("mistral", {
 			onAuth: () => {},
 			onPrompt: async () => {
 				throw new Error("browser sign-in must not prompt");
 			},
 			fetch: mistral.fetchImpl,
 		});
-
 		expect(outcome).toEqual({ type: "api_key" });
-		expect(store.listAuthCredentials("mistral").map(row => row.credential)).toEqual([
+		expect(fixture.store.listAuthCredentials("mistral").map(row => row.credential)).toEqual([
 			expect.objectContaining({ type: "api_key", key: "vibe-key" }),
 		]);
 	});

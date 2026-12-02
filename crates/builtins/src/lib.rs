@@ -36,6 +36,8 @@ mod stdio;
 	feature = "util.du",
 	feature = "util.env",
 	feature = "util.fold",
+	feature = "util.grep",
+	feature = "util.sed",
 	feature = "util.sort",
 	feature = "util.uniq"
 ))]
@@ -213,6 +215,9 @@ mod pkill;
 /// Shared process-matching engine behind `pgrep`, `pkill`, and `pidwait`.
 #[cfg(feature = "util.proc-match")]
 mod proc_match;
+/// The POSIX ERE pattern dialect of the process-matching engine.
+#[cfg(feature = "util.proc-match")]
+mod proc_pattern;
 /// Process selector lists shared by `ps` and the process-matching engine.
 #[cfg(any(feature = "util.ps", feature = "util.proc-match"))]
 mod proc_select;

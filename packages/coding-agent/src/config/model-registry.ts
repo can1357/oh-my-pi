@@ -114,20 +114,19 @@ import {
 	resolveConfigValue,
 } from "./resolve-config-value";
 import {
+	buildLlamaCppModel,
 	DISCOVERY_DEFAULT_MAX_TOKENS,
 	type DiscoveryContext,
 	type DiscoveryProviderConfig,
 	discoverLlamaCppModelRuntimeMetadata,
 	discoverLmStudioModelRuntimeMetadata,
 	discoverModelsByProviderType,
-	ensureLlamaCppV1BaseUrl,
 	getImplicitOllamaBaseUrl,
 	getOllamaContextLengthOverride,
 	isDiscoveryAuthRejection,
 	LLAMA_CPP_DEFAULT_BASE_URLS,
 	normalizeBareDiscoveryBaseUrl,
 	normalizeLiteLLMDiscoveryBaseUrl,
-	normalizeLlamaCppBaseUrl,
 } from "./model-discovery";
 import {
 	AUTHORITATIVE_RUNTIME_CATALOG_PROVIDERS,
@@ -178,6 +177,7 @@ import {
 	validateProviderConfiguration,
 } from "./models-config";
 import type { ModelOverride, ModelsConfig, ProviderAuthMode } from "./models-config-schema";
+import { setConfiguredProviderIcons } from "./provider-icons";
 import { type Settings, settings } from "./settings";
 
 import { cfgDisabledProviders } from "./model-settings";
@@ -974,6 +974,9 @@ export class ModelRegistry {
 		snapshot: ModelRegistryMirrorBatch;
 		unsubscribe: () => void;
 	} {
+		// Mirrors share one last-sent layer, which batches are relative to (`reorder` is):
+		// bring the subscribed ones up to date so this snapshot starts from that layer.
+		if (this.#mirrorListeners.size > 0) this.#flushMirror();
 		const discovery = this.#discoveryLayer();
 		if (this.#mirrorListeners.size === 0) this.#mirroredDiscovery = discovery;
 		this.#mirrorListeners.add(listener);
@@ -1080,15 +1083,22 @@ export class ModelRegistry {
 		// Projection invalidation leaves the discovery layer intact. Other replayed
 		// changes may reset it (static reloads do), so resend the layer with those.
 		if (changes.every(change => change.kind === "invalidateProjections") && previous?.catalog && current.catalog) {
-			const catalogUnchanged =
+			// A pass that re-lands a provider moves its rows to the end of the layer; the
+			// mirror already holds those rows, so it gets their new order, not a copy.
+			const rows =
 				sameItems(previous.catalog.metricRows, current.catalog.metricRows) &&
 				sameItems(previous.catalog.authoritativeProviders, current.catalog.authoritativeProviders) &&
-				sameItems(previous.catalog.replacedCacheProviders, current.catalog.replacedCacheProviders) &&
-				sameDiscoveredRows(previous.catalog.models, current.catalog.models);
-			const statesUnchanged = sameItems(previous.states, current.states);
-			if (catalogUnchanged) {
-				if (statesUnchanged && changes.length === 0) return;
-				discovery = statesUnchanged ? undefined : { states: current.states };
+				sameItems(previous.catalog.replacedCacheProviders, current.catalog.replacedCacheProviders)
+					? matchDiscoveredRows(previous.catalog.models, current.catalog.models)
+					: undefined;
+			if (rows !== undefined) {
+				const statesUnchanged = sameItems(previous.states, current.states);
+				if (rows === "same") {
+					if (statesUnchanged && changes.length === 0) return;
+					discovery = statesUnchanged ? undefined : { states: current.states };
+				} else {
+					discovery = { states: current.states, reorder: rows };
+				}
 			}
 		}
 		const batch: ModelRegistryMirrorBatch = { seq: this.#mirrorSeq, changes, discovery };
@@ -1120,7 +1130,14 @@ export class ModelRegistry {
 		this.#startupCatalog = undefined;
 		this.#providerDiscoveryStates = new Map(layer.states.map(state => [state.provider, state]));
 		const catalog = layer.catalog;
-		if (!catalog) return;
+		if (!catalog) {
+			const reorder = layer.reorder;
+			if (!reorder) return;
+			const held = this.#runtimeDiscoveredModels;
+			this.#runtimeDiscoveredModels = Array.from(reorder, index => held[index]);
+			this.#recomposeMirrorCatalog();
+			return;
+		}
 		if (catalog.replacedCacheProviders.length > 0) {
 			const replaced = new Set(catalog.replacedCacheProviders);
 			for (const provider of replaced) {
@@ -1135,6 +1152,10 @@ export class ModelRegistry {
 		this.#runtimeAuthoritativeProviders = new Set(catalog.authoritativeProviders);
 		this.#catalogMetrics = new CatalogMetricsIndex(catalog.metricRows);
 		this.#catalogMetricRows = catalog.metricRows;
+		this.#recomposeMirrorCatalog();
+	}
+
+	#recomposeMirrorCatalog(): void {
 		const recompose = this.#hasFullSnapshot;
 		this.#dropComposedCatalog();
 		// Like the owner after a discovery pass: a composed catalog is rebuilt as the update
@@ -2851,6 +2872,7 @@ export class ModelRegistry {
 				found: true,
 			};
 		} else if (status === "not-found") {
+			setConfiguredProviderIcons(this.#modelsConfigFile.path(), {});
 			return {
 				models: [],
 				overrides: new Map(),
@@ -2874,6 +2896,7 @@ export class ModelRegistry {
 		const allModelOverrides = new Map<string, Map<string, ModelOverride>>();
 		const keylessProviders = new Set<string>();
 		const discoverableProviders: DiscoveryProviderConfig[] = [];
+		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
 		const providerEntries = Object.entries(value.providers ?? {});
 		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
 		for (const [providerName, providerConfig] of providerEntries) {
@@ -3372,11 +3395,14 @@ export class ModelRegistry {
 			// context-v7 invalidates rows cached before a row's OpenRouter-style
 			// `pricing` was read; warm v6 rows reported $0 cost (issue #15655).
 			// context-v8 respects explicit price units and embedding input rates.
+			// context-v9 invalidates rows cached before the OpenRouter-style
+			// `reasoning: { supported_efforts, default_effort, mandatory }` object
+			// was read; warm v8 rows kept the guessed ladder and no `none` off-switch.
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v8`;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v9`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised
@@ -3384,15 +3410,30 @@ export class ModelRegistry {
 			// provider id) pinned gateway ids at `reasoning: false`. The opt-out
 			// gets its own namespace for the same reason it does above: under the
 			// `offline` strategy nothing else would refetch the other mode's rows.
-			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v6`;
+			// context-v7 invalidates rows cached before the `reasoning` object
+			// ladder was read, as context-v9 does for openai-models-list above.
+			return `${providerConfig.provider}:proxy-v2-${reasoning}context-v7`;
+		}
+		if (providerConfig.discovery.type === "lm-studio") {
+			// LM Studio rows go through the openai-models-list parser. context-v1
+			// leaves the bare provider id, where pre-fix builds cached rows without
+			// the `reasoning` object ladder; the opt-out splits off as above.
+			return `${providerConfig.provider}:lm-studio-${reasoning}context-v1`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v10 invalidates rows that took `/model_group/info`'s defaulted
+			// `supports_function_calling: false` as `supportsTools: false` (#21061).
+			// rich-v9 invalidates rows cached before `reasoning_effort_levels` was
+			// read from per-deployment `model_info`.
+			// rich-v8 invalidates rosters the `/v1/models` fallback cached before the
+			// `reasoning` object ladder was read. The namespace follows the config,
+			// not the path that answered, so rich rosters refetch once as well.
 			// rich-v7 invalidates incomplete /v2/model/info rosters cached before
 			// pagination. rich-v6 moved decisions-mode groups to the Decisions
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
 			// namespace alongside the catalog package's `litellm:rich-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v7`;
+			return `${providerConfig.provider}:litellm-rich-v10`;
 		}
 		return providerConfig.provider;
 	}
@@ -3972,8 +4013,8 @@ export class ModelRegistry {
 		const runtimeManager = startup ? this.#runtimeModelManagers.get(options.providerId)?.options : undefined;
 		let failure: string | undefined;
 		try {
-			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
-				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots),
+			const result = await withModelDiscoveryTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, signal =>
+				resolveProviderModels({ ...options, cacheDbPath: this.#cacheDbPath }, strategy, snapshots, signal),
 			);
 			const models = result.models.map(model =>
 				model.provider === options.providerId ? model : { ...model, provider: options.providerId },
@@ -4061,8 +4102,8 @@ export class ModelRegistry {
 		});
 	}
 
-	// Reapply catalog policy after cache/config merges; native discovery URLs
-	// are not request roots, while custom transports own their URL suffixes.
+	// Reapply backend policy after cache/config merges so discovery roots do not
+	// overwrite the URLs required by each transport.
 	#applyDiscoveryPolicies(models: Model<Api>[]): Model<Api>[] {
 		const providers = new Map(this.#discoverableProviders.map(config => [config.provider, config.discovery.type]));
 		return models.map(model => {
@@ -4071,11 +4112,7 @@ export class ModelRegistry {
 				return buildDiscoveredModel(toModelSpec(model), providerType);
 			}
 			if (providerType !== "llama.cpp") return model;
-			const spec = toModelSpec(model);
-			if (!model.transport) {
-				spec.baseUrl = ensureLlamaCppV1BaseUrl(normalizeLlamaCppBaseUrl(model.baseUrl));
-			}
-			return buildDiscoveredModel(spec, providerType);
+			return buildLlamaCppModel(toModelSpec(model));
 		});
 	}
 
@@ -4575,6 +4612,11 @@ export class ModelRegistry {
 	/** Identity of the current full catalog snapshot. Credential availability is checked separately. */
 	get catalogRevision(): object {
 		return this.#models;
+	}
+
+	/** The models.yml this registry reads (its YAML fallback when only that exists). */
+	modelsConfigPath(): string {
+		return this.#modelsConfigFile.path();
 	}
 
 	/**
@@ -5830,6 +5872,11 @@ export interface ModelRegistryDiscoveryLayer {
 		/** Scored rows the catalog metrics index was built from, in order. */
 		readonly metricRows: Model<Api>[];
 	};
+	/**
+	 * Sent instead of `catalog` when only the order of its rows moved: row `i` is the
+	 * mirror's current row `reorder[i]`.
+	 */
+	readonly reorder?: Uint32Array;
 }
 
 /** One delivery to a mirror: changes in order, then the discovery layer when it moved. */
@@ -5851,18 +5898,52 @@ function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
  * rows and provider overrides), and what changes those inputs reaches mirrors as a change of its
  * own (`reload`, `register`). Comparing them by identity made each pass recompose every mirror.
  */
-function sameDiscoveredRows(a: readonly Model<Api>[], b: readonly Model<Api>[]): boolean {
-	return (
-		a.length === b.length &&
-		a.every((row, index) => {
-			const other = b[index];
-			if (row === other) return true;
-			if ((row.resolveHeaders === undefined) !== (other.resolveHeaders === undefined)) return false;
-			const { resolveHeaders: _rowResolver, ...rowData } = row;
-			const { resolveHeaders: _otherResolver, ...otherData } = other;
-			return Bun.deepEquals(rowData, otherData);
-		})
-	);
+function sameDiscoveredRow(row: Model<Api>, other: Model<Api>): boolean {
+	if (row === other) return true;
+	if ((row.resolveHeaders === undefined) !== (other.resolveHeaders === undefined)) return false;
+	const { resolveHeaders: _rowResolver, ...rowData } = row;
+	const { resolveHeaders: _otherResolver, ...otherData } = other;
+	return Bun.deepEquals(rowData, otherData);
+}
+
+/**
+ * How `current` discovered rows relate to `previous` ones under {@link sameDiscoveredRow}:
+ * `"same"` pairwise; a permutation (`current[i]` matches `previous[order[i]]`) when only
+ * their order moved; `undefined` when the rows themselves differ.
+ */
+function matchDiscoveredRows(
+	previous: readonly Model<Api>[],
+	current: readonly Model<Api>[],
+): "same" | Uint32Array | undefined {
+	if (previous.length !== current.length) return undefined;
+	let index = 0;
+	while (index < current.length && sameDiscoveredRow(previous[index], current[index])) index++;
+	if (index === current.length) return "same";
+	// provider → id → unclaimed previous positions; ids repeat only across model kinds.
+	const positions = new Map<string, Map<string, number[]>>();
+	for (let i = index; i < previous.length; i++) {
+		const row = previous[i];
+		let ids = positions.get(row.provider);
+		if (!ids) {
+			ids = new Map();
+			positions.set(row.provider, ids);
+		}
+		const slots = ids.get(row.id);
+		if (slots) slots.push(i);
+		else ids.set(row.id, [i]);
+	}
+	const order = new Uint32Array(current.length);
+	for (let i = 0; i < index; i++) order[i] = i;
+	for (let i = index; i < current.length; i++) {
+		const row = current[i];
+		const slots = positions.get(row.provider)?.get(row.id);
+		if (!slots) return undefined;
+		const slot = slots.findIndex(position => sameDiscoveredRow(previous[position], row));
+		if (slot < 0) return undefined;
+		order[i] = slots[slot];
+		slots.splice(slot, 1);
+	}
+	return order;
 }
 
 /** What an extension's {@link ProviderConfigInput.discoverModels} receives. */
