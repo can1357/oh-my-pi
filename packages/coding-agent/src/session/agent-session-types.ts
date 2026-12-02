@@ -41,7 +41,6 @@ import type { ExtensionRunner, PreparedExtension } from "../extensibility/extens
 import type { MCPLoadResult } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
 import type { ContextUsage } from "../extensibility/extensions/types";
-import type { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
@@ -280,8 +279,6 @@ export interface AgentSessionConfig {
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
-	/** Skill description rendering shared with the system prompt and later skillful notices. */
-	skillDescriptions?: SkillDescriptionCatalog;
 	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
 	mcpNamespaces?: MCPEvalNamespaceCatalog;
 	/** Skill loading warnings already captured by the SDK. */

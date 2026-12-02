@@ -531,14 +531,8 @@ export class RoutingHintCatalog {
  * line. Never cut and never model-condensed, so the trigger words a description carries reach the
  * model.
  */
-export class SkillDescriptionCatalog {
-	snapshot(skills: readonly Skill[]): Array<Skill & { description: string }> {
-		return this.render(skills);
-	}
-
-	render(skills: readonly Skill[]): Array<Skill & { description: string }> {
-		return skills.map(skill => ({ ...skill, description: skill.description.replace(/\s+/g, " ").trim() }));
-	}
+export function renderSkillDescriptions(skills: readonly Skill[]): Skill[] {
+	return skills.map(skill => ({ ...skill, description: skill.description.replace(/\s+/g, " ").trim() }));
 }
 
 /**
