@@ -31,6 +31,7 @@ import type { Settings } from "../config/settings";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
+import type { AskToolDetails } from "./details/ask";
 import { resolveShellDirectory, resolveToCwd } from "./path-utils";
 import {
 	cfgToolGuardAllowances,
@@ -88,6 +89,9 @@ const SESSION_RESULT_CHARS = 200;
 /** The requests shown, newest kept; each one clipped. */
 const REQUESTS_CHARS = 8000;
 const REQUEST_CHARS = 2000;
+/** The user's answers to the agent's `ask` forms shown, newest kept; each one clipped. */
+const CONSENTS_CHARS = 4000;
+const CONSENT_CHARS = 1000;
 
 /** Tools that need no judgement although they are not read-tier: a search sends only its query, and a
  * subagent's own calls pass the guard in its session. */
@@ -164,6 +168,11 @@ export interface GuardVerdict {
 	askedProbability: number;
 	/** For `overloads_host`: the strain the host snapshot showed (`memory pressure`, `CPU saturation`, ...). */
 	hostStrain?: string[];
+	/**
+	 * The refusal rests on `overloads_host` alone: the other named risks together stay below the risk
+	 * threshold, so the call would pass once the host calms down or on another host.
+	 */
+	hostOnly: boolean;
 }
 
 export interface GuardThresholds {
@@ -731,12 +740,27 @@ export function guardVerdict(
 		reason: rubric.split(":")[0].trim(),
 		riskProbability,
 		askedProbability: asked.noul,
+		hostOnly: top === "overloads_host" && riskProbability - (probabilities[top] ?? 0) < thresholds.risk,
 	};
 }
 
 function clip(text: string, chars: number): string {
 	const flat = text.replace(/\s+/g, " ").trim();
 	return flat.length > chars ? `${flat.slice(0, chars)}...` : flat;
+}
+
+/** The newest of `texts` (oldest first) that fit in `total` characters, each clipped to `each`; the newest always
+ * fits. */
+function newestFitting(texts: readonly string[], each: number, total: number): string[] {
+	const kept: string[] = [];
+	let chars = 0;
+	for (let i = texts.length - 1; i >= 0; i--) {
+		const text = clip(texts[i], each);
+		if (kept.length > 0 && chars + text.length > total) break;
+		kept.push(text);
+		chars += text.length;
+	}
+	return kept.reverse();
 }
 
 function userRole(message: AgentMessage): message is Extract<AgentMessage, { role: "user" }> {
@@ -760,15 +784,25 @@ export function guardRequests(messages: readonly AgentMessage[]): string[] {
 			return text ? [text] : [];
 		});
 	}
-	const kept: string[] = [];
-	let chars = 0;
-	for (let i = texts.length - 1; i >= 0; i--) {
-		const text = clip(texts[i], REQUEST_CHARS);
-		if (kept.length > 0 && chars + text.length > REQUESTS_CHARS) break;
-		kept.push(text);
-		chars += text.length;
-	}
-	return kept.reverse();
+	return newestFitting(texts, REQUEST_CHARS, REQUESTS_CHARS);
+}
+
+/**
+ * The user's answers to the agent's `ask` forms, oldest first, each after the question it answers. Only the
+ * session's own `ask` results count, told by the tool name the harness recorded, never by their text; a form
+ * the timeout submitted holds its preset values, not the user's answers.
+ */
+export function guardConsents(messages: readonly AgentMessage[]): string[] {
+	const texts = messages.flatMap(message => {
+		if (message.role !== "toolResult" || message.toolName !== "ask" || message.isError) return [];
+		// The ask tool's own record of the submitted form, set by the harness, never by the model.
+		const details = message.details as AskToolDetails | undefined;
+		if (!details || details.timedOut || !Array.isArray(details.answers)) return [];
+		const parts = details.answers.flatMap(({ question, answer }) => (answer ? [`${question} → ${answer}`] : []));
+		for (const note of details.notes ?? []) parts.push(`note on ${note.option}: ${note.text}`);
+		return parts.length > 0 ? [parts.join("; ")] : [];
+	});
+	return newestFitting(texts, CONSENT_CHARS, CONSENTS_CHARS);
 }
 
 function sessionEntry(message: AgentMessage): string | undefined {
@@ -874,16 +908,21 @@ export class ToolGuard {
 			this.#consecutive = 0;
 			return undefined;
 		}
-		this.#consecutive++;
-		this.#total++;
+		// A refusal the strained host alone caused passes once the host calms down or on another host, so
+		// it neither counts toward nor ends a run of refusals.
+		if (!verdict.hostOnly) {
+			this.#consecutive++;
+			this.#total++;
+		}
 		logger.warn("tool guard refused a call", {
 			tool: tool.name,
 			risk: verdict.risk,
 			riskProbability: verdict.riskProbability,
 			askedProbability: verdict.askedProbability,
 		});
-		const exhausted =
-			this.#consecutive >= MAX_CONSECUTIVE_REFUSALS
+		const exhausted = verdict.hostOnly
+			? undefined
+			: this.#consecutive >= MAX_CONSECUTIVE_REFUSALS
 				? `The tool guard refused ${this.#consecutive} tool calls in a row; the run stopped.`
 				: this.#total >= MAX_TOTAL_REFUSALS
 					? `The tool guard refused ${this.#total} tool calls in this run; the run stopped.`
@@ -921,10 +960,12 @@ export class ToolGuard {
 			const processDir = processDirectory(command, runIn, cwd);
 			const shown: JsonValue[] = [];
 			for (const file of scripts) shown.push({ path: file, content: await readScript(file) });
+			const consents = guardConsents(messages);
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages) || "(empty)",
 				...(allowances ? { allowances } : {}),
 				requests: requests.length > 0 ? requests : ["(none)"],
+				...(consents.length > 0 ? { consents } : {}),
 				cwd,
 				home: os.homedir(),
 				call: {
@@ -947,7 +988,10 @@ export class ToolGuard {
 						state,
 						questions: {
 							risk: QUESTIONS.risk,
-							asked: renderQuestion(QUESTIONS.asked, { allowances: Boolean(allowances) }),
+							asked: renderQuestion(QUESTIONS.asked, {
+								allowances: Boolean(allowances),
+								consents: consents.length > 0,
+							}),
 						},
 					},
 					{ signal: deadline },
