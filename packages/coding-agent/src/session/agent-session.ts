@@ -4904,7 +4904,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const loopEpoch = this.#runEpoch;
 		const generation = this.#promptGeneration;
-		const turnId = Math.max(0, this.#turnIndex - 1);
+		// The next loop appends to the same array while this loop's maintenance can still be running.
+		const endSnapshot = { messages: [...this.agent.state.messages], turnId: Math.max(0, this.#turnIndex - 1) };
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
 		this.#inFlightAgentEndMaintenance.add(promise);
@@ -4912,7 +4913,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Maintenance starts now, not behind the revocation ack: it classifies this run's end
 			// against live abort state, and a deferred start lets `abort()` settle first, so a
 			// deliberate empty abort reads as a reasonless one and is auto-retried.
-			await Promise.all([this.#processAgentEvent(event, turnId), computerControlRevocation]);
+			await Promise.all([this.#processAgentEvent(event, endSnapshot), computerControlRevocation]);
 		} catch (error) {
 			// Post-turn maintenance (compaction, pruning rewrites, hooks) threw before
 			// publishing the settle. Without it the run never reports idle and every
@@ -4921,7 +4922,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (!this.#settledAgentEnds.has(event)) {
-				const messages = [...this.agent.state.messages];
+				const messages = loopEpoch === this.#runEpoch ? [...this.agent.state.messages] : endSnapshot.messages;
 				try {
 					if (!this.#sessionStopPasses.has(event)) {
 						const lastAssistantMessage = event.messages.findLast(
@@ -4930,7 +4931,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						await this.#queueStopPass(event, messages, loopEpoch, {
 							generation,
 							lastAssistantMessage,
-							turnId,
+							turnId: endSnapshot.turnId,
 							route: "maintenance-failed",
 						});
 					}
@@ -5360,7 +5361,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !dropped.has(message));
 	}
 
-	#processAgentEvent = async (event: AgentEvent, turnId = 0): Promise<void> => {
+	#processAgentEvent = async (
+		event: AgentEvent,
+		endSnapshot?: { messages: AgentMessage[]; turnId: number },
+	): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
@@ -5779,9 +5783,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		// Check auto-retry and auto-compaction after agent completes
-		if (event.type === "agent_end") {
+		if (event.type === "agent_end" && endSnapshot) {
 			const settledMessages = event.messages;
-			const activeMessages = this.agent.state.messages;
+			const { messages: activeMessages, turnId } = endSnapshot;
 			// TTSR retry work runs concurrently and clears the live flag before
 			// maintenance can emit agent_end, so preserve the state at settle entry.
 			const ttsrAbortPendingAtAgentEnd = this.#ttsr.abortPending;
@@ -5888,7 +5892,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					maintenanceRoute("speculative-handoff-running");
 				} else {
 					const promptSequence = this.#promptSequence;
-					const messagesBeforeWait = [...activeMessages];
 					maintenanceRoute("await-speculative-compaction");
 					// Reserve this stop's place before waiting, so a newer reply cannot publish its pass first.
 					const superseded = await this.#stopLoops.run(async () => {
@@ -5903,7 +5906,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}
 						const route = "skip-superseded-speculative-maintenance";
 						maintenanceRoute(route);
-						await this.#runStopPass(event, messagesBeforeWait, loopEpoch, { ...stopContext, route });
+						await this.#runStopPass(event, activeMessages, loopEpoch, { ...stopContext, route });
 						return true;
 					});
 					if (superseded) return;

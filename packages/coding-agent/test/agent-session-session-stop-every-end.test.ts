@@ -817,6 +817,44 @@ it("runs a late stop pass without waiting for the newer loop's job", async () =>
 	expect(f.mock.calls).toHaveLength(2);
 });
 
+it("keeps a late stop pass and end on the older loop's history", async () => {
+	const messagesAtStop: string[][] = [];
+	const f = await setup([reply(TARGET), reply(NEXT)], "observe", {
+		onStop: messages =>
+			messagesAtStop.push(messages.filter(message => message.role === "assistant").map(assistantText)),
+	});
+	const checkEntered = Promise.withResolvers<void>();
+	const checkRelease = gate<void>(undefined);
+	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
+		checkEntered.resolve();
+		await checkRelease.promise;
+		return { continuationScheduled: false, automaticContinuationBlocked: true };
+	});
+	const newerEnd = Promise.withResolvers<void>();
+	cleanups.push(
+		f.session.agent.subscribe(event => {
+			if (event.type === "agent_end" && event.messages.some(message => assistantText(message) === NEXT)) {
+				newerEnd.resolve();
+			}
+		}),
+	);
+
+	const turn = f.session.agent.prompt("Answer this request.");
+	let next: Promise<boolean> | undefined;
+	try {
+		await reached(checkEntered.promise, "the older loop's compaction check");
+		next = f.session.prompt("Answer a new user request.");
+		await reached(newerEnd.promise, "the newer core reply's end");
+	} finally {
+		checkRelease.resolve();
+		await Promise.all([turn, next]);
+	}
+	await idle(f);
+
+	expect(messagesAtStop).toEqual([[TARGET]]);
+	expect(f.events.filter(event => event.kind === "end")).toContainEqual(end(TARGET, true));
+});
+
 function holdSoftCompaction() {
 	const started = Promise.withResolvers<void>();
 	const finish = gate<void>(undefined);
