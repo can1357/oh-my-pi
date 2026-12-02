@@ -21,6 +21,7 @@
 - Fixed `renderHtml` and `Reader` crashing or corrupting superscripts and subscripts after emphasized punctuation ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the built-in `sed` reading an escaped `\$` or `\^` in a regex as an anchor instead of a literal `$` or `^`, so `sed 's/\$/\\$/g'` appended `\$` to every line ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
 - `$!` for a backgrounded `env VAR=… program &` is now the program's OS pid, so `o2ctl services add <name> "$!"` works; other `env` forms and `xargs`/`find -exec` jobs keep their virtual pid ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria))
+- Mermaid flowchart and state diagram edges at a horizontal or vertical padding of 1 no longer vanish when routed beside the boxes, and a two-way edge whose stem has no room no longer draws its start arrowhead inside the box.
 
 ## [19.4.1] - 2026-12-01
 

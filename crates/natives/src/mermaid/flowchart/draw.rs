@@ -341,6 +341,11 @@ fn draw_arrow(graph: &AsciiGraph, edge: &AsciiEdge, drawing_path: &[DrawingCoord
 	};
 	let arrow_start_canvas = if edge.has_arrow_start {
 		match (lines_drawn.first(), line_dirs.first().copied()) {
+			// A stem too short to draw leaves only its port, which takes the
+			// head, pointing into the box: a cell back would be inside it.
+			(Some(line), Some(_)) if line.first() == drawing_path.first() => {
+				draw_arrow_head(graph, &line[..1], reverse_direction(edge.start_dir))
+			},
 			(Some(line), Some(dir)) if !line.is_empty() => {
 				let first = line[0];
 				let mut arrow_position = first;

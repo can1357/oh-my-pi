@@ -8,7 +8,7 @@ use super::{
 use crate::mermaid::text::display_width;
 
 /// Grid distance between adjacent ranks (a 3-cell node block plus one gap).
-const RANK_PITCH: i32 = 4;
+pub(super) const RANK_PITCH: i32 = 4;
 
 /// Determine the cardinal or diagonal direction from one coordinate to another.
 pub const fn determine_direction(from: GridCoord, to: GridCoord) -> Dir {

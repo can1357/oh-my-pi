@@ -111,16 +111,39 @@ pub fn set_column_width(graph: &mut AsciiGraph, node: NodeId) {
 }
 
 /// Add default dimensions for grid cells introduced only by an edge path.
-pub fn increase_grid_size_for_path(graph: &mut AsciiGraph, path: &[GridCoord]) {
+pub fn increase_grid_size_for_path(graph: &mut AsciiGraph, path: &[GridCoord], start_head: bool) {
+	// A route needs a cell to show in, and half of a padding of 1 is none.
+	let size = |padding: i32| {
+		if padding > 0 {
+			padding.div_euclid(2).max(1)
+		} else {
+			padding.div_euclid(2)
+		}
+	};
+	let (width, height) = (size(graph.config.padding_x), size(graph.config.padding_y));
 	for coordinate in path {
-		graph
-			.column_width
-			.entry(coordinate.x)
-			.or_insert_with(|| graph.config.padding_x.div_euclid(2));
-		graph
-			.row_height
-			.entry(coordinate.y)
-			.or_insert_with(|| graph.config.padding_y.div_euclid(2));
+		graph.column_width.entry(coordinate.x).or_insert(width);
+		graph.row_height.entry(coordinate.y).or_insert(height);
+	}
+	// A start head needs a stem cell before the route's first bend. When that
+	// bend is in the gap beside the box, the gap's center must leave one: two
+	// cells after the box, three before it.
+	let [port, bend, ..] = path else {
+		return;
+	};
+	let step = (bend.x - port.x, bend.y - port.y);
+	let (at, sizes) = if step.1 == 0 {
+		(bend.x, &mut graph.column_width)
+	} else {
+		(bend.y, &mut graph.row_height)
+	};
+	if start_head
+		&& step.0.abs() + step.1.abs() == 1
+		&& at.rem_euclid(routing::RANK_PITCH) == routing::RANK_PITCH - 1
+		&& let Some(size) = sizes.get_mut(&at)
+		&& *size > 0
+	{
+		*size = (*size).max(if step.0 + step.1 > 0 { 2 } else { 3 });
 	}
 }
 
@@ -404,7 +427,7 @@ pub fn create_mapping(graph: &mut AsciiGraph) {
 	// Label placement widens columns, so it keeps declaration order.
 	for edge in 0..graph.edges.len() {
 		let path = graph.edges[edge].path.clone();
-		increase_grid_size_for_path(graph, &path);
+		increase_grid_size_for_path(graph, &path, graph.edges[edge].has_arrow_start);
 		routing::determine_label_line(graph, edge);
 	}
 

@@ -798,6 +798,73 @@ mod tests {
 		assert_eq!(heads(&art), 7, "{art}");
 	}
 
+	/// At a padding of 1, a route beside the boxes still gets a column, and the
+	/// start head of a stem with no room to draw stays on its port instead of
+	/// inside the box.
+	#[test]
+	fn compact_padding_keeps_routes_and_heads_outside_boxes() {
+		let render_padded = |source: &str, padding_x, padding_y| {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				padding_x,
+				padding_y,
+				..RenderOptions::default()
+			};
+			render(source, &options).unwrap()
+		};
+		let charts = [
+			("flowchart TD\nA <--> B\nA <--> B", ['A', 'B'].as_slice(), 4),
+			("flowchart TD\nA <--> B\nA <--> B\nC --> D", ['A', 'B', 'C', 'D'].as_slice(), 5),
+		];
+		for (padding_x, padding_y) in [(1, 5), (1, 1)] {
+			for (source, names, heads) in charts {
+				let art = render_padded(source, padding_x, padding_y);
+				let grid = cells(&art);
+				assert_eq!(art.matches(['▲', '▼', '◄', '►']).count(), heads, "{art}");
+				// The start head keeps a stem before the bend beside its box.
+				assert!(art.contains("A ◄─") && art.contains("B │◄┘"), "{art}");
+				for &name in names {
+					// A start head may sit on a side border, so take the box from
+					// its top.
+					let (row, col) = grid
+						.iter()
+						.enumerate()
+						.find_map(|(r, line)| Some((r, line.iter().position(|&c| c == name)?)))
+						.expect(&art);
+					let top = (0..row)
+						.rev()
+						.find(|&r| "─┴".contains(grid[r][col]))
+						.expect(&art);
+					let left = (0..col).rev().find(|&c| grid[top][c] == '┌').expect(&art);
+					let right = (col..grid[top].len())
+						.find(|&c| grid[top][c] == '┐')
+						.expect(&art);
+					let bottom = (row..grid.len())
+						.find(|&r| grid[r][left] == '└')
+						.expect(&art);
+					for line in &grid[top + 1..bottom] {
+						assert!(!line[left + 1..right].iter().any(|c| "▲▼◄►".contains(*c)), "{art}");
+					}
+				}
+			}
+		}
+		// A gap above one box and below another holds a stem for each start head.
+		for (padding_x, padding_y) in [(1, 1), (2, 2)] {
+			let art = render_padded(
+				"flowchart LR\nA <--> C\nC --> B\nA <--> B\nD <--> B",
+				padding_x,
+				padding_y,
+			);
+			let grid = cells(&art);
+			let (row, col) = grid
+				.iter()
+				.enumerate()
+				.find_map(|(r, line)| Some((r, line.iter().position(|&c| c == '▼')?)))
+				.expect(&art);
+			assert_eq!(grid[row - 1][col], '│', "{art}");
+		}
+	}
+
 	/// A long label on a two-column segment into a box fits between the
 	/// corner and the arrowhead instead of running over the box.
 	#[test]
