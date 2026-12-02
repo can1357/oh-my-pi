@@ -1,10 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * The bash card's shell inspector in Tern: the card's `shell` node takes the
- * shared shell-viz actions, `inspect` opens the inspector as a page of its
- * own, and Escape or `q` brings the session back with the card showing what
- * was changed.
- */
+/** The bash card's shell inspector in Tern: `inspect` opens it as a page; Escape, `q` or close bring the session back. */
 import { describe, expect, it } from "bun:test";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
@@ -60,14 +55,8 @@ describe("the bash card's shell inspector in Tern", () => {
 		act("inspect");
 
 		const page = ui.surface();
-		expect({ mode: page.mode, role: page.role, focus: page.focus }).toEqual({
-			mode: "screen",
-			role: "omp.session",
-			focus: null,
-		});
+		expect(page).toMatchObject({ mode: "screen", role: "omp.session", focus: null, dock: [], layer: [] });
 		expect(page.main.map(node => node.k)).toEqual(["shell"]);
-		expect(page.dock).toEqual([]);
-		expect(page.layer).toEqual([]);
 		expect(page.main[0]!.p).toMatchObject({ lang: "bash", inspector: true, replayEpoch: 0, liveOrigin: false });
 		// A second inspect while it is open changes nothing.
 		act("inspect");
@@ -96,26 +85,18 @@ describe("the bash card's shell inspector in Tern", () => {
 		expect(shellNode().p.inspector).toBe(true);
 	});
 
-	it("closes on Escape, back on the session with the composer focused and the card showing the changes", async () => {
+	it("closes on Escape, q or its close action, back on the session with the composer focused and the card showing the changes", async () => {
 		const { ui, shellNode, preferences, act } = await session();
 		await using _ui = ui;
 		act("inspect");
 		ui.type("v");
 		ui.type("r");
-
 		ui.type("\x1b");
-
 		const back = ui.surface();
-		expect(back.mode).toBe("inline");
-		expect(back.focus).toBe(ui.node("editor").id);
+		expect([back.mode, back.focus]).toEqual(["inline", ui.node("editor").id]);
 		expect(shellNode().p.inspector).toBeUndefined();
 		expect(preferences()).toMatchObject({ view: "raw", cursor: 0, playing: false });
 		expect(shellNode().p.replayEpoch).toBe(1);
-	});
-
-	it("closes on q and on the inspector's close action, and opens again", async () => {
-		const { ui, shellNode, act } = await session();
-		await using _ui = ui;
 
 		act("inspect");
 		ui.type("q");

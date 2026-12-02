@@ -336,6 +336,25 @@ export function privateTargetId(target: Target): string | undefined {
 	return typeof raw._targetId === "string" ? raw._targetId : undefined;
 }
 
+/** CDP target id of `target`: Puppeteer's private field when present, else `Target.getTargetInfo`. */
+export async function targetIdForTarget(target: Target, options?: { allowEmpty?: boolean }): Promise<string> {
+	const fastTargetId = privateTargetId(target);
+	if (fastTargetId || (fastTargetId === "" && options?.allowEmpty)) return fastTargetId;
+	const session = await target.createCDPSession();
+	try {
+		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
+		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
+		throw new ToolError("Target id unavailable from CDP target info");
+	} finally {
+		await session.detach().catch(() => undefined);
+	}
+}
+
+/** CDP target id of `page`'s target. */
+export async function targetIdForPage(page: Page): Promise<string> {
+	return await targetIdForTarget(page.target(), { allowEmpty: true });
+}
+
 /** Return device descriptors from the already-loaded Puppeteer module. */
 export function loadedKnownDevices(): Readonly<Record<string, Device>> {
 	if (!knownDevices) throw new ToolError("Puppeteer device descriptors are not loaded");
@@ -1123,9 +1142,8 @@ function resolveHostBitness(): string {
 async function resolveUserAgentOverride(page: Page): Promise<UserAgentOverride> {
 	const rawUserAgent = await page.browser().userAgent();
 	let userAgent = rawUserAgent.replace("HeadlessChrome/", "Chrome/");
-	if (userAgent.includes("Linux") && !userAgent.includes("Android")) {
-		userAgent = userAgent.replace(/\(([^)]+)\)/, "(Windows NT 10.0; Win64; x64)");
-	}
+	const spoofsWindows = userAgent.includes("Linux") && !userAgent.includes("Android");
+	if (spoofsWindows) userAgent = userAgent.replace(/\(([^)]+)\)/, "(Windows NT 10.0; Win64; x64)");
 
 	const uaVersionMatch = userAgent.match(/Chrome\/([\d|.]+)/);
 	const browserVersionMatch = (await page.browser().version()).match(/\/([\d|.]+)/);
@@ -1137,15 +1155,19 @@ async function resolveUserAgentOverride(page: Page): Promise<UserAgentOverride> 
 	const isWindows = userAgent.includes("Windows");
 	const platform = isMac ? "MacIntel" : isAndroid ? "Android" : userAgent.includes("Linux") ? "Linux" : "Win32";
 	const platformFull = isMac ? "macOS" : isAndroid ? "Android" : userAgent.includes("Linux") ? "Linux" : "Windows";
+	// A spoofed Windows reports what Chrome on an x64 Windows 11 (24H2) does, not the host's arm
+	// architecture or the UA token's `10.0`: UA-CH platform versions are always `x.y.z`.
 	const platformVersion = isMac
 		? await resolveMacOsProductVersion()
 		: userAgent.includes("Android ")
 			? (userAgent.match(/Android ([^;]+)/)?.[1] ?? "")
-			: isWindows
-				? (userAgent.match(/Windows NT ([\d.]+)/)?.[1] ?? "")
-				: "";
-	const architecture = isAndroid ? "" : resolveHostArchitecture();
-	const bitness = isAndroid ? "" : resolveHostBitness();
+			: spoofsWindows
+				? "19.0.0"
+				: isWindows
+					? (userAgent.match(/Windows NT ([\d.]+)/)?.[1] ?? "")
+					: "";
+	const architecture = isAndroid ? "" : spoofsWindows ? "x86" : resolveHostArchitecture();
+	const bitness = isAndroid ? "" : spoofsWindows ? "64" : resolveHostBitness();
 	const model = isAndroid ? (userAgent.match(/Android.*?;\s([^)]+)/)?.[1] ?? "") : "";
 
 	const brandOrders = [
@@ -1637,15 +1659,4 @@ export function systemChromiumCandidatesForTest(
 
 export async function chromiumExecutableProbeForTest(executablePath: string): Promise<boolean> {
 	return isChromiumExecutable(executablePath);
-}
-
-export function targetSupportsUserAgentOverrideForTest(target: Target): boolean {
-	return targetSupportsUserAgentOverride(target);
-}
-export async function configureUserAgentTargetsForTest(
-	browser: Browser,
-	state: { browserSession: CDPSession | null; override: UserAgentOverride },
-	targetTimeoutMs?: number,
-): Promise<void> {
-	await configureUserAgentTargets(browser, state, targetTimeoutMs);
 }

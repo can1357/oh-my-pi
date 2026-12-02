@@ -74,14 +74,10 @@ describe("out://", () => {
 	it("routes only writes to reply URLs as replies, holding a path that could still become one", () => {
 		expect(isReplyWrite("write", { path: "out://", content: "x" })).toBe(true);
 		expect(isReplyWrite("write", { path: "OUT://notes" })).toBe(true);
-		// Streamed prefixes of `out://` cannot be decided yet.
-		expect(isReplyWrite("write", { path: "ou" })).toBeUndefined();
-		expect(isReplyWrite("write", { path: "out:/" })).toBeUndefined();
-		expect(isReplyWrite("write", {})).toBeUndefined();
-		// Paths that can no longer become a reply URL are cards right away.
-		expect(isReplyWrite("write", { path: "output.md", content: "x" })).toBe(false);
-		expect(isReplyWrite("write", { path: "src/out.ts" })).toBe(false);
-		expect(isReplyWrite("write", { path: "local://out.md" })).toBe(false);
+		// Streamed prefixes cannot be classified until the path is known.
+		for (const path of [undefined, "ou", "out:/"]) expect(isReplyWrite("write", { path })).toBeUndefined();
+		for (const path of ["output.md", "src/out.ts", "local://out.md"])
+			expect(isReplyWrite("write", { path })).toBe(false);
 		expect(isReplyWrite("edit", { path: "out://" })).toBe(false);
 	});
 });

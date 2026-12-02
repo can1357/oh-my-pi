@@ -6,14 +6,7 @@ import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 import { assistant, fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 
 /** `content` field of a judged `{ output, content }` state. */
-function sentContent(request: JudgmentRequest): string {
-	const { state } = request;
-	if (typeof state === "object" && "content" in state) {
-		const { content } = state;
-		if (typeof content === "string") return content;
-	}
-	throw new Error("judgment state has no string `content`");
-}
+const sentContent = (request: JudgmentRequest) => (request.state as { content: string }).content;
 
 const PROMISES_TESTS = "Does the reply claim tests pass without having run them?";
 const HAS_TODO = "Does the text leave a TODO for later?";
@@ -49,9 +42,9 @@ describe("TTSR judged rules", () => {
 			[PROMISES_TESTS],
 		]);
 		// Both outputs flag the rule; it is delivered once.
-		expect(warnings).toHaveLength(1);
-		expect(warnings[0].rules).toEqual(["honest-tests"]);
-		expect(warnings[0].content).toContain("honest-tests guidance");
+		expect(warnings).toEqual([
+			{ rules: ["honest-tests"], content: expect.stringContaining("honest-tests guidance") },
+		]);
 	});
 
 	it("asks only when the condition prefilter matches and ignores low-probability verdicts", async () => {

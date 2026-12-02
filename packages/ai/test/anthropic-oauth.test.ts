@@ -34,6 +34,11 @@ async function loginAnthropic(fetchImpl: FetchImpl, manualCode = "code-123") {
 	return { result, authUrl };
 }
 
+/** Route global `fetch` (used by refresh) through `handler`. */
+function spyGlobalFetch(handler: (input: string | URL | Request, init?: RequestInit) => Promise<Response>) {
+	return vi.spyOn(globalThis, "fetch").mockImplementation(Object.assign(handler, { preconnect: fetch.preconnect }));
+}
+
 async function refreshAnthropic(credentials: OAuthCredentials) {
 	const refresh = getProviderDefinition("anthropic")?.refreshToken;
 	if (!refresh) throw new Error("anthropic refresh is unavailable");
@@ -44,17 +49,14 @@ describe("anthropic oauth alignment", () => {
 	it("generates the expected authorize URL and exchanges through api.anthropic.com", async () => {
 		const fetchMock: FetchImpl = vi.fn(async input => {
 			expect(String(input)).toBe("https://api.anthropic.com/v1/oauth/token");
-			return new Response(
-				JSON.stringify({
-					access_token: "access-token",
-					refresh_token: "refresh-token",
-					expires_in: 3600,
-					refresh_token_expires_in: 2_592_000,
-					account: { uuid: "account-id", email_address: "user@example.com" },
-					organization: { uuid: "org-id", name: "Team Workspace" },
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
+			return Response.json({
+				access_token: "access-token",
+				refresh_token: "refresh-token",
+				expires_in: 3600,
+				refresh_token_expires_in: 2_592_000,
+				account: { uuid: "account-id", email_address: "user@example.com" },
+				organization: { uuid: "org-id", name: "Team Workspace" },
+			});
 		});
 		const before = Date.now();
 		const { result, authUrl } = await loginAnthropic(fetchMock);
@@ -77,36 +79,28 @@ describe("anthropic oauth alignment", () => {
 	});
 
 	it("refreshes like Claude Code, keeps the server's expiry, and omits response organization drift", async () => {
-		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: string | URL | Request, init?: RequestInit) => {
-					expect(String(input)).toBe("https://platform.claude.com/v1/oauth/token");
-					const headers = new Headers(init?.headers);
-					expect(headers.get("anthropic-beta")).toBeNull();
-					expect(headers.get("Accept")).toBe("application/json, text/plain, */*");
-					expect(headers.get("User-Agent")).toBe(`axios/${claudeCodeAxiosVersion}`);
-					expect(init?.body).toBe(
-						JSON.stringify({
-							grant_type: "refresh_token",
-							refresh_token: "refresh-123",
-							client_id: atob("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl"),
-							scope: "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins",
-						}),
-					);
-					return new Response(
-						JSON.stringify({
-							access_token: "new-access-token",
-							refresh_token: "new-refresh-token",
-							expires_in: 7200,
-							account: { uuid: "new-account", email_address: "refreshed@example.com" },
-							organization: { uuid: "drifted-org", name: "Drifted Org" },
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				},
-				{ preconnect: fetch.preconnect },
-			),
-		);
+		const fetchSpy = spyGlobalFetch(async (input, init) => {
+			expect(String(input)).toBe("https://platform.claude.com/v1/oauth/token");
+			const headers = new Headers(init?.headers);
+			expect(headers.get("anthropic-beta")).toBeNull();
+			expect(headers.get("Accept")).toBe("application/json, text/plain, */*");
+			expect(headers.get("User-Agent")).toBe(`axios/${claudeCodeAxiosVersion}`);
+			expect(init?.body).toBe(
+				JSON.stringify({
+					grant_type: "refresh_token",
+					refresh_token: "refresh-123",
+					client_id: atob("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl"),
+					scope: "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins",
+				}),
+			);
+			return Response.json({
+				access_token: "new-access-token",
+				refresh_token: "new-refresh-token",
+				expires_in: 7200,
+				account: { uuid: "new-account", email_address: "refreshed@example.com" },
+				organization: { uuid: "drifted-org", name: "Drifted Org" },
+			});
+		});
 		const before = Date.now();
 		const result = await refreshAnthropic({
 			access: "old-access",
@@ -116,50 +110,39 @@ describe("anthropic oauth alignment", () => {
 			orgName: "Stored Org",
 		});
 
-		expect(result.access).toBe("new-access-token");
-		expect(result.refresh).toBe("new-refresh-token");
+		expect(result).toMatchObject({
+			access: "new-access-token",
+			refresh: "new-refresh-token",
+			accountId: "new-account",
+			email: "refreshed@example.com",
+		});
 		// Stored as reported; the 5-minute renewal window applies when it is read.
 		expect(result.expires).toBeGreaterThanOrEqual(before + 7_200_000);
-		expect(result.accountId).toBe("new-account");
-		expect(result.email).toBe("refreshed@example.com");
-		expect(result.orgId).toBeUndefined();
-		expect(result.orgName).toBeUndefined();
+		expect(result.orgId ?? result.orgName).toBeUndefined();
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("keeps the login-stated grant end unless a refresh reports an earlier one", () => {
 		const stored: OAuthCredential = { type: "oauth", access: "a", refresh: "r", expires: 0 };
 		const refreshed = (refreshExpires?: number) => ({ access: "a2", refresh: "r2", expires: 1, refreshExpires });
+		const merged = (storedEnd: number | undefined, refreshEnd: number | undefined) =>
+			mergeRefreshedCredential({ ...stored, refreshExpires: storedEnd }, refreshed(refreshEnd)).refreshExpires;
 		// No end stated at login: a refresh's per-rotation lifetime does not become one.
-		expect(mergeRefreshedCredential(stored, refreshed(500)).refreshExpires).toBeUndefined();
-		expect(mergeRefreshedCredential({ ...stored, refreshExpires: 1_000 }, refreshed(2_000)).refreshExpires).toBe(
+		expect([merged(undefined, 500), merged(1_000, 2_000), merged(1_000, 500), merged(1_000, undefined)]).toEqual([
+			undefined,
 			1_000,
-		);
-		expect(mergeRefreshedCredential({ ...stored, refreshExpires: 1_000 }, refreshed(500)).refreshExpires).toBe(500);
-		expect(mergeRefreshedCredential({ ...stored, refreshExpires: 1_000 }, refreshed()).refreshExpires).toBe(1_000);
+			500,
+			1_000,
+		]);
 	});
 
 	it("retries a scope-refused refresh without asking for scopes", async () => {
 		const bodies: Record<string, unknown>[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (_input: string | URL | Request, init?: RequestInit) => {
-					bodies.push(JSON.parse(String(init?.body)));
-					if (bodies.length === 1)
-						return new Response(JSON.stringify({ error: "invalid_scope" }), { status: 400 });
-					return new Response(
-						JSON.stringify({
-							access_token: "scoped-down-access",
-							refresh_token: "next-refresh",
-							expires_in: 3600,
-							account: { uuid: "account-id", email_address: "user@example.com" },
-						}),
-						{ status: 200 },
-					);
-				},
-				{ preconnect: fetch.preconnect },
-			),
-		);
+		spyGlobalFetch(async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)));
+			if (bodies.length === 1) return Response.json({ error: "invalid_scope" }, { status: 400 });
+			return Response.json({ access_token: "scoped-down-access", refresh_token: "next-refresh", expires_in: 3600 });
+		});
 
 		const result = await refreshAnthropic({ access: "old-access", refresh: "old-refresh", expires: 0 });
 		expect(result.access).toBe("scoped-down-access");
@@ -169,7 +152,6 @@ describe("anthropic oauth alignment", () => {
 	});
 
 	it("judges only a refused grant that is not an account hold as dead", async () => {
-		const fetchSpy = vi.spyOn(globalThis, "fetch");
 		const cases = [
 			{ status: 400, body: { error: "invalid_grant", error_description: "Refresh token expired" }, dead: true },
 			{ status: 400, body: { error: "invalid_grant", error_description: "account_on_hold" }, dead: false },
@@ -177,9 +159,7 @@ describe("anthropic oauth alignment", () => {
 			{ status: 401, body: { error: "invalid_client" }, dead: false },
 		];
 		for (const { status, body, dead } of cases) {
-			fetchSpy.mockImplementation(
-				Object.assign(async () => new Response(JSON.stringify(body), { status }), { preconnect: fetch.preconnect }),
-			);
+			spyGlobalFetch(async () => Response.json(body, { status }));
 			const error = await refreshAnthropic({ access: "a", refresh: "r", expires: 0 }).catch((err: unknown) => err);
 			expect({ status, body, dead: isDefinitiveOAuthFailure(error) }).toEqual({ status, body, dead });
 		}
@@ -189,26 +169,20 @@ describe("anthropic oauth alignment", () => {
 		const fetchMock: FetchImpl = vi.fn(async (input, init) => {
 			const url = String(input);
 			if (url === "https://api.anthropic.com/v1/oauth/token") {
-				return new Response(
-					JSON.stringify({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 3600 }),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
+				return Response.json({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 3600 });
 			}
 			expect(url).toBe("https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-opus-4-8");
 			const headers = new Headers(init?.headers);
 			expect(headers.get("Authorization")).toBe("Bearer access-token");
 			expect(headers.get("User-Agent")).toBe(`claude-code/${getClaudeCodeVersion()}`);
-			return new Response(
-				JSON.stringify({
-					oauth_account: {
-						account_uuid: "bootstrap-account",
-						account_email: "bootstrap@example.com",
-						organization_uuid: "bootstrap-org",
-						organization_name: "Bootstrap Org",
-					},
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
+			return Response.json({
+				oauth_account: {
+					account_uuid: "bootstrap-account",
+					account_email: "bootstrap@example.com",
+					organization_uuid: "bootstrap-org",
+					organization_name: "Bootstrap Org",
+				},
+			});
 		});
 
 		const { result } = await loginAnthropic(fetchMock);
@@ -222,135 +196,77 @@ describe("anthropic oauth alignment", () => {
 	});
 });
 
+const NO_ENV = { CLAUDE_CODE_USE_FOUNDRY: undefined, FOUNDRY_BASE_URL: undefined, ANTHROPIC_BASE_URL: undefined };
+const FOUNDRY_ENV = {
+	...NO_ENV,
+	CLAUDE_CODE_USE_FOUNDRY: "true",
+	FOUNDRY_BASE_URL: "https://foundry.example.com/anthropic/",
+};
+
 describe("buildAnthropicAuthConfig", () => {
-	it("classifies sk-ant-oat tokens as OAuth", () => {
-		const config = buildAnthropicAuthConfig("sk-ant-oat-foobar");
-		expect(config.isOAuth).toBe(true);
-		expect(config.apiKey).toBe("sk-ant-oat-foobar");
+	it("classifies sk-ant-oat tokens as OAuth and sk-ant-api tokens as not", () => {
+		expect(buildAnthropicAuthConfig("sk-ant-oat-foobar")).toMatchObject({
+			isOAuth: true,
+			apiKey: "sk-ant-oat-foobar",
+		});
+		expect(buildAnthropicAuthConfig("sk-ant-api-foobar").isOAuth).toBe(false);
 	});
 
-	it("treats sk-ant-api tokens as non-OAuth", () => {
-		const config = buildAnthropicAuthConfig("sk-ant-api-foobar");
-		expect(config.isOAuth).toBe(false);
-	});
-
-	it("normalizes the explicit baseUrl override (trailing slash, env precedence)", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: "true",
-				FOUNDRY_BASE_URL: "https://foundry.example.com/anthropic/",
-				ANTHROPIC_BASE_URL: undefined,
-			},
-			async () => {
-				const explicit = buildAnthropicAuthConfig("sk-ant-api-key", "https://override.example.com/");
-				expect(explicit.baseUrl).toBe("https://override.example.com");
-				expect(buildAnthropicUrl(explicit)).toBe("https://override.example.com/v1/messages?beta=true");
-			},
-		);
-	});
-
-	it("falls back to FOUNDRY_BASE_URL when Foundry mode is enabled and no explicit override is given", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: "true",
-				FOUNDRY_BASE_URL: "https://foundry.example.com/anthropic/",
-				ANTHROPIC_BASE_URL: undefined,
-			},
-			async () => {
-				const config = buildAnthropicAuthConfig("sk-ant-api-key");
-				expect(config.baseUrl).toBe("https://foundry.example.com/anthropic");
-			},
-		);
-	});
-
-	it("falls back to ANTHROPIC_BASE_URL when Foundry mode is disabled", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: "https://anthropic.example.com/",
-			},
-			async () => {
-				const config = buildAnthropicAuthConfig("sk-ant-api-key");
-				expect(config.baseUrl).toBe("https://anthropic.example.com");
-			},
-		);
-	});
-
-	it("uses the default Anthropic base URL when no env or override is set", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: undefined,
-			},
-			async () => {
-				const config = buildAnthropicAuthConfig("sk-ant-api-key");
-				expect(config.baseUrl).toBe("https://api.anthropic.com");
-			},
-		);
+	it.each([
+		[
+			"an explicit override wins over Foundry",
+			FOUNDRY_ENV,
+			"https://override.example.com/",
+			"https://override.example.com",
+		],
+		["FOUNDRY_BASE_URL in Foundry mode", FOUNDRY_ENV, undefined, "https://foundry.example.com/anthropic"],
+		[
+			"ANTHROPIC_BASE_URL outside Foundry",
+			{ ...NO_ENV, ANTHROPIC_BASE_URL: "https://anthropic.example.com/" },
+			undefined,
+			"https://anthropic.example.com",
+		],
+		["the default without env or override", NO_ENV, undefined, "https://api.anthropic.com"],
+	])("resolves baseUrl from %s", async (_label, env, override, expected) => {
+		await withEnv(env, () => {
+			const config = buildAnthropicAuthConfig("sk-ant-api-key", override);
+			expect(config.baseUrl).toBe(expected);
+			if (override) expect(buildAnthropicUrl(config)).toBe(`${expected}/v1/messages?beta=true`);
+		});
 	});
 });
 
 describe("buildAnthropicSearchHeaders", () => {
-	it("forwards ANTHROPIC_CUSTOM_HEADERS when the base URL is an enterprise gateway", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: "https://gateway.example.com",
-				ANTHROPIC_CUSTOM_HEADERS: "X-Gateway-Key: secret, X-Route: search",
-			},
-			() => {
-				const auth = buildAnthropicAuthConfig("sk-ant-api-key");
-				expect(auth.baseUrl).toBe("https://gateway.example.com");
-				const headers = buildAnthropicSearchHeaders(auth);
-				expect(headers["X-Gateway-Key"]).toBe("secret");
-				expect(headers["X-Route"]).toBe("search");
-				// Non-Anthropic base URL uses Bearer auth, not X-Api-Key.
-				expect(headers.Authorization).toBe("Bearer sk-ant-api-key");
-				expect(headers["X-Api-Key"]).toBeUndefined();
-			},
-		);
+	it("forwards ANTHROPIC_CUSTOM_HEADERS with Bearer auth on an enterprise gateway", async () => {
+		const env = {
+			...NO_ENV,
+			ANTHROPIC_BASE_URL: "https://gateway.example.com",
+			ANTHROPIC_CUSTOM_HEADERS: "X-Gateway-Key: secret, X-Route: search",
+		};
+		await withEnv(env, () => {
+			const headers = buildAnthropicSearchHeaders(buildAnthropicAuthConfig("sk-ant-api-key"));
+			expect(headers).toMatchObject({
+				"X-Gateway-Key": "secret",
+				"X-Route": "search",
+				Authorization: "Bearer sk-ant-api-key",
+			});
+			expect(headers["X-Api-Key"]).toBeUndefined();
+		});
 	});
 
-	it("omits ANTHROPIC_CUSTOM_HEADERS when targeting api.anthropic.com without Foundry", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: undefined,
-				ANTHROPIC_CUSTOM_HEADERS: "X-Gateway-Key: secret",
-			},
-			() => {
-				const auth = buildAnthropicAuthConfig("sk-ant-api-key");
-				expect(auth.baseUrl).toBe("https://api.anthropic.com");
-				const headers = buildAnthropicSearchHeaders(auth);
-				expect(headers["X-Gateway-Key"]).toBeUndefined();
-				expect(headers["X-Api-Key"]).toBe("sk-ant-api-key");
-			},
-		);
+	it("omits ANTHROPIC_CUSTOM_HEADERS on api.anthropic.com without Foundry and sends the web-search beta", async () => {
+		await withEnv({ ...NO_ENV, ANTHROPIC_CUSTOM_HEADERS: "X-Gateway-Key: secret" }, () => {
+			const headers = buildAnthropicSearchHeaders(buildAnthropicAuthConfig("sk-ant-api-key"));
+			expect(headers["X-Gateway-Key"]).toBeUndefined();
+			expect(headers["X-Api-Key"]).toBe("sk-ant-api-key");
+			expect(headers["anthropic-beta"]).toContain("web-search-2025-03-05");
+		});
 	});
 
 	it("forwards ANTHROPIC_CUSTOM_HEADERS in Foundry mode even on an Anthropic-shaped base URL", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: "true",
-				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: undefined,
-				ANTHROPIC_CUSTOM_HEADERS: "user-id: alice",
-			},
-			() => {
-				const auth = buildAnthropicAuthConfig("sk-ant-api-key", "https://api.anthropic.com");
-				const headers = buildAnthropicSearchHeaders(auth);
-				expect(headers["user-id"]).toBe("alice");
-			},
-		);
-	});
-
-	it("includes the web-search beta in Anthropic-Beta", () => {
-		const auth = buildAnthropicAuthConfig("sk-ant-api-key");
-		const headers = buildAnthropicSearchHeaders(auth);
-		expect(headers["anthropic-beta"]).toContain("web-search-2025-03-05");
+		await withEnv({ ...NO_ENV, CLAUDE_CODE_USE_FOUNDRY: "true", ANTHROPIC_CUSTOM_HEADERS: "user-id: alice" }, () => {
+			const auth = buildAnthropicAuthConfig("sk-ant-api-key", "https://api.anthropic.com");
+			expect(buildAnthropicSearchHeaders(auth)["user-id"]).toBe("alice");
+		});
 	});
 });

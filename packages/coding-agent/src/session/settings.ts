@@ -477,7 +477,7 @@ export function validateSystemPromptTemplates(value: unknown): Record<string, st
 }
 
 /**
- * Per-model system prompt: model-selector substring (case-insensitive) → Handlebars template path. Config-file only.
+ * Per-model system prompt: model-selector substring (case-insensitive) → template path. Config-file only.
  * Templates should be copies of the bundled `src/prompts/system/system-prompt.md`; see docs/system-prompt-customization.md.
  */
 export const cfgSystemPromptTemplates = register({
@@ -1099,6 +1099,24 @@ export const cfgProvidersWebSearchTimeoutSeconds = register({
 			{ value: "180", label: "3 minutes" },
 			{ value: "300", label: "5 minutes" },
 		],
+	},
+});
+
+/**
+ * Whether OpenAI API web search may fetch live pages. Off sends
+ * `external_web_access: false`, so search reads only OpenAI's cached index;
+ * healthcare configurations then search only their clinical index.
+ */
+export const cfgProvidersOpenaiExternalWebAccess = register({
+	id: "providers.openaiExternalWebAccess",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "OpenAI Live Web Search",
+		description:
+			"Let OpenAI API web search fetch live pages. Off, it searches only OpenAI's cached index; healthcare models search only their clinical index.",
 	},
 });
 

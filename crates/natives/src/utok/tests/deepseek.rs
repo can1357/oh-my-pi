@@ -65,11 +65,11 @@ fn deepseek_utf16_utf32_parity() {
 		let count = Encoding::DeepSeekV3.count(text);
 
 		let u16s: Vec<u16> = text.encode_utf16().collect();
-		assert_eq!(Encoding::DeepSeekV3.encode(&u16s).unwrap(), want, "utf16 ids on {text:?}");
-		assert_eq!(Encoding::DeepSeekV3.count(&u16s), count, "utf16 count on {text:?}");
+		assert_eq!(Encoding::DeepSeekV3.encode(&u16s[..]).unwrap(), want, "utf16 ids on {text:?}");
+		assert_eq!(Encoding::DeepSeekV3.count(&u16s[..]), count, "utf16 count on {text:?}");
 
 		let u32s: Vec<u32> = text.chars().map(|c| c as u32).collect();
-		assert_eq!(Encoding::DeepSeekV3.encode(&u32s).unwrap(), want, "utf32 ids on {text:?}");
-		assert_eq!(Encoding::DeepSeekV3.count(&u32s), count, "utf32 count on {text:?}");
+		assert_eq!(Encoding::DeepSeekV3.encode(&u32s[..]).unwrap(), want, "utf32 ids on {text:?}");
+		assert_eq!(Encoding::DeepSeekV3.count(&u32s[..]), count, "utf32 count on {text:?}");
 	}
 }

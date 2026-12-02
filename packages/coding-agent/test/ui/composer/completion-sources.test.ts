@@ -7,6 +7,7 @@ import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
 import type { TspItemProps } from "@oh-my-pi/pi-wire";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { SlashCommand } from "../../../src/autocomplete/autocomplete";
 import { createModelMentionSource } from "../../../src/autocomplete/model-mention";
 import { PromptActionAutocompleteProvider } from "../../../src/autocomplete/prompt-actions";
 import { getDocFilenames } from "../../../src/internal-urls/docs-index";
@@ -15,11 +16,15 @@ import { Settings } from "../../../src/config/settings";
 import { buildArgumentCompletions } from "../../../src/slash-commands/builtin-completions";
 import { Composer, inCompletionContext } from "../../../src/ui/composer";
 import { getTestModel } from "../../helpers/model-fixtures";
+import { typeKeys as type } from "../../helpers/tcodingagen30-composer";
 import { key, sendKey, sendPaste, settle } from "./harness";
 
-function type(composer: Composer, text: string): void {
-	for (const char of text) sendKey(composer.node, composer.field, key(char));
-}
+const prompt = (commands: SlashCommand[] = []) => new PromptActionAutocompleteProvider(commands, process.cwd(), []);
+const popup = (composer: Composer) => composer.node.children().find(child => child.kind === "overlay")!;
+const popupItems = (composer: Composer) => popup(composer).children()[0]!.children()[0]!.children();
+const popupRows = (composer: Composer, width: number) =>
+	plainRows(paintNode(corpusEnvironment("dark"), popup(composer), width).rows);
+const listArgs = buildArgumentCompletions([{ name: "list", description: "Available targets" }]);
 
 /** Keys the actual popup offers; no acceptance or keyboard routing in the assertion. */
 function offers(node: UiNode, value: string): boolean {
@@ -41,23 +46,17 @@ function offered(composer: Composer, value: string): Promise<void> {
 describe("composer completion sources", () => {
 	test("renders slash icons once, aligns mixed glyph widths and accepts the undecorated command", async () => {
 		const composer = new Composer({
-			autocomplete: new PromptActionAutocompleteProvider(
-				[
-					{ name: "usage", icon: "◴", iconName: "gauge", description: "Limits" },
-					{ name: "upload", icon: "\x1b[32m箱\x1b[0m", description: "Send" },
-					{ name: "undo", description: "Revert" },
-					{ name: "unmute", iconName: "volume", description: "Enable" },
-				],
-				process.cwd(),
-				[],
-			),
+			autocomplete: prompt([
+				{ name: "usage", icon: "◴", iconName: "gauge", description: "Limits" },
+				{ name: "upload", icon: "\x1b[32m箱\x1b[0m", description: "Send" },
+				{ name: "undo", description: "Revert" },
+				{ name: "unmute", iconName: "volume", description: "Enable" },
+			]),
 		});
 		type(composer, "/u");
 		await offered(composer, "usage");
-		const popup = composer.node.children().find(child => child.kind === "overlay")!;
-		const list = popup.children()[0]!.children()[0]!;
 		expect(
-			list.children().map(item => {
+			popupItems(composer).map(item => {
 				const { icon, label } = item.props() as TspItemProps;
 				return [item.key(), icon, label];
 			}),
@@ -67,41 +66,28 @@ describe("composer completion sources", () => {
 			["undo", undefined, [{ s: "mark", t: "u" }, { t: "ndo" }]],
 			["unmute", "volume", [{ s: "mark", t: "u" }, { t: "nmute" }]],
 		]);
-
-		const env = corpusEnvironment("dark");
-		expect(plainRows(paintNode(env, popup, 60).rows)).toEqual([
+		expect(popupRows(composer, 60)).toEqual([
 			"❯ ◴  usage       Limits",
 			"  箱 upload      Send",
 			"     undo        Revert",
 			"     unmute      Enable",
 		]);
-		expect(plainRows(paintNode(env, popup, 10).rows)).toEqual(["❯ ◴  usa", "  箱 upl", "     und", "     unm"]);
-		sendKey(composer.node, composer.field, key("\x1b[B"));
-		type(composer, "\t");
+		expect(popupRows(composer, 10)).toEqual(["❯ ◴  usa", "  箱 upl", "     und", "     unm"]);
+		type(composer, "\x1b[B", "\t");
 		expect(composer.text()).toBe("/upload ");
 	});
 
 	test("sends Tern a live `Label: state` description as detail and value, keeping the terminal row", async () => {
 		const composer = new Composer({
-			autocomplete: new PromptActionAutocompleteProvider(
-				[
-					{
-						name: "model",
-						description: "Switch model",
-						getAutocompleteDescription: () => "Model: parity/alpha",
-					},
-					{ name: "mode", description: "Pick a mode" },
-				],
-				process.cwd(),
-				[],
-			),
+			autocomplete: prompt([
+				{ name: "model", description: "Switch model", getAutocompleteDescription: () => "Model: parity/alpha" },
+				{ name: "mode", description: "Pick a mode" },
+			]),
 		});
 		type(composer, "/mode");
 		await offered(composer, "model");
-		const popup = composer.node.children().find(child => child.kind === "overlay")!;
-		const items = popup.children()[0]!.children()[0]!.children();
 		expect(
-			items.map(item => {
+			popupItems(composer).map(item => {
 				const { label, detail, value } = item.props() as TspItemProps;
 				return [item.key(), label, detail, value];
 			}),
@@ -115,44 +101,33 @@ describe("composer completion sources", () => {
 				[{ s: "muted", t: "parity/alpha" }],
 			],
 		]);
-		expect(plainRows(paintNode(corpusEnvironment("dark"), popup, 60).rows)).toEqual([
-			"❯ mode        Pick a mode",
-			"  model       Model: parity/alpha",
-		]);
+		expect(popupRows(composer, 60)).toEqual(["❯ mode        Pick a mode", "  model       Model: parity/alpha"]);
 	});
 
 	test("sends an emoji proposal's label with one space after its glyph", async () => {
-		const composer = new Composer({ autocomplete: new PromptActionAutocompleteProvider([], process.cwd(), []) });
+		const composer = new Composer({ autocomplete: prompt() });
 		type(composer, ":rock");
 		await offered(composer, "🚀");
-		const popup = composer.node.children().find(child => child.kind === "overlay")!;
-		const rocket = popup
-			.children()[0]!
-			.children()[0]!
-			.children()
-			.find(item => item.key() === "🚀")!;
-		const label = (rocket.props() as TspItemProps).label;
+		const label = (
+			popupItems(composer)
+				.find(item => item.key() === "🚀")!
+				.props() as TspItemProps
+		).label;
 		expect(typeof label === "string" ? label : label?.map(span => span.t).join("")).toBe("🚀 :rocket:");
 	});
 
 	test("offers submitted commands and their arguments but only skills after prompt text", async () => {
-		const provider = new PromptActionAutocompleteProvider(
-			[
-				{
-					name: "switch",
-					getArgumentCompletions: buildArgumentCompletions([{ name: "list", description: "Available targets" }]),
-				},
-				{ name: "skill:security-review", description: "Review a change" },
-			],
-			process.cwd(),
-			[],
-		);
 		const composer = new Composer();
 		// The welcome frame already accepts input before interactive mode binds its provider.
 		sendPaste(composer.node, composer.field, " \n  /s");
 		type(composer, "w");
 		expect(composer.completing()).toBe(false);
-		composer.setAutocomplete(provider);
+		composer.setAutocomplete(
+			prompt([
+				{ name: "switch", getArgumentCompletions: listArgs },
+				{ name: "skill:security-review", description: "Review a change" },
+			]),
+		);
 		expect(offers(composer.node, "switch")).toBe(true);
 		type(composer, "itch ");
 		await offered(composer, "list ");
@@ -169,17 +144,14 @@ describe("composer completion sources", () => {
 
 	test("dispatches emoji, hash actions, GitHub references and internal URLs from the live token", async () => {
 		const composer = new Composer();
-		composer.setAutocomplete(
-			new PromptActionAutocompleteProvider([], process.cwd(), [
-				{
-					id: "clear",
-					label: "Clear draft",
-					keywords: ["clear"],
-					description: "Remove the prompt",
-					execute: () => composer.clearDraft(),
-				},
-			]),
-		);
+		const clear = {
+			id: "clear",
+			label: "Clear draft",
+			keywords: ["clear"],
+			description: "Remove the prompt",
+			execute: () => composer.clearDraft(),
+		};
+		composer.setAutocomplete(new PromptActionAutocompleteProvider([], process.cwd(), [clear]));
 		type(composer, "ok (:joy");
 		await offered(composer, "😂");
 		type(composer, ":");
@@ -230,12 +202,14 @@ describe("composer completion sources", () => {
 		type(composer, "alp");
 		expect(offers(composer.node, "@alpha.txt")).toBe(true);
 		expect(offers(composer.node, "@beta.txt")).toBe(false);
-		composer.clearDraft({ recall: false });
-		type(composer, 'path=@"two w');
-		await offered(composer, '@"two words.txt"');
-		composer.clearDraft({ recall: false });
-		type(composer, "use ./alp");
-		await offered(composer, "./alpha.txt");
+		for (const [draft, offer] of [
+			['path=@"two w', '@"two words.txt"'],
+			["use ./alp", "./alpha.txt"],
+		]) {
+			composer.clearDraft({ recall: false });
+			type(composer, draft!);
+			await offered(composer, offer!);
+		}
 		composer.clearDraft({ recall: false });
 		type(composer, "use bet");
 		await settle();
@@ -274,7 +248,7 @@ describe("composer completion sources", () => {
 	});
 
 	test("coalesces consecutive edits, publishes partial proposals and discards retired results", async () => {
-		const provider = new PromptActionAutocompleteProvider([], process.cwd(), []);
+		const provider = prompt();
 		const queries: string[] = [];
 		const release = Promise.withResolvers<void>();
 		const composer = new Composer({
@@ -304,52 +278,44 @@ describe("composer completion sources", () => {
 		expect(queries).toEqual([":jo"]);
 	});
 
-	test("does not resurrect pending argument rows after a caret move or clearing the draft", async () => {
-		for (const leave of ["navigate", "clear"] as const) {
-			const started = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const args = buildArgumentCompletions([{ name: "list", description: "Available targets" }]);
-			const provider = new PromptActionAutocompleteProvider(
-				[
-					{
-						name: "switch",
-						async getArgumentCompletions(prefix) {
-							started.resolve();
-							await release.promise;
-							return args(prefix);
-						},
+	test.each(["navigate", "clear"])("does not resurrect pending argument rows after %s", async leave => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const composer = new Composer({
+			autocomplete: prompt([
+				{
+					name: "switch",
+					async getArgumentCompletions(prefix) {
+						started.resolve();
+						await release.promise;
+						return listArgs(prefix);
 					},
-				],
-				process.cwd(),
-				[],
-			);
-			const composer = new Composer({ autocomplete: provider });
-			type(composer, "/switch l");
-			await started.promise;
-			if (leave === "clear") composer.clearDraft({ recall: false });
-			else sendKey(composer.node, composer.field, key("\x1b[D"));
-			release.resolve();
-			await settle();
-			expect(composer.completing()).toBe(false);
-		}
+				},
+			]),
+		});
+		type(composer, "/switch l");
+		await started.promise;
+		if (leave === "clear") composer.clearDraft({ recall: false });
+		else sendKey(composer.node, composer.field, key("\x1b[D"));
+		release.resolve();
+		await settle();
+		expect(composer.completing()).toBe(false);
 	});
 
-	test("does not probe completion sources on empty text, finished tokens, or unrelated prose", () => {
-		for (const before of [
-			"",
-			"plain",
-			"two words",
-			":",
-			"note:joy",
-			"x@y",
-			"math^two",
-			"x/y",
-			"@one ",
-			"#one two",
-			"skill:",
-			'said "hello there',
-		]) {
-			expect(inCompletionContext(before, [before], 0), before).toBe(false);
-		}
+	test.each([
+		"",
+		"plain",
+		"two words",
+		":",
+		"note:joy",
+		"x@y",
+		"math^two",
+		"x/y",
+		"@one ",
+		"#one two",
+		"skill:",
+		'said "hello there',
+	])("does not probe completion sources on %p (empty text, finished tokens, unrelated prose)", before => {
+		expect(inCompletionContext(before, [before], 0)).toBe(false);
 	});
 });
