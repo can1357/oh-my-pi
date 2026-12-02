@@ -15,7 +15,15 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { errorMessage, getAgentDir, getMCPConfigPath, isEnoent, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	getAgentDir,
+	getForeignConfigReviewedPath,
+	getMCPConfigPath,
+	isEnoent,
+	isRecord,
+	sanitizeText,
+} from "@oh-my-pi/pi-utils";
 import { JSONC } from "bun";
 import { resolveClaudePaths } from "../config/claude-paths";
 import type { RawSettings } from "../config/settings";
@@ -24,9 +32,6 @@ import type { MCPServerConfig } from "../mcp/types";
 import { shortenPath } from "../utils/render-utils";
 import { replaceTabs } from "../utils/text-width";
 import type { InteractiveModeContext } from "./types";
-
-/** Agent-dir marker: the offer ran, whatever the answers were. */
-const MARKER_FILE = "foreign-config-reviewed";
 
 /** Provider ids whose `~/` config `enabledProviders` opted into; `*` and `all` meant every one. */
 const FOREIGN_PROVIDERS = ["claude", "claude-plugins", "codex", "opencode", "cursor", "windsurf", "github"];
@@ -253,7 +258,7 @@ export async function pendingForeignConfigMigration(
 		if (sources.length > 0) tools.push({ label: layout.label, root: layout.root, sources });
 	}
 	if (tools.length === 0) return tools;
-	return (await Bun.file(path.join(where.agentDir ?? getAgentDir(), MARKER_FILE)).exists()) ? [] : tools;
+	return (await Bun.file(getForeignConfigReviewedPath(where.agentDir)).exists()) ? [] : tools;
 }
 
 async function isFile(filePath: string): Promise<boolean> {
@@ -496,6 +501,6 @@ export async function offerForeignConfigMigration(
 			ctx.showWarning(`Not kept from ${found.tool.label}:\n${result.skipped.map(display).join("\n")}`);
 		}
 	}
-	await Bun.write(path.join(agentDir, MARKER_FILE), `${new Date().toISOString()}\n`);
+	await Bun.write(getForeignConfigReviewedPath(agentDir), `${new Date().toISOString()}\n`);
 	if (keptFiles) await ctx.session.refreshSkillsAndCommands();
 }
