@@ -1551,8 +1551,8 @@ export interface ToolApprovalResolvedEvent {
 	toolName: string;
 	approved: boolean;
 	reason?: string;
-	/** `extension` when `ctx.resolveToolApproval` gave the answer; `user` for the host's dialog, an abort or a headless refusal. */
-	by: "user" | "extension";
+	/** `extension` when `ctx.resolveToolApproval` gave the answer; `local` for the host's dialog, an abort or a headless refusal. */
+	by: "local" | "extension";
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */

@@ -42,6 +42,7 @@ import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
+import { ApprovalBroker } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import {
@@ -51,7 +52,6 @@ import {
 } from "../shared-events";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
-import { PendingToolApprovals } from "./pending-tool-approvals";
 import { createExtensionModelQuery } from "./model-api";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
 import { sanitizeDisplayLine } from "../inventory/display-text";
@@ -638,8 +638,8 @@ export class ExtensionRunner {
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
-	/** Tool approvals open right now, which extensions may answer. */
-	readonly pendingToolApprovals = new PendingToolApprovals();
+	/** Tool approvals open right now, answered by the host's dialog or by an extension. */
+	readonly approvalBroker = new ApprovalBroker();
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
@@ -2167,8 +2167,8 @@ export class ExtensionRunner {
 			resolvePlanReview: (reviewId, choice, input) => this.#resolvePlanReviewFn(reviewId, choice, input),
 			getPendingPlanReview: () => this.#getPendingPlanReviewFn(),
 			openPlanReview: () => this.#openPlanReviewFn(),
-			resolveToolApproval: (approvalId, answer) => this.pendingToolApprovals.resolve(approvalId, answer),
-			getPendingToolApprovals: () => this.pendingToolApprovals.list(),
+			resolveToolApproval: (approvalId, answer) => this.approvalBroker.resolve(approvalId, answer),
+			getPendingToolApprovals: () => this.approvalBroker.list(),
 			// Live: a context saved before or across a host rebind sees the current controls.
 			get sessionModes() {
 				return getSessionModes();

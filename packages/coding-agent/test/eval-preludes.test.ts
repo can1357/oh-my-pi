@@ -4,6 +4,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { getEnabledEvalPreludes, invokeEvalPrelude, noteEvalPreludesNamed } from "@oh-my-pi/pi-coding-agent/eval";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { rejectionOf } from "./helpers/rejection";
 
 function makeSession(getEvalPreludes: () => EvalPreludeDefinition[]): ToolSession {
@@ -68,6 +69,39 @@ describe("eval prelude host invocation", () => {
 		const session = makeSession(() => [definition]);
 		await expect(invokeEvalPrelude("probe", {}, { session, toolCallId: "guarded", context })).rejects.toThrow(error);
 		expect(invoke).not.toHaveBeenCalled();
+	});
+
+	it("opens a prompted call on the session's approval broker, where an extension can answer it", async () => {
+		const { definition, invoke } = prelude({ approval: "exec" });
+		const broker = new ApprovalBroker();
+		const opened = Promise.withResolvers<void>();
+		const notify = vi.fn();
+		const select = vi.fn(async (_title: string, _options: string[], dialog?: { signal?: AbortSignal }) => {
+			opened.resolve();
+			const closed = Promise.withResolvers<void>();
+			dialog?.signal?.addEventListener("abort", () => closed.resolve());
+			await closed.promise;
+			return undefined;
+		});
+		const context = {
+			settings: Settings.isolated({ "tools.approvalMode": "always-ask" }),
+			hasUI: true,
+			ui: { select, notify },
+			approvalBroker: broker,
+		} as unknown as AgentToolContext;
+		const result = invokeEvalPrelude(
+			"probe",
+			{},
+			{ session: makeSession(() => [definition]), toolCallId: "call", context },
+		);
+		await opened.promise;
+		const [pending] = broker.list();
+		expect(pending).toMatchObject({ toolCallId: "call", toolName: "probe", answerable: true });
+		expect(broker.resolve(pending?.approvalId ?? "missing", "once")).toBe(true);
+		expect(await result).toEqual(ran("ran"));
+		expect(invoke).toHaveBeenCalledTimes(1);
+		expect(notify).toHaveBeenCalledWith("Approval for probe answered by extension", "info");
+		expect(broker.list()).toEqual([]);
 	});
 
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {

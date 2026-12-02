@@ -6,7 +6,8 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import { AbortError } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
 import approvalFolderTemplate from "../prompts/tools/approval-folder.md" with { type: "text" };
@@ -24,6 +25,7 @@ import type {
 	ExtensionApprovalGrant,
 	ExtensionApprovalPrompt,
 	ExtensionUIContext,
+	ToolApprovalRequestedEvent,
 } from "../extensibility/extensions/types";
 
 import {
@@ -156,6 +158,18 @@ export interface ResolvedApproval {
 	 * when a renamed tool inherits that policy. Kept when a restricted folder turns it into a prompt.
 	 */
 	policyKey?: string;
+}
+
+/**
+ * Whether an extension may answer a prompt through `ctx.resolveToolApproval`: only one the user can see, and
+ * never one only the host may answer, with provider safety checks or raised by a restricted folder (which no
+ * approval mode bypasses either).
+ */
+export function extensionAnswerable(
+	resolved: Pick<ResolvedApproval, "source">,
+	call: { hasUI: boolean; safetyChecks: boolean },
+): boolean {
+	return call.hasUI && !call.safetyChecks && resolved.source !== "restriction";
 }
 
 const POLICY_VALUES: ReadonlySet<ApprovalPolicy> = new Set(["allow", "deny", "prompt"]);
@@ -939,9 +953,138 @@ export function acceptedApprovalAnswer(
 	return grant ? { grant: grant.scope, always: "always" in answer && answer.always === true } : undefined;
 }
 
-/** Ask the user to approve a call: {@link buildApprovalPrompt} shown by {@link presentApproval}. */
+/** Who settled an approval: `extension` through `ctx.resolveToolApproval`; `local` for the host's dialog, an abort or a refusal. */
+export type ApprovalAnswerer = "local" | "extension";
+
+/** The UI an approval opens on; `notify` (when present) tells the user an extension answered for them. */
+export type ApprovalUI = Pick<ExtensionUIContext, "select" | "approve"> & Partial<Pick<ExtensionUIContext, "notify">>;
+
+/** What a request reports about its call; the broker adds the `prompt`, `answerable` and the live `signal`. */
+export type ApprovalRequestSubject = Omit<ToolApprovalRequestedEvent, "type" | "prompt" | "answerable" | "signal">;
+
+export interface ApprovalRequestOptions {
+	subject: ApprovalRequestSubject;
+	/** Whether extensions may answer it ({@link extensionAnswerable}); otherwise it is neither listed nor answerable. */
+	answerable: boolean;
+	/** The call's abort signal: aborting rejects the request, closes the dialog and turns later answers away. */
+	signal?: AbortSignal;
+	/** Runs once the approval accepts answers, before the dialog opens; an extension may answer inside it. */
+	onOpen?: (event: ToolApprovalRequestedEvent) => Promise<void>;
+	/** Runs right before the host's dialog opens; not when an extension answered first. */
+	onDialog?: () => void;
+}
+
+export interface ApprovalOutcome {
+	answer: ExtensionApprovalAnswer;
+	by: ApprovalAnswerer;
+}
+
+interface OpenApproval {
+	subject: ApprovalRequestSubject;
+	prompt: ExtensionApprovalPrompt;
+	signal?: AbortSignal;
+	/** Settles the request with an extension's answer. */
+	settle(outcome: ApprovalOutcome): void;
+}
+
+/**
+ * The approvals open in one session (one per extension runner), answered by the host's dialog or by an
+ * extension. Each request settles once, in one place: the first answer wins, closes the dialog when it is
+ * not the dialog's, and turns every later answer away.
+ */
+export class ApprovalBroker {
+	readonly #open = new Map<string, OpenApproval>();
+
+	/**
+	 * Ask for `prompt`: `onOpen` runs first, then the dialog opens on `ui` unless an extension already
+	 * answered. Without `ui` nobody but an extension could answer, and none may: the request settles `deny`.
+	 * Rejects when the call is aborted, also when an answer lands in the same tick as the abort.
+	 */
+	async request(
+		ui: ApprovalUI | undefined,
+		prompt: ExtensionApprovalPrompt,
+		options: ApprovalRequestOptions,
+	): Promise<ApprovalOutcome> {
+		const { subject, signal } = options;
+		if (signal?.aborted) throw new AbortError(signal);
+		const answerable = options.answerable && ui !== undefined;
+		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
+		const dialog = new AbortController();
+		let settled = false;
+		// The one settle point. An approval leaves the open set as it settles, so nothing can answer it twice.
+		const finish = (outcome: ApprovalOutcome | Error): void => {
+			settled = true;
+			this.#open.delete(subject.approvalId);
+			signal?.removeEventListener("abort", onAbort);
+			dialog.abort();
+			if (outcome instanceof Error) reject(outcome);
+			else resolve(outcome);
+		};
+		const onAbort = () => finish(new AbortError(signal!));
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (answerable) {
+			this.#open.set(subject.approvalId, {
+				subject: { ...subject },
+				prompt,
+				signal,
+				settle: outcome => {
+					finish(outcome);
+					ui.notify?.(`Approval for ${subject.toolName} answered by extension`, "info");
+				},
+			});
+		}
+		void (async () => {
+			// Handlers get their own copy of the prompt: editing it (to redact, say) changes neither what the
+			// host shows nor which answers it accepts.
+			await options.onOpen?.(openEvent(subject, prompt, answerable, signal));
+			if (settled) return;
+			if (!ui) return finish({ answer: "deny", by: "local" });
+			options.onDialog?.();
+			// After an extension's answer or an abort the dialog closes and settles too; that settles nothing.
+			finish({ answer: await presentApproval(ui, prompt, dialog.signal), by: "local" });
+		})().catch(error => finish(toError(error)));
+		const outcome = await promise;
+		if (signal?.aborted) throw new AbortError(signal);
+		return outcome;
+	}
+
+	/** Answer an open approval as its dialog would ({@link acceptedApprovalAnswer}); false when it is not open or the prompt does not offer `answer`. */
+	resolve(approvalId: string, answer: unknown): boolean {
+		const open = this.#open.get(approvalId);
+		if (!open) return false;
+		const accepted = acceptedApprovalAnswer(open.prompt, answer);
+		if (accepted === undefined) return false;
+		open.settle({ answer: accepted, by: "extension" });
+		return true;
+	}
+
+	/** The approvals extensions may still answer, oldest first, each with its live `signal`. */
+	list(): ToolApprovalRequestedEvent[] {
+		return Array.from(this.#open.values(), open => openEvent(open.subject, open.prompt, true, open.signal));
+	}
+}
+
+function openEvent(
+	subject: ApprovalRequestSubject,
+	prompt: ExtensionApprovalPrompt,
+	answerable: boolean,
+	signal: AbortSignal | undefined,
+): ToolApprovalRequestedEvent {
+	return {
+		type: "tool_approval_requested",
+		...subject,
+		prompt: structuredClone(prompt),
+		answerable,
+		...(signal ? { signal } : {}),
+	};
+}
+
+/**
+ * Ask the user to approve a call: {@link buildApprovalPrompt} shown by {@link presentApproval}, or through
+ * `broker` so an extension may answer it too.
+ */
 export async function requestApproval(
-	ui: Pick<ExtensionUIContext, "select" | "approve">,
+	ui: ApprovalUI,
 	tool: ApprovalSubject,
 	args: unknown,
 	options: {
@@ -950,9 +1093,18 @@ export async function requestApproval(
 		sessionSubject?: string;
 		grants?: boolean;
 		signal?: AbortSignal;
+		broker?: { broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable">;
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
-	return presentApproval(ui, await buildApprovalPrompt(tool, args, options), options.signal);
+	const approvalPrompt = await buildApprovalPrompt(tool, args, options);
+	const { broker, signal } = options;
+	if (!broker) return presentApproval(ui, approvalPrompt, signal);
+	const { answer } = await broker.broker.request(ui, approvalPrompt, {
+		subject: broker.subject,
+		answerable: broker.answerable,
+		...(signal ? { signal } : {}),
+	});
+	return answer;
 }
 
 /** The approve-this-call-only label: "Approve", or "Approve Once" beside grants that remember more. */

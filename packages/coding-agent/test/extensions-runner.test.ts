@@ -1999,13 +1999,19 @@ describe("ExtensionRunner", () => {
 				expect(seen.ctx!.getPendingToolApprovals()).toEqual([]);
 			});
 
-			it("an extension's deny fails the call as denied by the extension", async () => {
+			it("an extension's deny fails the call as denied by the extension, and the journal says who answered", async () => {
 				const { seen, executed, run } = await setup();
 				seen.inHandler = "deny";
 				await expect(run("call-ext-deny")).rejects.toThrow("Tool call denied by extension: dangerous_tool");
 				expect(seen.inHandlerResult).toBe(true);
 				expect(executed).not.toHaveBeenCalled();
 				expect(seen.resolved).toEqual([{ approved: false, by: "extension", reason: "denied by extension" }]);
+				const journaled = sessionManager
+					.getEntries()
+					.flatMap(entry =>
+						entry.type === "custom" && entry.customType === "tool_approval_resolved" ? [entry.data] : [],
+					);
+				expect(journaled).toMatchObject([{ toolCallId: "call-ext-deny", approved: false, by: "extension" }]);
 			});
 
 			it("a session answer from the extension approves later calls of the tool without asking", async () => {
@@ -2023,7 +2029,7 @@ describe("ExtensionRunner", () => {
 			it("once the user answers, the extension can no longer", async () => {
 				const { seen, run } = await setup({ select: async () => "Approve" });
 				await run("call-user-first");
-				expect(seen.resolved).toEqual([{ approved: true, by: "user", reason: undefined }]);
+				expect(seen.resolved).toEqual([{ approved: true, by: "local", reason: undefined }]);
 				expect(seen.ctx!.resolveToolApproval(approvalIdOf(seen, "call-user-first"), "deny")).toBe(false);
 			});
 
@@ -2035,7 +2041,7 @@ describe("ExtensionRunner", () => {
 				expect(headless.seen.inHandlerResult).toBe(false);
 				expect(headless.executed).not.toHaveBeenCalled();
 				expect(headless.seen.resolved).toEqual([
-					{ approved: false, by: "user", reason: "no interactive UI available" },
+					{ approved: false, by: "local", reason: "no interactive UI available" },
 				]);
 			});
 
@@ -2082,7 +2088,7 @@ describe("ExtensionRunner", () => {
 				expect(seen.inHandlerResult).toBe(false);
 				expect(select).toHaveBeenCalledTimes(1);
 				expect(executed).toHaveBeenCalledTimes(1);
-				expect(seen.resolved).toEqual([{ approved: true, by: "user", reason: undefined }]);
+				expect(seen.resolved).toEqual([{ approved: true, by: "local", reason: undefined }]);
 			});
 
 			it("an answer given while handling the request is shown to the user", async () => {
@@ -2194,7 +2200,7 @@ describe("ExtensionRunner", () => {
 				expect(seen.ctx!.resolveToolApproval(approvalIdOf(seen, "call-held"), "once")).toBe(false);
 				expect(seen.ctx!.getPendingToolApprovals()).toEqual([]);
 				expect(executed).not.toHaveBeenCalled();
-				expect(seen.resolved[0]).toMatchObject({ approved: false, by: "user" });
+				expect(seen.resolved[0]).toMatchObject({ approved: false, by: "local" });
 				release.resolve();
 			});
 
@@ -2204,7 +2210,7 @@ describe("ExtensionRunner", () => {
 				seen.resolvedHold = Promise.withResolvers<void>().promise;
 				seen.onResolved = () => turn.abort();
 				await expect(run("call-resolved-held", { signal: turn.signal })).rejects.toThrow(/Aborted/);
-				expect(seen.resolved).toEqual([{ approved: true, by: "user", reason: undefined }]);
+				expect(seen.resolved).toEqual([{ approved: true, by: "local", reason: undefined }]);
 				expect(executed).not.toHaveBeenCalled();
 			});
 
@@ -2250,7 +2256,7 @@ describe("ExtensionRunner", () => {
 				await expect(run("call-aborted", { signal: turn.signal })).rejects.toThrow(/Aborted/);
 				expect(seen.inHandlerResult).toBe(true);
 				expect(executed).not.toHaveBeenCalled();
-				expect(seen.resolved[0]).toMatchObject({ approved: false, by: "user" });
+				expect(seen.resolved[0]).toMatchObject({ approved: false, by: "local" });
 			});
 		});
 	});
