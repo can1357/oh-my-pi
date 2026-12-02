@@ -35,6 +35,7 @@ export {
 	type AssistantTextRenderContext,
 	type AssistantTextRenderer,
 	type TranscriptBlock,
+	type TranscriptEvent,
 	type TranscriptPresentation,
 	type TranscriptPresenter,
 } from "./render-types";
@@ -43,6 +44,7 @@ import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
 import type {
 	AgentMessage,
+	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ThinkingLevel,
@@ -93,7 +95,6 @@ export type {
 	ComposerShape,
 } from "../../ui/styles/composer/shapes";
 import type { ModelRegistry, ProviderConfigInput } from "../../config/model-registry";
-import type { EditToolDetails } from "../../tools/details/edit";
 import type { PythonResult } from "../../eval/py/executor";
 import type { BashResult } from "../../exec/bash-executor";
 import type { LiveTranscript } from "../../live/controller";
@@ -108,12 +109,8 @@ import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
-import type { GlobToolDetails } from "../../tools/details/glob";
-import type { GrepToolDetails } from "../../tools/details/grep";
-import type { ReadToolDetails } from "../../tools/details/read";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
 import type { ApprovalMode } from "../../tools/approval";
-import type { BashToolDetails } from "../../tools/details/bash";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import type { EventBus } from "../../utils/event-bus";
 import type {
@@ -153,11 +150,14 @@ import type {
 	SessionTreeEvent,
 	TodoReminderEvent,
 	ToolCallEventResult,
+	ToolEventIdentity,
+	ToolResultEvent,
 	ToolResultEventResult,
 	TtsrTriggeredEvent,
 	TurnEndEvent,
 	TurnStartEvent,
 } from "../shared-events";
+import type { SessionControlContext } from "../session-handler-types";
 import type { SlashCommandInfo } from "../slash-commands";
 import type { TerminalLaunchRequest, TerminalLaunchResult } from "../../subprocess/terminal-launch";
 
@@ -205,6 +205,9 @@ export interface ExtensionFormDialogResult {
 	notes?: OptionNote[];
 	timedOut?: boolean;
 }
+
+/** How a {@link ExtensionUIContext.declinableFormDialog} ended without a submit: refused, or closed without a choice. */
+export type ExtensionFormDismissal = "decline" | "cancel";
 
 export function getExtensionUISelectOptionLabel(option: ExtensionUISelectItem): string {
 	return typeof option === "string" ? option : option.label;
@@ -421,6 +424,16 @@ export interface ExtensionUIContext {
 	 * cannot draw a form; callers then fall back to field-by-field `select`/`input`/`editor`.
 	 */
 	formDialog?(html: string, dialogOptions?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined>;
+
+	/**
+	 * {@link formDialog} for a caller that tells refusing from not answering (an MCP elicitation): the
+	 * form also offers Decline, which resolves `"decline"`; closing it resolves `"cancel"`. Absent on
+	 * hosts that only see a form closed; callers then use {@link formDialog} and read `undefined` as `"cancel"`.
+	 */
+	declinableFormDialog?(
+		html: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal>;
 
 	/**
 	 * Show a tool-approval prompt; anything but an explicit approval is `deny`, `session` only when
@@ -805,7 +818,7 @@ export interface ExtensionLiveStartOptions {
 	/** Realtime voice; defaults to the `live.voice` setting. */
 	voice?: string;
 	/**
-	 * Handlebars template replacing the bundled live instructions, rendered with
+	 * Template replacing the bundled live instructions, rendered with
 	 * `{ username, firstName }` like the bundled prompt.
 	 */
 	instructions?: string;
@@ -990,6 +1003,12 @@ export interface ExtensionContext {
 	 */
 	addAdditionalContext?(context: string): void;
 	/**
+	 * The user reach of the tool call this context serves, present only while
+	 * a registered tool is executing. It can differ from {@link ui}/{@link hasUI}:
+	 * plain RPC mode gives extensions a UI but tools none.
+	 */
+	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
+	/**
 	 * Run the NATIVE built-in implementation of the tool this handler re-registered, with `params`,
 	 * and return its result. Lets a tool that re-registers a built-in (e.g. wrapping `write` to add
 	 * logging or a policy check) delegate to the original instead of reimplementing it — the native
@@ -1025,28 +1044,12 @@ export interface ExtensionContext {
  * Extended context for command handlers.
  * Includes session control methods only safe in user-initiated commands.
  */
-// fallow-ignore-next-line code-duplication
-// Parallel to HookCommandContext: same method names, different invariants —
-// extension commands additionally permit `switchSession` and `reload`,
-// which hooks must not call to avoid deadlocking the agent loop.
-export interface ExtensionCommandContext extends ExtensionContext {
+// Beyond HookCommandContext, extension commands additionally permit
+// `switchSession` and `reload`, which hooks must not call to avoid
+// deadlocking the agent loop.
+export interface ExtensionCommandContext extends ExtensionContext, SessionControlContext {
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
-
-	/** Wait for the agent to finish streaming */
-	waitForIdle(): Promise<void>;
-
-	/** Start a new session, optionally with initialization. */
-	newSession(options?: {
-		parentSession?: string;
-		setup?: (sessionManager: SessionManager) => Promise<void>;
-	}): Promise<{ cancelled: boolean }>;
-
-	/** Branch from a specific entry, creating a new session file. */
-	branch(entryId: string): Promise<{ cancelled: boolean }>;
-
-	/** Navigate to a different point in the session tree. */
-	navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<{ cancelled: boolean }>;
 
 	/** Switch to a different session file. */
 	switchSession(sessionPath: string): Promise<{ cancelled: boolean }>;
@@ -1566,9 +1569,10 @@ export interface AskFieldSummary {
 	name: string;
 	/**
 	 * `choice`: radio/checkbox group or select (answer with an option `value`, an array of them when `multi`;
-	 * a lone checkbox, reported with `multi: false`, also takes `[]` to leave it unchecked); `text`: free text.
+	 * a lone checkbox, reported with `multi: false`, also takes `[]` to leave it unchecked); `text`: free text;
+	 * `card`: a `<booldeck>` card (answer `true` for its `yes` side, `false` for `no`; leave it out to skip it).
 	 */
-	kind: "choice" | "text";
+	kind: "choice" | "text" | "card";
 	/** The question shown for this control, plain text. */
 	question: string;
 	required: boolean;
@@ -1582,6 +1586,9 @@ export interface AskFieldSummary {
 	type?: string;
 	/** Text fields: the prefilled value. */
 	value?: string;
+	/** Cards: the labels of the `true` and `false` sides. */
+	yes?: string;
+	no?: string;
 }
 
 /**
@@ -1617,14 +1624,14 @@ export interface AskResolvedEvent {
 }
 
 /**
- * An answer to an `ask` form: values by control `name` (a string, a number for numeric inputs, or an
- * array for multi-choice fields; a choice value outside its options is the "Other" text), or `cancel`.
- * Unanswered fields keep their defaults.
+ * An answer to an `ask` form: values by control `name` (a string, a number for numeric inputs, an
+ * array for multi-choice fields, a boolean for a card; a choice value outside its options is the "Other"
+ * text), or `cancel`. Unanswered fields keep their defaults; unanswered cards are skipped.
  */
 export type ExtensionAskAnswer = { data: ExtensionAskData } | "cancel";
 
 /** Values of an `ask` form by control `name`, as an extension answers them. */
-export type ExtensionAskData = Record<string, string | number | string[]>;
+export type ExtensionAskData = Record<string, string | number | boolean | string[]>;
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
 export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
@@ -1740,12 +1747,6 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
-interface ToolEventIdentity {
-	toolCallId: string;
-	/** ID of the eval or kernel-defined tool invocation that dispatched this call. Absent for direct calls. */
-	parentToolCallId?: string;
-}
-
 interface ToolCallEventBase extends ToolEventIdentity {
 	type: "tool_call";
 }
@@ -1795,57 +1796,16 @@ export type ToolCallEvent =
 	| GlobToolCallEvent
 	| CustomToolCallEvent;
 
-interface ToolResultEventBase extends ToolEventIdentity {
-	type: "tool_result";
-	input: Record<string, unknown>;
-	content: (TextContent | ImageContent)[];
-	isError: boolean;
-}
-
-export interface BashToolResultEvent extends ToolResultEventBase {
-	toolName: "bash";
-	details: BashToolDetails | undefined;
-}
-
-export interface ReadToolResultEvent extends ToolResultEventBase {
-	toolName: "read";
-	details: ReadToolDetails | undefined;
-}
-
-export interface EditToolResultEvent extends ToolResultEventBase {
-	toolName: "edit";
-	details: EditToolDetails | undefined;
-}
-
-export interface WriteToolResultEvent extends ToolResultEventBase {
-	toolName: "write";
-	details: undefined;
-}
-
-export interface GrepToolResultEvent extends ToolResultEventBase {
-	toolName: "grep";
-	details: GrepToolDetails | undefined;
-}
-
-export interface GlobToolResultEvent extends ToolResultEventBase {
-	toolName: "glob";
-	details: GlobToolDetails | undefined;
-}
-
-export interface CustomToolResultEvent extends ToolResultEventBase {
-	toolName: string;
-	details: unknown;
-}
-
-/** Fired after a tool executes. Can modify result. */
-export type ToolResultEvent =
-	| BashToolResultEvent
-	| ReadToolResultEvent
-	| EditToolResultEvent
-	| WriteToolResultEvent
-	| GrepToolResultEvent
-	| GlobToolResultEvent
-	| CustomToolResultEvent;
+export type {
+	BashToolResultEvent,
+	CustomToolResultEvent,
+	EditToolResultEvent,
+	GlobToolResultEvent,
+	GrepToolResultEvent,
+	ReadToolResultEvent,
+	ToolResultEvent,
+	WriteToolResultEvent,
+} from "../shared-events";
 
 /**
  * Type guard for narrowing ToolCallEvent by tool name.

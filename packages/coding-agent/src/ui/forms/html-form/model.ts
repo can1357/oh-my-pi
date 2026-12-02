@@ -37,6 +37,9 @@ import { listKeyId, matchesSelectCancel } from "../../../config/keybindings/matc
 /** The free-text answer row of a choice field. */
 export const OTHER_ROW = -1;
 
+/** Action id prefix of an {@link HtmlFormAction} button: `action:<id>`. */
+export const ACTION_ACT = "action:";
+
 /** Where the dialog's keys go: a field (by index) or the Submit row. */
 export type Active = number | "submit";
 
@@ -64,10 +67,21 @@ export interface NoteDraft {
 	readonly images: readonly ImageContent[];
 }
 
+/** A button beside Cancel and Submit that ends the form without submitting it (e.g. Decline): its `label`, and the `id` {@link HtmlFormCallbacks.onAction} receives. */
+export interface HtmlFormAction {
+	readonly id: string;
+	readonly label: string;
+}
+
+/** The form's own Cancel button as a Submit-row entry: once a form has actions, ←/→ reaches it too. */
+export const CANCEL_ENTRY: HtmlFormAction = { id: "cancel", label: "Cancel" };
+
 /** How the host hears from the dialog. */
 export interface HtmlFormCallbacks {
 	onSubmit(data: HtmlFormData, notes: OptionNote[]): void;
 	onCancel(): void;
+	/** One of the form's {@link HtmlFormAction}s was pressed. */
+	onAction?(id: string): void;
 	/** The dialog gives keys back to the composer (Escape, Tab past Submit). */
 	releaseKeys?(): void;
 	/** A pointer event in the dialog: it takes keys again. */
@@ -157,12 +171,18 @@ export class HtmlFormModel {
 	readonly dropdown = signal<number | undefined>(undefined);
 	readonly note = signal<NoteDraft | undefined>(undefined);
 	readonly hidden = signal(false);
+	/** Rows the card is scrolled past where the highlight anchors it: positive up, negative down. */
+	readonly scroll = signal(0);
 	/**
-	 * Where the highlighted row sits when the open group is taller than the
-	 * card: on top, or on the bottom after Up at the very first row (showing
-	 * the text above it).
+	 * The card as the terminal last drew it, for the field and row it drew: rows of the open group
+	 * above and below the anchored card, and how far it can scroll with the highlight still on it.
+	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
-	readonly scrollAnchor = signal<"top" | "bottom">("top");
+	painted:
+		| { active: Active; row: number; above: number; below: number; upReveal: number; downReveal: number }
+		| undefined;
+	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
+	#keepScroll = false;
 	/**
 	 * Cells a textarea's rows wrap at as the terminal card last drew them, so
 	 * Up/Down step through the rows on screen; undefined before that paint
@@ -170,6 +190,10 @@ export class HtmlFormModel {
 	 */
 	wrapWidth: number | undefined;
 	readonly focused: Signal<boolean>;
+	/** The buttons beside Cancel and Submit; empty when the host passed none. */
+	readonly actions: readonly HtmlFormAction[];
+	/** The Submit row's button Enter presses: undefined for Submit, else an action or {@link CANCEL_ENTRY}. */
+	readonly pressed = signal<HtmlFormAction | undefined>(undefined);
 	readonly #callbacks: HtmlFormCallbacks;
 	#done = false;
 	/** Clipboard pastes still reading, oldest first; a submit waits for them. */
@@ -189,8 +213,14 @@ export class HtmlFormModel {
 			vim?: DialogVim;
 			/** Whether Tern draws the form (reactive); a plain terminal when omitted. */
 			native?: () => boolean;
+			/**
+			 * Buttons beside Cancel and Submit that end the form without submitting it. With any, ←/→ on
+			 * the Submit row picks among Submit, them and Cancel, and Enter presses the one picked.
+			 */
+			actions?: readonly HtmlFormAction[];
 		} = {},
 	) {
+		this.actions = options.actions ?? [];
 		this.form = form;
 		this.questions = fieldQuestions(form);
 		this.layout = formLayout(form);
@@ -207,7 +237,7 @@ export class HtmlFormModel {
 			});
 			this.#addVim(vim, { kind: "note" });
 		}
-		const reachable = form.fields.flatMap((_, index) => (this.#reachable(index) ? [index] : []));
+		const reachable = form.fields.flatMap((_, index) => (this.reachable(index) ? [index] : []));
 		this.sole = reachable.length === 1;
 		// Open where the answer is, so Enter accepts a preselected choice instead of overwriting it.
 		if (reachable.length > 0) this.#enter(reachable[0]!);
@@ -321,7 +351,7 @@ export class HtmlFormModel {
 	 * An empty required field is flagged only once the highlight has moved past it.
 	 */
 	error(index: number): string | undefined {
-		if (!this.#reachable(index)) return undefined;
+		if (!this.reachable(index)) return undefined;
 		const value = this.value(index);
 		const active = this.active();
 		if (isBlank(value) && active !== "submit" && active <= index) return undefined;
@@ -361,7 +391,7 @@ export class HtmlFormModel {
 
 	/** `2 of 5 answered`, for forms of two or more named questions the keyboard reaches. */
 	progress(): string | undefined {
-		const named = this.fields.flatMap((field, index) => (field.name && this.#reachable(index) ? [index] : []));
+		const named = this.fields.flatMap((field, index) => (field.name && this.reachable(index) ? [index] : []));
 		if (named.length < 2) return undefined;
 		return `${named.filter(index => this.answered(index)).length} of ${named.length} answered`;
 	}
@@ -421,14 +451,14 @@ export class HtmlFormModel {
 	}
 
 	/** Whether the keyboard can reach field `index`: a text field, or a choice with an enabled option or an Other answer. */
-	#reachable(index: number): boolean {
+	reachable(index: number): boolean {
 		return this.field(index).kind === "text" || this.rows(index).length > 0;
 	}
 
 	/** The reachable field after (`1`) or before (`-1`) field `from`; undefined past either end. */
 	#fieldFrom(from: number, delta: 1 | -1): number | undefined {
 		for (let index = from + delta; index >= 0 && index < this.fields.length; index += delta)
-			if (this.#reachable(index)) return index;
+			if (this.reachable(index)) return index;
 		return undefined;
 	}
 
@@ -454,12 +484,14 @@ export class HtmlFormModel {
 			this.active.set(index);
 			this.row.set(row);
 			this.dropdown.set(undefined);
+			// Leaving the Submit row forgets the button picked on it: back on it, Enter submits again.
+			this.pressed.set(undefined);
 		});
 	}
 
 	/** Open field `index` at its answer; nothing for a field the keyboard cannot reach. */
 	open(index: number): void {
-		if (index >= 0 && index < this.fields.length && this.#reachable(index)) this.#enter(index);
+		if (index >= 0 && index < this.fields.length && this.reachable(index)) this.#enter(index);
 	}
 
 	/** The next field at its answer, or the Submit row after the last. */
@@ -495,19 +527,45 @@ export class HtmlFormModel {
 			this.active.set("submit");
 			return;
 		}
-		const field = groups[target]?.fields.find(index => this.#reachable(index));
+		const field = groups[target]?.fields.find(index => this.reachable(index));
 		if (field !== undefined) this.#enter(field);
 	}
 
-	/** The highlight moves a row: through the open field's rows, then onto the neighbouring field's nearest row. */
+	/** Move through the field's rows, scroll through the gap, then enter the neighbouring field's nearest row. */
 	#move(delta: 1 | -1): void {
 		const active = untrack(this.active);
-		if (active !== "submit" && !isDropdown(this.field(active))) {
-			const rows = this.rows(active);
-			const next = rows.indexOf(untrack(this.row)) + delta;
-			if (next >= 0 && next < rows.length) {
-				this.row.set(rows[next]!);
-				return;
+		if (active !== "submit") {
+			if (!isDropdown(this.field(active))) {
+				const rows = this.rows(active);
+				const next = rows.indexOf(untrack(this.row)) + delta;
+				if (next >= 0 && next < rows.length) {
+					this.row.set(rows[next]!);
+					return;
+				}
+			}
+			const group = this.layout.groups.find(g => g.fields.includes(active));
+			if (delta < 0) {
+				// Up reads the gap before this field first; at the top of the form the scroll stays.
+				// Drawn for another field or row (keys ahead of the frame): scroll, which the painter clamps, rather than skip unseen text.
+				const here = this.#paintedHere();
+				const scroll = untrack(this.scroll);
+				const more = this.painted !== undefined && (!here || scroll < here.above);
+				if (more) this.scroll.set(scroll + 1);
+				this.#keepScroll =
+					more ||
+					(group?.fields.find(i => this.reachable(i)) === active && this.#fieldFrom(active, -1) === undefined);
+				if (this.#keepScroll) return;
+			}
+			if (delta > 0) {
+				// Down reads the gap after this field before leaving, including keys ahead of the frame.
+				const here = this.#paintedHere();
+				const scroll = untrack(this.scroll);
+				const more = this.painted !== undefined && (!here || scroll > -here.below);
+				if (more) {
+					this.scroll.set(scroll - 1);
+					this.#keepScroll = true;
+					return;
+				}
 			}
 		}
 		const target = this.#fieldFrom(active === "submit" ? this.fields.length : active, delta);
@@ -558,18 +616,31 @@ export class HtmlFormModel {
 			this.#submitAfterPastes = true;
 			return;
 		}
-		this.#callbacks.onSubmit(this.data(), this.notes());
+		if (this.#end()) this.#callbacks.onSubmit(this.data(), this.notes());
 	}
 
+	/** End the form unanswered. */
 	cancel(): void {
-		this.#submitAfterPastes = false;
-		this.#callbacks.onCancel();
+		if (this.#end()) this.#callbacks.onCancel();
+	}
+
+	/** End the form with one of its {@link actions}, whatever the fields hold. */
+	act(id: string): void {
+		if (this.#end()) this.#callbacks.onAction?.(id);
 	}
 
 	timeout(): void {
-		if (this.#done) return;
+		if (this.#end()) this.#callbacks.onTimeout?.(this.data(), this.notes());
+	}
+
+	/**
+	 * Mark the form ended: true only the first time, so however it ends (Submit, Cancel, an action, the
+	 * countdown) it reports once and ignores what follows, such as a double Enter or an Esc right after.
+	 */
+	#end(): boolean {
+		if (this.#done) return false;
 		this.#done = true;
-		this.#callbacks.onTimeout?.(this.data(), this.notes());
+		return true;
 	}
 
 	// ─── Notes ──────────────────────────────────────────────────────────────
@@ -650,13 +721,36 @@ export class HtmlFormModel {
 	key(key: KeyEvent): boolean {
 		const step = this.#vimRowStep(key);
 		const routed: KeyEvent = step ? { id: step, kind: key.kind, raw: key.raw } : key;
-		const active = untrack(this.active);
-		const first = active === 0 && untrack(this.row) === this.rows(0)[0];
-		const id = listKeyId(routed);
-		this.scrollAnchor.set(
-			id === "up" && first ? "bottom" : id === "up" || id === "down" ? "top" : untrack(this.scrollAnchor),
-		);
-		return this.#key(routed);
+		// A key release neither scrolls nor drops the scroll.
+		if (key.kind === "release") return this.#key(routed);
+		const here = this.#paintedHere();
+		const scroll = untrack(this.scroll);
+		// The scroll actually on screen: a resize may have shrunk what fits.
+		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const box = this.#activeBox();
+		const vim = box && this.vim(box);
+		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
+		const down = listKeyId(routed) === "down" || (vimNormal === true && (key.text === "j" || key.text === "+"));
+		const up = listKeyId(routed) === "up" || (vimNormal === true && (key.text === "k" || key.text === "-"));
+		// Scroll back until the highlight shows, then move it (including Vim's text-box keys).
+		if (down && shown > Math.max(0, here?.upReveal ?? 0)) {
+			this.scroll.set(shown - 1);
+			return true;
+		}
+		if (up && shown < -Math.max(0, here?.downReveal ?? 0)) {
+			this.scroll.set(shown + 1);
+			return true;
+		}
+		this.#keepScroll = false;
+		const handled = this.#key(routed);
+		if (!this.#keepScroll) this.scroll.set(0);
+		return handled;
+	}
+
+	/** {@link painted} when it is of the open field and row; keys since the last frame may have moved on. */
+	#paintedHere(): HtmlFormModel["painted"] {
+		const painted = this.painted;
+		return painted?.active === untrack(this.active) && painted.row === untrack(this.row) ? painted : undefined;
 	}
 
 	/**
@@ -703,7 +797,7 @@ export class HtmlFormModel {
 			if (untrack(this.note)) return this.#noteKey(key);
 			if (untrack(this.dropdown) !== undefined) return this.#dropdownKey(key);
 		}
-		// Esc hands the keys to the composer, where Esc interrupts the turn and so cancels the ask.
+		// Esc hands the keys to the composer, where Esc cancels the ask (by interrupting the turn, when one runs).
 		if (matchesSelectCancel(key)) {
 			this.#callbacks.releaseKeys?.();
 			return true;
@@ -735,10 +829,20 @@ export class HtmlFormModel {
 
 	#submitKey(key: KeyEvent): boolean {
 		const id = listKeyId(key);
+		if (this.actions.length > 0 && (id === "left" || id === "right")) {
+			const row = [undefined, ...this.actions, CANCEL_ENTRY];
+			const at = row.indexOf(untrack(this.pressed));
+			this.pressed.set(row[(at + (id === "right" ? 1 : row.length - 1)) % row.length]);
+			return true;
+		}
 		switch (id) {
-			case "enter":
-				this.submit();
+			case "enter": {
+				const pressed = untrack(this.pressed);
+				if (pressed === CANCEL_ENTRY) this.cancel();
+				else if (pressed) this.act(pressed.id);
+				else this.submit();
 				return true;
+			}
 			case "tab":
 				this.#callbacks.releaseKeys?.();
 				return true;
@@ -967,6 +1071,9 @@ export class HtmlFormModel {
 			text: line.text.slice(0, line.cursor) + flat + line.text.slice(line.cursor),
 			cursor: line.cursor + flat.length,
 		});
+		// Like typing, a paste into the open box scrolls the card back to its caret; a late one into a box left behind does not.
+		const active = this.#activeBox();
+		if (active && boxKey(active) === boxKey(target)) this.scroll.set(0);
 	}
 
 	/**
@@ -1014,6 +1121,7 @@ export class HtmlFormModel {
 		if (open) return this.open(Number(open[1]));
 		const pick = /^pick:(\d+):(\d+)$/.exec(act);
 		if (pick) return this.pick(Number(pick[1]), Number(pick[2]));
+		if (act.startsWith(ACTION_ACT)) return this.act(act.slice(ACTION_ACT.length));
 		switch (act) {
 			case "note": {
 				const row = /(?:^|\/)f(\d+)\/o(\d+)$/.exec(key);

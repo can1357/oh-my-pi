@@ -15,12 +15,15 @@ import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { actionKey, formatKeyHint } from "../ui/keys/hints";
 import {
+	cardContext,
+	cardQuestion,
 	choiceValue,
 	defaultFormData,
 	fieldContexts,
 	fieldQuestions,
 	fieldError,
 	formAnswers,
+	formContext,
 	type HtmlFormData,
 	type HtmlFormValue,
 	isArrayChoice,
@@ -34,6 +37,7 @@ import {
 	type HtmlForm,
 	parseHtmlForm,
 	spansText,
+	type SwipeCard,
 	type TextField,
 } from "./html-form/parse";
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
@@ -56,6 +60,7 @@ import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
 import askSplitRadioGroupsTemplate from "../prompts/tools/ask-split-radio-groups.md" with { type: "text" };
+import askBooldeckInvalidTemplate from "../prompts/tools/ask-booldeck-invalid.md" with { type: "text" };
 import { renderAttachmentSourceNotice } from "../session/attachment-source-notice";
 import { cfgSpeechEnabled } from "../tts/settings";
 import { vocalizer } from "../tts/vocalizer";
@@ -146,6 +151,25 @@ function splitRadioFieldsets(form: HtmlForm): { legend: string; names: string[] 
 	return split;
 }
 
+/**
+ * What keeps a `<booldeck>` form from being asked: named controls beside its cards (the deck is a mode of its
+ * own), cards without a name (their answer has nowhere to go) and names two cards share (one answer would
+ * overwrite the other). Undefined for a form without cards or a sound deck.
+ */
+function deckProblems(form: HtmlForm): { fields: string[]; unnamed: string[]; duplicates: string[] } | undefined {
+	if (form.cards.length === 0) return undefined;
+	const fields = [...new Set(form.fields.flatMap(field => (field.name ? [field.name] : [])))];
+	const unnamed = form.cards.flatMap((card, index) => (card.name ? [] : [cardQuestion(card) || `card ${index + 1}`]));
+	const seen = new Set<string>();
+	const duplicates = new Set<string>();
+	for (const { name } of form.cards) {
+		if (name && seen.has(name)) duplicates.add(name);
+		seen.add(name);
+	}
+	if (fields.length === 0 && unnamed.length === 0 && duplicates.size === 0) return undefined;
+	return { fields, unnamed, duplicates: [...duplicates] };
+}
+
 // =============================================================================
 // Field-by-field fallback
 // =============================================================================
@@ -178,6 +202,14 @@ function promptTitle(text: FieldText, line: string): string {
 
 /** Row a radio or checkbox group's free-text "Other" answer takes in the fallback select. */
 const OTHER_ROW = `${OTHER_LABEL} (type your own)`;
+
+/** Row of the fallback select that leaves a card unanswered. */
+const SKIP_ROW = "Skip";
+
+/** Key hints of a fallback select. */
+function selectHelpText(): string {
+	return `${actionKey("tui.select.up")}/${actionKey("tui.select.down")} navigate  ${formatKeyHint("enter")} select  ${actionKey("tui.select.cancel")} cancel`;
+}
 
 /**
  * Show one deadline-bound prompt. Surfaces that run the countdown report it via
@@ -259,7 +291,7 @@ async function askChoice(
 		[],
 	);
 	const preselected = new Set(field.options.flatMap((option, index) => (option.checked ? [index] : [])));
-	const helpText = `${actionKey("tui.select.up")}/${actionKey("tui.select.down")} navigate  ${formatKeyHint("enter")} select  ${actionKey("tui.select.cancel")} cancel`;
+	const helpText = selectHelpText();
 	const otherRow = field.other ? disambiguateDisplayLabels([OTHER_ROW], labels)[0] : undefined;
 	const choiceRows = otherRow === undefined ? labels : [...labels, otherRow];
 
@@ -386,9 +418,31 @@ async function askText(
 	}
 }
 
+/** A card's verdict through one select of its two sides and Skip: `true`/`false`, or `null` when skipped. */
+async function askCard(
+	ui: FallbackUI,
+	card: SwipeCard,
+	text: FieldText,
+	timeout: number | undefined,
+	signal: AbortSignal,
+): Promise<PromptOutcome<boolean | null>> {
+	const rows = disambiguateDisplayLabels([card.yes, card.no, SKIP_ROW], []);
+	const outcome = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
+		ui.select(promptTitle(text, text.question), rows, {
+			...dialogOptions,
+			outline: true,
+			helpText: selectHelpText(),
+		}),
+	);
+	const picked = outcome.value === undefined ? -1 : rows.indexOf(outcome.value);
+	const value = picked === 0 ? true : picked === 1 ? false : picked === 2 ? null : undefined;
+	return { value, timedOut: outcome.timedOut };
+}
+
 /**
- * Walk the form's named fields in order. Undefined when the user cancels; a
- * deadline stops the walk and leaves the remaining fields at their defaults.
+ * Walk the form's named fields in order, then its named cards (the first one titled with the form's text).
+ * Undefined when the user cancels; a deadline stops the walk and leaves the remaining fields at their
+ * defaults and the remaining cards unanswered.
  */
 async function askFieldByField(
 	ui: FallbackUI,
@@ -418,6 +472,16 @@ async function askFieldByField(
 		if (outcome.value === undefined) return undefined;
 		data[field.name] = textValue(field, outcome.value);
 	}
+	let intro = formContext(form).join("\n\n");
+	for (const card of form.cards) {
+		if (!card.name) continue;
+		const context = [intro, cardContext(card)].filter(Boolean).join("\n\n");
+		intro = "";
+		const outcome = await askCard(ui, card, { question: cardQuestion(card), context }, timeout, signal);
+		if (typeof outcome.value === "boolean") data[card.name] = outcome.value;
+		if (outcome.timedOut) return { data, timedOut: true };
+		if (outcome.value === undefined) return undefined;
+	}
 	return { data, timedOut: false };
 }
 
@@ -425,9 +489,23 @@ async function askFieldByField(
 // Extension answers
 // =============================================================================
 
-/** The form's named controls as `ask_requested` reports them. */
+/** The form's named controls and cards as `ask_requested` reports them. */
 function askFieldSummaries(form: HtmlForm, questions: Map<FormField, string>): AskFieldSummary[] {
-	return form.fields.flatMap((field): AskFieldSummary[] => {
+	const cards = form.cards.flatMap((card): AskFieldSummary[] =>
+		card.name
+			? [
+					{
+						name: card.name,
+						kind: "card",
+						question: cardQuestion(card),
+						required: false,
+						yes: card.yes,
+						no: card.no,
+					},
+				]
+			: [],
+	);
+	const fields = form.fields.flatMap((field): AskFieldSummary[] => {
 		if (!field.name) return [];
 		const question = questions.get(field) ?? field.name;
 		if (field.kind === "text") {
@@ -458,6 +536,7 @@ function askFieldSummaries(form: HtmlForm, questions: Map<FormField, string>): A
 			},
 		];
 	});
+	return [...fields, ...cards];
 }
 
 /** A choice field's value from an extension, or `undefined` when the field cannot take it. */
@@ -500,7 +579,14 @@ function extensionFormData(form: HtmlForm, data: Record<string, unknown>): HtmlF
 	for (const field of form.fields) {
 		if (field.name) named.set(field.name, [...(named.get(field.name) ?? []), field]);
 	}
+	// A sound deck stands alone with unique card names (`deckProblems`): a card's answer is its side.
+	const cards = new Set(form.cards.flatMap(card => (card.name ? [card.name] : [])));
 	for (const [name, value] of Object.entries(data)) {
+		if (cards.has(name)) {
+			if (typeof value !== "boolean") return undefined;
+			submitted[name] = value;
+			continue;
+		}
 		const fields = named.get(name);
 		if (fields?.length !== 1) return undefined;
 		const [field] = fields;
@@ -656,7 +742,15 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		const form = parseHtmlForm(html);
 		const questions = fieldQuestions(form);
 		const named = form.fields.filter(field => field.name);
-		if (named.length === 0) {
+		const deckError = deckProblems(form);
+		if (deckError) {
+			return {
+				content: [{ type: "text", text: prompt.render(askBooldeckInvalidTemplate, deckError) }],
+				details: { answers: [] },
+			};
+		}
+		const cards = form.cards.filter(card => card.name);
+		if (named.length === 0 && cards.length === 0) {
 			return { content: [{ type: "text", text: NO_NAMED_CONTROLS_ERROR }], details: { answers: [] } };
 		}
 		const splitRadios = splitRadioFieldsets(form);
@@ -713,7 +807,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		// mode — it's the assistant addressing the user — gated only by speech.enabled
 		// (the vocalizer re-checks the setting and no-ops when disabled).
 		if (cfgSpeechEnabled.get(this.session.settings)) {
-			vocalizer.speak(named.map(field => questions.get(field) ?? field.name).join("\n"));
+			vocalizer.speak(
+				[...named.map(field => questions.get(field) ?? field.name), ...cards.map(cardQuestion)].join("\n"),
+			);
 		}
 
 		// Extensions may answer the form too; the first answer wins and closes the other.

@@ -8,19 +8,20 @@
  */
 import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import { batch, computed, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { batch, computed, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { connectedProviderName } from "../../../modes/view-model/chrome/format";
 import { LoginDialog, LoginDialogState } from "../../overlays/panels/login-dialog";
 import { OAuthSelector, type OAuthSelectorSheet } from "../../overlays/pickers/oauth-selector";
+import { findNode } from "../../node-tree";
 import "../../styles/setup";
 import type { SignInLine, SignInTerm } from "../../styles/setup/sign-in";
 import type { SetupScene } from "../types";
 import { keyLabel } from "./choice";
 import { actionKeyId } from "../../keys/hints";
-import { formatKey } from "../../keys/format";
+import { formatKey } from "@oh-my-pi/pi-tui/theme/keys";
 
 const SCENE_TITLE = "Sign in to your providers";
 const SHEET_ROLE = "omp.setup.sheet";
@@ -136,7 +137,7 @@ export const signInScene: SetupScene = {
 					onManualCodeInput: PASTE_CODE_LOGIN_PROVIDERS.has(providerId)
 						? signal =>
 								state.showManualInput(
-									`Paste the authorization code (or full redirect URL), then press ${keyLabel(actionKeyId("tui.input.submit", "enter"))}:`,
+									`Paste the address from your browser (or the code it shows), then press ${keyLabel(actionKeyId("tui.input.submit", "enter"))}:`,
 									signal,
 								)
 						: undefined,
@@ -203,12 +204,3 @@ export const signInScene: SetupScene = {
 
 /** Rows of the full provider sheet: four of chrome above the list, ten rows, three below. */
 const FULL_SHEET_ROWS = 17;
-
-function findNode(node: UiNode, test: (node: UiNode) => boolean): UiNode | undefined {
-	if (test(node)) return node;
-	for (const child of node.children()) {
-		const hit = findNode(child, test);
-		if (hit) return hit;
-	}
-	return undefined;
-}

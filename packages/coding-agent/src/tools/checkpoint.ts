@@ -1,5 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
 import checkpointDescription from "../prompts/tools/checkpoint.md" with { type: "text" };
 import rewindDescription from "../prompts/tools/rewind.md" with { type: "text" };
@@ -13,7 +13,6 @@ export interface CheckpointState {
 	checkpointMessageCount: number;
 	/** Session entry ID at checkpoint (for session tree branching) */
 	checkpointEntryId: string | null;
-	/** Timestamp */
 	startedAt: string;
 }
 
@@ -22,29 +21,19 @@ export interface CompletedRewindState {
 	report: string;
 	/** Timestamp for the checkpoint that was rewound. */
 	startedAt: string;
-	/** Timestamp when the rewind completed. */
 	rewoundAt: string;
 }
 
-const checkpointSchema = type({
-	goal: type("string").describe("investigation goal"),
-});
+const checkpointSchema = type({ goal: type("string").describe("investigation goal") });
+const rewindSchema = type({ report: type("string").describe("investigation findings") });
 
-type CheckpointParams = typeof checkpointSchema.infer;
-
-const rewindSchema = type({
-	report: type("string").describe("investigation findings"),
-});
-
-type RewindParams = typeof rewindSchema.infer;
-
-export interface CheckpointToolDetails {
+interface CheckpointToolDetails {
 	goal: string;
 	startedAt: string;
 	meta?: OutputMeta;
 }
 
-export interface RewindToolDetails {
+interface RewindToolDetails {
 	report: string;
 	rewound: boolean;
 	meta?: OutputMeta;
@@ -54,15 +43,17 @@ export class CheckpointTool implements AgentTool<typeof checkpointSchema, Checkp
 	readonly name = "checkpoint";
 	readonly approval = "read" as const;
 	readonly label = "Checkpoint";
-	readonly summary = "Create a git-based checkpoint to save and restore session state";
-	readonly description: string;
+	readonly summary = "Mark a conversation checkpoint before exploratory work; rewind keeps only its report";
+	readonly description = prompt.render(checkpointDescription);
 	readonly parameters = checkpointSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
-	readonly intent = (args: Partial<CheckpointParams>) => (args.goal ? `checkpointing: ${args.goal}` : "checkpointing");
+	readonly intent = (args: Partial<typeof checkpointSchema.infer>) =>
+		args.goal ? `checkpointing: ${args.goal}` : "checkpointing";
+	readonly #session: ToolSession;
 
-	constructor(private readonly session: ToolSession) {
-		this.description = prompt.render(checkpointDescription);
+	constructor(session: ToolSession) {
+		this.#session = session;
 	}
 
 	static createIf(session: ToolSession): CheckpointTool | null {
@@ -71,17 +62,11 @@ export class CheckpointTool implements AgentTool<typeof checkpointSchema, Checkp
 
 	async execute(
 		_toolCallId: string,
-		params: CheckpointParams,
-		_signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<CheckpointToolDetails>,
-		_context?: AgentToolContext,
+		params: typeof checkpointSchema.infer,
 	): Promise<AgentToolResult<CheckpointToolDetails>> {
-		if (this.session.getCheckpointState?.()) {
-			throw new ToolError("Checkpoint already active.");
-		}
-		const startedAt = new Date().toISOString();
-		return toolResult<CheckpointToolDetails>({ goal: params.goal, startedAt })
-			.text([`Checkpoint: ${params.goal}`, "Finish exploration and formulate findings."].join("\n"))
+		if (this.#session.getCheckpointState?.()) throw new ToolError("Checkpoint already active.");
+		return toolResult<CheckpointToolDetails>({ goal: params.goal, startedAt: new Date().toISOString() })
+			.text(`Checkpoint: ${params.goal}\nFinish exploration and formulate findings.`)
 			.done();
 	}
 }
@@ -91,41 +76,33 @@ export class RewindTool implements AgentTool<typeof rewindSchema, RewindToolDeta
 	readonly approval = "read" as const;
 	readonly label = "Rewind";
 	readonly summary = "Rewind to a previously created checkpoint";
-	readonly description: string;
+	readonly description = prompt.render(rewindDescription);
 	readonly parameters = rewindSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
 	readonly intent = (): string => "rewinding";
+	readonly #session: ToolSession;
 
-	constructor(private readonly session: ToolSession) {
-		this.description = prompt.render(rewindDescription);
+	constructor(session: ToolSession) {
+		this.#session = session;
 	}
 
 	static createIf(session: ToolSession): RewindTool | null {
 		return new RewindTool(session);
 	}
 
-	async execute(
-		_toolCallId: string,
-		params: RewindParams,
-		_signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<RewindToolDetails>,
-		_context?: AgentToolContext,
-	): Promise<AgentToolResult<RewindToolDetails>> {
-		if (!this.session.getCheckpointState?.()) {
-			if (this.session.getLastCompletedRewind?.()) {
-				throw new ToolError(
-					"Checkpoint already completed; continue from the retained rewind report instead of calling rewind again.",
-				);
-			}
-			throw new ToolError("No active checkpoint. Create a checkpoint before calling rewind.");
+	async execute(_toolCallId: string, params: typeof rewindSchema.infer): Promise<AgentToolResult<RewindToolDetails>> {
+		if (!this.#session.getCheckpointState?.()) {
+			throw new ToolError(
+				this.#session.getLastCompletedRewind?.()
+					? "Checkpoint already completed; continue from the retained rewind report instead of calling rewind again."
+					: "No active checkpoint. Create a checkpoint before calling rewind.",
+			);
 		}
 		const report = params.report.trim();
-		if (report.length === 0) {
-			throw new ToolError("Report cannot be empty.");
-		}
+		if (report.length === 0) throw new ToolError("Report cannot be empty.");
 		return toolResult<RewindToolDetails>({ report, rewound: true })
-			.text(["Rewind requested.", "Report captured for context replacement."].join("\n"))
+			.text("Rewind requested.\nReport captured for context replacement.")
 			.done();
 	}
 }

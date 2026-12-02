@@ -500,10 +500,17 @@ export interface OpenAICompat {
 	wireModelIdMode?: "raw" | "cline-pass" | "firepass" | "fireworks" | "openrouter";
 	/** Extra fields to include in request body (e.g. gateway routing hints for OpenClaw-style proxies). */
 	extraBody?: Record<string, unknown>;
-	/** Request-session header that should mirror the normalized prompt-cache key. Default: unset. */
-	promptCacheSessionHeader?: "x-grok-conv-id" | "x-session-id";
-	/** Request header carrying the conversation session id, independent of prompt caching. Default: unset. */
-	sessionHeader?: "x-litellm-session-id";
+	/**
+	 * Request header carrying the normalized prompt-cache key, so the host keeps a conversation on the
+	 * worker holding its cached prefix (xAI `x-grok-conv-id`). Not sent when prompt caching is off.
+	 * Declaring it turns the generic `x-session-id` off. Default: unset.
+	 */
+	promptCacheSessionHeader?: string;
+	/**
+	 * Request header carrying the conversation session id, independent of prompt caching (LiteLLM
+	 * `x-litellm-session-id`). Declaring it turns the generic `x-session-id` off. Default: unset.
+	 */
+	sessionHeader?: string;
 	/** Whether chat-completions payloads should include provider-specific prompt-cache markers. */
 	cacheControlFormat?: "anthropic" | undefined;
 	/**
@@ -873,6 +880,12 @@ export interface AnthropicCompat {
 	betweenToolsEffort?: "low" | "medium" | "high";
 	/** The model is a fast-mode SKU: send `speed: "fast"` with the fast-mode beta. Default: false. */
 	fastMode?: boolean;
+	/**
+	 * Host header that also carries the conversation session id. Sent alongside
+	 * `x-session-id` and `X-Claude-Code-Session-Id`, never instead of them; a
+	 * caller-set value wins. Default: unset.
+	 */
+	additiveSessionHeader?: "x-client-session-id";
 }
 
 /**
@@ -1236,6 +1249,13 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 */
 	toolNamePrefix?: string;
 	/**
+	 * `reasoning.summary` level sent when reasoning is engaged and the caller did
+	 * not choose one. Rule-owned: host/model pairs whose `"auto"` summaries come
+	 * back sparse; see the KDL rules for current assignments. Unset keeps
+	 * `"auto"`. Ignored while `supportsReasoningSummary` is false.
+	 */
+	reasoningSummaryDefault?: "auto" | "detailed" | "concise";
+	/**
 	 * Whether the host binds native history items (`encrypted_content`, item
 	 * ids) to the connection that issued them, so a new process must rebuild
 	 * prior turns from message content until its first successful response.
@@ -1280,6 +1300,7 @@ export type ResolvedAnthropicCompat = Required<
 		| "betweenToolsEffort"
 		| "stripThinkingHistory"
 		| "fastMode"
+		| "additiveSessionHeader"
 		| "maxImageDimension"
 		| "maxImagePayloadBytes"
 	>
@@ -1296,6 +1317,8 @@ export type ResolvedAnthropicCompat = Required<
 	stripThinkingHistory?: AnthropicCompat["stripThinkingHistory"];
 	/** Fast-mode SKU; undefined behaves as false. */
 	fastMode?: AnthropicCompat["fastMode"];
+	/** Additive host session header; undefined sends none. */
+	additiveSessionHeader?: AnthropicCompat["additiveSessionHeader"];
 	/**
 	 * Largest width or height a single image block may carry. Undefined defers
 	 * to the canonical Anthropic API limit applied by the request builder.
@@ -1575,24 +1598,29 @@ export interface PriorityLane {
 }
 
 /**
- * Exact local content tokenizer family for a model.
- *
- * Absent means no first-party local tokenizer is known and consumers count
- * in o200k_base. The values name tokenizer
- * generations rather than providers: DeepSeek V3 through V4 share
- * `"deepseek-v3"`; Kimi K2 through K3 share `"kimi-k2"`.
+ * Local raw-text counters exclude chat framing and provider-side multimodal
+ * tokens. Google's SDK selects Gemma 3 or 4 for specific Gemini IDs;
+ * gemini4 is reconstructed from billed counts and approximate.
  */
-export type ModelTokenizer =
-	| "claude-v3"
-	| "claude-v47"
-	| "claude-v5"
-	| "claude-v5-sonnet"
-	| "qwen3"
-	| "deepseek-v3"
-	| "kimi-k2"
-	| "glm5"
-	| "cl100k"
-	| "o200k";
+export const MODEL_TOKENIZERS = [
+	"claude-v3",
+	"claude-v47",
+	"claude-v5",
+	"claude-v5-sonnet",
+	"qwen3",
+	"deepseek-v3",
+	"kimi-k2",
+	"glm5",
+	"qwen2",
+	"minimax",
+	"llama4",
+	"cl100k",
+	"o200k",
+	"gemma3",
+	"gemma4",
+	"gemini4",
+] as const;
+export type ModelTokenizer = (typeof MODEL_TOKENIZERS)[number];
 
 /** One account's discovered entitlements on a model; see {@link Model.accountAccess}. */
 export interface ModelAccountAccess {
@@ -1704,7 +1732,7 @@ export interface Model<TApi extends Api = Api> {
 	baseUrl: string;
 	reasoning: boolean;
 	/**
-	 * Exact local tokenizer family resolved from the model identity or supplied
+	 * Local text counter resolved from the model identity or supplied
 	 * explicitly by a catalog/discovery source. Absent leaves local counting to
 	 * the consumer's fallback policy.
 	 */

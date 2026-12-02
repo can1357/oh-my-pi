@@ -1,29 +1,36 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { ExtensionFactory, InputEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { buildSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { BlobPutOptions, BlobPutResult } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { Composer } from "../src/ui/composer/composer";
-import { createInputHarness } from "./helpers/input-harness";
+import { createInputContext, type Gate, gate } from "./helpers/tcodingagen16";
 
 const ENTER = "enter";
 const FOLLOW_UP = "ctrl+enter";
 const originalImage: ImageContent = { type: "image", mimeType: "image/png", data: "b3JpZ2luYWw=" };
 const newerImage: ImageContent = { type: "image", mimeType: "image/jpeg", data: "bmV3ZXI=" };
 const transformedImage: ImageContent = { type: "image", mimeType: "image/jpeg", data: "cmVwbGFjZW1lbnQ=" };
+const ORIGINAL = { images: [originalImage], links: ["local://original.png"] };
+
+/** An extension whose `input` hook holds at `g`, then returns `result`. */
+const holdInput =
+	(g: Gate, result?: object): ExtensionFactory =>
+	pi =>
+		pi.on("input", async () => {
+			await g.hold();
+			return result;
+		});
 
 async function createHarness(factory: ExtensionFactory) {
 	const runtime = new ExtensionRuntime();
@@ -49,59 +56,19 @@ async function createHarness(factory: ExtensionFactory) {
 		"native-input-test",
 	);
 	const runner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, {} as ModelRegistry);
-	const editor = new Composer();
-	const input = createInputHarness();
 	const prompt = vi.fn(async (_text: string, _options?: PromptOptions) => true);
-	const session = {
-		extensionRunner: runner,
-		isStreaming: true,
-		isCompacting: false,
-		queuedMessageCount: 0,
-		prompt,
-		followUp: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
-		buildUserSkillPrompt: buildSkillPromptMessage,
-		promptCustomMessage: vi.fn(async () => true),
-		abort: vi.fn(async () => {}),
-		prewarmModelConnection: vi.fn(),
-	};
-	const ctx = {
-		composer: editor,
-		...input.context,
-		shell: { focused: () => editor.field, host: undefined, overlays: { open: () => false } },
-		session,
-		viewSession: session,
-		sessionManager,
-		eventController: { isAwaitingAsyncWork: () => false },
-		settings: Settings.isolated({}),
-		keybindings: KeybindingsManager.inMemory(),
-		dictationSpaceHold: vi.fn(),
-		compactionQueuedMessages: [],
-		skillCommands: new Map<string, Skill>(),
-		fileSlashCommands: new Set<string>(),
-		locallySubmittedUserSignatures: new Set<string>(),
-		mcpTestEscapeHandlers: new Set<() => void>(),
-		isBashMode: false,
-		isPythonMode: false,
-		lastSigintTime: 0,
-		hasActiveBtw: () => false,
-		hasActiveOmfg: () => false,
-		hasActiveCleanse: () => false,
-		dismissCommandReport: () => false,
-		dismissDeferredCommandOutput: () => false,
-		updateEditorBorderColor: vi.fn(),
-		updatePendingMessagesDisplay: vi.fn(),
-		syncIdleMaintenanceView: vi.fn(),
-		flushPendingExecRuns: vi.fn(),
-		showStatus: vi.fn(),
-		showError: vi.fn(),
-		handleClearCommand: vi.fn(),
-		resetDisplayAfterAppearanceRefresh: vi.fn(),
-		shutdown: vi.fn(async () => {}),
-		clearEditor: () => editor.clearDraft(),
-		focusAsk: () => false,
-		withLocalSubmission: async <T>(_text: string, submit: () => Promise<T>) => submit(),
-		isGuidedGoalInterviewActive: () => false,
-	} as unknown as InteractiveModeContext;
+	const t = createInputContext({
+		ctx: { sessionManager, settings: Settings.isolated({}) },
+		session: {
+			extensionRunner: runner,
+			isStreaming: true,
+			prompt,
+			buildUserSkillPrompt: buildSkillPromptMessage,
+			promptCustomMessage: vi.fn(async (_message: unknown, _options?: unknown) => {}),
+		},
+	});
+	const { ctx, editor, session } = t;
+	Object.assign(ctx, { clearEditor: () => editor.clearDraft() });
 	const helpers = new UiHelpers(ctx);
 	ctx.queueCompactionMessage = (text, mode, images, options) =>
 		helpers.queueCompactionMessage(text, mode, images, options);
@@ -116,9 +83,7 @@ async function createHarness(factory: ExtensionFactory) {
 		return enterCompletion;
 	};
 	const followUp = vi.spyOn(controller, "handleFollowUp");
-	function press(key: string): void {
-		input.press(ctx, key, key === ENTER ? { raw: "\r" } : undefined);
-	}
+	const press = (key: string) => t.press(key, key === ENTER ? { raw: "\r" } : undefined);
 	function pressSubmit(key: string): Promise<void> {
 		enterCompletion = undefined;
 		const followUpCount = followUp.mock.calls.length;
@@ -129,17 +94,34 @@ async function createHarness(factory: ExtensionFactory) {
 		}
 		throw new Error("The editor did not dispatch the submit key");
 	}
+	/** Replace the draft with `text` and one image. */
 	function draftWithImage(text = "original [Image #1]", image = originalImage, link = "local://original.png") {
-		replaceImages(editor, [image], [link]);
+		editor.pendingImages.splice(0, editor.pendingImages.length, image);
+		editor.pendingImageLinks.splice(0, editor.pendingImageLinks.length, link);
 		editor.setText(text);
 	}
-	return { ctx, editor, session, prompt, runner, blobs, generatedMessages, press, pressSubmit, draftWithImage };
-}
-
-/** Replace the composer's pending images and their links. */
-function replaceImages(composer: Composer, images: ImageContent[], links: (string | undefined)[]): void {
-	composer.pendingImages.splice(0, composer.pendingImages.length, ...images);
-	composer.pendingImageLinks.splice(0, composer.pendingImageLinks.length, ...links);
+	/** Submit with `key`, run `edit` once `g` holds, then release it. */
+	async function submitDuring(key: string, g: Gate, edit: () => void) {
+		const submitting = pressSubmit(key);
+		await g.entered;
+		edit();
+		g.release();
+		await submitting;
+	}
+	const draft = () => ({ images: editor.pendingImages, links: editor.pendingImageLinks });
+	return {
+		ctx,
+		editor,
+		session,
+		prompt,
+		blobs,
+		generatedMessages,
+		press,
+		pressSubmit,
+		draftWithImage,
+		submitDuring,
+		draft,
+	};
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -166,138 +148,106 @@ describe("interactive native input ingress", () => {
 
 		await h.pressSubmit(FOLLOW_UP);
 
+		const event = (text: string, images: ImageContent[]): InputEvent => ({
+			type: "input",
+			source: "interactive",
+			text,
+			images,
+		});
 		expect(seen).toEqual([
-			{ type: "input", source: "interactive", text: "original [Image #1]", images: [originalImage] },
-			{ type: "input", source: "interactive", text: "changed [Image #1]", images: [originalImage] },
-			{ type: "input", source: "interactive", text: "changed [Image #1]", images: [transformedImage] },
+			event("original [Image #1]", [originalImage]),
+			event("changed [Image #1]", [originalImage]),
+			event("changed [Image #1]", [transformedImage]),
 		]);
 		expect(h.prompt.mock.calls).toEqual([
 			["changed [Image #1] final", { streamingBehavior: "followUp", images: [transformedImage] }],
 		]);
 		expect(h.editor.pendingImages).toEqual([transformedImage]);
-		const link = h.editor.pendingImageLinks[0];
-		if (!link) throw new Error("transformed image has no restored link");
+		const link = h.editor.pendingImageLinks[0]!;
 		expect(link.endsWith(".jpg")).toBe(true);
 		expect(h.blobs.get(link)?.toString()).toBe("replacement");
 		expect(h.ctx.showError).toHaveBeenCalledWith("queue rejected");
 	});
 
 	it("Ctrl+Enter detaches its draft before hooks so repeat submission and later typing cannot reuse it", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
+		const g = gate();
 		const seen: string[] = [];
-		const h = await createHarness(pi => {
+		const h = await createHarness(pi =>
 			pi.on("input", async event => {
 				seen.push(event.text);
-				entered.resolve();
-				await release.promise;
-			});
-		});
+				await g.hold();
+			}),
+		);
 		h.draftWithImage();
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		const repeated = h.pressSubmit(FOLLOW_UP);
-		replaceImages(h.editor, [transformedImage], ["local://new.jpeg"]);
-		h.editor.setText("new draft [Image #1]");
-		release.resolve();
-		await Promise.all([submitting, repeated]);
+		let repeated: Promise<void> | undefined;
+		await h.submitDuring(FOLLOW_UP, g, () => {
+			repeated = h.pressSubmit(FOLLOW_UP);
+			h.draftWithImage("new draft [Image #1]", transformedImage, "local://new.jpeg");
+		});
+		await repeated;
 		expect(seen).toEqual(["original [Image #1]"]);
 		expect(h.editor.expandedText()).toBe("new draft [Image #1]");
-		expect(h.editor.pendingImages).toEqual([transformedImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://new.jpeg"]);
+		expect(h.draft()).toEqual({ images: [transformedImage], links: ["local://new.jpeg"] });
 	});
 
-	for (const decision of ["handles", "empties"] as const) {
-		it(`Ctrl+Enter preserves a newer draft when its delayed hook ${decision} input`, async () => {
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const h = await createHarness(pi => {
-				pi.on("input", async () => {
-					entered.resolve();
-					await release.promise;
-					return decision === "handles" ? { handled: true } : { text: "", images: [] };
-				});
-			});
+	it.each([{ handled: true }, { text: "", images: [] }])(
+		"Ctrl+Enter preserves a newer draft when its delayed hook returns %p",
+		async result => {
+			const g = gate();
+			const h = await createHarness(holdInput(g, result));
 			h.draftWithImage();
-			const submitting = h.pressSubmit(FOLLOW_UP);
-			await entered.promise;
-			h.editor.setText("keep this draft");
-			release.resolve();
-			await submitting;
+			await h.submitDuring(FOLLOW_UP, g, () => h.editor.setText("keep this draft"));
 			expect(h.editor.expandedText()).toBe("keep this draft");
 			expect(h.editor.pendingImages).toEqual([]);
-		});
-	}
+		},
+	);
 
 	it("Ctrl+Enter preserves newer typing while placing transformed input in the compaction queue", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
-				return { text: "queued after compaction" };
-			});
-		});
+		const g = gate();
+		const h = await createHarness(holdInput(g, { text: "queued after compaction" }));
 		h.session.isCompacting = true;
 		h.editor.setText("original");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		h.editor.setText("new draft");
-		release.resolve();
-		await submitting;
+		await h.submitDuring(FOLLOW_UP, g, () => h.editor.setText("new draft"));
 		expect(h.ctx.compactionQueuedMessages).toEqual([
 			{ text: "queued after compaction", mode: "followUp", images: undefined },
 		]);
 		expect(h.editor.expandedText()).toBe("new draft");
 	});
 
-	it("Ctrl+Enter /queue queues the attachments of its detached draft", async () => {
-		const h = await createHarness(() => {});
-		h.draftWithImage("/queue inspect [Image #1]");
-		await h.pressSubmit(FOLLOW_UP);
-		expect(h.session.followUp.mock.calls).toEqual([["inspect [Image #1]", [originalImage]]]);
-	});
+	it("Ctrl+Enter /queue that rejects (held in the queue call or its input hook) restores it beside a newer draft", async () => {
+		for (const holdIn of ["queue", "hook"]) {
+			const g = gate();
+			const h = await createHarness(holdIn === "hook" ? holdInput(g) : () => {});
+			h.session.followUp.mockImplementationOnce(async () => {
+				if (holdIn === "queue") await g.hold();
+				throw new Error("queue rejected");
+			});
+			h.draftWithImage("/queue inspect [Image #1]");
+			// Typed after the draft detached for dispatch.
+			await h.submitDuring(FOLLOW_UP, g, () =>
+				h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg"),
+			);
 
-	it("Ctrl+Enter /queue that rejects restores its text and image beside a newer draft", async () => {
-		const h = await createHarness(() => {});
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		h.session.followUp.mockImplementationOnce(async () => {
-			entered.resolve();
-			await release.promise;
-			throw new Error("queue rejected");
-		});
-		h.draftWithImage("/queue inspect [Image #1]");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		// Typed after the draft detached for dispatch, while the queue call is in flight.
-		h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg");
-		release.resolve();
-		await submitting;
-
-		expect(h.editor.expandedText()).toBe("/queue inspect [Image #2]\n\nnewer [Image #1]");
-		expect(h.editor.pendingImages).toEqual([newerImage, originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://newer.jpg", "local://original.png"]);
-		expect(h.ctx.showError).toHaveBeenCalledWith("queue rejected");
+			expect(h.session.followUp.mock.calls).toEqual([["inspect [Image #1]", [originalImage]]]);
+			expect(h.editor.expandedText()).toBe("/queue inspect [Image #2]\n\nnewer [Image #1]");
+			expect(h.draft()).toEqual({
+				images: [newerImage, originalImage],
+				links: ["local://newer.jpg", "local://original.png"],
+			});
+			expect(h.ctx.showError).toHaveBeenCalledWith("queue rejected");
+		}
 	});
 
 	it("Ctrl+Enter /queue that rejects after queueing some messages restores the rest beside a newer draft", async () => {
+		const g = gate();
 		const h = await createHarness(() => {});
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
 		h.session.followUp.mockImplementationOnce(async () => {});
 		h.session.followUp.mockImplementationOnce(async () => {
-			entered.resolve();
-			await release.promise;
+			await g.hold();
 			throw new Error("queue rejected");
 		});
 		h.draftWithImage("/queue 1. first [Image #1]\n2. second");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg");
-		release.resolve();
-		await submitting;
+		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg"));
 
 		expect(h.session.followUp.mock.calls).toEqual([
 			["first [Image #1]", [originalImage]],
@@ -309,103 +259,44 @@ describe("interactive native input ingress", () => {
 	});
 
 	it("Ctrl+Enter /queue keeps a newer draft typed while its input hook ran", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
-			});
-		});
+		const g = gate();
+		const h = await createHarness(holdInput(g));
 		h.editor.setText("/queue inspect the result");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		h.draftWithImage("newer [Image #1]");
-		release.resolve();
-		await submitting;
+		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]"));
 		expect(h.session.followUp.mock.calls).toEqual([["inspect the result", undefined]]);
 		expect(h.editor.expandedText()).toBe("newer [Image #1]");
-		expect(h.editor.pendingImages).toEqual([originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
-	});
-
-	it("Ctrl+Enter /queue held by a slow hook and then rejected restores its text and image beside a newer draft", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
-			});
-		});
-		h.session.followUp.mockRejectedValueOnce(new Error("queue rejected"));
-		h.draftWithImage("/queue inspect [Image #1]");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg");
-		release.resolve();
-		await submitting;
-
-		expect(h.session.followUp.mock.calls).toEqual([["inspect [Image #1]", [originalImage]]]);
-		expect(h.editor.expandedText()).toBe("/queue inspect [Image #2]\n\nnewer [Image #1]");
-		expect(h.editor.pendingImages).toEqual([newerImage, originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://newer.jpg", "local://original.png"]);
-		expect(h.ctx.showError).toHaveBeenCalledWith("queue rejected");
+		expect(h.draft()).toEqual(ORIGINAL);
 	});
 
 	it("Enter keeps a newer draft identical to the submission when a delayed hook handles it", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
-				return { handled: true };
-			});
-		});
+		const g = gate();
+		const h = await createHarness(holdInput(g, { handled: true }));
 		h.editor.setText("same text");
-		const submitting = h.pressSubmit(ENTER);
-		await entered.promise;
-		h.editor.setText("same text");
-		release.resolve();
-		await submitting;
-
+		await h.submitDuring(ENTER, g, () => h.editor.setText("same text"));
 		expect(h.editor.expandedText()).toBe("same text");
 	});
 
 	it("Ctrl+Enter restores a rejected submission alongside newer text and image attachments", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
-			});
-		});
+		const g = gate();
+		const h = await createHarness(holdInput(g));
 		h.prompt.mockRejectedValueOnce(new Error("queue rejected"));
 		h.draftWithImage();
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		replaceImages(h.editor, [transformedImage], ["local://new.jpeg"]);
-		h.editor.setText("new draft [Image #1]");
-		release.resolve();
-		await submitting;
+		await h.submitDuring(FOLLOW_UP, g, () =>
+			h.draftWithImage("new draft [Image #1]", transformedImage, "local://new.jpeg"),
+		);
 		expect(h.editor.expandedText()).toContain("original [Image #2]");
 		expect(h.editor.expandedText()).toContain("new draft [Image #1]");
-		expect(h.editor.pendingImages).toEqual([transformedImage, originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://new.jpeg", "local://original.png"]);
+		expect(h.draft()).toEqual({
+			images: [transformedImage, originalImage],
+			links: ["local://new.jpeg", "local://original.png"],
+		});
 	});
 
 	it("Ctrl+Enter skill dispatch preserves drafts typed during both interception and queue rejection", async () => {
 		using temp = TempDir.createSync("@omp-native-input-skill-");
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
-			});
-		});
+		const hook = gate();
+		const dispatch = gate();
+		const h = await createHarness(holdInput(hook));
 		const filePath = temp.join("SKILL.md");
 		await Bun.write(filePath, "---\nname: review\ndescription: Draft ownership probe\n---\nReview the request.\n");
 		h.ctx.skillCommands.set("skill:review", {
@@ -415,55 +306,44 @@ describe("interactive native input ingress", () => {
 			baseDir: temp.path(),
 			source: "test",
 		});
-		const dispatchEntered = Promise.withResolvers<void>();
-		const dispatchRelease = Promise.withResolvers<void>();
 		h.session.promptCustomMessage.mockImplementation(async () => {
-			dispatchEntered.resolve();
-			await dispatchRelease.promise;
+			await dispatch.hold();
 			throw new Error("skill queue rejected");
 		});
 		h.draftWithImage("/skill:review original [Image #1]");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		replaceImages(h.editor, [transformedImage], ["local://new.jpeg"]);
-		h.editor.setText("new draft [Image #1]");
-		release.resolve();
-		await dispatchEntered.promise;
-		const draftDuringDispatch = h.editor.expandedText();
-		h.editor.setText(`${draftDuringDispatch} still typing`);
-		dispatchRelease.resolve();
-		await submitting;
-		expect(draftDuringDispatch).toBe("new draft [Image #1]");
+		let duringDispatch = "";
+		await h.submitDuring(FOLLOW_UP, hook, () => {
+			h.draftWithImage("new draft [Image #1]", transformedImage, "local://new.jpeg");
+			void dispatch.entered.then(() => {
+				duringDispatch = h.editor.expandedText();
+				h.editor.setText(`${duringDispatch} still typing`);
+				dispatch.release();
+			});
+		});
+		expect(duringDispatch).toBe("new draft [Image #1]");
 		expect(h.editor.expandedText()).toBe("/skill:review original [Image #2]\n\nnew draft [Image #1] still typing");
-		expect(h.editor.pendingImages).toEqual([transformedImage, originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://new.jpeg", "local://original.png"]);
+		expect(h.draft()).toEqual({
+			images: [transformedImage, originalImage],
+			links: ["local://new.jpeg", "local://original.png"],
+		});
 	});
 
 	it("Ctrl+Enter restores a rejected builtin /new alongside a newer draft", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", () => ({ text: "/new", images: [transformedImage] }));
-		});
+		const g = gate();
+		const h = await createHarness(pi => pi.on("input", () => ({ text: "/new", images: [transformedImage] })));
 		h.ctx.clearTransientSessionUi = vi.fn();
 		h.ctx.session.newSession = async () => {
-			entered.resolve();
-			await release.promise;
+			await g.hold();
 			throw new Error("new session rejected");
 		};
 		const commands = new CommandController(h.ctx);
 		h.ctx.handleNewCommand = () => commands.handleClearCommand();
 		h.draftWithImage("/new original [Image #1]");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		h.draftWithImage("newer [Image #1]");
-		release.resolve();
-		await submitting;
+		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]"));
 
 		expect(h.editor.expandedText()).toBe("/new\n\nnewer [Image #1]");
 		expect(h.editor.pendingImages).toEqual([originalImage, transformedImage]);
-		const link = h.editor.pendingImageLinks[1];
-		if (!link) throw new Error("transformed image has no restored link");
+		const link = h.editor.pendingImageLinks[1]!;
 		expect(h.blobs.get(link)?.toString()).toBe("replacement");
 		expect(h.editor.pendingImageLinks).toEqual(["local://original.png", link]);
 		expect(h.ctx.showError).toHaveBeenCalledWith("new session rejected");
@@ -471,31 +351,23 @@ describe("interactive native input ingress", () => {
 	});
 
 	it("Ctrl+Enter restores an unsubmitted mode command beside a newer draft typed during its hook", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
-			});
-		});
+		const g = gate();
+		const h = await createHarness(holdInput(g));
 		// Goal mode is active, so /plan warns and declines without submitting.
 		const handlePlanModeCommand = vi.fn(async (_prompt?: string, _input?: unknown) => false);
 		h.ctx.handlePlanModeCommand = handlePlanModeCommand;
 		h.draftWithImage("/plan fix [Image #1]");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg");
-		release.resolve();
-		await submitting;
+		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]", newerImage, "local://newer.jpg"));
 
 		expect(handlePlanModeCommand).toHaveBeenCalledWith("fix [Image #1]", {
 			images: [originalImage],
 			imageLinks: ["local://original.png"],
 		});
 		expect(h.editor.expandedText()).toBe("/plan fix [Image #2]\n\nnewer [Image #1]");
-		expect(h.editor.pendingImages).toEqual([newerImage, originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://newer.jpg", "local://original.png"]);
+		expect(h.draft()).toEqual({
+			images: [newerImage, originalImage],
+			links: ["local://newer.jpg", "local://original.png"],
+		});
 		expect(h.prompt).not.toHaveBeenCalled();
 	});
 
@@ -505,32 +377,24 @@ describe("interactive native input ingress", () => {
 	] as const)(
 		"Enter /%s takes its images out of the composer, so the next draft cannot send them",
 		async (command, handler) => {
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
+			const g = gate();
 			const h = await createHarness(() => {});
-			Object.assign(h.session, { customCommands: [], promptTemplates: [] });
 			const handle = vi.fn(async (_text: string, _images?: ImageContent[]) => {
-				entered.resolve();
-				await release.promise;
+				await g.hold();
 				return true;
 			});
 			h.ctx[handler] = handle;
 			h.draftWithImage(`/${command} fix this block [Image #1]`);
-			const submitting = h.pressSubmit(ENTER);
-			await entered.promise;
 			// Pasted while the command dispatches: the composer holds only this image, so it is #1.
-			h.editor.pendingImages.push(newerImage);
-			h.editor.pendingImageLinks.push("local://newer.jpg");
-			h.editor.setText("newer [Image #1]");
-			release.resolve();
-			await submitting;
+			await h.submitDuring(ENTER, g, () => {
+				h.editor.pendingImages.push(newerImage);
+				h.editor.pendingImageLinks.push("local://newer.jpg");
+				h.editor.setText("newer [Image #1]");
+			});
 
 			expect(handle).toHaveBeenCalledWith("fix this block [Image #1]", [originalImage]);
-			expect(h.editor.pendingImages).toEqual([newerImage]);
-			expect(h.editor.pendingImageLinks).toEqual(["local://newer.jpg"]);
-
+			expect(h.draft()).toEqual({ images: [newerImage], links: ["local://newer.jpg"] });
 			await h.pressSubmit(ENTER);
-
 			expect(h.prompt).toHaveBeenCalledWith("newer [Image #1]", {
 				streamingBehavior: "steer",
 				images: [newerImage],
@@ -545,220 +409,162 @@ describe("interactive native input ingress", () => {
 		"Enter /%s that does not start gives its draft back, with or without an image",
 		async (command, handler) => {
 			const h = await createHarness(() => {});
-			Object.assign(h.session, { customCommands: [], promptTemplates: [] });
 			h.ctx[handler] = vi.fn(async () => false);
 			h.draftWithImage(`/${command} fix this block [Image #1]`);
-
 			await h.pressSubmit(ENTER);
-
 			expect(h.editor.expandedText()).toBe(`/${command} fix this block [Image #1]`);
-			expect(h.editor.pendingImages).toEqual([originalImage]);
-			expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
+			expect(h.draft()).toEqual(ORIGINAL);
 
 			h.editor.clearDraft();
 			h.editor.setText(`/${command} just text`);
 			await h.pressSubmit(ENTER);
-
 			expect(h.editor.expandedText()).toBe(`/${command} just text`);
 		},
 	);
 
 	it.each([
-		["omfg", "handleOmfgCommand"],
-		["handoff", "handleCompactCommand"],
-		["cleanse", "handleCleanseCommand"],
-	] as const)("Enter /%s with an image keeps the draft and does not run", async (command, handler) => {
-		const h = await createHarness(() => {});
-		const showWarning = vi.fn();
-		Object.assign(h.session, { customCommands: [], promptTemplates: [] });
-		Object.assign(h.ctx, { showWarning });
-		const run = vi.fn(() => {
-			throw new Error("Image submission should not run the command");
-		});
-		h.ctx[handler] = run;
-		h.draftWithImage(`/${command} look at this [Image #1]`);
+		["omfg", "handleOmfgCommand", undefined],
+		["handoff", "handleCompactCommand", undefined],
+		["cleanse", "handleCleanseCommand", undefined],
+		["tan", "handleTanCommand", { collabGuest: {} }],
+	] as const)(
+		"Enter /%s with an image it cannot take keeps the draft and does not run",
+		async (command, handler, ctx) => {
+			const h = await createHarness(() => {});
+			Object.assign(h.ctx, ctx);
+			const run = vi.fn(async () => true);
+			Object.assign(h.ctx, { [handler]: run });
+			h.draftWithImage(`/${command} look at this [Image #1]`);
 
-		await h.pressSubmit(ENTER);
+			await h.pressSubmit(ENTER);
 
-		expect(run).not.toHaveBeenCalled();
-		expect(showWarning).toHaveBeenCalledWith(`/${command} takes text only; remove the images to run it`);
-		expect(h.editor.expandedText()).toBe(`/${command} look at this [Image #1]`);
-		expect(h.editor.pendingImages).toEqual([originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
-	});
-
-	it("Enter /tan as a collab guest gives the draft and its image back", async () => {
-		const h = await createHarness(() => {});
-		Object.assign(h.session, { customCommands: [], promptTemplates: [] });
-		Object.assign(h.ctx, { collabGuest: {} });
-		const run = vi.fn(async () => true);
-		h.ctx.handleTanCommand = run;
-		h.draftWithImage("/tan fix this block [Image #1]");
-
-		await h.pressSubmit(ENTER);
-
-		expect(run).not.toHaveBeenCalled();
-		expect(h.ctx.showStatus).toHaveBeenCalledWith("/tan is host-only during a collab session");
-		expect(h.editor.expandedText()).toBe("/tan fix this block [Image #1]");
-		expect(h.editor.pendingImages).toEqual([originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
-	});
+			expect(run).not.toHaveBeenCalled();
+			if (ctx) expect(h.ctx.showStatus).toHaveBeenCalledWith(`/${command} is host-only during a collab session`);
+			else
+				expect(h.ctx.showWarning).toHaveBeenCalledWith(`/${command} takes text only; remove the images to run it`);
+			expect(h.editor.expandedText()).toBe(`/${command} look at this [Image #1]`);
+			expect(h.draft()).toEqual(ORIGINAL);
+		},
+	);
 
 	it("Enter /tan renumbers an image pasted while its input hook runs", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const h = await createHarness(pi => {
-			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
-			});
-		});
-		Object.assign(h.session, { customCommands: [], promptTemplates: [] });
+		const g = gate();
+		const h = await createHarness(holdInput(g));
 		h.ctx.handleTanCommand = vi.fn(async () => true);
 		h.draftWithImage("/tan fix this block [Image #1]");
-		const submitting = h.pressSubmit(ENTER);
-		await entered.promise;
 		// The submitted image is still pending while the hook runs, so this paste is #2.
-		h.editor.pendingImages.push(newerImage);
-		h.editor.pendingImageLinks.push("local://newer.jpg");
-		h.editor.setText("newer [Image #2]");
-		release.resolve();
-		await submitting;
-
+		await h.submitDuring(ENTER, g, () => {
+			h.editor.pendingImages.push(newerImage);
+			h.editor.pendingImageLinks.push("local://newer.jpg");
+			h.editor.setText("newer [Image #2]");
+		});
 		expect(h.editor.expandedText()).toBe("newer [Image #1]");
 		expect(h.editor.pendingImages).toEqual([newerImage]);
-
 		await h.pressSubmit(ENTER);
-
 		expect(h.prompt).toHaveBeenCalledWith("newer [Image #1]", { streamingBehavior: "steer", images: [newerImage] });
 	});
 
 	it.each(["/clear", "/export"])(
 		"Ctrl+Enter preserves newer drafts across delayed %s builtin dispatch",
 		async command => {
-			const hookEntered = Promise.withResolvers<void>();
-			const releaseHook = Promise.withResolvers<void>();
-			const commandEntered = Promise.withResolvers<void>();
-			const releaseCommand = Promise.withResolvers<void>();
-			const h = await createHarness(pi => {
-				pi.on("input", async () => {
-					hookEntered.resolve();
-					await releaseHook.promise;
+			const hook = gate();
+			const run = gate();
+			const h = await createHarness(holdInput(hook));
+			h.ctx.handleResetContextCommand = run.hold;
+			h.ctx.handleExportCommand = run.hold;
+			h.editor.setText(command);
+			let duringCommand = "";
+			await h.submitDuring(FOLLOW_UP, hook, () => {
+				h.draftWithImage("newer [Image #1]");
+				void run.entered.then(() => {
+					duringCommand = h.editor.expandedText();
+					h.editor.setText(`${duringCommand} still typing`);
+					run.release();
 				});
 			});
-			const runCommand = async () => {
-				commandEntered.resolve();
-				await releaseCommand.promise;
-			};
-			h.ctx.handleResetContextCommand = runCommand;
-			h.ctx.handleExportCommand = runCommand;
-			h.editor.setText(command);
-			const submitting = h.pressSubmit(FOLLOW_UP);
-			await hookEntered.promise;
-			h.draftWithImage("newer [Image #1]");
-			releaseHook.resolve();
-			await commandEntered.promise;
-			const duringCommand = h.editor.expandedText();
-			h.editor.setText(`${duringCommand} still typing`);
-			releaseCommand.resolve();
-			await submitting;
 			expect(duringCommand).toBe("newer [Image #1]");
 			expect(h.editor.expandedText()).toBe("newer [Image #1] still typing");
-			expect(h.editor.pendingImages).toEqual([originalImage]);
-			expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
+			expect(h.draft()).toEqual(ORIGINAL);
 			expect(h.prompt).not.toHaveBeenCalled();
 		},
 	);
 
-	for (const [label, key] of [
+	describe.each([
 		["Enter", ENTER],
 		["Ctrl+Enter", FOLLOW_UP],
-	] as const) {
-		it(`${label} stops handlers and built-in commands when native input is handled`, async () => {
+	])("%s", (_label, key) => {
+		it("stops handlers and built-in commands when native input is handled", async () => {
 			const downstream = vi.fn();
 			const h = await createHarness(pi => {
 				pi.on("input", () => ({ handled: true }));
 				pi.on("input", downstream);
 			});
 			h.editor.setText("/clear");
-
 			await h.pressSubmit(key);
-
 			expect(downstream).not.toHaveBeenCalled();
 			expect(h.ctx.handleClearCommand).not.toHaveBeenCalled();
 			expect(h.prompt).not.toHaveBeenCalled();
 			expect(h.editor.expandedText()).toBe("");
 		});
 
-		it(`${label} consumes transformed-empty input before compaction queueing`, async () => {
-			const h = await createHarness(pi => {
-				pi.on("input", () => ({ text: "  ", images: [] }));
-			});
+		it("consumes transformed-empty input before compaction queueing", async () => {
+			const h = await createHarness(pi => pi.on("input", () => ({ text: "  ", images: [] })));
 			h.session.isCompacting = true;
 			h.draftWithImage();
-
 			await h.pressSubmit(key);
-
 			expect(h.ctx.compactionQueuedMessages).toEqual([]);
 			expect(h.prompt).not.toHaveBeenCalled();
 			expect(h.editor.expandedText()).toBe("");
-			expect(h.editor.pendingImages).toEqual([]);
-			expect(h.editor.pendingImageLinks).toEqual([]);
+			expect(h.draft()).toEqual({ images: [], links: [] });
 		});
 
-		it(`${label} excludes focused chat and its command restrictions from main-session hooks`, async () => {
+		it("excludes focused chat and its command restrictions from main-session hooks", async () => {
 			const input = vi.fn(() => ({ handled: true }));
 			const h = await createHarness(pi => pi.on("input", input));
-			const focusedPrompt = vi.fn(async () => true);
+			const focusedPrompt = vi.fn(async (_text: string, _options?: unknown) => true);
 			Object.defineProperties(h.ctx, {
 				focusedAgentId: { value: "focused-task" },
 				viewSession: { value: { isStreaming: true, prompt: focusedPrompt } },
 			});
-			h.editor.setText("focused chat");
-			await h.pressSubmit(key);
-			expect(focusedPrompt).toHaveBeenCalledWith("focused chat", {
-				streamingBehavior: key === ENTER ? "steer" : "followUp",
-				images: undefined,
-			});
-			for (const text of ["/clear", "!echo blocked", "$ print('blocked')"]) {
+			for (const text of ["focused chat", "/clear", "!echo blocked", "$ print('blocked')"]) {
 				h.editor.setText(text);
 				await h.pressSubmit(key);
 			}
-			expect(focusedPrompt).toHaveBeenCalledTimes(1);
+			expect(focusedPrompt.mock.calls).toEqual([
+				["focused chat", { streamingBehavior: key === ENTER ? "steer" : "followUp", images: undefined }],
+			]);
 			expect(input).not.toHaveBeenCalled();
 			expect(h.prompt).not.toHaveBeenCalled();
 			expect(h.ctx.handleClearCommand).not.toHaveBeenCalled();
 		});
-	}
+	});
 
 	it("Ctrl+Enter keeps omitted attachments but explicit images:[] removes images and links", async () => {
 		let clearImages = false;
-		const h = await createHarness(pi => {
-			pi.on("input", () => (clearImages ? { text: "text only", images: [] } : { text: "changed [Image #1]" }));
-		});
+		const h = await createHarness(pi =>
+			pi.on("input", () => (clearImages ? { text: "text only", images: [] } : { text: "changed [Image #1]" })),
+		);
 		h.prompt.mockRejectedValue(new Error("rejected"));
 		h.draftWithImage();
 		await h.pressSubmit(FOLLOW_UP);
-		expect(h.editor.pendingImages).toEqual([originalImage]);
-		expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
+		expect(h.draft()).toEqual(ORIGINAL);
 		expect(h.blobs.size).toBe(0);
 
 		clearImages = true;
 		await h.pressSubmit(FOLLOW_UP);
 		expect(h.prompt.mock.calls[1]).toEqual(["text only", { streamingBehavior: "followUp", images: [] }]);
 		expect(h.editor.expandedText()).toBe("text only");
-		expect(h.editor.pendingImages).toEqual([]);
-		expect(h.editor.pendingImageLinks).toEqual([]);
+		expect(h.draft()).toEqual({ images: [], links: [] });
 	});
 
 	it("Enter dispatches input once, while continue shortcuts bypass input handlers as resumes", async () => {
 		const seen: InputEvent[] = [];
-		const h = await createHarness(pi => {
+		const h = await createHarness(pi =>
 			pi.on("input", event => {
 				seen.push(event);
 				return { text: "transformed" };
-			});
-		});
+			}),
+		);
 		h.editor.setText("original");
 		await h.pressSubmit(ENTER);
 		expect(seen).toEqual([{ type: "input", source: "interactive", text: "original", images: undefined }]);
@@ -778,12 +584,12 @@ describe("interactive native input ingress", () => {
 
 	it("Ctrl+Enter transforms before compacting a skill-shaped input without expanding it", async () => {
 		const seen: InputEvent[] = [];
-		const h = await createHarness(pi => {
+		const h = await createHarness(pi =>
 			pi.on("input", event => {
 				seen.push(event);
 				return { text: "/skill:review changed [Image #1]", images: [transformedImage] };
-			});
-		});
+			}),
+		);
 		h.session.isCompacting = true;
 		h.ctx.skillCommands.set("skill:review", {
 			name: "review",
@@ -793,7 +599,6 @@ describe("interactive native input ingress", () => {
 			source: "test",
 		});
 		h.draftWithImage();
-
 		await h.pressSubmit(FOLLOW_UP);
 
 		expect(h.ctx.compactionQueuedMessages).toEqual([
@@ -805,34 +610,24 @@ describe("interactive native input ingress", () => {
 	});
 
 	it("a delayed Ctrl+Enter handler leaves display, abort and shutdown keys responsive and retains generated work", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
+		const g = gate();
 		const downstream = vi.fn();
 		const h = await createHarness(pi => {
 			pi.on("input", async () => {
-				entered.resolve();
-				await release.promise;
+				await g.hold();
 				pi.sendUserMessage("handler-generated work");
 				return { handled: true };
 			});
 			pi.on("input", downstream);
 		});
 		h.editor.setText("local action");
-		const submitting = h.pressSubmit(FOLLOW_UP);
-		await entered.promise;
-		try {
-			h.press("alt+l");
-			h.press("escape");
-			h.press("ctrl+c");
-			h.press("ctrl+c");
+		await h.submitDuring(FOLLOW_UP, g, () => {
+			for (const key of ["alt+l", "escape", "ctrl+c", "ctrl+c"]) h.press(key);
 			expect(h.ctx.resetDisplayAfterAppearanceRefresh).toHaveBeenCalled();
 			expect(h.session.abort).toHaveBeenCalledTimes(1);
 			expect(h.ctx.shutdown).toHaveBeenCalledTimes(1);
 			expect(h.prompt).not.toHaveBeenCalled();
-		} finally {
-			release.resolve();
-			await submitting;
-		}
+		});
 		expect(h.generatedMessages).toEqual(["handler-generated work"]);
 		expect(downstream).not.toHaveBeenCalled();
 		expect(h.prompt).not.toHaveBeenCalled();

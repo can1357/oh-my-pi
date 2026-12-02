@@ -25,7 +25,7 @@ Custom theme files are JSON objects validated by `validateThemeJson()` in `packa
 Top-level fields:
 
 - `name` (required)
-- `colors` (required; all tokens except `thinkingMax` required)
+- `colors` (required; all tokens required except the optional ones listed below)
 - `vars` (optional; reusable color variables)
 - `export` (optional; HTML export colors)
 - `symbols` (optional)
@@ -41,7 +41,7 @@ Color values accept:
 
 ## Required and optional color tokens
 
-All tokens below are required in `colors` except `thinkingMax` (falls back to `thinkingXhigh`), `assistantMessageText` (unset/empty keeps the terminal default foreground), `mdExtensionLink` (unset derives a muted `mdLink`) and `subagent1`–`subagent6` (unset lets omp pick agent colors from the theme).
+All tokens below are required in `colors` except `thinkingMax` (falls back to `thinkingXhigh`), `btwMode` (falls back to `accent`), `assistantMessageText` (unset/empty keeps the terminal default foreground), `mdExtensionLink` (unset derives a muted `mdLink`) and `subagent1`–`subagent6` (unset lets omp pick agent colors from the theme).
 
 ### Core text and borders (11)
 
@@ -70,9 +70,9 @@ With the `tui.colorfulMarkdown` setting on (the default), headings, `**strong**`
 `toolDiffAdded`, `toolDiffRemoved`, `toolDiffContext`,
 `syntaxComment`, `syntaxKeyword`, `syntaxFunction`, `syntaxVariable`, `syntaxString`, `syntaxNumber`, `syntaxType`, `syntaxOperator`, `syntaxPunctuation`
 
-### Mode/thinking borders (9 required, 1 optional)
+### Mode/thinking borders (8 required, 2 optional)
 
-`thinkingOff`, `thinkingMinimal`, `thinkingLow`, `thinkingMedium`, `thinkingHigh`, `thinkingXhigh`, optional `thinkingMax`, `bashMode`, `pythonMode`, `btwMode`
+`thinkingOff`, `thinkingMinimal`, `thinkingLow`, `thinkingMedium`, `thinkingHigh`, `thinkingXhigh`, optional `thinkingMax`, `bashMode`, `pythonMode`, optional `btwMode`
 
 ### Status line segment colors (13)
 
@@ -103,7 +103,7 @@ Describes the terminal the theme was made for, for hosts that paint the terminal
 ### `symbols` section (optional)
 
 - `symbols.preset` sets a theme-level default symbol set.
-- `symbols.overrides` can override individual `SymbolKey` values.
+- `symbols.overrides` can override individual `SymbolKey` values. Overrides of `key.*` keys apply to key hints too: `key.esc` sets the glyph the Esc hint draws.
 - `symbols.spinnerFrames` overrides the loading spinner frames. Accepts either a flat `string[]` (applied to both spinner types) or an object `{ "status"?: string[], "activity"?: string[] }` to override each type independently. Any type not specified falls back to the symbol preset's default frames. `status` drives the ~12.5fps spinner used by loaders and tool-execution indicators; `activity` drives the ~30fps spinner used by markdown progress bars and similar high-frequency UI.
 
 Runtime precedence:
@@ -120,7 +120,7 @@ Invalid override keys are ignored and logged (`logger.debug`).
 
 All outlined chrome — tool-result frames, overlays, the editor, the welcome banner — draws with the `boxRound.*` tokens: rounded corners (`╭╮╰╯`) plus tee/cross junctions (`├┤┬┴┼`, which have no rounded Unicode form, so they are sourced from the `boxSharp.*` tokens). Markdown tables are the sole exception and keep the fully sharp `boxSharp.*` set (`┌┐└┘`).
 
-Markdown code fences are not framed: they render as their literal fence rows (` ```lang ` and ` ``` `) colored with `mdCodeBlockBorder`, with the body between them (indented two spaces in thinking blocks, flush left in assistant replies). No `boxRound.*` or `boxSharp.*` token affects them.
+Markdown code fences are not framed by default: they render as their literal fence rows (` ```lang ` and ` ``` `) colored with `mdCodeBlockBorder`, with the body between them (indented two spaces in thinking blocks, flush left in assistant replies). No `boxRound.*` or `boxSharp.*` token affects them. With the `tui.codeFrame` setting on (off by default), the fence rows are replaced by a dashed hairline carrying the language above the code (`╌╌ ts ╌╌╌╌╌╌╌╌╌`) and a bare one below it, colored with `mdCodeBlockBorder`; the hairline glyph is `╌` (`-` under the ascii symbol preset) and is not a themeable token. Indented (four-space) code blocks, which the renderer draws with the same rows, are framed too. Hairlines are at most 80 cells wide, like a thematic break. The frame adds no characters to the code rows and no side rails, so selecting them in the terminal copies the same text as without the setting (source tabs are expanded to spaces either way); selecting the whole block copies the hairlines in place of the ` ``` ` fence rows. The setting applies to the plain terminal renderer only: Tern's native view is sent the Markdown without the host's Markdown look, so it does not frame code blocks.
 
 Override behavior follows from that split:
 
@@ -158,6 +158,8 @@ Validation behavior:
 - missing required color tokens: explicit grouped error message
 - bad token types: runtime schema errors; string color values and variable references are checked during resolution/conversion
 - unknown theme file: `Theme not found: <name>`
+
+When the configured theme fails to load at startup or after a settings or terminal change, omp uses the built-in `dark` theme and the interactive UI shows a warning naming the theme and the error.
 
 Var reference behavior:
 
@@ -404,7 +406,7 @@ Use this workflow:
 
 ## Real constraints and caveats
 
-- All `colors` tokens are required for custom themes except optional `thinkingMax` (falls back to `thinkingXhigh`), `assistantMessageText` (unset keeps the terminal default foreground), `mdExtensionLink` (unset blends `mdLink` with `text`) and `subagent1`–`subagent6` (unset lets omp pick agent colors from the theme).
+- All `colors` tokens are required for custom themes except optional `thinkingMax` (falls back to `thinkingXhigh`), `btwMode` (falls back to `accent`), `assistantMessageText` (unset keeps the terminal default foreground), `mdExtensionLink` (unset blends `mdLink` with `text`) and `subagent1`–`subagent6` (unset lets omp pick agent colors from the theme).
 - `export` and `symbols` are optional.
 - `$schema` in theme JSON is informational; custom-theme runtime validation is `validateThemeJson()` in `packages/tui/src/theme/schema.ts`.
 - `setTheme` failure falls back to `dark`; `previewTheme` failure does not replace current theme.

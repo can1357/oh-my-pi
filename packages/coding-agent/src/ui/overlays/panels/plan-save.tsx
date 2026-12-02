@@ -1,8 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/**
- * Where to save a plan: a path field (empty saves to the suggested path),
- * Save (enter) and Cancel (ctrl+g, escape).
- */
+/** Where to save a plan: a path field (empty saves to the suggested path), Save (enter), Cancel (ctrl+g, escape). */
 import { type Accessor, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import type { PlanSaveOverlayResult } from "../../../modes/view-model/overlays/plan-save-overlay";
 import "../../styles/panels/plan-save";
@@ -30,11 +27,7 @@ export interface PlanSaveProps {
 
 export function PlanSave(props: PlanSaveProps): JSXNode {
 	const line = signal<LineValue>({ text: "", cursor: 0 });
-	const save = () => {
-		const text = untrack(line).text.trim();
-		props.onDone({ path: text || untrack(props.suggestedPath) });
-	};
-	const cancel = () => props.onDone(undefined);
+	const save = () => props.onDone({ path: untrack(line).text.trim() || untrack(props.suggestedPath) });
 	return (
 		<col
 			role={rowsRole("omp.planSave")}
@@ -42,13 +35,13 @@ export function PlanSave(props: PlanSaveProps): JSXNode {
 			term={() => ({ suggested: props.suggestedPath() })}
 			onKey={key => {
 				if (getKeybindings().matches(key, "tui.input.submit")) save();
-				else if (key.id === "ctrl+g" || matchesSelectCancel(key)) cancel();
+				else if (key.id === "ctrl+g" || matchesSelectCancel(key)) props.onDone(undefined);
 				else return false;
 				return true;
 			}}
 			onAction={act => {
 				if (act === "save") save();
-				else if (act === "cancel") cancel();
+				else if (act === "cancel") props.onDone(undefined);
 			}}
 		>
 			<input

@@ -1,46 +1,50 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createTools, resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import * as pythonKernel from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { toolCommandNames } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
+import { createTools, resolveBuiltinToolPlan, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
-function createTestSession(overrides: Partial<ToolSession> = {}): ToolSession {
+function createTestSession(overrides: Partial<ToolSession> = {}, settings: Record<string, unknown> = {}): ToolSession {
 	return {
 		cwd: "/tmp/test",
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "dev.autoqa": false }),
+		settings: Settings.isolated({
+			"dev.autoqa": false,
+			"lsp.formatOnWrite": true,
+			"bashInterceptor.enabled": true,
+			...settings,
+		}),
 		...overrides,
 	};
 }
 
-function createSettingsWithOverrides(overrides: Record<string, unknown> = {}): Settings {
-	return Settings.isolated({
-		"dev.autoqa": false,
-		"lsp.formatOnWrite": true,
-		"bashInterceptor.enabled": true,
-		...overrides,
-	});
+/** Names of the tools created for a fresh session. */
+async function toolNames(
+	overrides: Partial<ToolSession> = {},
+	settings: Record<string, unknown> = {},
+	requested?: string[],
+): Promise<string[]> {
+	return (await createTools(createTestSession(overrides, settings), requested)).map(tool => tool.name);
 }
 
-function createActiveGoalState() {
-	return {
-		enabled: true,
-		mode: "active" as const,
-		goal: {
-			id: "goal-1",
-			objective: "Ship the release",
-			status: "active" as const,
-			tokenBudget: 25,
-			tokensUsed: 5,
-			timeUsedSeconds: 0,
-			createdAt: 1,
-			updatedAt: 1,
-		},
-	};
-}
+const activeGoal = () => ({
+	enabled: true,
+	mode: "active" as const,
+	goal: {
+		id: "goal-1",
+		objective: "Ship the release",
+		status: "active" as const,
+		tokenBudget: 25,
+		tokensUsed: 5,
+		timeUsedSeconds: 0,
+		createdAt: 1,
+		updatedAt: 1,
+	},
+});
 
 describe("createTools", () => {
 	afterEach(() => {
@@ -48,38 +52,56 @@ describe("createTools", () => {
 	});
 
 	it("creates all builtin tools by default", async () => {
-		// tool-command mounting (default-on) would unmount discoverables like lsp and
-		// web_search into bash commands; disable it to assert the full builtin set.
-		const session = createTestSession({ settings: createSettingsWithOverrides({ "tools.commands": false }) });
-		const tools = await createTools(session);
-		const names = tools.map(t => t.name);
-
-		// Core tools should always be present
-		expect(names).toContain("eval");
-		expect(names).toContain("bash");
-		expect(names).toContain("read");
-		expect(names).toContain("edit");
-		expect(names).toContain("write");
-		expect(names).toContain("grep");
-		expect(names).toContain("glob");
-		expect(names).toContain("lsp");
-		expect(names).toContain("task");
-		expect(names).toContain("todo");
-		expect(names).toContain("web_search");
+		// Tool-command mounting (default-on) would move discoverables like lsp and web_search into bash commands.
+		const names = await toolNames({}, { "tools.commands": false });
+		for (const name of [
+			"eval",
+			"bash",
+			"read",
+			"edit",
+			"write",
+			"grep",
+			"glob",
+			"lsp",
+			"task",
+			"todo",
+			"web_search",
+		]) {
+			expect(names).toContain(name);
+		}
 		expect(names).not.toContain("fetch");
 		expect(names).not.toContain("vim");
 	});
 
-	it("normalizes legacy explicit tool names", async () => {
-		const session = createTestSession({
-			settings: createSettingsWithOverrides({ "astGrep.enabled": false }),
-		});
-		const tools = await createTools(session, ["search", "glob", "grep"]);
-		const names = tools.map(t => t.name);
-
-		expect(names.filter(name => name === "grep")).toHaveLength(1);
-		expect(names).toContain("glob");
-		expect(names).not.toContain("search");
+	it.each<[string, Partial<ToolSession>, Record<string, unknown>, string[], string[]]>([
+		["normalizes legacy names", {}, { "astGrep.enabled": false }, ["search", "glob", "grep"], ["grep", "glob"]],
+		["lowercases a requested subset", {}, {}, ["Read", "Write"], ["read", "write"]],
+		["includes hidden tools when requested", {}, {}, ["yield"], ["yield"]],
+		[
+			"excludes lsp when the session disables LSP",
+			{ enableLsp: false },
+			{},
+			["read", "lsp", "write"],
+			["read", "write"],
+		],
+		["drops ask when ask.enabled is false", { hasUI: true }, { "ask.enabled": false }, ["ask", "read"], ["read"]],
+		["drops a requested disabled builtin", {}, { "bash.enabled": false }, ["bash", "read"], ["read"]],
+		[
+			"auto-includes goal in active goal mode",
+			{ getGoalModeState: activeGoal },
+			{ "goal.enabled": true },
+			["read"],
+			["read", "goal"],
+		],
+		[
+			"does not widen a restricted list for an active goal",
+			{ restrictToolNames: true, getGoalModeState: activeGoal },
+			{ "goal.enabled": true },
+			["read", "write"],
+			["read", "write"],
+		],
+	])("%s", async (_name, overrides, settings, requested, expected) => {
+		expect(await toolNames(overrides, settings, requested)).toEqual(expected);
 	});
 
 	it.each([true, false])("settles auto-find before publishing tools or hints (enabled=%s)", async enabled => {
@@ -90,14 +112,16 @@ describe("createTools", () => {
 			return decision.promise;
 		});
 		const published: string[][] = [];
-		const session = createTestSession({
-			restrictToolNames: true,
-			settings: createSettingsWithOverrides({ "find.enabled": "auto" }),
-			setActiveToolNames: names => {
-				published.push([...names]);
+		const session = createTestSession(
+			{
+				restrictToolNames: true,
+				setActiveToolNames: names => {
+					published.push([...names]);
+				},
+				isToolActive: name => published.at(-1)?.includes(name) ?? false,
 			},
-			isToolActive: name => published.at(-1)?.includes(name) ?? false,
-		});
+			{ "find.enabled": "auto" },
+		);
 		const pending = createTools(session, ["glob", "grep", "Find"], { resolveAutoFind });
 		try {
 			const first = await Promise.race([started.promise.then(() => "judge"), pending.then(() => "roster")]);
@@ -111,8 +135,7 @@ describe("createTools", () => {
 		const names = enabled ? ["glob", "grep", "find"] : ["glob", "grep"];
 		expect(published).toEqual([names]);
 		expect(tools.map(tool => tool.name)).toEqual(names);
-		expect(tools[0].description.includes("`find`")).toBe(enabled);
-		expect(tools[1].description.includes("`find`")).toBe(enabled);
+		expect(tools.slice(0, 2).map(tool => tool.description.includes("`find`"))).toEqual([enabled, enabled]);
 		expect(resolveAutoFind).toHaveBeenCalledTimes(1);
 
 		// A live re-plan checks the current judge instead of keeping the startup decision.
@@ -126,100 +149,39 @@ describe("createTools", () => {
 		{ mode: "off", toolNames: ["glob", "find"], expectedNames: ["glob"] },
 		{ mode: "auto", toolNames: ["glob"], expectedNames: ["glob"] },
 		{ mode: "auto", toolNames: undefined, expectedNames: [] },
-	])("does not probe auto-find for $mode with a restricted request of $toolNames", async ({
-		mode,
-		toolNames,
-		expectedNames,
-	}) => {
-		const session = createTestSession({
-			restrictToolNames: true,
-			settings: createSettingsWithOverrides({ "find.enabled": mode }),
-		});
-		const resolveAutoFind = vi.fn(async () => false);
-		const tools = await createTools(session, toolNames && [...toolNames], { resolveAutoFind });
+	])(
+		"does not probe auto-find for $mode with a restricted request of $toolNames",
+		async ({ mode, toolNames, expectedNames }) => {
+			const session = createTestSession({ restrictToolNames: true }, { "find.enabled": mode });
+			const resolveAutoFind = vi.fn(async () => false);
+			const tools = await createTools(session, toolNames && [...toolNames], { resolveAutoFind });
+			expect(tools.map(tool => tool.name)).toEqual([...expectedNames]);
+			expect(resolveAutoFind).not.toHaveBeenCalled();
+		},
+	);
 
-		expect(tools.map(tool => tool.name)).toEqual([...expectedNames]);
-		expect(resolveAutoFind).not.toHaveBeenCalled();
-	});
-
-	it("still exposes eval when only the js backend is allowed", async () => {
-		const session = createTestSession({
-			settings: createSettingsWithOverrides({
-				"eval.py": false,
-				"eval.js": true,
-			}),
-		});
-		const tools = await createTools(session);
-		const names = tools.map(t => t.name);
-
-		expect(names).toContain("bash");
-		expect(names).toContain("eval");
-	});
-
-	it("still exposes eval when python kernel is unavailable (dispatches to js)", async () => {
-		const session = createTestSession();
-		vi.spyOn(
-			await import("@oh-my-pi/pi-coding-agent/eval/py/kernel"),
-			"checkPythonKernelAvailability",
-		).mockResolvedValue({
+	it("still exposes eval when only the js backend is allowed or the python kernel is unavailable", async () => {
+		expect(await toolNames({}, { "eval.py": false, "eval.js": true })).toContain("eval");
+		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({
 			ok: false,
 			reason: "missing python",
 		});
-		const tools = await createTools(session, ["eval"]);
-		const names = tools.map(t => t.name);
-
-		expect(names).toContain("eval");
-	});
-
-	it("excludes lsp tool when session disables LSP", async () => {
-		const session = createTestSession({ enableLsp: false });
-		const tools = await createTools(session, ["read", "lsp", "write"]);
-		const names = tools.map(t => t.name);
-
-		expect(names).toEqual(["read", "write"]);
+		expect(await toolNames({}, {}, ["eval"])).toEqual(["eval"]);
 	});
 
 	it("keeps an explicit tool list top-level when it omits bash", async () => {
 		const session = createTestSession();
 		const tools = await createTools(session, ["read", "lsp", "write"]);
-
 		expect(session.toolCommands).toBeUndefined();
 		expect(tools.map(tool => tool.name)).toEqual(["read", "lsp", "write"]);
 	});
 
-	it("lowercases requested tool subset", async () => {
-		const session = createTestSession();
-		const tools = await createTools(session, ["Read", "Write"]);
-		const names = tools.map(t => t.name);
-
-		expect(names).toEqual(["read", "write"]);
-	});
-
-	it("includes hidden tools when explicitly requested", async () => {
-		const session = createTestSession();
-		const tools = await createTools(session, ["yield"]);
-		const names = tools.map(t => t.name);
-
-		expect(names).toEqual(["yield"]);
-	});
-
-	it("includes yield tool when required", async () => {
-		const session = createTestSession({ requireYieldTool: true });
-		const tools = await createTools(session);
-		const names = tools.map(t => t.name);
-
-		expect(names).toContain("yield");
-	});
-
 	it("updates an already-created yield tool to the active workpool key schema", async () => {
 		let items: Array<{ id: string; index: number }> = [];
-		const session = createTestSession({
-			requireYieldTool: true,
-			getWorkPoolYieldItems: () => items,
-		});
-		const tools = await createTools(session);
-		const yieldTool = tools.find(tool => tool.name === "yield");
-		if (!yieldTool) throw new Error("Missing yield tool");
+		const tools = await createTools(
+			createTestSession({ requireYieldTool: true, getWorkPoolYieldItems: () => items }),
+		);
+		const yieldTool = tools.find(tool => tool.name === "yield")!;
 		expect(Reflect.get(yieldTool.parameters, "properties")).toHaveProperty("type");
 		expect(Reflect.get(yieldTool.parameters, "properties")).not.toHaveProperty("key");
 
@@ -229,248 +191,69 @@ describe("createTools", () => {
 		expect(properties).toHaveProperty("key");
 		expect(properties).not.toHaveProperty("type");
 	});
-	it("excludes todo from yield sessions unless prewalk is armed", async () => {
-		// Subagents (requireYieldTool) never get todo — except when the spawn is
-		// prewalk-armed: the prewalk plan nudge + todo gate need the child to
-		// commit its own todo list before the model hand-off.
-		const subagent = await createTools(createTestSession({ requireYieldTool: true }));
-		expect(subagent.map(t => t.name)).not.toContain("todo");
 
-		const prewalkSubagent = await createTools(createTestSession({ requireYieldTool: true, prewalkArmed: true }));
-		expect(prewalkSubagent.map(t => t.name)).toContain("todo");
+	it("gives yield sessions yield but not todo, unless prewalk is armed", async () => {
+		// The prewalk plan nudge + todo gate need the child to commit its own todo list before the model hand-off.
+		const subagent = await toolNames({ requireYieldTool: true });
+		expect(subagent).toContain("yield");
+		expect(subagent).not.toContain("todo");
+		expect(await toolNames({ requireYieldTool: true, prewalkArmed: true })).toContain("todo");
 	});
 
-	it("excludes ask tool when hasUI is false", async () => {
-		const session = createTestSession({ hasUI: false });
-		const tools = await createTools(session);
-		const names = tools.map(t => t.name);
-
-		expect(names).not.toContain("ask");
-	});
-
-	it("includes ask tool when hasUI is true", async () => {
-		const session = createTestSession({ hasUI: true });
-		const tools = await createTools(session);
-		const names = tools.map(t => t.name);
-
-		expect(names).toContain("ask");
-	});
-
-	it("excludes ask tool when ask.enabled is false", async () => {
-		const session = createTestSession({
-			hasUI: true,
-			settings: createSettingsWithOverrides({ "ask.enabled": false }),
-		});
-		const tools = await createTools(session);
-		expect(tools.map(t => t.name)).not.toContain("ask");
-
-		const requested = await createTools(
-			createTestSession({
-				hasUI: true,
-				settings: createSettingsWithOverrides({ "ask.enabled": false }),
-			}),
-			["ask", "read"],
-		);
-		expect(requested.map(t => t.name)).toEqual(["read"]);
+	it("offers ask only with a UI and ask.enabled", async () => {
+		expect(await toolNames({ hasUI: false })).not.toContain("ask");
+		expect(await toolNames({ hasUI: true })).toContain("ask");
+		expect(await toolNames({ hasUI: true }, { "ask.enabled": false })).not.toContain("ask");
 	});
 
 	it("filters disabled builtin tools by settings", async () => {
-		const session = createTestSession({
-			settings: createSettingsWithOverrides({
-				"glob.enabled": false,
-				"grep.enabled": false,
-				"astGrep.enabled": false,
-				"astEdit.enabled": false,
-				"bash.enabled": false,
-				"launch.enabled": false,
-				"web_search.enabled": false,
-				"browser.enabled": false,
-			}),
-		});
-		const tools = await createTools(session);
-		const names = tools.map(t => t.name);
-
-		expect(names).not.toContain("bash");
-		expect(names).not.toContain("launch");
-		expect(names).not.toContain("glob");
-		expect(names).not.toContain("grep");
-		expect(names).not.toContain("ast_grep");
-		expect(names).not.toContain("ast_edit");
-		expect(names).not.toContain("web_search");
-		expect(names).not.toContain("browser");
-
-		const requestedTools = await createTools(createTestSession({ settings: session.settings }), ["bash", "read"]);
-		expect(requestedTools.map(t => t.name)).toEqual(["read"]);
+		const disabled = ["glob", "grep", "astGrep", "astEdit", "bash", "launch", "web_search", "browser"];
+		const names = await toolNames({}, Object.fromEntries(disabled.map(name => [`${name}.enabled`, false])));
+		for (const name of ["bash", "launch", "glob", "grep", "ast_grep", "ast_edit", "web_search", "browser"]) {
+			expect(names).not.toContain(name);
+		}
 	});
 
-	it("auto-includes goal when goal mode is active", async () => {
-		const session = createTestSession({
-			settings: createSettingsWithOverrides({
-				"goal.enabled": true,
-			}),
-			getGoalModeState: () => createActiveGoalState(),
-		});
-		const tools = await createTools(session, ["read"]);
-		const names = tools.map(t => t.name);
+	it("presents report_issue top-level without bash and as a command with it when Auto-QA is on", async () => {
+		const topLevel = createTestSession({}, { "dev.autoqa": true });
+		expect((await createTools(topLevel, ["read"])).map(tool => tool.name)).toEqual(["read", "report_issue"]);
+		expect(topLevel.toolCommands).toBeUndefined();
 
-		expect(names).toEqual(["read", "goal"]);
-	});
-
-	it("presents report_issue top-level when Auto-QA is on and bash is not requested", async () => {
-		const session = createTestSession({ settings: Settings.isolated({ "dev.autoqa": true }) });
-		const tools = await createTools(session, ["read"]);
-
-		expect(tools.map(tool => tool.name)).toEqual(["read", "report_issue"]);
-		expect(session.toolCommands).toBeUndefined();
-	});
-
-	it("runs report_issue as a command when Auto-QA is on and bash is active", async () => {
-		const session = createTestSession({ settings: Settings.isolated({ "dev.autoqa": true }) });
-		const tools = await createTools(session, ["bash", "read"]);
-
-		expect(tools.map(tool => tool.name)).not.toContain("report_issue");
-		expect(toolCommandNames(session)).toContain("report_issue");
-	});
-
-	it("does not widen a restricted explicit tool list for an active goal", async () => {
-		const session = createTestSession({
-			restrictToolNames: true,
-			settings: createSettingsWithOverrides({
-				"goal.enabled": true,
-			}),
-			getGoalModeState: () => createActiveGoalState(),
-		});
-
-		const tools = await createTools(session, ["read", "write"]);
-
-		expect(tools.map(tool => tool.name)).toEqual(["read", "write"]);
+		const withBash = createTestSession({}, { "dev.autoqa": true });
+		expect((await createTools(withBash, ["bash", "read"])).map(tool => tool.name)).not.toContain("report_issue");
+		expect(toolCommandNames(withBash)).toContain("report_issue");
 	});
 
 	it("records active tools on the original session object", async () => {
 		const session = createTestSession();
-
 		await createTools(session, ["bash"]);
-
 		expect(session.isToolActive?.("bash")).toBe(true);
 		expect(session.isToolActive?.("read")).toBe(false);
 	});
 
-	it("allows checkpoint/rewind in subagent when explicitly requested and enabled", async () => {
-		const names = (
-			await createTools(
-				createTestSession({
-					taskDepth: 1,
-					settings: createSettingsWithOverrides({ "checkpoint.enabled": true }),
-				}),
-				["checkpoint", "rewind"],
-			)
-		).map(t => t.name);
-		expect(names).toContain("checkpoint");
-		expect(names).toContain("rewind");
-	});
-
 	it("grants wait to subagents when explicitly requested", async () => {
-		const settings = createSettingsWithOverrides({ "async.enabled": true });
-		const main = (await createTools(createTestSession({ settings }), ["read", "wait"])).map(t => t.name);
-		const sub = (await createTools(createTestSession({ taskDepth: 1, settings }), ["read", "wait"])).map(t => t.name);
-		expect(main).toContain("wait");
-		expect(sub).toContain("wait");
+		const settings = { "async.enabled": true };
+		expect(await toolNames({}, settings, ["read", "wait"])).toContain("wait");
+		expect(await toolNames({ taskDepth: 1 }, settings, ["read", "wait"])).toContain("wait");
 	});
 
-	it("excludes checkpoint/rewind from subagent when not explicitly requested", async () => {
-		const names = (
-			await createTools(
-				createTestSession({
-					taskDepth: 1,
-					settings: createSettingsWithOverrides({ "checkpoint.enabled": true }),
-				}),
-			)
-		).map(t => t.name);
-		expect(names).not.toContain("checkpoint");
-		expect(names).not.toContain("rewind");
-	});
-
-	it("excludes checkpoint/rewind from subagent when disabled even if explicitly requested", async () => {
-		const names = (
-			await createTools(
-				createTestSession({
-					taskDepth: 1,
-					settings: createSettingsWithOverrides({ "checkpoint.enabled": false }),
-				}),
-				["checkpoint", "rewind"],
-			)
-		).map(t => t.name);
-		expect(names).not.toContain("checkpoint");
-		expect(names).not.toContain("rewind");
-	});
-
-	it("allows checkpoint/rewind at top level when enabled and explicitly requested", async () => {
-		const names = (
-			await createTools(
-				createTestSession({
-					settings: createSettingsWithOverrides({ "checkpoint.enabled": true }),
-				}),
-				["checkpoint", "rewind"],
-			)
-		).map(t => t.name);
-		expect(names).toContain("checkpoint");
-		expect(names).toContain("rewind");
-	});
-
-	it("auto-includes rewind when only checkpoint is in the explicit list", async () => {
-		const names = (
-			await createTools(
-				createTestSession({
-					taskDepth: 1,
-					settings: createSettingsWithOverrides({ "checkpoint.enabled": true }),
-				}),
-				["checkpoint"],
-			)
-		).map(t => t.name);
-		expect(names).toContain("checkpoint");
-		expect(names).toContain("rewind");
-	});
-
-	it("auto-includes checkpoint when only rewind is in the explicit list", async () => {
-		const names = (
-			await createTools(
-				createTestSession({
-					taskDepth: 1,
-					settings: createSettingsWithOverrides({ "checkpoint.enabled": true }),
-				}),
-				["rewind"],
-			)
-		).map(t => t.name);
-		expect(names).toContain("checkpoint");
-		expect(names).toContain("rewind");
-	});
-
-	it("does not auto-include checkpoint/rewind when neither is requested", async () => {
-		const names = (
-			await createTools(
-				createTestSession({
-					taskDepth: 1,
-					settings: createSettingsWithOverrides({ "checkpoint.enabled": true }),
-				}),
-				["read"],
-			)
-		).map(t => t.name);
-		expect(names).not.toContain("checkpoint");
-		expect(names).not.toContain("rewind");
-	});
-
-	it("auto-pairs checkpoint/rewind in a restricted subagent with one-sided list", async () => {
-		const names = (
-			await createTools(
-				createTestSession({
-					taskDepth: 1,
-					restrictToolNames: true,
-					settings: createSettingsWithOverrides({ "checkpoint.enabled": true }),
-				}),
-				["checkpoint"],
-			)
-		).map(t => t.name);
-		expect(names).toContain("checkpoint");
-		expect(names).toContain("rewind");
+	it.each<[string, Partial<ToolSession>, boolean, string[] | undefined, boolean]>([
+		["top level, requested", {}, true, ["checkpoint", "rewind"], true],
+		["subagent, requested", { taskDepth: 1 }, true, ["checkpoint", "rewind"], true],
+		["subagent, not requested", { taskDepth: 1 }, true, undefined, false],
+		["subagent, disabled", { taskDepth: 1 }, false, ["checkpoint", "rewind"], false],
+		["subagent, only checkpoint requested", { taskDepth: 1 }, true, ["checkpoint"], true],
+		["subagent, only rewind requested", { taskDepth: 1 }, true, ["rewind"], true],
+		["subagent, neither requested", { taskDepth: 1 }, true, ["read"], false],
+		[
+			"restricted subagent, one side requested",
+			{ taskDepth: 1, restrictToolNames: true },
+			true,
+			["checkpoint"],
+			true,
+		],
+	])("pairs checkpoint/rewind: %s", async (_name, overrides, enabled, requested, present) => {
+		const names = await toolNames(overrides, { "checkpoint.enabled": enabled }, requested);
+		expect([names.includes("checkpoint"), names.includes("rewind")]).toEqual([present, present]);
 	});
 });

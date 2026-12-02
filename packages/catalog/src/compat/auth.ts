@@ -24,6 +24,11 @@ export function providerDisabledReason(provider: string): string | undefined {
 	return byId[provider]?.disabled;
 }
 
+/** When login pickers start offering `provider` (`listed-from "<instant>"`, Unix ms), if declared. */
+export function providerListedFrom(provider: string): number | undefined {
+	return byId[provider]?.listedFrom;
+}
+
 /** Whether `provider`'s logins hinge on a key only this machine holds (`device-bound #true`), so no auth broker stores them. */
 export function providerDeviceBound(provider: string): boolean {
 	return byId[provider]?.deviceBound === true;
@@ -37,6 +42,11 @@ export function providerLoginWarning(provider: string): string | undefined {
 /** What surfaces call `provider` once an account is linked (`connected-name "<text>"`), if declared. */
 export function providerConnectedName(provider: string): string | undefined {
 	return byId[provider]?.connectedName;
+}
+
+/** The provider whose brand logo `provider` shows (`logo "<id>"`), if it borrows one. */
+export function providerLogo(provider: string): string | undefined {
+	return byId[provider]?.logo;
 }
 
 /** The transcript line shown when a session starts using a `provider` model (`active-notice "<text>"`), if declared. */
