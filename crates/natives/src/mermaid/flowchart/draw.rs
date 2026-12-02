@@ -1490,17 +1490,13 @@ fn draw_labels(
 			})
 	};
 	let mut occupied = HashSet::new();
-	let mut layers = Vec::with_capacity(labels.len());
+	let mut placed: Vec<(&EdgeLabel<'_>, _)> = Vec::with_capacity(labels.len());
 	let mut far = Vec::new();
-	let mut draw = |label: &EdgeLabel<'_>, spot, occupied: &mut HashSet<_>| {
-		let mut canvas = Layer::over(&graph.canvas);
-		for ((text, _), (left, row, width)) in label.lines.iter().zip(label.spans(spot)) {
-			canvas.draw_text(DrawingCoord::new(left, row), text, false);
-			for column in left..left + width {
-				occupied.insert((column, row));
-			}
+	let mut draw = |label, spot, occupied: &mut HashSet<_>| {
+		placed.push((label, spot));
+		for (left, row, width) in label.spans(spot) {
+			occupied.extend((left..left + width).map(|x| (x, row)));
 		}
-		layers.push(canvas);
 	};
 	for label in &labels {
 		let id = label.id;
@@ -1531,6 +1527,17 @@ fn draw_labels(
 			draw(label, spot, &mut occupied);
 		}
 	}
+	// Text is drawn once every label has its spot: a failed pass draws none.
+	let layers = placed
+		.into_iter()
+		.map(|(label, spot)| {
+			let mut canvas = Layer::over(&graph.canvas);
+			for ((text, _), (left, row, _)) in label.lines.iter().zip(label.spans(spot)) {
+				canvas.draw_text(DrawingCoord::new(left, row), text, false);
+			}
+			canvas
+		})
+		.collect();
 	Ok((layers, far_ids))
 }
 
