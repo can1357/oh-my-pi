@@ -1,9 +1,9 @@
 /**
  * The session picker's terminal look (`term.look = "omp.sessions"`; the
- * rename card `omp.overlay.sessions` too): compact titles with a trailing age
- * and a detail line: the session's folder across projects, then any search
- * excerpt. A delete question or rename form replaces the list; the fullscreen
- * picker keeps its key hints on the last rows.
+ * rename card `omp.overlay.sessions` too): compact titles with a trailing
+ * age, size and model and a detail line: the session's folder across projects,
+ * then any search excerpt. A delete question or rename form replaces the list;
+ * the fullscreen picker keeps its key hints on the last rows.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { SessionSelectorEntry } from "../../../modes/view-model/overlays/session-selector";
@@ -32,6 +32,8 @@ export type SessionsLookRow = {
 	readonly detailHits: readonly (readonly [number, number])[];
 	readonly age: string;
 	readonly size: string;
+	/** `provider/model` of the session's last assistant reply; empty when it is not known. */
+	readonly model: string;
 	readonly current: boolean;
 	readonly pinned: boolean;
 	readonly status?: string;
@@ -188,7 +190,11 @@ function listRows(
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
 		const metadata = `${row.age}  ${row.size}`;
-		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? metadata : row.size;
+		// The model joins the trailing metadata when it fits, truncating on its
+		// own so it never costs the age or size their place on the row.
+		const modelRoom = rowWidth - gutter - 8 - visibleWidth(metadata) - (row.model ? 2 : 0);
+		const model = row.model && modelRoom > 3 ? `  ${truncate(row.model, modelRoom)}` : "";
+		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size;
 		const withFacts = visibleWidth(trail) + gutter + 4 <= rowWidth;
 		const mainWidth = rowWidth - (withFacts ? visibleWidth(trail) + 1 : 0);
 		const titleWidth = Math.max(4, mainWidth - gutter - visibleWidth(pin) - visibleWidth(badges));

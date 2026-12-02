@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
+import { singleLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import { textContent } from "./transcript/transcript-entry";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import type { SessionListing } from "../modes/view-model/overlays/session-selector";
@@ -62,6 +63,12 @@ export interface SessionInfo {
 	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) leave it unset.
 	 */
 	status?: SessionStatus;
+	/**
+	 * `provider/model` of the session's last persisted assistant reply. Unset
+	 * when the session never replied, when the listing read no tail window, or
+	 * when the reply lies outside it.
+	 */
+	model?: string;
 }
 
 export interface ResolvedSessionMatch {
@@ -160,6 +167,16 @@ function sanitizeSessionName(value: string | undefined): string | undefined {
 	return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/**
+ * `provider/model` as one row-safe label: C0/C1 controls and complete escape
+ * sequences gone (`sanitizeSessionName` keeps an escape sequence's payload and
+ * only covers C0, so a crafted identity could recolour the row).
+ */
+function sanitizeModelLabel(value: string): string | undefined {
+	const label = singleLine(stripControl(value)).trim();
+	return label.length > 0 ? label : undefined;
+}
+
 /** Format a time difference as a human-readable string */
 function formatTimeAgo(date: Date): string {
 	const now = Date.now();
@@ -193,14 +210,24 @@ export function sessionDisplayName(info: SessionInfo): string {
 	return `Untitled · ${time}`;
 }
 
+interface SessionTail {
+	status: SessionStatus;
+	model?: string;
+}
+
 /**
- * Derive a {@link SessionStatus} from a tail window of a session file. Entries are
- * newline-terminated on write, so within the window only the first line can be a
- * partial fragment — it simply fails to parse and is skipped. We walk backwards to
- * the last `message` entry and classify by its role / stop reason.
+ * Derive {@link SessionStatus} and the last assistant's `provider/model` from
+ * a tail window of a session file. Entries are newline-terminated on write,
+ * so within the window only the first line can be a partial fragment — it
+ * simply fails to parse and is skipped. We walk backwards to the last
+ * `message` entry and classify it by role / stop reason, and on to the newest
+ * assistant turn for the model — identity present or not, nothing older can
+ * stand in for it; neither is guessed past the window.
  */
-function deriveSessionStatus(suffix: string): SessionStatus {
-	if (!suffix) return "unknown";
+function deriveSessionTail(suffix: string): SessionTail {
+	const tail: SessionTail = { status: "unknown" };
+	let statusFound = false;
+	if (!suffix) return tail;
 	const lines = suffix.split("\n");
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i];
@@ -214,16 +241,37 @@ function deriveSessionStatus(suffix: string): SessionStatus {
 		} catch {
 			continue;
 		}
-		if (entry.type === "message" && entry.message) {
-			return statusFromTailMessage(entry.message);
+		const message = entry.type === "message" ? entry.message : undefined;
+		if (!message) continue;
+		if (!statusFound) {
+			tail.status = statusFromTailMessage(message);
+			statusFound = true;
 		}
+		if (message.role !== "assistant") continue;
+		// The newest assistant reply decides, identity or not: a missing one
+		// leaves the model unknown rather than falling back to an older reply.
+		// Parsed JSON owes us nothing, so both fields must be nonempty strings.
+		if (
+			typeof message.provider === "string" &&
+			message.provider !== "" &&
+			typeof message.model === "string" &&
+			message.model !== ""
+		) {
+			// Transcript text: it reaches the terminal row, the Tern column and
+			// the search haystack, so control characters are stripped here, once.
+			const model = sanitizeModelLabel(`${message.provider}/${message.model}`);
+			if (model) tail.model = model;
+		}
+		break;
 	}
-	return "unknown";
+	return tail;
 }
 
 interface TailMessage {
 	role?: string;
 	stopReason?: string;
+	provider?: string;
+	model?: string;
 	content?: unknown;
 }
 
@@ -648,7 +696,7 @@ async function scanSessionFile(
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
-			status: withStatus ? deriveSessionStatus(suffix) : undefined,
+			...(withStatus ? deriveSessionTail(suffix) : { status: undefined }),
 		};
 		// The cache keeps its own shallow copy; hits also hand out copies, so
 		// callers can never mutate the shared cached object.
@@ -1133,7 +1181,7 @@ async function lastActivity(session: SessionInfo, storage: SessionStorage): Prom
 		let reachedHeader = false;
 		for (let i = lines.length - 1; i >= 0 && !reachedHeader; i--) {
 			const line = lines[i];
-			// Same cheap rejection as deriveSessionStatus: blank lines and the leading partial fragment.
+			// Same cheap rejection as deriveSessionTail: blank lines and the leading partial fragment.
 			if (line.charCodeAt(0) !== 123) continue;
 			let entry: {
 				type?: unknown;
