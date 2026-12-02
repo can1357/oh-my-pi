@@ -13,6 +13,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
+	cfgModelStuckTurnGuardStrikes,
+	cfgModelStuckTurnGuardThreshold,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
 	STUCK_TURN_NUDGE_TYPE,
 	StuckTurnGuard,
 	type StuckTurnGuardHost,
@@ -208,6 +212,13 @@ describe("StuckTurnGuard", () => {
 		await run.turn();
 
 		expect(nudges(run.messages)).toHaveLength(1);
+	});
+
+	it("loads settings that leave the threshold and strike count unset, falling back to the defaults", async () => {
+		using box = TempDir.createSync("@pi-stuck-turn-settings-");
+		const settings = await Settings.loadReadOnly({ cwd: box.path(), agentDir: path.join(box.path(), "agent") });
+		expect(cfgModelStuckTurnGuardThreshold.get(settings)).toBe(0.8);
+		expect(cfgModelStuckTurnGuardStrikes.get(settings)).toBe(3);
 	});
 
 	it("fails open: a failed or timed-out verdict injects nothing and breaks the streak", async () => {

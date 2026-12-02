@@ -426,6 +426,7 @@ export const cfgModelStuckTurnGuardThreshold = register({
 	type: "number",
 	default: 0.8,
 	validate: raw => {
+		if (raw === undefined || raw === null) return;
 		if (typeof raw !== "number" || !(raw > 0 && raw <= 1)) {
 			throw new Error("model.stuckTurnGuard.threshold must be a number above 0, up to 1");
 		}
@@ -444,6 +445,7 @@ export const cfgModelStuckTurnGuardStrikes = register({
 	type: "number",
 	default: 3,
 	validate: raw => {
+		if (raw === undefined || raw === null) return;
 		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
 			throw new Error("model.stuckTurnGuard.strikes must be a positive integer");
 		}
