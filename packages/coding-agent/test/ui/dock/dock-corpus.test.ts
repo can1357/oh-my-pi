@@ -182,13 +182,17 @@ const SCRIPTS: Readonly<Record<string, (label: string) => Step>> = {
 			? m => m.status.row.set({ kind: "retry", retryKey: "f5" })
 			: turnSteps(["next turn, tool running", "alt+r retries the tool call", "tool output, model answers"])(label),
 	"queued-messages": label => m => {
-		const groups: Record<string, { label: string; messages: string[] }[]> = {
-			"steering message queued (enter)": [{ label: "Steering", messages: ["also update the README"] }],
-			"follow-up queued (ctrl+q)": [
-				{ label: "Steering", messages: ["also update the README"] },
-				{ label: "After yield", messages: ["then summarize the diff"] },
+		const groups: Record<string, { kind: "steering" | "follow-up"; label: string; messages: string[] }[]> = {
+			"steering message queued (enter)": [
+				{ kind: "steering", label: "Steering", messages: ["also update the README"] },
 			],
-			"reply ends, steer delivered": [{ label: "After yield", messages: ["then summarize the diff"] }],
+			"follow-up queued (ctrl+q)": [
+				{ kind: "steering", label: "Steering", messages: ["also update the README"] },
+				{ kind: "follow-up", label: "After yield", messages: ["then summarize the diff"] },
+			],
+			"reply ends, steer delivered": [
+				{ kind: "follow-up", label: "After yield", messages: ["then summarize the diff"] },
+			],
 		};
 		m.queue.groups.set(groups[label] ?? []);
 		if (label === "follow-up delivered and answered") idle(m);

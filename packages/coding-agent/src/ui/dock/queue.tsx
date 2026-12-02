@@ -3,9 +3,10 @@
  * Messages queued while the agent works (`pendingMessages` slot): steering
  * messages (Enter) and those waiting for the turn to yield (Ctrl+Q).
  *
- * - Natively (role `omp.queue`): a stack of pills, one per message: a
- *   `corner-down-right` icon, the text on one line, the total (`2 queued`)
- *   in the first pill when several wait, and an Edit control
+ * - Natively (role `omp.queue`): a stack of pills, one per message: a `send`
+ *   icon for a steering message or an `inbox` icon for one waiting for the
+ *   yield (role `omp.queue.icon.<kind>`), the text on one line, the total
+ *   (`2 queued`) in the first pill when several wait, and an Edit control
  *   (`omp.queue.edit`) whose click sends `queue.edit` — answered like the
  *   dequeue key (the messages go back into the editor).
  * - In a text terminal (`src/ui/styles/dock/queue.ts`): a blank row, then per
@@ -20,6 +21,8 @@ import { formatTooltipKey } from "../keys/hints";
 
 /** Queued messages under one heading. */
 export interface QueuedMessageGroup {
+	/** Which queue the messages wait in; picks the native icon. */
+	readonly kind: "steering" | "follow-up";
 	/** `Steering`, `After yield`. */
 	readonly label: string;
 	readonly messages: readonly string[];
@@ -57,7 +60,11 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 				first = false;
 				pills.push(
 					<row key={`${group.label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={group.label}>
-						<icon key="icon" name="corner-down-right" />
+						<icon
+							key="icon"
+							name={group.kind === "steering" ? "send" : "inbox"}
+							role={`omp.queue.icon.${group.kind}`}
+						/>
 						<text key="text" text={queuedLine(message)} wrap="none" truncate="end" grow={1} />
 						{lead && (
 							<badge
