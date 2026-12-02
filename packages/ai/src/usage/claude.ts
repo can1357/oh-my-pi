@@ -966,15 +966,20 @@ function scopeClaudeLimitsForModel(
 		const gateRows = scopedWeeklyGates(report, kind);
 		for (const limit of trustGate ? gateRows.filter(trustGate) : gateRows) gates.add(limit);
 	}
-	const hasSharedWindow = report.limits.some(limit => limit.scope.shared === true);
+	// Usage-billed seats (Enterprise/Team) have no 5h/7d windows: the live
+	// payload declares both inactive, and Extra Usage is the account's wall.
+	// A missing window proves nothing (Max/Pro buckets without utilization are
+	// dropped), so the overage wallet stays out unless both are declared.
+	const inactive = report.metadata?.[INACTIVE_SHARED_GATES_KEY];
+	const spendIsQuota =
+		Array.isArray(inactive) &&
+		CLAUDE_SHARED_GATE_WINDOW_IDS.every(windowId => inactive.includes(windowId)) &&
+		!report.limits.some(limit => limit.scope.shared === true);
 	return report.limits.filter(
 		limit =>
 			limit.scope.shared === true ||
 			(isScopedWeeklyKind(kind) ? gates.has(limit) : kind !== undefined && limit.scope.tier === kind) ||
-			// Usage-billed seats (Enterprise/Team) report Extra Usage as their only
-			// quota, so it is the account's wall; on Max/Pro it is an overage
-			// wallet behind the shared windows and stays out.
-			(!hasSharedWindow && limit.id === EXTRA_USAGE_LIMIT_ID),
+			(spendIsQuota && limit.id === EXTRA_USAGE_LIMIT_ID),
 	);
 }
 
