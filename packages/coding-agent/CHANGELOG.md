@@ -21,6 +21,7 @@
 ### Fixed
 
 - Read-only bash commands that only quote rm text, such as `grep 'rm -rf /' docs`, are no longer refused as critical deletes ([#20426](https://github.com/can1357/oh-my-pi/pull/20426) by [@JamieJ5926](https://github.com/JamieJ5926)); quoted root deletes such as `rm -rf "/"` are refused now; `--` ends option parsing in critical rm detection, so `nice rm -- '--no-preserve-root'` is not refused
+- Read-only bash commands that quote rm text and then redirect, such as `grep 'rm -rf /' docs > /dev/null`, are no longer refused as critical deletes, while a redirected `rm -rf /` stays refused
 - Tern sessions show Nerd Font symbols again instead of falling back to the `symbolPreset` setting once startup finishes
 - Glyph Protocol terminals (rio) switch to Nerd Font symbols again when the icon handshake finishes after startup
 - A hashline edit rejected for a stale tag now shows the anchored lines where they sit in the current file, naming moved lines (`20→25`) and lines another writer changed or removed along with the nearest current rows. Under the new tag, an edit at an old number that now holds a different line is refused instead of overwriting it, while an edit at a moved line's new number, or at a line rewritten in place, is accepted ([#17874](https://github.com/can1357/oh-my-pi/issues/17874))

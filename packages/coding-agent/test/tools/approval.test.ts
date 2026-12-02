@@ -422,6 +422,21 @@ describe("bash critical patterns", () => {
 		expect(bashApproval(command)).toBe("exec");
 	});
 
+	it("does not judge quoted rm text of a read-only command followed by a redirect, but still judges a real rm", () => {
+		expect(bashApproval("grep -rn 'rm -rf /' docs > /dev/null")).toBe("exec");
+		expect(bashApproval("grep -rn 'rm -rf /' docs >/dev/null")).toBe("exec");
+		expect(bashApproval("rm -rf / > /dev/null")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+		expect(bashApproval("rm -rf />/dev/null")).toEqual({
+			tier: "exec",
+			override: true,
+			reason: "Critical pattern detected",
+		});
+	});
+
 	it.each(["pwd && nice rm -rf \"/\"", "pwd && nohup rm -rf '/'", "pwd && timeout 5 r\\m -rf /"])(
 		"keeps a quoted critical rm critical in a compound line: %s",
 		command => {

@@ -182,8 +182,8 @@ const CRITICAL_RM_TEXT_PATTERNS = [
 	/\bsudo\s+rm\b/i, // any `sudo rm`.
 ];
 
-/** Bash syntax the simple-command reading does not follow: a substitution, a parameter, a backtick, a redirect, a comment or a continuation. */
-const UNREAD_BASH_SYNTAX = /[`$<>#]|\\\n/;
+/** Bash syntax the simple-command reading does not follow: a substitution, a parameter, a backtick, a comment or a continuation. A redirect is read as a word, see isCriticalRemoval. */
+const UNREAD_BASH_SYNTAX = /[`$#]|\\\n/;
 
 /** Commands that print, read, move or test text and never run an argument as a command line. `rg` and `git grep` are left out: `--pre` and `-O` run one. `printf` is left out: `printf -v` assigns a string that a later command can run (a zsh function, a bash hash entry). */
 const TEXT_ONLY_COMMANDS = new Set([
@@ -281,7 +281,15 @@ const RM_RUN_WORD = /(?:^|[/$])(?:rm|sudo)$/i;
  */
 function isCriticalRemoval(command: string): boolean {
 	const simple = tokenizeShellSegments(command);
-	if (!UNREAD_BASH_SYNTAX.test(command) && simple.every(isJudgedSimpleCommand)) return simple.some(isCriticalRmCall);
+	if (!UNREAD_BASH_SYNTAX.test(command) && simple.every(isJudgedSimpleCommand)) {
+		return simple.some(
+			words =>
+				isCriticalRmCall(words) ||
+				// A redirect glued to an operand (`rm -rf />/dev/null`) hides the root in its word, so the rm text is matched too.
+				((words[0] ?? "").toLowerCase() === "rm" &&
+					CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(words.join(" ")))),
+		);
+	}
 	return (
 		CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(command)) ||
 		simple.some(words => {
