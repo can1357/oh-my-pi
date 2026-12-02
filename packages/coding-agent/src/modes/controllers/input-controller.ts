@@ -1,3 +1,4 @@
+import * as os from "node:os";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -98,6 +99,13 @@ import { formatQueueShorthand, parseQueueShorthand, splitQueuedMessages } from "
 
 /** Bare words that quit (as `/<word>`) when typed alone into a session with no messages. */
 const BARE_EXIT_WORDS: Record<string, true> = { exit: true, quit: true, q: true };
+
+const APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT = `${path.join(
+	os.homedir(),
+	"Library",
+	"Group Containers",
+	"group.com.apple.coreservices.useractivityd",
+)}${path.sep}`;
 
 const REMOTE_CLIPBOARD_STATUS =
 	"Clipboard here belongs to the SSH host — use your terminal's paste shortcut to paste from your machine";
@@ -761,14 +769,14 @@ export class InputController {
 		return false;
 	}
 
-	/** Recover text copied on another Apple device when the terminal supplied only its staged RTFD path. */
 	async #recoverStagedRtfdText(pastedPath: string): Promise<string | undefined> {
-		if (!this.#clipboardIsTerminalLocal()) return undefined;
 		try {
 			const fileUrls = (await this.clipboard.readMacFileUrls?.()) ?? [];
 			if (fileUrls.length !== 1 || fileUrls[0] !== pastedPath) return undefined;
 			const text = await this.clipboard.readText();
-			return text.length > 0 ? text : undefined;
+			if (text.length === 0) return undefined;
+			const currentFileUrls = (await this.clipboard.readMacFileUrls?.()) ?? [];
+			return currentFileUrls.length === 1 && currentFileUrls[0] === pastedPath ? text : undefined;
 		} catch {
 			return undefined;
 		}
@@ -787,8 +795,15 @@ export class InputController {
 			void this.handleImagePaste();
 			return true;
 		}
-		const pastedPaths = /\.rtfd["']?\s*$/i.test(content) ? extractPastePathsFromText(content) : undefined;
-		if (pastedPaths?.length === 1 && /\.rtfd$/i.test(pastedPaths[0])) {
+		const pastedPaths =
+			process.platform === "darwin" && this.#clipboardIsTerminalLocal() && /\.rtfd["']?\s*$/i.test(content)
+				? extractPastePathsFromText(content)
+				: undefined;
+		if (
+			pastedPaths?.length === 1 &&
+			/\.rtfd$/i.test(pastedPaths[0]) &&
+			pastedPaths[0].startsWith(APPLE_UNIVERSAL_CLIPBOARD_STAGING_ROOT)
+		) {
 			const pastedPath = pastedPaths[0];
 			void this.#trackImagePaste(async () => {
 				const text = await this.#recoverStagedRtfdText(pastedPath);
