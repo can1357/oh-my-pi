@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `usage.reports()` reports providers without a usage endpoint from the retry-after deadlines of their usage-limit refusals: each stored account reads exhausted until its stated reset, or 0% while a sibling is blocked
+
 ### Fixed
 
 - Fixed Codex and OpenAI Responses usage recording cache writes as 0 when the provider reported only `cache_write_tokens_details` TTL buckets ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria))
