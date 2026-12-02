@@ -424,6 +424,8 @@ type Block = (TextContent | ThinkingContent | RedactedThinkingContent | ToolCall
 	[kStreamingBlockIndex]?: number;
 	[kStreamingPartialJson]?: string;
 	[kStreamingLastParseLen]?: number;
+	[kStreamingRedactedChunks]?: string[];
+	[kStreamingRedactedSibling]?: RedactedThinkingContent;
 };
 
 // ---------- Bedrock wire-format types ----------
@@ -461,25 +463,38 @@ interface ReasoningBlockWire {
 }
 
 /** Base64 `redactedContent` chunks accumulated until the block is finalized. */
-const redactedChunks = new WeakMap<RedactedThinkingContent, string[]>();
-
-function appendRedactedChunk(block: RedactedThinkingContent, chunk: string): void {
-	const chunks = redactedChunks.get(block);
-	if (chunks) chunks.push(chunk);
-	else redactedChunks.set(block, [chunk]);
-}
+const kStreamingRedactedChunks = Symbol("provider.block.redactedChunks");
+/** Redacted sibling created when a provider puts summary and encrypted reasoning on one content index. */
+const kStreamingRedactedSibling = Symbol("provider.block.redactedSibling");
 
 /**
  * Join the base64 blobs Bedrock streamed as one logical blob. Each delta is
  * independently padded, so decode before joining and re-encode once; the
  * original bytes must survive verbatim for a later same-model replay.
  */
-function flushRedactedContent(block: RedactedThinkingContent): void {
-	const chunks = redactedChunks.get(block);
+function flushRedactedContent(block: RedactedThinkingContent & { [kStreamingRedactedChunks]?: string[] }): void {
+	const chunks = block[kStreamingRedactedChunks];
 	if (!chunks?.length) return;
-	redactedChunks.delete(block);
+	block[kStreamingRedactedChunks] = undefined;
 	const decoded = chunks.map(chunk => Buffer.from(chunk, "base64"));
 	block.data = Buffer.concat(decoded).toString("base64");
+}
+
+/** Materialize encrypted siblings next to their summary, then flush payloads. */
+function finalizeRedactedReasoning(blocks: Block[]): void {
+	for (let i = 0; i < blocks.length; i++) {
+		const block = blocks[i]!;
+		if (block.type === "redactedThinking") {
+			flushRedactedContent(block);
+			continue;
+		}
+		const sibling = block[kStreamingRedactedSibling];
+		if (sibling) {
+			blocks.splice(i + 1, 0, sibling);
+			flushRedactedContent(sibling);
+			i++;
+		}
+	}
 }
 
 type UserContent = TextBlockWire | ImageBlockWire | ToolResultBlockWire | CachePoint;
@@ -1104,13 +1119,11 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 			for (const [contentBlockIndex, index] of contentIndexByBlockIndex) {
 				const block = blocks[index];
-				if (
-					(block?.type === "toolCall" && block[kStreamingPartialJson] !== undefined) ||
-					block?.type === "redactedThinking"
-				) {
+				if (block?.type === "toolCall" && block[kStreamingPartialJson] !== undefined) {
 					handleContentBlockStop({ contentBlockIndex }, blocks, contentIndexByBlockIndex, output, stream);
 				}
 			}
+			finalizeRedactedReasoning(blocks);
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
 			for (let i = blocks.length - 1; i >= 0; i--) {
@@ -1253,7 +1266,19 @@ function handleContentBlockDelta(
 				};
 				index = pushStreamBlock(blocks, contentIndexByBlockIndex, block, contentBlockIndex);
 			}
-			if (block.type === "redactedThinking") appendRedactedChunk(block, reasoning.redactedContent);
+			if (block.type === "redactedThinking") {
+				(block[kStreamingRedactedChunks] ??= []).push(reasoning.redactedContent);
+			} else {
+				// Some models put summary and encrypted reasoning on one content
+				// index. Keep the summary at its content index and stash the
+				// encrypted sibling for end-of-stream finalization.
+				const sibling = (block[kStreamingRedactedSibling] ??= {
+					type: "redactedThinking",
+					data: "",
+					[kStreamingBlockIndex]: contentBlockIndex,
+				});
+				(sibling[kStreamingRedactedChunks] ??= []).push(reasoning.redactedContent);
+			}
 			return;
 		}
 
@@ -1497,8 +1522,8 @@ function convertMessages(
 							break;
 						case "thinking":
 							// The encrypted sibling is the canonical replay form; do not also
-							// send an unsigned summary as plain text.
-							if (replayRedacted && !c.thinkingSignature) continue;
+							// send the summary as text or signed reasoningText.
+							if (replayRedacted && c.summary === true) continue;
 							// Hidden thinking has empty display text but a load-bearing signature.
 							if (c.thinking.trim().length === 0 && !c.thinkingSignature) continue;
 							// A captured signature is authoritative even when the model id is an opaque ARN:

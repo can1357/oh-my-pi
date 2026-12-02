@@ -1,10 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { type BedrockOptions, streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { BEDROCK_TEST_CONTEXT, bedrockEvent, bedrockTestModel } from "./helpers/bedrock-stream";
 import { userMessage } from "./helpers/uai7";
 import { assistantTurn, capturePayload } from "./helpers/uai8";
+
+type BedrockStreamOptions = BedrockOptions;
 
 type Payload = {
 	additionalModelRequestFields?: { reasoning?: { effort?: string; summary?: string } };
@@ -12,7 +15,7 @@ type Payload = {
 };
 
 const MODEL_ID = "global.amazon.ergo-1.0";
-const ergoModel = () => bedrockTestModel({ id: MODEL_ID, reasoning: true });
+const ergoModel = () => getBundledModel<"bedrock-converse-stream">("amazon-bedrock", MODEL_ID);
 
 function streamResult(frames: Uint8Array[], model: Model<"bedrock-converse-stream"> = ergoModel()) {
 	return streamBedrock(model, BEDROCK_TEST_CONTEXT, {
@@ -40,24 +43,26 @@ function terminalFrames(contentFrames: Uint8Array[]): Uint8Array[] {
 
 describe("Bedrock reasoning summaries", () => {
 	it("requests an Ergo summary at the selected effort", async () => {
-		const payload = await capturePayload<
-			Payload,
-			Model<"bedrock-converse-stream">,
-			Parameters<typeof streamBedrock>[2]
-		>(streamBedrock, ergoModel(), BEDROCK_TEST_CONTEXT, { bearerToken: "test-token", reasoning: Effort.High });
+		const payload = await capturePayload<Payload, Model<"bedrock-converse-stream">, BedrockStreamOptions>(
+			streamBedrock,
+			ergoModel(),
+			BEDROCK_TEST_CONTEXT,
+			{ bearerToken: "test-token", reasoning: Effort.High },
+		);
 		expect(payload.additionalModelRequestFields?.reasoning).toEqual({ effort: "high", summary: "auto" });
 	});
 
 	it("omits reasoning.summary when the caller hides thinking summaries", async () => {
-		const payload = await capturePayload<
-			Payload,
-			Model<"bedrock-converse-stream">,
-			Parameters<typeof streamBedrock>[2]
-		>(streamBedrock, ergoModel(), BEDROCK_TEST_CONTEXT, {
-			bearerToken: "test-token",
-			reasoning: Effort.Medium,
-			reasoningSummary: null,
-		});
+		const payload = await capturePayload<Payload, Model<"bedrock-converse-stream">, BedrockStreamOptions>(
+			streamBedrock,
+			ergoModel(),
+			BEDROCK_TEST_CONTEXT,
+			{
+				bearerToken: "test-token",
+				reasoning: Effort.Medium,
+				reasoningSummary: null,
+			},
+		);
 		expect(payload.additionalModelRequestFields?.reasoning).toEqual({ effort: "medium" });
 	});
 
@@ -67,11 +72,12 @@ describe("Bedrock reasoning summaries", () => {
 			reasoning: true,
 			thinking: { mode: "effort", efforts: [Effort.Low, Effort.High] },
 		});
-		const payload = await capturePayload<
-			Payload,
-			Model<"bedrock-converse-stream">,
-			Parameters<typeof streamBedrock>[2]
-		>(streamBedrock, model, BEDROCK_TEST_CONTEXT, { bearerToken: "test-token", reasoning: Effort.High });
+		const payload = await capturePayload<Payload, Model<"bedrock-converse-stream">, BedrockStreamOptions>(
+			streamBedrock,
+			model,
+			BEDROCK_TEST_CONTEXT,
+			{ bearerToken: "test-token", reasoning: Effort.High },
+		);
 		expect(payload.additionalModelRequestFields?.reasoning).toEqual({ effort: "high" });
 	});
 
@@ -144,11 +150,12 @@ describe("Bedrock encrypted reasoning", () => {
 				userMessage("Continue"),
 			],
 		};
-		const payload = await capturePayload<
-			Payload,
-			Model<"bedrock-converse-stream">,
-			Parameters<typeof streamBedrock>[2]
-		>(streamBedrock, ergoModel(), context, { bearerToken: "test-token", cacheRetention: "none" });
+		const payload = await capturePayload<Payload, Model<"bedrock-converse-stream">, BedrockStreamOptions>(
+			streamBedrock,
+			ergoModel(),
+			context,
+			{ bearerToken: "test-token", cacheRetention: "none" },
+		);
 		expect(payload.messages?.[1]?.content).toEqual([
 			{ reasoningContent: { redactedContent: expected } },
 			{ text: "391" },
@@ -172,11 +179,73 @@ describe("Bedrock encrypted reasoning", () => {
 				userMessage("Continue"),
 			],
 		};
-		const payload = await capturePayload<
-			Payload,
-			Model<"bedrock-converse-stream">,
-			Parameters<typeof streamBedrock>[2]
-		>(streamBedrock, ergoModel(), context, { bearerToken: "test-token", cacheRetention: "none" });
+		const payload = await capturePayload<Payload, Model<"bedrock-converse-stream">, BedrockStreamOptions>(
+			streamBedrock,
+			ergoModel(),
+			context,
+			{ bearerToken: "test-token", cacheRetention: "none" },
+		);
+		expect(payload.messages?.[1]?.content).toEqual([
+			{ reasoningContent: { redactedContent: "ZW5jcnlwdGVk" } },
+			{ text: "391" },
+		]);
+	});
+
+	it("keeps summary and encrypted reasoning from the same content index in order", async () => {
+		const first = Buffer.from("encrypted-sibling");
+		const result = await streamResult(
+			terminalFrames([
+				bedrockEvent(
+					"contentBlockDelta",
+					JSON.stringify({ contentBlockIndex: 0, delta: { reasoningContent: { text: "summary" } } }),
+				),
+				bedrockEvent(
+					"contentBlockDelta",
+					JSON.stringify({
+						contentBlockIndex: 0,
+						delta: { reasoningContent: { redactedContent: first.toString("base64") } },
+					}),
+				),
+				bedrockEvent("contentBlockStop", JSON.stringify({ contentBlockIndex: 0 })),
+				bedrockEvent("contentBlockDelta", JSON.stringify({ contentBlockIndex: 1, delta: { text: "391" } })),
+				bedrockEvent("contentBlockStop", JSON.stringify({ contentBlockIndex: 1 })),
+			]),
+		);
+		expect(result.content).toMatchObject([
+			{ type: "thinking", thinking: "summary", summary: true },
+			{ type: "redactedThinking", data: first.toString("base64") },
+			{ type: "text", text: "391" },
+		]);
+	});
+
+	it("replays only the encrypted form when the summary is signed too", async () => {
+		const context: Context = {
+			messages: [
+				userMessage("Think first"),
+				assistantTurn({
+					api: "bedrock-converse-stream",
+					provider: "amazon-bedrock",
+					model: MODEL_ID,
+					content: [
+						{
+							type: "thinking",
+							thinking: "Signed summary",
+							thinkingSignature: "sig-1",
+							summary: true,
+						},
+						{ type: "redactedThinking", data: "ZW5jcnlwdGVk" },
+						{ type: "text", text: "391" },
+					],
+				}),
+				userMessage("Continue"),
+			],
+		};
+		const payload = await capturePayload<Payload, Model<"bedrock-converse-stream">, BedrockStreamOptions>(
+			streamBedrock,
+			ergoModel(),
+			context,
+			{ bearerToken: "test-token", cacheRetention: "none" },
+		);
 		expect(payload.messages?.[1]?.content).toEqual([
 			{ reasoningContent: { redactedContent: "ZW5jcnlwdGVk" } },
 			{ text: "391" },
