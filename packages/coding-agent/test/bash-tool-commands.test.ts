@@ -21,6 +21,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
@@ -190,6 +191,26 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 	it("pipes a tool's stdout into the next command", async () => {
 		const { text } = await run(new BashTool(bashSession([flagTool("fake")])), "fake --flag piped | tr a-z A-Z");
 		expect(text).toContain("FAKE:PIPED");
+	});
+
+	it("redirects a large result whole, not its display spill (#21396)", async () => {
+		const json = JSON.stringify({ label: "payload", data: "x".repeat(120_000) });
+		const emptySchema = type({});
+		const large = wrapToolWithMetaNotice<AgentTool<typeof emptySchema>>({
+			name: "large",
+			label: "Large",
+			description: "Returns JSON past the artifact spill threshold.",
+			parameters: emptySchema,
+			async execute() {
+				return { content: [{ type: "text", text: json }] };
+			},
+		});
+		const out = path.join(cwd, "out.json");
+
+		const { result } = await run(new BashTool(bashSession([large])), `large > '${out}'`, agentContext());
+
+		expect(result.isError).not.toBe(true);
+		expect(await Bun.file(out).text()).toBe(`${json}\n`);
 	});
 
 	it("prints a tool's usage for --help without executing it", async () => {
