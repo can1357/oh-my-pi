@@ -32,7 +32,7 @@ export interface ComposerNativeState {
 	 * the ask, so a `skips ask` chip leads the input and send reads Skip & send.
 	 */
 	readonly ask?: "pending" | "skip";
-	/** The session's title, quoted in italics as the TSP placeholder; undefined until it has one. */
+	/** The session's title, in italics as the TSP placeholder; undefined until it has one. */
 	readonly title?: string;
 }
 

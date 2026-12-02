@@ -104,38 +104,12 @@ it("delivers ordered v1 and chunked v2 frames through a slow sink before close c
 	expect(errors).toEqual([]);
 });
 
-it("fails promptly and removes spilled output when the reader disconnects", async () => {
-	await using dir = await TempDir.create("@rpc-output-disconnect-");
-	spyOn(TempDir, "createSync").mockReturnValue(dir);
-	const sink = new Writable({ highWaterMark: 1, write() {} });
-	const failure = Promise.withResolvers<Error>();
-	const writer = new RpcOutputWriter(sink, failure.resolve);
-	writer.write(["first\n", "pending\n"]);
-	const closed = writer.close();
-	sink.destroy(new Error("reader disconnected"));
-	await expect(closed).rejects.toThrow("reader disconnected");
-	expect((await failure.promise).message).toBe("reader disconnected");
-	expect(await Bun.file(dir.join("output")).exists()).toBe(false);
-});
-
-it("reports disk exhaustion and removes the partial spool instead of silently dropping accepted output", async () => {
-	await using dir = await TempDir.create("@rpc-output-enospc-");
-	spyOn(TempDir, "createSync").mockReturnValue(dir);
-	spyOn(fs, "writeSync").mockImplementation(() => {
-		throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
-	});
-	const sink = new Writable({ highWaterMark: 1, write() {} });
-	const failures: Error[] = [];
-	const writer = new RpcOutputWriter(sink, error => failures.push(error));
-	writer.write(["first\n", "pending\n"]);
-	await expect(writer.close()).rejects.toThrow("disk full");
-	expect(failures.map(error => error.message)).toEqual(["disk full"]);
-	expect(await Bun.file(dir.join("output")).exists()).toBe(false);
-	sink.destroy();
-});
-
-it("reports a truncated spool during delivery instead of completing a partial protocol stream", async () => {
-	await using dir = await TempDir.create("@rpc-output-truncated-");
+it.each([
+	["reader disconnect", "reader disconnected"],
+	["spool exhaustion", "disk full"],
+	["truncated spool", "RPC output spool ended before delivery completed"],
+] as const)("reports %s without leaving spilled output", async (scenario, message) => {
+	await using dir = await TempDir.create("@rpc-output-failure-");
 	spyOn(TempDir, "createSync").mockReturnValue(dir);
 	let release: (() => void) | undefined;
 	const sink = new Writable({
@@ -144,14 +118,25 @@ it("reports a truncated spool during delivery instead of completing a partial pr
 			release = callback;
 		},
 	});
-	const failures: Error[] = [];
-	const writer = new RpcOutputWriter(sink, error => failures.push(error));
-	writer.write(["first\n", "pending\n"]);
-	const closed = writer.close();
-	fs.truncateSync(dir.join("output"), 0);
-	release?.();
-	await expect(closed).rejects.toThrow("spool ended before delivery completed");
-	expect(failures.map(error => error.message)).toEqual(["RPC output spool ended before delivery completed"]);
-	expect(await Bun.file(dir.join("output")).exists()).toBe(false);
-	sink.destroy();
+	if (scenario === "spool exhaustion") {
+		spyOn(fs, "writeSync").mockImplementation(() => {
+			throw Object.assign(new Error(message), { code: "ENOSPC" });
+		});
+	}
+	const failures: string[] = [];
+	const writer = new RpcOutputWriter(sink, error => failures.push(error.message));
+	try {
+		writer.write(["first\n", "pending\n"]);
+		const closed = writer.close();
+		if (scenario === "reader disconnect") sink.destroy(new Error(message));
+		if (scenario === "truncated spool") {
+			fs.truncateSync(dir.join("output"), 0);
+			release?.();
+		}
+		await expect(closed).rejects.toThrow(message);
+		expect(failures).toEqual([message]);
+		expect(await Bun.file(dir.join("output")).exists()).toBe(false);
+	} finally {
+		sink.destroy();
+	}
 });

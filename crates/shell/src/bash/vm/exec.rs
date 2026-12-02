@@ -1627,12 +1627,14 @@ fn read_script_line(
 		}
 	}
 	let input = Probe::Input {
-		fd:         0,
-		delim:      Some(b'\n'),
-		lines:      1,
-		nchars:     None,
-		part:       0,
-		timeout_ns: None,
+		fd:          0,
+		delim:       Some(b'\n'),
+		lines:       1,
+		nchars:      None,
+		part:        0,
+		timeout_ns:  None,
+		squeeze_nul: false,
+		span_parts:  false,
 	};
 	let answer = match probe::cached(&sc, &input).cloned() {
 		Some(answer) => answer,
@@ -1644,8 +1646,19 @@ fn read_script_line(
 			},
 		},
 	};
-	let ProbeResult::Input { data, eof, .. } = answer else {
-		return None;
+	let (data, eof) = match answer {
+		ProbeResult::Input { data, eof, .. } => (data, eof),
+		// A script line past `EngineConfig::input_limit`: reported, and the
+		// script ends there with status 1.
+		ProbeResult::Bytes(Err(msg)) => {
+			k.diag(cx, vp, 0, Diag::Usage { msg: msg.to_string().into() });
+			vp.status = 1;
+			if let FrameKind::Script { stdin, .. } = &mut top_frame(vp).kind {
+				*stdin = false;
+			}
+			return None;
+		},
+		_ => return None,
 	};
 	let mut text = data;
 	if zhist && !text.is_empty() {
@@ -2405,7 +2418,7 @@ pub fn start_sub(
 			// Its externals stay in the shell's process group.
 			super::jobctl::set_leader(k, child.vpid, None);
 			let vpid = child.vpid;
-			k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid });
+			k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file: false });
 			k.spawned.push(Box::new(child));
 			sc.sub = Some(PendingSub::Fork { vpid, capture });
 			Flow::Block(WaitKey::Proc(vpid))
@@ -2480,7 +2493,7 @@ pub fn start_zsh_sub(
 	// `ESUB_NOMONITOR`).
 	super::jobctl::set_leader(k, child.vpid, None);
 	let vpid = child.vpid;
-	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid });
+	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file: false });
 	k.spawned.push(Box::new(child));
 	sc.sub = Some(PendingSub::Fork { vpid, capture });
 	Flow::Block(WaitKey::Proc(vpid))
@@ -2526,7 +2539,7 @@ pub fn start_zsh_procsub(
 	// Not a job: its externals stay in the shell's group, without the
 	// terminal (zsh `ESUB_ASYNC`).
 	super::jobctl::set_leader(k, vpid, None);
-	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid });
+	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file: false });
 	k.spawned.push(Box::new(child));
 	vp.fds.set(fd, Some(mine));
 	vp.procsubs.push((vp.frames.len() as u32, fd));
@@ -2676,7 +2689,7 @@ pub fn start_procsub(
 	// Not a job: its externals stay in the shell's group, without the
 	// terminal.
 	super::jobctl::set_leader(k, vpid, None);
-	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid });
+	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file: false });
 	k.spawned.push(Box::new(child));
 	vp.fds.set(fd, Some(mine));
 	vp.procsubs.push((vp.frames.len() as u32, fd));
@@ -4174,7 +4187,10 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 					vp.status = 0;
 					return Flow::Jump(info.end);
 				}
-				k.emit_op(cx, vp, op.node, EventData::Subshell { child: vpid });
+				k.emit_op(cx, vp, op.node, EventData::Subshell {
+					child:       vpid,
+					script_file: false,
+				});
 			},
 			SpawnKind::Coproc { name } => {
 				let name = unit.names[name as usize].clone();

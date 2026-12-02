@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { buildModel } from "../src/build";
 import { calculateUsageCost, getEffectiveTokenCost, getTimeBasedPricingPeriod } from "../src/models";
 import type { Api, Model, ModelSpec, Provider, TokenCost } from "../src/types";
+import { spec } from "./helpers/ucatalog2";
 
 const INTRO = { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 };
 const LIST = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 };
@@ -9,20 +10,14 @@ const UNPRICED = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 // Midnight US Pacific (PST) on 2026-12-01, when Cloud Billing's day starts.
 const SWITCH = Date.parse("2026-12-01T08:00:00Z");
 
-function argon(provider: Provider, api: Api, cost: TokenCost, id = "gemini-4-argon"): ModelSpec<Api> {
-	return {
-		id,
-		name: "Gemini 4 Argon",
-		api,
-		provider,
-		baseUrl: "https://example.invalid",
-		reasoning: true,
-		input: ["text", "image"],
-		cost,
-		contextWindow: 1_048_576,
-		maxTokens: 65_536,
-	};
-}
+const argon = (provider: Provider, api: Api, cost: TokenCost, id = "gemini-4-argon") =>
+	spec(api, provider, id, { reasoning: true, input: ["text", "image"], cost }) as ModelSpec<Api>;
+const rates = ({ input, output, cacheRead, cacheWrite }: TokenCost): TokenCost => ({
+	input,
+	output,
+	cacheRead,
+	cacheWrite,
+});
 
 function buildAt(timestamp: number, spec: ModelSpec<Api>): Model<Api> {
 	const clock = spyOn(Date, "now").mockReturnValue(timestamp);
@@ -33,10 +28,7 @@ function buildAt(timestamp: number, spec: ModelSpec<Api>): Model<Api> {
 	}
 }
 
-function costAt(timestamp: number, spec: ModelSpec<Api>): TokenCost {
-	const { input, output, cacheRead, cacheWrite } = buildAt(timestamp, spec).cost;
-	return { input, output, cacheRead, cacheWrite };
-}
+const costAt = (timestamp: number, spec: ModelSpec<Api>) => rates(buildAt(timestamp, spec).cost);
 
 /** Rates billed for a request at `timestamp`: one million tokens in each priced bucket. */
 function billedAt(model: Model<Api>, timestamp: number): TokenCost {
@@ -48,8 +40,7 @@ function billedAt(model: Model<Api>, timestamp: number): TokenCost {
 		totalTokens: 3_000_000,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
-	const { input, output, cacheRead, cacheWrite } = calculateUsageCost(model.cost, usage, timestamp);
-	return { input, output, cacheRead, cacheWrite };
+	return rates(calculateUsageCost(model.cost, usage, timestamp));
 }
 
 describe("Gemini 4 Argon list-price schedule", () => {
@@ -73,8 +64,7 @@ describe("Gemini 4 Argon list-price schedule", () => {
 		const early = buildAt(SWITCH - 1, argon("google", "google-generative-ai", INTRO));
 		expect(billedAt(early, SWITCH - 1)).toEqual(INTRO);
 		expect(billedAt(early, SWITCH)).toEqual(LIST);
-		const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(early.cost, SWITCH);
-		expect({ input, output, cacheRead, cacheWrite }).toEqual(LIST);
+		expect(rates(getEffectiveTokenCost(early.cost, SWITCH))).toEqual(LIST);
 		// A row built after the switch, from an upstream already at list, still bills earlier requests at the intro price.
 		const late = buildAt(SWITCH, argon("google", "google-generative-ai", LIST));
 		expect(billedAt(late, SWITCH - 1)).toEqual(INTRO);

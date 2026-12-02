@@ -7,8 +7,8 @@
  * {@link StatusPrediction}).
  *
  * Each row is one JSON payload keyed by project (the resolved cwd) and kind;
- * it is also written under the empty project, so a folder that never ran omp
- * still paints with the user's theme and composer.
+ * unless it is project-scoped, it is also written under the empty project, so
+ * a folder that never ran omp still paints with the user's theme and composer.
  *
  * ```text
  * entries (project TEXT, kind TEXT, value TEXT JSON, PRIMARY KEY (project, kind))
@@ -226,13 +226,16 @@ export class StartupCache {
 		this.#put("terminal", cwd, JSON.stringify({ dark: appearance === "dark" }));
 	}
 
-	/** The status bar the next prepaint draws; a failed write only costs that speculation. */
-	writeStatus(cwd: string, status: StatusPrediction): void {
-		this.#put("status", cwd, JSON.stringify(status));
+	/**
+	 * The status bar the next prepaint draws; a failed write only costs that speculation. `local` keeps it out of
+	 * the any-project row, for a prediction that only holds in `cwd`.
+	 */
+	writeStatus(cwd: string, status: StatusPrediction, options?: { readonly local?: boolean }): void {
+		this.#put("status", cwd, JSON.stringify(status), options);
 	}
 
-	#put(kind: EntryKind, cwd: string, json: string): void {
-		const projects = [path.resolve(cwd), ANY_PROJECT];
+	#put(kind: EntryKind, cwd: string, json: string, options?: { readonly local?: boolean }): void {
+		const projects = options?.local ? [path.resolve(cwd)] : [path.resolve(cwd), ANY_PROJECT];
 		if (projects.every(project => this.#known.get(knownKey(kind, project)) === json)) return;
 		try {
 			this.#db.transaction(() => {

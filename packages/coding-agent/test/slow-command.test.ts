@@ -122,36 +122,22 @@ describe("/slow", () => {
 		expect(await slow(session, "sideways")).toContain("Usage: /slow");
 	});
 
-	it("reports the active model's slow mode without touching a persisted setting it does not own", () => {
-		const anthropic = createSession(
-			"anthropic",
-			"anthropic-messages",
-			Settings.isolated({ "providers.anthropic.slowMode": "auto" }),
-		);
-		expect(anthropic.isSlowModeSupported()).toBe(true);
-		expect(anthropic.isSlowModeEnabled()).toBe(true);
-		expect(anthropic.getSlowModeScope()).toBe("global");
-
-		// Same persisted config, but the active model has no slow mode: reported off, setting kept.
-		const mistral = createSession(
-			"mistral",
-			"openai-completions",
-			Settings.isolated({ "providers.anthropic.slowMode": "auto" }),
-		);
-		expect(mistral.isSlowModeSupported()).toBe(false);
-		expect(mistral.isSlowModeEnabled()).toBe(false);
-		expect(mistral.getSlowModeScope()).toBeUndefined();
-		expect(mistral.setSlowMode(false)).toBe(false);
-		expect(cfgProvidersAnthropicSlowMode.get(mistral.settings)).toBe("auto");
-
-		// OpenAI's slow mode is this session's flex tier, independent of the Anthropic setting.
-		const openai = createSession(
-			"openai",
-			"openai-responses",
-			Settings.isolated({ "providers.anthropic.slowMode": "auto" }),
-		);
-		expect(openai.isSlowModeSupported()).toBe(true);
-		expect(openai.isSlowModeEnabled()).toBe(false);
-		expect(openai.getSlowModeScope()).toBe("session");
-	});
+	it.each([
+		["anthropic", "anthropic-messages", true, true, "global"],
+		["mistral", "openai-completions", false, false, undefined],
+		["openai", "openai-responses", true, false, "session"],
+	] as const)(
+		"reports slow mode for %s independently of other providers' settings",
+		(provider, api, supported, enabled, scope) => {
+			const settings = Settings.isolated({ "providers.anthropic.slowMode": "auto" });
+			const session = createSession(provider, api, settings);
+			expect(session.isSlowModeSupported()).toBe(supported);
+			expect(session.isSlowModeEnabled()).toBe(enabled);
+			expect(session.getSlowModeScope()).toBe(scope);
+			if (!supported) {
+				expect(session.setSlowMode(false)).toBe(false);
+				expect(cfgProvidersAnthropicSlowMode.get(settings)).toBe("auto");
+			}
+		},
+	);
 });

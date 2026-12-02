@@ -15,6 +15,7 @@ import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { subsequenceMatch } from "../../tokens";
 import {
+	bestMatchTier,
 	MATCH_TIER,
 	type MatchTier,
 	type MentionItem,
@@ -27,7 +28,10 @@ const DIR_CACHE_TTL_MS = 2_000;
 const DIR_CACHE_MAX = 100;
 const FUZZY_TIMEOUT_MS = 1_500;
 const PARTIAL_DELAY_MS = 120;
+/** Matches a search lists, best first; typing narrows the rest. */
 const MAX_FILE_ITEMS = 25;
+/** Entries a directory listing holds: the whole directory for the list to scroll through, bounded for huge ones. */
+const MAX_DIR_ITEMS = 1_000;
 
 export interface FilesMentionHost {
 	readonly getBasePath: () => string;
@@ -291,7 +295,7 @@ export class FilesMentionSource implements MentionSource {
 					lineSuffix: q.fileLineSuffix,
 				}),
 			);
-			if (items.length >= MAX_FILE_ITEMS) break;
+			if (items.length >= MAX_DIR_ITEMS) break;
 		}
 		return items;
 	}
@@ -345,7 +349,7 @@ export class FilesMentionSource implements MentionSource {
 				if (seen.has(item.pickerItem.id)) continue;
 				seen.add(item.pickerItem.id);
 				items.push(item);
-				if (items.length >= MAX_FILE_ITEMS) break;
+				if (items.length >= MAX_DIR_ITEMS) break;
 			}
 		} else if (trimmed === "") {
 			// Kick off root dir warm so the next frame has full entries.
@@ -377,7 +381,7 @@ export class FilesMentionSource implements MentionSource {
 		}
 
 		items.sort((a, b) => a.tier - b.tier);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+		const bestTier = bestMatchTier(items);
 		const needsAsync = trimmed.length > 0 || cachedDir === undefined || Date.now() - cachedDir.at >= DIR_CACHE_TTL_MS;
 
 		return {
@@ -401,11 +405,13 @@ export class FilesMentionSource implements MentionSource {
 		const recentSet = new Set(this.#host.recentFiles?.() ?? []);
 		const trimmed = q.query.trim();
 
-		// Bare query or outside cwd: instant directory listing (no recursive fuzzy walk).
-		if (!trimmed || this.#isOutsideCwd(trimmed)) {
-			const target = this.#resolveDirListingTarget(trimmed);
-			const entries = await this.#readDirCached(target.searchDir);
-			if (signal.aborted) return null;
+		// A bare query, a path outside cwd or an existing directory's path (`src/`) lists that directory
+		// whole, without a recursive fuzzy walk; a `components/` naming no directory here searches.
+		const target = this.#resolveDirListingTarget(trimmed);
+		const listing = !trimmed || this.#isOutsideCwd(trimmed);
+		const entries = listing || target.searchPrefix === "" ? await this.#readDirCached(target.searchDir) : [];
+		if (signal.aborted) return null;
+		if (listing || entries.length > 0) {
 			const dirItems = this.#itemsFromDirEntries(
 				entries,
 				target.displayDir,
@@ -421,12 +427,9 @@ export class FilesMentionSource implements MentionSource {
 				if (seen.has(item.pickerItem.id)) continue;
 				seen.add(item.pickerItem.id);
 				merged.push(item);
-				if (merged.length >= MAX_FILE_ITEMS) break;
+				if (merged.length >= MAX_DIR_ITEMS) break;
 			}
-			const bestTier = merged.reduce<MatchTier>(
-				(best, item) => (item.tier < best ? item.tier : best),
-				MATCH_TIER.None,
-			);
+			const bestTier = bestMatchTier(merged);
 			return {
 				category: "files",
 				items: merged,
@@ -474,7 +477,6 @@ export class FilesMentionSource implements MentionSource {
 			Bun.sleep(PARTIAL_DELAY_MS).then(() => false),
 		]);
 		if (!settledFast && !signal.aborted) {
-			const target = this.#resolveDirListingTarget(trimmed);
 			const entries = await this.#readDirCached(target.searchDir);
 			if (!signal.aborted && entries.length > 0) {
 				const interim = this.#itemsFromDirEntries(
@@ -489,7 +491,7 @@ export class FilesMentionSource implements MentionSource {
 					onPartial({
 						category: "files",
 						items: interim,
-						bestTier: interim.reduce<MatchTier>((b, i) => (i.tier < b ? i.tier : b), MATCH_TIER.None),
+						bestTier: bestMatchTier(interim),
 						total: interim.length,
 						loading: true,
 						available: true,
@@ -534,7 +536,6 @@ export class FilesMentionSource implements MentionSource {
 
 		// Fallback to immediate directory listing if fuzzy returned nothing (e.g. dotfile or exact dir).
 		if (items.length === 0) {
-			const target = this.#resolveDirListingTarget(trimmed);
 			const entries = await this.#readDirCached(target.searchDir);
 			if (signal.aborted) return null;
 			items.push(...this.#itemsFromDirEntries(entries, target.displayDir, target.searchPrefix, q, dirty, recentSet));
@@ -548,7 +549,7 @@ export class FilesMentionSource implements MentionSource {
 			return aBoost - bBoost;
 		});
 
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+		const bestTier = bestMatchTier(items);
 		return {
 			category: "files",
 			items,

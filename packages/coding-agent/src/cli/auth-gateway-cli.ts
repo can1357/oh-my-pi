@@ -57,7 +57,8 @@ import {
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
 import { GATEWAY_MODEL_KINDS, runAuthGatewayStdio } from "./auth-gateway-stdio";
-import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
+import { untilShutdownSignal } from "./shutdown-signal";
+import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
 
 export type AuthGatewayAction = "serve" | "stdio" | "token" | "status" | "check";
 
@@ -141,6 +142,34 @@ async function fetchBrokerSnapshot(client: AuthBrokerClient): Promise<SnapshotRe
 	const result = await client.fetchSnapshot();
 	if (result.status !== 200) throw new Error("Auth broker returned no initial snapshot");
 	return result.snapshot;
+}
+
+/**
+ * A broker-backed {@link AuthStorage} (same pattern as discoverAuthStorage() in sdk.ts; the gateway never touches
+ * local SQLite) with the effective settings it was configured from. Refresh and usage flow through the store's broker
+ * hooks (`RemoteAuthCredentialStore.refreshOAuthCredential` / `.fetchUsageReports`), which AuthStorage discovers on its
+ * own. Credentials are not loaded yet: the caller reloads them.
+ */
+async function openBrokerAuthStorage(
+	brokerConfig: AuthBrokerClientConfig,
+): Promise<{ storage: AuthStorage; settings: Settings }> {
+	const accountPool = await loadAuthBrokerAccountPool();
+	const settings = await resolveEffectiveSettings();
+	applyUnpausedProviders(settings);
+	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
+	const client = createBrokerClient(brokerConfig);
+	const initialSnapshot = await fetchBrokerSnapshot(client);
+	const store = new RemoteAuthCredentialStore({
+		client,
+		initialSnapshot,
+		accountPool,
+	});
+	const storage = new AuthStorage(store, {
+		sourceLabel: `broker ${brokerConfig.url}`,
+		accountPolicies,
+		defaultReservePct,
+	});
+	return { storage, settings };
 }
 
 /**
@@ -377,28 +406,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		}
 	}
 
-	// Build a broker-backed AuthStorage — same pattern as discoverAuthStorage()
-	// in sdk.ts. The gateway never touches local SQLite.
-	const accountPool = await loadAuthBrokerAccountPool();
-	const settings = await resolveEffectiveSettings();
-	applyUnpausedProviders(settings);
-	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
-	const client = createBrokerClient(brokerConfig);
-	const initialSnapshot = await fetchBrokerSnapshot(client);
-	const store = new RemoteAuthCredentialStore({
-		client,
-		initialSnapshot,
-		accountPool,
-	});
-	// Refresh + usage both flow through the store's broker hooks automatically —
-	// `RemoteAuthCredentialStore.refreshOAuthCredential` and `.fetchUsageReports`.
-	// AuthStorage discovers them when no explicit option overrides them, so the
-	// gateway only needs to construct the store and pass it in.
-	const storage = new AuthStorage(store, {
-		sourceLabel: `broker ${brokerConfig.url}`,
-		accountPolicies,
-		defaultReservePct,
-	});
+	const { storage, settings } = await openBrokerAuthStorage(brokerConfig);
 	await storage.credentials.reload();
 
 	// Build the model resolver + catalog from the ModelRegistry — the same
@@ -521,40 +529,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 			stopped.resolve();
 		}
 	};
-	const onSigint = (): void => {
-		void stop("SIGINT");
-	};
-	const onSigterm = (): void => {
-		void stop("SIGTERM");
-	};
-	process.once("SIGINT", onSigint);
-	process.once("SIGTERM", onSigterm);
-
-	try {
-		await stopped.promise;
-	} finally {
-		process.off("SIGINT", onSigint);
-		process.off("SIGTERM", onSigterm);
-	}
-}
-
-async function runToken(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
-	if (flags.regenerate) {
-		const next = generateToken();
-		await writeTokenFile(getTokenFilePath(), next);
-		if (flags.json) {
-			process.stdout.write(`${JSON.stringify({ token: next, path: getTokenFilePath() })}\n`);
-		} else {
-			process.stdout.write(`${next}\n`);
-		}
-		return;
-	}
-	const token = await ensureToken();
-	if (flags.json) {
-		process.stdout.write(`${JSON.stringify({ token, path: getTokenFilePath() })}\n`);
-	} else {
-		process.stdout.write(`${token}\n`);
-	}
+	await untilShutdownSignal(signal => void stop(signal), stopped.promise);
 }
 
 async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
@@ -646,7 +621,7 @@ export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promis
 			await runAuthGatewayStdio();
 			return;
 		case "token":
-			await runToken(cmd.flags);
+			await printTokenFile(getTokenFilePath(), ensureToken, cmd.flags);
 			return;
 		case "status":
 			await runStatus(cmd.flags);
@@ -858,22 +833,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		);
 	}
 
-	const accountPool = await loadAuthBrokerAccountPool();
-	const settings = await resolveEffectiveSettings();
-	applyUnpausedProviders(settings);
-	const { accountPolicies, defaultReservePct } = await loadEffectiveAuthAccountPolicyConfig({ settings });
-	const client = createBrokerClient(brokerConfig);
-	const initialSnapshot = await fetchBrokerSnapshot(client);
-	const store = new RemoteAuthCredentialStore({
-		client,
-		initialSnapshot,
-		accountPool,
-	});
-	const storage = new AuthStorage(store, {
-		sourceLabel: `broker ${brokerConfig.url}`,
-		accountPolicies,
-		defaultReservePct,
-	});
+	const { storage, settings } = await openBrokerAuthStorage(brokerConfig);
 	try {
 		await storage.credentials.reload();
 		const results = await storage.health.check({

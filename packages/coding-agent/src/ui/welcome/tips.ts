@@ -8,7 +8,7 @@
  *   keys, formatted through the symbol preset.
  * - `[label](url)`: a link.
  */
-import { formatKey, formatKeys, formatKeyTwice, type KeyStyle } from "../keys/format";
+import { formatKey, formatKeys, formatKeyTwice, type KeyStyle } from "@oh-my-pi/pi-tui/theme/keys";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import tipsText from "./tips.txt" with { type: "text" };
 
@@ -22,35 +22,23 @@ const LINES: readonly string[] = tipsText
 	.map(line => line.trim())
 	.filter(line => line.length > 0);
 
-/** The nag shown instead of a tip to one in ten sessions on the plain unicode preset. */
-export const NERD_FONT_NAG = "Please use nerdfont 😭.";
-
-/** Every tip with its markers resolved for the renderer: Tern pitches dropped under Tern, unmarked otherwise. */
-export function tipPool(tern: boolean): string[] {
-	return tern ? LINES.filter(line => !NO_TERN.test(line)) : LINES.map(line => line.replace(NO_TERN, ""));
-}
-
-/** A tip from `tips` for the uniform sample `roll` in [0, 1), `[NEW]` tips weighted up; "" when empty. */
-export function pickTip(tips: readonly string[], roll: number): string {
-	if (tips.length === 0) return "";
-	const weights = tips.map(tip => (NEW.test(tip) ? NEW_WEIGHT : 1));
-	let left = roll * weights.reduce((sum, weight) => sum + weight, 0);
-	for (let i = 0; i < tips.length; i++) {
-		left -= weights[i]!;
-		if (left < 0) return tips[i]!;
-	}
-	return tips[tips.length - 1]!;
-}
-
-/** The session's tip: the nerd-font nag (unicode preset, `nagRoll` < 0.1) or a weighted pick by `tipRoll`. */
+/** The session's tip: the nerd-font nag (unicode preset, `nagRoll` < 0.1) or a `tipRoll` pick, `[NEW]` tips weighted up. */
 export function welcomeTip(options: {
 	readonly nagRoll: number;
 	readonly tipRoll: number;
 	readonly preset: string;
 	readonly tern: boolean;
 }): string | undefined {
-	if (options.preset === "unicode" && options.nagRoll < 0.1) return NERD_FONT_NAG;
-	return pickTip(tipPool(options.tern), options.tipRoll) || undefined;
+	if (options.preset === "unicode" && options.nagRoll < 0.1) return "Please use nerdfont 😭.";
+	// Tern pitches are dropped under Tern and unmarked otherwise.
+	const tips = options.tern ? LINES.filter(line => !NO_TERN.test(line)) : LINES.map(line => line.replace(NO_TERN, ""));
+	const weights = tips.map(tip => (NEW.test(tip) ? NEW_WEIGHT : 1));
+	let left = options.tipRoll * weights.reduce((sum, weight) => sum + weight, 0);
+	for (let i = 0; i < tips.length; i++) {
+		left -= weights[i]!;
+		if (left < 0) return tips[i];
+	}
+	return tips.at(-1);
 }
 
 /** Whether `tip` ends in the `[NEW]` marker. */
@@ -64,19 +52,17 @@ export interface TipKeyStyle extends KeyStyle {
 	readonly action?: (action: string) => string | undefined;
 }
 
-const MODIFIERS = ["ctrl", "alt", "shift", "super"] as const;
+const MODIFIERS: readonly string[] = ["ctrl", "alt", "shift", "super"];
 
 const PLACEHOLDER = /\{(key|keys|tap|action):([^}]+)\}/g;
 
 function isKeyName(key: string): boolean {
 	const parts = key.split("+");
-	return parts.every(
-		(part, i) => part.length > 0 && (i === parts.length - 1 || (MODIFIERS as readonly string[]).includes(part)),
-	);
+	return parts.every((part, i) => part.length > 0 && (i === parts.length - 1 || MODIFIERS.includes(part)));
 }
 
 /** `tip` with its key placeholders formatted; malformed ones stay as written. */
-export function expandTipKeys(tip: string, style: TipKeyStyle): string {
+function expandTipKeys(tip: string, style: TipKeyStyle): string {
 	return tip.replace(PLACEHOLDER, (placeholder, kind: string, value: string) => {
 		if (kind === "action") return style.action?.(value) ?? placeholder;
 		const keys = value.split(",");

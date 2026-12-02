@@ -49,23 +49,14 @@ afterEach(async () => {
 });
 
 describe("runEvalWorkpool", () => {
-	it("validates operation arguments", async () => {
-		const session = makeSession();
-		await expect(runEvalWorkpool(null, { session })).rejects.toThrow("arguments must be an object");
-		await expect(runEvalWorkpool({}, { session })).rejects.toThrow("requires an op");
-		await expect(runEvalWorkpool({ op: "create", agent: 4 }, { session })).rejects.toThrow(
-			"agent must be a non-empty string",
-		);
-		await expect(runEvalWorkpool({ op: "status", name: "" }, { session })).rejects.toThrow(
-			"requires a non-empty name",
-		);
-	});
-
-	it("rejects unknown pool names", async () => {
-		const session = makeSession();
-		await expect(runEvalWorkpool({ op: "status", name: "missing" }, { session })).rejects.toThrow(
-			'unknown workpool "missing"',
-		);
+	it.each([
+		[null, "arguments must be an object"],
+		[{}, "requires an op"],
+		[{ op: "create", agent: 4 }, "agent must be a non-empty string"],
+		[{ op: "status", name: "" }, "requires a non-empty name"],
+		[{ op: "status", name: "missing" }, 'unknown workpool "missing"'],
+	])("rejects %j", async (args, error) => {
+		await expect(runEvalWorkpool(args, { session: makeSession() })).rejects.toThrow(error);
 	});
 
 	it("creates unique default names and validates push and peek arguments", async () => {
@@ -113,49 +104,40 @@ describe("workpool model validation", () => {
 		).resolves.toEqual({ name: "approved", agent: "scout", limit: 2 });
 	});
 
-	for (const { mode, model, reason } of [
+	it.each([
 		// The gate wins over the selector check, so an invalid selector still reports the disabled gate.
-		{ mode: "off", model: "@smol", reason: /task\.perCallModel: off/ },
-		{ mode: "on", model: "@smol", reason: /invalid `model` value/ },
-	]) {
-		it(`rejects ${JSON.stringify(model)} under ${mode} before registering a pool`, async () => {
-			vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
-			const session = makeSession({ "task.perCallModel": mode });
-			await expect(
-				runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model }, { session }),
-			).rejects.toThrow(reason);
-			expect(WorkPoolRegistry.global().get("Main", "invalid")).toBeUndefined();
-		});
-	}
-
-	it.each(["", "   "])("treats a blank model (%p) as omitted", async model => {
+		{ mode: "off", reason: /task\.perCallModel: off/ },
+		{ mode: "on", reason: /invalid `model` value/ },
+	])("rejects @smol under $mode before registering a pool", async ({ mode, reason }) => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
-		const requested = Promise.withResolvers<unknown>();
-		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
-			requested.resolve(request.perCallModel);
-			throw new Error("stop after dispatch");
-		});
-		// The gate stays off: no per-call route may reach the pool or its workers.
-		const session = makeSession({ "task.perCallModel": "off" });
-
-		await runEvalWorkpool({ op: "create", name: "blank", agent: "scout", model }, { session });
-		await runEvalWorkpool({ op: "push", name: "blank", items: ["one"] }, { session });
-
-		expect(await requested.promise).toBeUndefined();
+		const session = makeSession({ "task.perCallModel": mode });
+		await expect(
+			runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model: "@smol" }, { session }),
+		).rejects.toThrow(reason);
+		expect(WorkPoolRegistry.global().get("Main", "invalid")).toBeUndefined();
 	});
 
 	// Losing the selector between bridge and pool would silently run workers on the agent's own model.
-	it("hands the pool selector to workers", async () => {
+	it.each([
+		// The gate stays off: no per-call route may reach the pool or its workers.
+		{ name: "drops a blank model", settings: { "task.perCallModel": "off" }, model: "", expected: undefined },
+		{ name: "drops a whitespace model", settings: { "task.perCallModel": "off" }, model: "   ", expected: undefined },
+		{
+			name: "hands the pool selector to workers",
+			settings: { "task.perCallModel": "eval", modelRoles: { smol: "p/small" } },
+			model: "p/small",
+			expected: "p/small",
+		},
+	])("$name", async ({ settings, model, expected }) => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [SCOUT], projectAgentsDir: null });
 		const requested = Promise.withResolvers<unknown>();
 		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
 			requested.resolve(request.perCallModel);
 			throw new Error("stop after dispatch");
 		});
-		const session = makeSession({ "task.perCallModel": "eval", modelRoles: { smol: "p/small" } });
-		const model = "p/small";
+		const session = makeSession(settings);
 		await runEvalWorkpool({ op: "create", name: "picked", agent: "scout", model }, { session });
 		await runEvalWorkpool({ op: "push", name: "picked", items: ["one"] }, { session });
-		expect(await requested.promise).toEqual(model);
+		expect(await requested.promise).toEqual(expected);
 	});
 });

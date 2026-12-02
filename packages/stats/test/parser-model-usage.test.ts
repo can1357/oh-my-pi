@@ -36,46 +36,23 @@ function modelUsage(id: string, minute: number, fields: Record<string, unknown>)
 }
 
 async function writeSession(project: string, entries: Record<string, unknown>[]): Promise<string> {
-	const dir = path.join(getSessionsDir(), project);
-	await fs.mkdir(dir, { recursive: true });
-	const file = path.join(dir, "session.jsonl");
+	const file = path.join(getSessionsDir(), project, "session.jsonl");
 	await Bun.write(file, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
 	return file;
 }
 
 describe("model usage session entries", () => {
 	it("parses and aggregates non-transcript model calls", async () => {
-		const dir = path.join(getSessionsDir(), "--tmp--model-usage");
-		await fs.mkdir(dir, { recursive: true });
-		const file = path.join(dir, "session.jsonl");
-		await Bun.write(
-			file,
-			`${JSON.stringify({
-				type: "model_usage",
-				id: "classifier-1",
-				parentId: null,
-				timestamp: "2026-08-31T10:00:00.000Z",
+		const file = await writeSession("--tmp--model-usage", [
+			modelUsage("classifier-1", 0, {
 				purpose: "auto-thinking",
 				role: "smol",
-				api: "anthropic-messages",
-				provider: "anthropic",
-				model: "claude-haiku-4-5",
 				stopReason: "error",
 				errorMessage: "Internal Server Error",
-				usage: {
-					input: 11,
-					output: 2,
-					cacheRead: 3,
-					cacheWrite: 0,
-					totalTokens: 16,
-					cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 0, total: 6 },
-				},
-			})}\n`,
-		);
-
-		const result = await parseSessionFile(file);
+			}),
+		]);
 		await initDb();
-		expect(insertMessageStats(result.stats)).toBe(1);
+		expect(insertMessageStats((await parseSessionFile(file)).stats)).toBe(1);
 		expect(getRecentRequests(1)[0]).toMatchObject({
 			entryId: "classifier-1",
 			api: "anthropic-messages",
@@ -88,37 +65,21 @@ describe("model usage session entries", () => {
 	});
 
 	it("opens a model_usage request in the detail endpoint without a payload", async () => {
-		const dir = path.join(getSessionsDir(), "--tmp--model-usage-details");
-		await fs.mkdir(dir, { recursive: true });
-		const file = path.join(dir, "session.jsonl");
-		await Bun.write(
-			file,
-			`${JSON.stringify({
-				type: "model_usage",
-				id: "judge-1",
-				parentId: null,
-				timestamp: "2026-08-31T10:00:00.000Z",
+		const file = await writeSession("--tmp--model-usage-details", [
+			modelUsage("judge-1", 0, {
 				purpose: "auto-thinking",
 				role: "typesafe",
 				api: "typesafe",
 				provider: "typesafe",
 				model: "jev-latest",
-				stopReason: "stop",
-				usage: {
-					input: 927,
-					output: 47,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 974,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-			})}\n`,
-		);
+			}),
+		]);
 		await initDb();
 		insertMessageStats((await parseSessionFile(file)).stats);
 		const [row] = getRecentRequests(1);
+		const detail = () => handleApi(new Request(`http://stats.test/api/request/${row.id}`));
 
-		const response = await handleApi(new Request(`http://stats.test/api/request/${row.id}`));
+		const response = await detail();
 		expect(response.status).toBe(200);
 		expect(await response.json()).toMatchObject({
 			id: row.id,
@@ -128,7 +89,7 @@ describe("model usage session entries", () => {
 		});
 
 		await Bun.write(file, "");
-		expect((await handleApi(new Request(`http://stats.test/api/request/${row.id}`))).status).toBe(404);
+		expect((await detail()).status).toBe(404);
 	});
 
 	it("keeps the purpose and timings of model_usage entries and gives assistant turns no purpose", async () => {
@@ -195,10 +156,11 @@ describe("model usage session entries", () => {
 		closeDb();
 
 		await syncAllSessions({ workers: 1 });
-		const purposes = new Map(getRecentRequests(5).map(row => [row.entryId, row.purpose]));
-		expect(purposes.get("recent-1")).toBe("title");
 		// Last modified before sessions journaled model_usage: its cursor stays and the file is not read again.
-		expect(purposes.get("old-1")).toBeNull();
+		expect(Object.fromEntries(getRecentRequests(5).map(row => [row.entryId, row.purpose]))).toEqual({
+			"recent-1": "title",
+			"old-1": null,
+		});
 	});
 
 	it("returns the journaled reply or judgment answers as the output of a model_usage request", async () => {
@@ -223,8 +185,6 @@ describe("model usage session entries", () => {
 			const response = await handleApi(new Request(`http://stats.test/api/request/${row.id}`));
 			outputs.set(row.entryId, ((await response.json()) as { output: unknown }).output);
 		}
-
-		expect(outputs.get("title-1")).toBe("Fix Login Redirect");
-		expect(outputs.get("judge-1")).toEqual(answers);
+		expect(Object.fromEntries(outputs)).toEqual({ "title-1": "Fix Login Redirect", "judge-1": answers });
 	});
 });

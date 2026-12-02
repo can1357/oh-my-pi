@@ -9,7 +9,8 @@ import {
 	executeInVmContext,
 	setJsEvalWorkerFactoriesForTests,
 } from "../../src/eval/js/context-manager";
-import { executeJs, type JsResult } from "../../src/eval/js/executor";
+import type { EvalCellResult } from "../../src/eval/executor-base";
+import { executeJs } from "../../src/eval/js/executor";
 import type { ToolSession } from "../../src/tools";
 
 const cleanups: Array<() => void> = [];
@@ -18,6 +19,23 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0)) cleanup();
 	await disposeAllVmContexts();
 });
+
+/** Forces the Bun Worker fallback for `worker-thread` mode; returns a check that the fallback was taken. */
+function useMode(mode: "subprocess" | "worker-thread"): () => void {
+	if (mode === "subprocess") return () => {};
+	let processSpawns = 0;
+	cleanups.push(
+		setJsEvalWorkerFactoriesForTests({
+			spawnProcess: () => {
+				processSpawns++;
+				throw new Error("test: use the Bun Worker fallback");
+			},
+		}),
+	);
+	return () => expect(processSpawns).toBe(1);
+}
+
+const MODES = ["subprocess", "worker-thread"] as const;
 
 function toolSession(cwd: string, tool?: AgentTool): ToolSession {
 	return {
@@ -90,22 +108,10 @@ describe("a JavaScript cell aborted while its output is still queued", () => {
 	// rejection is missing from the cancelled cell's output.
 	const expected = ["text: started", "text: printed before the abort", "settled: cancelled by the test"];
 
-	it("keeps that output, before the run settles, in subprocess mode", async () => {
+	it.each(MODES)("keeps that output, before the run settles, in %s mode", async mode => {
+		const checkMode = useMode(mode);
 		expect(await abortAfterUnhandledPrint()).toEqual(expected);
-	});
-
-	it("keeps that output, before the run settles, in worker-thread mode", async () => {
-		let processSpawns = 0;
-		cleanups.push(
-			setJsEvalWorkerFactoriesForTests({
-				spawnProcess: () => {
-					processSpawns++;
-					throw new Error("test: use the Bun Worker fallback");
-				},
-			}),
-		);
-		expect(await abortAfterUnhandledPrint()).toEqual(expected);
-		expect(processSpawns).toBe(1);
+		checkMode();
 	});
 });
 
@@ -113,7 +119,7 @@ interface StoppedRun {
 	/** Whether the host operation saw its cancellation. */
 	aborted: boolean;
 	/** What the caller was told. */
-	result: JsResult;
+	result: EvalCellResult;
 }
 
 /**
@@ -164,7 +170,9 @@ async function runtimeDiesWithBridgeCallOutstanding(): Promise<StoppedRun> {
 }
 
 describe("a JavaScript cell whose runtime dies with a bridge call still running", () => {
-	const expectStopReported = ({ aborted, result }: StoppedRun): void => {
+	it.each(MODES)("reports the death rather than the withheld success, in %s mode", async mode => {
+		const checkMode = useMode(mode);
+		const { aborted, result } = await runtimeDiesWithBridgeCallOutstanding();
 		expect(aborted).toBe(true);
 		// The output the runtime sent before it died is still the cell's output.
 		expect(result.output).toContain("printed before the runtime stops");
@@ -172,23 +180,6 @@ describe("a JavaScript cell whose runtime dies with a bridge call still running"
 		expect(result.cancelled).toBe(false);
 		expect(result.exitCode).toBe(1);
 		expect(result.output).toContain("worker exited");
-	};
-
-	it("reports the death rather than the withheld success, in subprocess mode", async () => {
-		expectStopReported(await runtimeDiesWithBridgeCallOutstanding());
-	});
-
-	it("reports the death rather than the withheld success, in worker-thread mode", async () => {
-		let processSpawns = 0;
-		cleanups.push(
-			setJsEvalWorkerFactoriesForTests({
-				spawnProcess: () => {
-					processSpawns++;
-					throw new Error("test: use the Bun Worker fallback");
-				},
-			}),
-		);
-		expectStopReported(await runtimeDiesWithBridgeCallOutstanding());
-		expect(processSpawns).toBe(1);
+		checkMode();
 	});
 });

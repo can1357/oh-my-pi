@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getSettingsForTab } from "@oh-my-pi/pi-coding-agent/config/settings-defs";
@@ -57,92 +57,44 @@ describe("plan autosave settings UI", () => {
 describe("resolvePlanAutosaveDir", () => {
 	it("resolves absolute, tilde, and cwd-relative custom dirs", () => {
 		const cwd = makeCwd();
-		expect(resolvePlanAutosaveDir(Settings.isolated({ "plan.autosaveDir": path.join(cwd, "custom") }), cwd)).toBe(
-			path.join(cwd, "custom"),
-		);
-		expect(resolvePlanAutosaveDir(Settings.isolated({ "plan.autosaveDir": "~/my-plans" }), cwd)).toBe(
-			path.join(os.homedir(), "my-plans"),
-		);
-		expect(resolvePlanAutosaveDir(Settings.isolated({ "plan.autosaveDir": "docs/plans" }), cwd)).toBe(
-			path.join(cwd, "docs", "plans"),
-		);
-		expect(resolvePlanAutosaveDir(Settings.isolated({ "plan.autosaveDir": "   " }), cwd)).toBe(
-			path.join(cwd, ".omp", "plans"),
-		);
+		const absolute = path.join(cwd, "custom");
+		for (const [configured, expected] of [
+			[absolute, absolute],
+			["~/my-plans", path.join(os.homedir(), "my-plans")],
+			["docs/plans", path.join(cwd, "docs", "plans")],
+			["   ", path.join(cwd, ".omp", "plans")],
+		] as const) {
+			expect(resolvePlanAutosaveDir(Settings.isolated({ "plan.autosaveDir": configured }), cwd)).toBe(expected);
+		}
 	});
 });
 
 describe("autosaveApprovedPlan", () => {
-	it("writes nothing when autosave is disabled", async () => {
+	function saver(cwd: string, enabled = true) {
+		const settings = Settings.isolated({ "plan.autosave": enabled });
+		return (planContent: string) => autosaveApprovedPlan({ settings, cwd, title: "Auth storage", planContent });
+	}
+
+	it.each([false, true])("does not create a file when disabled or empty (enabled: %s)", async enabled => {
 		const cwd = makeCwd();
-		const settings = Settings.isolated();
-		const result = await autosaveApprovedPlan({
-			settings,
-			cwd,
-			title: "Auth",
-			planContent: "# Plan\n",
-		});
-		expect(result).toBeNull();
-		expect(await Bun.file(path.join(cwd, ".omp", "plans", "AUTH_PLAN.md")).exists()).toBe(false);
+		expect(await saver(cwd, enabled)(enabled ? "  \n" : "# Plan\n")).toBeNull();
+		expect(await Bun.file(path.join(cwd, ".omp", "plans", "AUTH_STORAGE_PLAN.md")).exists()).toBe(false);
 	});
 
-	it("saves the approved plan under the default dir", async () => {
+	it.each([false, true])("uses unique filenames without overwriting (concurrent: %s)", async concurrent => {
 		const cwd = makeCwd();
-		const settings = Settings.isolated({ "plan.autosave": true });
-		const result = await autosaveApprovedPlan({
-			settings,
-			cwd,
-			title: "Auth storage",
-			planContent: "# Plan\n\nShip it.\n",
-		});
-		expect(result).toBe(path.join(cwd, ".omp", "plans", "AUTH_STORAGE_PLAN.md"));
-		expect(await Bun.file(result!).text()).toBe("# Plan\n\nShip it.\n");
-	});
-
-	it("suffices colliding filenames instead of overwriting", async () => {
-		const cwd = makeCwd();
-		const settings = Settings.isolated({ "plan.autosave": true });
-		const first = await autosaveApprovedPlan({ settings, cwd, title: "Auth", planContent: "# v1\n" });
-		const second = await autosaveApprovedPlan({ settings, cwd, title: "Auth", planContent: "# v2\n" });
-		expect(first).toBe(path.join(cwd, ".omp", "plans", "AUTH_PLAN.md"));
-		expect(second).toBe(path.join(cwd, ".omp", "plans", "AUTH_PLAN-1.md"));
-		expect(await Bun.file(first!).text()).toBe("# v1\n");
-		expect(await Bun.file(second!).text()).toBe("# v2\n");
-	});
-	it("keeps both plans when same-titled approvals race", async () => {
-		const cwd = makeCwd();
-		const settings = Settings.isolated({ "plan.autosave": true });
-		const [first, second] = await Promise.all([
-			autosaveApprovedPlan({ settings, cwd, title: "Auth", planContent: "# v1\n" }),
-			autosaveApprovedPlan({ settings, cwd, title: "Auth", planContent: "# v2\n" }),
-		]);
-		expect(new Set([first, second]).size).toBe(2);
-		expect(new Set([await Bun.file(first!).text(), await Bun.file(second!).text()])).toEqual(
-			new Set(["# v1\n", "# v2\n"]),
-		);
-	});
-
-	it("skips empty plans", async () => {
-		const cwd = makeCwd();
-		const settings = Settings.isolated({ "plan.autosave": true });
-		const result = await autosaveApprovedPlan({ settings, cwd, title: "Auth", planContent: "  \n" });
-		expect(result).toBeNull();
+		const save = saver(cwd);
+		const first = save("# v1\n");
+		if (!concurrent) await first;
+		const files = await Promise.all([first, save("# v2\n")]);
+		const base = path.join(cwd, ".omp", "plans", "AUTH_STORAGE_PLAN");
+		expect(new Set(files)).toEqual(new Set([`${base}.md`, `${base}-1.md`]));
+		expect(await Promise.all(files.map(file => Bun.file(file!).text()))).toEqual(["# v1\n", "# v2\n"]);
 	});
 });
 
 describe("plan-yolo approval autosave", () => {
-	const target = buildModel({
-		id: "test-plan-target",
-		name: "Test Plan Target",
-		api: "anthropic-messages",
-		provider: "anthropic",
-		baseUrl: "https://example.invalid",
-		reasoning: true,
-		input: ["text", "image"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 8_192,
-	});
+	const target = getBundledModel("anthropic", "claude-sonnet-4-5");
 
 	function setupPlanYolo(cwd: string, artifactsDir: string, settings: Settings) {
 		const notices: Array<{ level: "info" | "warning" | "error"; message: string; source?: string }> = [];
@@ -150,18 +102,11 @@ describe("plan-yolo approval autosave", () => {
 		let capturedHandler: ((title: string) => Promise<unknown>) | undefined;
 		let planModeState: PlanModeState | undefined;
 		const localOptions = { getArtifactsDir: () => artifactsDir, getSessionId: () => "test-session" };
-		const host: PrewalkCoordinatorHost = {
+		// Members the plan-yolo path does not exercise fall back to no-ops.
+		const members: Partial<PrewalkCoordinatorHost> = {
 			agent: { steer: () => {} } as unknown as PrewalkCoordinatorHost["agent"],
 			sessionManager: { getCwd: () => cwd } as unknown as SessionManager,
 			settings,
-			model: () => undefined,
-			configuredThinkingLevel: () => undefined,
-			restoreThinkingLevel: () => {},
-			resolveDefaultPrewalk: () => undefined,
-			resolveAutoPrewalkTarget: () => undefined,
-			resolveAutoPrewalkPlanner: () => "unused",
-			prepareAutoPrewalkPlanner: async () => "unused",
-			classifyAutoPrewalk: async () => undefined,
 			emitNotice: (level, message, source) => {
 				notices.push({ level, message, source });
 			},
@@ -169,14 +114,11 @@ describe("plan-yolo approval autosave", () => {
 				modelTemporaryCalls.push(args);
 				return true;
 			},
-			setThinkingLevel: () => {},
 			setActiveToolsByName: async () => {},
-			restoreNonMCPToolPresentation: async () => {},
 			getAllToolNames: () => [],
 			getActiveToolNames: () => [],
 			getEnabledToolNames: () => [],
 			getMountedToolCommandNames: () => [],
-			hasBuiltInTool: () => false,
 			getPlanModeState: () => planModeState,
 			setPlanModeState: state => {
 				planModeState = state;
@@ -188,57 +130,38 @@ describe("plan-yolo approval autosave", () => {
 			waitForSessionMessagePersistence: async () => {},
 			localProtocolOptions: () => localOptions,
 		};
+		const host = new Proxy(members, {
+			get: (target, key) => (key in target ? target[key as keyof PrewalkCoordinatorHost] : () => undefined),
+		}) as PrewalkCoordinatorHost;
 		return { host, notices, modelTemporaryCalls, localOptions, getHandler: () => capturedHandler };
 	}
 
-	it("autosaves the approved plan and preserves the plan-yolo transition", async () => {
+	it.each([false, true])("implements the approved plan even if autosave is blocked: %s", async blocked => {
 		const cwd = makeCwd();
-		const artifactsDir = path.join(cwd, "artifacts");
-		const settings = Settings.isolated({ "plan.autosave": true });
-		const t = setupPlanYolo(cwd, artifactsDir, settings);
-		const coordinator = new PrewalkCoordinator(t.host, { planYolo: { target } satisfies PlanYolo });
-		await coordinator.armPlanYoloIfNeeded();
-		const planPath = resolveLocalUrlToPath("local://auth-plan.md", t.localOptions);
-		await Bun.write(planPath, "# Plan\n\nYolo.\n");
-		const handler = t.getHandler();
-		if (!handler) throw new Error("expected a plan proposal handler");
-		const result = (await handler("auth")) as {
-			content: Array<{ type: string; text: string }>;
-			details: { planFilePath: string; title: string; planExists: boolean };
-		};
-		expect(result.details).toMatchObject({ planFilePath: "local://auth-plan.md", title: "auth", planExists: true });
-		expect(result.content[0]?.text).toBe(`Plan approved. Implementing now with ${target.id}.`);
-		expect(result.content[0]?.text).not.toContain(cwd);
-		expect(await Bun.file(path.join(cwd, ".omp", "plans", "AUTH_PLAN.md")).text()).toBe("# Plan\n\nYolo.\n");
-		expect(t.notices).toContainEqual({
-			level: "info",
-			message: expect.stringContaining("Plan autosaved to"),
-			source: "plan-yolo",
-		});
-		expect(t.modelTemporaryCalls.length).toBe(1);
-	});
-
-	it("warns the operator but still implements when autosave fails", async () => {
-		const cwd = makeCwd();
-		const artifactsDir = path.join(cwd, "artifacts");
 		const blocker = path.join(cwd, "blocker");
-		await Bun.write(blocker, "x");
-		const settings = Settings.isolated({ "plan.autosave": true, "plan.autosaveDir": path.join(blocker, "sub") });
-		const t = setupPlanYolo(cwd, artifactsDir, settings);
-		const coordinator = new PrewalkCoordinator(t.host, { planYolo: { target } satisfies PlanYolo });
+		if (blocked) await Bun.write(blocker, "not a directory");
+		const settings = Settings.isolated({
+			"plan.autosave": true,
+			...(blocked ? { "plan.autosaveDir": path.join(blocker, "sub") } : {}),
+		});
+		const t = setupPlanYolo(cwd, path.join(cwd, "artifacts"), settings);
+		const coordinator = new PrewalkCoordinator(t.host, { planYolo: { target } });
 		await coordinator.armPlanYoloIfNeeded();
-		const planPath = resolveLocalUrlToPath("local://auth-plan.md", t.localOptions);
-		await Bun.write(planPath, "# Plan\n\nYolo.\n");
+		const plan = "# Plan\n\nYolo.\n";
+		await Bun.write(resolveLocalUrlToPath("local://auth-plan.md", t.localOptions), plan);
 		const handler = t.getHandler();
 		if (!handler) throw new Error("expected a plan proposal handler");
-		const result = (await handler("auth")) as { content: Array<{ type: string; text: string }> };
-		expect(result.content[0]?.text).toBe(`Plan approved. Implementing now with ${target.id}.`);
-		expect(t.modelTemporaryCalls.length).toBe(1);
+		expect(await handler("auth")).toMatchObject({
+			details: { planFilePath: "local://auth-plan.md", title: "auth", planExists: true },
+			content: [{ type: "text", text: `Plan approved. Implementing now with ${target.id}.` }],
+		});
+		expect(t.modelTemporaryCalls).toHaveLength(1);
 		expect(t.notices).toContainEqual({
-			level: "warning",
-			message: expect.stringContaining("Plan autosave failed"),
+			level: blocked ? "warning" : "info",
+			message: expect.stringContaining(blocked ? "Plan autosave failed" : "Plan autosaved to"),
 			source: "plan-yolo",
 		});
+		if (!blocked) expect(await Bun.file(path.join(cwd, ".omp", "plans", "AUTH_PLAN.md")).text()).toBe(plan);
 	});
 
 	it("leaves an extension-shadowed write out of the plan-yolo tool set (#14030)", async () => {
