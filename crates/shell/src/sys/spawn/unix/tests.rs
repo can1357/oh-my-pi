@@ -130,49 +130,6 @@ fn live_group(pgid: i32) -> Vec<proc::ProcInfo> {
 	m
 }
 
-/// The identity (pid and start) of each of `procs`, sorted.
-fn ids(procs: &[proc::ProcInfo]) -> Vec<(i32, u64)> {
-	let mut ids: Vec<_> = procs.iter().map(|p| (p.pid, p.start)).collect();
-	ids.sort_unstable();
-	ids
-}
-
-/// The record of the one escalation `s` started, once both its KILL step
-/// and the sweep after it ran.
-fn escalated(s: &NativeSpawner) -> super::Escalation {
-	let mut done = None;
-	until("the escalation's KILL step and sweep", || {
-		let all = s.escalations();
-		assert!(all.len() <= 1, "one external, one escalation: {all:?}");
-		done = all
-			.into_iter()
-			.find(|e| e.fired.as_ref().is_some_and(|f| f.swept.is_some()));
-		done.is_some()
-	});
-	done.expect("the escalation ran")
-}
-
-/// What escalation `e` of an external that still ran when it was dropped
-/// recorded at its KILL step: it was due exactly `grace` after the drop (the
-/// schedule, whatever the host's speed) and ran no earlier, with the
-/// processes alive then (`alive`, what TERM left) and KILL sent to the
-/// scope. Returns how long after the drop it ran, for the log.
-fn assert_killed_after(
-	e: &super::Escalation,
-	grace: Duration,
-	alive: &[proc::ProcInfo],
-) -> Duration {
-	assert!(e.running, "the external ran when dropped: {e:?}");
-	let fired = e.fired.as_ref().expect("the KILL step ran");
-	let due = fired.due.duration_since(e.abandoned);
-	assert_eq!(fired.due, e.abandoned + grace, "KILL was due {due:?} after the drop, not {grace:?}");
-	assert!(fired.at >= fired.due, "the KILL step ran before it was due: {e:?}");
-	let found = fired.alive.as_deref().expect("the scope was read");
-	assert_eq!(ids(found), ids(alive), "alive when KILL was due: {found:?}");
-	assert!(fired.killed, "KILL went to the scope: {e:?}");
-	fired.at.duration_since(e.abandoned)
-}
-
 /// An engine-side file without an OS handle: a byte source, a capture, or a
 /// sink whose reader is gone.
 #[derive(Clone, Default)]
@@ -649,7 +606,9 @@ fn inherit_abandon_escalation_spares_the_hosts_group() {
 	drop(p);
 	// TERM is ignored: the child still ran when KILL was due, and KILL went
 	// to its pid.
-	assert_killed_after(&escalated(&s), grace, std::slice::from_ref(&child));
+	let e = s.settled_escalation(LONG);
+	assert!(e.running, "the external ran when dropped: {e:?}");
+	e.assert_fired(grace, None, Some(std::slice::from_ref(&child)), Some(true), None);
 	until("child killed", || gone(pid));
 	assert!(bystander.try_wait().unwrap().is_none(), "nothing was sent to the host's process group");
 	bystander.kill().unwrap();
@@ -730,7 +689,9 @@ fn abandon_escalates(grace: Duration) {
 	});
 	drop(p);
 	// Both still ran when KILL was due; KILL went to the group.
-	let after = assert_killed_after(&escalated(&s), grace, &members);
+	let e = s.settled_escalation(LONG);
+	assert!(e.running, "the external ran when dropped: {e:?}");
+	let after = e.assert_fired(grace, None, Some(&members), Some(true), None);
 	until("group killed", || live_group(group).is_empty());
 	eprintln!("TERM→KILL escalation: grace {grace:?}, KILL step {after:?} after the drop");
 }
@@ -750,7 +711,10 @@ fn dropped_detached_external_runs_on_and_is_no_leftover() {
 	assert!(s.leftovers().unwrap().is_empty(), "a detached external is no leak");
 	drop(p);
 	assert!(s.escalations().is_empty(), "released, not abandoned: no escalation started");
-	assert!(live(pid), "released, not killed");
+	// Observe the detached process past the 100 ms grace so a delayed kill
+	// outside the journal cannot pass silently.
+	thread::sleep(Duration::from_millis(400));
+	assert!(live(pid), "released, not killed past the grace");
 	// SAFETY: plain syscall; the pid is unreaped while the sleep runs.
 	assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
 	until("reaped after its exit", || proc::info(pid).is_none());
@@ -792,7 +756,7 @@ fn abandoned_external_is_killed_after_the_default_grace() {
 }
 
 #[test]
-fn abandon_sends_term_to_the_whole_group_at_once() {
+fn abandon_ends_the_whole_group_before_kill_is_due() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(60));
 	let a = sh("/bin/sleep 30 & /bin/sleep 30 & wait");
@@ -860,10 +824,9 @@ fn cancel_kills_a_stopped_grandchild_in_a_session_of_its_own() {
 	});
 	// It ignores TERM and HUP and sits outside the session: only the sweep's
 	// KILL, due a grace after the drop, reached it.
-	let e = escalated(&s);
+	let e = s.settled_escalation(LONG);
+	e.assert_fired(grace, None, None, None, None);
 	let fired = e.fired.as_ref().expect("the KILL step ran");
-	assert_eq!(fired.due, e.abandoned + grace, "KILL was not due a grace after the drop: {e:?}");
-	assert!(fired.at >= fired.due, "the KILL step ran before it was due: {e:?}");
 	assert!(fired.swept.is_some_and(|n| n >= 1), "the sweep killed nothing: {e:?}");
 }
 
@@ -1620,4 +1583,33 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 	let a = sh("exit 7");
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	assert_eq!(wait(&mut p), ExitStatus::Exited(7));
+}
+
+/// When `Scope::signal(Signal::Kill)` fails (here a dead process group,
+/// `ESRCH`) while `Lifecycle::take_kill` returns `true`, the escalation
+/// record must record `killed == false`: the journal reports whether the
+/// scope KILL actually succeeded, not merely that it was attempted.
+#[test]
+fn escalate_records_killed_false_when_scope_signal_fails() {
+	let env = EnvView::default();
+	let s = spawner(Sessions::Share, Duration::from_secs(2));
+	// Spawn and reap a child in its own group so its pgid is gone (`ESRCH`).
+	let a = sh("exit 0");
+	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
+	let dead_pgid = p.pid() as i32;
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	drop(p);
+	let scope = Scope::Group(dead_pgid);
+	assert!(scope.signal(Signal::Kill).is_err(), "precondition: scope KILL fails");
+
+	let tracker = super::Tracker::new(0);
+	let now = Instant::now();
+	tracker.lock().schedule_kill(now);
+	let journal = super::Journal::open(&s.shared.state, scope, true, now);
+	super::escalate(&tracker, scope, now, &[], &journal);
+
+	let all = s.escalations();
+	assert_eq!(all.len(), 1, "{all:?}");
+	let fired = all[0].fired.as_ref().expect("the KILL step ran");
+	assert!(!fired.killed, "scope KILL failed with ESRCH, so killed must be false: {all:?}");
 }

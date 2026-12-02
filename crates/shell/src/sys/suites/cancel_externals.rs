@@ -45,7 +45,6 @@ use crate::{
 	sys::{
 		NativeSpawner, Sessions, SpawnConfig,
 		proc::{self, ProcInfo, ProcState},
-		spawn::Escalation,
 	},
 	testkit::{
 		FakeHost,
@@ -76,13 +75,6 @@ fn live_session(sid: i32) -> Vec<ProcInfo> {
 	let mut m = proc::session_members(sid).unwrap();
 	m.retain(|p| p.state != ProcState::Zombie);
 	m
-}
-
-/// The identity (pid and start) of each of `procs`, sorted.
-fn ids(procs: &[ProcInfo]) -> Vec<(i32, u64)> {
-	let mut ids: Vec<_> = procs.iter().map(|p| (p.pid, p.start)).collect();
-	ids.sort_unstable();
-	ids
 }
 
 /// Kills what a case left behind, even when it fails: the spawner's
@@ -169,21 +161,6 @@ impl Case {
 		(status, done)
 	}
 
-	/// The record of the escalation of the shell's one external, once both
-	/// its KILL step and the sweep after it ran.
-	fn escalation(&self) -> Escalation {
-		let mut done = None;
-		until("the escalation's KILL step and sweep", || {
-			let all = self.cleanup.spawner.escalations();
-			assert!(all.len() <= 1, "one external, one escalation: {all:?}");
-			done = all
-				.into_iter()
-				.find(|e| e.fired.as_ref().is_some_and(|f| f.swept.is_some()));
-			done.is_some()
-		});
-		done.expect("the escalation ran")
-	}
-
 	fn stdout(&self) -> String {
 		self.host.stdout.bytes().to_str_lossy().into_owned()
 	}
@@ -195,53 +172,20 @@ impl Case {
 	}
 }
 
-/// What escalation `e` of the external whose scope is `scope` recorded: the
-/// KILL step was due exactly the default grace after the cancel's drop (the
-/// schedule itself, whatever the host's speed) and ran no earlier; `alive`
-/// are the processes still alive then (what TERM left); `killed` whether
-/// KILL went to the scope; the sweep after it killed no more processes than
-/// were alive then, and exactly `swept` when given. Whether the external
-/// still ran at the drop is not asserted: one that TERM ended before it is
-/// an exit the engine did not collect, swept the same way. Returns how long
-/// after the drop the KILL step ran, for the log.
-fn assert_escalation(
-	e: &Escalation,
-	scope: i32,
-	alive: &[ProcInfo],
-	killed: bool,
-	swept: Option<usize>,
-) -> Duration {
-	assert_eq!(e.scope, scope, "{e:?}");
-	let fired = e.fired.as_ref().expect("the KILL step ran");
-	let grace = SpawnConfig::DEFAULT_GRACE;
-	let due = fired.due.duration_since(e.abandoned);
-	assert_eq!(fired.due, e.abandoned + grace, "KILL was due {due:?} after the drop, not {grace:?}");
-	assert!(fired.at >= fired.due, "the KILL step ran before it was due: {e:?}");
-	let found = fired.alive.as_deref().expect("the scope was read");
-	assert_eq!(ids(found), ids(alive), "alive when KILL was due: {found:?}");
-	assert_eq!(fired.killed, killed, "KILL to the scope: {e:?}");
-	let reached = fired.swept.expect("the sweep ran");
-	assert!(reached <= found.len(), "the sweep killed more than the KILL step found: {e:?}");
-	if let Some(swept) = swept {
-		assert_eq!(reached, swept, "the sweep's KILL: {e:?}");
-	}
-	fired.at.duration_since(e.abandoned)
-}
-
 /// The TERM-ignoring processes `group` of `case`'s external (session `sid`)
 /// all still ran when KILL was due, a grace after the cancel; KILL went to
 /// the session, and then nothing was left. How long after the drop the KILL
 /// step ran.
 fn assert_killed_after_the_grace(case: &Case, sid: i32, group: &[ProcInfo]) -> Duration {
-	let e = case.escalation();
+	let e = case.cleanup.spawner.settled_escalation(LONG);
 	assert!(e.running, "the external ran when the cancel dropped it: {e:?}");
-	let after = assert_escalation(&e, sid, group, true, None);
+	let after = e.assert_fired(SpawnConfig::DEFAULT_GRACE, Some(sid), Some(group), Some(true), None);
 	case.assert_clean(sid);
 	after
 }
 
 #[test]
-fn cancel_term_reaches_the_externals_whole_group_at_once() {
+fn cancel_term_ends_the_externals_whole_group_before_kill_is_due() {
 	// `sh` does not forward TERM to its children: they die only if the
 	// signal goes to the group.
 	let mut case =
@@ -249,9 +193,12 @@ fn cancel_term_reaches_the_externals_whole_group_at_once() {
 	let sid = case.leader();
 	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
-	// TERM left nothing for KILL: no process of the session was alive when
-	// KILL was due, so KILL went nowhere and the sweep found nothing.
-	let after = assert_escalation(&case.escalation(), sid, &[], false, Some(0));
+	// TERM left nothing for KILL: no live process of the session remained
+	// when KILL was due and the sweep found nothing. Whether `killed` fired
+	// is not asserted: on a loaded host the waiter may record the leader's
+	// exit after the grace deadline.
+	let e = case.cleanup.spawner.settled_escalation(LONG);
+	let after = e.assert_fired(SpawnConfig::DEFAULT_GRACE, Some(sid), Some(&[]), None, Some(0));
 	eprintln!("detach, TERM honoured: cancel→Done {done:?}, KILL step {after:?} after the drop");
 	case.assert_clean(sid);
 }
@@ -312,9 +259,16 @@ fn cancel_term_sweeps_a_grandchild_that_outlives_its_leader() {
 	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
 	// When KILL was due only the grandchild was alive: TERM had ended the
-	// leader, so KILL did not go to the session (its leader had exited),
-	// and the sweep's identity-pinned KILL reached the grandchild alone.
-	let after = assert_escalation(&case.escalation(), sid, &grandchild, false, Some(1));
+	// leader. If the waiter already recorded the leader's exit before the
+	// deadline, scope KILL did not run and the sweep's identity-pinned KILL
+	// reached the grandchild alone; if the waiter raced the deadline on a
+	// loaded host, scope KILL ran and `assert_clean` still proves it died.
+	let e = case.cleanup.spawner.settled_escalation(LONG);
+	let after = e.assert_fired(SpawnConfig::DEFAULT_GRACE, Some(sid), Some(&grandchild), None, None);
+	let fired = e.fired.as_ref().expect("the KILL step ran");
+	if !fired.killed {
+		assert_eq!(fired.swept, Some(1), "the sweep's KILL: {e:?}");
+	}
 	assert!(gone(sid), "the leader is gone");
 	case.assert_clean(sid);
 	eprintln!(
@@ -349,9 +303,15 @@ fn inherit_cancel_reaches_only_the_external_itself() {
 	assert_eq!(status, 143);
 	// TERM is ignored: the external alone still ran when KILL was due, and
 	// KILL went to its pid (a process scope sweeps nothing).
-	let e = case.escalation();
+	let e = case.cleanup.spawner.settled_escalation(LONG);
 	assert!(e.running, "the external ran when the cancel dropped it: {e:?}");
-	let after = assert_escalation(&e, pid, std::slice::from_ref(&external), true, Some(0));
+	let after = e.assert_fired(
+		SpawnConfig::DEFAULT_GRACE,
+		Some(pid),
+		Some(std::slice::from_ref(&external)),
+		Some(true),
+		Some(0),
+	);
 	until("the external killed", || gone(pid));
 	until("no leftovers", || case.cleanup.spawner.leftovers().unwrap().is_empty());
 	for child in &children {

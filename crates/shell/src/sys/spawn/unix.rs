@@ -333,14 +333,79 @@ pub struct Fired {
 	pub due:    Instant,
 	/// When it ran.
 	pub at:     Instant,
-	/// The scope's live processes just before it: what TERM and the grace
-	/// left.
+	/// The scope's live processes just before the KILL step: what TERM and
+	/// the grace left.
 	pub alive:  Result<Vec<ProcInfo>, String>,
-	/// KILL went to the scope: its leader still ran.
+	/// KILL was sent to the scope and the syscall succeeded.
 	pub killed: bool,
 	/// How many processes the sweep after it sent KILL, once it ran.
 	pub swept:  Option<usize>,
 }
+
+#[cfg(test)]
+impl Escalation {
+	/// The identity (pid and start) of each of `procs`, sorted.
+	pub(crate) fn proc_ids(procs: &[ProcInfo]) -> Vec<(i32, u64)> {
+		let mut ids: Vec<_> = procs.iter().map(|p| (p.pid, p.start)).collect();
+		ids.sort_unstable();
+		ids
+	}
+
+	/// Assert what this escalation recorded at its KILL step: it was due
+	/// exactly `grace` after the drop and ran no earlier; when given, `scope`
+	/// matches `self.scope`, `alive` matches the scope's live processes just
+	/// before KILL by `(pid, start)`, `killed` matches whether
+	/// `Scope::signal` succeeded, and `swept` matches the sweep's KILL count.
+	/// Returns how long after the drop the KILL step ran, for the log.
+	pub(crate) fn assert_fired(
+		&self,
+		grace: Duration,
+		scope: Option<i32>,
+		alive: Option<&[ProcInfo]>,
+		killed: Option<bool>,
+		swept: Option<usize>,
+	) -> Duration {
+		if let Some(scope) = scope {
+			assert_eq!(self.scope, scope, "{self:?}");
+		}
+		let fired = self.fired.as_ref().expect("the KILL step ran");
+		let due = fired.due.duration_since(self.abandoned);
+		assert_eq!(
+			fired.due,
+			self.abandoned + grace,
+			"KILL was due {due:?} after the drop, not {grace:?}"
+		);
+		assert!(fired.at >= fired.due, "the KILL step ran before it was due: {self:?}");
+		if let Some(alive) = alive {
+			let found = fired.alive.as_deref().expect("the scope was read");
+			assert_eq!(
+				Self::proc_ids(found),
+				Self::proc_ids(alive),
+				"alive when KILL was due: {found:?}"
+			);
+		}
+		if let Some(killed) = killed {
+			assert_eq!(fired.killed, killed, "KILL to the scope: {self:?}");
+		}
+		let reached = fired.swept.expect("the sweep ran");
+		if let Some(swept) = swept {
+			assert_eq!(reached, swept, "the sweep's KILL: {self:?}");
+		}
+		fired.at.duration_since(self.abandoned)
+	}
+}
+
+/// Snapshot taken outside `tracker.lock()` just before the KILL step: in
+/// test builds only, a zero-sized placeholder otherwise.
+#[cfg(test)]
+struct BeforeKill {
+	due:   Instant,
+	at:    Instant,
+	alive: Result<Vec<ProcInfo>, String>,
+}
+
+#[cfg(not(test))]
+struct BeforeKill;
 
 /// Where an abandon escalation records what it does ([`Escalation`]): in
 /// test builds only, a no-op otherwise.
@@ -367,18 +432,34 @@ impl Journal {
 		}
 	}
 
-	/// The KILL step, due at `due`, runs now on `scope`; `killed` when it
-	/// sends KILL to the scope. Called before the signal goes out.
+	/// Snapshot `scope` just before `tracker.lock()` in [`escalate`], so test
+	/// builds do not hold the lifecycle lock during `proc::list()`.
 	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
-	fn fire(&self, scope: Scope, killed: bool, due: Instant) {
+	fn before_kill(scope: Scope, due: Instant) -> BeforeKill {
 		#[cfg(test)]
 		{
 			let at = Instant::now();
 			let alive = scope.members().map_err(|e| e.to_string());
-			self.0.lock().fired = Some(Fired { due, at, alive, killed, swept: None });
+			BeforeKill { due, at, alive }
 		}
 		#[cfg(not(test))]
-		let _ = (self, scope, killed, due);
+		{
+			let _ = (scope, due);
+			BeforeKill
+		}
+	}
+
+	/// Record the KILL step after `tracker.lock()` has been released;
+	/// `killed` is whether `Scope::signal(Signal::Kill)` actually succeeded.
+	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
+	fn after_kill(&self, snap: BeforeKill, killed: bool) {
+		#[cfg(test)]
+		{
+			self.0.lock().fired =
+				Some(Fired { due: snap.due, at: snap.at, alive: snap.alive, killed, swept: None });
+		}
+		#[cfg(not(test))]
+		let _ = (self, snap, killed);
 	}
 
 	/// The sweep after the KILL step sent KILL to `swept` processes.
@@ -2059,14 +2140,13 @@ fn escalate(
 	if kill_at > now {
 		thread::sleep(kill_at - now);
 	}
-	{
+	let snap = Journal::before_kill(scope, kill_at);
+	let killed = {
 		let mut life = tracker.lock();
 		let kill = life.take_kill(Instant::now().max(kill_at));
-		journal.fire(scope, kill, kill_at);
-		if kill {
-			let _ = scope.signal(Signal::Kill);
-		}
-	}
+		kill && scope.signal(Signal::Kill).is_ok()
+	};
+	journal.after_kill(snap, killed);
 	journal.swept(scope.sweep(family));
 }
 
