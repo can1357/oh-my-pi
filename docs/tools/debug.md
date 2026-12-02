@@ -158,7 +158,7 @@ Side-channel artifacts outside the model tool result:
 - `protocols`: fires a test desktop notification (unless suppressed), then mounts `ProtocolProbeComponent` with a sample image
 - `open-artifacts`: open the current session artifact directory if it exists
 - `transcript`: delegates to `ctx.handleDebugTranscriptCommand()`
-- `clear-cache`: show confirmation, then remove artifact directories older than 30 days with `clearArtifactCache()`
+- `clear-cache`: The confirmation shows the count and size of saved tool outputs and the oldest session use. If confirmed, `clearArtifactCache()` removes only saved tool outputs from sessions unused for 30 days and keeps transcripts and other session files.
 
 ## Modes / Variants
 
@@ -324,7 +324,7 @@ GDB example for an OpenOCD remote target:
    - `session-logs.txt` holds the last `MAX_LOG_LINES` same-day records whose `sessionId` is the bundled session's or one of its bundled subagent transcripts', read from whole files, not tails
    - artifact inclusion recursively follows only the current session's artifact subtree; there is no separate ten-subagent cap
 - Interactive profiling windows in `packages/coding-agent/src/debug/index.ts`: both performance and work reports request `getWorkProfile(30)`.
-- Artifact cache pruning default: `30` days in `clearArtifactCache()` and the selector confirmation text.
+- Saved tool outputs are eligible for removal after 30 days of session inactivity by default. The confirmation uses the same cutoff, and the clear keeps transcripts and other session files.
 
 ## Errors
 
@@ -384,7 +384,7 @@ GDB example for an OpenOCD remote target:
 - `RawSseDebugBuffer.recordEvent()` increments `totalEvents` before bounded retention. A snapshot can therefore show fewer retained records than total observed events.
 - Raw SSE buffer listener failures are swallowed so viewer bugs do not break capture.
 - `createDebugLogSource()` starts with the current process's log and orders other PID-qualified/rotated logs by day newest-first; `loadOlderLogs()` reverses each requested slice before concatenation.
-- `clearArtifactCache()` only removes session artifact directories (`sessions/<project>/<session>/`), never project folders or `.jsonl` transcripts. Age is the newer of the directory's and its transcript's mtime, not per-file age.
+- `clearArtifactCache()` removes only saved tool outputs, their staging files, and their replacement backups. It checks the session folder and any nested folder with a matching transcript beside it. It keeps all other files, including transcripts, subagent transcripts, drafts, and `/btw` conversations. It removes only folders that the clear leaves empty. Session age uses the newer of the session folder and transcript modification times, not the age of individual outputs.
 - `addDirectoryToArchive()` reads artifact files as text with `Bun.file(...).text()`. Binary artifact contents are not preserved byte-for-byte in the report bundle.
 - The tool renderer truncates displayed output for the TUI preview, but the underlying text result still contains the full returned string.
 - The UI-only JavaScriptCore remote debugger is idempotent after startup and cannot be stopped because `bun:jsc` returns no handle. It binds only to `127.0.0.1`; a loopback readiness probe determines success because Bun may throw a spurious bind error on macOS even when the socket came up.

@@ -13,13 +13,15 @@ async function age(target: string, days: number): Promise<void> {
 	await fs.utimes(target, when, when);
 }
 
-/** `<root>/<project>/<session>.jsonl` plus its artifact dir holding one 5-byte file; every entry backdated by `days`. */
+/** `<root>/<project>/<session>.jsonl` plus one 5-byte spill in `local/`, all backdated by `days`. */
 async function session(root: string, project: string, name: string, days: number): Promise<string> {
 	const artifacts = path.join(root, project, name);
-	await fs.mkdir(artifacts, { recursive: true });
+	const local = path.join(artifacts, "local");
+	const spill = path.join(local, "1.log");
 	await Bun.write(`${artifacts}.jsonl`, "{}\n");
-	await Bun.write(path.join(artifacts, "bash-1.log"), "hello");
-	await age(path.join(artifacts, "bash-1.log"), days);
+	await Bun.write(spill, "hello");
+	await age(spill, days);
+	await age(local, days);
 	await age(`${artifacts}.jsonl`, days);
 	await age(artifacts, days);
 	return artifacts;
@@ -51,7 +53,7 @@ describe("artifact cache", () => {
 		await age(`${resumed}.jsonl`, 0);
 
 		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
-		expect(await exists(path.join(resumed, "bash-1.log"))).toBe(true);
+		expect(await exists(path.join(resumed, "local", "1.log"))).toBe(true);
 	});
 
 	it("reports artifact dirs, not transcripts, in the stats", async () => {
@@ -143,4 +145,44 @@ describe("artifact cache", () => {
 		expect(result).toEqual({ removed: 4 });
 	});
 
+	it("counts only spills and agrees with the clear", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const now = Math.floor(Date.now() / 1000) * 1000;
+		const fixtures: { name: string; days: number; spills: Record<string, string> }[] = [
+			{ name: "stale", days: 60, spills: { "local/1.log": "a", "local/2.log": "bb", "3.bash.log": "ccc" } },
+			{ name: "fresh", days: 1, spills: { "local/1.log": "dddd" } },
+			{ name: "older", days: 90, spills: {} },
+		];
+		const keptFiles = {
+			"draft.txt": "Unsent prompt",
+			"local/notes.log": "Session notes\n",
+		};
+		for (const { name, days, spills } of fixtures) {
+			const dir = path.join(project, name);
+			const transcript = `${dir}.jsonl`;
+			const when = new Date(now - days * DAY_MS);
+			await Bun.write(transcript, "{}\n");
+			for (const [file, content] of Object.entries({ ...keptFiles, ...spills })) {
+				const target = path.join(dir, file);
+				await Bun.write(target, content);
+				await fs.utimes(target, when, when);
+			}
+			await fs.utimes(path.join(dir, "local"), when, when);
+			await fs.utimes(transcript, when, when);
+			await fs.utimes(dir, when, when);
+		}
+
+		expect(await getArtifactCacheStats(root)).toEqual({
+			count: 4,
+			totalSize: 10,
+			oldestDate: new Date(now - 60 * DAY_MS),
+		});
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 3 });
+		for (const { name } of fixtures) {
+			for (const [file, content] of Object.entries(keptFiles)) {
+				expect(await Bun.file(path.join(project, name, file)).text(), `${name}/${file}`).toBe(content);
+			}
+		}
+	});
 });
