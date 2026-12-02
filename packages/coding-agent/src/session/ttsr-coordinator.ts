@@ -132,6 +132,19 @@ export class TtsrCoordinator {
 		this.#inspector = new TtsrToolInspector(
 			() => host.agent.state.tools,
 			() => host.sessionManager.getCwd(),
+			// Gates and interrupt rules still see the call, but only its serialized arguments: a
+			// file-globbed rule may now miss it, so say so where the user looks, not only in the log.
+			(toolName, hook, error) => {
+				const reason = error instanceof Error ? error.message : String(error);
+				host
+					.emitSessionEvent({
+						type: "notice",
+						level: "warning",
+						message: `TTSR: the ${toolName} tool's ${hook} hook failed (${reason}); its calls are matched and gated on their raw arguments, so file-scoped rules may not apply to them.`,
+						source: "ttsr",
+					})
+					.catch(() => {});
+			},
 		);
 	}
 
