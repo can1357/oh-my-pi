@@ -43,7 +43,7 @@ import { type MoveOverlayResult } from "../view-model/overlays/move-overlay";
 import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import { continuesConversation } from "../utils/conversation-position";
-import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
+import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { announceSessionMove } from "../../session/session-move-notice";
@@ -1040,14 +1040,14 @@ export class CommandController {
 		this.#showMarkdownPanel("Available Tools", tools);
 	}
 
-	handleContextCommand(): void {
+	async handleContextCommand(): Promise<void> {
 		const session = this.ctx.session;
 		if (!session.model) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
 		}
 		// Validate capacity before tokenizing the whole history into a snapshot.
-		const breakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true });
+		const breakdown = computeSessionContextBreakdown(session, await estimateSessionSnapcompactSavings(session));
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
 			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
 			return;

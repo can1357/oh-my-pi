@@ -987,7 +987,7 @@ export interface InteractiveModeContext {
 	handleChangelogCommand(args?: string): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleToolsCommand(): void;
-	handleContextCommand(): void;
+	handleContextCommand(): Promise<void>;
 	handleDumpCommand(): Promise<void>;
 	handleDumpAllCommand(): Promise<void>;
 	handleDumpAnonCommand(): Promise<void>;

@@ -113,7 +113,7 @@ it("refuses to render when the active model changed after the preflight", async 
 	});
 	const resolveShapeAndScan = snapcompact.resolveShapeAndScan;
 	vi.spyOn(snapcompact, "resolveShapeAndScan").mockImplementation((...args) => {
-		// Runs at the first await after the synchronous preflight: the yield before the render.
+		// Lands while the preflight's font scan is in flight, before the yield ahead of the render.
 		queueMicrotask(() => agent.setModel(getBundledModel("openai-codex", "gpt-6.1-sol")!));
 		return resolveShapeAndScan(...args);
 	});

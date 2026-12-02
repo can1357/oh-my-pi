@@ -97,9 +97,9 @@ describe("InteractiveMode command reports", () => {
 		expect(mode.shell.focused()).toBe(mode.composer.field);
 	});
 
-	it("closes an open native report sheet when the transcript is reset for another session", () => {
+	it("closes an open native report sheet when the transcript is reset for another session", async () => {
 		goNative();
-		h.mode.handleContextCommand();
+		await h.mode.handleContextCommand();
 		expect(h.mode.shell.overlays.open()).toBe(true);
 
 		h.mode.resetTranscript();
