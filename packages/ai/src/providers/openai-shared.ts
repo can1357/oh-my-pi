@@ -530,27 +530,23 @@ export function applyProviderReportedCost(model: Pick<Model, "provider">, usage:
 	usage.cost.total = reportedCost;
 }
 
+/** Cache-write tokens by TTL bucket, as OpenAI Responses-family usage reports them. */
+export interface ResponsesCacheWriteTtlDetails {
+	ttl_30m_tokens?: number | null;
+	ttl_12h_tokens?: number | null;
+}
+
 /**
- * Cache writes reported by OpenAI Responses-family usage: prefer the scalar
- * `input_tokens_details.cache_write_tokens`; when absent, sum the TTL
- * breakdown in `input_tokens_details.cache_write_tokens_details` (the documented
- * OpenAI shape) or top-level `cache_write_tokens_details` (Codex).
+ * Cache writes reported by OpenAI Responses-family usage: the scalar
+ * `input_tokens_details.cache_write_tokens` wins; otherwise the TTL buckets sum.
  */
 function responsesCacheWriteTokens(
 	cacheWriteTokens: number | null | undefined,
-	ttlDetails:
-		| {
-				ttl_30m_tokens?: number | null;
-				ttl_12h_tokens?: number | null;
-		  }
-		| null
-		| undefined,
+	ttlDetails: ResponsesCacheWriteTtlDetails | null | undefined,
 ): number | undefined {
 	if (typeof cacheWriteTokens === "number") return cacheWriteTokens;
-	if (!ttlDetails) return undefined;
-	const ttl30m = typeof ttlDetails.ttl_30m_tokens === "number" ? ttlDetails.ttl_30m_tokens : 0;
-	const ttl12h = typeof ttlDetails.ttl_12h_tokens === "number" ? ttlDetails.ttl_12h_tokens : 0;
-	return ttl30m + ttl12h > 0 ? ttl30m + ttl12h : undefined;
+	const total = (ttlDetails?.ttl_30m_tokens ?? 0) + (ttlDetails?.ttl_12h_tokens ?? 0);
+	return total > 0 ? total : undefined;
 }
 
 export interface OpenAIUsageAccountingInput {
@@ -4623,17 +4619,11 @@ export function populateResponsesUsageFromResponse(
 				input_tokens_details?: {
 					cached_tokens?: number | null;
 					cache_write_tokens?: number | null;
-					cache_write_tokens_details?: {
-						ttl_30m_tokens?: number | null;
-						ttl_12h_tokens?: number | null;
-					} | null;
+					cache_write_tokens_details?: ResponsesCacheWriteTtlDetails | null;
 					orchestration_input_tokens?: number | null;
 					orchestration_input_cached_tokens?: number | null;
 				} | null;
-				cache_write_tokens_details?: {
-					ttl_30m_tokens?: number | null;
-					ttl_12h_tokens?: number | null;
-				} | null;
+				cache_write_tokens_details?: ResponsesCacheWriteTtlDetails | null;
 				output_tokens_details?: {
 					reasoning_tokens?: number | null;
 					orchestration_output_tokens?: number | null;
