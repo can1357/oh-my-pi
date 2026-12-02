@@ -5,6 +5,13 @@
 ### Fixed
 
 - Fixed the native addon load error printing a `curl` command for a `.node` file that no release publishes, which returned 404; it now names the release page ([#10126](https://github.com/can1357/oh-my-pi/issues/10126), [#19951](https://github.com/can1357/oh-my-pi/pull/19951) by [@JamieJ5926](https://github.com/JamieJ5926))
+### Added
+
+- `ShellDeadline`, a shell run deadline the host can pause and resume, passed to `Shell.run` as `deadline`; paused time does not count against the run.
+
+### Changed
+
+- Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
 
 ## [19.4.1] - 2026-12-01
 

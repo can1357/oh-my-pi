@@ -48,6 +48,7 @@ export const PtySession = nativeBindings.PtySession ?? missingNativeClass("PtySe
 export const Reader = nativeBindings.Reader ?? missingNativeClass("Reader");
 export const RunTrace = nativeBindings.RunTrace ?? missingNativeClass("RunTrace");
 export const Shell = nativeBindings.Shell ?? missingNativeClass("Shell");
+export const ShellDeadline = nativeBindings.ShellDeadline ?? missingNativeClass("ShellDeadline");
 export const ShellVisualization = nativeBindings.ShellVisualization ?? missingNativeClass("ShellVisualization");
 export const TextPredictor = nativeBindings.TextPredictor ?? missingNativeClass("TextPredictor");
 export const TtyWriter = nativeBindings.TtyWriter ?? missingNativeClass("TtyWriter");

@@ -12,6 +12,7 @@
 // key is rejected without spending.
 auth "singularityapi-tech" {
 	name "SingularityAPI Reserved Lanes"
+	logo "singularityapi-dev"
 	env "SINGULARITYAPI_TECH_API_KEY"
 	login "api-key" {
 		auth-url "https://app.singularityapi.tech/compute/billing"
