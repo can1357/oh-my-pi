@@ -819,7 +819,9 @@ describe("ACP agent", () => {
 	});
 
 	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
-		const { harness, session, writePlan } = await openPlanSession();
+		const { harness, session, writePlan } = await openPlanSession({
+			elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
+		});
 		const planPath = await writePlan("words-counter-plan.md");
 		const before = harness.updates.length;
 		const result = (await session.planProposalHandler!("words-counter")) as PlanResult;
@@ -838,9 +840,54 @@ describe("ACP agent", () => {
 		expect(configValue(updatesOf(harness, "config_option_update", undefined, before)[0]!, "mode")).toBe("default");
 	});
 
+	it("plan-proposal without elicitation form does not exit plan mode", async () => {
+		const elicitations: CreateElicitationRequest[] = [];
+		// Explicit empty capabilities: the client advertises no elicitation.form, but the
+		// handler records any elicitation/create request the agent makes anyway.
+		const { session, writePlan } = await openPlanSession({
+			clientCapabilities: {},
+			elicitationHandler: async request => {
+				elicitations.push(request);
+				return { action: "cancel" };
+			},
+		});
+		await writePlan("words-counter-plan.md");
+		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
+
+		expect(session.planModeState?.enabled).toBe(true);
+		expect(elicitations).toHaveLength(0);
+		// The refusal reaches the agent only as this tool result: it must stop the agent from
+		// calling `propose` again on this client, and must not send it back into a refinement loop.
+		expect(text).toMatch(/Do not call propose again/);
+		expect(text).not.toMatch(/Plan refinement requested/);
+	});
+
+	it("plan-proposal refusal on a client without form gives a way forward through the Default mode switch", async () => {
+		const { session, writePlan } = await openPlanSession({ clientCapabilities: {} });
+		await writePlan("words-counter-plan.md");
+		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
+
+		// The refusal is the agent's only instruction on this client. The client can still present
+		// its mode selector (session/set_mode), so the refusal names that path instead of a retry.
+		expect(text).toMatch(/switch the session to Default mode/);
+	});
+
+	it("plan-proposal refusal keeps plan mode off after a Default switch during the plan read", async () => {
+		const { harness, sessionId, session, writePlan } = await openPlanSession({ clientCapabilities: {} });
+		await writePlan("words-counter-plan.md");
+		const pending = session.planProposalHandler!("words-counter");
+		// The handler awaits the plan read before it refuses; the switch lands in that window.
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		const text = ((await pending) as PlanResult).content[0]?.text ?? "";
+
+		expect(session.planModeState?.enabled).toBeFalsy();
+		expect(text).not.toMatch(/Plan mode stays on/);
+	});
+
 	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession({}, () =>
-			cfgPlanAutosave.set(Settings.instance, true),
+		const { harness, session, writePlan } = await openPlanSession(
+			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
+			() => cfgPlanAutosave.set(Settings.instance, true),
 		);
 		await writePlan("words-counter-plan.md");
 		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
@@ -853,12 +900,17 @@ describe("ACP agent", () => {
 	});
 
 	it("plan-proposal handler approves and notes autosave failure without the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession({}, async harness => {
-			const blocker = path.join(harness.cwdA, "blocker");
-			await Bun.write(blocker, "x");
-			cfgPlanAutosave.set(Settings.instance, true);
-			cfgPlanAutosaveDir.set(Settings.instance, path.join(blocker, "sub"));
-		});
+		const { harness, session, writePlan } = await openPlanSession(
+			{
+				elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
+			},
+			async harness => {
+				const blocker = path.join(harness.cwdA, "blocker");
+				await Bun.write(blocker, "x");
+				cfgPlanAutosave.set(Settings.instance, true);
+				cfgPlanAutosaveDir.set(Settings.instance, path.join(blocker, "sub"));
+			},
+		);
 		await writePlan("words-counter-plan.md");
 		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
 
