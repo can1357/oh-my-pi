@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -19,19 +19,9 @@ const ENV_KEYS = [
 ] as const;
 const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
 
-function stubFetch(version: string): { restore: () => void; calls: () => number } {
-	const original = globalThis.fetch;
-	let calls = 0;
-	globalThis.fetch = (async () => {
-		calls++;
-		return Response.json({ version });
-	}) as unknown as typeof fetch;
-	return {
-		restore: () => {
-			globalThis.fetch = original;
-		},
-		calls: () => calls,
-	};
+function stubFetch(version: string) {
+	return spyOn(globalThis, "fetch").mockImplementation((async () =>
+		Response.json({ version })) as unknown as typeof fetch);
 }
 
 describe("Codex client version cache", () => {
@@ -68,9 +58,6 @@ describe("Codex client version cache", () => {
 			else process.env[key] = value;
 		}
 		setAgentDir(originalAgentDir);
-		const agentDirEnv = originalEnv.PI_CODING_AGENT_DIR;
-		if (agentDirEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = agentDirEnv;
 		__resetCodexClientVersionCacheForTests();
 		await fs.rm(tempRoot, { recursive: true, force: true });
 		await fs.rm(path.join(os.homedir(), configDir), { recursive: true, force: true });
@@ -82,9 +69,9 @@ describe("Codex client version cache", () => {
 		const fetch = stubFetch("1.0.0");
 		try {
 			expect(getCodexClientVersion()).toBe("99.0.0");
-			expect(fetch.calls()).toBe(0);
+			expect(fetch).not.toHaveBeenCalled();
 		} finally {
-			fetch.restore();
+			fetch.mockRestore();
 		}
 	});
 
@@ -100,7 +87,7 @@ describe("Codex client version cache", () => {
 			__resetCodexClientVersionCacheForTests();
 			expect(getCodexClientVersion()).toBe("98.1.2");
 		} finally {
-			fetch.restore();
+			fetch.mockRestore();
 		}
 	});
 });

@@ -1,12 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { describe, expect, it } from "bun:test";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
-import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -14,77 +9,42 @@ import {
 	markSessionMoved,
 	SESSION_TRANSFER_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
 describe("resuming a session that moved away", () => {
-	let root: string;
-	let cwd: string;
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const dirs = useTempAgentDir("omp-session-moved-resume-");
 
-	beforeEach(async () => {
-		root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-session-moved-resume-"));
-		cwd = path.join(root, "project");
-		fs.mkdirSync(cwd, { recursive: true });
-		setAgentDir(path.join(root, "agent"));
-	});
-
-	afterEach(async () => {
-		closeSessionIndex();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
-		await fsp.rm(root, { recursive: true, force: true });
-	});
-
-	async function movedSession(): Promise<{ file: string; id: string }> {
-		const session = SessionManager.create(cwd);
-		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const file = session.getSessionFile();
-		const id = session.getSessionId();
-		if (!file) throw new Error("session has no file");
-		await session.close();
-		await markSessionMoved(file, "cloud");
-		return { file, id };
+	async function resume(file: string): Promise<SessionManager> {
+		const manager = await createSessionManager(parseArgs(["--resume", file]), dirs.cwd, Settings.isolated({}));
+		if (!manager) throw new Error("no session manager");
+		await manager.close();
+		return manager;
 	}
 
-	it("forks the stale copy with a visible notice instead of continuing it", async () => {
-		const { file, id } = await movedSession();
+	it("forks the stale copy with a visible notice, and resuming the fork does not fork again", async () => {
+		const session = SessionManager.create(dirs.cwd);
+		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		session.appendMessage(makeAssistantMessage());
+		await session.close();
+		const file = session.getSessionFile()!;
+		await markSessionMoved(file, "cloud");
 		const staleBefore = await Bun.file(file).text();
 
-		const manager = await createSessionManager(parseArgs(["--resume", file]), cwd, Settings.isolated({}));
-		if (!manager) throw new Error("no session manager");
-		const forkFile = manager.getSessionFile();
-		await manager.close();
-
-		expect(forkFile).toBeDefined();
+		const fork = await resume(file);
+		const forkFile = fork.getSessionFile()!;
 		expect(forkFile).not.toBe(file);
-		expect(manager.getHeader()?.parentSession).toBe(id);
-		const notice = manager.getEntries().at(-1);
-		expect(notice?.type).toBe("custom_message");
-		if (notice?.type !== "custom_message") throw new Error("expected a transfer notice");
-		expect(notice.customType).toBe(SESSION_TRANSFER_MESSAGE_TYPE);
-		expect(notice.display).toBe(true);
-		expect(notice.details).toEqual({ kind: "forked", source: file, to: "cloud" });
+		expect(fork.getHeader()?.parentSession).toBe(session.getSessionId());
+		expect(fork.getEntries().at(-1)).toMatchObject({
+			type: "custom_message",
+			customType: SESSION_TRANSFER_MESSAGE_TYPE,
+			display: true,
+			details: { kind: "forked", source: file, to: "cloud" },
+		});
 		// The stale copy is left exactly as it was.
 		expect(await Bun.file(file).text()).toBe(staleBefore);
 		expect(lastSessionTransfer(await loadEntriesFromFile(file))?.kind).toBe("departed");
-	});
 
-	it("resumes the fork itself without forking again", async () => {
-		const { file } = await movedSession();
-		const first = await createSessionManager(parseArgs(["--resume", file]), cwd, Settings.isolated({}));
-		const forkFile = first?.getSessionFile();
-		await first?.close();
-		if (!forkFile) throw new Error("no fork");
-
-		const again = await createSessionManager(parseArgs(["--resume", forkFile]), cwd, Settings.isolated({}));
-		expect(again?.getSessionFile()).toBe(forkFile);
-		await again?.close();
+		expect((await resume(forkFile)).getSessionFile()).toBe(forkFile);
 	});
 });

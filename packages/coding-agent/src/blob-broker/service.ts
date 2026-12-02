@@ -9,13 +9,14 @@
  */
 
 import * as path from "node:path";
-import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
 import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
 import { daemonClient } from "../daemon/client";
 import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
+import { lineReader } from "../utils/line-reader";
 import type * as LocalBroker from "./broker";
 import type { BlobBackend } from "./broker";
 import { isServeKind } from "./destinations";
@@ -167,24 +168,14 @@ class RenderTunnel {
 	constructor(tunnel: DaemonTunnel, producers: Map<string, { mimeType: string; fetcher: LazyBlobFetcher }>) {
 		this.#tunnel = tunnel;
 		this.#producers = producers;
-		let buffered = "";
-		const decoder = new TextDecoder();
 		tunnel.start(
-			chunk => {
-				buffered += decoder.decode(chunk, { stream: true });
-				let newline = buffered.indexOf("\n");
-				while (newline >= 0) {
-					const line = buffered.slice(0, newline).trim();
-					buffered = buffered.slice(newline + 1);
-					newline = buffered.indexOf("\n");
-					if (!line) continue;
-					try {
-						void this.#render(JSON.parse(line) as BlobRenderRequest);
-					} catch {
-						logger.debug("blob render tunnel: malformed request");
-					}
+			lineReader(line => {
+				try {
+					void this.#render(JSON.parse(line) as BlobRenderRequest);
+				} catch {
+					logger.debug("blob render tunnel: malformed request");
 				}
-			},
+			}),
 			() => {
 				this.#closed = true;
 			},
@@ -703,16 +694,12 @@ export class ImageUrlService {
 		if (!backend) return context;
 
 		const byHash = new Map<string, ImageContent[]>();
-		for (const message of context.messages) {
-			if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-			if (!Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type !== "image" || block.url || block.providerFile || block.data.length === 0) continue;
-				const hash = blockContentHash(block);
-				const group = byHash.get(hash);
-				if (group) group.push(block);
-				else byHash.set(hash, [block]);
-			}
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url || block.providerFile || block.data.length === 0) continue;
+			const hash = blockContentHash(block);
+			const group = byHash.get(hash);
+			if (group) group.push(block);
+			else byHash.set(hash, [block]);
 		}
 		if (byHash.size === 0) return context;
 
@@ -761,7 +748,7 @@ export class ImageUrlService {
 				if (this.#providerFiles && this.#providerFilePosition === 0) return null;
 				const backend = await this.#ensureBackend();
 				if (!backend?.supportsLazy) return null;
-				const total = snapcompact.frames(text, { shape });
+				const total = await snapcompact.frames(text, { shape });
 				const count = maxFrames === undefined ? total : Math.min(total, maxFrames);
 				if (count <= 0) return null;
 				const textHash = Bun.hash(text).toString(16);
@@ -820,12 +807,8 @@ export class ImageUrlService {
 
 	#imageUrls(context: Context): string[] {
 		const urls: string[] = [];
-		for (const message of context.messages) {
-			if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-			if (!Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type === "image" && block.url) urls.push(block.url);
-			}
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url) urls.push(block.url);
 		}
 		return urls;
 	}

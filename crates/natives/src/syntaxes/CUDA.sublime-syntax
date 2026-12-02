@@ -1,0 +1,225 @@
+%YAML 1.2
+---
+# Stencil's own CUDA C++ grammar: preprocessor directives and the
+# compiler's macros (`__CUDA_ARCH__`), [[attributes]], execution and memory
+# space specifiers, kernel launches (`<<<grid, block>>>`), built-in
+# variables, scalar, vector and runtime API types and enumerators, template
+# arguments, calls, strings (raw ones too), characters and suffixed numeric
+# literals.
+name: CUDA
+file_extensions:
+  - cu
+  - cuh
+scope: source.cuda
+
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  # A `<` opening a template argument list: right after a name, with a `>`
+  # ahead on the line past only names, numbers, commas, `::`, `*` and nested
+  # lists (so `a < b;` and `a < b && c > d` stay comparisons).
+  template_open: '(?<=\w)\s*<(?![<=])(?=[\w\s,:*<>]*>)'
+
+contexts:
+  main:
+    - include: comments
+    - include: preprocessor
+    - include: strings
+    - include: attributes
+    - include: declarations
+    - include: launches
+    - include: keywords
+    - include: types
+    - include: runtime
+    - include: literals
+    - include: calls
+    - include: templates
+    - include: operators
+    - include: punctuation
+
+  comments:
+    - match: //.*$\n?
+      scope: comment.line.double-slash.cuda
+    - match: /\*
+      push:
+        - meta_scope: comment.block.cuda
+        - match: \*/
+          pop: true
+
+  preprocessor:
+    - match: ^\s*(#\s*(?:include|import))\b\s*(<[^>\n]*>|"[^"\n]*")?
+      captures:
+        1: keyword.control.directive.include.cuda
+        2: string.quoted.other.include.cuda
+    - match: ^\s*(#\s*(?:define|undef))\s+({{ident}})
+      captures:
+        1: keyword.control.directive.define.cuda
+        2: entity.name.constant.preprocessor.cuda
+    - match: ^\s*(#\s*{{ident}})
+      captures:
+        1: keyword.control.directive.cuda
+
+  strings:
+    # `R"(…)"`, `R"tag(…)tag"`: no escapes, may span lines (NVRTC sources).
+    - match: '\b(?:u8|[uUL])?R"([^()\\\s]{0,16})\('
+      push:
+        - meta_scope: string.quoted.raw.cuda
+        - match: '\)\1"'
+          pop: true
+    - match: '(?:\b(?:u8|[uUL]))?"'
+      push:
+        - meta_scope: string.quoted.double.cuda
+        - match: \\.
+          scope: constant.character.escape.cuda
+        - match: '"'
+          pop: true
+        - match: $\n?
+          pop: true
+    - match: '(?:\b(?:u8|[uUL]))?''(?:\\.|[^''\\\n])*'''
+      scope: string.quoted.single.cuda
+
+  # `[[nodiscard]]`, `[[likely]]`: names are attributes, their arguments
+  # ordinary code.
+  attributes:
+    - match: \[\[
+      scope: punctuation.definition.annotation.begin.cuda
+      push: attribute
+
+  attribute:
+    - meta_scope: meta.annotation.cuda
+    - match: \]\]
+      scope: punctuation.definition.annotation.end.cuda
+      pop: true
+    - match: (?=[;{}])
+      pop: true
+    - include: comments
+    - match: \(
+      scope: punctuation.section.group.begin.cuda
+      push: attribute-arguments
+    - match: '{{ident}}(?:\s*::\s*{{ident}})*'
+      scope: storage.modifier.attribute.cuda
+    - match: ','
+      scope: punctuation.separator.cuda
+
+  attribute-arguments:
+    - match: \)
+      scope: punctuation.section.group.end.cuda
+      pop: true
+    - match: (?=[;{}]|\]\])
+      pop: true
+    - include: main
+
+  declarations:
+    - match: \b(struct|class|union|enum(?:\s+(?:class|struct))?)\s+({{ident}})
+      captures:
+        1: keyword.declaration.cuda
+        2: entity.name.type.cuda
+
+  # `kernel<<<grid, block, bytes, stream>>>(args)` and
+  # `kernel<float><<<…>>>`: the kernel's name is a call, the launch
+  # configuration ordinary code between `<<<` and `>>>`.
+  launches:
+    - match: '\b{{ident}}(?=\s*(?:<[\w\s,:*<>]*>\s*)?<<<)'
+      scope: variable.function.cuda
+    - match: <<<
+      scope: punctuation.section.launch.begin.cuda
+      push: launch
+
+  launch:
+    - meta_scope: meta.launch.cuda
+    - match: '>>>'
+      scope: punctuation.section.launch.end.cuda
+      pop: true
+    # A malformed launch ends with its statement instead of leaking past it.
+    - match: (?=[;{}])
+      pop: true
+    - include: main
+
+  keywords:
+    - match: \b(?:if|else|for|while|do|switch|case|default|break|continue|return|goto|try|catch|throw|co_await|co_yield|co_return)\b
+      scope: keyword.control.cuda
+    # Execution space: where a function runs and who may call it.
+    - match: \b(?:__global__|__device__|__host__|__noinline__|__forceinline__|__inline_hint__)\b
+      scope: storage.modifier.function.cuda
+    - match: \b(?:__shared__|__constant__|__managed__|__grid_constant__|__restrict__)\b
+      scope: storage.modifier.address-space.cuda
+    # Specifiers taking arguments, like attributes: `__launch_bounds__(256)`.
+    - match: \b(?:__launch_bounds__|__cluster_dims__|__maxnreg__|__align__)\b
+      scope: storage.modifier.attribute.cuda
+    - match: \b(?:static|const|constexpr|consteval|constinit|inline|extern|volatile|mutable|explicit|virtual|friend|public|private|protected|thread_local|alignas|noexcept|override|final|register)\b
+      scope: storage.modifier.cuda
+    - match: \b(?:struct|class|union|enum|namespace|using|typedef|template|typename|concept|requires|operator|static_assert|sizeof|alignof|decltype|typeid|auto|new|delete|static_cast|dynamic_cast|reinterpret_cast|const_cast)\b
+      scope: keyword.other.cuda
+    - match: \b(?:true|false|nullptr|NULL)\b
+      scope: constant.language.cuda
+    # A thread's place in its launch.
+    - match: \b(?:threadIdx|blockIdx|blockDim|gridDim|warpSize|this)\b
+      scope: variable.language.cuda
+    # The compiler's macros: `__CUDA_ARCH__`, `__CUDACC__`, `__FILE__`.
+    - match: \b__[A-Z][A-Z0-9_]*__\b
+      scope: support.macro.cuda
+
+  types:
+    - match: \b(?:bool|char|char8_t|char16_t|char32_t|wchar_t|short|int|long|float|double|void|signed|unsigned|size_t|ptrdiff_t|u?int(?:8|16|32|64)_t|u?intptr_t)\b
+      scope: storage.type.cuda
+    # Vector types (`float4`, `uchar2`, `longlong1`), `dim3`, and the
+    # half, bfloat16 and fp8 types of `cuda_fp16.h`, `cuda_bf16.h` and
+    # `cuda_fp8.h`.
+    - match: \b(?:(?:u?char|u?short|u?int|u?long|u?longlong|float|double)[1-4]|dim3|(?:__)?half2?|(?:__)?nv_bfloat162?|__nv_fp8(?:x[24])?_e[45]m[23])\b
+      scope: support.type.cuda
+
+  # The runtime and driver APIs' types and enumerators; their functions read
+  # as calls.
+  runtime:
+    - match: \bcuda[A-Z]\w*_t\b|\b(?:cudaDeviceProp|cudaMemcpyKind|cudaExtent|cudaPos|cudaPitchedPtr|cudaChannelFormatDesc|cudaResourceDesc|cudaTextureDesc|cudaPointerAttributes|cudaFuncAttributes|cudaMemcpy3DParms)\b|\bCU[a-z]\w*\b
+      scope: support.type.cuda
+    - match: \bcuda(?:Success|Error[A-Z]\w*|Memcpy(?:HostToHost|HostToDevice|DeviceToHost|DeviceToDevice|Default)|Stream(?:Default|NonBlocking|Legacy|PerThread)|Event(?:Default|BlockingSync|DisableTiming|Interprocess)|HostAlloc(?:Default|Portable|Mapped|WriteCombined)|MemAttach(?:Global|Host|Single))\b
+      scope: support.constant.cuda
+
+  literals:
+    - match: \b0[xX][0-9a-fA-F']+[uUlL]*(?!\w)
+      scope: constant.numeric.hex.cuda
+    - match: \b0[bB][01']+[uUlL]*(?!\w)
+      scope: constant.numeric.binary.cuda
+    - match: (?<![\w.])(?:[0-9][0-9']*\.?[0-9']*|\.[0-9][0-9']*)(?:[eE][+-]?[0-9]+)?[fFlLuU]*(?!\w)
+      scope: constant.numeric.decimal.cuda
+
+  calls:
+    - match: '\b{{ident}}(?=\s*\()'
+      scope: variable.function.cuda
+
+  templates:
+    - match: '{{template_open}}'
+      scope: punctuation.definition.generic.begin.cuda
+      push: template
+
+  template:
+    - meta_scope: meta.generic.cuda
+    - match: '>'
+      scope: punctuation.definition.generic.end.cuda
+      pop: true
+    # A malformed list ends with its statement instead of leaking past it.
+    - match: (?=[;{}])
+      pop: true
+    - include: main
+
+  operators:
+    - match: '->'
+      scope: punctuation.accessor.arrow.cuda
+    - match: '::'
+      scope: punctuation.accessor.double-colon.cuda
+    - match: '<<=?|>>=?|&&|\|\||\+\+|--|[-+*/%&|^~!<>=]=?|\?'
+      scope: keyword.operator.cuda
+
+  punctuation:
+    - match: '\.'
+      scope: punctuation.accessor.dot.cuda
+    - match: '[{}]'
+      scope: punctuation.section.block.cuda
+    - match: '[()]'
+      scope: punctuation.section.group.cuda
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.cuda
+    - match: '[,:]'
+      scope: punctuation.separator.cuda
+    - match: ;
+      scope: punctuation.terminator.cuda

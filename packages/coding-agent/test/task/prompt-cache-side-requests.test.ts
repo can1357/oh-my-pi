@@ -1,17 +1,11 @@
 import { afterEach, expect, it, vi } from "bun:test";
-import type { Model } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { luna, mockResponsesWire, openMockSession } from "../helpers/Ucodingagen10";
 
 interface Request {
 	stage: string;
@@ -41,47 +35,20 @@ it.each([
 		const auth = await AuthStorage.create(dir.join("auth.db"));
 		auth.keys.setRuntime("muse-code", "test-key");
 		auth.keys.setRuntime("openai-codex", "test-key");
-		const mock = createMockModel({ handler: { content: [{ type: "text", text: "## Goal\nContinue the review." }] } });
 		const requests: Request[] = [];
 		let stage = "seed";
-		const realFactory = settingsStream.createSettingsAwareStreamFn;
-		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
-		vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
-			realFactory(
-				settings,
-				async (model, context, options) => {
-					const cacheOptions = {
-						sessionId: options?.sessionId,
-						promptCacheKey: options?.promptCacheKey,
-						providerSessionState: options?.providerSessionState,
-					};
-					const body =
-						model.api === "openai-codex-responses"
-							? await buildTransformedCodexRequestBody(
-									model as Model<"openai-codex-responses">,
-									context,
-									cacheOptions,
-								)
-							: buildParams(model as Model<"openai-responses">, context, cacheOptions, undefined).params;
-					requests.push({
-						stage,
-						provider: model.provider,
-						sessionId: options?.sessionId,
-						key: body.prompt_cache_key,
-						system: context.systemPrompt,
-						tools: body.tools,
-						input: body.input,
-					});
-					return mock.stream(model, context, options);
-				},
-				slow,
-			),
-		);
-		const { session } = await createAgentSession({
-			cwd: dir.path(),
-			agentDir: dir.path(),
-			authStorage: auth,
-			model: getBundledModel("muse-code", "muse-spark-1.3-contributor"),
+		mockResponsesWire("## Goal\nContinue the review.", ({ model, context, options, key, tools, input }) => {
+			requests.push({
+				stage,
+				provider: model.provider,
+				sessionId: options?.sessionId,
+				key,
+				system: context.systemPrompt,
+				tools,
+				input,
+			});
+		});
+		const session = await openMockSession(dir, auth, {
 			providerSessionId: "child-provider-session",
 			providerPromptCacheKey: explicit ? "configured-cache" : undefined,
 			taskPromptCacheKey: "parent:task",
@@ -94,18 +61,11 @@ it.each([
 			}),
 			systemPrompt: ["Review the supplied code."],
 			toolNames: ["read"],
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			rules: [],
-			enableMCP: false,
-			enableLsp: false,
 		});
 		try {
 			await session.prompt("Review the cache-key change.");
 			expect(requests[0]?.key).toBe(explicit ? "configured-cache" : "parent:task");
-			if (switchToLuna) session.agent.setModel(getBundledModel("openai-codex", "gpt-6-luna"));
+			if (switchToLuna) session.agent.setModel(luna);
 			if (explicit) session.agent.promptCacheKey = "live-explicit-cache";
 			stage = "primary";
 			await session.prompt("Check the next part.");

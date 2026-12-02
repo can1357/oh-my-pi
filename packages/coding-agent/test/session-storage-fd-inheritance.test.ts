@@ -1,43 +1,21 @@
 /**
- * Descriptors omp holds for its own lifetime — session/advisor transcripts and
- * the rotating log — must not reach the commands the bash tool runs.
- *
- * The bash tool executes through the natives embedded shell, which spawns
- * external commands and therefore hands every inheritable descriptor to them
- * (the same property pinned by `config-value-fd-inheritance.test.ts`). Bun's
- * `fs.open*` omitted `O_CLOEXEC` where libuv adds it until Bun 1.4.3, so before
- * #13224 a command — or any daemon it started — held a writable handle to the
- * session it was launched from for its whole life.
- *
- * Oracle: list the child's descriptor table. `sh -c` is required — a bare `ls`
- * resolves to an in-process builtin, whose `$$` is omp itself. The scenario runs
- * in a spawned bun that receives a control descriptor as fd 3 the way a
- * launcher passes one: an extra stdio entry, `dup2`'d in without close-on-exec
- * whatever the Bun version's `fs.open` defaults are. It must reach the listed
- * child, so the assertions cannot pass vacuously. /proc makes this Linux-only.
+ * Session transcripts and the rotating log must not reach bash tool children (#13224: Bun's `fs.open*`
+ * omitted `O_CLOEXEC` before 1.4.3). `sh -c` is required — a bare `ls` is an in-process builtin. The
+ * spawned bun gets an inheritable control fd 3, which must reach the child so the check is not vacuous.
  */
-import { afterAll, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const sessionStorageUrl = pathToFileURL(path.join(import.meta.dir, "../src/session/session-storage.ts")).href;
 
-const ROOTS: string[] = [];
-
-afterAll(async () => {
-	for (const root of ROOTS) await removeWithRetries(root).catch(() => {});
-});
-
 test.skipIf(process.platform !== "linux")("bash tool children never inherit session or log descriptors", async () => {
-	const root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-session-fd-"));
-	ROOTS.push(root);
-	const transcript = path.join(root, "session.jsonl");
-	const logsDir = path.join(root, "logs");
-	const control = path.join(root, "control.jsonl");
+	await using root = TempDir.createSync("@omp-session-fd-");
+	const transcript = root.join("session.jsonl");
+	const logsDir = root.join("logs");
+	const control = root.join("control.jsonl");
 
 	const script = `import { Shell } from "@oh-my-pi/pi-natives";
 import { RotatingFileSink } from "@oh-my-pi/pi-utils/logger/rotating-file";
@@ -58,7 +36,7 @@ logSink.write("entry");
 
 let output = "";
 try {
-	await new Shell().run({ command: "/bin/sh -c 'ls -l /proc/$$/fd'", cwd: ${JSON.stringify(root)} }, (_err, chunk) => {
+	await new Shell().run({ command: "/bin/sh -c 'ls -l /proc/$$/fd'", cwd: ${JSON.stringify(root.path())} }, (_err, chunk) => {
 		output += chunk;
 	});
 } finally {
@@ -91,7 +69,7 @@ process.stdout.write(output);
 	expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
 	const inherited = stdout
 		.split("\n")
-		.filter(line => line.includes(root))
+		.filter(line => line.includes(root.path()))
 		.join("\n");
 	expect(inherited, `control: an inheritable descriptor must reach the child\n${stdout}`).toContain(control);
 	expect(inherited).not.toContain(transcript);

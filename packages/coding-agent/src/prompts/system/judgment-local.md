@@ -1,3 +1,3 @@
-{{{system}}}
+{{ system }}
 
-{{{state}}}
+{{ state }}

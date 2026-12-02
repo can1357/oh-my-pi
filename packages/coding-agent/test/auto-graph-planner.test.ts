@@ -22,13 +22,33 @@ function request(rows: string[][]): TableChartRequest {
 	return { markdown, table, guess };
 }
 
+describe("local guess", () => {
+	it("compares two rows named as conditions, not two rows whose prose mentions one", () => {
+		const conditions = analyzeTable(
+			["Mode", "Peak RSS"],
+			[
+				["Collect (old)", "4.5 GiB"],
+				["Stream (new)", "105 MiB"],
+			],
+		);
+		expect(planChart(conditions)?.kind).toBe("stat");
+		const commits = analyzeTable(
+			["Commit", "Subject", "Files"],
+			[
+				["`eb4d58dabc`", "fix(browser-relay): stopped repeating a running step in the working row", "3"],
+				["`b732a6617d`", "feat(browser-relay): added previous chats and new chat tab handover", "16"],
+			],
+		);
+		expect(planChart(commits)).toBeUndefined();
+	});
+});
+
 function choice(label: string, odds: number, rest: Record<string, number> = {}): Answer {
 	return { type: "choice", choice: label, probabilities: { [label]: odds, ...rest }, confidence: odds };
 }
 
-function yes(odds: number): Answer {
-	return { type: "noul", noul: odds };
-}
+const yes = (noul: number): Answer => ({ type: "noul", noul });
+const has = (charts: string[], prefix: string) => charts.some(chart => chart.startsWith(prefix));
 
 /** What each candidate draws, as the judge reads it. */
 function drawn(req: TableChartRequest, answers: Record<string, Answer>): string[] {
@@ -50,16 +70,10 @@ const LANES = request([
 	["steps", "7", "6", "3/7", "0.42", "8.7 min", "$0.63", "5.7M"],
 	["jev", "3", "2", "1/3", "0.68", "8.8 min", "$0.82", "7.0M"],
 ]);
-/** The judge's reading of {@link LANES}: every column a result but the sample size and the p-value. */
-const LANE_RESULTS = {
-	c1: yes(0.1),
-	c2: yes(0.9),
-	c3: yes(0.8),
-	c4: yes(0.2),
-	c5: yes(0.9),
-	c6: yes(0.9),
-	c7: yes(0.9),
-};
+// Every column is a result except sample size and the p-value.
+const LANE_RESULTS = Object.fromEntries(
+	[0.1, 0.9, 0.8, 0.2, 0.9, 0.9, 0.9].map((score, i) => [`c${i + 1}`, yes(score)]),
+);
 
 /** Rows that are metrics of their own, compared across three builds. */
 const BUILDS = request([
@@ -92,7 +106,7 @@ describe("candidateCharts", () => {
 		expect(charts[0]).toStartWith(
 			'Small multiples: one panel per column ("Median", "Runs with ≥10", "Median wall", "Median cost", "Median tokens")',
 		);
-		expect(charts.some(chart => chart.startsWith("Factors of change"))).toBe(false);
+		expect(has(charts, "Factors of change")).toBe(false);
 		// Only the judge reading them as one quantity under several conditions offers their factors.
 		const alike = drawn(LANES, { ...LANE_RESULTS, k1: yes(0.9) });
 		expect(alike.some(chart => chart.startsWith("Factors of change") && chart.includes('than "Median"'))).toBe(true);
@@ -115,14 +129,14 @@ describe("candidateCharts", () => {
 		expect(candidateCharts(threads, { label: choice("Thread", 0.9) })).toEqual([]);
 	});
 
-	it("sets metric rows on no shared axis, and rows on one scale in no panel each", () => {
-		const metrics = drawn(BUILDS, { metrics: yes(0.95), k1: yes(0.9) });
-		expect(metrics.some(chart => chart.startsWith("Small multiples: one panel per row of the table"))).toBe(true);
-		expect(metrics.some(chart => chart.startsWith("Factors of change"))).toBe(true);
-		expect(metrics.some(chart => chart.startsWith("Grouped bars"))).toBe(false);
-		const items = drawn(BUILDS, { metrics: yes(0.1), k1: yes(0.9) });
-		expect(items.some(chart => chart.startsWith("Small multiples: one panel per row"))).toBe(false);
-		expect(items.some(chart => chart.startsWith("Grouped bars"))).toBe(true);
+	it.each([
+		[0.95, true],
+		[0.1, false],
+	] as const)("separates metric rows from shared-scale items (%s)", (score, metricRows) => {
+		const charts = drawn(BUILDS, { metrics: yes(score), k1: yes(0.9) });
+		expect(has(charts, "Small multiples: one panel per row")).toBe(metricRows);
+		expect(has(charts, "Grouped bars")).toBe(!metricRows);
+		if (metricRows) expect(has(charts, "Factors of change")).toBe(true);
 	});
 
 	it("pairs two same-unit columns only as one quantity under two conditions", () => {
@@ -133,8 +147,8 @@ describe("candidateCharts", () => {
 			["arrays", "153 ms", "2.8 s"],
 			["pipes", "7 ms", "1.15 s"],
 		]);
-		expect(drawn(shells, { k1: yes(0.9) }).some(chart => chart.startsWith("Dumbbell chart"))).toBe(true);
-		expect(drawn(shells, { k1: yes(0.2) }).some(chart => chart.startsWith("Dumbbell chart"))).toBe(false);
+		expect(has(drawn(shells, { k1: yes(0.9) }), "Dumbbell chart")).toBe(true);
+		expect(has(drawn(shells, { k1: yes(0.2) }), "Dumbbell chart")).toBe(false);
 	});
 
 	it("takes a measure's polarity from the judge only when it is sure, else from the unit", () => {
@@ -175,15 +189,15 @@ describe("chosenChart", () => {
 		expect(options).toEqual([..."ABCDEFGHIJ".slice(0, charts.length), "none"]);
 	});
 
-	it("keeps the first candidate unless another clearly leads it", () => {
-		expect(chosenChart(charts, { chart: choice("B", 0.41, { A: 0.4 }) })?.series).toEqual(charts[0]!.plan.series);
-		expect(chosenChart(charts, { chart: choice("B", 0.6, { A: 0.3 }) })?.series).toEqual(charts[1]!.plan.series);
-	});
-
-	it("draws no chart on none, unless the first round was sure one helps", () => {
-		const none = { chart: choice("none", 0.6, { A: 0.3 }) };
-		expect(chosenChart(charts, none)).toBeNull();
-		expect(chosenChart(charts, none, { worth: yes(0.5) })).toBeNull();
-		expect(chosenChart(charts, none, { worth: yes(0.8) })?.series).toEqual(charts[0]!.plan.series);
+	it.each([
+		["near tie", choice("B", 0.41, { A: 0.4 }), undefined, 0],
+		["clear leader", choice("B", 0.6, { A: 0.3 }), undefined, 1],
+		["reject", choice("none", 0.6, { A: 0.3 }), undefined, null],
+		["reject with earlier uncertainty", choice("none", 0.6, { A: 0.3 }), { worth: yes(0.5) }, null],
+		["reject despite earlier confidence", choice("none", 0.6, { A: 0.3 }), { worth: yes(0.8) }, 0],
+	] as const)("selects a chart only when warranted: %s", (_name, chart, reading, index) => {
+		const plan = chosenChart(charts, { chart }, reading);
+		if (index === null) expect(plan).toBeNull();
+		else expect(plan?.series).toEqual(charts[index].plan.series);
 	});
 });

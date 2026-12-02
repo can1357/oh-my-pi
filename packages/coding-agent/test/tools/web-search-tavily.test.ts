@@ -1,191 +1,96 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { FetchImpl } from "@oh-my-pi/pi-ai";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { searchTavily } from "@oh-my-pi/pi-coding-agent/web/search/providers/tavily";
 import type { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { captureJson, searchFixture, type SearchRequest } from "../helpers/ucodingagen7";
 
 const authStorage = createInMemoryAuthStorage();
-const { modelRegistry, model: tavilyModel } = (() => {
-	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("web", "tavily");
-	if (!model) throw new Error("Expected bundled web/tavily model");
-	return { modelRegistry, model };
-})();
-
+const params = searchFixture("tavily", authStorage);
+let apiKey: string | undefined;
+beforeEach(() => {
+	apiKey = "test-tavily-key";
+	vi.spyOn(authStorage.keys, "resolver").mockImplementation(
+		provider => async () => (provider === "tavily" ? apiKey : undefined),
+	);
+});
+afterEach(() => vi.restoreAllMocks());
 afterAll(() => authStorage.close());
 
-describe("Tavily web search provider", () => {
-	beforeEach(() => {
-		process.env.TAVILY_API_KEY = "test-tavily-key";
-		vi.spyOn(authStorage.keys, "resolver").mockImplementation(provider => {
-			expect(provider).toBe("tavily");
-			return async () => process.env.TAVILY_API_KEY;
-		});
+const publishedDate = "2026-03-01T00:00:00Z";
+const first = { title: "One", url: "https://example.com/one", content: "First snippet", published_date: publishedDate };
+const second = { url: "https://example.com/two", content: "Second snippet" };
+
+it("sends recency without a topic and maps Tavily's answer, request ID, and results", async () => {
+	const requests: SearchRequest[] = [];
+	const response = await searchTavily({
+		...params("latest ai news"),
+		numSearchResults: 2,
+		recency: "week",
+		fetch: captureJson(requests, () =>
+			Response.json({ answer: "Summary", request_id: "req-1", results: [first, second] }),
+		),
 	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-		delete process.env.TAVILY_API_KEY;
+	expect(requests[0].body).toMatchObject({
+		query: "latest ai news",
+		max_results: 2,
+		time_range: "week",
+		include_answer: "advanced",
+		include_raw_content: false,
 	});
-
-	function makeParams(query: string) {
-		return {
-			query,
-			authStorage,
-			model: tavilyModel,
-			modelRegistry,
-			systemPrompt: "Tavily test prompt",
-		} as const;
-	}
-
-	it("maps Tavily responses into SearchResponse and forwards recency filters", async () => {
-		let requestBody: Record<string, unknown> | null = null;
-
-		const fetchMock: FetchImpl = async (_input, init) => {
-			requestBody = JSON.parse(String(init?.body ?? "null")) as Record<string, unknown>;
-			return new Response(
-				JSON.stringify({
-					answer: "Synthesized Tavily answer",
-					request_id: "req-tavily-123",
-					results: [
-						{
-							title: "Result One",
-							url: "https://example.com/one",
-							content: "First snippet",
-							published_date: "2026-03-01T00:00:00Z",
-						},
-						{
-							url: "https://example.com/two",
-							content: "Second snippet",
-						},
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-		};
-
-		const response = await searchTavily({
-			...makeParams("latest ai news"),
-			numSearchResults: 2,
-			recency: "week",
-			fetch: fetchMock,
-		});
-		// Recency must not couple to topic — topic should be absent (Tavily defaults to general)
-		expect(requestBody).toMatchObject({
-			query: "latest ai news",
-			max_results: 2,
-			time_range: "week",
-			include_answer: "advanced",
-			include_raw_content: false,
-		});
-		expect(requestBody).not.toHaveProperty("topic");
-		expect(response).toMatchObject({
-			provider: "tavily",
-			answer: "Synthesized Tavily answer",
-			requestId: "req-tavily-123",
-			authMode: "api_key",
-			sources: [
-				{
-					title: "Result One",
-					url: "https://example.com/one",
-					snippet: "First snippet",
-					publishedDate: "2026-03-01T00:00:00Z",
-				},
-				{
-					title: "https://example.com/two",
-					url: "https://example.com/two",
-					snippet: "Second snippet",
-				},
-			],
-		});
-		expect(response.sources[0]?.ageSeconds).toBeTypeOf("number");
+	expect(requests[0].body).not.toHaveProperty("topic");
+	expect(response).toMatchObject({
+		provider: "tavily",
+		answer: "Summary",
+		requestId: "req-1",
+		authMode: "api_key",
+		sources: [
+			{ title: first.title, url: first.url, snippet: first.content, publishedDate, ageSeconds: expect.any(Number) },
+			{ title: second.url, url: second.url, snippet: second.content },
+		],
 	});
+});
 
-	it("retries recency-filtered empty responses without time_range", async () => {
-		const requestBodies: Record<string, unknown>[] = [];
-		const responses = [
-			new Response(JSON.stringify({ answer: "", request_id: "empty-month", results: [] }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			}),
-			new Response(
-				JSON.stringify({
-					answer: "Fallback Tavily answer",
-					request_id: "fallback-without-time-range",
-					results: [
-						{
-							title: "Latest release notes",
-							url: "https://example.com/release-notes",
-							content: "Release note snippet",
-						},
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
+it("retries an empty filtered response without time_range and returns the fallback results", async () => {
+	const requests: SearchRequest[] = [];
+	const response = await searchTavily({
+		...params("release notes"),
+		numSearchResults: 5,
+		recency: "month",
+		fetch: captureJson(requests, () =>
+			Response.json(
+				requests.length === 1
+					? { answer: "", request_id: "initial", results: [] }
+					: { answer: "Fallback", request_id: "retry", results: [first] },
 			),
-		];
-
-		const fetchMock: FetchImpl = async (_input, init) => {
-			requestBodies.push(JSON.parse(String(init?.body ?? "null")) as Record<string, unknown>);
-			const response = responses.shift();
-			if (!response) throw new Error("unexpected extra Tavily request");
-			return response;
-		};
-
-		const response = await searchTavily({
-			...makeParams("omp latest release notes advisor"),
-			numSearchResults: 5,
-			recency: "month",
-			fetch: fetchMock,
-		});
-
-		expect(requestBodies).toHaveLength(2);
-		expect(requestBodies[0]).toMatchObject({
-			query: "omp latest release notes advisor",
-			max_results: 5,
-			time_range: "month",
-		});
-		expect(requestBodies[1]).toMatchObject({
-			query: "omp latest release notes advisor",
-			max_results: 5,
-		});
-		expect(requestBodies[1]).not.toHaveProperty("time_range");
-		expect(response).toMatchObject({
-			provider: "tavily",
-			answer: "Fallback Tavily answer",
-			requestId: "fallback-without-time-range",
-			sources: [
-				{
-					title: "Latest release notes",
-					url: "https://example.com/release-notes",
-					snippet: "Release note snippet",
-				},
-			],
-		});
+		),
 	});
-
-	it("surfaces structured API errors", async () => {
-		const fetchMock: FetchImpl = () =>
-			Promise.resolve(
-				new Response(JSON.stringify({ detail: { error: "invalid api key" } }), {
-					status: 401,
-					headers: { "Content-Type": "application/json" },
-				}),
-			);
-
-		await expect(searchTavily({ ...makeParams("bad auth"), fetch: fetchMock })).rejects.toEqual(
-			expect.objectContaining({
-				provider: "tavily",
-				status: 401,
-				message: "tavily: 401 unauthorized",
-			}) satisfies Partial<SearchProviderError>,
-		);
+	expect(requests).toHaveLength(2);
+	expect(requests[0].body).toMatchObject({ query: "release notes", max_results: 5, time_range: "month" });
+	expect(requests[1].body).toMatchObject({ query: "release notes", max_results: 5 });
+	expect(requests[1].body).not.toHaveProperty("time_range");
+	expect(response).toMatchObject({
+		answer: "Fallback",
+		requestId: "retry",
+		sources: [{ title: first.title, url: first.url, snippet: first.content }],
 	});
+});
 
-	it("throws a clear error when Tavily credentials are missing", async () => {
-		delete process.env.TAVILY_API_KEY;
-		await expect(searchTavily(makeParams("missing creds"))).rejects.toThrow(
-			'Tavily credentials not found. Set TAVILY_API_KEY or configure an API key for provider "tavily".',
-		);
-	});
+it("reports structured authentication errors", async () => {
+	await expect(
+		searchTavily({
+			...params("bad auth"),
+			fetch: async () => Response.json({ detail: { error: "invalid api key" } }, { status: 401 }),
+		}),
+	).rejects.toMatchObject({
+		provider: "tavily",
+		status: 401,
+		message: "tavily: 401 unauthorized",
+	} satisfies Partial<SearchProviderError>);
+});
+
+it("reports missing Tavily credentials before sending a request", async () => {
+	apiKey = undefined;
+	await expect(searchTavily(params("missing creds"))).rejects.toThrow(
+		'Tavily credentials not found. Set TAVILY_API_KEY or configure an API key for provider "tavily".',
+	);
 });

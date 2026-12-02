@@ -51,6 +51,15 @@ function answer(text: string): AgentMessage {
 	};
 }
 
+function custom(
+	customType: string,
+	content: string,
+	display = true,
+	attribution: "user" | "agent" = "agent",
+): AgentMessage {
+	return { role: "custom", customType, content, display, attribution, timestamp: ++clock };
+}
+
 function textOf(message: Message): string {
 	if (typeof message.content === "string") return message.content;
 	let text = "";
@@ -67,7 +76,7 @@ function label(message: Message): string {
 }
 
 function seen(messages: AgentMessage[]): string[] {
-	return convertToLlm(messages).map(label);
+	return convertToLlm(wrapSteeringForModel(messages)).map(label);
 }
 
 /**
@@ -104,14 +113,7 @@ function fakeSession() {
 					// AgentSession drops a request whose session was disposed while it waited.
 					if (disposed) return false;
 				}
-				transcript(target).push({
-					role: "custom",
-					customType: message.customType,
-					content: message.content,
-					display: true,
-					attribution: message.attribution,
-					timestamp: ++clock,
-				});
+				transcript(target).push(custom(message.customType, message.content, true, message.attribution));
 				return false;
 			})();
 			inFlight.push(delivered);
@@ -170,15 +172,20 @@ async function startCall(session: LiveSessionControllerOptions["session"]) {
 	};
 }
 
+async function firstRequest({ admit = true, repeat = false } = {}) {
+	const fake = fakeSession();
+	const call = await startCall(fake.session);
+	call.say("list the names");
+	if (repeat) call.say("read them again");
+	if (admit) await fake.admitAll();
+	return { fake, ...call, transcript: fake.transcript("a") };
+}
+
 describe("live call end as the coding agent sees it", () => {
 	test("after an idle stop, the next typed prompt is preceded by one end notice", async () => {
-		const fake = fakeSession();
-		const call = await startCall(fake.session);
-		call.say("list the names");
-		await fake.admitAll();
-		const transcript = fake.transcript("a");
+		const { controller, transcript } = await firstRequest();
 		transcript.push(answer("Ann and Bo."));
-		await call.controller.stop();
+		await controller.stop();
 		transcript.push(typed("show them as a table"));
 
 		expect(seen(transcript)).toEqual([
@@ -198,16 +205,11 @@ describe("live call end as the coding agent sees it", () => {
 	});
 
 	test("a stop while the answer streams puts the notice before the typed prompt, not after it", async () => {
-		const fake = fakeSession();
-		const call = await startCall(fake.session);
-		call.say("list the names");
-		await fake.admitAll();
-		await call.controller.stop();
-		// The turn the stop interrupted finishes; the user steers into it, then types again.
-		const transcript = fake.transcript("a");
+		const { controller, transcript } = await firstRequest();
+		await controller.stop();
 		transcript.push(typed("use a table", { steering: true }), answer("| name |"), typed("and their ages?"));
 
-		expect(convertToLlm(wrapSteeringForModel(transcript)).map(label)).toEqual([
+		expect(seen(transcript)).toEqual([
 			"voice: list the names",
 			"ended",
 			expect.stringContaining("use a table"),
@@ -217,21 +219,17 @@ describe("live call end as the coding agent sees it", () => {
 	});
 
 	test("an in-call steer keeps the answer spoken, even when the steer is replayed after disconnect", async () => {
-		const fake = fakeSession();
-		const call = await startCall(fake.session);
-		call.say("list the names");
-		await fake.admitAll();
-		const transcript = fake.transcript("a");
+		const { fake, controller, transcript } = await firstRequest();
 		const steer = typed("only the first two", { steering: true });
 		expect(fake.session.activeVoiceCall).toBeDefined();
 		markDuringLiveCall(steer);
 		transcript.push(steer, answer("Ann and Bo."));
-		expect(convertToLlm(wrapSteeringForModel(transcript)).map(label)).not.toContain("ended");
-		await call.controller.stop();
+		expect(seen(transcript)).not.toContain("ended");
+		await controller.stop();
 		expect(fake.session.activeVoiceCall).toBeUndefined();
 		transcript.push(typed("now as a table"));
 		const replay = JSON.parse(JSON.stringify(transcript)) as AgentMessage[];
-		expect(convertToLlm(wrapSteeringForModel(replay)).map(label)).toEqual([
+		expect(seen(replay)).toEqual([
 			"voice: list the names",
 			expect.stringContaining("only the first two"),
 			"assistant: Ann and Bo.",
@@ -241,13 +239,9 @@ describe("live call end as the coding agent sees it", () => {
 	});
 
 	test("a later call's spoken request keeps its voice notice and no stale end notice", async () => {
-		const fake = fakeSession();
-		const first = await startCall(fake.session);
-		first.say("list the names");
-		await fake.admitAll();
-		const transcript = fake.transcript("a");
+		const { fake, controller, transcript } = await firstRequest();
 		transcript.push(answer("Ann and Bo."));
-		await first.controller.stop();
+		await controller.stop();
 		const second = await startCall(fake.session);
 		second.say("read them again");
 		await fake.admitAll();
@@ -266,12 +260,7 @@ describe("live call end as the coding agent sees it", () => {
 	});
 
 	test("a transcript resumed after a crash mid-call hears the end once, before the first typed prompt", async () => {
-		const fake = fakeSession();
-		const call = await startCall(fake.session);
-		call.say("list the names");
-		call.say("read them again");
-		await fake.admitAll();
-		const transcript = fake.transcript("a");
+		const { transcript } = await firstRequest({ repeat: true });
 		transcript.push(answer("Ann and Bo."));
 		// The process dies here: no stop, so nothing past the spoken requests is saved.
 		const sentBeforeCrash = seen([...transcript]);
@@ -291,14 +280,11 @@ describe("live call end as the coding agent sees it", () => {
 	});
 
 	test("both transcripts of a call switched mid-way hear the end before their next typed prompt", async () => {
-		const fake = fakeSession();
-		const call = await startCall(fake.session);
-		call.say("list the names");
-		await fake.admitAll();
+		const { fake, controller, say } = await firstRequest();
 		fake.switchTo("b");
-		call.say("read them again");
+		say("read them again");
 		await fake.admitAll();
-		await call.controller.stop();
+		await controller.stop();
 
 		const b = [...fake.transcript("b"), typed("as a table")];
 		expect(seen(b)).toEqual(["voice: read them again", "ended", "user: as a table"]);
@@ -308,10 +294,8 @@ describe("live call end as the coding agent sees it", () => {
 	});
 
 	test("a call whose spoken request never reached the transcript adds no end notice", async () => {
-		const fake = fakeSession();
-		const call = await startCall(fake.session);
-		call.say("list the names");
-		await call.controller.stop();
+		const { fake, controller } = await firstRequest({ admit: false });
+		await controller.stop();
 		fake.dispose();
 		await fake.admitAll();
 
@@ -325,14 +309,7 @@ describe("live call end as the coding agent sees it", () => {
 
 	test("turns already sent render the same on every request as the history grows", () => {
 		const history: AgentMessage[] = [typed("hello"), answer("Hi.")];
-		history.push({
-			role: "custom",
-			customType: LIVE_DELEGATION_MESSAGE_TYPE,
-			content: "list the names",
-			display: true,
-			attribution: "agent",
-			timestamp: ++clock,
-		});
+		history.push(custom(LIVE_DELEGATION_MESSAGE_TYPE, "list the names"));
 		const requests: Message[][] = [];
 		for (const next of [answer("Ann and Bo."), typed("as a table"), answer("| name |"), typed("add ages")]) {
 			history.push(next);
@@ -355,22 +332,8 @@ describe("live call end as the coding agent sees it", () => {
 	});
 
 	test("an end notice saved in the transcript is neither repeated nor left dangling", () => {
-		const delegation: AgentMessage = {
-			role: "custom",
-			customType: LIVE_DELEGATION_MESSAGE_TYPE,
-			content: "list the names",
-			display: true,
-			attribution: "agent",
-			timestamp: ++clock,
-		};
-		const saved = (): AgentMessage => ({
-			role: "custom",
-			customType: LIVE_ENDED_MESSAGE_TYPE,
-			content: ENDED,
-			display: false,
-			attribution: "agent",
-			timestamp: ++clock,
-		});
+		const delegation = custom(LIVE_DELEGATION_MESSAGE_TYPE, "list the names");
+		const saved = () => custom(LIVE_ENDED_MESSAGE_TYPE, ENDED, false);
 
 		expect(seen([delegation, answer("Ann and Bo."), saved(), typed("as a table")])).toEqual([
 			"voice: list the names",

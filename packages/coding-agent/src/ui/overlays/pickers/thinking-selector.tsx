@@ -31,7 +31,6 @@ export function ThinkingSelector(props: ThinkingSelectorProps): JSXNode {
 			icon="brain"
 			noun="levels"
 			items={items}
-			initial={props.current}
 			current={props.current ? [props.current] : []}
 			columns={[{ id: "depth", format: "bar" }]}
 			term={{ title: "Thinking Level", hint: null }}
