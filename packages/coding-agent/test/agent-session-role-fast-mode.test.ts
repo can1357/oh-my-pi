@@ -89,10 +89,23 @@ describe("role model fast mode", () => {
 			modelRoles: { default: "openai/gpt-5.5", smol: "openai/gpt-5.5" },
 			modelRoleFast: { smol: true },
 		});
-		await current.setModel(gpt(), "smol");
+		await current.applyRoleModel({ role: "smol", model: gpt(), explicitThinkingLevel: false });
 		expect(current.serviceTierByFamily.openai).toBe("priority");
-		await current.setModel(gpt(), "default");
+		await current.applyRoleModel({ role: "default", model: gpt(), explicitThinkingLevel: false });
 		expect(current.serviceTierByFamily.openai).toBeUndefined();
+	});
+
+	it("keeps a manual /fast across a model switch that is not role-driven", async () => {
+		const current = createSession({ modelRoles: { default: "openai/gpt-5.5" }, modelRoleFast: { smol: true } });
+		current.setFastMode(true);
+		await current.setModel(gpt());
+		expect(current.serviceTierByFamily.openai).toBe("priority");
+	});
+
+	it("does not turn on the priority tier for a model switch that is not role-driven", async () => {
+		const current = createSession({ modelRoles: { default: "openai/gpt-5.5" }, modelRoleFast: { default: true } });
+		await current.setModel(sonnet());
+		expect(current.serviceTierByFamily).toEqual({});
 	});
 
 	it("leaves the tier alone on role switches when no role has a preference", async () => {
@@ -138,6 +151,7 @@ describe("role model fast mode", () => {
 		expect(plain.modelRoleFast).toEqual({ default: true });
 		expect(findActiveModelPreset(current.settings)).toBe("plain");
 
+		current.setFastMode(true);
 		const applied = await applyModelPreset(current.settings, current, "fast");
 		expect(applied.kind).toBe("switched");
 		expect(current.settings.getModelRolesFast()).toEqual({ smol: true });

@@ -13858,6 +13858,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			/** A role-driven switch: apply `role`'s `modelRoleFast` preference. */
+			applyRoleFast?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		return this.#models.setModel(model, role, options);

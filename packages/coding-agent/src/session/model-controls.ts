@@ -288,6 +288,8 @@ export class ModelControls {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			/** A role-driven switch: apply `role`'s `modelRoleFast` preference (see {@link applyRoleFastMode}). */
+			applyRoleFast?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
@@ -301,7 +303,7 @@ export class ModelControls {
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
-		this.applyRoleFastMode(role);
+		if (options?.applyRoleFast) this.applyRoleFastMode(role);
 		if (options?.persist) {
 			this.#host.settings.setModelRole(
 				role,
@@ -455,7 +457,7 @@ export class ModelControls {
 	 * settings. Shared with role cycling and the plan-approval model slider.
 	 */
 	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		await this.setModel(entry.model, entry.role);
+		await this.setModel(entry.model, entry.role, { applyRoleFast: true });
 		if (entry.explicitThinkingLevel && entry.thinkingLevel !== undefined) {
 			this.setThinkingLevel(entry.thinkingLevel);
 		}
@@ -600,7 +602,7 @@ export class ModelControls {
 			);
 		if (!pick) return undefined;
 		try {
-			await this.setModel(pick, "default");
+			await this.setModel(pick, "default", { applyRoleFast: true });
 			if (role.model && role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
 				this.setThinkingLevel(role.thinkingLevel);
 			}

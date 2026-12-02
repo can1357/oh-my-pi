@@ -1121,6 +1121,7 @@ export class SelectorController {
 								selector,
 								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
 								persist: targetScope === "global",
+								applyRoleFast: true,
 							});
 							if (!switched) return false;
 							if (targetScope === "project") {
@@ -1210,6 +1211,7 @@ export class SelectorController {
 									thinkingLevel: effectiveIsAuto
 										? ThinkingLevel.Inherit
 										: (concreteThinking ?? ThinkingLevel.Inherit),
+									applyRoleFast: true,
 								});
 								if (!switched) return;
 								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);

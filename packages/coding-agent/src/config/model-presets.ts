@@ -428,7 +428,7 @@ async function applyModelPresetLocked(
 	const shadowed = shadowedRoles(settings, preset);
 	const thinkingShadow = shadowedThinking(settings, preset);
 	try {
-		await session.setModel(live.model, "default", { persist: false });
+		await session.setModel(live.model, "default", { persist: false, applyRoleFast: true });
 	} catch (error) {
 		return { kind: "failed", reason: errorMessage(error), shadowed };
 	}
