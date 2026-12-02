@@ -1225,7 +1225,10 @@ fn is_macos_malloc_stack_logging_var(key: &str) -> bool {
 }
 
 fn should_skip_env_var(key: &str) -> bool {
-	if key.starts_with("BASH_FUNC_") && key.ends_with("%%") {
+	if key
+		.strip_prefix("BASH_FUNC_")
+		.is_some_and(|rest| rest.ends_with("%%") || rest.ends_with("()"))
+	{
 		return true;
 	}
 	if is_macos_malloc_stack_logging_var(key) {
