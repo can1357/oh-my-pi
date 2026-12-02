@@ -119,6 +119,7 @@ export class Shell {
 	readonly #interceptors: InputInterceptor[] = [];
 	readonly #globalKeys: ((key: KeyEvent) => boolean)[] = [];
 	#home: UiNode | null = null;
+	#homeFocus: ((home: UiNode) => UiNode) | undefined;
 	#host: Host | undefined;
 	#theme: Accessor<Theme> | undefined;
 
@@ -126,7 +127,7 @@ export class Shell {
 		this.overlays = new Overlays({
 			focused: () => this.surface.focused(),
 			focus: node => this.surface.focus(node),
-			fallback: () => this.#home,
+			fallback: () => this.#homeTarget(),
 		});
 		const terminalDock = this.dock.terminalViews();
 		const nativeDock = this.dock.views(NATIVE_DOCK);
@@ -327,16 +328,27 @@ export class Shell {
 	/** The node holding keyboard focus (reactive). */
 	readonly focused: Accessor<UiNode | null> = () => this.surface.focused();
 
-	/** Move keyboard focus; `null` returns it to the home node. */
+	/** Move keyboard focus; `null` returns it to the home node (the node in it that takes the keys). */
 	focus(node: UiNode | null): void {
-		this.surface.focus(node ?? this.#home);
+		this.surface.focus(node ?? this.#homeTarget());
 	}
 
-	/** Where focus rests when nothing else holds it (the composer's editor). */
-	setHome(node: UiNode | null): void {
-		const wasHome = this.surface.focused() === this.#home;
+	/**
+	 * Where focus rests when nothing else holds it (the composer's editor). `focus` picks the node
+	 * inside `node` that takes the keys (a dialog's list or field), looked up each time focus goes home.
+	 */
+	setHome(node: UiNode | null, focus?: (home: UiNode) => UiNode): void {
+		const focused = this.surface.focused();
+		const wasHome = focused === this.#home || focused === this.#homeTarget();
 		this.#home = node;
-		if (wasHome || this.surface.focused() === null) this.surface.focus(node);
+		this.#homeFocus = focus;
+		if (wasHome || focused === null) this.surface.focus(this.#homeTarget());
+	}
+
+	/** The home, or the node inside it that takes the keys. */
+	#homeTarget(): UiNode | null {
+		const home = this.#home;
+		return home && this.#homeFocus ? this.#homeFocus(home) : home;
 	}
 }
 

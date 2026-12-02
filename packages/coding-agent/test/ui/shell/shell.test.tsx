@@ -2,6 +2,7 @@
 import { describe, expect, it } from "bun:test";
 import { createRoot, effect, isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { Overlays, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { isFullscreen } from "@oh-my-pi/pi-tui/term/backend";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
@@ -172,5 +173,38 @@ describe("Overlays", () => {
 		toast.close();
 		toast.close();
 		expect(closed).toBe(1);
+	});
+
+	// An extension's view node is built outside its overlay's scope, so closing the overlay leaves it undisposed.
+	it("falls back to home when the overlay around the previous holder closed first", () => {
+		const { focused, home, overlays } = setup();
+		const view = (<input />) as UiNode;
+		const custom = overlays.show(() => <overlay>{view}</overlay>, { focus: () => view });
+		expect(focused()).toBe(view);
+		const prompt = overlays.show(() => <picker />);
+		custom.close();
+		prompt.close();
+		expect(view.disposed).toBe(false);
+		expect(focused()).toBe(home);
+	});
+
+	// A prompt in the composer's place leaves the keys to an overlay only while the screen is hidden.
+	it("reports the keys held in an overlay while a full-screen one is open", () => {
+		const { focused, home, overlays } = setup();
+		const sheet = overlays.show(() => <overlay anchor="bottom" />);
+		expect(overlays.holdsFocusOver(isFullscreen)).toBe(false);
+		sheet.close();
+
+		const screen = overlays.show(() => <overlay size="full" />);
+		expect(overlays.holdsFocusOver(isFullscreen)).toBe(true);
+		const nested = overlays.show(() => <overlay anchor="bottom" />);
+		expect(overlays.holdsFocusOver(isFullscreen)).toBe(true);
+		nested.close();
+		screen.close();
+
+		const unfocused = overlays.show(() => <overlay size="full" />, { focus: false });
+		expect(focused()).toBe(home);
+		expect(overlays.holdsFocusOver(isFullscreen)).toBe(false);
+		unfocused.close();
 	});
 });

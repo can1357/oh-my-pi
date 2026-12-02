@@ -1627,10 +1627,12 @@ export class ExtensionUiController {
 				let node: UiNode | undefined;
 				handle = this.ctx.shell.overlays.show(
 					() => extensionOverlay((node = view()), options.fullscreen === true, this.ctx.shell.native()),
-					// A view that is its own sheet takes the keys on the screen inside it.
+					// A view that is its own sheet takes the keys on the screen inside it. Its own code may
+					// wait on a prompt it asks for, so prompts show above it.
 					{
 						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
 						mouse: options.mouse,
+						raisePrompts: true,
 					},
 				);
 				options.onHandle?.({
