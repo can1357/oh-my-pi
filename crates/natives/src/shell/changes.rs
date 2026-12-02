@@ -10,7 +10,7 @@
 //! files in a git work tree that git does not ignore and that are not part
 //! of a `.git` directory. Logs, build output and scratch files under the
 //! temp directory are never read. [`TouchSession`] applies the same rule
-//! to the paths a touch channel (Unix socket or Windows named pipe) hears.
+//! to paths forwarded by the daemon.
 //! Paths are reported with each directory resolved to its real path, so a file
 //! reached through a symlink (macOS's `/var` for `/private/var`) is one file.
 //! [`resolve_touch_scope`] tells the hooks in programs a run launches which
@@ -29,9 +29,12 @@ use ignore::{
 	Match,
 	gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path},
 };
-use napi::{bindgen_prelude::Buffer, threadsafe_function::ThreadsafeFunctionCallMode};
+use napi::{
+	bindgen_prelude::{Buffer, Object},
+	threadsafe_function::ThreadsafeFunctionCallMode,
+};
 use napi_derive::napi;
-use omp_vfs::{ChangeSink, FileAccess, Fs};
+use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchBefore, TouchRoute};
 use parking_lot::Mutex;
 
 use super::vfs::{ShellAccess, ShellAccessHandler, ShellFileChange, ShellFileChangeHandler};
@@ -304,50 +307,35 @@ impl ChangeSink for Collected {
 	}
 }
 
-/// The touch channel of an eval cell (a Unix socket, or a named pipe on
-/// Windows): the hooks in the cell's processes send each path before
-/// changing it, the host snapshots the ones git would track, and `flush()`
-/// (a mid-cell sync) or `close()` (the cell's end) returns what they became,
+/// Tracks pre-write touch reports for an eval cell. `flush()` (a mid-cell
+/// sync) or `close()` (the cell's end) returns the changes git would track,
 /// as `ShellFilesystem.onFileChange` reports a command's changes.
 #[napi]
 pub struct TouchSession {
 	/// `None` once closed.
-	server:      Mutex<Option<omp_vfs::TouchServer>>,
-	/// The server's collector, flushed without the server.
-	collector:   omp_vfs::ChangeCollector,
-	sink:        Arc<Collected>,
-	socket_path: String,
+	route:     Mutex<Option<TouchRoute>>,
+	collector: ChangeCollector,
+	sink:      Arc<Collected>,
 }
 
 #[napi]
 impl TouchSession {
-	/// Binds a fresh touch channel: a socket in the temp directory, or a
-	/// named pipe on Windows.
+	/// Registers the eval collector for a daemon-assigned touch route.
 	#[napi(factory)]
-	pub fn open() -> napi::Result<Self> {
+	pub fn open(id: String) -> napi::Result<Self> {
 		let sink = Arc::new(Collected::default());
 		let collector = Fs::native()
 			.with_change_sink(sink.clone())
 			.change_collector()
 			.ok_or_else(|| napi::Error::from_reason("Touch session without a change sink"))?;
-		let server = omp_vfs::TouchServer::start(collector.clone())
-			.map_err(|err| napi::Error::from_reason(format!("Failed to bind touch channel: {err}")))?;
-		let socket_path = server
-			.socket_path()
-			.to_str()
-			.ok_or_else(|| napi::Error::from_reason("Touch channel path is not UTF-8"))?
-			.to_owned();
-		Ok(Self { server: Mutex::new(Some(server)), collector, sink, socket_path })
+		let route = TouchRoute::register(id.into(), collector.clone()).map_err(|err| {
+			napi::Error::from_reason(format!("Failed to register touch route: {err}"))
+		})?;
+		Ok(Self { route: Mutex::new(Some(route)), collector, sink })
 	}
 
-	/// The channel path, for `PI_TOUCH_SOCK`.
-	#[napi(getter)]
-	pub fn socket_path(&self) -> String {
-		self.socket_path.clone()
-	}
-
-	/// What the paths heard so far became, in files git would track; the
-	/// channel stays open, and a path heard again is snapshotted afresh.
+	/// Returns tracked changes so far without closing the route. A path
+	/// reported again is snapshotted afresh.
 	#[napi]
 	pub fn flush(&self) -> task::Promise<Vec<ShellFileChange>> {
 		let collector = self.collector.clone();
@@ -355,28 +343,46 @@ impl TouchSession {
 		task::blocking("shell.touch_session.flush", (), move |_| Ok(flushed(&collector, &sink)))
 	}
 
-	/// Unbinds the channel, then returns what the paths heard since the last
-	/// flush became, in files git would track.
+	/// Unregisters the route and returns tracked changes since the last flush.
 	#[napi]
 	pub fn close(&self) -> task::Promise<Vec<ShellFileChange>> {
-		let server = self.server.lock().take();
+		let route = self.route.lock().take();
 		let sink = Arc::clone(&self.sink);
-		task::blocking("shell.touch_session.close", (), move |_| Ok(closed(server, &sink)))
+		task::blocking("shell.touch_session.close", (), move |_| Ok(closed(route, &sink)))
 	}
 }
 
 /// What the paths `collector` heard so far became.
-fn flushed(collector: &omp_vfs::ChangeCollector, sink: &Collected) -> Vec<ShellFileChange> {
+fn flushed(collector: &ChangeCollector, sink: &Collected) -> Vec<ShellFileChange> {
 	collector.flush();
 	std::mem::take(&mut *sink.changes.lock())
 }
 
-/// Unbinds `server` (which flushes it), then what the paths it heard became.
-fn closed(server: Option<omp_vfs::TouchServer>, sink: &Collected) -> Vec<ShellFileChange> {
-	if let Some(server) = server {
-		server.close();
-	}
+/// Unregisters the route (which flushes it), then returns what changed.
+fn closed(route: Option<TouchRoute>, sink: &Collected) -> Vec<ShellFileChange> {
+	drop(route);
 	std::mem::take(&mut *sink.changes.lock())
+}
+
+/// Records a daemon-forwarded absolute path before acknowledging the writer.
+/// Omit `preimage` to read disk; `{}` means absent and `content` holds the
+/// supplied bytes, including an empty buffer for an existing empty file.
+/// Returns `false` if the route or path is invalid.
+#[napi(ts_args_type = "id: string, path: string, preimage?: { content?: Buffer }")]
+pub fn report_touch(
+	id: String,
+	path: String,
+	preimage: Option<Object<'_>>,
+) -> napi::Result<task::Promise<bool>> {
+	let preimage = preimage
+		.map(|value| value.get::<Buffer>("content"))
+		.transpose()?;
+	Ok(task::blocking("shell.report_touch", (), move |_| {
+		let before = preimage
+			.as_ref()
+			.map_or(TouchBefore::Disk, |content| TouchBefore::Preimage(content.as_deref()));
+		Ok(omp_vfs::report_touch(&id, Path::new(&path), before))
+	}))
 }
 
 /// Whether the embedded shell traces external writes through Linux
@@ -579,13 +585,10 @@ mod tests {
 		assert_eq!(tracked.canonicalize(&link.join("alias.rs")), real.join("alias.rs"));
 	}
 
-	/// A cell's socket reports the tracked files its processes changed at each
-	/// flush, snapshots a file heard again after a flush afresh, and goes
-	/// once closed.
+	/// A cell's route reports the tracked files its processes changed at each
+	/// flush, then rejects reports after close.
 	#[test]
-	fn touch_session_reports_what_its_socket_heard() {
-		use std::io::{Read, Write};
-
+	fn touch_session_reports_tracked_changes_until_close() {
 		let temp = tempfile::tempdir().expect("temp dir");
 		let root = temp.path().join("repo");
 		let write = |name: &str, content: &str| {
@@ -599,25 +602,9 @@ mod tests {
 		write("build/out.txt", "a\n");
 		let real = real_path(&root).expect("real path").join("notes.md");
 
-		let session = TouchSession::open().expect("touch session");
-		let sock = PathBuf::from(session.socket_path());
-		#[cfg(unix)]
-		let mut stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
-		#[cfg(windows)]
-		let mut stream = std::fs::OpenOptions::new()
-			.read(true)
-			.write(true)
-			.open(&sock)
-			.expect("connect");
-		let mut send = |name: &str| {
-			stream
-				.write_all(root.join(name).to_str().expect("UTF-8 path").as_bytes())
-				.and_then(|()| stream.write_all(b"\0"))
-				.expect("send");
-			let mut ack = [0u8];
-			stream.read_exact(&mut ack).expect("ack");
-			assert_eq!(ack, [1]);
-		};
+		let id = "eval-test-tracked-changes";
+		let session = TouchSession::open(id.to_owned()).expect("touch session");
+		let send = |name: &str, before| omp_vfs::report_touch(id, &root.join(name), before);
 		let summary = |changes: Vec<ShellFileChange>| {
 			changes
 				.into_iter()
@@ -633,20 +620,19 @@ mod tests {
 			vec![(real.clone(), Some(before.to_owned()), Some(after.to_owned()))]
 		};
 
-		send("notes.md");
-		send("build/out.txt");
+		assert!(send("notes.md", TouchBefore::Disk));
+		assert!(send("build/out.txt", TouchBefore::Preimage(Some(b"a\n"))));
 		write("notes.md", "two\n");
 		write("build/out.txt", "b\n");
 		assert_eq!(summary(flushed(&session.collector, &session.sink)), change("one\n", "two\n"));
 
-		send("notes.md");
+		assert!(send("notes.md", TouchBefore::Preimage(Some(b"two\n"))));
 		write("notes.md", "three\n");
 		assert_eq!(
-			summary(closed(session.server.lock().take(), &session.sink)),
+			summary(closed(session.route.lock().take(), &session.sink)),
 			change("two\n", "three\n")
 		);
-		#[cfg(unix)]
-		assert!(!sock.exists());
+		assert!(!send("notes.md", TouchBefore::Disk));
 	}
 
 	#[test]

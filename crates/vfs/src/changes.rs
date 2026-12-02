@@ -23,10 +23,10 @@
 //! content in one scope.
 
 use std::{
-	collections::HashSet,
+	collections::{HashMap, HashSet, hash_map::Entry},
 	fmt, io,
 	path::{Path, PathBuf},
-	sync::Arc,
+	sync::{Arc, LazyLock},
 };
 
 use parking_lot::Mutex;
@@ -303,7 +303,7 @@ impl ChangeCollector {
 
 	/// Records a supplied snapshot without consulting disk or the sink. Pull
 	/// clients can send these while holding the mount freeze lock.
-	pub(crate) fn touch_preimage(&self, path: &Path, content: Option<&[u8]>) {
+	fn touch_preimage(&self, path: &Path, content: Option<&[u8]>) {
 		self.scope.touched.lock().remember_preimage(path, content);
 	}
 
@@ -313,6 +313,83 @@ impl ChangeCollector {
 	pub fn flush(&self) {
 		self.scope.flush();
 	}
+}
+
+/// What a touch reports about the path before the writer changes it.
+pub enum TouchBefore<'a> {
+	/// Snapshot the path on disk before acknowledging the touch.
+	Disk,
+	/// Use the writer's snapshot; `None` means it was absent.
+	Preimage(Option<&'a [u8]>),
+}
+
+struct RegisteredTouch {
+	collector: ChangeCollector,
+	/// A closer waits for the current snapshot and prevents further ones.
+	active:    Mutex<bool>,
+}
+
+static TOUCH_ROUTES: LazyLock<Mutex<HashMap<Arc<str>, Arc<RegisteredTouch>>>> =
+	LazyLock::new(Mutex::default);
+
+/// Registers an opaque touch route in this process. Dropping the guard
+/// unregisters the route, waits for an in-flight snapshot, and flushes it.
+pub struct TouchRoute {
+	id:    Arc<str>,
+	state: Arc<RegisteredTouch>,
+}
+
+impl TouchRoute {
+	/// Hooks report to `collector` using `id`, which must not already be
+	/// registered in this process.
+	pub fn register(id: Arc<str>, collector: ChangeCollector) -> io::Result<Self> {
+		if id.is_empty() {
+			return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty touch route"));
+		}
+		match TOUCH_ROUTES.lock().entry(Arc::clone(&id)) {
+			Entry::Occupied(_) => {
+				Err(io::Error::new(io::ErrorKind::AlreadyExists, "touch route already registered"))
+			},
+			Entry::Vacant(slot) => {
+				let state = Arc::new(RegisteredTouch { collector, active: Mutex::new(true) });
+				slot.insert(Arc::clone(&state));
+				Ok(Self { id, state })
+			},
+		}
+	}
+
+	/// The id used to register this route.
+	pub fn id(&self) -> Arc<str> {
+		Arc::clone(&self.id)
+	}
+}
+
+impl Drop for TouchRoute {
+	fn drop(&mut self) {
+		TOUCH_ROUTES.lock().remove(&self.id);
+		*self.state.active.lock() = false;
+		self.state.collector.flush();
+	}
+}
+
+/// Records an absolute host path on the named route before returning `true`.
+/// Returns `false` for an invalid path or a route no longer registered.
+pub fn report_touch(id: &str, path: &Path, before: TouchBefore<'_>) -> bool {
+	if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+		return false;
+	}
+	let Some(route) = TOUCH_ROUTES.lock().get(id).cloned() else {
+		return false;
+	};
+	let active = route.active.lock();
+	if !*active {
+		return false;
+	}
+	match before {
+		TouchBefore::Disk => route.collector.touch(path),
+		TouchBefore::Preimage(content) => route.collector.touch_preimage(path, content),
+	}
+	true
 }
 
 /// Change reporting of a facade view: the installed sink, and the scope that

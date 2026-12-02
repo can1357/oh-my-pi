@@ -155,6 +155,7 @@ export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("rend
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
 export const renderSnapcompactPng = nativeBindings.renderSnapcompactPng ?? missingNativeExport("renderSnapcompactPng");
 export const repairHeredocContinuations = nativeBindings.repairHeredocContinuations ?? missingNativeExport("repairHeredocContinuations");
+export const reportTouch = nativeBindings.reportTouch ?? missingNativeExport("reportTouch");
 export const resolveSnapcompactFont = nativeBindings.resolveSnapcompactFont ?? missingNativeExport("resolveSnapcompactFont");
 export const resolveTouchScope = nativeBindings.resolveTouchScope ?? missingNativeExport("resolveTouchScope");
 export const restoreConsoleInputMode = nativeBindings.restoreConsoleInputMode ?? missingNativeExport("restoreConsoleInputMode");

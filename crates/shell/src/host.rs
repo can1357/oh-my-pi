@@ -320,9 +320,8 @@ pub struct PiHost {
 	pipe_tap:     Option<Arc<dyn crate::bash::PipeTap>>,
 	/// Observes the events of the command being run.
 	events:       Option<Arc<dyn crate::bash::EventSink>>,
-	/// Externals running under each touch socket, and each socket's
-	/// server; the last external under one to exit reports it ([`touch`]).
-	/// Dropping the host unbinds the sockets.
+	/// Collectors for touch routes and the externals running under them
+	/// ([`touch`]).
 	touch_active: Arc<touch::TouchActive>,
 }
 
@@ -515,8 +514,8 @@ impl PiHost {
 	/// program or working directory the filesystem backs with a host file is
 	/// handed to the external as that file (see [`PiHost::spawn`]).
 	pub fn set_vfs(&mut self, vfs: Option<crate::vfs::VfsFs>) {
-		// The touch sockets report to the filesystem they were bound for.
-		self.touch_active.close_sockets();
+		// Each route reports to the filesystem it was registered for.
+		self.touch_active.close_routes();
 		self.vfs = vfs;
 	}
 
@@ -525,10 +524,10 @@ impl PiHost {
 		self.vfs.as_ref()
 	}
 
-	/// Retire every bound touch socket; idle ones close and unlink at once,
-	/// busy ones once their last running external exits.
-	pub fn close_touch_sockets(&self) {
-		self.touch_active.close_sockets();
+	/// Retire every touch route; idle ones unregister at once, busy ones when
+	/// their last external exits.
+	pub fn close_touch_routes(&self) {
+		self.touch_active.close_routes();
 	}
 
 	/// Mirror the pipeline pipes of the commands run from now on to `tap`
@@ -708,10 +707,8 @@ impl crate::bash::Host for PiHost {
 	/// only after the resolution succeeded, so dropping it earlier spawns
 	/// nothing. Any other spawn launches at once and returns a ready future.
 	///
-	/// While the environment names a touch socket or log, each external counts
-	/// as running under it, and the filesystem reports what the Python, Node and
-	/// Bun in their process trees changed once the last of them exits
-	/// ([`touch`]).
+	/// While the environment names a touch route, the filesystem reports what
+	/// the externals changed once the last of them exits ([`touch`]).
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
 		// Every external launches through here: the filesystem's sink hears
 		// that the run left the process.
