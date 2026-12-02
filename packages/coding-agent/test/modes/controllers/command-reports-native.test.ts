@@ -225,7 +225,7 @@ describe("command reports in Tern", () => {
 		it("mounts the viewer as a report sheet whose title follows the open category, and Escape steps back out to the composer", async () => {
 			await using app = await tern();
 			const { ui } = app;
-			app.controller(session).handleContextCommand();
+			await app.controller(session).handleContextCommand();
 
 			const { overlay, content } = app.sheet();
 			expect(overlay.p).toEqual({
