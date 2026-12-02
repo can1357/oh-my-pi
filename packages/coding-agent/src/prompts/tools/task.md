@@ -34,7 +34,7 @@ Run one agent synchronously.
 {% if batchEnabled %}
 - `context`: shared (`# Goal`, `# Contract` interfaces); NEVER repeat per task.
 {% if asyncEnabled %}
-- `wake`: `"each"` (default) delivers each result as it lands; `"all"` holds the call's results until the last settles, then delivers them as one batch, and `wait` blocks for all of them. Use `"all"` for a fan-out you only act on jointly. Top level sets the call default; a `tasks[]` item's `wake` overrides it.
+- `wake`: `"each"` (default) delivers each result as it lands; `"all"` holds the call's results until the last settles, then delivers them as one follow-up, and `wait` blocks for all of them. Use `"all"` for a fan-out you only act on jointly. Top level sets the call default; a `tasks[]` item's `wake` overrides it.
 {% endif %}
 {% endif %}
 {% if steps %}

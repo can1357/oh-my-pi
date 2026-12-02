@@ -6,7 +6,7 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
 import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { type AsyncJob, type AsyncJobFilter, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as daemonClient from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
@@ -49,6 +49,28 @@ function runningJob(manager: AsyncJobManager, name = "build") {
 	const run = Promise.withResolvers<string>();
 	const id = manager.register("bash", name, async () => run.promise, { ownerId: "Main" });
 	return { id, resolve: run.resolve };
+}
+
+/** Registers a running `task` job owned by `Main` in the `wake: "all"` wave `wave:1`; `resolve` settles it. */
+function waveJob(manager: AsyncJobManager, name: string) {
+	const run = Promise.withResolvers<string>();
+	const id = manager.register("task", name, async () => run.promise, { ownerId: "Main", deliveryGroup: "wave:1" });
+	return { id, resolve: run.resolve };
+}
+
+/** Serves copies of the job rows, as a worker's remote manager does: a copy keeps the status it was read with. */
+function snapshotRows(manager: AsyncJobManager): AsyncJobManager {
+	const copy = (job: AsyncJob): AsyncJob => ({ ...job });
+	return new Proxy(manager, {
+		get(target, key) {
+			if (key === "getJob") return (id: string) => target.getJob(id) && copy(target.getJob(id)!);
+			if (key === "getRunningJobs" || key === "getAllJobs") {
+				return (filter?: AsyncJobFilter) => target[key](filter).map(copy);
+			}
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
 }
 
 /** Fake timers plus a manager holding one running job owned by `Main`. */
@@ -259,15 +281,7 @@ describe("wait", () => {
 	test("a wait on a wave ends only once its last job settles, reporting the result held before the wait", async () => {
 		vi.useFakeTimers();
 		const manager = quietManager();
-		const wave = (name: string) => {
-			const run = Promise.withResolvers<string>();
-			const id = manager.register("task", name, async () => run.promise, {
-				ownerId: "Main",
-				deliveryGroup: "wave:1",
-			});
-			return { id, resolve: run.resolve };
-		};
-		const [early, mid, last] = [wave("early"), wave("mid"), wave("last")];
+		const [early, mid, last] = [waveJob(manager, "early"), waveJob(manager, "mid"), waveJob(manager, "last")];
 		early.resolve("early done");
 		await manager.getJob(early.id)?.promise;
 
@@ -290,6 +304,51 @@ describe("wait", () => {
 			[last.id, "completed"],
 		]);
 		expect(manager.isJobResultConsumed(early.id)).toBe(true);
+	});
+
+	test("a wait watches a wave's settled members too, so the wave's release pushes none of them mid-wait", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const pushed: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			pushed.push(jobId);
+		});
+		const [early, late] = [waveJob(manager, "early"), waveJob(manager, "late")];
+		const other = runningJob(manager, "other");
+		early.resolve("early done");
+		await manager.getJob(early.id)?.promise;
+
+		const waiting = new WaitTool(session(manager)).execute("wait", {});
+		late.resolve("late done");
+		await flushMicrotasks();
+		expect(pushed).toEqual([]);
+		vi.advanceTimersByTime(2_000);
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[early.id, "completed"],
+			[late.id, "completed"],
+			[other.id, "running"],
+		]);
+		expect(report(result)).toContain("Delivery: delivered by this wait with the rest of its wave.");
+		expect(pushed).toEqual([]);
+	});
+
+	test("a wait an unrelated job ends leaves a settled wave member held, reading worker-style row snapshots", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const other = runningJob(manager, "other");
+		const waiting = new WaitTool(session(snapshotRows(manager))).execute("wait", {});
+		first.resolve("first done");
+		other.resolve("other done");
+		await flushMicrotasks();
+		vi.advanceTimersByTime(2_000);
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[last.id, "running"],
+			[other.id, "completed"],
+		]);
+		expect(manager.isJobResultConsumed(first.id)).toBe(false);
 	});
 
 	test("live wait updates only on changes to watched jobs, coalescing progress and preserving elapsed clocks", async () => {
@@ -595,6 +654,18 @@ describe("wait", () => {
 		job.resolve("build complete");
 		const result = await withTimeout(waiting, 1_000, "wait stayed behind daemon discovery");
 		expect(result.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "completed" });
+	});
+
+	test("a wave settling while the daemon is still being reached ends the wait once its last job settles", async () => {
+		vi.spyOn(daemonClient, "daemonClient").mockReturnValue(new Promise<DaemonClient>(() => {}));
+		const manager = quietManager();
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const waiting = new WaitTool(session(manager, "Main", true)).execute("wait-wave-discovery", {});
+		first.resolve("first done");
+		await flushMicrotasks();
+		last.resolve("last done");
+		const result = await withTimeout(waiting, 1_000, "the wave stayed behind daemon discovery");
+		expect(result.details?.jobs?.map(job => job.id)).toEqual([first.id, last.id]);
 	});
 
 	test("an abort during the first daemon connect ends the wait at once", async () => {

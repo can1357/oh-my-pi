@@ -214,9 +214,11 @@ export interface AsyncJob {
 	foreground?: boolean;
 	/**
 	 * Wave key shared by the jobs one `task` call started with `wake: "all"`.
-	 * While any job of the same owner and key still runs, the completion push
-	 * of every settled one is held; the last to settle releases them all in
-	 * registration order, so the owner wakes once for the wave.
+	 * Until every job of the same owner and key has settled its run (`endTime`
+	 * set; a cancelled job still unwinding keeps the wave open, as it keeps
+	 * `wait` blocked on its promise), the completion push of every settled one
+	 * is held; the last to settle releases them all in registration order, so
+	 * the owner wakes once for the wave.
 	 */
 	deliveryGroup?: string;
 	/**
@@ -1538,17 +1540,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#supersededDeliveries.has(jobId);
 	}
 
-	/** Whether a job of `job`'s wave and owner still runs, holding the wave's completion pushes. */
+	/** Whether a job of `job`'s wave and owner has not settled its run yet, holding the wave's completion pushes. */
 	#waveOpen(job: AsyncJob): boolean {
 		if (job.deliveryGroup === undefined) return false;
 		for (const member of this.#jobs.values()) {
-			if (member.status !== "running" || member.ownerId !== job.ownerId) continue;
+			if (member.endTime !== undefined || member.ownerId !== job.ownerId) continue;
 			if (member.deliveryGroup === job.deliveryGroup) return true;
 		}
 		return false;
 	}
 
-	/** Once `settled`'s wave has no running job left, queue every held push back to back and re-arm eviction. */
+	/** Once every run of `settled`'s wave has settled, queue every held push back to back and re-arm eviction. */
 	#releaseWave(settled: AsyncJob): void {
 		if (this.#waveOpen(settled)) return;
 		for (const member of this.#jobs.values()) {
@@ -1561,10 +1563,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? ""),
 				);
 			}
-			// The settling job and a cancelled one still unwinding arm their own eviction as they settle.
-			if (member !== settled && member.endTime !== undefined) {
-				this.#scheduleEviction(member.id, consumed ? this.#consumedResultEvictionMs : undefined);
-			}
+			if (member === settled) continue;
+			this.#scheduleEviction(member.id, consumed ? this.#consumedResultEvictionMs : undefined);
 		}
 	}
 

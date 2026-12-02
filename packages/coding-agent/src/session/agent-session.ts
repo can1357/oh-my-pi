@@ -1366,6 +1366,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * across a `/new` or `/resume` is dropped regardless of job-id reuse.
 	 */
 	#asyncDeliveryEpoch = 0;
+	/** Receipts a released wave's first delivery left its siblings, until each sibling's own delivery takes it. */
+	readonly #waveClaims = new Map<string, Promise<void>>();
+	/** Wave members whose entry sits on the yield queue, so a later delivery of their wave does not enqueue them again. */
+	readonly #waveQueued = new Set<string>();
 
 	readonly #irc: IrcBridge;
 	#ircWakeTurnObserver:
@@ -4110,6 +4114,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// queued, so a prior session's background job cannot inject into the next
 		// transcript.
 		this.#asyncDeliveryEpoch += 1;
+		this.#waveClaims.clear();
 		this.yieldQueue.clear("async-result");
 		this.yieldQueue.clear(ASYNC_NOTIFY_MESSAGE_TYPE);
 	}
@@ -4365,18 +4370,80 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// must not enqueue — the suppression marker alone is unreliable because
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
+		if (job?.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, epoch);
+		const entry = await this.#asyncResultEntry(manager, jobId, text, job, epoch);
+		if (entry) await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", entry);
+	}
+
+	/** One formatted async-result entry; undefined once the session, its generation, or the delivery moved on. */
+	async #asyncResultEntry(
+		manager: AsyncJobManagerApi,
+		jobId: string,
+		text: string,
+		job: AsyncJob | undefined,
+		epoch: number,
+	): Promise<AsyncResultEntry | undefined> {
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
-		if (this.#isDisposed) return;
-		if (epoch !== this.#asyncDeliveryEpoch) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+		if (this.#isDisposed || epoch !== this.#asyncDeliveryEpoch || manager.isDeliverySuppressed(jobId)) return;
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
-		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {
-			jobId,
-			result: formatted,
-			job,
-			durationMs,
-			epoch,
+		return { jobId, result: formatted, job, durationMs, epoch };
+	}
+
+	/**
+	 * A released `wake: "all"` wave queues one delivery per member; formatting each on its own could reorder them,
+	 * or split them across follow-ups when an artifact write outlasts the idle window. The first member to arrive
+	 * formats every member still owed and enqueues them together in registration order; the others take the
+	 * receipts it left them.
+	 */
+	async #deliverWave(manager: AsyncJobManagerApi, job: AsyncJob, text: string, epoch: number): Promise<void> {
+		// The release queues its members synchronously, so one microtask later every one of them is pending.
+		await Promise.resolve();
+		const claimed = this.#waveClaims.get(job.id);
+		if (claimed) {
+			this.#waveClaims.delete(job.id);
+			return claimed;
+		}
+		if (this.#isDisposed || manager.isDeliverySuppressed(job.id)) return;
+		// Job rows list in registration order; this member reads as the row its delivery carries.
+		const members = manager
+			.getAllJobs({ ownerId: job.ownerId })
+			.filter(
+				member =>
+					member.id === job.id ||
+					(member.deliveryGroup === job.deliveryGroup &&
+						!this.#waveClaims.has(member.id) &&
+						!this.#waveQueued.has(member.id) &&
+						manager.isDeliveryPending(member.id) &&
+						!manager.isDeliverySuppressed(member.id)),
+			)
+			.map(member => (member.id === job.id ? job : member));
+		if (!members.includes(job)) members.unshift(job);
+		const receipts = members.map(member => {
+			const receipt = Promise.withResolvers<void>();
+			// A sibling whose delivery never arrives (consumed meanwhile) leaves its receipt unobserved.
+			receipt.promise.catch(() => {});
+			if (member !== job) this.#waveClaims.set(member.id, receipt.promise);
+			return receipt;
 		});
+		const entries = await Promise.all(
+			members.map(member => {
+				const result = member === job ? text : member.status === "completed" ? member.resultText : member.errorText;
+				return this.#asyncResultEntry(manager, member.id, result ?? "", member, epoch);
+			}),
+		);
+		for (const [index, entry] of entries.entries()) {
+			const { resolve, reject } = receipts[index]!;
+			if (!entry) {
+				resolve();
+				continue;
+			}
+			this.#waveQueued.add(entry.jobId);
+			this.yieldQueue
+				.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
+				.finally(() => this.#waveQueued.delete(entry.jobId))
+				.then(resolve, reject);
+		}
+		return receipts[members.indexOf(job)]!.promise;
 	}
 
 	/**

@@ -23,6 +23,7 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import {
+	ASYNC_INLINE_RESULT_MAX_CHARS,
 	type AsyncResultDetails,
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
@@ -264,6 +265,39 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(session.wakeSources).toBeUndefined();
 		expect(manager.isJobResultConsumed("sub-job")).toBe(true);
 		expect(contextText(mock)).toContain("QUEUED RESULT");
+	});
+
+	it("enqueues a released wave at once in registration order while one member still spills to an artifact", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const allocate = sessionManager.allocateArtifactPath.bind(sessionManager);
+		const spilling = Promise.withResolvers<void>();
+		const spill = Promise.withResolvers<void>();
+		vi.spyOn(sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+			spilling.resolve();
+			await spill.promise;
+			return allocate();
+		});
+		const { manager } = await startSession({ agentId: "Lead", sessionManager });
+		const enqueued: string[] = [];
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			if (kind === "async-result") enqueued.push((entry as AsyncResultEntry).jobId);
+			return enqueue(kind, entry);
+		});
+		const wave = { ownerId: "Lead", deliveryGroup: "wave:1" };
+		const large = `LARGE-RESULT ${"x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS)}`;
+		manager.register("task", "large", async () => large, { ...wave, id: "Large" });
+		manager.register("task", "small", async () => "SMALL-RESULT", { ...wave, id: "Small" });
+		await spilling.promise;
+		expect(enqueued).toEqual([]);
+
+		spill.resolve();
+		await settleOwnedJobs(manager);
+		expect(enqueued).toEqual(["Large", "Small"]);
+		const messages = asyncResultMessages();
+		expect(messages).toHaveLength(1);
+		expect(textOf(messages[0]!.content)).toContain("LARGE-RESULT");
+		expect(textOf(messages[0]!.content)).toContain("SMALL-RESULT");
 	});
 
 	it("records a finished /tan for the next prompt without waking the owner or relaying its report", async () => {

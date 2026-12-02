@@ -43,9 +43,12 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 	return out;
 }
 
-/** Wave keys (see {@link AsyncJob.deliveryGroup}) with a running job in `jobs`: their settled members are still held. */
+/**
+ * Wave keys (see {@link AsyncJob.deliveryGroup}) with a job in `jobs` whose run has not settled
+ * (`endTime` unset, a cancelled job still unwinding included): their settled members are still held.
+ */
 export function openWaves(jobs: readonly AsyncJob[]): Set<string> {
-	return new Set(jobs.flatMap(job => (job.status === "running" && job.deliveryGroup ? [job.deliveryGroup] : [])));
+	return new Set(jobs.flatMap(job => (job.endTime === undefined && job.deliveryGroup ? [job.deliveryGroup] : [])));
 }
 
 /**
@@ -53,7 +56,7 @@ export function openWaves(jobs: readonly AsyncJob[]): Set<string> {
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
  * and currently watched results are excluded, as are wave members held while
- * a job of their wave still runs (see {@link AsyncJob.deliveryGroup}).
+ * a job of their wave has not settled (see {@link AsyncJob.deliveryGroup}).
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
 	const jobs = manager.getAllJobs({ ownerId });
@@ -313,6 +316,8 @@ export interface JobResultOptions {
 	 * call a genuinely late result had settled.
 	 */
 	startedAtMs?: number;
+	/** Settled `wake: "all"` members a `wait` held with the rest of their wave; their push never left. */
+	heldAtEntry?: ReadonlySet<string>;
 }
 
 /**
@@ -349,6 +354,7 @@ function describeDelivery(
 	watchedByWait: boolean,
 ): string {
 	if (alreadyConsumed) return "Delivery: already delivered or recovered.";
+	if (options.heldAtEntry?.has(job.id)) return "Delivery: delivered by this wait with the rest of its wave.";
 	if (options.settledAtEntry === undefined) {
 		if (watchedByWait) return "Delivery: delivered directly to wait.";
 	} else if (!options.settledAtEntry.has(job.id)) {
