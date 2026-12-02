@@ -10,6 +10,9 @@
 
 ### Fixed
 
+- Browser `tab.run` keeps a failed run's own error when request interception cannot be reset afterwards, and stops a navigation it left pending so the reset no longer stalls ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
+- A browser run's own `page.on("dialog")` listener settles a dialog before the tab's default handling, so its accept no longer fails as already handled ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
+- Browser runs that throw or leave unawaited a non-`Error` value fail with its message (a CDP error reads `message (code N)`) instead of `[object Object]` or ending the tab worker ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
 - `find` on a single named file searches the whole file instead of a sketch of it, and reports an error instead of "no hits" when the file is too large to search in full ([#16027](https://github.com/can1357/oh-my-pi/issues/16027), [#16114](https://github.com/can1357/oh-my-pi/pull/16114) by [@yuzu-octopus](https://github.com/yuzu-octopus))
 - Cache warming stops refreshing the previous prompt after `/shake`, `/drop-images`, or tool-output pruning rewrites messages the warmed request already sent, so it no longer pays for a cache entry the next turn cannot read ([#20898](https://github.com/can1357/oh-my-pi/issues/20898))
 - `/pause` now shows “ready to suspend” when `vibe_wait` is only waiting on paused workers and no other work is active ([#17381](https://github.com/can1357/oh-my-pi/issues/17381), [#21143](https://github.com/can1357/oh-my-pi/pull/21143) by [@J4ck1e2000](https://github.com/J4ck1e2000))

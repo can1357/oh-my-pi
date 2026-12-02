@@ -110,6 +110,8 @@ export interface PendingRun {
 	closeAc?: AbortController;
 	/** A direct `tab.waitForDownload()` call: it holds the tab until a download finishes. */
 	waitsForDownload?: boolean;
+	/** The worker failed this run and could not restore tab state after it; the tab must be recycled. */
+	recoverTab?: boolean;
 }
 
 interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
@@ -328,6 +330,14 @@ function longerBudgetHint(timeoutMs: number): string {
 	if (timeoutMs >= TOOL_TIMEOUTS.browser.max * 1000) return "";
 	return ` To give long page work more time, raise the Eval cell's \`timeout\` or pass \`timeout\` to \`tab.run\` (seconds, at most ${TOOL_TIMEOUTS.browser.max}); also raise or disable \`tools.maxTimeout\` if it caps that budget.`;
 }
+/** Reports the recycle after a run whose request interception could not be reset. */
+function interceptionResetNote(reattached: boolean | Error): string {
+	return reattached === true
+		? `Browser request interception could not be reset after this run; the tab was reattached to a new worker. ${RECYCLE_RESETS}`
+		: reattached === false
+			? "Browser request interception could not be reset after this run; the tab was closed."
+			: `Browser request interception could not be reset after this run. ${reattached.message}`;
+}
 const RENDERER_RELOADED_NOTE = `This tab's renderer had crashed, so the tab was reattached to a new worker and its page reloaded. ${RECYCLE_RESETS}`;
 /** What a recycle of a connection-scoped tab (see `WorkerTabSession.connectionScoped`) did to its page. */
 function recreatedPageNote(tab: WorkerTabSession): string {
@@ -379,7 +389,6 @@ const USER_CANCELLED_DEBUGGER = "canceled_by_user";
 const WORKER_EXIT_REATTACH_TIMEOUT_MS = 10_000;
 // A replacement worker that exits on its own this soon after the previous exit closes the tab instead of looping.
 const WORKER_EXIT_RETRY_WINDOW_MS = 10_000;
-class RecoverableWorkerError extends ToolError {}
 /** A message from a tab worker failed to deserialize; the worker keeps running. */
 class WorkerMessageError extends ToolError {}
 /** A worker `tab.goto` outlasted its budget; the page stays on what loaded. */
@@ -1546,15 +1555,7 @@ async function dispatchRun(
 					if (error instanceof TabHeldOutError) return error;
 					throw error;
 				});
-				result.displays.push({
-					type: "text",
-					text:
-						reattached === true
-							? `Browser request interception could not be reset after this run; the tab was reattached to a new worker. ${RECYCLE_RESETS}`
-							: reattached === false
-								? "Browser request interception could not be reset after this run; the tab was closed."
-								: `Browser request interception could not be reset after this run. ${reattached.message}`,
-				});
+				result.displays.push({ type: "text", text: interceptionResetNote(reattached) });
 			}
 			return result;
 		} catch (error) {
@@ -1688,7 +1689,7 @@ async function dispatchRun(
 			}
 			const runTimedOut =
 				error instanceof ToolError && error.message.startsWith("Browser code execution timed out after ");
-			if (runTimedOut || error instanceof RecoverableWorkerError) {
+			if (runTimedOut || pending.recoverTab) {
 				const reason = runTimedOut
 					? "Browser code execution timed out; tab killed"
 					: "Browser request interception cleanup failed; tab killed";
@@ -1705,6 +1706,8 @@ async function dispatchRun(
 							: `${error.message}. The tab could not be reattached and was released; open it again with browser.open().${longerBudgetHint(opts.timeoutMs)}`,
 					);
 				}
+				// The run's own error stands; the note says what the recycle did.
+				if (error instanceof Error) error.message = `${error.message}\n${interceptionResetNote(reattached)}`;
 			}
 			throw error;
 		}
@@ -2568,6 +2571,7 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 			pending.resolve(msg.payload);
 			return;
 		}
+		pending.recoverTab = msg.error.recoverTab;
 		pending.reject(errorFromPayload(msg.error));
 		return;
 	}
@@ -3072,15 +3076,13 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 	}
 	const error = payload.rendererCrashed
 		? new RendererCrashedError(payload.message)
-		: payload.recoverTab
-			? new RecoverableWorkerError(payload.message)
-			: payload.isAbort
-				? new ToolAbortError()
-				: payload.navigationTimeout
-					? new NavigationTimeoutError(payload.message)
-					: payload.isToolError
-						? new ToolError(payload.message)
-						: new Error(payload.message);
+		: payload.isAbort
+			? new ToolAbortError()
+			: payload.navigationTimeout
+				? new NavigationTimeoutError(payload.message)
+				: payload.isToolError
+					? new ToolError(payload.message)
+					: new Error(payload.message);
 	error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
 	if (payload.missingPageGlobal) addPageGlobalHint(error);
