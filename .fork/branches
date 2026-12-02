@@ -7,7 +7,6 @@ fix/skip-underscore-extension-files
 relay/zys-10234-3ff86e7ac4
 fix/chat-completions-claude-demoted-reasoning
 fix/session-info-current-ui
-feat/composer-draft-stash
 fix/typed-text-import-declarations
 perf/startup-audit
 feat/stash-on-esc-restore
