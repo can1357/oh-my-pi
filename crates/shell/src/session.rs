@@ -2050,7 +2050,14 @@ mod tests {
 		.await
 		.unwrap();
 		assert_eq!(outcome.status, 0);
-		assert_eq!(sh(&mut s, "kill %1; wait %1").await.outcome.status, 143);
+		// The cleanup is bounded too: a job that `kill` missed would hold
+		// `wait` for the sleep's whole lifetime.
+		let cleanup = crate::testkit::wait::within(
+			"`kill %1` ends the background sleep",
+			sh(&mut s, "kill %1; wait %1"),
+		)
+		.await;
+		assert_eq!(cleanup.outcome.status, 143);
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -2292,18 +2299,24 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trapped_term_escalates_to_kill() {
 		let mut s = session();
+		let dir = tempfile::tempdir().unwrap();
+		let ready = dir.path().join("ready");
 		let cancel = CancellationToken::new();
-		let trigger = cancel.clone();
-		tokio::spawn(async move {
-			tokio::time::sleep(Duration::from_millis(200)).await;
-			trigger.cancel();
-		});
-		let outcome = crate::testkit::wait::within(
-			"trapped TERM escalates to KILL",
-			s.run("trap 'while :; do :; done' TERM; while :; do :; done", RunStdio::default(), cancel),
-		)
-		.await
-		.unwrap();
+		// The script says when its TERM trap is set, and only then does the
+		// cancel come: a cancel before the trap ends the run on TERM (143).
+		let script = format!(
+			"trap 'while :; do :; done' TERM; : > \"{}\"; while :; do :; done",
+			ready.display()
+		);
+		let limit = async {
+			crate::testkit::wait::until_exists("the TERM trap was never set", &ready).await;
+			cancel.cancel();
+		};
+		let (outcome, ()) = crate::testkit::wait::within("trapped TERM escalates to KILL", async {
+			tokio::join!(s.run(&script, RunStdio::default(), cancel.clone()), limit)
+		})
+		.await;
+		let outcome = outcome.unwrap();
 		assert!(outcome.cancelled);
 		assert_eq!(outcome.status, 137);
 	}

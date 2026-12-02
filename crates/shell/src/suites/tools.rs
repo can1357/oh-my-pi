@@ -7,6 +7,7 @@ use std::{
 	io::{Read as _, Seek as _},
 	os::unix::{ffi::OsStrExt as _, process::ExitStatusExt as _},
 	path::Path,
+	sync::Arc,
 	time::{Duration, Instant},
 };
 
@@ -14,6 +15,7 @@ use bstr::BString;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+	bash::trace::{RunTrace, history::HistoryData},
 	session::{RunOptions, RunStdio, Session, SessionConfig},
 	testkit::wait::{FIXTURE_LIFETIME, until_exists, until_some, within},
 };
@@ -69,21 +71,50 @@ fn read_back(mut file: std::fs::File) -> String {
 }
 
 async fn run_with(s: &mut Session, command: &str, cancel: CancellationToken) -> Ran {
+	run_options(s, RunOptions::new(command), cancel).await
+}
+
+async fn run_options(s: &mut Session, options: RunOptions, cancel: CancellationToken) -> Ran {
 	let (out, err) = (tempfile::tempfile().unwrap(), tempfile::tempfile().unwrap());
 	let stdio = RunStdio {
 		stdin:  Some(std::fs::File::open("/dev/null").unwrap()),
 		stdout: Some(out.try_clone().unwrap()),
 		stderr: Some(err.try_clone().unwrap()),
 	};
-	let outcome =
-		within(&format!("run `{command}`"), s.run_with(RunOptions::new(command), stdio, cancel))
-			.await
-			.unwrap();
+	let what = format!("run `{}`", options.command);
+	let outcome = within(&what, s.run_with(options, stdio, cancel))
+		.await
+		.unwrap();
 	Ran { status: outcome.status, stdout: read_back(out), stderr: read_back(err) }
 }
 
 async fn run(s: &mut Session, command: &str) -> Ran {
 	run_with(s, command, CancellationToken::new()).await
+}
+
+/// Whether `trace` shows a simple command named `name` expanded: it runs.
+fn started(trace: &RunTrace, name: &str) -> bool {
+	trace.snapshot().history.iter().any(|entry| {
+		matches!(&entry.data, HistoryData::CmdExpanded { argv, .. }
+			if argv.first().is_some_and(|arg| arg.as_slice() == name.as_bytes()))
+	})
+}
+
+/// Runs `command` in a session of its own whose `timeout` limit comes once
+/// the run's trace shows `operand` started. A gate fired before then expires
+/// `timeout` at its first poll, before its command has run at all.
+async fn run_limited_once_started(command: &str, operand: &str) -> Ran {
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("gate");
+	let mut s = session_gating_timeouts(&gate);
+	let trace = Arc::new(RunTrace::new(command));
+	let options = RunOptions { events: Some(trace.clone()), ..RunOptions::new(command) };
+	let (r, ()) = tokio::join!(run_options(&mut s, options, CancellationToken::new()), async {
+		let what = format!("`{operand}` never started in `{command}`");
+		until_some(&what, Duration::from_millis(10), || started(&trace, operand).then_some(())).await;
+		fire_timeouts(&gate);
+	});
+	r
 }
 
 /// Whether `pid` runs: a zombie, killed but not reaped yet, does not.
@@ -109,11 +140,7 @@ async fn pid_in(file: &Path) -> i32 {
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_expires_with_124_and_leaves_no_process() {
 	let secs = FIXTURE_LIFETIME.as_secs();
-	let dir = tempfile::tempdir().unwrap();
-	let gate = dir.path().join("gate");
-	let mut s = session_gating_timeouts(&gate);
-	fire_timeouts(&gate);
-	let r = run(&mut s, &format!("timeout 100 sleep {secs}")).await;
+	let r = run_limited_once_started(&format!("timeout 100 sleep {secs}"), "sleep").await;
 	assert_eq!(r.status, 124, "{}", r.stderr);
 
 	let fresh = tempfile::tempdir().unwrap();
@@ -147,13 +174,10 @@ async fn timeout_reports_the_status_of_a_command_that_finishes() {
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_runs_functions_and_builtins() {
 	let secs = FIXTURE_LIFETIME.as_secs();
-	let dir = tempfile::tempdir().unwrap();
-	let gate = dir.path().join("gate");
-	let mut s = session_gating_timeouts(&gate);
-	fire_timeouts(&gate);
-	let r = run(&mut s, &format!("f(){{ sleep {secs}; }}; timeout 100 f")).await;
+	let command = format!("f(){{ sleep {secs}; }}; timeout 100 f");
+	let r = run_limited_once_started(&command, "sleep").await;
 	assert_eq!(r.status, 124);
-	let r = run(&mut s, "timeout 100 eval 'while :; do :; done'").await;
+	let r = run_limited_once_started("timeout 100 eval 'while :; do :; done'", ":").await;
 	assert_eq!((r.status, r.stderr.as_str()), (124, ""));
 	// A command that finishes first: no deadline is reached.
 	let mut s = session();
@@ -164,23 +188,11 @@ async fn timeout_runs_functions_and_builtins() {
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_signals_and_statuses_follow_gnu() {
 	let secs = FIXTURE_LIFETIME.as_secs();
-	let dir = tempfile::tempdir().unwrap();
-	let gate = dir.path().join("gate");
-	let mut s = session_gating_timeouts(&gate);
-	fire_timeouts(&gate);
-	assert_eq!(
-		run(&mut s, &format!("timeout -s KILL 100 sleep {secs}"))
-			.await
-			.status,
-		137
-	);
-	assert_eq!(
-		run(&mut s, &format!("timeout --preserve-status 100 sleep {secs}"))
-			.await
-			.status,
-		143
-	);
-	let r = run(&mut s, &format!("timeout -v 100 sleep {secs}")).await;
+	let r = run_limited_once_started(&format!("timeout -s KILL 100 sleep {secs}"), "sleep").await;
+	assert_eq!(r.status, 137);
+	let command = format!("timeout --preserve-status 100 sleep {secs}");
+	assert_eq!(run_limited_once_started(&command, "sleep").await.status, 143);
+	let r = run_limited_once_started(&format!("timeout -v 100 sleep {secs}"), "sleep").await;
 	assert_eq!(r.status, 124);
 	assert_eq!(r.stderr, "timeout: sending signal TERM to command 'sleep'\n");
 }
@@ -378,13 +390,15 @@ async fn nohup_operand_survives_cancel_and_teardown() {
 		file.display()
 	);
 	let trigger = cancel.clone();
+	// The guard is armed before the cancel, so the detached operand dies with
+	// the test even when the run never ends.
 	let probe = async {
-		let pid = pid_in(&file).await;
+		let reap = Reap(pid_in(&file).await);
 		trigger.cancel();
-		pid
+		reap
 	};
-	let (r, pid) = tokio::join!(run_with(&mut s, &command, cancel), probe);
-	let _reap = Reap(pid);
+	let (r, reap) = tokio::join!(run_with(&mut s, &command, cancel), probe);
+	let pid = reap.0;
 	assert_ne!(r.status, 0, "the run was cancelled");
 	tokio::time::sleep(Duration::from_millis(1500)).await;
 	assert!(alive(pid), "the nohup operand died with the cancel");

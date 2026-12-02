@@ -1892,11 +1892,15 @@ async fn embedded_external_command_runs_in_its_own_session() {
 	});
 
 	// The child prints its pid and waits for the test's release, so `getsid`
-	// below reads a live process whatever the host's speed.
-	let gate = tempfile::tempdir().expect("release directory");
+	// below reads a live process whatever the host's speed. The release path
+	// holds a space and reaches the script as `$1`, outside its quotes.
+	let gate = tempfile::Builder::new()
+		.prefix("release gate ")
+		.tempdir()
+		.expect("release directory");
 	let release = gate.path().join("release");
 	let command = format!(
-		"/bin/sh -c 'printf \"%d\\n\" \"$$\"; while [ ! -e {} ]; do sleep 0.01; done'",
+		"/bin/sh -c 'printf \"%d\\n\" \"$$\"; while [ ! -e \"$1\" ]; do sleep 0.01; done' sh {}",
 		quote_arg(&release.to_string_lossy())
 	);
 	let shell_handle = tokio::spawn(async move {
@@ -1984,6 +1988,9 @@ async fn cancellation_allows_background_term_cleanup_while_builtin_is_running() 
 	assert_eq!(fs::read_to_string(root.path().join("cleaned")).expect("TERM cleanup"), "cleaned");
 }
 
+/// The readers of a cancelled run stay open for its shell's reader grace, so
+/// a TERM trap that writes after production's default cutoff
+/// (`CANCEL_READER_GRACE`, once 500 ms) still reaches the caller.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
@@ -1999,6 +2006,7 @@ async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
 	)
 	.expect("cleanup script");
 	let shell = shell_with_cancel_grace(None, LONG_GRACE);
+	let (tx, rx) = flume::unbounded::<String>();
 	let mut cancel = CancelToken::default();
 	let abort = cancel.emplace_abort_token();
 	let cwd = root.path().to_str().expect("utf8 cwd").to_owned();
@@ -2010,7 +2018,7 @@ async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
 					cwd: Some(cwd),
 					..Default::default()
 				},
-				None,
+				Some(tx),
 				cancel,
 			)
 			.await
@@ -2018,15 +2026,33 @@ async fn cancellation_keeps_output_open_for_a_term_trap_that_writes() {
 	until_exists("child ready", &root.path().join("ready")).await;
 	abort.abort(AbortReason::Signal);
 	until_exists("TERM trap started", &root.path().join("trapped")).await;
+	// Hold the trap past the default cutoff: a shell that closed its readers
+	// there, and not at its own grace, would leave `echo flushing` a closed
+	// pipe.
+	time::sleep(2 * CANCEL_READER_GRACE).await;
 	fs::write(root.path().join("release"), "").expect("release the trap");
 	let result = within("cancel finished", task)
 		.await
 		.expect("run task")
 		.expect("shell result");
 	assert!(result.cancelled);
+	let output: String = rx.drain().collect();
+	assert!(output.contains("flushing\n"), "the trap's output was lost: {output:?}");
 	assert_eq!(
 		fs::read_to_string(root.path().join("cleaned")).expect("TERM cleanup after writing output"),
 		"cleaned"
+	);
+}
+
+/// By default the readers of a cancelled run outlast the TERM grace of its
+/// processes, so a trap that writes inside that grace does not meet a closed
+/// pipe.
+#[test]
+fn default_reader_grace_outlasts_the_term_grace() {
+	assert!(
+		CANCEL_READER_GRACE > crate::host::TERM_GRACE,
+		"readers close after {CANCEL_READER_GRACE:?}, before the {:?} TERM grace ends",
+		crate::host::TERM_GRACE
 	);
 }
 
@@ -2315,11 +2341,16 @@ async fn embedded_pipeline_stage_runs_in_its_own_session() {
 		buf
 	});
 
-	let gate = tempfile::tempdir().expect("gate directory");
+	// The release path holds a space and reaches the script as `$1`, outside
+	// its quotes.
+	let gate = tempfile::Builder::new()
+		.prefix("release gate ")
+		.tempdir()
+		.expect("gate directory");
 	let release = gate.path().join("release");
 	let command = format!(
-		"/bin/sh -c 'printf \"%d\\n\" \"$$\"; while [ ! -e {} ]; do sleep 0.01; done' | /bin/sh -c \
-		 cat",
+		"/bin/sh -c 'printf \"%d\\n\" \"$$\"; while [ ! -e \"$1\" ]; do sleep 0.01; done' sh {} | \
+		 /bin/sh -c cat",
 		quote_arg(&release.to_string_lossy())
 	);
 	let shell_handle = tokio::spawn(async move {
