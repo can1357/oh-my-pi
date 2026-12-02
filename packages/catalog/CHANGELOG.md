@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- GPT-5.6 Luna no longer requires a paid Codex plan, so Free accounts are routed for it like other models ([#13273](https://github.com/can1357/oh-my-pi/issues/13273), [#20420](https://github.com/can1357/oh-my-pi/pull/20420) by [@JamieJ5926](https://github.com/JamieJ5926))
 - `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
 - Regional and alternate deployments show their vendor's logo: Kimi Code (Global), SiliconFlow (China), xAI Grok OAuth, GitLab Duo Agent, QwenCloud Token Plan, MiniMax Token Plan (China), Xiaomi Token Plans, Fire Pass, Muse Code, Cloudflare Workers AI, OpenCode Go, Ollama Cloud, Antigravity CLI, Amazon Bedrock Mantle and Apple Foundation Models
 
@@ -16,6 +13,7 @@
 ### Fixed
 
 - ai& models are named by their upstream model name instead of their description; the description shows in model details
+- GPT-5.6 Luna no longer requires a paid Codex plan, so Free accounts are routed for it like other models ([#13273](https://github.com/can1357/oh-my-pi/issues/13273), [#20420](https://github.com/can1357/oh-my-pi/pull/20420) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.1] - 2026-12-01
 
