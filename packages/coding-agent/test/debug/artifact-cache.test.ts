@@ -269,17 +269,19 @@ describe("artifact cache", () => {
 		expect(result).toEqual({ removed: 1 });
 	});
 
-	/** A folder named `local` beside a matching transcript is both the root's `local/` and a clone's spill root, ignoring case. */
-	it("treats a folder that is both a local root and a clone root as both, in any case", async () => {
+	/**
+	 * A folder is the root's `local/` or a clone's spill root only by its exact name,
+	 * as sub-session discovery matches a transcript to its folder.
+	 */
+	it("matches local/ and clone folders by their exact names", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		const project = path.join(root, "-project");
 		const stale = path.join(project, "stale");
 		const transcript = `${stale}.jsonl`;
-		const spills = ["Local/2.log", "Local/local/3.log", "local/1.log", "local/local/4.log"];
+		const spills = ["local/1.log", "Local/local/3.log"];
 		const keptFiles = Object.entries({
+			"local/2.bash.log": "Agent-written log",
 			"Local.jsonl": '{"id":"Local"}\n',
-			"Local/notes.txt": "Notes",
-			"local/notes.txt": "Notes",
 		});
 
 		await Bun.write(transcript, '{"id":"stale"}\n');
@@ -296,7 +298,7 @@ describe("artifact cache", () => {
 		for (const [name] of keptFiles) {
 			await age(path.join(stale, name), 60);
 		}
-		for (const directory of ["Local/local", "local/local", "Local", "local"]) {
+		for (const directory of ["Local/local", "Local", "local"]) {
 			await age(path.join(stale, directory), 60);
 		}
 		await age(project, 60);
@@ -304,12 +306,16 @@ describe("artifact cache", () => {
 		await age(transcript, 60);
 		await age(stale, 60);
 
-		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 4 });
+		const result = await clearArtifactCache(root, 30);
+
+		for (const [name, content] of keptFiles) {
+			const file = path.join(stale, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
 		for (const name of spills) {
 			expect(await exists(path.join(stale, name)), name).toBe(false);
 		}
-		for (const [name, content] of keptFiles) {
-			expect(await Bun.file(path.join(stale, name)).text(), name).toBe(content);
-		}
+		expect(result).toEqual({ removed: 2 });
 	});
 });
