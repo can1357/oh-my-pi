@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
@@ -59,6 +59,7 @@ import {
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
@@ -2104,6 +2105,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
+			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
+			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
 			if (runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
@@ -3014,14 +3017,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_login_providers": {
-				const providers = getOAuthProviders().map(provider => ({
-					id: provider.id,
-					name: provider.name,
-					available: provider.available,
-					authenticated:
-						session.modelRegistry.authStorage.keys.source(provider.storeCredentialsAs ?? provider.id) !==
-						undefined,
-				}));
+				const providers = getOAuthProviders()
+					.filter(provider => isLoginListed(provider, session.modelRegistry.authStorage.credentials))
+					.map(provider => ({
+						id: provider.id,
+						name: provider.name,
+						available: provider.available,
+						authenticated:
+							session.modelRegistry.authStorage.keys.source(provider.storeCredentialsAs ?? provider.id) !==
+							undefined,
+					}));
 				return success(id, "get_login_providers", { providers });
 			}
 

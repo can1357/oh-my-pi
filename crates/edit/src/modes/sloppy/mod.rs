@@ -279,7 +279,10 @@ impl ModeEngine for SloppyEngine {
 			entries:  sections
 				.into_iter()
 				.filter(|section| !section.body.is_empty())
-				.map(|section| (section.path, section.body))
+				.map(|section| {
+					let digest = parse::digest_body(&section.body).to_owned();
+					(section.path, digest)
+				})
 				.collect(),
 			file_ops: Vec::new(),
 		}

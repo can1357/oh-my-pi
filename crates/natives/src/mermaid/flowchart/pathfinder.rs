@@ -239,6 +239,71 @@ pub fn merge_path(path: Vec<GridCoord>) -> Vec<GridCoord> {
 	merged
 }
 
+/// Five points whose segments step one way, across, the same way and across
+/// again: a staircase, which turns three times and can turn once instead.
+pub fn is_staircase(&[start, first, second, third, end]: &[GridCoord; 5]) -> bool {
+	step(start, first) == step(second, third) && step(first, second) == step(third, end)
+}
+
+/// Flatten the staircases of a merged `path`.
+///
+/// The route keeps its length and the two end segments of each staircase keep
+/// their directions. A move replaces the middle three points with one new
+/// corner, and is made only when the cells it adds are free of boxes, not
+/// `taken` and not on the route, counting cells an earlier move left.
+pub fn straighten<S: ::std::hash::BuildHasher>(
+	grid: &HashMap<GridCoord, NodeId, S>,
+	mut path: Vec<GridCoord>,
+	taken: impl Fn(GridCoord) -> bool,
+) -> Vec<GridCoord> {
+	let mut own: HashSet<GridCoord> = path_cells(&path).collect();
+	let mut at = 0;
+	while let Some(&points) = path[at..].first_chunk::<5>() {
+		let [_, first, second, third, _] = points;
+		let corner = GridCoord::new(first.x + third.x - second.x, first.y + third.y - second.y);
+		let new_cells = run_cells(first, corner)
+			.chain(run_cells(corner, third))
+			.filter(move |&cell| cell != third);
+		if is_staircase(&points)
+			&& new_cells
+				.clone()
+				.all(|cell| !grid.contains_key(&cell) && !taken(cell) && !own.contains(&cell))
+		{
+			own.extend(new_cells);
+			path.splice(at + 1..at + 4, [corner]);
+			// Only the windows holding the new corner changed. Earlier ones keep
+			// their points, and what blocks them only grew.
+			at = at.saturating_sub(3);
+		} else {
+			at += 1;
+		}
+	}
+	path
+}
+
+/// Expand a merged path back into the cells its segments cross.
+pub fn path_cells(path: &[GridCoord]) -> impl Iterator<Item = GridCoord> + '_ {
+	path.first().copied().into_iter().chain(
+		path
+			.array_windows()
+			.flat_map(|&[from, to]| run_cells(from, to)),
+	)
+}
+
+/// The cells after `from` up to and including `to`. A diagonal jump (an
+/// unroutable fallback) walks both axes until each reaches its end.
+fn run_cells(from: GridCoord, to: GridCoord) -> impl Iterator<Item = GridCoord> + Clone {
+	let (span_x, span_y) = ((to.x - from.x).abs(), (to.y - from.y).abs());
+	let (dx, dy) = step(from, to);
+	(1..=span_x.max(span_y))
+		.map(move |k| GridCoord::new(from.x + dx * k.min(span_x), from.y + dy * k.min(span_y)))
+}
+
+/// Unit step from `from` toward `to` on each axis.
+const fn step(from: GridCoord, to: GridCoord) -> (i32, i32) {
+	((to.x - from.x).signum(), (to.y - from.y).signum())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -305,5 +370,61 @@ mod tests {
 			GridCoord::new(2, 0),
 			GridCoord::new(2, 2)
 		]);
+	}
+
+	fn staircase() -> Vec<GridCoord> {
+		[(0, 0), (2, 0), (2, 3), (5, 3), (5, 5)]
+			.map(|(x, y)| GridCoord::new(x, y))
+			.to_vec()
+	}
+
+	#[test]
+	fn straightens_a_staircase_into_one_bend() {
+		let grid = HashMap::new();
+		let flat = [(0, 0), (5, 0), (5, 5)].map(|(x, y)| GridCoord::new(x, y));
+		assert_eq!(straighten(&grid, staircase(), |_| false), flat);
+		// A taken cell on a segment the route already runs along does not matter.
+		assert_eq!(straighten(&grid, staircase(), |cell| cell == GridCoord::new(1, 0)), flat);
+	}
+
+	#[test]
+	fn keeps_a_staircase_whose_new_cells_are_blocked() {
+		let grid = HashMap::new();
+		// Every new cell: both runs and the corner (5, 0).
+		for blocked in [(3, 0), (4, 0), (5, 0), (5, 1), (5, 2)].map(|(x, y)| GridCoord::new(x, y)) {
+			let boxed = HashMap::from([(blocked, 0)]);
+			assert_eq!(straighten(&boxed, staircase(), |_| false), staircase(), "box at {blocked:?}");
+			assert_eq!(straighten(&grid, staircase(), |cell| cell == blocked), staircase());
+		}
+	}
+
+	#[test]
+	fn never_straightens_a_route_across_itself() {
+		let coords = |cells: &[(i32, i32)]| {
+			cells
+				.iter()
+				.map(|&(x, y)| GridCoord::new(x, y))
+				.collect::<Vec<_>>()
+		};
+		// Flattening the first staircase over (2, 8) would cross the last segment
+		// at (4, 8), so only the second one flattens.
+		let path = coords(&[(2, 2), (2, 4), (7, 4), (7, 8), (10, 8), (10, 12), (4, 12), (4, 6)]);
+		let flat = coords(&[(2, 2), (2, 4), (10, 4), (10, 12), (4, 12), (4, 6)]);
+		assert_eq!(straighten(&HashMap::new(), path, |_| false), flat);
+		// Flattening the last staircase over (4, 0) would run back over (4, 1)
+		// and (4, 2) at the start of the route.
+		let path = coords(&[
+			(4, 2),
+			(4, 1),
+			(6, 1),
+			(6, 5),
+			(-1, 5),
+			(-1, 0),
+			(1, 0),
+			(1, 3),
+			(4, 3),
+			(4, 4),
+		]);
+		assert_eq!(straighten(&HashMap::new(), path.clone(), |_| false), path);
 	}
 }

@@ -18,7 +18,7 @@ use crate::{
 	},
 	error::{EditError, EditResult},
 	files::{FileCache, FileSource},
-	modes::hashline::syntax::has_syntax_oracle,
+	modes::hashline::syntax::{MAX_PARSED_SOURCE_BYTES, has_syntax_oracle},
 	notebook,
 	path_policy::{PathPolicy, UrlAnswer},
 	store::{EditStore, file_hash, seen_lines_from_body},
@@ -579,9 +579,10 @@ fn prune_snapshots(
 }
 
 /// True when tree-sitter parses `code` (language from `path`) without
-/// errors. Unknown languages never "parse", so they never regress.
+/// errors. Unknown languages, and sources over [`MAX_PARSED_SOURCE_BYTES`],
+/// never "parse", so they never regress.
 pub fn source_parses(code: &str, path: &str) -> bool {
-	if !has_syntax_oracle(path) {
+	if code.len() > MAX_PARSED_SOURCE_BYTES || !has_syntax_oracle(path) {
 		return false;
 	}
 	let code = if code.is_empty() { "\n" } else { code };
