@@ -86,6 +86,15 @@ describe("enumeratePythonRuntimes", () => {
 		]);
 	});
 
+	it.skipIf(process.platform !== "win32")("skips Microsoft Store Python aliases on PATH", () => {
+		const storePy = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe";
+		const storePyExe = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe";
+		const realPy = "C:\\Python313\\python.exe";
+		stubDiscovery({ python: [storePyExe, realPy], python3: [storePy] });
+
+		expect(enumeratePythonRuntimes("C:\\work", {}).map(r => r.pythonPath)).toEqual([realPy]);
+	});
+
 	it("throws from resolvePythonRuntime when no interpreter can be found", () => {
 		stubDiscovery({});
 		expect(enumeratePythonRuntimes(work, {})).toEqual([]);
