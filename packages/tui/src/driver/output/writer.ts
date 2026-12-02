@@ -753,7 +753,7 @@ export class FrameWriter {
 			}
 		}
 		const pen = shift
-			? this.#shifted(stream, past.length, viewport.length, streamWidths, !sync)
+			? this.#shifted(stream, past.length, viewport.length, streamWidths)
 			: this.#rewritten(stream, streamWidths, streamOsc66);
 		body += pen.out;
 		const written = pen.out !== "" || past.length > 0;
@@ -802,18 +802,12 @@ export class FrameWriter {
 	}
 
 	/**
-	 * The unsynchronized path with a known top: rows that will scroll into
+	 * The path with a known top: rows that will scroll into
 	 * history show their history line first, line feeds on the bottom row
 	 * push them out, then surviving rows shift into place and only rows
 	 * that still differ are rewritten. Returns a pen in viewport-top rows.
 	 */
-	#shifted(
-		stream: readonly string[],
-		h: number,
-		n: number,
-		widths: readonly (number | undefined)[],
-		avoidDuplicates: boolean,
-	): Pen {
+	#shifted(stream: readonly string[], h: number, n: number, widths: readonly (number | undefined)[]): Pen {
 		const height = this.#rows;
 		const top = this.#topLo;
 		const existing = height - top;
@@ -836,7 +830,11 @@ export class FrameWriter {
 		const before = Array.from({ length: regionHeight }, (_, row) => current[row + pushed] ?? "");
 		const after = Array.from({ length: regionHeight }, (_, row) => stream[row + pushed] ?? "");
 		// Region row r is content row r + pushed.
-		for (const step of planShift(before, after, regionTop === 0, avoidDuplicates)) {
+		const plan = planShift(before, after, {
+			topIsScreenTop: regionTop === 0,
+			avoidDuplicates: !this.#options.synchronizedOutput(),
+		});
+		for (const step of plan) {
 			pen.goto(step.row + pushed);
 			if (step.kind === "delete") pen.out += deleteLines(step.count);
 			else if (step.kind === "insert") pen.out += insertLines(step.count);

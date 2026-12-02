@@ -53,12 +53,14 @@ function matchRows(current: readonly string[], target: readonly string[]): [numb
  * ever deleted at region row 0: some terminals (Terminal.app) archive a
  * line deleted on the screen's first row into scrollback; a row that must
  * move up to row 0 is deleted from below it and rewritten there instead.
+ * With `avoidDuplicates` a stale copy of a row further down is cleared before
+ * the row is written, so no intermediate screen shows it twice; a frame the
+ * terminal presents atomically (synchronized output) can skip that.
  */
 export function planShift(
 	current: readonly string[],
 	target: readonly string[],
-	topIsScreenTop: boolean,
-	avoidDuplicates = true,
+	{ topIsScreenTop, avoidDuplicates }: { readonly topIsScreenTop: boolean; readonly avoidDuplicates: boolean },
 ): ShiftStep[] {
 	const length = target.length;
 	// Simulated region: indexes into `current`, -1 for a blank row.
