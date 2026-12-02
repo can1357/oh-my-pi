@@ -1,5 +1,6 @@
 auth "firepass" {
 	name "Fire Pass (Fireworks subscription)"
+	logo "fireworks"
 	login "api-key" {
 		// Fire Pass is a Fireworks subscription product whose dedicated `fpk_…` API
 		// keys are scoped to router endpoints. The key does NOT authorize `/v1/models`,

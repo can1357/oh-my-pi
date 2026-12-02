@@ -59,7 +59,7 @@ function target(url: InternalUrl): ProcTarget {
 	const id = url.rawHost;
 	if (id.includes("/") || id === "." || id === "..") throw new Error(`Invalid process id: ${id}`);
 	if (streams) {
-		if (!id) throw new Error("proc://<id>/streams needs a job id, e.g. proc://bg_3/streams");
+		if (!id) throw new Error("proc://<id>/streams needs a job id, e.g. proc://cargo-build/streams");
 		return { id, action: "streams", stream: streams[1] === undefined ? undefined : Number(streams[1]) };
 	}
 	return { id, action: path === "/mode" ? "mode" : path === "/kill" ? "kill" : "stdin" };
