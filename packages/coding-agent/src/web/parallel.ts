@@ -4,7 +4,6 @@ import { findCredential, withHardTimeout } from "./search/providers/utils";
 
 const PARALLEL_API_URL = "https://api.parallel.ai";
 export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1beta/search`;
-const PARALLEL_EXTRACT_URL = `${PARALLEL_API_URL}/v1beta/extract`;
 export const PARALLEL_BETA_HEADER = "search-extract-2025-10-10";
 
 export interface ParallelUsageItem {
@@ -27,41 +26,9 @@ export interface ParallelSearchResult {
 	usage: ParallelUsageItem[];
 }
 
-export interface ParallelExtractDocument {
-	url: string;
-	title?: string;
-	publishedDate?: string;
-	excerpts: string[];
-	fullContent?: string;
-}
-
-export interface ParallelExtractErrorEntry {
-	url: string;
-	errorType?: string;
-	httpStatusCode?: number;
-	content?: string;
-}
-
-export interface ParallelExtractResult {
-	requestId: string;
-	results: ParallelExtractDocument[];
-	errors: ParallelExtractErrorEntry[];
-	warnings: string[];
-	usage: ParallelUsageItem[];
-}
-
 export interface ParallelSearchOptions {
 	mode?: "fast" | "research";
 	maxCharsPerResult?: number;
-	signal?: AbortSignal;
-	fetch?: FetchImpl;
-}
-
-export interface ParallelExtractOptions {
-	objective?: string;
-	searchQueries?: string[];
-	excerpts?: boolean;
-	fullContent?: boolean;
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
 }
@@ -242,58 +209,6 @@ export function findParallelApiKey(storage: AgentStorageApi | null | undefined):
 	return findCredential(storage, getEnvApiKey("parallel"), "parallel");
 }
 
-export function getParallelExtractContent(document: ParallelExtractDocument): string {
-	const excerptContent = document.excerpts
-		.filter(excerpt => excerpt.trim().length > 0)
-		.join("\n\n")
-		.trim();
-	if (excerptContent.length > 0) {
-		return excerptContent;
-	}
-
-	return document.fullContent?.trim() ?? "";
-}
-
-function parseExtractPayload(payload: unknown): ParallelExtractResult {
-	if (!isObject(payload)) {
-		throw new ParallelApiError("Parallel extract returned an invalid response payload.");
-	}
-
-	const requestId = getString(payload, "extract_id") ?? "";
-	const resultItems: ParallelExtractDocument[] = [];
-	for (const item of getObjectArray(payload, "results")) {
-		const url = getString(item, "url");
-		if (!url) continue;
-		resultItems.push({
-			url,
-			title: getString(item, "title"),
-			publishedDate: getString(item, "publish_date"),
-			excerpts: getStringArray(item, "excerpts"),
-			fullContent: getString(item, "full_content"),
-		});
-	}
-
-	const errors: ParallelExtractErrorEntry[] = [];
-	for (const item of getObjectArray(payload, "errors")) {
-		const url = getString(item, "url");
-		if (!url) continue;
-		errors.push({
-			url,
-			errorType: getString(item, "error_type"),
-			httpStatusCode: getNumber(item, "http_status_code"),
-			content: getString(item, "content"),
-		});
-	}
-
-	return {
-		requestId,
-		results: resultItems,
-		errors,
-		warnings: parseWarnings(getOwnValue(payload, "warnings")),
-		usage: parseUsageItems(getOwnValue(payload, "usage")),
-	};
-}
-
 export async function searchWithParallel(
 	objective: string,
 	queries: string[],
@@ -327,37 +242,4 @@ export async function searchWithParallel(
 
 	const payload = await parseParallelJsonResponse(response, "search");
 	return parseParallelSearchPayload(payload);
-}
-
-export async function extractWithParallel(
-	urls: string[],
-	options: ParallelExtractOptions,
-	storage: AgentStorageApi | null | undefined,
-): Promise<ParallelExtractResult> {
-	const apiKey = await findParallelApiKey(storage);
-	if (!apiKey) {
-		throw new ParallelApiError(
-			"Parallel credentials not found. Set PARALLEL_API_KEY or login with 'omp /login parallel'.",
-		);
-	}
-
-	const fetchImpl = options.fetch ?? fetch;
-	const response = await fetchImpl(PARALLEL_EXTRACT_URL, {
-		method: "POST",
-		headers: getAuthHeaders(apiKey),
-		body: JSON.stringify({
-			urls,
-			objective: options.objective,
-			search_queries: options.searchQueries,
-			excerpts: options.excerpts ?? true,
-			full_content: options.fullContent ?? false,
-		}),
-		signal: withHardTimeout(options.signal),
-	});
-	if (!response.ok) {
-		throw parseParallelErrorResponse(response.status, await response.text());
-	}
-
-	const payload = await parseParallelJsonResponse(response, "extract");
-	return parseExtractPayload(payload);
 }
