@@ -419,8 +419,11 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 	const regionRows = model.chooser ? Math.max(0, height - chrome) : Math.max(MIN_BODY_ROWS, height - chrome);
 
 	const body = buildBody(model, bodyWidth, theme);
-	const maxOffset = Math.max(0, body.lines.length - regionRows);
-	const offset = maxOffset > 0 ? Math.round(model.progress * maxOffset) : 0;
+	// Every plan row must be able to reach the top for annotation, but trailing
+	// note callouts must not push their owning row out of view.
+	let maxOffset = Math.max(0, body.anchors.length - 1);
+	while (maxOffset > 0 && body.anchors[maxOffset] === body.anchors[maxOffset - 1]) maxOffset--;
+	const offset = model.offsetIn({ maxOffset });
 	const bodyLine = scrolledBody(theme, body.lines, offset, maxOffset, regionRows, bodyWidth, bodyWidth > 0);
 
 	const frame = reviewBox(theme, width, TITLE, sidebarWidth, bodyWidth);

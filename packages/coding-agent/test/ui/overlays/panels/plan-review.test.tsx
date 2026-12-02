@@ -1,13 +1,16 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import type { UiEvent } from "@oh-my-pi/pi-tui";
+import { expect, test } from "bun:test";
+import { createSurface, type UiEvent } from "@oh-my-pi/pi-tui";
+import { bubbleKey } from "@oh-my-pi/pi-tui/dispatch";
 import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { PlanReview } from "../../../../src/ui/overlays/panels/plan-review";
 import {
 	type PlanReviewOptions,
 	PlanReviewModel,
 	type PlanReviewOverlayChoice,
 } from "../../../../src/ui/overlays/panels/plan-review-model";
-import { type Driver, panelSuite } from "./harness";
+import { type Driver, keyFromRaw, panelSuite } from "./harness";
 
 const PLAN = `# Refactor the thing
 
@@ -83,6 +86,33 @@ const press =
 const emit = (event: Record<string, unknown>) => (d: Driver) =>
 	void d.emit({ mods: [], ...event } as unknown as UiEvent);
 const mouse = (b: number, x: number, y: number, up = false) => `\x1b[<${b};${x};${y}${up ? "m" : "M"}`;
+
+test.each([
+	{ lines: 40, scroll: ["\x1b[F"] },
+	{ lines: 2, scroll: [DOWN, DOWN] },
+])("terminal Plan Review can annotate the final row of a $lines-line plan", ({ lines, scroll }) => {
+	const theme = loadThemeSync("dark");
+	const finalLine = `Line ${lines}`;
+	const plan = Array.from({ length: lines }, (_, i) => `Line ${i + 1}`).join("\n\n");
+	const model = new PlanReviewModel(
+		plan,
+		{ options: CHOICES },
+		{ onPick() {}, onCancel() {} },
+		{ theme: () => theme, size: () => ({ columns: 80, rows: 16 }) },
+	);
+	const surface = createSurface(() => ({ main: <PlanReview model={model} /> }));
+	try {
+		for (const key of [TAB, ...scroll, "a", ..."Check this", ENTER]) {
+			bubbleKey(surface.main(), keyFromRaw(key));
+		}
+		expect(model.annotationState().annotations).toMatchObject([
+			{ note: "Check this", target: { kind: "line", context: finalLine } },
+		]);
+		expect(model.reference().rows[1]).toContain(finalLine);
+	} finally {
+		surface.dispose();
+	}
+});
 
 panelSuite({
 	dir: "overlays/plan-review",
