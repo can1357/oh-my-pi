@@ -696,23 +696,19 @@ fn resolve_operand(
 	if !file_systems.unwrap_or_else(|| is_mount_point(paths, &resolved, dev)) {
 		return Ok(NameTarget::File(dev, ino));
 	}
-	#[cfg(target_os = "linux")]
-	let mount = platform::mount_id(&resolved);
-	#[cfg(not(target_os = "linux"))]
-	let mount = None;
-	Ok(NameTarget::FileSystem { dev, mount })
+	Ok(NameTarget::FileSystem { dev, mount: platform::mount_id(&resolved) })
 }
 
 /// Whether `path` is the mounted-on directory of a file system, which lsof
-/// lists whole. Linux asks the kernel (`linux::mount_root`). Elsewhere,
-/// or where the kernel cannot tell, a device that differs from the parent
-/// directory's marks one; overlayfs defeats that rule, since its regular
-/// files report their layer's device and its directories the overlay's.
+/// lists whole. The kernel says so where the platform can ask it
+/// (`platform::mount_root`: Linux). Elsewhere, or where the kernel cannot
+/// tell, a device that differs from the parent directory's marks one;
+/// overlayfs defeats that rule, since its regular files report their
+/// layer's device and its directories the overlay's.
 fn is_mount_point(paths: &ShellPaths, path: &Path, dev: u64) -> bool {
 	let Ok(canonical) = paths.fs().canonicalize(path) else {
 		return false;
 	};
-	#[cfg(target_os = "linux")]
 	if let Some(root) = platform::mount_root(&canonical) {
 		return root;
 	}
