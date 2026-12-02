@@ -22,7 +22,6 @@ import {
 	type StreamSink,
 	streamSink,
 } from "./output";
-import { ALT_LEAVE, SCROLL_REGION_RESET, SGR_RESET, SYNC_END } from "./output/ansi";
 import { sendNotification, type TerminalNotification } from "./notify";
 import { createProcessInput, type ProcessInputOptions } from "./process";
 import { claimTerminal, releaseTerminal } from "./session";
@@ -369,7 +368,7 @@ export function createTerminalDriver(
 			claimTerminal(driver, restoreOwner);
 			dead = false;
 			sessionEpoch++;
-			stream?.setSyncMode?.(false);
+			stream?.asyncWrites?.();
 			// Keep native fd-2 writes off the viewport while we own the terminal; a failing stdout means it is gone.
 			if (ownsProcessTerminal) {
 				suppressTerminalStderr();
@@ -405,20 +404,16 @@ export function createTerminalDriver(
 		stop: () => stop(false),
 		restoreNow() {
 			if (!running && !handingBack) return;
-			const interruptedStop = handingBack;
+			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
+			// again: it goes out. A running session drops its stale frames and tears down afresh.
+			const queued = handingBack ? "flush" : "drop";
 			try {
 				stopRenderer?.();
 			} finally {
 				running = false;
 				try {
-					stream?.setSyncMode?.(true);
+					stream?.syncWrites?.(queued);
 					stopWriter(true);
-					if (interruptedStop) {
-						const syncPrefix = stream?.setSyncMode ? "" : `${SYNC_END}${SGR_RESET}\x1b]8;;\x1b\\`;
-						sink.write(
-							`${syncPrefix}\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l${ALT_LEAVE}\x1b7${SCROLL_REGION_RESET}\x1b8\x1b[?7h\x1b[?25h`,
-						);
-					}
 				} finally {
 					release();
 				}
