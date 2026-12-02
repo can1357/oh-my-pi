@@ -216,44 +216,35 @@ async fn kill_after_ends_a_command_that_ignores_the_signal() {
 async fn timeout_waits_for_the_signal_handler() {
 	let secs = FIXTURE_LIFETIME.as_secs();
 	let dir = tempfile::tempdir().unwrap();
-	let (gate, trapped) = (dir.path().join("gate"), dir.path().join("trapped"));
-	let file = dir.path().join("done0");
-	let mut s = session_gating_timeouts(&gate);
-	// The shell says when it has trapped TERM, and only then does the limit
-	// come: a short limit can come before the trap on a loaded host.
-	let script = format!(
-		"trap \"sleep 1.5; echo done > {}; exit 0\" TERM; : > {}; sleep {secs} & wait",
-		file.display(),
-		trapped.display()
-	);
-	let command = format!("timeout 100 /bin/sh -c '{script}'");
-	let (r, fired) = tokio::join!(run(&mut s, &command), async {
-		until_exists("the command did not trap TERM", &trapped).await;
-		let fired = Instant::now();
-		fire_timeouts(&gate);
-		fired
-	});
-	// From the limit on, the handler alone takes its 1.5 s.
-	let elapsed = fired.elapsed();
-	assert_eq!(r.status, 124, "{command}: {}", r.stderr);
-	assert!(elapsed >= Duration::from_millis(1500), "{command}: took {elapsed:?}");
-	assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
-
-	// A sole background `timeout` is `PATH`'s program where there is one
+	// In the background, `{ …; }` keeps the job compound: a sole background
+	// `timeout` is `PATH`'s program where there is one
 	// (`crate::extras::prefers_background_program`), which no gate reaches.
-	// So this call keeps a real limit, and the shell has to trap TERM before
-	// it comes.
-	let mut s = session();
-	let file = dir.path().join("done1");
-	let script =
-		format!("trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep 30 & wait", file.display());
-	let command = format!("timeout 0.2 /bin/sh -c '{script}' & wait");
-	let started = Instant::now();
-	let r = run(&mut s, &command).await;
-	let elapsed = started.elapsed();
-	assert_eq!(r.status, 0, "{command}: {}", r.stderr);
-	assert!(elapsed >= Duration::from_millis(1600), "{command}: took {elapsed:?}");
-	assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
+	for (i, (open, close)) in [("", ""), ("{ ", "; } & wait")].into_iter().enumerate() {
+		let gate = dir.path().join(format!("gate{i}"));
+		let trapped = dir.path().join(format!("trapped{i}"));
+		let file = dir.path().join(format!("done{i}"));
+		let mut s = session_gating_timeouts(&gate);
+		// The shell says when it has trapped TERM, and only then does the
+		// limit come: a short limit can come before the trap on a loaded host.
+		let script = format!(
+			"trap \"sleep 1.5; echo done > {}; exit 0\" TERM; : > {}; sleep {secs} & wait",
+			file.display(),
+			trapped.display()
+		);
+		let command = format!("{open}timeout 100 /bin/sh -c '{script}'{close}");
+		let (r, fired) = tokio::join!(run(&mut s, &command), async {
+			until_exists("the command did not trap TERM", &trapped).await;
+			let fired = Instant::now();
+			fire_timeouts(&gate);
+			fired
+		});
+		// From the limit on, the handler alone takes its 1.5 s.
+		let elapsed = fired.elapsed();
+		let status = if close.is_empty() { 124 } else { 0 };
+		assert_eq!(r.status, status, "{command}: {}", r.stderr);
+		assert!(elapsed >= Duration::from_millis(1500), "{command}: took {elapsed:?}");
+		assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
+	}
 }
 
 /// What the command leaves running dies when it ends, unlike under GNU's
