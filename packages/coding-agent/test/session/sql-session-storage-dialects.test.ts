@@ -632,6 +632,11 @@ for (const { adapter, url } of BACKENDS) {
 			const peer = db.connect({ max: 1 });
 			const [server] = (await db.client.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>;
 			const mariadb = /mariadb/i.test(server?.version ?? "");
+			// The writer's one connection reads at REPEATABLE READ, and on MariaDB with snapshot isolation on, whatever
+			// the server's defaults, so its write meets the peer's change as MariaDB 11.6.2 and later do by default.
+			const connection = db.connect({ max: 1 });
+			await connection.unsafe("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+			if (mariadb) await connection.unsafe("SET SESSION innodb_snapshot_isolation = ON");
 
 			// The full write's look for parts is its first plain read, so it makes the read view. Right after it, a
 			// peer changes the session's part and commits, before the write deletes the parts.
@@ -651,10 +656,10 @@ for (const { adapter, url } of BACKENDS) {
 				}
 			};
 			const pausing: SqlSessionStorageClient = {
-				options: db.client.options,
-				unsafe: (sql, values) => run(sql, values, db.client),
+				options: connection.options,
+				unsafe: (sql, values) => run(sql, values, connection),
 				transaction: work =>
-					db.client.transaction(async transaction =>
+					connection.transaction(async transaction =>
 						work({ unsafe: (sql, values) => run(sql, values, transaction) }),
 					),
 			};

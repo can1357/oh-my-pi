@@ -2,7 +2,7 @@ import { expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { ReadTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -246,6 +246,68 @@ it("reads a parked SQL transcript whose init lies past its first MiB a window at
 			expect(parserBytes).toBeLessThan(3 * 1024 * 1024);
 		} finally {
 			parse.mockRestore();
+		}
+	} finally {
+		await client.end();
+	}
+});
+
+it("lets the next roster call read again a transcript that changed size through every window retry", async () => {
+	using dir = TempDir.createSync("@omp-roster-window-raced-");
+	const cwd = dir.path();
+	const root = path.join(cwd, "root.jsonl");
+	const child = path.join(root.slice(0, -".jsonl".length), "WindowWorker.jsonl");
+	const timestamp = "2026-11-25T00:00:00.000Z";
+	const header = (sessionId: string) =>
+		JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, timestamp, cwd });
+	// A record longer than the 1 MiB window before the init, so each read of the transcript takes two windows.
+	const pad = JSON.stringify({
+		type: "custom",
+		customType: "pad",
+		id: "pad",
+		parentId: null,
+		timestamp,
+		data: "p".repeat(1_536 * 1024),
+	});
+	const init = JSON.stringify({
+		type: "session_init",
+		id: "init",
+		parentId: "pad",
+		timestamp,
+		systemPrompt: ["Review the change."],
+		task: "Review the change.",
+		tools: ["read"],
+	});
+	const journal = `${[header(crypto.randomUUID()), pad, init].join("\n")}\n`;
+	const client = new SQL("sqlite::memory:");
+	try {
+		const storage = await SqlSessionStorage.create({ client });
+		await storage.writeText(root, `${header(crypto.randomUUID())}\n`);
+		await storage.writeText(child, journal);
+		const readTextFrom = storage.readTextFrom.bind(storage);
+		let attempts = 0;
+		let windowOfAttempt = 0;
+		const windows = spyOn(storage, "readTextFrom").mockImplementation(async (file, offset, maxBytes) => {
+			const read = await readTextFrom(file, offset, maxBytes);
+			if (file !== child) return read;
+			if (offset === 0) {
+				attempts++;
+				windowOfAttempt = 0;
+			}
+			windowOfAttempt++;
+			// The second window of each of the first four reads sees another size, as a rewrite between two windows does.
+			return attempts <= 4 && windowOfAttempt === 2 ? { ...read, size: read.size + 1 } : read;
+		});
+		try {
+			const registry = new AgentRegistry();
+			await ensurePersistedRoster(registry, root, storage);
+			// The first read and its three retries all met a change.
+			expect(attempts).toBe(4);
+			// Reads are stable again: the next roster call reads the transcript again instead of keeping the first scan.
+			await ensurePersistedRoster(registry, root, storage);
+			expect(registry.get("WindowWorker")?.activity).toBe("Review the change.");
+		} finally {
+			windows.mockRestore();
 		}
 	} finally {
 		await client.end();

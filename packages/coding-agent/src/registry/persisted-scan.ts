@@ -485,10 +485,11 @@ async function readPersistedAgentMetadata(
 		// Malformed and truncated records are skipped in-band by the stream
 		// visitor, so the only errors reaching this catch are storage faults.
 		// ENOENT races degrade to an incomplete record; transient faults
-		// (EACCES/EMFILE/EIO) surface so the roster latch drops and the next
-		// call retries. A readable transcript with a malformed metadata prefix
-		// still yields what it can.
-		if (isFilesystemError(error)) throw error;
+		// (EACCES/EMFILE/EIO), and a window read that a rewrite raced through
+		// every retry, surface so the roster latch drops and the next call
+		// retries. A readable transcript with a malformed metadata prefix still
+		// yields what it can.
+		if (error instanceof MetadataWindowConflictError || isFilesystemError(error)) throw error;
 	}
 	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
