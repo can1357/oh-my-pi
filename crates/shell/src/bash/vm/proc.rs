@@ -748,6 +748,10 @@ pub enum BangStage {
 	/// `nohup`); unless it does, the alias settles virtual when the host
 	/// steps the shell again.
 	Callout,
+	/// A [`Self::Callout`] whose utility hands its one command over on a
+	/// later turn (`env`, [`crate::bash::ShellApi::hold_callout`]): it stays
+	/// open until that handoff, a release, or the call's answer.
+	CalloutHeld,
 	/// The job's body is a pipeline: its last stage, once started, decides
 	/// as a job body of its own would (`$!` names the last process).
 	Pipeline,
