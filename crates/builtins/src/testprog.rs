@@ -33,11 +33,14 @@ pub(crate) fn write(path: &Path, text: &str) {
 	assert!(status.success(), "writing {}: {status}", path.display());
 }
 
-/// With [`LINGER`] set on this thread, forks the child it asks for.
+/// With [`LINGER`] set on this thread, forks the child it asks for. A child
+/// it made before and [`end_lingering`] has not ended fails the test: its pid
+/// would be lost, and the child would keep the test binary's output open.
 fn linger() {
 	if !LINGER.get() {
 		return;
 	}
+	assert!(LINGERING.get().is_none(), "a lingering child is still running: call end_lingering first");
 	// SAFETY: the child calls only `pause`, which is async-signal-safe, until
 	// `end_lingering` kills it.
 	let pid = unsafe { libc::fork() };

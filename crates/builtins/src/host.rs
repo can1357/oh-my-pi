@@ -3411,18 +3411,20 @@ mod testing {
 	pub(crate) fn widowed_pipe() -> OpenFile {
 		let (reader, writer) = std::io::pipe().expect("pipe");
 		drop(reader);
-		widow(OpenFile::from(writer), || std::thread::sleep(std::time::Duration::from_millis(1)))
+		widow(OpenFile::from(writer), || {})
 	}
 
 	/// Returns `writer` once no process holds a read end of its pipe, calling
-	/// `while_read` each time one still does. Panics after a minute, so a
-	/// read end that never closes fails the test instead of hanging it.
+	/// `while_read` and then sleeping 1 ms each time one still does. Panics
+	/// after a minute, so a read end that never closes fails the test instead
+	/// of hanging it.
 	#[cfg(unix)]
 	pub(crate) fn widow(writer: OpenFile, mut while_read: impl FnMut()) -> OpenFile {
 		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
 		while !writer.reader_gone() {
 			assert!(std::time::Instant::now() < deadline, "a read end of the pipe is still open after 60 s");
 			while_read();
+			std::thread::sleep(std::time::Duration::from_millis(1));
 		}
 		writer
 	}
