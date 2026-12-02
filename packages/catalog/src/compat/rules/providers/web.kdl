@@ -183,6 +183,16 @@ provider "web" {
 			limits
 			supports-tools #false
 		}
+		// Vertical engine: scholarly literature only (OpenAlex, Semantic Scholar,
+		// Europe PMC, Crossref), so it stays out of the `web` role defaults and
+		// runs only when a role, fallback chain, or request names it.
+		model "papers" name="Academic Papers" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 	}
 
 	models "*" {
