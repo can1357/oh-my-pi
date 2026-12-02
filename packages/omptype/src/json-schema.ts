@@ -1,4 +1,5 @@
 import type { IR, PropIR } from "./ir";
+import { subschemaKind } from "./jsonschema/subschema-keywords";
 
 export interface JsonSchemaOptions {
 	description?: string;
@@ -51,27 +52,31 @@ function fallback(schema: JsonSchema, ctx: EmitCtx): JsonSchema {
 	return typeof replacement === "object" && replacement !== null ? (replacement as JsonSchema) : schema;
 }
 
+function isSchemaObject(value: unknown): value is JsonSchema {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function toDraft7Subschema(value: unknown): unknown {
+	return isSchemaObject(value) ? toDraft7(value) : value;
+}
+
 function toDraft7(schema: JsonSchema): JsonSchema {
 	const converted: JsonSchema = {};
-	for (const key in schema) {
-		const value = schema[key];
+	for (const [key, value] of Object.entries(schema)) {
+		const kind = subschemaKind(key);
 		if (key === "$ref" && typeof value === "string") {
 			converted.$ref = value.replace("#/$defs/", "#/definitions/");
-		} else if (key === "$defs") {
-			converted.definitions = toDraft7(value as JsonSchema);
 		} else if (key === "prefixItems" && Array.isArray(value)) {
-			converted.items = value.map(item =>
-				typeof item === "object" && item !== null ? toDraft7(item as JsonSchema) : item,
+			converted.items = value.map(toDraft7Subschema);
+		} else if (key === "items" && Array.isArray(schema.prefixItems)) {
+			converted.additionalItems = toDraft7Subschema(value);
+		} else if (kind === "map" && isSchemaObject(value)) {
+			// Map entries are user-defined names, not schema keywords.
+			converted[key === "$defs" ? "definitions" : key] = Object.fromEntries(
+				Object.entries(value).map(([name, child]) => [name, toDraft7Subschema(child)]),
 			);
-		} else if (key === "items" && "prefixItems" in schema) {
-			converted.additionalItems =
-				typeof value === "object" && value !== null ? toDraft7(value as JsonSchema) : value;
-		} else if (Array.isArray(value)) {
-			converted[key] = value.map(item =>
-				typeof item === "object" && item !== null ? toDraft7(item as JsonSchema) : item,
-			);
-		} else if (typeof value === "object" && value !== null) {
-			converted[key] = toDraft7(value as JsonSchema);
+		} else if (kind === "schemas") {
+			converted[key] = Array.isArray(value) ? value.map(toDraft7Subschema) : toDraft7Subschema(value);
 		} else {
 			converted[key] = value;
 		}
