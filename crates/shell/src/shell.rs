@@ -63,6 +63,7 @@ struct ShellSessionCore {
 	/// Delay before cancelling output readers after run cancellation.
 	reader_grace: Duration,
 }
+
 impl ShellSessionCore {
 	/// Record where a finished run left the shell.
 	fn track(&mut self, outcome: &RunOutcome) {
@@ -316,6 +317,7 @@ pub struct Shell {
 	/// [`crate::testkit::wait::shell_with_cancel_grace`].
 	cancel_grace: Option<Duration>,
 }
+
 impl Shell {
 	#[must_use]
 	pub fn new(options: Option<ShellOptions>) -> Self {
@@ -736,6 +738,7 @@ async fn run_shell_session(
 			// the session in an unknown state: end it.
 			let usable = matches!(graceful, Ok(Ok(Ok(_))));
 			if graceful.is_err() {
+				// Dropping the run stops the command with `KILL`.
 				run_task.abort();
 				let _ = run_task.await;
 			}
@@ -1120,6 +1123,8 @@ async fn create_session_as(
 		errexit: false,
 		reader_grace: cancel_grace.unwrap_or(CANCEL_READER_GRACE),
 	};
+
+	// A seed already holds both.
 	if config.seed.is_none() {
 		if !has_env_var {
 			apply_env_fallback(&mut core, &cancel)

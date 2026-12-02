@@ -569,6 +569,7 @@ pub struct Session {
 	/// outside [`Session::new_with_term_grace`].
 	term_grace: Duration,
 }
+
 impl Session {
 	/// Start a shell with `config`'s environment and working directory.
 	///

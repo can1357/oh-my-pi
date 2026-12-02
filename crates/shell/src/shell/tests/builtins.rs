@@ -2087,7 +2087,7 @@ async fn uutils_head_stdin_read_is_cancellable() {
 	let _ = canceller.await;
 
 	let exec = result.expect("run");
-	// Core contract: prompt return (the 5s timeout did NOT fire) proves the
+	// Core contract: prompt return (`WAIT_BOUND` did NOT pass) proves the
 	// read unblocked and the blocking task unwound cleanly — no hang, no
 	// detached thread. The session cancels a run with TERM to everything it
 	// started and reports the TERM-cancelled run as 128 + 15.

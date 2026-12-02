@@ -384,6 +384,7 @@ async fn cancelling_the_run_abandons_a_pending_call() {
 	assert!(result.timed_out);
 	assert_eq!(result.exit_code, None);
 	assert!(eventually(&dropped).await, "the pending call was not abandoned");
+
 	let log = Log::default();
 	let (result, output) =
 		run(&shell, "probe after", Some(echoing(&["probe"], &log)), None, Some(10_000)).await;

@@ -596,8 +596,12 @@ async fn entr_reload_replaces_the_process_and_cancel_ends_it() {
 	};
 	let mut s = session_in(&root, &[]);
 	let cancel = CancellationToken::new();
-	let command =
-		format!("echo a.txt | entr -r /bin/sh -c 'echo $$ >> {}; exec sleep 30'", pids.display());
+	// Each utility outlives `WAIT_BOUND`, so only `entr` or the cancel ends it.
+	let command = format!(
+		"echo a.txt | entr -r /bin/sh -c 'echo $$ >> {}; exec sleep {}'",
+		pids.display(),
+		crate::testkit::wait::FIXTURE_LIFETIME.as_secs()
+	);
 	let trigger = cancel.clone();
 	let probe = async {
 		let deadline = Instant::now() + crate::testkit::wait::WAIT_BOUND;
@@ -668,9 +672,12 @@ async fn watchexec_restarts_signals_and_cancels_its_command() {
 	};
 	let mut s = session_in(&root, &[]);
 	let cancel = CancellationToken::new();
+	// Each command outlives `WAIT_BOUND`, so only `watchexec` or the cancel
+	// ends it.
 	let command = format!(
-		"watchexec -r -e trigger -n -- /bin/sh -c 'echo $$ >> {}; exec sleep 30'",
-		pids.display()
+		"watchexec -r -e trigger -n -- /bin/sh -c 'echo $$ >> {}; exec sleep {}'",
+		pids.display(),
+		crate::testkit::wait::FIXTURE_LIFETIME.as_secs()
 	);
 	let trigger = cancel.clone();
 	let probe = async {

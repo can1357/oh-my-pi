@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	session::{RunOptions, RunStdio, Session, SessionConfig},
-	testkit::wait::{FIXTURE_LIFETIME, until_some, within},
+	testkit::wait::{FIXTURE_LIFETIME, until_exists, until_some, within},
 };
 
 fn session() -> Session {
@@ -81,6 +81,7 @@ async fn run_with(s: &mut Session, command: &str, cancel: CancellationToken) -> 
 			.unwrap();
 	Ran { status: outcome.status, stdout: read_back(out), stderr: read_back(err) }
 }
+
 async fn run(s: &mut Session, command: &str) -> Ran {
 	run_with(s, command, CancellationToken::new()).await
 }
@@ -104,6 +105,7 @@ async fn pid_in(file: &Path) -> i32 {
 	})
 	.await
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_expires_with_124_and_leaves_no_process() {
 	let secs = FIXTURE_LIFETIME.as_secs();
@@ -212,23 +214,46 @@ async fn kill_after_ends_a_command_that_ignores_the_signal() {
 /// time, as GNU's does: no `KILL` without `-k`, in the foreground or not.
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_waits_for_the_signal_handler() {
-	let mut s = session();
+	let secs = FIXTURE_LIFETIME.as_secs();
 	let dir = tempfile::tempdir().unwrap();
-	for (i, suffix) in ["", " & wait"].into_iter().enumerate() {
-		let file = dir.path().join(format!("done{i}"));
-		let command = format!(
-			"timeout 0.2 /bin/sh -c 'trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep 30 & \
-			 wait'{suffix}",
-			file.display()
-		);
-		let started = Instant::now();
-		let r = run(&mut s, &command).await;
-		let elapsed = started.elapsed();
-		let status = if suffix.is_empty() { 124 } else { 0 };
-		assert_eq!(r.status, status, "{command}: {}", r.stderr);
-		assert!(elapsed >= Duration::from_millis(1600), "{command}: took {elapsed:?}");
-		assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
-	}
+	let (gate, trapped) = (dir.path().join("gate"), dir.path().join("trapped"));
+	let file = dir.path().join("done0");
+	let mut s = session_gating_timeouts(&gate);
+	// The shell says when it has trapped TERM, and only then does the limit
+	// come: a short limit can come before the trap on a loaded host.
+	let script = format!(
+		"trap \"sleep 1.5; echo done > {}; exit 0\" TERM; : > {}; sleep {secs} & wait",
+		file.display(),
+		trapped.display()
+	);
+	let command = format!("timeout 100 /bin/sh -c '{script}'");
+	let (r, fired) = tokio::join!(run(&mut s, &command), async {
+		until_exists("the command did not trap TERM", &trapped).await;
+		let fired = Instant::now();
+		fire_timeouts(&gate);
+		fired
+	});
+	// From the limit on, the handler alone takes its 1.5 s.
+	let elapsed = fired.elapsed();
+	assert_eq!(r.status, 124, "{command}: {}", r.stderr);
+	assert!(elapsed >= Duration::from_millis(1500), "{command}: took {elapsed:?}");
+	assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
+
+	// A sole background `timeout` is `PATH`'s program where there is one
+	// (`crate::extras::prefers_background_program`), which no gate reaches.
+	// So this call keeps a real limit, and the shell has to trap TERM before
+	// it comes.
+	let mut s = session();
+	let file = dir.path().join("done1");
+	let script =
+		format!("trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep 30 & wait", file.display());
+	let command = format!("timeout 0.2 /bin/sh -c '{script}' & wait");
+	let started = Instant::now();
+	let r = run(&mut s, &command).await;
+	let elapsed = started.elapsed();
+	assert_eq!(r.status, 0, "{command}: {}", r.stderr);
+	assert!(elapsed >= Duration::from_millis(1600), "{command}: took {elapsed:?}");
+	assert_eq!(std::fs::read_to_string(&file).unwrap_or_default(), "done\n", "{command}");
 }
 
 /// What the command leaves running dies when it ends, unlike under GNU's
@@ -237,11 +262,13 @@ async fn timeout_waits_for_the_signal_handler() {
 #[tokio::test(flavor = "multi_thread")]
 async fn timeout_kills_what_its_command_leaves_running() {
 	let mut s = session();
+	let secs = FIXTURE_LIFETIME.as_secs();
 	let dir = tempfile::tempdir().unwrap();
+	// Each sleep outlives `WAIT_BOUND`, so only `timeout` ends it.
 	for (i, command) in [
-		"timeout 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
-		"f(){ /bin/sleep 30 & echo $! > PIDFILE; }; timeout 5 f",
-		"timeout 5 env /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+		format!("timeout 5 /bin/sh -c '/bin/sleep {secs} & echo $! > PIDFILE'"),
+		format!("f(){{ /bin/sleep {secs} & echo $! > PIDFILE; }}; timeout 5 f"),
+		format!("timeout 5 env /bin/sh -c '/bin/sleep {secs} & echo $! > PIDFILE'"),
 	]
 	.into_iter()
 	.enumerate()
@@ -255,6 +282,7 @@ async fn timeout_kills_what_its_command_leaves_running() {
 		wait_gone(&format!("{command}: sleep {pid} survived"), pid).await;
 	}
 }
+
 /// `nohup`'s programs and, with `--foreground`, everything the command
 /// leaves outlive `timeout`.
 #[tokio::test(flavor = "multi_thread")]
