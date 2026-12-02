@@ -41,6 +41,7 @@ import { hasWaitTool } from "./wait";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./doc-topics";
+import { FileChanges } from "./file-changes";
 
 import {
 	cfgEvalAutoBackgroundEnabled,
@@ -563,6 +564,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		let liveChars: number | undefined = 0;
 		let updateTimer: NodeJS.Timeout | undefined;
 
+		const changes = new FileChanges();
 		/** Live snapshots copy the mutable parts; the final details hand them over. */
 		const buildDetails = (live: boolean): EvalToolDetails => {
 			const details: EvalToolDetails = {
@@ -577,6 +579,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			if (live && images.length > 0) details.images = images;
 			if (replies.length > 0) details.replies = live ? [...replies] : replies;
 			if (notice) details.notice = notice;
+			// Diffed once, for the settled card: transcripts draw the changed files after it.
+			const changed = live ? undefined : changes.dispatches();
+			if (changed) details.changes = changed;
 			return details;
 		};
 
@@ -647,6 +652,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						pushUpdate();
 						flushUpdate();
 					},
+					onFileChange: change => changes.add(change),
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();
