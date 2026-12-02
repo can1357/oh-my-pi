@@ -1881,13 +1881,13 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 	// whole text on each such segment, planned on the current drawing and
 	// applied in one redraw, twice at most. Labels on one gap share its
 	// growth. A round is kept only if fewer labels end up away.
-	let Ok(mut far) = attempt else { return };
+	let Ok(mut routes) = attempt else { return };
 	for _ in 0..2 {
-		if far.is_empty() {
+		if routes.far.is_empty() {
 			break;
 		}
 		let (mut columns, mut rows) = (HashMap::new(), HashMap::new());
-		for &id in &far {
+		for &id in &routes.far {
 			let [column, row] = LabelRoom::new(graph, &graph.edges[id]).whole();
 			for (sizes, growth) in [(&mut columns, column), (&mut rows, row)] {
 				if let Some((index, extra)) = growth {
@@ -1901,26 +1901,28 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			.map(|growth| [Some(growth), None])
 			.chain(rows.into_iter().map(|growth| [None, Some(growth)]))
 			.collect();
-		let kept = given_up.clone();
 		for &change in &changes {
 			resize_label_gap(graph, change, 1);
 		}
-		for &id in &far {
+		for &id in &routes.far {
 			given_up[id] = false;
 		}
 		reset_drawing(graph);
 		match draw_once(graph, graph.edges.len(), &given_up) {
-			Ok(now) if now.len() < far.len() => far = now,
+			Ok(now) if now.far.len() < routes.far.len() => routes = now,
 			_ => {
+				// The routes kept were drawn on these sizes: they go back over
+				// the same frames and boxes.
 				for &change in &changes {
 					resize_label_gap(graph, change, -1);
 				}
 				reset_drawing(graph);
-				_ = draw_once(graph, graph.edges.len(), &kept);
-				return;
+				draw_frames(graph);
+				break;
 			},
 		}
 	}
+	composite(graph, &routes);
 }
 
 /// A row holding a subgraph's top or bottom wall that crosses a box cannot
@@ -1973,13 +1975,16 @@ fn reset_drawing(graph: &mut AsciiGraph) {
 	super::grid::position_drawings(graph);
 }
 
-/// Draw the chart once. Fails like `draw_labels`; otherwise returns the ids
-/// of labels the far search placed.
-fn draw_once(
-	graph: &mut AsciiGraph,
-	resolved: usize,
-	given_up: &[bool],
-) -> Result<Vec<usize>, usize> {
+/// The routes and labels of one drawing, for [`composite`]: the layers of
+/// each kind, and the ids of labels the far search placed.
+struct Routes {
+	layers: [(Vec<Layer>, CharRole); 7],
+	far:    Vec<usize>,
+}
+
+/// Draw the subgraph frames and the boxes: all a label pass reads from the
+/// canvas.
+fn draw_frames(graph: &mut AsciiGraph) {
 	let use_ascii = graph.config.use_ascii;
 	let mut subgraphs: Vec<SubgraphId> = (0..graph.subgraphs.len()).collect();
 	subgraphs.sort_by_key(|&sg| subgraph_depth(graph, sg));
@@ -2002,7 +2007,12 @@ fn draw_once(
 			node.drawn = true;
 		}
 	}
+}
 
+/// Draw the chart once, up to its routes and labels: a pass that fails, or
+/// that another replaces, composites nothing. Fails like `draw_labels`.
+fn draw_once(graph: &mut AsciiGraph, resolved: usize, given_up: &[bool]) -> Result<Routes, usize> {
+	draw_frames(graph);
 	let mut lines = Vec::new();
 	let mut corners = Vec::new();
 	let mut arrow_ends = Vec::new();
@@ -2060,17 +2070,24 @@ fn draw_once(
 	)?;
 
 	// Edge layers composite by kind, each kind over every edge in order.
-	for (layers, role) in [
-		(&lines, CharRole::Line),
-		(&corners, CharRole::Corner),
-		(&junctions, CharRole::Junction),
-		(&arrow_ends, CharRole::Arrow),
-		(&box_starts, CharRole::Junction),
-		(&arrow_starts, CharRole::Arrow),
-		(&labels, CharRole::Text),
-	] {
+	let layers = [
+		(lines, CharRole::Line),
+		(corners, CharRole::Corner),
+		(junctions, CharRole::Junction),
+		(arrow_ends, CharRole::Arrow),
+		(box_starts, CharRole::Junction),
+		(arrow_starts, CharRole::Arrow),
+		(labels, CharRole::Text),
+	];
+	Ok(Routes { layers, far })
+}
+
+/// Composite routes, labels and subgraph titles over the frames and boxes.
+fn composite(graph: &mut AsciiGraph, routes: &Routes) {
+	let use_ascii = graph.config.use_ascii;
+	for (layers, role) in &routes.layers {
 		graph.canvas.overlay_layers(use_ascii, layers);
-		fill_roles_from_layers(&mut graph.role_canvas, layers, role);
+		fill_roles_from_layers(&mut graph.role_canvas, layers, *role);
 	}
 
 	for sg in 0..graph.subgraphs.len() {
@@ -2081,7 +2098,6 @@ fn draw_once(
 		graph.canvas.merge(offset, use_ascii, &[&label]);
 		fill_roles_from_canvas(&mut graph.role_canvas, &label, offset, CharRole::Text);
 	}
-	Ok(far)
 }
 
 #[cfg(test)]
