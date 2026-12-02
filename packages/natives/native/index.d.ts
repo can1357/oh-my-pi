@@ -913,6 +913,24 @@ export declare class Shell {
 }
 
 /**
+ * A run's deadline the host can suspend while the run waits on the user.
+ *
+ * Paused time (a tool command waiting on a verdict) does not count, and a
+ * resume continues with the time that was left. Pass it as
+ * [`ShellRunOptions::deadline`]; pauses nest.
+ */
+export declare class ShellDeadline {
+  /** A deadline `timeout_ms` from now. */
+  constructor(timeoutMs: number)
+  /** Stop the clock until the matching `resume()`. */
+  pause(): void
+  /** End one `pause()`; the last one restarts the clock with the time that was left. */
+  resume(): void
+  /** Milliseconds left before the deadline elapses; `null` while paused. */
+  remainingMs(): number | null
+}
+
+/**
  * Persisted native visualization, restored once rather than reparsed on each
  * frame.
  */
@@ -966,6 +984,33 @@ export declare class TextPredictor {
    * Rejects when the engine failed to load or the state cannot be written.
    */
   persist(): Promise<void>
+}
+
+/**
+ * The touch channel of an eval cell (a Unix socket, or a named pipe on
+ * Windows): the hooks in the cell's processes send each path before
+ * changing it, the host snapshots the ones git would track, and `flush()`
+ * (a mid-cell sync) or `close()` (the cell's end) returns what they became,
+ * as `ShellFilesystem.onFileChange` reports a command's changes.
+ */
+export declare class TouchSession {
+  /**
+   * Binds a fresh touch channel: a socket in the temp directory, or a
+   * named pipe on Windows.
+   */
+  static open(): TouchSession
+  /** The channel path, for `PI_TOUCH_SOCK`. */
+  get socketPath(): string
+  /**
+   * What the paths heard so far became, in files git would track; the
+   * channel stays open, and a path heard again is snapshotted afresh.
+   */
+  flush(): Promise<Array<ShellFileChange>>
+  /**
+   * Unbinds the channel, then returns what the paths heard since the last
+   * flush became, in files git would track.
+   */
+  close(): Promise<Array<ShellFileChange>>
 }
 
 /**
@@ -2954,6 +2999,13 @@ export declare function hashlineStripPrefixes(lines: Array<string>): Array<strin
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
 /**
+ * Whether the embedded shell traces external writes through Linux
+ * `seccomp_unotify`, requiring no `PYTHONPATH`/`NODE_OPTIONS`/`BUN_OPTIONS`
+ * hook injection for bash runs.
+ */
+export declare function hasSeccompTracking(): boolean
+
+/**
  * How `path` is held by this process: open through another descriptor and
  * locked. `null` when it is not, and always outside Linux.
  *
@@ -4248,6 +4300,12 @@ export interface ReplayPlan {
 export declare function resolveSnapcompactFont(chars: string): number | null
 
 /**
+ * Resolves the git worktree scope for `cwd` so child hooks skip out-of-repo
+ * and ignored directory writes without syscalls.
+ */
+export declare function resolveTouchScope(cwd: string): TouchScope | null
+
+/**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
  * stdin is no longer a console or refuses the mode; always false off Windows.
  */
@@ -4436,7 +4494,12 @@ export interface ShellFilesystem {
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
    * target of a redirection, once the command is done with it. Only files
    * git would track are reported (in a work tree, not ignored), at most
-   * 4 MiB each; what a spawned program writes on its own is not.
+   * 4 MiB each. What a spawned program writes on its own is not, except
+   * while the environment names a touch channel (`PI_TOUCH_SOCK`: a Unix
+   * socket, or a named pipe on Windows) with the coding agent's hooks
+   * preloaded: then what any Python, Node or Bun in its process tree
+   * changed (`python3`, `uv run`, `bun x.ts`, `npm run`) is reported once
+   * it exits.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
   /**
@@ -4785,6 +4848,11 @@ export interface ShellRunOptions {
   env?: Record<string, string>
   /** Timeout in milliseconds before cancelling the command. */
   timeoutMs?: number
+  /**
+   * A deadline the host may pause while the run waits on the user; used in
+   * place of `timeout_ms` when given.
+   */
+  deadline?: ShellDeadline
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
@@ -5165,6 +5233,23 @@ export declare enum ThinkingReplay {
    * for the rest.
    */
   SignatureGated = 4,
+}
+
+/**
+ * Repository root(s) and provably gitignored directory basenames for
+ * fast-path hook filtering.
+ */
+export interface TouchScope {
+  /**
+   * Absolute root path(s) of the git worktree (canonical root, plus
+   * logical root if `cwd` uses a symlinked prefix).
+   */
+  roots: Array<string>
+  /**
+   * Directory basenames git ignores with no conflicting `!` whitelist
+   * rules.
+   */
+  skip: Array<string>
 }
 
 /** A tool call with its result and the reasoning before it. */
