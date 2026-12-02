@@ -16,7 +16,7 @@ const row = (model: string): FrustrationModelRow => ({
 describe("judge panel model grouping", () => {
 	it("keeps GPT 5.6 Luna and Sol separate", () => {
 		const merged = mergeFrustrationRows([row("gpt-5.6-luna"), row("gpt-5.6-sol")]);
-		expect(merged).toHaveLength(2);
+		expect(merged.map(stats => stats.label).sort()).toEqual(["gpt luna 5.6", "gpt sol 5.6"]);
 	});
 
 	it("keeps a routing prefix from choosing the GPT tier", () => {
@@ -29,9 +29,19 @@ describe("judge panel model grouping", () => {
 		expect(merged.map(stats => stats.label).sort()).toEqual(["gpt 5.6", "gpt cyber 5.6"]);
 	});
 
-	it("keeps GPT 6 Astra, Luna and Sol separate", () => {
-		const merged = mergeFrustrationRows([row("gpt-6-astra"), row("gpt-6-luna"), row("gpt-6-sol")]);
-		expect(merged).toHaveLength(3);
+	it("keeps GPT 6 Astra, Luna and Sol separate and folds a provider-qualified Luna into Luna", () => {
+		const merged = mergeFrustrationRows([
+			row("gpt-6-astra"),
+			row("gpt-6-luna"),
+			row("openai/gpt-6-luna"),
+			row("gpt-6-sol"),
+		]);
+		expect(merged.map(stats => stats.label).sort()).toEqual(["gpt astra 6", "gpt luna 6", "gpt sol 6"]);
+		expect(Object.fromEntries(merged.map(stats => [stats.label, stats.messages]))).toEqual({
+			"gpt astra 6": 1,
+			"gpt luna 6": 2,
+			"gpt sol 6": 1,
+		});
 	});
 
 	it("labels Gemini 4 Argon as 'argon 4'", () => {
