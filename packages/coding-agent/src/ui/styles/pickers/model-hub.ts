@@ -401,7 +401,8 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 				: "";
 		const save = hub.callbacks.onSavePreset ? " · s save preset" : "";
 		const switchPreset = presets ? ` · ${keyLabels(theme, ["p", "shift+p"])} preset` : "";
-		return `${upDown} rows · ${enter} pick · f fallback${fast} · x clear${thinking}${compaction} · c cycle · [/] reorder · n new${save}${switchPreset}`;
+		const pick = `${enter} pick · f fallback${fast}`;
+		return `${upDown} rows · ${pick} · x clear${thinking}${compaction} · c cycle · [/] reorder · n new${save}${switchPreset}`;
 	}
 	if (entry.kind === "provider" && entry.locked)
 		return entry.oauth
@@ -412,7 +413,8 @@ export function footerHint(theme: Theme, hub: ModelHubState): string {
 		return `${enterRight} models · ${upDown} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
 	const tierStep = hub.serviceTierStep();
 	const tier = tierStep && hub.browser.query.length === 0 ? ` · F ${tierStepLabel(tierStep.tier).toLowerCase()}` : "";
-	return `${enter} assign roles${tier} · ${upDown} models · ${left} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
+	const assign = `${enter} assign roles${tier}`;
+	return `${assign} · ${upDown} models · ${left} providers · type to search · ${kind} kind${refresh} · ${cancel} close`;
 }
 
 /** The open strip's footer row (and its chips' columns). */
