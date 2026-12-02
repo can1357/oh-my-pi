@@ -137,7 +137,10 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	 * Opt out of settle-freeze and idle-close reaping, and keep a page omp
 	 * opened in the user's Chrome (relay) open when the session ends. Set at
 	 * creation or explicit reuse by the owning session; another session's
-	 * reuse cannot change the tab's lifetime.
+	 * reuse cannot change the tab's lifetime. Leaving the conversation (`/new`,
+	 * `/delete`, `/resume` of another session, `/clear`) clears it on
+	 * omp-launched tabs so the idle sweep can reclaim them; forks and branches
+	 * continue the conversation and keep it (see `demotePersistTabsForOwner`).
 	 */
 	persist?: boolean;
 	/** Wall-clock (`Date.now()`) last use: create, reuse, or run start. Drives idle-close. */
@@ -253,7 +256,10 @@ export interface AcquireTabOptions {
 	/**
 	 * Keep the tab live across turn settle and idle close, and open in the
 	 * user's Chrome (relay) after the session ends. Set at creation or explicit
-	 * reuse by the owning session, never by another session's reuse.
+	 * reuse by the owning session, never by another session's reuse. The opt-out
+	 * lasts for its conversation: `/new`, `/delete`, `/resume` of another session
+	 * and `/clear` hand omp-launched persist tabs back to the idle sweep; forks and
+	 * branches keep them, and only a relay page outlives them.
 	 */
 	persist?: boolean;
 }
@@ -2077,6 +2083,30 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
 		if (await releaseTab(name, { ...opts, keepPage })) count++;
 	}
 	return count;
+}
+
+/**
+ * Conversation end for `persist` tabs (issue #21359). `/new`, `/delete`, `/resume` of
+ * another session and `/clear` leave the conversation that opted a tab out of turn settle
+ * and idle close; an omp-launched tab must not then pin its host — and WebKit's renderer
+ * and network processes — for the rest of the process. Forks and branches continue the
+ * conversation and keep the flag. Clears the flag instead of
+ * closing, so the normal idle sweep reaps the tab once it has no run in flight, and a
+ * reuse by the same owner can opt back in. A persist page omp opened in the user's
+ * Chrome through the relay is the user's: it is left as it is.
+ */
+export function demotePersistTabsForOwner(ownerId: string): number {
+	if (!ownerId) return 0;
+	let demoted = 0;
+	for (const tab of tabs.values()) {
+		if (tab.ownerSessionId !== ownerId || tab.persist !== true) continue;
+		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern") continue;
+		// An adopted Tern block is the user's own PiP: releasing it hands the block back, it is not ours to reap.
+		if (tab.backend === "tern" && tab.ternTab.adopted !== undefined) continue;
+		tab.persist = false;
+		demoted++;
+	}
+	return demoted;
 }
 
 /**
