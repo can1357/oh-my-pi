@@ -2,14 +2,35 @@
 
 ## [Unreleased]
 
+- `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
+- Regional and alternate deployments show their vendor's logo: Kimi Code (Global), SiliconFlow (China), xAI Grok OAuth, GitLab Duo Agent, QwenCloud Token Plan, MiniMax Token Plan (China), Xiaomi Token Plans, Fire Pass, Muse Code, Cloudflare Workers AI, OpenCode Go, Ollama Cloud, Antigravity CLI, Amazon Bedrock Mantle and Apple Foundation Models
+
+### Added
+
+- Models carry `videoInput` and `agenticVideoInput` (KDL `video-input`, `agentic-video-input`), which mark Gemini models that accept video and the SKUs that take agentic video processing on the Interactions API. ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
+
+### Changed
+
+- Changed the default model for the google and google-vertex providers to gemini-4-neon
+- Renamed the Google auth label to "Gemini API key" and added a matching connected-state name
+
+### Fixed
+
+- ai& models are named by their upstream model name instead of their description; the description shows in model details
+- Command Code's Tencent Hy4 Flash no longer fails with `400 unsupported_model`; requests now go to the chat completions endpoint it is served on ([#21374](https://github.com/can1357/oh-my-pi/issues/21374))
+- GLM-5.3 and GLM-5.4 on the Zhipu coding plan now stream tool calls and can use the full 131,072-token output limit, matching GLM-5.2 ([#21390](https://github.com/can1357/oh-my-pi/pull/21390) by [@abilliontokens](https://github.com/abilliontokens))
+- OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`) are priced at OpenAI's long-context rates (2x input and cache, 1.5x output) above 272K input tokens; `gpt-6-astra-healthcare` no longer charges a long-context cache-write rate its card lacks
+- Web search from OpenAI healthcare models (`gpt-6.2-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.1-sol-healthcare`, `gpt-6-astra-healthcare`) runs on the healthcare model itself, so it searches the dedicated clinical index instead of the general web via `gpt-6-luna`
+
+## [19.4.1] - 2026-12-01
+
 ### Breaking Changes
 
-- Session headers are no longer inferred from the provider base URL. Morph (`api.morphllm.com`) now receives the generic `x-session-id` header with the conversation ID. Custom providers pointing at `api.x.ai` send `x-grok-conv-id` only when they set `providerType: xai` or `compat.promptCacheSessionHeader`.
+- Session headers are no longer inferred from the provider base URL. Morph (`api.morphllm.com`) now gets the generic `x-session-id` header with the conversation ID. Custom providers that point at `api.x.ai` send `x-grok-conv-id` only if they set `providerType: xai` or `compat.promptCacheSessionHeader`.
 
 ### Added
 
 - `promptCacheSessionHeader` and `sessionHeader` (KDL `prompt-cache-session-header` and `session-header`) now accept any header name.
-- Models carry `videoInput` and `agenticVideoInput` (KDL `video-input`, `agentic-video-input`), which mark Gemini models that accept video and the SKUs that take agentic video processing on the Interactions API. ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -17,10 +38,10 @@
 
 ### Fixed
 
-- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude models and get the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172)).
-- Vercel AI Gateway model discovery now falls back to the default gateway URL when the configured base URL is empty or contains only whitespace. Before, it returned no models ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
-- Fixed Devin SWE-2.1 session cost estimates reading $0. They now use Devin's published $0.50 input / $2.50 output per million tokens through January 30, 2027, then its list price ([#21190](https://github.com/can1357/oh-my-pi/pull/21190) by [@will-bogusz](https://github.com/will-bogusz))
-- Removed Modular Cloud's retired `deepseek/deepseek-v4.1-flash` and `minimax/minimax-m3`, which returned 404 when picked. DeepSeek V4.1 Flash is served as `deepseek/deepseek-v4.1-flash-1017` ([#21193](https://github.com/can1357/oh-my-pi/pull/21193) by [@tommyjtl](https://github.com/tommyjtl)).
+- Databricks Claude serving endpoints (`databricks-claude-*`) are now recognized as Claude models and use the same model settings as Claude on other hosts ([#21172](https://github.com/can1357/oh-my-pi/issues/21172)).
+- Fixed Vercel AI Gateway model discovery returning no models when the configured base URL is empty or contains only whitespace. It now uses the default gateway URL in that case ([#21125](https://github.com/can1357/oh-my-pi/pull/21125) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed Devin SWE-2.1 session cost estimates showing $0. They now use Devin's published price of $0.50 input and $2.50 output per million tokens through January 30, 2027, and its list price after that ([#21190](https://github.com/can1357/oh-my-pi/pull/21190) by [@will-bogusz](https://github.com/will-bogusz)).
+- Removed Modular Cloud's retired `deepseek/deepseek-v4.1-flash` and `minimax/minimax-m3` models, which returned 404 errors when selected. DeepSeek V4.1 Flash is available as `deepseek/deepseek-v4.1-flash-1017` ([#21193](https://github.com/can1357/oh-my-pi/pull/21193) by [@tommyjtl](https://github.com/tommyjtl)).
 
 ## [19.4.0] - 2026-11-30
 

@@ -177,6 +177,46 @@ describe("OSC 7577 program resume reporting", () => {
 		expect(writes).toHaveLength(0);
 	});
 
+	it("replaces a startup --cwd flag with the current session directory without touching non-cwd tokens", () => {
+		process.env[OSC_7577_TOKEN_ENV] = SPEC_TOKEN;
+		const state = {
+			sessionFile: "/tmp/sessions/moved.jsonl" as string | undefined,
+			cwd: "/tmp/orig/subdir",
+			launchArgs: ["--cwd", "subdir", "--model", "opus"],
+		};
+
+		initProgramResume({
+			sessionFile: () => state.sessionFile,
+			cwd: () => state.cwd,
+			baseCmd: () => ["/usr/local/bin/omp"],
+			launchArgs: () => state.launchArgs,
+			nowSeconds: () => SPEC_TIME,
+		});
+		expect(writes).toHaveLength(1);
+		expect(decodeArgv(parseOsc7577(writes[0], SPEC_TOKEN).argv)).toEqual([
+			"/usr/local/bin/omp",
+			"--model",
+			"opus",
+			"--restore",
+			path.resolve("/tmp/sessions/moved.jsonl"),
+			"--cwd",
+			path.resolve("/tmp/orig/subdir"),
+		]);
+
+		state.cwd = "/tmp/relocated";
+		reportProgramResume();
+		expect(writes).toHaveLength(2);
+		expect(decodeArgv(parseOsc7577(writes[1], SPEC_TOKEN).argv)).toEqual([
+			"/usr/local/bin/omp",
+			"--model",
+			"opus",
+			"--restore",
+			path.resolve("/tmp/sessions/moved.jsonl"),
+			"--cwd",
+			path.resolve("/tmp/relocated"),
+		]);
+	});
+
 	// `process.env` edits never reach libc's environ in Bun, so the token has to
 	// start in a real process environment for this to exercise the leak.
 	it.skipIf(process.platform === "win32")(
