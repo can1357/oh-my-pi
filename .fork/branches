@@ -31,3 +31,4 @@ fix/force-unknown-tool-error
 fix/tui-honor-autostop-on-disconnect
 fix/custom-editor-key-dispatch
 feat/hook-timeout-5m
+feat/omp-session-alias
