@@ -4,8 +4,12 @@
  * Uses the embedded bash engine through native bindings for shell
  * execution.
  */
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
+	hasSeccompTracking,
 	type HeldProcess,
 	type MinimizerOptions,
 	type PipeStreams,
@@ -13,9 +17,11 @@ import {
 	RunTrace,
 	Shell,
 	type ShellCommands,
+	type ShellDeadline,
 	type ShellFilesystem,
 	type ShellRunResult,
 	type ShellSpeech,
+	resolveTouchScope,
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -40,6 +46,8 @@ import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
+import { TOUCH_SOCK_ENV, touchHookEnv, touchScopeEnv } from "../eval/touch-hook/env";
+import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
@@ -69,6 +77,12 @@ export interface BashExecutorOptions {
 	cwd?: string;
 	/** Milliseconds before aborting the command; 0 disables the executor deadline. */
 	timeout?: number;
+	/**
+	 * The run's deadline, built from `timeout` by the caller so it can pause it while the run waits
+	 * on the user ({@link ShellDeadline.pause}); the embedded shell then counts only the rest. Only
+	 * with a positive `timeout`.
+	 */
+	deadline?: ShellDeadline;
 	onChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
@@ -212,6 +226,8 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** Cadence of the `onTrace` poll while an embedded run is in flight. */
 const TRACE_POLL_MS = 80;
+/** Sequence for the per-run touch socket names (kept short: macOS caps socket paths at 104 bytes). */
+let touchSockSeq = 0;
 
 /**
  * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
@@ -915,6 +931,26 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const sessionEnv = options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
 		: shellEnv;
+	// A run whose filesystem reports file changes has the Python, Node and Bun it launches report theirs.
+	// The hooks report each path over a channel (a Unix-domain socket, or a named pipe on Windows) the
+	// native host binds on the first tracked external and closes once its last external exits. The
+	// scope is resolved once per run; with no repo at cwd the hooks still report, so a command that
+	// `cd`s into a repo is tracked.
+	const touchTracked = Boolean(options?.filesystem?.onFileChange) && !hasSeccompTracking();
+	const touchSeq = touchTracked ? ++touchSockSeq : 0;
+	const lazyTouchSock = touchTracked
+		? process.platform === "win32"
+			? `\\\\.\\pipe\\omp-bs-${process.pid}-${touchSeq}`
+			: path.join(os.tmpdir(), `omp-bs-${process.pid}-${touchSeq}.sock`)
+		: undefined;
+	const runEnv: Record<string, string> = touchTracked
+		? {
+				...commandEnv,
+				...touchHookEnv(await touchHookDir(), commandEnv),
+				...touchScopeEnv(resolveTouchScope(commandCwd ?? process.cwd())),
+				...(lazyTouchSock ? { [TOUCH_SOCK_ENV]: lazyTouchSock } : {}),
+			}
+		: commandEnv;
 	const shellOptions = {
 		sessionEnv,
 		snapshotPath: snapshotPath ?? undefined,
@@ -986,7 +1022,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const fallbackTimeoutMs = nativeOwnsTimeout
 			? deadlineTimeoutMs + NATIVE_TIMEOUT_FALLBACK_GRACE_MS
 			: deadlineTimeoutMs;
-		const fallbackAt = performance.now() + fallbackTimeoutMs;
+		let fallbackAt = performance.now() + fallbackTimeoutMs;
 		const onDeadline = (): void => {
 			// A timer can fire early by the clock the deadline and wall time use: after the
 			// host slept, timers count the sleep while the native deadline does not. Wait out
@@ -995,6 +1031,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			const remainingMs = fallbackAt - performance.now();
 			if (remainingMs > 0) {
 				timeoutTimer = setTimeout(onDeadline, remainingMs);
+				return;
+			}
+			// A paused deadline is still running for the native shell: re-check after the grace while
+			// it is paused, and once it runs again, at its own end plus the grace.
+			const deadlineLeftMs = options?.deadline ? options.deadline.remainingMs() : 0;
+			if (deadlineLeftMs !== 0) {
+				const nextMs = (deadlineLeftMs ?? 0) + NATIVE_TIMEOUT_FALLBACK_GRACE_MS;
+				fallbackAt = performance.now() + nextMs;
+				timeoutTimer = setTimeout(onDeadline, nextMs);
 				return;
 			}
 			// Explicit timeouts are enforced inside omp-natives via `timeoutMs`.
@@ -1027,8 +1072,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			{
 				command: finalCommand,
 				cwd: commandCwd,
-				env: commandEnv,
+				env: runEnv,
 				timeoutMs: nativeTimeoutMs,
+				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
 				signal: runAbortController.signal,
 				filesystem: options?.filesystem,
 				speech: options?.speech,
@@ -1162,6 +1208,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	} finally {
 		settleTrace();
 		await sink.dispose();
+		// Leak guard for a socket file an orphaned child's host left behind; skipped while the run or its
+		// background jobs may still use it. A Windows named pipe has no file.
+		if (lazyTouchSock && process.platform !== "win32" && !unsettled) {
+			const live = await executionShell.liveBackgroundJobCount().catch(() => 0);
+			if (live <= 0) {
+				await fs.rm(lazyTouchSock, { force: true }).catch(() => {});
+			}
+		}
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);
 		}

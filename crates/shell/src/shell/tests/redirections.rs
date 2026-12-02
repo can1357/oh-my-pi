@@ -194,7 +194,8 @@ impl omp_vfs::ChangeSink for ChangeLog {
 /// and redirections changed, once the command is done: a temporary file
 /// `sed -i` renames into place is one change of its target, and a
 /// redirection's file is read after the program writing through it exits.
-/// A file that program opens itself is not the shell's change.
+/// A file a program opens itself is a change only where seccomp tracks the
+/// program's process tree ([`crate::has_seccomp_tracking`]).
 #[tokio::test(flavor = "multi_thread")]
 async fn builtin_and_redirection_changes_reach_the_change_sink() {
 	let dir = tempfile::tempdir().expect("temp dir");
@@ -218,12 +219,17 @@ async fn builtin_and_redirection_changes_reach_the_change_sink() {
 
 	assert_eq!(result.exit_code, Some(0));
 	assert!(dir.path().join("external.txt").exists());
-	assert_eq!(*log.0.lock(), [
+	let external = crate::has_seccomp_tracking().then_some(r#"external.txt: - -> "own\n""#);
+	let expected: Vec<&str> = [
 		r#"a.txt: "a = 1\n" -> "a = 2\n""#,
 		r#"a.txt: "a = 2\n" -> -"#,
 		r#"b.txt: - -> "a = 2\n""#,
 		r#"b.txt: "a = 2\n" -> "a = 2\nmore\n""#,
 		r#"late.txt: - -> "late\n""#,
-		r#"late.txt: "late\n" -> -"#,
-	]);
+	]
+	.into_iter()
+	.chain(external)
+	.chain([r#"late.txt: "late\n" -> -"#])
+	.collect();
+	assert_eq!(*log.0.lock(), expected);
 }

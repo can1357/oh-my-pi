@@ -30,6 +30,16 @@ export { cosineSimilarity } from "./vector-math";
 export type Vector = Float32Array;
 export type EmbeddingMatrix = Vector[];
 
+/**
+ * One {@link embed} row per input, in order. A `null` row is an input a hosted provider refused on
+ * its own (a content filter, or over its size limit even at the shortest window) while the rest of
+ * its request embedded; callers keep such a memory unembedded instead of failing its batch-mates.
+ */
+export type EmbeddingResult = (Vector | null)[];
+
+/** Plain text a provider is asked to embed when only its answer, not the vector, matters. */
+export const EMBEDDING_PROBE_TEXT = "mnemopi embedding probe";
+
 export interface EmbeddingProvider {
 	embed(texts: readonly string[]): EmbeddingOutput | Promise<EmbeddingOutput>;
 	available?(): boolean | Promise<boolean>;
@@ -443,59 +453,94 @@ const REQUEST_TIMEOUT_BASE_MS = 30_000;
  */
 const REQUEST_TIMEOUT_MS_PER_CHAR = 0.25;
 
-/** An `/embeddings` rejection whose body says an input is over the server's size limit. */
-interface OversizeRejection {
+/**
+ * Statuses a provider answers when it refuses a request's inputs rather than the caller or itself:
+ * a content filter (NVIDIA NIM answers 422 to any input containing `<img`) or an input it cannot
+ * process. A wrong model or endpoint can answer them too; {@link embedApiFitted} tells the two apart.
+ */
+const INPUT_REJECTION_STATUSES: ReadonlySet<number> = new Set([400, 422]);
+
+/** An `/embeddings` rejection that may be about one input rather than the whole request. */
+interface InputRejection {
 	status: number;
 	detail: string;
+	/** The body says an input is over the server's size limit, so re-clipping it can make it fit. */
+	oversize: boolean;
 }
 
-async function embedApi(texts: readonly string[], role: EmbeddingRole): Promise<EmbeddingMatrix | null> {
+async function embedApi(texts: readonly string[], role: EmbeddingRole): Promise<EmbeddingResult | null> {
 	const size = embeddingBatchSize();
-	const matrix: EmbeddingMatrix = [];
+	const rows: EmbeddingResult = [];
 	for (let offset = 0; offset < texts.length; offset += size) {
 		const part = await embedApiFitted(texts.slice(offset, offset + size), role);
 		if (part === null) {
 			return null;
 		}
-		matrix.push(...part);
+		rows.push(...part);
 	}
-	return matrix;
+	return rows;
 }
 
 /**
- * Embed one request's texts, recovering from "input too large" rejections. Character caps cannot
- * track a server's token limit (dense text runs ~2.5 chars/token), so the server's answer is the
- * bound: a rejected batch is bisected so its other inputs still embed, and a lone rejected input
- * is re-clipped to half its length until it fits or drops under {@link MIN_REFIT_CHARS}.
+ * Embed one request's texts, isolating inputs the server refuses on their own. Character caps cannot
+ * track a server's token limit (dense text runs ~2.5 chars/token) and content filters screen text no
+ * client can predict, so the server's answer is the bound: a rejected batch is bisected so its other
+ * inputs still embed. A lone over-limit input is re-clipped to half its length until it fits; one
+ * still rejected under {@link MIN_REFIT_CHARS}, or a lone refused input, comes back as a `null` row.
+ *
+ * A refusal that is not about size is first checked against {@link EMBEDDING_PROBE_TEXT}: when the
+ * endpoint refuses that too, the request failed as a whole (wrong model, bad endpoint) and nothing is
+ * bisected, so a misconfiguration costs one extra request instead of one per input.
  */
-async function embedApiFitted(texts: readonly string[], role: EmbeddingRole): Promise<EmbeddingMatrix | null> {
+async function embedApiFitted(
+	texts: readonly string[],
+	role: EmbeddingRole,
+	endpointAnswers = false,
+): Promise<EmbeddingResult | null> {
 	const result = await embedApiBatch(texts, role);
 	if (result === null || Array.isArray(result)) return result;
+	if (!result.oversize && !endpointAnswers) {
+		const probe = await embedApiBatch([EMBEDDING_PROBE_TEXT], role);
+		if (!Array.isArray(probe)) {
+			// A failed probe request (`null`) was reported where it failed; a refused one comes back unreported.
+			if (probe !== null) reportRequestFailure(embeddingBaseUrl(), result.status, result.detail);
+			return null;
+		}
+		endpointAnswers = true;
+	}
 	if (texts.length > 1) {
 		const mid = texts.length >>> 1;
-		const head = await embedApiFitted(texts.slice(0, mid), role);
+		const head = await embedApiFitted(texts.slice(0, mid), role, endpointAnswers);
 		if (head === null) return null;
-		const tail = await embedApiFitted(texts.slice(mid), role);
+		const tail = await embedApiFitted(texts.slice(mid), role, endpointAnswers);
 		return tail === null ? null : [...head, ...tail];
 	}
 	const text = texts[0] ?? "";
 	const max = text.length >>> 1;
-	if (max < MIN_REFIT_CHARS) {
-		reportRequestFailure(embeddingBaseUrl(), result.status, result.detail);
-		return null;
+	if (result.oversize && max >= MIN_REFIT_CHARS) {
+		logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: embedding input over the server limit, re-clipping", {
+			length: text.length,
+			maxInputChars: max,
+		});
+		return embedApiFitted([clipToWindow(text, max)], role, endpointAnswers);
 	}
-	logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: embedding input over the server limit, re-clipping", {
-		length: text.length,
-		maxInputChars: max,
-	});
-	return embedApiFitted([clipToWindow(text, max)], role);
+	// The rest of the request embedded, so this is no failed request: the host's "embeddings failed, recall
+	// falls back to keyword search" report would be wrong for every other memory.
+	logger[mnemopiDebugEnabled() ? "warn" : "debug"](
+		"mnemopi: embedding provider refused an input; it stays unembedded",
+		{
+			status: result.status,
+			length: text.length,
+		},
+	);
+	return [null];
 }
 
-/** Send one `/embeddings` request; an over-limit rejection comes back unreported for {@link embedApiFitted}. */
+/** Send one `/embeddings` request; a rejection that may be about one input comes back unreported for {@link embedApiFitted}. */
 async function embedApiBatch(
 	texts: readonly string[],
 	role: EmbeddingRole,
-): Promise<EmbeddingMatrix | OversizeRejection | null> {
+): Promise<EmbeddingMatrix | InputRejection | null> {
 	let chars = 0;
 	for (const text of texts) chars += text.length;
 	const baseUrl = embeddingBaseUrl();
@@ -550,7 +595,10 @@ async function embedApiBatch(
 		if (!response.ok) {
 			const detail = await response.text().catch(() => "");
 			logEmbeddingRejection(response.status, detail);
-			if (OVERSIZE_INPUT_PATTERN.test(detail)) return { status: response.status, detail };
+			const oversize = OVERSIZE_INPUT_PATTERN.test(detail);
+			if (oversize || INPUT_REJECTION_STATUSES.has(response.status)) {
+				return { status: response.status, detail, oversize };
+			}
 			reportRequestFailure(baseUrl, response.status, detail);
 			return null;
 		}
@@ -685,10 +733,14 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 	return vector;
 }
 
+/**
+ * Embed `texts` as `role`, one row per input. `null` when nothing could be embedded (embeddings off,
+ * no provider, a failed request); a `null` row is one input a hosted provider refused on its own.
+ */
 export async function embed(
 	texts: readonly string[],
 	role: EmbeddingRole = "document",
-): Promise<EmbeddingMatrix | null> {
+): Promise<EmbeddingResult | null> {
 	if (texts.length === 0 || embeddingsDisabled()) {
 		return null;
 	}

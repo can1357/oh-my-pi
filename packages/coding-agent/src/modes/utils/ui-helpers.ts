@@ -7,6 +7,7 @@ import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import { settings } from "../../config/settings";
+import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
@@ -92,6 +93,7 @@ export type ReplayTarget = Pick<
 	| "presentAssistant"
 	| "presentMessage"
 	| "presentToolCall"
+	| "presentFileChanges"
 	| "presentReadGroup"
 	| "presentExecRun"
 > & {
@@ -796,6 +798,7 @@ export class UiHelpers {
 				for (const reply of toolResultReplies(message.details)) {
 					ctx.presentAssistant(replyDisplayMessage(reply));
 				}
+				ctx.presentFileChanges(message.toolCallId, message.toolName, message.details, message.timestamp);
 			} else {
 				sealReadGroup();
 				// A user prompt closes the displacement window, same as the live path.
@@ -1101,7 +1104,7 @@ export class UiHelpers {
 				rows: [
 					{
 						parts: [{ text, color: "dim" }],
-						native: { tone: "info", icon: `provider:${model.provider}`, message: [{ t: text, s: "dim" }] },
+						native: { tone: "info", icon: logoIcon(model.provider), message: [{ t: text, s: "dim" }] },
 					},
 				],
 			}),

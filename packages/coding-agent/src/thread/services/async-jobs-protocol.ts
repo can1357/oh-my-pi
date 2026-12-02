@@ -89,6 +89,7 @@ export interface WireJobFeed {
 /** Registration options as they cross: live inputs replaced by {@link WireJobFeed}. */
 export interface WireRegisterOptions {
 	readonly id?: string;
+	readonly slug?: string;
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;

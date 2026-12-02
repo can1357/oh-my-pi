@@ -320,6 +320,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		presentToolCall: vi.fn((...args: Parameters<TranscriptPresenter["presentToolCall"]>) =>
 			presenter().presentToolCall(...args),
 		),
+		presentFileChanges: vi.fn((...args: Parameters<TranscriptPresenter["presentFileChanges"]>) =>
+			presenter().presentFileChanges(...args),
+		),
 		presentReadGroup: vi.fn((...args: Parameters<TranscriptPresenter["presentReadGroup"]>) =>
 			presenter().presentReadGroup(...args),
 		),
