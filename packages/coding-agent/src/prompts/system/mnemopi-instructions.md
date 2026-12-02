@@ -5,8 +5,8 @@ This agent has local Mnemopi long-term memory.
 - Use `recall` proactively before answering questions about past conversations, project history, or user preferences.
 - Use `retain` to store durable facts (decisions, preferences, project context) the agent should remember in future sessions.
 - Use `reflect` for questions that need a synthesised answer over many memories.
-{{#if autoRetain}}
+{% if autoRetain %}
 - Automatic retention of completed turns is enabled for this session.
-{{else}}
+{% else %}
 - Turns are not retained automatically: a memory is kept only when it is stored on purpose, as with `retain`.
-{{/if}}
+{% endif %}

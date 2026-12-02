@@ -1,15 +1,5 @@
-/**
- * Coverage for the per-turn prompt→yield time (bare Δ marker) in transcript usage
- * rows, gated by `display.showTurnTime` — the delta sits right after the turn's
- * timestamp and counts hooks, tool calls, and the final generation.
- */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Usage } from "@oh-my-pi/pi-ai";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -19,14 +9,14 @@ import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/eve
 import { cfgDisplayShowTokenUsage, cfgDisplayShowTurnTime } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { usageMetrics } from "../src/ui/overlays/panels/usage-row";
+import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
 // 60s of elapsed: 30s between the prompt and the final response's creation,
@@ -40,40 +30,39 @@ const TURN_ELAPSED_LABEL = "Δ 1m";
 type AssistantFixture = Extract<AgentMessage, { role: "assistant" }>;
 
 function assistantMessage(overrides: Partial<AssistantFixture> = {}): AssistantFixture {
+	const message = createAssistantMessage("done");
 	return {
-		role: "assistant",
-		content: [{ type: "text", text: "done" }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		stopReason: "stop",
-		usage: {
-			input: 4242,
-			output: 7,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 4249,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
+		...message,
+		usage: { ...message.usage, input: 4242, output: 7, totalTokens: 4249 },
 		timestamp: RESPONSE_CREATED_AT,
 		duration: REQUEST_DURATION_MS,
 		completedAt: PROMPT_AT + 60_000,
 		...overrides,
-	} as unknown as AssistantFixture;
+	};
 }
 
-function userMessage(text = "build it"): AgentMessage {
-	return {
-		role: "user",
-		content: text,
-		timestamp: PROMPT_AT,
-	} as unknown as AgentMessage;
-}
+const userMessage = (): AgentMessage => ({ role: "user", content: "build it", timestamp: PROMPT_AT });
+const developer = (synthetic: boolean, userInitiated?: boolean): AgentMessage => ({
+	role: "developer",
+	content: "continue",
+	synthetic,
+	userInitiated,
+	timestamp: userInitiated ? PROMPT_AT : RESPONSE_CREATED_AT + 5_000,
+});
+const userPrompt = (customType: "skill-prompt" | "collab-prompt"): AgentMessage => ({
+	role: "custom",
+	customType,
+	attribution: "user",
+	content: "build it",
+	display: customType === "collab-prompt",
+	timestamp: PROMPT_AT,
+});
+const elapsedRows = (text: string): string[] => text.match(/Δ [^\s]+/g) ?? [];
 
 const transcriptText = (ctx: InteractiveModeContext): string => renderTranscript(ctx).join("\n");
 
 describe("usage row turn elapsed", () => {
-	const usage = assistantMessage().usage as Usage;
+	const { usage } = assistantMessage();
 
 	it("puts the bare-delta prompt→yield time right after the timestamp, apart from the ttft", () => {
 		const metrics = usageMetrics({
@@ -118,112 +107,40 @@ describe("transcript replay turn elapsed", () => {
 		return transcriptText(ctx);
 	}
 
-	it("shows the prompt→yield delta when display.showTurnTime is on", () => {
-		const rendered = replay([userMessage(), assistantMessage()]);
-		expect(rendered).toContain(TURN_ELAPSED_LABEL);
-		expect(rendered).toContain(USAGE_LABEL);
-	});
-
-	it("hides the delta when display.showTurnTime is off", () => {
-		const rendered = replay([userMessage(), assistantMessage()], false);
-		expect(rendered).not.toContain(TURN_ELAPSED_LABEL);
-	});
-
-	it("shows no delta when the turn start is unknown (no user message)", () => {
-		const rendered = replay([assistantMessage()]);
-		expect(rendered).not.toContain(TURN_ELAPSED_LABEL);
-	});
-	it("measures the span from the local completion time when the provider omits duration", () => {
-		// gitlab-duo-style: `timestamp` stamped at request start, no provider
-		// `duration` — the session's `completedAt` stamp still yields the full span.
-		const rendered = replay([userMessage(), assistantMessage({ duration: undefined })]);
-		expect(rendered).toContain("Δ 1m");
-	});
-
-	it("shows no delta for a legacy message without the local completion stamp", () => {
-		const rendered = replay([userMessage(), assistantMessage({ completedAt: undefined })]);
-		expect(rendered).not.toContain("Δ");
-	});
-	it("clears the prompt anchor at a developer-initiated synthetic run during replay", () => {
-		const developer = {
-			role: "developer",
-			content: "auto-continue",
-			synthetic: true,
-			timestamp: RESPONSE_CREATED_AT + 5_000,
-		} as unknown as AgentMessage;
-		const rendered = replay([userMessage(), assistantMessage(), developer, assistantMessage()]);
-		// Only the user turn's row carries the delta; the auto-continuation run
-		// (developer message, no user prompt) must not inherit the user anchor.
-		const occurrences = rendered.match(/Δ 1m/g)?.length ?? 0;
-		expect(occurrences).toBe(1);
-	});
-	it("keeps the prompt anchor across a persisted same-turn continuation reminder", () => {
-		// The todo/plan continuation reminders are persisted developer messages
-		// WITHOUT the synthetic marker (auto-continue carries it): the continued
-		// assistant row must keep measuring from the initiating user prompt.
-		const reminder = {
-			role: "developer",
-			content: "todo reminder",
-			timestamp: RESPONSE_CREATED_AT + 5_000,
-		} as unknown as AgentMessage;
-		const rendered = replay([userMessage(), assistantMessage(), reminder, assistantMessage()]);
-		const occurrences = rendered.match(/Δ 1m/g)?.length ?? 0;
-		expect(occurrences).toBe(2);
-	});
-	it("anchors a user-initiated continue shortcut to its own submission time", () => {
-		// `.`/`c` continue: a synthetic developer prompt the OPERATOR issued — the
-		// message's timestamp is the prompt time, not a continuation to clear.
-		const continuePrompt = {
-			role: "developer",
-			content: "continue",
-			attribution: "agent",
-			synthetic: true,
-			userInitiated: true,
-			timestamp: PROMPT_AT,
-		} as unknown as AgentMessage;
-		const rendered = replay([continuePrompt, assistantMessage()]);
-		expect(rendered).toContain("Δ 1m");
-	});
-
-	it("seeds the prompt→yield delta from a user-invoked skill custom message", () => {
-		const skill = {
-			role: "custom",
-			customType: "skill-prompt",
-			attribution: "user",
-			content: "/skill:build",
-			display: false,
-			timestamp: PROMPT_AT,
-		} as unknown as AgentMessage;
-		const rendered = replay([skill, assistantMessage()]);
-		expect(rendered).toContain(TURN_ELAPSED_LABEL);
-	});
-	it("seeds the prompt→yield delta from a writable-collab peer prompt", () => {
-		const collabPrompt = {
-			role: "custom",
-			customType: "collab-prompt",
-			attribution: "user",
-			content: "hello from the peer",
-			display: true,
-			timestamp: PROMPT_AT,
-		} as unknown as AgentMessage;
-		const rendered = replay([collabPrompt, assistantMessage()]);
-		expect(rendered).toContain(TURN_ELAPSED_LABEL);
-	});
-	it("ignores an agent-attributed user message as a turn start", () => {
-		// The advisor's tool-loop guard injects a mid-run `user` corrective with
-		// `attribution: "agent"`; it must not reset the anchor to the redirect.
-		const redirect = {
-			role: "user",
-			content: [{ type: "text", text: "stop looping" }],
-			synthetic: true,
-			attribution: "agent",
-			timestamp: RESPONSE_CREATED_AT + 5_000,
-		} as unknown as AgentMessage;
-		const rendered = replay([userMessage(), assistantMessage(), redirect, assistantMessage()]);
-		// The real user prompt anchors both turns; the redirect adds no reset, so
-		// the second assistant row still measures from the initiating prompt.
-		const occurrences = rendered.match(/Δ 1m/g)?.length ?? 0;
-		expect(occurrences).toBe(2);
+	const user = userMessage();
+	const reply = assistantMessage();
+	it.each([
+		["enabled", [user, reply], true, 1],
+		["disabled", [user, reply], false, 0],
+		["missing anchor", [reply], true, 0],
+		["missing provider duration", [user, assistantMessage({ duration: undefined })], true, 1],
+		["legacy reply without local completion", [user, assistantMessage({ completedAt: undefined })], true, 0],
+		["automatic synthetic run clears anchor", [user, reply, developer(true), reply], true, 1],
+		["same-turn reminder keeps anchor", [user, reply, developer(false), reply], true, 2],
+		["operator continue supplies an anchor", [developer(true, true), reply], true, 1],
+		["user-invoked skill supplies an anchor", [userPrompt("skill-prompt"), reply], true, 1],
+		["peer prompt supplies an anchor", [userPrompt("collab-prompt"), reply], true, 1],
+		[
+			"agent redirect keeps anchor",
+			[
+				user,
+				reply,
+				{
+					role: "user",
+					content: "stop looping",
+					synthetic: true,
+					attribution: "agent",
+					timestamp: RESPONSE_CREATED_AT + 5_000,
+				},
+				reply,
+			],
+			true,
+			2,
+		],
+	] satisfies Array<[string, AgentMessage[], boolean, number]>)("%s", (_name, messages, enabled, count) => {
+		const rendered = replay(messages, enabled);
+		if (_name === "enabled") expect(rendered).toContain(USAGE_LABEL);
+		expect(elapsedRows(rendered)).toEqual(Array.from({ length: count }, () => TURN_ELAPSED_LABEL));
 	});
 });
 
@@ -255,166 +172,65 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		return { ctx, controller, helpers, streamState };
 	}
 
-	async function driveAssistantTurn(controller: EventController, message: AssistantFixture): Promise<void> {
-		await controller.handleEvent({ type: "message_start", message } as Extract<
-			AgentSessionEvent,
-			{ type: "message_start" }
-		>);
-		await controller.handleEvent({ type: "message_end", message } as Extract<
-			AgentSessionEvent,
-			{ type: "message_end" }
-		>);
+	async function driveAssistantTurn(controller: EventController, input?: AgentMessage): Promise<void> {
+		if (input) await controller.handleEvent({ type: "message_start", message: input });
+		const message = assistantMessage();
+		await controller.handleEvent({ type: "message_start", message });
+		await controller.handleEvent({ type: "message_end", message });
 	}
 
-	it("hands the replayed user timestamp to the controller so the live message_end row shows the delta", async () => {
+	it("hands the replayed user timestamp to the controller during a streaming attach", async () => {
 		const { ctx, controller, helpers, streamState } = createFixture();
 		streamState.isStreaming = true;
-
-		// Focus attach: reset clears the controller's turn start, then the rebuild
-		// replays the user prompt; because the target is streaming, the generator
-		// hands the timestamp back instead of discarding it.
 		controller.resetTranscriptAnchors();
-		helpers.renderSessionContext({
-			messages: [userMessage(), assistantMessage()],
-		} as SessionContext);
-
-		// The in-flight assistant message ends on the live controller — no user
-		// message_start follows, so only the handoff keeps the delta available.
-		await driveAssistantTurn(controller, assistantMessage());
-
-		const rendered = transcriptText(ctx);
-		expect(rendered).toContain(TURN_ELAPSED_LABEL);
-		expect(rendered).toContain(USAGE_LABEL);
-	});
-
-	it("clears a stale prompt anchor for a synthetic-only run", async () => {
-		const { ctx, controller } = createFixture();
-
-		// Turn 1: a real user prompt anchors the delta in the controller.
-		controller.resetTranscriptAnchors();
-		await controller.handleEvent({
-			type: "message_start",
-			message: userMessage(),
-		} as Extract<AgentSessionEvent, { type: "message_start" }>);
-		await driveAssistantTurn(controller, assistantMessage());
+		helpers.renderSessionContext({ messages: [userMessage(), assistantMessage()] } as SessionContext);
+		await driveAssistantTurn(controller);
 		expect(transcriptText(ctx)).toContain(TURN_ELAPSED_LABEL);
-		await controller.handleEvent({ type: "agent_end", messages: [] } as Extract<
-			AgentSessionEvent,
-			{ type: "agent_end" }
-		>);
-
-		// Synthetic-only run (`/goal` kickoff, approved-plan execution): agent_start
-		// with no user message must not measure prompt→yield from the completed
-		// turn's prompt (which would fold the idle gap into the delta).
-		await controller.handleEvent({ type: "agent_start" } as Extract<AgentSessionEvent, { type: "agent_start" }>);
-		await driveAssistantTurn(controller, assistantMessage());
-
-		// Turn 1 keeps its row's delta; the synthetic run must not add another.
-		const occurrences = transcriptText(ctx).match(/Δ 1m/g)?.length ?? 0;
-		expect(occurrences).toBe(1);
+		expect(transcriptText(ctx)).toContain(USAGE_LABEL);
 	});
+
+	it.each(["next run", "same run"])("clears a stale live prompt anchor in the %s", async when => {
+		const { ctx, controller } = createFixture();
+		controller.resetTranscriptAnchors();
+		await driveAssistantTurn(controller, userMessage());
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+		if (when === "next run") {
+			await controller.handleEvent({ type: "agent_end", messages: [] });
+			await controller.handleEvent({ type: "agent_start" });
+		}
+		await driveAssistantTurn(controller, when === "same run" ? developer(true) : undefined);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
 	it("seeds the delta from a user-invoked skill prompt in the live path", async () => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();
-		const skill = {
-			role: "custom",
-			customType: "skill-prompt",
-			attribution: "user",
-			content: "/skill:build",
-			display: false,
-			timestamp: PROMPT_AT,
-		} as unknown as AgentMessage;
-		await controller.handleEvent({
-			type: "message_start",
-			message: skill,
-		} as Extract<AgentSessionEvent, { type: "message_start" }>);
-		await driveAssistantTurn(controller, assistantMessage());
-		expect(transcriptText(ctx)).toContain(TURN_ELAPSED_LABEL);
-	});
-	it("clears the live anchor when a synthetic developer prompt drains inside the run", async () => {
-		const { ctx, controller } = createFixture();
-		controller.resetTranscriptAnchors();
-		await controller.handleEvent({
-			type: "message_start",
-			message: userMessage(),
-		} as Extract<AgentSessionEvent, { type: "message_start" }>);
-		await driveAssistantTurn(controller, assistantMessage());
-		expect(transcriptText(ctx)).toContain(TURN_ELAPSED_LABEL);
-
-		// Queued synthetic follow-up (plan approval, /goal) drained inside the same
-		// run — no new agent_start, so the developer message_start must clear the
-		// preceding user prompt's anchor itself.
-		const developer = {
-			role: "developer",
-			content: "approved plan",
-			attribution: "agent",
-			synthetic: true,
-			timestamp: RESPONSE_CREATED_AT + 5_000,
-		} as unknown as AgentMessage;
-		await controller.handleEvent({
-			type: "message_start",
-			message: developer,
-		} as Extract<AgentSessionEvent, { type: "message_start" }>);
-		await driveAssistantTurn(controller, assistantMessage());
-
-		const occurrences = transcriptText(ctx).match(/Δ 1m/g)?.length ?? 0;
-		expect(occurrences).toBe(1); // the synthetic run's row adds no delta
+		await driveAssistantTurn(controller, userPrompt("skill-prompt"));
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 });
+
 describe("AgentSession synthetic follow-up marking", () => {
-	let sharedDir: string;
+	let dir: TempDir;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 
-	beforeAll(async () => {
-		sharedDir = path.join(os.tmpdir(), `pi-turn-time-shared-${Snowflake.next()}`);
-		fs.mkdirSync(sharedDir, { recursive: true });
-		authStorage = await AuthStorage.create(path.join(sharedDir, "auth.db"));
+	beforeAll(() => {
+		dir = TempDir.createSync("@pi-turn-time-");
+		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir, "models.yml"));
+		modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	});
-	afterAll(() => {
+	afterAll(async () => {
 		authStorage.close();
-		removeSyncWithRetries(sharedDir);
+		await dir.remove();
 	});
 
-	it("marks a queued synthetic follow-up as a run-initiating developer message", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			streamFn: mock.stream,
-			convertToLlm,
-		});
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated(),
-			modelRegistry,
-			extensionRunner: {} as unknown as ExtensionRunner,
-		});
-		try {
-			// The approved-plan execution path queues the hidden directive this way
-			// (plan approval racing a busy turn); the queued developer message must
-			// carry the run-initiating synthetic marker so replay clears the
-			// preceding user prompt's anchor.
-			await session.followUp("approved plan", undefined, { synthetic: true });
-			const developer = agent.peekFollowUpQueue().find(message => message.role === "developer");
-			expect(developer?.synthetic).toBe(true);
-		} finally {
-			await session.dispose();
-		}
-	});
-	it("persists a user-attributed custom prompt with its original submission timestamp", async () => {
+	function createSession(delay = 0) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({
-			// Real provider delay: the session's internal settle timers use the
-			// platform clock, so fake timers would freeze both the submission and
-			// the (buggy) emission stamp identically — a genuine delay is the only
-			// way to separate the two and prove the entry carries the submission.
 			handler: async () => {
-				await Bun.sleep(150);
+				if (delay) await Bun.sleep(delay);
 				return { content: ["Done"] };
 			},
 		});
@@ -431,12 +247,32 @@ describe("AgentSession synthetic follow-up marking", () => {
 			settings: Settings.isolated(),
 			modelRegistry,
 			extensionRunner: {
-				emit: vi.fn(async () => undefined),
-				emitBeforeAgentStart: vi.fn(async () => undefined),
-				hasHandlers: vi.fn(() => false),
-				emitSessionStop: vi.fn(async () => undefined),
+				emit: async () => undefined,
+				emitBeforeAgentStart: async () => undefined,
+				hasHandlers: () => false,
+				emitSessionStop: async () => undefined,
 			} as unknown as ExtensionRunner,
 		});
+		return { agent, session, sessionManager };
+	}
+
+	it("marks a queued synthetic follow-up as a run-initiating developer message", async () => {
+		const { agent, session } = createSession();
+		try {
+			// The approved-plan execution path queues the hidden directive this way
+			// (plan approval racing a busy turn); the queued developer message must
+			// carry the run-initiating synthetic marker so replay clears the
+			// preceding user prompt's anchor.
+			await session.followUp("approved plan", undefined, { synthetic: true });
+			const developer = agent.peekFollowUpQueue().find(message => message.role === "developer");
+			expect(developer?.synthetic).toBe(true);
+		} finally {
+			await session.dispose();
+		}
+	});
+	it("persists a user-attributed custom prompt with its original submission timestamp", async () => {
+		// Separate the submission instant from the post-provider emission.
+		const { session, sessionManager } = createSession(150);
 		const submittedAt = Date.now();
 		try {
 			await session.promptCustomMessage({
@@ -447,8 +283,7 @@ describe("AgentSession synthetic follow-up marking", () => {
 			});
 			await session.waitForIdle();
 			const entry = sessionManager.getEntries().find(entry => entry.type === "custom_message");
-			expect(entry).toBeDefined();
-			const entryMs = new Date((entry as { timestamp: string }).timestamp).getTime();
+			const entryMs = Date.parse(entry?.timestamp ?? "");
 			// The entry carries the submission instant, not the post-run emission.
 			expect(entryMs - submittedAt).toBeLessThan(50);
 		} finally {

@@ -9,10 +9,7 @@ import { figureSuite } from "./harness";
 type Face = "rows" | "tool" | "tool-target" | "card";
 
 /** The stand-in faces' terminal rows: `inner <face> collapsed|expanded` (accent) over `x` × min(width, 50). */
-type InnerTerm = {
-	role: "test.inner";
-	rows: (width: number) => string[];
-};
+type InnerTerm = { role: "test.inner"; rows: (width: number) => string[] };
 
 function innerRows(node: UiNode, width: number): string[] {
 	return ((node.props() as { term?: InnerTerm }).term?.rows ?? (() => []))(width);

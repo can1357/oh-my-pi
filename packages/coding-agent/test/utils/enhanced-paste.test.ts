@@ -1,279 +1,141 @@
 import { describe, expect, it } from "bun:test";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { EnhancedPasteController } from "@oh-my-pi/pi-coding-agent/utils/enhanced-paste";
 
-const ST = "\x1b\\";
-const BEL = "\x07";
 const OSC = "\x1b]5522;";
+const BEL = "\x07";
+const b64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
+const packet = (metadata: string, payload?: string) =>
+	`${OSC}${metadata}${payload === undefined ? "" : `;${payload}`}\x1b\\`;
+const DOT = b64(".");
+const PASTE_EVENT = b64("Paste event");
 
-function packet(metadata: string, payload?: string): string {
-	return `${OSC}${metadata}${payload === undefined ? "" : `;${payload}`}${ST}`;
-}
-
-function unexpectedNativePaste(): never {
-	throw new Error("unexpected native clipboard paste");
-}
-
-function unexpectedHtmlPaste(): never {
-	throw new Error("unexpected HTML paste");
+/** A controller recording what it writes and pastes; unexpected native/HTML pastes are recorded too. */
+function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean } = {}) {
+	const writes: string[] = [];
+	const pasted: string[] = [];
+	const images: Promise<ImageContent | null>[] = [];
+	const controller = new EnhancedPasteController({
+		write: data => writes.push(data),
+		pasteText: text => pasted.push(`text:${text}`),
+		pasteImage: (image, mimeType) => {
+			pasted.push(`image:${mimeType}`);
+			images.push(image);
+		},
+		acceptsHtml: () => options.acceptsHtml ?? false,
+		pasteHtml: html => {
+			pasted.push(`html:${html}`);
+		},
+		showStatus: message => pasted.push(`status:${message}`),
+		pasteNative: () => {
+			pasted.push("native");
+			return options.nativeAvailable ?? false;
+		},
+	});
+	/** Feeds one OK → DATA… → DONE exchange; `head` extends the OK packet's metadata. */
+	const exchange = (head: string, data: Array<[mime: string, payload?: string]>) => {
+		const handled = [controller.handleInput(packet(`type=read:status=OK${head}`))];
+		for (const [mime, payload] of data)
+			handled.push(controller.handleInput(packet(`type=read:status=DATA:mime=${mime}`, payload)));
+		handled.push(controller.handleInput(packet("type=read:status=DONE")));
+		return handled;
+	};
+	return { controller, writes, pasted, images, exchange };
 }
 
 describe("EnhancedPasteController", () => {
-	it("requests image data from an OSC 5522 paste event and preserves chunk boundaries", () => {
-		const writes: string[] = [];
-		const pastedImages: Array<{ data: string; mimeType: string }> = [];
-		const statuses: string[] = [];
-		const controller = new EnhancedPasteController({
-			write: data => writes.push(data),
-			pasteText: () => statuses.push("unexpected text paste"),
-			pasteImage: image => {
-				pastedImages.push({ data: image.data, mimeType: image.mimeType });
-			},
-			acceptsHtml: () => false,
-			pasteHtml: unexpectedHtmlPaste,
-			showStatus: message => statuses.push(message),
-			pasteNative: unexpectedNativePaste,
-		});
-
+	it("hands an image paste over as soon as it is chosen, its bytes once they are in", async () => {
+		const { controller, writes, pasted, images, exchange } = harness();
 		controller.enable();
 		expect(writes).toEqual(["\x1b[?5522h"]);
 
-		const imageMime = Buffer.from("image/png", "utf8").toString("base64");
-		const textMime = Buffer.from("text/plain", "utf8").toString("base64");
-		const password = Buffer.from("secret123", "utf8").toString("base64");
-		controller.handleInput(packet(`type=read:status=OK:pw=${password}`));
-		controller.handleInput(packet(`type=read:status=DATA:mime=${textMime}`));
-		controller.handleInput(packet(`type=read:status=DATA:mime=${imageMime}`));
-		controller.handleInput(packet("type=read:status=DONE"));
+		const imageMime = b64("image/png");
+		const password = b64("secret123");
+		exchange(`:pw=${password}`, [[b64("text/plain")], [imageMime]]);
+		expect(writes.at(-1)).toBe(`${OSC}type=read:pw=${password}:name=${PASTE_EVENT}:mime=${imageMime}${BEL}`);
+		// Its chip can show while the data arrives.
+		expect(pasted).toEqual(["image:image/png"]);
 
-		const pasteEventName = Buffer.from("Paste event", "utf8").toString("base64");
-		expect(writes.at(-1)).toBe(`${OSC}type=read:pw=${password}:name=${pasteEventName}:mime=${imageMime}${BEL}`);
-
-		controller.handleInput(packet("type=read:status=OK"));
-		controller.handleInput(
-			packet(`type=read:status=DATA:mime=${imageMime}`, Buffer.from("image-", "utf8").toString("base64")),
-		);
-		controller.handleInput(
-			packet(`type=read:status=DATA:mime=${imageMime}`, Buffer.from("bytes", "utf8").toString("base64")),
-		);
-		controller.handleInput(packet("type=read:status=DONE"));
-
-		expect(pastedImages).toEqual([
-			{
-				data: Buffer.from("image-bytes", "utf8").toString("base64"),
-				mimeType: "image/png",
-			},
+		exchange("", [
+			[imageMime, b64("image-")],
+			[imageMime, b64("bytes")],
 		]);
-		expect(statuses).toEqual([]);
+		expect(await images[0]).toEqual({ type: "image", data: b64("image-bytes"), mimeType: "image/png" });
+	});
+
+	it("settles a handed-over image with none when its read fails", async () => {
+		const { controller, pasted, images, exchange } = harness();
+		exchange("", [[b64("image/png")]]);
+		controller.handleInput(packet("type=read:status=EIO"));
+		expect(await images[0]).toBeNull();
+		expect(pasted).toEqual(["image:image/png", "status:Enhanced paste failed: EIO"]);
 	});
 
 	it("falls back to text/plain and carries primary-selection location into the read request", () => {
-		const writes: string[] = [];
-		const pastedText: string[] = [];
-		const controller = new EnhancedPasteController({
-			write: data => writes.push(data),
-			pasteText: text => pastedText.push(text),
-			pasteImage: () => {
-				throw new Error("unexpected image paste");
-			},
-			acceptsHtml: () => false,
-			pasteHtml: unexpectedHtmlPaste,
-			showStatus: message => pastedText.push(`status:${message}`),
-			pasteNative: unexpectedNativePaste,
-		});
-
-		const textMime = Buffer.from("text/plain", "utf8").toString("base64");
-		const password = Buffer.from("secret456", "utf8").toString("base64");
-		const pasteEventName = Buffer.from("Paste event", "utf8").toString("base64");
+		const { controller, writes, pasted, exchange } = harness();
+		const textMime = b64("text/plain");
+		const password = b64("secret456");
 		expect(controller.handleInput("plain text")).toBe(false);
-		controller.handleInput(packet(`type=read:status=OK:loc=primary:pw=${password}`));
-		controller.handleInput(packet(`type=read:status=DATA:mime=${textMime}`));
-		controller.handleInput(packet("type=read:status=DONE"));
+		exchange(`:loc=primary:pw=${password}`, [[textMime]]);
+		expect(writes).toEqual([`${OSC}type=read:loc=primary:pw=${password}:name=${PASTE_EVENT}:mime=${textMime}${BEL}`]);
 
-		expect(writes).toEqual([
-			`${OSC}type=read:loc=primary:pw=${password}:name=${pasteEventName}:mime=${textMime}${BEL}`,
+		exchange("", [
+			[textMime, b64("hello ")],
+			[textMime, b64("world")],
 		]);
-
-		controller.handleInput(packet("type=read:status=OK"));
-		controller.handleInput(
-			packet(`type=read:status=DATA:mime=${textMime}`, Buffer.from("hello ", "utf8").toString("base64")),
-		);
-		controller.handleInput(
-			packet(`type=read:status=DATA:mime=${textMime}`, Buffer.from("world", "utf8").toString("base64")),
-		);
-		controller.handleInput(packet("type=read:status=DONE"));
-
-		expect(pastedText).toEqual(["hello world"]);
+		expect(pasted).toEqual(["text:hello world"]);
 	});
 
 	it("falls back to the native clipboard reader when the listing has no supported MIME type", () => {
-		const writes: string[] = [];
-		const statuses: string[] = [];
-		let nativeAvailable = true;
-		let nativePastes = 0;
-		const controller = new EnhancedPasteController({
-			write: data => writes.push(data),
-			pasteText: () => {},
-			pasteImage: () => {},
-			acceptsHtml: () => false,
-			pasteHtml: unexpectedHtmlPaste,
-			showStatus: message => statuses.push(message),
-			pasteNative: () => {
-				nativePastes++;
-				return nativeAvailable;
-			},
-		});
-
 		// macOS screenshots copied straight to the clipboard list only `image/tiff` (#17696).
-		const tiffMime = Buffer.from("image/tiff", "utf8").toString("base64");
-		expect(controller.handleInput(packet("type=read:status=OK"))).toBe(true);
-		expect(controller.handleInput(packet(`type=read:status=DATA:mime=${tiffMime}`))).toBe(true);
-		expect(controller.handleInput(packet("type=read:status=DONE"))).toBe(true);
-
-		expect(nativePastes).toBe(1);
-		expect(writes).toEqual([]);
-		expect(statuses).toEqual([]);
+		const local = harness({ nativeAvailable: true });
+		expect(local.exchange("", [[b64("image/tiff")]])).toEqual([true, true, true]);
+		expect(local.pasted).toEqual(["native"]);
+		expect(local.writes).toEqual([]);
 
 		// Remote session: the native clipboard is not the user's, so report the unsupported listing.
-		nativeAvailable = false;
-		const htmlMime = Buffer.from("text/html", "utf8").toString("base64");
-		controller.handleInput(packet("type=read:status=OK"));
-		controller.handleInput(packet(`type=read:status=DATA:mime=${htmlMime}`));
-		controller.handleInput(packet("type=read:status=DONE"));
-
-		expect(nativePastes).toBe(2);
-		expect(writes).toEqual([]);
-		expect(statuses).toEqual(["Clipboard paste has no supported text or image data"]);
+		const remote = harness({ nativeAvailable: false });
+		remote.exchange("", [[b64("text/html")]]);
+		expect(remote.pasted).toEqual(["native", "status:Clipboard paste has no supported text or image data"]);
+		expect(remote.writes).toEqual([]);
 	});
 
 	it("does not paste the regular clipboard for an unsupported primary-selection listing", () => {
-		const statuses: string[] = [];
-		const controller = new EnhancedPasteController({
-			write: () => {},
-			pasteText: () => {},
-			pasteImage: () => {},
-			acceptsHtml: () => false,
-			pasteHtml: unexpectedHtmlPaste,
-			showStatus: message => statuses.push(message),
-			pasteNative: unexpectedNativePaste,
-		});
-
-		const tiffMime = Buffer.from("image/tiff", "utf8").toString("base64");
-		controller.handleInput(packet("type=read:status=OK:loc=primary"));
-		controller.handleInput(packet(`type=read:status=DATA:mime=${tiffMime}`));
-		controller.handleInput(packet("type=read:status=DONE"));
-
-		expect(statuses).toEqual(["Clipboard paste has no supported text or image data"]);
+		const { pasted, exchange } = harness({ nativeAvailable: true });
+		exchange(":loc=primary", [[b64("image/tiff")]]);
+		expect(pasted).toEqual(["status:Clipboard paste has no supported text or image data"]);
 	});
 
+	// Kitty bundles the MIME types into one DATA packet whose `mime` is a literal `.` and whose
+	// payload is a whitespace-separated list.
 	it("decodes Kitty's dot-listing DATA payload to discover plain-text and request it", () => {
-		const writes: string[] = [];
-		const pastedText: string[] = [];
-		const controller = new EnhancedPasteController({
-			write: data => writes.push(data),
-			pasteText: text => pastedText.push(text),
-			pasteImage: () => {
-				throw new Error("unexpected image paste");
-			},
-			acceptsHtml: () => false,
-			pasteHtml: unexpectedHtmlPaste,
-			showStatus: message => pastedText.push(`status:${message}`),
-			pasteNative: unexpectedNativePaste,
-		});
-
-		const dot = Buffer.from(".", "utf8").toString("base64");
-		const textMime = Buffer.from("text/plain", "utf8").toString("base64");
-		const password = Buffer.from("secret-token-123", "utf8").toString("base64");
-		const pasteEventName = Buffer.from("Paste event", "utf8").toString("base64");
-
-		// Kitty bundles the available MIME types into a single DATA packet
-		// whose `mime` field is the literal `.` and whose payload carries a
-		// whitespace-separated, base64-encoded list (e.g. "text/plain\n").
+		const { controller, writes, pasted, exchange } = harness();
+		const textMime = b64("text/plain");
+		const password = b64("secret-token-123");
 		controller.handleInput(packet(`type=read:status=OK:pw=${password}`));
-		controller.handleInput(
-			packet(
-				`type=read:status=DATA:mime=${dot}:pw=${password}`,
-				Buffer.from("text/plain\n", "utf8").toString("base64"),
-			),
-		);
+		controller.handleInput(packet(`type=read:status=DATA:mime=${DOT}:pw=${password}`, b64("text/plain\n")));
 		controller.handleInput(packet(`type=read:status=DONE:pw=${password}`));
+		expect(writes.at(-1)).toBe(`${OSC}type=read:pw=${password}:name=${PASTE_EVENT};${textMime}${BEL}`);
 
-		expect(writes.at(-1)).toBe(`${OSC}type=read:pw=${password}:name=${pasteEventName};${textMime}${BEL}`);
-
-		controller.handleInput(packet("type=read:status=OK"));
-		controller.handleInput(
-			packet(`type=read:status=DATA:mime=${textMime}`, Buffer.from("hello", "utf8").toString("base64")),
-		);
-		controller.handleInput(
-			packet(`type=read:status=DATA:mime=${textMime}`, Buffer.from(" world", "utf8").toString("base64")),
-		);
-		controller.handleInput(packet("type=read:status=DONE"));
-
-		expect(pastedText).toEqual(["hello world"]);
+		exchange("", [
+			[textMime, b64("hello")],
+			[textMime, b64(" world")],
+		]);
+		expect(pasted).toEqual(["text:hello world"]);
 	});
 
-	it("prefers images when Kitty's dot-listing payload advertises multiple MIME types", () => {
-		const writes: string[] = [];
-		const controller = new EnhancedPasteController({
-			write: data => writes.push(data),
-			pasteText: () => {
-				throw new Error("unexpected text paste");
-			},
-			pasteImage: () => {},
-			acceptsHtml: () => false,
-			pasteHtml: unexpectedHtmlPaste,
-			showStatus: () => {},
-			pasteNative: unexpectedNativePaste,
-		});
+	it.each([
+		["images first", "text/plain image/png text/html\n", false, "image/png"],
+		["HTML over plain text where styled text goes", "text/plain text/html", true, "text/html"],
+		["plain text over HTML elsewhere", "text/plain text/html", false, "text/plain"],
+	])("reads %s from a dot listing", (_name, listing, acceptsHtml, mime) => {
+		const { writes, pasted, exchange } = harness({ acceptsHtml });
+		exchange("", [[DOT, b64(listing)]]);
+		expect(writes.at(-1)).toBe(`${OSC}type=read;${b64(mime)}${BEL}`);
+		if (mime === "image/png") return;
 
-		const dot = Buffer.from(".", "utf8").toString("base64");
-		const imageMime = Buffer.from("image/png", "utf8").toString("base64");
-
-		controller.handleInput(packet("type=read:status=OK"));
-		controller.handleInput(
-			packet(
-				`type=read:status=DATA:mime=${dot}`,
-				Buffer.from("text/plain image/png text/html\n", "utf8").toString("base64"),
-			),
-		);
-		controller.handleInput(packet("type=read:status=DONE"));
-
-		expect(writes.at(-1)).toBe(`${OSC}type=read;${imageMime}${BEL}`);
-	});
-
-	it("reads HTML over plain text only where styled text goes", () => {
-		const htmlMime = Buffer.from("text/html", "utf8").toString("base64");
-		const textMime = Buffer.from("text/plain", "utf8").toString("base64");
-		const listing = Buffer.from("text/plain text/html", "utf8").toString("base64");
-		const dot = Buffer.from(".", "utf8").toString("base64");
-		for (const composer of [true, false]) {
-			const writes: string[] = [];
-			const pasted: string[] = [];
-			const controller = new EnhancedPasteController({
-				write: data => writes.push(data),
-				pasteText: text => pasted.push(`text:${text}`),
-				pasteImage: () => {
-					throw new Error("unexpected image paste");
-				},
-				acceptsHtml: () => composer,
-				pasteHtml: html => {
-					pasted.push(`html:${html}`);
-				},
-				showStatus: message => pasted.push(`status:${message}`),
-				pasteNative: unexpectedNativePaste,
-			});
-			controller.handleInput(packet("type=read:status=OK"));
-			controller.handleInput(packet(`type=read:status=DATA:mime=${dot}`, listing));
-			controller.handleInput(packet("type=read:status=DONE"));
-			const mime = composer ? htmlMime : textMime;
-			expect(writes.at(-1)).toBe(`${OSC}type=read;${mime}${BEL}`);
-
-			const body = composer ? "<b>hi</b>" : "hi";
-			controller.handleInput(packet("type=read:status=OK"));
-			controller.handleInput(
-				packet(`type=read:status=DATA:mime=${mime}`, Buffer.from(body, "utf8").toString("base64")),
-			);
-			controller.handleInput(packet("type=read:status=DONE"));
-			expect(pasted).toEqual([composer ? "html:<b>hi</b>" : "text:hi"]);
-		}
+		const body = acceptsHtml ? "<b>hi</b>" : "hi";
+		exchange("", [[b64(mime), b64(body)]]);
+		expect(pasted).toEqual([acceptsHtml ? "html:<b>hi</b>" : "text:hi"]);
 	});
 });

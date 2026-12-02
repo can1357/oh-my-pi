@@ -1,4 +1,4 @@
-{{#each steps}}
-## Step {{add @index 1}}
-{{this}}
-{{/each}}
+{% for step in steps %}
+## Step {{ loop.index }}
+{{ step }}
+{% endfor %}

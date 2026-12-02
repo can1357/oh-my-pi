@@ -35,6 +35,7 @@ import type {
 	Context,
 	ClientUsageReport,
 	ClientUsageSummary,
+	CredentialBlockStatus,
 	CredentialDisabledEvent,
 	CredentialHealthResult,
 	CredentialRotation,
@@ -269,6 +270,10 @@ export type AuthStorageProtocol = {
 	"health.model": RpcMethod<[provider: Provider, options: ModelUsageHealthOptions], ModelUsageHealth>;
 	"health.check": RpcMethod<[options?: WireCheckCredentialsOptions], CredentialHealthResult[]>;
 
+	"limits.credentialBlocks": RpcMethod<
+		[provider: string, sessionId: string | undefined, modelId: string],
+		CredentialBlockStatus[]
+	>;
 	"limits.markReached": RpcMethod<
 		[provider: string, sessionId: string | undefined, options?: MarkUsageLimitOptions],
 		UsageLimitMarkResult

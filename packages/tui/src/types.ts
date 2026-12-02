@@ -20,6 +20,8 @@ export interface NodeAttributes extends UiHandlers {
 	propKey?: Reactive<string | undefined>;
 	/** The wire prop `ref` (a node the terminal may reference), which JSX's own `ref` (node callback) cannot carry. */
 	propRef?: Reactive<string | undefined>;
+	/** The wire prop `reveal` (an `agent` row's reveal counter), which the {@link reveal} field cannot carry. */
+	propReveal?: Reactive<number | undefined>;
 	/** Terminal-only look facts for painters; the native backend never sends them. */
 	term?: Reactive<Readonly<Record<string, unknown>> | undefined>;
 	/** Scroll the node into view when added (a placement) or whenever `n` changes. */

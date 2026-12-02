@@ -24,10 +24,11 @@
  *   its lanes from main's, so every thread shares one state per account.
  */
 import { AuthStorage, type SessionRestrictionLease, type UsageProvider } from "@oh-my-pi/pi-ai";
-import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "@oh-my-pi/pi-ai/auth-broker";
 import { getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import {
 	ApiKeyRequiredError,
+	AuthBrokerError,
+	AuthBrokerStreamUnsupportedError,
 	ConfigurationError,
 	LoginCancelledError,
 	MissingApiKeyError,
@@ -303,6 +304,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			return storage.health.check({ ...rest, baseUrlResolver: tableResolver(baseUrls) });
 		},
 
+		"limits.credentialBlocks": (storage, provider, sessionId, modelId) =>
+			storage.limits.credentialBlocks(provider, sessionId, modelId),
 		"limits.markReached": (storage, provider, sessionId, options) =>
 			storage.limits.markReached(provider, sessionId, options),
 		"limits.rotate": (storage, provider, sessionId, options) => storage.limits.rotate(provider, sessionId, options),

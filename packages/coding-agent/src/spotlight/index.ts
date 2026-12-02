@@ -25,7 +25,7 @@ import {
 import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
-import { buildCallContext, callSummary } from "./context";
+import { buildCallContext, callCommand, callSummary } from "./context";
 import { RecordingScorer, SCORE_FREE_SCORER } from "./scorer";
 import { SpotlightExperiment } from "./session";
 import { countTokens, noteCall, type ShapedBlock, shapeBlock, syncSeen, traceUnchanged } from "./shape";
@@ -523,7 +523,14 @@ export async function shapeCalledTool(session: ToolSession, call: CalledToolResu
 		const shaped = await shapeToolText(
 			session,
 			toolCallId,
-			{ tool, text, plain, command: source, source, ...(path !== undefined ? { path } : {}) },
+			{
+				tool,
+				text,
+				plain,
+				command: callCommand(tool, call.args) ?? source,
+				source,
+				...(path !== undefined ? { path } : {}),
+			},
 			call.signal,
 		);
 		if (shaped.text === text) {

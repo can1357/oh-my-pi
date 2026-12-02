@@ -68,3 +68,27 @@ export function assertArchivePathBytes(size: number, field: string, maxPathBytes
 export function assertArchivePathString(value: string, field: string, maxPathBytes: number): void {
 	assertArchivePathBytes(Buffer.byteLength(value, "utf-8"), field, maxPathBytes);
 }
+
+/**
+ * Resolve a symlink target stored beside archive member `recordPath` (backslashes as separators) to an
+ * archive path; absolute targets and ones escaping the root are kept verbatim and left unresolved.
+ */
+export function canonicalLinkTarget(
+	recordPath: string,
+	rawTarget: string,
+): { targetPath: string; resolveTarget: boolean } {
+	const portable = rawTarget.replace(/\\/g, "/");
+	if (portable.startsWith("/")) return { targetPath: portable, resolveTarget: false };
+	const parts = recordPath.split("/");
+	parts.pop();
+	for (const part of portable.split("/")) {
+		if (!part || part === ".") continue;
+		if (part === "..") {
+			if (parts.length === 0) return { targetPath: portable, resolveTarget: false };
+			parts.pop();
+		} else {
+			parts.push(part);
+		}
+	}
+	return { targetPath: parts.join("/"), resolveTarget: true };
+}

@@ -5,18 +5,15 @@
 import { describe, expect, it } from "bun:test";
 import { buildGrpcRequest } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture } from "./helpers/uai9";
 
-const model: Model<"cursor-agent"> = buildModel({
+const model: Model<"cursor-agent"> = modelFixture({
 	id: "claude-haiku-5-5",
 	name: "Claude Haiku 5.5",
 	api: "cursor-agent",
 	provider: "cursor",
 	baseUrl: "https://api2.cursor.sh",
 	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
 	maxTokens: 32_000,
 });
 
