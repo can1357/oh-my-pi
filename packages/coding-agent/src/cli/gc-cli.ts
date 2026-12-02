@@ -517,7 +517,7 @@ async function collectReferencedBlobHashes(
  */
 async function collectRegisteredSessionPaths(registryDir: string, errors: string[]): Promise<string[]> {
 	const files = new Map<string, string>();
-	for (const marker of await listFilesIfPresent(registryDir, errors)) {
+	for (const marker of await listFilesIfPresent(registryDir, errors, true)) {
 		let recorded: string;
 		try {
 			recorded = (await readTextIfPresent(marker)).trim();
@@ -541,7 +541,7 @@ async function collectRegisteredSessionPaths(registryDir: string, errors: string
  */
 async function collectBreadcrumbSessionFiles(breadcrumbDir: string, errors: string[]): Promise<string[]> {
 	const files = new Map<string, string>();
-	for (const breadcrumb of await listFilesIfPresent(breadcrumbDir, errors)) {
+	for (const breadcrumb of await listFilesIfPresent(breadcrumbDir, errors, true)) {
 		let text: string;
 		try {
 			text = await readTextIfPresent(breadcrumb);
@@ -740,11 +740,17 @@ function resolveConfigRootStores(agentDir: string): { reportsDir: string; collab
 	return { reportsDir: path.join(root, "reports"), collabDir: path.join(root, "collab") };
 }
 
-/** Regular files directly in `dir`; a missing `dir` has none, one that cannot be listed is recorded in `errors`. */
-async function listFilesIfPresent(dir: string, errors: string[]): Promise<string[]> {
+/**
+ * Regular files directly in `dir`, plus symlinks when `withLinks` is set (pointer
+ * readers follow them); a missing `dir` has none, one that cannot be listed is
+ * recorded in `errors`.
+ */
+async function listFilesIfPresent(dir: string, errors: string[], withLinks = false): Promise<string[]> {
 	try {
 		const entries = await fs.readdir(dir, { withFileTypes: true });
-		return entries.filter(entry => entry.isFile()).map(entry => path.join(dir, entry.name));
+		return entries
+			.filter(entry => entry.isFile() || (withLinks && entry.isSymbolicLink()))
+			.map(entry => path.join(dir, entry.name));
 	} catch (error) {
 		if (codeOf(error) !== "ENOENT") errors.push(`${dir}: ${errorMessage(error)}`);
 		return [];
@@ -927,8 +933,8 @@ async function tryAcquireSessionFileLease(sessionFile: string): Promise<FileLock
 
 /**
  * Sessions in every project directory of `sessionsRoot`, newest first. The
- * sessions root or a project directory that cannot be listed is recorded in
- * `errors` and skipped.
+ * sessions root, a project directory that cannot be listed, or a transcript
+ * that cannot be read is recorded in `errors` and skipped.
  */
 async function listActiveSessions(
 	sessionsRoot: string,
@@ -959,7 +965,7 @@ async function listActiveSessions(
 			if (codeOf(error) !== "ENOENT") onError(dir, error);
 			continue;
 		}
-		sessions.push(...(await listSessionsReadOnly(dir, storage)));
+		sessions.push(...(await listSessionsReadOnly(dir, storage, onError)));
 	}
 	sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 	return sessions;
@@ -1188,8 +1194,12 @@ async function collectArchivedSessionIds(
 	const ids = new Set<string>();
 	const archives = await scanFiles(archiveRoot, JSONL_GZ_GLOB, onError);
 	for (const file of track.each("Scanning archive for history ids", archives)) {
-		const id = (await scanArchivedSession(file))?.id;
-		if (id) ids.add(id);
+		try {
+			const id = (await scanArchivedSession(file))?.id;
+			if (id) ids.add(id);
+		} catch (error) {
+			onError(file, error);
+		}
 	}
 	return [...ids].sort();
 }
@@ -1205,8 +1215,8 @@ async function cleanupHistoryRowsForArchivedSessions(
 
 	const cleanupIds = new Set(archivedSessionIds);
 	try {
-		const onError: ScanErrorHandler = (dir, error) => {
-			result.errors.push(`history cleanup scan ${dir}: ${errorMessage(error)}`);
+		const onError: ScanErrorHandler = (target, error) => {
+			result.errors.push(`history cleanup scan ${target}: ${errorMessage(error)}`);
 		};
 		for (const id of await collectArchivedSessionIds(archiveRoot, options.track, onError)) cleanupIds.add(id);
 	} catch (error) {

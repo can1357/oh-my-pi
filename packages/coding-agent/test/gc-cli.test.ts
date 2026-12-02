@@ -347,6 +347,15 @@ describe("runGcCommand blob sweep", () => {
 		await expectSweepScans(transcript);
 	});
 
+	test.skipIf(process.platform === "win32")("--apply scans a session file recorded by a linked marker", async () => {
+		const transcript = path.join(root, "external-sessions", "linked");
+		const target = path.join(root, "marker-targets", "session-1");
+		await Bun.write(target, transcript);
+		await fs.mkdir(getCustomSessionFilesDir(root), { recursive: true });
+		await fs.symlink(target, path.join(getCustomSessionFilesDir(root), "session-1"));
+		await expectSweepScans(transcript);
+	});
+
 	test("--apply keeps a blob referenced only by a session under another agent dir's managed root", async () => {
 		const cwd = path.join(root, "project");
 		await fs.mkdir(cwd, { recursive: true });
@@ -1133,7 +1142,7 @@ describe("runGcCommand cold-session archive", () => {
 		expect(history("SELECT session_id FROM history")).toEqual([{ session_id: "headerless-session" }]);
 	});
 
-	test("validates the entire archived gzip before pruning history and retries after repair", async () => {
+	test("prunes history past an archived gzip that fails late, keeping its rows until repaired", async () => {
 		const archive = path.join(archiveDir(), "late-corrupt.jsonl.gz");
 		const journal = [
 			JSON.stringify({ type: "title", v: 1, title: "Archived title" }),
@@ -1142,12 +1151,14 @@ describe("runGcCommand cold-session archive", () => {
 		].join("\r\n");
 		const compressed = gzipSync(journal);
 		await Bun.write(archive, compressed.subarray(0, -4));
-		await seedHistory("late-corrupt");
+		// Scanned after the corrupt archive.
+		await Bun.write(path.join(archiveDir(), "valid.jsonl.gz"), gzipSync(jsonl([header("valid")])));
+		await seedHistory("late-corrupt", "valid");
 
 		const first = await gc({ archive: true, apply: true });
 
-		expect(first.archive?.historyRowsDeleted).toBe(0);
-		expect(hasErrorStartingWith(first, "history cleanup scan: ")).toBe(true);
+		expect(first.archive?.historyRowsDeleted).toBe(1);
+		expect(hasErrorStartingWith(first, `history cleanup scan ${archive}: `)).toBe(true);
 		expect(history("SELECT session_id FROM history")).toEqual([{ session_id: "late-corrupt" }]);
 
 		await Bun.write(archive, compressed);
@@ -1381,6 +1392,22 @@ describe("runGcCommand stale state", () => {
 		expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });
 		expect(await exists(idle)).toBe(false);
 		for (const kept of [resumed, held]) expect(await exists(kept)).toBe(true);
+	});
+
+	test.skipIf(process.platform === "win32")("--apply keeps a collab replica a linked breadcrumb resumes", async () => {
+		const agentDir = path.join(root, "agent");
+		const collabDir = path.join(root, "collab");
+		const resumed = await writeAged(collabDir, "room-resumed.jsonl", "{}\n", 60);
+		const idle = await writeAged(collabDir, "room-idle.jsonl", "{}\n", 60);
+		const crumb = await writeAged(path.join(root, "crumb-targets"), "tty-guest", `${root}\n${resumed}\n`);
+		await fs.mkdir(getTerminalSessionsDir(agentDir), { recursive: true });
+		await fs.symlink(crumb, path.join(getTerminalSessionsDir(agentDir), "tty-guest"));
+
+		const result = await gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true });
+
+		expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });
+		expect(await exists(idle)).toBe(false);
+		expect(await exists(resumed)).toBe(true);
 	});
 
 	test("an unqualified run leaves stale state alone unless gc.stale is enabled", async () => {
@@ -1765,33 +1792,87 @@ describe("runGcCommand unreadable entries", () => {
 		expect(result.wal).toBeDefined();
 	});
 
-	test.skipIf(!canDenyReads)("an unreadable project directory leaves archived sessions' stats in place", async () => {
-		const parent = path.join(sessionsDir("-proj-a"), "20260626_parent.jsonl");
-		const blocked = sessionsDir("-proj-b");
-		const timestamp = "2026-06-26T12:00:00.000Z";
-		const shared = msgEntry("shared-assistant", null, { role: "assistant", content: [] }, timestamp);
-		await writeJsonl(parent, [header("parent", { timestamp }), shared], 90);
-		// A retained child sharing the parent's rows, in a directory gc cannot list.
-		const child = path.join(blocked, "20260726_child.jsonl");
-		await writeJsonl(child, [header("child", { timestamp, parentSession: parent }), shared]);
-		seedStats({
-			messages: [[parent, "shared-assistant", Date.parse(timestamp)]],
-			file_offsets: [[parent, 10, 1]],
-		});
-		await fs.chmod(blocked, 0o000);
-		let result: GcResult;
-		try {
-			result = await archiveGc();
-		} finally {
-			await fs.chmod(blocked, 0o755);
-		}
+	for (const denied of ["project directory", "child journal"] as const) {
+		test.skipIf(!canDenyReads)(`an unreadable ${denied} leaves archived sessions' stats in place`, async () => {
+			const parent = path.join(sessionsDir("-proj-a"), "20260626_parent.jsonl");
+			const blocked = sessionsDir("-proj-b");
+			const timestamp = "2026-06-26T12:00:00.000Z";
+			const shared = msgEntry("shared-assistant", null, { role: "assistant", content: [] }, timestamp);
+			await writeJsonl(parent, [header("parent", { timestamp }), shared], 90);
+			// A retained child sharing the parent's rows, which gc cannot read.
+			const child = path.join(blocked, "20260726_child.jsonl");
+			await writeJsonl(child, [header("child", { timestamp, parentSession: parent }), shared]);
+			seedStats({
+				messages: [[parent, "shared-assistant", Date.parse(timestamp)]],
+				file_offsets: [[parent, 10, 1]],
+			});
+			const target = denied === "child journal" ? child : blocked;
+			const { mode } = await fs.stat(target);
+			await fs.chmod(target, 0o000);
+			let result: GcResult;
+			try {
+				result = await archiveGc();
+			} finally {
+				await fs.chmod(target, mode);
+			}
 
-		expect(result.archive).toMatchObject({ archived: 1, statsRowsDeleted: 0 });
-		expect(hasErrorStartingWith(result, `stats cleanup scan: ${blocked}: EACCES`)).toBe(true);
-		expect(stats("SELECT session_file, entry_id FROM messages")).toEqual([
-			{ session_file: parent, entry_id: "shared-assistant" },
-		]);
-	});
+			expect(result.archive).toMatchObject({ archived: 1, statsRowsDeleted: 0 });
+			expect(hasErrorStartingWith(result, `stats cleanup scan: ${target}: EACCES`)).toBe(true);
+			expect(stats("SELECT session_file, entry_id FROM messages")).toEqual([
+				{ session_file: parent, entry_id: "shared-assistant" },
+			]);
+		});
+	}
+
+	test.skipIf(!canDenyReads)(
+		"an unreadable breadcrumb keeps every collab replica, and other stale state is still pruned",
+		async () => {
+			const agentDir = path.join(root, "agent");
+			const replica = path.join(root, "collab", "room-resumed.jsonl");
+			await writeJsonl(replica, [{}], 60);
+			const report = path.join(root, "reports", "omp-report-old.tar.gz");
+			await Bun.write(report, "r");
+			await agePath(report, 60);
+			const crumb = path.join(getTerminalSessionsDir(agentDir), "tty-guest");
+			await Bun.write(crumb, `${root}\n${replica}\n`);
+			await fs.chmod(crumb, 0o000);
+			let result: GcResult;
+			try {
+				result = await gc({ agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 30, apply: true });
+			} finally {
+				await fs.chmod(crumb, 0o644);
+			}
+
+			expect(result.stale?.errors).toHaveLength(1);
+			expect(result.stale?.errors[0]).toStartWith(`${crumb}: EACCES`);
+			expect(result.stale).toMatchObject({ expiredReports: 1, expiredReplicas: 0, deleted: 1 });
+			expect(await exists(replica)).toBe(true);
+			expect(await exists(report)).toBe(false);
+		},
+	);
+
+	test.skipIf(!canDenyReads)(
+		"a session whose artifact tree cannot be listed stays in place while its sibling is archived",
+		async () => {
+			const blockedSession = await writeSession("blocked", "complete", { ageDays: 90 });
+			const sibling = await writeSession("sibling", "complete", { ageDays: 90 });
+			const blocked = path.join(blockedSession.slice(0, -".jsonl".length), "subagents");
+			await fs.mkdir(blocked, { recursive: true });
+			await fs.chmod(blocked, 0o000);
+			let result: GcResult;
+			try {
+				result = await archiveGc();
+			} finally {
+				await fs.chmod(blocked, 0o755);
+			}
+
+			expect(result.archive).toMatchObject({ archived: 1, skippedActive: 1 });
+			expect(hasErrorStartingWith(result, `${blockedSession}: `)).toBe(true);
+			expect(await exists(blockedSession)).toBe(true);
+			expect(await exists(sibling)).toBe(false);
+			expect(await exists(path.join(archiveDir(), "sibling.jsonl.gz"))).toBe(true);
+		},
+	);
 });
 
 describe("runGcCommand replay data stripping", () => {
