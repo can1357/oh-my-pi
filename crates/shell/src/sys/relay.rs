@@ -406,6 +406,7 @@ mod tests {
 		os::{fd::OwnedFd, unix::ffi::OsStrExt},
 		path::Path,
 		sync::Arc,
+		time::Instant,
 	};
 
 	use bstr::BString;
@@ -518,7 +519,7 @@ mod tests {
 	/// read concurrently on the test's own task; `text` makes that pipe a
 	/// text capture.
 	async fn run(session: &mut Session, command: &str, text: bool) -> Vec<u8> {
-		run_with(session, command, text, Stdin::Null).await
+		run_with(session, command, text, Stdin::Null).await.0
 	}
 
 	/// The run's stdin in [`run_with`].
@@ -541,12 +542,18 @@ mod tests {
 		format!("exec 3<&0; (while read -r _; do :; done <&3; {then}) &")
 	}
 
-	/// [`run`] with `stdin`. With [`Stdin::Gated`], the test closes the gate
-	/// once the run has returned, while the reader still reads: a
-	/// [`leftover`] waiting for the gate holds the pipe past the run's end,
-	/// whatever the host's speed. A run that waited for the leftover would
-	/// never return ([`run_gated`] bounds it).
-	async fn run_with(session: &mut Session, command: &str, text: bool, stdin: Stdin) -> Vec<u8> {
+	/// [`run`] with `stdin`, and how long the run took up to closing the
+	/// gate. With [`Stdin::Gated`], the test closes the gate once the run has
+	/// returned, while the reader still reads: a [`leftover`] waiting for the
+	/// gate holds the pipe past the run's end, whatever the host's speed. A
+	/// run that waited for the leftover would never return ([`run_gated`]
+	/// bounds it).
+	async fn run_with(
+		session: &mut Session,
+		command: &str,
+		text: bool,
+		stdin: Stdin,
+	) -> (Vec<u8>, Duration) {
 		let (reader, writer) = io::pipe().unwrap();
 		let mut reader = Receiver::from_owned_fd(OwnedFd::from(reader)).unwrap();
 		let (stdin, gate) = match stdin {
@@ -569,18 +576,21 @@ mod tests {
 			bytes
 		};
 		let run = async {
+			let started = Instant::now();
 			session
 				.run_with(options, stdio, CancellationToken::new())
 				.await
 				.unwrap();
+			let took = started.elapsed();
 			drop(gate);
+			took
 		};
-		tokio::join!(read, run).0
+		tokio::join!(read, run)
 	}
 
 	/// [`run_with`] with [`Stdin::Gated`], failed if it has not ended within
 	/// 20 s: a run that waited for its leftover.
-	async fn run_gated(session: &mut Session, command: &str, text: bool) -> Vec<u8> {
+	async fn run_gated(session: &mut Session, command: &str, text: bool) -> (Vec<u8>, Duration) {
 		tokio::time::timeout(Duration::from_secs(20), run_with(session, command, text, Stdin::Gated))
 			.await
 			.expect("the run waited for its leftover")
@@ -675,8 +685,9 @@ mod tests {
 	#[tokio::test(flavor = "current_thread")]
 	async fn held_bytes_wait_for_the_end_of_a_stream_a_leftover_holds() {
 		let command = format!("/bin/sh -c 'printf abc; {}'; printf X", leftover(":"));
-		let out = run_gated(&mut session(true), &command, true).await;
+		let (out, took) = run_gated(&mut session(true), &command, true).await;
 		assert_eq!(out, b"abXc");
+		assert!(took < Duration::from_secs(5), "exit reported late: {took:?}");
 	}
 
 	/// What a process the program left running writes after the program's
@@ -686,8 +697,9 @@ mod tests {
 	#[tokio::test(flavor = "current_thread")]
 	async fn late_output_of_a_leftover_reaches_the_capture() {
 		let command = format!("/bin/sh -c 'echo early; {}'; echo done", leftover("echo late"));
-		let out = run_gated(&mut session(false), &command, true).await;
+		let (out, took) = run_gated(&mut session(false), &command, true).await;
 		assert_eq!(out, b"early\ndone\nlate\n");
+		assert!(took < Duration::from_secs(5), "exit reported late: {took:?}");
 	}
 
 	/// Relays, input feeds and output pumps are polled by their externals'
@@ -732,7 +744,8 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn exit_is_reported_while_a_leftover_holds_the_pipe() {
 		let command = format!("/bin/sh -c 'echo hi; {}'; echo done", leftover(":"));
-		let out = run_gated(&mut session(false), &command, true).await;
+		let (out, took) = run_gated(&mut session(false), &command, true).await;
 		assert_eq!(out, b"hi\ndone\n");
+		assert!(took < Duration::from_secs(5), "exit reported late: {took:?}");
 	}
 }
