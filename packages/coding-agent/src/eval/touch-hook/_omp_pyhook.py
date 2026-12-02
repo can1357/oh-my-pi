@@ -5,8 +5,8 @@ the directory first on ``PYTHONPATH``: the embedded shell does for every
 program it launches (so a Python that ``uv run``, ``make`` or a script starts
 inherits it), the eval kernel for itself. ``PI_TOUCH_SOCK`` names the daemon's
 touch channel: a Unix socket on POSIX, a named pipe (``\\\\.\\pipe\\...``) on
-Windows. Before this process changes a path, it sends a JSON line with the
-path and the current ``PI_TOUCH_ID`` over a persistent connection. The daemon
+Windows. Before this process changes a path, it sends a binary Touch frame
+with the path and current ``PI_TOUCH_ID`` over a persistent connection. The daemon
 replies with one byte: 1 after the host snapshots the path, or 0 on refusal.
 Both variables are read at every change, so eval cells can use distinct IDs
 on the same connection. Nothing is reported unless both are set.
@@ -33,8 +33,9 @@ Python 2 imports this module too: keep to syntax both understand.
 
 import errno
 import io
-import json
 import os
+import re
+import struct
 import sys
 import threading
 import time
@@ -51,17 +52,23 @@ _SOCK_ENV = "PI_TOUCH_SOCK"
 _ID_ENV = "PI_TOUCH_ID"
 # How long a request (or opening a busy pipe) waits for the host.
 _TIMEOUT = 2.0
-_MAX_FRAME_BYTES = 6 * 1024 * 1024
+_MAX_PATH_BYTES = 65536
+_ROUTE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 # Never commit material, and written by many runs: bytecode caches, git's own
 # files, and installed packages (`pip install` writes thousands). The Node/Bun
 # logger (`_omp_touch.cjs`) skips the same.
 _SKIPPED_PARTS = frozenset(("__pycache__", ".git", "node_modules", "site-packages", "dist-packages"))
 
-if bytes is str:  # Python 2: paths are `str` or `unicode`, both usable as they are.
+if bytes is str:  # Python 2: use native bytes on Unix, Unicode on Windows.
     _MODES = (str, unicode)  # noqa: F821
 
     def _native(path):
+        encoding = sys.getfilesystemencoding() or "utf-8"
+        if os.name == "nt" and isinstance(path, bytes):
+            return path.decode(encoding)
+        if os.name != "nt" and isinstance(path, unicode):  # noqa: F821
+            return path.encode(encoding)
         return path
 
 else:
@@ -149,6 +156,11 @@ class _Channel(object):
         # Only the current route's paths, and only used when the host does not flush mid-run.
         self.seen = set()
         self.failed = False
+
+    def disconnect(self):
+        conn = self.conn
+        self.conn = None
+        _close(conn)
 
 
 _lock = threading.Lock()
@@ -250,12 +262,12 @@ def _scope():
     global _roots_key, _roots, _skip_key, _skip
     raw = os.environ.get(_ROOTS_ENV) or ""
     if raw != _roots_key:
-        roots = [os.path.normcase(os.path.abspath(root)) for root in raw.split(os.pathsep) if root]
+        roots = [os.path.normcase(os.path.abspath(_native(root))) for root in raw.split(os.pathsep) if root]
         _roots = tuple((root, root if root.endswith(os.sep) else root + os.sep) for root in roots)
         _roots_key = raw
     raw = os.environ.get(_SKIP_ENV) or ""
     if raw != _skip_key:
-        _skip = _SKIPPED_PARTS.union(os.path.normcase(name) for name in raw.split(os.pathsep) if name)
+        _skip = _SKIPPED_PARTS.union(os.path.normcase(_native(name)) for name in raw.split(os.pathsep) if name)
         _skip_key = raw
     return _roots, _skip
 
@@ -281,7 +293,9 @@ def _touch(channel_path, route, path, dir_fd, scope, sync):
     if isinstance(path, int):
         return
     path = _native(path)
-    if os.path.isabs(path):
+    # Before Python 3.13, Windows isabs() also accepts paths rooted on an
+    # unspecified drive. Resolve those against the cwd, never against a dir_fd.
+    if os.path.isabs(path) and (os.name != "nt" or os.path.splitdrive(path)[0]):
         path = os.path.normpath(path)
     elif dir_fd is None or dir_fd == -1:
         path = os.path.abspath(path)
@@ -291,37 +305,42 @@ def _touch(channel_path, route, path, dir_fd, scope, sync):
         return
     if _channel is None or _channel.path != channel_path:
         if _channel is not None:
-            _close(_channel.conn)
+            _channel.disconnect()
         _channel = _Channel(channel_path)
     channel = _channel
     if route != channel.route:
         channel.route = route
-        channel.prefix = '{"id":' + json.dumps(route) + ',"path":'
+        channel.failed = not _ROUTE_ID.match(route)
+        if not channel.failed:
+            channel.prefix = struct.pack("BBB", 1, 1, len(route)) + route.encode("ascii")
         channel.seen.clear()
-        channel.failed = False
     if channel.failed or (not sync and path in channel.seen):
         return
-    try:
-        # Python 2 still has bytes paths here; Python 3 decoded them in _native.
-        text = path.decode(sys.getfilesystemencoding() or "utf-8") if isinstance(path, bytes) else path
-        frame = (channel.prefix + json.dumps(text, ensure_ascii=False) + "}\n").encode("utf-8")
-    except UnicodeError:
-        return  # The JSON wire cannot represent arbitrary filesystem bytes.
-    if len(frame) > _MAX_FRAME_BYTES:
+    if os.name == "nt":
+        raw = path.encode("utf-8")
+    else:
+        raw = path if isinstance(path, bytes) else os.fsencode(path)
+    if not raw or len(raw) > _MAX_PATH_BYTES or b"\0" in raw:
         return
-    if not sync:
-        channel.seen.add(path)
+    frame = b"".join((struct.pack("<I", len(channel.prefix) + len(raw)), channel.prefix, raw))
+    acknowledged = False
     try:
+        deadline = _clock() + _TIMEOUT
         if channel.conn is None:
-            channel.conn = _connect(channel_path)
+            channel.conn = _connect(channel_path, deadline)
         # 0 is an explicit refusal, not a connection failure.
-        if _send(channel.conn, frame) in (b"\x00", b"\x01"):
-            return
+        acknowledged = _send(channel.conn, frame, deadline) in (b"\x00", b"\x01")
     except Exception:
         pass
-    channel.failed = True
-    _close(channel.conn)
-    channel.conn = None
+    finally:
+        # Interrupts propagate, but a partial frame or late ACK must die with
+        # this connection. The operation didn't run, so a retry must report it.
+        if not acknowledged:
+            channel.disconnect()
+    if not acknowledged:
+        channel.failed = True
+    elif not sync:
+        channel.seen.add(path)
 
 
 def _close(conn):
@@ -330,6 +349,13 @@ def _close(conn):
             conn.close()
         except Exception:
             pass
+
+
+def _remaining(deadline):
+    remaining = deadline - _clock()
+    if remaining <= 0:
+        raise IOError("touch relay timed out")
+    return remaining
 
 
 if os.name == "nt":
@@ -356,35 +382,36 @@ if os.name == "nt":
     _clock = getattr(time, "monotonic", None) or time.clock
 
     def _pause(deadline):
-        remaining = deadline - _clock()
-        if remaining <= 0:
-            raise IOError("touch relay timed out")
-        time.sleep(min(0.01, remaining))
+        time.sleep(min(0.01, _remaining(deadline)))
 
-    def _connect(path):
+    def _connect(path, deadline):
         """Open the pipe without letting a busy or missing daemon stall writes."""
-        deadline = _clock() + _TIMEOUT
-        while True:
-            try:
-                conn = io.open(path, "r+b", buffering=0)
-                break
-            except (IOError, OSError) as error:
-                retry = getattr(error, "winerror", None) == _PIPE_BUSY or error.errno in (errno.ENOENT, errno.EINVAL)
-                if not retry:
-                    raise
-                _pause(deadline)
-        handle = msvcrt.get_osfhandle(conn.fileno())
-        if _set_pipe_mode(handle, ctypes.byref(_PIPE_NOWAIT), None, None):
+        conn = None
+        try:
+            while True:
+                try:
+                    conn = io.open(path, "r+b", buffering=0)
+                    break
+                except (IOError, OSError) as error:
+                    retry = getattr(error, "winerror", None) == _PIPE_BUSY or error.errno in (
+                        errno.ENOENT,
+                        errno.EINVAL,
+                    )
+                    if not retry:
+                        raise
+                    _pause(deadline)
+            handle = msvcrt.get_osfhandle(conn.fileno())
+            if not _set_pipe_mode(handle, ctypes.byref(_PIPE_NOWAIT), None, None):
+                raise ctypes.WinError(ctypes.get_last_error())
             return conn
-        error = ctypes.WinError(ctypes.get_last_error())
-        conn.close()
-        raise error
+        except BaseException:
+            _close(conn)
+            raise
 
-    def _send(conn, frame):
+    def _send(conn, frame, deadline):
         """Poll the nonblocking pipe until the ACK arrives or the deadline expires."""
         handle = msvcrt.get_osfhandle(conn.fileno())
         count = wintypes.DWORD()
-        deadline = _clock() + _TIMEOUT
         while frame:
             if not _write_pipe(handle, frame, len(frame), ctypes.byref(count), None):
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -403,21 +430,31 @@ if os.name == "nt":
             _pause(deadline)
 
 else:
+    _clock = getattr(time, "monotonic", time.time)
 
-    def _connect(path):
+    def _connect(path, deadline):
         """The Unix socket at `path`, connected."""
         import socket
 
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock = None
         try:
-            sock.settimeout(_TIMEOUT)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(_remaining(deadline))
             sock.connect(path)
-        except Exception:
-            sock.close()
+            return sock
+        except BaseException:
+            _close(sock)
             raise
-        return sock
 
-    def _send(conn, frame):
+    def _send(conn, frame, deadline):
         """Send `frame` and return the ACK byte, or empty bytes on EOF."""
-        conn.sendall(frame)
+        while frame:
+            conn.settimeout(_remaining(deadline))
+            sent = conn.send(frame)
+            if sent == len(frame):
+                break
+            if not sent:
+                raise IOError("touch relay disconnected")
+            frame = memoryview(frame)[sent:]
+        conn.settimeout(_remaining(deadline))
         return conn.recv(1)

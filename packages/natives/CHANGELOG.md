@@ -9,6 +9,7 @@
 
 ### Breaking Changes
 
+- `TouchOwner` now receives file reports for `TouchSession` directly; `reportTouch()` and the JSON touch socket protocol were removed.
 - `resolveSnapcompactFont()` returns a promise and runs on a worker; the first lookup reads only each face's `cmap` table instead of the whole font file once per face ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
 
 ### Changed

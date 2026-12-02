@@ -1,5 +1,5 @@
 "use strict";
-// The writing thread waits while this client sends a JSON line and receives one byte (0 or 1).
+// The writing thread waits while this client sends a binary Touch frame and receives one byte (0 or 1).
 // The shared word is -1 while waiting, 0 for refusal, 1 for acceptance, and 2 for transport failure.
 const net = require("node:net");
 const { parentPort, workerData } = require("node:worker_threads");

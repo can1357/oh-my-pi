@@ -989,10 +989,32 @@ export declare class TextPredictor {
   persist(): Promise<void>
 }
 
+export declare class TouchBroker {
+  static listen(endpoint: string, token: string, onLivenessChange: () => void): Promise<TouchBroker>
+  get active(): boolean
+  stopIfIdle(): boolean
+  stopAccepting(): void
+  close(): Promise<void>
+}
+
+/** Authenticated owner of routes whose writers report to this process. */
+export declare class TouchOwner {
+  /**
+   * Connect to a local broker and complete the versioned hello before
+   * exposing the session.
+   */
+  static connect(endpoint: string, token: string): Promise<TouchOwner>
+  get closed(): boolean
+  /** Reserve one route for a step; the returned opaque ID goes to its writers. */
+  open(step: string): Promise<string>
+  revoke(id: string): void
+  close(): void
+}
+
 /**
- * Tracks pre-write touch reports for an eval cell. `flush()` (a mid-cell
- * sync) or `close()` (the cell's end) returns the changes git would track,
- * as `ShellFilesystem.onFileChange` reports a command's changes.
+ * Tracks pre-write touches and committed splices for an eval cell. `flush()`
+ * (a mid-cell sync) or `close()` (the cell's end) returns the changes git
+ * would track, as `ShellFilesystem.onFileChange` reports a command's changes.
  */
 export declare class TouchSession {
   /** Registers the eval collector for a daemon-assigned touch route. */
@@ -4266,14 +4288,6 @@ export declare function renderSnapcompactPng(text: string, options: SnapcompactR
  */
 export declare function repairHeredocContinuations(script: string): string | null
 
-/**
- * Records a daemon-forwarded absolute path before acknowledging the writer.
- * Omit `preimage` to read disk; `{}` means absent and `content` holds the
- * supplied bytes, including an empty buffer for an existing empty file.
- * Returns `false` if the route or path is invalid.
- */
-export declare function reportTouch(id: string, path: string, preimage?: { content?: Buffer }): Promise<boolean>
-
 /** How one assistant turn reaches the reader, decided by pi-ai's replay rules. */
 export interface ReplayPlan {
   thinking: ThinkingReplay
@@ -4498,12 +4512,9 @@ export interface ShellFilesystem {
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
    * target of a redirection, once the command is done with it. Only files
    * git would track are reported (in a work tree, not ignored), at most
-   * 4 MiB each. What a spawned program writes on its own is not, except
-   * while the environment names a touch channel (`PI_TOUCH_SOCK`: a Unix
-   * socket, or a named pipe on Windows) with the coding agent's hooks
-   * preloaded: then what any Python, Node or Bun in its process tree
-   * changed (`python3`, `uv run`, `bun x.ts`, `npm run`) is reported once
-   * it exits.
+   * 4 MiB each. Spawned programs report writes through Linux syscall
+   * tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+   * exposed to interpreter hooks and cooperative commands such as ovnfs.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
   /**

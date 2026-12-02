@@ -15,6 +15,7 @@ import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
+import { touchFrame } from "./fixtures/touch-wire";
 
 /** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
 async function repoWith(files: Record<string, string>): Promise<string> {
@@ -142,7 +143,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 					conn.once("data", ack.resolve);
 					conn.once("error", ack.reject);
 					conn.once("close", () => ack.reject(new Error("touch channel closed before acknowledging")));
-					conn.write(`${JSON.stringify({ id: route.id, path: file })}\n`);
+					conn.write(touchFrame(1, route.id, Buffer.from(file)));
 					expect(await ack.promise).toEqual(Buffer.from([1]));
 					await Bun.write(file, "user\nlocal\ndaemon\n");
 					return new Response(null, { status: 204 });

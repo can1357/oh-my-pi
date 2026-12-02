@@ -5,7 +5,7 @@
  * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
-import { execReplace, FileLock, type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
 import { isSameProcess, processStartTime } from "./children";
@@ -38,7 +38,6 @@ import {
 	type DaemonWelcome,
 } from "./protocol";
 import { DaemonStore } from "./store";
-import { DaemonTouchBroker } from "./touch-server";
 import { type UnitConnection, UnitTable } from "./units";
 
 /** Control lines carry whole launch environments; tunnels are unframed. */
@@ -177,7 +176,7 @@ class Daemon {
 	readonly #connections = new Set<DaemonConnection>();
 	readonly #finished = Promise.withResolvers<void>();
 	#server: IpcServer | undefined;
-	#touch: DaemonTouchBroker | undefined;
+	#touch: TouchBroker | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
@@ -214,12 +213,7 @@ class Daemon {
 	async #listen(): Promise<void> {
 		const tcp = daemonTcpAddress();
 		// A successful control handshake also signals that the local touch endpoint is ready.
-		this.#touch = await DaemonTouchBroker.listen(
-			daemonTouchEndpoint(),
-			this.#token,
-			() => !this.#closing,
-			() => this.#scheduleIdleExit(),
-		);
+		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
 		this.#server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
@@ -231,6 +225,7 @@ class Daemon {
 	shutdown(): Promise<void> {
 		this.#shutdown ??= (async () => {
 			this.#closing = true;
+			this.#touch?.stopAccepting();
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
 			try {
@@ -407,6 +402,7 @@ class Daemon {
 				return this.#upgrade(state);
 			case "shutdown":
 				this.#closing = true;
+				this.#touch?.stopAccepting();
 				return {} satisfies DaemonResults["shutdown"];
 			default: {
 				const unknown: { op: string } = request;
@@ -417,8 +413,9 @@ class Daemon {
 
 	#upgrade(state: DaemonConnection): DaemonResults["upgrade"] {
 		const hello = state.hello;
-		if (!hello || hello.client.exe.length === 0 || this.#touch?.active) return { reexec: false };
+		if (!hello || hello.client.exe.length === 0) return { reexec: false };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false };
+		if (this.#touch && !this.#touch.stopIfIdle()) return { reexec: false };
 		this.#closing = true;
 		return { reexec: true };
 	}
@@ -494,7 +491,7 @@ class Daemon {
 		if (this.#idleTimer) return;
 		this.#idleTimer = setTimeout(() => {
 			this.#idleTimer = undefined;
-			if (this.#closing || this.#keepsDaemonAlive()) return;
+			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
 			void this.shutdown();
 		}, this.#idleExitGraceMs);
 	}
