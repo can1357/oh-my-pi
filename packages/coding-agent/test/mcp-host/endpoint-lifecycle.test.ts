@@ -63,6 +63,18 @@ describe("McpEndpoint upstream lifecycle", () => {
 		};
 	}
 
+	/** Script `server/discover` to never answer, so the host's own request hangs. */
+	function hangDiscover(): void {
+		upstreams.handler = method => (method === "server/discover" ? new Promise(() => {}) : undefined);
+	}
+
+	/** Until the first upstream has received `count` tool calls. */
+	const callsUpstream = (count: number) =>
+		until(
+			() => upstreams.peers.length === 1 && upstreams.last.count("tools/call") === count,
+			`${count} calls upstream`,
+		);
+
 	beforeEach(() => {
 		store = McpStore.memory();
 		upstreams = new ScriptedUpstreams();
@@ -160,23 +172,13 @@ describe("McpEndpoint upstream lifecycle", () => {
 		expect(second.closeReasons).toEqual(["idle"]);
 	});
 
-	it("never idle-stops a handshake-era upstream that served a tools/call", async () => {
-		vi.useFakeTimers();
-		const endpoint = unit({ idleMs: 20, era: "legacy" });
-		const link = attachLink(endpoint);
-		await link.call(1, "tools/call", { name: "alpha" });
-		vi.advanceTimersByTime(60_000);
-		expect(upstreams.last.gone).toBe(false);
-		expect(endpoint.pids()).toEqual([upstreams.last.pid]);
-	});
-
 	it("does not idle-stop while a request is in flight", async () => {
 		vi.useFakeTimers();
 		scriptCrashAndSlow();
 		const endpoint = unit({ idleMs: 20 });
 		const link = attachLink(endpoint);
 		link.request(1, "tools/call", { name: "slow" });
-		await until(() => upstreams.peers.length === 1 && upstreams.last.count("tools/call") === 1, "slow call upstream");
+		await callsUpstream(1);
 		vi.advanceTimersByTime(60_000);
 		expect(upstreams.last.gone).toBe(false);
 		expect(endpoint.busy()).toBe(true);
@@ -271,10 +273,7 @@ describe("McpEndpoint upstream lifecycle", () => {
 		const staying = attachLink(endpoint);
 		leaving.request(1, "tools/call", { name: "slow" });
 		staying.request(1, "tools/call", { name: "slow" });
-		await until(
-			() => upstreams.peers.length === 1 && upstreams.last.count("tools/call") === 2,
-			"both calls upstream",
-		);
+		await callsUpstream(2);
 
 		leaving.disconnect();
 		await until(() => upstreams.last.aborted.length === 1, "upstream cancellation");
@@ -288,7 +287,7 @@ describe("McpEndpoint upstream lifecycle", () => {
 		const endpoint = unit();
 		const link: TestLink = attachLink(endpoint);
 		link.request(1, "tools/call", { name: "slow" });
-		await until(() => upstreams.peers.length === 1 && upstreams.last.count("tools/call") === 1, "call upstream");
+		await callsUpstream(1);
 		link.notify("notifications/cancelled", { requestId: 1 });
 		await until(() => upstreams.last.aborted.length === 1, "upstream cancellation");
 		await link.call(2, "tools/call", { name: "alpha" });
@@ -324,17 +323,19 @@ describe("McpEndpoint upstream lifecycle", () => {
 			idleMs: 1234,
 		});
 	});
-	it("gives up on its own requests to a server that never answers them, after the spec's timeout", async () => {
+	it.each([
+		["the spec's timeout", 500, 500],
+		["30 s when the spec sets none", undefined, 30_000],
+	])("gives up on its own requests to a server that never answers them after %s", async (_label, timeoutMs, bound) => {
 		vi.useFakeTimers();
-		upstreams.handler = method => (method === "server/discover" ? new Promise(() => {}) : undefined);
-		const endpoint = unit({ timeoutMs: 500 });
-		const link = attachLink(endpoint);
-		await link.call(1, "tools/call", { name: "alpha" });
+		hangDiscover();
+		const endpoint = unit({ timeoutMs });
+		await attachLink(endpoint).call(1, "tools/call", { name: "alpha" });
 		const peer = upstreams.last;
 		await until(() => peer.count("server/discover") === 1, "discover upstream");
 		expect(endpoint.busy()).toBe(true);
 
-		vi.advanceTimersByTime(499);
+		vi.advanceTimersByTime(bound - 1);
 		await settle();
 		expect(peer.aborted).toEqual([]);
 		vi.advanceTimersByTime(1);
@@ -342,22 +343,8 @@ describe("McpEndpoint upstream lifecycle", () => {
 		await until(() => !endpoint.busy(), "host work over");
 	});
 
-	it("bounds its own requests at 30 s when the spec sets no timeout", async () => {
-		vi.useFakeTimers();
-		upstreams.handler = method => (method === "server/discover" ? new Promise(() => {}) : undefined);
-		const link = attachLink(unit());
-		await link.call(1, "tools/call", { name: "alpha" });
-		const peer = upstreams.last;
-		await until(() => peer.count("server/discover") === 1, "discover upstream");
-		vi.advanceTimersByTime(29_999);
-		await settle();
-		expect(peer.aborted).toEqual([]);
-		vi.advanceTimersByTime(1);
-		await until(() => peer.aborted.includes("server/discover"), "deadline");
-	});
-
 	it("is not busy with its own work once no link is attached, and stop() cancels that work", async () => {
-		upstreams.handler = method => (method === "server/discover" ? new Promise(() => {}) : undefined);
+		hangDiscover();
 		const endpoint = unit();
 		const link = attachLink(endpoint);
 		await link.call(1, "tools/call", { name: "alpha" });

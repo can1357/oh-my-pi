@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, FetchImpl } from "@oh-my-pi/pi-ai";
+import type { Api, FetchImpl, ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
@@ -29,90 +29,67 @@ import {
 	withoutInitialSystemMessage,
 } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-ai-shim";
 
-// Issue #6859: pi extensions import runtime helpers from the `@earendil-works/pi-ai`
-// (aliased to `@oh-my-pi/pi-ai`) package root that omp's barrel no longer forwards.
-// `isContextOverflow` moved under `@oh-my-pi/pi-ai/error` and the JSON-repair
-// helpers moved to `@oh-my-pi/pi-utils`, so `export * from "@oh-my-pi/pi-ai"` left
-// them off the shim surface and a named import tripped Bun's static
-// "No matching export" check during plugin validation (e.g.
-// `omp plugin install pi-blackhole`). This pins the bridged root surface so it
-// cannot silently regress the way #6583 / #6648 did one symbol at a time.
-function createErrorMessage(errorMessage: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text: "" }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+import { assistant } from "../helpers/t-coding-agen-1";
+
+// Issue #6859: pi extensions import helpers from the legacy pi-ai root that omp's barrel no longer
+// forwards (`isContextOverflow` moved to pi-ai/error, JSON repair to pi-utils).
+const errorTurn = (errorMessage: string) => assistant("", { stopReason: "error", errorMessage });
+
+/** Fetch stub answering every request with a 400 JSON `body`, recording request URLs. */
+function rejectingFetch(body: unknown, urls: string[] = []): FetchImpl {
+	return Object.assign(
+		async (input: string | URL | Request) => {
+			urls.push(input instanceof Request ? input.url : input.toString());
+			return new Response(JSON.stringify(body), { status: 400, headers: { "content-type": "application/json" } });
 		},
-		stopReason: "error",
-		errorMessage,
-		timestamp: Date.now(),
-	};
+		{ preconnect: fetch.preconnect },
+	);
 }
+
+const MODEL_BASE: Pick<
+	ModelSpec<Api>,
+	"id" | "name" | "reasoning" | "input" | "cost" | "contextWindow" | "maxTokens"
+> = {
+	id: "legacy-test-model",
+	name: "Legacy Test Model",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128_000,
+	maxTokens: 8_192,
+};
+const hello = { messages: [{ role: "user" as const, content: "hello", timestamp: 0 }] };
 
 describe("legacy pi-ai shim root exports", () => {
 	it("re-exports isContextOverflow with its classification behavior", () => {
-		expect(isContextOverflow(createErrorMessage("prompt is too long: 300000 tokens > 200000 maximum"))).toBe(true);
-		expect(isContextOverflow(createErrorMessage("400 Bad Request: invalid API key"))).toBe(false);
+		expect(isContextOverflow(errorTurn("prompt is too long: 300000 tokens > 200000 maximum"))).toBe(true);
+		expect(isContextOverflow(errorTurn("400 Bad Request: invalid API key"))).toBe(false);
 	});
 
 	it("re-exports the JSON-repair helpers that upstream exposed at the pi-ai root", () => {
-		// repairJson escapes a raw control char inside a string so JSON.parse stops throwing.
 		const broken = `{"a": "b${String.fromCharCode(1)}c"}`;
 		expect(() => JSON.parse(broken)).toThrow();
 		expect(JSON.parse(repairJson(broken))).toEqual({ a: "b\u0001c" });
-		// parseJsonWithRepair tolerates trailing commas / unquoted keys.
 		expect(parseJsonWithRepair<{ a: number }>("{a: 1,}")).toEqual({ a: 1 });
-		// parseStreamingJson completes a truncated object at the streaming edge.
 		expect(parseStreamingJson<{ a: number }>('{"a": 1')).toEqual({ a: 1 });
 	});
 
-	it.each(["stream", "streamSimple"])("runs the host Anthropic transport through legacy %s", async method => {
+	it.each(["stream", "streamSimple"] as const)("runs the host Anthropic transport through legacy %s", async method => {
 		const urls: string[] = [];
-		const fetchMock: FetchImpl = Object.assign(
-			async (input: string | URL | Request) => {
-				urls.push(input instanceof Request ? input.url : input.toString());
-				return new Response(
-					JSON.stringify({
-						type: "error",
-						error: { type: "invalid_request_error", message: "intentional test response" },
-					}),
-					{ status: 400, headers: { "content-type": "application/json" } },
-				);
-			},
-			{ preconnect: fetch.preconnect },
+		const fetchMock = rejectingFetch(
+			{ type: "error", error: { type: "invalid_request_error", message: "intentional test response" } },
+			urls,
 		);
 		const model = buildModel({
-			id: "legacy-anthropic-adapter",
-			name: "Legacy Anthropic Adapter",
+			...MODEL_BASE,
 			api: "anthropic-messages",
 			provider: "anthropic",
 			baseUrl: "https://anthropic.example.test",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 8_192,
 		});
 
-		const api = anthropicMessagesApi();
-		const stream = method === "stream" ? api.stream : api.streamSimple;
-		const result = await stream(
-			model,
-			{ messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-			{
-				apiKey: "test-key",
-				fetch: fetchMock,
-			},
-		).result();
+		const result = await anthropicMessagesApi()
+			[method](model, hello, { apiKey: "test-key", fetch: fetchMock })
+			.result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("intentional test response");
@@ -121,50 +98,25 @@ describe("legacy pi-ai shim root exports", () => {
 
 	it("maps legacy simple options before streaming OpenAI Responses", async () => {
 		const requests: unknown[] = [];
-		const fetchMock: FetchImpl = Object.assign(
-			async () =>
-				new Response(
-					JSON.stringify({
-						error: { message: "intentional test response", type: "invalid_request_error" },
-					}),
-					{ status: 400, headers: { "content-type": "application/json" } },
-				),
-			{ preconnect: fetch.preconnect },
-		);
 		const model = buildModel({
-			id: "legacy-simple-options",
-			name: "Legacy Simple Options",
+			...MODEL_BASE,
 			api: "openai-responses",
 			provider: "openai",
 			baseUrl: "https://responses.example.test/v1",
 			reasoning: true,
-			compat: {
-				supportsReasoningParams: true,
-				supportsReasoningEffort: true,
-			},
-			thinking: {
-				mode: "effort",
-				efforts: [Effort.High],
-			},
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128_000,
-			maxTokens: 16_384,
+			compat: { supportsReasoningParams: true, supportsReasoningEffort: true },
+			thinking: { mode: "effort", efforts: [Effort.High] },
 		});
 
-		const result = await streamSimpleOpenAIResponses(
-			model,
-			{ messages: [{ role: "user", content: "hello", timestamp: 0 }] },
-			{
-				apiKey: "test-key",
-				reasoning: Effort.High,
-				hideThinkingSummary: true,
-				fetch: fetchMock,
-				onPayload: request => {
-					requests.push(request);
-				},
+		const result = await streamSimpleOpenAIResponses(model, hello, {
+			apiKey: "test-key",
+			reasoning: Effort.High,
+			hideThinkingSummary: true,
+			fetch: rejectingFetch({ error: { message: "intentional test response", type: "invalid_request_error" } }),
+			onPayload: request => {
+				requests.push(request);
 			},
-		).result();
+		}).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(requests).toHaveLength(1);
@@ -173,14 +125,8 @@ describe("legacy pi-ai shim root exports", () => {
 	});
 });
 
-// Upstream pi-ai 1.x exposes the transcript-replay module from its package
-// root (present since at least 1.0.2). omp forked before it existed and has
-// no equivalent, so `export *` could not satisfy named imports of e.g.
-// `getCurrentSystemMessage` (observed consumer: `pi-optchat`, which replays
-// tool state when rebuilding the system prompt of its bounded memory view).
-// These pin the ported surface's behavior, not just its presence: replay,
-// section patching, tool-state deltas, and addition anchoring must match
-// upstream exactly.
+// Upstream pi-ai 1.x root exports the transcript-replay module omp never had (consumer: pi-optchat);
+// replay, section patching, tool-state deltas, and addition anchoring must match upstream exactly.
 describe("legacy pi-ai shim transcript replay exports", () => {
 	it("contentText and getSystemMessageText match upstream pi-ai's text helpers", () => {
 		const blocks = [

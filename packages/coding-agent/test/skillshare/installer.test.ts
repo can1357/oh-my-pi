@@ -91,26 +91,20 @@ describe("resolveSkillVersion", () => {
 		{ latest: "1.1.0", next: "2.0.0-beta.1" },
 	);
 
-	it("follows dist-tags rather than picking the highest version", () => {
-		expect(resolveSkillVersion(pk, "next").version).toBe("2.0.0-beta.1");
-		expect(resolveSkillVersion(pk, "latest").version).toBe("1.1.0");
+	it.each([
+		["next", "2.0.0-beta.1", []],
+		["latest", "1.1.0", [`${ID}@1.1.0 is deprecated: use 2.x`]],
+		["1.2.0", "1.2.0", [`${ID}@1.2.0 is yanked`]],
+		["^1.0.0", "1.1.0", [`${ID}@1.1.0 is deprecated: use 2.x`]],
+	] as const)("resolves %s with the correct warnings", (spec, version, warnings) => {
+		expect(resolveSkillVersion(pk, spec)).toMatchObject({ version, warnings });
 	});
 
-	it("returns an exact yanked version with a warning", () => {
-		const resolved = resolveSkillVersion(pk, "1.2.0");
-		expect(resolved.version).toBe("1.2.0");
-		expect(resolved.warnings).toEqual([`${ID}@1.2.0 is yanked`]);
-	});
-
-	it("skips yanked versions when resolving a range and warns about deprecation", () => {
-		const resolved = resolveSkillVersion(pk, "^1.0.0");
-		expect(resolved.version).toBe("1.1.0");
-		expect(resolved.warnings).toEqual([`${ID}@1.1.0 is deprecated: use 2.x`]);
-	});
-
-	it("rejects ranges that only yanked or missing versions satisfy", () => {
-		expect(() => resolveSkillVersion(pk, ">=1.2.0 <2.0.0-0")).toThrow(/No non-yanked version/);
-		expect(() => resolveSkillVersion(pk, "3.0.0")).toThrow(/does not exist/);
+	it.each([
+		[">=1.2.0 <2.0.0-0", /No non-yanked version/],
+		["3.0.0", /does not exist/],
+	] as const)("rejects %s", (spec, error) => {
+		expect(() => resolveSkillVersion(pk, spec)).toThrow(error);
 	});
 });
 
@@ -216,20 +210,29 @@ describe("installer", () => {
 		await removeWithRetries(tempHome);
 	});
 
+	const script = "scripts/run.sh";
+	function publish(version: string, scriptText?: string): Uint8Array {
+		const tgz = scriptText ? skillTgz(version, { [script]: scriptText }, [script]) : skillTgz(version);
+		registry = {
+			pk: packument([summary(version, tgz, { hasScripts: Boolean(scriptText) })], { latest: version }),
+			tarballs: { [version]: tgz },
+			files: scriptText ? [{ path: script, size: scriptText.length, sha256: "00", executable: true }] : [],
+		};
+		return tgz;
+	}
+
+	function install({ global = false, yes = false, spec = ID } = {}) {
+		return installSkillPackages(client, { specs: [spec], global, yes, cwd: project }, hooks);
+	}
+
+	function installedFile(version: string) {
+		return Bun.file(path.join(getSkillStorePath(SCOPE, NAME, version), "SKILL.md"));
+	}
+
 	it("installs latest into the project with a caret range, lock, and exec bits when the user root is relocated", async () => {
 		restoreEnvValue("PI_CONFIG_DIR", path.join("..", "user-config"));
-		const tgz = skillTgz("1.1.0", { "scripts/run.sh": "#!/bin/sh\necho hi\n" }, ["scripts/run.sh"]);
-		registry = {
-			pk: packument([summary("1.1.0", tgz, { hasScripts: true })], { latest: "1.1.0" }),
-			tarballs: { "1.1.0": tgz },
-			files: [{ path: "scripts/run.sh", size: 20, sha256: "00", executable: true }],
-		};
-
-		const changes = await installSkillPackages(
-			client,
-			{ specs: [ID], global: false, yes: false, cwd: project },
-			hooks,
-		);
+		const tgz = publish("1.1.0", "#!/bin/sh\necho hi\n");
+		const changes = await install();
 
 		expect(changes).toEqual([{ id: ID, from: undefined, to: "1.1.0", range: "^1.1.0", restored: false }]);
 		expect(confirmations).toEqual([`${ID}@1.1.0:scripts/run.sh`]);
@@ -253,17 +256,9 @@ describe("installer", () => {
 	});
 
 	it("aborts on an integrity mismatch before writing anything", async () => {
-		const published = skillTgz("1.0.0");
-		const tampered = skillTgz("1.0.0", { "extra.md": "surprise" });
-		registry = {
-			pk: packument([summary("1.0.0", published)], { latest: "1.0.0" }),
-			tarballs: { "1.0.0": tampered },
-			files: [],
-		};
-
-		await expect(
-			installSkillPackages(client, { specs: [ID], global: false, yes: true, cwd: project }, hooks),
-		).rejects.toThrow(/integrity mismatch/);
+		publish("1.0.0");
+		registry.tarballs["1.0.0"] = skillTgz("1.0.0", { "extra.md": "surprise" });
+		await expect(install({ yes: true })).rejects.toThrow(/integrity mismatch/);
 
 		await expect(fs.stat(getSkillshareStoreDir())).rejects.toThrow();
 		expect(await Bun.file(path.join(project, ".omp", "skills.json")).exists()).toBe(false);
@@ -271,28 +266,19 @@ describe("installer", () => {
 	});
 
 	it("declining the scripts prompt downloads nothing", async () => {
-		const tgz = skillTgz("1.0.0", { "scripts/run.sh": "echo" }, ["scripts/run.sh"]);
-		registry = {
-			pk: packument([summary("1.0.0", tgz, { hasScripts: true })], { latest: "1.0.0" }),
-			tarballs: { "1.0.0": tgz },
-			files: [{ path: "scripts/run.sh", size: 4, sha256: "00", executable: true }],
-		};
+		publish("1.0.0", "echo");
 		approve = false;
-
-		await expect(
-			installSkillPackages(client, { specs: [ID], global: true, yes: false, cwd: project }, hooks),
-		).rejects.toThrow(/declined/);
+		await expect(install({ global: true })).rejects.toThrow(/declined/);
 		expect(confirmations).toEqual([`${ID}@1.0.0:scripts/run.sh`]);
 		expect(client.tarball).not.toHaveBeenCalled();
 		expect(await Bun.file(path.join(getAgentDir(), "skills.lock.json")).exists()).toBe(false);
 	});
 
 	it("update moves to the newest in-range version, prunes the old one, and restores a missing store dir", async () => {
-		const v1 = skillTgz("1.0.0");
+		const v1 = publish("1.0.0");
 		const v11 = skillTgz("1.1.0");
 		const v2 = skillTgz("2.0.0");
-		registry = { pk: packument([summary("1.0.0", v1)], { latest: "1.0.0" }), tarballs: { "1.0.0": v1 }, files: [] };
-		await installSkillPackages(client, { specs: [`${ID}@^1.0.0`], global: false, yes: false, cwd: project }, hooks);
+		await install({ spec: `${ID}@^1.0.0` });
 
 		registry = {
 			pk: packument([summary("1.0.0", v1), summary("1.1.0", v11), summary("2.0.0", v2)], { latest: "2.0.0" }),
@@ -302,24 +288,23 @@ describe("installer", () => {
 		const changes = await updateSkillPackages(client, { names: [], global: false, cwd: project }, hooks);
 
 		expect(changes).toEqual([{ id: ID, from: "1.0.0", to: "1.1.0", range: "^1.0.0", restored: false }]);
-		expect(await Bun.file(path.join(getSkillStorePath(SCOPE, NAME, "1.0.0"), "SKILL.md")).exists()).toBe(false);
-		expect(await Bun.file(path.join(getSkillStorePath(SCOPE, NAME, "1.1.0"), "SKILL.md")).exists()).toBe(true);
+		expect(await installedFile("1.0.0").exists()).toBe(false);
+		expect(await installedFile("1.1.0").exists()).toBe(true);
 
 		await removeWithRetries(getSkillStorePath(SCOPE, NAME, "1.1.0"));
 		const restored = await updateSkillPackages(client, { names: [ID], global: false, cwd: project }, hooks);
 		expect(restored).toEqual([{ id: ID, from: "1.1.0", to: "1.1.0", range: "^1.0.0", restored: true }]);
-		expect(await Bun.file(path.join(getSkillStorePath(SCOPE, NAME, "1.1.0"), "SKILL.md")).exists()).toBe(true);
+		expect(await installedFile("1.1.0").exists()).toBe(true);
 	});
 
 	it("uninstall drops manifest and lock entries and prunes the store", async () => {
-		const tgz = skillTgz("1.0.0");
-		registry = { pk: packument([summary("1.0.0", tgz)], { latest: "1.0.0" }), tarballs: { "1.0.0": tgz }, files: [] };
-		await installSkillPackages(client, { specs: [ID], global: true, yes: false, cwd: project }, hooks);
+		publish("1.0.0");
+		await install({ global: true });
 
 		expect(await uninstallSkillPackages({ names: [ID], global: true, cwd: project })).toEqual([ID]);
 		expect((await readSkillsManifest(path.join(getAgentDir(), "skills.json"))).skills).toEqual({});
 		expect((await readSkillsLock(path.join(getAgentDir(), "skills.lock.json"))).skills).toEqual({});
-		expect(await Bun.file(path.join(getSkillStorePath(SCOPE, NAME, "1.0.0"), "SKILL.md")).exists()).toBe(false);
+		expect(await installedFile("1.0.0").exists()).toBe(false);
 		await expect(uninstallSkillPackages({ names: [ID], global: true, cwd: project })).rejects.toThrow(
 			/not installed/,
 		);

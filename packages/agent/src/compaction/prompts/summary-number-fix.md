@@ -1,8 +1,8 @@
 These numbers in your summary appear nowhere in the input you were given. Each is listed with the summary line that holds it:
 
-{{#each items}}
-- `{{number}}` in: {{line}}
-{{/each}}
+{% for item in items %}
+- `{{ item.number }}` in: {{ item.line }}
+{% endfor %}
 
 Fix each one on its line: copy the number exactly from where the input shows it, or drop the number from the line if the input never shows it. You MUST reply with only the fixes, each as two lines:
 

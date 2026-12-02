@@ -5,13 +5,11 @@
  * Sealed layout: `[12B IV][ciphertext+tag]`.
  */
 import { asStrictBytes } from "@oh-my-pi/pi-utils";
+import { openText, sealText } from "@oh-my-pi/pi-utils/aes-gcm";
 import { ROOM_KEY_BYTES, WRITE_TOKEN_BYTES } from "@oh-my-pi/pi-wire";
 import type { CollabFrame } from "./protocol";
 
 const AES_ALGORITHM = "AES-GCM";
-const IV_LENGTH = 12;
-const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder();
 
 export function generateRoomKey(): Uint8Array {
 	const key = new Uint8Array(ROOM_KEY_BYTES);
@@ -33,27 +31,10 @@ export function importRoomKey(raw: Uint8Array): Promise<CryptoKey> {
 }
 
 export async function seal(key: CryptoKey, frame: CollabFrame): Promise<Uint8Array> {
-	return sealSerialized(key, JSON.stringify(frame));
-}
-
-export async function sealSerialized(key: CryptoKey, frame: string): Promise<Uint8Array> {
-	const iv = new Uint8Array(IV_LENGTH);
-	crypto.getRandomValues(iv);
-	const plaintext = TEXT_ENCODER.encode(frame);
-	const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: AES_ALGORITHM, iv }, key, plaintext));
-	const out = new Uint8Array(IV_LENGTH + ciphertext.byteLength);
-	out.set(iv, 0);
-	out.set(ciphertext, IV_LENGTH);
-	return out;
+	return sealText(key, JSON.stringify(frame));
 }
 
 /** Inverse of {@link seal}. Throws on auth failure or malformed input. */
 export async function open(key: CryptoKey, data: Uint8Array): Promise<CollabFrame> {
-	if (data.byteLength <= IV_LENGTH) {
-		throw new Error("Sealed frame too short");
-	}
-	const iv = asStrictBytes(data.subarray(0, IV_LENGTH));
-	const ciphertext = asStrictBytes(data.subarray(IV_LENGTH));
-	const plaintext = new Uint8Array(await crypto.subtle.decrypt({ name: AES_ALGORITHM, iv }, key, ciphertext));
-	return JSON.parse(TEXT_DECODER.decode(plaintext)) as CollabFrame;
+	return JSON.parse(await openText(key, data)) as CollabFrame;
 }

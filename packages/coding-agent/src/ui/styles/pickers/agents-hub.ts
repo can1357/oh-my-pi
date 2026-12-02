@@ -12,8 +12,8 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { definePickerLook, PICKER_HOVER, type PickerTerm, pickerState } from "@oh-my-pi/pi-tui/term/painters/picker";
-import { defineRoleWidget, type Widget } from "@oh-my-pi/pi-tui/term/widgets";
+import { definePickerLook, PICKER_HOVER, type PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
+import { defineRoleWidget, nodeState, type Widget } from "@oh-my-pi/pi-tui/term/widgets";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -124,7 +124,7 @@ function termOf(node: UiNode): AgentsHubTerm | undefined {
 }
 
 function hovered(node: UiNode) {
-	return pickerState<string | null>(node, PICKER_HOVER, () => null);
+	return nodeState<string | null>(node, PICKER_HOVER, () => null);
 }
 
 function listRows(

@@ -2,13 +2,11 @@ import type { DesktopRosterWindow } from "@oh-my-pi/pi-natives";
 import { desktopWindowRoster } from "@oh-my-pi/pi-natives/desktop";
 import { isRecord, prompt, withTimeout } from "@oh-my-pi/pi-utils";
 import type { Browser, Page } from "puppeteer-core";
-import { probeCdpResponse } from "./attach";
 import nativeWindowNotice from "../../prompts/tools/browser-native-window.md" with { type: "text" };
+import { probeCdpResponse } from "./attach";
 
-/** Longest a call waits to read where the tab's window is on screen. */
-const FRAME_TIMEOUT_MS = 300;
-/** Longest a call waits for the browser's tab list to say whether its tab is the one in front. */
-const TAB_LIST_TIMEOUT_MS = 300;
+/** Longest a call waits to read where the tab's window is on screen, or for the tab list. */
+const READ_TIMEOUT_MS = 300;
 /**
  * How long after a call returns a window it raised may still show: a `<select>` menu takes tens of ms, a permission
  * bubble up to about 1.7 s. One that shows later is not attributed to the call.
@@ -29,10 +27,9 @@ interface Frame {
 }
 
 /**
- * The tab list that says whether a call's tab is the one in front of its window. The page cannot say: omp
- * focus-emulates every tab it drives, which keeps a background tab's `document.visibilityState` "visible".
- * - `chrome`: Chrome's own `/json/list`, which ranks pages by when each was last shown, or created if never shown.
- * - `relay`: the omp relay's `/json/list`, whose `active` marks the extension's selected tab of each window.
+ * The tab list that says whether a call's tab is in front of its window (the page cannot: omp focus-emulates every
+ * tab it drives, keeping a background tab "visible"). `chrome`: Chrome's `/json/list`, ranking pages by when each was
+ * last shown (or created). `relay`: the omp relay's `/json/list`, whose `active` marks each window's selected tab.
  */
 export type FrontTabSource = "chrome" | "relay";
 
@@ -51,7 +48,7 @@ export async function readTabFrame(page: Pick<Page, "mainFrame">): Promise<Frame
 			return { x: view.screenX, y: view.screenY, width: view.outerWidth, height: view.outerHeight };
 		})
 		.catch(() => undefined);
-	return await withTimeout(read, FRAME_TIMEOUT_MS, "Timed out reading the tab frame").catch(() => undefined);
+	return await withTimeout(read, READ_TIMEOUT_MS, "Timed out reading the tab frame").catch(() => undefined);
 }
 
 /** Page-backed browser windows are not native dialogs; an unreadable target leaves their identity uncertain. */
@@ -59,27 +56,22 @@ export async function readBrowserPageFrames(browser: Pick<Browser, "pages">): Pr
 	const read = browser
 		.pages()
 		.then(pages => Promise.all(pages.map(readTabFrame)))
-		.then(frames =>
-			frames.some(frame => frame === undefined) ? undefined : frames.filter(frame => frame !== undefined),
-		)
+		.then(frames => (frames.some(frame => frame === undefined) ? undefined : (frames as Frame[])))
 		.catch(() => undefined);
-	return await withTimeout(read, FRAME_TIMEOUT_MS, "Timed out reading browser page frames").catch(() => undefined);
+	return await withTimeout(read, READ_TIMEOUT_MS, "Timed out reading browser page frames").catch(() => undefined);
 }
 
 /**
- * Whether one tab is the one in front of its window, by the tab list served at `/json/list` beside `endpoint`, the
- * browser endpoint its worker drives. `windowOf` names the browser window a target is in.
+ * Whether one tab is in front of its window, by the tab list at `/json/list` beside `endpoint`. `windowOf` names the
+ * browser window a target is in.
  *
- * The relay's entries carry the extension's `active`, the selected tab of each window. Chrome lists pages most
- * recently shown first: `DevToolsHttpHandler::RespondToJsonList` sorts by `GetLastActivityTime()`, which for a page is
- * its `WebContents::GetLastActiveTimeTicks()`. Chrome sets that when the tab is created and whenever it is updated
- * while visible with `is_activity` (`WebContentsImpl::UpdateVisibilityAndNotifyPageAndView`); a hidden tab is left
- * alone, so focus emulation and captures of a background tab do not move it. A tab listed after another page of its
- * window is behind it. One listed before every other page of its window is in front only if it has been shown, since
- * a tab never shown ranks by its creation: a tab opened in the background itself reads first until another tab of its
- * window is shown. omp knows a tab was shown when it opened the tab in front of its window, when its page reports a
- * browser window's place (see {@link NativeWindowWatch}), or once the list places the tab ahead of a page a read saw
- * listed before it, which it cannot pass without being shown. A tab alone in its window is in front of it.
+ * Relay entries carry the extension's `active`. Chrome lists pages most recently shown first
+ * (`DevToolsHttpHandler::RespondToJsonList` sorts by `WebContents::GetLastActiveTimeTicks()`, set at creation and
+ * whenever the tab is updated while visible; focus emulation and captures of a hidden tab do not move it). A tab listed
+ * after another page of its window is behind it. One listed first is in front only if it has been shown, since a
+ * never-shown tab ranks by its creation. omp knows a tab was shown when it opened it in front, when its page reports a
+ * browser window's place ({@link NativeWindowWatch}), or once the list places it ahead of a page a read saw listed
+ * before it. A tab alone in its window is in front of it.
  */
 export class FrontTab {
 	readonly #source: FrontTabSource;
@@ -106,25 +98,22 @@ export class FrontTab {
 		this.#shown = openedInFront;
 	}
 
-	/**
-	 * Whether the tab is in front of its window now; undefined when the list cannot be read or cannot say. `shown`: the
-	 * caller has proof the tab has been shown.
-	 */
+	/** Whether the tab is in front now; undefined when the list cannot say. `shown`: the caller has proof it was shown. */
 	async read(shown = false): Promise<boolean | undefined> {
 		if (shown) this.#shown = true;
 		const read = (async () => {
 			const response = await probeCdpResponse(`http://${new URL(this.#endpoint).host}/json/list`, {
-				timeoutMs: TAB_LIST_TIMEOUT_MS,
+				timeoutMs: READ_TIMEOUT_MS,
 			});
 			if (response?.status !== 200) return undefined;
 			return await this.inFront(JSON.parse(Buffer.from(response.body, "latin1").toString("utf8")));
 		})().catch(() => undefined);
-		return await withTimeout(read, TAB_LIST_TIMEOUT_MS, "Timed out reading the tab list").catch(() => undefined);
+		return await withTimeout(read, READ_TIMEOUT_MS, "Timed out reading the tab list").catch(() => undefined);
 	}
 
 	/**
-	 * Whether `list`, one `/json/list` answer, shows the tab in front of its window; undefined when it cannot say: not a
-	 * list, the tab missing from it, or a window that cannot be read. `shown`: as for {@link read}.
+	 * Whether `list`, one `/json/list` answer, shows the tab in front of its window; undefined when it cannot say (not a
+	 * list, the tab missing, a window unreadable). `shown`: as for {@link read}.
 	 */
 	async inFront(list: unknown, shown = false): Promise<boolean | undefined> {
 		if (shown) this.#shown = true;
@@ -140,15 +129,19 @@ export class FrontTab {
 			return active === "true" ? true : active === "false" ? false : undefined;
 		}
 		const ids = pages.map(entry => entry.id);
-		const windowsOf = (from: number, to: number) => Promise.all(ids.slice(from, to).map(id => this.#windowOf(id)));
-		let windows: number[];
-		try {
-			windows = await windowsOf(0, index + 1);
-		} catch {
-			return undefined;
-		}
-		const own = windows[index];
-		const before = ids.slice(0, index).filter((_, i) => windows[i] === own);
+		/** The ids in `ids[from, to)` sharing the tab's window `own`; undefined when a window cannot be read. */
+		const sameWindow = async (from: number, to: number, own?: number) => {
+			try {
+				const windows = await Promise.all(ids.slice(from, to).map(id => this.#windowOf(id)));
+				own ??= windows[index];
+				return { own, ids: ids.slice(from, to).filter((_, i) => windows[i] === own) };
+			} catch {
+				return undefined;
+			}
+		};
+		const leading = await sameWindow(0, index + 1);
+		if (!leading) return undefined;
+		const before = leading.ids.slice(0, -1);
 		if (this.#shown) return before.length === 0;
 		if (before.length > 0) {
 			this.#ahead = new Set(before);
@@ -156,34 +149,26 @@ export class FrontTab {
 		}
 		// Listed first but not known to have been shown: in front only alone in its window, or once it passes a page
 		// that a read saw listed before it.
-		let later: number[];
-		try {
-			later = await windowsOf(index + 1, ids.length);
-		} catch {
-			return undefined;
-		}
-		const after = ids.slice(index + 1).filter((_, i) => later[i] === own);
+		const trailing = await sameWindow(index + 1, ids.length, leading.own);
+		if (!trailing) return undefined;
 		// Only ever set: an abandoned read finishing late must not undo a proof a newer read was given.
-		if (after.some(id => this.#ahead.has(id))) this.#shown = true;
+		if (trailing.ids.some(id => this.#ahead.has(id))) this.#shown = true;
 		this.#ahead = new Set();
-		return after.length === 0 || this.#shown;
+		return trailing.ids.length === 0 || this.#shown;
 	}
 }
 
 /**
- * Reports the native windows a browser call raised over its tab that no page or CDP call can see or answer: the
- * browser's own popup menus and pickers, panels, and the sheets and bubbles over the tab (permission, passkey,
- * sign-in, save), each with the computer tool's handle. Only windows the tab's browser process owns, over the tab's
- * own window, that were never on screen before count, and only while the browser's tab list shows the tab in front
- * of that window: a background tab shares its window with the tab in front, whose menus are not its own. When the
- * list cannot say, nothing is named. One that shows within the tail after a call returned is named by the next call.
- * macOS only, and only for browsers that show windows; a call when nothing appeared adds nothing. System-owned prompts
- * (Touch ID, keychain) are not reported: nothing on screen ties them to the tab.
+ * Reports the native windows a browser call raised over its tab that no page or CDP call can see: the browser's popup
+ * menus, pickers, panels, and sheets and bubbles over the tab (permission, passkey, sign-in, save), each with the
+ * computer tool's handle. Only never-before-seen windows of the tab's browser process over the tab's own window
+ * count, and only while the tab list shows the tab in front (a background tab's window shows the front tab's menus);
+ * when the list cannot say, nothing is named. One that shows within the tail after a call is named by the next call.
+ * macOS only; system-owned prompts (Touch ID, keychain) are not reported: nothing ties them to the tab.
  *
- * A page learns its window's place only while shown in it (`RenderWidgetHostImpl::SendScreenRects` skips hidden
- * widgets, and a Mac view knows its window's frame only once in one), so a page never shown reports the screen
- * origin. A frame elsewhere that matches exactly one window of the browser's process proves the tab has been shown,
- * which the tab list needs (see {@link FrontTab}).
+ * A page learns its window's place only while shown (`RenderWidgetHostImpl::SendScreenRects` skips hidden widgets),
+ * so a never-shown page reports the screen origin. A frame elsewhere matching exactly one window of the browser's
+ * process proves the tab has been shown, which {@link FrontTab} needs.
  */
 export class NativeWindowWatch {
 	readonly #readFrame: () => Promise<Frame | undefined>;
@@ -228,9 +213,9 @@ export class NativeWindowWatch {
 	}
 
 	/**
-	 * One line per window that appeared during the call or just after the previous one; empty when none did.
-	 * `pageDialog` says the page waits on its own JavaScript dialog: Chrome draws that as an ordinary window over the
-	 * tab, and the page-waiting report already names it, so ordinary windows are left out while it is open.
+	 * One line per window that appeared during the call or just after the previous one. `pageDialog`: the page waits on
+	 * its own JavaScript dialog, which Chrome draws as an ordinary window the page-waiting report already names, so
+	 * ordinary windows are left out while it is open.
 	 */
 	async endCall(pageDialog = false): Promise<string[]> {
 		await this.#catchingUp;
@@ -247,18 +232,11 @@ export class NativeWindowWatch {
 			this.#remember(after);
 			return [];
 		}
-		this.#front = (await this.#readFront(this.#proves(after, frame))) === true;
-		this.#findTab(after, frame);
-		const lines: string[] = [];
+		await this.#locateTab(after, frame);
+		const shown = (window: DesktopRosterWindow) => !(pageDialog && window.layer === 0);
 		const onScreen = new Set(after.map(window => window.id));
-		for (const window of late) {
-			if (onScreen.has(window.id) && !(pageDialog && window.layer === 0)) {
-				lines.push(notice(window, true));
-			}
-		}
-		for (const window of await this.#raised(after)) {
-			if (!(pageDialog && window.layer === 0)) lines.push(notice(window, false));
-		}
+		const lines = late.filter(window => onScreen.has(window.id) && shown(window)).map(window => notice(window, true));
+		for (const window of await this.#raised(after)) if (shown(window)) lines.push(notice(window, false));
 		this.#remember(after);
 		this.#tailTimer = setTimeout(() => {
 			this.#catchingUp = this.#catchUp(this.#readRoster());
@@ -272,23 +250,36 @@ export class NativeWindowWatch {
 		clearTimeout(this.#tailTimer);
 		this.#tailTimer = undefined;
 		if (!roster) return;
-		const frame = this.#pageStopped ? undefined : await this.#readFrame();
-		this.#front = (await this.#readFront(this.#proves(roster, frame))) === true;
-		this.#findTab(roster, frame);
+		await this.#locateTab(roster, this.#pageStopped ? undefined : await this.#readFrame());
 		this.#late.push(...(await this.#raised(roster)));
 		this.#remember(roster);
+	}
+
+	/**
+	 * Read whether the tab is in front, then its window: one ordinary window at its frame while in front. A retained
+	 * window must still match that frame (the user can drag a tab into another window). Without a frame, or while
+	 * another tab is in front (a background page keeps its last frame), only a retained on-screen id survives.
+	 */
+	async #locateTab(roster: DesktopRosterWindow[], frame: Frame | undefined): Promise<void> {
+		// `frame`, off the screen origin, matching exactly one window of the browser's known process proves it shown.
+		const proves =
+			!!frame &&
+			!(frame.x === 0 && frame.y === 0) &&
+			this.#browserPid !== undefined &&
+			this.#windowsAt(roster, frame).length === 1;
+		this.#front = (await this.#readFront(proves)) === true;
+		if (!frame || !this.#front) {
+			this.#tab = this.#tab && roster.find(window => window.id === this.#tab?.id);
+			return;
+		}
+		const matches = this.#windowsAt(roster, frame);
+		this.#tab = matches.length === 1 ? matches[0] : undefined;
 	}
 
 	#remember(roster: DesktopRosterWindow[] | undefined): void {
 		if (!roster) return;
 		if (this.#seen.size > SEEN_LIMIT) this.#seen = new Set();
 		for (const window of roster) this.#seen.add(window.id);
-	}
-
-	/** Whether `frame`, off the screen origin, matches exactly one window of the browser's known process. */
-	#proves(roster: DesktopRosterWindow[], frame: Frame | undefined): boolean {
-		if (!frame || (frame.x === 0 && frame.y === 0) || this.#browserPid === undefined) return false;
-		return this.#windowsAt(roster, frame).length === 1;
 	}
 
 	/** The ordinary windows at `frame`, of the browser's process when that is known. */
@@ -299,21 +290,6 @@ export class NativeWindowWatch {
 				(this.#browserPid === undefined || window.pid === this.#browserPid) &&
 				sameFrame(window, frame),
 		);
-	}
-
-	/**
-	 * The tab's window: one ordinary window at the tab's frame while the tab is in front. A retained window must still
-	 * match that frame, since the user can drag a tab into another window. Without a frame, or while another tab is in
-	 * front (a background page keeps the frame it last showed at), only a retained on-screen id survives.
-	 */
-	#findTab(roster: DesktopRosterWindow[], frame: Frame | undefined): void {
-		const kept = this.#tab && roster.find(window => window.id === this.#tab?.id);
-		if (!frame || !this.#front) {
-			this.#tab = kept;
-			return;
-		}
-		const matches = this.#windowsAt(roster, frame);
-		this.#tab = matches.length === 1 ? matches[0] : undefined;
 	}
 
 	/** The windows in `roster` never seen before that the tab's browser raised over the tab while it was in front. */

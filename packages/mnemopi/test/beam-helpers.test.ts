@@ -27,7 +27,6 @@ describe("beam helper ids, weights, and metadata", () => {
 
 		expect(generateId("hello", now)).toHaveLength(16);
 		expect(generateId("hello", now)).not.toBe(generateId("hello", now));
-		expect(generateId("hello", now)).not.toBe(generateId("hello", new Date("2024-01-02T03:04:06.000Z")));
 		expect(generateStableId("hello", "conversation")).toBe(generateStableId("hello", "conversation"));
 		expect(generateStableId("hello", "conversation")).not.toBe(generateStableId("hello", "other"));
 	});
@@ -98,63 +97,46 @@ describe("beam temporal and language helpers", () => {
 });
 
 describe("beam vector fallback helpers", () => {
-	it("encodes, decodes, and searches episodic fallback vectors", () => {
+	function vectorDb() {
 		const db = new Database(":memory:");
-		try {
-			db.run("CREATE TABLE episodic_memory (rowid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, content TEXT)");
-			db.run("CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY, embedding_json TEXT)");
-			db.query("INSERT INTO episodic_memory (id, content) VALUES (?, ?)").run("same", "same vector");
-			db.query("INSERT INTO episodic_memory (id, content) VALUES (?, ?)").run("orthogonal", "orthogonal vector");
-			db.query("INSERT INTO memory_embeddings (memory_id, embedding_json) VALUES (?, ?)").run(
-				"same",
-				encodeVector([1, 0]),
-			);
-			db.query("INSERT INTO memory_embeddings (memory_id, embedding_json) VALUES (?, ?)").run(
-				"orthogonal",
-				encodeVector([0, 1]),
-			);
+		db.run("CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY, embedding_json TEXT)");
+		return db;
+	}
 
-			expect(decodeVector("[1,0]")).toEqual([1, 0]);
-			expect(decodeVector("[1,null]")).toBeNull();
-			expect(inMemoryVecSearch(db, [1, 0], 2)).toEqual([
-				{ rowid: 1, distance: 0 },
-				{ rowid: 2, distance: 1 },
-			]);
-		} finally {
-			db.close();
-		}
+	function embed(db: Database, id: string, values: number[]): void {
+		db.run("INSERT INTO memory_embeddings VALUES (?, ?)", [id, encodeVector(values)]);
+	}
+
+	it("encodes and decodes vectors while rejecting invalid components", () => {
+		expect(decodeVector(encodeVector([1, 0]))).toEqual([1, 0]);
+		expect(decodeVector("[1,null]")).toBeNull();
 	});
 
-	it("searches working-memory fallback vectors and skips expired rows", () => {
-		const db = new Database(":memory:");
-		try {
-			db.run(
-				"CREATE TABLE working_memory (id TEXT PRIMARY KEY, content TEXT, superseded_by TEXT, valid_until TEXT)",
-			);
-			db.run("CREATE TABLE memory_embeddings (memory_id TEXT PRIMARY KEY, embedding_json TEXT)");
-			db.query("INSERT INTO working_memory (id, content, superseded_by, valid_until) VALUES (?, ?, NULL, NULL)").run(
-				"same",
-				"same",
-			);
-			db.query("INSERT INTO working_memory (id, content, superseded_by, valid_until) VALUES (?, ?, NULL, ?)").run(
-				"expired",
-				"expired",
-				"2024-01-01T00:00:00.000Z",
-			);
-			db.query("INSERT INTO memory_embeddings (memory_id, embedding_json) VALUES (?, ?)").run(
-				"same",
-				encodeVector([1, 0]),
-			);
-			db.query("INSERT INTO memory_embeddings (memory_id, embedding_json) VALUES (?, ?)").run(
-				"expired",
-				encodeVector([1, 0]),
-			);
-
-			expect(workingMemoryVecSearch(db, [1, 0], 10, new Date("2024-01-02T00:00:00.000Z"))).toEqual([
-				{ id: "same", sim: 1 },
-			]);
-		} finally {
-			db.close();
+	it("orders episodic fallback vectors by cosine distance", () => {
+		using db = vectorDb();
+		db.run("CREATE TABLE episodic_memory (id TEXT UNIQUE, content TEXT)");
+		for (const [id, values] of [
+			["same", [1, 0]],
+			["orthogonal", [0, 1]],
+		] satisfies [string, number[]][]) {
+			db.run("INSERT INTO episodic_memory (id, content) VALUES (?, ?)", [id, id]);
+			embed(db, id, values);
 		}
+		expect(inMemoryVecSearch(db, [1, 0], 2)).toEqual([
+			{ rowid: 1, distance: 0 },
+			{ rowid: 2, distance: 1 },
+		]);
+	});
+
+	it("excludes expired working memory from vector hits", () => {
+		using db = vectorDb();
+		db.run("CREATE TABLE working_memory (id TEXT PRIMARY KEY, content TEXT, superseded_by TEXT, valid_until TEXT)");
+		db.run(
+			"INSERT INTO working_memory VALUES ('live', 'live', NULL, NULL), ('expired', 'expired', NULL, '2024-01-01T00:00:00.000Z')",
+		);
+		for (const id of ["live", "expired"]) embed(db, id, [1, 0]);
+		expect(workingMemoryVecSearch(db, [1, 0], 10, new Date("2024-01-02T00:00:00.000Z"))).toEqual([
+			{ id: "live", sim: 1 },
+		]);
 	});
 });

@@ -1,26 +1,17 @@
-/**
- * State a conversation accumulates through its tools, apart from the host
- * capabilities a {@link ToolSession} also carries (cwd, settings, callbacks).
- *
- * Every field is created on first use by its accessor (`getEditStore`,
- * `getConflictHistory`, `getDiagnosticsLedger`, …). A session derived from
- * another — an advisor's, for example — sets its own `state` so it
- * never shares this with the session it was copied from.
- */
 import type { EditStore, SummaryResult } from "@oh-my-pi/pi-natives";
 import type { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { DiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ConflictHistory } from "./conflict-detect";
 import type { ToolSession } from "./index";
 
+/**
+ * State a conversation accumulates through its tools, each field created on first use by its accessor.
+ * A derived session (an advisor's) sets its own `state` so it never shares this with its source.
+ */
 export class ToolConversationState {
 	/** Native snapshots, clipboard registers, and no-op guard shared by edit calls. */
 	editStore?: EditStore;
-	/**
-	 * Unresolved git merge conflict regions surfaced by `read`. Each entry gets a
-	 * stable id N referenced by `write conflict://N` to splice the recorded
-	 * region with replacement content.
-	 */
+	/** Unresolved merge conflict regions surfaced by `read`; `write conflict://N` splices entry N. */
 	conflictHistory?: ConflictHistory;
 	/** Post-edit LSP diagnostics already surfaced to the model for each file. */
 	diagnosticsLedger?: DiagnosticsLedger;

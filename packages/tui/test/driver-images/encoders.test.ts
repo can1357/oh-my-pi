@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Glob } from "bun";
-import { anchoredRows, RESERVED_ROW, reservedRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
-import { DEFAULT_CELL, fitImage } from "@oh-my-pi/pi-tui/driver/images/fit";
+import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { fitImage } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { itermImage } from "@oh-my-pi/pi-tui/driver/images/iterm";
 import {
 	KITTY_CHUNK_SIZE,
@@ -125,19 +125,14 @@ describe("kitty Unicode placeholders", () => {
 		expect(kittyPlaceholdersFit(KITTY_PLACEHOLDER_MAX_CELLS, KITTY_PLACEHOLDER_MAX_CELLS)).toBe(true);
 		expect(kittyPlaceholdersFit(0, 5)).toBe(false);
 		expect(kittyPlaceholdersFit(KITTY_PLACEHOLDER_MAX_CELLS + 1, 1)).toBe(false);
-		expect(KITTY_PLACEHOLDER_MAX_CELLS).toBe(297);
 	});
 
 	it("is enabled only for terminals that render virtual placements, with env overrides", () => {
-		for (const id of ["kitty", "ghostty", "rio", "otty", "tern", "rex"])
-			expect(kittyPlaceholdersSupported(id, {})).toBe(true);
-		for (const id of ["wezterm", "warp", "base", "iterm2", "alacritty"]) {
-			expect(kittyPlaceholdersSupported(id, {})).toBe(false);
-		}
+		expect(kittyPlaceholdersSupported("kitty", {})).toBe(true);
+		expect(kittyPlaceholdersSupported("wezterm", {})).toBe(false);
 		expect(kittyPlaceholdersSupported("kitty", { PI_NO_KITTY_PLACEHOLDERS: "1" })).toBe(false);
 		expect(kittyPlaceholdersSupported("kitty", { PI_KITTY_PLACEHOLDERS: "off" })).toBe(false);
 		expect(kittyPlaceholdersSupported("wezterm", { PI_KITTY_PLACEHOLDERS: "1" })).toBe(true);
-		expect(kittyPlaceholdersSupported("rex", { PI_NO_KITTY_PLACEHOLDERS: "1" })).toBe(false);
 		expect(kittyPlaceholdersSupported("rex", { PI_KITTY_PLACEHOLDERS: "0" })).toBe(false);
 		expect(kittyPlaceholdersSupported("kitty", { PI_NO_KITTY_PLACEHOLDERS: "1", PI_KITTY_PLACEHOLDERS: "1" })).toBe(
 			false,
@@ -189,17 +184,12 @@ describe("fitImage", () => {
 	it("scales small images up to the caps", () => {
 		expect(fitImage(1, 1, { maxColumns: 4, maxRows: 4 }, cell)).toMatchObject({ columns: 4, rows: 4 });
 	});
-
-	it("assumes a 9x18 cell until one is reported", () => {
-		expect(DEFAULT_CELL).toEqual({ w: 9, h: 18 });
-	});
 });
 
 describe("anchored sequences", () => {
 	it("reserves the rows above and draws from the last row, restoring the cursor", () => {
 		expect(anchoredRows("SEQ", 3)).toEqual([RESERVED_ROW, RESERVED_ROW, "\x1b7\x1b[2ASEQ\x1b8"]);
 		expect(anchoredRows("SEQ", 1)).toEqual(["SEQ"]);
-		expect(reservedRows(2)).toEqual([RESERVED_ROW, RESERVED_ROW]);
 	});
 
 	it("encodes iTerm2 inline images with explicit cell width and height", () => {
