@@ -271,21 +271,21 @@ describe("accountPolicies on Anthropic Extra Usage", () => {
 		used_credits: Math.round(usedUsd * 100),
 	});
 
-	/** Store the report the usage endpoint would parse from `payload`. */
-	function setPayload(accountId: string, payload: Record<string, unknown>): void {
+	/** Store the report the usage endpoint would build from `payload` and the profile's zero-tier flag. */
+	function setPayload(accountId: string, payload: Record<string, unknown>, spendOnly: boolean): void {
 		const report = parseClaudeUsagePayload(payload, { accountId });
 		if (!report) throw new Error("expected a usage report");
+		report.metadata = { ...report.metadata, spendOnly };
 		usage.set(accountId, report);
 	}
 
-	/** A usage-billed seat (Enterprise/Team): both windows declared inactive, Extra Usage is its only quota. */
+	/** A usage-billed seat (zero rate-limit tier): no windows, Extra Usage is its only quota. */
 	function setExtraOnly(accountId: string, usedUsd: number, limitUsd = 150): void {
-		setPayload(accountId, {
-			five_hour: null,
-			seven_day: null,
-			limits: [],
-			extra_usage: extraUsage(usedUsd, limitUsd),
-		});
+		setPayload(
+			accountId,
+			{ five_hour: null, seven_day: null, limits: [], extra_usage: extraUsage(usedUsd, limitUsd) },
+			true,
+		);
 	}
 
 	function blocks(auth: AuthStorage, accountId: string) {
@@ -345,9 +345,14 @@ describe("accountPolicies on Anthropic Extra Usage", () => {
 				extra_usage: extraUsage(100, 100),
 			},
 		},
+		{
+			// A subscription with no running window declares both inactive, as a seat does.
+			label: "whose shared windows are dormant",
+			payload: { five_hour: null, seven_day: null, limits: [], extra_usage: extraUsage(100, 100) },
+		},
 	])("ignores the Extra Usage wallet of a subscription $label", async ({ payload }) => {
 		const auth = await setup(A, maxFirst, ["max", "other"]);
-		setPayload("max", payload);
+		setPayload("max", payload, false);
 		setUsage(A, "other", 0.1, 0.1);
 		expect(await next(auth, A, "S1")).toBe("max");
 		expect(blocks(auth, "max")).toEqual([]);
