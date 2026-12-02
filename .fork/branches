@@ -29,3 +29,4 @@ feat/quota-pacing-usage
 relay/zys-12390-6a4eca7552
 fix/force-unknown-tool-error
 fix/tui-honor-autostop-on-disconnect
+fix/custom-editor-key-dispatch
