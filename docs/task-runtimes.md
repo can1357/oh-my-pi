@@ -217,13 +217,19 @@ External runtimes reject unless explicitly supported:
   After a keep-alive handle is retained, parent cancellation still aborts and
   disposes it; follow-up turns are adaptor-owned and are not deadline-bounded
   by core. A completed result earned while the parent cancelled is preserved,
-  but a handle is never retained once the lifetime signal is aborted. Accepted
-  `deliverMessage` calls and runtime `running` status events suspend the idle
-  TTL; at initial settlement a handle that is already running (a queued
-  follow-up with no idle edge) is not reaped, a genuine `idle` status re-arms
-  the TTL, and a failed/disposed handle is retired immediately. A delivery
-  receipt reconciles the runtime's actual status and cannot overwrite a newer
-  idle or terminal edge that arrived while the hand-off was in flight.
+  but a handle is never retained once the lifetime signal is aborted. At
+  initial settlement a handle that is already running (a queued follow-up with
+  no idle edge) is not reaped, a genuine `idle` status re-arms the TTL, and a
+  failed/disposed handle is retired immediately. A delivery receipt reconciles
+  the runtime's actual status and cannot overwrite a newer idle or terminal
+  edge that arrived while the hand-off was in flight. Accepted deliveries
+  suspend the TTL only when they start work (or the runtime reports `running`);
+  a handle that is already idle after acceptance keeps or starts the reaper
+  instead. The reaper rechecks the live `status`/`isRunning` at expiry, so a runtime that starts work before its receipt resolves is not
+  reaped during a slow hand-off, but adaptors should still emit `running`
+  promptly. `requestCancel()` after the initial turn settles disposes the
+  kept-alive handle, so an idle (even with the TTL disabled) or nonsettling
+  runtime cannot strand itself.
 - Hub parity is optional. Hub focus is never promised for an external handle;
   an adaptor may expose its own UI while the protocol stays transport-neutral.
 

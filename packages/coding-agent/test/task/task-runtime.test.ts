@@ -83,7 +83,7 @@ function fakeRuntime(
 			request: TaskRuntimeSpawnRequest,
 		) => Promise<TaskRuntimeAgentDeliveryResult>;
 		status?: () => TaskRuntimeHandleStatus;
-		onCancel?: (reason?: string) => void;
+		onCancel?: (reason?: string) => void | Promise<void>;
 		onDispose?: () => void;
 	} = {},
 ): TaskRuntime {
@@ -118,7 +118,7 @@ function fakeRuntime(
 				},
 				...(deliver ? { deliverMessage: (message, mode) => deliver(message, mode, request) } : {}),
 				async cancel(reason?: string) {
-					options.onCancel?.(reason);
+					await options.onCancel?.(reason);
 				},
 				async dispose() {
 					options.onDispose?.();
@@ -960,6 +960,204 @@ describe("external runtime driver", () => {
 		await disposed.promise;
 		expect(getLiveExternalAgent("Remote")).toBeUndefined();
 		expect(AgentRegistry.global().get("Remote")).toBeUndefined();
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("disposes an idle kept-alive handle when the runtime requests cancel", async () => {
+		let host: TaskRuntimeSpawnRequest["host"] | undefined;
+		const disposed = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => {
+					host = request.host;
+				},
+				onDispose: () => disposed.resolve(),
+			}),
+			"ext",
+		);
+		const sess = session({ "task.agentIdleTtlMs": 0 });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: sess }));
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-request-cancel-idle-"));
+		await runExternalSubagent({
+			request: request({ session: sess }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		expect(getLiveExternalAgent("Remote")).toBeDefined();
+		host?.requestCancel("done");
+		await disposed.promise;
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
+		expect(AgentRegistry.global().get("Remote")).toBeUndefined();
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("disposes a busy handle whose cancel never settles when it requests cancel", async () => {
+		let host: TaskRuntimeSpawnRequest["host"] | undefined;
+		const disposed = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				status: () => "running",
+				onSpawn: request => {
+					host = request.host;
+				},
+				onCancel: () => new Promise<void>(() => {}),
+				onDispose: () => disposed.resolve(),
+			}),
+			"ext",
+		);
+		const sess = session({ "task.agentIdleTtlMs": 0 });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: sess }));
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-request-cancel-busy-"));
+		await runExternalSubagent({
+			request: request({ session: sess }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			cleanupTimeoutMs: 20,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		expect(getLiveExternalAgent("Remote")).toBeDefined();
+		host?.requestCancel("stop");
+		// Detached immediately even though the runtime's cancel never settles.
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
+		expect(AgentRegistry.global().get("Remote")).toBeUndefined();
+		await disposed.promise;
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("keeps the initial-turn cancel grace when the runtime requests cancel", async () => {
+		const runStarted = Promise.withResolvers<void>();
+		let host: TaskRuntimeSpawnRequest["host"] | undefined;
+		let disposedSettled = false;
+		const disposed = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onSpawn: request => {
+					host = request.host;
+				},
+				onRun: async () => {
+					runStarted.resolve();
+					return new Promise<TaskRuntimeTurnResult>(() => {});
+				},
+				onCancel: () => {
+					disposedSettled = true;
+				},
+				onDispose: () => disposed.resolve(),
+			}),
+			"ext",
+		);
+		const policy = await resolveEffectiveSubagentPolicy(request());
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-request-cancel-initial-"));
+		const running = runExternalSubagent({
+			request: request({ keepAlive: false }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			cancelGraceMs: 20,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		await runStarted.promise;
+		host?.requestCancel("stop");
+		await Promise.resolve();
+		// The initial turn owns settlement: nothing may be disposed before grace.
+		expect(disposedSettled).toBe(false);
+		const result = await running;
+		expect(result.aborted).toBe(true);
+		await disposed.promise;
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("does not reap a handle that started work without emitting running before the TTL expires", async () => {
+		let handleStatus: TaskRuntimeHandleStatus = "idle";
+		let host: TaskRuntimeSpawnRequest["host"] | undefined;
+		let disposedFlag = false;
+		const disposed = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				status: () => handleStatus,
+				onSpawn: request => {
+					host = request.host;
+				},
+				onDispose: () => {
+					disposedFlag = true;
+					disposed.resolve();
+				},
+			}),
+			"ext",
+		);
+		const sess = session({ "task.agentIdleTtlMs": 20 });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: sess }));
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-ttl-recheck-"));
+		await runExternalSubagent({
+			request: request({ session: sess }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		// The runtime starts work during a slow hand-off without a running edge.
+		handleStatus = "running";
+		await Bun.sleep(40);
+		expect(disposedFlag).toBe(false);
+		expect(getLiveExternalAgent("Remote")).toBeDefined();
+		handleStatus = "idle";
+		host?.emit({ type: "status", status: "idle" });
+		await disposed.promise;
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
 		await fs.rm(artifactsDir, { recursive: true, force: true });
 	});
 });

@@ -249,12 +249,17 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		abortReason ??= reason;
 		if (!controller.signal.aborted) controller.abort();
 	};
-	const onParentAbort = () => {
-		abort("Cancelled by parent");
-		// After the initial turn the handle may be kept alive for follow-ups;
-		// parent cancellation must end it, not only the original turn.
-		if (turnSettled) void disposeExternal("Cancelled by parent");
+	/**
+	 * Stop the whole lifetime, not only the current turn: once the initial turn
+	 * has settled a kept-alive handle must be disposed whoever asked (parent or
+	 * the runtime's own `requestCancel`). During the initial turn the normal
+	 * cancel-grace path owns settlement, so nothing is disposed early.
+	 */
+	const stopRuntime = (reason: string) => {
+		abort(reason);
+		if (turnSettled) void disposeExternal(reason);
 	};
+	const onParentAbort = () => stopRuntime("Cancelled by parent");
 	if (request.signal) {
 		if (request.signal.aborted) abort("Cancelled before start");
 		else request.signal.addEventListener("abort", onParentAbort, { once: true });
@@ -293,7 +298,18 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		if (!keepAlive || !turnSettled || disposed || !ref) return;
 		const idleTtlMs = Math.trunc(Number(cfgTaskAgentIdleTtlMs.get(request.session.settings)) || 0);
 		if (idleTtlMs <= 0) return;
-		idleTimer = setTimeout(() => void disposeExternal("Idle TTL elapsed"), idleTtlMs);
+		idleTimer = setTimeout(() => {
+			idleTimer = undefined;
+			if (disposed) return;
+			const status = handle?.status;
+			// A runtime that started work during a slow delivery hand-off may be
+			// running without having emitted a `running` edge yet: never reap it.
+			if (status === "running" || status === "starting" || handle?.isRunning === true) {
+				if (ref) AgentRegistry.global().setStatus(id, "running", ref);
+				return;
+			}
+			void disposeExternal("Idle TTL elapsed");
+		}, idleTtlMs);
 		unrefTimer(idleTimer);
 	};
 	/** A follow-up accepted or a runtime `running` edge suspends the idle reaper. */
@@ -523,7 +539,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		profileId: policy.runtimeProfile?.id,
 		signal: controller.signal,
 		emit,
-		requestCancel: (reason?: string) => abort(reason ?? "Cancelled by runtime request"),
+		requestCancel: (reason?: string) => stopRuntime(reason ?? "Cancelled by runtime request"),
 		agents: options.agentControl,
 	};
 

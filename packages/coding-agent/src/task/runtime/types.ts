@@ -278,7 +278,12 @@ export interface TaskRuntimeHost {
 	readonly signal: AbortSignal;
 	/** Report an ordered progress event. Never throws; core bounds and sanitizes it. */
 	emit(event: TaskRuntimeEvent): void;
-	/** Ask core to cancel this task cooperatively. Idempotent. */
+	/**
+	 * Ask core to cancel this task cooperatively. During the initial turn it
+	 * aborts the run and lets the cancel grace own settlement; once the run has
+	 * settled it also disposes the kept-alive handle, so an idle or busy runtime
+	 * cannot strand itself by asking to cancel. Idempotent.
+	 */
 	requestCancel(reason?: string): void;
 	/** Scoped agent-control plane (OMP main/subagent calls), separate from the coding plane. */
 	readonly agents: TaskRuntimeAgentControl;
@@ -346,6 +351,11 @@ export interface TaskRuntimeHandle {
 	 * Deliver an OMP `write agent://<id>` message while the handle is live.
 	 * Core maps `IrcBus` sends here; an adaptor queues (`aside`/`followUp`) or
 	 * cancels-and-prompts (`steer`) and starts the follow-up turn itself.
+	 *
+	 * If acceptance starts work, emit `status: running` promptly (synchronously
+	 * is fine): core reconciles the actual status after the receipt and also
+	 * rechecks `status`/`isRunning` at idle-TTL expiry, but a delayed status can
+	 * otherwise let the reaper fire during a slow hand-off.
 	 */
 	deliverMessage?(
 		message: { readonly from: string; readonly body: string; readonly replyTo?: string; readonly progress?: boolean },
