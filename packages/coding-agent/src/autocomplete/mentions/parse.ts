@@ -239,8 +239,3 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 		...(modelEffortSuffix !== undefined ? { modelEffortSuffix } : {}),
 	};
 }
-
-/** Fast zero-I/O check whether `textBeforeCursor` ends inside a unified mention token. */
-export function isMentionTriggerContext(textBeforeCursor: string): boolean {
-	return parseMentionQuery(textBeforeCursor) !== null;
-}
