@@ -191,7 +191,7 @@ function mergeCapturedBody(message: string, captured: CapturedHttpErrorText, sta
 	const carriesTruncatedBody = body.length > 0 && body.length < captured.core.length && captured.core.startsWith(body);
 	if (carriesTruncatedBody) return withSuffix(`${statusPrefix}${captured.core}`, captured);
 	if (message.includes(captured.core)) return withSuffix(message, captured);
-	return `${message}\n${captured.text}`;
+	return message ? `${message}\n${captured.text}` : captured.text;
 }
 
 function withSuffix(message: string, captured: CapturedHttpErrorText): string {
