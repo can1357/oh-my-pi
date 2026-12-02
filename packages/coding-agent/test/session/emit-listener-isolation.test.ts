@@ -1,144 +1,75 @@
-// Tests #emit listener isolation in agent.ts (Agent) and agent-session.ts (AgentSession):
-// a throwing or rejecting listener must not prevent later listeners from receiving the event,
-// and an async listener's rejection must not become an unhandled rejection.
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { Agent, type AgentEvent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+// #emit listener isolation in Agent and AgentSession: a throwing or rejecting listener must not
+// keep later listeners from the event, and an async rejection must not become unhandled.
+import { afterEach, describe, expect, it } from "bun:test";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { sonnet } from "../helpers/agent-session-8";
 
-function makeEvent(): AgentEvent {
-	return { type: "tool_execution_start", toolCallId: "probe-1", toolName: "probe", args: {} };
+interface Emitter {
+	subscribe(listener: () => unknown): unknown;
+	emit(): void;
+	dispose(): Promise<void>;
 }
 
-describe("#emit listener isolation", () => {
-	describe("Agent.#emit (packages/agent/src/agent.ts)", () => {
-		it("continues to deliver to later listeners when an earlier listener throws synchronously", () => {
-			const agent = new Agent();
+const emitters: Record<string, () => Emitter> = {
+	Agent: () => {
+		const agent = new Agent();
+		return {
+			subscribe: listener => agent.subscribe(listener),
+			emit: () =>
+				agent.emitExternalEvent({ type: "tool_execution_start", toolCallId: "p", toolName: "probe", args: {} }),
+			dispose: async () => {},
+		};
+	},
+	AgentSession: () => {
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet(), systemPrompt: ["t"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(createInMemoryAuthStorage()),
+		});
+		return {
+			subscribe: listener => session.subscribe(listener),
+			emit: () => session.emitNotice("info", "probe", "test"),
+			dispose: () => session.dispose(),
+		};
+	},
+};
+
+let emitter: Emitter | undefined;
+afterEach(async () => {
+	await emitter?.dispose();
+	emitter = undefined;
+});
+
+describe.each(Object.keys(emitters))("%s.#emit", name => {
+	it.each([
+		["throws synchronously", false],
+		["rejects asynchronously", true],
+	])("delivers to later listeners when an earlier one %s", async (_label, isAsync) => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			emitter = emitters[name]();
 			const calls: string[] = [];
-			agent.subscribe(() => {
+			const boom = () => {
 				calls.push("A");
 				throw new Error("listener A boom");
-			});
-			agent.subscribe(() => {
-				calls.push("B");
-			});
-
-			agent.emitExternalEvent(makeEvent());
-
+			};
+			emitter.subscribe(isAsync ? async () => boom() : boom);
+			emitter.subscribe(() => calls.push("B"));
+			emitter.emit();
+			// unhandledRejection fires on a later macrotask; no signal exists to await.
+			await Bun.sleep(10);
 			expect(calls).toEqual(["A", "B"]);
-		});
-
-		it("does not surface an unhandled rejection when an async listener rejects", async () => {
-			const agent = new Agent();
-			const unhandled: unknown[] = [];
-			const onUnhandled = (reason: unknown) => unhandled.push(reason);
-			process.on("unhandledRejection", onUnhandled);
-			const calls: string[] = [];
-			try {
-				agent.subscribe(async () => {
-					calls.push("A");
-					throw new Error("async A boom");
-				});
-				agent.subscribe(() => {
-					calls.push("B");
-				});
-
-				agent.emitExternalEvent(makeEvent());
-				await Bun.sleep(10);
-
-				expect(calls).toEqual(["A", "B"]);
-				expect(unhandled).toEqual([]);
-			} finally {
-				process.off("unhandledRejection", onUnhandled);
-			}
-		});
-	});
-
-	describe("AgentSession.#emit (packages/coding-agent/src/session/agent-session.ts)", () => {
-		let session: AgentSession;
-		let tempDir: string;
-		let authStorage: AuthStorage | undefined;
-
-		beforeEach(async () => {
-			tempDir = path.join(os.tmpdir(), `pi-emit-iso-${Snowflake.next()}`);
-			fs.mkdirSync(tempDir, { recursive: true });
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Test model not found");
-			authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-			authStorage.keys.setRuntime("anthropic", "test-key");
-			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-			const mock = createMockModel({ responses: [{ content: ["ok"] }] });
-			const agent = new Agent({
-				initialState: { model, systemPrompt: ["t"], tools: [], messages: [] },
-				streamFn: mock.stream,
-			});
-			session = new AgentSession({
-				agent,
-				sessionManager: SessionManager.inMemory(),
-				settings: Settings.isolated(),
-				modelRegistry,
-			});
-		});
-
-		afterEach(async () => {
-			await session.dispose();
-			authStorage?.close();
-			authStorage = undefined;
-			if (fs.existsSync(tempDir)) {
-				try {
-					removeSyncWithRetries(tempDir);
-				} catch {
-					// Windows may hold sqlite handles briefly after close; best-effort cleanup.
-				}
-			}
-		});
-
-		it("continues to deliver to later listeners when an earlier listener throws synchronously", () => {
-			const calls: string[] = [];
-			session.subscribe(() => {
-				calls.push("A");
-				throw new Error("session listener A boom");
-			});
-			session.subscribe(() => {
-				calls.push("B");
-			});
-
-			session.emitNotice("info", "probe", "test");
-
-			expect(calls).toEqual(["A", "B"]);
-		});
-
-		it("does not surface an unhandled rejection when an async listener rejects", async () => {
-			const unhandled: unknown[] = [];
-			const onUnhandled = (reason: unknown) => unhandled.push(reason);
-			process.on("unhandledRejection", onUnhandled);
-			const calls: string[] = [];
-			try {
-				session.subscribe(async () => {
-					calls.push("A");
-					throw new Error("async session A boom");
-				});
-				session.subscribe(() => {
-					calls.push("B");
-				});
-
-				session.emitNotice("info", "probe", "test");
-				await Bun.sleep(10);
-
-				expect(calls).toEqual(["A", "B"]);
-				expect(unhandled).toEqual([]);
-			} finally {
-				process.off("unhandledRejection", onUnhandled);
-			}
-		});
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
 	});
 });

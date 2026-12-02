@@ -10,12 +10,12 @@
 import { describe, expect, it } from "bun:test";
 import { buildGrpcRequest } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AgentClientMessageSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { modelFixture, userContext } from "./helpers/uai9";
 
-const model: Model<"cursor-agent"> = buildModel({
+const model: Model<"cursor-agent"> = modelFixture({
 	id: "gpt-5.6-terra",
 	name: "GPT-5.6 Terra",
 	api: "cursor-agent",
@@ -35,15 +35,10 @@ const model: Model<"cursor-agent"> = buildModel({
 			[Effort.Max]: "gpt-5.6-terra-max",
 		},
 	},
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
 	maxTokens: 32_000,
 });
 
-const context: Context = {
-	messages: [{ role: "user", content: "Say hello", timestamp: 0 }],
-};
+const context: Context = userContext("Say hello");
 
 function decodeRunRequest(requestBytes: Uint8Array): { case: string; value: Record<string, any> } {
 	const decoded = fromBinary(AgentClientMessageSchema, requestBytes);

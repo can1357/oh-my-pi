@@ -13,7 +13,9 @@ const CASES: Record<string, string> = {
 	code: "function count<T>(items: readonly T[]): number { return items.length; }\n".repeat(2_000),
 	cjk: "东京は日本の首都であり、世界で最も人口の多い都市圏の一つです。深度求索发布了新一代基座模型。".repeat(500),
 };
-const ENCODINGS = [
+
+console.log("omp-natives countTokens (JS string → UTF-16 → native)");
+for (const encoding of [
 	Encoding.O200kBase,
 	Encoding.Cl100kBase,
 	Encoding.ClaudeV3,
@@ -24,11 +26,14 @@ const ENCODINGS = [
 	Encoding.DeepSeekV3,
 	Encoding.KimiK2,
 	Encoding.Glm5,
+	Encoding.Qwen2,
+	Encoding.MiniMax,
+	Encoding.Llama4,
+	Encoding.Gemma3,
+	Encoding.Gemma4,
+	Encoding.Gemini4,
 	Encoding.Jev,
-];
-
-console.log("omp-natives countTokens (JS string → UTF-16 → native)");
-for (const encoding of ENCODINGS) {
+]) {
 	for (const name in CASES) {
 		const text = CASES[name];
 		const tokens = countTokens(text, encoding);

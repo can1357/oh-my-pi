@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { runCommitCommand } from "@oh-my-pi/pi-coding-agent/commit";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { getProjectAgentDir, setAgentDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
@@ -17,6 +18,15 @@ let settingsState: SettingsTestState | undefined;
 
 beforeEach(async () => {
 	settingsState = beginSettingsTest();
+	// Extension registration uses local metadata; don't contact unrelated built-in catalogs.
+	const refresh = ModelRegistry.prototype.refresh;
+	vi.spyOn(ModelRegistry.prototype, "refresh").mockImplementation(function (this: ModelRegistry, _strategy, options) {
+		return refresh.call(this, "offline", options);
+	});
+	const refreshProviders = ModelRegistry.prototype.refreshRuntimeProviders;
+	vi.spyOn(ModelRegistry.prototype, "refreshRuntimeProviders").mockImplementation(function (this: ModelRegistry) {
+		return refreshProviders.call(this, "offline");
+	});
 	tmp = await TempDir.create("@commit-extension-provider-");
 	agentTmp = await TempDir.create("@commit-extension-provider-agent-");
 	setProjectDir(tmp.path());
@@ -71,25 +81,15 @@ afterEach(async () => {
 });
 
 describe.serial("commit extension provider resolution", () => {
-	test("agentic pipeline resolves an explicit extension-provided model", async () => {
-		await expect(
-			runCommitCommand({
-				push: false,
-				dryRun: true,
-				noChangelog: true,
-				model: SELECTOR,
-			}),
-		).resolves.toEqual({ usedFallback: false });
-	});
+	const options = { push: false, dryRun: true, noChangelog: true };
 
-	test("legacy pipeline resolves the project commit role from an extension provider", async () => {
-		await expect(
-			runCommitCommand({
-				push: false,
-				dryRun: true,
-				noChangelog: true,
-				legacy: true,
-			}),
-		).resolves.toEqual({ usedFallback: false });
+	test("agentic commit resolves the explicit extension model before checking for staged changes", async () => {
+		const writes = vi.spyOn(process.stdout, "write");
+		await expect(runCommitCommand({ ...options, model: SELECTOR })).resolves.toEqual({ usedFallback: false });
+		expect(writes.mock.calls.map(([chunk]) => String(chunk)).join("")).toContain("DeepSeek V4 Flash");
+	}, 15_000);
+
+	test("legacy commit exits without inference when nothing is staged", async () => {
+		await expect(runCommitCommand({ ...options, legacy: true })).resolves.toEqual({ usedFallback: false });
 	});
 });

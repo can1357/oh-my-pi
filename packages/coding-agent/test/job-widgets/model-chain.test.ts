@@ -29,20 +29,19 @@ function chainModel(id: string): Model<Api> {
 const primary = chainModel("widget-primary");
 const backup = chainModel("widget-backup");
 
-function failed(): AssistantMessage {
-	const message = createAssistantMessage("");
-	message.content = [];
-	message.stopReason = "error";
-	message.errorMessage = "primary route down";
-	message.usage.cost.total = 0.25;
+function completion(text: string, error?: string): AssistantMessage {
+	const message = createAssistantMessage(text);
+	message.usage.cost.total = error ? 0.25 : 0.5;
+	if (error) {
+		message.content = [];
+		message.stopReason = "error";
+		message.errorMessage = error;
+	}
 	return message;
 }
 
-function answered(text: string): AssistantMessage {
-	const message = createAssistantMessage(text);
-	message.usage.cost.total = 0.5;
-	return message;
-}
+const request = { jobId: "job-1", brief: { kind: "bash" as const, command: "make" }, sources: [] };
+const signal = new AbortController().signal;
 
 /** `widget` assigned to `primary` with `backup` as its configured fallback; `primary` always errors. */
 function setup(backupReply: AssistantMessage) {
@@ -63,7 +62,7 @@ function setup(backupReply: AssistantMessage) {
 	const sent: string[] = [];
 	vi.spyOn(ai, "completeSimple").mockImplementation(async model => {
 		sent.push(model.id);
-		return model.id === primary.id ? failed() : backupReply;
+		return model.id === primary.id ? completion("", "primary route down") : backupReply;
 	});
 	const costGate = new CostGate(settings, 0, () => {});
 	const options = { settings, modelRegistry, sessionId: () => "sess", costGate: () => costGate };
@@ -74,16 +73,15 @@ describe("job widget model chain", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("writes the spec with the role's fallback when the primary errors, charging both attempts", async () => {
-		const { options, sent, costGate } = setup(answered('{"rules":[]}'));
+		const { options, sent, costGate } = setup(completion('{"rules":[]}'));
 		const reported: Array<{ cost: number; stopReason: string; prompt: string }> = [];
 		const author = createModelJobWidgetAuthor({
 			...options,
 			onUsage: (message, prompt) =>
 				reported.push({ cost: message.usage.cost.total, stopReason: message.stopReason, prompt }),
 		});
-		const request = { jobId: "job-1", brief: { kind: "bash" as const, command: "make" }, sources: [] };
 
-		expect(await author(request, new AbortController().signal)).toEqual({ rules: [] });
+		expect(await author(request, signal)).toEqual({ rules: [] });
 		expect(sent).toEqual([primary.id, backup.id]);
 		expect(costGate.spent).toBe(0.75);
 		// Each attempt is reported once, with the same user turn it was sent.
@@ -96,33 +94,25 @@ describe("job widget model chain", () => {
 	});
 
 	it("fails with the last error once every candidate has failed", async () => {
-		const backupFailure = failed();
-		backupFailure.errorMessage = "backup route down";
-		const { options, sent } = setup(backupFailure);
+		const { options, sent } = setup(completion("", "backup route down"));
 		const caption = createModelJobCaptionWriter(options);
-
-		const error = await rejectionOf(
-			caption({ kind: "bash", command: "make && make test" }, new AbortController().signal),
-		);
-		expect(error).toBeInstanceOf(Error);
-		expect((error as Error).message).toBe("backup route down");
+		expect(await rejectionOf(caption(request.brief, signal))).toMatchObject({ message: "backup route down" });
 		expect(sent).toEqual([primary.id, backup.id]);
 	});
 
 	it("offline mode writes nothing unless the chain is on the session model's provider", async () => {
-		const { options, sent } = setup(answered('{"rules":[]}'));
+		const { options, sent } = setup(completion('{"rules":[]}'));
 		cfgOffline.set(options.settings, true);
 		let sessionProvider: string | undefined = "anthropic";
 		const author = createModelJobWidgetAuthor({ ...options, getSessionProvider: () => sessionProvider });
-		const request = { jobId: "job-1", brief: { kind: "bash" as const, command: "make" }, sources: [] };
 
-		expect(await author(request, new AbortController().signal)).toBeUndefined();
+		expect(await author(request, signal)).toBeUndefined();
 		sessionProvider = undefined;
-		expect(await author(request, new AbortController().signal)).toBeUndefined();
+		expect(await author(request, signal)).toBeUndefined();
 		expect(sent).toEqual([]);
 
 		sessionProvider = "llama.cpp";
-		expect(await author(request, new AbortController().signal)).toEqual({ rules: [] });
+		expect(await author(request, signal)).toEqual({ rules: [] });
 		expect(sent).toEqual([primary.id, backup.id]);
 	});
 });

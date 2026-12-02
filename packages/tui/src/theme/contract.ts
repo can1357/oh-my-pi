@@ -60,6 +60,8 @@ export interface Theme {
 	readonly dark: boolean;
 	/** Color depth the theme's escapes target. */
 	readonly depth: ColorDepth;
+	/** Whether `em` emits SGR 3 (`CSI 3 m`); false where `screen*` terminfo maps SGR 3 to standout. */
+	readonly italics?: boolean;
 	/**
 	 * Style `text` with space-separated TSP span tokens: theme colors
 	 * (`accent`, `muted`, `dim`, `toolTitle`, …; `dim` is the theme color),

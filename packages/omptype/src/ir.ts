@@ -87,6 +87,9 @@ export interface TupleItemIR {
 	defValidated?: boolean;
 }
 
+/** IR of an object schema. */
+export type ObjectIR = Extract<IR, { k: "object" }>;
+
 /** Fixed, optional, variadic, and postfix tuple sequence. */
 export interface TupleIR {
 	k: "tuple";
@@ -539,13 +542,7 @@ class StrParser {
 				this.#pos++;
 				const element = this.parsePrimary();
 				if (!this.#eatOp(">")) throw new OmpTypeError(`expected '>' in "${this.#src}"`);
-				const array: IR = { k: "array", el: element, desc: "an object" };
-				return {
-					k: "morph",
-					input: { k: "union", members: [element, array] },
-					fn: value => (Array.isArray(value) ? value : [value]),
-					out: array,
-				};
+				return liftFromIR(element);
 			}
 			if (t.v === "Record" && this.#peek()?.t === "op" && this.#peek()?.v === "<") {
 				const arguments_ = this.#parseGenericArguments();
@@ -652,12 +649,17 @@ function resolveStructuralIR(ir: IR): IR {
 	return ir;
 }
 
-function mergeObjectIR(left: IR, right: IR): IR {
+function mergeObjectIR(left: IR, right: IR): ObjectIR {
 	left = resolveStructuralIR(left);
 	right = resolveStructuralIR(right);
 	if (left.k !== "object" || right.k !== "object") {
 		throw new OmpTypeError("Merge requires object arguments");
 	}
+	return mergeObjects(left, right);
+}
+
+/** Merge two object IRs: `right`'s props, index signatures and extras win, as in TypeScript's `Merge`. */
+export function mergeObjects(left: ObjectIR, right: ObjectIR): ObjectIR {
 	const props = [...left.props];
 	for (const prop of right.props) {
 		const index = props.findIndex(candidate => candidate.key === prop.key);
@@ -677,18 +679,22 @@ function mergeObjectIR(left: IR, right: IR): IR {
 	};
 }
 
+/** `Array.liftFrom<T>`: accepts `T` or `T[]`, always yields an array. */
+function liftFromIR(element: IR): IR {
+	const array: IR = { k: "array", el: element, desc: "an object" };
+	return {
+		k: "morph",
+		input: { k: "union", members: [element, array] },
+		fn: value => (Array.isArray(value) ? value : [value]),
+		out: array,
+	};
+}
+
 function parseGeneric(src: string, resolve?: AliasResolver): IR | undefined {
 	const generic = genericArguments(src);
 	if (generic === undefined) return undefined;
 	if (generic.name === "Array.liftFrom" && generic.args.length === 1) {
-		const element = parseDef(generic.args[0], resolve);
-		const array: IR = { k: "array", el: element, desc: "an object" };
-		return {
-			k: "morph",
-			input: { k: "union", members: [element, array] },
-			fn: value => (Array.isArray(value) ? value : [value]),
-			out: array,
-		};
+		return liftFromIR(parseDef(generic.args[0], resolve));
 	}
 	if (generic.name === "Record" && generic.args.length === 2) {
 		return { k: "object", props: [], index: parseDef(generic.args[1], resolve), extras: "keep" };
@@ -1235,7 +1241,7 @@ function spreadObjectOf(ir: IR): Extract<IR, { k: "object" }> | undefined {
 	for (const member of ir.members) {
 		const object = spreadObjectOf(member);
 		if (object === undefined) return undefined;
-		result = mergeObjectIR(result, object) as Extract<IR, { k: "object" }>;
+		result = mergeObjectIR(result, object);
 	}
 	return result;
 }
@@ -1286,6 +1292,54 @@ function addObjectProp(props: PropIR[], spreadKeys: Set<PropertyKey> | undefined
 	}
 	if (!spreadKeys.delete(prop.key)) throw new OmpTypeError(`duplicate object key ${String(prop.key)}`);
 	props[previous] = prop;
+}
+
+/**
+ * One object property from its definition value: a string def (`"T?"`, `"T = d"`), a `[T, "?"]` /
+ * `[T, "=", d]` tuple, an embedded schema, a nested object definition, or any other def. `opt` is
+ * the key's own optional marker.
+ */
+function parseProp(key: PropertyKey, opt: boolean, val: unknown, resolve: AliasResolver | undefined): PropIR {
+	if (typeof val === "string") {
+		const parsed = parseStringDef(val, resolve);
+		const prop: PropIR = { key, opt: opt || parsed.optional, val: parsed.ir };
+		if (parsed.hasDefault) {
+			prop.def = parsed.def;
+			prop.hasDefault = true;
+		}
+		return prop;
+	}
+	if (Array.isArray(val) && val.length === 2 && val[1] === "?") {
+		return { key, opt: true, val: parseDef(val[0], resolve) };
+	}
+	if (Array.isArray(val) && val.length === 3 && val[1] === "=") {
+		return {
+			key,
+			opt,
+			val: parseDef(val[0], resolve),
+			def: val[2],
+			defFactory: typeof val[2] === "function",
+			hasDefault: true,
+		};
+	}
+	if (isEmbedded(val)) {
+		return val.hasDefault
+			? {
+					key,
+					opt,
+					val: embed(val),
+					def: val.hasDefaultOutput ? val.defaultOutput : val.defaultValue,
+					defFactory: typeof val.defaultValue === "function",
+					hasDefault: true,
+					defValidated: val.hasDefaultOutput,
+				}
+			: { key, opt, val: embed(val) };
+	}
+	return {
+		key,
+		opt,
+		val: isObjectDefinition(val) ? parseObjectDefinition(val, resolve) : parseDef(val, resolve),
+	};
 }
 
 function parseObjectDefinition(def: Record<PropertyKey, unknown>, resolve?: AliasResolver): IR {
@@ -1387,44 +1441,7 @@ function parseObjectDefinition(def: Record<PropertyKey, unknown>, resolve?: Alia
 				: escapedMeta
 					? originalKey.slice(1)
 					: originalKey;
-		let prop: PropIR;
-		if (typeof val === "string") {
-			const parsed = parseStringDef(val, resolve);
-			prop = { key, opt: opt || parsed.optional, val: parsed.ir };
-			if (parsed.hasDefault) {
-				prop.def = parsed.def;
-				prop.hasDefault = true;
-			}
-		} else if (Array.isArray(val) && val.length === 2 && val[1] === "?") {
-			prop = { key, opt: true, val: parseDef(val[0], resolve) };
-		} else if (Array.isArray(val) && val.length === 3 && val[1] === "=") {
-			prop = {
-				key,
-				opt,
-				val: parseDef(val[0], resolve),
-				def: val[2],
-				defFactory: typeof val[2] === "function",
-				hasDefault: true,
-			};
-		} else if (isEmbedded(val)) {
-			prop = val.hasDefault
-				? {
-						key,
-						opt,
-						val: embed(val),
-						def: val.hasDefaultOutput ? val.defaultOutput : val.defaultValue,
-						defFactory: typeof val.defaultValue === "function",
-						hasDefault: true,
-						defValidated: val.hasDefaultOutput,
-					}
-				: { key, opt, val: embed(val) };
-		} else {
-			prop = {
-				key,
-				opt,
-				val: isObjectDefinition(val) ? parseObjectDefinition(val, resolve) : parseDef(val, resolve),
-			};
-		}
+		const prop = parseProp(key, opt, val, resolve);
 		if (key !== originalKey) {
 			if (!spreadKeys?.has(key)) {
 				const end = opt ? optionalRunStart : props.length;
@@ -1448,44 +1465,7 @@ function parseObjectDefinition(def: Record<PropertyKey, unknown>, resolve?: Alia
 	for (const key of Object.getOwnPropertySymbols(def)) {
 		if (!Object.prototype.propertyIsEnumerable.call(def, key)) continue;
 		const val = def[key];
-		let prop: PropIR;
-		if (typeof val === "string") {
-			const parsed = parseStringDef(val, resolve);
-			prop = { key, opt: parsed.optional, val: parsed.ir };
-			if (parsed.hasDefault) {
-				prop.def = parsed.def;
-				prop.hasDefault = true;
-			}
-		} else if (Array.isArray(val) && val.length === 2 && val[1] === "?") {
-			prop = { key, opt: true, val: parseDef(val[0], resolve) };
-		} else if (Array.isArray(val) && val.length === 3 && val[1] === "=") {
-			prop = {
-				key,
-				opt: false,
-				val: parseDef(val[0], resolve),
-				def: val[2],
-				defFactory: typeof val[2] === "function",
-				hasDefault: true,
-			};
-		} else if (isEmbedded(val)) {
-			prop = val.hasDefault
-				? {
-						key,
-						opt: false,
-						val: embed(val),
-						def: val.hasDefaultOutput ? val.defaultOutput : val.defaultValue,
-						defFactory: typeof val.defaultValue === "function",
-						hasDefault: true,
-						defValidated: val.hasDefaultOutput,
-					}
-				: { key, opt: false, val: embed(val) };
-		} else {
-			prop = {
-				key,
-				opt: false,
-				val: isObjectDefinition(val) ? parseObjectDefinition(val, resolve) : parseDef(val, resolve),
-			};
-		}
+		const prop = parseProp(key, false, val, resolve);
 		if (simple && (prop.hasDefault || !isSimpleIR(prop.val))) simple = false;
 		addObjectProp(props, spreadKeys, prop);
 	}
@@ -1561,8 +1541,7 @@ function isSimpleUnion(members: IR[]): boolean {
 		const a = primitiveUnit(members[0]);
 		const b = primitiveUnit(members[1]);
 		if (a !== nonUnit && b !== nonUnit) return a !== b && !(typeof a === "boolean" && typeof b === "boolean");
-		const other =
-			a === null || a === undefined ? members[1] : b === null || b === undefined ? members[0] : undefined;
+		const other = a === null || a === undefined ? members[1] : b === null || b === undefined ? members[0] : undefined;
 		return (
 			other?.k === "string" ||
 			other?.k === "number" ||

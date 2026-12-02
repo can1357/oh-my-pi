@@ -15,6 +15,7 @@ import * as path from "node:path";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost, Usage } from "@oh-my-pi/pi-catalog/types";
 import { isEnoent, isRecord, pathExists } from "@oh-my-pi/pi-utils";
+import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 
 export const RATCHET_ROOT = path.join(".omp", "ratchet");
 export const RATCHET_STAGES = ["inputs", "grader", "plan"] as const;
@@ -281,18 +282,6 @@ export function applyPlan(state: RatchetState, options: PlanOptions): void {
 	}
 	if (options.command !== undefined) state.command = options.command;
 	if (options.prices) state.prices = { ...state.prices, ...options.prices };
-}
-
-/** Seeded PRNG (mulberry32) so a recorded seed reproduces the split. */
-function seededRandom(seed: number): () => number {
-	let value = seed >>> 0;
-	return () => {
-		value = (value + 0x6d2b79f5) >>> 0;
-		let t = value;
-		t = Math.imul(t ^ (t >>> 15), t | 1);
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
 }
 
 /** Random train/test split stratified by primary tag; frozen once a baseline exists. */

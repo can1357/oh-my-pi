@@ -16,15 +16,39 @@ import { Settings } from "../../src/config/settings";
 
 const authStores: AuthStorage[] = [];
 
-async function createAuthStorage(): Promise<AuthStorage> {
+/** In-memory auth storage holding API keys for `providers`; closed after each test. */
+async function createAuthStorage(...providers: string[]): Promise<AuthStorage> {
 	const storage = await AuthStorage.create(":memory:");
 	authStores.push(storage);
+	for (const provider of providers)
+		await storage.credentials.set(provider, { type: "api_key", key: `sk-test-${provider}` });
 	return storage;
 }
 
 afterEach(() => {
 	for (const storage of authStores.splice(0)) storage.close();
 });
+
+/** A models.yml routing each provider to the local gateway port, `pi-native` ones through the gateway transport. */
+async function writeModelsYml(dir: TempDir, providers: Record<string, boolean>): Promise<string> {
+	const lines = ["providers:"];
+	for (const provider in providers) {
+		lines.push(`  ${provider}:`, "    baseUrl: http://127.0.0.1:18899", "    apiKey: gateway-token");
+		if (providers[provider]) lines.push("    transport: pi-native");
+	}
+	const file = dir.join("models.yml");
+	await Bun.write(file, `${lines.join("\n")}\n`);
+	return file;
+}
+
+/** Gateway catalog index over a registry that ignores local config, scoped to credentialed, enabled providers. */
+async function gatewayIndex(providers: string[], settingsOverrides: Record<string, unknown> = {}) {
+	const storage = await createAuthStorage(...providers);
+	const settings = Settings.isolated(settingsOverrides);
+	const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
+	const routable = gatewayRoutableProviders(storage, settings);
+	return { routable, index: indexModelsByRequestId(gatewayRoutableModels(registry), routable) };
+}
 
 describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	test("resolves a discovery-only model absent from the bundled catalog", async () => {
@@ -61,34 +85,17 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 
 	test("gateway registry ignores local models.yml credential and routing overrides", async () => {
 		using tempDir = TempDir.createSync("@omp-auth-gateway-catalog-");
-		const modelsPath = tempDir.join("models.yml");
-		// anthropic: a plain credential/baseUrl override (no transport) — the
-		// reviewer's leak. openai: a pi-native gateway route — the self-routing loop.
-		await Bun.write(
-			modelsPath,
-			[
-				"providers:",
-				"  anthropic:",
-				"    baseUrl: http://127.0.0.1:18899",
-				"    apiKey: gateway-token",
-				"  openai:",
-				"    baseUrl: http://127.0.0.1:18899",
-				"    apiKey: gateway-token",
-				"    transport: pi-native",
-				"",
-			].join("\n"),
-		);
+		// anthropic: a plain credential/baseUrl override (a key leak); openai: a pi-native self-routing loop.
+		const modelsPath = await writeModelsYml(tempDir, { anthropic: false, openai: true });
 
-		// A normal client registry applies the local overrides and installs the
-		// config API keys into AuthStorage.
+		// A normal client registry applies the overrides and installs config API keys into AuthStorage.
 		const clientAuthStorage = await createAuthStorage();
 		const clientRegistry = new ModelRegistry(clientAuthStorage, modelsPath);
 		expect(clientRegistry.find("anthropic", "claude-sonnet-4-5")?.baseUrl).toBe("http://127.0.0.1:18899");
 		expect(clientRegistry.getAll().find(model => model.provider === "openai")?.transport).toBe("pi-native");
 		expect(await clientAuthStorage.keys.get("anthropic")).toBe("gateway-token");
 
-		// The gateway registry ignores models.yml entirely: bundled routing wins,
-		// no config key reaches AuthStorage, and no pi-native self-route survives.
+		// The gateway registry ignores models.yml: bundled routing wins, no config key or self-route survives.
 		const gatewayAuthStorage = await createAuthStorage();
 		const gatewayRegistry = new ModelRegistry(gatewayAuthStorage, modelsPath, {
 			ignoreLocalModelConfig: true,
@@ -107,18 +114,7 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 
 	test("a pi-native provider override lists models only through the gateway", async () => {
 		using tempDir = TempDir.createSync("@omp-pi-native-discovery-");
-		const modelsPath = tempDir.join("models.yml");
-		await Bun.write(
-			modelsPath,
-			[
-				"providers:",
-				"  google:",
-				"    baseUrl: http://127.0.0.1:18899",
-				"    apiKey: gateway-token",
-				"    transport: pi-native",
-				"",
-			].join("\n"),
-		);
+		const modelsPath = await writeModelsYml(tempDir, { google: true });
 		const requests: string[] = [];
 		const registry = new ModelRegistry(await createAuthStorage(), modelsPath, {
 			fetch: async input => {
@@ -129,9 +125,8 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 
 		await registry.refreshProvider("google", "online");
 
-		// The roster comes from the gateway's own catalog route; a provider-shaped
-		// models listing would carry the gateway token to an endpoint that is
-		// not the gateway's. A gateway without the route keeps the bundled roster.
+		// The roster comes from the gateway's catalog route (a provider-shaped listing would leak the token
+		// elsewhere); a gateway without the route keeps the bundled roster.
 		expect(requests).toEqual(["http://127.0.0.1:18899/v1/pi/models"]);
 		expect(registry.find("google", "gemini-2.5-flash")?.transport).toBe("pi-native");
 	});
@@ -151,14 +146,9 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 	});
 
 	test("drops providers disabled in settings from the served catalog", async () => {
-		const storage = await createAuthStorage();
-		await storage.credentials.set("anthropic", { type: "api_key", key: "sk-test-anthropic" });
-		await storage.credentials.set("openrouter", { type: "api_key", key: "sk-test-openrouter" });
-		const settings = Settings.isolated({ disabledProviders: ["openrouter"] });
-		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
-
-		const routable = gatewayRoutableProviders(storage, settings);
-		const index = indexModelsByRequestId(gatewayRoutableModels(registry), routable);
+		const { routable, index } = await gatewayIndex(["anthropic", "openrouter"], {
+			disabledProviders: ["openrouter"],
+		});
 
 		expect([...routable].sort()).toEqual(["anthropic"]);
 		expect(index.models.some(model => model.provider === "openrouter")).toBe(false);
@@ -184,24 +174,17 @@ describe("indexModelsByRequestId (auth-gateway catalog)", () => {
 
 describe("resolveGatewayModel", () => {
 	test("routes an OpenRouter variant selector the catalog does not list to its base model", async () => {
-		const storage = await createAuthStorage();
-		await storage.credentials.set("openrouter", { type: "api_key", key: "sk-test-openrouter" });
-		await storage.credentials.set("anthropic", { type: "api_key", key: "sk-test-anthropic" });
-		const settings = Settings.isolated({});
-		const registry = new ModelRegistry(storage, undefined, { ignoreLocalModelConfig: true, settings });
-		const index = indexModelsByRequestId(
-			gatewayRoutableModels(registry),
-			gatewayRoutableProviders(storage, settings),
-		);
+		const { index } = await gatewayIndex(["openrouter", "anthropic"]);
 		const base = index.models.find(model => model.provider === "openrouter" && !model.id.includes(":"));
 		const anthropic = index.models.find(model => model.provider === "anthropic");
 		if (!base || !anthropic) throw new Error("expected bundled openrouter and anthropic models");
 
 		// Previously "Unknown model: openrouter/<id>:floor" — the suffix must survive to the wire id.
-		const floor = resolveGatewayModel(`openrouter/${base.id}:floor`, index);
-		expect(floor?.provider).toBe("openrouter");
-		expect(floor?.id).toBe(`${base.id}:floor`);
-		expect(floor?.api).toBe(base.api);
+		expect(resolveGatewayModel(`openrouter/${base.id}:floor`, index)).toMatchObject({
+			provider: "openrouter",
+			id: `${base.id}:floor`,
+			api: base.api,
+		});
 		// Route suffixes are an OpenRouter concept; other providers stay exact-match.
 		expect(resolveGatewayModel(`anthropic/${anthropic.id}:floor`, index)).toBeUndefined();
 		expect(resolveGatewayModel("openrouter/no-such-vendor/no-such-model:floor", index)).toBeUndefined();
@@ -283,37 +266,24 @@ describe("createSerializedRebuilder", () => {
 		for (let i = 0; i < 8; i++) await Promise.resolve();
 	}
 
-	test("runs a forced pass when a forced rebuild is requested mid-flight", async () => {
+	test.each([
+		// A credential-triggered forced rebuild mid-flight must run a follow-up pass so the change is not missed.
+		[true, [false, true]],
+		// A non-forced one coalesces onto the in-flight pass with no redundant follow-up.
+		[false, [false]],
+	])("a rebuild(force=%p) requested mid-flight yields passes %j", async (force, expected) => {
 		const { calls, gates, run } = makeRun();
 		const rebuild = createSerializedRebuilder(run);
 
 		const first = rebuild(false);
+		rebuild(force);
 		expect(calls).toEqual([false]);
-
-		// A credential-triggered forced rebuild arrives while the cached pass runs.
-		rebuild(true);
-		expect(calls).toEqual([false]); // coalesced, not started yet
 
 		gates[0].resolve();
 		await flush();
-		// The forced follow-up pass must run so the account change is not missed.
-		expect(calls).toEqual([false, true]);
-
-		gates[1].resolve();
+		expect(calls).toEqual(expected);
+		gates[1]?.resolve();
 		await first;
-		expect(calls).toEqual([false, true]);
-	});
-
-	test("coalesces a non-forced rebuild without an extra pass", async () => {
-		const { calls, gates, run } = makeRun();
-		const rebuild = createSerializedRebuilder(run);
-
-		const first = rebuild(false);
-		rebuild(false); // coalesces onto the in-flight pass
-		expect(calls).toEqual([false]);
-
-		gates[0].resolve();
-		await first;
-		expect(calls).toEqual([false]); // no redundant follow-up
+		expect(calls).toEqual(expected);
 	});
 });

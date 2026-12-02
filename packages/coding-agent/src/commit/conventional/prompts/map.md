@@ -50,15 +50,15 @@ Observations only. Reduce phase handles classification and synthesis.
 <!-- USER -->
 
 <files>
-{{#each files}}
-<file path="{{path}}">
-{{diff}}
+{% for file in files %}
+<file path="{{ file.path }}">
+{{ file.diff }}
 </file>
-{{/each}}
+{% endfor %}
 </files>
-{{#if context_header}}
+{% if context_header %}
 
 <related_files>
 {{ context_header }}
 </related_files>
-{{/if}}
+{% endif %}
