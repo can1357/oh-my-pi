@@ -2,39 +2,33 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/capability";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { refreshAgentDiscovery, TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { testAgent } from "../helpers/Ucodingagen10";
 
-import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
+const initial = discoveryResult("General-purpose task agent");
+const refreshed = discoveryResult("Refreshed task agent");
 
-const TEST_AGENTS = [
-	{
-		name: "task",
-		description: "General-purpose task agent",
-		systemPrompt: "You are a task agent.",
-		source: "bundled" as const,
-	},
-];
+function discoveryResult(description: string): discoveryModule.DiscoveryResult {
+	return { agents: [{ ...testAgent(), description }], projectAgentsDir: null };
+}
 
-const REFRESHED_AGENTS = [
-	{
-		name: "task",
-		description: "Refreshed task agent",
-		systemPrompt: "You are the refreshed task agent.",
-		source: "bundled" as const,
-	},
-];
+function discoverySequence() {
+	return vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValueOnce(initial).mockResolvedValueOnce(refreshed);
+}
 
 function createSession(cwd: string, extensions: readonly string[] = []): ToolSession {
+	const settings = Settings.isolated({ extensions: [...extensions] });
 	return {
 		cwd,
 		hasUI: false,
-		settings: Settings.isolated({ extensions: [...extensions] }),
+		settings,
 		effectiveExtensionRoots: () => ({
 			explicit: [],
 			mode: "merge",
-			configured: [...extensions],
+			configured: cfgExtensions.get(settings) ?? [],
 			configuredLevel: "user",
 		}),
 		getSessionFile: () => null,
@@ -47,81 +41,40 @@ describe("TaskTool.create discovery memo", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("reuses one discovery scan across repeated creations with the same cwd", async () => {
-		const spy = vi
-			.spyOn(discoveryModule, "discoverAgents")
-			.mockResolvedValue({ agents: TEST_AGENTS, projectAgentsDir: null });
-
+	it.each([
+		["/tmp", [], 1, "General-purpose task agent"],
+		["/tmp/omp-memo-other", [], 2, "Refreshed task agent"],
+		["/tmp", ["/extensions/other"], 2, "Refreshed task agent"],
+	] as const)("keys discovery by cwd %s and extensions %j", async (cwd, extensions, scans, description) => {
+		const spy = discoverySequence();
 		const first = await TaskTool.create(createSession("/tmp"));
-		const second = await TaskTool.create(createSession("/tmp"));
-
-		expect(spy).toHaveBeenCalledTimes(1);
-		expect(first.description).toBe(second.description);
-	});
-
-	it("rescans for a different cwd", async () => {
-		const spy = vi
-			.spyOn(discoveryModule, "discoverAgents")
-			.mockResolvedValue({ agents: TEST_AGENTS, projectAgentsDir: null });
-
-		await TaskTool.create(createSession("/tmp"));
-		await TaskTool.create(createSession("/tmp/omp-memo-other"));
-
-		expect(spy).toHaveBeenCalledTimes(2);
-	});
-
-	it("isolates sessions sharing a cwd when effective extensions differ", async () => {
-		const spy = vi
-			.spyOn(discoveryModule, "discoverAgents")
-			.mockResolvedValueOnce({ agents: TEST_AGENTS, projectAgentsDir: null })
-			.mockResolvedValueOnce({ agents: REFRESHED_AGENTS, projectAgentsDir: null });
-
-		const first = await TaskTool.create(createSession("/tmp/omp-memo-shared", ["/extensions/first"]));
-		const second = await TaskTool.create(createSession("/tmp/omp-memo-shared", ["/extensions/second"]));
-
-		expect(spy).toHaveBeenCalledTimes(2);
+		const second = await TaskTool.create(createSession(cwd, extensions));
+		expect(spy).toHaveBeenCalledTimes(scans);
 		expect(first.description).toContain("General-purpose task agent");
-		expect(second.description).toContain("Refreshed task agent");
+		expect(second.description).toContain(description);
 	});
 
 	it("does not cache a rejected discovery", async () => {
 		const spy = vi
 			.spyOn(discoveryModule, "discoverAgents")
 			.mockRejectedValueOnce(new Error("boom"))
-			.mockResolvedValue({ agents: TEST_AGENTS, projectAgentsDir: null });
+			.mockResolvedValue(initial);
 
 		await expect(TaskTool.create(createSession("/tmp"))).rejects.toThrow("boom");
 		const tool = await TaskTool.create(createSession("/tmp"));
 
-		expect(tool.description).toContain("task");
+		expect(tool.description).toContain("General-purpose task agent");
 		expect(spy).toHaveBeenCalledTimes(2);
 	});
 
 	it("reflects a runtime settings override through the live provider (no stale snapshot)", async () => {
-		const spy = vi
-			.spyOn(discoveryModule, "discoverAgents")
-			.mockResolvedValueOnce({ agents: TEST_AGENTS, projectAgentsDir: null })
-			.mockResolvedValueOnce({ agents: REFRESHED_AGENTS, projectAgentsDir: null });
-		const settings = Settings.isolated({ extensions: [] });
-		const session = {
-			cwd: "/tmp/omp-memo-live",
-			hasUI: false,
-			settings,
-			// Provider reads settings live — a stored snapshot would freeze the key.
-			effectiveExtensionRoots: () => ({
-				explicit: [],
-				mode: "merge" as const,
-				configured: cfgExtensions.get(settings) ?? [],
-				configuredLevel: "user" as const,
-			}),
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-		} as unknown as ToolSession;
+		const spy = discoverySequence();
+		const session = createSession("/tmp/omp-memo-live");
 
 		const before = await TaskTool.create(session);
 		expect(before.description).toContain("General-purpose task agent");
 
-		cfgExtensions.override(settings, ["/extensions/live"]);
+		cfgExtensions.override(session.settings, ["/extensions/live"]);
 		const after = await TaskTool.create(session);
 		expect(after.description).toContain("Refreshed task agent");
 		expect(spy).toHaveBeenCalledTimes(2);
@@ -135,7 +88,7 @@ describe("TaskTool.create discovery memo", () => {
 			const spy = vi
 				.spyOn(discoveryModule, "discoverAgents")
 				.mockReturnValueOnce(earlier.promise)
-				.mockResolvedValueOnce({ agents: REFRESHED_AGENTS, projectAgentsDir: null });
+				.mockResolvedValueOnce(refreshed);
 
 			const startup = TaskTool.discoverAgents({
 				cwd: session.cwd,
@@ -143,7 +96,7 @@ describe("TaskTool.create discovery memo", () => {
 			});
 			cfgDisabledProviders.override(session.settings, ["omp-plugins"]);
 			const current = TaskTool.create(session);
-			earlier.resolve({ agents: TEST_AGENTS, projectAgentsDir: null });
+			earlier.resolve(initial);
 			const [, tool] = await Promise.all([startup, current]);
 
 			expect(spy).toHaveBeenCalledTimes(2);
@@ -155,10 +108,7 @@ describe("TaskTool.create discovery memo", () => {
 	});
 
 	it("publishes refreshed definitions to existing and future tools", async () => {
-		const spy = vi
-			.spyOn(discoveryModule, "discoverAgents")
-			.mockResolvedValueOnce({ agents: TEST_AGENTS, projectAgentsDir: null })
-			.mockResolvedValueOnce({ agents: REFRESHED_AGENTS, projectAgentsDir: null });
+		const spy = discoverySequence();
 		const session = createSession("/tmp/omp-memo-refresh");
 		const existing = await TaskTool.create(session);
 

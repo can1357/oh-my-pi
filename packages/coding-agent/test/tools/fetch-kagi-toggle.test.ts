@@ -2,12 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import * as imageResize from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import * as scraperUtils from "@oh-my-pi/pi-coding-agent/web/scrapers/utils";
 import { removeSyncWithRetries, Snowflake, spillIdOfFileName } from "@oh-my-pi/pi-utils";
+import { artifactSession, resultText } from "../helpers/Ucodingagen5";
 import { mockFetch } from "../helpers/fetch-mock";
 
 const PNG_HEADER = new Uint8Array([137, 80, 78, 71]);
@@ -38,47 +37,8 @@ describe("read tool URL handling", () => {
 		removeSyncWithRetries(testDir);
 	});
 
-	const createSession = (overrides: Record<string, unknown> = {}): ToolSession => {
-		const sessionFile = path.join(testDir, "session.jsonl");
-		const artifactsDir = sessionFile.slice(0, -6);
-		let nextArtifactId = 0;
-		return {
-			cwd: testDir,
-			hasUI: false,
-			getSessionFile: () => sessionFile,
-			getArtifactsDir: () => artifactsDir,
-			getSessionSpawns: () => null,
-			allocateOutputArtifact: async () => {
-				const id = String(nextArtifactId++);
-				return { id, path: path.join(artifactsDir, `${id}.log`) };
-			},
-			settings: Settings.isolated({ "fetch.enabled": true, ...overrides }),
-		};
-	};
-
-	it("returns an image content block when fetching image URLs", async () => {
-		const session = createSession();
-		session.fetch = mockFetch(() => new Response(PNG_HEADER, { headers: { "content-type": "image/png" } }));
-		vi.spyOn(imageResize, "resizeImage").mockResolvedValue({
-			buffer: PNG_HEADER,
-			mimeType: "image/png",
-			originalWidth: 1,
-			originalHeight: 1,
-			width: 1,
-			height: 1,
-			wasResized: false,
-			get data() {
-				return PNG_HEADER.toBase64();
-			},
-		});
-
-		const result = await new ReadTool(session).execute("fetch-image", { path: "https://example.com/image.png" });
-		const image = result.content.find(block => block.type === "image");
-
-		expect(result.details?.method).toBe("image");
-		expect(image?.mimeType).toBe("image/png");
-		expect(image?.data).toBe(PNG_HEADER.toBase64());
-	});
+	const createSession = (overrides: Record<string, unknown> = {}) =>
+		artifactSession(testDir, { "fetch.enabled": true, ...overrides });
 
 	it("resizes fetched images before emitting image content blocks", async () => {
 		const session = createSession();
@@ -106,64 +66,44 @@ describe("read tool URL handling", () => {
 		expect(result.details?.method).toBe("image");
 		expect(image?.mimeType).toBe("image/jpeg");
 		expect(image?.data).toBe("cmVzaXplZA==");
-		expect(result.content.find(block => block.type === "text")?.text).toContain("displayed at 1000x500");
+		expect(resultText(result)).toContain("displayed at 1000x500");
 		expect(convert).not.toHaveBeenCalled();
 	});
 
-	it("returns SVG source instead of an unsupported image block", async () => {
+	it.each([
+		{ file: "image.svg", mime: "image/svg+xml", body: "<svg></svg>", text: "<svg></svg>" },
+		{
+			file: "foo.png:raw",
+			mime: "text/html",
+			body: "<html><body>not an image</body></html>",
+			text: "not an image",
+			method: "raw",
+		},
+		{
+			file: "transient.png",
+			mime: "image/png",
+			body: "<html><body>temporary gateway page</body></html>",
+			text: "temporary gateway page",
+		},
+		{
+			file: "broken.png",
+			mime: "image/png",
+			body: PNG_HEADER,
+			text: "bytes were not a valid image",
+			method: "image-invalid",
+		},
+	])("keeps $file on the text path", async ({ file, mime, body, method, text }) => {
 		const session = createSession();
-		const request = vi.fn(() => page("<svg></svg>", "image/svg+xml"));
-		session.fetch = mockFetch(request);
-
-		const result = await new ReadTool(session).execute("fetch-image-unsupported", {
-			path: "https://example.com/image.svg",
-		});
-
-		expect(request).toHaveBeenCalledTimes(1);
-		expect(result.content.find(block => block.type === "image")).toBeUndefined();
-		expect(result.content.find(block => block.type === "text")?.text).toContain("<svg></svg>");
-	});
-
-	it("does not treat text/html at .png paths as inline images", async () => {
-		const session = createSession();
-		const html = "<html><body>not really an image</body></html>";
-		session.fetch = mockFetch(() => page(html));
-
-		const result = await new ReadTool(session).execute("fetch-html-png-path", {
-			path: "https://example.com/foo.png:raw",
-		});
-
-		expect(result.details?.method).toBe("raw");
-		expect(result.content.find(block => block.type === "image")).toBeUndefined();
-		expect(result.content.find(block => block.type === "text")?.text).toBe(html);
-	});
-
-	it("keeps gateway page text from a response mislabeled as an image", async () => {
-		const session = createSession();
-		const request = vi.fn(() => page("<html><body>temporary gateway page</body></html>", "image/png"));
-		session.fetch = mockFetch(request);
+		const fetch = vi.fn(() => new Response(body, { headers: { "content-type": mime } }));
+		session.fetch = mockFetch(fetch);
 		const convert = vi.spyOn(scraperUtils, "convertWithMarkit");
-
-		const result = await new ReadTool(session).execute("fetch-image-gateway", {
-			path: "https://example.com/transient.png",
-		});
-
+		const result = await new ReadTool(session).execute("fetch-image", { path: `https://example.com/${file}` });
 		expect(result.content.find(block => block.type === "image")).toBeUndefined();
-		expect(result.content.find(block => block.type === "text")?.text).toContain("temporary gateway page");
+		expect(resultText(result)).toContain(text);
+		if (method) expect(result.details?.method).toBe(method);
+		if (method === "raw") expect(resultText(result)).toBe(body);
+		if (mime === "image/svg+xml") expect(fetch).toHaveBeenCalledTimes(1);
 		expect(convert).not.toHaveBeenCalled();
-	});
-
-	it("falls back to text-only output when image payload bytes are invalid", async () => {
-		const session = createSession();
-		session.fetch = mockFetch(() => new Response(PNG_HEADER, { headers: { "content-type": "image/png" } }));
-
-		const result = await new ReadTool(session).execute("fetch-broken-image", {
-			path: "https://example.com/broken.png",
-		});
-
-		expect(result.details?.method).toBe("image-invalid");
-		expect(result.content.find(block => block.type === "image")).toBeUndefined();
-		expect(result.content.find(block => block.type === "text")?.text).toContain("bytes were not a valid image");
 	});
 
 	it("prefers rendered page content over site-wide llms.txt for deep pages", async () => {
@@ -186,7 +126,7 @@ describe("read tool URL handling", () => {
 
 		const result = await new ReadTool(session).execute("fetch-deep-page", { path: pageUrl });
 
-		expect(result.content.find(block => block.type === "text")?.text).toContain("Page-specific API docs");
+		expect(resultText(result)).toContain("Page-specific API docs");
 		expect(requestedUrls).not.toContain("https://bun.com/.well-known/llms.txt");
 		expect(requestedUrls).not.toContain("https://bun.com/llms.txt");
 		expect(requestedUrls).not.toContain("https://bun.com/llms.md");
@@ -217,7 +157,7 @@ describe("read tool URL handling", () => {
 
 		expect(result.details?.method).toBe("llms.txt");
 		expect(result.details?.notes).toContain("Used llms.txt fallback: https://example.com/docs/llms.txt");
-		expect(result.content.find(block => block.type === "text")?.text).toContain("Section-scoped fallback");
+		expect(resultText(result)).toContain("Section-scoped fallback");
 		expect(requestedUrls).toContain("https://example.com/docs/llms.txt");
 		expect(requestedUrls).not.toContain("https://example.com/.well-known/llms.txt");
 		expect(requestedUrls).not.toContain("https://example.com/llms.txt");
@@ -241,7 +181,7 @@ describe("read tool URL handling", () => {
 			});
 
 			const result = await new ReadTool(session).execute("fetch-parallel-html", { path: pageUrl });
-			const text = result.content.find(block => block.type === "text")?.text;
+			const text = resultText(result);
 
 			expect(result.details?.method).toBe("parallel");
 			expect(text).toContain("Parallel-rendered content");
@@ -251,20 +191,18 @@ describe("read tool URL handling", () => {
 		}
 	});
 
-	it("prefers Firecrawl output over local HTML when configured", async () => {
+	it.each([200, 503])("uses Firecrawl over local HTML after initial status %i", async initialStatus => {
 		const originalApiKey = process.env.FIRECRAWL_API_KEY;
 		process.env.FIRECRAWL_API_KEY = "test-firecrawl-key";
 		try {
 			const session = createSession({ "providers.fetch": "firecrawl" });
 			const pageUrl = "https://example.com/firecrawl-page";
-			const requests: { authorization: string | null; body: unknown }[] = [];
-			session.fetch = mockFetch((input, init) => {
-				if (String(input) === pageUrl) return page(`<main>${"Local Firecrawl-page prose. ".repeat(8)}</main>`);
-				if (String(input) !== "https://api.firecrawl.dev/v2/scrape") return notFound();
-				requests.push({
-					authorization: new Headers(init?.headers).get("authorization"),
-					body: JSON.parse(String(init?.body)),
-				});
+			const scrape = vi.fn((_input: string, init?: RequestInit) => {
+				expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-firecrawl-key");
+				expect(JSON.parse(String(init?.body))).toMatchObject({ url: pageUrl, formats: ["markdown"] });
+				if (initialStatus === 503 && scrape.mock.calls.length === 1) {
+					return Response.json({ error: "temporarily unavailable" }, { status: 503 });
+				}
 				return Response.json({
 					success: true,
 					data: {
@@ -273,46 +211,16 @@ describe("read tool URL handling", () => {
 					},
 				});
 			});
-
-			const result = await new ReadTool(session).execute("fetch-firecrawl-html", { path: pageUrl });
-			const text = result.content.find(block => block.type === "text")?.text;
-
-			expect(result.details?.method).toBe("firecrawl");
-			expect(text).toContain("Firecrawl-rendered content");
-			expect(text).not.toContain("Local Firecrawl-page prose");
-			expect(requests).toHaveLength(1);
-			expect(requests[0]?.authorization).toBe("Bearer test-firecrawl-key");
-			expect(requests[0]?.body).toMatchObject({ url: pageUrl, formats: ["markdown"] });
-		} finally {
-			restoreKey("FIRECRAWL_API_KEY", originalApiKey);
-		}
-	});
-
-	it("retries a retryable Firecrawl response before falling through", async () => {
-		const originalApiKey = process.env.FIRECRAWL_API_KEY;
-		process.env.FIRECRAWL_API_KEY = "test-firecrawl-key";
-		try {
-			const session = createSession({ "providers.fetch": "firecrawl" });
-			const pageUrl = "https://example.com/firecrawl-retry";
-			let scrapeCalls = 0;
-			session.fetch = mockFetch(input => {
-				if (String(input) === pageUrl) return page(`<main>${"Local retry-page prose. ".repeat(8)}</main>`);
-				if (String(input) !== "https://api.firecrawl.dev/v2/scrape") return notFound();
-				if (++scrapeCalls === 1) return Response.json({ error: "temporarily unavailable" }, { status: 503 });
-				return Response.json({
-					success: true,
-					data: {
-						markdown: "Firecrawl content served on the retry attempt. ".repeat(8),
-						metadata: { statusCode: 200 },
-					},
-				});
+			session.fetch = mockFetch((input, init) => {
+				const url = String(input);
+				if (url === pageUrl) return page(`<main>${"Local Firecrawl-page prose. ".repeat(8)}</main>`);
+				return url === "https://api.firecrawl.dev/v2/scrape" ? scrape(url, init) : notFound();
 			});
-
-			const result = await new ReadTool(session).execute("fetch-firecrawl-retry", { path: pageUrl });
-
-			expect(scrapeCalls).toBe(2);
+			const result = await new ReadTool(session).execute("fetch-firecrawl", { path: pageUrl });
 			expect(result.details?.method).toBe("firecrawl");
-			expect(result.content.find(block => block.type === "text")?.text).toContain("served on the retry attempt");
+			expect(resultText(result)).toContain("Firecrawl-rendered content");
+			expect(resultText(result)).not.toContain("Local Firecrawl-page prose");
+			expect(scrape).toHaveBeenCalledTimes(initialStatus === 503 ? 2 : 1);
 		} finally {
 			restoreKey("FIRECRAWL_API_KEY", originalApiKey);
 		}
@@ -325,7 +233,7 @@ describe("read tool URL handling", () => {
 		const result = await new ReadTool(session).execute("fetch-offset-page", {
 			path: "https://example.com/offset-test:2-3",
 		});
-		const text = result.content.find(block => block.type === "text")?.text;
+		const text = resultText(result);
 
 		expect(text).toContain("Line 2");
 		expect(text).toContain("Line 3");

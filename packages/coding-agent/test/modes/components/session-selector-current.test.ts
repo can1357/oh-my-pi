@@ -5,12 +5,10 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
-/** The rows from the one naming `title` (its label and metadata lines). */
-function sessionSection(rendered: string, title: string): string {
-	const lines = rendered.split("\n");
-	const idx = lines.findIndex(line => line.includes(title));
-	expect(idx).toBeGreaterThan(-1);
-	return lines.slice(idx, idx + 3).join("\n");
+function titleRow(rendered: string, title: string): string {
+	const row = rendered.split("\n").find(line => line.includes(title));
+	expect(row).toBeDefined();
+	return row!;
 }
 
 describe("session selector current session", () => {
@@ -21,16 +19,30 @@ describe("session selector current session", () => {
 		const picker = mountSessionSelector({ sessions: [newer, older] });
 		const rendered = picker.screen();
 		picker.term.dispose();
-		expect(sessionSection(rendered, "Newer session")).not.toContain("current");
-		expect(sessionSection(rendered, "Older session")).not.toContain("current");
+		expect(titleRow(rendered, "Newer session")).not.toContain("current");
+		expect(titleRow(rendered, "Older session")).not.toContain("current");
 	});
 
-	it("labels only the live session current", () => {
-		const picker = mountSessionSelector({ sessions: [newer, older], currentSessionPath: older.path });
-		const rendered = picker.screen();
-		picker.term.dispose();
-		expect(sessionSection(rendered, "Older session")).toContain("current");
-		expect(sessionSection(rendered, "Newer session")).not.toContain("current");
+	it("keeps ages and meaningful status badges on the title rather than adding metadata rows", () => {
+		const picker = mountSessionSelector({
+			sessions: [
+				{ ...newer, status: "complete" },
+				{ ...older, status: "interrupted" },
+			],
+			now: () => Date.parse("2024-01-04T00:00:00Z"),
+			currentSessionPath: older.path,
+		});
+		try {
+			const rendered = picker.screen();
+			const first = titleRow(rendered, "Newer session");
+			const live = titleRow(rendered, "Older session");
+			expect(first).toContain("1d");
+			expect(first).not.toMatch(/current|done/);
+			expect(live).toMatch(/current.*interrupted.*2d/);
+			expect(rendered).toContain(`${first}\n${live}`);
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
 	it("focuses the live session even when it is not the most recent row", () => {

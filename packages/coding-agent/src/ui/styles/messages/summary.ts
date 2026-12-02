@@ -1,10 +1,4 @@
-/**
- * History-collapse summaries (`section` roles `omp.compaction`,
- * `omp.handoff`, `omp.branch`): a blank row, the label and expansion hint
- * centered between dim rules (the bare muted label when the width leaves
- * fewer than four rule cells), a blank row; expanded, the detail Markdown in
- * a `customMessageBg` box one row and one cell in.
- */
+/** History-collapse summaries (`omp.compaction`, `omp.handoff`, `omp.branch`): a centered ruled label, the detail when expanded. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { renderMarkdownFrame } from "@oh-my-pi/pi-tui/text/markdown/index";

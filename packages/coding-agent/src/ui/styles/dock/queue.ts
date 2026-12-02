@@ -1,9 +1,4 @@
-/**
- * Terminal look of the queued-messages band (`col` `omp.queue`): a blank
- * row, then one cell in, each cut to one line: per group a muted
- * `Steering · 1` over dim `  1. message` rows, then the dim hint
- * `  └ ⌥↑ to edit`.
- */
+/** Queued-messages band (`col` `omp.queue`): grouped one-line message rows and the edit hint. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";

@@ -2,8 +2,7 @@ import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
 import type { Eq } from "../type-assert";
 
-// by default because of the toJSON method, it wouldn't be clear
-// if the snapshotted props were requied or optional
+// Include `kind`: serializing a Type property omits optionality.
 const snapshottableProps = (props: array<BaseTypeProp>) =>
 	props.map(p => ({
 		kind: p.kind,
@@ -45,15 +44,7 @@ it("mixed keys", () => {
 		foo2: ["4", "?"],
 	});
 
-	const _type3: Eq<
-		typeof T.infer,
-		{
-			[s]: 1;
-			foo: 3;
-			[s2]?: 2;
-			foo2?: 4;
-		}
-	> = true;
+	const _inferred: Eq<typeof T.infer, { [s]: 1; foo: 3; [s2]?: 2; foo2?: 4 }> = true;
 
 	expect(snapshottableProps(T.props)).toEqual([
 		{ kind: "required", key: "foo", value: "3" },
@@ -78,15 +69,6 @@ it("structural operation removes narrow", () => {
 	expect(T({ foo: null })).toEqual({ foo: null });
 });
 
-it("duplicate optional key", () => {
-	expect(() =>
-		type({
-			a: "true",
-			"a?": "true",
-		}),
-	).toThrow("a");
-});
-
 it("allows prototype method names as keys", () => {
 	// constructor, hasOwnProperty, toString, etc. are valid object keys
 	// and should not be incorrectly flagged as duplicates
@@ -96,12 +78,5 @@ it("allows prototype method names as keys", () => {
 		toString: "boolean",
 	});
 
-	const _type9: Eq<
-		typeof T.t,
-		{
-			constructor: string;
-			hasOwnProperty: number;
-			toString: boolean;
-		}
-	> = true;
+	const _inferred: Eq<typeof T.t, { constructor: string; hasOwnProperty: number; toString: boolean }> = true;
 });

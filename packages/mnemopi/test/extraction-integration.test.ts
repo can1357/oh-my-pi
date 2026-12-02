@@ -1,3 +1,4 @@
+import { environment } from "./helpers/Umnemopi1";
 import { afterEach, describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { extractFacts } from "@oh-my-pi/pi-mnemopi/core/extraction";
@@ -5,38 +6,20 @@ import { type ChatMessage, ExtractionClient } from "@oh-my-pi/pi-mnemopi/core/ex
 import { getExtractionStats, resetExtractionStats } from "@oh-my-pi/pi-mnemopi/core/extraction/diagnostics";
 import { resetHostLlmBackendForTests } from "@oh-my-pi/pi-mnemopi/core/llm-backends";
 
-const OLD_ENV = { ...process.env };
-
-function restoreEnv(): void {
-	for (const key in process.env) {
-		if (!(key in OLD_ENV)) delete process.env[key];
-	}
-	for (const key in OLD_ENV) {
-		const value = OLD_ENV[key];
-		if (value === undefined) delete process.env[key];
-		else process.env[key] = value;
-	}
-}
-
 afterEach(() => {
-	restoreEnv();
 	resetHostLlmBackendForTests();
 	resetExtractionStats();
 });
 
+const llmResponse = (content: string) => Response.json({ choices: [{ message: { content } }] });
+
 describe("extraction integration", () => {
 	it("uses a fake OpenAI-compatible remote endpoint for extractFacts", async () => {
-		process.env.MNEMOPI_LLM_ENABLED = "true";
-		process.env.MNEMOPI_LLM_BASE_URL = "http://fake-remote/v1";
+		using _env = environment({ MNEMOPI_LLM_ENABLED: "true", MNEMOPI_LLM_BASE_URL: "http://fake-remote/v1" });
 		let payloadJson = "";
 		const fetchMock: FetchImpl = async (_input, init) => {
 			payloadJson = String(init?.body);
-			return new Response(
-				JSON.stringify({
-					choices: [{ message: { content: '{"facts":["Ada prefers deterministic tests"]}' } }],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
+			return llmResponse('{"facts":["Ada prefers deterministic tests"]}');
 		};
 
 		const facts = await extractFacts("I prefer deterministic tests.", { fetch: fetchMock });
@@ -52,56 +35,33 @@ describe("extraction integration", () => {
 		expect(getExtractionStats().by_tier.remote.successes).toBe(1);
 	});
 
-	it("parses structured fact objects through ExtractionClient with fake HTTP", async () => {
-		let requestedUrl = "";
-		const fetchMock: FetchImpl = async input => {
-			requestedUrl = String(input);
-			return new Response(
-				JSON.stringify({
-					choices: [
-						{
-							message: {
-								content:
-									'[{"subject":"Ada","predicate":"prefers","object":"deterministic tests","timestamp":"","source":0,"confidence":0.95}]',
-							},
-						},
-					],
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
+	it.each(["valid", "malformed"])("reports diagnostics for %s cloud responses", async mode => {
+		const fact = {
+			subject: "Ada",
+			predicate: "prefers",
+			object: "deterministic tests",
+			timestamp: "",
+			source: 0,
+			confidence: 0.95,
 		};
-
 		const client = new ExtractionClient({
 			apiKey: "sk-test",
 			baseUrl: "http://openrouter.test/api/v1",
-			fetch: fetchMock,
+			fetch: async url => {
+				expect(String(url)).toBe("http://openrouter.test/api/v1/chat/completions");
+				return llmResponse(mode === "valid" ? JSON.stringify([fact]) : "Here: [oops, not json]");
+			},
 		});
 		const facts = await client.extractFacts([{ role: "user", content: "Ada prefers deterministic tests." }]);
-		expect(requestedUrl).toBe("http://openrouter.test/api/v1/chat/completions");
-		expect(facts).toHaveLength(1);
-		const fact = facts[0];
-		if (fact === undefined) throw new Error("expected one extracted fact");
-		expect(fact.subject).toBe("Ada");
-		expect(getExtractionStats().totals.successes).toBe(1);
-		expect(getExtractionStats().by_tier.cloud.successes).toBe(1);
-	});
-
-	it("records malformed cloud JSON as a diagnostic failure", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(JSON.stringify({ choices: [{ message: { content: "Here: [oops, not json]" } }] }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		const client = new ExtractionClient({
-			apiKey: "sk-test",
-			baseUrl: "http://openrouter.test/api/v1",
-			fetch: fetchMock,
-		});
-		expect(await client.extractFacts([{ role: "user", content: "Ada prefers tea." }])).toEqual([]);
 		const cloud = getExtractionStats().by_tier.cloud;
-		expect(cloud.failures).toBe(1);
-		expect(cloud.error_samples.some(sample => sample.reason === "json_parse_failed")).toBe(true);
+		if (mode === "valid") {
+			expect(facts).toMatchObject([{ subject: fact.subject, predicate: fact.predicate, object: fact.object }]);
+			expect(cloud.successes).toBe(1);
+		} else {
+			expect(facts).toEqual([]);
+			expect(cloud.failures).toBe(1);
+			expect(cloud.error_samples.map(sample => sample.reason)).toContain("json_parse_failed");
+		}
 	});
 
 	it("uses millisecond-scale rate-limit and fallback backoff delays", async () => {

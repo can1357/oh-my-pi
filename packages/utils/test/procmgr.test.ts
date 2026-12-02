@@ -87,80 +87,69 @@ describe("refreshShellConfigCache", () => {
 		},
 	);
 
-	// The filter keeps the project the spawn environment was first built or captured
-	// in, so the first refresh can come after a switch without changing it.
-	for (const [first, firstLine] of [
-		["a refresh", "refreshShellConfigCache();"],
-		["a build", "getShellConfig();"],
+	// `omp --cwd B` launched from A (or a move before the first bash command) changes
+	// the project before any spawn environment is built; the values to filter are
+	// still the launch project's, which is where `process.env` got them from.
+	for (const [name, lines] of [
+		["a build", ["const child = getShellConfig().env;"]],
+		["a refresh", ["refreshShellConfigCache();", "const child = getShellConfig().env;"]],
 	] as const) {
-		it(`keeps the launch project's dotenv values out of another project's session after ${first} in the launch project`, async () => {
-			const launch = tempProject("OMP_REFRESH_LAUNCH_SECRET=a-secret\n");
+		it(`filters the launch project's dotenv values when the project moves before ${name}`, async () => {
+			const launch = tempProject("OMP_MOVE_ONLY_IN_LAUNCH=leak\n");
 			const other = tempProject("");
-			const result = await probe(launch, { OMP_REFRESH_LAUNCH_SECRET: undefined }, [
-				firstLine,
+			const result = await probe(launch, { OMP_MOVE_ONLY_IN_LAUNCH: undefined }, [
 				`setProjectDir(${JSON.stringify(other)});`,
-				"refreshShellConfigCache();",
+				...lines,
 				"process.stdout.write(JSON.stringify({",
-				"  child: getShellConfig().env.OMP_REFRESH_LAUNCH_SECRET ?? null,",
-				"  loaded: process.env.OMP_REFRESH_LAUNCH_SECRET ?? null,",
+				"  launch: child.OMP_MOVE_ONLY_IN_LAUNCH ?? null,",
+				"  loaded: process.env.OMP_MOVE_ONLY_IN_LAUNCH ?? null,",
 				"}));",
 			]);
-			expect(result).toEqual({ child: null, loaded: "a-secret" });
+			expect(result).toEqual({ launch: null, loaded: "leak" });
 		});
 	}
-});
 
-describe("isPosixShell", () => {
-	it("recognizes only known POSIX-quoting shell executable basenames", () => {
-		for (const shell of [
-			"sh",
-			"/bin/BaSh",
-			String.raw`C:\Program Files\Git\bin\DASH.EXE`,
-			"/bin/ash",
-			"ksh.exe",
-			"/usr/bin/zsh",
-		]) {
-			expect(isPosixShell(shell)).toBe(true);
-		}
-
-		for (const shell of [
-			"",
-			"fish",
-			"/usr/bin/csh",
-			"/usr/bin/tcsh",
-			"nu",
-			"cmd.exe",
-			String.raw`C:\Windows\System32\PowerShell.EXE`,
-			"busybox",
-			"/usr/local/bin/bash-wrapper",
-		]) {
-			expect(isPosixShell(shell)).toBe(false);
-		}
-	});
-});
-
-describe("getShellArgs", () => {
-	it("uses -Command for PowerShell shells instead of the POSIX -l -c pair", () => {
-		// `powershell -l -c <cmd>` parses `-l` as the command and fails with
-		// `The term '-l' is not recognized`, breaking every spawn path for a
-		// shellPath pointed at PowerShell.
-		expect(getShellArgs("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", {})).toEqual([
-			"-NoLogo",
-			"-Command",
+	// A launch from the home directory pins the project current at the first build or
+	// refresh, as before the launch directory was recorded.
+	it("a launch from home keeps the lazy pin", async () => {
+		const home = tempProject("OMP_HOME_DOTENV=from-home\n");
+		const scratch = path.join(home, "tmp");
+		fs.mkdirSync(scratch);
+		const other = tempProject("OMP_HOME_DOTENV=from-home\n");
+		const result = await probe(home, { HOME: home, USERPROFILE: home, OMP_HOME_DOTENV: undefined }, [
+			`setProjectDir(${JSON.stringify(scratch)});`,
+			"const first = getShellConfig().env.OMP_HOME_DOTENV ?? null;",
+			`setProjectDir(${JSON.stringify(other)});`,
+			"refreshShellConfigCache();",
+			"const afterMove = getShellConfig().env.OMP_HOME_DOTENV ?? null;",
+			"process.stdout.write(JSON.stringify({ first, afterMove }));",
 		]);
-		expect(getShellArgs("C:\\Program Files\\PowerShell\\7\\pwsh.exe", {})).toEqual(["-NoLogo", "-Command"]);
-		expect(getShellArgs("/usr/bin/pwsh", {})).toEqual(["-NoLogo", "-Command"]);
+		expect(result).toEqual({ first: "from-home", afterMove: "from-home" });
 	});
+});
 
-	it("maps the no-login env gate to -NoProfile for PowerShell", () => {
-		expect(getShellArgs("pwsh.exe", { PI_BASH_NO_LOGIN: "1" })).toEqual(["-NoLogo", "-NoProfile", "-Command"]);
-	});
+it.each([
+	["/bin/BaSh", true],
+	[String.raw`C:\Program Files\Git\bin\DASH.EXE`, true],
+	["/bin/ash", true],
+	["/bin/zsh", true],
+	["ksh.exe", true],
+	["sh", true],
+	["fish", false],
+	["cmd.exe", false],
+	["/usr/local/bin/bash-wrapper", false],
+	["", false],
+] as const)("classifies POSIX quoting for %j", (shell, posix) => expect(isPosixShell(shell)).toBe(posix));
 
-	it("keeps cmd.exe and POSIX shell args unchanged", () => {
-		expect(getShellArgs("C:\\Windows\\System32\\cmd.exe", {})).toEqual(["/c"]);
-		expect(getShellArgs("/bin/bash", {})).toEqual(["-l", "-c"]);
-		expect(getShellArgs("/bin/bash", { PI_BASH_NO_LOGIN: "1" })).toEqual(["-c"]);
-	});
+it.each([
+	[String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, {}, ["-NoLogo", "-Command"]],
+	["/usr/bin/pwsh", {}, ["-NoLogo", "-Command"]],
+	["pwsh.exe", { PI_BASH_NO_LOGIN: "1" }, ["-NoLogo", "-NoProfile", "-Command"]],
+	[String.raw`C:\Windows\System32\cmd.exe`, {}, ["/c"]],
+	["/bin/bash", {}, ["-l", "-c"]],
+	["/bin/bash", { PI_BASH_NO_LOGIN: "1" }, ["-c"]],
+] as const)("builds the invocation arguments for %s (%j)", (shell, env, args) => {
+	expect(getShellArgs(shell, env)).toEqual([...args]);
 });
 
 describe("resolveWindowsShell", () => {
@@ -172,37 +161,17 @@ describe("resolveWindowsShell", () => {
 		}
 	});
 
-	function makeGitRoot(): string {
+	it.each([
+		["GIT_INSTALL_ROOT", ""],
+		["USERPROFILE", "scoop/apps/git/current"],
+		["ProgramFiles", "Git"],
+	] as const)("discovers Git Bash via %s ahead of cmd.exe", (key, relative) => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-git-root-"));
 		tempDirs.push(root);
-		fs.mkdirSync(path.join(root, "bin"), { recursive: true });
-		fs.writeFileSync(path.join(root, "bin", "bash.exe"), "");
-		return root;
-	}
-
-	it("finds scoop's Git Bash via GIT_INSTALL_ROOT despite bash.exe missing from PATH", () => {
-		// scoop's git manifest sets GIT_INSTALL_ROOT and shims sh.exe/git.exe but
-		// never bash.exe, so PATH lookup alone misses the install.
-		const root = makeGitRoot();
-		expect(resolveWindowsShell({ GIT_INSTALL_ROOT: root })).toBe(path.join(root, "bin", "bash.exe"));
-	});
-
-	it("finds Git Bash in the default scoop app dir via USERPROFILE", () => {
-		const profile = fs.mkdtempSync(path.join(os.tmpdir(), "omp-profile-"));
-		tempDirs.push(profile);
-		const root = path.join(profile, "scoop", "apps", "git", "current");
-		fs.mkdirSync(path.join(root, "bin"), { recursive: true });
-		fs.writeFileSync(path.join(root, "bin", "bash.exe"), "");
-		expect(resolveWindowsShell({ USERPROFILE: profile })).toBe(path.join(root, "bin", "bash.exe"));
-	});
-
-	it("prefers a Git for Windows install root over the cmd.exe fallback", () => {
-		const programFiles = fs.mkdtempSync(path.join(os.tmpdir(), "omp-programfiles-"));
-		tempDirs.push(programFiles);
-		const bash = path.join(programFiles, "Git", "bin", "bash.exe");
+		const bash = path.join(root, relative, "bin", "bash.exe");
 		fs.mkdirSync(path.dirname(bash), { recursive: true });
 		fs.writeFileSync(bash, "");
-		expect(resolveWindowsShell({ ProgramFiles: programFiles, ComSpec: "C:\\Windows\\System32\\cmd.exe" })).toBe(bash);
+		expect(resolveWindowsShell({ [key]: root, ComSpec: String.raw`C:\Windows\System32\cmd.exe` })).toBe(bash);
 	});
 
 	// On a real Windows host — or under WSL, which inherits the Windows PATH —

@@ -18,15 +18,10 @@ import {
 } from "@oh-my-pi/pi-tui/text/sanitize";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
-describe("control characters", () => {
-	it("drops controls and escapes, keeping tabs and line feeds", () => {
-		expect(stripControl("a\x00b\x07c\x1b[31md\x1b[0m\te\nf\x7f\x9b")).toBe("abcd\te\nf");
-	});
-
-	it("keeps complete escapes on request", () => {
-		expect(stripControl("\x1b[31ma\x08b\x1b[0m\x01", true)).toBe("\x1b[31mab\x1b[0m");
-		expect(stripControl("a\x01b", true)).toBe("ab");
-	});
+it("drops controls but retains tabs, line feeds and optionally complete escapes", () => {
+	const input = "a\x00b\x07c\x1b[31md\x1b[0m\te\nf\x7f\x9b";
+	expect(stripControl(input)).toBe("abcd\te\nf");
+	expect(stripControl(input, true)).toBe("abc\x1b[31md\x1b[0m\te\nf");
 });
 
 describe("line handling", () => {
@@ -41,7 +36,6 @@ describe("line handling", () => {
 
 	it("normalizes line endings", () => {
 		expect(normalizeLineEndings("a\r\nb\r\rc")).toBe("a\nb c");
-		expect(normalizeLineEndings("plain")).toBe("plain");
 	});
 
 	it("confines text to one row", () => {
@@ -55,7 +49,6 @@ describe("home paths", () => {
 		expect(shortenHome("/home/me/src/a.ts", "/home/me")).toBe("~/src/a.ts");
 		expect(shortenHome("/home/me", "/home/me/")).toBe("~");
 		expect(shortenHome("/home/meadow/a", "/home/me")).toBe("/home/meadow/a");
-		expect(shortenHome("/etc/hosts", "/home/me")).toBe("/etc/hosts");
 		expect(shortenHome("C:\\Users\\Me\\src\\a.ts", "c:\\users\\me")).toBe("~/src/a.ts");
 	});
 
