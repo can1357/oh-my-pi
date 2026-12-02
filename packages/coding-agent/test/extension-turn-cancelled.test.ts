@@ -10,6 +10,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { existsSync } from "node:fs";
 
 /** Real session, real InteractiveMode, real extension runner: only the model is a mock. */
 describe("turn_cancelled reaches extensions when Esc cancels a pending submission", () => {
@@ -96,6 +97,22 @@ describe("turn_cancelled reaches extensions when Esc cancels a pending submissio
 		expect(seen[0]?.composer).toBe("ship the release");
 	});
 
+	it("loop-mode Esc delivers the event with reason loop_escape and the recovered text", async () => {
+		const events: TurnCancelledEvent[] = [];
+		const { mode } = await tui(pi => {
+			pi.on("turn_cancelled", event => {
+				events.push(event);
+			});
+		});
+		mode.loopModeEnabled = true;
+		mode.startPendingSubmission({ text: "loop body" });
+		mode.editor.onEscape?.();
+		await Promise.resolve();
+		expect(mode.loopModeEnabled).toBe(true);
+		expect(mode.editor.getExpandedText()).toBe("loop body");
+		expect(events).toEqual([{ type: "turn_cancelled", reason: "loop_escape", recoveredText: "loop body" }]);
+	});
+
 	it("keeps text typed after Enter in the payload and in the composer", async () => {
 		const events: TurnCancelledEvent[] = [];
 		const { mode } = await tui(pi => {
@@ -122,4 +139,27 @@ describe("turn_cancelled reaches extensions when Esc cancels a pending submissio
 		await Promise.resolve();
 		expect(events).toEqual([]);
 	});
+
+	// The real auto-goal extension (a profile file, not part of this repo) inside the real TUI: Esc on a pending
+	// submission must fence it from the event alone, with no agent_start/agent_end ever arriving.
+	const autoGoalPath = `${process.env.HOME}/.omp/agent/extensions/auto-goal/index.ts`;
+	it.skipIf(!existsSync(autoGoalPath))(
+		"Esc on a pending submission restores the composer and synchronously fences the real auto-goal extension",
+		async () => {
+			const { default: autoGoal } = (await import(autoGoalPath)) as { default: (pi: unknown, options?: unknown) => void };
+			const records: Array<Record<string, unknown>> = [];
+			const { mode } = await tui(pi => {
+				autoGoal(pi, { log: (record: Record<string, unknown>) => void records.push(record), env: { ...process.env, AUTOGOAL: "off" } });
+			});
+			mode.startPendingSubmission({ text: "finish the migration" });
+			mode.editor.onEscape?.();
+			await Promise.resolve();
+			expect(mode.editor.getExpandedText()).toBe("finish the migration");
+			const names = records.map(record => record.event);
+			expect(names).toContain("turn_cancelled");
+			expect(names).toContain("interrupted");
+			expect(names.indexOf("turn_cancelled")).toBeLessThan(names.indexOf("interrupted"));
+			expect(names).not.toContain("agent_end");
+		},
+	);
 });
