@@ -42,6 +42,14 @@ function readIssuerUrl(metadata: Record<string, unknown>): string | undefined {
 	return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+function readClientId(metadata: Record<string, unknown>): string | undefined {
+	for (const key of ["client_id", "clientId", "default_client_id", "public_client_id"]) {
+		const value = metadata[key];
+		if (typeof value === "string") return value;
+	}
+	return undefined;
+}
+
 export interface AuthDetectionResult {
 	requiresAuth: boolean;
 	authType?: "oauth" | "apikey" | "unknown";
@@ -94,6 +102,11 @@ export function extractOAuthChallengeScopes(error: Error): string | undefined {
 /** Pull the resource parameter out of a WWW-Authenticate challenge. */
 export function extractOAuthChallengeResource(error: Error): string | undefined {
 	return error.message.match(/\bresource\s*=\s*"([^"]+)"/i)?.[1]?.trim() || undefined;
+}
+
+/** Pull the RFC 9728 resource_metadata URL out of a WWW-Authenticate challenge. */
+export function extractOAuthChallengeResourceMetadataUrl(error: Error): string | undefined {
+	return error.message.match(/resource_metadata\s*=\s*"([^"]+)"/i)?.[1];
 }
 
 /**
@@ -270,12 +283,11 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 	}
 
 	const authServerUrl = extractMcpAuthServerUrl(error, serverUrl);
-	// Extract resource_metadata URL from challenge entries in error message
-	const resourceMetaMatch = error.message.match(/resource_metadata\s*=\s*"([^"]+)"/i);
 	// RFC 9728 / MCP: when WWW-Authenticate omits resource_metadata, still probe
 	// the path-inserted protected-resource URL. Origin-root authorization-server
 	// documents on shared gateways often name a different issuer.
-	const resourceMetadataUrl = resourceMetaMatch?.[1] ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
+	const resourceMetadataUrl =
+		extractOAuthChallengeResourceMetadataUrl(error) ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
 
 	// Try to extract OAuth endpoints
 	const oauth = extractOAuthEndpoints(error);
@@ -639,16 +651,7 @@ export async function discoverOAuthEndpoints(
 				tokenUrl: String(metadata.token_endpoint),
 				issuerUrl: readIssuerUrl(metadata),
 				registrationUrl: readRegistrationUrl(metadata),
-				clientId:
-					typeof metadata.client_id === "string"
-						? metadata.client_id
-						: typeof metadata.clientId === "string"
-							? metadata.clientId
-							: typeof metadata.default_client_id === "string"
-								? metadata.default_client_id
-								: typeof metadata.public_client_id === "string"
-									? metadata.public_client_id
-									: undefined,
+				clientId: readClientId(metadata),
 				// An authorization server's supported scopes are a catalogue, not a grant request.
 				scopes: protectedScopes ?? metadataScopes,
 				resource,
@@ -666,16 +669,7 @@ export async function discoverOAuthEndpoints(
 					tokenUrl: oauthData.token_url || String(oauthData.tokenUrl),
 					issuerUrl: readIssuerUrl(oauthData) ?? readIssuerUrl(metadata),
 					registrationUrl: readRegistrationUrl(oauthData) ?? readRegistrationUrl(metadata),
-					clientId:
-						typeof oauthData.client_id === "string"
-							? oauthData.client_id
-							: typeof oauthData.clientId === "string"
-								? oauthData.clientId
-								: typeof oauthData.default_client_id === "string"
-									? oauthData.default_client_id
-									: typeof oauthData.public_client_id === "string"
-										? oauthData.public_client_id
-										: undefined,
+					clientId: readClientId(oauthData) ?? readClientId(metadata),
 					scopes: protectedScopes ?? metadataScopes ?? readMetadataScopes(oauthData, scopeOptions),
 					resource,
 				};

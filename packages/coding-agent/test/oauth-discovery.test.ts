@@ -733,4 +733,24 @@ describe("oauth.authorizationServer override discovery (Entra tenant pin)", () =
 			issuerPinned: true,
 		});
 	});
+
+	it("carries a top-level client id through pinned nested metadata", async () => {
+		const { fetch } = routes({
+			...baseTable,
+			[`${TENANT}${OIDC}`]: {
+				issuer: TENANT,
+				client_id: "top-client",
+				oauth: {
+					authorization_url: `${LOGIN}/T/oauth2/v2.0/authorize`,
+					token_url: `${LOGIN}/T/oauth2/v2.0/token`,
+				},
+			},
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({
+			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+			clientId: "top-client",
+			issuerPinned: true,
+		});
+	});
 });

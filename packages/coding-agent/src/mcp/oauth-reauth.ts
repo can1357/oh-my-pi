@@ -24,6 +24,7 @@ import {
 	analyzeAuthError,
 	discoverOAuthEndpoints,
 	extractOAuthChallengeResource,
+	extractOAuthChallengeResourceMetadataUrl,
 	fetchResourceMetadataScopes,
 	insufficientScopeOf,
 	type OAuthEndpoints,
@@ -458,13 +459,17 @@ export async function resolveMcpOAuthEndpointsFromServer(
 	const authResult = analyzeAuthError(authError, "url" in config ? config.url : undefined);
 	// The probe error precedes the tool's challenge in `authError`; its first-match
 	// resource would shadow the audience the triggering challenge actually asks for.
-	const challengedResource =
-		(opts.authChallenge && extractOAuthChallengeResource(new Error(opts.authChallenge.wwwAuthenticate.join("\n")))) ||
-		authResult.resource;
+	const challengeError = opts.authChallenge ? new Error(opts.authChallenge.wwwAuthenticate.join("\n")) : undefined;
+	const challengedResource = (challengeError && extractOAuthChallengeResource(challengeError)) || authResult.resource;
+	// Likewise for resource_metadata, but only a pin replaces the probe's value.
+	const resourceMetadataUrl =
+		(authorizationServer !== undefined && challengeError
+			? extractOAuthChallengeResourceMetadataUrl(challengeError)
+			: undefined) || authResult.resourceMetadataUrl;
 	let oauth = authorizationServer === undefined && authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
-		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, authResult.resourceMetadataUrl, {
+		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, resourceMetadataUrl, {
 			protectedScopes: authResult.scopes,
 			signal: opts.signal,
 			authorizationServer,
@@ -472,10 +477,10 @@ export async function resolveMcpOAuthEndpointsFromServer(
 			challengedResource: authorizationServer === undefined ? undefined : challengedResource,
 		});
 	}
-	if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {
+	if (oauth && !oauth.scopes && resourceMetadataUrl) {
 		// JSON-error-body path skips `discoverOAuthEndpoints`; fetch the
 		// advertised protected-resource metadata for the required scopes.
-		const scopes = await fetchResourceMetadataScopes(authResult.resourceMetadataUrl);
+		const scopes = await fetchResourceMetadataScopes(resourceMetadataUrl);
 		if (scopes) oauth = { ...oauth, scopes };
 	}
 
