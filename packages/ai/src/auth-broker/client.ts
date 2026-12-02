@@ -18,6 +18,7 @@ import type {
 	CredentialBlockRequest,
 	CredentialBlockResponse,
 	CredentialBlocksDeleteResponse,
+	CredentialDisableIfMatchesRequest,
 	CredentialDisableRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
@@ -367,6 +368,36 @@ export class AuthBrokerClient {
 			schema: "credentialDisableResponseSchema",
 			signal,
 		});
+	}
+
+	/**
+	 * Compare-and-set disable: the broker disables the row only while it still
+	 * matches `expectedData` (the serialized credential this client mirrors).
+	 * `"mismatch"` when the broker refused (409) because the row changed. Against
+	 * brokers predating the route (404 no-route), falls back to the unconditional
+	 * {@link disableCredential} and reports `"disabled"`.
+	 */
+	async disableCredentialIfMatches(
+		id: number,
+		expectedData: string,
+		cause: string,
+		signal?: AbortSignal,
+	): Promise<"disabled" | "mismatch"> {
+		const body: CredentialDisableIfMatchesRequest = { cause, expectedData };
+		try {
+			await this.#request<CredentialDisableResponse>("POST", `/v1/credential/${id}/disable-if-matches`, {
+				body,
+				schema: "credentialDisableResponseSchema",
+				signal,
+			});
+			return "disabled";
+		} catch (error) {
+			if (!(error instanceof AuthBrokerError)) throw error;
+			if (error.status === 409) return "mismatch";
+			if (error.status !== 404 || !isBrokerNoRouteBody(error.body)) throw error;
+		}
+		await this.disableCredential(id, cause, signal);
+		return "disabled";
 	}
 
 	/**
