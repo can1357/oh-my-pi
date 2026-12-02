@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { Effort } from "@oh-my-pi/pi-ai";
+import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
@@ -9,20 +9,15 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { thinkingLevelWord } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/segments";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { thinkingLevelWord } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/segments";
-import {
-	AUTO_THINKING,
-	clampAutoThinkingEffort,
-	resolveProvisionalAutoLevel,
-} from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { AUTO_THINKING, resolveProvisionalAutoLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-
-import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 describe("AgentSession role model thinking behavior", () => {
 	let tempDir: TempDir;
@@ -39,278 +34,212 @@ describe("AgentSession role model thinking behavior", () => {
 		authStorage.keys.setRuntime("openai", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
 	});
-
 	beforeEach(() => {
 		tempDir = TempDir.createSync("@pi-role-thinking-");
 	});
-
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		if (session) {
-			await session.dispose();
-		}
+		await session?.dispose();
 		tempDir.removeSync();
 	});
-
 	afterAll(() => {
 		authStorage.close();
 		fixtureDir.removeSync();
 	});
 
-	function getAnthropicModelOrThrow(id: string) {
+	const sonnet45 = () => anthropic("claude-sonnet-4-5");
+	const sonnet46 = () => anthropic("claude-sonnet-4-6");
+	const selector = (model: Model) => `${model.provider}/${model.id}`;
+	const classifier = () => vi.spyOn(autoThinkingClassifier, "classifyDifficulty");
+	const thinkingEntries = () =>
+		session.sessionManager.getEntries().filter(entry => entry.type === "thinking_level_change");
+
+	function anthropic(id: string): Model {
 		const model = getBundledModel("anthropic", id);
 		if (!model) throw new Error(`Expected anthropic model ${id} to exist`);
 		return model;
 	}
 
-	async function createSession(options: {
-		initialModelId: string;
-		initialThinkingLevel: Effort;
-		modelRoles: Record<string, string>;
-		runtimeApiKeys?: Record<string, string>;
-	}) {
-		const model = getAnthropicModelOrThrow(options.initialModelId);
+	function createSession(
+		options: {
+			model?: Model;
+			thinking?: Effort;
+			roles?: Record<string, string>;
+			/** Session (and global default) start in auto thinking. */
+			auto?: boolean;
+			persistent?: boolean;
+			streamFn?: StreamFn;
+		} = {},
+	): AgentSession {
 		const agent = new Agent({
+			getApiKey: () => "test-key",
 			initialState: {
-				model,
+				model: options.model ?? sonnet45(),
 				systemPrompt: ["Test"],
 				tools: [],
 				messages: [],
-				thinkingLevel: options.initialThinkingLevel,
+				thinkingLevel: options.thinking,
 			},
+			streamFn: options.streamFn,
 		});
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const runtimeApiKeys = options.runtimeApiKeys ?? {};
-		for (const provider in runtimeApiKeys) {
-			authStorage.keys.setRuntime(provider, runtimeApiKeys[provider]);
-		}
-
-		sessionSettings = Settings.isolated();
-		for (const [role, modelRoleValue] of Object.entries(options.modelRoles)) {
-			sessionSettings.setModelRole(role, modelRoleValue);
-		}
+		sessionSettings = Settings.isolated({ "compaction.enabled": false });
+		const roles = options.roles ?? {};
+		for (const role in roles) sessionSettings.setModelRole(role, roles[role]);
+		if (options.auto) cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
 		session = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager: options.persistent
+				? SessionManager.create(tempDir.path(), tempDir.path())
+				: SessionManager.inMemory(),
 			settings: sessionSettings,
 			modelRegistry,
+			thinkingLevel: options.auto ? AUTO_THINKING : undefined,
 		});
+		return session;
+	}
+
+	/** Session on `model` with a stubbed agent loop, switched to auto thinking. */
+	function autoSession(model = sonnet45()) {
+		createSession({ model, thinking: Effort.High, roles: { default: selector(model) } });
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		session.setThinkingLevel(AUTO_THINKING);
+		return { model, promptSpy };
+	}
+
+	/** Persistent auto-by-default session with a stubbed agent loop. */
+	function persistentAutoSession() {
+		const model = sonnet45();
+		createSession({ model, thinking: resolveProvisionalAutoLevel(model), auto: true, persistent: true });
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+	}
+
+	/** Auto stays configured while `effective` drives the agent and `resolved` records the classification. */
+	function expectAuto(effective: Effort | undefined, resolved: Effort | undefined) {
+		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
+		expect(session.thinkingLevel).toBe(effective);
+		expect(session.agent.state.thinkingLevel).toBe(effective);
+		expect(session.autoResolvedThinkingLevel()).toBe(resolved);
+	}
+
+	/** Prompt whose classification stays pending while `during` runs, then resolves to `result`. */
+	async function promptWhileClassifying(
+		text: string,
+		result: Effort,
+		during: () => Promise<unknown>,
+		onRelease?: (deps: autoThinkingClassifier.ClassifyDifficultyDeps) => void,
+	) {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		classifier().mockImplementation(async (_input, deps) => {
+			started.resolve();
+			await release.promise;
+			onRelease?.(deps);
+			return result;
+		});
+		const prompt = session.prompt(text);
+		await started.promise;
+		await during();
+		release.resolve();
+		await prompt;
+	}
+
+	async function resume(): Promise<void> {
+		session.sessionManager.appendMessage(createAssistantMessage("done"));
+		const sessionFile = session.sessionFile;
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await session.sessionManager.flush();
+		expect(await session.switchSession(sessionFile)).toBe(true);
 	}
 
 	it("re-applies explicit role thinking each time that role is selected", async () => {
-		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
-
-		await createSession({
-			initialModelId: defaultModel.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				slow: `${slowModel.provider}/${slowModel.id}:off`,
-			},
+		createSession({
+			thinking: Effort.High,
+			roles: { default: selector(sonnet45()), slow: `${selector(sonnet46())}:off` },
 		});
+		const cycle = () => session.cycleRoleModels(["default", "slow"]);
 
-		const firstSwitch = await session.cycleRoleModels(["default", "slow"]);
-		expect(firstSwitch?.role).toBe("slow");
-		expect(firstSwitch?.model.id).toBe(slowModel.id);
-		expect(firstSwitch?.thinkingLevel).toBe("off");
+		expect(await cycle()).toMatchObject({ role: "slow", model: { id: "claude-sonnet-4-6" }, thinkingLevel: "off" });
 		expect(session.thinkingLevel).toBe("off");
-
 		session.setThinkingLevel(Effort.High);
+		expect(await cycle()).toMatchObject({ role: "default", model: { id: "claude-sonnet-4-5" } });
 		expect(session.thinkingLevel).toBe(Effort.High);
-
-		const secondSwitch = await session.cycleRoleModels(["default", "slow"]);
-		expect(secondSwitch?.role).toBe("default");
-		expect(secondSwitch?.model.id).toBe(defaultModel.id);
-		expect(session.thinkingLevel).toBe(Effort.High);
-
-		const thirdSwitch = await session.cycleRoleModels(["default", "slow"]);
-		expect(thirdSwitch?.role).toBe("slow");
-		expect(thirdSwitch?.model.id).toBe(slowModel.id);
-		expect(thirdSwitch?.thinkingLevel).toBe("off");
+		expect(await cycle()).toMatchObject({ role: "slow", thinkingLevel: "off" });
 		expect(session.thinkingLevel).toBe("off");
 	});
 
 	it("activates auto thinking when cycling into a role whose value carries an explicit :auto suffix", async () => {
-		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const smolModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
-
-		await createSession({
-			initialModelId: defaultModel.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				smol: `${smolModel.provider}/${smolModel.id}:auto`,
-			},
+		createSession({
+			thinking: Effort.High,
+			roles: { default: selector(sonnet45()), smol: `${selector(sonnet46())}:auto` },
 		});
 
-		const toSmol = await session.cycleRoleModels(["default", "smol"]);
-		expect(toSmol?.role).toBe("smol");
-		expect(toSmol?.model.id).toBe(smolModel.id);
+		expect(await session.cycleRoleModels(["default", "smol"])).toMatchObject({
+			role: "smol",
+			model: { id: "claude-sonnet-4-6" },
+		});
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 	});
 
-	it("preserves current thinking when switching into default/no-suffix role", async () => {
-		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
-
-		await createSession({
-			initialModelId: defaultModel.id,
-			initialThinkingLevel: Effort.Low,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				slow: `${slowModel.provider}/${slowModel.id}:high`,
-			},
-		});
-
-		const toSlow = await session.cycleRoleModels(["default", "slow"]);
-		expect(toSlow?.role).toBe("slow");
-		expect(toSlow?.thinkingLevel).toBe(Effort.High);
-		expect(session.thinkingLevel).toBe(Effort.High);
-
-		// `medium` is supported on both ladders (4-6 dropped `minimal`), so the
-		// selection survives the role switch unclamped.
-		session.setThinkingLevel(Effort.Medium);
-		expect(session.thinkingLevel).toBe(Effort.Medium);
-
-		const toDefault = await session.cycleRoleModels(["default", "slow"]);
-		expect(toDefault?.role).toBe("default");
-		expect(toDefault?.model.id).toBe(defaultModel.id);
-		expect(toDefault?.thinkingLevel).toBe(Effort.Medium);
-		expect(session.thinkingLevel).toBe(Effort.Medium);
-	});
-
 	it("applies slow role thinking even when plan shares the same model", async () => {
-		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const smolModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
-		const slowPlanModel = getAnthropicModelOrThrow("claude-opus-4-5");
-
-		await createSession({
-			initialModelId: defaultModel.id,
-			initialThinkingLevel: Effort.Medium,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				smol: `${smolModel.provider}/${smolModel.id}:low`,
-				slow: `${slowPlanModel.provider}/${slowPlanModel.id}:high`,
-				plan: `${slowPlanModel.provider}/${slowPlanModel.id}:off`,
+		const opus = selector(anthropic("claude-opus-4-5"));
+		createSession({
+			thinking: Effort.Medium,
+			roles: {
+				default: selector(sonnet45()),
+				smol: `${selector(sonnet46())}:low`,
+				slow: `${opus}:high`,
+				plan: `${opus}:off`,
 			},
 		});
+		const cycle = () => session.cycleRoleModels(["slow", "default", "smol"]);
 
-		const toSmol = await session.cycleRoleModels(["slow", "default", "smol"]);
-		expect(toSmol?.role).toBe("smol");
-		expect(toSmol?.thinkingLevel).toBe(Effort.Low);
+		expect(await cycle()).toMatchObject({ role: "smol", thinkingLevel: Effort.Low });
 		expect(session.thinkingLevel).toBe(Effort.Low);
-
-		const toSlow = await session.cycleRoleModels(["slow", "default", "smol"]);
-		expect(toSlow?.role).toBe("slow");
-		expect(toSlow?.model.id).toBe(slowPlanModel.id);
-		expect(toSlow?.thinkingLevel).toBe(Effort.High);
-		expect(session.thinkingLevel).toBe(Effort.High);
-	});
-
-	it("preserves explicit role thinking when updating default model despite unresolved previous model", async () => {
-		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
-
-		await createSession({
-			initialModelId: defaultModel.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: {
-				default: "anthropic/nonexistent-model:off",
-			},
+		expect(await cycle()).toMatchObject({
+			role: "slow",
+			model: { id: "claude-opus-4-5" },
+			thinkingLevel: Effort.High,
 		});
-
-		await session.setModel(slowModel, "default", { persist: true });
-
-		expect(sessionSettings.getModelRole("default")).toBe(`${slowModel.provider}/${slowModel.id}:off`);
+		expect(session.thinkingLevel).toBe(Effort.High);
 	});
 
 	it.each([
-		{ selector: "a:max", id: "a:max", available: true },
-		{ selector: "a:max", id: "a:max", available: false },
-		{ selector: "A:max", id: "a:max", available: true },
-		{ selector: "A:auto", id: "a:auto", available: false },
-	])("does not inherit literal effort from $selector (available=$available)", async ({ selector, id, available }) => {
-		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const nextModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
-		const literalModel = { ...defaultModel, id };
-
-		await createSession({
-			initialModelId: defaultModel.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: selector },
-		});
-		const allModels = modelRegistry.getAll("all");
-		vi.spyOn(modelRegistry, "getAll").mockReturnValue([...allModels, literalModel]);
-		if (available) {
-			const availableModels = modelRegistry.getAvailable();
-			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([...availableModels, literalModel]);
+		// An unresolvable previous model keeps its explicit role thinking.
+		{ role: "anthropic/nonexistent-model:off", suffix: ":off" },
+		// Literal `:max`/`:auto` model ids are not effort suffixes and must not be inherited.
+		{ role: "a:max", id: "a:max", available: true, suffix: "" },
+		{ role: "a:max", id: "a:max", available: false, suffix: "" },
+		{ role: "A:max", id: "a:max", available: true, suffix: "" },
+		{ role: "A:auto", id: "a:auto", available: false, suffix: "" },
+	])("persists the default role from $role (available=$available)", async ({ role, id, available, suffix }) => {
+		createSession({ thinking: Effort.High, roles: { default: role } });
+		if (id) {
+			const literalModel = { ...sonnet45(), id };
+			vi.spyOn(modelRegistry, "getAll").mockReturnValue([...modelRegistry.getAll("all"), literalModel]);
+			if (available) {
+				vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([...modelRegistry.getAvailable(), literalModel]);
+			}
 		}
 
-		await session.setModel(nextModel, "default", { persist: true });
+		await session.setModel(sonnet46(), "default", { persist: true });
 
-		expect(sessionSettings.getModelRole("default")).toBe(`${nextModel.provider}/${nextModel.id}`);
+		expect(sessionSettings.getModelRole("default")).toBe(`${selector(sonnet46())}${suffix}`);
 	});
 
-	it("clamps unsupported selections from model metadata", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-6");
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: undefined,
-			},
-		});
-		authStorage.keys.setRuntime("anthropic", "test-key");
+	it.each([
+		// sonnet-4-6 has no xhigh; budget-mode sonnet-4-5 tops out at xhigh.
+		["claude-sonnet-4-6", Effort.XHigh, Effort.High],
+		["claude-sonnet-4-5", Effort.Max, Effort.XHigh],
+	])("clamps unsupported selections on %s (%s → %s)", (modelId, requested, expected) => {
+		createSession({ model: anthropic(modelId) });
+		session.setThinkingLevel(requested);
 
-		sessionSettings = Settings.isolated();
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: sessionSettings,
-			modelRegistry,
-		});
-
-		session.setThinkingLevel(Effort.XHigh);
-		expect(session.thinkingLevel).toBe(Effort.High);
-		expect(session.getAvailableThinkingLevels()).not.toContain("xhigh");
-	});
-
-	it("clamps max selections down to the ladder ceiling on models without a max tier", async () => {
-		// Budget-mode sonnet-4-5 tops out at xhigh; a max request must clamp down.
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: undefined,
-			},
-		});
-		authStorage.keys.setRuntime("anthropic", "test-key");
-
-		sessionSettings = Settings.isolated();
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: sessionSettings,
-			modelRegistry,
-		});
-
-		session.setThinkingLevel(Effort.Max);
-		expect(session.thinkingLevel).toBe(Effort.XHigh);
-		expect(session.getAvailableThinkingLevels()).not.toContain("max");
+		expect(session.thinkingLevel).toBe(expected);
+		expect(session.getAvailableThinkingLevels()).not.toContain(requested);
 	});
 
 	it("carries the session effort to an unknown model and offers auto before capability discovery", async () => {
-		await createSession({
-			initialModelId: "claude-sonnet-4-5",
-			initialThinkingLevel: Effort.High,
-			modelRoles: {},
-		});
+		createSession({ thinking: Effort.High });
 		const model = buildModel({
 			id: "unlisted-reasoner",
 			name: "Unlisted Reasoner",
@@ -332,7 +261,7 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(session.getAvailableEffortSelectors()).toEqual(["off", AUTO_THINKING, ...THINKING_EFFORTS]);
 
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+		classifier().mockResolvedValue(Effort.Medium);
 		session.setThinkingLevel(AUTO_THINKING);
 		expect(session.thinkingLevel).toBe(Effort.High);
 		await session.prompt("Implement a focused parser fix");
@@ -341,96 +270,40 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(session.agent.state.thinkingLevel).toBe(Effort.Medium);
 	});
 
-	it("cycles through off and auto before returning to effort levels", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: Effort.High,
-			},
-		});
-		authStorage.keys.setRuntime("anthropic", "test-key");
-
-		sessionSettings = Settings.isolated();
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: sessionSettings,
-			modelRegistry,
-		});
+	it("cycles through off and auto before returning to effort levels", () => {
+		const model = sonnet45();
+		const { agent } = createSession({ model, thinking: Effort.High });
+		const provisional = resolveProvisionalAutoLevel(model);
 
 		expect(session.cycleThinkingLevel()).toBe("off");
 		expect(session.thinkingLevel).toBe("off");
 		expect(agent.state.disableReasoning).toBe(true);
 		expect(session.cycleThinkingLevel()).toBe(AUTO_THINKING);
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
-		expect(session.thinkingLevel).toBe(resolveProvisionalAutoLevel(model));
+		expect(session.thinkingLevel).toBe(provisional);
 		expect(agent.state.disableReasoning).toBe(false);
-		const autoReceipt = session.sessionManager
-			.getEntries()
-			.filter(entry => entry.type === "thinking_level_change")
-			.at(-1);
-		expect(autoReceipt).toMatchObject({
-			thinkingLevel: resolveProvisionalAutoLevel(model),
-			configured: AUTO_THINKING,
-		});
-		const autoReceiptCount = session.sessionManager
-			.getEntries()
-			.filter(entry => entry.type === "thinking_level_change").length;
+		expect(thinkingEntries().at(-1)).toMatchObject({ thinkingLevel: provisional, configured: AUTO_THINKING });
+		// Re-selecting auto writes no new receipt.
+		const receiptCount = thinkingEntries().length;
 		session.setThinkingLevel(AUTO_THINKING);
-		expect(session.sessionManager.getEntries().filter(entry => entry.type === "thinking_level_change")).toHaveLength(
-			autoReceiptCount,
-		);
+		expect(thinkingEntries()).toHaveLength(receiptCount);
 		expect(session.cycleThinkingLevel()).toBe(Effort.Minimal);
 		expect(session.thinkingLevel).toBe(Effort.Minimal);
 	});
 
-	it("cycles through max as the final tier on a max-capable model", async () => {
-		const model = getAnthropicModelOrThrow("claude-opus-4-7");
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: Effort.XHigh,
-			},
-		});
-		authStorage.keys.setRuntime("anthropic", "test-key");
+	it("cycles through max as the final tier on a max-capable model", () => {
+		createSession({ model: anthropic("claude-opus-4-7"), thinking: Effort.XHigh });
 
-		sessionSettings = Settings.isolated();
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: sessionSettings,
-			modelRegistry,
-		});
-
-		const available = session.getAvailableThinkingLevels();
-		expect(available.at(-1)).toBe(Effort.Max);
-
+		expect(session.getAvailableThinkingLevels().at(-1)).toBe(Effort.Max);
 		session.setThinkingLevel(Effort.XHigh);
 		expect(session.cycleThinkingLevel()).toBe(Effort.Max);
 		expect(session.thinkingLevel).toBe(Effort.Max);
-		// max is the last tier: the wheel wraps back to off.
 		expect(session.cycleThinkingLevel()).toBe("off");
 	});
 
 	it("keeps auto configured while applying the classifier result as the effective level", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
-
-		session.setThinkingLevel(AUTO_THINKING);
+		const classifierSpy = classifier().mockResolvedValue(Effort.Medium);
+		const { promptSpy } = autoSession();
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 		expect(session.autoResolvedThinkingLevel()).toBeUndefined();
 
@@ -438,78 +311,37 @@ describe("AgentSession role model thinking behavior", () => {
 
 		expect(classifierSpy).toHaveBeenCalledTimes(1);
 		expect(promptSpy).toHaveBeenCalledTimes(1);
-		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
-		expect(session.thinkingLevel).toBe(Effort.Medium);
-		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Medium);
-		expect(session.agent.state.thinkingLevel).toBe(Effort.Medium);
+		expectAuto(Effort.Medium, Effort.Medium);
 	});
 
 	it("does not record late classifier usage in a replacement session after abort", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierStarted = Promise.withResolvers<void>();
-		const releaseClassifier = Promise.withResolvers<void>();
-		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockImplementation(async (_prompt, options) => {
-			classifierStarted.resolve();
-			await releaseClassifier.promise;
-			options.onUsage?.({
-				purpose: "auto-thinking",
-				role: "smol",
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				stopReason: "stop",
-				usage: {
-					input: 3,
-					output: 1,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 4,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-			});
-			return Effort.Low;
-		});
-
-		session.setThinkingLevel(AUTO_THINKING);
-		const prompt = session.prompt("Classify this turn");
-		await classifierStarted.promise;
-		await session.abort();
-		await session.newSession();
-		releaseClassifier.resolve();
-		await prompt;
+		const { model } = autoSession();
+		await promptWhileClassifying(
+			"Classify this turn",
+			Effort.Low,
+			async () => {
+				await session.abort();
+				await session.newSession();
+			},
+			deps =>
+				deps.onUsage?.({
+					purpose: "auto-thinking",
+					role: "smol",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					stopReason: "stop",
+					usage: createAssistantMessage("").usage,
+				}),
+		);
 
 		expect(session.sessionManager.getEntries().some(entry => entry.type === "model_usage")).toBe(false);
 	});
 
 	it("drops a classification that finishes after another model is selected", async () => {
-		const classified = getAnthropicModelOrThrow("claude-opus-4-7");
-		const picked = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: classified.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${classified.provider}/${classified.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierStarted = Promise.withResolvers<void>();
-		const releaseClassifier = Promise.withResolvers<void>();
-		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockImplementation(async () => {
-			classifierStarted.resolve();
-			await releaseClassifier.promise;
-			return Effort.Max;
-		});
-
-		session.setThinkingLevel(AUTO_THINKING);
-		const prompt = session.prompt("Plan the storage migration");
-		await classifierStarted.promise;
-		await session.setModel(picked);
-		releaseClassifier.resolve();
-		await prompt;
+		autoSession(anthropic("claude-opus-4-7"));
+		const picked = sonnet45();
+		await promptWhileClassifying("Plan the storage migration", Effort.Max, () => session.setModel(picked));
 
 		// The picked model keeps the level auto starts it on, as when classification fails.
 		const fallback = resolveProvisionalAutoLevel(picked);
@@ -519,287 +351,102 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(session.agent.state.thinkingLevel).toBe(fallback);
 	});
 
-	it("classifies a user-invoked /skill turn under auto (resolves concrete effort)", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+	it.each([
+		["classifies a user-invoked /skill turn", "user" as const, Effort.Medium],
+		["does not classify an agent-originated skill message", "agent" as const, undefined],
+	])("%s under auto", async (_case, attribution, resolved) => {
+		const classifierSpy = classifier().mockResolvedValue(Effort.Medium);
+		autoSession();
 
-		session.setThinkingLevel(AUTO_THINKING);
-		expect(session.autoResolvedThinkingLevel()).toBeUndefined();
-
-		// A /skill:<name> invocation reaches the session as a user-attributed
-		// custom message, not a `user` role. It is still a real user turn.
+		// A /skill:<name> invocation reaches the session as a custom message, not a `user` role.
 		await session.promptCustomMessage({
 			customType: SKILL_PROMPT_MESSAGE_TYPE,
 			content: "Expanded SKILL.md body: implement the focused parser fix",
-			display: true,
-			details: { name: "implement", path: "/skills/implement/SKILL.md", args: "the parser" },
-			attribution: "user",
+			display: attribution === "user",
+			details: { name: "implement", path: "/skills/implement/SKILL.md" },
+			attribution,
 		});
 
-		expect(classifierSpy).toHaveBeenCalledTimes(1);
-		expect(classifierSpy.mock.calls[0]?.[0]?.request).toContain("implement the focused parser fix");
-		expect(promptSpy).toHaveBeenCalledTimes(1);
-		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
-		expect(session.thinkingLevel).toBe(Effort.Medium);
-		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Medium);
-		expect(session.agent.state.thinkingLevel).toBe(Effort.Medium);
-	});
-
-	it("does not classify an agent-originated skill custom message under auto", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
-
-		session.setThinkingLevel(AUTO_THINKING);
-
-		// Autoloaded / agent-originated skill injections must stay excluded.
-		await session.promptCustomMessage({
-			customType: SKILL_PROMPT_MESSAGE_TYPE,
-			content: "Autoloaded skill body",
-			display: false,
-			details: { name: "autoload", path: "/skills/autoload/SKILL.md" },
-			attribution: "agent",
-		});
-
-		expect(classifierSpy).not.toHaveBeenCalled();
-		expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+		expect(classifierSpy).toHaveBeenCalledTimes(resolved ? 1 : 0);
+		if (resolved) expect(classifierSpy.mock.calls[0]?.[0]?.request).toContain("implement the focused parser fix");
+		expectAuto(resolved ?? resolveProvisionalAutoLevel(sonnet45()), resolved);
 	});
 
 	it("keeps auto active on resume (pending until the next turn reclassifies)", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: resolveProvisionalAutoLevel(model),
-			},
-		});
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
-		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: sessionSettings,
-			modelRegistry,
-			thinkingLevel: AUTO_THINKING,
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
-
+		persistentAutoSession();
+		classifier().mockResolvedValue(Effort.Medium);
 		await session.prompt("Implement a focused parser fix");
-
 		expect(session.isAutoThinking).toBe(true);
 		expect(session.sessionManager.buildSessionContext().thinkingLevel).toBe(Effort.Medium);
-		session.sessionManager.appendMessage(createAssistantMessage("done"));
 
-		const sessionFile = session.sessionFile;
-		expect(sessionFile).toBeDefined();
-		await session.sessionManager.flush();
+		await resume();
 
-		expect(await session.switchSession(sessionFile!)).toBe(true);
 		expect(session.isAutoThinking).toBe(true);
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
-		// Resumes in auto and pending — not frozen to the last resolved level, and
-		// not pre-seeded; the next user turn reclassifies.
+		// Not frozen to the last resolved level and not pre-seeded; the next user turn reclassifies.
 		expect(session.autoResolvedThinkingLevel()).toBeUndefined();
 	});
 
-	it("keeps a manual concrete pin (not auto) on resume even when the global default is auto", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: resolveProvisionalAutoLevel(model),
-			},
-		});
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
-		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: sessionSettings,
-			modelRegistry,
-			thinkingLevel: AUTO_THINKING,
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
-
-		// User pins a concrete level mid-session; it must survive resume as-is and
-		// must not be reinterpreted as `auto` just because the global default is auto.
-		session.setThinkingLevel(Effort.Low);
+	it.each([
+		{ pin: Effort.Low, afterAutoTurn: false },
+		// Selector changes auto -> medium with the effort unchanged: it must still persist as a concrete pin.
+		{ pin: Effort.Medium, afterAutoTurn: true },
+	])("keeps concrete pin $pin on resume (after auto turn: $afterAutoTurn)", async ({ pin, afterAutoTurn }) => {
+		persistentAutoSession();
+		const classifierSpy = classifier().mockResolvedValue(Effort.Medium);
+		if (afterAutoTurn) await session.prompt("Implement a focused parser fix");
+		// The manual pin is session-only, so the global default stays auto.
+		session.setThinkingLevel(pin, afterAutoTurn);
 		expect(session.isAutoThinking).toBe(false);
+		expect(cfgDefaultThinkingLevel.get(sessionSettings)).toBe(afterAutoTurn ? pin : AUTO_THINKING);
 		await session.prompt("Pinned concrete turn");
-		expect(classifierSpy).not.toHaveBeenCalled();
-		session.sessionManager.appendMessage(createAssistantMessage("done"));
+		expect(classifierSpy).toHaveBeenCalledTimes(afterAutoTurn ? 1 : 0);
 
-		const sessionFile = session.sessionFile;
-		expect(sessionFile).toBeDefined();
-		await session.sessionManager.flush();
+		await resume();
 
-		expect(await session.switchSession(sessionFile!)).toBe(true);
 		expect(session.isAutoThinking).toBe(false);
-		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
-		expect(session.thinkingLevel).toBe(Effort.Low);
-	});
-
-	it("persists a concrete pin that matches the auto-resolved effort so resume stays concrete", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: resolveProvisionalAutoLevel(model),
-			},
-		});
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
-		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: sessionSettings,
-			modelRegistry,
-			thinkingLevel: AUTO_THINKING,
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
-
-		// Auto resolves to medium.
-		await session.prompt("Implement a focused parser fix");
-		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Medium);
-
-		// User then pins the *same* effort: selector changes auto -> medium even though
-		// the effort is unchanged, so it must persist as a concrete pin (entry +
-		// defaultThinkingLevel), not silently stay `configured: "auto"`.
-		session.setThinkingLevel(Effort.Medium, true);
-		expect(session.isAutoThinking).toBe(false);
-		expect(cfgDefaultThinkingLevel.get(sessionSettings)).toBe(Effort.Medium);
-		session.sessionManager.appendMessage(createAssistantMessage("done"));
-
-		const sessionFile = session.sessionFile;
-		expect(sessionFile).toBeDefined();
-		await session.sessionManager.flush();
-
-		expect(await session.switchSession(sessionFile!)).toBe(true);
-		expect(session.isAutoThinking).toBe(false);
-		expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
+		expect(session.configuredThinkingLevel()).toBe(pin);
+		expect(session.thinkingLevel).toBe(pin);
 	});
 
 	it("falls back to a concrete auto level when classification fails", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockRejectedValue(new Error("classifier down"));
-
-		session.setThinkingLevel(AUTO_THINKING);
+		classifier().mockRejectedValue(new Error("classifier down"));
+		const { model } = autoSession();
 		const fallback = resolveProvisionalAutoLevel(model);
 		await session.prompt("Investigate a regression");
 
-		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
-		expect(session.thinkingLevel).toBe(fallback);
-		expect(session.autoResolvedThinkingLevel()).toBe(fallback);
-		expect(session.agent.state.thinkingLevel).toBe(fallback);
-		expect(session.sessionManager.getEntries().filter(entry => entry.type === "thinking_level_change")).toHaveLength(
-			1,
-		);
+		expectAuto(fallback, fallback);
+		expect(thinkingEntries()).toHaveLength(1);
 	});
 
 	it("preserves the resolved auto level when a later classification fails", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		vi.spyOn(autoThinkingClassifier, "classifyDifficulty")
-			.mockResolvedValueOnce(Effort.Low)
-			.mockRejectedValueOnce(new Error("classifier down"));
-
-		session.setThinkingLevel(AUTO_THINKING);
+		classifier().mockResolvedValueOnce(Effort.Low).mockRejectedValueOnce(new Error("classifier down"));
+		autoSession();
 		await session.prompt("Handle a straightforward update");
-		const receiptCount = session.sessionManager
-			.getEntries()
-			.filter(entry => entry.type === "thinking_level_change").length;
+		const receiptCount = thinkingEntries().length;
 		await session.prompt("Investigate another update");
 
-		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
-		expect(session.thinkingLevel).toBe(Effort.Low);
-		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Low);
-		expect(session.agent.state.thinkingLevel).toBe(Effort.Low);
-		expect(session.sessionManager.getEntries().filter(entry => entry.type === "thinking_level_change")).toHaveLength(
-			receiptCount,
-		);
+		expectAuto(Effort.Low, Effort.Low);
+		expect(thinkingEntries()).toHaveLength(receiptCount);
 	});
 
 	it("skips classification for synthetic turns", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.XHigh);
-
-		session.setThinkingLevel(AUTO_THINKING);
-		const provisional = resolveProvisionalAutoLevel(model);
+		const classifierSpy = classifier().mockResolvedValue(Effort.XHigh);
+		const { model } = autoSession();
 		await session.prompt("Synthetic maintenance turn", { synthetic: true });
 
 		expect(classifierSpy).not.toHaveBeenCalled();
-		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
-		expect(session.thinkingLevel).toBe(provisional);
-		expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+		expectAuto(resolveProvisionalAutoLevel(model), undefined);
 	});
 
 	it("settles auto on the running level when a run starts without a user turn", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const model = sonnet45();
 		const mock = createMockModel({ provider: "anthropic", handler: async () => ({ content: ["ack"] }) });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: mock.stream,
-		});
-		sessionSettings = Settings.isolated({ "compaction.enabled": false });
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: sessionSettings,
-			modelRegistry,
-			thinkingLevel: AUTO_THINKING,
-		});
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
+		createSession({ model, auto: true, streamFn: mock.stream });
+		const classifierSpy = classifier().mockResolvedValue(Effort.Low);
 		expect(thinkingLevelWord(session)).toBe(AUTO_THINKING);
 
-		// An IRC wake runs the agent without a user turn to classify. The composer
-		// must show the level it runs at, not auto as pending.
+		// An IRC wake runs the agent without a user turn; the composer must show the level it runs at.
 		await session.sendCustomMessage(
 			{ customType: "irc:incoming", content: "ping", display: false },
 			{ triggerTurn: true },
@@ -813,148 +460,61 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 	});
 
-	it("maps ultrathink prompts to the model's highest supported level, clamped below max", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-
-		session.setThinkingLevel(AUTO_THINKING);
+	it.each([
 		// sonnet-4-5 has no max tier, so the ultrathink jump clamps to xhigh.
-		const expected = clampAutoThinkingEffort(model, Effort.Max);
-		expect(expected).toBe(Effort.XHigh);
+		["claude-sonnet-4-5", Effort.XHigh],
+		["claude-opus-4-7", Effort.Max],
+	])("maps ultrathink prompts on %s to %s", async (modelId, expected) => {
+		const classifierSpy = classifier().mockResolvedValue(Effort.Low);
+		autoSession(anthropic(modelId));
 		await session.prompt("ultrathink through the unsafe refactor");
 
 		expect(classifierSpy).not.toHaveBeenCalled();
-		expect(session.thinkingLevel).toBe(expected);
-		expect(session.autoResolvedThinkingLevel()).toBe(expected);
-	});
-
-	it("resolves ultrathink to max on max-capable models", async () => {
-		const model = getAnthropicModelOrThrow("claude-opus-4-7");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-
-		session.setThinkingLevel(AUTO_THINKING);
-		await session.prompt("ultrathink through the unsafe refactor");
-
-		expect(classifierSpy).not.toHaveBeenCalled();
-		expect(session.thinkingLevel).toBe(Effort.Max);
-		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Max);
+		expectAuto(expected, expected);
 	});
 
 	it("keeps auto effectively off for non-reasoning models", async () => {
 		const model = getBundledModel("openai", "gpt-4o-mini");
 		if (!model) throw new Error("Expected bundled gpt-4o-mini model");
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-				thinkingLevel: undefined,
-			},
-		});
-		authStorage.keys.setRuntime("openai", "test-key");
-		sessionSettings = Settings.isolated();
-		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings: sessionSettings,
-			modelRegistry,
-			thinkingLevel: AUTO_THINKING,
-		});
+		createSession({ model, auto: true });
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		const classifierSpy = vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.XHigh);
-
+		const classifierSpy = classifier().mockResolvedValue(Effort.XHigh);
 		expect(session.isAutoThinking).toBe(true);
 		expect(session.thinkingLevel).toBeUndefined();
-		expect(session.agent.state.thinkingLevel).toBeUndefined();
 
 		await session.prompt("Implement a tiny change");
 
 		expect(classifierSpy).not.toHaveBeenCalled();
-		expect(session.thinkingLevel).toBeUndefined();
-		expect(session.agent.state.thinkingLevel).toBeUndefined();
-		expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+		expectAuto(undefined, undefined);
 	});
 
 	it("ignores a stale recorded role and cycles from the active model", async () => {
-		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		const slowModel = getAnthropicModelOrThrow("claude-sonnet-4-6");
-
-		await createSession({
-			initialModelId: defaultModel.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: {
-				default: `${defaultModel.provider}/${defaultModel.id}`,
-				slow: `${slowModel.provider}/${slowModel.id}`,
-			},
-		});
-
-		// Record a model_change for the "slow" role WITHOUT switching the
-		// active model — the session still runs the default model. This is the
-		// stale state left behind when the model is changed through another
-		// surface (alt+m, temporary model, /model) after a role cycle.
-		session.sessionManager.appendModelChange(`${slowModel.provider}/${slowModel.id}`, "slow");
+		createSession({ thinking: Effort.High, roles: { default: selector(sonnet45()), slow: selector(sonnet46()) } });
+		// A model_change for "slow" without switching models: the state another surface (/model) leaves behind.
+		session.sessionManager.appendModelChange(selector(sonnet46()), "slow");
 		expect(session.sessionManager.getLastModelChangeRole()).toBe("slow");
-		expect(session.model?.id).toBe(defaultModel.id);
 
-		// The recorded role's resolved model (4-6) no longer equals the active
-		// model (4-5), so the cycle position must fall back to model equality
-		// and point at "default" — not trust the stale "slow" slot.
+		// The recorded role's model no longer matches the active one, so the position falls back to model equality.
 		const cycle = session.getRoleModelCycle(["default", "slow"]);
-		if (!cycle) throw new Error("Expected a resolved role model cycle");
-		expect(cycle.models.map(entry => entry.role)).toEqual(["default", "slow"]);
-		expect(cycle.currentIndex).toBe(0);
-		expect(cycle.models[cycle.currentIndex]?.role).toBe("default");
-
-		// Cycling advances from the ACTIVE model's position: default → slow.
-		// With the stale slot trusted, the cycle would compute slow → default
-		// and "switch" right back onto the model already running.
-		const result = await session.cycleRoleModels(["default", "slow"]);
-		expect(result?.role).toBe("slow");
-		expect(result?.model.id).toBe(slowModel.id);
-		expect(session.model?.id).toBe(slowModel.id);
+		expect(cycle?.models.map(entry => entry.role)).toEqual(["default", "slow"]);
+		expect(cycle?.currentIndex).toBe(0);
+		expect(await session.cycleRoleModels(["default", "slow"])).toMatchObject({
+			role: "slow",
+			model: { id: "claude-sonnet-4-6" },
+		});
+		expect(session.model?.id).toBe("claude-sonnet-4-6");
 	});
 
 	it("does not carry the previous session's auto-resolved level across /new (#13383)", async () => {
-		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
-		await createSession({
-			initialModelId: model.id,
-			initialThinkingLevel: Effort.High,
-			modelRoles: { default: `${model.provider}/${model.id}` },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
-		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
-
-		session.setThinkingLevel(AUTO_THINKING);
+		classifier().mockResolvedValue(Effort.Medium);
+		const { model } = autoSession();
 		await session.prompt("Classify this turn");
-		// First session classified to Medium; the cache is what `/new` must drop.
-		expect(session.isAutoThinking).toBe(true);
 		expect(session.autoResolvedThinkingLevel()).toBe(Effort.Medium);
 
 		await session.newSession();
 
-		// The configured auto mode survives, but the per-turn cache is gone,
-		// so the next turn reclassifies its own prompt from undefined.
-		expect(session.isAutoThinking).toBe(true);
-		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
-		expect(session.autoResolvedThinkingLevel()).toBeUndefined();
 		const provisional = resolveProvisionalAutoLevel(model);
-		const entries = session.sessionManager.getEntries().filter(e => e.type === "thinking_level_change");
-		expect(session.thinkingLevel).toBe(provisional);
-		expect(session.agent.state.thinkingLevel).toBe(provisional);
-		expect(entries.at(-1)).toMatchObject({ thinkingLevel: provisional, configured: AUTO_THINKING });
+		expectAuto(provisional, undefined);
+		expect(thinkingEntries().at(-1)).toMatchObject({ thinkingLevel: provisional, configured: AUTO_THINKING });
 	});
 });

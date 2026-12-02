@@ -1,370 +1,121 @@
-/**
- * Anthropic org-scoped credential identity.
- *
- * One Anthropic account email can hold several organizations (a Team seat
- * plus a personal Max plan), each with its own org-scoped token and limit
- * pools. These tests defend the contracts that make that setup storable:
- *
- *   1. Credentials with the same email but different `orgId` coexist as
- *      separate rows; a same-org re-login updates its row in place.
- *   2. A legacy row keyed by bare email is claimed (re-keyed) by the first
- *      org-scoped login with the same email — no duplicate rows.
- *   3. An org-less credential never clobbers org-scoped rows.
- *   4. Usage reports from two orgs on one email do NOT merge into a single
- *      report; org-less reports keep merging by email as before.
- */
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
-	type AuthCredential,
 	type AuthCredentialStore,
 	AuthStorage,
 	REMOTE_REFRESH_SENTINEL,
-	SqliteAuthCredentialStore,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
-import { removeWithRetries } from "../../utils/src/temp";
+import { diskAuthFixture, oauthCredential, seededAuthStore } from "./helpers/uai1";
 
 const EMAIL = "shared@example.com";
 const TEAM_ORG = "org-team-1111";
 const MAX_ORG = "org-max-2222";
 
-function orgCredential(args: {
-	suffix: string;
-	orgId?: string;
-	orgName?: string;
-	/** Simulate the no-email edge: token response omits it AND bootstrap recovery fails. */
-	omitEmail?: boolean;
-	/** Simulate full identity-recovery failure: with omitEmail, only the org keys the row. */
-	omitAccountId?: boolean;
-}): AuthCredential {
-	return {
-		type: "oauth",
-		access: `access-${args.suffix}`,
-		refresh: `refresh-${args.suffix}`,
-		expires: Date.now() + 3_600_000,
-		accountId: args.omitAccountId ? undefined : "account-shared",
-		email: args.omitEmail ? undefined : EMAIL,
-		orgId: args.orgId,
-		orgName: args.orgName,
-	};
-}
+const ACCOUNT = "account-shared";
+const ACCOUNT_KEY = `account:${ACCOUNT}`;
+const EMAIL_KEY = `email:${EMAIL}`;
 
-function readIdentityRows(dbPath: string): Array<{ identity_key: string | null; disabled_cause: string | null }> {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		// `query()` statements are finalized by `close()`; a leaked `prepare()`
-		// statement keeps the file open on Windows and breaks temp-dir cleanup.
-		return db
-			.query(
-				"SELECT identity_key, disabled_cause FROM auth_credentials WHERE provider = 'anthropic' ORDER BY id ASC",
-			)
-			.all() as Array<{ identity_key: string | null; disabled_cause: string | null }>;
-	} finally {
-		db.close();
-	}
+type IdentityKind = "email" | "account" | "org";
+
+function orgCredential(suffix: string, orgId?: string, identity: IdentityKind = "email") {
+	return oauthCredential(suffix, {
+		accountId: identity === "org" ? undefined : ACCOUNT,
+		email: identity === "email" ? EMAIL : undefined,
+		orgId,
+	});
 }
 
 describe("anthropic org-scoped credential identity", () => {
-	let tempDir = "";
-	let dbPath = "";
-	let store: SqliteAuthCredentialStore | null = null;
+	const fixture = diskAuthFixture();
+	const save = (suffix: string, orgId?: string, identity?: IdentityKind) =>
+		fixture.store.upsertAuthCredential("anthropic", orgCredential(suffix, orgId, identity));
 
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-org-identity-"));
-		dbPath = path.join(tempDir, "agent.db");
-		store = await SqliteAuthCredentialStore.open(dbPath);
+	function expectIdentities(...keys: string[]): void {
+		using db = new Database(fixture.dbPath, { readonly: true });
+		const rows = db
+			.query("SELECT identity_key, disabled_cause FROM auth_credentials WHERE provider = 'anthropic' ORDER BY id")
+			.all();
+		expect(rows).toEqual(keys.map(identity_key => ({ identity_key, disabled_cause: null })));
+	}
+
+	const sameOrg: { mode: string; before: IdentityKind; after: IdentityKind; beforeKey: string; afterKey: string }[] = [
+		{ mode: "email", before: "email", after: "email", beforeKey: EMAIL_KEY, afterKey: EMAIL_KEY },
+		{
+			mode: "account without email",
+			before: "account",
+			after: "account",
+			beforeKey: ACCOUNT_KEY,
+			afterKey: ACCOUNT_KEY,
+		},
+		{ mode: "email recovery", before: "account", after: "email", beforeKey: ACCOUNT_KEY, afterKey: EMAIL_KEY },
+		{ mode: "email loss", before: "email", after: "account", beforeKey: EMAIL_KEY, afterKey: ACCOUNT_KEY },
+	];
+	it.each(sameOrg)(
+		"updates only the same-org row in place after $mode",
+		async ({ before, after, beforeKey, afterKey }) => {
+			await save("team", TEAM_ORG, before);
+			await save("max", MAX_ORG, before);
+			expectIdentities(`${beforeKey}|org:${TEAM_ORG}`, `${beforeKey}|org:${MAX_ORG}`);
+			const [team, max] = fixture.store.listAuthCredentials("anthropic");
+
+			await save("team-renewed", TEAM_ORG, after);
+			expectIdentities(`${afterKey}|org:${TEAM_ORG}`, `${beforeKey}|org:${MAX_ORG}`);
+			expect(fixture.store.listAuthCredentials("anthropic")).toEqual([
+				{ ...team, credential: expect.objectContaining({ orgId: TEAM_ORG, access: "access-team-renewed" }) },
+				max,
+			]);
+		},
+	);
+
+	const legacy: { name: string; before: IdentityKind; after: IdentityKind; beforeKey: string; afterKey: string }[] = [
+		{ name: "legacy email", before: "email", after: "email", beforeKey: EMAIL_KEY, afterKey: EMAIL_KEY },
+		{ name: "legacy account", before: "account", after: "account", beforeKey: ACCOUNT_KEY, afterKey: ACCOUNT_KEY },
+		{
+			name: "legacy account with recovered email",
+			before: "account",
+			after: "email",
+			beforeKey: ACCOUNT_KEY,
+			afterKey: EMAIL_KEY,
+		},
+	];
+	it.each(legacy)(
+		"claims the $name identity on an org-scoped login",
+		async ({ before, after, beforeKey, afterKey }) => {
+			await save("legacy", undefined, before);
+			expectIdentities(beforeKey);
+			await save("upgraded", TEAM_ORG, after);
+			expectIdentities(`${afterKey}|org:${TEAM_ORG}`);
+		},
+	);
+
+	it("claims an org-only row with recovered identity but never claims in reverse", async () => {
+		await save("anonymous", TEAM_ORG, "org");
+		expectIdentities(`org:${TEAM_ORG}`);
+		await save("identified", TEAM_ORG);
+		expectIdentities(`${EMAIL_KEY}|org:${TEAM_ORG}`);
+		await save("anonymous-again", TEAM_ORG, "org");
+		expectIdentities(`${EMAIL_KEY}|org:${TEAM_ORG}`, `org:${TEAM_ORG}`);
 	});
 
-	afterEach(async () => {
-		store?.close();
-		store = null;
-		if (tempDir) await removeWithRetries(tempDir);
-	});
-
-	it("stores two subscriptions of one email side by side and updates same-org logins in place", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "team", orgId: TEAM_ORG }));
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "max", orgId: MAX_ORG }));
-
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `email:${EMAIL}|org:${MAX_ORG}`, disabled_cause: null },
-		]);
-
-		// Same-org re-login: replaces the matching row instead of adding a third.
-		const rows = await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "team-renewed", orgId: TEAM_ORG }),
-		);
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `email:${EMAIL}|org:${MAX_ORG}`, disabled_cause: null },
-		]);
-		const teamRow = rows.find(row => row.credential.type === "oauth" && row.credential.orgId === TEAM_ORG);
-		expect(teamRow?.credential.type).toBe("oauth");
-		if (teamRow?.credential.type === "oauth") {
-			expect(teamRow.credential.access).toBe("access-team-renewed");
-		}
-	});
-
-	it("upgrades a legacy email-keyed row on the first org-scoped login with the same email", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "legacy" }));
-		expect(readIdentityRows(dbPath)).toEqual([{ identity_key: `email:${EMAIL}`, disabled_cause: null }]);
-
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "max", orgId: MAX_ORG }));
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${MAX_ORG}`, disabled_cause: null },
-		]);
-	});
-
-	it("never clobbers org-scoped rows with an org-less credential", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "team", orgId: TEAM_ORG }));
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "max", orgId: MAX_ORG }));
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "orgless" }));
-
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `email:${EMAIL}|org:${MAX_ORG}`, disabled_cause: null },
-			{ identity_key: `email:${EMAIL}`, disabled_cause: null },
-		]);
-	});
-
-	it("scopes account-only identities (no email) by org so the second subscription cannot replace the first", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		// The account UUID is identical across the orgs of one login account —
-		// without the org qualifier these two would collapse to one row.
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "team", orgId: TEAM_ORG, omitEmail: true }),
-		);
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "max", orgId: MAX_ORG, omitEmail: true }));
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `account:account-shared|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `account:account-shared|org:${MAX_ORG}`, disabled_cause: null },
-		]);
-
-		// Same-org no-email re-login still replaces its own row in place.
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "team-renewed", orgId: TEAM_ORG, omitEmail: true }),
-		);
-		expect(readIdentityRows(dbPath)).toHaveLength(2);
-
-		// A legacy bare account-keyed row is claimed by the first org-scoped
-		// login with the same account, mirroring the email upgrade path.
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "legacy", omitEmail: true }));
-		expect(readIdentityRows(dbPath)).toHaveLength(3);
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "claimed", orgId: "org-third-3333", omitEmail: true }),
-		);
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `account:account-shared|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `account:account-shared|org:${MAX_ORG}`, disabled_cause: null },
-			{ identity_key: "account:account-shared|org:org-third-3333", disabled_cause: null },
-		]);
-	});
-
-	it("upgrades an org-only row in place when a later same-org login recovers the identity", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		// Login recovered neither email nor account: the org alone keys the row.
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "anon", orgId: TEAM_ORG, omitEmail: true, omitAccountId: true }),
-		);
-		expect(readIdentityRows(dbPath)).toEqual([{ identity_key: `org:${TEAM_ORG}`, disabled_cause: null }]);
-
-		// Same org, identity recovered: claims the org-only row in place instead
-		// of duplicating the subscription.
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "named", orgId: TEAM_ORG }));
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${TEAM_ORG}`, disabled_cause: null },
-		]);
-
-		// One-way: a later org-only login of the same org must not claim the now
-		// base-keyed row — it gets its own row until identity is recovered again.
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "anon-again", orgId: TEAM_ORG, omitEmail: true, omitAccountId: true }),
-		);
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `org:${TEAM_ORG}`, disabled_cause: null },
-		]);
-	});
-
-	it("claims an account-keyed row once a later same-org login recovers the email", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		// Email recovery failed for both subscriptions: the account UUID keys
-		// the rows, org-qualified.
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "team-no-email", orgId: TEAM_ORG, omitEmail: true }),
-		);
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "max-no-email", orgId: MAX_ORG, omitEmail: true }),
-		);
-
-		// Same subscription (account + org), email recovered this time: the
-		// account-keyed row is claimed and re-keyed by email — NOT duplicated.
-		// The sibling org's row is untouched.
-		const rows = await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "team-with-email", orgId: TEAM_ORG }),
-		);
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `account:account-shared|org:${MAX_ORG}`, disabled_cause: null },
-		]);
-		const teamRow = rows.find(row => row.credential.type === "oauth" && row.credential.orgId === TEAM_ORG);
-		expect(teamRow?.credential.type).toBe("oauth");
-		if (teamRow?.credential.type === "oauth") {
-			expect(teamRow.credential.access).toBe("access-team-with-email");
-		}
-	});
-
-	it("claims a bare legacy account-keyed row by an org-scoped login whose primary base is the email", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		// Pre-org row, email never recovered: keyed by the bare account.
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "legacy", omitEmail: true }));
-		expect(readIdentityRows(dbPath)).toEqual([{ identity_key: "account:account-shared", disabled_cause: null }]);
-
-		// Org-scoped login carrying the same account AND an email: the key is
-		// email-based, but the shared account still claims the legacy row.
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "upgraded", orgId: TEAM_ORG }));
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${TEAM_ORG}`, disabled_cause: null },
-		]);
-	});
-
-	it("keeps org-less logins on exact-key matching only (no cross-base claiming)", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "team", orgId: TEAM_ORG, omitEmail: true }),
-		);
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "legacy", omitEmail: true }));
-
-		// Org-less login carrying the same account plus an email resolves to the
-		// bare email key: it must neither claim the org-scoped account row nor
-		// the bare account row via the shared account base.
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "orgless" }));
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `account:account-shared|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: "account:account-shared", disabled_cause: null },
-			{ identity_key: `email:${EMAIL}`, disabled_cause: null },
-		]);
-	});
-
-	it("claims an email-keyed row when a later same-org login loses the email but keeps the account", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		// Both subscriptions stored with full identity: keyed by email, but the
-		// stored credentials also carry the shared account UUID.
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "team", orgId: TEAM_ORG }));
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "max", orgId: MAX_ORG }));
-
-		// Same subscription re-login where email recovery fails this time: the
-		// incoming key is account-based, but the STORED credential shares the
-		// account — the row is claimed and re-keyed, not duplicated. The
-		// sibling org's email-keyed row is untouched.
-		const rows = await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "team-lost-email", orgId: TEAM_ORG, omitEmail: true }),
-		);
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `account:account-shared|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `email:${EMAIL}|org:${MAX_ORG}`, disabled_cause: null },
-		]);
-		const teamRow = rows.find(row => row.credential.type === "oauth" && row.credential.orgId === TEAM_ORG);
-		expect(teamRow?.credential.type).toBe("oauth");
-		if (teamRow?.credential.type === "oauth") {
-			expect(teamRow.credential.access).toBe("access-team-lost-email");
-		}
-	});
-
-	it("never claims across orgs even when the stored credential shares every base identity", async () => {
-		if (!store) throw new Error("test setup failed");
-
-		await store.upsertAuthCredential("anthropic", orgCredential({ suffix: "team", orgId: TEAM_ORG }));
-
-		// Same account UUID, different org: a distinct subscription — it gets
-		// its own row and must never claim the sibling org's row, no matter
-		// how many base identifiers the stored credential shares.
-		await store.upsertAuthCredential(
-			"anthropic",
-			orgCredential({ suffix: "max-lost-email", orgId: MAX_ORG, omitEmail: true }),
-		);
-		expect(readIdentityRows(dbPath)).toEqual([
-			{ identity_key: `email:${EMAIL}|org:${TEAM_ORG}`, disabled_cause: null },
-			{ identity_key: `account:account-shared|org:${MAX_ORG}`, disabled_cause: null },
-		]);
+	it("never claims across organizations or across bases for org-less logins", async () => {
+		await save("team", TEAM_ORG);
+		await save("max-no-email", MAX_ORG, "account");
+		await save("legacy", undefined, "account");
+		await save("orgless");
+		expectIdentities(`${EMAIL_KEY}|org:${TEAM_ORG}`, `${ACCOUNT_KEY}|org:${MAX_ORG}`, ACCOUNT_KEY, EMAIL_KEY);
 	});
 });
 
-// ─── Usage report dedupe partitioning ───────────────────────────────────────
-
-interface CacheEntry {
-	value: string;
-	expiresAtSec: number;
-}
-
 function makeStore(
 	rows: StoredAuthCredential[],
-	onUpdate?: (id: number, credential: AuthCredential) => void,
-): AuthCredentialStore {
-	const cache = new Map<string, CacheEntry>();
-	return {
-		close() {},
-		listAuthCredentials() {
-			return rows;
-		},
-		updateAuthCredential(id, credential) {
-			onUpdate?.(id, credential);
-		},
-		async deleteAuthCredential() {
-			return false;
-		},
-		tryDisableAuthCredentialIfMatches() {
-			return false;
-		},
-		async replaceAuthCredentials() {
-			return rows;
-		},
-		async upsertAuthCredential() {
-			return rows;
-		},
-		async deleteAuthCredentials() {},
-		getCache(key) {
-			const entry = cache.get(key);
-			if (!entry) return null;
-			if (entry.expiresAtSec * 1000 <= Date.now()) return null;
-			return entry.value;
-		},
-		setCache(key, value, expiresAtSec) {
-			cache.set(key, { value, expiresAtSec });
-		},
-		cleanExpiredCache() {},
-	};
+	getCredentialBlock?: AuthCredentialStore["getCredentialBlock"],
+	updateAuthCredential?: AuthCredentialStore["updateAuthCredential"],
+) {
+	return seededAuthStore(rows, { getCredentialBlock, ...(updateAuthCredential ? { updateAuthCredential } : {}) });
 }
-
 function oauthRow(
 	id: number,
 	orgId?: string,

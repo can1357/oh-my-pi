@@ -21,6 +21,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../client";
 import type { DaemonModule, ManagedChild, ModuleContext, ModuleOpen, ModuleTunnel, ModuleUnit } from "../module";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE, type UnitPolicy } from "../protocol";
+import { lineReader } from "../../utils/line-reader";
 
 /** Unit kind and `call` module name. */
 export const INFER_KIND = "infer";
@@ -68,22 +69,6 @@ interface WireMessage {
 	type: string;
 	id?: string;
 	[field: string]: unknown;
-}
-
-/** Split a byte stream into LF-terminated lines. */
-function lineSplitter(onLine: (line: string) => void): (chunk: Uint8Array) => void {
-	const decoder = new TextDecoder();
-	let buffered = "";
-	return chunk => {
-		buffered += decoder.decode(chunk, { stream: true });
-		let newline = buffered.indexOf("\n");
-		while (newline >= 0) {
-			const line = buffered.slice(0, newline).trim();
-			buffered = buffered.slice(newline + 1);
-			if (line) onLine(line);
-			newline = buffered.indexOf("\n");
-		}
-	};
 }
 
 function parseMessage(line: string): WireMessage | undefined {
@@ -182,7 +167,7 @@ class InferUnit implements ModuleUnit {
 		const state: TunnelState = { tunnel, open: true };
 		this.#tunnels.add(state);
 		tunnel.start(
-			lineSplitter(line => {
+			lineReader(line => {
 				const request = parseMessage(line);
 				if (!request || typeof request.id !== "string") {
 					logger.debug("infer: malformed tunnel request", { unit: this.#unitId });
@@ -223,7 +208,7 @@ class InferUnit implements ModuleUnit {
 		this.#child = child;
 		this.#stderrTail = "";
 		const stderr = new TextDecoder();
-		child.onStdout(lineSplitter(line => this.#onChildLine(child, line)));
+		child.onStdout(lineReader(line => this.#onChildLine(child, line)));
 		child.onStderr(chunk => {
 			this.#stderrTail = (this.#stderrTail + stderr.decode(chunk, { stream: true })).slice(-STDERR_TAIL_CHARS);
 		});
@@ -507,7 +492,7 @@ export class InferConnection<Req extends { id: string }, Res extends { type: str
 			this.#end(new Error(`${INFER_CONNECTION_CLOSED}: daemon restarted`)),
 		);
 		tunnel.start(
-			lineSplitter(line => {
+			lineReader(line => {
 				let message: Res;
 				try {
 					message = JSON.parse(line) as Res;

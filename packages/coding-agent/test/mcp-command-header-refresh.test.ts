@@ -1,13 +1,6 @@
 /**
- * `!command` header values on remote MCP servers mint short-lived bearer tokens
- * (e.g. an OAuth2 `client_credentials` grant). The command result is
- * process-cached, so without invalidation a server dies at the first token
- * expiry and stays 401 until restart — `/mcp reconnect` and `/mcp reload`
- * re-sent the first result (issue #18631).
- *
- * Contracts: after the server rotates its token, a tool call recovers by
- * re-running the command on 401, and a manual reconnect or a reload
- * (`disconnectAll` + connect) sends the newly minted value.
+ * `!command` header values mint short-lived bearer tokens; the process-cached
+ * result must be re-minted on 401, manual reconnect, and reload (issue #18631).
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -59,35 +52,24 @@ describe("MCP command-backed headers", () => {
 		return { manager, server, config, rotate };
 	}
 
-	function ping(manager: MCPManager) {
-		const tool = manager.getTools().find(tool => tool.mcpServerName === "minted");
-		if (!tool) throw new Error("ping tool not registered");
-		return tool;
-	}
-
 	it("re-runs the command and retries the call when it gets 401 after the token rotates", async () => {
 		const { manager, server, rotate } = await connected();
 		rotate("Bearer token-2");
 
-		const result = await ping(manager).execute("call-1", {}, noop, noCtx);
+		const ping = manager.getTools().find(tool => tool.mcpServerName === "minted")!;
+		const result = await ping.execute("call-1", {}, noop, noCtx);
 
-		// The same call came back answered: the 401 never surfaced to the caller.
 		expect(result.isError).toBeFalsy();
 		expect(result.content[0]).toEqual({ type: "text", text: server.pong });
 	});
 
-	it("sends a freshly minted value on a manual reconnect", async () => {
-		const { manager, rotate } = await connected();
-		rotate("Bearer token-2");
-
-		expect(await manager.reconnectServer("minted", { manual: true })).not.toBeNull();
-		expect(manager.getConnectionStatus("minted")).toBe("connected");
-	});
-
-	it("sends a freshly minted value after a reload", async () => {
+	it("sends a freshly minted value on a manual reconnect and after a reload", async () => {
 		const { manager, config, rotate } = await connected();
 		rotate("Bearer token-2");
+		expect(await manager.reconnectServer("minted", { manual: true })).not.toBeNull();
+		expect(manager.getConnectionStatus("minted")).toBe("connected");
 
+		rotate("Bearer token-3");
 		await manager.disconnectAll();
 		await manager.connectServers({ minted: config }, {});
 		expect((await manager.waitForStartup(0)).connected).toEqual(["minted"]);

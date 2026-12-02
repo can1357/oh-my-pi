@@ -4,23 +4,13 @@
  * the dock, as a card there or as a `picker` Tern hoists into `layer`, and the composer comes back
  * when it closes.
  */
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { describe, expect, it, vi } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import { HistorySearch } from "../src/ui/overlays/pickers/history-search";
 import { ResetUsageSelector } from "../src/ui/overlays/pickers/reset-usage-selector";
 import { TreeSelector, type TreeSelectorNode } from "../src/ui/overlays/pickers/tree-selector";
-import { initTheme } from "../src/ui/theme/service";
-import { createModeTerminal } from "./helpers/mode-terminal";
 import { nativeShell } from "./helpers/native-shell";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 /** The lookup of the native-shell helper these checks read the document through. */
 interface NativeDocument {
@@ -32,48 +22,21 @@ const ENTER = "\r";
 const ESCAPE = "\x1b[27u";
 
 describe("inline selectors in a Tern terminal", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
-	let mode: InteractiveMode;
-
-	beforeAll(() => {
-		initTheme();
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-selectors-native-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({}),
-			modelRegistry,
-		});
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
+	const h = useModeHarness();
+	/** Two signed-in Anthropic OAuth accounts, `org-a` and `org-b`. */
+	const signInTwoAccounts = () =>
+		h.authStorage.credentials.set(
+			"anthropic",
+			["org-a", "org-b"].map(orgId => ({
+				type: "oauth" as const,
+				access: `token-${orgId}`,
+				refresh: `refresh-${orgId}`,
+				expires: Date.now() + 3_600_000,
+				accountId: `account-${orgId}`,
+				email: `${orgId}@example.test`,
+				orgId,
+			})),
 		);
-	});
-
-	afterEach(async () => {
-		mode?.stop();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		vi.restoreAllMocks();
-		resetSettingsForTest();
-	});
 
 	/** Whether the native document holds a node of `kind`. */
 	const has = (ui: NativeDocument, kind: string): boolean => {
@@ -93,9 +56,9 @@ describe("inline selectors in a Tern terminal", () => {
 	};
 
 	it("/debug is a titled card in the composer's place: keys move and filter its list, Escape restores the composer", async () => {
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(h.mode.shell);
 		expect(has(ui, "editor")).toBe(true);
-		await mode.showDebugSelector();
+		await h.mode.showDebugSelector();
 
 		const card = ui.node("card");
 		expect(card.id.startsWith("dock/")).toBe(true);
@@ -122,21 +85,21 @@ describe("inline selectors in a Tern terminal", () => {
 	});
 
 	it("/debug runs the tool a click on its row names and gives the composer back", async () => {
-		await using ui = await nativeShell(mode.shell);
-		await mode.showDebugSelector();
-		const blocks = mode.shell.transcript.blocks().length;
+		await using ui = await nativeShell(h.mode.shell);
+		await h.mode.showDebugSelector();
+		const blocks = h.mode.shell.transcript.blocks().length;
 		ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "list").id, item: "terminal" });
 		await Bun.sleep(0);
 
 		expect(has(ui, "card")).toBe(false);
 		expect(has(ui, "editor")).toBe(true);
-		expect(mode.shell.transcript.blocks().length).toBeGreaterThan(blocks);
+		expect(h.mode.shell.transcript.blocks().length).toBeGreaterThan(blocks);
 	});
 
 	it("/login marks a provider without a credential as not signed in, not as failed", async () => {
-		await using ui = await nativeShell(mode.shell);
-		const checked = vi.spyOn(session.modelRegistry, "getApiKeyForProvider");
-		await mode.showOAuthSelector("login");
+		await using ui = await nativeShell(h.mode.shell);
+		const checked = vi.spyOn(h.session.modelRegistry, "getApiKeyForProvider");
+		await h.mode.showOAuthSelector("login");
 
 		const picker = sheet(ui);
 		expect(picker).toMatchObject({ title: "Sign in", layout: "cards", size: "md" });
@@ -153,25 +116,14 @@ describe("inline selectors in a Tern terminal", () => {
 	});
 
 	it("/logout lists the signed-in provider, then its accounts, each as a hoisted picker", async () => {
-		await authStorage.credentials.set(
-			"anthropic",
-			["org-a", "org-b"].map(orgId => ({
-				type: "oauth" as const,
-				access: `token-${orgId}`,
-				refresh: `refresh-${orgId}`,
-				expires: Date.now() + 3_600_000,
-				accountId: `account-${orgId}`,
-				email: `${orgId}@example.test`,
-				orgId,
-			})),
-		);
-		await using ui = await nativeShell(mode.shell);
-		await mode.showOAuthSelector("logout");
+		await signInTwoAccounts();
+		await using ui = await nativeShell(h.mode.shell);
+		await h.mode.showOAuthSelector("logout");
 		const providers = sheet(ui);
 		expect(providers.title).toBe("Sign out");
 		expect(providers.items!.map(item => item.id)).toEqual(["anthropic"]);
 
-		await mode.showOAuthSelector("logout", "anthropic");
+		await h.mode.showOAuthSelector("logout", "anthropic");
 		const accounts = sheet(ui);
 		expect(accounts.items).toHaveLength(2);
 		ui.type(ESCAPE);
@@ -180,20 +132,9 @@ describe("inline selectors in a Tern terminal", () => {
 	});
 
 	it("/session pin picks an account of the model's provider from a hoisted picker", async () => {
-		await authStorage.credentials.set(
-			"anthropic",
-			["org-a", "org-b"].map(orgId => ({
-				type: "oauth" as const,
-				access: `token-${orgId}`,
-				refresh: `refresh-${orgId}`,
-				expires: Date.now() + 3_600_000,
-				accountId: `account-${orgId}`,
-				email: `${orgId}@example.test`,
-				orgId,
-			})),
-		);
-		await using ui = await nativeShell(mode.shell);
-		await mode.showSessionPinSelector();
+		await signInTwoAccounts();
+		await using ui = await nativeShell(h.mode.shell);
+		await h.mode.showSessionPinSelector();
 		const picker = sheet(ui);
 		expect(picker.items).toHaveLength(2);
 		expect(picker.selected).toBe(picker.items![0]!.id);
@@ -203,14 +144,14 @@ describe("inline selectors in a Tern terminal", () => {
 		ui.type(ENTER);
 		expect(has(ui, "picker")).toBe(false);
 		expect(has(ui, "editor")).toBe(true);
-		expect(authStorage.oauth.accounts("anthropic", session.sessionId).find(account => account.active)?.orgId).toBe(
-			"org-b",
-		);
+		expect(
+			h.authStorage.oauth.accounts("anthropic", h.session.sessionId).find(account => account.active)?.orgId,
+		).toBe("org-b");
 	});
 
 	it("/effort is a hoisted picker whose row click highlights and whose confirm applies the level", async () => {
-		await using ui = await nativeShell(mode.shell);
-		mode.showThinkingSelector();
+		await using ui = await nativeShell(h.mode.shell);
+		h.mode.showThinkingSelector();
 		const picker = sheet(ui);
 		expect(picker).toMatchObject({ title: "Thinking level", size: "md", layout: "rows" });
 		const target = picker.items!.find(item => item.id !== picker.selected)!;
@@ -220,16 +161,16 @@ describe("inline selectors in a Tern terminal", () => {
 		ui.send({ ev: "action", sf: ui.sf, id: ui.node("picker").id, act: "confirm" });
 		expect(has(ui, "picker")).toBe(false);
 		expect(has(ui, "editor")).toBe(true);
-		expect(String(session.configuredThinkingLevel())).toBe(target.id);
+		expect(String(h.session.configuredThinkingLevel())).toBe(target.id);
 	});
 
 	it("history search, the session tree and the reset picker are hoisted pickers in the composer's place", async () => {
-		await using ui = await nativeShell(mode.shell);
+		await using ui = await nativeShell(h.mode.shell);
 		const entries = [
 			{ id: 1, prompt: "first prompt", created_at: 1_700_000_000 },
 			{ id: 2, prompt: "second prompt", created_at: 1_700_000_100 },
 		];
-		const history = mode.showEditorAreaDialog(() => (
+		const history = h.mode.showEditorAreaDialog(() => (
 			<HistorySearch
 				source={{ search: () => entries, getRecent: () => entries, delete: () => {} }}
 				onSelect={() => {}}
@@ -275,7 +216,7 @@ describe("inline selectors in a Tern terminal", () => {
 				children: [result],
 			},
 		];
-		const tree = mode.showEditorAreaDialog(() => (
+		const tree = h.mode.showEditorAreaDialog(() => (
 			<TreeSelector
 				roots={roots}
 				currentLeafId="result"
@@ -297,7 +238,7 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(ui.node("code").p).toMatchObject({ text: "alpha\nbeta", wrap: true });
 		tree.close();
 
-		const reset = mode.showEditorAreaDialog(() => (
+		const reset = h.mode.showEditorAreaDialog(() => (
 			<ResetUsageSelector
 				accounts={[
 					{
@@ -321,15 +262,15 @@ describe("inline selectors in a Tern terminal", () => {
 	});
 
 	it("a hook select is a hoisted picker; an inline one is a dock card whose row click answers", async () => {
-		await using ui = await nativeShell(mode.shell);
-		const plain = mode.showHookSelector("Pick a fruit", ["Apple", "Banana"]);
+		await using ui = await nativeShell(h.mode.shell);
+		const plain = h.mode.showHookSelector("Pick a fruit", ["Apple", "Banana"]);
 		expect(sheet(ui)).toMatchObject({ title: "Pick a fruit", size: "md", noun: "options" });
 		ui.type(DOWN);
 		ui.type(ENTER);
 		expect(await plain).toBe("Banana");
 		expect(has(ui, "editor")).toBe(true);
 
-		const inline = mode.showHookSelector("Save where?", ["Project", "Global"], { inline: true });
+		const inline = h.mode.showHookSelector("Save where?", ["Project", "Global"], { inline: true });
 		const card = ui.node("card");
 		expect(card.id.startsWith("dock/")).toBe(true);
 		expect(card.p).toMatchObject({ role: "omp.overlay.hook-select", head: "Save where?" });
@@ -342,13 +283,13 @@ describe("inline selectors in a Tern terminal", () => {
 	});
 
 	it("a hook confirm answers from its picker; hook input and editor take the composer's place with the keyboard", async () => {
-		await using ui = await nativeShell(mode.shell);
-		const confirm = mode.showHookConfirm("Delete?", "This cannot be undone.");
+		await using ui = await nativeShell(h.mode.shell);
+		const confirm = h.mode.showHookConfirm("Delete?", "This cannot be undone.");
 		expect(sheet(ui)).toMatchObject({ title: "Delete?", subtitle: "This cannot be undone." });
 		ui.type(ENTER);
 		expect(await confirm).toBe(true);
 
-		const input = mode.showHookInput("Name the thing", "e.g. widget");
+		const input = h.mode.showHookInput("Name the thing", "e.g. widget");
 		const field = ui.node("input");
 		expect(field.id.startsWith("dock/")).toBe(true);
 		expect(has(ui, "editor")).toBe(false);
@@ -358,11 +299,11 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(await input).toBe("gadget");
 		expect(has(ui, "editor")).toBe(true);
 
-		const editor = mode.showHookEditor("Describe the thing", "first line");
+		const editor = h.mode.showHookEditor("Describe the thing", "first line");
 		const area = ui.node("editor");
 		expect(area.id.startsWith("dock/")).toBe(true);
 		// The editor may fill the pane less the rows its chrome and the status rows take.
-		expect(area.p).toMatchObject({ text: "first line", maxLines: Math.max(3, mode.shell.size().rows - 12) });
+		expect(area.p).toMatchObject({ text: "first line", maxLines: Math.max(3, h.mode.shell.size().rows - 12) });
 		ui.type(ESCAPE);
 		expect(await editor).toBeUndefined();
 		expect(ui.node("editor").p.text).toBe("");

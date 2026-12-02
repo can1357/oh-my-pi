@@ -26,6 +26,7 @@ import {
 	type EditMode,
 	type EditToolDetails,
 	type EditToolPerFileResult,
+	inspectionFileEntries,
 	type Operation,
 	type PerFileDiffPreview,
 } from "../../tools/details/edit";
@@ -240,19 +241,7 @@ let inspected: { mode: EditMode; input: string; entries?: FileEntry[]; error?: s
 function inspectEntries(mode: EditMode, input: string): { entries: FileEntry[]; error?: string } {
 	if (inspected?.mode !== mode || inspected.input !== input) {
 		try {
-			const inspection = editInspect(mode, JSON.stringify({ input }));
-			const entries = new Map<string, FileEntry>();
-			for (const path of inspection.paths) entries.set(path, { path });
-			for (const intent of inspection.fileOps) {
-				const entry = entries.get(intent.path) ?? { path: intent.path };
-				if (intent.kind === "delete") entry.op = "delete";
-				else if (intent.kind === "move") {
-					entry.op = "update";
-					entry.rename = intent.to;
-				}
-				entries.set(intent.path, entry);
-			}
-			inspected = { mode, input, entries: [...entries.values()] };
+			inspected = { mode, input, entries: inspectionFileEntries(editInspect(mode, JSON.stringify({ input }))) };
 		} catch (error) {
 			inspected = { mode, input, error: error instanceof Error ? error.message : String(error) };
 		}

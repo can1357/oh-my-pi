@@ -1,111 +1,43 @@
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { afterEach, expect, it, vi } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { type CreatedSession, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
-let tempDir: TempDir;
-let authStorage: AuthStorage | undefined;
-let session: AgentSession;
-let sessionManager: SessionManager;
-let mock: MockModel;
+const h = useSessionHarness();
+afterEach(() => vi.restoreAllMocks());
 
-beforeEach(() => {
-	tempDir = TempDir.createSync("@pi-agent-session-force-tool-");
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-
-	authStorage = createInMemoryAuthStorage();
-	authStorage.keys.setRuntime("anthropic", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-	const settings = Settings.isolated({ "compaction.enabled": false });
-	sessionManager = SessionManager.inMemory(tempDir.path());
-
-	const emptyObjectSchema = type("object");
-
-	const bashTool: AgentTool = {
-		name: "bash",
-		label: "Bash",
-		description: "Mock bash tool",
-		parameters: emptyObjectSchema,
-		execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
-	};
-	const writeTool: AgentTool = {
-		name: "write",
-		label: "Write",
-		description: "Mock write tool",
-		parameters: emptyObjectSchema,
-		execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
-	};
-
-	mock = createMockModel({ handler: () => ({ content: ["done"] }) });
-
-	const agent = new Agent({
-		getToolChoice: () => session.nextToolChoiceDirective(),
-		getApiKey: () => "test-key",
-		initialState: {
-			model,
-			systemPrompt: ["Test"],
-			tools: [bashTool, writeTool],
-			messages: [],
-		},
-		convertToLlm,
-		streamFn: mock.stream,
-	});
-
-	session = new AgentSession({
-		agent,
+function setup() {
+	const tools = [stubTool("bash"), stubTool("write")];
+	const sessionManager = SessionManager.inMemory(h.dir.path());
+	const created: CreatedSession = h.create({
+		tools,
+		toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 		sessionManager,
-		settings,
-		modelRegistry,
-		toolRegistry: new Map([
-			[bashTool.name, bashTool],
-			[writeTool.name, writeTool],
-		]),
+		mock: { handler: () => ({ content: ["done"] }) },
+		agent: { getToolChoice: () => created.session.nextToolChoiceDirective() },
 	});
-});
-
-afterEach(async () => {
-	await session.dispose();
-	authStorage?.close();
-	authStorage = undefined;
-	tempDir.removeSync();
-});
-
-async function deferForcedWrite(): Promise<void> {
-	session.setForcedToolChoice("write");
-	session.agent.setBeforeModelCall(() => ({ stop: true, reason: "session transition" }));
-	await session.agent.prompt("defer");
-	session.agent.setBeforeModelCall(undefined);
-	expect(mock.calls).toHaveLength(0);
+	/** Queue a forced `write`, then stop the turn before any model call so the choice stays deferred. */
+	const deferForcedWrite = async () => {
+		created.session.setForcedToolChoice("write");
+		created.agent.setBeforeModelCall(() => ({ stop: true, reason: "session transition" }));
+		await created.agent.prompt("defer");
+		created.agent.setBeforeModelCall(undefined);
+		expect(created.mock.calls).toHaveLength(0);
+	};
+	return { ...created, sessionManager, deferForcedWrite };
 }
 
-it("forces specific tool, then transitions to none, then clears", () => {
+it("forces a specific tool, then none, then clears; rejects non-active tools", () => {
+	const { session } = setup();
+	expect(() => session.setForcedToolChoice("read")).toThrow('Tool "read" is not currently active.');
 	session.setForcedToolChoice("write");
-
-	const first = session.nextToolChoiceDirective();
-	const second = session.nextToolChoiceDirective();
-	const third = session.nextToolChoiceDirective();
-
-	expect(first).toEqual({ type: "tool", name: "write" });
-	// After the forced call, "none" prevents the loop from making more tool calls
-	expect(second).toBe("none");
-	// After "none" is consumed, override clears entirely
-	expect(third).toBeUndefined();
+	expect(session.nextToolChoiceDirective()).toEqual({ type: "tool", name: "write" });
+	expect(session.nextToolChoiceDirective()).toBe("none");
+	expect(session.nextToolChoiceDirective()).toBeUndefined();
 });
 
 it("drops an unavailable forced choice with the rest of its sequence", async () => {
+	const { session } = setup();
 	session.setForcedToolChoice("write");
-
 	await session.setActiveToolsByName(["bash"]);
 	expect(session.nextToolChoiceDirective()).toBeUndefined();
 	expect(session.toolChoiceQueue.hasInFlight).toBe(false);
@@ -115,11 +47,8 @@ it("drops an unavailable forced choice with the rest of its sequence", async () 
 	expect(session.nextToolChoiceDirective()).toBeUndefined();
 });
 
-it("throws when forcing a non-active tool", () => {
-	expect(() => session.setForcedToolChoice("read")).toThrow('Tool "read" is not currently active.');
-});
-
 it("drops a deferred forced choice when branching", async () => {
+	const { session, sessionManager, mock, deferForcedWrite } = setup();
 	const entryId = sessionManager.appendMessage({
 		role: "user",
 		content: [{ type: "text", text: "branch target" }],
@@ -135,11 +64,12 @@ it("drops a deferred forced choice when branching", async () => {
 });
 
 it("retains a deferred forced choice when session switching rolls back", async () => {
+	const { session, sessionManager, mock, deferForcedWrite } = setup();
 	await deferForcedWrite();
 	const failure = new Error("switch failed");
 	vi.spyOn(sessionManager, "setSessionFile").mockRejectedValueOnce(failure);
 
-	await expect(session.switchSession(path.join(tempDir.path(), "target.jsonl"))).rejects.toBe(failure);
+	await expect(session.switchSession(h.dir.join("target.jsonl"))).rejects.toBe(failure);
 	await session.agent.prompt("retry current session");
 
 	expect(mock.calls).toHaveLength(1);

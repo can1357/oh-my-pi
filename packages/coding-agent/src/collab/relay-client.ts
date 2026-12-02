@@ -11,7 +11,9 @@
  */
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { logger } from "@oh-my-pi/pi-utils";
-import { open, sealSerialized } from "./crypto";
+import { sealText } from "@oh-my-pi/pi-utils/aes-gcm";
+import { RelayRetry } from "@oh-my-pi/pi-wire/relay-retry";
+import { open } from "./crypto";
 import type { CollabFrame, EncodedFrame, RelayControlMessage } from "./protocol";
 import { packEnvelope, unpackEnvelope } from "./protocol";
 
@@ -22,8 +24,6 @@ const RELAY_CLOSE_REASONS: Record<number, string> = {
 	4029: "room is full",
 };
 
-const BACKOFF_BASE_MS = 1_000;
-const BACKOFF_MAX_MS = 30_000;
 /**
  * How long after a transient drop a host keeps retrying the relay's duplicate-host
  * close (4009). The client can see its connection end before the relay does, and
@@ -57,13 +57,19 @@ export const HOST_RECLAIM_CONFIRM_MS = 1_000;
 export const RELAY_PING_INTERVAL_MS = 15_000;
 /** A socket that has heard nothing, not even a pong, for this long is dropped and retried. */
 export const RELAY_SILENCE_LIMIT_MS = 40_000;
-const MAX_PENDING_SENDS = 256;
 /**
  * Ceiling on the queue's summed charge: a frame's serialized length, or the bytes a
- * lazy batch's iterator keeps reachable. The head's charge is waived (see
- * {@link CollabSocket.#fits}), so the true ceiling is this plus one entry.
+ * lazy batch's iterator keeps reachable, plus {@link PENDING_SEND_OVERHEAD_BYTES} per
+ * entry. The head's charge is waived (see {@link CollabSocket.#fits}), so the true
+ * ceiling is this plus one entry. It is the queue's only global bound: a flood of tiny
+ * frames is bounded by the same number as a few large ones. There is deliberately no
+ * entry-count cap: a welcome snapshot holds the head for as long as the relay takes to
+ * drain it, and a count cap would end the room for the live frames a busy agent emits
+ * meanwhile, however little memory they hold (#17286).
  */
 const MAX_PENDING_SEND_BYTES = 16 * 1024 * 1024;
+/** Charged per queued entry on top of its payload: the entry record, its iterator, and its seal promise. */
+const PENDING_SEND_OVERHEAD_BYTES = 1024;
 /** Entries one guest may hold. A peer at its share is shed, not the room. */
 const MAX_PEER_PENDING_SENDS = 32;
 /**
@@ -81,7 +87,7 @@ const WS_BACKPRESSURE_DRAIN_RETRY_MS = 25;
 interface PendingSend {
 	frames: Iterator<CollabFrame | string>;
 	targetPeer: number;
-	/** Charge against {@link MAX_PENDING_SEND_BYTES}, waived while this entry is the head. */
+	/** Payload charged against {@link MAX_PENDING_SEND_BYTES} on top of the per-entry overhead; waived while this entry is the head. */
 	bytes: number;
 	/** Materializes frames as the transport drains; the welcome-plus-snapshot batch. */
 	lazy: boolean;
@@ -116,7 +122,7 @@ export class CollabSocket {
 
 	readonly #opts: CollabSocketOptions;
 	#ws: WebSocket | null = null;
-	#retryTimer: NodeJS.Timeout | undefined;
+	readonly #retry = new RelayRetry();
 	#backpressureDrainTimer: NodeJS.Timeout | undefined;
 	#attempt = 0;
 	/** Terminal state: intentional close or fatal failure. Cleared by connect(). */
@@ -204,7 +210,7 @@ export class CollabSocket {
 	onRoomRecreated?: () => void;
 
 	connect(): void {
-		if (this.#ws || this.#retryTimer) return;
+		if (this.#ws || this.#retry.pending) return;
 		this.#closed = false;
 		this.#retryMissingRoom = false;
 		this.#hostReclaimUntil = undefined;
@@ -415,9 +421,9 @@ export class CollabSocket {
 		for (const pending of this.#pendingSends) {
 			if ((!withAdvisories && pending.advisory) || without?.(pending)) continue;
 			count++;
-			if (pending !== this.#pendingSends[0]) charged += pending.bytes;
+			if (pending !== this.#pendingSends[0]) charged += pending.bytes + PENDING_SEND_OVERHEAD_BYTES;
 		}
-		return count === 0 || (count < MAX_PENDING_SENDS && charged + bytes <= MAX_PENDING_SEND_BYTES);
+		return count === 0 || charged + bytes + PENDING_SEND_OVERHEAD_BYTES <= MAX_PENDING_SEND_BYTES;
 	}
 
 	#pendingForPeer(peerId: number, without?: (pending: PendingSend) => boolean): number {
@@ -429,16 +435,15 @@ export class CollabSocket {
 	}
 
 	/**
-	 * Shed the peer holding most of whichever resource is exhausted: entries when the
-	 * queue is at its entry cap, bytes otherwise. A head's waived bytes still count: its
+	 * Shed the peer holding the largest charge. A head's waived bytes still count: its
 	 * drain is what holds every later entry. False when no peer holds any.
 	 */
 	#shedHeaviestPeer(): boolean {
-		const byCount = this.#pendingSends.length >= MAX_PENDING_SENDS;
 		const load = new Map<number, number>();
 		for (const pending of this.#pendingSends) {
 			if (pending.targetPeer === 0) continue;
-			load.set(pending.targetPeer, (load.get(pending.targetPeer) ?? 0) + (byCount ? 1 : pending.bytes));
+			const charge = pending.bytes + PENDING_SEND_OVERHEAD_BYTES;
+			load.set(pending.targetPeer, (load.get(pending.targetPeer) ?? 0) + charge);
 		}
 		let heaviest = 0;
 		let most = 0;
@@ -509,7 +514,7 @@ export class CollabSocket {
 				if (this.#closed || generation !== this.#sendGeneration) return;
 				if (pending.cancelled) continue;
 				const serialized = typeof next.value === "string" ? next.value : JSON.stringify(next.value);
-				const sealed = await sealSerialized(this.#opts.key, serialized);
+				const sealed = await sealText(this.#opts.key, serialized);
 				if (this.#closed || generation !== this.#sendGeneration) return;
 				if (pending.cancelled) continue;
 				if ((await this.#sendEnvelope(pending, packEnvelope(pending.targetPeer, sealed), generation)) === "stop") {
@@ -535,7 +540,7 @@ export class CollabSocket {
 				value = next.value;
 			}
 			const serialized = typeof value === "string" ? value : JSON.stringify(value);
-			const sealed = await sealSerialized(this.#opts.key, serialized);
+			const sealed = await sealText(this.#opts.key, serialized);
 			if (this.#closed || generation !== this.#sendGeneration) return;
 			if (pending.cancelled) continue;
 			const envelope = packEnvelope(pending.targetPeer, sealed);
@@ -640,8 +645,8 @@ export class CollabSocket {
 
 	/** Intentional close: clears any retry timer, suppresses reconnect. A later connect() starts fresh. */
 	close(): void {
-		const hadActivity = this.#ws !== null || this.#retryTimer !== undefined;
-		this.#clearRetry();
+		const hadActivity = this.#ws !== null || this.#retry.pending;
+		this.#retry.clear();
 		this.#clearProvisional();
 		this.#stopHeartbeat();
 		const wasClosed = this.#closed;
@@ -913,7 +918,7 @@ export class CollabSocket {
 	#failFatal(reason: string): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#clearRetry();
+		this.#retry.clear();
 		this.#clearProvisional();
 		this.#stopHeartbeat();
 		this.#discardPendingSends();
@@ -929,20 +934,13 @@ export class CollabSocket {
 		this.onClose?.(reason, false);
 	}
 
-	#scheduleRetry(attempt: number, maxMs = BACKOFF_MAX_MS): void {
-		const base = Math.min(BACKOFF_BASE_MS * 2 ** attempt, maxMs);
-		const delay = base * (0.75 + Math.random() * 0.5);
-		this.#retryTimer = setTimeout(() => {
-			this.#retryTimer = undefined;
-			if (this.#closed) return;
-			this.#openSocket();
-		}, delay);
-	}
-
-	#clearRetry(): void {
-		if (this.#retryTimer !== undefined) {
-			clearTimeout(this.#retryTimer);
-			this.#retryTimer = undefined;
-		}
+	#scheduleRetry(attempt: number, maxMs?: number): void {
+		this.#retry.schedule(
+			attempt,
+			() => {
+				if (!this.#closed) this.#openSocket();
+			},
+			maxMs,
+		);
 	}
 }

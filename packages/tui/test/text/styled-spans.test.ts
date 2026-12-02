@@ -5,19 +5,11 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { bold } from "@oh-my-pi/pi-tui/theme/theme";
 
 describe("styled text as spans", () => {
-	it("names the theme color an escape came from and keeps plain runs unstyled", () => {
+	it("names theme tokens, combines attributes, merges neighbors and preserves line breaks", () => {
 		const theme = currentTheme();
-		expect(styledSpans(`Manage hosts.\n\n${theme.fg("accent", "Commands:")}\n  /ssh list`)).toEqual([
-			{ t: "Manage hosts.\n\n" },
-			{ t: "Commands:", s: "accent" },
-			{ t: "\n  /ssh list" },
-		]);
-	});
-
-	it("combines a color with attributes and merges neighbours of one style", () => {
-		const theme = currentTheme();
-		const styled = `${theme.fg("dim", "Use")}${theme.fg("dim", " now")} ${bold(theme.fg("error", "stop"))} \x1b[3;9mgone\x1b[0m`;
+		const styled = `Start.\n${theme.fg("dim", "Use")}${theme.fg("dim", " now")} ${bold(theme.fg("error", "stop"))} \x1b[3;9mgone\x1b[0m`;
 		expect(styledSpans(styled)).toEqual([
+			{ t: "Start.\n" },
 			{ t: "Use now", s: "dim" },
 			{ t: " " },
 			{ t: "stop", s: "error strong" },

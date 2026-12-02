@@ -1,25 +1,16 @@
-import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { compileCompatRules } from "../scripts/compat-compiler";
+import { expect, test } from "bun:test";
+import { compiledSeed } from "./helpers/ucatalog2";
 
-const RULES_DIR = path.join(import.meta.dir, "../src/compat/rules");
-
-describe("rerank catalog policy", () => {
-	test("OpenRouter's documented rerank seed resolves onto the rerank runner", async () => {
-		const rules = await compileCompatRules(RULES_DIR);
-		const provider = rules.providers.openrouter;
-		if (!provider?.seed) throw new Error("openrouter has no catalog seed");
-		expect(provider.kindApis?.rerank).toBe("openrouter-rerank");
-		const models = provider.seed.models
-			.filter(row => row.api === "openrouter-rerank")
-			.map(row => buildModel(row as ModelSpec));
-		expect(models.map(model => model.id)).toEqual(["cohere/rerank-v3.5"]);
-		expect(models[0]).toMatchObject({
+test("OpenRouter's documented rerank seed resolves onto the rerank runner", async () => {
+	const { kindApis, models } = await compiledSeed("openrouter", "openrouter-rerank");
+	expect(kindApis?.rerank).toBe("openrouter-rerank");
+	expect(models).toMatchObject([
+		{
+			id: "cohere/rerank-v3.5",
 			kind: "rerank",
 			api: "openrouter-rerank",
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		});
-	});
+		},
+	]);
+	expect(models).toHaveLength(1);
 });
