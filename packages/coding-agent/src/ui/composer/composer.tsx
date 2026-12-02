@@ -1259,6 +1259,11 @@ export class Composer {
 		return this.#atoms().filter(atom => atom.kind !== "token" && text.includes(atom.label));
 	}
 
+	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
+	chipRanges(): readonly { readonly from: number; readonly to: number }[] {
+		return atomRanges(this.#text(), this.#atoms());
+	}
+
 	/**
 	 * A paste into the field: the app's handlers first ({@link addPasteHandler}), then a large
 	 * one collapses into a text chip; anything else is left for the field to type.

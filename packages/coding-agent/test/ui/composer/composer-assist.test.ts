@@ -76,6 +76,32 @@ describe("macOS spelling", () => {
 			expect(inputRow(term)).toMatch(/\x1b\[4m(?:\x1b\[[\d;]*m)*teh/);
 		}));
 
+	test("marks no typo inside a skill chip while the same word as prose keeps its mark", () =>
+		inTerminal(async () => {
+			const composer = spelled(true, false);
+			composer.setAtomizer(
+				skillAtomizer(
+					name => (name === "teh" ? "/tmp/skills/teh/SKILL.md" : undefined),
+					() => "✦",
+				),
+			);
+			// The first read asks the backend; its answer lands after the next settle.
+			const typos = async () => {
+				const decor = () => {
+					const props = composer.field.props();
+					return ("decor" in props ? (props.decor ?? []) : []).filter(d => d.s === "typo");
+				};
+				decor();
+				await settle();
+				return decor();
+			};
+			composer.setCollapsedText("/skill:teh now");
+			expect(await typos()).toEqual([]);
+			composer.setCollapsedText("/skill:teh teh now");
+			const [chip] = composer.chipRanges();
+			expect(await typos()).toEqual([{ from: chip!.to + 1, to: chip!.to + 4, s: "typo" }]);
+		}));
+
 	test("autocorrects a word a space completes", () =>
 		inTerminal(async mount => {
 			const composer = spelled(false, true);
