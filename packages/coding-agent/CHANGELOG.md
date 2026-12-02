@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- A hashline edit rejected for a stale tag shows the anchored rows where they sit in the current file instead of at the old line numbers, so a retry under the new tag at the old numbers is refused rather than overwriting an unrelated line ([#21219](https://github.com/can1357/oh-my-pi/pull/21219) by [@dev-dami](https://github.com/dev-dami))
 - A subagent revived from its stored session no longer keeps sending prompt-cache warming requests after it finishes; like a fresh task subagent, it warms only while running ([#21385](https://github.com/can1357/oh-my-pi/issues/21385))
 - The foreign config migration marker and task-agent cache now use their XDG state and cache directories when enabled, preserving completed migration reviews ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).

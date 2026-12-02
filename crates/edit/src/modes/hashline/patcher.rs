@@ -106,7 +106,18 @@ pub(crate) fn mismatch(
 ) -> EditError {
 	let actual = file_hash(normalized);
 	let file_lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
-	let anchor_lines = section.collect_anchor_lines().unwrap_or_default();
+	let mut anchor_lines = section.collect_anchor_lines().unwrap_or_default();
+	// A stale tag whose snapshot this session holds numbers its anchors
+	// against that snapshot. At those numbers the current file may hold other
+	// rows, so show the rows where the anchored lines sit now; recording the
+	// old rows as seen would let a resend under the new tag at the stale
+	// numbers overwrite unrelated lines.
+	if let Some(previous) = store.by_hash(canonical, expected) {
+		anchor_lines =
+			super::recovery::remapped_anchor_lines(&previous.text, normalized, &anchor_lines);
+		anchor_lines.sort_unstable();
+		anchor_lines.dedup();
+	}
 	// The reply hands back the current tag and prints the rows around each
 	// anchor in full, so those rows count as seen for a resend under it.
 	record_reply_provenance(store, canonical, normalized, || {
@@ -1277,6 +1288,61 @@ mod lifecycle {
 			.unwrap_err();
 		assert!(err.contains("never displayed"), "unexpected error: {err}");
 		assert_eq!(ctx.text("case-b.ts"), before);
+	}
+
+	/// Another writer shifts the file and changes the anchored line, so the
+	/// stale tag cannot be recovered.
+	fn shift_and_change_line_20(ctx: &Lifecycle, file: &str) -> String {
+		let shifted = ctx
+			.text(file)
+			.replacen("let v0001 = 1;\n", "let v0001 = 1;\n// a\n// b\n// c\n// d\n// e\n", 1)
+			.replace("let v0020 = 20;", "let v0020 = 2020;");
+		ctx.write_text(file, &shifted);
+		shifted
+	}
+
+	/// The stale rejection shows the anchored line where it sits now, so a
+	/// retry under the live tag at the shown number applies without another
+	/// round trip.
+	#[tokio::test]
+	async fn stale_conflict_shows_the_moved_line_and_accepts_a_retry_there() {
+		let ctx = Lifecycle::new("case-m.ts", 30);
+		let tag0 = ctx.read("case-m.ts", &all_seen(30));
+		let shifted = shift_and_change_line_20(&ctx, "case-m.ts");
+		let err = ctx
+			.edit(&format!("[case-m.ts#{tag0}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("file changed between read and edit"), "unexpected error: {err}");
+		assert!(err.contains("*25:let v0020 = 2020;"), "moved line not shown: {err}");
+		assert!(!err.contains("20:let v0015 = 15;"), "old-number row shown: {err}");
+		let live = crate::store::file_hash(&shifted);
+		ctx.edit(&format!("[case-m.ts#{live}]\nPUT 25.=25:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap();
+		assert!(
+			ctx.text("case-m.ts")
+				.contains("let v0019 = 19;\nlet v0020 = 21;\nlet v0021 = 21;")
+		);
+	}
+
+	/// A retry that copies the live tag but keeps the stale number would hit
+	/// an unrelated row; the rejection never displayed it, so the guard holds.
+	#[tokio::test]
+	async fn stale_conflict_retry_at_the_old_number_stays_rejected() {
+		let ctx = Lifecycle::new("case-n.ts", 30);
+		let tag0 = ctx.read("case-n.ts", &all_seen(30));
+		let shifted = shift_and_change_line_20(&ctx, "case-n.ts");
+		ctx.edit(&format!("[case-n.ts#{tag0}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap_err();
+		let live = crate::store::file_hash(&shifted);
+		let err = ctx
+			.edit(&format!("[case-n.ts#{live}]\nPUT 20.=20:\n+let v0020 = 21;\n"))
+			.await
+			.unwrap_err();
+		assert!(err.contains("never displayed"), "unexpected error: {err}");
+		assert_eq!(ctx.text("case-n.ts"), shifted);
 	}
 
 	/// Pure insertions carry no replaced content to evidence the boundary

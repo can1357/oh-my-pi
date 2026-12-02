@@ -91,6 +91,37 @@ pub(crate) fn current_line_map(previous: &str, current: &str) -> HashMap<u32, u3
 	build_line_map(previous, current)
 }
 
+/// How far from a changed anchor [`remapped_anchor_lines`] looks for an
+/// unchanged neighbor to take its offset from.
+const REMAP_NEIGHBOR_REACH: u32 = 5;
+
+/// Where `anchors`, numbered against `previous`, sit in `current`. An anchor
+/// an intervening change left untouched maps directly; a changed one takes the
+/// offset of its nearest untouched neighbor within [`REMAP_NEIGHBOR_REACH`]
+/// lines. Anchors with no such neighbor are omitted.
+pub(crate) fn remapped_anchor_lines(previous: &str, current: &str, anchors: &[u32]) -> Vec<u32> {
+	let map = build_line_map(previous, current);
+	let line_count = u32::try_from(current.split('\n').count()).unwrap_or(u32::MAX);
+	anchors
+		.iter()
+		.filter_map(|&anchor| {
+			map.get(&anchor).copied().or_else(|| {
+				(1..=REMAP_NEIGHBOR_REACH).find_map(|distance| {
+					let above = anchor
+						.checked_sub(distance)
+						.and_then(|line| map.get(&line))
+						.map(|&line| line + distance);
+					above.or_else(|| {
+						map.get(&(anchor + distance))
+							.and_then(|&line| line.checked_sub(distance))
+					})
+				})
+			})
+		})
+		.filter(|&line| line >= 1 && line <= line_count)
+		.collect()
+}
+
 fn duplicated_values(lines: &[&str]) -> HashSet<String> {
 	let mut seen = HashSet::new();
 	let mut duplicated = HashSet::new();
