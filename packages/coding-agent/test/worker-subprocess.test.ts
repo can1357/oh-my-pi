@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createWorkerSubprocess, type SpawnedSubprocess } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 interface FakeWorkerOutbound {
 	type: "pong";
@@ -142,7 +143,8 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			cwd: repoRoot,
 			stdout: "pipe",
 			stderr: "pipe",
-			env: { ...process.env, PI_TEST_RUNTIME: "0" },
+			// The parent runs as the CLI does, as production, in a home of its own.
+			env: createProductionChildEnv(),
 		});
 		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		expect(exitCode).toBe(0);
@@ -166,7 +168,7 @@ describe("malformed worker IPC frame does not terminate the parent", () => {
 			cwd: repoRoot,
 			stdout: "pipe",
 			stderr: "pipe",
-			env: { ...process.env, PI_TEST_RUNTIME: "0" },
+			env: createProductionChildEnv(),
 		});
 		const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
 		expect(exitCode).toBe(1);

@@ -14,6 +14,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 import { runCli } from "../src/cli";
 import * as profileAliasCli from "../src/cli/profile-alias";
 
@@ -35,8 +36,9 @@ async function runProbe(args: string[], marker: string, env: Record<string, stri
 		cwd: repoRoot,
 		stdout: "pipe",
 		stderr: "pipe",
+		// As production: a test process reads no agent dir's .env.
 		env: {
-			...process.env,
+			...createProductionChildEnv(),
 			HOME: home,
 			USERPROFILE: home,
 			PI_CONFIG_DIR: ".test-config",

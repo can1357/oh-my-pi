@@ -14,6 +14,7 @@ import {
 	stripGitRepoLocationEnv,
 	withOmpOtelEnv,
 } from "@oh-my-pi/pi-utils/env";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 const tempDirs: string[] = [];
 const envModulePath = path.join(import.meta.dir, "..", "src", "env.ts");
@@ -32,14 +33,18 @@ function tempProject(dotenv: string, extra: Record<string, string> = {}): string
 	return dir;
 }
 
-/** Runs a script in a fresh Bun (module-load dotenv state included) and parses the JSON it writes. */
+/**
+ * Runs a script in a fresh Bun (module-load dotenv state included) and parses the JSON it writes. The child gets this
+ * process's environment, which marks it as a test child, or with `production` a production child's in a home of its
+ * own ({@link createProductionChildEnv}); `env` goes on top of either.
+ */
 async function runFresh(
 	argv: string[],
-	options: { cwd?: string; env?: Record<string, string | undefined> } = {},
+	options: { cwd?: string; env?: Record<string, string | undefined>; production?: boolean } = {},
 ): Promise<unknown> {
 	const proc = Bun.spawn([process.execPath, ...argv], {
 		cwd: options.cwd,
-		env: { ...process.env, ...options.env },
+		env: { ...(options.production ? createProductionChildEnv() : process.env), ...options.env },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -210,10 +215,12 @@ it("stripGitRepoLocationEnv matches case-insensitively on win32 and exactly on P
 });
 
 describe("isBunTestRuntime", () => {
+	// As production, in a home of its own, with the runner signals of each case on top.
 	const probe = (env: Record<string, string | undefined>, probePath: string) =>
 		runFresh([probePath], {
 			cwd: tempProject(""),
-			env: { NODE_ENV: undefined, BUN_ENV: undefined, PI_TEST_RUNTIME: undefined, ...env },
+			env: { NODE_ENV: undefined, BUN_ENV: undefined, ...env },
+			production: true,
 		});
 	const defaultProbe = path.join(import.meta.dir, "fixtures", "test-runtime-probe.ts");
 
@@ -234,6 +241,50 @@ describe("isBunTestRuntime", () => {
 			"runtime_test.ts",
 		);
 		expect(await probe({ NODE_ENV: "test" }, underscoreProbe)).toBe(true);
+	});
+});
+
+describe("the home's dotenv files", () => {
+	const names = ["HOME_DOTENV_PROBE", "CONFIG_ROOT_DOTENV_PROBE", "AGENT_DOTENV_PROBE"];
+
+	// A production probe in a home whose `.env`, `.omp/.env` and `.omp/agent/.env` each set one of `names`, with `env`
+	// on top. It prints the names it loaded, and the names loaded by a child it gives its `process.env`.
+	async function probeHome(env: Record<string, string>, probeName = "probe.ts"): Promise<unknown> {
+		const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-home-dotenv-"));
+		tempDirs.push(home);
+		fs.mkdirSync(path.join(home, ".omp", "agent"), { recursive: true });
+		fs.mkdirSync(path.join(home, "project"));
+		fs.writeFileSync(path.join(home, ".env"), `${names[0]}=1\n`);
+		fs.writeFileSync(path.join(home, ".omp", ".env"), `${names[1]}=1\n`);
+		fs.writeFileSync(path.join(home, ".omp", "agent", ".env"), `${names[2]}=1\n`);
+		const loaded = `${JSON.stringify(names)}.filter(name => process.env[name] !== undefined)`;
+		const child = `import ${JSON.stringify(envModulePath)}; process.stdout.write(JSON.stringify(${loaded}));`;
+		const probePath = path.join(home, probeName);
+		fs.writeFileSync(
+			probePath,
+			[
+				`import ${JSON.stringify(envModulePath)};`,
+				`const child = Bun.spawnSync([process.execPath, "-e", ${JSON.stringify(child)}], { env: process.env });`,
+				`process.stdout.write(JSON.stringify({ self: ${loaded}, child: JSON.parse(child.stdout.toString()) }));`,
+			].join("\n"),
+		);
+		return runFresh([probePath], {
+			cwd: path.join(home, "project"),
+			env: { HOME: home, USERPROFILE: home, ...env },
+			production: true,
+		});
+	}
+
+	it("are loaded by a production process and its children", async () => {
+		expect(await probeHome({})).toEqual({ self: names, child: names });
+	});
+
+	it("are loaded by neither a test child nor its children", async () => {
+		expect(await probeHome({ PI_TEST_RUNTIME: "1" })).toEqual({ self: [], child: [] });
+	});
+
+	it("are not loaded by a bun test entry, which marks its children as test children", async () => {
+		expect(await probeHome({ NODE_ENV: "test" }, "probe_test.ts")).toEqual({ self: [], child: [] });
 	});
 });
 
@@ -288,6 +339,7 @@ describe("OTEL_* from omp's own .env files", () => {
 	}
 
 	// The dotenv loader runs at module load, so each case needs a fresh process whose agent dir and HOME are temp dirs.
+	// It runs as production: a test process reads none of the home's dotenv files.
 	async function runProbe(shellEnv: Record<string, string>): Promise<ProbeResult> {
 		const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-utils-otel-home-"));
 		tempDirs.push(home);
@@ -314,6 +366,7 @@ describe("OTEL_* from omp's own .env files", () => {
 			"process.stdout.write(JSON.stringify({ bunEnv: pick(name => Bun.env[name]), otelEnv: pick(name => $otelEnv(name)), insideWindow, afterWindow: pick(name => process.env[name]), bashChildEnv }));",
 		].join("\n");
 		return (await runFresh(["--no-install", "--no-env-file", "--eval", script], {
+			production: true,
 			cwd,
 			env: {
 				HOME: home,

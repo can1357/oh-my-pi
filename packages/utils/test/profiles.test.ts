@@ -18,6 +18,7 @@ import {
 	setProfile,
 } from "@oh-my-pi/pi-utils/dirs";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 import { saveEnv } from "./helpers/Uutils2";
 
 const xdgKeys = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"] as const;
@@ -28,7 +29,8 @@ async function probe(root: string, source: string, overrides: Record<string, str
 		cwd: root,
 		stdout: "pipe",
 		stderr: "pipe",
-		env: { ...process.env, ...overrides },
+		// As production, in a home of its own: a test process reads no agent dir's .env.
+		env: { ...createProductionChildEnv(), ...overrides },
 	});
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
