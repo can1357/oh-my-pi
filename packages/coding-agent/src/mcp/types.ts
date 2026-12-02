@@ -105,6 +105,8 @@ interface MCPServerConfigBase {
 		redirectUri?: string;
 		callbackPort?: number;
 		callbackPath?: string;
+		/** OAuth issuer (RFC 8414) to use instead of advertised `authorization_servers`; must match the metadata `issuer`. */
+		authorizationServer?: string;
 		/** `prompt` param for the authorization request (default "consent"; "" to omit) */
 		prompt?: string;
 	};

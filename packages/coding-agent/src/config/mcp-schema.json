@@ -102,6 +102,10 @@
         "callbackPath": {
           "type": "string"
         },
+        "authorizationServer": {
+          "type": "string",
+          "description": "OAuth authorization server issuer. Supersedes the protected resource's advertised authorization_servers and must exactly match the issuer in the server's metadata."
+        },
         "prompt": {
           "type": "string",
           "description": "OAuth `prompt` parameter sent during authorization (default: omit unless the requested scope contains `offline_access`, which sends \"consent\"; set to \"\" to always omit)."

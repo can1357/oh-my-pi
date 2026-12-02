@@ -480,6 +480,9 @@ export class OAuthIssuerMismatchError extends Error {
  * yields valid metadata, discovery does not fall back to origin-root
  * documents that describe a different resource or issuer.
  *
+ * A configured `oauth.authorizationServer` replaces the advertised list
+ * and requires an exact metadata issuer match.
+ *
  * @returns endpoints, or null when no usable metadata was found.
  * @throws {OAuthIssuerMismatchError} when no endpoints were found and an
  *   advertised authorization server failed issuer validation.
@@ -488,8 +491,16 @@ export async function discoverOAuthEndpoints(
 	serverUrl: string,
 	authServerUrl?: string,
 	resourceMetadataUrl?: string,
-	opts?: { fetch?: FetchImpl; protectedScopes?: string; signal?: AbortSignal },
+	opts?: { fetch?: FetchImpl; protectedScopes?: string; signal?: AbortSignal; authorizationServer?: string },
 ): Promise<OAuthEndpoints | null> {
+	const authorizationServer = opts?.authorizationServer;
+	if (authorizationServer !== undefined) {
+		const issuer = URL.parse(authorizationServer);
+		if (!issuer || (issuer.protocol !== "https:" && issuer.protocol !== "http:")) {
+			throw new Error(`Invalid oauth.authorizationServer: ${authorizationServer}`);
+		}
+	}
+
 	const fetchImpl: FetchImpl = opts?.fetch ?? wrapFetchForExtraCa(fetch);
 	// Authorization servers are not protected resources: probing
 	// `oauth-protected-resource` here would follow another resource's
@@ -543,15 +554,21 @@ export async function discoverOAuthEndpoints(
 			addDiscoveryBase(s, true, metadataUrl);
 		}
 	};
-	// The first authorization-server list protected-resource metadata gives; commits
-	// discovery to those servers (no resource-server fallback, no unlisted issuer).
+	// A configured issuer, or the first list from protected-resource metadata,
+	// limits discovery to those servers (no resource-server fallback).
 	let advertisedAuthServers: Set<string> | undefined;
+	if (authorizationServer !== undefined) {
+		advertisedAuthServers = new Set([authorizationServer]);
+		addDiscoveryBase(authorizationServer, true, "oauth.authorizationServer");
+	}
 
-	// Step 1: If a resource_metadata URL was provided, fetch it to discover auth servers.
-	// This follows the RFC 9728 chain: resource_metadata → authorization_servers.
-	if (resourceMetadataUrl) {
+	// Step 1: Adopt resource/audience and scopes even when overriding the issuer.
+	const metadataUrl =
+		resourceMetadataUrl ??
+		(authorizationServer !== undefined ? rfc9728ProtectedResourceMetadataUrl(serverUrl) : undefined);
+	if (metadataUrl) {
 		try {
-			const metaResp = await fetchImpl(resourceMetadataUrl, {
+			const metaResp = await fetchImpl(metadataUrl, {
 				method: "GET",
 				headers: { Accept: "application/json" },
 				redirect: "follow",
@@ -560,7 +577,7 @@ export async function discoverOAuthEndpoints(
 			if (metaResp.ok) {
 				const meta = (await metaResp.json()) as Record<string, unknown>;
 				const authServers = readAuthorizationServers(meta);
-				adoptResourceMetadata(meta, authServers, resourceMetadataUrl);
+				adoptResourceMetadata(meta, authServers, metadataUrl);
 			}
 		} catch {
 			// Ignore errors, continue to try explicit URLs
@@ -660,12 +677,15 @@ export async function discoverOAuthEndpoints(
 							base.issuerCandidate &&
 							(path === "/.well-known/oauth-authorization-server" ||
 								path === "/.well-known/openid-configuration");
-						const issuerOk = requireIssuerMatch ? issuerMatchesBase(metadata.issuer, base.url) : true;
+						const issuerOk =
+							authorizationServer !== undefined
+								? metadata.issuer === authorizationServer
+								: !requireIssuerMatch || issuerMatchesBase(metadata.issuer, base.url);
 						if (!issuerOk && base.advertisedBy && !issuerRejections.has(base.url)) {
 							issuerRejections.set(base.url, {
 								authServer: base.url,
 								advertisedBy: base.advertisedBy,
-								issuer: String(metadata.issuer),
+								issuer: typeof metadata.issuer === "string" ? metadata.issuer : "(none)",
 							});
 						}
 						const isResourceMetadata =

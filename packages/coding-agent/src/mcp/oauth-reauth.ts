@@ -430,10 +430,17 @@ export async function resolveMcpOAuthEndpointsFromServer(
 		connectionError = toError(error);
 	}
 
+	// An explicit `oauth.authorizationServer` pins the issuer: it wins over the
+	// server's `WWW-Authenticate` hint and over inline endpoints in an error body.
+	const authorizationServer = config.oauth?.authorizationServer;
+
 	if (connectionSucceeded && !opts.authChallenge) {
 		const discovered =
 			"url" in config && config.url
-				? await discoverOAuthEndpoints(config.url, undefined, undefined, { signal: opts.signal })
+				? await discoverOAuthEndpoints(config.url, undefined, undefined, {
+						signal: opts.signal,
+						authorizationServer,
+					})
 				: null;
 		if (!discovered) {
 			throw new McpReauthRefusalError("Server connection succeeded without OAuth; reauthorization is not required.");
@@ -448,12 +455,13 @@ export async function resolveMcpOAuthEndpointsFromServer(
 		? new Error(`${connectionError?.message ?? "HTTP 401"}\n${opts.authChallenge.wwwAuthenticate.join("\n")}`)
 		: connectionError!;
 	const authResult = analyzeAuthError(authError, "url" in config ? config.url : undefined);
-	let oauth = authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
+	let oauth = authorizationServer === undefined && authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
 		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, authResult.resourceMetadataUrl, {
 			protectedScopes: authResult.scopes,
 			signal: opts.signal,
+			authorizationServer,
 		});
 	}
 	if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {

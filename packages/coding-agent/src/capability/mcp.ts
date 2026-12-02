@@ -65,6 +65,7 @@ export interface MCPServer {
 		redirectUri?: string;
 		callbackPort?: number;
 		callbackPath?: string;
+		authorizationServer?: string;
 		prompt?: string;
 	};
 	/** Transport type */

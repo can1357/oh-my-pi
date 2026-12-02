@@ -48,6 +48,7 @@ interface MCPConfigFile {
 				redirectUri?: string;
 				callbackPort?: number;
 				callbackPath?: string;
+				authorizationServer?: string;
 				prompt?: string;
 			};
 		}

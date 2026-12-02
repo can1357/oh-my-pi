@@ -525,3 +525,90 @@ it("aborts hanging discovery fetches instead of stalling", async () => {
 		await fetchResourceMetadataScopes(`https://mcp.example.test${PR}`, { fetch, signal: AbortSignal.timeout(50) }),
 	).toBeUndefined();
 });
+
+describe("oauth.authorizationServer override discovery (Entra tenant pin)", () => {
+	const SERVER = "https://mcp.businesscentral.dynamics.com";
+	const LOGIN = "https://login.microsoftonline.com";
+	const COMMON = `${LOGIN}/common/v2.0`;
+	const TENANT = `${LOGIN}/T/v2.0`;
+	const SCOPE = "https://mcp.businesscentral.dynamics.com/Financials.ReadWrite.All";
+	const PRM = `${SERVER}${PR}`;
+	const prm = { resource: SERVER, authorization_servers: [COMMON], scopes_supported: [SCOPE] };
+	const commonOidc = {
+		issuer: `${LOGIN}/{tenantid}/v2.0`,
+		authorization_endpoint: `${LOGIN}/common/oauth2/v2.0/authorize`,
+		token_endpoint: `${LOGIN}/common/oauth2/v2.0/token`,
+	};
+	const tenantOidc = {
+		issuer: TENANT,
+		authorization_endpoint: `${LOGIN}/T/oauth2/v2.0/authorize`,
+		token_endpoint: `${LOGIN}/T/oauth2/v2.0/token`,
+	};
+	const baseTable = {
+		[PRM]: prm,
+		[`${COMMON}${OIDC}`]: commonOidc,
+		[`${TENANT}${OIDC}`]: tenantOidc,
+	};
+
+	it("pins discovery to the configured tenant issuer without touching /common/", async () => {
+		const { fetch, calls } = routes(baseTable);
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({
+			authorizationUrl: `${LOGIN}/T/oauth2/v2.0/authorize`,
+			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+			scopes: SCOPE,
+			resource: SERVER,
+		});
+		expect(calls.filter(url => url.includes("/common/"))).toEqual([]);
+	});
+
+	it("rejects a configured issuer mismatch naming oauth.authorizationServer, even with an issuer-less legacy fallback", async () => {
+		const evil = "https://evil.example.com";
+		const legacy = { oauth: { authorization_url: `${evil}/authorize`, token_url: `${evil}/token` } };
+		const { fetch } = routes({
+			...baseTable,
+			[`${TENANT}${OIDC}`]: { ...tenantOidc, issuer: `${LOGIN}/OTHER/v2.0` },
+			[`${TENANT}${AS}`]: legacy,
+			[`${LOGIN}/T/oauth/metadata`]: legacy,
+			[`${LOGIN}/T/.mcp/auth`]: legacy,
+			[`${LOGIN}/T/authorize`]: legacy,
+		});
+		const discovery = discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		await expect(discovery).rejects.toBeInstanceOf(OAuthIssuerMismatchError);
+		await expect(discovery).rejects.toThrow("oauth.authorizationServer");
+	});
+
+	it.each(["", "not a url"])("rejects pinned metadata whose issuer is %p despite valid endpoints", async issuer => {
+		const { fetch } = routes({ ...baseTable, [`${TENANT}${OIDC}`]: { ...tenantOidc, issuer } });
+		await expect(
+			discoverOAuthEndpoints(SERVER, undefined, PRM, { fetch, authorizationServer: TENANT }),
+		).rejects.toBeInstanceOf(OAuthIssuerMismatchError);
+	});
+
+	it("still rejects the {tenantid} common issuer template without an override", async () => {
+		const { fetch } = routes(baseTable);
+		await expect(discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch })).rejects.toBeInstanceOf(
+			OAuthIssuerMismatchError,
+		);
+	});
+
+	it("falls back to the default protected-resource metadata when resourceMetadataUrl is absent, retaining scope", async () => {
+		const { fetch, calls } = routes(baseTable);
+		const result = await discoverOAuthEndpoints(SERVER, undefined, undefined, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({
+			authorizationUrl: `${LOGIN}/T/oauth2/v2.0/authorize`,
+			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+			scopes: SCOPE,
+			resource: SERVER,
+		});
+		expect(calls).toContain(PRM);
+		expect(calls.filter(url => url.includes("/common/"))).toEqual([]);
+	});
+
+	it("reports a malformed oauth.authorizationServer", async () => {
+		const { fetch } = routes(baseTable);
+		await expect(
+			discoverOAuthEndpoints(SERVER, undefined, PRM, { fetch, authorizationServer: "not a url" }),
+		).rejects.toThrow("Invalid oauth.authorizationServer: not a url");
+	});
+});
