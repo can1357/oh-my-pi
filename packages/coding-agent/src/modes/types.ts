@@ -336,8 +336,11 @@ export interface PendingTool {
 	setArgsComplete(toolCallId: string): void;
 	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
 	setExecutionStarted(toolCallId: string, at?: number): void;
-	/** The call returned but its background job keeps sending frames into the card. */
-	parkAsBackground(): void;
+	/**
+	 * The call returned, at `at` (wall-clock ms: a replayed call's persisted result; default now),
+	 * but its background job keeps sending frames into the card.
+	 */
+	parkAsBackground(at?: number): void;
 	/** No more events arrive: stop animations and settle the block. */
 	seal(): void;
 	/**

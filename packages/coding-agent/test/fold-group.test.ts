@@ -16,7 +16,12 @@ import { nativeShell } from "./helpers/native-shell";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import { ToolCall } from "../src/ui/transcript/tool-block";
-import { contextDisplay, createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import {
+	type ContextOverrides,
+	contextDisplay,
+	createInteractiveModeContext,
+	renderTranscript,
+} from "./helpers/interactive-mode-context";
 
 beforeAll(() => {
 	initTheme();
@@ -256,6 +261,27 @@ describe("fold groups", () => {
 		ctx.presentMessage(prompt("third"));
 		// Now the second turn folded too: two rows, one per span.
 		expect(foldRows(ctx)).toHaveLength(2);
+	});
+
+	it("a parent's IRC message mid-turn neither ends the turn nor splits its row", () => {
+		const ctx = createInteractiveModeContext();
+		contextDisplay(ctx).autoCollapseOlder.set(true);
+		ctx.presentMessage(prompt("first"));
+		bash(ctx, "before");
+		ctx.presentMessage({
+			role: "user",
+			content: "keep going",
+			parentIrc: { from: "Main", body: "keep going" },
+			timestamp: 1,
+		} as AgentMessage);
+		// No turn ended: nothing folded yet.
+		expect(foldRows(ctx)).toHaveLength(0);
+		bash(ctx, "after");
+		ctx.presentMessage(prompt("second"));
+		const rows = foldRows(ctx);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toContain("Bash ×2");
+		expect(rows[0]).toContain("IRC ×1");
 	});
 
 	it("does not nest groups on a second collapse", () => {
@@ -581,6 +607,17 @@ describe("honest elapsed times", () => {
 		expect(call.state().elapsedMs).toBe(2_000);
 	});
 
+	it("a replayed card's elapsed runs from its recorded call, not from the rebuild", () => {
+		const recorded = 1_000;
+		// The rebuild happens a day later.
+		const clock = recorded + 86_400_000;
+		const call = new ToolCall({ id: "c3", name: "bash", args: {}, timestamp: recorded, now: () => clock });
+		call.recordMount();
+		call.setExecutionStarted(recorded + 1_000);
+		call.updateResult({ content: [{ type: "text", text: "hi" }], details: {} }, false, recorded + 16_000);
+		expect(call.state().elapsedMs).toBe(16_000);
+	});
+
 	it("the group label reports first member start to last member settle", async () => {
 		const ctx = createInteractiveModeContext();
 		ctx.presentMessage(prompt("first"));
@@ -679,8 +716,8 @@ describe("span times across a transcript replay", () => {
 		} as AgentMessage;
 	}
 	/** Replay `activity` between two prompts, collapse, and return the fold rows. */
-	function replayFold(activity: AgentMessage[]): string[] {
-		const ctx = createInteractiveModeContext();
+	function replayFold(activity: AgentMessage[], overrides?: ContextOverrides): string[] {
+		const ctx = createInteractiveModeContext(overrides);
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 		helpers.renderSessionContext({
@@ -745,5 +782,29 @@ describe("span times across a transcript replay", () => {
 			} as AssistantMessage,
 		]);
 		expect(rows).toEqual([expect.stringContaining("Worked for 4.0s")]);
+	});
+
+	it("a replayed background call ends when it returned, not at its job's last frame", () => {
+		const job = (state: string) => ({ async: { state, jobId: "job-1" } });
+		const rows = replayFold(
+			[
+				turn([call("j1", "bash", { command: "sleep 600" })], T + 1_000),
+				{ ...result("j1", "bash", T + 61_000), details: job("running") } as AgentMessage,
+			],
+			{
+				viewSession: {
+					activeToolExecutionUpdates: () => [
+						{
+							type: "tool_execution_update",
+							toolCallId: "j1",
+							toolName: "bash",
+							args: {},
+							partialResult: { content: [{ type: "text", text: OUTPUT }], details: job("completed") },
+						},
+					],
+				},
+			},
+		);
+		expect(rows).toEqual([expect.stringContaining("Worked for 1m · Bash ×1")]);
 	});
 });

@@ -765,7 +765,9 @@ export class UiHelpers {
 					// A background job call's persisted result is only its "still running"
 					// snapshot; the job's latest frame supersedes it. Until that frame
 					// settles, keep the card parked and in `pendingTools` so later live
-					// progress frames land on it (#10447).
+					// progress frames land on it (#10447). The call itself returned with that snapshot:
+					// its span ends there, not at the job's last frame or this rebuild.
+					if (isBackground) pending.parkAsBackground(message.timestamp);
 					if (settled) {
 						settleWithJobFrame(pending, frame, message.toolCallId);
 					} else if (frame && isBackground) {
@@ -778,7 +780,6 @@ export class UiHelpers {
 						pending.updateResult(message, partial, message.toolCallId, message.timestamp);
 					}
 					if (isBackground && !settled) {
-						pending.parkAsBackground();
 						// The call has returned; only the job is still running.
 						transcript.settle(pending.block);
 						backgroundCallIds.add(message.toolCallId);

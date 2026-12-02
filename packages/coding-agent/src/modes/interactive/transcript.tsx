@@ -320,7 +320,7 @@ export class TranscriptPresenter {
 		const transcript = this.#host.shell.transcript;
 		const isPrompt = (block: TranscriptBlock): boolean => {
 			const entry = this.transcriptEntry(block);
-			return entry?.kind === "message" && entry.message.role === "user";
+			return entry?.kind === "message" && isUserPrompt(entry.message);
 		};
 		const older = olderBlocks(transcript.blocks(), isPrompt, options);
 		const changed = new Set<TranscriptBlock>();
@@ -475,7 +475,8 @@ export class TranscriptPresenter {
 
 	/**
 	 * The row's breakdown fact for one member block: its kind label (the tool's
-	 * name, `read`, `eval`). Entries without one (notices, custom messages) fold unnamed.
+	 * name, `read`, `eval`, `IRC` for a parent's message). Entries without one (notices, custom
+	 * messages) fold unnamed.
 	 */
 	#foldSummary(block: TranscriptBlock): { readonly label: string } | undefined {
 		const entry = this.transcriptEntry(block);
@@ -487,6 +488,7 @@ export class TranscriptPresenter {
 			return undefined;
 		}
 		if (entry.kind === "exec") return { label: entry.run.kind };
+		if (entry.kind === "message" && entry.message.role === "user" && entry.message.parentIrc) return { label: "IRC" };
 		return undefined;
 	}
 
@@ -688,7 +690,7 @@ export class TranscriptPresenter {
 		const compact = presented ? (own ? () => packed() || own() : packed) : own;
 		const block = this.#mount(factory, {
 			before: options?.before,
-			prompt: message.role === "user" && !message.synthetic && !message.parentIrc,
+			prompt: isUserPrompt(message),
 			...(compact ? { compact } : {}),
 		});
 		this.register(block, { kind: "message", message });
@@ -696,8 +698,8 @@ export class TranscriptPresenter {
 		if (presented) this.#tuckable(block, force => tuckFold(force, fold));
 		if (!options?.live) this.#settle(block);
 		// The automatic rule: the turn this prompt ends becomes older (a replay folds turn by turn too).
-		if (message.role === "user" && display.autoCollapseOlder.peek())
-			this.collapseOlder(false, { lastTurnOnly: true });
+		// A parent's IRC message or a synthetic turn continues the work: no turn ends there.
+		if (isUserPrompt(message) && display.autoCollapseOlder.peek()) this.collapseOlder(false, { lastTurnOnly: true });
 		return block;
 	}
 
@@ -866,7 +868,8 @@ export class TranscriptPresenter {
 			},
 			setArgsComplete: () => call.setArgsComplete(),
 			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
-			parkAsBackground: () => {},
+			// The call returned: the span the card stands for ends here, not when its background job does.
+			parkAsBackground: at => noteSpanSettle(block, () => at ?? Date.now()),
 			seal: () => {
 				call.seal();
 				noteSpanSettle(block, sealedAt);
@@ -1238,9 +1241,14 @@ function tuckFold(force: boolean, fold: CardExpansion | undefined): boolean {
 	return true;
 }
 
+/** A prompt the user sent: a synthetic turn or a parent's IRC message only continues the work. */
+function isUserPrompt(message: AgentMessage): boolean {
+	return message.role === "user" && !message.synthetic && !message.parentIrc;
+}
+
 /**
- * Close a block's span time once (the first final result or the seal wins; a later
- * frame of a parked card does not move it).
+ * Close a block's span time once (the first final result, the call's return into the
+ * background or the seal wins; a later frame of a parked card does not move it).
  */
 function noteSpanSettle(block: TranscriptBlock, settledAt: () => number | undefined): void {
 	const time = (block as EntryTagged)[kSpan];

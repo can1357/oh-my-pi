@@ -190,6 +190,8 @@ export class ToolCall {
 	readonly presenter: ToolPresenter;
 	/** Wall-clock ms the model made the call (the concise row's clock). */
 	readonly calledAt: number;
+	/** A replayed call's recorded time; undefined for a live call. */
+	readonly #timestamp: number | undefined;
 	readonly #now: () => number;
 	readonly #args: Signal<unknown>;
 	readonly #argsComplete = signal(false);
@@ -246,6 +248,7 @@ export class ToolCall {
 				: defaultPresenter);
 		this.#now = options.now ?? Date.now;
 		this.calledAt = options.timestamp ?? this.#now();
+		this.#timestamp = options.timestamp;
 		this.#args = signal(options.args ?? {});
 		this.#resolveToolCommand = options.resolveToolCommand;
 		this.#inspectShell = options.inspectShell;
@@ -297,9 +300,12 @@ export class ToolCall {
 		return this.#mountRecordedAt.peek() ?? this.#startedAt.peek() ?? this.#now();
 	}
 
-	/** The card's block mounted (the transcript calls it once); the display elapsed measures from here. */
+	/**
+	 * The card's block mounted (the transcript calls it once); the display elapsed measures from here.
+	 * A replayed call mounts at its recorded time, not at the rebuild.
+	 */
 	recordMount(): void {
-		if (this.#mountRecordedAt.peek() === undefined) this.#mountRecordedAt.set(this.#now());
+		if (this.#mountRecordedAt.peek() === undefined) this.#mountRecordedAt.set(this.#timestamp ?? this.#now());
 	}
 
 	/** The args as they are now. */
