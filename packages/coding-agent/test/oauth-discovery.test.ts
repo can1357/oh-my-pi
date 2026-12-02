@@ -558,6 +558,7 @@ describe("oauth.authorizationServer override discovery (Entra tenant pin)", () =
 			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
 			scopes: SCOPE,
 			resource: SERVER,
+			issuerPinned: true,
 		});
 		expect(calls.filter(url => url.includes("/common/"))).toEqual([]);
 	});
@@ -600,6 +601,7 @@ describe("oauth.authorizationServer override discovery (Entra tenant pin)", () =
 			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
 			scopes: SCOPE,
 			resource: SERVER,
+			issuerPinned: true,
 		});
 		expect(calls).toContain(PRM);
 		expect(calls.filter(url => url.includes("/common/"))).toEqual([]);
@@ -610,5 +612,81 @@ describe("oauth.authorizationServer override discovery (Entra tenant pin)", () =
 		await expect(
 			discoverOAuthEndpoints(SERVER, undefined, PRM, { fetch, authorizationServer: "not a url" }),
 		).rejects.toThrow("Invalid oauth.authorizationServer: not a url");
+	});
+
+	it("rejects a non-HTTPS oauth.authorizationServer", async () => {
+		const { fetch, calls } = routes(baseTable);
+		await expect(
+			discoverOAuthEndpoints(SERVER, undefined, PRM, {
+				fetch,
+				authorizationServer: "http://login.example.test/T/v2.0",
+			}),
+		).rejects.toThrow("Invalid oauth.authorizationServer: http://login.example.test/T/v2.0");
+		expect(calls).toEqual([]);
+	});
+
+	it("does not follow a redirect from the pinned issuer's metadata", async () => {
+		const target = "https://elsewhere.example/metadata";
+		const redirects: Array<string | undefined> = [];
+		const calls: string[] = [];
+		const fetch = mockFetch((input, init) => {
+			const url = String(input);
+			calls.push(url);
+			if (url === PRM) return Response.json(prm);
+			if (url.startsWith(TENANT) || url.includes("/T/")) {
+				redirects.push(init?.redirect);
+				// Model the platform: only a "follow" request reaches the redirect target.
+				if (init?.redirect === "follow") calls.push(target);
+				return new Response(null, { status: 302, headers: { Location: target } });
+			}
+			return new Response("not found", { status: 404 });
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toBeNull();
+		expect(redirects.length).toBeGreaterThan(0);
+		expect(redirects.every(redirect => redirect === "manual")).toBe(true);
+		expect(calls).not.toContain(target);
+	});
+
+	describe("path-scoped server with root-only protected-resource metadata", () => {
+		const PATH_SERVER = `${SERVER}/v2.0/env/mcp`;
+		const PATH_PRM = `${SERVER}${PR}/v2.0/env/mcp`;
+		const rootPrm = { resource: PATH_SERVER, authorization_servers: [COMMON], scopes_supported: [SCOPE] };
+		const table = { [PRM]: rootPrm, [`${COMMON}${OIDC}`]: commonOidc, [`${TENANT}${OIDC}`]: tenantOidc };
+
+		it.each([
+			["without a resourceMetadataUrl", undefined],
+			["with an explicit path-form resourceMetadataUrl", PATH_PRM],
+		])("adopts root scope and resource %s", async (_name, header) => {
+			const { fetch, calls } = routes(table);
+			const result = await discoverOAuthEndpoints(PATH_SERVER, COMMON, header, {
+				fetch,
+				authorizationServer: TENANT,
+			});
+			expect(result).toMatchObject({
+				authorizationUrl: `${LOGIN}/T/oauth2/v2.0/authorize`,
+				tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+				scopes: SCOPE,
+				resource: PATH_SERVER,
+				issuerPinned: true,
+			});
+			expect(calls.filter(url => url === PATH_PRM)).toHaveLength(1);
+			expect(calls.indexOf(PATH_PRM)).toBeLessThan(calls.indexOf(PRM));
+			expect(calls.filter(url => url.includes("/common/"))).toEqual([]);
+		});
+	});
+
+	it("never takes registration from wrong-issuer metadata when the pinned issuer validates", async () => {
+		const { fetch } = routes({
+			...baseTable,
+			[`${TENANT}${AS}`]: {
+				...asMeta(`${LOGIN}/wrong`),
+				issuer: `${LOGIN}/WRONG/v2.0`,
+				registration_endpoint: `${LOGIN}/wrong/register`,
+			},
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({ tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`, issuerPinned: true });
+		expect(result?.registrationUrl).toBeUndefined();
 	});
 });

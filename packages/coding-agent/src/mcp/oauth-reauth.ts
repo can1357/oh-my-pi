@@ -499,6 +499,8 @@ export interface McpOAuthFlowRunOptions extends McpOAuthFlowPresentation {
 	serverUrl?: string;
 	registrationUrl?: string;
 	issuerUrl?: string;
+	/** The issuer came from an explicit `oauth.authorizationServer` pin. */
+	issuerPinned?: boolean;
 	resource?: string;
 	stripSameOriginResource?: boolean;
 	callbackPort?: number;
@@ -582,6 +584,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 				tokenUrl: opts.tokenUrl,
 				registrationUrl: opts.registrationUrl,
 				issuerUrl: opts.issuerUrl,
+				issuerPinned: opts.issuerPinned,
 				clientId: resolvedClientId,
 				clientSecret: resolvedClientSecret,
 				scopes: opts.scopes || undefined,
@@ -808,8 +811,13 @@ export async function reauthorizeMcpServer(
 	const configuredClientId = runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
 	const configuredClientSecret = runtimeBaseConfig.oauth?.clientSecret;
 	const existingCredential = lookupMcpOAuthCredentialForServer(authStorage, currentAuth, serverUrl)?.credential;
-	const persistedClientId = runtimeAuth?.clientId?.trim() || undefined;
-	const storedClientId = existingCredential?.clientId?.trim() || undefined;
+	// A pinned issuer must not inherit a client registered with another
+	// authorization server: reuse only credentials bound to this token endpoint.
+	const pinned = oauth.issuerPinned === true;
+	const storedBound = !pinned || existingCredential?.tokenUrl?.trim() === oauth.tokenUrl;
+	const persistedBound = !pinned || runtimeAuth?.tokenUrl?.trim() === oauth.tokenUrl;
+	const persistedClientId = persistedBound ? runtimeAuth?.clientId?.trim() || undefined : undefined;
+	const storedClientId = storedBound ? existingCredential?.clientId?.trim() || undefined : undefined;
 	const discoveredClientId = oauth.clientId?.trim() || undefined;
 	// A metadata-advertised client is only a fallback. Prefer DCR when the
 	// authorization server explicitly offers it, while retaining configured
@@ -850,7 +858,9 @@ export async function reauthorizeMcpServer(
 			? baseScopes
 			: [
 					...new Set(
-						`${existingCredential?.scope ?? ""} ${baseScopes} ${stepUpScopes}`.split(/\s+/).filter(Boolean),
+						`${storedBound ? (existingCredential?.scope ?? "") : ""} ${baseScopes} ${stepUpScopes}`
+							.split(/\s+/)
+							.filter(Boolean),
 					),
 				].join(" ");
 
@@ -866,6 +876,7 @@ export async function reauthorizeMcpServer(
 		prompt: found.config.oauth?.prompt,
 		registrationUrl: oauth.registrationUrl,
 		issuerUrl: oauth.issuerUrl,
+		issuerPinned: oauth.issuerPinned,
 		serverUrl,
 		resource: oauthResource,
 		stripSameOriginResource: oauthResourceIsFallback,

@@ -104,7 +104,7 @@
         },
         "authorizationServer": {
           "type": "string",
-          "description": "OAuth authorization server issuer. Supersedes the protected resource's advertised authorization_servers and must exactly match the issuer in the server's metadata."
+          "description": "OAuth authorization server issuer; must be an absolute https: URL (other schemes are rejected). Supersedes the protected resource's advertised authorization_servers and must exactly match the issuer in the server's metadata."
         },
         "prompt": {
           "type": "string",

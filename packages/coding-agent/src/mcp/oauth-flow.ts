@@ -316,6 +316,8 @@ export interface MCPOAuthConfig {
 	tokenUrl: string;
 	/** Authorization-server issuer URL used for metadata discovery. */
 	issuerUrl?: string;
+	/** Only use registrationUrl; never probe well-known metadata for a registration endpoint. */
+	issuerPinned?: boolean;
 	/** Dynamic client registration endpoint advertised by the authorization server. */
 	registrationUrl?: string;
 	/** Client ID (optional when already embedded in authorization URL) */
@@ -657,7 +659,8 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	 * accept the later authorize request for the same scope set.
 	 */
 	async #tryRegisterClient(redirectUri: string): Promise<void> {
-		const registrationEndpoint = this.config.registrationUrl ?? (await this.#resolveRegistrationEndpoint());
+		const registrationEndpoint =
+			this.config.registrationUrl ?? (this.config.issuerPinned ? null : await this.#resolveRegistrationEndpoint());
 		if (!registrationEndpoint) return;
 
 		try {

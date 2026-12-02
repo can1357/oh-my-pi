@@ -22,6 +22,8 @@ export interface OAuthEndpoints {
 	registrationUrl?: string;
 	scopes?: string;
 	resource?: string;
+	/** The metadata issuer matched `oauth.authorizationServer`; callers must not reprobe other issuers for dynamic client registration. */
+	issuerPinned?: boolean;
 }
 
 function readRegistrationUrl(metadata: Record<string, unknown>): string | undefined {
@@ -496,7 +498,7 @@ export async function discoverOAuthEndpoints(
 	const authorizationServer = opts?.authorizationServer;
 	if (authorizationServer !== undefined) {
 		const issuer = URL.parse(authorizationServer);
-		if (!issuer || (issuer.protocol !== "https:" && issuer.protocol !== "http:")) {
+		if (!issuer || issuer.protocol !== "https:") {
 			throw new Error(`Invalid oauth.authorizationServer: ${authorizationServer}`);
 		}
 	}
@@ -563,10 +565,22 @@ export async function discoverOAuthEndpoints(
 	}
 
 	// Step 1: Adopt resource/audience and scopes even when overriding the issuer.
-	const metadataUrl =
-		resourceMetadataUrl ??
-		(authorizationServer !== undefined ? rfc9728ProtectedResourceMetadataUrl(serverUrl) : undefined);
-	if (metadataUrl) {
+	// Unpinned discovery only follows a supplied header URL. A pinned server also
+	// probes the RFC 9728 path form and the origin root, because the pin makes the
+	// result safe to adopt: the advertised authorization servers are never queried
+	// (the pin stays the sole issuer candidate), only resource and scopes are taken.
+	const metadataUrls = new Set<string>();
+	if (resourceMetadataUrl) metadataUrls.add(resourceMetadataUrl);
+	if (authorizationServer !== undefined) {
+		const pathUrl = rfc9728ProtectedResourceMetadataUrl(serverUrl);
+		if (pathUrl) metadataUrls.add(pathUrl);
+		try {
+			metadataUrls.add(new URL("/.well-known/oauth-protected-resource", serverUrl).href);
+		} catch {
+			// Invalid server URL: no origin-root candidate
+		}
+	}
+	for (const metadataUrl of metadataUrls) {
 		try {
 			const metaResp = await fetchImpl(metadataUrl, {
 				method: "GET",
@@ -578,9 +592,10 @@ export async function discoverOAuthEndpoints(
 				const meta = (await metaResp.json()) as Record<string, unknown>;
 				const authServers = readAuthorizationServers(meta);
 				adoptResourceMetadata(meta, authServers, metadataUrl);
+				break;
 			}
 		} catch {
-			// Ignore errors, continue to try explicit URLs
+			// Ignore errors, try the next candidate
 		}
 	}
 
@@ -617,6 +632,7 @@ export async function discoverOAuthEndpoints(
 				// An authorization server's supported scopes are a catalogue, not a grant request.
 				scopes: protectedScopes ?? metadataScopes,
 				resource,
+				...(authorizationServer !== undefined ? { issuerPinned: true } : {}),
 			};
 		}
 
@@ -643,6 +659,7 @@ export async function discoverOAuthEndpoints(
 										: undefined,
 					scopes: protectedScopes ?? metadataScopes ?? readMetadataScopes(oauthData, scopeOptions),
 					resource,
+					...(authorizationServer !== undefined ? { issuerPinned: true } : {}),
 				};
 			}
 		}
@@ -662,7 +679,8 @@ export async function discoverOAuthEndpoints(
 					const response = await fetchImpl(url.toString(), {
 						method: "GET",
 						headers: { Accept: "application/json" },
-						redirect: "follow",
+						// A pinned issuer must not be redirected to another host's metadata.
+						redirect: authorizationServer !== undefined && base.issuerCandidate ? "manual" : "follow",
 						signal: withTimeoutSignal(DISCOVERY_FETCH_TIMEOUT_MS, opts?.signal),
 					});
 

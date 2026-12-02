@@ -327,6 +327,82 @@ describe("/mcp auth commands", () => {
 		});
 	});
 
+	describe("pinned authorization server", () => {
+		const PIN = "https://auth.example.com";
+		const A_TOKEN_URL = "https://other.example.com/token";
+		const seedCredential = (tokenUrl: string) =>
+			authStorage.credentials.set(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL), {
+				type: "oauth",
+				...freshTokens("old-access"),
+				tokenUrl,
+				clientId: "a-client",
+				clientSecret: "a-secret",
+				scope: "foreign.scope",
+				resource: EXPANDED_SERVER_URL,
+			} as oauthFlow.MCPStoredOAuthCredential);
+		const pinnedMetadata = { issuer: PIN, ...ENDPOINTS, client_id: "b-client" };
+
+		test("does not reuse credentials or scopes bound to a foreign token endpoint", async () => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN },
+				auth: { type: "oauth", tokenUrl: A_TOKEN_URL, clientId: "a-client", clientSecret: "a-secret" },
+			});
+			await seedCredential(A_TOKEN_URL);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.has("client_secret")).toBe(false);
+
+			// Step-up: the foreign grant's scope must not be merged in.
+			await seedCredential(A_TOKEN_URL);
+			const { controller } = createController();
+			await controller.handleMCPAuthChallenge("envserver", {
+				wwwAuthenticate: ['Bearer error="insufficient_scope" scope="orders.write"'],
+			});
+			const scope = authUrls.at(-1)?.searchParams.get("scope") ?? "";
+			expect(scope.split(" ")).toContain("orders.write");
+			expect(scope).not.toContain("foreign.scope");
+		});
+
+		test("reuses a stored credential bound to the pinned token endpoint", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			await seedCredential(TOKEN_URL);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("a-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("a-client");
+			expect(tokenRequests[0]?.get("client_secret")).toBe("a-secret");
+		});
+
+		test("explicit oauth client credentials win under a pin", async () => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN, clientId: "cfg-client", clientSecret: "cfg-secret" },
+			});
+			await seedCredential(A_TOKEN_URL);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("cfg-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("cfg-client");
+			expect(tokenRequests[0]?.get("client_secret")).toBe("cfg-secret");
+		});
+	});
+
 	test("Esc cancels even when OAuth login has not registered its signal listener yet", async () => {
 		// Esc can land before OAuthCallbackFlow listens to ctrl.signal (e.g. during
 		// DCR or discovery); #handleOAuthFlow must race the login against its own abort.

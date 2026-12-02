@@ -41,6 +41,7 @@
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
 - MCP servers accept `oauth.authorizationServer` to pin the OAuth issuer when the protected resource advertises an authority whose metadata names a different one (e.g. Microsoft Entra `/common`); discovery uses only that issuer and still requires an exact `issuer` match
 - MCP servers accept `oauth.authorizationServer` to pin the OAuth issuer when the protected resource advertises an authority whose metadata names a different one (e.g. Microsoft Entra `/common`); discovery uses only that issuer and still requires an exact `issuer` match ([#21423](https://github.com/can1357/oh-my-pi/pull/21423) by [@marosgonda](https://github.com/marosgonda))
+- MCP servers accept `oauth.authorizationServer` to pin an HTTPS OAuth issuer when the protected resource advertises an authority whose metadata names a different one (e.g. Microsoft Entra `/common`); discovery uses only that issuer and requires an exact `issuer` match ([#21423](https://github.com/can1357/oh-my-pi/pull/21423) by [@marosgonda](https://github.com/marosgonda))
 
 ### Fixed
 
