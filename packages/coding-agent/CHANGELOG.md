@@ -44,6 +44,7 @@
 - `/restart` and OSC 7577 terminal session restore now forward the active working directory instead of replaying a stale or relative startup `--cwd` flag ([#21257](https://github.com/can1357/oh-my-pi/pull/21257) by [@eggpeat](https://github.com/eggpeat))
 - On Windows, a Python eval cell that hits its timeout or is cancelled now stops with `KeyboardInterrupt` and keeps the kernel and its variables, instead of killing the kernel at once ([#20716](https://github.com/can1357/oh-my-pi/issues/20716))
 - Prompt images sent to a text-only model with `images.describeForTextModels` on are described for the current turn, instead of being replaced with an omitted placeholder before the vision description runs ([#21280](https://github.com/can1357/oh-my-pi/issues/21280))
+- With the Hindsight memory backend, a session that ends (closed pane, `/exit`, a signal) retains its turns since the last auto-retain, so sessions shorter than `hindsight.retainEveryNTurns` reach memory and longer ones keep their last turns ([#21290](https://github.com/can1357/oh-my-pi/pull/21290) by [@enieuwy](https://github.com/enieuwy))
 
 ### Changed
 
