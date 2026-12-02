@@ -36,7 +36,10 @@ pub(crate) enum ProcMatchMode {
 
 #[derive(Default)]
 struct ProcMatchOptions {
-	patterns:          Vec<String>,
+	/// The pattern operands joined with spaces: `pkill -f bun test` means
+	/// `'bun test'`, not BSD's `bun` or `test`, which signals far more than an
+	/// unquoted phrase intends.
+	pattern:           Option<String>,
 	full:              bool,
 	exact:             bool,
 	ignore_case:       bool,
@@ -750,7 +753,13 @@ fn parse_proc_match_args(
 			index += 1;
 			continue;
 		}
-		options.patterns.push(arg.clone());
+		match &mut options.pattern {
+			Some(pattern) => {
+				pattern.push(' ');
+				pattern.push_str(arg);
+			},
+			None => options.pattern = Some(arg.clone()),
+		}
 		index += 1;
 	}
 
@@ -826,10 +835,7 @@ fn validate_proc_match_options(
 	mode: ProcMatchMode,
 	options: &ProcMatchOptions,
 ) -> std::result::Result<(), (u8, String)> {
-	if !cfg!(target_os = "macos") && options.patterns.len() > 1 {
-		return Err((2, "only one pattern can be provided".to_string()));
-	}
-	if options.patterns.is_empty() && !has_proc_selectors(options) {
+	if options.pattern.is_none() && !has_proc_selectors(options) {
 		return Err((2, "no matching criteria specified".to_string()));
 	}
 	if options.invert && (options.newest || options.oldest) {
@@ -863,14 +869,14 @@ fn has_proc_selectors(options: &ProcMatchOptions) -> bool {
 		|| !options.states.is_empty()
 }
 
-/// Compiles the pattern operands.
+/// Compiles the pattern, if any.
 ///
 /// # Errors
 /// The message for a pattern the C library rejects.
-fn compile_patterns(options: &ProcMatchOptions) -> std::result::Result<Vec<ProcPattern>, String> {
+fn compile_pattern(options: &ProcMatchOptions) -> std::result::Result<Option<ProcPattern>, String> {
 	options
-		.patterns
-		.iter()
+		.pattern
+		.as_deref()
 		.map(|pattern| {
 			ProcPattern::new(pattern, options.ignore_case, options.exact).map_err(|err| {
 				if cfg!(target_os = "macos") {
@@ -880,7 +886,7 @@ fn compile_patterns(options: &ProcMatchOptions) -> std::result::Result<Vec<ProcP
 				}
 			})
 		})
-		.collect()
+		.transpose()
 }
 
 /// Most processes one `pkill` signals; a larger selection is refused ([`kill_refusal`]).
@@ -890,10 +896,12 @@ const KILL_CAP: usize = 32;
 ///
 /// `targets` counts the selected processes it may signal, `spared` the
 /// unselected ones; omp's own process chain counts as neither, since `pkill`
-/// never signals it. Refused: more than [`KILL_CAP`] targets, or more than one
-/// target and none spared. That selection is every process this shell may
-/// signal, which no criteria mean (`pkill -f 'a||b'` on glibc, `pkill -f .`,
-/// `pkill -u $USER`); the `kill` builtin refuses `kill -1` the same way.
+/// never signals it, and neither does a zombie or, under `-f`, a process
+/// without a command line ([`guard_counts`]). Refused: more than
+/// [`KILL_CAP`] targets, or more than one target and none spared. That
+/// selection is every process this shell may signal, which no criteria mean
+/// (`pkill -f 'a||b'` on glibc, `pkill -f .`, `pkill -u $USER`); the `kill`
+/// builtin refuses `kill -1` the same way.
 fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
 	if targets > KILL_CAP {
 		return Some(format!(
@@ -909,6 +917,19 @@ fn kill_refusal(targets: usize, spared: usize) -> Option<String> {
 	})
 }
 
+/// Whether [`kill_refusal`] counts a process this shell may signal, from
+/// whether it is a zombie and the arguments `-f` reads of it (`None` when `-f`
+/// is not given).
+///
+/// A zombie has exited, so no signal has an effect on it. Under `-f` a process
+/// with no argument that is not empty (a zombie, a process in the middle of
+/// `exec` or of its exit, a Linux kernel thread, a Windows process whose
+/// command line reads as empty) has no command line for the pattern to check,
+/// so whether `-f` selects it says nothing of what the criteria spare.
+fn guard_counts(zombie: bool, args: Option<&[String]>) -> bool {
+	!zombie && args.is_none_or(|args| args.iter().any(|arg| !arg.is_empty()))
+}
+
 /// Selects the processes matching `options`, and resolves the host chain from the
 /// same process-table snapshot. `pkill` with a real signal (not `-0`) refuses a
 /// selection [`kill_refusal`] names.
@@ -920,7 +941,7 @@ fn select_processes(
 	mode: ProcMatchMode,
 	options: &mut ProcMatchOptions,
 ) -> std::result::Result<(Vec<proc_snapshot::ProcInfo>, proc_snapshot::HostProcesses), String> {
-	let patterns = compile_patterns(options)?;
+	let pattern = compile_pattern(options)?;
 	let all = proc_snapshot::ProcInfo::all();
 	let host = proc_snapshot::HostProcesses::resolve_in(&all);
 	let host_pid = std::process::id() as i32;
@@ -980,14 +1001,16 @@ fn select_processes(
 		if forbidden.contains(&process.pid()) {
 			continue;
 		}
-		let pattern_matches = patterns.is_empty() || {
-			let subject = if options.full {
-				process.args().join(" ")
-			} else {
-				process.match_name()
+		// Read once under `-f`: both the subject the pattern matches and the guard
+		// ([`guard_counts`]) read these arguments.
+		let args = (options.full && (guard || pattern.is_some())).then(|| process.args());
+		let pattern_matches = pattern.as_ref().is_none_or(|pattern| {
+			let subject = match &args {
+				Some(args) => args.join(" "),
+				None => process.match_name(),
 			};
-			patterns.iter().any(|pattern| pattern.is_match(&subject))
-		};
+			pattern.is_match(&subject)
+		});
 		let selectors_match = (options.parents.is_empty()
 			|| process
 				.ppid()
@@ -1019,28 +1042,29 @@ fn select_processes(
 				.is_none_or(|age| process.age().is_some_and(|process_age| process_age >= age))
 			&& (options.states.is_empty() || options.states.contains(&process.state()));
 		let matches = pattern_matches && selectors_match;
+		let counted = guard
+			&& !host.blocks(process.pid())
+			&& may_signal(&process)
+			&& guard_counts(process.is_zombie(), args.as_deref());
 		if matches != options.invert {
-			selected.push(process);
-		} else if guard && !host.blocks(process.pid()) && may_signal(&process) {
+			selected.push((process, counted));
+		} else if counted {
 			spared += 1;
 		}
 	}
-	selected.sort_by_key(|process| (process.start_time(), process.pid()));
+	selected.sort_by_key(|(process, _)| (process.start_time(), process.pid()));
 	if options.newest {
 		selected = selected.into_iter().next_back().into_iter().collect();
 	} else if options.oldest {
 		selected.truncate(1);
 	}
 	if guard {
-		let targets = selected
-			.iter()
-			.filter(|process| !host.blocks(process.pid()) && may_signal(process))
-			.count();
+		let targets = selected.iter().filter(|(_, counted)| *counted).count();
 		if let Some(refusal) = kill_refusal(targets, spared) {
 			return Err(refusal);
 		}
 	}
-	Ok((selected, host))
+	Ok((selected.into_iter().map(|(process, _)| process).collect(), host))
 }
 
 fn parse_states(value: &str, target: &mut HashSet<char>) -> std::result::Result<(), (u8, String)> {
@@ -1064,7 +1088,7 @@ fn write_proc_match_help(
 		ProcMatchMode::Wait => "wait for matching processes",
 	};
 	writeln!(output, "Usage: {name} [options] [pattern ...]")?;
-	writeln!(output, "{action}")?;
+	writeln!(output, "{action}; pattern words join with spaces into one regex")?;
 	writeln!(
 		output,
 		"  -f full command  -x exact  -i ignore case  -v invert  -n newest  -o oldest"
@@ -1099,6 +1123,25 @@ mod tests {
 		// A lone process is not "every process", even with none spared.
 		assert_eq!(kill_refusal(1, 0), None);
 		assert_eq!(kill_refusal(2, 1), None);
+	}
+
+	#[test]
+	fn the_guard_counts_neither_a_zombie_nor_an_unread_command_line() {
+		// (zombie, the arguments `-f` reads; `None` without `-f`). A zombie has
+		// exited: no signal reaches it, `-f` or not, with arguments or without.
+		assert!(!guard_counts(true, None));
+		assert!(!guard_counts(true, Some(&[])));
+		assert!(!guard_counts(true, Some(&["sleep 5".to_owned()])));
+		// A live process without arguments (in the middle of `exec` or of its
+		// exit, or a kernel thread): under `-f` it has no command line to check;
+		// without `-f` it is counted.
+		assert!(!guard_counts(false, Some(&[])));
+		assert!(guard_counts(false, None));
+		// A live process whose command line reads as empty, as Windows can
+		// report: it has no command line for `-f` to check either.
+		assert!(!guard_counts(false, Some(&[String::new()])));
+		// A live process with arguments, which `-f` checks.
+		assert!(guard_counts(false, Some(&["sleep".to_owned(), "5".to_owned()])));
 	}
 
 	#[cfg(windows)]

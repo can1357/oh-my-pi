@@ -1052,6 +1052,35 @@ describe("OpenAI responses history payload", () => {
 		expect(items).toEqual(stored);
 	});
 
+	it("replays Codex call and message statuses, which GPT-6.2 binds later reasoning to", async () => {
+		// A side request or a reconnect replays the history the chained main turns left on the server;
+		// a call replayed without its status reads as an edited prefix (`prefix_mismatch`).
+		const model = createCodexModel("gpt-6.2-sol");
+		const status = "completed";
+		const items: Item[] = [
+			{ type: "reasoning", id: "rs_1", summary: [], encrypted_content: "enc_1" },
+			{ ...nativeAssistant("Reading the file."), id: "msg_1", phase: "commentary", status },
+			{ type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: '{"path":"a"}', status },
+			{ type: "custom_tool_call", id: "ctc_2", call_id: "call_2", name: "apply_patch", input: EMPTY_PATCH, status },
+		];
+		const context: Context = {
+			messages: [
+				user("start"),
+				nativeTurn(items, { provider: "openai-codex", model: model.id, incremental: true }),
+				toolResult("call_1", "read", "contents"),
+				toolResult("call_2", "edit", APPLY_PATCH_OUTPUT),
+				user("side question"),
+			],
+		};
+		const body = await buildTransformedCodexRequestBody(model, context, undefined);
+		const statuses = records(body.input).flatMap(item => (item.status ? [[item.type, item.status]] : []));
+		expect(statuses).toEqual([
+			["message", status],
+			["function_call", status],
+			["custom_tool_call", status],
+		]);
+	});
+
 	it.each([
 		{ name: "in the same native turn", split: false },
 		{ name: "as a later tool result", split: true },

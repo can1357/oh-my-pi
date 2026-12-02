@@ -35,7 +35,7 @@ use crate::bash::{
 	fs::{Stat, StatKind},
 	host::EnvView,
 	ids::{Dialect, ModeId},
-	invocation::{self, Input, ShellArgs},
+	invocation::{Input, ShellArgs},
 	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
 };
 
