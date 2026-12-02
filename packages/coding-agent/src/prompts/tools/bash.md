@@ -24,7 +24,7 @@ MCP servers (ephemeral, this session):
 - `o2ctl mcp mount <name>` connects a configured but disabled server; `o2ctl mcp unmount|status|reconnect <name>`, `o2ctl mcp list`.
 {% endif %}
 {% if autoBackgroundEnabled %}
-Non-`pty` calls still running after {{autoBackgroundSeconds}}s (or 1s before `timeout`, if sooner) usually move to background job `bg_N` and keep running to `timeout`.
+Non-`pty` calls still running after {{autoBackgroundSeconds}}s (or 1s before `timeout`, if sooner) usually move to a background job (named from the command, e.g. `cargo-test`) and keep running to `timeout`.
 No backgrounding when the client terminal runs the command or the job cap is reached.
 The result arrives automatically as a follow-up message. NEVER poll.
 {% endif %}
