@@ -158,7 +158,7 @@ Side-channel artifacts outside the model tool result:
 - `protocols`: fires a test desktop notification (unless suppressed), then mounts `ProtocolProbeComponent` with a sample image
 - `open-artifacts`: open the current session artifact directory if it exists
 - `transcript`: delegates to `ctx.handleDebugTranscriptCommand()`
-- `clear-cache`: The confirmation shows the count and size of saved tool outputs and the oldest session use. If confirmed, `clearArtifactCache()` removes only saved tool outputs from sessions unused for 30 days and keeps transcripts and other session files.
+- `clear-cache`: The confirmation shows the count and size of the saved tool outputs of every session, and the oldest last use of a session that holds one. If confirmed, `clearArtifactCache()` removes only saved tool outputs from sessions unused for 30 days and keeps transcripts and other session files.
 
 ## Modes / Variants
 
@@ -324,7 +324,7 @@ GDB example for an OpenOCD remote target:
    - `session-logs.txt` holds the last `MAX_LOG_LINES` same-day records whose `sessionId` is the bundled session's or one of its bundled subagent transcripts', read from whole files, not tails
    - artifact inclusion recursively follows only the current session's artifact subtree; there is no separate ten-subagent cap
 - Interactive profiling windows in `packages/coding-agent/src/debug/index.ts`: both performance and work reports request `getWorkProfile(30)`.
-- Saved tool outputs are eligible for removal after 30 days of session inactivity by default. The confirmation uses the same cutoff, and the clear keeps transcripts and other session files.
+- Saved tool outputs are eligible for removal after 30 days of session inactivity by default. The confirmation text names the same 30 days, and the clear keeps transcripts and other session files.
 
 ## Errors
 
