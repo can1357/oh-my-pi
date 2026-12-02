@@ -165,3 +165,22 @@ test("a dialog above other dock rows keeps its title on the screen", () => {
 		term.dispose();
 	}
 });
+
+test.each([1, 2])("an ask in a dock of %i rows leaves the composer under it on the screen", rows => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => rows },
+	);
+	// The composer is the dock's one row below the ask; the ask gets the rows the rest of the dock leaves it.
+	const term = createTestTerminal(
+		() => ({ dock: [<AskDialog key="ask" model={model} />, <text key="composer" spans={[{ t: ">" }]} />] }),
+		{ columns: 60, rows },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(rows);
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});

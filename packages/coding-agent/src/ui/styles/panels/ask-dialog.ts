@@ -280,11 +280,16 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 		return { rows: [truncate(`${label} ${theme.fg("muted", summary)}${more}${hint}`, cx.width, "…")] };
 	}
 	const terminalRows = model.options.terminalRows?.() ?? 40;
+	// Under three rows there is no room for both borders and a body row: the card shrinks to its title on one row,
+	// and to nothing on a one-row terminal, where the composer takes the only row.
+	if ((cx.height ?? Infinity) < PANEL_CHROME_ROWS + 1) {
+		const titleRow = truncate(theme.fg("accent", title(model)), cx.width, "…");
+		return { rows: terminalRows > 1 ? [titleRow].slice(0, cx.height) : [] };
+	}
 	const skip = (cx.height ?? Infinity) > PANEL_CHROME_ROWS + 1 ? model.options.skipNotice?.() : undefined;
 	// No taller than the rows the rest of the dock leaves (`cx.height`, set when the dock would outgrow the screen).
 	const total = Math.min(dialogHeight(theme, model, inner, terminalRows), cx.height ?? Infinity);
 	const chrome = PANEL_CHROME_ROWS + (skip ? 1 : 0);
-	// shortcut: budgets under 3 rows still overflow to keep a body row and both borders.
 	const minimum = Math.max(1, Math.min(MIN_BODY_ROWS, (cx.height ?? Infinity) - chrome));
 	const bodyRows = Math.max(minimum, total - chrome);
 	let layout = column(theme, model, inner);
