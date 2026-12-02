@@ -61,6 +61,7 @@ import {
 	cfgCompletionNotify,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayShowTokenUsage,
+	cfgDisplayShowRequestCost,
 	cfgDisplayShowTurnTime,
 	cfgDisplaySmoothStreaming,
 	cfgErrorNotify,
@@ -2183,6 +2184,12 @@ export class EventController {
 				const turnElapsed = cfgDisplayShowTurnTime.get(settings)
 					? turnElapsedMs(this.#turnStartedAt, event.message)
 					: undefined;
+				const showRequestCost = cfgDisplayShowRequestCost.get(settings);
+				const requestModel = showRequestCost
+					? this.ctx.viewSession.modelRegistry.find(event.message.provider, event.message.model)
+					: undefined;
+				const usingSubscription =
+					requestModel !== undefined && this.ctx.viewSession.modelRegistry.isUsingSubscription(requestModel);
 				const usageAttached =
 					readCallIds !== undefined &&
 					(this.#lastReadGroup?.group?.attachUsage(
@@ -2192,6 +2199,8 @@ export class EventController {
 						event.message.ttft,
 						event.message.timestamp,
 						turnElapsed,
+						showRequestCost,
+						usingSubscription,
 					) ??
 						false);
 				if (!usageAttached) {
@@ -2206,6 +2215,8 @@ export class EventController {
 							ttftMs: ttft,
 							timestamp,
 							turnElapsedMs: turnElapsed,
+							showRequestCost,
+							usingSubscription,
 						}),
 					);
 				}

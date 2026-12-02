@@ -980,6 +980,18 @@ export const cfgDisplayShowTurnTime = register({
 	},
 });
 
+export const cfgDisplayShowRequestCost = register({
+	id: "display.showRequestCost",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Show Request Cost",
+		description: "Show per-request costs on transcript usage rows",
+	},
+});
+
 export const cfgDisplayCacheMissMarker = register({
 	id: "display.cacheMissMarker",
 	type: "boolean",

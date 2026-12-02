@@ -310,6 +310,7 @@ import {
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
 	cfgDisplayShellVisualization,
+	cfgDisplayShowRequestCost,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
 	cfgDisplaySubagentLivePreview,
@@ -523,6 +524,7 @@ const cfgLiveUiSettings = combine({
 	"display.advisorCollapsedLines": cfgDisplayAdvisorCollapsedLines,
 	"display.cacheMissMarker": cfgDisplayCacheMissMarker,
 	"display.collapseCompacted": cfgDisplayCollapseCompacted,
+	"display.showRequestCost": cfgDisplayShowRequestCost,
 	"display.showTokenUsage": cfgDisplayShowTokenUsage,
 	"display.showTurnTime": cfgDisplayShowTurnTime,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
@@ -3506,6 +3508,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.collapseCompacted",
 				"display.showTokenUsage",
 				"display.showTurnTime",
+				"display.showRequestCost",
 			)
 		) {
 			rebuildChat = true;

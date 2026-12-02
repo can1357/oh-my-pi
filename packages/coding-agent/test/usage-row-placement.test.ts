@@ -1,3 +1,4 @@
+import type { Model } from "@oh-my-pi/pi-ai";
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,17 +18,37 @@ const USAGE_TS = new Date(2026, 0, 2, 3, 4, 5).getTime();
 const USAGE_TS_LABEL = "2026-01-02 03:04:05";
 const SECOND_USAGE_TS = new Date(2026, 0, 2, 3, 4, 6).getTime();
 const SECOND_USAGE_TS_LABEL = "2026-01-02 03:04:06";
+const SUBSCRIPTION_MODEL = { provider: "test", id: "test" } as unknown as Model;
 
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 
-function assistant(content: Assistant["content"], input = USAGE_INPUT, timestamp = USAGE_TS): Assistant {
+function assistant(content: Assistant["content"], input = USAGE_INPUT, timestamp = USAGE_TS, cost?: number): Assistant {
 	const message = createAssistantMessage("done");
-	return { ...message, content, timestamp, usage: { ...message.usage, input, output: 7, totalTokens: input + 7 } };
+	return {
+		...message,
+		content,
+		timestamp,
+		usage: {
+			...message.usage,
+			input,
+			output: 7,
+			totalTokens: input + 7,
+			...(cost !== undefined
+				? { cost: { input: cost, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } }
+				: {}),
+		},
+	};
 }
 
-function readTurn(id = "r1", path = "src/foo.ts", input = USAGE_INPUT, timestamp = USAGE_TS): AgentMessage[] {
+function readTurn(
+	id = "r1",
+	path = "src/foo.ts",
+	input = USAGE_INPUT,
+	timestamp = USAGE_TS,
+	cost?: number,
+): AgentMessage[] {
 	return [
-		assistant([{ type: "toolCall", id, name: "read", arguments: { path } }], input, timestamp),
+		assistant([{ type: "toolCall", id, name: "read", arguments: { path } }], input, timestamp, cost),
 		{
 			role: "toolResult",
 			toolCallId: id,
@@ -39,9 +60,27 @@ function readTurn(id = "r1", path = "src/foo.ts", input = USAGE_INPUT, timestamp
 	];
 }
 
-function replay(messages: AgentMessage[], showTokenUsage = true) {
+function replay(
+	messages: AgentMessage[],
+	showTokenUsage = true,
+	showRequestCost?: boolean,
+	usingSubscription = false,
+) {
 	const ctx = createInteractiveModeContext({
-		settings: Settings.isolated({ "display.showTokenUsage": showTokenUsage }),
+		...(usingSubscription
+			? {
+					viewSession: {
+						modelRegistry: {
+							find: () => SUBSCRIPTION_MODEL,
+							isUsingSubscription: () => true,
+						},
+					},
+				}
+			: {}),
+		settings: Settings.isolated({
+			"display.showTokenUsage": showTokenUsage,
+			...(showRequestCost === undefined ? {} : { "display.showRequestCost": showRequestCost }),
+		}),
 	});
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = message => helpers.addMessageToChat(message);
@@ -75,6 +114,27 @@ describe("UiHelpers.renderSessionContext token-usage row placement", () => {
 		expect(fooIndex).toBeLessThan(firstUsageIndex);
 		expect(firstUsageIndex).toBeLessThan(barIndex);
 		expect(barIndex).toBeLessThan(secondUsageIndex);
+	});
+
+	it("shows request costs on grouped read-only calls", () => {
+		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345));
+		expect(blocks.some(text => text.includes("src/foo.ts") && text.includes("$0.0012"))).toBe(true);
+	});
+	it("uses the subscription unit for grouped request estimates", () => {
+		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345), true, undefined, true);
+		const grouped = blocks.find(text => text.includes("src/foo.ts"));
+		expect(grouped).toContain("S0.0012");
+		expect(grouped).not.toContain("$0.0012");
+	});
+
+	it("hides request costs on grouped read-only calls when disabled", () => {
+		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345), true, false, true);
+		expect(blocks.some(text => text.includes("$0.0012") || text.includes("S0.0012"))).toBe(false);
+	});
+
+	it("hides request costs on grouped read-only calls when disabled", () => {
+		const blocks = replay(readTurn("r1", "src/foo.ts", USAGE_INPUT, USAGE_TS, 0.0012345), true, false, true);
+		expect(blocks.some(text => text.includes("$0.0012") || text.includes("S0.0012"))).toBe(false);
 	});
 
 	it("renders no usage row when showTokenUsage is off", () => {

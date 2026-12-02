@@ -55,6 +55,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayShowTokenUsage,
+	cfgDisplayShowRequestCost,
 	cfgDisplayShowTurnTime,
 	cfgTerminalShowImages,
 } from "../settings";
@@ -480,6 +481,7 @@ export class UiHelpers {
 		let pendingUsageTimestamp: number | undefined;
 		let pendingReadUsageCallIds: string[] | undefined;
 		let pendingUsageTurnElapsed: number | undefined;
+		let pendingUsageUsingSubscription = false;
 		let turnStartedAt: number | undefined;
 		// Rebuild-time mirror of the controller's turn tally: the message that ends
 		// a run gets the turn's totals, and with them the native footer under its
@@ -491,6 +493,8 @@ export class UiHelpers {
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
 			const usage = pendingUsage;
+			const showRequestCost = cfgDisplayShowRequestCost.get(ctx.settings);
+			const usingSubscription = pendingUsageUsingSubscription;
 			const usageAttached =
 				pendingReadUsageCallIds !== undefined &&
 				(readGroup?.group?.attachUsage(
@@ -500,6 +504,8 @@ export class UiHelpers {
 					pendingUsageTtft,
 					pendingUsageTimestamp,
 					pendingUsageTurnElapsed,
+					showRequestCost,
+					usingSubscription,
 				) ??
 					false);
 			if (!usageAttached) {
@@ -510,7 +516,17 @@ export class UiHelpers {
 				const ttftMs = pendingUsageTtft;
 				const timestamp = pendingUsageTimestamp;
 				const turnElapsed = pendingUsageTurnElapsed;
-				ctx.present(() => usageRowBlock({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed }));
+				ctx.present(() =>
+					usageRowBlock({
+						usage,
+						durationMs,
+						ttftMs,
+						timestamp,
+						turnElapsedMs: turnElapsed,
+						showRequestCost,
+						usingSubscription,
+					}),
+				);
 			}
 			pendingUsage = undefined;
 			pendingUsageDuration = undefined;
@@ -518,6 +534,7 @@ export class UiHelpers {
 			pendingUsageTimestamp = undefined;
 			pendingReadUsageCallIds = undefined;
 			pendingUsageTurnElapsed = undefined;
+			pendingUsageUsingSubscription = false;
 		};
 		// Rebuild-time mirror of the event controller's displaceable-poll
 		// bookkeeping: a `wait` that found every watched job still running is
@@ -700,6 +717,12 @@ export class UiHelpers {
 				pendingUsageTtft = message.ttft;
 				pendingUsageTimestamp = message.timestamp;
 				pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
+				const requestModel =
+					pendingUsage && cfgDisplayShowRequestCost.get(ctx.settings)
+						? ctx.viewSession.modelRegistry.find(message.provider, message.model)
+						: undefined;
+				pendingUsageUsingSubscription =
+					requestModel !== undefined && ctx.viewSession.modelRegistry.isUsingSubscription(requestModel);
 				pendingUsageTurnElapsed = cfgDisplayShowTurnTime.get(ctx.settings)
 					? turnElapsedMs(turnStartedAt, message)
 					: undefined;

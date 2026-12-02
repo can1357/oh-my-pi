@@ -6,6 +6,7 @@ import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { cfgDisplayShowRequestCost, cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
@@ -33,6 +34,18 @@ function assistant(content: AssistantMessage["content"]): AssistantMessage {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		timestamp: Date.now(),
+	};
+}
+function withRequestCost(message: AssistantMessage): AssistantMessage {
+	return {
+		...message,
+		usage: {
+			...message.usage,
+			input: 10,
+			output: 2,
+			totalTokens: 12,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 },
+		},
 	};
 }
 
@@ -116,6 +129,42 @@ describe("in-place transcript rebuild", () => {
 		const rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("prompt 0");
 		expect(rendered).toContain("prompt 19");
+	});
+	it("updates printed request costs when the display setting changes", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
+		cfgDisplayShowTokenUsage.set(session.settings, true);
+		cfgDisplayShowRequestCost.set(session.settings, true);
+		session.sessionManager.appendMessage({ role: "user", content: "plain request", timestamp: 1 });
+		session.sessionManager.appendMessage(withRequestCost(assistant([{ type: "text", text: "done" }])));
+		session.sessionManager.appendMessage({ role: "user", content: "read request", timestamp: 2 });
+		const readCallId = "read-existing";
+		session.sessionManager.appendMessage(
+			withRequestCost(
+				assistant([{ type: "toolCall", id: readCallId, name: "read", arguments: { path: "src/foo.ts" } }]),
+			),
+		);
+		session.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: readCallId,
+			toolName: "read",
+			content: [{ type: "text", text: "file contents" }],
+			timestamp: 3,
+			isError: false,
+		});
+		mode.rebuildChatFromMessages();
+		const costCount = () =>
+			renderRows(() => mode.shell.transcript.blocks().map(block => block.node))
+				.join("\n")
+				.match(/\$0\.250/g)?.length ?? 0;
+		expect(costCount()).toBe(2);
+
+		cfgDisplayShowRequestCost.set(session.settings, false);
+		await Promise.resolve();
+		expect(costCount()).toBe(0);
+
+		cfgDisplayShowRequestCost.set(session.settings, true);
+		await Promise.resolve();
+		expect(costCount()).toBe(2);
 	});
 
 	it("keeps the optimistic user message in chat after rebuildChatFromMessages before streaming starts", () => {

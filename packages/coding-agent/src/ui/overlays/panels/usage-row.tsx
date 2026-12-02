@@ -1,17 +1,18 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
- * ttft 0.9s`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
+ * ttft 0.9s · $0.0012` or `S0.0012` for subscription estimates, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
+import { formatRequestCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import "../../styles/panels/usage-row";
 
 /** Below this a rate means nothing (cached or instant responses). */
 const MIN_RATE_DURATION_MS = 100;
 
-export type UsageRowUsage = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite">;
+export type UsageRowUsage = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite"> & Partial<Pick<Usage, "cost">>;
 
 export interface UsageRowProps {
 	readonly usage: UsageRowUsage;
@@ -23,6 +24,10 @@ export interface UsageRowProps {
 	readonly timestamp?: number;
 	/** Prompt→yield wall time. */
 	readonly turnElapsedMs?: number;
+	/** Whether the request cost is visible. */
+	readonly showRequestCost?: boolean;
+	/** Whether this request used subscription billing. */
+	readonly usingSubscription?: boolean;
 	/** The terminal's clock; 24-hour when unset. */
 	readonly hour12?: Reactive<boolean | undefined>;
 }
@@ -68,6 +73,10 @@ function sharedMetrics(props: UsageRowProps): (UsageMetric & { readonly label?: 
 	if (usage.cacheRead > 0) metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(usage.cacheRead) });
 	if (ttftMs && ttftMs > 0)
 		metrics.push({ label: "ttft", icon: "icon.time", value: `${(ttftMs / 1000).toFixed(1)}s` });
+	if (props.showRequestCost !== false) {
+		const cost = formatRequestCost(usage.cost?.total, props.usingSubscription);
+		if (cost !== undefined) metrics.push({ value: cost });
+	}
 	return metrics;
 }
 
