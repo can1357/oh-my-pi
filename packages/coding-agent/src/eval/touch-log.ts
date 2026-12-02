@@ -7,7 +7,8 @@
  * path over that channel and waits for the host to snapshot it: a Python kernel through its hook
  * (`touch-hook/_omp_pyhook.py`), the JS worker through its wrapped `node:fs` and `Bun` writes
  * (`js/shared/file-tracking.ts`), and the Python, Node and Bun programs either starts through the same
- * hook (`touch-hook/env.ts`). The host compares each snapshot with what the path holds once the cell
+ * hook (`touch-hook/env.ts`). The ovnfs CLI forwards the channel to its daemon for the writes it requests.
+ * The host compares each snapshot with what the path holds once the cell
  * ends ({@link CellTouchLog.record}), or midway when a call reads the change journal
  * ({@link CellTouchLog.sync}).
  */

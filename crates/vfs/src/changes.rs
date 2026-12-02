@@ -63,7 +63,8 @@ pub enum FileAccess {
 /// are left out.
 pub trait ChangeSink: Send + Sync {
 	/// Whether changes of host `path` are wanted. A refused path is never
-	/// read. Called before the path changes, possibly more than once.
+	/// read. Usually called before the path changes, possibly more than once;
+	/// an externally supplied snapshot is filtered at flush instead.
 	fn wants(&self, path: &Path) -> bool;
 
 	/// `path` held `before` when its scope first touched it and holds `after`
@@ -106,11 +107,13 @@ impl State {
 			return Self::Opaque;
 		}
 		match std::fs::read(path) {
-			Ok(bytes) if !bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) => {
-				Self::Text(bytes)
-			},
+			Ok(bytes) if Self::is_text(&bytes) => Self::Text(bytes),
 			_ => Self::Opaque,
 		}
+	}
+
+	fn is_text(bytes: &[u8]) -> bool {
+		!bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0)
 	}
 
 	fn into_content(self) -> Option<Vec<u8>> {
@@ -147,10 +150,17 @@ fn files_below(dir: &Path, limit: usize) -> Vec<PathBuf> {
 	files
 }
 
+struct Snapshot {
+	path:           PathBuf,
+	before:         State,
+	/// Preimages sent while the mount is frozen cannot consult the sink yet.
+	deferred_wants: bool,
+}
+
 #[derive(Default)]
 struct Touched {
 	/// Every remembered path with what it held, in the order first touched.
-	paths: Vec<(PathBuf, State)>,
+	paths: Vec<Snapshot>,
 	seen:  HashSet<PathBuf>,
 	/// Bytes of content held in `paths`.
 	bytes: usize,
@@ -160,16 +170,48 @@ impl Touched {
 	/// Remembers what `path` holds unless it is already remembered, refused
 	/// by `sink`, or past the scope's limits. Returns what it holds.
 	fn remember(&mut self, path: &Path, sink: &dyn ChangeSink) -> Option<&State> {
-		if self.paths.len() >= MAX_SCOPE_FILES || self.seen.contains(path) || !sink.wants(path) {
+		if !self.has_room_for(path) || !sink.wants(path) {
 			return None;
 		}
-		let state = State::of(path, (MAX_SCOPE_BYTES - self.bytes) as u64);
-		if let State::Text(bytes) = &state {
+		let before = State::of(path, self.remaining_bytes() as u64);
+		Some(self.insert(path, before, false))
+	}
+
+	fn remember_preimage(&mut self, path: &Path, content: Option<&[u8]>) {
+		if !self.has_room_for(path) {
+			return;
+		}
+		let before = match content {
+			None => State::Absent,
+			Some(bytes)
+				if bytes.len() <= self.remaining_bytes().min(MAX_FILE_BYTES as usize)
+					&& State::is_text(bytes) =>
+			{
+				State::Text(bytes.to_vec())
+			},
+			// Still remember the first touch, so a later one cannot replace it.
+			Some(_) => State::Opaque,
+		};
+		self.insert(path, before, true);
+	}
+
+	fn has_room_for(&self, path: &Path) -> bool {
+		self.paths.len() < MAX_SCOPE_FILES && !self.seen.contains(path)
+	}
+
+	fn remaining_bytes(&self) -> usize {
+		MAX_SCOPE_BYTES - self.bytes
+	}
+
+	fn insert(&mut self, path: &Path, before: State, deferred_wants: bool) -> &State {
+		if let State::Text(bytes) = &before {
 			self.bytes += bytes.len();
 		}
 		self.seen.insert(path.to_path_buf());
-		let (_, state) = self.paths.push_mut((path.to_path_buf(), state));
-		Some(state)
+		&self
+			.paths
+			.push_mut(Snapshot { path: path.to_path_buf(), before, deferred_wants })
+			.before
 	}
 }
 
@@ -209,9 +251,14 @@ impl ChangeScope {
 	/// lock is released before any disk I/O so concurrent touches never stall.
 	pub(crate) fn flush(&self) {
 		let Touched { paths, seen, .. } = std::mem::take(&mut *self.touched.lock());
-		for (path, before) in paths {
+		for Snapshot { path, before, deferred_wants } in paths {
+			if matches!(before, State::Opaque | State::Directory)
+				|| (deferred_wants && !self.sink.wants(&path))
+			{
+				continue;
+			}
 			match (before, State::of(&path, MAX_FILE_BYTES)) {
-				(State::Opaque | State::Directory, _) | (_, State::Opaque) => {},
+				(_, State::Opaque) => {},
 				// A directory renamed or copied into place: its files are new.
 				(State::Absent, State::Directory) => {
 					for file in files_below(&path, MAX_SCOPE_FILES) {
@@ -252,6 +299,12 @@ impl ChangeCollector {
 	/// file below it if `path` is a directory), gated by the sink.
 	pub fn touch(&self, path: &Path) {
 		self.scope.touch(path);
+	}
+
+	/// Records a supplied snapshot without consulting disk or the sink. Pull
+	/// clients can send these while holding the mount freeze lock.
+	pub(crate) fn touch_preimage(&self, path: &Path, content: Option<&[u8]>) {
+		self.scope.touched.lock().remember_preimage(path, content);
 	}
 
 	/// Compares every path touched so far against disk, reports the ones

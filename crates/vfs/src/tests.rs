@@ -1128,9 +1128,150 @@ fn touch_over(stream: &mut (impl Read + Write), path: &Path) {
 	stream
 		.write_all(&[path.as_os_str().as_encoded_bytes(), b"\0"].concat())
 		.unwrap();
+	expect_touch_ack(stream, 1);
+}
+
+fn expect_touch_ack(stream: &mut impl Read, expected: u8) {
 	let mut ack = [0u8; 1];
 	stream.read_exact(&mut ack).unwrap();
-	assert_eq!(ack, [1]);
+	assert_eq!(ack, [expected]);
+}
+
+fn preimage_frame(path: &[u8], content: Option<&[u8]>) -> Vec<u8> {
+	let content_len = content.map_or(u32::MAX, |bytes| bytes.len() as u32);
+	[
+		&(path.len() as u32).to_le_bytes()[..],
+		&content_len.to_le_bytes(),
+		path,
+		content.unwrap_or_default(),
+	]
+	.concat()
+}
+
+#[test]
+fn touch_server_preimages_capture_first_touch_and_defer_filtering() {
+	#[derive(Default)]
+	struct FilterLog {
+		filter_calls: AtomicUsize,
+		changes:      ChangeLog,
+	}
+
+	impl ChangeSink for FilterLog {
+		fn wants(&self, path: &Path) -> bool {
+			self.filter_calls.fetch_add(1, Ordering::Relaxed);
+			self.changes.wants(path)
+		}
+
+		fn changed(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
+			self.changes.changed(path, before, after);
+		}
+	}
+
+	let dir = TempDir::new("touch-preimages");
+	let log = Arc::new(FilterLog::default());
+	let drain = || std::mem::take(&mut *log.changes.0.lock());
+	let collector = Fs::native()
+		.with_change_sink(log.clone())
+		.change_collector()
+		.unwrap();
+	let server = TouchServer::start(collector).unwrap();
+	let mut stream = touch_client(server.socket_path());
+	stream.write_all(b"\0").unwrap();
+	expect_touch_ack(&mut stream, 2);
+
+	// The body is larger than one server read, and the mounted file is not
+	// present yet. The ACK must not consult even the sink's ignore filter.
+	let prior = "line\r\n".repeat(1024);
+	let mut send = |name: &str, content| {
+		let file = dir.0.join(name);
+		let frame = preimage_frame(file.as_os_str().as_encoded_bytes(), content);
+		stream.write_all(&frame).unwrap();
+		expect_touch_ack(&mut stream, 1);
+	};
+	send("edited", Some(prior.as_bytes()));
+	send("edited", Some(b"intermediate"));
+	send("empty", Some(b""));
+	send("created", None);
+	send("untouched", None);
+	send("ignored", Some(b"old"));
+	send("binary", Some(b"\0old"));
+	send("binary", Some(b"text"));
+	send("became-binary", Some(b"old"));
+	assert_eq!(log.filter_calls.load(Ordering::Relaxed), 0);
+
+	// A later legacy hook on a different connection must not overwrite the
+	// supplied first touch (the disk would say this path was still absent).
+	let mut legacy = touch_client(server.socket_path());
+	touch_over(&mut legacy, &dir.0.join("edited"));
+	std::fs::write(dir.0.join("edited"), b"new\r\n").unwrap();
+	std::fs::write(dir.0.join("created"), b"new").unwrap();
+	std::fs::write(dir.0.join("ignored"), b"new").unwrap();
+	std::fs::write(dir.0.join("binary"), b"new").unwrap();
+	std::fs::write(dir.0.join("became-binary"), b"\0new").unwrap();
+	server.flush();
+	assert_eq!(drain(), [
+		format!("edited: {prior} -> new\r\n"),
+		"empty:  -> -".to_owned(),
+		"created: - -> new".to_owned(),
+	]);
+
+	// The first-touch set is scoped to a flush, not to the connection.
+	send("edited", Some(b"new\r\n"));
+	std::fs::write(dir.0.join("edited"), b"final").unwrap();
+	server.close();
+	assert_eq!(drain(), ["edited: new\r\n -> final"]);
+}
+
+#[test]
+fn touch_server_preimages_drop_invalid_or_incomplete_frames() {
+	let dir = TempDir::new("touch-bad-preimages");
+	let file = dir.0.join("file");
+	let log = Arc::new(ChangeLog::default());
+	let collector = Fs::native()
+		.with_change_sink(log.clone())
+		.change_collector()
+		.unwrap();
+	let server = TouchServer::start(collector).unwrap();
+	let connect = || {
+		let mut stream = touch_client(server.socket_path());
+		stream.write_all(b"\0").unwrap();
+		expect_touch_ack(&mut stream, 2);
+		stream
+	};
+	let header = |path_len: u32, content_len: u32| {
+		[path_len.to_le_bytes(), content_len.to_le_bytes()].concat()
+	};
+	for malformed in [
+		header(0, 0),
+		header(64 * 1024 + 1, 0),
+		header(1, 4 * 1024 * 1024 + 1),
+		preimage_frame(b"relative", None),
+		preimage_frame(&[file.as_os_str().as_encoded_bytes(), b"\0suffix"].concat(), None),
+	] {
+		let mut stream = connect();
+		stream.write_all(&malformed).unwrap();
+		match stream.read(&mut [0]) {
+			Ok(0) => {},
+			Err(err)
+				if matches!(err.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) =>
+			{},
+			result => panic!("expected disconnection without an ACK, got {result:?}"),
+		}
+	}
+
+	// EOF partway through a body must not register the path as touched.
+	let mut stream = connect();
+	let valid = dir.0.join("valid");
+	let frame = preimage_frame(valid.as_os_str().as_encoded_bytes(), Some(b"before"));
+	stream.write_all(&frame).unwrap();
+	expect_touch_ack(&mut stream, 1);
+	let partial = preimage_frame(file.as_os_str().as_encoded_bytes(), Some(b"before"));
+	stream.write_all(&partial[..partial.len() - 1]).unwrap();
+	drop(stream);
+	std::fs::write(&file, b"after").unwrap();
+	std::fs::write(&valid, b"after").unwrap();
+	server.close();
+	assert_eq!(*log.0.lock(), ["valid: before -> after"]);
 }
 
 #[test]

@@ -927,24 +927,24 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const sessionEnv = options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
 		: shellEnv;
-	// A run whose filesystem reports file changes has the Python, Node and Bun it launches report theirs.
-	// The hooks report each path over a channel (a Unix-domain socket, or a named pipe on Windows) the
-	// native host binds on the first tracked external and closes once its last external exits. The
-	// scope is resolved once per run; with no repo at cwd the hooks still report, so a command that
-	// `cd`s into a repo is tracked.
-	const touchTracked = Boolean(options?.filesystem?.onFileChange) && !hasSeccompTracking();
+	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
+	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
+	const touchTracked = Boolean(options?.filesystem?.onFileChange);
+	const seccompTracking = touchTracked && hasSeccompTracking();
+	const preloadHooks = touchTracked && !seccompTracking;
 	const touchSeq = touchTracked ? ++touchSockSeq : 0;
 	const lazyTouchSock = touchTracked
 		? process.platform === "win32"
 			? `\\\\.\\pipe\\omp-bs-${process.pid}-${touchSeq}`
 			: path.join(os.tmpdir(), `omp-bs-${process.pid}-${touchSeq}.sock`)
 		: undefined;
-	const runEnv: Record<string, string> = touchTracked
+	const runEnv: Record<string, string> = lazyTouchSock
 		? {
 				...commandEnv,
-				...touchHookEnv(await touchHookDir(), commandEnv),
-				...touchScopeEnv(resolveTouchScope(commandCwd ?? process.cwd())),
-				...(lazyTouchSock ? { [TOUCH_SOCK_ENV]: lazyTouchSock } : {}),
+				...(preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : {}),
+				...(preloadHooks ? touchScopeEnv(resolveTouchScope(commandCwd ?? process.cwd())) : {}),
+				[TOUCH_SOCK_ENV]: lazyTouchSock,
+				...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 			}
 		: commandEnv;
 	const shellOptions = {

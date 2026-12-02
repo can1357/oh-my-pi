@@ -1,10 +1,12 @@
 //! Local channel server for child-process touch hooks: a Unix-domain socket,
 //! or a named pipe on Windows.
 //!
-//! A hook connects once, then for every host path it is about to change
-//! writes `<path>\0` and waits for a 1-byte ACK. The server snapshots the path
-//! through a [`ChangeCollector`] before acknowledging, so the child's write
-//! cannot race the snapshot.
+//! A hook writes `<path>\0` and waits for ACK 1 before changing the path.
+//! A client that already has the before contents can instead start with `\0`
+//! and wait for ACK 2. On that connection, subsequent frames are two
+//! little-endian `u32` lengths (path and contents), followed by an absolute
+//! path and the before bytes (`u32::MAX` means absent, with no content bytes).
+//! The server records each complete frame before replying with ACK 1.
 
 use std::{
 	io,
@@ -19,10 +21,10 @@ use self::unix as sys;
 use self::windows as sys;
 use crate::ChangeCollector;
 
-/// Longest unterminated frame a client may buffer before it is dropped.
-const MAX_FRAME_BYTES: usize = 64 * 1024;
-/// Reply sent once a path has been snapshotted.
-const ACK: u8 = 0x01;
+const MAX_PATH_BYTES: usize = 64 * 1024;
+const MAX_PREIMAGE_BYTES: u32 = 4 << 20;
+const ACK: u8 = 1;
+const PREIMAGE_ACK: u8 = 2;
 
 /// Local channel server that receives host paths from child process hooks
 /// right before they write, snapshots them through a [`ChangeCollector`], and
@@ -92,34 +94,151 @@ impl Drop for TouchServer {
 	}
 }
 
-/// Hands every complete frame at the front of `buf` to `touch`, removes them,
-/// and returns how many there were (one ACK each); `None` when the rest is an
-/// unterminated frame over [`MAX_FRAME_BYTES`].
-fn take_frames(buf: &mut Vec<u8>, mut touch: impl FnMut(&[u8])) -> Option<usize> {
-	let mut start = 0;
-	let mut frames = 0;
-	while let Some(end) = buf[start..].iter().position(|&b| b == 0) {
-		let frame = &buf[start..start + end];
-		if !frame.is_empty() {
-			touch(frame);
+#[derive(Default)]
+enum Wire {
+	#[default]
+	Initial,
+	Legacy,
+	Preimages(Option<Preimage>),
+}
+
+struct Preimage {
+	path_len:    usize,
+	content_len: Option<usize>,
+}
+
+impl Preimage {
+	fn parse(header: &[u8]) -> Result<Self, ()> {
+		let path_len = u32::from_le_bytes(*header.first_chunk().unwrap()) as usize;
+		let content_len = u32::from_le_bytes(*header[4..].first_chunk().unwrap());
+		if path_len == 0
+			|| path_len > MAX_PATH_BYTES
+			|| (content_len != u32::MAX && content_len > MAX_PREIMAGE_BYTES)
+		{
+			return Err(());
 		}
-		start += end + 1;
-		frames += 1;
+		Ok(Self { path_len, content_len: (content_len != u32::MAX).then_some(content_len as usize) })
 	}
-	buf.drain(..start);
-	(buf.len() <= MAX_FRAME_BYTES).then_some(frames)
+}
+
+/// One client's framing state. Only incomplete frames are buffered.
+#[derive(Default)]
+struct Frames {
+	wire:    Wire,
+	partial: Vec<u8>,
+}
+
+impl Frames {
+	/// Consumes input through the next ACK, or buffers a partial frame. An
+	/// invalid frame closes the connection without an ACK.
+	fn next_ack(
+		&mut self,
+		input: &mut &[u8],
+		collector: &ChangeCollector,
+	) -> Result<Option<u8>, ()> {
+		let Some((&first, rest)) = input.split_first() else {
+			return Ok(None);
+		};
+		if matches!(self.wire, Wire::Initial) {
+			if first == 0 {
+				self.wire = Wire::Preimages(None);
+				*input = rest;
+				return Ok(Some(PREIMAGE_ACK));
+			}
+			self.wire = Wire::Legacy;
+		}
+		let Wire::Preimages(lengths) = &mut self.wire else {
+			return self.legacy(input, collector);
+		};
+		let lengths = match lengths {
+			Some(lengths) => lengths,
+			slot @ None => {
+				let Some(header) = frame_bytes(&mut self.partial, input, 8) else {
+					return Ok(None);
+				};
+				let frame = Preimage::parse(header)?;
+				self.partial.clear();
+				slot.insert(frame)
+			},
+		};
+		let len = lengths.path_len + lengths.content_len.unwrap_or(0);
+		let Some(body) = frame_bytes(&mut self.partial, input, len) else {
+			return Ok(None);
+		};
+		let (path, bytes) = body.split_at(lengths.path_len);
+		let path = wire_path(path, true).ok_or(())?;
+		collector.touch_preimage(path, lengths.content_len.map(|_| bytes));
+		self.partial.clear();
+		self.wire = Wire::Preimages(None);
+		Ok(Some(ACK))
+	}
+
+	fn legacy(&mut self, input: &mut &[u8], collector: &ChangeCollector) -> Result<Option<u8>, ()> {
+		let end = input.iter().position(|&b| b == 0);
+		let len = end.unwrap_or(input.len());
+		if len > MAX_PATH_BYTES - self.partial.len() {
+			return Err(());
+		}
+		let (part, rest) = input.split_at(len);
+		if end.is_none() {
+			self.partial.extend_from_slice(part);
+			*input = rest;
+			return Ok(None);
+		}
+
+		*input = &rest[1..];
+		let frame = if self.partial.is_empty() {
+			part
+		} else {
+			self.partial.extend_from_slice(part);
+			&self.partial
+		};
+		if !frame.is_empty()
+			&& let Some(path) = wire_path(frame, false)
+		{
+			collector.touch(path);
+		}
+		self.partial.clear();
+		Ok(Some(ACK))
+	}
+}
+
+/// Borrows a complete field directly from the input if contiguous, otherwise
+/// assembles it in `partial`. `len` was already bounded by the frame header.
+fn frame_bytes<'a, 'b: 'a>(
+	partial: &'a mut Vec<u8>,
+	input: &mut &'b [u8],
+	len: usize,
+) -> Option<&'a [u8]> {
+	let take = (len - partial.len()).min(input.len());
+	let (bytes, rest) = input.split_at(take);
+	*input = rest;
+	if partial.is_empty() && take == len {
+		return Some(bytes);
+	}
+	partial.extend_from_slice(bytes);
+	(partial.len() == len).then_some(partial.as_slice())
+}
+
+fn wire_path(bytes: &[u8], absolute: bool) -> Option<&Path> {
+	#[cfg(unix)]
+	let path = {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+		Path::new(OsStr::from_bytes(bytes))
+	};
+	#[cfg(windows)]
+	let path = Path::new(std::str::from_utf8(bytes).ok()?);
+	(!absolute || (path.is_absolute() && !bytes.contains(&0))).then_some(path)
 }
 
 #[cfg(unix)]
 mod unix {
 	use std::{
-		ffi::OsStr,
 		fs::Permissions,
 		io::{self, Read, Write},
 		os::{
 			fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 			unix::{
-				ffi::OsStrExt,
 				fs::PermissionsExt,
 				net::{UnixListener, UnixStream},
 			},
@@ -128,7 +247,7 @@ mod unix {
 		thread::JoinHandle,
 	};
 
-	use super::{ACK, take_frames};
+	use super::Frames;
 	use crate::ChangeCollector;
 
 	/// How long one blocked ACK write waits for room before the client is
@@ -207,7 +326,7 @@ mod unix {
 
 	struct Client {
 		stream: UnixStream,
-		buf:    Vec<u8>,
+		frames: Frames,
 	}
 
 	impl Client {
@@ -215,32 +334,29 @@ mod unix {
 		/// once the client is gone or misbehaving.
 		fn service(&mut self, collector: &ChangeCollector) -> bool {
 			let mut chunk = [0u8; 4096];
-			let mut open = true;
-			loop {
+			let mut input = loop {
 				match self.stream.read(&mut chunk) {
-					Ok(0) => {
-						open = false;
-						break;
-					},
-					Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+					Ok(0) => return false,
+					Ok(n) => break &chunk[..n],
 					Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
-					Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+					Err(err) if err.kind() == io::ErrorKind::WouldBlock => return true,
 					Err(_) => return false,
 				}
-			}
-			let Some(frames) = take_frames(&mut self.buf, |frame| {
-				collector.touch(Path::new(OsStr::from_bytes(frame)));
-			}) else {
-				return false;
 			};
-			(0..frames).all(|_| write_ack(&mut self.stream)) && open
+			loop {
+				match self.frames.next_ack(&mut input, collector) {
+					Ok(Some(ack)) if write_ack(&mut self.stream, ack) => {},
+					Ok(None) => return true,
+					_ => return false,
+				}
+			}
 		}
 	}
 
 	/// Writes one ACK, waiting briefly for room in a full socket buffer.
-	fn write_ack(stream: &mut UnixStream) -> bool {
+	fn write_ack(stream: &mut UnixStream, ack: u8) -> bool {
 		loop {
-			match stream.write(&[ACK]) {
+			match stream.write(&[ack]) {
 				Ok(1) => return true,
 				Ok(_) => return false,
 				Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
@@ -295,7 +411,7 @@ mod unix {
 					match listener.accept() {
 						Ok((stream, _)) => {
 							if stream.set_nonblocking(true).is_ok() {
-								clients.push(Client { stream, buf: Vec::new() });
+								clients.push(Client { stream, frames: Frames::default() });
 							}
 						},
 						Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
@@ -322,7 +438,7 @@ mod windows {
 		sync::oneshot,
 	};
 
-	use super::{ACK, take_frames};
+	use super::Frames;
 	use crate::ChangeCollector;
 
 	/// Pipe instances kept waiting for a client, so several hooks connecting
@@ -425,27 +541,24 @@ mod windows {
 		}
 	}
 
-	/// Answers one client's frames until it hangs up or misbehaves. Frames are
-	/// UTF-8 paths; an invalid one is acknowledged without a snapshot.
+	/// Answers one client's frames until it hangs up or misbehaves.
 	async fn answer(mut pipe: NamedPipeServer, collector: ChangeCollector) {
-		let mut buf = Vec::new();
+		let mut frames = Frames::default();
 		let mut chunk = [0u8; 4096];
 		loop {
-			let n = match pipe.read(&mut chunk).await {
+			let mut input = match pipe.read(&mut chunk).await {
 				Ok(0) | Err(_) => return,
-				Ok(n) => n,
+				Ok(n) => &chunk[..n],
 			};
-			buf.extend_from_slice(&chunk[..n]);
-			let Some(frames) = take_frames(&mut buf, |frame| {
-				if let Ok(path) = std::str::from_utf8(frame) {
-					collector.touch(Path::new(path));
-				}
-			}) else {
-				return;
-			};
-			for _ in 0..frames {
-				if pipe.write_all(&[ACK]).await.is_err() {
-					return;
+			loop {
+				match frames.next_ack(&mut input, &collector) {
+					Ok(Some(ack)) => {
+						if pipe.write_all(&[ack]).await.is_err() {
+							return;
+						}
+					},
+					Ok(None) => break,
+					Err(()) => return,
 				}
 			}
 		}

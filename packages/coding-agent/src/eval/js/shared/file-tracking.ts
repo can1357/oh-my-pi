@@ -16,7 +16,8 @@
  * {@link trackedBuiltin}'s copy holding the wrappers. `require` returns the wrapped module objects.
  *
  * Not seen: a package that statically imports those modules (its bindings are the snapshot), `Bun.$`
- * builtins (`echo > f`, `rm`), and what programs other than Python, Node and Bun write.
+ * builtins (`echo > f`, `rm`), and writes from other programs unless they report over the touch channel,
+ * as ovnfs does.
  */
 import type * as ChildProcess from "node:child_process";
 import * as path from "node:path";
