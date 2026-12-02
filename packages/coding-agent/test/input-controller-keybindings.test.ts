@@ -238,6 +238,8 @@ describe("InputController keybinding setup", () => {
 		for (const [escaped, path] of [
 			["/tmp/Screenshot\\ 2026-10-19\\ at\\ 14.25.32.png", "/tmp/Screenshot 2026-10-19 at 14.25.32.png"],
 			["/tmp/Screenshot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png", "/tmp/Screenshot 2026-12-02, at 1.28.04 PM.png"],
+			["C:\\Photos\\#2026\\,draft\\shot.png", "C:\\Photos\\#2026\\,draft\\shot.png"],
+			["\\\\server\\share\\(old)\\shot.png", "\\\\server\\share\\(old)\\shot.png"],
 		]) {
 			const t = createContext();
 			deliverPastesToComposer(t);

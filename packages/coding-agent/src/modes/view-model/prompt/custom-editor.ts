@@ -40,10 +40,12 @@ const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
 
 /**
  * Characters a terminal backslash-escapes when it pastes or drops a path (bash `printf %q`'s set,
- * e.g. macOS's `Screenshot 2026-12-02\, at 1.28.04 PM.png`). `\` before anything else is kept: it is
- * a Windows separator (`C:\Users\me`).
+ * e.g. macOS's `Screenshot 2026-12-02\, at 1.28.04 PM.png`). `\` before anything else is kept.
  */
 const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
+
+/** Drive-letter or UNC root: every `\` is a separator (`C:\Photos\#2026\shot.png`), never a shell escape. */
+const WINDOWS_ROOTED_PATH_REGEX = /^(?:[A-Za-z]:\\|\\\\)/;
 
 const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 
@@ -111,6 +113,7 @@ function normalizePastedPath(path: string): string {
 			}
 		}
 	}
+	if (WINDOWS_ROOTED_PATH_REGEX.test(unquoted)) return unquoted;
 	return (unquoted.startsWith("\\~/") ? unquoted.slice(1) : unquoted).replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
 }
 
