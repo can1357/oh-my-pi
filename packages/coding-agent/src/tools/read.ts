@@ -200,7 +200,7 @@ import {
 	cfgReadSummarizeEnabled,
 	cfgReadSummarizeProse,
 } from "./settings";
-import { cfgImagesAutoResize } from "../modes/settings";
+import { cfgImagesNoAutoResize } from "../modes/settings";
 
 /** Largest profile (`*.sample.txt`, `*.cpuprofile`) converted to a bottleneck summary; bigger files read as plain text. */
 const MAX_PROFILE_SUMMARY_BYTES = 32 * 1024 * 1024;
@@ -1468,7 +1468,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		let image: ImageContent = { type: "image", data: png.data, mimeType: png.mimeType };
 		let dimensionNote: string | undefined;
-		if (cfgImagesAutoResize.get(this.session.settings)) {
+		if (!cfgImagesNoAutoResize.get(this.session.settings)) {
 			try {
 				const resized = await resizeImage(image, {
 					excludeWebP: webpExclusionForModel(this.session.getActiveModel?.()),
@@ -1579,7 +1579,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			const imageLoadOptions = {
 				path: readPath,
 				cwd: this.session.cwd,
-				autoResize: cfgImagesAutoResize.get(this.session.settings),
+				autoResize: !cfgImagesNoAutoResize.get(this.session.settings),
 				maxBytes: MAX_IMAGE_SIZE,
 				resolvedPath: absolutePath,
 				excludeWebP: webpExclusionForModel(resolved?.model ?? this.session.getActiveModel?.()),

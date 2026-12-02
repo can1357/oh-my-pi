@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
+import * as ai from "@oh-my-pi/pi-ai";
+import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -480,4 +482,117 @@ describe("compaction candidate fallback after native and auth failures", () => {
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 		},
 	);
+});
+
+describe("automatic soft-compaction summary recovery", () => {
+	async function triggerAutoCompaction(): Promise<string | undefined> {
+		const active = session!;
+		const current = active.model!;
+		const settled = Promise.withResolvers<string | undefined>();
+		active.subscribe(event => {
+			if (event.type === "auto_compaction_end") settled.resolve(event.errorMessage);
+		});
+		const contextWindow = current.contextWindow!;
+		const assistant = {
+			...assistantMsg("threshold reached"),
+			api: current.api,
+			provider: current.provider,
+			model: current.id,
+			usage: {
+				input: contextWindow,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: contextWindow + 1,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		};
+		active.agent.emitExternalEvent({ type: "message_end", message: assistant });
+		active.agent.emitExternalEvent({ type: "agent_end", messages: [assistant] });
+		const errorMessage = await settled.promise;
+		await active.waitForIdle();
+		return errorMessage;
+	}
+
+	async function runRecovery(recoverOnFourthRequest: boolean, autoContinue = false) {
+		const current = getTestModel("anthropic");
+		await createSession(
+			current,
+			makeSettings({ ...SOFT, "compaction.autoContinue": autoContinue, "compaction.midTurnEnabled": false }),
+			{ [current.provider]: "test-key" },
+		);
+		cfgRetryEnabled.set(session!.settings, true);
+		cfgRetryBaseDelayMs.set(session!.settings, 1);
+		cfgRetryMaxRetries.set(session!.settings, 3);
+		// Candidate fallback has its own coverage; isolate same-candidate retry ownership here.
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([current]);
+		mockSchedulerWaitWithClock();
+		let requests = 0;
+		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			requests++;
+			if (recoverOnFourthRequest && requests === 4) return assistantMsg("recovered summary");
+			return {
+				...assistantMsg(""),
+				stopReason: "error" as const,
+				errorMessage: "overloaded_error: temporary transport failure",
+			};
+		});
+		let compactCalls = 0;
+		const attemptedModels: string[] = [];
+		vi.spyOn(compactionModule, "compact").mockImplementation(
+			async (preparation, model, _apiKey, _instructions, _signal, options) => {
+				compactCalls++;
+				attemptedModels.push(key(model));
+				const complete = options?.completeImpl;
+				if (!complete) throw new Error("Expected the session transport");
+				const context: Context = { messages: [] };
+				const run = () => complete(model, context, {});
+				const retry = options?.oneshotRetry;
+				const message =
+					retry === false ? await run() : await retryTransientCompletion(run, { ...retry, baseDelayMs: 1 });
+				if (message.stopReason === "error") throw new Error(message.errorMessage);
+				return {
+					summary: "recovered summary",
+					shortSummary: "recovered summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: 42,
+					details: {},
+				};
+			},
+		);
+		const continuation = vi.spyOn(session!.agent, "prompt").mockImplementation(async () => {});
+		const branchBefore = session!.sessionManager.getBranch();
+		const errorMessage = await triggerAutoCompaction();
+		return {
+			attemptedModels,
+			branchBefore,
+			compactCalls,
+			continuationCalls: continuation.mock.calls.length,
+			errorMessage,
+			requests,
+		};
+	}
+
+	it("uses one outer compaction while its summaries retry through recovery", async () => {
+		const { compactCalls, errorMessage, requests } = await runRecovery(true);
+
+		expect(errorMessage).toBeUndefined();
+		expect(compactCalls).toBe(1);
+		expect(requests).toBe(4);
+		expect(session!.sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(1);
+	});
+
+	it("does not multiply retry budgets, rewrite history, or continue after exhausted recovery", async () => {
+		const { attemptedModels, branchBefore, compactCalls, continuationCalls, errorMessage, requests } =
+			await runRecovery(false, true);
+
+		expect(errorMessage).toContain("overloaded_error");
+		expect(attemptedModels).toEqual([key(session!.model!)]);
+		expect(requests).toBe(4);
+		expect(compactCalls).toBe(1);
+		expect(continuationCalls).toBe(0);
+		const branchAfter = session!.sessionManager.getBranch();
+		expect(branchAfter.slice(0, branchBefore.length)).toEqual(branchBefore);
+		expect(branchAfter.slice(branchBefore.length).some(entry => entry.type === "compaction")).toBe(false);
+	});
 });
