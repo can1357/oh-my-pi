@@ -52,4 +52,30 @@ describe("OAuthCallbackFlow port fallback policy", () => {
 		// The error fires before login() opens the browser.
 		expect(flow.authUrlCalls).toBe(0);
 	});
+
+	it("moves to the registered fallback port instead of failing a strict redirectUri", async () => {
+		const blocker = occupyPort();
+		// A port the provider has also registered: taken to learn a free number, then released for the flow.
+		const spare = occupyPort();
+		spare.release();
+		const progress: string[] = [];
+		try {
+			const { flow, redirectUri, stop } = await startCallbackFlow(
+				{
+					preferredPort: blocker.port,
+					redirectUri: `http://localhost:${blocker.port}/auth/callback`,
+					callbackPath: "/auth/callback",
+					allowPortFallback: false,
+					fallbackPort: spare.port,
+				},
+				{ onProgress: msg => progress.push(msg) },
+			);
+			await stop();
+			expect(flow.authUrlCalls).toBe(1);
+			expect(redirectUri).toBe(`http://localhost:${spare.port}/auth/callback`);
+			expect(progress).toContain(`Preferred port ${blocker.port} unavailable, using registered port ${spare.port}`);
+		} finally {
+			blocker.release();
+		}
+	});
 });
