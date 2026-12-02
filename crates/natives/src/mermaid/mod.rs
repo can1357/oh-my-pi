@@ -1088,6 +1088,17 @@ mod tests {
 				.expect(&art);
 			assert_eq!(grid[row - 1][col], '│', "{art}");
 		}
+		// With no gap between the boxes, the two heads still take two cells.
+		for (use_ascii, heads) in [(true, "A<>|"), (false, "A◄►│")] {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				use_ascii,
+				padding_x: 0,
+				..RenderOptions::default()
+			};
+			let art = render("flowchart LR\nA <--> B", &options).unwrap();
+			assert!(art.contains(heads), "{art}");
+		}
 	}
 
 	/// At a padding of 1, a subgraph frame keeps off a box beside it and off

@@ -333,7 +333,18 @@ fn draw_arrow(graph: &AsciiGraph, edge: &AsciiEdge, drawing_path: &[DrawingCoord
 	let (path_canvas, lines_drawn, line_dirs) =
 		draw_path(graph, &edge.path, drawing_path, edge.style);
 	let source_shape = graph.nodes.get(edge.from).map_or_default(|node| node.shape);
-	let box_start_canvas = draw_box_start(graph, &edge.path, drawing_path, source_shape);
+	// With no gap between the boxes, both heads take the route's one port
+	// cell: the start head steps a cell back, and no tee covers the end head.
+	let port = lines_drawn.first().and_then(|line| line.first());
+	let shared_port = edge.has_arrow_start
+		&& edge.has_arrow_end
+		&& port.is_some()
+		&& lines_drawn.last().and_then(|line| line.last()) == port;
+	let box_start_canvas = if shared_port {
+		Layer::over(&graph.canvas)
+	} else {
+		draw_box_start(graph, &edge.path, drawing_path, source_shape)
+	};
 	let arrow_end_canvas = if edge.has_arrow_end {
 		match (lines_drawn.last(), line_dirs.last()) {
 			(Some(line), Some(&dir)) => draw_arrow_head(graph, line, dir),
@@ -346,7 +357,7 @@ fn draw_arrow(graph: &AsciiGraph, edge: &AsciiEdge, drawing_path: &[DrawingCoord
 		match (lines_drawn.first(), line_dirs.first().copied()) {
 			// A stem too short to draw leaves only its port, which takes the
 			// head, pointing into the box: a cell back would be inside it.
-			(Some(line), Some(_)) if line.first() == drawing_path.first() => {
+			(Some(line), Some(_)) if line.first() == drawing_path.first() && !shared_port => {
 				draw_arrow_head(graph, &line[..1], reverse_direction(edge.start_dir))
 			},
 			(Some(line), Some(dir)) if !line.is_empty() => {
