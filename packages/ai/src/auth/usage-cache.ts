@@ -251,13 +251,13 @@ export class UsageCache {
 	}
 
 	/** Claude serves usage from its API root, so `/v1` and `/api/oauth` base URLs share one report. */
-	#reportBaseUrl(request: UsageRequestDescriptor): string {
+	#reportBaseUrl(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
 		if (request.provider === "anthropic") return normalizeClaudeApiBaseUrl(request.baseUrl);
 		return request.baseUrl?.trim().replace(/\/+$/, "") || "default";
 	}
 
 	/** Endpoint-wide 429 cooldown: the usage endpoint limits per source IP, not per account. */
-	throttleKey(request: UsageRequestDescriptor): string {
+	throttleKey(request: Pick<UsageRequestDescriptor, "provider" | "baseUrl">): string {
 		return `usage-throttle:${this.#usageCacheProviderKey(request.provider)}:${this.#reportBaseUrl(request)}`;
 	}
 
@@ -368,6 +368,9 @@ export class UsageCache {
 				keys.add(this.reportKey(usageRequest(provider, buildUsageCredential(entry.credential), baseUrl)));
 			}
 			for (const key of keys) this.set(this.failureKey(key), { value: null, expiresAt: 0 });
+		}
+		if (!this.deletePrefix(`usage-throttle:${this.#usageCacheProviderKey(provider)}:`)) {
+			this.set(this.throttleKey({ provider, baseUrl }), { value: null, expiresAt: 0 });
 		}
 		this.invalidate(provider, baseUrl, options);
 	}
