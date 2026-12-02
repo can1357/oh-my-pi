@@ -351,6 +351,18 @@ export type CollabUiRequestDraft =
 
 export type CollabUiRequest = CollabUiRequestDraft & { reqId: number };
 
+/**
+ * The file a host read a transcript from, as decimal strings of its exact `stat` values. A full
+ * rewrite renames a new file over the transcript's path, so the identity changes; an append keeps it.
+ * A value the host's file system does not report is left out.
+ */
+export interface TranscriptFileIdentity {
+	dev?: string;
+	ino?: string;
+	/** Birth time in nanoseconds since the epoch. */
+	birthtimeNs?: string;
+}
+
 export type GuestFrame =
 	| {
 			t: "hello";
@@ -372,7 +384,20 @@ export type GuestFrame =
 	/** Empty Enter: interrupt a run that has queued input and continue it with that input. */
 	| { t: "deliver-queue" }
 	| { t: "agent-cmd"; cmd: "chat" | "kill" | "revive"; agentId: string; text?: string }
-	| { t: "fetch-transcript"; reqId: number; agentId: string; fromByte: number };
+	/**
+	 * `atRecordStart`: a whole record the guest read ends right before `fromByte`. When none ends
+	 * there any more (the transcript was rewritten), the host answers `text: ""`, `newSize: 0`.
+	 * `file`: sent with `atRecordStart`, the identity of the guest's last `transcript` reply; the host
+	 * answers the same way when the transcript is now another file.
+	 */
+	| {
+			t: "fetch-transcript";
+			reqId: number;
+			agentId: string;
+			fromByte: number;
+			atRecordStart?: true;
+			file?: TranscriptFileIdentity;
+	  };
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";
@@ -409,8 +434,11 @@ export type HostFrame =
 	| { t: "agents"; agents: AgentSnapshot[] }
 	| { t: "ui-request"; request: CollabUiRequest }
 	| { t: "ui-request-end"; reqId: number }
-	/** Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base. */
-	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string }
+	/**
+	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
+	 * `file`: the identity of the file read, absent on an error or a start-over.
+	 */
+	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
