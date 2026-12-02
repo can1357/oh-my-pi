@@ -534,6 +534,27 @@ describe("fold groups over Tern", () => {
 		ui.surface();
 		expect([...ui.tern.doc(ui.sf).nodes.values()].filter(node => node.k === "tool")).toHaveLength(0);
 	});
+
+	it("keeps the turn's usage line when the reply carrying it shows nothing else", async () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("first"));
+		bash(ctx, "one");
+		// The turn ends on a request that only thought: its usage line is all it draws.
+		const end = ctx.presentAssistant(undefined);
+		end.message.set({
+			...reply(""),
+			content: [{ type: "thinking", thinking: "nothing to add" }],
+		} as AssistantMessage);
+		end.finalized.set(true);
+		end.turnUsage.set({ elapsedMs: 50, input: 1200, output: 300, cost: 0 });
+		ctx.presentMessage(prompt("second"));
+		await using ui = await nativeShell(ctx.shell);
+		ctx.collapseOlderToolActivity();
+		ui.surface();
+		const roles = [...ui.tern.doc(ui.sf).nodes.values()].map(node => (node.p as { role?: string }).role);
+		expect(roles).toContain("omp.fold-group");
+		expect(roles).toContain("omp.turn.usage");
+	});
 });
 
 describe("honest elapsed times", () => {

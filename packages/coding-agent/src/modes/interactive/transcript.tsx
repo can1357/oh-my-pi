@@ -404,9 +404,10 @@ export class TranscriptPresenter {
 		const entry = this.transcriptEntry(block);
 		// A finished reply that draws nothing of its own (a tool-only request, or thinking
 		// alone, which folds) is no break: one agent run folds into one row, not one per request.
+		// The turn's usage line is its own: the reply carrying it stays.
 		if (entry?.kind === "assistant") {
-			const { finalized, message } = entry.view;
-			if (!untrack(finalized)) return true;
+			const { finalized, message, turnUsage } = entry.view;
+			if (!untrack(finalized) || untrack(turnUsage) !== undefined) return true;
 			const reply = untrack(message);
 			return (
 				reply?.errorMessage !== undefined ||
