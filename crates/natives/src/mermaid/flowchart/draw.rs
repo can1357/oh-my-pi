@@ -1534,9 +1534,9 @@ fn draw_labels(
 	Ok((layers, far_ids))
 }
 
-/// Trial redraws a chart may spend making room for labels, and one label may.
-/// Random charts with labels of one or two lines needed at most 12 in a sample
-/// of 11,500, at the smallest padding.
+/// Redraws a chart may spend making room for labels, and trials one label
+/// may. Random charts with labels of one or two lines needed at most 12
+/// trials in a sample of 11,500, at the smallest padding.
 const LABEL_REDRAWS: usize = 24;
 const LABEL_TRIALS: usize = 8;
 
@@ -1635,8 +1635,9 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 	let mut redraws = 0;
 	'placement: while let Err(id) = attempt {
 		let room = LabelRoom::new(graph, &graph.edges[id]);
+		let spent = redraws;
 		for change in room.trials().take(LABEL_TRIALS) {
-			if redraws == LABEL_REDRAWS {
+			if redraws >= LABEL_REDRAWS {
 				break;
 			}
 			redraws += 1;
@@ -1650,7 +1651,9 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			resize_label_gap(graph, change, -1);
 		}
 		given_up[id] = true;
-		resolved = if redraws == LABEL_REDRAWS {
+		// A label without a trial pays for this redraw, so passes stay bounded.
+		redraws += usize::from(redraws == spent);
+		resolved = if redraws >= LABEL_REDRAWS {
 			graph.edges.len()
 		} else {
 			id + 1
