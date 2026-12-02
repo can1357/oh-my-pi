@@ -63,6 +63,8 @@ interface StartOptions {
 	sessionManager?: SessionManager;
 	settings?: Settings;
 	extension?: (api: ExtensionAPI, manager: AsyncJobManager) => void;
+	/** Retention of a borrowed manager's settled rows; the manager's default when omitted. */
+	retentionMs?: number;
 }
 
 async function startSession(options: StartOptions = {}) {
@@ -71,7 +73,9 @@ async function startSession(options: StartOptions = {}) {
 	authStorages.push(authStorage);
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const jobs = options.jobs ?? "borrowed";
-	const manager = new AsyncJobManager(jobs === "owned" ? { retentionMs: 60_000 } : {});
+	const manager = new AsyncJobManager(
+		jobs === "owned" ? { retentionMs: 60_000 } : { retentionMs: options.retentionMs },
+	);
 	if (jobs !== "none") AsyncJobManager.setInstance(manager);
 	const settings = options.settings ?? Settings.isolated();
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
@@ -267,7 +271,8 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(contextText(mock)).toContain("QUEUED RESULT");
 	});
 
-	it("enqueues a released wave at once in registration order while one member still spills to an artifact", async () => {
+	// Each member is formatted from its job row, so the rows must outlive the release even with no retention.
+	it.each([undefined, 0])("batches a released wave around a spilling member (retentionMs %p)", async retentionMs => {
 		const sessionManager = SessionManager.inMemory();
 		const allocate = sessionManager.allocateArtifactPath.bind(sessionManager);
 		const spilling = Promise.withResolvers<void>();
@@ -277,7 +282,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			await spill.promise;
 			return allocate();
 		});
-		const { manager } = await startSession({ agentId: "Lead", sessionManager });
+		const { manager } = await startSession({ agentId: "Lead", sessionManager, retentionMs });
 		const enqueued: string[] = [];
 		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
 		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {

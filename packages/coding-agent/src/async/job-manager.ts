@@ -1432,9 +1432,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
-		// A held wave member must outlive its wave: #releaseWave re-arms its eviction.
+		// A wave member's row outlives its wave and then its own pending delivery: the owner's session batches a
+		// released wave from these rows. #releaseWave and the delivery's end arm the eviction instead.
 		const row = this.#jobs.get(jobId);
-		if (row && this.#waveOpen(row)) return;
+		if (row?.deliveryGroup !== undefined && (this.#waveOpen(row) || this.isDeliveryPending(jobId))) return;
 		if (this.#retentionMs <= 0) {
 			this.#evictJob(jobId, "expired");
 			return;
@@ -1669,6 +1670,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
+			this.#armWaveEviction(delivery.jobId);
 			return delivery.promise;
 		}
 		const promise = (async () => {
@@ -1717,9 +1719,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (delivered && !this.#consumedJobResults.has(delivery.jobId)) {
 				this.#consumeJobResult(delivery.jobId);
 			}
+			this.#armWaveEviction(delivery.jobId);
 		})();
 		delivery.promise = promise;
 		return promise;
+	}
+
+	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's delivery was pending. */
+	#armWaveEviction(jobId: string): void {
+		const row = this.#jobs.get(jobId);
+		if (row?.deliveryGroup === undefined || this.#evictionTimers.has(jobId)) return;
+		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);
 	}
 
 	/**
