@@ -220,6 +220,7 @@ export async function searchWithParallel(
 			"Parallel credentials not found. Set PARALLEL_API_KEY or login with 'omp /login parallel'.",
 		);
 	}
+	const nonEmptyQueries = queries.filter(query => query.trim().length > 0);
 
 	const fetchImpl = options.fetch ?? fetch;
 	const response = await fetchImpl(PARALLEL_SEARCH_URL, {
@@ -227,7 +228,8 @@ export async function searchWithParallel(
 		headers: getAuthHeaders(apiKey),
 		body: JSON.stringify({
 			objective,
-			search_queries: queries,
+			// v1 requires a non-empty query; beta accepted an objective alone.
+			search_queries: nonEmptyQueries.length > 0 ? nonEmptyQueries : [objective],
 			// Beta `fast` and `one-shot` (research) map to their v1 replacements, `fast` and `basic`.
 			mode: options.mode === "research" ? "basic" : "fast",
 			max_chars_total: options.maxCharsTotal ?? PARALLEL_MAX_CHARS_TOTAL,

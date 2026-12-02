@@ -95,13 +95,18 @@ describe("Parallel REST", () => {
 	});
 
 	it.each([
-		[undefined, "fast"],
 		["fast", "fast"],
 		["research", "basic"],
 	] as const)("sends option mode %s as v1 mode %s", async (mode, expected) => {
 		const f = fixture();
 		await searchWithParallel("query", ["query"], { mode, fetch: f.fetch }, oauth);
 		expect(f.request()).toMatchObject({ url: endpoint, body: { mode: expected } });
+	});
+
+	it("searches the objective when no non-empty query is given", async () => {
+		const f = fixture();
+		await searchWithParallel("Find the Parallel changelog", ["", " "], { fetch: f.fetch }, oauth);
+		expect(f.request().body.search_queries).toEqual(["Find the Parallel changelog"]);
 	});
 
 	it("uses a stored API key instead of anonymous MCP and maps public sources", async () => {

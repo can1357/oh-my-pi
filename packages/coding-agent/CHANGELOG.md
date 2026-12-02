@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - `images.autoResize` is replaced by `images.noAutoResize` (off by default): images are resized unless you turn it on, and an existing `images.autoResize: false` is dropped rather than carried over
+- `ParallelSearchOptions.maxCharsPerResult` is replaced by `maxCharsTotal`, which caps the excerpt characters of the whole search response rather than of each result, because Parallel's v1 Search API ignores per-result excerpt settings ([#21443](https://github.com/can1357/oh-my-pi/pull/21443) by [@Xytronix](https://github.com/Xytronix))
 
 ### Added
 
