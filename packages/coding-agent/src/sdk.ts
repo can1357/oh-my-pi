@@ -93,6 +93,7 @@ import {
 import { formatModelSelectorValue, parseModelString } from "./config/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
 import { bindEffects, combine } from "./config/registry";
+import { withRoleFastTier } from "./config/service-tier";
 import { Settings } from "./config/settings";
 import type { CursorMcpResourceAdapter } from "./cursor";
 import type * as CursorBridgeTools from "./cursor-bridge-tools";
@@ -5118,13 +5119,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const configuredServiceTierByFamily =
 			resolvedServiceTierByFamily ??
 			(hasServiceTierEntry ? (existingSession.serviceTier ?? {}) : cfgTiers.get(settings));
-		const persistInitialServiceTier =
+		let persistInitialServiceTier =
 			options.openAIServiceTier !== undefined || resolvedServiceTierByFamily !== undefined;
-		const initialServiceTierByFamily = { ...configuredServiceTierByFamily };
+		let initialServiceTierByFamily = { ...configuredServiceTierByFamily };
 		if (options.openAIServiceTier === null) {
 			delete initialServiceTierByFamily.openai;
 		} else if (options.openAIServiceTier !== undefined) {
 			initialServiceTierByFamily.openai = options.openAIServiceTier;
+		}
+		// A new main session starts on its role's `modelRoleFast` preference, recorded so a resume
+		// restores it; a resumed session keeps the tier its transcript (or the tier.* settings) gives
+		// it, and explicit tier options win.
+		const startupRoleFast =
+			model && !hasExistingSession && !isSubagentSession && !persistInitialServiceTier
+				? settings.getModelRoleFast(options.modelRole ?? "default")
+				: undefined;
+		if (model && startupRoleFast !== undefined) {
+			const seeded = withRoleFastTier(initialServiceTierByFamily, model, startupRoleFast);
+			if (seeded !== initialServiceTierByFamily) {
+				initialServiceTierByFamily = seeded;
+				persistInitialServiceTier = true;
+			}
 		}
 
 		// One-shot launch-latency marker: fired the first time the loop dispatches

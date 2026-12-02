@@ -14032,6 +14032,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.toggleFastMode();
 	}
 
+	/** Applies `role`'s `modelRoleFast` preference to the active model family, as a role switch does. */
+	applyRoleFastMode(role: string): void {
+		this.#models.applyRoleFastMode(role);
+	}
+
 	/**
 	 * Account for a turn whose service tier did not reach the wire.
 	 *

@@ -31,7 +31,7 @@ import {
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
-import type { FastServiceTier } from "../config/service-tier";
+import { type FastServiceTier, withRoleFastTier } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { containsMagicKeyword } from "./magic-keywords";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
@@ -301,6 +301,7 @@ export class ModelControls {
 		this.#host.clearActiveRetryFallback();
 		await this.#host.setModelWithProviderSessionReset(targetModel);
 		this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel), role);
+		this.applyRoleFastMode(role);
 		if (options?.persist) {
 			this.#host.settings.setModelRole(
 				role,
@@ -1029,6 +1030,24 @@ export class ModelControls {
 	toggleFastMode(): boolean {
 		if (!this.setFastMode(!this.isFastModeEnabled())) return false;
 		return this.isFastModeEnabled();
+	}
+
+	/**
+	 * Apply `role`'s `modelRoleFast` preference to the active model's service-tier family, as a
+	 * role-driven switch does: `true` turns fast mode on, `false` off. A role without a preference
+	 * turns it off once any role has one, so leaving a fast role slows down again; with no
+	 * preference configured anywhere the tier is left alone. A later `/fast` still wins until the
+	 * next role switch.
+	 */
+	applyRoleFastMode(role: string): void {
+		const model = this.#model;
+		if (!model) return;
+		const settings = this.#host.settings;
+		const fast =
+			settings.getModelRoleFast(role) ?? (Object.keys(settings.getModelRolesFast()).length > 0 ? false : undefined);
+		if (fast === undefined) return;
+		if (withRoleFastTier(this.#serviceTierByFamily, model, fast) !== this.#serviceTierByFamily)
+			this.setFastMode(fast);
 	}
 
 	/**

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, type Mock, test, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
@@ -152,6 +152,8 @@ interface HubOptions {
 	registry?: RegistryOverrides;
 	callbacks?: Partial<ModelHubCallbacks>;
 	terminalRows?: number;
+	/** The session's live per-family tiers the hub shows and `F` on a model row steps. */
+	serviceTiers?: ServiceTierByFamily;
 }
 
 const openHubs: LayerTerminal[] = [];
@@ -171,18 +173,28 @@ function createHub(models: Model[] | (() => Model[]), options: HubOptions = {}) 
 		else chains[role] = chain;
 		cfgRetryFallbackChains.override(settings, chains);
 	});
+	const tiers = options.serviceTiers;
 	const callbacks: ModelHubCallbacks = {
 		onAssign,
 		onUnassign,
 		onLoginRequest,
 		onCancel,
 		onFallbackChainChange,
+		// Mirror the controller: set the session tier the hub re-reads.
+		...(tiers
+			? {
+					onServiceTierChange: (family, tier) => {
+						if (tier) tiers[family] = tier;
+						else delete tiers[family];
+					},
+				}
+			: {}),
 		...options.callbacks,
 	};
 	const hub = mountLayer(
 		() =>
 			ModelHub({
-				source: createModelBrowserSource(settings),
+				source: createModelBrowserSource(settings, undefined, tiers ? () => tiers : undefined),
 				registry: makeRegistry(modelsFn, options.registry),
 				scopedModels: options.scoped ? modelsFn().map(model => ({ model })) : [],
 				callbacks,
@@ -1119,5 +1131,100 @@ describe("ModelHub", () => {
 			await Bun.sleep(0);
 			expect(screen(hub)).not.toContain("refreshing model list");
 		});
+	});
+});
+
+describe("ModelHub fast mode", () => {
+	const SONNET = bundled("anthropic", "claude-sonnet-4-5");
+
+	afterEach(() => {
+		resetProviderAutoRefreshGuard();
+		for (const hub of openHubs.splice(0)) hub.dispose();
+	});
+
+	test("F on a model row steps its family's session tier and marks the row", () => {
+		const fast = currentTheme().symbols.icon("fast");
+		const rocket = currentTheme().symbols.icon("rocket");
+		expect(fast.length).toBeGreaterThan(0);
+		const tiers: ServiceTierByFamily = {};
+		const { hub } = createHub([GPT_55], { serviceTiers: tiers });
+		press(hub, RIGHT);
+		expect(footer(hub)).toContain("F fast tier");
+		press(hub, "F");
+		expect(tiers.openai).toBe("priority");
+		expect(rowWith(hub, "gpt-5.5")).toContain(fast);
+		expect(footer(hub)).toContain("F ultrafast tier");
+		press(hub, "F");
+		expect(tiers.openai).toBe("ultrafast");
+		expect(rowWith(hub, "gpt-5.5")).toContain(rocket);
+		press(hub, "F");
+		expect(tiers).toEqual({});
+		expectText(rowWith(hub, "gpt-5.5"), [], [fast, rocket]);
+	});
+
+	test("F skips Ultrafast on a family that lacks it", () => {
+		const tiers: ServiceTierByFamily = {};
+		const { hub } = createHub([SONNET], { serviceTiers: tiers });
+		press(hub, RIGHT, "F");
+		expect(tiers.anthropic).toBe("priority");
+		press(hub, "F");
+		expect(tiers).toEqual({});
+	});
+
+	test("F types into a live query instead of stepping the tier", () => {
+		const tiers: ServiceTierByFamily = {};
+		const { hub } = createHub([GPT_55], { serviceTiers: tiers });
+		press(hub, RIGHT, "g", "F");
+		expect(screen(hub)).toContain("gF");
+		expect(tiers).toEqual({});
+	});
+
+	test("F stays a search letter when the host supplies no session tiers", () => {
+		const { hub } = createHub([GPT_55]);
+		press(hub, RIGHT);
+		expect(footer(hub)).not.toContain("F fast tier");
+		press(hub, "F");
+		expect(screen(hub)).toContain("No matching models");
+	});
+
+	test("role rows mark the session tier of their model's family", () => {
+		const fast = currentTheme().symbols.icon("fast");
+		const settings = { modelRoles: { default: "openai/gpt-5.5", smol: "anthropic/claude-sonnet-4-5" } };
+		const { hub } = createHub([GPT_55, SONNET], { scoped: true, settings, serviceTiers: { anthropic: "priority" } });
+		press(hub, UP);
+		expect(rowWith(hub, "SMOL")).toContain(fast);
+		expectText(rowWith(hub, "DEFAULT"), [], [fast]);
+	});
+
+	test.each([
+		["global", {}],
+		["project", { modelRoleStorage: "project" }],
+	] as const)("F on a role row cycles its %s fast preference: unset, on, off, unset", (scope, storage) => {
+		const settings = Settings.isolated({ modelRoles: { smol: "anthropic/claude-sonnet-4-5" }, ...storage });
+		const layer = (role: string) =>
+			scope === "project" ? settings.getProjectModelRoleFast(role) : settings.getGlobalModelRoleFast(role);
+		// Mirror the controller: write the preference to the layer the hub names.
+		const onRoleFastChange = vi.fn<NonNullable<ModelHubCallbacks["onRoleFastChange"]>>((role, fast, target) => {
+			if (target === "project") {
+				if (fast === undefined) settings.clearProjectModelRoleFast(role);
+				else settings.setProjectModelRoleFast(role, fast);
+			} else settings.setModelRoleFast(role, fast);
+		});
+		const { hub } = createHub([GPT_55, SONNET], { scoped: true, settings, callbacks: { onRoleFastChange } });
+		press(hub, UP, ENTER, DOWN); // Roles rows: default → smol.
+		expect(footer(hub)).toContain("F run fast");
+		press(hub, "F");
+		expect(onRoleFastChange).toHaveBeenLastCalledWith("smol", true, scope);
+		expect(layer("smol")).toBe(true);
+		expect(rowWith(hub, "SMOL")).toContain("role fast");
+		expect(footer(hub)).toContain("F run standard");
+		press(hub, "F");
+		expect(layer("smol")).toBe(false);
+		expect(rowWith(hub, "SMOL")).toContain("role standard");
+		expect(footer(hub)).toContain("F clear fast");
+		press(hub, "F");
+		expect(layer("smol")).toBeUndefined();
+		expect(rowWith(hub, "SMOL")).not.toContain("role ");
+		expect(settings.getModelRolesFast()).toEqual({});
 	});
 });

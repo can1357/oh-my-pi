@@ -1224,6 +1224,34 @@ export class SelectorController {
 					hub?.refreshAfterExternalMutation();
 				}
 			},
+			onServiceTierChange: (family, tier) => {
+				this.ctx.session.setServiceTierFamily(family, tier);
+				this.ctx.statusLine.refresh();
+				const label = tier === "ultrafast" ? "Ultrafast" : tier === "priority" ? "Fast" : "standard";
+				this.ctx.showStatus(`Session ${family} tier: ${label}`);
+			},
+			onRoleFastChange: (role, fast, scope) => {
+				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
+				const targetScope = configuredStorage === "project" ? scope : "global";
+				try {
+					if (targetScope === "project") {
+						if (fast === undefined) this.ctx.settings.clearProjectModelRoleFast(role);
+						else this.ctx.settings.setProjectModelRoleFast(role, fast);
+					} else this.ctx.settings.setModelRoleFast(role, fast);
+					// The active role's switch already happened: its new preference takes effect now.
+					if ((this.ctx.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default") === role) {
+						this.ctx.session.applyRoleFastMode(role);
+						this.ctx.statusLine.refresh();
+					}
+					const roleInfo = getRoleInfo(role, settings);
+					const scopeLabel =
+						configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
+					const state = fast === undefined ? "unset" : fast ? "on" : "off";
+					this.ctx.showStatus(`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} fast mode: ${state}`);
+				} catch (error) {
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+				}
+			},
 			onFallbackChainChange: (role, chain) => {
 				try {
 					cfgRetryFallbackChains.setEntry(this.ctx.settings, role, chain.length > 0 ? chain : undefined);
@@ -1325,8 +1353,10 @@ export class SelectorController {
 			menu,
 			() =>
 				ModelHub({
-					source: createModelBrowserSource(this.ctx.settings, model =>
-						this.ctx.session.effectiveServiceTier(model),
+					source: createModelBrowserSource(
+						this.ctx.settings,
+						model => this.ctx.session.effectiveServiceTier(model),
+						() => this.ctx.session.serviceTierByFamily,
 					),
 					registry: this.ctx.session.modelRegistry,
 					scopedModels: this.ctx.session.scopedModels,
