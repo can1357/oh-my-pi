@@ -89,6 +89,7 @@
 
 - The eval `commit` helper's `amend=True` can amend any HEAD commit the draft was made on, including your own, instead of only commits it made in the same session; it refuses when HEAD moved after the draft
 - The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own
+- Native frontends head a multi-file edit or read group with its file names (`touch/mod.rs, vfs/mod.rs`, then `N more files` past four) instead of `N files`
 - Background `bash` and `eval` jobs use two-token command/title slugs (e.g. `cargo-build`, `bun-test`, `eval-py`) with `-2`/`-3` suffixes on repeat instead of `bg_N`, and foreground commands that finish before auto-backgrounding no longer leave numbering gaps
 - `/resume` across all projects (Tab) lists sessions newest or best match first, each naming its folder, instead of grouping them by folder, so a large project no longer hides sessions from others
 - In Tern, `/resume` sends only the sessions in sight, so jumping with End or scrolling through tens of thousands of sessions stays quick (needs a Tern with picker windowing)
