@@ -52,7 +52,7 @@ function mcpReply(result: unknown, sse = false) {
 }
 
 describe("Exa request body", () => {
-	it("defaults to lite search with highlights instead of paid per-result summaries", () => {
+	it("omits empty filters and requests lite search with highlights", () => {
 		expect(buildExaRequestBody({ query: "q", include_domains: [], exclude_domains: [] })).toEqual({
 			query: "q",
 			numResults: 10,
@@ -65,14 +65,12 @@ describe("Exa request body", () => {
 		expect(
 			buildExaRequestBody({
 				query: "q",
-				type: "deep-lite",
 				include_domains: ["example.com"],
 				exclude_domains: ["bad.com"],
 				start_published_date: "2024-01-01",
 				end_published_date: "2024-12-31",
 			}),
 		).toMatchObject({
-			type: "deep-lite",
 			includeDomains: ["example.com"],
 			excludeDomains: ["bad.com"],
 			startPublishedDate: "2024-01-01",
@@ -105,11 +103,11 @@ describe("Exa REST", () => {
 
 	it("posts explicit options and maps highlights to snippets, excluding URL-less entries", async () => {
 		const f = fixture(() => Response.json({ ...payload, results: [{ highlights: ["orphan"] }, hit] }));
-		const result = await searchExa({ query: "q", num_results: 5, type: "auto", fetch: f.fetch });
+		const result = await searchExa({ query: "q", num_results: 5, fetch: f.fetch });
 		expect(f.request().body).toEqual({
 			query: "q",
 			numResults: 5,
-			type: "auto",
+			type: "lite",
 			contents: { highlights: { maxCharacters: 500 } },
 		});
 		expect(result).toMatchObject({

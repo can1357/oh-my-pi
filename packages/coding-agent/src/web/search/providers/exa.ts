@@ -106,13 +106,9 @@ export function resetExaSearchThrottleForTest(): void {
 	exaSearchThrottle = Promise.resolve();
 }
 
-/** Exa's recommended search types; `lite` serves from the index, the deep types synthesize and take seconds. */
-type ExaSearchType = "lite" | "auto" | "deep-lite" | "deep";
-
 export interface ExaSearchParams {
 	query: string;
 	num_results?: number;
-	type?: ExaSearchType;
 	include_domains?: string[];
 	exclude_domains?: string[];
 	start_published_date?: string;
@@ -220,7 +216,7 @@ export function buildExaRequestBody(params: ExaSearchParams): Record<string, unk
 	const body: Record<string, unknown> = {
 		query: params.query,
 		numResults: params.num_results ?? 10,
-		type: params.type ?? "lite",
+		type: "lite",
 		contents: {
 			highlights: { maxCharacters: MAX_EXA_SNIPPET_CHARS },
 		},
@@ -455,8 +451,8 @@ export class ExaProvider extends SearchProvider {
  * Map parsed query directives onto Exa's native request parameters:
  * `site:` → includeDomains, `-site:` → excludeDomains (bare hosts; path parts
  * are enforced by the central constraint filter), `after:`/`before:` →
- * start/endPublishedDate (ISO 8601). Exa's neural search prefers natural
- * language, so the query itself is re-emitted with quoted phrases only.
+ * start/endPublishedDate (ISO 8601). Exa search prefers natural language,
+ * so the query itself is re-emitted with quoted phrases only.
  * Directive-free queries pass through byte-identical.
  */
 function directiveParams(
