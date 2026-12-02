@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Sign in with Google (AI Ultra) for Gemini on a Google AI Ultra plan, with device-held DPoP keys, 7-day grants, and Disconnect revoking the grant at Google
+- Added plan-off handling for Google AI Ultra: a grant without the plan scope stays signed in shown as off, and the next sign-in forces Google's consent screen
+- Added upgrade guidance when Google refuses an account without an eligible Google AI Ultra plan instead of treating the credential as dead
+- Added separate daily quota pools per Gemini model family for Google AI Ultra so one capped family leaves the other models selectable
+
+### Changed
+
+- Changed the client-disabled Google error to report that Google turned off access for omp's sign-in
+
 ### Fixed
 
 - Fixed Codex and OpenAI Responses usage recording cache writes as 0 when the provider reported only `cache_write_tokens_details` TTL buckets ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria))

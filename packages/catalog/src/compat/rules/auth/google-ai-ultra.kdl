@@ -1,0 +1,35 @@
+// Google AI Ultra plan: Gemini on the user's own plan quota. Sign-in is a
+// loopback PKCE flow with omp's Desktop OAuth client and an OS-assigned port;
+// Google binds the refresh token to a device-held DPoP key (RFC 9449), so the
+// token exchange and every refresh are a custom hook. Grants last 7 days.
+// Kill switch: Google can turn omp's OAuth client off server-side at any time
+// (requests then fail with 403); omp turns the provider off in a release with
+// `disabled "<reason>"` here, which hides the login and stops every request.
+auth "google-ai-ultra" {
+	name "Sign in with Google (AI Ultra)"
+	logo "google"
+	// Launch: out of login pickers until 2026-12-03 10:00 PST unless already signed in;
+	// `/login google-ai-ultra` and signed-in accounts work before then.
+	listed-from "2026-12-03T18:00:00Z"
+	// Google's branding: the CTA above before sign-in, the plan name once linked.
+	connected-name "Google AI Ultra plan"
+	// Google asks for an indicator while the plan serves the session.
+	active-notice "Using your Google AI Ultra plan"
+	// Partner terms: a one-time notice after sign-in, and a setting that links out to
+	// Google's permissions page, where the user turns the plan off for omp.
+	login-notice "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services"
+	manage-url "https://myaccount.google.com/connections" label="Google Account Connections"
+	// A grant without the plan scope (declined, or turned off at Google) stays signed in, shown as off.
+	required-scope "https://www.googleapis.com/auth/generative-language.peruserquota"
+	login "custom" hook="google-ai-ultra"
+	// Access tokens live an hour; Google asks for a refresh under 5 minutes left.
+	refresh hook="google-ai-ultra" {
+		window-ms 300000
+	}
+	// Disconnect revokes the grant at Google; signing out on this device does not.
+	sign-out hook="google-ai-ultra" label="Disconnect Google Account"
+	api-key-format "bearer"
+	paste-code #true
+	// Google binds the refresh token to a DPoP key generated here; it never leaves this machine.
+	device-bound #true
+}

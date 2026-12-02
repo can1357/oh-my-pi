@@ -1,0 +1,71 @@
+// Catalog entry and deployment contract for "google-ai-ultra": Gemini on the
+// signed-in user's Google AI plan, through the Gemini Interactions API's
+// per-user quota method.
+
+provider "google-ai-ultra" {
+	default-model "gemini-4-neon"
+	// The authored rows are the whole contract: same-id rows on other Gemini
+	// hosts carry other limits, prices, and display names.
+	skip-cross-provider-reference-fills #true
+	use-model-names-in-picker #true
+	// Every row carries a zero rate card because plan quota covers the request,
+	// so an undeclared zero would render as `free` pricing. These models are
+	// included in the signed-in plan instead.
+	pricing-status "included"
+
+	// The per-user quota scope authorizes generation only: models.list and
+	// models.get answer 403, so the roster is the four release IDs Google
+	// serves on the plan (anything else is refused before inference). Limits
+	// are Google's published ones. Plan usage, so no token price.
+	seed api="google-interactions" base-url="https://generativelanguage.googleapis.com/v1beta" bundle="always" precedence="seed" {
+		model "gemini-4-hydrogen" name="Gemini 4 Hydrogen" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+		model "gemini-4-neon" name="Gemini 4 Neon" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+		model "gemini-4-carbon" name="Gemini 4 Carbon" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+		model "gemini-3.5-flash-lite" name="Gemini 3.5 Flash-Lite" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+	}
+
+	// `thinking_level` values this endpoint accepts per model (each rejects the
+	// others with 400 invalid_request), with Google's recommended defaults.
+	// Measured against the live endpoint on 2026-11-26.
+	models "gemini-4-hydrogen" "gemini-4-neon" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh"
+		thinking-default-level "high"
+	}
+	models "gemini-4-carbon" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high"
+		thinking-default-level "medium"
+	}
+	// Thinking cannot be switched off on these models.
+	models "gemini-3.5-flash-lite" {
+		thinking-requires-effort #true
+		thinking-mode "effort"
+		thinking-efforts "minimal" "low" "medium" "high"
+		thinking-default-level "low"
+	}
+}

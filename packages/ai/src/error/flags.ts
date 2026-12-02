@@ -254,11 +254,16 @@ const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
 const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 /**
- * Gemini's per-user quota endpoint refusing an account whose subscription does
- * not cover it ("… requires an active Google AI … subscription"). Another
- * signed-in account may qualify, so the credential is parked rather than invalidated.
+ * Gemini's per-user quota endpoint (Google AI plan) refusing an account without
+ * an eligible plan: "Using your Google AI plan in third-party apps requires an
+ * active Google AI Pro or Google AI Ultra subscription". Another signed-in
+ * account may hold a plan, so the credential is parked rather than invalidated.
  */
-const PLAN_REQUIRED_PATTERN = /\brequires an active Google AI\b[^\n]{0,60}\bsubscription\b/i;
+const GOOGLE_AI_PLAN_REQUIRED_PATTERN = /\brequires an active Google AI\b[^\n]{0,60}\bsubscription\b/i;
+/** Whether `text` is Gemini's per-user quota refusal of an account without an eligible Google AI plan. */
+export function isGoogleAiPlanRequiredText(text: string): boolean {
+	return GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(text);
+}
 export const ANTHROPIC_ACCOUNT_POLICY_PATTERN =
 	/\b(?:oauth_not_allowed_for_organization|permission_error)\b|\bOAuth authentication is currently not allowed for this organization\b/i;
 
@@ -725,7 +730,7 @@ function classifyText(
 		}
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
-			PLAN_REQUIRED_PATTERN.test(errorMessage)
+			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage)
 		) {
 			kinds |= Flag.AccountPolicy;
 		}
@@ -1044,8 +1049,8 @@ function isAntigravityCliUnknownModelError(error: unknown, provider: string, mod
 	return suffix === "" || THINKING_EFFORTS.some(effort => suffix === `-${effort}`);
 }
 
-// Gemini's per-user quota endpoint refuses a model the signed-in account has no
-// allowance for: "Model gemini-4-argon is not supported for per-user quota requests."
+// Gemini's per-user quota endpoint refuses a model the signed-in plan does not
+// serve: "Model gemini-4-argon is not supported for per-user quota requests."
 const PER_USER_QUOTA_MODEL_DENIAL_PATTERN = /\bModel (\S+) is not supported for per-user quota requests\b/;
 
 /** Model id from a Gemini per-user quota model refusal. */
@@ -1179,12 +1184,12 @@ export function isOpenCodeFreeTierGateMessage(errorMessage: string | undefined):
 }
 
 /**
- * omp's own copy for a provider that switched off the OAuth client or API a
- * login uses ("Google has turned off Gemini access for this sign-in right
- * now"). The outage is client-wide, not the account's: refreshing, rotating
- * siblings, signing in again, or disabling the credential cannot help.
+ * omp's own copy for a provider that switched off omp's OAuth client or API
+ * ("Google has turned off Gemini access for omp's sign-in right now"). The
+ * outage is omp-wide, not the account's: refreshing, rotating siblings, signing
+ * in again, or disabling the credential cannot help.
  */
-const CLIENT_ACCESS_DISABLED_PATTERN = /\bhas turned off [^\n]{0,60}\baccess for this sign-in\b/i;
+const CLIENT_ACCESS_DISABLED_PATTERN = /\bhas turned off [^\n]{0,60}\baccess for omp's sign-in\b/i;
 
 /** Whether `errorMessage` is a transport's client-disabled copy (see {@link CLIENT_ACCESS_DISABLED_PATTERN}). */
 export function isClientAccessDisabledMessage(errorMessage: string | undefined): boolean {

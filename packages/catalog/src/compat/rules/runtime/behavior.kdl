@@ -109,6 +109,13 @@ behavior {
 		fallback "spark" substring="-spark"
 		fallback "chat" substring="gpt-"
 	}
+	// Google AI plan quotas are daily pools per model family.
+	quota-tiers provider="google-ai-ultra" {
+		tier "gemini-4-hydrogen" "gemini-4-hydrogen"
+		tier "gemini-4-neon" "gemini-4-neon"
+		tier "gemini-4-carbon" "gemini-4-carbon"
+		tier "gemini-3.5-flash-lite" "gemini-3.5-flash-lite"
+	}
 	// Factory Droid bills each model from one subscription pool: Droid Core
 	// (flat rate) or Standard Credits. Unknown ids have no inferred entitlement.
 	quota-tiers provider="factory-droid" {
@@ -187,6 +194,8 @@ behavior {
 		prefix="claude-3-7-sonnet" prefix="claude-opus-4-1" exact="claude-3-haiku-20240307" \
 		exact="claude-3-opus-20240229" exact="claude-3-sonnet-20240229" exact="claude-opus-4-0" \
 		exact="claude-opus-4-20250514" exact="claude-sonnet-4-0" exact="claude-sonnet-4-20250514"
+	// The AI Ultra plan lists only versioned release models. Do not restore its old Flash-Lite alias.
+	exclude-models provider="google-ai-ultra" exact="gemini-flash-lite-latest"
 	// Modular Cloud retired these ids, and requests for them return 404. Without
 	// this rule the previous snapshot keeps them in the bundle.
 	exclude-models provider="modular" exact="deepseek/deepseek-v4.1-flash" exact="minimax/minimax-m3"
@@ -485,6 +494,9 @@ behavior {
 		model "openai-codex/gpt-5.4-mini"
 		model "gpt-5.4-mini"
 		model "-mini"
+		// Google routes plan users' background work to Flash-Lite, which keeps
+		// the coding models' daily pools free; last, so no existing default moves.
+		model "google-ai-ultra/gemini-3.5-flash-lite"
 	}
 	role-defaults "slow" {
 		model "openai-codex/gpt-5.6-sol"
