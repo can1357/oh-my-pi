@@ -432,21 +432,24 @@ describe("/mcp auth commands", () => {
 
 		const CHALLENGED_RESOURCE = "https://api.example.com/mcp";
 		const METADATA_RESOURCE = "https://gateway.example.com/mcp";
+		const ISSUER_RESOURCE = "https://auth.example.com/issuer-default";
 
 		test.each([
-			["metadata is absent", undefined, CHALLENGED_RESOURCE],
-			["metadata omits resource", {}, CHALLENGED_RESOURCE],
-			["metadata names a resource", { resource: METADATA_RESOURCE }, METADATA_RESOURCE],
-		])("uses the correct resource when a pin replaces inline endpoints and %s", async (_, metadata, resource) => {
+			["metadata is absent", undefined, CHALLENGED_RESOURCE, CHALLENGED_RESOURCE],
+			["metadata omits resource", {}, CHALLENGED_RESOURCE, CHALLENGED_RESOURCE],
+			["metadata names a resource", { resource: METADATA_RESOURCE }, CHALLENGED_RESOURCE, METADATA_RESOURCE],
+			["neither metadata nor the challenge names a resource", undefined, undefined, ISSUER_RESOURCE],
+		])("preserves pinned audience precedence when %s", async (_, metadata, challenged, resource) => {
 			await writeEnvServer({ oauth: { authorizationServer: PIN } });
-			rejectConnect(
-				new Error(
-					`HTTP 401: {"authorization_url":"https://inline.example.com/authorize","token_url":"https://inline.example.com/token","resource":"${CHALLENGED_RESOURCE}"}`,
-				),
-			);
+			const body = {
+				authorization_url: "https://inline.example.com/authorize",
+				token_url: "https://inline.example.com/token",
+				resource: challenged,
+			};
+			rejectConnect(new Error(`HTTP 401: ${JSON.stringify(body)}`));
 			const tokenRequests: URLSearchParams[] = [];
 			routeFetch({
-				[AUTH_SERVER_METADATA]: pinnedMetadata,
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
 				[TOKEN_URL]: tokenEndpoint(tokenRequests),
 				...(metadata && { "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": metadata }),
 			});

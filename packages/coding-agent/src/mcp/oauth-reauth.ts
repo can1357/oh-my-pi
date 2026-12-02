@@ -462,13 +462,9 @@ export async function resolveMcpOAuthEndpointsFromServer(
 			protectedScopes: authResult.scopes,
 			signal: opts.signal,
 			authorizationServer,
+			// A pin replaces the inline endpoints, not the resource's audience hint.
+			challengedResource: authorizationServer === undefined ? undefined : authResult.oauth?.resource,
 		});
-	}
-	// A pin replaces the inline issuer and endpoints, not the audience the
-	// resource challenged with: keep its RFC 8707 resource when PRM named none.
-	const challengedResource = authResult.authType === "oauth" ? authResult.oauth?.resource : undefined;
-	if (authorizationServer !== undefined && oauth && !oauth.resource && challengedResource) {
-		oauth = { ...oauth, resource: challengedResource };
 	}
 	if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {
 		// JSON-error-body path skips `discoverOAuthEndpoints`; fetch the

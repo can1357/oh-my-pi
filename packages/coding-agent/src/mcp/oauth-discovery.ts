@@ -493,7 +493,14 @@ export async function discoverOAuthEndpoints(
 	serverUrl: string,
 	authServerUrl?: string,
 	resourceMetadataUrl?: string,
-	opts?: { fetch?: FetchImpl; protectedScopes?: string; signal?: AbortSignal; authorizationServer?: string },
+	opts?: {
+		fetch?: FetchImpl;
+		protectedScopes?: string;
+		signal?: AbortSignal;
+		authorizationServer?: string;
+		/** A 401 resource hint; protected-resource metadata takes precedence. */
+		challengedResource?: string;
+	},
 ): Promise<OAuthEndpoints | null> {
 	const authorizationServer = opts?.authorizationServer;
 	if (authorizationServer !== undefined) {
@@ -533,7 +540,7 @@ export async function discoverOAuthEndpoints(
 	// Advertised authorization servers whose metadata failed issuer validation, keyed by server URL.
 	const issuerRejections = new Map<string, OAuthIssuerRejection>();
 
-	let protectedResource: string | undefined;
+	let protectedResource = opts?.challengedResource;
 	let protectedScopes = opts?.protectedScopes;
 	const addDiscoveryBase = (url: string | undefined, issuerCandidate: boolean, advertisedBy?: string): void => {
 		if (!url) return;
