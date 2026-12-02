@@ -1,5 +1,5 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import { AUTO_THINKING, parseThinkingLevel } from "../thinking/levels";
+import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, parseThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 
 /** Opt-in selectors that can otherwise be literal model-id suffixes. */
@@ -82,6 +82,16 @@ export function parseModelString(
 
 export function formatModelSelectorValue(selector: string, thinkingLevel: ConfiguredThinkingLevel | undefined): string {
 	return thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit ? `${selector}:${thinkingLevel}` : selector;
+}
+
+/**
+ * {@link formatModelSelectorValue} as people read it: `openai/gpt-5.5 · high`. An unset or `inherit`
+ * effort shows the model alone.
+ */
+export function formatModelSelectorLabel(selector: string, thinkingLevel: ConfiguredThinkingLevel | undefined): string {
+	return thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit
+		? `${selector} · ${getConfiguredThinkingLevelMetadata(thinkingLevel).label}`
+		: selector;
 }
 
 /** Bare slug (`cerebras`) or tiered/regional slug (`google-ai-studio/priority`, `google-vertex/global/flex`). */

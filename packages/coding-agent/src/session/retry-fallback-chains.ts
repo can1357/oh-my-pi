@@ -2,7 +2,12 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
+import {
+	formatModelSelectorLabel,
+	formatModelSelectorValue,
+	parseModelString,
+	splitUpstreamRouting,
+} from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
@@ -157,6 +162,21 @@ export function formatRetryFallbackSelector(model: Model, thinkingLevel: Thinkin
 /** Formats the model-only portion of a parsed fallback selector (`provider/id`, no thinking level). */
 export function formatRetryFallbackBaseSelector(selector: RetryFallbackSelector): string {
 	return `${selector.provider}/${selector.id}`;
+}
+
+/**
+ * A fallback selector as notices print it: `openrouter/z-ai/glm-4.7@fireworks · high`, routing kept in
+ * either authored order; text that does not parse stays as written.
+ */
+export function formatRetryFallbackSelectorLabel(
+	selector: string,
+	modelLookup?: Pick<RetryFallbackModelLookup, "find">,
+): string {
+	const routing = splitUpstreamRouting(selector.trim());
+	const parsed = parseRetryFallbackSelector(routing?.base ?? selector, modelLookup);
+	if (!parsed) return selector;
+	const model = formatRetryFallbackBaseSelector(parsed);
+	return formatModelSelectorLabel(routing ? `${model}@${routing.upstream}` : model, parsed.thinkingLevel);
 }
 
 /** Whether a provider is registered or configured for discovery. */
