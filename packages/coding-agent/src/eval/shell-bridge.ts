@@ -93,11 +93,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 						session,
 						toolCallId: `sh-${crypto.randomUUID()}`,
 						signal,
-						context: toolContext && {
-							...toolContext,
-							programmatic: true,
-							parentToolCallId: options.parentToolCallId,
-						},
+						context: toolContext && { ...toolContext, parentToolCallId: options.parentToolCallId },
 						onDispatch: dispatch => {
 							options.emitStatus?.({
 								op: dispatch.tool,
