@@ -354,6 +354,19 @@ describe("wait", () => {
 		expect(manager.isJobResultConsumed(first.id)).toBe(false);
 	});
 
+	test("a wait reading worker-style row snapshots reports a wave that settles during it, with no retention", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {}, retentionMs: 0 });
+		const [first, last] = [waveJob(manager, "first"), waveJob(manager, "last")];
+		const waiting = new WaitTool(session(snapshotRows(manager))).execute("wait", {});
+		first.resolve("first done");
+		last.resolve("last done");
+		const result = await withTimeout(waiting, 1_000, "the wave never ended the wait");
+		expect(result.details?.jobs?.map(job => [job.id, job.status, job.resultText])).toEqual([
+			[first.id, "completed", "first done"],
+			[last.id, "completed", "last done"],
+		]);
+	});
+
 	test("a wait on a wave ends once its last running job is cancelled, without waiting for that run to unwind", async () => {
 		const manager = quietManager();
 		// `waveJob` bodies ignore the abort, so `stuck` never unwinds.

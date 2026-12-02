@@ -912,4 +912,22 @@ describe("AsyncJobManager", () => {
 		await manager.drainDeliveries({ timeoutMs: 2_000 });
 		expect(delivered).toEqual([done]);
 	});
+
+	test("with no retention, a watched wave keeps its rows until the watch ends, then delivers them", async () => {
+		const manager = new AsyncJobManager({ retentionMs: 0 });
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(jobId);
+		});
+		const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+		const ids = ["a", "b"].map(id => manager.register("task", id, async () => `${id} output`, { ...options, id }));
+		manager.watchJobs(ids);
+		await manager.waitForAll();
+		expect(ids.map(id => manager.getJob(id)?.status)).toEqual(["completed", "completed"]);
+
+		manager.unwatchJobs(ids);
+		await manager.drainDeliveries({ timeoutMs: 2_000 });
+		expect(delivered).toEqual(ids);
+		expect(ids.map(id => manager.getJob(id))).toEqual([undefined, undefined]);
+	});
 });

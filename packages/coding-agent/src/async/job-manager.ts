@@ -931,6 +931,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 			}
 		}
+		// Wave rows stayed for this watch (see #waveRowOwed); arm the eviction of those nothing else takes now.
+		for (const jobId of uniqueJobIds) this.#armWaveEviction(jobId);
 		return removed;
 	}
 
@@ -1432,10 +1434,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
-		// A wave member's row outlives its wave and then its own pending delivery: the owner's session batches a
-		// released wave from these rows. #releaseWave and the delivery's end arm the eviction instead.
 		const row = this.#jobs.get(jobId);
-		if (row?.deliveryGroup !== undefined && (this.#waveOpen(row) || this.isDeliveryPending(jobId))) return;
+		if (row && this.#waveRowOwed(row)) return;
 		if (this.#retentionMs <= 0) {
 			this.#evictJob(jobId, "expired");
 			return;
@@ -1443,6 +1443,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const delay = Math.max(0, Math.min(this.#retentionMs, delayMs));
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
+			const current = this.#jobs.get(jobId);
+			if (current && this.#waveRowOwed(current)) {
+				// Owed again since this timer was armed: whoever takes the result arms it anew.
+				this.#evictionTimers.delete(jobId);
+				return;
+			}
 			const inFlight = this.#inFlightDeliveries.find(delivery => delivery.jobId === jobId)?.promise;
 			if (!inFlight || !this.isDeliverySuppressed(jobId)) {
 				this.#evictJob(jobId, "expired");
@@ -1725,7 +1731,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return promise;
 	}
 
-	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's delivery was pending. */
+	/**
+	 * Whether a wave member's row must stay: the owner's session batches a released wave from these rows, and a
+	 * watching `wait` reports from them. A row outlives its open wave, then its result until something takes it:
+	 * its delivery settles, a snapshot consumes it, or the `wait` watching it ends.
+	 */
+	#waveRowOwed(row: AsyncJob): boolean {
+		if (row.deliveryGroup === undefined) return false;
+		if (this.#waveOpen(row)) return true;
+		if (this.#consumedJobResults.has(row.id)) return false;
+		return this.isDeliveryPending(row.id) || this.#watchedJobs.has(row.id);
+	}
+
+	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's row was owed. */
 	#armWaveEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
 		if (row?.deliveryGroup === undefined || this.#evictionTimers.has(jobId)) return;
