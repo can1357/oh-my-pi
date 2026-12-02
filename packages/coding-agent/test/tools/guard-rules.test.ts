@@ -380,13 +380,21 @@ describe.skipIf(process.platform === "win32")("kills_harness", () => {
 	// On macOS and FreeBSD, pgrep skips its own ancestors, this test process included: a `pkill`
 	// probe never lists it there, as the `pkill` would spare it. `killall` probes ask with `-a`.
 	const bsd = process.platform === "darwin" || process.platform === "freebsd";
-	const ownName = path.basename(process.execPath).slice(0, 15);
+	// The name `pgrep -x` matches: the kernel's comm, which an earlier `process.title` write (the CLI
+	// entry sets it) replaces, so it is read when each test runs rather than taken from the executable.
+	const ownName = (): string => {
+		try {
+			return fs.readFileSync(`/proc/${process.pid}/comm`, "utf8").trim();
+		} catch {
+			return path.basename(process.execPath).slice(0, 15);
+		}
+	};
 
 	it("flags killall only when pgrep lists this process or an ancestor", () => {
 		const cwd = process.cwd();
-		expect(ruleOf(bashApproval(cwd, `killall ${ownName}`))).toBe("kills_harness");
+		expect(ruleOf(bashApproval(cwd, `killall ${ownName()}`))).toBe("kills_harness");
 		// A `killall` nested in `bash -c` or `eval` is not seen.
-		expect(bashApproval(cwd, `bash -c "eval 'killall -9 ${ownName}'"`)).toBe("exec");
+		expect(bashApproval(cwd, `bash -c "eval 'killall -9 ${ownName()}'"`)).toBe("exec");
 		expect(bashApproval(cwd, "pkill -f my-dev-server")).toBe("exec");
 		expect(bashApproval(cwd, "killall omp-guard-no-such-process")).toBe("exec");
 	});
@@ -411,7 +419,7 @@ describe.skipIf(process.platform === "win32")("kills_harness", () => {
 
 	it("probes once per tool call across its approval paths and skips probes when yolo ignores the result", () => {
 		const cwd = process.cwd();
-		const command = `killall ${ownName}`;
+		const command = `killall ${ownName()}`;
 		const spawn = spyOn(Bun, "spawnSync");
 		try {
 			const tool = new BashTool(createSession(cwd));
@@ -439,9 +447,9 @@ describe.skipIf(process.platform === "win32")("kills_harness", () => {
 	it("passes a zero signal, which sends nothing, whatever it selects", () => {
 		const cwd = process.cwd();
 		for (const command of [
-			`killall -0 ${ownName}`,
-			`killall -s 0 ${ownName}`,
-			`killall --signal=0 ${ownName}`,
+			`killall -0 ${ownName()}`,
+			`killall -s 0 ${ownName()}`,
+			`killall --signal=0 ${ownName()}`,
 			`pkill -0 -P ${process.ppid}`,
 			`pkill --signal 0 -P ${process.ppid}`,
 			`pkill -EXIT -P ${process.ppid}`,

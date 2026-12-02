@@ -1058,7 +1058,11 @@ describe("guard rule regressions", () => {
 			const tool = new BashTool(createSession(cwd));
 			const approval = tool.approval as (args: unknown, ctx?: AgentToolContext) => ToolApprovalDecision;
 			const ctx = callContext();
-			const command = `killall ${path.basename(process.execPath).slice(0, 15)}`;
+			// `pgrep -x` matches the kernel's comm, which a `process.title` write elsewhere replaces.
+			const comm = fs.existsSync(`/proc/${process.pid}/comm`)
+				? fs.readFileSync(`/proc/${process.pid}/comm`, "utf8").trim()
+				: path.basename(process.execPath).slice(0, 15);
+			const command = `killall ${comm}`;
 			expect(ruleOf(approval({ command }, ctx))).toBe("kills_harness");
 			expect(spawn.mock.calls.length).toBe(1);
 			expect(ruleOf(approval({ command }, ctx))).toBe("kills_harness");
