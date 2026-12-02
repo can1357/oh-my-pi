@@ -129,6 +129,13 @@ describe("speculatively closed spans", () => {
 	])("closes only the last block's span, outside open fences: %j", (source, closed) => {
 		expect(speculativeStreamingSource(source)).toBe(closed);
 	});
+
+	it("handles consecutive blank lines, trailing blank lines, blockquotes, and single-block inputs in lastBlockStart", () => {
+		expect(speculativeStreamingSource("Paid $5 and $\n\n\nValue $x^")).toBe("Paid $5 and $\n\n\nValue $x$");
+		expect(speculativeStreamingSource("Value $x^\n\n")).toBe("Value $x^\n\n");
+		expect(speculativeStreamingSource("> Quote $x^\n>\n> Next $y^")).toBe("> Quote $x^\n>\n> Next $y$");
+		expect(speculativeStreamingSource("Value $x^")).toBe("Value $x$");
+	});
 });
 
 describe("holdPartialTableRow", () => {

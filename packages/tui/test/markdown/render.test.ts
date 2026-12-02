@@ -8,7 +8,7 @@ import {
 	takeExtensionLinks,
 } from "../../src/text/markdown";
 import { setMarkdownLook } from "../../src/text/markdown/look";
-import { visibleWidth } from "../../src/text/width";
+import { setJamoWidth, visibleWidth } from "../../src/text/width";
 import { loadThemeSync } from "../../src/theme";
 
 const theme = loadThemeSync("dark");
@@ -444,5 +444,55 @@ describe("extension links", () => {
 		expect(spans.flat().every(span => span.href === "demo:g")).toBe(true);
 		expect(spans[0]!.at(-1)!.endsRow).toBe(true);
 		expect(spans[1]![0]!.start).toBe(0);
+	});
+});
+
+describe("blockRows cache invalidation", () => {
+	it("invalidates cached block rows when widthEpoch changes via setJamoWidth", () => {
+		const source = "Paragraph with jamo \u3141\u3141 text.\n\nSecond paragraph.";
+		try {
+			setJamoWidth(1);
+			const w1 = renderMarkdownFrame(source, 40, { theme, paddingX: 0 }).rows;
+			expect(visibleWidth(w1[0]!)).toBe(40);
+			setJamoWidth(2);
+			const w2 = renderMarkdownFrame(source, 40, { theme, paddingX: 0 }).rows;
+			expect(visibleWidth(w2[0]!)).toBe(40);
+			expect(w1).not.toEqual(w2);
+		} finally {
+			setJamoWidth("platform");
+		}
+	});
+
+	it("links bare URLs in highlighted code when SGR splits : and //, and supports frozen themes", () => {
+		const frozenTheme = Object.freeze({
+			name: theme.name,
+			dark: theme.dark,
+			depth: theme.depth,
+			symbols: theme.symbols,
+			style: theme.style.bind(theme),
+			fg: theme.fg.bind(theme),
+			fgResolved: theme.fgResolved.bind(theme),
+			bg: theme.bg.bind(theme),
+			palette: theme.palette.bind(theme),
+			has: theme.has.bind(theme),
+			fgSgr: theme.fgSgr.bind(theme),
+			hex: theme.hex.bind(theme),
+		});
+		const frozenRows = renderMarkdown("Frozen theme paragraph.", 40, { theme: frozenTheme });
+		expect(plainRows(frozenRows)[0]?.trimEnd()).toBe("Frozen theme paragraph.");
+
+		const rows = renderMarkdown("```dockerfile\nFROM https://example.com/base:latest\n```", 80, {
+			theme,
+			hyperlinks: true,
+			codeFrame: false,
+		});
+		expect(rows.join("\n")).toContain("\x1b]8;;https://example.com/base:latest\x07");
+		expect(cellGrid(rows)[1]!.some(cell => cell.link === "https://example.com/base:latest")).toBe(true);
+		const tsUrlRows = renderMarkdown("```ts\nconst url = http://example.com/a/b;\n```", 80, {
+			theme,
+			hyperlinks: true,
+			codeFrame: false,
+		});
+		expect(tsUrlRows.join("\n")).toContain("\x1b]8;;http://example.com/a/b\x07");
 	});
 });
