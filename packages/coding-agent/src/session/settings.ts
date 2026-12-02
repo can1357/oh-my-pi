@@ -184,6 +184,26 @@ export const cfgPrewalkAutoTarget = register({
 	},
 });
 
+/** `escalate` judge budget: every routed task waits for the judge before setup (measured p50 194 ms, p95 240 ms). */
+export const cfgPrewalkEscalateTimeoutMs = register({
+	id: "prewalk.escalateTimeoutMs",
+	type: "number",
+	default: 1_000,
+	validate: raw => {
+		if (raw === undefined || raw === null) return;
+		if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+			throw new Error("prewalk.escalateTimeoutMs must be a positive safe integer");
+		}
+	},
+	ui: {
+		tab: "model",
+		group: "Prewalk",
+		label: "Escalate judge timeout",
+		description:
+			"Milliseconds (default 1000) Auto Prewalk's Escalate mode waits for the judge before setup; a slower answer leaves the task on the active model. Raise it for a judge that routinely answers in more than a second.",
+	},
+});
+
 /** `prewalk.autoTarget` value that hands an `escalate` task back to the model and effort it started on. */
 export const PREWALK_INITIAL_TARGET = "@initial";
 
