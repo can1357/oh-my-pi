@@ -20,6 +20,7 @@
 - Home and End in `/resume` jump to the first and last session
 - `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
 - `edit` applies a `*** Replace Block` that quotes the old text before a `*** Replace` as a Find/Replace of that text, and reads a `*** Replace` right under a body-less `*** Replace Block` as restating its action, instead of rejecting both
+- The plugin settings detail shortens a marketplace plugin's install path from the OS home directory, so native Windows shows `~/.omp/...` instead of a full `C:\Users\...` path ([#21397](https://github.com/can1357/oh-my-pi/pull/21397) by [@jchanghong023](https://github.com/jchanghong023))
 
 ### Changed
 
