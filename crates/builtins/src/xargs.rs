@@ -488,7 +488,9 @@ impl Jobs {
 	/// Folds how `batch` ended into the result. A line the system refused as
 	/// too long is queued again as two halves, the first to start first, as
 	/// GNU xargs retries it; one input argument too long on its own (or a
-	/// whole `-I` line) is the error GNU's gives one argument, status 1.
+	/// whole `-I` line) is the error GNU's gives one argument, status 1. A
+	/// refused line found once the host cancelled the command is a failed
+	/// command: cancellation stops xargs quietly, as in `start_queued`.
 	fn settle(
 		&mut self,
 		host: &Host,
@@ -499,7 +501,11 @@ impl Jobs {
 			self.result.combine(command_outcome(status, &self.command)?);
 			return Ok(());
 		}
-		if self.stopped || host.is_cancelled() {
+		if host.is_cancelled() {
+			self.result.combine(CommandResult::Failure);
+			return Ok(());
+		}
+		if self.stopped {
 			return Err(CommandExecutionError::ArgumentSize);
 		}
 		let (first, second) = batch.split().ok_or(CommandExecutionError::ArgumentSize)?;

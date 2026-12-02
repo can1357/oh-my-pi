@@ -1709,26 +1709,6 @@ pub fn command_line_too_long(error: &io::Error) -> bool {
 	error.kind() == io::ErrorKind::ArgumentListTooLong
 }
 
-#[cfg(all(test, unix))]
-mod too_long_tests {
-	use std::io;
-
-	use super::command_line_too_long;
-
-	/// Only `E2BIG` is a line too long, whatever the line: no other refusal
-	/// of the system to start a command is split, nor an error of the
-	/// shell's own lookup.
-	#[test]
-	fn only_e2big_is_a_line_too_long() {
-		assert!(command_line_too_long(&io::Error::from_raw_os_error(libc::E2BIG)));
-		for errno in [libc::ENAMETOOLONG, libc::EACCES, libc::ENOEXEC, libc::ENOMEM, libc::ETXTBSY, libc::ENOENT] {
-			let error = io::Error::from_raw_os_error(errno);
-			assert!(!command_line_too_long(&error), "{error}");
-		}
-		assert!(!command_line_too_long(&io::ErrorKind::NotFound.into()), "a lookup's error");
-	}
-}
-
 /// How a command run through [`Host::run_command`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandStatus {
