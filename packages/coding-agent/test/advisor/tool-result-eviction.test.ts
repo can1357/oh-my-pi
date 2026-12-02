@@ -3,7 +3,7 @@
 // cut pays for the prompt-cache rewrite it forces.
 import { describe, expect, it } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { evictStaleToolResults } from "../../src/advisor/tool-result-eviction";
+import { evictStaleToolResults, lastAssistantTurnStart } from "../../src/advisor/tool-result-eviction";
 import { assistant, toolResult, user } from "../helpers/tcodingagen25";
 
 const tokenizer = new Tokenizer();
@@ -91,5 +91,24 @@ describe("evictStaleToolResults", () => {
 		expect(evictStaleToolResults(messages, tokenizer)).toEqual({ evicted: 0, tokensSaved: 0 });
 		expect(view(messages[2]).content).toBe(content);
 		expect(view(messages[2]).prunedAt).toBe(prunedAt);
+	});
+
+	it("evicts older tool turns within a single in-flight review when protectFrom uses lastAssistantTurnStart", () => {
+		const messages = [
+			user("single incoming delta"),
+			assistant("turn 1"),
+			result("t1", filler(6_000)),
+			assistant("turn 2"),
+			result("t2", filler(2_000)),
+		];
+
+		const protectFrom = lastAssistantTurnStart(messages);
+		expect(protectFrom).toBe(3);
+
+		const evicted = evictStaleToolResults(messages, tokenizer, { protectFrom });
+		expect(evicted.evicted).toBe(1);
+		expect(view(messages[2]).prunedAt).toBeGreaterThan(0);
+		// Latest assistant turn stays intact.
+		expect(view(messages[4]).prunedAt).toBeUndefined();
 	});
 });

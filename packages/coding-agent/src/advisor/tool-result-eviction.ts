@@ -18,6 +18,15 @@ export interface ToolResultEvictionResult {
 	tokensSaved: number;
 }
 
+export interface ToolResultEvictionOptions {
+	/**
+	 * Exclusive upper index to evict up to. Defaults to {@link latestReviewStart},
+	 * which protects the entire newest review between turns; mid-run eviction
+	 * passes {@link lastAssistantTurnStart} to protect only the latest turn.
+	 */
+	protectFrom?: number;
+}
+
 function isEvictionCandidate(message: AgentMessage, tokens: number): message is ToolResultMessage {
 	if (message.role !== "toolResult") return false;
 	return (
@@ -39,8 +48,20 @@ function latestReviewStart(messages: readonly AgentMessage[]): number {
 }
 
 /**
+ * Index of the newest assistant message, used by mid-run eviction so tool
+ * results from earlier turns within the same review can be evicted while
+ * keeping the just-completed turn intact.
+ */
+export function lastAssistantTurnStart(messages: readonly AgentMessage[]): number {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i]?.role === "assistant") return i;
+	}
+	return latestReviewStart(messages);
+}
+
+/**
  * Evict the advisor's stale `read`/`grep`/`glob` output from reviews before
- * the latest one.
+ * the protected boundary.
  *
  * An advisor re-sends its own investigation output on every later request,
  * while the deltas it reviews and the notes it wrote (which live in `advise`
@@ -56,8 +77,13 @@ function latestReviewStart(messages: readonly AgentMessage[]): number {
  * Mutates `messages` in place, following compaction's in-place rewrite
  * contract (blank content, `prunedAt`, cache invalidation).
  */
-export function evictStaleToolResults(messages: AgentMessage[], tokenizer: Tokenizer): ToolResultEvictionResult {
-	const protectFrom = latestReviewStart(messages);
+export function evictStaleToolResults(
+	messages: AgentMessage[],
+	tokenizer: Tokenizer,
+	options?: ToolResultEvictionOptions,
+): ToolResultEvictionResult {
+	const rawProtectFrom = options?.protectFrom ?? latestReviewStart(messages);
+	const protectFrom = Math.max(0, Math.min(messages.length, rawProtectFrom));
 	// The protected tail is never blanked but is still re-written by any cut.
 	let nonCandidateAcc = 0;
 	for (let i = protectFrom; i < messages.length; i++) nonCandidateAcc += tokenizer.countMessage(messages[i]);

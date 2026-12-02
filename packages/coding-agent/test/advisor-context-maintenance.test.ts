@@ -1,5 +1,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import { Agent, type AgentMessage, type CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import {
+	Agent,
+	type AgentMessage,
+	type AgentTool,
+	type CompactionSummaryMessage,
+	countContextOverrun,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { calculateContextTokens, resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import { buildOpenAiNativeHistory } from "@oh-my-pi/pi-agent-core/compaction/openai";
@@ -21,7 +29,8 @@ import {
 import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { createInMemoryAuthStorage, fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
 const CONTEXT_WINDOW = 372_000;
@@ -920,5 +929,662 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(session.getAdvisorStats().contextTokens).toBeLessThan(ANCHOR_TOKENS);
 		advisor.state.messages.push(usageAnchor(advisorMock, prunedAt + 500));
 		expect(session.getAdvisorStats().contextTokens).toBeGreaterThanOrEqual(ANCHOR_TOKENS);
+	});
+
+	it("bounds oversized primary transcript replays after explicit prefix divergence while keeping plan-mode context and separated turn pairs (#8908)", async () => {
+		const primaryLarge = createMockModel({
+			provider: "anthropic",
+			contextWindow: 1_000_000,
+			responses: [
+				{ content: ["initial turn done"] },
+				{ content: ["primary done"] },
+				{ content: ["incremental follow-up done"] },
+			],
+		});
+		const advisorCalls: { newText: string; tokens: number; overrun: number | undefined }[] = [];
+		const seenMessages = new WeakSet<AgentMessage>();
+		const advisorSmall = createMockModel({
+			provider: "anthropic",
+			contextWindow: 24_000,
+			handler: context => {
+				const tokenizer = new Tokenizer(advisorSmall);
+				const tokens = tokenizer.countMessages(context.messages);
+				const overrun = countContextOverrun(context, advisorSmall, tokenizer);
+				const newMessages = context.messages.filter(m => !seenMessages.has(m));
+				for (const m of context.messages) seenMessages.add(m as AgentMessage);
+				const newText = newMessages
+					.map(m =>
+						typeof m.content === "string"
+							? m.content
+							: Array.isArray(m.content)
+								? m.content.map(b => ("text" in b ? b.text : "")).join("\n")
+								: "",
+					)
+					.join("\n");
+				advisorCalls.push({ newText, tokens, overrun });
+				return { content: ["advisor reviewed bounded transcript"] };
+			},
+		});
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models-8908-replay.yml"));
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "strict",
+			// Also verifies bounding works even when LLM compaction is disabled.
+			"compaction.enabled": false,
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryLarge, systemPrompt: [], tools: [] },
+			streamFn: primaryLarge.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorStreamFn: advisorSmall.stream,
+		});
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice" && event.message.includes("Advisor")) notices.push(event.message);
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		session.getAdvisorAgent()!.setModel(advisorSmall);
+
+		// Deliver an initial turn so AdvisorRuntime advances #lastCount > 0 and snapshots #deliveredPrefix.
+		await session.prompt("Initial small turn before prefix divergence.");
+		expect(advisorCalls).toHaveLength(1);
+
+		const planRule = "Plan mode rule: only edit approved-plan.md.";
+		const primaryMessages: AgentMessage[] = [
+			{
+				role: "custom",
+				customType: "plan-mode-context",
+				content: planRule,
+				display: false,
+				timestamp: 100,
+			} as AgentMessage,
+		];
+		for (let i = 1; i <= 18; i++) {
+			const callId = `call-${i}`;
+			primaryMessages.push({
+				role: "user",
+				content: `Turn ${i}: ` + `step-detail-${i} `.repeat(320),
+				timestamp: 100 + i * 4,
+			} as AgentMessage);
+			primaryMessages.push({
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: callId, name: "read", arguments: { path: `src/file-${i}.ts` } },
+					{ type: "text", text: `Checked file-${i}.ts` },
+				],
+				api: primaryLarge.api,
+				provider: primaryLarge.provider,
+				model: primaryLarge.id,
+				usage: {
+					input: i * 1500,
+					output: 20,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: i * 1500 + 20,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 100 + i * 4 + 1,
+			} as AgentMessage);
+			// Separate the toolCall from its toolResult with an intervening steering note on Turn 18
+			// so we verify groupTurnAlignedBlocks keeps non-adjacent call/result pairs together.
+			if (i === 18) {
+				primaryMessages.push({
+					role: "user",
+					content: "Intervening steering note.",
+					timestamp: 100 + i * 4 + 2,
+				} as AgentMessage);
+			}
+			primaryMessages.push({
+				role: "toolResult",
+				toolCallId: callId,
+				toolName: "read",
+				content: [{ type: "text", text: `contents of file-${i}` }],
+				isError: false,
+				timestamp: 100 + i * 4 + 3,
+			} as AgentMessage);
+		}
+		// Explicitly replace the previously delivered prefix so #renderDelta detects prefix divergence
+		// (the same reset trigger fired by session.shake / session.dropImages) and replays all.slice(0).
+		agent.replaceMessages(primaryMessages);
+		await session.prompt("Final primary verification turn.");
+
+		expect(notices).toHaveLength(0);
+		expect(advisorCalls).toHaveLength(2);
+		expect(advisorCalls[1]!.overrun).toBeUndefined();
+		expect(advisorCalls[1]!.tokens).toBeLessThan(advisorSmall.contextWindow);
+		expect(advisorCalls[1]!.newText).toContain("[advisor-history-bounded]");
+		expect(advisorCalls[1]!.newText).toContain("omitted to fit 24k advisor window");
+		expect(advisorCalls[1]!.newText).toContain(planRule);
+		expect(advisorCalls[1]!.newText).toContain("Final primary verification turn.");
+		expect(advisorCalls[1]!.newText).toContain("Intervening steering note.");
+		// Kept tail keeps assistant toolCall paired with its separated toolResult (no orphan "→ read(undefined)").
+		expect(advisorCalls[1]!.newText).toContain("→ read(src/file-18.ts)");
+		expect(advisorCalls[1]!.newText).not.toContain("→ read(undefined)");
+
+		// Next turn remains incremental (does not re-send the bounded replay).
+		await session.prompt("Next small turn.");
+		expect(advisorCalls).toHaveLength(3);
+		expect(advisorCalls[2]!.newText).toContain("Next small turn.");
+		expect(advisorCalls[2]!.newText).not.toContain("Turn 18:");
+	});
+
+	it("obfuscates secrets before middle-truncating a single oversized message (#8908)", async () => {
+		const secret = "sk-live-secret-9f8e7d6c5b4a3210-never-leak";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const giantReply = `head ${secret} ` + "payload line content ".repeat(5_000) + ` tail ${secret}`;
+		const primaryMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: 1_000_000,
+			responses: [{ content: [giantReply] }],
+		});
+		const observedTexts: string[] = [];
+		const advisorSmall = createMockModel({
+			provider: "anthropic",
+			contextWindow: 12_000,
+			handler: context => {
+				const tokenizer = new Tokenizer(advisorSmall);
+				expect(countContextOverrun(context, advisorSmall, tokenizer)).toBeUndefined();
+				observedTexts.push(
+					context.messages
+						.map(m =>
+							typeof m.content === "string"
+								? m.content
+								: Array.isArray(m.content)
+									? m.content.map(b => ("text" in b ? b.text : "")).join("\n")
+									: "",
+						)
+						.join("\n"),
+				);
+				return { content: ["ok"] };
+			},
+		});
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models-8908-secret.yml"));
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "strict",
+			"compaction.enabled": false,
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorStreamFn: advisorSmall.stream,
+			obfuscator,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		session.getAdvisorAgent()!.setModel(advisorSmall);
+
+		await session.prompt("Short user trigger.");
+
+		expect(observedTexts).toHaveLength(1);
+		// No raw secret or partial 8-char fragment leaked through middle-truncation.
+		expect(observedTexts[0]!).not.toContain(secret);
+		expect(observedTexts[0]!).not.toContain("9f8e7d6c");
+		expect(observedTexts[0]!).toContain("head ");
+		expect(observedTexts[0]!).toContain(" tail ");
+	});
+
+	it("obfuscates and truncates an oversized toolResult in the newest block without overflowing (#8908)", async () => {
+		const secret = "sk-live-tool-secret-7a6b5c4d3e2f1098-never-leak";
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+		const primaryLarge = createMockModel({
+			provider: "anthropic",
+			contextWindow: 1_000_000,
+			responses: [{ content: ["primary done"] }],
+		});
+		const observedTexts: string[] = [];
+		const advisorTiny = createMockModel({
+			provider: "anthropic",
+			contextWindow: 12_000,
+			handler: context => {
+				const tokenizer = new Tokenizer(advisorTiny);
+				expect(countContextOverrun(context, advisorTiny, tokenizer)).toBeUndefined();
+				observedTexts.push(
+					context.messages
+						.map(m =>
+							typeof m.content === "string"
+								? m.content
+								: Array.isArray(m.content)
+									? m.content.map(b => ("text" in b ? b.text : "")).join("\n")
+									: "",
+						)
+						.join("\n"),
+				);
+				return { content: ["ok"] };
+			},
+		});
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models-8908-toolresult.yml"));
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "strict",
+			"compaction.enabled": false,
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryLarge, systemPrompt: [], tools: [] },
+			streamFn: primaryLarge.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorStreamFn: advisorTiny.stream,
+			obfuscator,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		session.getAdvisorAgent()!.setModel(advisorTiny);
+
+		const giantToolOutput = `tool-head ${secret} ` + "read result line ".repeat(6_000) + ` tool-tail ${secret}`;
+		const giantDiff = `diff-head ${secret}\n` + "+added line\n".repeat(4_000) + `diff-tail ${secret}`;
+		agent.replaceMessages([
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "big-edit", name: "edit", arguments: { path: "big.ts" } }],
+				api: primaryLarge.api,
+				provider: primaryLarge.provider,
+				model: primaryLarge.id,
+				usage: {
+					input: 100,
+					output: 20,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 120,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 100,
+			} as AgentMessage,
+			{
+				role: "toolResult",
+				toolCallId: "big-edit",
+				toolName: "edit",
+				content: [{ type: "text", text: giantToolOutput }],
+				details: { diff: giantDiff },
+				isError: false,
+				timestamp: 101,
+			} as AgentMessage,
+		]);
+
+		await session.prompt("Short trigger after oversized tool result.");
+
+		expect(observedTexts).toHaveLength(1);
+		expect(observedTexts[0]!).not.toContain(secret);
+		expect(observedTexts[0]!).not.toContain("7a6b5c4d");
+		expect(observedTexts[0]!).toContain("→ edit(big.ts)");
+	});
+
+	it("preserves compacted advisor summary and fits oversized incoming batch into remaining window (#8908)", async () => {
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models-8908-postcompact.yml"));
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		vi.spyOn(compactionModule, "compact").mockResolvedValue({
+			summary: "compact summary ".repeat(2_000), // ~4k tokens: compacted + retained (~14k total) + ~14k incoming > 24k window
+			shortSummary: "short",
+			firstKeptEntryId: "msg-6",
+			tokensBefore: 22_000,
+		});
+
+		const primaryMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: 1_000_000,
+			responses: [{ content: ["primary done"] }],
+		});
+		const observedOverruns: Array<number | undefined> = [];
+		const smallAdvisorMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: 24_000,
+			handler: context => {
+				observedOverruns.push(countContextOverrun(context, smallAdvisorMock, new Tokenizer(smallAdvisorMock)));
+				return { content: ["advisor ok"] };
+			},
+		});
+		const now = Date.now();
+		const seeded: AgentMessage[] = [];
+		for (let i = 0; i < 4; i++) {
+			seeded.push({ role: "user", content: "seeded prompt ".repeat(200), timestamp: now - 10_000 + i * 2 });
+			seeded.push({
+				...usageAnchor(smallAdvisorMock, now - 10_000 + i * 2 + 1),
+				usage: {
+					input: 19_000,
+					output: 100,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 19_100,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			});
+		}
+		const settings2 = Settings.isolated({
+			"advisor.syncBacklog": "strict",
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		const agent2 = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		});
+		session = new AgentSession({
+			agent: agent2,
+			sessionManager: SessionManager.inMemory(),
+			settings: settings2,
+			modelRegistry,
+			advisorStreamFn: smallAdvisorMock.stream,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const liveAdvisor = session.getAdvisorAgent()!;
+		liveAdvisor.setModel(smallAdvisorMock);
+		liveAdvisor.replaceMessages(seeded);
+
+		await session.prompt("oversized incoming ".repeat(7_000));
+
+		expect(observedOverruns).toEqual([undefined]);
+		// Paid compaction summary is preserved while fitBatchToWindow fits incoming into remaining space.
+		expect(liveAdvisor.state.messages.some(m => m.role === "compactionSummary")).toBe(true);
+	});
+
+	it.each([
+		{
+			toolName: "read" as const,
+			seedEarlierReview: false,
+			expectedCompactions: 0,
+		},
+		{
+			toolName: "recall" as const,
+			seedEarlierReview: true,
+			expectedCompactions: 1,
+		},
+	])(
+		"maintains mid-run context for $toolName loops without overflowing and caps compaction at $expectedCompactions call(s) per review (#8908)",
+		async ({ toolName, seedEarlierReview, expectedCompactions }) => {
+			const primaryMock = createMockModel({
+				provider: "anthropic",
+				contextWindow: 1_000_000,
+				responses: [{ content: ["small primary turn"] }],
+			});
+			const observedTokens: number[] = [];
+			const observedOverruns: Array<number | undefined> = [];
+			let callCount = 0;
+			const advisorSmall = createMockModel({
+				provider: "anthropic",
+				contextWindow: 20_000,
+				handler: context => {
+					callCount++;
+					const tokenizer = new Tokenizer(advisorSmall);
+					observedTokens.push(tokenizer.countMessages(context.messages));
+					observedOverruns.push(countContextOverrun(context, advisorSmall, tokenizer));
+					if (callCount <= 6) {
+						return {
+							content: [{ type: "toolCall", id: `c-${callCount}`, name: toolName, arguments: { q: callCount } }],
+							// Report actual context for evictable read, and hover above compaction threshold for recall.
+							usage: {
+								input: toolName === "read" ? observedTokens.at(-1)! : 17_500,
+								output: 20,
+								cacheRead: 0,
+								cacheWrite: 0,
+							},
+						};
+					}
+					return { content: ["review completed after mid-run maintenance"] };
+				},
+			});
+			const modelRegistry = new ModelRegistry(authStorage, tempDir.join(`models-8908-midrun-${toolName}.yml`));
+			vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+			const compactSpy = vi.spyOn(compactionModule, "compact").mockResolvedValue({
+				summary: "mid-run advisor summary",
+				shortSummary: "mid-run summary",
+				firstKeptEntryId: "msg-0",
+				tokensBefore: 18_000,
+			});
+			const toolParams = type({ q: "number" });
+			const customTool: AgentTool<typeof toolParams> = {
+				name: toolName,
+				label: toolName,
+				description: "Mock advisor tool",
+				parameters: toolParams,
+				execute: async (_id, params) => ({
+					content: [
+						{
+							type: "text",
+							text:
+								toolName === "read"
+									? `page-${params.q} ` + "evidence token ".repeat(900)
+									: `recall-${params.q} short hit`,
+						},
+					],
+					details: {},
+				}),
+			};
+			const settings = Settings.isolated({
+				"advisor.syncBacklog": "strict",
+				"advisor.evictStaleResults": true,
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+			});
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+				streamFn: primaryMock.stream,
+			});
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+				advisorStreamFn: advisorSmall.stream,
+				advisorTools: fixedAdvisorTools(customTool),
+			});
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice" && event.message.includes("Advisor")) notices.push(event.message);
+			});
+			expect(session.setAdvisorEnabled(true)).toBe(true);
+			const liveAdvisor = session.getAdvisorAgent()!;
+			liveAdvisor.setModel(advisorSmall);
+			if (seedEarlierReview) {
+				const prior = usageAnchor(advisorSmall, Date.now() - 1_000);
+				liveAdvisor.state.messages.push(
+					{ role: "user", content: "earlier-review-turn", timestamp: Date.now() - 3_000 },
+					{ ...prior, timestamp: Date.now() - 2_000, usage: { ...prior.usage, cacheRead: 0, totalTokens: 350 } },
+					{ ...prior, usage: { ...prior.usage, cacheRead: 0, totalTokens: 350 } },
+				);
+			}
+
+			await session.prompt("Small primary update.");
+
+			expect(notices).toHaveLength(0);
+			expect(callCount).toBe(7);
+			expect(compactSpy).toHaveBeenCalledTimes(expectedCompactions);
+			expect(observedOverruns.every(overrun => overrun === undefined)).toBe(true);
+			expect(Math.max(...observedTokens)).toBeLessThan(advisorSmall.contextWindow);
+		},
+	);
+
+	it("rolls back a failed review to reviewStart rather than 0 after mid-run compaction (#8908)", async () => {
+		const primaryMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: 1_000_000,
+			responses: [{ content: ["primary turn"] }],
+		});
+		let callCount = 0;
+		const advisorMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			handler: () => {
+				callCount++;
+				if (callCount === 1) {
+					return {
+						content: [{ type: "toolCall", id: "missing-1", name: "read", arguments: { path: "missing.ts" } }],
+						usage: { input: 200, output: 150, cacheRead: 371_200, totalTokens: 371_550 },
+					};
+				}
+				// Succeeding tool call wasn't terminal; fail loudly with non-retriable 400-like stopReason error.
+				return {
+					content: [],
+					stopReason: "error",
+					errorMessage: "400 Bad Request: failed mid-review after compaction",
+				};
+			},
+		});
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models-8908-midrun-rollback.yml"));
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		vi.spyOn(compactionModule, "compact").mockResolvedValue({
+			summary: "mid-review preserved summary",
+			shortSummary: "mid-review summary",
+			firstKeptEntryId: "msg-1",
+			tokensBefore: 371_550,
+		});
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "strict",
+			"compaction.enabled": true,
+			"compaction.methodOrder": ["soft"],
+			"compaction.keepRecentTokens": 1,
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryMock, systemPrompt: [], tools: [] },
+			streamFn: primaryMock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorStreamFn: advisorMock.stream,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const liveAdvisor = session.getAdvisorAgent()!;
+		liveAdvisor.setModel(advisorMock);
+		const small = usageAnchor(advisorMock, Date.now() - 1_000);
+		liveAdvisor.state.messages.push(
+			{ role: "user", content: "earlier-review-turn", timestamp: Date.now() - 3_000 },
+			{ ...small, timestamp: Date.now() - 2_000, usage: { ...small.usage, cacheRead: 0, totalTokens: 350 } },
+			{ ...small, usage: { ...small.usage, cacheRead: 0, totalTokens: 350 } },
+		);
+
+		await session.prompt("Current update whose review fails after compaction.");
+
+		// Earlier review memory rolled forward into summary + retained tail, never wiped to [].
+		expect(liveAdvisor.state.messages.length).toBeGreaterThan(0);
+		expect(liveAdvisor.state.messages[0]?.role).toBe("compactionSummary");
+		expect(JSON.stringify(liveAdvisor.state.messages)).toContain("mid-review preserved summary");
+		expect(JSON.stringify(liveAdvisor.state.messages)).not.toContain("Current update whose review fails");
+	});
+
+	it("does not count prior advisor-history-bounded markers as omitted messages when re-fitted on retry (#8908)", async () => {
+		const primaryLarge = createMockModel({
+			provider: "anthropic",
+			contextWindow: 1_000_000,
+			responses: [{ content: ["primary done"] }],
+		});
+		const observedAttempts: { marker: string; realChunks: number }[] = [];
+		let attempt = 0;
+		const advisorSmall = createMockModel({
+			provider: "anthropic",
+			contextWindow: 24_000,
+			handler: context => {
+				attempt++;
+				const markers = context.messages
+					.flatMap(m => (Array.isArray(m.content) ? m.content : []))
+					.filter((b): b is { type: "text"; text: string } => b.type === "text")
+					.map(b => b.text)
+					.flatMap(text => text.match(/\[advisor-history-bounded\] [^\n]+/g) ?? []);
+				// Attempt 1 has 1 seeded prior user message before the delta; Attempt 2 runs on fresh context.
+				const deltaChunks = attempt === 1 ? context.messages.length - 1 : context.messages.length;
+				expect(markers).toHaveLength(1);
+				observedAttempts.push({ marker: markers[0]!, realChunks: deltaChunks - 1 });
+				if (attempt === 1) {
+					return {
+						content: [],
+						stopReason: "error",
+						errorMessage: "context_length_exceeded: input exceeds window",
+					};
+				}
+				return { content: ["advisor recovered cleanly"] };
+			},
+		});
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models-8908-retry-marker.yml"));
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "strict",
+			"compaction.enabled": false,
+			modelRoles: { advisor: "anthropic/claude-sonnet-4-5" },
+		});
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: primaryLarge, systemPrompt: [], tools: [] },
+			streamFn: primaryLarge.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorStreamFn: advisorSmall.stream,
+		});
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const liveAdvisor = session.getAdvisorAgent()!;
+		liveAdvisor.setModel(advisorSmall);
+		// Seed prior advisor context so attempt 1 is not `contextWasFresh`, allowing one overflowRecovery retry.
+		liveAdvisor.state.messages.push({
+			role: "user",
+			content: "prior advisor review context",
+			timestamp: 50,
+		} as AgentMessage);
+
+		const history: AgentMessage[] = [];
+		for (let i = 1; i <= 26; i++) {
+			history.push({
+				role: "user",
+				content: `Turn ${i}: ` + `step-payload-${i} `.repeat(360),
+				timestamp: 100 + i * 2,
+			} as AgentMessage);
+			history.push({
+				role: "assistant",
+				content: [{ type: "text", text: `Reply ${i}: ` + `reply-payload-${i} `.repeat(180) }],
+				api: primaryLarge.api,
+				provider: primaryLarge.provider,
+				model: primaryLarge.id,
+				usage: {
+					input: i * 1500,
+					output: 20,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: i * 1500 + 20,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: 100 + i * 2 + 1,
+			} as AgentMessage);
+		}
+		// Seed 36 messages (18 user + 18 assistant) before prompt triggers Turn 19 (+2 = 38 real messages).
+		agent.replaceMessages(history);
+		await session.prompt("Trigger 400 retry bounding.");
+		await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true });
+
+		expect(observedAttempts).toHaveLength(2);
+		const firstCount = Number(/(\d+) earlier messages/.exec(observedAttempts[0]!.marker)?.[1] ?? "0");
+		const secondCount = Number(/(\d+) earlier messages/.exec(observedAttempts[1]!.marker)?.[1] ?? "0");
+		// Both passes must account for exact 54 primary messages (26*2 seeded + 2 prompted); old marker is not counted.
+		expect(firstCount).toBeGreaterThan(0);
+		expect(secondCount).toBeGreaterThan(firstCount);
+		expect(firstCount + observedAttempts[0]!.realChunks).toBe(54);
+		expect(secondCount + observedAttempts[1]!.realChunks).toBe(54);
 	});
 });
