@@ -16,8 +16,8 @@
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
-- Per-role fast mode (`modelRoleFast`): switching to a role turns fast mode on (`true`) or off (`false`) for its model, and model presets keep the preferences
-- `/models` marks models and roles running Fast or Ultrafast; `F` steps a model's session tier and sets a role's fast preference
+- Per-role fast mode (`modelRoleFast`): switching to a role turns fast mode on (`true`) or off (`false`) for its model, and model presets keep the preferences ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix))
+- `/models` marks models and roles running Fast or Ultrafast; `F` steps a model's session tier and sets a role's fast preference ([#21477](https://github.com/can1357/oh-my-pi/pull/21477) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
