@@ -1147,22 +1147,42 @@ fn subgraph_title_cells(graph: &AsciiGraph, sg: SubgraphId) -> Vec<(i32, i32, Ce
 	};
 	let width = sg.max_x - sg.min_x;
 	let height = sg.max_y - sg.min_y;
+	// A box's inside is blank too, but a title never moves into one.
+	let in_box = |x: i32, y: i32| {
+		graph
+			.nodes
+			.iter()
+			.filter_map(|n| n.drawing_coord.zip(n.drawing.as_ref()))
+			.any(|(p, d)| (p.x..p.x + d.width()).contains(&x) && (p.y..p.y + d.height()).contains(&y))
+	};
 	for (i, line) in split_lines(&sg.name).enumerate() {
 		let y = 1 + i as i32;
 		let text_width = display_width(line) as i32;
 		let home = (width / 2 - text_width / 2).max(1);
 		let row = sg.min_y + y;
+		let free = |x: i32| graph.canvas.is_space_at(sg.min_x + x, row) && !in_box(sg.min_x + x, row);
 		// A title centered over an arrowhead slides along its row to the
-		// nearest empty span.
-		let x = if (home..home + text_width)
+		// nearest empty span, else it is cut to the widest one: it never
+		// covers what the row holds. `end` bounds the text.
+		let (x, end) = if (home..home + text_width)
 			.any(|x| graph.role_canvas.get(sg.min_x + x, row) == Some(&Some(CharRole::Arrow)))
 		{
 			(1..=width - text_width)
-				.filter(|&x| (x..x + text_width).all(|c| graph.canvas.is_space_at(sg.min_x + c, row)))
+				.filter(|&x| (x..x + text_width).all(free))
 				.min_by_key(|&x| (x - home).abs())
-				.unwrap_or(home)
+				.map_or_else(
+					|| {
+						// Spans start after a drawn cell; the frame is one at 0.
+						(1..width)
+							.filter(|&x| free(x) && !free(x - 1))
+							.map(|x| (x, x + (x..width).take_while(|&c| free(c)).count() as i32))
+							.max_by_key(|&(x, end)| (end - x, -(x - home).abs()))
+							.unwrap_or((home, home))
+					},
+					|x| (x, x + text_width),
+				)
 		} else {
-			home
+			(home, width)
 		};
 		let cells = to_cells(line);
 		for (j, cell) in cells.iter().enumerate() {
@@ -1171,7 +1191,7 @@ fn subgraph_title_cells(graph: &AsciiGraph, sg: SubgraphId) -> Vec<(i32, i32, Ce
 			}
 			let cx = x + j as i32;
 			let wide = cells.get(j + 1).is_some_and(Cell::is_wide_pad);
-			if cx + i32::from(wide) >= width || y >= height {
+			if cx + i32::from(wide) >= end || y >= height {
 				continue;
 			}
 			title.push((cx, y, cell.clone()));

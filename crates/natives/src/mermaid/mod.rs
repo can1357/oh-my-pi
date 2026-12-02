@@ -1178,7 +1178,8 @@ mod tests {
 	}
 
 	/// A subgraph title slides off an arrowhead in its row, with or without
-	/// edge labels: blanking the titles shows no head they were hiding.
+	/// edge labels: blanking the titles shows no head they were hiding. A
+	/// title too long for any empty span of its row is cut to the widest one.
 	#[test]
 	fn subgraph_titles_leave_arrowheads_visible() {
 		let source = "flowchart TD\nsubgraph S0\nN0\nN1\nN2\nend\nsubgraph S1\nN3\nN4\nend\nN1 --> \
@@ -1199,6 +1200,21 @@ mod tests {
 		};
 		let ((titled, art), (blanked, _)) = (heads(source), heads(&blank));
 		assert_eq!(titled, blanked, "{art}");
+		// Too long for the empty span beside the head, or for any: never
+		// inside the box under the title row.
+		for (name, shown) in [("TT", "TT"), ("TTTTT", "TTTT"), ("TTTTTT", "TTTT")] {
+			let (cut, art) = heads(&source.replace("subgraph S1", &format!("subgraph S1 [{name}]")));
+			assert_eq!(cut, blanked, "{art}");
+			assert!(art.contains(shown) && !art.contains(&format!("{shown}T")), "{art}");
+			let grid = cells(&art);
+			let (top, left, bottom, right) = node_box(&grid, "N4").expect(&art);
+			assert!(
+				grid[top..=bottom]
+					.iter()
+					.all(|r| !r[left..=right].contains(&'T')),
+				"{art}"
+			);
+		}
 	}
 
 	/// A long label on a two-column segment into a box fits between the
