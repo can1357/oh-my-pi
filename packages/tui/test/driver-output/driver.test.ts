@@ -299,4 +299,33 @@ describe("createTerminalDriver terminal quirks", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("re-emits emergency restore sequences if restoreNow interrupts an in-progress stop()", async () => {
+		let flushed = false;
+		const gate = Promise.withResolvers<void>();
+		const { driver, output } = await setup(
+			{},
+			{
+				flush: async () => {
+					await gate.promise;
+					flushed = true;
+				},
+			},
+		);
+		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+		const stopping = driver.stop();
+		expect(flushed).toBe(false);
+		const mark = output().length;
+		driver.restoreNow();
+		const delta = output().slice(mark);
+		expect(delta).toContain("\x1b[?1049l");
+		expect(delta).toContain("\x1b[?25h");
+		gate.resolve();
+		await stopping;
+
+		// Once stop() completes, a later restoreNow() emits nothing.
+		const afterStopMark = output().length;
+		driver.restoreNow();
+		expect(output().slice(afterStopMark)).toBe("");
+	});
 });

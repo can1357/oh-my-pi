@@ -163,6 +163,69 @@ describe("hunks", () => {
 		expect(compactDiffText(hunks)).toBe(" 10|a\n-11|b\n+13|c\n…\n+32|d");
 		expect(strip(renderDiffHunks(hunks, 40, { theme }))).toEqual(["  10│a", " -11│b", " +13│c", "…", " +32│d"]);
 	});
+
+	it("invalidates renderDiffHunks cache across theme, width, language, and numberWidth changes", () => {
+		const hunks = [{ oldStart: 998, newStart: 998, lines: [" const a = 1;", "-const b = 2;", "+const b = 3;"] }];
+		const narrow = renderDiffHunks(hunks, 16, { theme, path: "a.ts" });
+		const wide = renderDiffHunks(hunks, 80, { theme, path: "a.ts" });
+		expect(narrow.length).toBeGreaterThan(wide.length);
+
+		const py = renderDiffHunks(hunks, 80, { theme, path: "a.py" });
+		expect(py).toEqual(renderDiff(compactDiffText(hunks), { theme, path: "a.py" }).flatMap(r => wrapDiffRow(r, 80)));
+		expect(py).not.toEqual(wide);
+
+		const lightTheme = loadThemeSync("light");
+		const light = renderDiffHunks(hunks, 80, { theme: lightTheme, path: "a.ts" });
+		expect(light).not.toEqual(wide);
+		expect(light).toEqual(
+			renderDiff(compactDiffText(hunks), { theme: lightTheme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 80)),
+		);
+
+		// Crossing 3 -> 4 digit gutter widens the shared numberWidth across all hunks.
+		const widened = [
+			hunks[0]!,
+			{ oldStart: 1005, newStart: 1005, lines: [" const c = 4;", "-const d = 5;", "+const d = 6;"] },
+		];
+		const outWidened = renderDiffHunks(widened, 80, { theme, path: "a.ts" });
+		expect(outWidened).toEqual(
+			renderDiff(compactDiffText(widened), { theme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 80)),
+		);
+		expect(strip(outWidened)[0]).toBe("  998│const a = 1;");
+	});
+
+	it("isolates wrapDiffRow cache from caller mutations, supports frozen themes, and matches empty trailing hunks", () => {
+		const [row] = renderDiff("+12|alpha beta gamma delta", { theme });
+		const first = wrapDiffRow(row!, 16);
+		first.pop();
+		expect(strip(wrapDiffRow(row!, 16))).toEqual([" +12│alpha beta", "    │gamma delta"]);
+
+		const frozenTheme = Object.freeze({
+			name: theme.name,
+			dark: theme.dark,
+			depth: theme.depth,
+			symbols: theme.symbols,
+			style: theme.style.bind(theme),
+			fg: theme.fg.bind(theme),
+			fgResolved: theme.fgResolved.bind(theme),
+			bg: theme.bg.bind(theme),
+			palette: theme.palette.bind(theme),
+			has: theme.has.bind(theme),
+			fgSgr: theme.fgSgr.bind(theme),
+			hex: theme.hex.bind(theme),
+		});
+		const withEmptyTail = [
+			{ oldStart: 1, newStart: 1, lines: ["-old", "+new"] },
+			{ oldStart: 10, newStart: 10, lines: [] },
+		];
+		expect(renderDiffHunks(withEmptyTail, 40, { theme: frozenTheme, path: "a.ts" })).toEqual(
+			renderDiff(compactDiffText(withEmptyTail), { theme: frozenTheme, path: "a.ts" }).flatMap(r =>
+				wrapDiffRow(r, 40),
+			),
+		);
+		const embedded = renderDiffHunks([{ oldStart: 1, newStart: 1, lines: ["+a\n+b"] }], 40, { theme });
+		const separate = renderDiffHunks([{ oldStart: 1, newStart: 1, lines: ["+a", "+b"] }], 40, { theme });
+		expect(embedded).not.toEqual(separate);
+	});
 });
 
 /** A cell as the comparison sees it: everything but the background (the card paints that). */
