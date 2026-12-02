@@ -1,5 +1,5 @@
-export { hasGraphics, normalizeRow, reflowHeight } from "./ansi";
-export { planShift, type ShiftStep } from "./shift";
+export { hasGraphics, type NormalizedRow, normalizeRow, normalizeRowMeta, reflowHeight } from "./ansi";
+export { planRegionScroll, planShift, type ShiftStep } from "./shift";
 export {
 	CONPTY_CHUNK_BYTES,
 	chunkForConPTY,
