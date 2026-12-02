@@ -7,7 +7,7 @@
  * the next session sees the models the credential unlocked.
  */
 import * as readline from "node:readline";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai";
+import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { APP_NAME, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
@@ -35,7 +35,13 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 		await loadCliExtensionProviders(modelRegistry, settings, cwd);
 
 		const providers = getOAuthProviders().filter(p => p.available);
-		const providerId = provider ?? (await pickOAuthProvider(rl, providers));
+		// The picker offers listed logins; an id given outright may name any of them.
+		const providerId =
+			provider ??
+			(await pickOAuthProvider(
+				rl,
+				providers.filter(p => isLoginListed(p, authStorage.credentials)),
+			));
 		const info = providers.find(p => p.id === providerId);
 		if (!info) {
 			throw new Error(`Unknown OAuth provider '${providerId}'. Run \`${APP_NAME} login\` to pick one.`);

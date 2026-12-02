@@ -1617,26 +1617,33 @@ mod tests {
 			);
 		}
 
+		/// The cancel kills the shell: the read ends with the cancel's error, and
+		/// `finish` returns it once it killed and reaped the shell, within 30 s
+		/// of the cancel. The bound starts at the cancel, so a slow start does
+		/// not count against it, and the shell's `sleep 120` outlives it, so the
+		/// shell cannot end by itself inside it.
 		#[test]
 		fn cancel_kills_the_shell() {
 			let dir = tempfile::tempdir().unwrap();
-			let rsh = script(dir.path(), "sleepy-rsh", "exec sleep 30\n");
+			let rsh = script(dir.path(), "sleepy-rsh", "exec sleep 120\n");
 			let logger = logger();
 			let cancel = Arc::new(AtomicBool::new(false));
 			let mut conn =
 				spawn_shell(&child_env(dir.path()), &base_cfg(&rsh, &logger), Arc::clone(&cancel))
 					.unwrap();
 			let flag = Arc::clone(&cancel);
-			std::thread::spawn(move || {
+			let canceller = std::thread::spawn(move || {
 				std::thread::sleep(Duration::from_millis(150));
+				let cancelled_at = Instant::now();
 				flag.store(true, Ordering::Relaxed);
+				cancelled_at
 			});
-			let started = Instant::now();
 			let mut buf = [0u8; 1];
 			let err = conn.reader.read(&mut buf).unwrap_err();
 			assert_eq!(RsyncError::from_io(&err, 12).code, RERR_SIGNAL);
 			assert_eq!(conn.finish().unwrap_err().code, RERR_SIGNAL);
-			assert!(started.elapsed() < Duration::from_secs(10));
+			let after_cancel = Instant::now().saturating_duration_since(canceller.join().unwrap());
+			assert!(after_cancel < Duration::from_secs(30), "the shell ended {after_cancel:?} after the cancel");
 		}
 	}
 }

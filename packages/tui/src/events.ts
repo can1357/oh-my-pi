@@ -20,6 +20,7 @@ export type UiEvent =
 	  }
 	| { readonly type: "select"; readonly key: string; readonly item: string }
 	| { readonly type: "activate"; readonly key: string; readonly item: string }
+	| { readonly type: "range"; readonly key: string; readonly from: number; readonly to: number }
 	| {
 			readonly type: "action";
 			readonly key: string;
