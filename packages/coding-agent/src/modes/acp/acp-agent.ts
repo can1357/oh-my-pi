@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
@@ -2192,8 +2193,13 @@ export class AcpAgent implements Agent {
 			if (promptTurn.settled) return;
 			record.liveMessageId = undefined;
 			record.liveMessageProgress = undefined;
+			const outcome = this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
+			if (outcome instanceof RequestError) {
+				this.#finishPrompt(record, undefined, outcome);
+				return;
+			}
 			this.#finishPrompt(record, {
-				stopReason: this.#resolveStopReason(event, promptTurn.cancelRequested),
+				stopReason: outcome,
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
 		}
@@ -2361,28 +2367,42 @@ export class AcpAgent implements Agent {
 		promptTurn.resolve(response ?? { stopReason: "end_turn" });
 	}
 
-	#resolveStopReason(
+	#resolvePromptOutcome(
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		cancelRequested: boolean,
-	): PromptResponse["stopReason"] {
+	): PromptResponse["stopReason"] | RequestError {
 		if (cancelRequested) {
 			return "cancelled";
 		}
-		const lastAssistant = [...event.messages]
-			.reverse()
-			.find((message): message is AssistantMessage => message.role === "assistant");
-		const reason = lastAssistant?.stopReason;
-		switch (reason) {
+		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
+		switch (lastAssistant?.stopReason) {
 			case "aborted":
 				return "cancelled";
 			case "length":
 				return "max_tokens";
 			case "error": {
-				const errorMessage = lastAssistant?.errorMessage ?? "";
-				if (/content[_ ]?filter|refus(al|ed)/i.test(errorMessage)) {
+				const { errorMessage = "", stopDetails } = lastAssistant;
+				// A refused connection is a transport failure, not a model refusal.
+				if (
+					stopDetails?.type === "refusal" ||
+					stopDetails?.type === "sensitive" ||
+					/content[_ ]?filter|\brefusal\b/i.test(errorMessage) ||
+					(/\brefused\b/i.test(errorMessage) &&
+						!AIError.is(lastAssistant.errorId ?? AIError.classify(errorMessage), AIError.Flag.Transient))
+				) {
 					return "refusal";
 				}
-				return "end_turn";
+				if (lastAssistant.errorFromAgentLoop) {
+					return "end_turn";
+				}
+				return RequestError.internalError(
+					{
+						provider: lastAssistant.provider,
+						model: lastAssistant.model,
+						httpStatus: lastAssistant.errorStatus,
+					},
+					"Provider request failed",
+				);
 			}
 			default:
 				return "end_turn";
