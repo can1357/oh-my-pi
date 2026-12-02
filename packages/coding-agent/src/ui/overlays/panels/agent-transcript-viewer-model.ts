@@ -13,6 +13,7 @@ import type * as fs from "node:fs";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
+import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import type { Settings } from "../../../config/settings";
 import { formatModelString } from "../../../config/model-resolver";
 import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
@@ -222,6 +223,8 @@ export class AgentTranscriptViewerModel {
 	#remoteBytes = 0;
 	#remoteInFlight = false;
 	#remoteToken = 0;
+	/** The host file of the last remote read, sent back with the next one. */
+	#remoteFile: TranscriptFileIdentity | undefined;
 
 	#local: LocalState | undefined;
 	#localUnavailable = "";
@@ -437,8 +440,10 @@ export class AgentTranscriptViewerModel {
 		const from = this.#remoteBytes;
 		const token = ++this.#remoteToken;
 		this.#remoteInFlight = true;
+		// `from` is 0 or the end of a whole record parsed: the host starts the viewer over when a rewrite moved it,
+		// or replaced the file `#remoteFile` names.
 		remote
-			.readTranscript(this.deps.agentId, from)
+			.readTranscript(this.deps.agentId, from, { atRecordStart: true, file: this.#remoteFile })
 			.then(result => {
 				if (token !== this.#remoteToken || this.#disposed) return;
 				this.#remoteInFlight = false;
@@ -458,8 +463,9 @@ export class AgentTranscriptViewerModel {
 					return;
 				}
 				if (result.newSize < from) {
-					// The host's transcript rotated: start over.
+					// The host's transcript rotated or was rewritten: start over.
 					this.#remoteBytes = 0;
+					this.#remoteFile = undefined;
 					this.remoteError = "";
 					this.hasRemoteData = false;
 					this.model = undefined;
@@ -472,6 +478,7 @@ export class AgentTranscriptViewerModel {
 				this.hasRemoteData = true;
 				const { complete } = splitComplete(result.text);
 				this.#remoteBytes = from + Buffer.byteLength(complete, "utf-8");
+				this.#remoteFile = result.file;
 				const parsed = complete ? this.#messages(this.deps.transcript.parseEntries(complete)) : [];
 				if (parsed.length > 0) this.#append(parsed);
 				else this.touch();

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Collab clients can restart an incremental transcript read when a rewrite invalidates their cursor
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

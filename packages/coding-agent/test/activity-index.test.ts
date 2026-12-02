@@ -16,27 +16,153 @@ function answer(id: string, at: number, content: string) {
 	return messageEntry(id, at, { role: "assistant", content });
 }
 
+/**
+ * A host-backed transcript: like the collab host, a flagged read that no longer starts a record, or
+ * that names another file than the current one, answers `newSize: 0`.
+ */
 function remoteTranscript(initial: string) {
 	let bytes = Buffer.from(initial);
+	let file = 0;
 	const offsets: number[] = [];
+	const atRecordStart: boolean[] = [];
+	let onRead: ((fromByte: number) => void) | undefined;
+	let delay: ((fromByte: number) => Promise<void> | undefined) | undefined;
 	const activity = new AgentActivityIndex({
 		remote: {
-			readTranscript: async (_agentId, fromByte) => {
+			readTranscript: async (_agentId, fromByte, options) => {
+				onRead?.(fromByte);
 				offsets.push(fromByte);
-				return { text: bytes.subarray(fromByte).toString("utf-8"), newSize: bytes.byteLength };
+				atRecordStart.push(options?.atRecordStart === true);
+				const stale =
+					options?.atRecordStart &&
+					fromByte > 0 &&
+					fromByte <= bytes.byteLength &&
+					((options.file && options.file.ino !== String(file)) || bytes[fromByte - 1] !== 0x0a);
+				const reply = stale
+					? { text: "", newSize: 0 }
+					: {
+							text: bytes.subarray(fromByte).toString("utf-8"),
+							newSize: bytes.byteLength,
+							file: { ino: String(file) },
+						};
+				await delay?.(fromByte);
+				return reply;
 			},
 		},
 	});
 	return {
 		activity,
 		offsets,
+		atRecordStart,
+		/** The same file, appended to or changed in place. */
 		replace: (text: string) => {
 			bytes = Buffer.from(text);
+		},
+		/** Another file renamed over the transcript, as a full rewrite publishes it. */
+		rewrite: (text: string) => {
+			bytes = Buffer.from(text);
+			file++;
+		},
+		/** Runs before each read is answered, so a test can rewrite the transcript between two reads. */
+		beforeRead: (hook: (fromByte: number) => void) => {
+			onRead = hook;
+		},
+		/** Holds a reply already read until the hook's promise settles, so a test can overlap two syncs. */
+		delayReply: (hook: (fromByte: number) => Promise<void> | undefined) => {
+			delay = hook;
 		},
 	};
 }
 
 describe("AgentActivityIndex", () => {
+	it("runs a sync requested during another after it, so overlapping syncs keep one file's rows", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrite")}\n`;
+		const rewritten = `${"y".repeat(400_000)}\n${answer("new", 3_000, "After the rewrite")}\n`;
+		// The same size as `rewritten`, with another answer.
+		const replaced = `${"y".repeat(400_000)}\n${answer("swp", 3_000, "After the replace")}\n`;
+		const tail = Buffer.byteLength(rewritten) - 256 * 1024;
+		const { activity, rewrite, delayReply } = remoteTranscript(initial);
+		await activity.sync("Guest");
+
+		// Sync A starts over on the rewrite; its good reply to the tail read is held.
+		rewrite(rewritten);
+		const held = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let holding = true;
+		delayReply(fromByte => {
+			if (!holding || fromByte !== tail) return undefined;
+			holding = false;
+			held.resolve();
+			return release.promise;
+		});
+		const syncA = activity.sync("Guest");
+		await held.promise;
+		// Sync B reads the same tail if it runs now; then a file of the same size with another answer replaces it.
+		const syncB = activity.sync("Guest");
+		// The remote's replies are promise jobs, so one macrotask turn lets B finish if it can run.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		rewrite(replaced);
+		release.resolve();
+		await Promise.all([syncA, syncB]);
+		expect(activity.query().map(row => row.summary)).toEqual(["After the replace"]);
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["After the replace"]);
+	});
+
+	it("registers a sync before its first read, so a sync the reader asks for runs after it", async () => {
+		const { activity, beforeRead, delayReply } = remoteTranscript(`${answer("a1", 2_000, "first answer")}\n`);
+		const settled: Array<[string, number]> = [];
+		let reads = 0;
+		let asked = false;
+		let inner: Promise<unknown> | undefined;
+		beforeRead(() => {
+			reads++;
+			// The first read asks for another sync of the same agent at once, without awaiting it.
+			if (asked) return;
+			asked = true;
+			inner = activity.sync("Guest").then(() => settled.push(["inner", reads]));
+		});
+		const held = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		// A second gate holds the third reply: the inner sync's own read.
+		const thirdHeld = Promise.withResolvers<void>();
+		const releaseThird = Promise.withResolvers<void>();
+		let holding = true;
+		delayReply(() => {
+			if (reads === 3) {
+				thirdHeld.resolve();
+				return releaseThird.promise;
+			}
+			if (!holding) return undefined;
+			holding = false;
+			held.resolve();
+			return release.promise;
+		});
+		const outer = activity.sync("Guest").then(() => settled.push(["outer", reads]));
+		await held.promise;
+		expect(reads).toBe(1);
+
+		release.resolve();
+		await thirdHeld.promise;
+		// The remote's replies are promise jobs, so one macrotask turn lets every caller settle that can.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		// The inner caller waits for its own read to finish.
+		expect(settled).toEqual([["outer", 2]]);
+
+		releaseThird.resolve();
+		await Promise.all([outer, inner]);
+		// The outer sync settles after its probe and tail read, the inner one after a read of its own.
+		expect(settled).toEqual([
+			["outer", 2],
+			["inner", 3],
+		]);
+		expect(activity.query().map(row => row.summary)).toEqual(["first answer"]);
+	});
+
 	it("normalizes transcript responses and paired tool calls without duplicating terminal rows", async () => {
 		using tempDir = TempDir.createSync("@activity-index-");
 		const sessionFile = await transcript(
@@ -160,6 +286,84 @@ describe("AgentActivityIndex", () => {
 		await activity.sync("Guest");
 		expect(activity.query()).toEqual([]);
 		expect(activity.recent("Guest")).toEqual([]);
+	});
+
+	it("flags a remote read only when its offset ends a whole record", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("recent", 2_000, "Recent remote result")}\n`;
+		const next = `${answer("next", 3_000, "Next remote result")}\n`;
+		const start = Buffer.byteLength(initial);
+		const { activity, offsets, atRecordStart, replace } = remoteTranscript(initial);
+		await activity.sync("Guest");
+		// The size probe and the first tail read, which starts inside a record.
+		expect(offsets).toEqual([Number.MAX_SAFE_INTEGER, start - 256 * 1024]);
+		expect(atRecordStart).toEqual([false, false]);
+
+		replace(initial + next.slice(0, 10));
+		await activity.sync("Guest");
+		replace(initial + next);
+		await activity.sync("Guest");
+		await activity.sync("Guest");
+		// At a record end, then inside the record half read, then at its end.
+		expect(offsets.slice(2)).toEqual([start, start + 10, start + Buffer.byteLength(next)]);
+		expect(atRecordStart.slice(2)).toEqual([true, false, true]);
+		expect(activity.query().map(row => row.summary)).toEqual(["Recent remote result", "Next remote result"]);
+	});
+
+	it("reads a rewritten remote transcript from a bounded tail, not from its start", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrite")}\n`;
+		const { activity, offsets, replace } = remoteTranscript(initial);
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["Before the rewrite"]);
+
+		// Rewritten longer than the offset, with no record ending right before it any more.
+		const rewritten = `${"y".repeat(400_000)}\n${answer("new", 3_000, "After the rewrite")}\n`;
+		replace(rewritten);
+		offsets.length = 0;
+		await activity.sync("Guest");
+		// The flagged read starts over; a size probe then picks the same 256 KiB tail as a first read.
+		expect(offsets).toEqual([
+			Buffer.byteLength(initial),
+			Number.MAX_SAFE_INTEGER,
+			Buffer.byteLength(rewritten) - 256 * 1024,
+		]);
+		expect(activity.query().map(row => row.summary)).toEqual(["After the rewrite"]);
+	});
+
+	it("reads the tail again when a second rewrite ends the transcript before it", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrite")}\n`;
+		const rewritten = `${"y".repeat(400_000)}\n${answer("new", 3_000, "After the rewrite")}\n`;
+		const shorter = `${answer("short", 4_000, "After the second rewrite")}\n`;
+		const appended = `${answer("later", 5_000, "Appended later")}\n`;
+		const tail = Buffer.byteLength(rewritten) - 256 * 1024;
+		const { activity, offsets, replace, beforeRead } = remoteTranscript(initial);
+		await activity.sync("Guest");
+
+		// The size probe finds the first rewrite; a second, shorter one lands before the tail is read.
+		replace(rewritten);
+		beforeRead(fromByte => {
+			if (fromByte === tail) replace(shorter);
+		});
+		offsets.length = 0;
+		await activity.sync("Guest");
+		// The tail read found the end before its start, so the tail is picked again from that end.
+		expect(activity.query().map(row => row.summary)).toEqual(["After the second rewrite"]);
+		expect(offsets).toEqual([Buffer.byteLength(initial), Number.MAX_SAFE_INTEGER, tail, 0]);
+
+		replace(shorter + appended);
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["After the second rewrite", "Appended later"]);
+	});
+
+	it("starts over when another file of the same size is renamed over the transcript", async () => {
+		const { activity, atRecordStart, rewrite } = remoteTranscript(`${answer("a1", 2_000, "first answer")}\n`);
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["first answer"]);
+
+		// A record still ends at the index's offset: only the file it names tells the rewrite.
+		rewrite(`${answer("a1", 2_000, "other answer")}\n`);
+		await activity.sync("Guest");
+		expect(atRecordStart.at(2)).toBe(true);
+		expect(activity.query().map(row => row.summary)).toEqual(["other answer"]);
 	});
 
 	it("swallows rejecting remote transcript reads without throwing", async () => {

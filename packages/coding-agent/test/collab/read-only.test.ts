@@ -138,7 +138,13 @@ describe("collab read-only links", () => {
 			expect(reply.text).not.toContain(id);
 			expect(reply).toMatchObject({ reqId: 1, text: "", newSize: 0, error: "no transcript available" });
 		} else {
-			expect(reply).toEqual({ t: "transcript", reqId: 1, text, newSize: Buffer.byteLength(text) });
+			expect(reply).toEqual({
+				t: "transcript",
+				reqId: 1,
+				text,
+				newSize: Buffer.byteLength(text),
+				file: expect.any(Object),
+			});
 		}
 	});
 
