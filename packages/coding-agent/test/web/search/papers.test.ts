@@ -205,6 +205,30 @@ describe("papers search provider", () => {
 		]);
 	});
 
+	it("keeps mathematical text between literal angle brackets while stripping markup", async () => {
+		const [item] = crossref.message.items;
+		const response = await search(
+			"retrieval",
+			indexes({
+				crossref: json({
+					message: {
+						items: [
+							{
+								...item,
+								abstract:
+									"<jats:p>Mortality was lower with treatment (p<0.001). Patients aged >65 had more adverse events. Hypokalemia (< 3.5 mmol/L) differed from hyperkalemia (> 5.0 mmol/L).</jats:p>",
+							},
+						],
+					},
+				}),
+			}),
+			{ sources: ["crossref"] },
+		);
+		expect(response.sources.map(source => source.snippet)).toEqual([
+			"Crossref · 5000 citations\nMortality was lower with treatment (p<0.001). Patients aged >65 had more adverse events. Hypokalemia (< 3.5 mmol/L) differed from hyperkalemia (> 5.0 mmol/L).",
+		]);
+	});
+
 	it("fails with 503 when no index answers", async () => {
 		const error = await search(
 			"retrieval",

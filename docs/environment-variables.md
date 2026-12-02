@@ -440,7 +440,7 @@ therefore completes through the paste-code path.
 | `OLLAMA_CLOUD_API_KEY`                              | Ollama web search provider                                                                                                                                     |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token; fallbacks for `searxng.endpoint` / `searxng.token`, used when the setting is unset, `null`, or blank               |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials; fallbacks used only when the matching `searxng.basic*` setting is unset or `null` (an empty string is a valid credential) |
-| `PAPERS_SOURCES`, `PAPERS_EMAIL`                    | Fallbacks for `papers.sources` (comma-separated index list) and `papers.email` (polite-pool contact address) of the keyless `web/papers` search engine         |
+| `PAPERS_SOURCES`, `PAPERS_EMAIL`                    | Fallbacks for `papers.sources` (comma-separated index list) and `papers.email` (contact address: Crossref `mailto` polite pool, Europe PMC `email` parameter registered with EBI) of the keyless `web/papers` search engine |
 
 Keyless Parallel, Exa, and hosted Firecrawl search can run in the automatic chain while `providers.webKeyless` is enabled (the default). Setting `providers.webKeyless=false` skips these keyless paths, including explicit `web` role and fallback entries; only a per-request selector such as `omp q --model web/exa "…"` can still run them. Keenable joins the automatic chain only with a credential; an explicit `web/keenable` candidate uses its public endpoint without one, subject to the same `providers.webKeyless` rule.
 
