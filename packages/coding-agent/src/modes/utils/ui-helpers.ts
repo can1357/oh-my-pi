@@ -93,6 +93,7 @@ export type ReplayTarget = Pick<
 	| "presentAssistant"
 	| "presentMessage"
 	| "presentToolCall"
+	| "presentFileChanges"
 	| "presentReadGroup"
 	| "presentExecRun"
 > & {
@@ -797,6 +798,7 @@ export class UiHelpers {
 				for (const reply of toolResultReplies(message.details)) {
 					ctx.presentAssistant(replyDisplayMessage(reply));
 				}
+				ctx.presentFileChanges(message.toolCallId, message.toolName, message.details, message.timestamp);
 			} else {
 				sealReadGroup();
 				// A user prompt closes the displacement window, same as the live path.

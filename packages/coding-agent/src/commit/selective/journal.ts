@@ -4,11 +4,12 @@
  * The journal lives beside the session artifacts (`<artifacts>/changes.jsonl`, large payloads under
  * `<artifacts>/blobs/`). Subagents adopt the root's artifact manager, so one journal covers the
  * whole agent tree. Edit tools append a {@link ChangeRecord} per write; the selective commit flow
- * appends a {@link CommitRecord} per commit it creates. Nothing else is recorded: what scripts,
- * formatters, and other processes change shows up only as the difference between recorded writes.
+ * appends a {@link CommitRecord} per commit it creates. Nothing else is recorded: what other
+ * programs, formatters, and processes change shows up only as the difference between recorded writes.
  *
  * The embedded shell reports what its own builtins and redirections wrote ({@link shellChangeSnapshots}),
- * so `sed -i`, `mv`, `rm` and `cat > file` are recorded like an edit tool's write.
+ * so `sed -i`, `mv`, `rm` and `cat > file` are recorded like an edit tool's write, and so is what
+ * the Python, Node and Bun it launches wrote; the eval kernels report each cell's writes (`eval/touch-log.ts`).
  *
  * A file is stored whole once, as it was before its first recorded write. Every later record holds
  * line changes against the content the previous record left ({@link ChangeRecord.gap},

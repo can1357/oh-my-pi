@@ -26,6 +26,11 @@ export interface EvalPreludeContext {
 	context?: AgentToolContext;
 	/** Progress receiver shared with the active eval call. */
 	onUpdate?: AgentToolUpdateCallback<unknown>;
+	/**
+	 * Journal what the calling cell changed so far but reports only when it ends (a Python cell's own file
+	 * I/O), so a call that reads the change journal sees it. Absent when the cell has nothing deferred.
+	 */
+	syncFileChanges?: () => Promise<void>;
 }
 
 /**
