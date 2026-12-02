@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `setFallbackProviderImageBudget()` to override the 5-image budget `providerImageBudget` uses for deployments no catalog rule or model override names; `0` removes the count cap ([#21215](https://github.com/can1357/oh-my-pi/pull/21215) by [@dev-dami](https://github.com/dev-dami))
+
 ## [19.4.0] - 2026-11-30
 
 ### Fixed

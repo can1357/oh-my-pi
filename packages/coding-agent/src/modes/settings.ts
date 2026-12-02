@@ -1,3 +1,4 @@
+import { DEFAULT_PROVIDER_IMAGE_BUDGET, setFallbackProviderImageBudget } from "@oh-my-pi/snapcompact";
 import { combine, effect, register, type Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
@@ -367,6 +368,16 @@ export const cfgImagesBlockImages = register({
 		description: "Prevent images from being sent to LLM providers",
 	},
 });
+
+/** Per-request image cap for hosts that no catalog rule or per-model `imageCountBudget` names. */
+export const cfgImagesFallbackCountBudget = register({
+	id: "images.fallbackCountBudget",
+	type: "number",
+	default: DEFAULT_PROVIDER_IMAGE_BUDGET,
+	description: `Most images one request may carry to a host with no known limit (default ${DEFAULT_PROVIDER_IMAGE_BUDGET}); older images beyond it are omitted. Set to 0 to never omit images by count and let the endpoint reject an oversized request. Catalog rules and per-model imageCountBudget still win.`,
+});
+
+effect(cfgImagesFallbackCountBudget, setFallbackProviderImageBudget);
 
 /** The width limit for transcript images, in columns. */
 export const cfgTuiMaxInlineImageColumns = register({
