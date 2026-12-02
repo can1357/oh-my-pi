@@ -1,4 +1,5 @@
 auth "apple" {
 	name "Apple Foundation Models (on-device)"
+	logo "apple-intelligence"
 	allows-missing-api-key #true
 }
