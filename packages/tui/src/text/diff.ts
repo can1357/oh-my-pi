@@ -18,7 +18,7 @@ import { diffWords } from "@oh-my-pi/pi-natives";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { TspDiffHunk } from "@oh-my-pi/pi-wire";
-import type { Theme } from "../theme/contract";
+import { type Theme, themeCacheId } from "../theme/contract";
 import { highlightCode } from "./highlight";
 import { languageFromPath } from "./lang";
 import { replaceTabs, spaces, TAB_WIDTH, visibleWidth, widthEpoch, wrap } from "./width";
@@ -305,13 +305,13 @@ const wrappedDiffRowCache = new LRUCache<string, readonly string[]>({ max: 1024 
  * row's color and closes it at its end (`wrap` closes inverse at each break).
  * Rows without a gutter wrap plainly.
  */
-export function wrapDiffRow(row: string, width: number): string[] {
+export function wrapDiffRow(row: string, width: number): readonly string[] {
 	if (width <= 0) return [row];
 	if (row === "") return [""];
 	const cacheKey = row.length <= 4096 ? `${width}|${widthEpoch()}\0${row}` : undefined;
 	if (cacheKey !== undefined) {
 		const cached = wrappedDiffRowCache.get(cacheKey);
-		if (cached) return [...cached];
+		if (cached) return cached;
 	}
 	const open = LEADING_SGR.exec(row)![0];
 	const rest = row.slice(open.length);
@@ -328,7 +328,7 @@ export function wrapDiffRow(row: string, width: number): string[] {
 			(segment, index) => `${open}${index === 0 ? prefix : continuation}${segment}\x1b[39m`,
 		);
 	}
-	if (cacheKey !== undefined) wrappedDiffRowCache.set(cacheKey, [...wrapped]);
+	if (cacheKey !== undefined) wrappedDiffRowCache.set(cacheKey, wrapped);
 	return wrapped;
 }
 
@@ -422,8 +422,6 @@ export function compactDiffText(hunks: readonly TspDiffHunk[]): string {
 	return out.join("\n");
 }
 
-const diffThemeIds = new WeakMap<Theme, number>();
-let nextDiffThemeId = 0;
 const hunkRowCache = new LRUCache<string, readonly string[]>({
 	max: 1024,
 	maxSize: 4 * 1024 * 1024,
@@ -478,11 +476,7 @@ function renderSingleHunk(hunk: TspDiffHunk, numberWidth: number, lang: string |
 export function renderDiffHunks(hunks: readonly TspDiffHunk[], width: number, options: DiffRenderOptions): string[] {
 	if (hunks.length === 0) return [];
 	const { theme } = options;
-	let themeId = diffThemeIds.get(theme);
-	if (themeId === undefined) {
-		themeId = ++nextDiffThemeId;
-		diffThemeIds.set(theme, themeId);
-	}
+	const themeId = themeCacheId(theme);
 	const lang = options.lang ?? (options.path === undefined ? undefined : languageFromPath(options.path));
 	const numberWidth = hunkNumberWidth(hunks);
 	const epoch = widthEpoch();

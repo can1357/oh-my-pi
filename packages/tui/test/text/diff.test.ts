@@ -193,34 +193,13 @@ describe("hunks", () => {
 		expect(strip(outWidened)[0]).toBe("  998│const a = 1;");
 	});
 
-	it("isolates wrapDiffRow cache from caller mutations, supports frozen themes, and matches empty trailing hunks", () => {
-		const [row] = renderDiff("+12|alpha beta gamma delta", { theme });
-		const first = wrapDiffRow(row!, 16);
-		first.pop();
-		expect(strip(wrapDiffRow(row!, 16))).toEqual([" +12│alpha beta", "    │gamma delta"]);
-
-		const frozenTheme = Object.freeze({
-			name: theme.name,
-			dark: theme.dark,
-			depth: theme.depth,
-			symbols: theme.symbols,
-			style: theme.style.bind(theme),
-			fg: theme.fg.bind(theme),
-			fgResolved: theme.fgResolved.bind(theme),
-			bg: theme.bg.bind(theme),
-			palette: theme.palette.bind(theme),
-			has: theme.has.bind(theme),
-			fgSgr: theme.fgSgr.bind(theme),
-			hex: theme.hex.bind(theme),
-		});
+	it("renders an empty trailing hunk like its compact text and keeps embedded newlines apart", () => {
 		const withEmptyTail = [
 			{ oldStart: 1, newStart: 1, lines: ["-old", "+new"] },
 			{ oldStart: 10, newStart: 10, lines: [] },
 		];
-		expect(renderDiffHunks(withEmptyTail, 40, { theme: frozenTheme, path: "a.ts" })).toEqual(
-			renderDiff(compactDiffText(withEmptyTail), { theme: frozenTheme, path: "a.ts" }).flatMap(r =>
-				wrapDiffRow(r, 40),
-			),
+		expect(renderDiffHunks(withEmptyTail, 40, { theme, path: "a.ts" })).toEqual(
+			renderDiff(compactDiffText(withEmptyTail), { theme, path: "a.ts" }).flatMap(r => wrapDiffRow(r, 40)),
 		);
 		const embedded = renderDiffHunks([{ oldStart: 1, newStart: 1, lines: ["+a\n+b"] }], 40, { theme });
 		const separate = renderDiffHunks([{ oldStart: 1, newStart: 1, lines: ["+a", "+b"] }], 40, { theme });

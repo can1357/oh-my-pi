@@ -11,7 +11,7 @@
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type { Theme } from "../../theme/contract";
+import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
 import { type LatexOptions, latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
@@ -771,9 +771,6 @@ function isClosedFence(token: Token): boolean {
 /** Rows of the settled heads of streaming documents, by prefix (see `renderMarkdownFrame`). */
 const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
 
-const themeIds = new WeakMap<Theme, number>();
-let nextThemeId = 0;
-
 /**
  * A cache key for blocks rendered under `options` at `width` with the
  * document's reference definitions `links`; undefined when options hold
@@ -781,13 +778,8 @@ let nextThemeId = 0;
  */
 function blockKey(width: number, options: MarkdownOptions, links: string): string | undefined {
 	if (options.linkTarget || options.marks) return undefined;
-	let id = themeIds.get(options.theme);
-	if (id === undefined) {
-		id = ++nextThemeId;
-		themeIds.set(options.theme, id);
-	}
 	return [
-		id,
+		themeCacheId(options.theme),
 		width,
 		widthEpoch(),
 		options.paddingX ?? 0,

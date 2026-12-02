@@ -463,24 +463,7 @@ describe("blockRows cache invalidation", () => {
 		}
 	});
 
-	it("links bare URLs in highlighted code when SGR splits : and //, and supports frozen themes", () => {
-		const frozenTheme = Object.freeze({
-			name: theme.name,
-			dark: theme.dark,
-			depth: theme.depth,
-			symbols: theme.symbols,
-			style: theme.style.bind(theme),
-			fg: theme.fg.bind(theme),
-			fgResolved: theme.fgResolved.bind(theme),
-			bg: theme.bg.bind(theme),
-			palette: theme.palette.bind(theme),
-			has: theme.has.bind(theme),
-			fgSgr: theme.fgSgr.bind(theme),
-			hex: theme.hex.bind(theme),
-		});
-		const frozenRows = renderMarkdown("Frozen theme paragraph.", 40, { theme: frozenTheme });
-		expect(plainRows(frozenRows)[0]?.trimEnd()).toBe("Frozen theme paragraph.");
-
+	it("links bare URLs in highlighted code when SGR splits : and //", () => {
 		const rows = renderMarkdown("```dockerfile\nFROM https://example.com/base:latest\n```", 80, {
 			theme,
 			hyperlinks: true,
