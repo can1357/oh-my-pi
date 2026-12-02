@@ -202,6 +202,7 @@ class RemoteCredentials
 			remove: "call",
 			removeById: "call",
 			disable: "call",
+			disableIfWireMatches: "callSync",
 			listDisabled: "call",
 			snapshot: "callSync",
 		},

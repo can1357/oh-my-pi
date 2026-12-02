@@ -958,17 +958,27 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	/**
 	 * Compare-and-set against the mirrored snapshot: a row a peer rotated (and the
 	 * broker already re-published) no longer matches `expectedData`, so it stays.
-	 * Not atomic with the broker, which disables by id: a rotation this client has
-	 * not yet received, or one landing before the POST is handled, is not guarded.
+	 * A match removes the row optimistically and asks the broker to disable it
+	 * under the same compare-and-set, which catches rotations this client has not
+	 * yet received; on a broker-side mismatch the snapshot is re-fetched so the
+	 * row reappears. Brokers predating `disable-if-matches` disable by id, so
+	 * there those unseen rotations are not guarded.
 	 */
 	tryDisableAuthCredentialIfMatches(id: number, expectedData: string, disabledCause: string): boolean {
 		this.#noteActivity();
 		const found = this.#snapshot.credentials.find(entry => entry.id === id);
 		if (!found || !credentialDataMatches(found.provider, found.credential, expectedData)) return false;
 		this.#removeCredentialById(id);
-		void this.#client.disableCredential(id, disabledCause).catch(error => {
-			logger.warn("auth-broker disable propagation failed", { id, error: String(error) });
-		});
+		void this.#client
+			.disableCredentialIfMatches(id, expectedData, disabledCause)
+			.then(outcome => {
+				if (outcome === "disabled") return;
+				logger.info("auth-broker disable refused: credential changed on broker", { id });
+				return this.refreshSnapshot();
+			})
+			.catch(error => {
+				logger.warn("auth-broker disable propagation failed", { id, error: String(error) });
+			});
 		return true;
 	}
 
