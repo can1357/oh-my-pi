@@ -1,4 +1,5 @@
 import {
+	errorMessage,
 	getProjectDir,
 	getPuppeteerDir,
 	logger,
@@ -11,8 +12,9 @@ import {
 } from "@oh-my-pi/pi-utils";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
-import type { CDPSession, Page, Target, Viewport } from "puppeteer-core";
+import type { CDPSession, Target, Viewport } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
+import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
@@ -24,7 +26,7 @@ import { ToolError } from "../tool-errors";
 import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget } from "./attach";
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
-import { browserConnection, DEFAULT_VIEWPORT, privateTargetId } from "./launch";
+import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
 import type { FrontTabSource } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -67,6 +69,7 @@ import {
 } from "./tab-protocol";
 
 import { cfgBrowserScreenshotDir } from "./settings";
+import { renderTabCall, type TabCallStep } from "./tab-call";
 import { listTernBlocks, noTernBlockError, pickTernBlock } from "./tern/blocks";
 import type * as Tern from "./tern/tern-tab";
 import { TernError } from "./tern/wire";
@@ -108,6 +111,8 @@ export interface PendingRun {
 	closeAc?: AbortController;
 	/** A direct `tab.waitForDownload()` call: it holds the tab until a download finishes. */
 	waitsForDownload?: boolean;
+	/** The worker failed this run and could not restore tab state after it; the tab must be recycled. */
+	recoverTab?: boolean;
 }
 
 interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
@@ -132,7 +137,10 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	 * Opt out of settle-freeze and idle-close reaping, and keep a page omp
 	 * opened in the user's Chrome (relay) open when the session ends. Set at
 	 * creation or explicit reuse by the owning session; another session's
-	 * reuse cannot change the tab's lifetime.
+	 * reuse cannot change the tab's lifetime. Leaving the conversation (`/new`,
+	 * `/delete`, `/resume` of another session, `/clear`) clears it on
+	 * omp-launched tabs so the idle sweep can reclaim them; forks and branches
+	 * continue the conversation and keep it (see `demotePersistTabsForOwner`).
 	 */
 	persist?: boolean;
 	/** Wall-clock (`Date.now()`) last use: create, reuse, or run start. Drives idle-close. */
@@ -248,7 +256,10 @@ export interface AcquireTabOptions {
 	/**
 	 * Keep the tab live across turn settle and idle close, and open in the
 	 * user's Chrome (relay) after the session ends. Set at creation or explicit
-	 * reuse by the owning session, never by another session's reuse.
+	 * reuse by the owning session, never by another session's reuse. The opt-out
+	 * lasts for its conversation: `/new`, `/delete`, `/resume` of another session
+	 * and `/clear` hand omp-launched persist tabs back to the idle sweep; forks and
+	 * branches keep them, and only a relay page outlives them.
 	 */
 	persist?: boolean;
 }
@@ -260,14 +271,14 @@ export interface AcquireTabResult {
 	note?: string;
 }
 
-export interface RunInTabOptions {
-	code: string;
+/** Input for {@link runInTab}: either arbitrary JS `code` or an allowlisted helper `callChain`. */
+export type RunInTabOptions = {
 	timeoutMs: number;
 	signal?: AbortSignal;
 	session: ToolSession;
 	/** The call is a direct `tab.waitForDownload()`. */
 	waitsForDownload?: boolean;
-}
+} & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
 
 export interface ReleaseTabOptions {
 	kill?: boolean;
@@ -326,6 +337,14 @@ function longerBudgetHint(timeoutMs: number): string {
 	if (timeoutMs >= TOOL_TIMEOUTS.browser.max * 1000) return "";
 	return ` To give long page work more time, raise the Eval cell's \`timeout\` or pass \`timeout\` to \`tab.run\` (seconds, at most ${TOOL_TIMEOUTS.browser.max}); also raise or disable \`tools.maxTimeout\` if it caps that budget.`;
 }
+/** Reports the recycle after a run whose request interception could not be reset. */
+function interceptionResetNote(reattached: boolean | Error): string {
+	return reattached === true
+		? `Browser request interception could not be reset after this run; the tab was reattached to a new worker. ${RECYCLE_RESETS}`
+		: reattached === false
+			? "Browser request interception could not be reset after this run; the tab was closed."
+			: `Browser request interception could not be reset after this run. ${reattached.message}`;
+}
 const RENDERER_RELOADED_NOTE = `This tab's renderer had crashed, so the tab was reattached to a new worker and its page reloaded. ${RECYCLE_RESETS}`;
 /** What a recycle of a connection-scoped tab (see `WorkerTabSession.connectionScoped`) did to its page. */
 function recreatedPageNote(tab: WorkerTabSession): string {
@@ -377,7 +396,6 @@ const USER_CANCELLED_DEBUGGER = "canceled_by_user";
 const WORKER_EXIT_REATTACH_TIMEOUT_MS = 10_000;
 // A replacement worker that exits on its own this soon after the previous exit closes the tab instead of looping.
 const WORKER_EXIT_RETRY_WINDOW_MS = 10_000;
-class RecoverableWorkerError extends ToolError {}
 /** A message from a tab worker failed to deserialize; the worker keeps running. */
 class WorkerMessageError extends ToolError {}
 /** A worker `tab.goto` outlasted its budget; the page stays on what loaded. */
@@ -641,36 +659,44 @@ async function acquireTabImpl(
 				if (opts.viewport && existing.backend === "worker" && existing.openOptions) {
 					existing.openOptions.viewport = opts.viewport;
 				}
-				const reuseSteps: string[] = [];
-				if (
-					opts.viewport &&
-					browser.kind.kind !== "cmux" &&
-					browser.kind.kind !== "tern" &&
-					browser.kind.kind !== "webkit"
-				) {
-					// Only a hidden headless tab has an emulated scale to fall back on; other windows keep their own (0).
-					const ownScale = browser.kind.kind === "headless" && browser.kind.headless ? undefined : 0;
-					const dsf = opts.viewport.deviceScaleFactor ?? ownScale;
-					reuseSteps.push(
-						`await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)}, isMobile: ${opts.viewport.isMobile === true}, hasTouch: ${opts.viewport.hasTouch === true} });`,
-					);
-				}
-				if (opts.viewport && (existing.backend === "tern" || existing.backend === "webkit")) {
-					reuseSteps.push(
-						`await tab.emulate({ viewport: ${JSON.stringify({ width: opts.viewport.width, height: opts.viewport.height, scale: opts.viewport.deviceScaleFactor, isMobile: opts.viewport.isMobile, hasTouch: opts.viewport.hasTouch })} });`,
-					);
-				}
-				const reuse = async (): Promise<string | undefined> => {
-					if (reuseSteps.length) {
-						await runInTabWithSnapshot(
-							name,
-							{
-								code: reuseSteps.join("\n"),
+				const reuseViewportCall: RunTabOptions | undefined = !opts.viewport
+					? undefined
+					: existing.backend === "tern" || existing.backend === "webkit"
+						? {
+								callChain: [
+									{
+										method: "emulate",
+										args: [
+											{
+												viewport: {
+													width: opts.viewport.width,
+													height: opts.viewport.height,
+													scale: opts.viewport.deviceScaleFactor,
+													isMobile: opts.viewport.isMobile,
+													hasTouch: opts.viewport.hasTouch,
+												},
+											},
+										],
+									},
+								],
 								timeoutMs: opts.timeoutMs,
 								signal: opts.signal,
-							},
-							{ cwd: getProjectDir() },
-						);
+							}
+						: existing.backend === "worker"
+							? (() => {
+									// Only a hidden headless tab has an emulated scale to fall back on; other windows keep their own (0).
+									const ownScale = browser.kind.kind === "headless" && browser.kind.headless ? undefined : 0;
+									const dsf = opts.viewport.deviceScaleFactor ?? ownScale;
+									return {
+										code: `await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)}, isMobile: ${opts.viewport.isMobile === true}, hasTouch: ${opts.viewport.hasTouch === true} });`,
+										timeoutMs: opts.timeoutMs,
+										signal: opts.signal,
+									};
+								})()
+							: undefined;
+				const reuse = async (): Promise<string | undefined> => {
+					if (reuseViewportCall) {
+						await runInTabWithSnapshot(name, reuseViewportCall, { cwd: getProjectDir() });
 					}
 					if (opts.url) return await navigateOpenedTab(name, opts.url, opts, startedAt);
 				};
@@ -865,7 +891,7 @@ async function navigateOpenedTab(
 		await runInTabWithSnapshot(
 			name,
 			{
-				code: `await tab.goto(${JSON.stringify(url)}, { waitUntil: ${JSON.stringify(opts.waitUntil ?? "load")} });`,
+				callChain: [{ method: "goto", args: [url, { waitUntil: opts.waitUntil ?? "load" }] }],
 				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
 				signal: opts.signal,
@@ -1037,6 +1063,32 @@ async function adoptsSameBlock(existing: TernTabSession, opts: AcquireTabOptions
  * with `opts.target` adopt the user's browser block it names (released again,
  * never closed, on failure and on close).
  */
+/** Session fields of a freshly opened Tern-driver block (a Tern PiP or an omp WebKit block). */
+function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserHandle>(
+	name: string,
+	browser: TBrowser,
+	ternTab: Tern.TernTab,
+	info: ReadyInfo,
+	opts: AcquireTabOptions,
+): TabSessionBase<TBrowser> & { ternTab: Tern.TernTab } {
+	return {
+		name,
+		browser,
+		targetId: String(ternTab.block),
+		ternTab,
+		state: "alive",
+		info,
+		pending: new Map(),
+		dialogPolicy: opts.dialogs,
+		allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
+		kindTag: browser.kind.kind,
+		ownerSessionId: opts.ownerSessionId,
+		persist: opts.persist ?? false,
+		lastActivityAt: Date.now(),
+		frozen: false,
+	};
+}
+
 async function acquireTernTab(
 	name: string,
 	browser: TernBrowserHandle,
@@ -1076,23 +1128,7 @@ async function acquireTernTab(
 		const info = await ternTab.readyInfo();
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		holdBrowser(browser);
-		const tab: TernTabSession = {
-			name,
-			browser,
-			targetId: String(ternTab.block),
-			backend: "tern",
-			ternTab,
-			state: "alive",
-			info,
-			pending: new Map(),
-			dialogPolicy: opts.dialogs,
-			allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
-			kindTag: browser.kind.kind,
-			ownerSessionId: opts.ownerSessionId,
-			persist: opts.persist ?? false,
-			lastActivityAt: Date.now(),
-			frozen: false,
-		};
+		const tab: TernTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
 		tabs.set(name, tab);
 		return { tab, created: true };
 	} catch (error) {
@@ -1171,23 +1207,7 @@ async function acquireWebKitTab(
 			await browser.webkit.show(ternTab.block, webKitWindowTitle(name));
 		}
 		holdBrowser(browser);
-		const tab: WebKitTabSession = {
-			name,
-			browser,
-			targetId: String(ternTab.block),
-			backend: "webkit",
-			ternTab,
-			state: "alive",
-			info,
-			pending: new Map(),
-			dialogPolicy: opts.dialogs,
-			allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
-			kindTag: browser.kind.kind,
-			ownerSessionId: opts.ownerSessionId,
-			persist: opts.persist ?? false,
-			lastActivityAt: Date.now(),
-			frozen: false,
-		};
+		const tab: WebKitTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
 		tabs.set(name, tab);
 		return { tab, created: true };
 	} catch (error) {
@@ -1247,22 +1267,27 @@ function notAliveMessage(name: string): string {
 
 export async function runInTab(name: string, opts: RunInTabOptions): Promise<RunResultOk> {
 	const model = opts.session.getActiveModel?.();
-	const result = await runInTabWithSnapshot(
-		name,
-		{
-			code: opts.code,
-			timeoutMs: opts.timeoutMs,
-			signal: opts.signal,
-			session: opts.session,
-			waitsForDownload: opts.waitsForDownload,
-		},
-		{
-			cwd: opts.session.cwd,
-			browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
-			excludeWebP: webpExclusionForModel(model),
-			screenshotLimits: model && screenshotLimits(model),
-		},
-	).catch(error => {
+	const invocation: RunTabOptions = opts.callChain
+		? {
+				callChain: opts.callChain,
+				timeoutMs: opts.timeoutMs,
+				signal: opts.signal,
+				session: opts.session,
+				waitsForDownload: opts.waitsForDownload,
+			}
+		: {
+				code: opts.code,
+				timeoutMs: opts.timeoutMs,
+				signal: opts.signal,
+				session: opts.session,
+				waitsForDownload: opts.waitsForDownload,
+			};
+	const result = await runInTabWithSnapshot(name, invocation, {
+		cwd: opts.session.cwd,
+		browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
+		excludeWebP: webpExclusionForModel(model),
+		screenshotLimits: model && screenshotLimits(model),
+	}).catch(error => {
 		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);
 		throw error;
@@ -1279,15 +1304,14 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 	return result;
 }
 
-interface RunTabOptions {
-	code: string;
+type RunTabOptions = {
 	timeoutMs: number;
 	signal?: AbortSignal;
 	session?: ToolSession;
 	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
 	readopted?: boolean;
 	waitsForDownload?: boolean;
-}
+} & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
 
 /** A call registered in its tab's `pending`. */
 interface RegisteredRun {
@@ -1446,20 +1470,36 @@ async function dispatchRun(
 		try {
 			// In-process runners stay out of worker-backed tabs. A close during
 			// this import aborts `runSignal` and rejects `promise` first.
-			const { runInProcessTab } = await import("./in-process-run");
-			// `runInProcessTab.then(resolve, reject)` publishes the run's real
-			// outcome to `promise`, but `releaseTab` may have already
-			// rejected it — `Promise.withResolvers` settles on the first
-			// call and later resolve/reject are no-ops, so the tab-close
-			// error still wins the race.
-			runInProcessTab(tab.backend === "cmux" ? tab.cmuxTab : tab.ternTab, {
-				code: opts.code,
-				timeoutMs: opts.timeoutMs,
-				signal: runSignal,
-				session: pending.session,
-				snapshot,
-			}).then(pending.resolve, pending.reject);
-			return await boundInProcessRun(promise, closeAc, name, opts.timeoutMs, opts.signal);
+			const { callInProcessTab, runInProcessTab } = await import("./in-process-run");
+			const targetTab = tab.backend === "cmux" ? tab.cmuxTab : tab.ternTab;
+			// `.then(resolve, reject)` publishes the call's real outcome to
+			// `promise`, but `releaseTab` may have already rejected it —
+			// `Promise.withResolvers` settles on the first call and later
+			// resolve/reject are no-ops, so the tab-close error still wins the race.
+			const execution = opts.callChain
+				? callInProcessTab(targetTab, {
+						chain: opts.callChain,
+						timeoutMs: opts.timeoutMs,
+						signal: runSignal,
+						snapshot,
+					})
+				: runInProcessTab(targetTab, {
+						code: opts.code,
+						timeoutMs: opts.timeoutMs,
+						signal: runSignal,
+						session: pending.session,
+						snapshot,
+						tabName: name,
+					});
+			execution.then(pending.resolve, pending.reject);
+			return await boundInProcessRun(promise, closeAc, name, opts.timeoutMs, opts.signal).catch((error: unknown) => {
+				// A worker's timed-out run says how to raise the budget; so does an in-process one.
+				if (error instanceof ToolError && error.message.startsWith("Browser code execution timed out after ")) {
+					const sentence = error.message.endsWith(".") ? error.message : `${error.message}.`;
+					throw new ToolError(`${sentence}${longerBudgetHint(opts.timeoutMs)}`);
+				}
+				throw error;
+			});
 		} finally {
 			// Completion is use too: a run outlasting the idle timeout must
 			// not look stale to the sweep right after it finishes.
@@ -1487,11 +1527,12 @@ async function dispatchRun(
 	else opts.signal?.addEventListener("abort", abort, { once: true });
 	const execute = async (): Promise<RunResultOk> => {
 		try {
+			const code = opts.callChain ? renderTabCall(opts.callChain) : opts.code;
 			tab.worker.send({
 				type: "run",
 				id,
 				name,
-				code: opts.code,
+				code,
 				timeoutMs: opts.timeoutMs,
 				session: snapshot,
 			});
@@ -1521,15 +1562,7 @@ async function dispatchRun(
 					if (error instanceof TabHeldOutError) return error;
 					throw error;
 				});
-				result.displays.push({
-					type: "text",
-					text:
-						reattached === true
-							? `Browser request interception could not be reset after this run; the tab was reattached to a new worker. ${RECYCLE_RESETS}`
-							: reattached === false
-								? "Browser request interception could not be reset after this run; the tab was closed."
-								: `Browser request interception could not be reset after this run. ${reattached.message}`,
-				});
+				result.displays.push({ type: "text", text: interceptionResetNote(reattached) });
 			}
 			return result;
 		} catch (error) {
@@ -1663,7 +1696,7 @@ async function dispatchRun(
 			}
 			const runTimedOut =
 				error instanceof ToolError && error.message.startsWith("Browser code execution timed out after ");
-			if (runTimedOut || error instanceof RecoverableWorkerError) {
+			if (runTimedOut || pending.recoverTab) {
 				const reason = runTimedOut
 					? "Browser code execution timed out; tab killed"
 					: "Browser request interception cleanup failed; tab killed";
@@ -1672,7 +1705,7 @@ async function dispatchRun(
 					: opts.timeoutMs;
 				const reattached = await recoverWorkerTab(tab, name, recoveryTimeoutMs, reason, {
 					signal: cancellation.signal,
-				}).catch(heldOutWith(error.message));
+				}).catch(heldOutWith(errorMessage(error)));
 				if (runTimedOut) {
 					throw new ToolError(
 						reattached
@@ -1680,6 +1713,8 @@ async function dispatchRun(
 							: `${error.message}. The tab could not be reattached and was released; open it again with browser.open().${longerBudgetHint(opts.timeoutMs)}`,
 					);
 				}
+				// The run's own error stands; the note says what the recycle did.
+				if (error instanceof Error) error.message = `${error.message}\n${interceptionResetNote(reattached)}`;
 			}
 			throw error;
 		}
@@ -1842,6 +1877,29 @@ export function ensureSpawnedKilledForTest(browser: BrowserHandle): Promise<void
 	return ensureSpawnedKilled(browser);
 }
 
+/** Release a closed tab's browser hold and forget the tab; rethrows the first of `closeError` and a release failure. */
+async function releaseClosedTab(
+	tab: TabSession,
+	name: string,
+	opts: ReleaseTabOptions,
+	timeoutMs: number,
+	closeError: unknown,
+): Promise<"released"> {
+	try {
+		await releaseBrowser(tab.browser, {
+			kill: opts.kill ?? false,
+			timeoutMs,
+			resource: `tab ${JSON.stringify(name)}`,
+		});
+	} catch (error) {
+		closeError ??= error;
+	} finally {
+		tabs.delete(name);
+	}
+	if (closeError) throw closeError;
+	return "released";
+}
+
 async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOptions): Promise<"released" | "kept"> {
 	const wasAlive = tab.state === "alive";
 	tab.state = "dead";
@@ -1883,19 +1941,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 				closeError = err;
 			}
 		}
-		try {
-			await releaseBrowser(tab.browser, {
-				kill: opts.kill ?? false,
-				timeoutMs,
-				resource: `tab ${JSON.stringify(name)}`,
-			});
-		} catch (error) {
-			closeError ??= error;
-		} finally {
-			tabs.delete(name);
-		}
-		if (closeError) throw closeError;
-		return "released";
+		return await releaseClosedTab(tab, name, opts, timeoutMs, closeError);
 	}
 	if (tab.backend === "cmux") {
 		tab.cmuxTab.discardRuntime();
@@ -1918,19 +1964,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 				}
 			}
 		}
-		try {
-			await releaseBrowser(tab.browser, {
-				kill: opts.kill ?? false,
-				timeoutMs,
-				resource: `tab ${JSON.stringify(name)}`,
-			});
-		} catch (error) {
-			closeError ??= error;
-		} finally {
-			tabs.delete(name);
-		}
-		if (closeError) throw closeError;
-		return "released";
+		return await releaseClosedTab(tab, name, opts, timeoutMs, closeError);
 	}
 	let cleanupError: unknown;
 	let targetCloseFailed = false;
@@ -2052,6 +2086,30 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
 }
 
 /**
+ * Conversation end for `persist` tabs (issue #21359). `/new`, `/delete`, `/resume` of
+ * another session and `/clear` leave the conversation that opted a tab out of turn settle
+ * and idle close; an omp-launched tab must not then pin its host — and WebKit's renderer
+ * and network processes — for the rest of the process. Forks and branches continue the
+ * conversation and keep the flag. Clears the flag instead of
+ * closing, so the normal idle sweep reaps the tab once it has no run in flight, and a
+ * reuse by the same owner can opt back in. A persist page omp opened in the user's
+ * Chrome through the relay is the user's: it is left as it is.
+ */
+export function demotePersistTabsForOwner(ownerId: string): number {
+	if (!ownerId) return 0;
+	let demoted = 0;
+	for (const tab of tabs.values()) {
+		if (tab.ownerSessionId !== ownerId || tab.persist !== true) continue;
+		if (tab.kindTag !== "headless" && tab.kindTag !== "webkit" && tab.kindTag !== "tern") continue;
+		// An adopted Tern block is the user's own PiP: releasing it hands the block back, it is not ours to reap.
+		if (tab.backend === "tern" && tab.ternTab.adopted !== undefined) continue;
+		tab.persist = false;
+		demoted++;
+	}
+	return demoted;
+}
+
+/**
  * Tabs this settle machinery may ever touch: OMP-launched headless puppeteer
  * tabs (`kindTag === "headless"` covers hidden and visible shared-daemon
  * tabs) that are alive and not opted out with `persist`. Connected, relay,
@@ -2068,8 +2126,10 @@ function isSettleManaged(tab: TabSession): boolean {
  * Tabs idle-close may reap: every settle-managed tab plus Tern tabs (live,
  * visible pages never frozen, but closed when abandoned like headless tabs;
  * an adopted user block is released, not closed) and WebKit tabs (never
- * frozen either: the host draws nothing unless asked; its process exits with
- * its last tab), minus `persist` opt-outs.
+ * frozen either: the host protocol has no lifecycle op and the page always
+ * sees a visible window, so rAF keeps running while idle — idle-close is
+ * their only bound; the host process exits with its last tab), minus
+ * `persist` opt-outs.
  */
 function isIdleManaged(tab: TabSession): boolean {
 	return (
@@ -2085,7 +2145,7 @@ function isIdleManaged(tab: TabSession): boolean {
  */
 async function findTargetForTab(tab: WorkerTabSession): Promise<Target | undefined> {
 	for (const target of tab.browser.browser.targets()) {
-		if ((await targetIdForTarget(target).catch(() => "")) !== tab.targetId) continue;
+		if ((await targetIdForTarget(target, { allowEmpty: true }).catch(() => "")) !== tab.targetId) continue;
 		return target;
 	}
 	return undefined;
@@ -2542,6 +2602,7 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 			pending.resolve(msg.payload);
 			return;
 		}
+		pending.recoverTab = msg.error.recoverTab;
 		pending.reject(errorFromPayload(msg.error));
 		return;
 	}
@@ -3021,23 +3082,6 @@ function expandBrowserScreenshotDir(session: ToolSession): string | undefined {
 	return value ? expandPath(value) : undefined;
 }
 
-async function targetIdForPage(page: Page): Promise<string> {
-	return await targetIdForTarget(page.target());
-}
-
-async function targetIdForTarget(target: Target): Promise<string> {
-	const raw = target as unknown as { _targetId?: unknown };
-	if (typeof raw._targetId === "string") return raw._targetId;
-	const session = await target.createCDPSession();
-	try {
-		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
-		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
-		throw new ToolError("Target id unavailable from CDP target info");
-	} finally {
-		await session.detach().catch(() => undefined);
-	}
-}
-
 /** Say where `tab.run` code runs, after it failed reaching for a page global. */
 function addPageGlobalHint(error: Error): void {
 	const original = `${error.name}: ${error.message}`;
@@ -3063,25 +3107,17 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 	}
 	const error = payload.rendererCrashed
 		? new RendererCrashedError(payload.message)
-		: payload.recoverTab
-			? new RecoverableWorkerError(payload.message)
-			: payload.isAbort
-				? new ToolAbortError()
-				: payload.navigationTimeout
-					? new NavigationTimeoutError(payload.message)
-					: payload.isToolError
-						? new ToolError(payload.message)
-						: new Error(payload.message);
+		: payload.isAbort
+			? new ToolAbortError()
+			: payload.navigationTimeout
+				? new NavigationTimeoutError(payload.message)
+				: payload.isToolError
+					? new ToolError(payload.message)
+					: new Error(payload.message);
 	error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
 	if (payload.missingPageGlobal) addPageGlobalHint(error);
 	return error;
-}
-
-function logWorkerMessage(msg: Extract<WorkerOutbound, { type: "log" }>): void {
-	if (msg.level === "debug") logger.debug(msg.msg, msg.meta);
-	else if (msg.level === "warn") logger.warn(msg.msg, msg.meta);
-	else logger.error(msg.msg, msg.meta);
 }
 
 /**
@@ -3176,15 +3212,10 @@ function wrapBunWorker(worker: Worker): WorkerHandle {
 			return () => worker.removeEventListener("message", wrap);
 		},
 		onError(handler) {
-			const onError = (event: ErrorEvent): void => handler(errorFromWorkerEvent(event));
-			const onMessageError = (event: MessageEvent): void =>
-				handler(new WorkerMessageError(`Tab worker message error: ${String(event.data)}`));
-			worker.addEventListener("error", onError);
-			worker.addEventListener("messageerror", onMessageError);
-			return () => {
-				worker.removeEventListener("error", onError);
-				worker.removeEventListener("messageerror", onMessageError);
-			};
+			return listenWorkerErrors(worker, handler, {
+				event: errorFromWorkerEvent,
+				messageError: data => new WorkerMessageError(`Tab worker message error: ${String(data)}`),
+			});
 		},
 		onExit(handler) {
 			const onClose = (event: CloseEvent): void => {

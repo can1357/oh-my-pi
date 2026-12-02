@@ -39,8 +39,9 @@ describe("status segment gallery", () => {
 		return (await sample.render(100, false)).map(row => Bun.stripANSI(row).trim());
 	}
 
-	test("draws metered and subscription costs using the active preset", async () => {
-		for (const preset of ["nerd", "unicode", "ascii"] as const) {
+	test.each(["nerd", "unicode", "ascii"] as const)(
+		"draws cost and rewind indicators with the %s preset",
+		async preset => {
 			const { symbols } = loadThemeSync("dark", { symbolPreset: preset });
 			const advisor = symbols.icon("advisor");
 			const advisorCost = preset === "ascii" ? `0.08 ${advisor}` : `${advisor} 0.08`;
@@ -49,15 +50,9 @@ describe("status segment gallery", () => {
 			expect(await rows("cost", 0, preset)).toEqual([`$0.42 ★ 2 + ${advisorCost}`]);
 			expect(await rows("cost", 1, preset)).toEqual([subscription]);
 			expect(await rows("cost", 2, preset)).toEqual([`${subscriptionUnit}0.38 (+1.27)`]);
-		}
-	});
-
-	test("leads with the preset's tree icon after a rewind", async () => {
-		for (const preset of ["nerd", "unicode", "ascii"] as const) {
-			const { symbols } = loadThemeSync("dark", { symbolPreset: preset });
 			expect(await rows("tree", 0, preset)).toEqual([`${symbols.icon("worktree")} 3 ahead /tree`]);
-		}
-	});
+		},
+	);
 
 	test("shows the selected child repository beside the workspace path", async () => {
 		const { symbols } = loadThemeSync("dark", { symbolPreset: "nerd" });
@@ -67,6 +62,36 @@ describe("status segment gallery", () => {
 	test("shows extension statuses only in the isolated segment", async () => {
 		const { symbols } = loadThemeSync("dark", { symbolPreset: "nerd" });
 		expect(await rows("status", 0, "nerd")).toEqual([`Indexer ready${symbols.symbol("sep.dot")}Tests passing`]);
+	});
+});
+
+test("compact automatic thinking distinguishes pending, low and high in the model prefix", () => {
+	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "unicode" }));
+	const { symbols } = env.theme();
+	const auto = symbols.symbol("thinking.autoPending");
+	const settings: StatusLineSettings = {
+		preset: "custom",
+		leftSegments: ["model"],
+		rightSegments: [],
+		compactThinkingLevel: true,
+	};
+	createRoot(dispose => {
+		try {
+			const facts = signal<StatusFacts>({ ...corpusStatusFacts(), autoThinking: true });
+			const { preview } = createStatusLine({
+				settings: () => settings,
+				facts,
+				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
+			});
+			const bar = preview(undefined);
+			for (const level of [undefined, "low", "high"]) {
+				facts.set({ ...facts(), autoResolvedLevel: level });
+				const effort = level ? symbols.symbol(`thinking.${level}`).split(" ")[0] : "";
+				expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${auto}${effort} Opus`);
+			}
+		} finally {
+			dispose();
+		}
 	});
 });
 

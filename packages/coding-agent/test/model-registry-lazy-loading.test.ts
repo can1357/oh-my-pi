@@ -1,39 +1,98 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
+import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { litellmModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { parseModelPattern, tryResolveStartupModelRole } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 const probePath = path.join(import.meta.dir, "fixtures", "model-registry-construction-build-probe.ts");
+const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const textModel = {
+	reasoning: false,
+	input: ["text"] as ["text"],
+	cost: zeroCost,
+	contextWindow: 8192,
+	maxTokens: 1024,
+};
+const key = (model: Model<Api>) => `${model.provider}\0${model.id}`;
 
-function modelKeys(models: readonly Model<Api>[]): string[] {
-	return models.map(model => `${model.provider}\0${model.id}`);
-}
-
-function expectSameModelObjects(models: readonly Model<Api>[], allModels: readonly Model<Api>[]): void {
-	const allByKey = new Map(allModels.map(model => [`${model.provider}\0${model.id}`, model]));
-	for (const model of models) {
-		expect(allByKey.get(`${model.provider}\0${model.id}`)).toBe(model);
-	}
+function nativeJudgeFixture(provider: string): Model<"typesafe"> {
+	return buildModel({
+		...textModel,
+		id: "cache-only-startup-judge",
+		name: "Startup Judge",
+		provider,
+		api: "typesafe",
+		kind: "judge",
+		baseUrl: "https://example.invalid/",
+	});
 }
 
 describe("ModelRegistry lazy bundled composition", () => {
-	const tempDirs: TempDir[] = [];
-	const authStorages: AuthStorage[] = [];
-	const spies: Array<{ mockRestore: () => void }> = [];
-
+	const cleanup: Array<() => unknown> = [];
 	afterEach(async () => {
-		for (const spy of spies.splice(0)) spy.mockRestore();
-		for (const authStorage of authStorages.splice(0)) authStorage.close();
-		await Promise.all(tempDirs.splice(0).map(tempDir => tempDir.remove().catch(() => {})));
+		for (const step of cleanup.splice(0).reverse()) await step();
 	});
+	const track = <T extends { mockRestore(): void }>(spy: T): T => {
+		cleanup.push(() => spy.mockRestore());
+		return spy;
+	};
+
+	async function fixtureDir(name: string) {
+		const tempDir = TempDir.createSync(`@model-registry-${name}-`);
+		cleanup.push(() => tempDir.remove().catch(() => {}));
+		const dir = tempDir.path();
+		const authDbPath = path.join(dir, "auth.db");
+		const authStorage = await AuthStorage.create(authDbPath);
+		cleanup.push(() => authStorage.close());
+		return { dir, authDbPath, authStorage };
+	}
+
+	/** Masks env credentials so only runtime keys and stored logins count as available. */
+	async function startupJudgeFixture(options?: { nativeOverride?: boolean; unreadableCache?: boolean }) {
+		const { dir, authDbPath, authStorage } = await fixtureDir("startup-judge");
+		const cacheDbPath = options?.unreadableCache ? dir : path.join(dir, "models.db");
+		const modelsPath = path.join(dir, "models.yml");
+		const source = authStorage.keys.source.bind(authStorage.keys);
+		track(
+			spyOn(authStorage.keys, "source").mockImplementation((provider, authOptions) => {
+				const auth = source(provider, authOptions);
+				return auth?.kind === "env" ? undefined : auth;
+			}),
+		);
+		const provider = "startup-judge-probe";
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					[provider]: {
+						api: "openai-completions",
+						baseUrl: "http://127.0.0.1:8998/v1",
+						auth: "none",
+						models: [{ id: "fixture-chat", name: "Fixture Chat" }],
+						...(options?.nativeOverride && {
+							modelOverrides: { "fixture-chat": { api: "typesafe", kind: "judge" } },
+						}),
+					},
+				},
+			}),
+		);
+		const settings = Settings.isolated();
+		const registry = new ModelRegistry(authStorage, modelsPath, { settings, cacheDbPath });
+		return { authDbPath, authStorage, cacheDbPath, provider, registry, settings };
+	}
+
+	const canRuleOut = (registry: ModelRegistry) => registry.canRuleOutNativeJudgeAtStartup(isJudgmentApi);
+	const availableApi = (registry: ModelRegistry, match: (model: Model<Api>) => boolean) =>
+		registry.getAvailable("all").find(match)?.api;
 
 	test("construction does not materialize bundled or cached models", async () => {
 		const proc = Bun.spawn([process.execPath, probePath], {
@@ -50,148 +109,264 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(JSON.parse(stdout)).toEqual({ buildCalls: 0 });
 	});
 
-	test("hydrates only the current LiteLLM credential's cached roster", async () => {
-		const tempDir = TempDir.createSync("@model-registry-lazy-litellm-cache-");
-		tempDirs.push(tempDir);
-		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("litellm", "sk-team-a");
-		const cacheProviderId = litellmModelManagerOptions({ apiKey: "sk-team-a" }).cacheProviderId;
-		if (!cacheProviderId) throw new Error("LiteLLM must define a cache namespace");
-		writeModelCache(
-			cacheProviderId,
-			Date.now(),
-			[
-				buildModel({
-					id: "cached-fixture",
-					name: "Cached Fixture",
-					api: "openai-completions",
-					provider: "litellm",
-					baseUrl: "http://localhost:4000/v1",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 8192,
-					maxTokens: 1024,
-				}),
-			],
-			true,
-			"",
-			path.join(tempDir.path(), "models.db"),
-		);
+	test("rules out native judges unless an available provider has an uninspected compatible cache", async () => {
+		const { registry, authStorage, cacheDbPath, settings } = await startupJudgeFixture();
+		// `local` and `web` are still available; a keyless runner is not a native judge.
+		expect(await canRuleOut(registry)).toBe(true);
+		const cached = nativeJudgeFixture("anthropic");
+		writeModelCache("anthropic", 1, [cached], true, "", cacheDbPath);
+		expect(await canRuleOut(registry)).toBe(true);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		expect(await canRuleOut(registry)).toBe(false);
+		expect(availableApi(registry, model => model.id === cached.id)).toBe("typesafe");
+		cfgDisabledProviders.set(settings, ["anthropic"]);
+		expect(await canRuleOut(registry)).toBe(true);
+	});
 
-		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-		expect(registry.find("litellm", "cached-fixture")).toBeUndefined();
-		await registry.hydrateCredentialScopedModelCaches();
-		expect(registry.find("litellm", "cached-fixture")?.name).toBe("Cached Fixture");
+	test("accounts for a newly logged-in, cache-only judge outside the loaded provider roster", async () => {
+		const { registry, authStorage, authDbPath, cacheDbPath } = await startupJudgeFixture();
+		const apiKey = "litellm-test-key";
+		const cacheProviderId = litellmModelManagerOptions({ apiKey }).cacheProviderId;
+		if (!cacheProviderId) throw new Error("LiteLLM must define a cache namespace");
+		const cached = nativeJudgeFixture("litellm");
+		writeModelCache(cacheProviderId, Date.now(), [cached], true, "", cacheDbPath);
+		const peek = track(spyOn(authStorage.keys, "peek"));
+		expect(await canRuleOut(registry)).toBe(true);
+		expect(registry.find("litellm", cached.id)).toBeUndefined();
+
+		const externalAuth = await AuthStorage.create(authDbPath);
+		cleanup.push(() => externalAuth.close());
+		await externalAuth.credentials.set("litellm", { type: "api_key", key: apiKey, source: "login" });
+		expect(await canRuleOut(registry)).toBe(false);
+		// Once the poll has adopted the login, the account namespace is still unknown.
+		expect(await canRuleOut(registry)).toBe(false);
+		expect(peek).not.toHaveBeenCalled();
+
+		await registry.hydrateCredentialScopedModelCaches(new Set(["litellm"]));
+		expect(availableApi(registry, model => model.id === cached.id)).toBe("typesafe");
+	});
+
+	test("leaves native-judge API overrides and unreadable cache contents to the full resolver", async () => {
+		const overridden = await startupJudgeFixture({ nativeOverride: true });
+		expect(await canRuleOut(overridden.registry)).toBe(false);
+		expect(availableApi(overridden.registry, model => model.provider === overridden.provider)).toBe("typesafe");
+		expect(await canRuleOut((await startupJudgeFixture({ unreadableCache: true })).registry)).toBe(false);
+	});
+
+	test("does not mistake an OAuth catalog modifier's bootstrap chat row for the live roster", async () => {
+		const { registry, authStorage } = await startupJudgeFixture();
+		const provider = "startup-judge-projection";
+		const sourceId = "ext://startup-judge-projection";
+		const judge = nativeJudgeFixture(provider);
+		let calls = 0;
+		const access = { access: "test-access", refresh: "test-refresh", expires: Date.now() + 60_000 };
+		registry.registerProvider(
+			provider,
+			{
+				api: "openai-completions",
+				baseUrl: "https://example.invalid/v1",
+				models: [{ ...textModel, id: "bootstrap", name: "Bootstrap" }],
+				oauth: {
+					name: "Startup Judge Projection",
+					login: async () => access,
+					refreshToken: async credentials => credentials,
+					getApiKey: credentials => credentials.access,
+					modifyModels: models => {
+						calls++;
+						return models.map(model => (model.provider === provider ? judge : model));
+					},
+				},
+			},
+			sourceId,
+		);
+		cleanup.push(() => registry.clearSourceRegistrations(sourceId));
+		expect(await canRuleOut(registry)).toBe(true);
+		await authStorage.credentials.set(provider, { type: "oauth", ...access });
+		expect(await canRuleOut(registry)).toBe(false);
+		expect(calls).toBe(0);
+		expect(availableApi(registry, model => model.provider === provider)).toBe("typesafe");
+	});
+
+	test.each([false, true])(
+		"background refresh tracks startup cache replay even after a replay error (refresh already queued: %s)",
+		async alreadyQueued => {
+			const { registry } = await startupJudgeFixture();
+			const previous = Promise.withResolvers<void>();
+			const offline = Promise.withResolvers<void>();
+			const enteredOffline = Promise.withResolvers<void>();
+			const online = Promise.withResolvers<void>();
+			const enteredOnline = Promise.withResolvers<void>();
+			cleanup.push(() => [previous, offline, online].forEach(gate => gate.resolve()));
+			const refresh = track(
+				spyOn(registry, "refresh").mockImplementation(() => {
+					enteredOnline.resolve();
+					return online.promise;
+				}),
+			);
+			if (alreadyQueued) {
+				refresh.mockImplementationOnce(() => previous.promise);
+				registry.refreshInBackground();
+			}
+			let initialSettled = false;
+			const initial = registry.awaitInitialBackgroundRefresh().then(() => {
+				initialSettled = true;
+			});
+			registry.refreshInBackgroundAfterStartup(async () => {
+				enteredOffline.resolve();
+				await offline.promise;
+			});
+			const completion = registry.awaitBackgroundRefresh();
+
+			expect(registry.isBackgroundRefreshPending()).toBe(true);
+			previous.resolve();
+			await enteredOffline.promise;
+			expect(initialSettled).toBe(false);
+			offline.reject(new Error("Offline replay failed"));
+			await enteredOnline.promise;
+			expect(registry.isBackgroundRefreshPending()).toBe(true);
+			expect(initialSettled).toBe(false);
+			online.resolve();
+			await Promise.all([initial, completion]);
+			expect(registry.isBackgroundRefreshPending()).toBe(false);
+		},
+	);
+
+	test.each(["literal-id", "registration"] as const)("startup role fallback identifies %s", async reason => {
+		const { dir, authStorage } = await fixtureDir("role-fallback");
+		const [provider, competitor] = ["role-fixture", "other-fixture"];
+		const pattern = `${provider}/example:high`;
+		const configPath = path.join(dir, "models.yml");
+		const config = {
+			api: "openai-completions" as const,
+			baseUrl: "https://example.invalid/v1",
+			auth: "none" as const,
+			models: [{ id: "example", name: "Example" }],
+		};
+		const competitorId = reason === "literal-id" ? pattern : "other";
+		await Bun.write(
+			configPath,
+			JSON.stringify({
+				providers: {
+					[provider]: config,
+					[competitor]: { ...config, models: [{ id: competitorId, name: "Other" }] },
+				},
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, configPath, { settings: Settings.isolated() });
+		if (reason === "registration") registry.registerProvider(competitor, { baseUrl: config.baseUrl });
+		const timing = track(spyOn(logger, "time"));
+		const result = await tryResolveStartupModelRole({ provider, pattern }, registry, undefined, () =>
+			registry.hydrateCredentialScopedModelCaches(new Set([competitor])),
+		);
+		expect(result).toBeUndefined();
+		const label = reason === "literal-id" ? "collision:literal-id" : "conservative:registration";
+		expect(timing).toHaveBeenCalledWith(`resolveDefaultModelRole:scope:${label}:${competitor}`);
+		const pool = registry.getAvailableForProviders(new Set([provider, competitor]));
+		expect(parseModelPattern(pattern, pool).model?.provider).toBe(reason === "literal-id" ? competitor : provider);
+	});
+
+	test("resolves a configured effort with a synthesized competitor roster that cannot shadow it", async () => {
+		const { authStorage, provider, registry } = await startupJudgeFixture();
+		authStorage.keys.setRuntime("cursor", "test-key");
+		const pattern = `${provider}/fixture-chat:high`;
+		const result = await tryResolveStartupModelRole({ provider, pattern }, registry, undefined, async () => {});
+		const full = parseModelPattern(pattern, registry.getAvailable());
+		expect(result?.model?.id).toBe("fixture-chat");
+		expect(result?.model?.provider).toBe(full.model?.provider);
+		expect(result?.thinkingLevel).toBe(full.thinkingLevel);
 	});
 
 	test("scoped snapshots retain live availability and cannot be mutated through returned arrays", async () => {
-		const tempDir = TempDir.createSync("@model-registry-scoped-snapshot-");
-		tempDirs.push(tempDir);
-		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		authStorages.push(authStorage);
+		const { dir, authStorage } = await fixtureDir("scoped-snapshot");
 		const settings = Settings.isolated();
-		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), { settings });
+		const registry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), { settings });
 		const provider = "snapshot-fixture";
 		const providers = new Set([provider]);
-		const definition = {
-			id: "first",
-			name: "First",
-			reasoning: false,
-			input: ["text"] as ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 8192,
-			maxTokens: 1024,
-		};
-		registry.registerProvider(provider, {
-			api: "openai-completions",
-			baseUrl: "https://example.invalid/v1",
-			apiKey: "test-key",
-			models: [definition],
-		});
+		const ids = (kind?: "all") => registry.getAvailableForProviders(providers, kind).map(model => model.id);
+		const definition = { ...textModel, id: "first", name: "First" };
+		const register = (baseUrl: string, model: typeof definition) =>
+			registry.registerProvider(provider, {
+				api: "openai-completions",
+				baseUrl,
+				apiKey: "test-key",
+				models: [model],
+			});
+		register("https://example.invalid/v1", definition);
 		const first = registry.getAvailableForProviders(providers, "all");
 		expect(first.map(model => model.id)).toEqual(["first"]);
 		expect(registry.find(provider, "first")).toBe(first[0]);
 		first.length = 0;
-		expect(registry.getAvailableForProviders(providers, "all").map(model => model.id)).toEqual(["first"]);
+		expect(ids("all")).toEqual(["first"]);
 		cfgDisabledProviders.set(settings, [provider]);
-		expect(registry.getAvailableForProviders(providers)).toEqual([]);
+		expect(ids()).toEqual([]);
 		cfgDisabledProviders.set(settings, []);
-		expect(registry.getAvailableForProviders(providers).map(model => model.id)).toEqual(["first"]);
+		expect(ids()).toEqual(["first"]);
 
-		registry.registerProvider(provider, {
-			api: "openai-completions",
-			baseUrl: "https://example.invalid/v2",
-			apiKey: "test-key",
-			models: [{ ...definition, id: "second", contextWindow: 16384 }],
-		});
+		register("https://example.invalid/v2", { ...definition, id: "second", contextWindow: 16384 });
 		expect(registry.find(provider, "first")).toBeUndefined();
-		const second = registry.getAvailableForProviders(providers);
-		expect(second.map(model => model.id)).toEqual(["second"]);
-		expect(second[0].contextWindow).toBe(16384);
-		expect(second[0].baseUrl).toBe("https://example.invalid/v2");
-		expect(registry.find(provider, "second")).toBe(second[0]);
+		const [second] = registry.getAvailableForProviders(providers);
+		expect(ids()).toEqual(["second"]);
+		expect(second).toMatchObject({ contextWindow: 16384, baseUrl: "https://example.invalid/v2" });
+		expect(registry.find(provider, "second")).toBe(second);
 	});
 
 	test("policy refresh invalidates scoped catalogs after models config edits", async () => {
-		const tempDir = TempDir.createSync("@model-registry-scoped-refresh-");
-		tempDirs.push(tempDir);
-		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		authStorages.push(authStorage);
-		const configPath = path.join(tempDir.path(), "models.json");
-		const config = {
-			providers: {
-				"refresh-fixture": {
-					api: "openai-completions",
-					baseUrl: "https://example.invalid/v1",
-					apiKey: "test-key",
-					models: [{ id: "fixture", name: "Before", contextWindow: 8192, maxTokens: 1024 }],
-				},
-			},
-		};
-		await Bun.write(configPath, JSON.stringify(config));
+		const { dir, authStorage } = await fixtureDir("scoped-refresh");
+		const configPath = path.join(dir, "models.json");
+		const writeConfig = (name: string, contextWindow: number) =>
+			Bun.write(
+				configPath,
+				JSON.stringify({
+					providers: {
+						"refresh-fixture": {
+							api: "openai-completions",
+							baseUrl: "https://example.invalid/v1",
+							apiKey: "test-key",
+							models: [{ id: "fixture", name, contextWindow, maxTokens: 1024 }],
+						},
+					},
+				}),
+			);
+		await writeConfig("Before", 8192);
 		const registry = new ModelRegistry(authStorage, configPath);
 		const providers = new Set(["refresh-fixture"]);
 		const before = registry.getAvailableForProviders(providers)[0];
 		expect(before.name).toBe("Before");
-		config.providers["refresh-fixture"].models[0].name = "After";
-		config.providers["refresh-fixture"].models[0].contextWindow = 16384;
-		await Bun.write(configPath, JSON.stringify(config));
+		await writeConfig("After", 16384);
 		await registry.reapplyModelPolicies();
 		const after = registry.getAvailableForProviders(providers)[0];
-		expect(after.name).toBe("After");
-		expect(after.contextWindow).toBe(16384);
+		expect(after).toMatchObject({ name: "After", contextWindow: 16384 });
 		expect(after).not.toBe(before);
 		expect(registry.find("refresh-fixture", "fixture")).toBe(after);
 	});
 
 	test("query order preserves ordering, snapshots, and model identity", async () => {
-		const createRegistry = async (name: string, maskTypeSafeEnvAuth = false): Promise<ModelRegistry> => {
-			const tempDir = TempDir.createSync(`@model-registry-lazy-${name}-`);
-			tempDirs.push(tempDir);
-			const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-			authStorages.push(authStorage);
+		const createRegistry = async (name: string, maskTypeSafeEnvAuth = false) => {
+			const { dir, authStorage } = await fixtureDir(`lazy-${name}`);
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			if (maskTypeSafeEnvAuth) {
 				const source = authStorage.keys.source.bind(authStorage.keys);
-				spies.push(
+				track(
 					spyOn(authStorage.keys, "source").mockImplementation((provider, options) =>
 						provider === "typesafe" ? undefined : source(provider, options),
 					),
 				);
 			}
-			return new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+			return new ModelRegistry(authStorage, path.join(dir, "models.yml"));
+		};
+		const sonnet = (models: readonly Model<Api>[]) =>
+			models.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5");
+		const expectSameObjects = (models: readonly Model<Api>[], all: readonly Model<Api>[]) => {
+			const allByKey = new Map(all.map(model => [key(model), model]));
+			for (const model of models) expect(allByKey.get(key(model))).toBe(model);
 		};
 
-		const findFirstRegistry = await createRegistry("find-first");
-		const scopedRegistry = await createRegistry("scoped-first", true);
+		const scoped = await createRegistry("scoped-first", true);
 		const scopedProviders = new Set(["anthropic", "local", "web", "typesafe"]);
-		const startupPool = scopedRegistry.getAvailableForProviders(scopedProviders);
+		const startupPool = scoped.getAvailableForProviders(scopedProviders);
 		expect(startupPool.some(model => model.provider === "anthropic")).toBe(true);
 		expect(startupPool.every(model => modelKind(model) === "chat")).toBe(true);
-		expect(startupPool.some(model => ["local", "web", "typesafe"].includes(model.provider))).toBe(false);
-		const scopedAllKinds = scopedRegistry.getAvailableForProviders(scopedProviders, "all");
+		const scopedAllKinds = scoped.getAvailableForProviders(scopedProviders, "all");
 		expect(scopedAllKinds).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({ provider: "local", kind: "tiny" }),
@@ -200,35 +375,27 @@ describe("ModelRegistry lazy bundled composition", () => {
 		);
 		expect(scopedAllKinds.some(model => model.provider === "typesafe")).toBe(false);
 
-		const foundBeforeAll = findFirstRegistry.find("anthropic", "claude-sonnet-4-5");
-		expect(foundBeforeAll).toBeDefined();
-		const availableBeforeAll = findFirstRegistry.getAvailable();
-		const availableAgain = findFirstRegistry.getAvailable();
+		const findFirst = await createRegistry("find-first");
+		const foundBeforeAll = findFirst.find("anthropic", "claude-sonnet-4-5");
+		const availableBeforeAll = findFirst.getAvailable();
+		const availableAgain = findFirst.getAvailable();
 		expect(availableAgain).not.toBe(availableBeforeAll);
-		expect(availableAgain).toEqual(availableBeforeAll);
-		for (let index = 0; index < availableBeforeAll.length; index += 1) {
-			expect(availableAgain[index]).toBe(availableBeforeAll[index]);
-		}
-		const allAfterSelectiveQueries = findFirstRegistry.getAll();
-		expect(findFirstRegistry.getAll()).toBe(allAfterSelectiveQueries);
-		expect(foundBeforeAll).toBe(
-			allAfterSelectiveQueries.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5"),
-		);
-		expect(foundBeforeAll).toBe(
-			availableBeforeAll.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5"),
-		);
-		expectSameModelObjects(availableBeforeAll, allAfterSelectiveQueries);
+		availableAgain.forEach((model, index) => expect(model).toBe(availableBeforeAll[index]));
+		expect(availableAgain).toHaveLength(availableBeforeAll.length);
+		const allAfterSelective = findFirst.getAll();
+		expect(findFirst.getAll()).toBe(allAfterSelective);
+		expect(foundBeforeAll).toBeTruthy();
+		expect(foundBeforeAll).toBe(sonnet(allAfterSelective));
+		expect(foundBeforeAll).toBe(sonnet(availableBeforeAll));
+		expectSameObjects(availableBeforeAll, allAfterSelective);
 
-		const allFirstRegistry = await createRegistry("all-first");
-		const allBeforeSelectiveQueries = allFirstRegistry.getAll();
-		const availableAfterAll = allFirstRegistry.getAvailable();
-		const foundAfterAll = allFirstRegistry.find("anthropic", "claude-sonnet-4-5");
-		expect(allFirstRegistry.getAll()).toBe(allBeforeSelectiveQueries);
-		expect(foundAfterAll).toBe(
-			allBeforeSelectiveQueries.find(model => model.provider === "anthropic" && model.id === "claude-sonnet-4-5"),
-		);
-		expectSameModelObjects(availableAfterAll, allBeforeSelectiveQueries);
-		expect(modelKeys(allBeforeSelectiveQueries)).toEqual(modelKeys(allAfterSelectiveQueries));
-		expect(modelKeys(availableAfterAll)).toEqual(modelKeys(availableBeforeAll));
+		const allFirst = await createRegistry("all-first");
+		const allBeforeSelective = allFirst.getAll();
+		const availableAfterAll = allFirst.getAvailable();
+		expect(allFirst.find("anthropic", "claude-sonnet-4-5")).toBe(sonnet(allBeforeSelective));
+		expect(allFirst.getAll()).toBe(allBeforeSelective);
+		expectSameObjects(availableAfterAll, allBeforeSelective);
+		expect(allBeforeSelective.map(key)).toEqual(allAfterSelective.map(key));
+		expect(availableAfterAll.map(key)).toEqual(availableBeforeAll.map(key));
 	});
 });

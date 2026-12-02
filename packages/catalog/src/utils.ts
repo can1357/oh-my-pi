@@ -34,6 +34,20 @@ export function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === "boolean" ? value : undefined;
 }
 
+const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
+
+/**
+ * Unix ms of an ISO UTC instant as KDL rules write it (`YYYY-MM-DDTHH:mm:ssZ`,
+ * optional milliseconds); undefined for any other shape or for a date the
+ * calendar lacks (`2026-02-30T00:00:00Z`).
+ */
+export function utcInstant(text: string): number | undefined {
+	if (!UTC_INSTANT.test(text)) return undefined;
+	const instant = Date.parse(text);
+	const canonical = text.includes(".") ? text : text.replace("Z", ".000Z");
+	return Number.isFinite(instant) && new Date(instant).toISOString() === canonical ? instant : undefined;
+}
+
 /**
  * Service-tier ids from a discovery row's `service_tiers` array, deduplicated
  * in advertisement order. Entries may be codex-rs `{ id, name, description }`
@@ -63,12 +77,11 @@ export function isAnthropicOAuthToken(key: string): boolean {
 const AUTHOR_PREFIX = /^[A-Za-z][A-Za-z0-9 .+&'-]{0,23}: /;
 
 /**
- * Model-extrinsic name decorations: alias markers ("(latest)"), provider
- * attribution ("(Antigravity)"), price tiers ("($$$$)"), and promo/lifecycle
+ * Model-extrinsic name decorations: alias markers ("(latest)"), price tiers ("($$$$)"), and promo/lifecycle
  * tags ("(20% off)", "(retires Jun 5)"). Variant tags that map to distinct
  * wire ids — "(Thinking)", "(free)", "(Fast)", dates, regions, sizes — stay.
  */
-const NOISE_TAGS = /\s*\((?:latest|Antigravity|\$+|>?\d+% off|retires [^)]*)\)/g;
+const NOISE_TAGS = /\s*\((?:latest|\$+|>?\d+% off|retires [^)]*)\)/g;
 
 /**
  * Normalize a model display name: drop the gateway author prefix and

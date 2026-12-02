@@ -2,7 +2,11 @@
  * The worker's own panel request handlers: relay status and calls, tabs, captures, activity, groups and rpc sessions.
  * Feature modules (schedules, Teach, GIF export) register theirs through the same {@link WorkerContext}.
  */
-import type { PanelCollabHost, PanelInstall } from "../../../coding-agent/src/tools/browser/relay/protocol";
+import type {
+	PanelCollabHost,
+	PanelInstall,
+	PanelPastSession,
+} from "../../../coding-agent/src/tools/browser/relay/protocol";
 import type { TabContext, WorkerContext } from "../messages";
 import { captureTab } from "./capture";
 import { enqueueGroupOp, groupPanelTabs } from "./groups";
@@ -20,6 +24,21 @@ function isCollabHosts(value: unknown): value is PanelCollabHost[] {
 
 function isInstalls(value: unknown): value is PanelInstall[] {
 	return Array.isArray(value) && value.every(install => hasString(install, "dir"));
+}
+
+function isPastSessions(value: unknown): value is PanelPastSession[] {
+	return (
+		Array.isArray(value) &&
+		value.every(
+			session =>
+				hasString(session, "path") &&
+				hasString(session, "id") &&
+				hasString(session, "cwd") &&
+				hasString(session, "prompt") &&
+				(Reflect.get(session, "title") === null || hasString(session, "title")) &&
+				typeof Reflect.get(session, "modified") === "number",
+		)
+	);
 }
 
 /** The panel context of `windowId`'s active tab; null when the window has none (or is gone). */
@@ -46,6 +65,11 @@ export function installPanelHandlers(ctx: WorkerContext, rpcSessions: RpcSession
 		if (!isInstalls(installs)) throw new Error("omp relay answered installs with an unexpected shape");
 		return installs;
 	});
+	ctx.handle("pastSessions", async ({ cwds }) => {
+		const sessions = await callRelay({ op: "pastSessions", cwds });
+		if (!isPastSessions(sessions)) throw new Error("omp relay answered pastSessions with an unexpected shape");
+		return sessions;
+	});
 	ctx.handle("activeTab", ({ windowId }) => activeTabContext(windowId));
 	ctx.handle("tabContext", ({ tabId }) => tabContext(tabId));
 	ctx.handle("capture", ({ tabId, mode }) => captureTab(tabId, mode));
@@ -56,7 +80,7 @@ export function installPanelHandlers(ctx: WorkerContext, rpcSessions: RpcSession
 	ctx.handle("setActivity", ({ tabId, activity }) => ctx.setActivity(tabId, activity));
 	ctx.handle("focusTab", ({ tabId }) => focusTab(tabId));
 	ctx.handle("groupTabs", ({ tabIds, title, groupId }) => enqueueGroupOp(() => groupPanelTabs(tabIds, title, groupId)));
-	ctx.handle("rpcOpen", ({ cwd, title, tabIds }) => rpcSessions.open({ cwd, title, tabIds }));
+	ctx.handle("rpcOpen", ({ cwd, title, tabIds, resume }) => rpcSessions.open({ cwd, title, tabIds, resume }));
 	ctx.handle("rpcSend", async ({ sessionKey, line }) => rpcSessions.send(sessionKey, line));
 	ctx.handle("rpcClose", ({ sessionKey }) => rpcSessions.close(sessionKey));
 	ctx.handle("rpcSessions", () => rpcSessions.list());

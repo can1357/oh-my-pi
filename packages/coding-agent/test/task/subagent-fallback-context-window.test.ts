@@ -7,15 +7,21 @@
  * of the run.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import {
+	assistantStop,
+	childSessionDefaults,
+	executorOptions,
+	mockCreateAgentSession,
+	sessionEvents,
+	yieldEnd,
+} from "../helpers/Ucodingagen10";
 
 function model(provider: string, id: string, contextWindow: number): Model {
 	return buildModel({
@@ -32,11 +38,7 @@ function model(provider: string, id: string, contextWindow: number): Model {
 	});
 }
 
-const SERVED_TURN = {
-	role: "assistant",
-	content: [{ type: "text", text: "answered after the swap" }],
-	stopReason: "stop",
-} as AssistantMessage;
+const servedTurn = assistantStop("answered after the swap");
 
 describe("subagent context window after a model swap", () => {
 	afterEach(() => {
@@ -47,79 +49,54 @@ describe("subagent context window after a model swap", () => {
 		const primary = model("sub-omp", "k3-256k", 256_000);
 		const fallback = model("openai-codex", "gpt-6-sol", 500_000);
 		const snapshots: AgentProgress[] = [];
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
-			let activeModel = primary;
-			const recovery = new TurnRecovery({
-				model: () => activeModel,
-				thinkingLevel: () => undefined,
-				sessionManager: { getSessionId: () => "context-window-swap" },
-				settings: Settings.isolated({}),
-				modelRegistry: {},
-				configWarnings: [],
-			} as unknown as TurnRecoveryHost);
-			const listeners: Array<(event: { type: string; [key: string]: unknown }) => void> = [];
-			const session = {
-				...createSessionDefaults(),
-				agent: { state: { systemPrompt: ["test"] } },
-				state: { messages: [] },
-				model: primary,
-				extensionRunner: undefined,
-				sessionManager: { appendSessionInit: () => {} },
-				getActiveToolNames: () => ["yield"],
-				getEnabledToolNames: () => ["yield"],
-				subscribe: (listener: (event: { type: string; [key: string]: unknown }) => void) => {
-					listeners.push(listener);
-					return () => {};
-				},
-				prompt: async () => {
-					const emit = (event: { type: string; [key: string]: unknown }): void => {
-						for (const listener of listeners) listener(event);
-					};
-					activeModel = fallback;
-					session.model = fallback;
-					await recovery.onAssistantSettledSuccessfully(SERVED_TURN);
-					emit({
-						type: "retry_fallback_succeeded",
-						model: "openai-codex/gpt-6-sol",
-						role: "subagent:context-window-swap",
-					});
-					emit({
-						type: "tool_execution_end",
-						toolCallId: "tool-yield",
-						toolName: "yield",
-						result: { content: [{ type: "text", text: "Result submitted." }], details: { status: "success" } },
-						isError: false,
-					});
-				},
-			};
-			Object.defineProperty(session, "servingModel", { get: () => recovery.servingModel });
-			return {
-				session: session as unknown as AgentSession,
-				extensionsResult: {},
-				setToolUIContext: () => {},
-			} as never;
-		});
+		const { emit, subscribe } = sessionEvents();
+		let activeModel = primary;
+		const recovery = new TurnRecovery({
+			model: () => activeModel,
+			thinkingLevel: () => undefined,
+			sessionManager: { getSessionId: () => "context-window-swap" },
+			settings: Settings.isolated({}),
+			modelRegistry: {},
+			configWarnings: [],
+		} as unknown as TurnRecoveryHost);
+		const session = {
+			...childSessionDefaults(["yield"]),
+			model: primary,
+			subscribe,
+			get servingModel() {
+				return recovery.servingModel;
+			},
+			prompt: async () => {
+				activeModel = fallback;
+				session.model = fallback;
+				await recovery.onAssistantSettledSuccessfully(servedTurn);
+				emit({
+					type: "retry_fallback_succeeded",
+					model: "openai-codex/gpt-6-sol",
+					role: "subagent:context-window-swap",
+				});
+				emit(yieldEnd(undefined));
+				return true;
+			},
+		};
+		mockCreateAgentSession(session as unknown as AgentSession);
 
 		const settings = Settings.isolated({});
 		settings.setModelRole("default", "sub-omp/k3-256k");
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
-			task: "work",
-			index: 0,
-			id: "context-window-swap",
-			modelOverride: ["sub-omp/k3-256k", "openai-codex/gpt-6-sol"],
-			settings,
-			modelRegistry: {
-				refresh: async () => {},
-				getAvailable: () => [primary, fallback],
-				getApiKey: async () => "test-key",
-			} as never,
-			enableLsp: false,
-			onProgress: progress => {
-				snapshots.push({ ...progress });
-			},
-		});
+		const result = await runSubprocess(
+			executorOptions("context-window-swap", {
+				modelOverride: ["sub-omp/k3-256k", "openai-codex/gpt-6-sol"],
+				settings,
+				modelRegistry: {
+					refresh: async () => {},
+					getAvailable: () => [primary, fallback],
+					getApiKey: async () => "test-key",
+				} as never,
+				onProgress: progress => {
+					snapshots.push({ ...progress });
+				},
+			}),
+		);
 
 		expect(result.resolvedModelIdentity).toBe("openai-codex/gpt-6-sol");
 		expect(result.contextWindow).toBe(500_000);

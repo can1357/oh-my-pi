@@ -1,311 +1,136 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as path from "node:path";
+import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { TextContent } from "@oh-my-pi/pi-ai";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
+import type { MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TodoTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
+import { useSessionHarness } from "./helpers/agent-session-8";
 
-import { cfgTodoEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+const PROMPT = "refactor the parser across modules";
 
-type ObservedPromptCall = {
-	toolChoice: string | undefined;
-	toolNames: string[];
-	messageRoles: AgentMessage["role"][];
-	messageTexts: string[];
-	lastMessageRole: AgentMessage["role"];
-	lastMessageText: string;
-};
-
-type Harness = {
-	session: AgentSession;
-	observedCalls: ObservedPromptCall[];
-	authStorage: AuthStorage;
-};
-
-function isTextContentBlock(value: unknown): value is TextContent {
-	if (!value || typeof value !== "object") return false;
-	return (value as TextContent).type === "text" && typeof (value as TextContent).text === "string";
+function mockTool(name: string, customWireName?: string): AgentTool {
+	return {
+		name,
+		label: name,
+		description: `Mock ${name} tool`,
+		parameters: type({}),
+		execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
+		...(customWireName !== undefined ? { customWireName } : {}),
+	};
 }
 
-function getToolChoiceName(choice: unknown): string | undefined {
+function textOf(message: Message): string {
+	if (typeof message.content === "string") return message.content;
+	return message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+}
+
+function toolChoiceName(choice: unknown): string | undefined {
 	if (!choice) return undefined;
 	if (typeof choice === "string") return choice;
-	if (typeof choice !== "object" || !("type" in choice)) return undefined;
-	const toolChoice = choice as { type?: string; name?: string; function?: { name?: string } };
-	if (toolChoice.type === "tool") return toolChoice.name;
-	if (toolChoice.type === "function") return toolChoice.name ?? toolChoice.function?.name;
-	return undefined;
+	const named = choice as { name?: string; function?: { name?: string } };
+	return named.name ?? named.function?.name;
 }
 
-function getMessageText(message: AgentMessage): string {
-	if (!("content" in message)) {
-		return "";
-	}
-	if (typeof message.content === "string") {
-		return message.content;
-	}
-	if (!Array.isArray(message.content)) {
-		return "";
-	}
-	const text: string[] = [];
-	for (const content of message.content) {
-		if (isTextContentBlock(content)) text.push(content.text);
-	}
-	return text.join("\n");
+/** Roles, texts and forced tool choice of the `index`th provider request. */
+function request(mock: MockModel, index = 0) {
+	const { context, options } = mock.calls[index]!;
+	return {
+		roles: context.messages.map(message => message.role),
+		texts: context.messages.map(textOf),
+		toolChoice: toolChoiceName(options?.toolChoice),
+	};
 }
 
 describe("AgentSession eager task prelude", () => {
-	let tempDir: TempDir;
-	const harnesses: Harness[] = [];
+	const harness = useSessionHarness();
 
-	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-agent-session-eager-task-");
-		harnesses.length = 0;
-	});
-
-	afterEach(async () => {
-		for (const harness of harnesses) {
-			await harness.session.dispose();
-			harness.authStorage.close();
+	function create(
+		overrides: Record<string, unknown> = {},
+		config: { agentId?: string; agentKind?: "main" | "sub"; taskWireName?: string } = {},
+	): { session: AgentSession; mock: MockModel } {
+		const settings = { "task.eager": "always", "todo.enabled": false, "todo.eager": "default", ...overrides };
+		const tools = [mockTool("task", config.taskWireName), mockTool("bash")];
+		if (settings["todo.enabled"]) {
+			const todo = new TodoTool({
+				cwd: harness.cwd,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated(settings),
+			});
+			tools.unshift(todo as unknown as AgentTool);
 		}
-		harnesses.length = 0;
-		tempDir.removeSync();
-	});
-
-	function createHarness(
-		settingsOverride: Record<string, unknown> = {},
-		agentId?: string,
-		taskWireName?: string,
-		agentKind?: "main" | "sub",
-	): Harness {
-		const observedCalls: ObservedPromptCall[] = [];
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
-
-		const authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), `models-${harnesses.length}.yml`));
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"task.eager": "always",
-			"todo.enabled": false,
-			"todo.eager": "default",
-			...settingsOverride,
-		});
-		const sessionManager = SessionManager.inMemory(tempDir.path());
-
-		const mockTaskTool: AgentTool = {
-			name: "task",
-			label: "Task",
-			description: "Mock task tool",
-			parameters: type({}),
-			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
-			...(taskWireName !== undefined ? { customWireName: taskWireName } : {}),
-		};
-		const mockBashTool: AgentTool = {
-			name: "bash",
-			label: "Bash",
-			description: "Mock bash tool",
-			parameters: type({}),
-			execute: async () => ({ content: [{ type: "text" as const, text: "ok" }] }),
-		};
-		const todoEnabled = cfgTodoEnabled.get(settings) === true;
-		const toolSession: ToolSession = {
-			cwd: tempDir.path(),
-			hasUI: false,
-			getSessionFile: () => sessionManager.getSessionFile() ?? null,
-			getSessionSpawns: () => "*",
+		const created = harness.create({
+			mock: { handler: { content: ["done"] } },
 			settings,
-		};
-		const todoTool = todoEnabled ? new TodoTool(toolSession) : undefined;
-		const tools: AgentTool[] = todoTool
-			? [todoTool as unknown as AgentTool, mockTaskTool, mockBashTool]
-			: [mockTaskTool, mockBashTool];
-
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools,
-				messages: [],
-			},
-			convertToLlm,
-			getToolChoice: () => session?.nextToolChoiceDirective(),
-			streamFn: (_model, context, options) => {
-				const lastMessage = context.messages.at(-1);
-				if (!lastMessage) {
-					throw new Error("Expected prompt context to include a message");
-				}
-				observedCalls.push({
-					toolChoice: getToolChoiceName(options?.toolChoice),
-					toolNames: (context.tools ?? []).map(tool => tool.name),
-					messageRoles: context.messages.map(message => message.role),
-					messageTexts: context.messages.map(message => getMessageText(message)),
-					lastMessageRole: lastMessage.role,
-					lastMessageText: getMessageText(lastMessage),
-				});
-				const response = createAssistantMessage("done");
-				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					stream.push({ type: "start", partial: response });
-					stream.push({ type: "done", reason: "stop", message: response });
-				});
-				return stream;
-			},
+			tools,
+			agent: { convertToLlm, getToolChoice: () => created.session.nextToolChoiceDirective() },
+			config: { agentId: config.agentId, agentKind: config.agentKind },
 		});
-
-		const toolRegistry = new Map<string, AgentTool>([
-			[mockTaskTool.name, mockTaskTool],
-			[mockBashTool.name, mockBashTool],
-		]);
-		if (todoTool) toolRegistry.set(todoTool.name, todoTool as unknown as AgentTool);
-
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			toolRegistry,
-			agentId,
-			agentKind,
-		});
-
-		const harness = { session, observedCalls, authStorage };
-		harnesses.push(harness);
-		return harness;
+		return created;
 	}
 
-	it("prepends a hidden eager task reminder without forcing task or repeating the prompt text", async () => {
-		const { session, observedCalls } = createHarness();
+	it.each([
+		["a default main session", {}],
+		["a main session with a custom agent id", { agentId: "Alice", agentKind: "main" as const }],
+	])("prepends a hidden task reminder for %s without forcing task or repeating the prompt", async (_, config) => {
+		const { session, mock } = create({}, config);
+		await session.prompt(PROMPT);
 
-		await session.prompt("refactor the parser across modules");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.toolChoice).toBeUndefined();
-		expect(observedCalls[0]?.messageRoles).toEqual(["developer", "user"]);
-		expect(observedCalls[0]?.messageTexts[0]).toContain("`task`");
-		expect(
-			observedCalls[0]?.messageTexts.filter(text => text.includes("refactor the parser across modules")),
-		).toHaveLength(1);
-		expect(observedCalls[0]?.messageTexts[0]).not.toContain("refactor the parser across modules");
+		const { roles, texts, toolChoice } = request(mock);
+		expect(mock.calls).toHaveLength(1);
+		expect(toolChoice).toBeUndefined();
+		expect(roles).toEqual(["developer", "user"]);
+		expect(texts[0]).toContain("`task`");
+		expect(texts.filter(text => text.includes(PROMPT))).toEqual([PROMPT]);
 	});
 
-	it("skips eager task prelude for prompts ending with a question mark", async () => {
-		const { session, observedCalls } = createHarness();
+	it.each([
+		["a prompt ending with ?", "should I refactor the parser?", {}, {}],
+		["a prompt ending with !", "refactor the parser now!", {}, {}],
+		["task.eager default", PROMPT, { "task.eager": "default" }, {}],
+		["task.eager preferred (prompt section only)", PROMPT, { "task.eager": "preferred" }, {}],
+		["subagent sessions", PROMPT, {}, { agentId: "SubAgent", agentKind: "sub" as const }],
+	])("skips the prelude for %s", async (_, prompt, overrides, config) => {
+		const { session, mock } = create(overrides, config);
+		await session.prompt(prompt);
 
-		await session.prompt("should I refactor the parser?");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.messageRoles).toEqual(["user"]);
-		expect(observedCalls[0]?.messageTexts).toEqual(["should I refactor the parser?"]);
+		expect(mock.calls).toHaveLength(1);
+		expect(request(mock).roles).toEqual(["user"]);
+		expect(request(mock).texts).toEqual([prompt]);
 	});
 
-	it("skips eager task prelude for prompts ending with an exclamation mark", async () => {
-		const { session, observedCalls } = createHarness();
-
-		await session.prompt("refactor the parser now!");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.messageRoles).toEqual(["user"]);
-		expect(observedCalls[0]?.messageTexts).toEqual(["refactor the parser now!"]);
-	});
-
-	it("skips eager task prelude for subsequent user messages", async () => {
-		const { session, observedCalls } = createHarness();
-
-		await session.prompt("refactor the parser across modules");
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.messageRoles).toEqual(["developer", "user"]);
-
-		observedCalls.length = 0;
+	it("skips the prelude for subsequent user messages", async () => {
+		const { session, mock } = create();
+		await session.prompt(PROMPT);
 		await session.prompt("now update the serializer too");
 
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.toolChoice).toBeUndefined();
-		expect(observedCalls[0]?.messageRoles.at(-1)).toBe("user");
-		// The turn-1 prelude persists in history; the contract is that NO fresh prelude is
-		// prepended adjacent to the new user message on a subsequent turn.
-		expect(observedCalls[0]?.messageRoles.at(-2)).not.toBe("developer");
-		expect(observedCalls[0]?.messageTexts.at(-1)).toBe("now update the serializer too");
+		const { roles, texts, toolChoice } = request(mock, 1);
+		expect(toolChoice).toBeUndefined();
+		// The turn-1 prelude persists in history; no fresh prelude precedes the new user message.
+		expect(roles.slice(-2)).not.toContain("developer");
+		expect(texts.at(-1)).toBe("now update the serializer too");
 	});
 
-	it("skips eager task prelude when task.eager is disabled", async () => {
-		const { session, observedCalls } = createHarness({ "task.eager": "default" });
+	it("prepends todo then task preludes when both are eager, keeping the forced todo choice", async () => {
+		const { session, mock } = create({ "todo.enabled": true, "todo.eager": "always", "todo.reminders": false });
+		await session.prompt(PROMPT);
 
-		await session.prompt("refactor the parser across modules");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.messageRoles).toEqual(["user"]);
-		expect(observedCalls[0]?.messageTexts).toEqual(["refactor the parser across modules"]);
-	});
-
-	it("skips eager task prelude when task.eager is preferred (prompt section only, no reminder)", async () => {
-		const { session, observedCalls } = createHarness({ "task.eager": "preferred" });
-
-		await session.prompt("refactor the parser across modules");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.messageRoles).toEqual(["user"]);
-		expect(observedCalls[0]?.messageTexts).toEqual(["refactor the parser across modules"]);
-	});
-
-	it("skips eager task prelude for subagent sessions", async () => {
-		const { session, observedCalls } = createHarness({}, "SubAgent", undefined, "sub");
-
-		await session.prompt("refactor the parser across modules");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.messageRoles).toEqual(["user"]);
-		expect(observedCalls[0]?.messageTexts).toEqual(["refactor the parser across modules"]);
-	});
-
-	it("prepends eager task prelude for a main session with a custom agent id", async () => {
-		const { session, observedCalls } = createHarness({}, "Alice", undefined, "main");
-
-		await session.prompt("refactor the parser across modules");
-
-		expect(observedCalls).toHaveLength(1);
-		expect(observedCalls[0]?.messageRoles).toEqual(["developer", "user"]);
-	});
-
-	it("prepends both todo and task preludes when both are eager, keeping the forced todo choice", async () => {
-		const { session, observedCalls } = createHarness({
-			"todo.enabled": true,
-			"todo.eager": "always",
-			"todo.reminders": false,
-		});
-
-		await session.prompt("refactor the parser across modules");
-
-		expect(observedCalls).toHaveLength(1);
-		// eager-todo still forces the todo tool choice on the first turn
-		expect(observedCalls[0]?.toolChoice).toBe("todo");
-		// both hidden preludes precede the user message: todo first, then task
-		expect(observedCalls[0]?.messageRoles).toEqual(["developer", "developer", "user"]);
-		const texts = observedCalls[0]?.messageTexts ?? [];
-		expect(texts.at(-1)).toBe("refactor the parser across modules");
-		// the task reminder is the second prelude (after the todo reminder)
+		const { roles, texts, toolChoice } = request(mock);
+		expect(toolChoice).toBe("todo");
+		expect(roles).toEqual(["developer", "developer", "user"]);
+		expect(texts.at(-1)).toBe(PROMPT);
 		expect(texts.findIndex(text => text.includes("`task`"))).toBe(1);
 	});
 
-	it("renders the task tool's wire name in the eager reminder", async () => {
-		const { session, observedCalls } = createHarness({}, undefined, "delegate");
+	it("renders the task tool's wire name in the reminder", async () => {
+		const { session, mock } = create({}, { taskWireName: "delegate" });
+		await session.prompt(PROMPT);
 
-		await session.prompt("refactor the parser across modules");
-
-		expect(observedCalls).toHaveLength(1);
-		const reminder = observedCalls[0]?.messageTexts[0] ?? "";
+		const reminder = request(mock).texts[0];
 		expect(reminder).toContain("`delegate`");
 		expect(reminder).not.toContain("`task`");
 	});

@@ -1,20 +1,5 @@
 {
-	const validateOptions = (label, options) => {
-		if (options === undefined) return {};
-		if (options === null || typeof options !== "object" || Array.isArray(options)) {
-			throw new TypeError(`${label}() expects an options object`);
-		}
-		return options;
-	};
-	const serializeFunction = (label, fn) => {
-		const source = String(fn);
-		if (source.includes("[native code]")) {
-			throw new TypeError(
-				`${label} cannot serialize a native or bound function; pass an arrow or function expression`,
-			);
-		}
-		return source;
-	};
+	/* PRELUDE_ARGUMENTS */
 	// Functions and RegExps nested in plain objects and arrays (`requests({filter: /x/})`) are encoded too.
 	const encodeArg = (label, value) => {
 		if (typeof value === "function") return { __omp_fn: serializeFunction(label, value) };
@@ -329,6 +314,21 @@
 		"values",
 		"with",
 	];
+	// Playwright and Puppeteer names a tab does not have: calling one says what does the job here, instead of
+	// failing with "tab.wait is not a function".
+	const waitInstead =
+		'pause with await Bun.sleep(ms); wait for the page with tab.waitFor(selector), tab.waitForText(text) or tab.waitForUrl(pattern); for network idle pass { waitUntil: "networkidle0" } to tab.goto(url, …) or wait_until to browser.open';
+	const missingTabMembers = {
+		wait: waitInstead,
+		waitForTimeout: waitInstead,
+		waitForLoadState: waitInstead,
+		waitForURL: "did you mean tab.waitForUrl(pattern)?",
+		navigate: "did you mean tab.goto(url)?",
+		$: "act on a selector directly (tab.click(selector), tab.text(selector), tab.count(selector)), or use page.$(selector) inside tab.run",
+		$$: "act on a selector directly (tab.click(selector), tab.text(selector), tab.count(selector)), or use page.$$(selector) inside tab.run",
+		on: "a tab emits no events; read what the page did with tab.console(), tab.errors() and tab.requests(), or wait with tab.waitForText(text) or tab.waitForUrl(pattern)",
+		setExtraHTTPHeaders: "did you mean tab.emulate({ headers })?",
+	};
 	const captureResult = (method, result) => {
 		if (result === null || typeof result !== "object" || !Array.isArray(result.entries)) return result;
 		const readEntries = member =>
@@ -379,6 +379,11 @@
 		}
 		return Object.freeze(frame);
 	};
+	// Option names each intent helper (`tab.act`, `tab.expect`) takes, mapped to the host call's parameter names.
+	const intentOptions = {
+		act: { fill: "fill", select: "select", threshold: "threshold", dryRun: "dry_run" },
+		expect: { threshold: "threshold" },
+	};
 	const makeTab = name => {
 		const tab = {};
 		Object.defineProperty(tab, "name", { value: name, enumerable: true });
@@ -392,11 +397,39 @@
 					captureResult(method, result),
 				);
 		}
+		for (const member in missingTabMembers) {
+			const hint = missingTabMembers[member];
+			Object.defineProperty(tab, member, {
+				value: () => {
+					throw new TypeError(`tab.${member}() does not exist; ${hint}`);
+				},
+			});
+		}
 		tab.id = id => makeElement(name, "id", encodeArgs("tab helper argument", [id]));
 		tab.ref = id => makeElement(name, "ref", encodeArgs("tab helper argument", [id]));
 		tab.frame = selector => makeFrame(name, selector);
 		tab.observe = (...args) =>
 			callValue(name, [{ method: "observe", args: encodeArgs("tab helper argument", args) }]).then(withPrintForm);
+		const intentCall = async (method, field, text, options) => {
+			if (typeof text !== "string" || text.trim() === "") {
+				throw new TypeError(`tab.${method}() expects a non-empty ${field} string`);
+			}
+			const opts = validateOptions(`tab.${method}`, options);
+			const parameters = { name, [field]: text };
+			for (const key in opts) {
+				const parameter = intentOptions[method][key];
+				if (parameter === undefined) {
+					throw new TypeError(
+						`tab.${method}() has no option "${key}"; it takes ${Object.keys(intentOptions[method]).join(", ")}`,
+					);
+				}
+				if (opts[key] !== undefined) parameters[parameter] = opts[key];
+			}
+			const details = await invoke(method, parameters);
+			return details.value;
+		};
+		tab.act = (intent, options) => intentCall("act", "intent", intent, options);
+		tab.expect = (condition, options) => intentCall("expect", "condition", condition, options);
 		tab.run = async (fnOrCode, options) => {
 			if (typeof fnOrCode !== "function" && typeof fnOrCode !== "string") {
 				throw new TypeError("tab.run() expects a function or code string");

@@ -1,5 +1,6 @@
 import type { Message, ToolCall } from "../types";
-import { mintToolCallId, partialSuffixOverlapAny } from "./coercion";
+import { matchClose, splitTopLevel, topLevelIndexOf } from "./bracket-scan";
+import { mintToolCallId, scanToOpener } from "./coercion";
 import { FencedThinkingScanner } from "./fenced-thinking";
 import dialectPrompt from "./gemini.md" with { type: "text" };
 import {
@@ -10,6 +11,7 @@ import {
 	pyValue,
 } from "./rendering";
 import { TerminatorWait } from "./terminator-wait";
+import { ThinkingBlock } from "./thinking-block";
 import type {
 	DialectDefinition,
 	DialectRenderOptions,
@@ -44,7 +46,7 @@ interface ParsedCall {
 export class GeminiInbandScanner implements InbandScanner {
 	#buffer = "";
 	#state: State = "outside";
-	#thinking = "";
+	readonly #thinking = new ThinkingBlock();
 	/** Fence-aware close-matcher while {@link #state} is "thinking"; undefined otherwise. */
 	#fenced: FencedThinkingScanner | undefined;
 	readonly #parseThinking: boolean;
@@ -91,55 +93,32 @@ export class GeminiInbandScanner implements InbandScanner {
 	}
 
 	#consumeOutside(final: boolean, events: InbandScanEvent[]): void {
-		const code = this.#buffer.indexOf(CODE_OPEN);
-		const think = this.#parseThinking ? this.#buffer.indexOf(THINK_OPEN) : -1;
-		let start = code;
-		let isThink = false;
-		if (think !== -1 && (start === -1 || think < start)) {
-			start = think;
-			isThink = true;
-		}
-		if (start === -1) {
-			const tags = this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS;
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, tags);
-			const emit = this.#buffer.slice(0, this.#buffer.length - hold);
-			if (emit.length > 0) events.push({ type: "text", text: emit });
-			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
-			return;
-		}
-		if (start > 0) events.push({ type: "text", text: this.#buffer.slice(0, start) });
-		if (isThink) {
-			this.#buffer = this.#buffer.slice(start + THINK_OPEN.length);
-			this.#thinking = "";
+		const { rest, opener } = scanToOpener(
+			this.#buffer,
+			this.#parseThinking ? OPEN_TAGS_THINK : OPEN_TAGS,
+			final,
+			events,
+		);
+		this.#buffer = rest;
+		if (opener === undefined) return;
+		if (opener === THINK_OPEN) {
 			this.#fenced = new FencedThinkingScanner();
-			events.push({ type: "thinkingStart" });
+			this.#thinking.start(events);
 			this.#state = "thinking";
 			return;
 		}
-		this.#buffer = this.#buffer.slice(start + CODE_OPEN.length);
 		this.#state = "tool";
 	}
 
 	#consumeThinking(final: boolean, events: InbandScanEvent[]): void {
 		const result = this.#fenced!.feed(this.#buffer, final);
 		this.#buffer = result.closed ? result.rest : "";
-		this.#emitThinking(result.thinking, events);
+		this.#thinking.append(result.thinking, events);
 		if (result.closed || final) {
-			this.#endThinking(events);
+			this.#thinking.end(events);
+			this.#state = "outside";
 			this.#fenced = undefined;
 		}
-	}
-
-	#emitThinking(delta: string, events: InbandScanEvent[]): void {
-		if (delta.length === 0) return;
-		this.#thinking += delta;
-		events.push({ type: "thinkingDelta", delta });
-	}
-
-	#endThinking(events: InbandScanEvent[]): void {
-		events.push({ type: "thinkingEnd", thinking: this.#thinking });
-		this.#thinking = "";
-		this.#state = "outside";
 	}
 
 	#consumeTool(final: boolean, events: InbandScanEvent[]): void {
@@ -171,19 +150,15 @@ function parseGeminiCalls(body: string): ParsedCall[] {
 	let i = 0;
 	const n = body.length;
 	while (i < n) {
-		const ch = body[i]!;
-		if (ch === '"' || ch === "'") {
-			i = skipString(body, i);
+		const skipped = skipPySpan(body, i);
+		if (skipped !== -1) {
+			i = skipped;
 			continue;
 		}
-		if (ch === "#") {
-			i = skipComment(body, i);
-			continue;
-		}
-		if (ch === "(") {
+		if (body[i] === "(") {
 			const name = identBefore(body, i);
 			if (name && name !== "print") {
-				const end = matchParen(body, i);
+				const end = matchClose(body, i, "(", ")", skipPySpan);
 				if (end !== -1) {
 					calls.push({ name, arguments: parsePyArgs(body.slice(i + 1, end)) });
 					i = end + 1;
@@ -206,28 +181,6 @@ function identBefore(body: string, parenIndex: number): string | undefined {
 	return /^[A-Za-z_]\w*$/.test(name) ? name : undefined;
 }
 
-/** Index of the `)` matching the `(` at `openIndex`, skipping string contents. */
-function matchParen(body: string, openIndex: number): number {
-	let depth = 0;
-	let i = openIndex;
-	const n = body.length;
-	while (i < n) {
-		const ch = body[i]!;
-		if (ch === '"' || ch === "'") {
-			i = skipString(body, i);
-			continue;
-		}
-		if (ch === "#") {
-			i = skipComment(body, i);
-			continue;
-		}
-		if (ch === "(") depth++;
-		else if (ch === ")" && --depth === 0) return i;
-		i++;
-	}
-	return -1;
-}
-
 /** Index just past the Python string literal starting at `i` (a quote char). */
 function skipString(body: string, i: number): number {
 	const quote = body[i]!;
@@ -248,6 +201,14 @@ function skipString(body: string, i: number): number {
 		j++;
 	}
 	return n;
+}
+
+/** Span skipper over Python string literals and `#` comments. */
+function skipPySpan(body: string, i: number): number {
+	const ch = body[i];
+	if (ch === '"' || ch === "'") return skipString(body, i);
+	if (ch === "#") return skipComment(body, i);
+	return -1;
 }
 
 function skipComment(body: string, i: number): number {
@@ -282,10 +243,10 @@ function stripComments(body: string): string {
 
 function parsePyArgs(text: string): Record<string, unknown> {
 	const out: Record<string, unknown> = {};
-	for (const segment of splitTopLevel(stripComments(text), ",")) {
+	for (const segment of splitTopLevel(stripComments(text), ",", skipPySpan)) {
 		const trimmed = segment.trim();
 		if (trimmed.length === 0) continue;
-		const eq = topLevelIndexOf(trimmed, "=");
+		const eq = topLevelIndexOf(trimmed, "=", skipPySpan);
 		if (eq === -1) continue; // positional args are not part of the convention
 		const key = trimmed.slice(0, eq).trim();
 		if (!/^[A-Za-z_]\w*$/.test(key)) continue;
@@ -314,7 +275,7 @@ function parsePyValue(raw: string): unknown {
 
 function parseList(t: string): unknown[] {
 	const inner = t.slice(1, t.endsWith("]") ? t.length - 1 : t.length);
-	return splitTopLevel(stripComments(inner), ",")
+	return splitTopLevel(stripComments(inner), ",", skipPySpan)
 		.map(part => part.trim())
 		.filter(part => part.length > 0)
 		.map(parsePyValue);
@@ -323,10 +284,10 @@ function parseList(t: string): unknown[] {
 function parseDict(t: string): Record<string, unknown> {
 	const inner = t.slice(1, t.endsWith("}") ? t.length - 1 : t.length);
 	const out: Record<string, unknown> = {};
-	for (const segment of splitTopLevel(stripComments(inner), ",")) {
+	for (const segment of splitTopLevel(stripComments(inner), ",", skipPySpan)) {
 		const trimmed = segment.trim();
 		if (trimmed.length === 0) continue;
-		const colon = topLevelIndexOf(trimmed, ":");
+		const colon = topLevelIndexOf(trimmed, ":", skipPySpan);
 		if (colon === -1) continue;
 		const keyRaw = trimmed.slice(0, colon).trim();
 		const key = stringPrefixLength(keyRaw) !== undefined ? decodeString(keyRaw) : keyRaw;
@@ -452,58 +413,6 @@ function unescapePythonString(s: string): string {
 		}
 	}
 	return out;
-}
-
-/** Split on `sep` at bracket depth 0, skipping string literals. */
-function splitTopLevel(text: string, sep: string): string[] {
-	const parts: string[] = [];
-	let depth = 0;
-	let start = 0;
-	let i = 0;
-	const n = text.length;
-	while (i < n) {
-		const ch = text[i]!;
-		if (ch === '"' || ch === "'") {
-			i = skipString(text, i);
-			continue;
-		}
-		if (ch === "#") {
-			i = skipComment(text, i);
-			continue;
-		}
-		if (ch === "(" || ch === "[" || ch === "{") depth++;
-		else if (ch === ")" || ch === "]" || ch === "}") depth--;
-		else if (depth === 0 && ch === sep) {
-			parts.push(text.slice(start, i));
-			start = i + 1;
-		}
-		i++;
-	}
-	parts.push(text.slice(start));
-	return parts;
-}
-
-/** First index of `ch` at bracket depth 0, skipping string literals. */
-function topLevelIndexOf(text: string, ch: string): number {
-	let depth = 0;
-	let i = 0;
-	const n = text.length;
-	while (i < n) {
-		const c = text[i]!;
-		if (c === '"' || c === "'") {
-			i = skipString(text, i);
-			continue;
-		}
-		if (c === "#") {
-			i = skipComment(text, i);
-			continue;
-		}
-		if (c === "(" || c === "[" || c === "{") depth++;
-		else if (c === ")" || c === "]" || c === "}") depth--;
-		else if (depth === 0 && c === ch) return i;
-		i++;
-	}
-	return -1;
 }
 
 function renderToolCall(call: ToolCall, _options: DialectRenderOptions = {}): string {

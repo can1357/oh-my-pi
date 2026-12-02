@@ -1,44 +1,31 @@
 /**
- * The app's theme service: one pi-tui {@link ThemeController} that publishes
- * the active theme to `currentTheme()`.
- *
- * - Settings drive it: the dark/light theme slots, the symbol preset and
- *   color-blind mode (the `effect(...)` registrations in `modes/settings.ts`
- *   call {@link setThemeSlot}, {@link setSymbolPreset}, {@link setColorBlindMode}).
- *   Values that arrive before {@link initTheme} are remembered and used by it.
- * - The terminal drives auto mode and color depth: {@link followTerminal}
- *   feeds driver capabilities (appearance, color support) to the controller.
- *   Before a driver runs, the environment's capabilities stand in.
- * - Explicit switches ({@link setTheme}) leave auto mode until
- *   {@link enableAutoTheme}; the theme picker previews with
- *   {@link previewTheme} and ends the preview with {@link endThemePreview}.
- * - With `watch`, the active custom theme file reloads when it changes.
- *
- * Non-reactive callers (CLI output, commands) read `currentTheme()` at use
- * time; reactive UI reads it inside painters and components, which repaint on
- * every switch. {@link onThemeChange} tells the shell whether a switch was
- * transient (preview, terminal appearance) or should also redraw history.
+ * The app's theme service: one pi-tui {@link ThemeController} publishing the active theme to
+ * `currentTheme()`. Settings feed the slots, symbol preset and color-blind mode (remembered when
+ * set before {@link initTheme}); {@link followTerminal} feeds auto mode, color depth and emoji
+ * forms (the environment's capabilities stand in until a driver runs); {@link setTheme} leaves
+ * auto mode until {@link enableAutoTheme}. {@link onThemeChange} tells the shell whether a switch
+ * was transient (preview, terminal appearance) or should also redraw history.
  */
 import * as path from "node:path";
 import { getCustomThemesDir } from "@oh-my-pi/pi-utils/dirs";
 import { capabilitiesFromEnv, isWsl } from "@oh-my-pi/pi-tui/driver/caps/env";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
-import type { TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
+import type { TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { colorHex, isLightColor, paletteHex } from "@oh-my-pi/pi-tui/theme/color";
 import { builtinThemes, listThemes, loadTheme, loadThemeJson, loadThemeJsonSync } from "@oh-my-pi/pi-tui/theme/loader";
-import { untrack } from "@oh-my-pi/pi-tui";
+import { untrack } from "@oh-my-pi/pi-tui/reactive";
 import {
 	currentTheme,
 	setCurrentTheme,
+	type ThemeCapabilities,
 	type ThemeChangeCause,
 	ThemeController,
+	type ThemeLoadError,
 	type ThemeResult,
 } from "@oh-my-pi/pi-tui/theme/runtime";
+export type { ThemeCapabilities } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ColorValue, SymbolPreset, ThemeJson } from "@oh-my-pi/pi-tui/theme/schema";
 import { type ResolvedTheme, resolveColorValue } from "@oh-my-pi/pi-tui/theme/theme";
-
-/** Capabilities the theme follows: color support and the background's appearance. */
-export type ThemeCapabilities = Pick<TerminalCapabilities, "truecolor" | "colors" | "dark">;
 
 /** Theme preferences (the `theme.dark`, `theme.light`, `symbolPreset` and `colorBlindMode` settings). */
 export interface ThemePreferences {
@@ -56,21 +43,14 @@ export interface ThemeInitOptions extends ThemePreferences {
 	readonly watch?: boolean;
 	/** The terminal to follow until {@link followTerminal} attaches a driver (default: the environment's). */
 	readonly capabilities?: ThemeCapabilities;
-	/**
-	 * The background's appearance until a terminal reports it, in place of the environment's guess
-	 * (the startup frame passes what the terminal reported last launch).
-	 */
+	/** The background's appearance until a terminal reports it (default: the environment's guess). */
 	readonly appearance?: "dark" | "light";
 }
 
 /** A published theme switch. */
 export interface ThemeChange {
 	readonly cause: ThemeChangeCause;
-	/**
-	 * A transient repaint (preview or its end, terminal appearance or depth):
-	 * the live UI repaints, history already written stays as it is. Other
-	 * switches also redraw history so scrolled-back output matches.
-	 */
+	/** Transient (preview, terminal appearance or depth): only the live UI repaints, not history. */
 	readonly ephemeral: boolean;
 }
 
@@ -102,6 +82,7 @@ function publish(theme: ResolvedTheme, cause: ThemeChangeCause): void {
 /** Capabilities the environment implies (before, or without, a terminal driver). */
 function environmentCapabilities(): ThemeCapabilities {
 	const env = Bun.env;
+	// Includes `emoji`: the profile's (and multiplexer's) static answer, so CLI output follows the terminal too.
 	return capabilitiesFromEnv(env, {
 		id: detectTerminalId(env),
 		platform: process.platform,
@@ -136,6 +117,11 @@ export function getCurrentThemeName(): string | undefined {
 	return controller?.name;
 }
 
+/** Theme that failed to load and is currently replaced by the `dark` fallback; cleared by the next successful load. */
+export function getThemeLoadError(): ThemeLoadError | undefined {
+	return controller?.loadError;
+}
+
 /** The preferences in effect (settings values and session overrides such as the Glyph Protocol `nerd` upgrade). */
 export function getThemePreferences(): ThemePreferences {
 	return preferences;
@@ -153,8 +139,8 @@ export function isAutoTheme(): boolean {
 }
 
 /**
- * Follow a terminal driver: its color depth and, in auto mode, its
- * appearance. Returns a function that stops following.
+ * Follow a terminal driver: its color depth, emoji support and, in auto mode,
+ * its appearance. Returns a function that stops following.
  */
 export function followTerminal(driver: Pick<TerminalDriver, "capabilities" | "onCapabilities">): () => void {
 	void applyTerminalCapabilities(driver.capabilities);
@@ -165,7 +151,7 @@ export function followTerminal(driver: Pick<TerminalDriver, "capabilities" | "on
 
 /**
  * Follow capabilities reported outside a driver (embedders, tests). Resolves
- * true when they changed the theme (depth, or the auto slot).
+ * true when they changed the theme (depth, emoji support, or the auto slot).
  */
 export async function applyTerminalCapabilities(capabilities: ThemeCapabilities): Promise<boolean> {
 	ensureTheme();

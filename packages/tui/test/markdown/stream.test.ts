@@ -13,149 +13,51 @@ import { loadThemeSync } from "../../src/theme";
 
 const theme = loadThemeSync("dark");
 const stream: MarkdownOptions = { theme, paddingX: 1, stream: true };
+const stable = (source: string, options: Partial<MarkdownOptions> = {}): number =>
+	renderMarkdownFrame(source, 40, { ...stream, ...options }).stable;
+const streamed = (source: string, width: number): string[] => renderMarkdown(source, width, { theme, stream: true });
 
 const DOCUMENTS = [
-	[
-		"## Streaming",
-		"",
-		"Some **bold text** and a list:",
-		"",
-		"- one",
-		"- two",
-		"",
-		"| a | b |",
-		"|---|---|",
-		"| 1 | 2 |",
-		"| 3 | 4 |",
-		"",
-		"```ts",
-		"const x = 1;",
-		"const y = 2;",
-		"```",
-		"",
-		"Done.",
-	].join("\n"),
-	[
-		"Intro paragraph that is long enough to wrap at narrow widths.",
-		"",
-		"* loose one",
-		"",
-		"* loose two",
-		"",
-		"  continuation",
-		"",
-		"> quoted **text**",
-		"> continues",
-		"",
-		"1. first",
-		"2. second",
-		"",
-		"Math $x^2$ and [a link](https://example.com/path).",
-		"",
-		"$$",
-		"a + b",
-		"$$",
-		"",
-		"Title",
-		"=====",
-		"",
-		"Final words.",
-	].join("\n"),
-	[
-		"Code that wraps at narrow widths:",
-		"",
-		"```ts",
-		"const greeting = `a template literal",
-		"that spans lines`; // and a comment long enough to wrap at twenty columns",
-		"/* a block comment",
-		"   across lines */",
-		"function add(a: number, b: number): number {",
-		"\treturn a + b;",
-		"}",
-		"```",
-		"",
-		"~~~py",
-		"def f():",
-		'    return """doc',
-		'string"""',
-		"~~~~",
-		"",
-		"````md",
-		"```",
-		"a nested fence stays code",
-		"```",
-		"````",
-		"",
-		"```",
-		"bare fence content",
-		"more bare content",
-		"```",
-		"",
-		"```mermaid",
-		"graph TD",
-		"A-->B",
-		"```",
-		"",
-		"```svg",
-		'<svg width="10" height="10">',
-		'<rect width="10" height="10"/>',
-		"</svg>",
-		"```",
-		"",
-		"Done.",
-	].join("\n"),
-	["```js", "console.log('a document that opens with a fence');", "console.log(2);", "```", "", "After."].join("\n"),
+	"## Streaming\n\nSome **bold text** and a list:\n\n- one\n- two\n\n" +
+		"| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n\n```ts\nconst x = 1;\nconst y = 2;\n```\n\nDone.",
+	"Intro paragraph that is long enough to wrap at narrow widths.\n\n* loose one\n\n* loose two\n\n  continuation\n\n" +
+		"> quoted **text**\n> continues\n\n1. first\n2. second\n\n" +
+		"Math $x^2$ and [a link](https://example.com/path).\n\n$$\na + b\n$$\n\nTitle\n=====\n\nFinal words.",
+	"Code that wraps at narrow widths:\n\n```ts\nconst greeting = `a template literal\n" +
+		"that spans lines`; // and a comment long enough to wrap at twenty columns\n/* a block comment\n   across lines */\n" +
+		"function add(a: number, b: number): number {\n\treturn a + b;\n}\n```\n\n" +
+		'~~~py\ndef f():\n    return """doc\nstring"""\n~~~~\n\n' +
+		"````md\n```\na nested fence stays code\n```\n````\n\n```\nbare fence content\nmore bare content\n```\n\n" +
+		'```mermaid\ngraph TD\nA-->B\n```\n\n```svg\n<svg width="10" height="10">\n<rect width="10" height="10"/>\n</svg>\n```\n\nDone.',
+	"```js\nconsole.log('a document that opens with a fence');\nconsole.log(2);\n```\n\nAfter.",
 	// A fence that interrupts the paragraph before it, with no blank line between them.
-	["Here is the code, right below this line:", "```ts", "const a = 1;", "const b = 2;", "```", "Done."].join("\n"),
-	[
-		"A reply that ends inside its code:",
-		"",
-		"```rust",
-		"fn main() {",
-		'    let s = "a string long enough to wrap at narrow widths";',
-		'    println!("{}", s);',
-		"}",
-	].join("\n"),
+	"Here is the code, right below this line:\n```ts\nconst a = 1;\nconst b = 2;\n```\nDone.",
+	'A reply that ends inside its code:\n\n```rust\nfn main() {\n    let s = "a string long enough to wrap at narrow widths";\n    println!("{}", s);\n}',
 	// A bare fence after prose, then a heading and a table: the finished document drops it as an orphan closer.
-	["Report follows.", "", "```", "## Summary", "", "| a | b |", "|---|---|", "| 1 | 2 |"].join("\n"),
+	"Report follows.\n\n```\n## Summary\n\n| a | b |\n|---|---|\n| 1 | 2 |",
 ];
 
 describe("stable prefix", () => {
-	for (const [index, document] of DOCUMENTS.entries()) {
-		for (const width of [20, 40, 80]) {
-			it(`never changes a stable row as document ${index} grows (width ${width})`, () => {
-				const final = renderMarkdown(document, width, { ...stream, stream: false });
-				let stableSeen = 0;
-				for (let length = 1; length <= document.length; length++) {
-					const frame = renderMarkdownFrame(document.slice(0, length), width, stream);
-					expect(frame.stable).toBeLessThanOrEqual(frame.rows.length);
-					// Every stable row is already the row the finished document shows.
-					expect(frame.rows.slice(0, frame.stable)).toEqual(final.slice(0, frame.stable));
-					stableSeen = Math.max(stableSeen, frame.stable);
-				}
-				expect(stableSeen).toBeGreaterThan(0);
-			});
+	const cases = DOCUMENTS.flatMap((document, index) => [20, 40, 80].map(width => [index, width, document] as const));
+	it.each(cases)("never changes a stable row as document %i grows (width %i)", (_, width, document) => {
+		const final = renderMarkdown(document, width, { ...stream, stream: false });
+		let stableSeen = 0;
+		for (let length = 1; length <= document.length; length++) {
+			const frame = renderMarkdownFrame(document.slice(0, length), width, stream);
+			expect(frame.stable).toBeLessThanOrEqual(frame.rows.length);
+			// Every stable row is already the row the finished document shows.
+			expect(frame.rows.slice(0, frame.stable)).toEqual(final.slice(0, frame.stable));
+			stableSeen = Math.max(stableSeen, frame.stable);
 		}
-	}
+		expect(stableSeen).toBeGreaterThan(0);
+	});
 
-	it("settles everything before the block being written", () => {
+	it("settles everything before the block being written, and the finished lines of an open fence", () => {
 		const frame = renderMarkdownFrame("# Title\n\nFirst paragraph.\n\nSecond par", 40, stream);
 		expect(plainRows(frame.rows)).toEqual([" Title", "", " First paragraph.", "", " Second par"]);
 		expect(frame.stable).toBe(4);
-	});
-
-	it("does not settle a list a later item could still continue", () => {
-		expect(renderMarkdownFrame("- one\n- two\n\n", 40, stream).stable).toBe(0);
-		expect(renderMarkdownFrame("- one\n- two\n\nNext", 40, stream).stable).toBe(3);
-	});
-
-	it("does not settle a paragraph a following line could still turn into a heading", () => {
-		expect(renderMarkdownFrame("Title\n=", 40, stream).stable).toBe(0);
-	});
-
-	it("settles the finished lines of a fenced code block being written", () => {
-		const frame = renderMarkdownFrame("Intro.\n\n```ts\nconst a = 1;\nconst b = 2;\nconst c", 40, stream);
-		expect(plainRows(frame.rows)).toEqual([
+		const fence = renderMarkdownFrame("Intro.\n\n```ts\nconst a = 1;\nconst b = 2;\nconst c", 40, stream);
+		expect(plainRows(fence.rows)).toEqual([
 			" Intro.",
 			"",
 			" ```ts",
@@ -164,48 +66,48 @@ describe("stable prefix", () => {
 			"   const c",
 			" ```",
 		]);
-		expect(frame.stable).toBe(5);
-		expect(renderMarkdownFrame("```ts\nconst a = 1;\nconst b", 40, stream).stable).toBe(2);
-		expect(renderMarkdownFrame("```ts", 40, stream).stable).toBe(0);
-		// A fence that interrupts a paragraph ends it: the paragraph and the blank row after it settle too.
-		expect(renderMarkdownFrame("Intro.\n```ts\nconst a = 1;\nconst b", 40, stream).stable).toBe(4);
-		expect(renderMarkdownFrame("Intro.\n```ts", 40, stream).stable).toBe(0);
+		expect(fence.stable).toBe(5);
 	});
 
-	it("does not settle a fence whose finished form may draw differently", () => {
-		for (const opener of ["```", "```mermaid", "```svg"]) {
-			expect(renderMarkdownFrame(`${opener}\na\nb\nc`, 40, { ...stream, mermaid: true }).stable).toBe(0);
-		}
+	it.each([
+		// A later item could still continue the list.
+		["- one\n- two\n\n", 0],
+		["- one\n- two\n\nNext", 3],
+		// A following line could still turn the paragraph into a heading.
+		["Title\n=", 0],
+		["```ts\nconst a = 1;\nconst b", 2],
+		["```ts", 0],
+		// A fence that interrupts a paragraph ends it: the paragraph and the blank row after it settle too.
+		["Intro.\n```ts\nconst a = 1;\nconst b", 4],
+		["Intro.\n```ts", 0],
+		// Fences whose finished form may draw differently.
+		["```\na\nb\nc", 0],
+		["```mermaid\na\nb\nc", 0],
+		["```svg\na\nb\nc", 0],
 		// The finished document may drop a bare fence and join the paragraph with the text after it.
-		expect(renderMarkdownFrame("Report follows.\n```\nmore of the report", 40, stream).stable).toBe(0);
+		["Report follows.\n```\nmore of the report", 0],
+	])("settles %j up to row %i", (source, rows) => {
+		expect(stable(source, { mermaid: true })).toBe(rows);
 	});
 
 	it("counts the top padding as stable and nothing without streaming", () => {
-		const options = { ...stream, paddingY: 2 };
-		expect(renderMarkdownFrame("a\n\nb", 40, options).stable).toBe(4);
-		expect(renderMarkdownFrame("a\n\nb", 40, { ...options, stream: false }).stable).toBe(0);
+		expect(stable("a\n\nb", { paddingY: 2 })).toBe(4);
+		expect(stable("a\n\nb", { paddingY: 2, stream: false })).toBe(0);
 	});
 });
 
 describe("speculatively closed spans", () => {
 	const prose = "Opening prose long enough to wrap across a couple of terminal rows here.";
-	const render = (text: string, open: boolean): string[] => renderMarkdown(text, 60, { theme, stream: open });
 
-	it("renders an open link or math span as the closed form it streams toward", () => {
-		for (const [open, closed] of [
-			[`${prose} See [the docs](https://example.com/a/b`, `${prose} See [the docs](https://example.com/a/b)`],
-			[`${prose} Value $\\frac{a+b}{c`, `${prose} Value $\\frac{a+b}{c}$`],
-			[`${prose} Value \\(x^2 + \\sqr`, `${prose} Value \\(x^2 + \\)`],
-			["- item\n- see [docs](https://ex", "- item\n- see [docs](https://ex)"],
-			[`${prose} See [wiki](https://e.org/F_(m`, `${prose} See [wiki](https://e.org/F_(m))`],
-			[`${prose} Value $$x^2$`, `${prose} Value $$x^2$$`],
-		]) {
-			expect(render(open!, true)).toEqual(render(closed!, false));
-		}
-	});
-
-	it("leaves currency, escapes, images and code spans literal", () => {
-		for (const text of [
+	it.each([
+		[`${prose} See [the docs](https://example.com/a/b`, `${prose} See [the docs](https://example.com/a/b)`],
+		[`${prose} Value $\\frac{a+b}{c`, `${prose} Value $\\frac{a+b}{c}$`],
+		[`${prose} Value \\(x^2 + \\sqr`, `${prose} Value \\(x^2 + \\)`],
+		["- item\n- see [docs](https://ex", "- item\n- see [docs](https://ex)"],
+		[`${prose} See [wiki](https://e.org/F_(m`, `${prose} See [wiki](https://e.org/F_(m))`],
+		[`${prose} Value $$x^2$`, `${prose} Value $$x^2$$`],
+		// Currency, escapes, images and code spans stay literal.
+		...[
 			`${prose} It costs $5 per mo`,
 			`${prose} Escaped \\$x^2`,
 			`${prose} Escaped \\[docs](https://ex`,
@@ -213,34 +115,45 @@ describe("speculatively closed spans", () => {
 			`${prose} Code \`[docs](https://ex`,
 			`${prose} Code \`$x^2`,
 			`${prose} Code \`$x^2\` and`,
-		]) {
-			expect(render(text, true)).toEqual(render(text, false));
-		}
+		].map(text => [text, text]),
+	])("streams %j as the finished %j", (open, closed) => {
+		expect(renderMarkdown(open, 60, { theme, stream: true })).toEqual(renderMarkdown(closed, 60, { theme }));
 	});
 
-	it("closes only the last block's span, and nothing inside an open fence", () => {
-		expect(speculativeStreamingSource("Paid $5 and $\n\nValue $x^")).toBe("Paid $5 and $\n\nValue $x$");
-		expect(speculativeStreamingSource("Value $x^\n\nNext")).toBe("Value $x^\n\nNext");
-		expect(speculativeStreamingSource("Done.\n\n```md\nSee [docs](https://ex")).toBe(
-			"Done.\n\n```md\nSee [docs](https://ex",
-		);
-		expect(speculativeStreamingSource("- item\n\n    ```md\n    See [docs](https://ex")).toBe(
-			"- item\n\n    ```md\n    See [docs](https://ex",
-		);
-		expect(speculativeStreamingSource("    ```\n    code\n\nSee [docs](https://ex")).toBe(
-			"    ```\n    code\n\nSee [docs](https://ex)",
-		);
+	it.each([
+		["Paid $5 and $\n\nValue $x^", "Paid $5 and $\n\nValue $x$"],
+		["Value $x^\n\nNext", "Value $x^\n\nNext"],
+		["Done.\n\n```md\nSee [docs](https://ex", "Done.\n\n```md\nSee [docs](https://ex"],
+		["- item\n\n    ```md\n    See [docs](https://ex", "- item\n\n    ```md\n    See [docs](https://ex"],
+		["    ```\n    code\n\nSee [docs](https://ex", "    ```\n    code\n\nSee [docs](https://ex)"],
+	])("closes only the last block's span, outside open fences: %j", (source, closed) => {
+		expect(speculativeStreamingSource(source)).toBe(closed);
 	});
 });
 
 describe("holdPartialTableRow", () => {
 	const table = "Intro.\n\n| PR | Title |\n| --- | :-: |\n| #1 | one |";
+	const bare = "PR | Title\n--- | ---\n#1 | one";
+	const closedFence = "```ts\nx\n```\n\n";
+	const indented = "    ```\n    code\n\n";
 
-	it("drops only the growing row of a table, keeping the newline before it", () => {
-		expect(holdPartialTableRow(`${table}\n| [#2](https://exa`)).toBe(`${table}\n`);
-		expect(holdPartialTableRow(`${table}\n`)).toBe(`${table}\n`);
-		const bare = "PR | Title\n--- | ---\n#1 | one";
-		expect(holdPartialTableRow(`${bare}\n#2 | tw`)).toBe(`${bare}\n`);
+	it.each([
+		// Drops only the growing row, keeping the newline before it.
+		[`${table}\n| [#2](https://exa`, `${table}\n`],
+		[`${table}\n`, `${table}\n`],
+		[`${bare}\n#2 | tw`, `${bare}\n`],
+		[`${closedFence}${table}\n| #2`, `${closedFence}${table}\n`],
+		[`${indented}${table}\n| #2`, `${indented}${table}\n`],
+		// Keeps pipe lines that are no table yet or sit inside an open fence.
+		...[
+			"| a |\n| b",
+			"| a |\n| --- | -",
+			"\n| a |\n| b",
+			`\`\`\`md\n${table}\n| #2`,
+			`~~~~\n\`\`\`\n~~~\n${table}\n| #2`,
+		].map(text => [text, text]),
+	])("holds %j as %j", (source, held) => {
+		expect(holdPartialTableRow(source)).toBe(held);
 	});
 
 	it("only grows while a quoted table streams, whatever the chunk boundaries", () => {
@@ -253,31 +166,17 @@ describe("holdPartialTableRow", () => {
 		}
 		expect(sent).toBe(source);
 	});
-
-	it("keeps pipe lines that are no table yet or sit inside an open fence", () => {
-		for (const text of [
-			"| a |\n| b",
-			"| a |\n| --- | -",
-			"\n| a |\n| b",
-			`\`\`\`md\n${table}\n| #2`,
-			`~~~~\n\`\`\`\n~~~\n${table}\n| #2`,
-		]) {
-			expect(holdPartialTableRow(text)).toBe(text);
-		}
-		expect(holdPartialTableRow(`\`\`\`ts\nx\n\`\`\`\n\n${table}\n| #2`)).toBe(`\`\`\`ts\nx\n\`\`\`\n\n${table}\n`);
-		expect(holdPartialTableRow(`    \`\`\`\n    code\n\n${table}\n| #2`)).toBe(`    \`\`\`\n    code\n\n${table}\n`);
-	});
 });
 
 describe("streaming tables", () => {
 	it("keeps the rows above while the last row's open cell grows", () => {
 		const table = "| PR | Title |\n| --- | --- |\n| [#1](https://example.com/pull/1) | short title |\n";
-		const settled = plainRows(renderMarkdown(table, 60, { theme, stream: true }));
+		const settled = plainRows(streamed(table, 60));
 		for (const [partial, shown] of [
 			["| [#2](https://example.com/pull/2", "#2 (https://example.com/pull/2)"],
 			["| [#2](https://example.com/pull/2) | a much longer title than the others", "a much"],
 		]) {
-			const rows = plainRows(renderMarkdown(table + partial, 60, { theme, stream: true }));
+			const rows = plainRows(streamed(table + partial, 60));
 			expect(rows.slice(0, settled.length - 1)).toEqual(settled.slice(0, -1));
 			expect(rows.slice(settled.length - 1).some(row => row.includes(shown!))).toBe(true);
 		}
@@ -286,58 +185,37 @@ describe("streaming tables", () => {
 	it("holds the row's height while its open cell grows, then shows the cell whole", () => {
 		const table = "| # | Name | Score |\n| --- | --- | --- |\n| 1 | black | 1.1 |\n| 2 | bright";
 		const label = "green with a long label that wraps";
-		const frame = (tail: string): string[] => plainRows(renderMarkdown(table + tail, 40, { theme, stream: true }));
-		const open = [" gr", " green", ` ${label}`].map(frame);
+		const open = [" gr", " green", ` ${label}`].map(tail => plainRows(streamed(table + tail, 40)));
 		expect(open.map(rows => rows.length)).toEqual([open[0]!.length, open[0]!.length, open[0]!.length]);
 		expect(open[2]!.some(row => row.includes("…"))).toBe(true);
-		const closed = frame(` ${label} | 2.2 |`);
+		const closed = plainRows(streamed(`${table} ${label} | 2.2 |`, 40));
 		expect(closed.length).toBeGreaterThanOrEqual(open[0]!.length);
 		const words = closed.join(" ").replace(/│/g, " ").split(/\s+/);
 		expect(label.split(" ").every(word => words.includes(word))).toBe(true);
 	});
 
-	it("marks the held lines of a one-cell column in place", () => {
-		const rows = plainRows(
-			renderMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |\n| x<br>y<br>z | defgh", 12, { theme, stream: true }),
-		);
+	it("marks the held lines of a one-cell column in place, keeping the border column for wide glyphs", () => {
+		const rows = plainRows(streamed("| a | b |\n| --- | --- |\n| 1 | 2 |\n| x<br>y<br>z | defgh", 12));
 		expect(rows.slice(-4, -1)).toEqual(["│ x │ d │", "│ y │ e │", "│ z │ … │"]);
-	});
-
-	it("keeps the border column when the held cell holds wide glyphs", () => {
-		const rows = renderMarkdown("| a | bb |\n| --- | --- |\n| 1 | 22 |\n| x<br>y | 漢字漢", 12, {
-			theme,
-			stream: true,
-		});
-		expect(new Set(plainRows(rows).map(row => visibleWidth(row))).size).toBe(1);
-		expect(plainRows(rows).slice(-3, -1)).toEqual(["│ x │ 漢 │", "│ y │ …  │"]);
+		const wide = plainRows(streamed("| a | bb |\n| --- | --- |\n| 1 | 22 |\n| x<br>y | 漢字漢", 12));
+		expect(new Set(wide.map(row => visibleWidth(row))).size).toBe(1);
+		expect(wide.slice(-3, -1)).toEqual(["│ x │ 漢 │", "│ y │ …  │"]);
 	});
 
 	it("measures a finished last row without its trailing newline", () => {
 		const text = "| PR | Title |\n| --- | --- |\n| #1 | short |\n| #2 | a considerably longer finished title here |";
-		expect(renderMarkdown(text, 80, { theme, stream: true })).toEqual(renderMarkdown(text, 80, { theme }));
+		expect(streamed(text, 80)).toEqual(renderMarkdown(text, 80, { theme }));
 	});
 });
 
 describe("repairOrphanClosingFence", () => {
-	const report = [
-		"Average Latency: 1,240 ms",
-		"```",
-		"",
-		"### Status",
-		"",
-		"| A | B |",
-		"| :--- | :--- |",
-		"| x | y |",
-	];
+	const report = "Average Latency: 1,240 ms\n```\n\n### Status\n\n| A | B |\n| :--- | :--- |\n| x | y |";
 
-	it("drops a bare closing fence with no opener before a heading and a table", () => {
-		expect(repairOrphanClosingFence(report.join("\n"))).toBe(report.filter(line => line !== "```").join("\n"));
-	});
-
-	it("keeps a fence that an intro opens, and matched fences", () => {
-		const example = ["Example:", ...report.slice(1)].join("\n");
+	it("drops a bare closing fence with no opener before a heading and a table, keeping opened and matched fences", () => {
+		expect(repairOrphanClosingFence(report)).toBe(report.replace("```\n", ""));
+		const example = report.replace("Average Latency: 1,240 ms", "Example:");
 		expect(repairOrphanClosingFence(example)).toBe(example);
-		const matched = ["text", "```", "code", "```", "### H", "| A | B |", "| --- | --- |"].join("\n");
+		const matched = "text\n```\ncode\n```\n### H\n| A | B |\n| --- | --- |";
 		expect(repairOrphanClosingFence(matched)).toBe(matched);
 	});
 });

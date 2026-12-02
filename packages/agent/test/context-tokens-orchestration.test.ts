@@ -2,17 +2,15 @@ import { describe, expect, it } from "bun:test";
 import { calculateContextTokens, calculatePromptTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Usage } from "@oh-my-pi/pi-ai";
 
-function usage(overrides: Partial<Usage>): Usage {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		...overrides,
-	};
-}
+const usage = (overrides: Partial<Usage>): Usage => ({
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	...overrides,
+});
 
 describe("calculateContextTokens", () => {
 	it("excludes provider orchestration tokens from context sizing", () => {
@@ -22,7 +20,6 @@ describe("calculateContextTokens", () => {
 			input: 5_517,
 			output: 29,
 			cacheRead: 181_248,
-			cacheWrite: 0,
 			totalTokens: 186_794 + 5_629,
 			orchestration: { input: 5_629 },
 		});
@@ -31,7 +28,6 @@ describe("calculateContextTokens", () => {
 	});
 
 	it("keeps native totalTokens when no orchestration sidecar is present", () => {
-		const u = usage({ input: 10, output: 5, cacheRead: 100, cacheWrite: 0, totalTokens: 115 });
-		expect(calculateContextTokens(u)).toBe(115);
+		expect(calculateContextTokens(usage({ input: 10, output: 5, cacheRead: 100, totalTokens: 115 }))).toBe(115);
 	});
 });

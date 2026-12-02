@@ -1,8 +1,9 @@
 import { Args, type CommandMetadata, Flags } from "@oh-my-pi/pi-utils/cli";
 import { APP_NAME } from "@oh-my-pi/pi-utils/dirs";
-import { formatKey, keyHintPlatform } from "../ui/keys/format";
-import { CLI_THINKING_LEVELS } from "../thinking/levels";
+import { formatKey, keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
+import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
+import { PREPAINT_MODES } from "../cli/prepaint";
 
 export const launchHelp = {
 	description: "AI coding assistant",
@@ -21,6 +22,9 @@ export const launchHelp = {
 		smol: Flags.string({ description: "Smol/fast model for lightweight tasks (or PI_SMOL_MODEL env)" }),
 		slow: Flags.string({ description: "Slow/reasoning model for thorough analysis (or PI_SLOW_MODEL env)" }),
 		plan: Flags.string({ description: "Plan model for architectural planning (or PI_PLAN_MODEL env)" }),
+		preset: Flags.string({
+			description: "Start on a saved model preset (its role models and default thinking level)",
+		}),
 		goal: Flags.string({
 			description:
 				"Start fresh in goal mode (interactive only; bypasses autoResume; no positional prompt, startup plan mode, or explicit resume)",
@@ -42,7 +46,7 @@ export const launchHelp = {
 		"api-key": Flags.string({ description: "API key (defaults to env vars)" }),
 		"system-prompt": Flags.string({ description: "System prompt (default: coding assistant prompt)" }),
 		"system-prompt-template": Flags.string({
-			description: "Handlebars system prompt template (mutually exclusive with --system-prompt)",
+			description: "System prompt template (mutually exclusive with --system-prompt)",
 		}),
 		"append-system-prompt": Flags.string({ description: "Append text or file contents to the system prompt" }),
 		"allow-home": Flags.boolean({ description: "Allow starting in ~ without auto-switching to a temp dir" }),
@@ -106,7 +110,7 @@ export const launchHelp = {
 		}),
 		"wait-async": Flags.boolean({
 			description:
-				"Print mode: before exiting, wait for this run's background jobs and wake the session with each result (async.printWake); no time limit unless --max-time is set",
+				"Print mode: before exiting, wait for this run's background jobs and wake the session with each result, even when async.printWake is off; no time limit unless --max-time is set",
 		}),
 		"external-thinking": Flags.boolean({
 			description:
@@ -139,6 +143,11 @@ export const launchHelp = {
 			description:
 				"Animation preset: full (default), reduced (250 ms spinners, no shimmer or blink), or none (static). Overrides tui.motion and PI_MOTION for this run",
 		}),
+		prepaint: Flags.string({
+			description:
+				"Draw the composer before startup finishes: on (default; skipped when other flags or a --config overlay would change that frame), off, or force",
+			options: [...PREPAINT_MODES],
+		}),
 		"no-ui": Flags.boolean({
 			description: "With --mode rpc or rpc-ui: run extensions headless (rpc-ui tool UI remains enabled)",
 		}),
@@ -170,6 +179,7 @@ export const launchHelp = {
 		`# Pick a session back up after a crash, subagents included\n  ${APP_NAME} --restore ~/.omp/agent/sessions/--path--/session.jsonl`,
 		`# Create a shell shortcut for a work profile\n  ${APP_NAME} --profile work --alias omp-work`,
 		`# Use different model (fuzzy matching)\n  ${APP_NAME} --model opus "Help me refactor this code"`,
+		`# Start on a saved model preset\n  ${APP_NAME} --preset deep "Help me refactor this code"`,
 		`# Limit model cycling to specific models\n  ${APP_NAME} --models claude-sonnet,claude-haiku,gpt-4o`,
 		`# Export a session file to HTML\n  ${APP_NAME} --export ~/.omp/agent/sessions/--path--/session.jsonl`,
 	],

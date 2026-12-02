@@ -1,7 +1,7 @@
 // Adapted from markit-ai (MIT). See ../NOTICE.
 import * as path from "node:path";
-import { XMLParser } from "@oh-my-pi/pi-utils/xml";
-import type { ConversionResult, Converter, StreamInfo } from "../types";
+import { type ConversionResult, type Converter, type StreamInfo, streamMatches } from "../types";
+import { createConverterXmlParser } from "./xml";
 import { ZipPackage } from "@oh-my-pi/pi-utils/ar";
 
 const EXTENSIONS = [".pptx"];
@@ -96,23 +96,28 @@ interface RelationshipsDoc {
 	Relationships?: { Relationship?: Relationship | Relationship[] };
 }
 
+/** Text of each run in a paragraph, in order. */
+function runTexts(paragraph: Paragraph): string[] {
+	const runs = paragraph["a:r"];
+	const rList = Array.isArray(runs) ? runs : runs ? [runs] : [];
+	const parts: string[] = [];
+	for (const r of rList) {
+		const t = r["a:t"];
+		if (t != null) parts.push(typeof t === "object" ? t["#text"] || "" : String(t));
+	}
+	return parts;
+}
+
 export class PptxConverter implements Converter {
 	name = "pptx";
 
 	accepts(streamInfo: StreamInfo): boolean {
-		if (streamInfo.extension && EXTENSIONS.includes(streamInfo.extension)) return true;
-		if (streamInfo.mimetype && MIMETYPES.some(m => streamInfo.mimetype?.startsWith(m))) return true;
-		return false;
+		return streamMatches(streamInfo, EXTENSIONS, MIMETYPES);
 	}
 
 	async convert(input: Buffer, streamInfo: StreamInfo): Promise<ConversionResult> {
 		const zip = await ZipPackage.open(input);
-		const parser = new XMLParser({
-			ignoreAttributes: false,
-			attributeNamePrefix: "@_",
-			textNodeName: "#text",
-			processEntities: { maxTotalExpansions: 1_000_000 },
-		});
+		const parser = createConverterXmlParser();
 		// Get slide order from presentation.xml
 		const presXml = await zip.readText("ppt/presentation.xml");
 		if (!presXml) throw new Error("Invalid PPTX: missing presentation.xml");
@@ -263,13 +268,7 @@ export class PptxConverter implements Converter {
 		const pList = Array.isArray(paragraphs) ? paragraphs : paragraphs ? [paragraphs] : [];
 		const lines: string[] = [];
 		for (const p of pList) {
-			const runs = p["a:r"];
-			const rList = Array.isArray(runs) ? runs : runs ? [runs] : [];
-			const parts: string[] = [];
-			for (const r of rList) {
-				const t = r["a:t"];
-				if (t != null) parts.push(typeof t === "object" ? t["#text"] || "" : String(t));
-			}
+			const parts = runTexts(p);
 			if (parts.length > 0) lines.push(parts.join(""));
 		}
 		return lines.join("\n").trim();
@@ -295,14 +294,7 @@ export class PptxConverter implements Converter {
 				const paragraphs = txBody["a:p"];
 				const pList = Array.isArray(paragraphs) ? paragraphs : paragraphs ? [paragraphs] : [];
 				const parts: string[] = [];
-				for (const p of pList) {
-					const runs = p["a:r"];
-					const rList = Array.isArray(runs) ? runs : runs ? [runs] : [];
-					for (const r of rList) {
-						const t = r["a:t"];
-						if (t != null) parts.push(typeof t === "object" ? t["#text"] || "" : String(t));
-					}
-				}
+				for (const p of pList) for (const text of runTexts(p)) parts.push(text);
 				cellTexts.push(parts.join(" "));
 			}
 			mdRows.push(cellTexts);

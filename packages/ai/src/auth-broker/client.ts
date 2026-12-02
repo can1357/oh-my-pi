@@ -9,6 +9,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, readSseEvents } from "@oh-my-pi/pi-utils";
 import type { AuthCredential, DisabledCredentialSummary, OAuthRefreshReason } from "../auth-storage";
+import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "../error";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -17,6 +18,7 @@ import type {
 	CredentialBlockRequest,
 	CredentialBlockResponse,
 	CredentialBlocksDeleteResponse,
+	CredentialDisableIfMatchesRequest,
 	CredentialDisableRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
@@ -80,17 +82,6 @@ export interface AuthBrokerClientOptions {
 	fetchImpl?: typeof fetch;
 }
 
-export class AuthBrokerError extends Error {
-	readonly status: number | undefined;
-	readonly body: string | undefined;
-	constructor(message: string, opts: { status?: number; body?: string; cause?: unknown } = {}) {
-		super(message, { cause: opts.cause });
-		this.name = "AuthBrokerError";
-		this.status = opts.status;
-		this.body = opts.body;
-	}
-}
-
 /**
  * Whether a 404 body is the broker's own unknown-route answer
  * (`{"error":"No route: …"}`), which every broker version returns for an
@@ -105,18 +96,6 @@ export function isBrokerNoRouteBody(body: string | undefined): boolean {
 		return isRecord(parsed) && typeof parsed.error === "string" && parsed.error.startsWith("No route: ");
 	} catch {
 		return false;
-	}
-}
-
-/**
- * Thrown when a broker responds 404 to `GET /v1/snapshot/stream` — old
- * brokers that predate the SSE endpoint. Callers (`RemoteAuthCredentialStore`)
- * detect this sentinel to fall back to long-polling permanently.
- */
-export class AuthBrokerStreamUnsupportedError extends AuthBrokerError {
-	constructor(message = "Auth broker does not support /v1/snapshot/stream") {
-		super(message, { status: 404 });
-		this.name = "AuthBrokerStreamUnsupportedError";
 	}
 }
 
@@ -152,6 +131,14 @@ export class AuthBrokerClient {
 	readonly #timeoutMs: number;
 	readonly #maxRetries: number;
 	readonly #fetch: typeof fetch;
+	/**
+	 * Set when the broker URL answers an HTTP error. A reverse proxy or CDN that a stale DNS answer
+	 * routed a pooled keep-alive connection to keeps answering it after DNS and the broker recover,
+	 * and draining the error body returns that socket to the pool (#19236). The next request goes out
+	 * with `Connection: close`, so the pooled connection it rides is dropped after it; the request
+	 * after that connects anew (fresh DNS) and that connection is pooled until the next error.
+	 */
+	#dropConnection = false;
 
 	constructor(opts: AuthBrokerClientOptions) {
 		this.#baseUrl = opts.url.replace(/\/+$/, "");
@@ -227,7 +214,12 @@ export class AuthBrokerClient {
 		}
 		// No timeout: this connection is intentionally long-lived. Caller's signal
 		// is the only cancel path.
-		const response = await this.#fetch(url, { method: "GET", headers, signal: opts.signal });
+		const response = await this.#fetch(url, {
+			method: "GET",
+			headers: this.#withConnection(headers),
+			signal: opts.signal,
+		});
+		if (!response.ok) this.#dropConnection = true;
 		if (response.status === 404) {
 			// Drain the body so the socket can be reused; tiny payload.
 			const text = await response.text().catch(() => "");
@@ -379,6 +371,36 @@ export class AuthBrokerClient {
 	}
 
 	/**
+	 * Compare-and-set disable: the broker disables the row only while it still
+	 * matches `expectedData` (the serialized credential this client mirrors).
+	 * `"mismatch"` when the broker refused (409) because the row changed. Against
+	 * brokers predating the route (404 no-route), falls back to the unconditional
+	 * {@link disableCredential} and reports `"disabled"`.
+	 */
+	async disableCredentialIfMatches(
+		id: number,
+		expectedData: string,
+		cause: string,
+		signal?: AbortSignal,
+	): Promise<"disabled" | "mismatch"> {
+		const body: CredentialDisableIfMatchesRequest = { cause, expectedData };
+		try {
+			await this.#request<CredentialDisableResponse>("POST", `/v1/credential/${id}/disable-if-matches`, {
+				body,
+				schema: "credentialDisableResponseSchema",
+				signal,
+			});
+			return "disabled";
+		} catch (error) {
+			if (!(error instanceof AuthBrokerError)) throw error;
+			if (error.status === 409) return "mismatch";
+			if (error.status !== 404 || !isBrokerNoRouteBody(error.body)) throw error;
+		}
+		await this.disableCredential(id, cause, signal);
+		return "disabled";
+	}
+
+	/**
 	 * Disabled-credential tombstones (identity + cause, no token material).
 	 * Returns an empty list against brokers predating `GET
 	 * /v1/credentials/disabled` (404).
@@ -468,6 +490,13 @@ export class AuthBrokerClient {
 		return validated as t;
 	}
 
+	/** `headers`, with `Connection: close` once after an error answer; see {@link #dropConnection}. */
+	#withConnection(headers: Record<string, string>): Record<string, string> {
+		if (!this.#dropConnection) return headers;
+		this.#dropConnection = false;
+		return { ...headers, Connection: "close" };
+	}
+
 	#parseJson(text: string, status: number): unknown {
 		try {
 			return text.length === 0 ? null : JSON.parse(text);
@@ -514,11 +543,12 @@ export class AuthBrokerClient {
 			try {
 				const response = await this.#fetch(url, {
 					method,
-					headers,
+					headers: this.#withConnection(headers),
 					body: payload,
 					signal,
 				});
 				if (!response.ok && response.status !== 304) {
+					this.#dropConnection = true;
 					let text = "";
 					try {
 						text = await response.text();

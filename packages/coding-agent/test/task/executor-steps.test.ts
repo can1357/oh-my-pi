@@ -7,40 +7,23 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
-import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readStepProgress } from "@oh-my-pi/pi-coding-agent/task/steps";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { createSessionDefaults } from "../helpers/session-defaults";
+import {
+	assistantStop,
+	childSessionDefaults,
+	executorOptions,
+	mockCreateAgentSession,
+	sessionEvents,
+	toolEnd,
+} from "../helpers/Ucodingagen10";
 
 const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 const PROMPTS = ["STEP-ONE", "STEP-TWO", "STEP-THREE"];
-
-function assistantStop(text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "openai-responses",
-		provider: "openai",
-		model: "mock",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
 
 interface Child {
 	yield(details: { status: "success"; data: unknown } | { status: "aborted"; error: string }): void;
@@ -49,24 +32,15 @@ interface Child {
 
 /** A mock child that answers each prompt through `answer`, recording prompts and step entries. */
 function stepSession(answer: (prompt: string, child: Child) => void, tools: string[]) {
-	const listeners: Array<(event: AgentSessionEvent) => void> = [];
+	const { emit, subscribe } = sessionEvents();
 	const messages: AssistantMessage[] = [];
 	const prompts: string[] = [];
 	const entries: FileEntry[] = [];
 	let calls = 0;
-	const emit = (event: AgentSessionEvent) => {
-		// oxlint-disable-next-line unicorn/no-useless-spread -- listeners may change during dispatch
-		for (const listener of [...listeners]) listener(event);
-	};
 	const child: Child = {
 		yield: details => {
 			calls += 1;
-			emit({
-				type: "tool_execution_end",
-				toolCallId: `yield-${calls}`,
-				toolName: "yield",
-				result: { content: [{ type: "text", text: "Result submitted." }], details },
-			} as AgentSessionEvent);
+			emit(toolEnd("yield", `yield-${calls}`, "Result submitted.", details));
 		},
 		say: text => {
 			const message = assistantStop(text);
@@ -75,23 +49,15 @@ function stepSession(answer: (prompt: string, child: Child) => void, tools: stri
 		},
 	};
 	const session = {
-		...createSessionDefaults(),
+		...childSessionDefaults(tools),
 		state: { messages },
-		agent: { state: { systemPrompt: ["test"] } },
-		model: undefined,
-		extensionRunner: undefined,
 		sessionManager: {
 			appendSessionInit: () => {},
 			appendCustomEntry: (customType: string, data: unknown) => {
 				entries.push({ type: "custom", customType, data } as FileEntry);
 			},
 		},
-		getActiveToolNames: () => tools,
-		getEnabledToolNames: () => tools,
-		subscribe: (listener: (event: AgentSessionEvent) => void) => {
-			listeners.push(listener);
-			return () => listeners.splice(listeners.indexOf(listener), 1);
-		},
+		subscribe,
 		prompt: async (text: string) => {
 			prompts.push(text);
 			answer(text, child);
@@ -100,12 +66,7 @@ function stepSession(answer: (prompt: string, child: Child) => void, tools: stri
 		getLastAssistantMessage: () => messages.at(-1),
 		getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 	};
-	vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-		session: session as unknown as AgentSession,
-		extensionsResult: {} as unknown as LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	} as CreateAgentSessionResult);
+	mockCreateAgentSession(session as unknown as AgentSession);
 	return { prompts, entries };
 }
 
@@ -113,6 +74,10 @@ function stepSession(answer: (prompt: string, child: Child) => void, tools: stri
 function spawnerInbox() {
 	const send = vi.spyOn(IrcBus.global(), "send").mockResolvedValue({ to: "Main", outcome: "injected" });
 	return () => send.mock.calls.map(([message]) => message);
+}
+
+function runSteps(id: string, options: Partial<ExecutorOptions>) {
+	return runSubprocess(executorOptions(id, { agent, task: PROMPTS[0], steps: PROMPTS, ...options }));
 }
 
 describe("runSubprocess stepped spawns", () => {
@@ -129,13 +94,7 @@ describe("runSubprocess stepped spawns", () => {
 		);
 		const received = spawnerInbox();
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent,
-			task: PROMPTS[0],
-			steps: PROMPTS,
-			index: 0,
-			id: "steps-structured",
+		const result = await runSteps("steps-structured", {
 			outputSchema: {},
 			parentAgentId: "Main",
 		});
@@ -163,13 +122,7 @@ describe("runSubprocess stepped spawns", () => {
 			["read", "yield"],
 		);
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent,
-			task: PROMPTS[0],
-			steps: PROMPTS,
-			index: 0,
-			id: "steps-failed-yield",
+		const result = await runSteps("steps-failed-yield", {
 			outputSchema: {},
 		});
 
@@ -182,13 +135,7 @@ describe("runSubprocess stepped spawns", () => {
 		const harness = stepSession((prompt, child) => child.say(`report ${prompt}`), ["read"]);
 		const received = spawnerInbox();
 
-		const result = await runSubprocess({
-			cwd: "/tmp",
-			agent,
-			task: PROMPTS[0],
-			steps: PROMPTS,
-			index: 0,
-			id: "steps-unstructured",
+		const result = await runSteps("steps-unstructured", {
 			parentAgentId: "Main",
 		});
 

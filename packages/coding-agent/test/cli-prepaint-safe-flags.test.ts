@@ -1,19 +1,46 @@
-/**
- * #20158: `-e`/`--extension <path>` disabled the speculative first frame, so the terminal capability
- * queries became the first output and a slow kitty keyboard reply landed after the alternate screen.
- */
-import { describe, expect, test } from "bun:test";
-import { isPrepaintSafeArgv } from "../src/cli";
+import { expect, test } from "bun:test";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { scanPrepaintArgv } from "../src/cli/prepaint";
+import { overlaysKeepPrepaint } from "../src/modes/startup-composer";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
-describe("isPrepaintSafeArgv", () => {
-	test("an extension path, in either spelling, keeps the first frame", () => {
-		expect(isPrepaintSafeArgv(["-e", "empty.ts", "--no-session"])).toBe(true);
-		expect(isPrepaintSafeArgv(["--extension", "./ext/index.ts"])).toBe(true);
-		expect(isPrepaintSafeArgv(["--extension=empty.ts"])).toBe(true);
-	});
+test.each([
+	[["-e", "empty.ts", "--no-session"], true],
+	[["--extension", "./ext/index.ts"], true],
+	[["--extension=empty.ts"], true],
+	[["-e", "empty.ts", "-p", "hello"], false],
+	[["--model", "gpt-5"], false],
+])("prepaint evaluates flags independently of extension paths (#20158): %j", (argv, safe) => {
+	expect(scanPrepaintArgv(argv).safe).toBe(safe);
+});
 
-	test("an extension path does not hide an unsafe flag after it", () => {
-		expect(isPrepaintSafeArgv(["-e", "empty.ts", "-p", "hello"])).toBe(false);
-		expect(isPrepaintSafeArgv(["--model", "gpt-5"])).toBe(false);
+test("collects overlays and applies the last valid prepaint override", () => {
+	expect(scanPrepaintArgv(["--config", "a.yml", "--config=b.yml", "--no-lsp"])).toEqual({
+		mode: "on",
+		safe: true,
+		overlays: ["a.yml", "b.yml"],
 	});
+	expect(scanPrepaintArgv(["--prepaint", "force", "-p", "hi"])).toMatchObject({ mode: "force", safe: false });
+	for (const args of [["--prepaint=force", "--prepaint=off"], ["--prepaint=sometimes"], ["--prepaint"]]) {
+		expect(scanPrepaintArgv(args).mode).toBe("off");
+	}
+});
+
+test.each([
+	["settings unrelated to the first frame", "tui:\n  maxFps: 60\nlsp:\n  diagnosticsOnWrite: false\n", false, true],
+	["nested prepaint settings", "tui:\n  screen: fullscreen\n", false, false],
+	["legacy scalar", "theme: my-custom-theme\n", false, false],
+	["settings via PI_CONFIG_FILES", "startup:\n  quiet: true\n", true, false],
+	["missing overlay", undefined, false, false],
+])("honors overlay policy before painting: %s", async (_case, yaml, fromEnv, safe) => {
+	using dir = TempDir.createSync("@omp-prepaint-");
+	const overlay = dir.join("overlay.yml");
+	if (yaml !== undefined) await Bun.write(overlay, yaml);
+	const previous = process.env.PI_CONFIG_FILES;
+	restoreEnvValue("PI_CONFIG_FILES", fromEnv ? overlay : undefined);
+	try {
+		expect(await overlaysKeepPrepaint(fromEnv ? [] : [overlay])).toBe(safe);
+	} finally {
+		restoreEnvValue("PI_CONFIG_FILES", previous);
+	}
 });

@@ -57,199 +57,107 @@ describe("write tool read projection guard", () => {
 		await fs.rm(tmpDir, { recursive: true, force: true });
 	});
 
-	it.each([
-		{
-			name: "Showing lines notice",
-			sourceLines: 60,
-			visibleLines: 20,
-			notice: "[Showing lines 1-20 of 60. Use :21- to continue]",
-		},
-		{
-			name: "byte-budget Showing lines notice",
-			sourceLines: 60,
-			visibleLines: 20,
-			notice: "[Showing lines 1-20 of 60 (50.0KB limit). Use :21- to continue]",
-		},
-		{
-			name: "entity-labelled remaining-lines notice",
-			sourceLines: 60,
-			visibleLines: 20,
-			notice: "[40 more lines in notebook. Use :21- to continue]",
-		},
-		{
-			name: "unscanned remaining-lines notice",
-			sourceLines: 60,
-			visibleLines: 20,
-			notice: "[More lines in file (120.0KB total; not scanned to EOF). Use :21- to continue]",
-		},
-		{
-			name: "ASCII summary elision notice",
-			sourceLines: 40,
-			visibleLines: 10,
-			notice: "[...30ln elided; re-read needed ranges, e.g. sample.txt:11-20,31-40]",
-		},
-		{
-			name: "stale-total notice",
-			sourceLines: 65,
-			visibleLines: 20,
-			notice: "[Showing lines 1-20 of 60. Use :21- to continue]",
-		},
-	])("rejects a shorter $name projection without changing the file", async ({ sourceLines, visibleLines, notice }) => {
-		const filePath = path.join(tmpDir, "sample.txt");
-		const originalLines = Array.from({ length: sourceLines }, (_, index) => `line ${index + 1}`);
-		const original = `${originalLines.join("\n")}\n`;
-		await Bun.write(filePath, original);
-		const partial = `${originalLines.slice(0, visibleLines).join("\n")}\n${notice}\n`;
+	function lines(label = "line", count = 60): string {
+		return `${Array.from({ length: count }, (_, i) => `${label} ${i + 1}`).join("\n")}\n`;
+	}
 
-		await expect(
-			new WriteTool(createSession(tmpDir)).execute("call-1", { path: filePath, content: partial }),
-		).rejects.toThrow("incomplete read projection");
-		expect(await Bun.file(filePath).text()).toBe(original);
-	});
+	async function read(session: ToolSession, path: string): Promise<string> {
+		return resultText(await wrapToolWithMetaNotice(new ReadTool(session)).execute("read", { path }));
+	}
 
-	it("rejects the actual bounded ReadTool output without changing the file", async () => {
-		const filePath = path.join(tmpDir, "round-trip.txt");
-		const original = `${Array.from({ length: 60 }, (_, index) => `line ${index + 1}`).join("\n")}\n`;
-		await Bun.write(filePath, original);
-		const session = createSession(tmpDir);
-		cfgReadDefaultLimit.set(session.settings, 20);
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-1", { path: filePath }),
-		);
-		expect(projection).toContain("[Showing lines 1-20 of 60. Use :21- to continue]");
-
-		await expect(new WriteTool(session).execute("write-1", { path: filePath, content: projection })).rejects.toThrow(
+	async function rejectsProjection(session: ToolSession, path: string, content: string): Promise<void> {
+		await expect(new WriteTool(session).execute("write", { path, content })).rejects.toThrow(
 			"incomplete read projection",
 		);
-		expect(await Bun.file(filePath).text()).toBe(original);
+	}
+
+	it.each([
+		["Showing lines", "[Showing lines 1-20 of 60. Use :21- to continue]"],
+		["byte-budget", "[Showing lines 1-20 of 60 (50.0KB limit). Use :21- to continue]"],
+		["entity-labelled", "[40 more lines in notebook. Use :21- to continue]"],
+		["unscanned", "[More lines in file (120.0KB total; not scanned to EOF). Use :21- to continue]"],
+		["ASCII summary elision", "[...30ln elided; re-read needed ranges, e.g. sample.txt:11-20,31-40]"],
+		["stale total", "[Showing lines 1-20 of 65. Use :21- to continue]"],
+	])("rejects a %s notice without changing the file", async (_label, notice) => {
+		const file = path.join(tmpDir, "sample.txt");
+		const original = lines();
+		await Bun.write(file, original);
+		await rejectsProjection(createSession(tmpDir), file, `${lines("line", 20)}${notice}\n`);
+		expect(await Bun.file(file).text()).toBe(original);
 	});
 
-	it("rejects bounded hashline output whose display prefixes make it longer than the source", async () => {
-		const filePath = path.join(tmpDir, "hashline.txt");
-		const original = "\n".repeat(60);
-		await Bun.write(filePath, original);
-		const session = createSession(tmpDir, undefined, "hashline");
-		cfgReadDefaultLimit.set(session.settings, 20);
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-hashline", { path: filePath }),
-		);
-		expect(projection).toContain("[Showing lines 1-20 of 60. Use :21- to continue]");
-		expect(projection.length).toBeGreaterThan(original.length);
+	const columns = "Some lines truncated to 768 chars";
+	const continuation = "[Showing lines 1-20 of 60. Use :21- to continue]";
+	it.each([
+		{ name: "bounded lines", content: lines(), notice: continuation, limit: 20 },
+		{
+			name: "bounded hashline",
+			content: "\n".repeat(60),
+			notice: continuation,
+			limit: 20,
+			hashline: true,
+			grows: true,
+		},
+		{
+			name: "byte-truncated line",
+			content: `${"x".repeat(50 * 1024 + 10)}\n`,
+			notice: "(partial,",
+			range: ":1-1",
+			uncapped: true,
+			grows: true,
+		},
+		{ name: "column cap", content: `short\n${"x".repeat(60 * 1024)}\n`, notice: columns },
+		{ name: "same-length cut", content: "x".repeat(769), notice: columns, range: ":1-1" },
+		{
+			name: "numbered column cut",
+			content: `${"x".repeat(769)}\nb\nc\nd\ne\n`,
+			notice: /\[Showing lines .*\. Some lines truncated to 768 chars/,
+			range: ":1-1",
+			numbered: true,
+		},
+	])(
+		"rejects actual $name output without changing the file",
+		async ({ content, notice, range, limit, hashline, uncapped, numbered, grows }) => {
+			const file = path.join(tmpDir, "example.txt");
+			await Bun.write(file, content);
+			const session = createSession(tmpDir, undefined, hashline ? "hashline" : "replace");
+			if (limit) cfgReadDefaultLimit.set(session.settings, limit);
+			if (uncapped) cfgToolsOutputMaxColumns.set(session.settings, 0);
+			if (numbered) cfgReadLineNumbers.set(session.settings, true);
+			const projection = await read(session, `${file}${range ?? ""}`);
+			if (typeof notice === "string") expect(projection).toContain(notice);
+			else expect(projection).toMatch(notice);
+			if (grows) expect(projection.length).toBeGreaterThan(content.length);
+			await rejectsProjection(session, file, projection);
+			expect(await Bun.file(file).text()).toBe(content);
+		},
+	);
 
-		await expect(
-			new WriteTool(session).execute("write-hashline", { path: filePath, content: projection }),
-		).rejects.toThrow("incomplete read projection");
-		expect(await Bun.file(filePath).text()).toBe(original);
-	});
-
-	it("rejects a byte-truncated single-line projection that renders longer than its source", async () => {
-		const filePath = path.join(tmpDir, "oneline.txt");
-		// One line just past the 50KB read byte budget: the shown ~50KB prefix
-		// plus its partial-line footer is longer than the source line, yet covers
-		// strictly less of it. The marker, not rendered length, proves it partial.
-		const original = `${"x".repeat(50 * 1024 + 10)}\n`;
-		await Bun.write(filePath, original);
-		const session = createSession(tmpDir);
-		// Uncapped: with the column cap on, the line is shown cut instead (next test).
-		cfgToolsOutputMaxColumns.set(session.settings, 0);
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-line", { path: `${filePath}:1-1` }),
-		);
-		expect(projection).toContain("(partial,");
-		expect(projection.length).toBeGreaterThan(original.length);
-
-		await expect(
-			new WriteTool(session).execute("write-line", { path: filePath, content: projection }),
-		).rejects.toThrow("incomplete read projection");
-		expect(await Bun.file(filePath).text()).toBe(original);
-	});
-
-	it("rejects a projection whose long line was shown cut to the column cap", async () => {
-		const filePath = path.join(tmpDir, "wide.txt");
-		const original = `short\n${"x".repeat(60 * 1024)}\n`;
-		await Bun.write(filePath, original);
-		const session = createSession(tmpDir);
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-wide", { path: filePath }),
-		);
-		expect(projection).toContain("Some lines truncated to 768 chars");
-
-		await expect(
-			new WriteTool(session).execute("write-wide", { path: filePath, content: projection }),
-		).rejects.toThrow("incomplete read projection");
-		expect(await Bun.file(filePath).text()).toBe(original);
-	});
-
-	it("rejects a column-cut projection as long as its source", async () => {
-		const filePath = path.join(tmpDir, "edge.txt");
-		// One unterminated line a column past the 768 cap: its cut shows 768 chars plus `…`, so the
-		// shown payload is exactly as long as the source, yet the last character is gone.
-		const original = "x".repeat(769);
-		await Bun.write(filePath, original);
-		const session = createSession(tmpDir);
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-edge", { path: `${filePath}:1-1` }),
-		);
-		expect(projection).toContain("Some lines truncated to 768 chars");
-
-		await expect(
-			new WriteTool(session).execute("write-edge", { path: filePath, content: projection }),
-		).rejects.toThrow("incomplete read projection");
-		expect(await Bun.file(filePath).text()).toBe(original);
-	});
-
-	it("rejects a numbered column-cut projection whose notice also says where to continue", async () => {
-		const filePath = path.join(tmpDir, "numbered.txt");
-		// `:1-1` pages on through the short lines after the cut one and stops one line short; the
-		// line-number prefixes make the shown payload longer than the source it misses.
-		const original = `${"x".repeat(769)}\nb\nc\nd\ne\n`;
-		await Bun.write(filePath, original);
-		const session = createSession(tmpDir);
-		cfgReadLineNumbers.set(session.settings, true);
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-numbered", { path: `${filePath}:1-1` }),
-		);
-		expect(projection).toMatch(/\[Showing lines .*\. Some lines truncated to 768 chars/);
-
-		await expect(
-			new WriteTool(session).execute("write-numbered", { path: filePath, content: projection }),
-		).rejects.toThrow("incomplete read projection");
-		expect(await Bun.file(filePath).text()).toBe(original);
-	});
-
-	it("writes a file whose last line only starts like the column-cap notice", async () => {
-		const filePath = path.join(tmpDir, "notes.txt");
-		await Bun.write(filePath, "header\nbody line\n");
-		const content = "header\n[Some lines truncated to explain the format\n";
-		await new WriteTool(createSession(tmpDir)).execute("write-notes", { path: filePath, content });
-		expect(await Bun.file(filePath).text()).toBe(content);
-	});
-
-	it("rewrites a file whose last line only reads like a bracketed column-cap notice", async () => {
-		const filePath = path.join(tmpDir, "format.txt");
-		const content = "header\n[Some lines truncated to explain the format]\n";
-		await Bun.write(filePath, content);
-		await new WriteTool(createSession(tmpDir)).execute("write-format", { path: filePath, content });
-		expect(await Bun.file(filePath).text()).toBe(content);
+	it.each([
+		["header\nold body\n", "header\n[Some lines truncated to explain the format\n"],
+		["header\nlonger old body line\n", "header\n[Some lines truncated to explain the format]\n"],
+		["old\n", `Example omp output:\n${continuation}\n`],
+	])("writes literal notice-like text (%#)", async (original, content) => {
+		const file = path.join(tmpDir, "notes.txt");
+		await Bun.write(file, original);
+		await new WriteTool(createSession(tmpDir)).execute("write", { path: file, content });
+		expect(await Bun.file(file).text()).toBe(content);
 	});
 
 	it("rejects actual bounded archive-member output without changing the archive", async () => {
 		const archivePath = path.join(tmpDir, "bundle.zip");
 		const member = "member.txt";
-		const original = `${Array.from({ length: 60 }, (_, index) => `line ${index + 1}`).join("\n")}\n`;
+		const original = lines();
 		await writeArchive(archivePath, "zip", [[member, original]]);
 		const before = await Bun.file(archivePath).bytes();
 		const session = createSession(tmpDir);
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-archive", {
-				path: `${archivePath}:${member}:1-20`,
-			}),
-		);
+		const projection = await read(session, `${archivePath}:${member}:1-20`);
 		expect(projection).toContain("[37 more lines in archive entry. Use :24- to continue]");
 
+		await rejectsProjection(session, `${archivePath}:${member}`, projection);
 		await expect(
-			new WriteTool(session).execute("write-archive", { path: `${archivePath}:${member}`, content: projection }),
-		).rejects.toThrow("incomplete read projection");
+			new WriteTool(session).execute("write-new-member", { path: `${archivePath}:copy.txt`, content: projection }),
+		).rejects.toThrow("Refusing to create");
 		expect(await Bun.file(archivePath).bytes()).toEqual(before);
 		const entries = await readArchiveEntries({ bytes: before, format: "zip" });
 		expect(new TextDecoder().decode(entries.get(member))).toBe(original);
@@ -257,7 +165,7 @@ describe("write tool read projection guard", () => {
 
 	it("rejects actual bounded mutable-resource output before internal URL dispatch", async () => {
 		const url = "fixture://document";
-		let resourceContent = `${Array.from({ length: 60 }, (_, index) => `resource ${index + 1}`).join("\n")}\n`;
+		let resourceContent = lines("resource");
 		let writeCalled = false;
 		const handler: ProtocolHandler = {
 			scheme: "fixture",
@@ -279,37 +187,34 @@ describe("write tool read projection guard", () => {
 		};
 		InternalUrlRouter.instance().register(handler);
 		const session = createSession(tmpDir);
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-url", { path: `${url}:1-20` }),
-		);
+		const projection = await read(session, `${url}:1-20`);
 		expect(projection).toContain("[37 more lines in resource. Use :24- to continue]");
 
-		await expect(new WriteTool(session).execute("write-url", { path: url, content: projection })).rejects.toThrow(
-			"incomplete read projection",
-		);
+		await rejectsProjection(session, url, projection);
 		expect(writeCalled).toBe(false);
 		expect(resourceContent).toContain("resource 60");
 	});
 
 	it.skipIf(process.platform === "win32")(
-		"writes a bounded projection to a new ssh:// file and still guards existing ones",
+		"refuses a bounded projection for new and existing ssh:// files",
 		async () => {
 			vi.spyOn(capability, "loadCapability").mockResolvedValue({ items: [], all: [], warnings: [], providers: [] });
 			fakeSshTransport(() => tmpDir);
 			const session = createSession(tmpDir);
 			cfgReadDefaultLimit.set(session.settings, 20);
 			const sourcePath = path.join(tmpDir, "source.txt");
-			const original = `${Array.from({ length: 60 }, (_, index) => `line ${index + 1}`).join("\n")}\n`;
+			const original = lines();
 			await Bun.write(sourcePath, original);
-			const projection = resultText(
-				await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-src", { path: sourcePath }),
-			);
+			const projection = await read(session, sourcePath);
 			expect(projection).toContain("[Showing lines 1-20 of 60. Use :21- to continue]");
 
-			// No remote file yet: nothing to discard, so the write lands as it does for a new disk file.
+			// No remote file yet: the copy would be silently incomplete, so the write is refused.
 			const newPath = path.join(tmpDir, "new.txt");
-			await new WriteTool(session).execute("write-new", { path: `ssh://fixture${newPath}`, content: projection });
-			expect(await Bun.file(newPath).text()).toBe(projection);
+			const created = await rejectionOf(
+				new WriteTool(session).execute("write-new", { path: `ssh://fixture${newPath}`, content: projection }),
+			);
+			expect(created).toMatchObject({ message: expect.stringContaining("Refusing to create") });
+			expect(await Bun.file(newPath).exists()).toBe(false);
 
 			const longer = await rejectionOf(
 				new WriteTool(session).execute("write-existing", {
@@ -345,14 +250,10 @@ describe("write tool read projection guard", () => {
 		await Bun.write(filePath, original);
 		const session = createSession(tmpDir);
 
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-local", { path: "local://big.ts" }),
-		);
+		const projection = await read(session, "local://big.ts");
 		expect(projection.length).toBeLessThan(original.length);
 
-		await expect(
-			new WriteTool(session).execute("write-local", { path: "local://big.ts", content: projection }),
-		).rejects.toThrow("incomplete read projection");
+		await rejectsProjection(session, "local://big.ts", projection);
 		expect(await Bun.file(filePath).text()).toBe(original);
 	});
 
@@ -369,9 +270,7 @@ describe("write tool read projection guard", () => {
 			settings: Settings.isolated({ "edit.blockAutoGenerated": false, "tools.artifactSpillThreshold": 128 }),
 		};
 
-		const projection = resultText(
-			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-local", { path: "local://notes.txt" }),
-		);
+		const projection = await read(session, "local://notes.txt");
 
 		// A writable scheme's read carries no backing-file hint that a write-back would persist.
 		await new WriteTool(session).execute("write-local", { path: "local://notes.txt", content: projection });
@@ -403,15 +302,5 @@ describe("write tool read projection guard", () => {
 		expect(bridgeReadCalled).toBe(true);
 		expect(bridgeWriteCalled).toBe(false);
 		expect(await Bun.file(filePath).text()).toBe(diskContent);
-	});
-
-	it("writes a literal read notice when the replacement does not shrink the current source", async () => {
-		const filePath = path.join(tmpDir, "documentation.txt");
-		const content = "Example omp output:\n[Showing lines 1-20 of 60. Use :21- to continue]\n";
-		await Bun.write(filePath, "old\n");
-
-		await new WriteTool(createSession(tmpDir)).execute("call-2", { path: filePath, content });
-
-		expect(await Bun.file(filePath).text()).toBe(content);
 	});
 });

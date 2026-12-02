@@ -1,14 +1,4 @@
-/**
- * Terminal look of the footer (`src/ui/status/footer.tsx`), all dim:
- *
- * - `omp.footer` (`status`): the path (and branch) on its own row, cut in the
- *   middle when too long; then the counters, billing and context joined by
- *   spaces (the context in its level color once past normal), with the model
- *   right-aligned at least two cells away — cut to fit, or left off when no
- *   more than three cells remain for it; the left part itself is cut first.
- * - `omp.footer.panel` (`col`): the bar, then the extension statuses.
- * - `omp.footer.extensions` (`text`): one row, cut to the width.
- */
+/** The footer (`src/ui/status/footer.tsx`): the path row, the counters with the model right-aligned, extension statuses. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";

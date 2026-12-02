@@ -10,37 +10,23 @@ const TABLE_FOR_KIND: Record<string, keyof typeof HOOKS> = {
 	login: "login",
 	refresh: "refresh",
 	"after-exchange": "afterExchange",
+	"sign-out": "signOut",
 };
 
 describe("auth rules ↔ hook registry", () => {
-	test("every hook name referenced by rules/auth/*.kdl resolves to a registered hook", () => {
-		const missing: string[] = [];
-		const referenced = authHookNames();
-		for (const kind in referenced) {
-			const table = HOOKS[TABLE_FOR_KIND[kind]];
-			for (const name of referenced[kind]) {
-				if (!(name in table)) missing.push(`${kind}:${name}`);
-			}
-		}
-		expect(missing).toEqual([]);
-	});
-
-	test("every registered hook is referenced by at least one rule", () => {
-		const referenced = new Set<string>();
-		const byKind = authHookNames();
-		for (const kind in byKind) for (const name of byKind[kind]) referenced.add(`${TABLE_FOR_KIND[kind]}:${name}`);
-		const unused: string[] = [];
-		for (const table in HOOKS) {
-			for (const name in HOOKS[table as keyof typeof HOOKS]) {
-				if (!referenced.has(`${table}:${name}`)) unused.push(`${table}:${name}`);
-			}
-		}
-		expect(unused).toEqual([]);
+	test("catalog auth rules and the registry reference exactly the same hooks", () => {
+		const declared = Object.entries(authHookNames()).flatMap(([kind, names]) =>
+			[...names].map(name => `${TABLE_FOR_KIND[kind]}:${name}`),
+		);
+		const registered = Object.entries(HOOKS).flatMap(([kind, table]) =>
+			Object.keys(table).map(name => `${kind}:${name}`),
+		);
+		expect(registered.sort()).toEqual([...new Set(declared)].sort());
 	});
 
 	test("every lazily loaded hook module resolves", async () => {
 		const failures: string[] = [];
-		for (const table of ["headers", "value", "login", "refresh", "afterExchange"] as const) {
+		for (const table of ["headers", "value", "login", "refresh", "afterExchange", "signOut"] as const) {
 			for (const name in HOOKS[table]) {
 				try {
 					const hook = await HOOKS[table][name]();
@@ -54,11 +40,11 @@ describe("auth rules ↔ hook registry", () => {
 	});
 
 	test("registry derives one definition per compiled policy in login-order", () => {
-		expect(PROVIDER_REGISTRY.map(p => p.id)).toEqual(authProviders().map(p => p.id));
-		for (const definition of PROVIDER_REGISTRY) {
-			const policy = authProviders().find(p => p.id === definition.id);
-			expect(Boolean(definition.login)).toBe(Boolean(policy?.login));
-			expect(definition.callbackPort).toBe(policy?.callbackPort);
-		}
+		const describe = ({ id, login, callbackPort }: { id: string; login?: unknown; callbackPort?: number }) => [
+			id,
+			Boolean(login),
+			callbackPort,
+		];
+		expect(PROVIDER_REGISTRY.map(describe)).toEqual(authProviders().map(describe));
 	});
 });

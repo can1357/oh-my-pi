@@ -1350,7 +1350,7 @@ mod tests {
 	/// budget, files are taken on a stride so the sample spans the whole tree
 	/// instead of one directory, skipping anything over 64 KiB.
 	async fn repo_files(byte_budget: Option<usize>) -> Vec<PathBuf> {
-		let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+		let root = Path::new("../..").canonicalize().expect("repository root");
 		let opts = omp_xfs::walk::Options { gitignore: true, skip_git: true, ..Default::default() };
 		let walked =
 			omp_xfs::walk::collect(&omp_xfs::Fs::native(), &root, &opts, false, |_, entry| {
@@ -1419,7 +1419,7 @@ mod tests {
 		// farm the walker cannot see through). Both surface as an empty scan —
 		// skip then. Whenever the scan finds anything, the evidence assert below
 		// still guards against a broken/undersized sample.
-		let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+		let root = Path::new("../..").canonicalize().expect("repository root");
 		if !root.join("packages").is_dir() {
 			eprintln!("skipping: repository corpus unavailable at {}", root.display());
 			return;
@@ -1546,7 +1546,7 @@ mod tests {
 			if node.is_named() && node_content_end_line(node) != raw_end {
 				count += 1;
 			}
-			for index in 0..node.child_count() {
+			for index in 0..node.child_count() as u32 {
 				stack.push(node.child(index).expect("child in range"));
 			}
 		}
