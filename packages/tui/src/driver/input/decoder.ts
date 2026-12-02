@@ -42,7 +42,7 @@ export class InputDecoder {
 		this.#sink = sink;
 		this.#backspaceIsCtrl = options.backspaceIsCtrl ?? false;
 		const paste = (text: string): void => {
-			this.#sink.input({ type: "paste", paste: { text } });
+			this.#sink.input({ type: "paste", paste: { text: decodePasteControls(text) } });
 			this.#afterPaste = this.#reading;
 		};
 		const tokens: TokenSink = {
@@ -176,6 +176,25 @@ export class InputDecoder {
 			seq: JSON.stringify(seq),
 		});
 	}
+}
+
+/**
+ * tmux with `extended-keys` re-encodes the control bytes inside a bracketed paste as
+ * Ctrl+<letter> key sequences, in its `csi-u` (`ESC [ 106 ; 5 u`) or `xterm`
+ * (`ESC [ 27 ; 5 ; 106 ~`) format. Only letters are re-encoded (TAB, LF, CR, …), so only
+ * they decode back to their byte (Ctrl+J → LF); any other sequence stays as pasted.
+ */
+const REENCODED_CONTROL = /\x1b\[(?:(\d+);5u|27;5;(\d+)~)/g;
+
+/** Paste text with tmux's re-encoded control bytes ({@link REENCODED_CONTROL}) decoded. */
+function decodePasteControls(text: string): string {
+	if (!text.includes("\x1b[")) return text;
+	return text.replace(REENCODED_CONTROL, (match, csiU: string | undefined, xterm: string | undefined) => {
+		const code = Number(csiU ?? xterm);
+		if (code >= 97 && code <= 122) return String.fromCharCode(code - 96);
+		if (code >= 65 && code <= 90) return String.fromCharCode(code - 64);
+		return match;
+	});
 }
 
 /**

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed `400 string_above_max_length` on OpenAI-compatible endpoints after switching models mid-session: tool-call IDs from the other model that are longer than 64 characters are now shortened on replay ([#15056](https://github.com/can1357/oh-my-pi/issues/15056), [#19940](https://github.com/can1357/oh-my-pi/pull/19940) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Kiro GPT models no longer fail with `400 ValidationException: property 'mode' is not defined in the schema`; requests now send only the reasoning effort ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
 
 ## [19.4.1] - 2026-12-01
 
