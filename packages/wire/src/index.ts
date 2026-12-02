@@ -385,10 +385,10 @@ export type GuestFrame =
 	| { t: "deliver-queue" }
 	| { t: "agent-cmd"; cmd: "chat" | "kill" | "revive"; agentId: string; text?: string }
 	/**
-	 * `atRecordStart`: a whole record the guest read ends right before `fromByte`. When none ends
-	 * there any more (the transcript was rewritten), the host answers `text: ""`, `newSize: 0`.
-	 * `file`: sent with `atRecordStart`, the identity of the guest's last `transcript` reply; the host
-	 * answers the same way when the transcript is now another file.
+	 * `file`: the identity an earlier `transcript` reply named, sent with each read that continues from
+	 * it. When the transcript is now another file, the host answers `text: ""`, `newSize: 0`.
+	 * `atRecordStart`: a whole record the guest read ends right before `fromByte`. The host answers the
+	 * same way when none ends there any more (the transcript was rewritten).
 	 */
 	| {
 			t: "fetch-transcript";

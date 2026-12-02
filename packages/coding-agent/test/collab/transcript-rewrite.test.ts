@@ -5,11 +5,12 @@
  * byte the viewer had read up to. A real SessionManager writes the transcript,
  * a real CollabHost serves it, and a real CollabGuestLink reads it.
  *
- * The host answers a read flagged `atRecordStart` with `newSize: 0` when no
- * record ends right before `fromByte`, or when the transcript is now another
- * file than the one the guest's last reply named, and every other read as
- * before. So a rewrite that leaves a record ending at the viewer's cursor is
- * seen too: one that keeps the size, and the header and title rewrites.
+ * The host answers `newSize: 0` to a read that names another file than the
+ * transcript is now, flagged `atRecordStart` or not, and to a flagged read
+ * when no record ends right before `fromByte`; every other read as before. So
+ * a rewrite that leaves a record ending at the viewer's cursor is seen too: one
+ * that keeps the size, and the header and title rewrites. The activity index,
+ * whose cursor can sit inside a record, sees a rewrite by the file alone.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -19,6 +20,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
+import { TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
@@ -29,6 +31,7 @@ import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/sess
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
+import { AgentActivityIndex } from "../../src/activity";
 import { AgentTranscriptViewerModel } from "../../src/ui/overlays/panels/agent-transcript-viewer-model";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
@@ -294,6 +297,54 @@ describe("collab guest transcript viewer", () => {
 	});
 });
 
+/** An assistant answer record, as a subagent's transcript holds it. */
+function answerRecord(id: string, timestamp: number, text: string): string {
+	const message = { role: "assistant", content: text, timestamp };
+	return `${JSON.stringify({ type: "message", id, timestamp, message })}\n`;
+}
+
+describe("collab guest activity index", () => {
+	it("drops the old rows when another file replaces a transcript that ends inside a record it read", async () => {
+		const dir = TempDir.createSync("@pi-collab-transcript-rewrite-sub-");
+		defer(() => dir.remove().catch(() => {}));
+		const sessionFile = dir.join("session.jsonl");
+		// Long enough for the index to read a 256 KiB tail, and ending inside a record still being written.
+		const filler = `${JSON.stringify({ type: "custom", data: "x".repeat(300_000) })}\n`;
+		const partial = answerRecord("a2", 2_000, "Never finished").slice(0, 20);
+		await Bun.write(sessionFile, `${filler}${answerRecord("a1", 1_000, "Before the rewrite")}${partial}`);
+		const id = `RewrittenSub-${crypto.randomUUID()}`;
+		const registry = AgentRegistry.global();
+		const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile });
+		defer(() => registry.unregister(id, ref));
+		const guest = await joinedGuest();
+		const reads: number[] = [];
+		const activity = new AgentActivityIndex({
+			remote: {
+				readTranscript: (agentId, fromByte, options) => {
+					reads.push(fromByte);
+					return guest.hubRemote.readTranscript(agentId, fromByte, options);
+				},
+			},
+		});
+		await activity.sync(id);
+		expect(activity.query().map(row => row.summary)).toEqual(["Before the rewrite"]);
+		const cursor = fs.statSync(sessionFile).size;
+
+		// A full rewrite renames another file over the transcript, longer than the index's cursor.
+		const answers = `${answerRecord("b1", 3_000, "After the rewrite")}${answerRecord("b2", 4_000, "Written after it")}`;
+		const rewritten = `${filler}${answers}`;
+		await Bun.write(`${sessionFile}.next`, rewritten);
+		fs.renameSync(`${sessionFile}.next`, sessionFile);
+		const size = Buffer.byteLength(rewritten);
+		expect(size).toBeGreaterThan(cursor);
+		reads.length = 0;
+		await activity.sync(id);
+		expect(activity.query().map(row => row.summary)).toEqual(["After the rewrite", "Written after it"]);
+		// The read at the cursor starts over; a size probe then picks the same 256 KiB tail as a first read.
+		expect(reads).toEqual([cursor, Number.MAX_SAFE_INTEGER, size - 256 * 1024]);
+	});
+});
+
 /** A host serving `text` as a subagent's transcript, and a wire-speaking guest joined to it. */
 async function servedTranscript(text: string): Promise<{ guest: RawGuest; agentId: string; sessionFile: string }> {
 	const dir = TempDir.createSync("@pi-collab-transcript-served-");
@@ -308,14 +359,25 @@ async function servedTranscript(text: string): Promise<{ guest: RawGuest; agentI
 	return { guest: await joinWelcomed(host.link), agentId, sessionFile };
 }
 
-/** The identity the host names for `file`: its exact device, inode and birth time, each left out when 0. */
+/** The identity the host names for `file`, from an open descriptor as the host takes it: each value left out when 0. */
 function identityOf(file: string): TranscriptFileIdentity {
-	const { dev, ino, birthtimeNs } = fs.statSync(file, { bigint: true });
-	return {
-		dev: dev > 0n ? String(dev) : undefined,
-		ino: ino > 0n ? String(ino) : undefined,
-		birthtimeNs: birthtimeNs > 0n ? String(birthtimeNs) : undefined,
-	};
+	const fd = fs.openSync(file, "r");
+	try {
+		const { dev, ino, birthtimeNs } = fs.fstatSync(fd, { bigint: true });
+		return {
+			dev: dev > 0n ? String(dev) : undefined,
+			ino: ino > 0n ? String(ino) : undefined,
+			birthtimeNs: birthtimeNs > 0n ? String(birthtimeNs) : undefined,
+		};
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/** A JSONL record of exactly `bytes` bytes, its newline included. */
+function recordOfBytes(bytes: number): string {
+	const bare = JSON.stringify({ type: "message", id: "large", pad: "" });
+	return `${JSON.stringify({ type: "message", id: "large", pad: "p".repeat(bytes - bare.length - 1) })}\n`;
 }
 
 describe("collab host transcript reads", () => {
@@ -377,6 +439,26 @@ describe("collab host transcript reads", () => {
 		});
 	});
 
+	it("starts a read inside a record over when the transcript is now another file", async () => {
+		// The activity index's cursor sits inside a record after it read part of one.
+		const { guest, agentId, sessionFile } = await servedTranscript(text);
+		guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: 0 });
+		const { file } = await guest.expect("transcript");
+		await Bun.write(`${sessionFile}.next`, text);
+		fs.renameSync(`${sessionFile}.next`, sessionFile);
+		guest.send({ t: "fetch-transcript", reqId: 2, agentId, fromByte: 5, file });
+		expect(await guest.expect("transcript")).toEqual({ t: "transcript", reqId: 2, text: "", newSize: 0 });
+		const next = identityOf(sessionFile);
+		guest.send({ t: "fetch-transcript", reqId: 3, agentId, fromByte: 5, file: next });
+		expect(await guest.expect("transcript")).toEqual({
+			t: "transcript",
+			reqId: 3,
+			text: text.slice(5),
+			newSize: size,
+			file: next,
+		});
+	});
+
 	it("starts a flagged read over when another file is renamed over the transcript as the host opens it", async () => {
 		const { guest, agentId, sessionFile } = await servedTranscript(text);
 		guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: 0, atRecordStart: true });
@@ -403,5 +485,33 @@ describe("collab host transcript reads", () => {
 		const { guest, agentId } = await servedTranscript(text);
 		guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: 5, atRecordStart: true });
 		expect(await guest.expect("transcript")).toEqual({ t: "transcript", reqId: 1, text: "", newSize: 0 });
+	});
+
+	// The byte before a flagged cursor is read with the reply, but the record after it may still fill the cap.
+	it("serves a flagged read the record whose newline ends exactly at the reply cap", async () => {
+		const record = recordOfBytes(TRANSCRIPT_READ_CAP);
+		// A record after it, so the reply stops at the cap.
+		const { guest, agentId, sessionFile } = await servedTranscript(`${first}${record}${first}`);
+		guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: first.length, atRecordStart: true });
+		const { text: served, ...reply } = await guest.expect("transcript");
+		expect(reply).toEqual({
+			t: "transcript",
+			reqId: 1,
+			newSize: first.length + TRANSCRIPT_READ_CAP,
+			file: identityOf(sessionFile),
+		});
+		expect(served === record).toBe(true);
+	});
+
+	it("answers a flagged read of a record past the reply cap with a terminal error at its cursor", async () => {
+		const { guest, agentId } = await servedTranscript(`${first}${recordOfBytes(TRANSCRIPT_READ_CAP + 1)}${first}`);
+		guest.send({ t: "fetch-transcript", reqId: 1, agentId, fromByte: first.length, atRecordStart: true });
+		expect(await guest.expect("transcript")).toEqual({
+			t: "transcript",
+			reqId: 1,
+			text: "",
+			newSize: first.length,
+			error: expect.stringContaining("transcript fetch cap"),
+		});
 	});
 });

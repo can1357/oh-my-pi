@@ -276,7 +276,7 @@ export class CollabGuestLink {
 				agentId: id,
 				fromByte,
 				atRecordStart: options?.atRecordStart ? true : undefined,
-				file: options?.atRecordStart ? options.file : undefined,
+				file: options?.file,
 			});
 			return promise;
 		},
