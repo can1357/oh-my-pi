@@ -303,8 +303,7 @@ fn skip_option_value(tokens: &[String], index: usize) -> Option<usize> {
 	tokens.get(index + 1).map(|_| index + 2)
 }
 
-/// Where `program`'s subcommand sits in `args`, past its global options and
-/// their values: git (and yadm), cargo, and gh, whose subcommand decides what
+/// Only git/yadm, cargo and gh: the programs whose subcommand decides what
 /// they print.
 pub(crate) fn subcommand_index<S: AsRef<str>>(program: &str, args: &[S]) -> Option<usize> {
 	match program {
@@ -519,7 +518,6 @@ fn first_non_global_arg(
 		.map(|index| args[index].to_lowercase())
 }
 
-/// The index of the first argument that is not a global option or its value.
 fn non_global_arg_index<S: AsRef<str>>(
 	args: &[S],
 	flags_with_values: &[&str],

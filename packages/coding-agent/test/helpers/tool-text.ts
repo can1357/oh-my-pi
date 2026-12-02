@@ -10,8 +10,6 @@ import { isShellTrace } from "@oh-my-pi/pi-wire";
 import "../../src/ui/styles/tools";
 import "../../src/ui/tools";
 import { printRows } from "../../src/ui/print-rows";
-import { shellOutputFormat } from "../../src/ui/tools/bash-output/format";
-import { styledBashOutput } from "../../src/ui/tools/bash-output/style";
 import { ToolBlock, ToolCall, type ToolCallResult } from "../../src/ui/transcript/tool-block";
 
 export interface ToolTextInput {
@@ -74,13 +72,6 @@ export async function runTraced(command: string, cwd: string) {
 	const snapshot: unknown = JSON.parse(trace.snapshot());
 	if (!isShellTrace(snapshot)) throw new Error("invalid native trace");
 	return { text, snapshot, exitCode: result.exitCode };
-}
-
-/** `text` as the renderer draws the shell's format class `fmt`. */
-export function styledAs(fmt: string, text: string, previewLines?: number) {
-	const format = shellOutputFormat(fmt);
-	if (!format) throw new Error(`No renderer for ${fmt}`);
-	return styledBashOutput(text, format, previewLines);
 }
 
 const darkTheme = loadThemeSync("dark");

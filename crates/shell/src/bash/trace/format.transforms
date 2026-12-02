@@ -25,7 +25,6 @@ cmd=sort|uniq       select       3.0   # reorder or drop whole rows: paths stay 
 cmdflag=uniq:-c|--count destroy 9.0   # counts before each row
 cmdflag=sort:-o|--output destroy 9.0  # writes a file
 cmdarg=awk:rows     select       3.0   # prints whole rows unchanged
-cmdarg=sed:range    keep         4.0   # sed -n N,Mp: a window of rows
 cmdflag=sed:-n      keep         3.0   # print-only: `/a/,/b/p` windows too
 cmdarg=sed:subst    destroy      9.0
 cmdflag=sed:-i      destroy      9.0

@@ -5679,7 +5679,6 @@ fn run_func_trap(
 	true
 }
 
-/// The `Pipeline` event's `stderr_piped` mask of `|&` stages.
 fn stderr_piped(stages: &[crate::bash::ir::StageIr]) -> u64 {
 	stages
 		.iter()

@@ -60,7 +60,7 @@ use omp_xfs::{
 /// `rg`'s spelling of the [`root_guard`] escape hatches.
 const ROOT_FLAGS: root_guard::Flags = root_guard::Flags { allow: "--allow-root", depth: Some("--max-depth") };
 
-/// Options whose value can be the next word, from rg's clap definition.
+/// Options whose value can be the next word.
 pub(crate) static VALUE_FLAGS: std::sync::LazyLock<std::collections::HashSet<String>> =
 	std::sync::LazyLock::new(|| crate::separate_value_flags(&Rg::command()));
 

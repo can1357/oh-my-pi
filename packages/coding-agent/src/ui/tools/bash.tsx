@@ -26,9 +26,9 @@ import {
 } from "../../tools/details/bash";
 import { spotlightDetails } from "../../tools/details/spotlight";
 import { extractFlatShellCommandSegments, extractLeadingCdTarget } from "../../tools/shell-tokenize";
+import { bashOutputFormat } from "./bash-output/format";
 import { BashRunOutput } from "./bash-output/output";
 import { unstyledShellOutput } from "./bash-output/settled";
-import { bashOutputFormat } from "./bash-output/source";
 import { type BashDisplayFormat, tracedBashOutput } from "./bash-output/trace";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
@@ -427,15 +427,7 @@ function executedReader(command: string | undefined, details: BashDetails | unde
 }
 
 /** The last attribution per trace snapshot. A settled card re-renders on every expand toggle and shell-view action. */
-const tracedFormats = new WeakMap<
-	ShellTrace,
-	{
-		readonly output: string;
-		readonly differencesOnly: boolean;
-		readonly columnCut: boolean;
-		readonly format: BashDisplayFormat | undefined;
-	}
->();
+const tracedFormats = new WeakMap<ShellTrace, [string, boolean, boolean, BashDisplayFormat | undefined]>();
 
 /** {@link tracedBashOutput}, once per snapshot and output: validated snapshots are never mutated. */
 function tracedFormat(
@@ -445,15 +437,9 @@ function tracedFormat(
 	columnCut: boolean,
 ): BashDisplayFormat | undefined {
 	const cached = tracedFormats.get(trace);
-	if (
-		cached &&
-		cached.output === output &&
-		cached.differencesOnly === differencesOnly &&
-		cached.columnCut === columnCut
-	)
-		return cached.format;
+	if (cached?.[0] === output && cached[1] === differencesOnly && cached[2] === columnCut) return cached[3];
 	const format = tracedBashOutput(trace, output, differencesOnly, columnCut);
-	tracedFormats.set(trace, { output, differencesOnly, columnCut, format });
+	tracedFormats.set(trace, [output, differencesOnly, columnCut, format]);
 	return format;
 }
 
@@ -610,12 +596,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 				!result.content.some(block => block.type === "image") &&
 				output.length > 0 &&
 				output !== EMPTY_SUCCESS_OUTPUT &&
-				!unstyledShellOutput(false, {
-					output: raw,
-					truncation: meta?.truncation,
-					artifactError: meta?.artifactError,
-					minimized: meta?.minimized,
-				});
+				!unstyledShellOutput(false, { ...meta, output: raw });
 			let outputFormat: BashDisplayFormat | undefined;
 			if (canHighlight && lspBatch) {
 				outputFormat = { kind: "lsp" };

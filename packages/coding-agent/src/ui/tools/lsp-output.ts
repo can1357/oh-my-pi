@@ -1,6 +1,6 @@
 import { highlightRows, supportsLanguage } from "@oh-my-pi/pi-tui/text/highlight";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { fileLanguage } from "./bash-output/file";
+import { fileLanguage } from "./bash-output/format";
 
 /** Location header and numbered context from formatLocationWithContext. */
 export const LSP_LOCATION = /^ {2}(.+):(\d+):(\d+)$/;
@@ -38,11 +38,9 @@ export function styleLspRows(
 		if (end <= firstStyled || end === first) continue;
 
 		const code = lines.slice(first, end);
-		const heads = location
-			? code.map(raw => raw.slice(0, raw.length - LSP_CONTEXT.exec(raw)![2]!.length))
-			: undefined;
-		if (heads) for (let k = 0; k < code.length; k++) code[k] = code[k]!.slice(heads[k]!.length);
-		const styled = highlightRows(code, lang, heads);
+		const bodies = location ? code.map(raw => LSP_CONTEXT.exec(raw)![2]!) : code;
+		const heads = location ? code.map((raw, k) => raw.slice(0, raw.length - bodies[k]!.length)) : undefined;
+		const styled = highlightRows(bodies, lang, heads);
 		for (let k = Math.max(first, firstStyled); k < end; k++) rows[k] = styled[k - first]!;
 	}
 }

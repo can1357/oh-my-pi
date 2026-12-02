@@ -17,10 +17,10 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isShellTrace, type ShellTrace, type TspCardStatus, type TspTone } from "@oh-my-pi/pi-wire";
 import type { MinimizedMeta, OutputMeta, TruncationMeta } from "../../tools/output-meta-format";
 import { formatArtifactErrorNotice, formatTruncationMetaNotice } from "../../tools/output-meta-format";
-import { detectJsonRows } from "../tools/bash-output/json";
+import { bashOutputVerdict } from "../tools/bash-output/format";
 import { BashRunOutput } from "../tools/bash-output/output";
 import { plainShellOutput, reloadableTrace, unstyledShellOutput } from "../tools/bash-output/settled";
-import { bashOutputVerdict } from "../tools/bash-output/source";
+import { detectJsonRows } from "../tools/bash-output/style";
 import { type BashDisplayFormat, tracedBashOutput } from "../tools/bash-output/trace";
 import { formatMinimized, RunBox, RunFoot, RunInput, type RunState } from "../tools/run";
 import { imageBlob, inlineImageTerm } from "./messages/image";
@@ -48,7 +48,6 @@ export interface ExecCompletion {
 	/** The final output, replacing what streamed. */
 	readonly output?: string;
 	readonly truncation?: TruncationMeta;
-	/** Some lines were cut at the output column cap. */
 	readonly columnTruncated?: boolean;
 	readonly artifactError?: unknown;
 	readonly minimized?: MinimizedMeta;
@@ -58,7 +57,6 @@ export interface ExecCompletion {
 	readonly trace?: ShellTrace;
 }
 
-/** The completion of a run that settled with `output` and `meta`; `bash` adds what only a Bash run reports. */
 export function execCompletion(
 	output: string,
 	meta: OutputMeta | undefined,
@@ -149,7 +147,7 @@ export class ExecRun {
 	/** The command's untraced format survives exit 1 (a standalone `diff -u` reporting differences). */
 	readonly #exitOneOk: boolean;
 	readonly #cropped = signal(false);
-	readonly #displayFormat: Accessor<RunOutputFormat | undefined>;
+	readonly #displayFormat = computed(() => (this.#cropped() ? undefined : this.#outputFormat()));
 	/** The format a trailing CR suspended until the next chunk proves it was CRLF. */
 	#formatBeforeCR: RunOutputFormat | undefined;
 	/** The retained prefix and omission count of a still-streaming overlong line. */
@@ -164,7 +162,6 @@ export class ExecRun {
 		const verdict = this.kind === "bash" ? bashOutputVerdict(this.source) : undefined;
 		this.#exitOneOk = verdict?.exitOneOk === true;
 		this.#outputFormat = signal(this.kind === "bash" ? (verdict?.format ?? AUTO_JSON) : undefined);
-		this.#displayFormat = computed(() => (this.#cropped() ? undefined : this.#outputFormat()));
 		this.excluded = options.excluded ?? false;
 		this.language = options.language ?? "python";
 		this.#now = options.now ?? Date.now;
@@ -306,9 +303,8 @@ export class ExecRun {
 		const differences = exitCode === 1 && format !== undefined && this.#exitOneOk;
 		const unstyled = unstyledShellOutput(cancelled, completion);
 		// A trace names each output's writer, so compound commands color part by part; it replaces the text's guess.
-		const recorded = completion?.trace;
-		const trace = this.kind === "bash" && isShellTrace(recorded) ? recorded : undefined;
-		if (trace) {
+		const trace = completion?.trace;
+		if (this.kind === "bash" && isShellTrace(trace)) {
 			const traced = reloadableTrace(trace, exitCode, unstyled)
 				? tracedBashOutput(
 						trace,
@@ -387,9 +383,8 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 	});
 	const lines = computed(() => {
 		if (!run.pty() || format()) return plainLines();
-		const rows = run.lines();
 		const base = currentTheme().fgSgr("muted");
-		return rows.map(row => (row ? styleReplayedRow(row, base) : ""));
+		return run.lines().map(row => (row ? styleReplayedRow(row, base) : ""));
 	});
 	const output = computed(() => (run.pty() && !format() ? lines().join("\n") : plainText()));
 	const images = computed(() => {

@@ -15,7 +15,7 @@ import { ansiLines } from "@oh-my-pi/pi-tui/term/painters/ansi";
 import { highlightCode, renderSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import type { ShellVizPresentation, TspCodeProps } from "@oh-my-pi/pi-wire";
+import type { ShellVizPresentation, TspCodeProps, TspText } from "@oh-my-pi/pi-wire";
 import { BASH_CHANGE_KEY, type BashStat, type BashTerm } from "../../tools/bash";
 import type { BashOutputTerm } from "../../tools/bash-output/output";
 import { resultPictures, withoutDrawnPlaceholders } from "./file-common";
@@ -52,24 +52,19 @@ export function nodeText(node: UiNode | undefined): string {
 
 /** Color the run's own output node; each frame painter supplies its own plain-output treatment. */
 export function styledBashRows(output: UiNode | undefined, theme: Theme, tail?: number): string[] | undefined {
-	// Each painter can request just the retained tail; the grammar still sees the entire file.
+	let rows: readonly TspText[] | undefined;
 	if (output?.kind === "code") {
 		const { text = "", lang } = output.props() as TspCodeProps;
 		// Tabs are syntax in some grammars (a Makefile recipe): expand them after tokenizing.
-		const lines = highlightCode(text.replaceAll("\r\n", "\n"), lang, theme);
-		return (tail === undefined ? lines : lines.slice(Math.max(0, lines.length - tail))).map(replaceTabs);
+		rows = highlightCode(text.replaceAll("\r\n", "\n"), lang, theme);
+	} else if (output?.kind === "text") {
+		// The styled rows are terminal-only metadata, outside the native text wire schema.
+		rows = (output.props() as { term?: BashOutputTerm }).term?.rows;
 	}
-	if (output?.kind !== "text") return undefined;
-	// The styled rows are terminal-only metadata, outside the native text wire schema.
-	const { term } = output.props() as { term?: BashOutputTerm };
-	const rows = term?.rows;
 	if (!rows) return undefined;
-	const lines: string[] = [];
-	for (let i = tail === undefined ? 0 : Math.max(0, rows.length - tail); i < rows.length; i++) {
-		const row = rows[i]!;
-		lines.push(replaceTabs(typeof row === "string" ? row : renderSpans(row, theme)));
-	}
-	return lines;
+	// Each painter can request just the retained tail; the grammar still sees the entire file.
+	if (tail !== undefined) rows = rows.slice(Math.max(0, rows.length - tail));
+	return rows.map(row => replaceTabs(typeof row === "string" ? row : renderSpans(row, theme)));
 }
 
 /** `1.5s`, `4s`: a clock reading (whole seconds above a second). */
@@ -168,8 +163,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	// Images the block draws as pictures under the card leave their placeholders out of the output.
 	const outputNode = run?.children().find(child => child.key() === "output");
 	const printed = nodeText(outputNode);
-	const drawn = resultPictures(node, cx).length;
-	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, drawn);
+	const output = withoutDrawnPlaceholders(printed, props.term?.imageLinks, resultPictures(node, cx).length);
 	const limit = Math.max(0, Math.min(term.previewLines ?? PREVIEW_WINDOW_ROWS, PREVIEW_WINDOW_ROWS));
 	let outputLines: string[] = [];
 	if (output.trim().length > 0) {

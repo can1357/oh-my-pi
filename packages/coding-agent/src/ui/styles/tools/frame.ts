@@ -250,7 +250,6 @@ export function capLines(theme: Theme, lines: readonly string[], max: number): s
 	return [`${theme.fg("dim", earlierLinesText(hidden))} ${expandHint(theme)}`, ...visible];
 }
 
-/** The marker standing for the `hidden` lines above a tail-following preview. */
 export function earlierLinesText(hidden: number): string {
 	return `… ${hidden} earlier ${hidden === 1 ? "line" : "lines"}`;
 }
@@ -266,11 +265,8 @@ export function visualTail(
 		const wrapped = wrap(line, Math.max(1, width));
 		rows.push(...(wrapped.length > 0 ? wrapped : [""]));
 	}
-	if (rows.length <= limit) return { rows, skipped: 0 };
-	return {
-		rows: rows.slice(rows.length - limit),
-		skipped: rows.length - limit,
-	};
+	const skipped = Math.max(0, rows.length - limit);
+	return { rows: skipped ? rows.slice(skipped) : rows, skipped };
 }
 
 /**

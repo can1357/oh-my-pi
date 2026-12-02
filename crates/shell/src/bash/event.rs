@@ -724,8 +724,6 @@ impl RedirKind {
 		}
 	}
 
-	/// The fd a redirection with no explicit fd applies to: 0 for input, else
-	/// 1.
 	pub const fn default_fd(self) -> i32 {
 		match self {
 			Self::In | Self::ReadWrite | Self::DupIn | Self::HereDoc | Self::HereString => 0,

@@ -727,7 +727,7 @@ fn resolve_max_count(cli: &GrepArgs) -> Result<Option<u64>, String> {
 	}
 }
 
-/// Options whose value can be the next word, from grep's clap definition.
+/// Options whose value can be the next word.
 pub(crate) static VALUE_FLAGS: std::sync::LazyLock<std::collections::HashSet<String>> =
 	std::sync::LazyLock::new(|| crate::separate_value_flags(&GrepArgs::command()));
 

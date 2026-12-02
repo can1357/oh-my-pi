@@ -22,15 +22,23 @@ function colors(rows: readonly string[], text: string): string[] {
 	return textColors(rows, text, `│ ${text} `);
 }
 
-test("a confirmed leading cd preserves source colors and the shell presentation keeps the original bytes", () => {
-	const source = 'const answer = "yes";';
-	withBashCard('cd "dir with spaces" && head -n 1 app.ts', (call, tree) => {
-		const text = `${source}\n`;
-		call.updateResult({ content: [{ type: "text", text }], details: { cwd: "/dir with spaces" } }, false);
-		expect(findChild(tree, "input")?.props()).toMatchObject({ presentation: { output: text } });
-		const row = colors(paintNode(env, tree, 80).rows, source);
-		expect(row[0]).toBe(tokenColor("syntaxKeyword"));
-		expect(row[source.indexOf("yes")]).toBe(tokenColor("syntaxString"));
+test.each([
+	['cd "dir with spaces" && head -n 1 app.ts', "", { cwd: "/dir with spaces" }],
+	["cd subdir; rg -n 'answer' src | head -5", "src/a.ts:42:", { cwd: "/subdir", cdSeparator: ";" }],
+] as const)("%s is colored only once the executor confirms the cd it hoisted", (command, prefix, details) => {
+	const text = `${prefix}const answer = "yes";`;
+	const content = [{ type: "text" as const, text: `${text}\n` }];
+	withBashCard(command, (call, tree) => {
+		call.updateResult({ content }, false);
+		expect(new Set(colors(paintNode(env, tree, 96).rows, text)).size).toBe(1);
+		call.updateResult({ content, details }, false);
+		// The shell presentation keeps the original bytes.
+		expect(findChild(tree, "input")?.props()).toMatchObject({ presentation: { output: `${text}\n` } });
+		const row = colors(paintNode(env, tree, 96).rows, text);
+		const keyword = tokenColor("syntaxKeyword");
+		expect(row.slice(0, prefix.length)).not.toContain(keyword);
+		expect(row[prefix.length]).toBe(keyword);
+		expect(row[text.indexOf("yes")]).toBe(tokenColor("syntaxString"));
 	});
 });
 
@@ -42,20 +50,6 @@ test("unclassified live output colors leading JSON but yields to the program's o
 		expect(props.spans?.filter(s => s.s === "syntaxNumber").map(s => s.t)).toEqual(["1"]);
 		call.updateResult({ content: [{ type: "text", text: `${text}\x1b[0m` }] }, false);
 		expect(findChild(tree, "output")?.kind).toBe("ansi");
-	});
-});
-
-test("a numbered search after a semicolon cd needs confirmation before its source can be colored", () => {
-	const prefix = "src/a.ts:42:";
-	const text = `${prefix}const answer = 42;`;
-	const content = [{ type: "text" as const, text }];
-	withBashCard("cd subdir; rg -n 'answer' src | head -5", (call, tree) => {
-		call.updateResult({ content }, false);
-		expect(new Set(colors(paintNode(env, tree, 96).rows, text)).size).toBe(1);
-		call.updateResult({ content, details: { cwd: "/subdir", cdSeparator: ";" } }, false);
-		const row = colors(paintNode(env, tree, 96).rows, text);
-		expect(row[0]).not.toBe(row[prefix.length]);
-		expect(row[prefix.length]).toBe(tokenColor("syntaxKeyword"));
 	});
 });
 

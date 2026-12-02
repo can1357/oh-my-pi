@@ -27,8 +27,7 @@ use omp_shell::{
 	approval::{
 		ApprovalAndClause as CoreApprovalAndClause, ApprovalDialect,
 		ApprovalSimpleCommand as CoreApprovalSimpleCommand,
-		BashApprovalAnalysis as CoreBashApprovalAnalysis, SourceFormat, analyze_approval,
-		classify_source,
+		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval, classify_source,
 	},
 	bash::trace::viz::{self, model},
 	execute_shell as core_execute_shell, minimizer,
@@ -302,12 +301,6 @@ pub struct ShellOutputFormat {
 	pub exit_one_ok: bool,
 }
 
-impl From<SourceFormat> for ShellOutputFormat {
-	fn from(v: SourceFormat) -> Self {
-		Self { fmt: v.fmt, exit_one_ok: v.exit_one_ok }
-	}
-}
-
 /// Classifies what `command` prints from its text alone.
 ///
 /// Only one pipeline of simple commands with literal words and redirections
@@ -315,7 +308,8 @@ impl From<SourceFormat> for ShellOutputFormat {
 /// each output's format itself.
 #[napi]
 pub fn classify_shell_output(command: String) -> Option<ShellOutputFormat> {
-	classify_source(&command).map(Into::into)
+	classify_source(&command)
+		.map(|f| ShellOutputFormat { fmt: f.fmt, exit_one_ok: f.exit_one_ok })
 }
 
 /// N-API opt-in handle for the minimizer.

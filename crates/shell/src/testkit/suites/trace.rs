@@ -151,11 +151,6 @@ fn formatted(snap: &Snapshot) -> Vec<(String, &CommandFormat)> {
 	formatted
 }
 
-/// The expanded argv of each formatted command, sorted.
-fn formatted_argvs(snap: &Snapshot) -> Vec<String> {
-	formatted(snap).into_iter().map(|(argv, _)| argv).collect()
-}
-
 #[test]
 fn each_pipeline_invocation_gets_the_format_of_its_own_argv() {
 	let (snap, ..) = traced("for f in a.rs b.md; do cat $f | head -n1; done; cat c.ts");
@@ -173,17 +168,10 @@ fn each_pipeline_invocation_gets_the_format_of_its_own_argv() {
 }
 
 #[test]
-fn a_compound_redirecting_stdout_or_stderr_leaves_its_commands_unformatted() {
-	let src =
-		"for f in a.ts; do cat $f; done 2>&1; { cat b.ts; } 2>/dev/null; { cat c.ts | head; } >out";
-	let (snap, ..) = traced(src);
-	assert_eq!(formatted_argvs(&snap), ["cat b.ts"]);
-}
-
-#[test]
-fn a_redirected_call_leaves_everything_it_runs_unformatted() {
+fn redirected_calls_and_compounds_leave_everything_they_run_unformatted() {
 	let src = concat!(
 		"f() { cat a.ts; cat b.rs | head; }; f 2>&1; f\n",
+		"for f in i.ts; do cat $f; done 2>&1; { cat j.ts; } 2>/dev/null; { cat k.ts | head; } >out\n",
 		"eval 'cat c.ts' >log; eval 'cat c.ts'\n",
 		"cat d.ts | while read l; do :; done; cat e.ts >log; diff -u x y\n",
 		"cat g.ts |& head; { f; } 2>&1; ( f ) >log; sh -c 'cat h.ts' 2>&1\n",
@@ -193,13 +181,15 @@ fn a_redirected_call_leaves_everything_it_runs_unformatted() {
 		.into_iter()
 		.map(|(argv, f)| (argv, f.exit_one_ok))
 		.collect();
-	// Only the unredirected call and eval, and the plain `diff`; never the
-	// pipeline whose stage is a loop, a command printing to a file, a `|&`
-	// pipeline, or anything run inside a redirected block, subshell or `sh -c`.
+	// Only the unredirected call and eval, the block discarding stderr, and the
+	// plain `diff`; never the pipeline whose stage is a loop, a command printing
+	// to a file, a `|&` pipeline, or anything run inside a redirected block,
+	// loop, subshell or `sh -c`.
 	assert_eq!(exit_one_ok, [
 		("cat a.ts".to_owned(), false),
 		("cat b.rs".to_owned(), false),
 		("cat c.ts".to_owned(), false),
+		("cat j.ts".to_owned(), false),
 		("diff -u x y".to_owned(), true),
 		("head".to_owned(), false),
 	]);
@@ -214,7 +204,8 @@ fn a_redirected_block_left_early_hides_only_what_ran_inside_it() {
 	let (snap, ..) = traced(src);
 	// `break` and `return` unwind the block without ending it; what runs after
 	// is not inside it.
-	assert_eq!(formatted_argvs(&snap), ["cat a.ts", "cat b.rs"]);
+	let argvs: Vec<String> = formatted(&snap).into_iter().map(|(argv, _)| argv).collect();
+	assert_eq!(argvs, ["cat a.ts", "cat b.rs"]);
 }
 
 #[test]

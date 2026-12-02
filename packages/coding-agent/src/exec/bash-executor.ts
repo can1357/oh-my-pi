@@ -228,10 +228,7 @@ const TRACE_POLL_MS = 80;
  * where a throw would escape as an uncaught exception and end the session,
  * and the trace is only a visualization of the run.
  */
-function pollRunTrace(
-	trace: RunTrace,
-	onTrace: ((trace: ShellTrace) => void) | undefined,
-): { stop: () => ShellTrace | undefined } {
+function pollRunTrace(trace: RunTrace, onTrace?: (trace: ShellTrace) => void): { stop: () => ShellTrace | undefined } {
 	let last = -1;
 	let latest: ShellTrace | undefined;
 	let warned = false;

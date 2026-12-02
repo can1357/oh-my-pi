@@ -149,7 +149,6 @@ export class BashRunner {
 					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
-					// Only the final snapshot is kept (`BashResult.trace`).
 					trace: options?.trace,
 				});
 			} finally {
@@ -326,13 +325,7 @@ export class BashRunner {
 			reloadableTrace(
 				result.trace,
 				result.exitCode,
-				unstyledShellOutput(result.cancelled, {
-					output: result.output,
-					truncation: meta?.truncation,
-					artifactError: meta?.artifactError,
-					minimized: meta?.minimized,
-					images: result.images,
-				}),
+				unstyledShellOutput(result.cancelled, { ...meta, output: result.output, images: result.images }),
 			)
 				? result.trace
 				: undefined;

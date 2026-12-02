@@ -176,8 +176,7 @@ export class PtyReplay {
 		if (!terminal) return { rows: [], completeLines: true };
 		const buffer = terminal.buffer.active;
 		const snapshot = readRows(terminal, full ? 0 : Math.max(0, buffer.length - STREAMING_ROWS), buffer.length);
-		const { rows } = snapshot;
-		while (rows.length > 0 && rows[rows.length - 1] === "") rows.pop();
+		while (snapshot.rows.at(-1) === "") snapshot.rows.pop();
 		return snapshot;
 	}
 

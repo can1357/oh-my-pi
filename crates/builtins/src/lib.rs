@@ -295,9 +295,8 @@ mod xargs;
 #[cfg(feature = "util.yes")]
 mod yes;
 
-/// The spellings (`-e`, `--regexp`) of `command`'s options whose value can
-/// be the next word: they take a value, require at least one, and accept it
-/// without `=`.
+/// Options whose value can be the next word: they take a value, require at
+/// least one, and accept it without `=`.
 #[cfg(feature = "util.grep")]
 fn separate_value_flags(command: &clap::Command) -> std::collections::HashSet<String> {
 	let mut flags = std::collections::HashSet::new();
@@ -315,9 +314,7 @@ fn separate_value_flags(command: &clap::Command) -> std::collections::HashSet<St
 }
 
 /// `flag` of the `grep` or `rg` builtin takes the next word as its value
-/// (`-e PAT`, `--max-count N`, `-t ts`): how a reader of their argv tells a
-/// flag's value from the pattern or a file. From each utility's clap
-/// definition.
+/// (`-e PAT`), so that word is neither the pattern nor a file.
 #[cfg(feature = "util.rg")]
 pub fn search_flag_takes_value(utility: &str, flag: &str) -> bool {
 	match utility {
@@ -327,8 +324,6 @@ pub fn search_flag_takes_value(utility: &str, flag: &str) -> bool {
 	}
 }
 
-/// omp's language registry (file extensions and language names → language),
-/// from the AST engine the `ast-grep` builtin runs on.
 #[cfg(feature = "util.ast-grep")]
 pub use omp_ast::SupportLang;
 pub use duration::parse_duration;

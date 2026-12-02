@@ -10,8 +10,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import { earlierLinesText, PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
 import { RunOutput } from "../run";
-import { type DetectedJsonRows, detectJsonRows } from "./json";
-import { foldBashRows, styledBashOutput } from "./style";
+import { type DetectedJsonRows, detectJsonRows, foldBashRows, styledBashOutput } from "./style";
 import type { BashDisplayFormat } from "./trace";
 
 /** Theme-independent styled rows behind an output node, so the terminal does not style them again. */
