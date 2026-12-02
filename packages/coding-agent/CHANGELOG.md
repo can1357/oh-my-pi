@@ -46,6 +46,7 @@
 - Prompt images sent to a text-only model with `images.describeForTextModels` on are described for the current turn, instead of being replaced with an omitted placeholder before the vision description runs ([#21280](https://github.com/can1357/oh-my-pi/issues/21280))
 - With the Hindsight memory backend, a session that ends (closed pane, `/exit`, a signal) retains its turns since the last auto-retain, so sessions shorter than `hindsight.retainEveryNTurns` reach memory and longer ones keep their last turns ([#21290](https://github.com/can1357/oh-my-pi/pull/21290) by [@enieuwy](https://github.com/enieuwy))
 - Reading an `arxiv.org/pdf/<id>` URL returns the paper's full text again instead of only its title, authors and abstract ([#21297](https://github.com/can1357/oh-my-pi/pull/21297) by [@Xytronix](https://github.com/Xytronix))
+- The prompt box keeps its attachment chips, borders and status line on screen when the layout overflows: the editor now reserves the rows the attachment band takes, so the transcript gives up rows instead of clipping the composer's bottom ([#21288](https://github.com/can1357/oh-my-pi/issues/21288))
 
 ### Changed
 
