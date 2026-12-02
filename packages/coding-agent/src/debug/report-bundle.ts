@@ -428,10 +428,10 @@ const SPILL_UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
 const SPILL_LEFTOVER_SUFFIX = new RegExp(String.raw`(?:\.tmp-${SPILL_UUID}|\.\d+\.${SPILL_UUID}\.bak)$`);
 
 /**
- * Start at the session folder as a spill root. Within each spill root, compare names
- * without regard to case: a `local/` child has the local role, and any child directory
- * with a regular sibling `<name>.jsonl` has the root role. A directory can have both
- * roles in one visit. Only roots look for transcripts and descend into children.
+ * Start at the session folder as a spill root. Within each spill root, compare names exactly:
+ * a `local/` child has the local role, and any child directory with a regular sibling
+ * `<name>.jsonl` has the root role. A directory can have both roles in one visit.
+ * Only roots look for transcripts and descend into children.
  * Select regular legacy spills at roots and regular `<N>.log` spills in the local role,
  * including write leftovers for both. Never follow symlinks.
  */
@@ -452,7 +452,7 @@ async function* sessionSpillDirs(
 	if (isSpillRoot) {
 		for (const entry of entries) {
 			if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-				(transcriptStems ??= new Set()).add(entry.name.slice(0, -6).toLowerCase());
+				(transcriptStems ??= new Set()).add(entry.name.slice(0, -6));
 			}
 		}
 	}
@@ -460,7 +460,7 @@ async function* sessionSpillDirs(
 	let spills: string[] | undefined;
 	for (const entry of entries) {
 		if (isSpillRoot && entry.isDirectory()) {
-			const name = entry.name.toLowerCase();
+			const name = entry.name;
 			const isLocal = name === "local";
 			const isRoot = transcriptStems?.has(name) ?? false;
 			if (isLocal || isRoot) {
