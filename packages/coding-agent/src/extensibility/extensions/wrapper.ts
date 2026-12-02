@@ -470,28 +470,32 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 			}
 
-			// The prompt is built first: a tool's `formatApprovalDetails` may throw, or the call may abort while a
-			// directory grant's folder is listed; then no approval was requested, so nothing is recorded or
-			// reported and the preflight is cancelled.
-			const safetyAppendix =
-				pendingSafetyChecks.length > 0 ? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks)] : [];
-			let approvalPrompt: ExtensionApprovalPrompt;
-			try {
-				approvalPrompt = await untilAborted(signal, () =>
-					buildApprovalPrompt(this.tool, resolvedArgs, {
-						reason: approvalCheck.reason,
-						appendix: safetyAppendix,
-						sessionSubject: sessionScope?.subject,
-						grants: cacheTargets,
-					}),
-				);
-			} catch (err) {
-				cancelPreflight();
-				throw err;
-			}
-
+			const hasUI = this.runner.hasUI();
 			const hasApprovalHandlers =
 				this.runner.hasHandlers("tool_approval_requested") || this.runner.hasHandlers("tool_approval_resolved");
+			// The prompt is rendered only for someone who reads it: the host's dialog, or approval handlers. It is
+			// built first: a tool's `formatApprovalDetails` may throw, or the call may abort while a directory
+			// grant's folder is listed; then no approval was requested, so nothing is recorded or reported and
+			// the preflight is cancelled.
+			const safetyAppendix =
+				pendingSafetyChecks.length > 0 ? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks)] : [];
+			let approvalPrompt: ExtensionApprovalPrompt | undefined;
+			if (hasUI || hasApprovalHandlers) {
+				try {
+					approvalPrompt = await untilAborted(signal, () =>
+						buildApprovalPrompt(this.tool, resolvedArgs, {
+							reason: approvalCheck.reason,
+							appendix: safetyAppendix,
+							sessionSubject: sessionScope?.subject,
+							grants: cacheTargets,
+						}),
+					);
+				} catch (err) {
+					cancelPreflight();
+					throw err;
+				}
+			}
+
 			const sessionId = context?.sessionManager?.getSessionId() ?? "";
 			await recordToolApprovalRequested(this.runner.approvalRecords, {
 				toolCallId,
@@ -502,10 +506,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			});
 			// An extension only races a dialog the user can see. Without a UI, for provider safety checks and for
 			// a restricted folder (which yolo cannot bypass either) the host alone answers, and its policy holds.
-			const answerable =
-				this.runner.hasUI() && pendingSafetyChecks.length === 0 && resolved.source !== "restriction";
+			const answerable = hasUI && pendingSafetyChecks.length === 0 && resolved.source !== "restriction";
 			const approvalId = crypto.randomUUID();
-			const requestedEvent: ToolApprovalRequestedEvent = {
+			const requestedEvent: ToolApprovalRequestedEvent | undefined = approvalPrompt && {
 				type: "tool_approval_requested",
 				sessionId,
 				approvalId,
@@ -521,7 +524,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			};
 			// Opened before the event, so a handler can answer at once.
 			// Aborting the call closes it too: a later `resolveToolApproval` gets false.
-			const pending = answerable ? this.runner.pendingToolApprovals.open(requestedEvent, signal) : undefined;
+			const pending =
+				answerable && requestedEvent ? this.runner.pendingToolApprovals.open(requestedEvent, signal) : undefined;
 
 			const emitApprovalResolved = async (approved: boolean, by: "user" | "extension", reason?: string) => {
 				pending?.close();
@@ -551,7 +555,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				});
 			};
 
-			if (hasApprovalHandlers) {
+			if (hasApprovalHandlers && requestedEvent) {
 				try {
 					// `tool_approval_requested` releases on the call's signal: a handler awaiting remote work
 					// never holds an aborted call, which then takes the abort path below.
@@ -565,7 +569,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 			// Provider safety checks fail closed without an interactive prompt. Unlike
 			// ordinary tier approval, no setting, yolo mode or extension may bypass this gate.
-			if (!this.runner.hasUI()) {
+			// (With a UI the prompt is always rendered, so `!approvalPrompt` only adds the type narrowing.)
+			if (!hasUI || !approvalPrompt) {
 				const reason = "no interactive UI available";
 				await emitApprovalResolved(false, "user", reason);
 				cancelPreflight();
