@@ -263,7 +263,7 @@ impl GitRepo {
 		options: &CommitOptions,
 		reconcile: Option<&str>,
 	) -> Result<(String, Vec<String>)> {
-		let repo = self.gix()?;
+		let repo = self.gix_commit()?;
 		// Git rejects a malformed value before doing any work; reading it as
 		// `false` would silently write unsigned commits.
 		let sign = repo
@@ -292,7 +292,7 @@ impl GitRepo {
 			.then(|| write_index_tree(&repo, &index))
 			.transpose()?;
 		if !options.no_verify {
-			run_commit_hook(self, "pre-commit", &[], options)?;
+			run_commit_hook(self, &repo, "pre-commit", &[], options)?;
 			// The hook may have edited the index.
 			index = load_index()?;
 			reject_unmerged_index(&index, "git commit")?;
@@ -393,6 +393,7 @@ impl GitRepo {
 			// Git runs `prepare-commit-msg` even under `--no-verify`.
 			run_commit_hook(
 				self,
+				&repo,
 				"prepare-commit-msg",
 				&[message_file.path.as_os_str(), OsStr::new("message")],
 				options,
@@ -402,7 +403,7 @@ impl GitRepo {
 			let _ = fs::copy(&message_file.path, &commit_editmsg);
 		}
 		if !options.no_verify {
-			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], options)?;
+			run_commit_hook(self, &repo, "commit-msg", &[message_file.path.as_os_str()], options)?;
 		}
 		let mut message = fs::read_to_string(&message_file.path)
 			.map_err(|err| Error::backend("git commit read hook-edited message", err))?;
@@ -491,7 +492,7 @@ impl GitRepo {
 		} else {
 			Vec::new()
 		};
-		let _ = run_commit_hook(self, "post-commit", &[], options);
+		let _ = run_commit_hook(self, &repo, "post-commit", &[], options);
 		Ok((id.to_hex().to_string(), notes))
 	}
 
@@ -1198,16 +1199,18 @@ impl GitRepo {
 	/// or else the shared `hooks` directory, which linked worktrees read from
 	/// the common dir. `None` when the hook is missing or not executable.
 	pub fn hook_path(&self, name: &str) -> Result<Option<PathBuf>> {
-		let dir = self
-			.gix()?
-			.config_snapshot()
-			.string("core.hooksPath")
-			.map_or_else(
-				|| self.info().common_dir.join("hooks"),
-				|value| self.root().join(value.to_str_lossy().as_ref()),
-			);
+		Ok(self.hook_path_in(&self.gix()?, name))
+	}
+
+	/// [`Self::hook_path`] read through `repo`'s config; the commit path passes
+	/// its handle so a `core.hooksPath` from `GIT_CONFIG_GLOBAL` applies.
+	fn hook_path_in(&self, repo: &gix::Repository, name: &str) -> Option<PathBuf> {
+		let dir = repo.config_snapshot().string("core.hooksPath").map_or_else(
+			|| self.info().common_dir.join("hooks"),
+			|value| self.root().join(value.to_str_lossy().as_ref()),
+		);
 		let hook = dir.join(name);
-		Ok(hook_is_executable(&hook).then_some(hook))
+		hook_is_executable(&hook).then_some(hook)
 	}
 
 	/// Remove a linked worktree, returning false when dirty and not forced.
@@ -1335,12 +1338,13 @@ const SESSION_HOOK_ENV: [(&str, &str); 3] =
 /// failure.
 fn run_commit_hook(
 	repository: &GitRepo,
+	repo: &gix::Repository,
 	name: &str,
 	args: &[&OsStr],
 	options: &CommitOptions,
 ) -> Result<()> {
-	let configured = hook_configured(repository, name)?;
-	let mut command = match repository.hook_path(name)? {
+	let configured = hook_configured(repo, name);
+	let mut command = match repository.hook_path_in(repo, name) {
 		// Windows CreateProcess cannot execute a shebang script directly.
 		Some(hook) if !configured && !cfg!(windows) => Command::new(hook),
 		None if !configured => return Ok(()),
@@ -1405,14 +1409,13 @@ fn run_commit_hook(
 /// Whether any `hook.<id>.event` names the hook `name`. Git (2.54+) runs such
 /// config-defined hooks in addition to the hooks-directory file; whether one is
 /// disabled or lacks a command is left to `git hook run`.
-fn hook_configured(repository: &GitRepo, name: &str) -> Result<bool> {
-	Ok(repository
-		.gix()?
+fn hook_configured(repo: &gix::Repository, name: &str) -> bool {
+	repo
 		.config_snapshot()
 		.sections_by_name("hook")
 		.into_iter()
 		.flatten()
-		.any(|section| section.values("event").iter().any(|event| event == name)))
+		.any(|section| section.values("event").iter().any(|event| event == name))
 }
 
 /// Write a signed commit object through `git commit-tree -S`, which runs the

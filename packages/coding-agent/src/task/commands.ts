@@ -123,10 +123,3 @@ export function expandCommand(command: WorkflowCommand, input: string): string {
 	// Function replacement so `$`-patterns in user input ($$, $&, ...) stay literal.
 	return command.instructions.replace(/\$@/g, () => input);
 }
-
-/**
- * Clear the bundled commands cache (for testing).
- */
-export function clearBundledCommandsCache(): void {
-	bundledCommandsCache = null;
-}
