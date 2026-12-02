@@ -178,6 +178,12 @@ describe("InputDecoder: every family, byte by byte", () => {
 		]);
 	});
 
+	it("decodes the control bytes tmux extended-keys re-encodes inside a paste, in both formats", () => {
+		const { bytes, events } = setup();
+		bytes("\x1b[200~one\x1b[106;5utwo\x1b[27;5;106~\x1b[105;5uthree\x1b[77;5u\x1b[49;5u\x1b[201~");
+		expect(events).toEqual([{ type: "paste", paste: { text: "one\ntwo\n\tthree\r\x1b[49;5u" } }]);
+	});
+
 	it("marks the key that shares a read with the paste before it", () => {
 		const { decoder, events, clock } = setup();
 		decoder.process("\x1b[200~line one\nline two\x1b[201~\ra");

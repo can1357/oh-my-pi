@@ -377,6 +377,9 @@ pub struct ShellRunOptions<'env> {
 	pub env:        Option<HashMap<String, String>>,
 	/// Timeout in milliseconds before cancelling the command.
 	pub timeout_ms: Option<u32>,
+	/// A deadline the host may pause while the run waits on the user; used in
+	/// place of `timeout_ms` when given.
+	pub deadline:   Option<ClassInstance<'env, ShellDeadline>>,
 	/// Abort signal for cancelling the operation.
 	pub signal:     Option<Unknown<'env>>,
 	/// Filesystem for this run only, replacing the session's; the session's
@@ -393,6 +396,51 @@ pub struct ShellRunOptions<'env> {
 	pub streams:    Option<ClassInstance<'env, PipeStreams>>,
 	/// Folds the run's engine events into a live model of the command.
 	pub trace:      Option<ClassInstance<'env, RunTrace>>,
+}
+
+/// A run's deadline the host can suspend while the run waits on the user.
+///
+/// Paused time (a tool command waiting on a verdict) does not count, and a
+/// resume continues with the time that was left. Pass it as
+/// [`ShellRunOptions::deadline`]; pauses nest.
+#[napi]
+pub struct ShellDeadline {
+	inner: Arc<omp_shell::cancel::Deadline>,
+}
+
+#[napi]
+impl ShellDeadline {
+	/// A deadline `timeout_ms` from now.
+	#[napi(constructor)]
+	pub fn new(timeout_ms: u32) -> Self {
+		Self {
+			inner: Arc::new(omp_shell::cancel::Deadline::new(std::time::Duration::from_millis(
+				u64::from(timeout_ms),
+			))),
+		}
+	}
+
+	/// Stop the clock until the matching `resume()`.
+	#[napi]
+	pub fn pause(&self) {
+		self.inner.pause();
+	}
+
+	/// End one `pause()`; the last one restarts the clock with the time that was
+	/// left.
+	#[napi]
+	pub fn resume(&self) {
+		self.inner.resume();
+	}
+
+	/// Milliseconds left before the deadline elapses; `null` while paused.
+	#[napi]
+	pub fn remaining_ms(&self) -> Option<f64> {
+		self
+			.inner
+			.remaining()
+			.map(|left| left.as_secs_f64() * 1000.0)
+	}
 }
 
 /// Actual command state, source units and bounded history for one shell run,
@@ -718,7 +766,12 @@ impl Shell {
 		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
 		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
-		let cancel_token = task::CancelToken::new(options.timeout_ms, options.signal);
+		let cancel_token = match &options.deadline {
+			Some(deadline) => {
+				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), options.signal)
+			},
+			None => task::CancelToken::new(options.timeout_ms, options.signal),
+		};
 		let inner = Arc::clone(&self.inner);
 		let run_options = CoreShellRunOptions {
 			command:    options.command,

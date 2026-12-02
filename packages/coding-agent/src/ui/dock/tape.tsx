@@ -33,7 +33,7 @@ export interface TapeLane {
 	readonly name: string;
 	readonly kind: TspFleetKind;
 	readonly status: TspTrayStatus;
-	/** `6m 08s · $0.34`, `bg_4 · bash`; empty when nothing is known. */
+	/** `6m 08s · $0.34`, `cargo-build · bash`; empty when nothing is known. */
 	readonly meta: string;
 	readonly spans: readonly TapeSpan[];
 }
