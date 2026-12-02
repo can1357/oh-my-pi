@@ -77,22 +77,30 @@ const runtime: {
 
 /**
  * Build the argv to relaunch/resume omp with its current flags, active profile,
- * and optional on-disk `sessionFile` (`--restore`). Shared by `/restart` and
- * OSC 7577 reporting.
+ * current working directory (when `--cwd` was supplied at launch), and optional
+ * on-disk `sessionFile` (`--restore`). Shared by `/restart` and OSC 7577 reporting.
  */
 export function buildResumeArgv(
 	sessionFile: string | undefined,
+	cwd: string,
 	options?: { launchArgs?: string[]; baseCmd?: string[] },
 ): string[] {
+	const launchArgs = options?.launchArgs ?? process.argv.slice(2);
 	const activeProfile = getActiveProfile();
+	const dropped = new Map<string, string>();
 	const cmd = [
 		...(options?.baseCmd ?? resolveRestartCmd()),
 		...restartArgv(
-			options?.launchArgs ?? process.argv.slice(2),
+			launchArgs,
 			sessionFile ? path.resolve(sessionFile) : undefined,
-			activeProfile ? { "--profile": true } : undefined,
+			{
+				"--cwd": true,
+				...(activeProfile ? { "--profile": true } : undefined),
+			},
+			dropped,
 		),
 	];
+	if (dropped.get("--cwd")) cmd.push("--cwd", path.resolve(cwd));
 	if (activeProfile) cmd.push("--profile", activeProfile);
 	return cmd;
 }
@@ -179,7 +187,7 @@ export function reportProgramResume(): void {
 	if (!process.stdout.isTTY || isTerminalHeadless()) return;
 	const sessionFile = runtime.source.sessionFile();
 	const cwd = path.resolve(runtime.source.cwd());
-	const argv = buildResumeArgv(sessionFile, {
+	const argv = buildResumeArgv(sessionFile, cwd, {
 		launchArgs: runtime.source.launchArgs?.(),
 		baseCmd: runtime.source.baseCmd?.(),
 	});
