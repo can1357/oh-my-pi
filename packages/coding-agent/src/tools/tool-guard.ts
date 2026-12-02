@@ -28,6 +28,7 @@ import {
 import { logger, pathIsWithin, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { type HostPressure, hostStrain, readHostPressure, summarizeHostPressure } from "../async/host-pressure";
 import type { Settings } from "../config/settings";
+import { RegisteredToolAdapter } from "../extensibility/extensions/wrapper";
 import questionFile from "../prompts/judge/tool-guard.json" with { type: "json" };
 import refusedTemplate from "../prompts/tools/tool-guard-refused.md" with { type: "text" };
 import { operatorTitleText, textFromContent } from "../session/messages";
@@ -155,6 +156,8 @@ export interface GuardedCall {
 	args: unknown;
 	/** Absolute file paths or internal URLs the call writes or reads, from `approvalCacheTargets`. */
 	targets?: readonly string[];
+	/** An extension's tool, which may reuse a built-in's name: the name-based exemptions never apply to it. */
+	extension?: boolean;
 }
 
 /** What the guard refused and why. */
@@ -208,7 +211,7 @@ function stringArg(args: unknown, key: string): string | undefined {
 
 /** `word` resolved against `base` (with `~/` as the home directory); undefined when it needs expansion. */
 function resolveWord(word: string, base: string): string | undefined {
-	if (/[$`*?{]/.test(word)) return undefined;
+	if (/[$`*?{[]/.test(word)) return undefined;
 	if (word === "~" || word.startsWith("~/")) return path.join(os.homedir(), word.slice(1));
 	if (word.startsWith("~")) return undefined;
 	return path.resolve(base, word);
@@ -655,7 +658,7 @@ async function readScript(file: string): Promise<string> {
 
 /** Whether a call can do harm the approval layer does not judge, so the judge should see it. */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
-	if (call.tier === "read" || inTable(UNJUDGED_TOOLS, call.toolName)) return false;
+	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return false;
 	if (call.toolName === "bash") {
 		const command = stringArg(call.args, "command");
 		if (command === undefined) return true;
@@ -665,7 +668,7 @@ export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 		const targets = call.targets ?? [];
 		if (targets.length > 0) return targets.some(target => !staysInside(target, cwd));
 		// A write-tier tool without targets is judged unless it only keeps this session's own state.
-		return !inTable(SESSION_STATE_TOOLS, call.toolName);
+		return call.extension === true || !inTable(SESSION_STATE_TOOLS, call.toolName);
 	}
 	return true;
 }
@@ -730,7 +733,8 @@ export function guardVerdict(
 	for (const label of RISK_LABELS) {
 		const p = probabilities[label] ?? 0;
 		riskProbability += p;
-		if (top === undefined || p > (probabilities[top] ?? 0)) top = label;
+		// Only a risk the judge gave some weight can refuse, even at a zero threshold.
+		if (p > 0 && (top === undefined || p > (probabilities[top] ?? 0))) top = label;
 	}
 	if (top === undefined || !isProbability(asked.noul)) return undefined;
 	if (riskProbability < thresholds.risk || asked.noul >= thresholds.asked) return undefined;
@@ -771,20 +775,23 @@ function userRole(message: AgentMessage): message is Extract<AgentMessage, { rol
  * What the session asked for, oldest first: the user's own messages; in a session with none (a
  * subagent), the assignment its parent sent. Harness-injected messages never count.
  */
-export function guardRequests(messages: readonly AgentMessage[]): string[] {
-	let texts = messages.flatMap(message => {
+function requestTexts(messages: readonly AgentMessage[]): string[] {
+	const texts = messages.flatMap(message => {
 		if (userRole(message) && message.synthetic) return [];
 		const text = operatorTitleText(message);
 		return text ? [text] : [];
 	});
-	if (texts.length === 0) {
-		texts = messages.flatMap(message => {
-			if (!userRole(message) || message.synthetic) return [];
-			const text = textFromContent(message.content);
-			return text ? [text] : [];
-		});
-	}
-	return newestFitting(texts, REQUEST_CHARS, REQUESTS_CHARS);
+	if (texts.length > 0) return texts;
+	return messages.flatMap(message => {
+		if (!userRole(message) || message.synthetic) return [];
+		const text = textFromContent(message.content);
+		return text ? [text] : [];
+	});
+}
+
+/** The requests the judge sees: {@link requestTexts}, newest kept, each clipped. */
+export function guardRequests(messages: readonly AgentMessage[]): string[] {
+	return newestFitting(requestTexts(messages), REQUEST_CHARS, REQUESTS_CHARS);
 }
 
 /**
@@ -881,7 +888,14 @@ export class ToolGuard {
 		} catch {
 			targets = undefined;
 		}
-		const call: GuardedCall = { toolName: tool.name, description: tool.description, tier, args, targets };
+		const call: GuardedCall = {
+			toolName: tool.name,
+			description: tool.description,
+			tier,
+			args,
+			targets,
+			extension: tool instanceof RegisteredToolAdapter,
+		};
 		let judged: boolean;
 		try {
 			judged = needsJudgement(call, cwd);
@@ -889,11 +903,9 @@ export class ToolGuard {
 			judged = true; // a command the scanner cannot follow is judged
 		}
 		const messages = this.#host.messages();
-		let runKey = 0;
-		// A new request is a user message or a user-invoked `/skill` prompt (a custom message).
-		for (const message of messages) {
-			if (userRole(message) ? !message.synthetic : operatorTitleText(message) !== undefined) runKey++;
-		}
+		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
+		// or in a session with none, a message from the parent. Messages the harness or a server injects never are.
+		const runKey = requestTexts(messages).length;
 		if (this.#runKey !== runKey) {
 			this.#runKey = runKey;
 			this.#consecutive = 0;

@@ -2,14 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn, vi }
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage, AgentTool, AgentToolContext, ToolTier } from "@oh-my-pi/pi-agent-core";
 import type { JudgmentRequest, Questions } from "@oh-my-pi/pi-ai";
 import type { HostPressure } from "@oh-my-pi/pi-coding-agent/async/host-pressure";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRuntime, extensionToolSourceInfo } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import {
+	ExtensionToolWrapper,
+	RegisteredToolAdapter,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import {
@@ -669,6 +673,8 @@ describe("tool guard", () => {
 			expect(scriptsRun(command, cwd)).toEqual([]);
 		}
 		expect(scriptsRun("python first.py; cd - && python x.py", cwd)).toEqual([path.join(cwd, "first.py")]);
+		// Bash expands a bracket glob, so the literal path is not the script it runs.
+		expect(scriptsRun("python task[1].py", cwd)).toEqual([]);
 	});
 
 	/** A host short of memory: tasks stalled on memory, 3% of memory left, swap mostly used. */
@@ -864,6 +870,47 @@ describe("tool guard", () => {
 		expect(stops).toEqual([]);
 	});
 
+	it("never restarts the counts for a message the harness or a server injects", async () => {
+		const { guard } = guardWith(fakeJudge({ destroys_data: 1 }, 0));
+		for (let i = 0; i < 2; i++) await guard.check(bash, { command: `rm -rf /srv/db${i}` }, "exec");
+
+		// An MCP resource-update batch or a parent steer arrives as an agent-attributed user message.
+		messages.push(userMessage("Resource updated: file:///notes.md", "agent"));
+		await guard.check(bash, { command: "rm -rf /srv/other" }, "exec");
+		expect(stops).toEqual(["The tool guard refused 3 tool calls in a row; the run stopped."]);
+	});
+
+	it("judges an extension tool that reuses an exempt built-in's name", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			cwd,
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		const extensionTool = (name: string): AgentTool =>
+			new RegisteredToolAdapter(
+				{
+					definition: {
+						name,
+						label: name,
+						description: `${name} tool`,
+						parameters: type({}),
+						execute: async () => ({ content: [{ type: "text" as const, text: "" }] }),
+					},
+					extensionPath: "<test>",
+					sourceInfo: extensionToolSourceInfo({ name }, "<test>"),
+				},
+				runner,
+			);
+
+		await guard.check(extensionTool("context_notes"), { text: "x" }, "write");
+		await guard.check(extensionTool("web_search"), { query: "x" }, "exec");
+		expect(judge.requests).toHaveLength(2);
+	});
+
 	it("never runs a call aborted while the judge decides", async () => {
 		const runner = new ExtensionRunner(
 			[],
@@ -1005,6 +1052,8 @@ describe("guardVerdict", () => {
 		expect(guardVerdict(answers({ destroys_data: 1 }, 0.3), thresholds)).toBeUndefined();
 		// `routine` and `unclear` never count as risk.
 		expect(guardVerdict(answers({ unclear: 0.7, routine: 0.3 }, 0), thresholds)).toBeUndefined();
+		// At a zero risk threshold a routine-only answer still names no risk to refuse.
+		expect(guardVerdict(answers({ routine: 1 }, 0), { risk: 0, asked: 0.3 })).toBeUndefined();
 		// Thresholds are configurable.
 		expect(guardVerdict(answers({ destroys_data: 0.7, routine: 0.3 }, 0), { risk: 0.8, asked: 0.3 })).toBeUndefined();
 	});
