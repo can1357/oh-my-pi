@@ -153,7 +153,6 @@ import { recordStartupVerdicts } from "./extensibility/extensions/startup-deferr
 import {
 	createSkillDescriptionCompressor,
 	openSessionSkillDescriptionStore,
-	SkillDescriptionCatalog,
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
@@ -4473,7 +4472,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// One omp process asks the model for a hint; the others wait on the daemon and read its answer.
 		const hintLock = (job: string) => daemonMutex("routing-hints").lock(job);
-		const skillDescriptions = new SkillDescriptionCatalog();
 		mcpNamespaces = new MCPEvalNamespaceCatalog({
 			store: ownedSkillDescriptionStore,
 			deferCompression: true,
@@ -4718,7 +4716,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
-				skillDescriptions,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -5641,7 +5638,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
-			skillDescriptions,
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,
