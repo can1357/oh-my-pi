@@ -225,4 +225,47 @@ describe("artifact cache", () => {
 		expect(await exists(draft)).toBe(true);
 		expect(await exists(linkedTranscript)).toBe(true);
 	});
+
+	/** Clearing a stale session keeps user files outside spill roots even when they resemble a nested session. */
+	it("does not take a folder beside a .jsonl file outside a spill root for a spill root", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const spill = path.join(stale, "local/1.log");
+		const keptFiles = Object.entries({
+			"local/report.jsonl": '{"report":"local"}\n',
+			"local/report/local/1.log": "Local report log",
+			"notes/report.jsonl": '{"report":"notes"}\n',
+			"notes/report/2.bash.log": "Notes report log",
+		});
+
+		await Bun.write(transcript, '{"id":"stale"}\n');
+		await Bun.write(spill, "Tool output");
+		for (const [name, content] of keptFiles) {
+			await Bun.write(path.join(stale, name), content);
+		}
+
+		await age(spill, 60);
+		for (const [name] of keptFiles) {
+			await age(path.join(stale, name), 60);
+		}
+		for (const directory of ["local/report/local", "local/report", "notes/report", "local", "notes"]) {
+			await age(path.join(stale, directory), 60);
+		}
+		await age(project, 60);
+		await age(root, 60);
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		const result = await clearArtifactCache(root, 30);
+
+		for (const [name, content] of keptFiles) {
+			const file = path.join(stale, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+		expect(await exists(spill)).toBe(false);
+		expect(result).toEqual({ removed: 1 });
+	});
 });

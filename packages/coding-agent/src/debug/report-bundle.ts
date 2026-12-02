@@ -428,13 +428,14 @@ const SPILL_UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
 const SPILL_LEFTOVER_SUFFIX = new RegExp(String.raw`(?:\.tmp-${SPILL_UUID}|\.\d+\.${SPILL_UUID}\.bak)$`);
 
 /**
- * Walk real directories, starting at the session's spill root. A child directory is a spill root
- * only if it has a sibling transcript. At each root, select regular legacy spills and regular
- * current spills in its direct `local/` child, including both kinds of write leftovers.
+ * Start at the session's spill root and descend only from spill roots. Visit each root's
+ * direct `local/` child as a leaf, and visit other children only if a regular sibling
+ * `<name>.jsonl` makes them spill roots. Never follow symlinks or walk other directories.
+ * Select regular legacy spills at roots and regular `<N>.log` spills at `local/` leaves,
+ * including write leftovers for both.
  */
 async function* sessionSpillDirs(
 	directory: string,
-	isSpillRoot = true,
 	isSpillLocal = false,
 ): AsyncGenerator<{ directory: string; spills: string[] }> {
 	let entries: Dirent[];
@@ -446,23 +447,24 @@ async function* sessionSpillDirs(
 	}
 
 	let transcriptStems: Set<string> | undefined;
-	for (const entry of entries) {
-		if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-			(transcriptStems ??= new Set()).add(entry.name.slice(0, -6));
+	if (!isSpillLocal) {
+		for (const entry of entries) {
+			if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+				(transcriptStems ??= new Set()).add(entry.name.slice(0, -6));
+			}
 		}
 	}
 
 	let spills: string[] | undefined;
 	for (const entry of entries) {
-		if (entry.isDirectory()) {
-			yield* sessionSpillDirs(
-				path.join(directory, entry.name),
-				transcriptStems?.has(entry.name) === true,
-				isSpillRoot && entry.name === "local",
-			);
-		} else if ((isSpillRoot || isSpillLocal) && entry.isFile()) {
+		if (!isSpillLocal && entry.isDirectory()) {
+			const isLocal = entry.name === "local";
+			if (isLocal || transcriptStems?.has(entry.name)) {
+				yield* sessionSpillDirs(path.join(directory, entry.name), isLocal);
+			}
+		} else if (entry.isFile()) {
 			const name = entry.name.replace(SPILL_LEFTOVER_SUFFIX, "");
-			if ((isSpillRoot && LEGACY_SPILL_NAME.test(name)) || (isSpillLocal && spillIdOfFileName(name) !== undefined)) {
+			if (isSpillLocal ? spillIdOfFileName(name) !== undefined : LEGACY_SPILL_NAME.test(name)) {
 				(spills ??= []).push(path.join(directory, entry.name));
 			}
 		}

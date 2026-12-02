@@ -70,6 +70,8 @@ export interface DebugHost {
 	showDebugSelector(): Promise<void>;
 }
 
+const ARTIFACT_CACHE_MAX_AGE_DAYS = 30;
+
 /** Debug menu options. */
 const DEBUG_MENU_ITEMS = [
 	{ id: "open-artifacts", label: "Open: artifact folder", detail: "Open session artifacts in file manager" },
@@ -91,7 +93,7 @@ const DEBUG_MENU_ITEMS = [
 	{
 		id: "clear-cache",
 		label: "Clear: artifact cache",
-		detail: "Remove saved tool outputs from sessions unused for 30 days",
+		detail: `Remove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days`,
 	},
 ] as const;
 
@@ -483,18 +485,20 @@ export class DebugTools {
 		const oldestStr = stats.oldestDate ? stats.oldestDate.toLocaleDateString() : "unknown";
 		const confirmed = await this.#host.showHookConfirm(
 			"Clear Artifact Cache",
-			`Found ${stats.count} saved tool outputs (${sizeStr})\nOldest session use: ${oldestStr}\n\nRemove saved tool outputs from sessions unused for 30 days? Transcripts and other session files stay.`,
+			`Found ${stats.count} saved tool outputs (${sizeStr})\nOldest session use: ${oldestStr}\n\nRemove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days? Transcripts and other session files stay.`,
 		);
 		if (!confirmed) {
 			this.#host.showStatus("Cache clear cancelled.");
 			return;
 		}
 		try {
-			const result = await this.#working("Clearing artifact cache…", () => clearArtifactCache(sessionsDir, 30));
+			const result = await this.#working("Clearing artifact cache…", () =>
+				clearArtifactCache(sessionsDir, ARTIFACT_CACHE_MAX_AGE_DAYS),
+			);
 			const line: TspSpan[] = [
 				{
 					s: "success",
-					t: `- Removed ${result.removed} saved tool outputs from sessions unused for 30 days; transcripts and other session files stay`,
+					t: `- Removed ${result.removed} saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days; transcripts and other session files stay`,
 				},
 			];
 			// A terminal separates blocks by a blank row; Tern gets the line's own spacer over a wrapped text.
