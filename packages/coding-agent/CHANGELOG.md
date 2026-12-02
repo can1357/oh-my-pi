@@ -48,6 +48,7 @@
 - Reading an `arxiv.org/pdf/<id>` URL returns the paper's full text again instead of only its title, authors and abstract ([#21297](https://github.com/can1357/oh-my-pi/pull/21297) by [@Xytronix](https://github.com/Xytronix))
 - The prompt box keeps its attachment chips, borders and status line on screen when the layout overflows: the editor now reserves the rows the attachment band takes, so the transcript gives up rows instead of clipping the composer's bottom ([#21288](https://github.com/can1357/oh-my-pi/issues/21288))
 - An `ast_edit` call whose `paths` arrived as a JSON-encoded string no longer crashes omp while rendering it, nor again on every `--resume` of that session ([#21343](https://github.com/can1357/oh-my-pi/issues/21343))
+- New Hindsight seed mental models now get a full rewrite every Sunday at 03:00 UTC, so their `delta` refreshes no longer let them grow far past `max_tokens` (Hindsight 1.1 or later). Existing models keep their trigger: add the schedule with `hindsight mental-model update <bank> <id> --trigger-full-refresh-cron "0 3 * * 0"`, and shrink one now with `hindsight mental-model refresh <bank> <id> --full` ([#21353](https://github.com/can1357/oh-my-pi/pull/21353) by [@enieuwy](https://github.com/enieuwy))
 
 ### Changed
 
