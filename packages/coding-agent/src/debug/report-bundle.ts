@@ -8,7 +8,16 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
-import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, logger } from "@oh-my-pi/pi-utils";
+import {
+	APP_NAME,
+	getLogPath,
+	getLogsDir,
+	getReportsDir,
+	isEnoent,
+	localDay,
+	logger,
+	spillIdOfFileName,
+} from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions } from "../session/sub-sessions";
@@ -412,51 +421,117 @@ async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
 	return dirs;
 }
 
-/** Total bytes of regular files under `dir`, recursively. */
-async function directorySize(dir: string): Promise<number> {
-	let total = 0;
+// ArtifactManager.allocatePath wrote <id>.<tool>.log. Match the old reader before b279532036 folded artifact:// into local://.
+const LEGACY_SPILL_NAME = /^(\d+)\..*\.log$/;
+// The suffixes are from writeArtifact and replaceAfterWindowsRenameFailure, respectively.
+const SPILL_UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
+const SPILL_LEFTOVER_SUFFIX = new RegExp(String.raw`(?:\.tmp-${SPILL_UUID}|\.\d+\.${SPILL_UUID}\.bak)$`);
+
+/**
+ * Walk real directories, starting at the session's spill root. A child directory is a spill root
+ * only if it has a sibling transcript. At each root, select regular legacy spills and regular
+ * current spills in its direct `local/` child, including both kinds of write leftovers.
+ */
+async function* sessionSpillDirs(
+	directory: string,
+	isSpillRoot = true,
+	isSpillLocal = false,
+): AsyncGenerator<{ directory: string; spills: string[] }> {
+	let entries: Dirent[];
 	try {
-		for (const entry of await fs.readdir(dir, { recursive: true, withFileTypes: true })) {
-			if (!entry.isFile()) continue;
-			try {
-				total += (await fs.stat(path.join(entry.parentPath, entry.name))).size;
-			} catch {
-				// Removed while scanning
+		if (!(await fs.lstat(directory)).isDirectory()) return;
+		entries = await fs.readdir(directory, { withFileTypes: true });
+	} catch {
+		return;
+	}
+
+	let transcriptStems: Set<string> | undefined;
+	for (const entry of entries) {
+		if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+			(transcriptStems ??= new Set()).add(entry.name.slice(0, -6));
+		}
+	}
+
+	let spills: string[] | undefined;
+	for (const entry of entries) {
+		if (entry.isDirectory()) {
+			yield* sessionSpillDirs(
+				path.join(directory, entry.name),
+				transcriptStems?.has(entry.name) === true,
+				isSpillRoot && entry.name === "local",
+			);
+		} else if ((isSpillRoot || isSpillLocal) && entry.isFile()) {
+			const name = entry.name.replace(SPILL_LEFTOVER_SUFFIX, "");
+			if ((isSpillRoot && LEGACY_SPILL_NAME.test(name)) || (isSpillLocal && spillIdOfFileName(name) !== undefined)) {
+				(spills ??= []).push(path.join(directory, entry.name));
 			}
 		}
-	} catch {
-		// Inaccessible directory
 	}
-	return total;
+	if (spills) yield { directory, spills };
 }
 
-/** Count, total size, and oldest last use of the session artifact directories under `sessionsDir`. */
+/** Prune a directory changed by the clear, then its parents, stopping at a removal failure or the session root. */
+async function pruneEmptySpillDirs(directory: string, sessionDir: string): Promise<void> {
+	for (let dir = directory; ; dir = path.dirname(dir)) {
+		try {
+			await fs.rmdir(dir);
+		} catch {
+			return;
+		}
+		if (dir === sessionDir) return;
+	}
+}
+
+/** Count and size of spills of any age, and the oldest last use of a session with spills (null if none). */
 export async function getArtifactCacheStats(
 	sessionsDir: string,
 ): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
-	const dirs = await listArtifactDirs(sessionsDir);
+	let count = 0;
 	let totalSize = 0;
 	let oldestDate: Date | null = null;
-	for (const dir of dirs) {
-		totalSize += await directorySize(dir.path);
-		if (!oldestDate || dir.lastUsed < oldestDate) oldestDate = dir.lastUsed;
+	for (const dir of await listArtifactDirs(sessionsDir)) {
+		const previousCount = count;
+		for await (const { spills } of sessionSpillDirs(dir.path)) {
+			for (const spill of spills) {
+				try {
+					const stat = await fs.lstat(spill);
+					if (!stat.isFile()) continue;
+					count++;
+					totalSize += stat.size;
+				} catch {
+					// Skip files removed or made inaccessible during the scan.
+				}
+			}
+		}
+		if (count > previousCount && (!oldestDate || dir.lastUsed < oldestDate)) oldestDate = dir.lastUsed;
 	}
-	return { count: dirs.length, totalSize, oldestDate };
+	return { count, totalSize, oldestDate };
 }
 
-/** Remove session artifact directories whose session was last used more than `daysOld` days ago; transcripts stay. */
+/**
+ * Remove and count spills from sessions last used more than `daysOld` days ago.
+ * Keep other files and remove only directories this leaves empty.
+ */
 export async function clearArtifactCache(sessionsDir: string, daysOld: number = 30): Promise<{ removed: number }> {
 	const cutoff = new Date();
 	cutoff.setDate(cutoff.getDate() - daysOld);
 	let removed = 0;
 	for (const dir of await listArtifactDirs(sessionsDir)) {
 		if (dir.lastUsed >= cutoff) continue;
-		try {
-			await fs.rm(dir.path, { recursive: true, force: true });
-			removed++;
-		} catch {
-			// Skip directories that cannot be removed
+		const changedDirs: string[] = [];
+		for await (const { directory, spills } of sessionSpillDirs(dir.path)) {
+			const previousCount = removed;
+			for (const spill of spills) {
+				try {
+					await fs.unlink(spill);
+					removed++;
+				} catch {
+					// Skip files that cannot be removed.
+				}
+			}
+			if (removed > previousCount) changedDirs.push(directory);
 		}
+		for (const directory of changedDirs) await pruneEmptySpillDirs(directory, dir.path);
 	}
 	return { removed };
 }
