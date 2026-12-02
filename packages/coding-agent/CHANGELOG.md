@@ -82,6 +82,7 @@
 - In Tern, `/resume` sends only the sessions in sight, so jumping with End or scrolling through tens of thousands of sessions stays quick (needs a Tern with picker windowing)
 - Bash `pgrep`/`pkill`/`pidwait` read unquoted pattern words as one phrase: `pkill -f bun test` matches `bun test`, no longer every process mentioning `bun` or `test`
 - `/login` group rows show whether one of their sign-in methods is connected, like single-provider rows
+- Exa API web search uses Exa's `lite` search type and returns query-relevant highlights as snippets instead of requesting per-result summaries, so each search costs less and returns sooner; Exa results no longer carry a synthesized answer
 
 ## [19.4.1] - 2026-12-01
 

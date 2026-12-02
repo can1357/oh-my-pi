@@ -1,10 +1,8 @@
 /**
  * Exa Web Search Provider
  *
- * High-quality neural search via Exa Search API.
- * Returns structured search results with optional content extraction.
- * Requests per-result summaries via `contents.summary` and synthesizes
- * them into a combined `answer` string on the SearchResponse.
+ * Searches through the Exa Search API with the low-latency `lite` type and
+ * uses per-result `highlights` (query-relevant passages) as snippets.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { $env, asRecord } from "@oh-my-pi/pi-utils";
@@ -108,14 +106,13 @@ export function resetExaSearchThrottleForTest(): void {
 	exaSearchThrottle = Promise.resolve();
 }
 
-type ExaSearchType = "neural" | "fast" | "auto" | "deep";
-
-type ExaSearchParamType = ExaSearchType | "keyword";
+/** Exa's recommended search types; `lite` serves from the index, the deep types synthesize and take seconds. */
+type ExaSearchType = "lite" | "auto" | "deep-lite" | "deep";
 
 export interface ExaSearchParams {
 	query: string;
 	num_results?: number;
-	type?: ExaSearchParamType;
+	type?: ExaSearchType;
 	include_domains?: string[];
 	exclude_domains?: string[];
 	start_published_date?: string;
@@ -218,40 +215,14 @@ function parseExaMcpTextPayload(payload: unknown): ExaSearchResponse | null {
 	return { results };
 }
 
-export function normalizeSearchType(type: ExaSearchParamType | undefined): ExaSearchType {
-	if (!type) return "auto";
-	if (type === "keyword") return "fast";
-	return type;
-}
-
-/** Maximum number of per-result summaries to include in the synthesized answer. */
-const MAX_ANSWER_SUMMARIES = 3;
-
-/**
- * Synthesize an answer string from per-result summaries returned by Exa.
- * Returns `undefined` when no non-empty summaries are available so callers
- * can leave `SearchResponse.answer` unset (matching other providers).
- */
-export function synthesizeAnswer(results: ExaSearchResult[]): string | undefined {
-	const parts: string[] = [];
-	for (const r of results) {
-		if (parts.length >= MAX_ANSWER_SUMMARIES) break;
-		const summary = r.summary?.trim();
-		if (!summary) continue;
-		const title = r.title?.trim() || r.url || "Untitled";
-		parts.push(`**${title}**: ${summary}`);
-	}
-	return parts.length > 0 ? parts.join("\n\n") : undefined;
-}
-
 /** Build the request body for `callExaSearch`. Exported for testing. */
 export function buildExaRequestBody(params: ExaSearchParams): Record<string, unknown> {
 	const body: Record<string, unknown> = {
 		query: params.query,
 		numResults: params.num_results ?? 10,
-		type: normalizeSearchType(params.type),
+		type: params.type ?? "lite",
 		contents: {
-			summary: { query: params.query },
+			highlights: { maxCharacters: MAX_EXA_SNIPPET_CHARS },
 		},
 	};
 
@@ -421,7 +392,7 @@ export async function searchExa(params: ExaSearchParams): Promise<SearchResponse
 			sources.push({
 				title: result.title ?? result.url,
 				url: result.url,
-				snippet: (result.summary || result.text || result.highlights?.join(" ") || undefined)?.slice(
+				snippet: (result.highlights?.join(" ") || result.text || result.summary || undefined)?.slice(
 					0,
 					MAX_EXA_SNIPPET_CHARS,
 				),
@@ -435,12 +406,8 @@ export async function searchExa(params: ExaSearchParams): Promise<SearchResponse
 	// Apply num_results limit if specified
 	const limitedSources = params.num_results ? sources.slice(0, params.num_results) : sources;
 
-	// Synthesize answer only from results that have a URL (same guard as sources loop)
-	const answer = response.results ? synthesizeAnswer(response.results.filter(r => !!r.url)) : undefined;
-
 	return {
 		provider: "exa",
-		answer,
 		sources: limitedSources,
 		requestId: response.requestId,
 	};
