@@ -58,6 +58,8 @@ export class NestedContextFiles {
 	readonly #options: NestedContextFilesOptions;
 	/** Files touched since the last delivery point, by absolute path. */
 	readonly #pending = new Map<string, NestedContextFile>();
+	/** Each scope's files, discovered once until {@link clear}. */
+	readonly #discovered = new Map<string, Promise<NestedContextFile[]>>();
 
 	constructor(host: NestedContextFilesHost, options: NestedContextFilesOptions = {}) {
 		this.#host = host;
@@ -70,13 +72,12 @@ export class NestedContextFiles {
 		const cwd = path.resolve(this.#host.cwd());
 		const scopes = new Set<string>();
 		for (const target of touchedPaths(ctx.toolCall.name, ctx.result.details)) {
-			const resolved = path.resolve(target);
+			const resolved = path.resolve(cwd, target);
 			if (!relativePathWithinNormalizedRoot(cwd, resolved)) continue;
 			for (const scope of governingScopes(cwd, await governingDir(resolved))) scopes.add(scope);
 		}
 		if (scopes.size === 0) return;
-		const disabledExtensions = [...cfgDisabledExtensions.get(this.#host.settings)];
-		const loaded = await Promise.all([...scopes].map(scope => this.#filesIn(scope, disabledExtensions)));
+		const loaded = await Promise.all([...scopes].map(scope => this.#filesIn(scope)));
 		for (const file of loaded.flat()) this.#pending.set(file.path, file);
 	}
 
@@ -114,13 +115,32 @@ export class NestedContextFiles {
 		};
 	}
 
-	/** Drops queued files; the conversation they were touched in is gone. */
+	/** Drops queued and discovered files; the conversation they were touched in is gone. */
 	clear(): void {
 		this.#pending.clear();
+		this.#discovered.clear();
+	}
+
+	/**
+	 * The scope's files, discovered on its first touch. Discovery reads through the process-wide fs
+	 * cache, which only `/new` and `/clear` reset, so a later pass before {@link clear} would find
+	 * the same files; a failed one is retried on the next touch.
+	 */
+	#filesIn(scope: string): Promise<NestedContextFile[]> {
+		let files = this.#discovered.get(scope);
+		if (!files) {
+			files = this.#discover(scope).catch(error => {
+				this.#discovered.delete(scope);
+				throw error;
+			});
+			this.#discovered.set(scope, files);
+		}
+		return files;
 	}
 
 	/** The files startup discovery would load for `scope` itself, had the session started there. */
-	async #filesIn(scope: string, disabledExtensions: string[]): Promise<NestedContextFile[]> {
+	async #discover(scope: string): Promise<NestedContextFile[]> {
+		const disabledExtensions = [...cfgDisabledExtensions.get(this.#host.settings)];
 		const found = await loadProjectContextFiles({ cwd: scope, disabledExtensions });
 		return (this.#options.excludeAgentsMd ? withoutAgentsMd(found) : found).flatMap(file =>
 			// Project files only (user files carry no depth), and only the scope's own: its ancestors are scopes too.
