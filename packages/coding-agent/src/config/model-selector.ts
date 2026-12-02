@@ -117,3 +117,31 @@ export function splitUpstreamRouting(pattern: string): { base: string; upstream:
 	const trailing = colon === -1 ? "" : rest.slice(colon);
 	return { base: pattern.slice(0, at) + trailing, upstream };
 }
+
+/** A selector's model, explicit effort and `@upstream` routing, as {@link parseRoutedModelString} reads them. */
+export interface RoutedModelString {
+	provider: string;
+	id: string;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The `@<slug>` routing split off the id; undefined for a literal or unrouted id. */
+	upstream: string | undefined;
+}
+
+/**
+ * Parse a model selector with its effort and `@upstream` routing. A proven literal id
+ * (`options.isLiteralModelId`) wins over routing, so `google-vertex/claude-opus-4-8@default` stays one id
+ * when the catalog has it; otherwise a trailing `@<slug>` is split off before the effort, in either
+ * authored order (`…@cerebras:high`, `…:high@cerebras`).
+ */
+export function parseRoutedModelString(
+	modelStr: string,
+	options?: ModelStringParseOptions,
+): RoutedModelString | undefined {
+	const trimmed = modelStr.trim();
+	const literal = parseModelString(trimmed, options);
+	if (literal && options?.isLiteralModelId?.(literal.provider, literal.id)) return { ...literal, upstream: undefined };
+	const routing = splitUpstreamRouting(trimmed);
+	if (!routing) return literal ? { ...literal, upstream: undefined } : undefined;
+	const parsed = parseModelString(routing.base.trim(), options);
+	return parsed ? { ...parsed, upstream: routing.upstream } : undefined;
+}

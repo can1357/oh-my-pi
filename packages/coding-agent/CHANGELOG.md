@@ -91,7 +91,7 @@
 - In Tern, `/resume` sends only the sessions in sight, so jumping with End or scrolling through tens of thousands of sessions stays quick (needs a Tern with picker windowing)
 - Bash `pgrep`/`pkill`/`pidwait` read unquoted pattern words as one phrase: `pkill -f bun test` matches `bun test`, no longer every process mentioning `bun` or `test`
 - `/login` group rows show whether one of their sign-in methods is connected, like single-provider rows
-- `/models` fallback chain entries show like role rows: the model (with its `@upstream` route) in the row and its effort in the Thinking column, instead of the raw `provider/id:high` selector; the chain preview, the transcript's `Fallback:` and `Fallback succeeded` notices, and the startup usage-fallback warning name models the same way (`openai/gpt-5.5 · high`). Saved chains are written back unchanged
+- `/models` fallback chain entries and fallback notices show the model and its effort apart (`openai/gpt-5.5 · high`) instead of the raw `provider/id:high` selector ([#21468](https://github.com/can1357/oh-my-pi/pull/21468) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.1] - 2026-12-01
 

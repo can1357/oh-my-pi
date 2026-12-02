@@ -16,6 +16,7 @@ import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { UiNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { initTheme, setSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
@@ -864,13 +865,17 @@ describe("ModelHub", () => {
 			return words.length > 1 ? `${words[0]} · ${words.at(-1)}` : (words[0] ?? "");
 		}
 
+		function isPicker(node: UiNode | null): node is UiNode<"picker"> {
+			return node?.kind === "picker";
+		}
+
 		/** The props the hub's picker carries, as a native frontend receives them. */
-		function hubPickerProps(hub: LayerTerminal): TspPickerProps {
+		function hubPickerProps(hub: LayerTerminal): Readonly<TspPickerProps> {
 			hub.render();
 			const layer = hub.term.surface.layer()[0];
 			const picker = layer ? firstOfKind(layer, "picker") : null;
-			if (!picker) throw new Error("Expected the model picker");
-			return picker.props() as unknown as TspPickerProps;
+			if (!isPicker(picker)) throw new Error("Expected the model picker");
+			return picker.props();
 		}
 
 		test("f on a role opens fallback assignment and Enter appends the picked model", () => {

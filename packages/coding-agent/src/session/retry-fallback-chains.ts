@@ -5,8 +5,9 @@ import { cfgModelRoles } from "../config/model-settings";
 import {
 	formatModelSelectorLabel,
 	formatModelSelectorValue,
+	MAX_THINKING_SUFFIX_OPTIONS,
 	parseModelString,
-	splitUpstreamRouting,
+	parseRoutedModelString,
 } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -165,18 +166,21 @@ export function formatRetryFallbackBaseSelector(selector: RetryFallbackSelector)
 }
 
 /**
- * A fallback selector as notices print it: `openrouter/z-ai/glm-4.7@fireworks · high`, routing kept in
- * either authored order; text that does not parse stays as written.
+ * A fallback selector as notices print it: `openrouter/z-ai/glm-4.7@fireworks · high`. It parses like the
+ * `/models` Roles rows (a literal id first, then `@upstream` routing in either authored order), so both
+ * name an entry alike; text that does not parse stays as written.
  */
 export function formatRetryFallbackSelectorLabel(
 	selector: string,
 	modelLookup?: Pick<RetryFallbackModelLookup, "find">,
 ): string {
-	const routing = splitUpstreamRouting(selector.trim());
-	const parsed = parseRetryFallbackSelector(routing?.base ?? selector, modelLookup);
+	const parsed = parseRoutedModelString(selector, {
+		...MAX_THINKING_SUFFIX_OPTIONS,
+		isLiteralModelId: (provider, id) => modelLookup?.find(provider, id) !== undefined,
+	});
 	if (!parsed) return selector;
-	const model = formatRetryFallbackBaseSelector(parsed);
-	return formatModelSelectorLabel(routing ? `${model}@${routing.upstream}` : model, parsed.thinkingLevel);
+	const model = `${parsed.provider}/${parsed.id}`;
+	return formatModelSelectorLabel(parsed.upstream ? `${model}@${parsed.upstream}` : model, parsed.thinkingLevel);
 }
 
 /** Whether a provider is registered or configured for discovery. */

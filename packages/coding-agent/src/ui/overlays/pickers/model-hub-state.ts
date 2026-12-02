@@ -24,7 +24,12 @@ import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui"
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { isValidModelPresetName } from "../../../config/model-presets";
-import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
+import {
+	formatModelSelectorValue,
+	MAX_THINKING_SUFFIX_OPTIONS,
+	parseRoutedModelString,
+	type RoutedModelString,
+} from "../../../config/model-selector";
 import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
 import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../../modes/view-model/chrome/format";
@@ -1268,24 +1273,11 @@ export class ModelHubState {
 	}
 
 	/** A chain entry's model, effort and `@upstream` routing (an exact literal id wins over routing). */
-	#parseFallbackEntry(
-		raw: string,
-	):
-		| { provider: string; id: string; thinkingLevel?: ConfiguredThinkingLevel; upstream: string | undefined }
-		| undefined {
-		const trimmed = raw.trim();
-		const parse = (pattern: string) =>
-			parseModelString(pattern, {
-				allowMaxSuffix: true,
-				allowAutoAlias: true,
-				isLiteralModelId: (provider, id) => this.#findFallbackModel(provider, id) !== undefined,
-			});
-		const literal = parse(trimmed);
-		if (literal && this.#findFallbackModel(literal.provider, literal.id)) return { ...literal, upstream: undefined };
-		const routing = splitUpstreamRouting(trimmed);
-		if (!routing) return literal ? { ...literal, upstream: undefined } : undefined;
-		const parsed = parse(routing.base.trim());
-		return parsed ? { ...parsed, upstream: routing.upstream } : undefined;
+	#parseFallbackEntry(raw: string): RoutedModelString | undefined {
+		return parseRoutedModelString(raw, {
+			...MAX_THINKING_SUFFIX_OPTIONS,
+			isLiteralModelId: (provider, id) => this.#findFallbackModel(provider, id) !== undefined,
+		});
 	}
 
 	/** `t` on a chain entry: inherit, off and the model's efforts (wildcards always inherit). */

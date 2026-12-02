@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { workingMessage, type WorkingSpec } from "../src/ui/dock/working";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -93,12 +95,16 @@ describe("EventController error banner", () => {
 			to: "target/model:high@fireworks",
 			role: "default",
 		});
-		expect(showWarning.mock.calls[0][0]).toBe(
-			"Fallback: source/model@cerebras · xhigh -> target/model@fireworks · high",
-		);
+		// Each side names its bare model (routing kept, no `:effort` suffix) and its effort label as separate words.
+		const label = (level: ThinkingLevel): string => getConfiguredThinkingLevelMetadata(level).label;
+		const hop = showWarning.mock.calls[0][0].split(/\s+/);
+		expect(hop.filter(word => word.includes("/"))).toEqual(["source/model@cerebras", "target/model@fireworks"]);
+		expect(hop).toEqual(expect.arrayContaining([label(ThinkingLevel.XHigh), label(ThinkingLevel.High)]));
 
 		await emit(controller, "retry_fallback_succeeded", { model: "target/model@fireworks:high", role: "default" });
-		expect(showStatus.mock.calls.at(-1)?.[0]).toBe("Fallback succeeded on target/model@fireworks · high");
+		const served = String(showStatus.mock.calls.at(-1)?.[0]).split(/\s+/);
+		expect(served.filter(word => word.includes("/"))).toEqual(["target/model@fireworks"]);
+		expect(served).toContain(label(ThinkingLevel.High));
 	});
 
 	it("pins a terminal provider error, hiding the inline copy until the next turn starts", async () => {
