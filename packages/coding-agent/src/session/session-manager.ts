@@ -677,6 +677,7 @@ export class SessionEntryIndex {
 		this.#usage = emptyUsageStatistics();
 		this.#generation++;
 		this.#branchCache = undefined;
+		this.#compactionMemo = undefined;
 	}
 
 	rebuild(entries: readonly SessionEntry[]): void {
