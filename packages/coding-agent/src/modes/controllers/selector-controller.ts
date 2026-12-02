@@ -2190,6 +2190,7 @@ export class SelectorController {
 						locked,
 						terminalRows: () => this.ctx.shell.size().rows,
 						fillHeight: true,
+						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 						onSelect: session => {
 							if (locked.peek()) return;
 							locked.set(true);
