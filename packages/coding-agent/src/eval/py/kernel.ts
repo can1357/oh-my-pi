@@ -113,6 +113,7 @@ function availabilityKey(cwd: string, interpreter?: string): string {
 		path.resolve(cwd),
 		interpreter ?? "",
 		$env.PATH,
+		$env.PROTO_HOME,
 		$env.VIRTUAL_ENV,
 		$env.CONDA_PREFIX,
 		$env.HOME,
