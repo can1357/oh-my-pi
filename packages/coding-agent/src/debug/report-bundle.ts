@@ -6,6 +6,7 @@
 
 import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
 import {
@@ -19,6 +20,7 @@ import {
 	spillIdOfFileName,
 } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+import { resolveLocalRoot } from "../internal-urls/local-root";
 import { readSessionHeaderId } from "../session/session-loader";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -375,10 +377,11 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
 	};
 }
 
-/** One session artifact directory, `<sessions>/<project>/<session>/`, and when its session was last used. */
+/** One session's artifact directory (which may not exist), transcript path, and last use. */
 interface ArtifactDir {
 	path: string;
-	/** Newer of the directory's and its transcript's (`<session>.jsonl`) mtime; a resumed session stays fresh. */
+	transcriptPath: string;
+	/** Newer of the directory and transcript mtimes, or the sole mtime if only one exists. */
 	lastUsed: Date;
 }
 
@@ -393,29 +396,61 @@ async function subdirectories(dir: string): Promise<string[]> {
 }
 
 /**
- * Session artifact directories under `sessionsDir`. Sessions live in one folder per project
- * (`<project>/<session>.jsonl`), each with its artifact directory beside it (`<project>/<session>/`);
- * project folders and transcripts are never artifacts.
+ * Sessions under `sessionsDir`, grouped by project. A session can have an artifact directory,
+ * a regular `.jsonl` transcript, or both. Skip dot-entries, and keep the transcript's mtime
+ * for transcript-only sessions.
  */
 async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
 	const dirs: ArtifactDir[] = [];
 	for (const project of await subdirectories(sessionsDir)) {
 		const projectDir = path.join(sessionsDir, project);
-		for (const session of await subdirectories(projectDir)) {
-			const dirPath = path.join(projectDir, session);
-			let lastUsed: Date;
-			try {
-				lastUsed = (await fs.stat(dirPath)).mtime;
-			} catch {
-				continue;
+		let entries: Dirent[];
+		try {
+			entries = await fs.readdir(projectDir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		const directoryNames = new Set<string>();
+		for (const entry of entries) {
+			if (entry.isDirectory()) directoryNames.add(entry.name);
+		}
+		for (const entry of entries) {
+			const { name } = entry;
+			if (name.startsWith(".")) continue;
+			if (entry.isDirectory()) {
+				const dirPath = path.join(projectDir, name);
+				const transcriptPath = `${dirPath}.jsonl`;
+				let lastUsed: Date;
+				try {
+					lastUsed = (await fs.stat(dirPath)).mtime;
+				} catch {
+					continue;
+				}
+				try {
+					const transcriptMtime = (await fs.stat(transcriptPath)).mtime;
+					if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
+				} catch {
+					// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
+				}
+				dirs.push({ path: dirPath, transcriptPath, lastUsed });
+			} else if (entry.isFile() && name.endsWith(".jsonl")) {
+				const stem = name.slice(0, -6);
+				if (directoryNames.has(stem)) continue;
+				const dirPath = path.join(projectDir, stem);
+				try {
+					// Use the filesystem's name matching for a directory with different casing.
+					if ((await fs.lstat(dirPath)).isDirectory()) continue;
+				} catch (err) {
+					if (!isEnoent(err)) continue;
+				}
+				const transcriptPath = path.join(projectDir, name);
+				try {
+					const transcript = await fs.lstat(transcriptPath);
+					if (transcript.isFile()) dirs.push({ path: dirPath, transcriptPath, lastUsed: transcript.mtime });
+				} catch {
+					// Skip a transcript that disappeared or became inaccessible.
+				}
 			}
-			try {
-				const transcriptMtime = (await fs.stat(`${dirPath}.jsonl`)).mtime;
-				if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
-			} catch {
-				// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
-			}
-			dirs.push({ path: dirPath, lastUsed });
 		}
 	}
 	return dirs;
@@ -427,19 +462,55 @@ const LEGACY_SPILL_NAME = /^(\d+)\..*\.log$/;
 const SPILL_UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
 const SPILL_LEFTOVER_SUFFIX = new RegExp(String.raw`(?:\.tmp-${SPILL_UUID}|\.\d+\.${SPILL_UUID}\.bak)$`);
 
+export interface ArtifactCacheOptions {
+	platform?: NodeJS.Platform;
+	tmpDir?: string;
+}
+
+interface SpillDir {
+	directory: string;
+	spills: string[];
+	pruneBoundary: string;
+}
+
+function isOutsideSessionDir(sessionDir: string, candidate: string): boolean {
+	const relative = path.relative(sessionDir, candidate);
+	return relative.startsWith("..") || path.isAbsolute(relative);
+}
+
 /**
- * Start at the session folder as a spill root. Within each spill root, compare names exactly:
- * a `local/` child has the local role, and any child directory with a regular sibling
- * `<name>.jsonl` has the root role. A directory can have both roles in one visit.
- * Only roots look for transcripts and descend into children.
- * Select regular legacy spills at roots and regular `<N>.log` spills in the local role,
- * including write leftovers for both. Never follow symlinks.
+ * The session folder and child directories with regular sibling transcripts are spill roots.
+ * Compare names exactly: a `local/` child has the local role and can also be a spill root.
+ * Only roots look for transcripts and descend into children. Each root also checks for a
+ * temporary `local://` directory outside the session tree, even if the root itself is missing.
+ * Select regular legacy spills at roots and regular `<N>.log` spills in local directories,
+ * including write leftovers for both. Never follow symlinked spill directories.
  */
 async function* sessionSpillDirs(
 	directory: string,
-	isSpillRoot = true,
+	pruneBoundary: string,
+	options: Required<ArtifactCacheOptions>,
+	transcriptPath: string | undefined,
 	isSpillLocal = false,
-): AsyncGenerator<{ directory: string; spills: string[] }> {
+): AsyncGenerator<SpillDir> {
+	const isSpillRoot = transcriptPath !== undefined;
+	if (isSpillRoot) {
+		const { platform, tmpDir } = options;
+		const getArtifactsDir = () => directory;
+		// Probe without an id: in-tree local roots need no transcript read.
+		const candidate = resolveLocalRoot({ getArtifactsDir }, platform, tmpDir);
+		if (isOutsideSessionDir(pruneBoundary, candidate)) {
+			const id = await readSessionHeaderId(transcriptPath).catch(() => undefined);
+			if (id !== undefined) {
+				// Resolve the external leaf with the actual session id.
+				const external = resolveLocalRoot({ getArtifactsDir, getSessionId: () => id }, platform, tmpDir);
+				if (isOutsideSessionDir(pruneBoundary, external)) {
+					yield* sessionSpillDirs(external, external, options, undefined, true);
+				}
+			}
+		}
+	}
+
 	let entries: Dirent[];
 	try {
 		if (!(await fs.lstat(directory)).isDirectory()) return;
@@ -464,7 +535,8 @@ async function* sessionSpillDirs(
 			const isLocal = name === "local";
 			const isRoot = transcriptStems?.has(name) ?? false;
 			if (isLocal || isRoot) {
-				yield* sessionSpillDirs(path.join(directory, entry.name), isRoot, isLocal);
+				const child = path.join(directory, name);
+				yield* sessionSpillDirs(child, pruneBoundary, options, isRoot ? `${child}.jsonl` : undefined, isLocal);
 			}
 		} else if (entry.isFile()) {
 			const name = entry.name.replace(SPILL_LEFTOVER_SUFFIX, "");
@@ -473,31 +545,36 @@ async function* sessionSpillDirs(
 			}
 		}
 	}
-	if (spills) yield { directory, spills };
+	if (spills) yield { directory, spills, pruneBoundary };
 }
 
-/** Prune a directory changed by the clear, then its parents, stopping at a removal failure or the session root. */
-async function pruneEmptySpillDirs(directory: string, sessionDir: string): Promise<void> {
+/** Prune empty directories up to the session folder in-tree, or only the temporary leaf outside it. */
+async function pruneEmptySpillDirs(directory: string, pruneBoundary: string): Promise<void> {
 	for (let dir = directory; ; dir = path.dirname(dir)) {
 		try {
 			await fs.rmdir(dir);
 		} catch {
 			return;
 		}
-		if (dir === sessionDir) return;
+		if (dir === pruneBoundary) return;
 	}
 }
 
-/** Count and size of spills of any age, and the oldest last use of a session with spills (null if none). */
+/**
+ * Count and size spills of any age, including spills in temporary `local://` roots. The oldest
+ * date is the earliest last use of a session with spills, even if all are outside the tree.
+ */
 export async function getArtifactCacheStats(
 	sessionsDir: string,
+	{ platform = process.platform, tmpDir = os.tmpdir() }: ArtifactCacheOptions = {},
 ): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
+	const options = { platform, tmpDir };
 	let count = 0;
 	let totalSize = 0;
 	let oldestDate: Date | null = null;
 	for (const dir of await listArtifactDirs(sessionsDir)) {
 		const previousCount = count;
-		for await (const { spills } of sessionSpillDirs(dir.path)) {
+		for await (const { spills } of sessionSpillDirs(dir.path, dir.path, options, dir.transcriptPath)) {
 			for (const spill of spills) {
 				try {
 					const stat = await fs.lstat(spill);
@@ -516,16 +593,24 @@ export async function getArtifactCacheStats(
 
 /**
  * Remove and count spills from sessions last used more than `daysOld` days ago.
- * Keep other files and remove only directories this leaves empty.
+ * Check in-tree spill directories and temporary `local://` roots, including for transcript-only sessions.
+ * Keep other files. Remove only directories the clear leaves empty, and never the parents of a
+ * temporary `local://` root.
  */
-export async function clearArtifactCache(sessionsDir: string, daysOld: number = 30): Promise<{ removed: number }> {
+export async function clearArtifactCache(
+	sessionsDir: string,
+	daysOld: number = 30,
+	{ platform = process.platform, tmpDir = os.tmpdir() }: ArtifactCacheOptions = {},
+): Promise<{ removed: number }> {
+	const options = { platform, tmpDir };
 	const cutoff = new Date();
 	cutoff.setDate(cutoff.getDate() - daysOld);
 	let removed = 0;
 	for (const dir of await listArtifactDirs(sessionsDir)) {
 		if (dir.lastUsed >= cutoff) continue;
-		const changedDirs: string[] = [];
-		for await (const { directory, spills } of sessionSpillDirs(dir.path)) {
+		const changedDirs: Pick<SpillDir, "directory" | "pruneBoundary">[] = [];
+		for await (const spillDir of sessionSpillDirs(dir.path, dir.path, options, dir.transcriptPath)) {
+			const { directory, spills, pruneBoundary } = spillDir;
 			const previousCount = removed;
 			for (const spill of spills) {
 				try {
@@ -535,9 +620,9 @@ export async function clearArtifactCache(sessionsDir: string, daysOld: number = 
 					// Skip files that cannot be removed.
 				}
 			}
-			if (removed > previousCount) changedDirs.push(directory);
+			if (removed > previousCount) changedDirs.push({ directory, pruneBoundary });
 		}
-		for (const directory of changedDirs) await pruneEmptySpillDirs(directory, dir.path);
+		for (const { directory, pruneBoundary } of changedDirs) await pruneEmptySpillDirs(directory, pruneBoundary);
 	}
 	return { removed };
 }
