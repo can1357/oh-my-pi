@@ -11,7 +11,6 @@
  * covers the same replace against a live MySQL when `OMP_TEST_SQL_MYSQL_URL`
  * is set.
  */
-
 import { describe, expect, it } from "bun:test";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
@@ -128,9 +127,7 @@ function mysqlFake(): { client: SqlSessionStorageClient; stored(path: string): s
 			}
 			throw new Error(`mysqlFake: unhandled statement: ${sql.slice(0, 60)}`);
 		},
-		async transaction(callback) {
-			return callback(client);
-		},
+		transaction: async callback => callback(client),
 	};
 	return {
 		client,
@@ -144,33 +141,22 @@ function mysqlFake(): { client: SqlSessionStorageClient; stored(path: string): s
 }
 
 const BODY = "title-slot-line\nheader-line\nentry-one\n";
+const SIZE = Buffer.byteLength(BODY, "utf8");
 
 describe("SqlSessionStorage (MySQL no-op replace)", () => {
-	it("does not latch a false conflict when affectedRows is 0 for a byte-identical body", async () => {
-		// The sync publish path (`writeTextSync`, used by manager rewrites) has
-		// no content readback: a backend `SessionWriteConflictError` lands in
-		// the drain error latch. Identical bodies must not produce one.
+	it("accepts a byte-identical replace on both the sync publish and atomic paths", async () => {
 		const { client, stored } = mysqlFake();
 		const storage = await SqlSessionStorage.create({ client });
 		expect(storage.adapter).toBe("mysql");
-
 		await storage.writeText("/s/n.jsonl", BODY);
-		const size = Buffer.byteLength(BODY, "utf8");
 
-		storage.writeTextSync("/s/n.jsonl", BODY, { expectedSize: size });
+		// `writeTextSync` has no content readback: a backend conflict would land in the drain error latch.
+		storage.writeTextSync("/s/n.jsonl", BODY, { expectedSize: SIZE });
 		await storage.drain();
 		expect(stored("/s/n.jsonl")).toBe(BODY);
-	});
-
-	it("commits a byte-identical writeTextAtomic at the current size", async () => {
-		const { client, stored } = mysqlFake();
-		const storage = await SqlSessionStorage.create({ client });
-
-		await storage.writeText("/s/a.jsonl", BODY);
-		const size = Buffer.byteLength(BODY, "utf8");
-
-		await storage.writeTextAtomic("/s/a.jsonl", BODY, { expectedSize: size });
-		expect(stored("/s/a.jsonl")).toBe(BODY);
+		// A byte-identical `writeTextAtomic` commits at the current size.
+		await storage.writeTextAtomic("/s/n.jsonl", BODY, { expectedSize: SIZE });
+		expect(stored("/s/n.jsonl")).toBe(BODY);
 	});
 
 	it("still throws a genuine conflict when another writer changed the body", async () => {
@@ -179,11 +165,10 @@ describe("SqlSessionStorage (MySQL no-op replace)", () => {
 		const peer = await SqlSessionStorage.create({ client });
 
 		await storage.writeText("/s/c.jsonl", BODY);
-		const staleSize = Buffer.byteLength(BODY, "utf8");
 		await peer.refresh();
 		await peer.writeText("/s/c.jsonl", `${BODY}peer-line\n`);
 
-		await expect(storage.writeTextAtomic("/s/c.jsonl", BODY, { expectedSize: staleSize })).rejects.toBeInstanceOf(
+		await expect(storage.writeTextAtomic("/s/c.jsonl", BODY, { expectedSize: SIZE })).rejects.toBeInstanceOf(
 			SessionWriteConflictError,
 		);
 		expect(stored("/s/c.jsonl")).toBe(`${BODY}peer-line\n`);
@@ -198,9 +183,9 @@ describe("SqlSessionStorage (MySQL no-op replace)", () => {
 		await peer.refresh();
 		await peer.unlink("/s/gone.jsonl");
 
-		await expect(
-			storage.writeTextAtomic("/s/gone.jsonl", BODY, { expectedSize: Buffer.byteLength(BODY, "utf8") }),
-		).rejects.toBeInstanceOf(SessionWriteConflictError);
+		await expect(storage.writeTextAtomic("/s/gone.jsonl", BODY, { expectedSize: SIZE })).rejects.toBeInstanceOf(
+			SessionWriteConflictError,
+		);
 		expect(stored("/s/gone.jsonl")).toBeUndefined();
 	});
 });

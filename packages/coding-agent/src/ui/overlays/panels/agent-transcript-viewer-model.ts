@@ -11,10 +11,11 @@
  */
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
-import { logger } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../../config/settings";
 import { formatModelString } from "../../../config/model-resolver";
 import type { AgentHubRemote } from "../../../modes/view-model/overlays/agent-hub";
+import type { SentPrompt } from "../../transcript/messages/user-message";
 import type {
 	AgentTranscriptEntry,
 	AgentTranscriptSource,
@@ -23,7 +24,8 @@ import type {
 import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model/overlays/usage-row";
 import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
-import { ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
+import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 
@@ -44,7 +46,7 @@ export interface ViewerAgentRef {
  */
 export interface ViewerTranscriptActions {
 	/** A prompt bubble's control or hold-menu entry (`copy-message`, `edit-turn`, `rewind-turn`, …). */
-	prompt(act: string, text: string, timestamp: number): void;
+	prompt(act: string, prompt: SentPrompt): void;
 	/** A reply's control or hold-menu entry (`copy-answer`, `retry-turn`, …). */
 	reply(act: string, message: AssistantMessage, copyText?: string): void;
 }
@@ -65,7 +67,17 @@ export interface AgentTranscriptViewerDeps {
 	/** Collab guest: the host serves the transcript. */
 	readonly remote?: AgentHubRemote;
 	/** Progress snapshot source for the stats row. */
-	readonly observers?: { getSession(id: string): { readonly progress?: ViewerProgress } | undefined };
+	readonly observers?: {
+		getSession(id: string):
+			| {
+					/** `"active"` while the agent runs; its elapsed time then advances from {@link progressAt}. */
+					readonly status?: string;
+					readonly progress?: ViewerProgress;
+					/** `Date.now()` when {@link progress} arrived; its `durationMs` was current then. */
+					readonly progressAt?: number;
+			  }
+			| undefined;
+	};
 	/** Revive+prompt path of messageable local agents (lazy). */
 	readonly lifecycle?: () => {
 		ensureLive(
@@ -266,7 +278,10 @@ export class AgentTranscriptViewerModel {
 
 	#metaSignature(): string {
 		const ref = this.ref();
-		return JSON.stringify([ref?.status, ref?.kind, ref?.parentId, ref?.sessionFile, this.progress()]);
+		const progress = this.progress();
+		// A running agent's time advances every poll: compare it as the stats row shows it, so the row redraws only when that text changes.
+		const shown = progress && { ...progress, durationMs: formatDuration(progress.durationMs) };
+		return JSON.stringify([ref?.status, ref?.kind, ref?.parentId, ref?.sessionFile, shown]);
 	}
 
 	touch(): void {
@@ -284,8 +299,12 @@ export class AgentTranscriptViewerModel {
 		return Boolean(this.deps.remote || this.deps.lifecycle);
 	}
 
+	/** The latest progress; a running agent's elapsed time advances from the snapshot's arrival, as snapshots that would only advance the clock are not sent. */
 	progress(): ViewerProgress | undefined {
-		return this.deps.observers?.getSession(this.deps.agentId)?.progress;
+		const session = this.deps.observers?.getSession(this.deps.agentId);
+		const progress = session?.progress;
+		if (!progress || session.status !== "active" || session.progressAt === undefined) return progress;
+		return { ...progress, durationMs: progress.durationMs + Math.max(0, Date.now() - session.progressAt) };
 	}
 
 	/** What the body says while there are no messages. */
@@ -628,6 +647,12 @@ export class AgentTranscriptViewerModel {
 						false,
 					);
 					call.seal();
+					for (const change of fileChangeCalls(message.toolCallId, message.toolName, message.details)) {
+						const card = fileChangeToolCall(change, message.timestamp);
+						card.setExpanded(untrack(this.expanded));
+						this.#tools.set(change.id, card);
+						added.push({ kind: "tool", id: change.id, call: card });
+					}
 					break;
 				}
 				case "compactionSummary":

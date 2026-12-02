@@ -13,10 +13,13 @@ import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets"
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
+import type { SessionSpend } from "../../session/session-entries";
+import { sessionSpend, spendSinceFork } from "../../session/session-spend";
 import type { StatusFacts } from "./facts";
 import {
 	billingSummary,
 	clampStart,
+	compactionMark,
 	contextColor,
 	contextLevel,
 	contextTone,
@@ -104,15 +107,14 @@ export function thinkingWord(facts: StatusFacts): string | undefined {
 	return facts.thinkingLevel ?? "off";
 }
 
-/** Look pieces of the thinking display (`◒ high`, `⦸ off`, `⟳ auto`); empty when hidden. */
+/** Look pieces of the thinking display (`◒ high`, `⦸ off`, `⟳ auto`, `⟳ high`); empty when hidden. */
 function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...TextPiece[]] {
 	if (!facts.model?.thinking) return [];
 	if (facts.autoThinking) {
-		const resolved = facts.autoResolvedLevel;
-		if (resolved) return [{ icon: `thinking.${resolved}`, else: resolved, s, space: "none" }];
+		// Keep the auto indicator on a resolved level so it reads differently from a pinned one.
 		return [
 			{ icon: "thinking.autoPending", s },
-			{ t: "auto", s },
+			{ t: facts.autoResolvedLevel ?? "auto", s },
 		];
 	}
 	const level = facts.thinkingLevel ?? "off";
@@ -193,10 +195,20 @@ function modelSeg(input: SegInput): SegView {
 	const showLevel = input.options.model?.showThinkingLevel !== false;
 	const thinking = showLevel ? thinkingPieces(facts, look) : [];
 	const compact = input.compactThinking && thinking.length > 0;
-	const pieces: LookPiece[] = [
-		thinking.length > 0 && compact ? { ...thinking[0], lead: true, space: "after" } : { icon: "model", s: look },
-		{ t: name, s: look },
-	];
+	const pieces: LookPiece[] = [];
+	if (thinking.length > 0 && compact) {
+		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
+		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		if (resolved) {
+			pieces.push({
+				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
+				else: `${resolved} `,
+				lead: true,
+				s: look,
+			});
+		}
+	} else pieces.push({ icon: "model", s: look });
+	pieces.push({ t: name, s: look });
 	const spans: TspSpan[] = [span(name, native)];
 	const advisor = facts.advisor;
 	if (advisor) {
@@ -205,9 +217,10 @@ function modelSeg(input: SegInput): SegView {
 		pieces.push({ icon, s: color, space: "before" });
 		spans.push(span(` ${glyph(input, `icon.${icon[0]}`) || glyph(input, "icon.advisor")}`, color));
 	}
-	if (facts.fastMode) {
-		pieces.push({ icon: "fast", s: look, space: "before" });
-		spans.push(span(` ${glyph(input, "icon.fast")}`, native));
+	if (facts.fastTier) {
+		const icon = facts.fastTier === "ultrafast" ? "rocket" : "fast";
+		pieces.push({ icon, s: look, space: "before" });
+		spans.push(span(` ${input.symbols.icon(icon)}`, native));
 	}
 	if (!compact && thinking.length > 0) pieces.push({ icon: "sep.dot", s: look, space: "none" }, ...thinking);
 	const level = showLevel ? thinkingWord(facts) : undefined;
@@ -451,12 +464,13 @@ function statSeg(input: SegInput, value: number, icon: string, color: string): S
 	);
 }
 
-/** The session's own spend and its subagent tree's, as the cost segment bills them. */
-function sessionSpend(facts: SegInput["facts"]): { own: number; subagents: number } {
-	return {
-		own: Math.max(0, facts.usage.cost - (facts.usage.subagentCost ?? 0)),
-		subagents: Math.max(facts.subagentTreeCost ?? 0, facts.usage.subagentCost ?? 0),
-	};
+/** The session's own spend and its subagent tree's since it was forked, as the cost segment bills them. */
+function spend(facts: SegInput["facts"]): SessionSpend {
+	const { usage } = facts;
+	return spendSinceFork(
+		sessionSpend(usage.cost, usage.subagentCost ?? 0, facts.subagentTreeCost ?? 0, usage.aiu),
+		facts.forkBaseline,
+	);
 }
 
 /**
@@ -465,7 +479,7 @@ function sessionSpend(facts: SegInput["facts"]): { own: number; subagents: numbe
  * little room (Tern's phone) show one total from these rather than the cost segment's text.
  */
 export function spendTotals(facts: SegInput["facts"]): { paid: number; subscription: number } {
-	const { own, subagents } = sessionSpend(facts);
+	const { own, subagents } = spend(facts);
 	const totals = { paid: 0, subscription: 0 };
 	totals[facts.usingSubscription ? "subscription" : "paid"] += own + subagents;
 	const advisor = facts.advisorCost;
@@ -475,7 +489,7 @@ export function spendTotals(facts: SegInput["facts"]): { paid: number; subscript
 
 function costSeg(input: SegInput): SegView | null {
 	const { facts, symbols } = input;
-	const { own, subagents } = sessionSpend(facts);
+	const { own, subagents, aiu } = spend(facts);
 	const text = billingSummary(
 		{
 			cost: own,
@@ -485,6 +499,8 @@ function costSeg(input: SegInput): SegView | null {
 			digits: 2,
 			pricingPeriod: facts.pricingPeriod,
 			advisor: facts.advisorCost,
+			aiu,
+			forkBaseline: facts.forkBaseline,
 		},
 		symbols,
 	);
@@ -540,7 +556,8 @@ function resetSpan(value: number, unit: "m" | "h"): string {
 
 function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !quota.resetCredits)) {
+	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
+	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !resets)) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -558,7 +575,6 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
 	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
-	const resets = quota.resetCredits;
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
@@ -723,15 +739,17 @@ export function segmentView(
 			const window = facts.context.window;
 			if (!window) return null;
 			const text = formatNumber(window);
-			return view(
-				input,
-				[span(text, "statusLineContext")],
-				[
-					{ icon: "context", s: "statusLineContext" },
-					{ t: text, s: "statusLineContext" },
-				],
-				"context",
-			);
+			const spans = [span(text, "statusLineContext")];
+			const pieces: LookPiece[] = [
+				{ icon: "context", s: "statusLineContext" },
+				{ t: text, s: "statusLineContext" },
+			];
+			const mark = compactionMark(facts.context);
+			if (mark) {
+				spans.push(span(mark, "dim"));
+				pieces.push({ t: mark, s: "dim" });
+			}
+			return view(input, spans, pieces, "context");
 		}
 		case "time_spent": {
 			if (facts.activeMs < 1000) return null;
@@ -747,7 +765,7 @@ export function segmentView(
 			return view(input, [span(text)], [{ icon: "time" }, { t: text }], "time");
 		}
 		case "session": {
-			const text = facts.sessionId?.slice(0, 8) || "new";
+			const text = facts.sessionId?.slice(0, 13) || "new"; // full UUIDv7 timestamp; 8 chars collide for ~65s
 			return view(input, [span(text)], [{ icon: "session" }, { t: text }], "session");
 		}
 		case "hostname": {

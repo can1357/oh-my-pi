@@ -1,21 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 
-/**
- * Regression for the issue #2422 follow-up: the streaming providers (Codex SSE,
- * Bedrock, Ollama) used to hand `AbortSignal.timeout(firstEventMs)`
- * to `fetch` as a "pre-response" guard. That signal is an *absolute* wall-clock
- * deadline and stays bound to the request after headers arrive, so it aborted an
- * actively-streaming body (e.g. a large `write` tool call) with
- * `TimeoutError: The operation timed out.` even while deltas were flowing — a
- * `fetch` signal governs the whole request lifecycle, including the body stream.
- *
- * `armPreResponseTimeout` arms a *clearable* timer that callers disarm the
- * instant `fetchWithRetry` resolves (headers in), leaving the body to the
- * iterator-level idle watchdog. The deadline is a plain `setTimeout`, so these
- * tests drive it with fake timers — the contract is "signal aborts at the
- * deadline unless cleared", which needs no real time or network.
- */
+// Disarm the header deadline when headers arrive so it cannot abort an active body (#2422).
 describe("armPreResponseTimeout", () => {
 	afterEach(() => {
 		vi.useRealTimers();
@@ -37,9 +23,7 @@ describe("armPreResponseTimeout", () => {
 		expect(signal?.aborted).toBe(false);
 		vi.advanceTimersByTime(1);
 		expect(signal?.aborted).toBe(true);
-		const reason = signal?.reason as DOMException;
-		expect(reason.name).toBe("TimeoutError");
-		expect(reason.message).toBe("The operation timed out.");
+		expect(signal?.reason).toMatchObject({ name: "TimeoutError", message: "The operation timed out." });
 	});
 
 	it("never aborts once cleared, even long past the deadline", () => {
@@ -54,8 +38,7 @@ describe("armPreResponseTimeout", () => {
 		const caller = new AbortController();
 		const { signal, clear } = armPreResponseTimeout(caller.signal, 60_000);
 		clear();
-		expect(signal).toBeDefined();
-		expect(signal!.aborted).toBe(false);
+		expect(signal?.aborted).toBe(false);
 		caller.abort(new Error("caller cancelled"));
 		expect(signal!.aborted).toBe(true);
 		expect((signal!.reason as Error).message).toBe("caller cancelled");

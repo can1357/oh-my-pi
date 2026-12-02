@@ -47,7 +47,13 @@ import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
-import { type ExecutorOptions, runSubprocess, type SubagentToolResult, usesYield } from "./executor";
+import {
+	type ExecutorOptions,
+	runSubprocess,
+	type SubagentToolResult,
+	usesYield,
+	type WakeJobUpdate,
+} from "./executor";
 import {
 	applyEligibleNestedPatches,
 	type IsolationContext,
@@ -63,6 +69,7 @@ import {
 import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
+import { spawnRootSessionId } from "./root-session";
 import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
 import type { AgentDefinition } from "./types";
 import type {
@@ -198,6 +205,8 @@ export interface StructuredSubagentRequest {
 	onProgress?: (progress: AgentProgress) => void;
 	/** See {@link ExecutorOptions.onToolResult}. */
 	onToolResult?: (result: SubagentToolResult) => void;
+	/** See {@link ExecutorOptions.onWakeJob}. */
+	onWakeJob?: (update: WakeJobUpdate) => void;
 }
 
 /** A normalized preflight result, reusable by tests and adapters. */
@@ -655,6 +664,9 @@ async function applySpawnHook(
 			modelRole: policy.modelRole,
 			patterns: policy.modelOverride ?? [],
 			spawnKey,
+			...(request.parentToolCallId !== undefined
+				? { parentToolCallId: request.parentToolCallId, itemIndex: request.index ?? 0 }
+				: {}),
 		},
 		request.signal,
 	);
@@ -812,6 +824,10 @@ function buildExecutorOptions(
 		parentActiveProvider: session.getActiveModel?.()?.provider,
 		journalTaskLabel: journalCompletion(session.sessionManager, { purpose: "task-label" }),
 		perCallModelGrants: policy.perCallModelGrants,
+		callerSelectedModel:
+			request.perCallModel !== undefined &&
+			policy.modelOverride?.length === 1 &&
+			policy.modelOverride[0] === request.perCallModel.trim(),
 		thinkingLevel: policy.effectiveAgent.thinkingLevel,
 		effort: policy.effort,
 		solutionSpace: request.solutionSpace?.trim() || undefined,
@@ -837,6 +853,7 @@ function buildExecutorOptions(
 		subagentEventBus: session.subagentEventBus,
 		onProgress: request.onProgress,
 		onToolResult: request.onToolResult,
+		onWakeJob: request.onWakeJob,
 		authStorage: session.authStorage,
 		modelRegistry: session.modelRegistry,
 		settings: session.settings,
@@ -870,6 +887,7 @@ function buildExecutorOptions(
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 		parentTelemetry: session.getTelemetry?.(),
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+		rootSessionId: spawnRootSessionId(session),
 		parentSessionKey: session.getAgentSession?.()?.instanceKey,
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,

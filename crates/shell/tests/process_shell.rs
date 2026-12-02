@@ -7,6 +7,7 @@ mod pty_support;
 
 use std::{io, os::unix::process::CommandExt, path::Path, process::Command};
 
+use omp_shell::sys::proc::{self, ProcState};
 use pty_support::{Spawn, TIMEOUT};
 
 fn run(program: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
@@ -19,8 +20,13 @@ fn run(program: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
 	(out.stdout, out.stderr, out.status.code())
 }
 
+/// obash as `zsh`, without pi's extras: its commands come from `PATH`, as
+/// zsh's do.
 fn obash(args: &[&str]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
-	run(env!("CARGO_BIN_EXE_obash"), args)
+	let args: Vec<&str> = std::iter::once("--no-extras")
+		.chain(args.iter().copied())
+		.collect();
+	run(pty_support::obash(), &args)
 }
 
 fn have_zsh() -> bool {
@@ -54,7 +60,7 @@ fn interactive_prompt_defaults_preserve_imported_values_and_stay_out_of_scripts(
 		(true, Some(""), "<>\n"),
 		(false, None, "<unset>\n"),
 	] {
-		let mut command = Command::new(env!("CARGO_BIN_EXE_obash"));
+		let mut command = Command::new(pty_support::obash());
 		command
 			.arg0("bash")
 			.args(["--noprofile", "--norc"])
@@ -128,7 +134,7 @@ fn command_strings_and_exit_statuses_match_zsh() {
 /// a background job without `nohup` gets `TERM` and is gone shortly after.
 #[test]
 fn a_standalone_exit_ends_running_background_externals() {
-	let out = Command::new(env!("CARGO_BIN_EXE_obash"))
+	let out = Command::new(pty_support::obash())
 		.args(["-c", "/bin/sleep 31 >/dev/null 2>&1 </dev/null & echo $!"])
 		.output()
 		.expect("start obash");
@@ -139,8 +145,10 @@ fn a_standalone_exit_ends_running_background_externals() {
 		.parse()
 		.expect("the job's pid");
 	let deadline = std::time::Instant::now() + TIMEOUT;
-	// SAFETY: signal 0 only checks that the process exists.
-	while unsafe { libc::kill(pid, 0) } == 0 {
+	// A zombie has ended: under a PID 1 that reaps only its own child (a
+	// container started with `exec runuser`), the orphaned sleep stays one,
+	// and `kill(pid, 0)` still finds it.
+	while proc::info(pid).is_some_and(|p| p.state != ProcState::Zombie) {
 		assert!(std::time::Instant::now() < deadline, "sleep {pid} still runs after obash exited");
 		std::thread::sleep(std::time::Duration::from_millis(20));
 	}

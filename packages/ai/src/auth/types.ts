@@ -350,6 +350,12 @@ export type AuthStorageOptions = {
 	/** Global reserve fallback for accounts without a matching reservePct policy. */
 	defaultReservePct?: number;
 	usageFetch?: typeof fetch;
+	/**
+	 * Learn an unknown GitHub Copilot billing mode with a background
+	 * `copilot_internal/user` probe (via `usageFetch`) when a key is resolved.
+	 * Default true; hermetic hosts and tests that hold fake tokens pass false.
+	 */
+	copilotBillingProbe?: boolean;
 	usageRequestTimeoutMs?: number;
 	usageLogger?: UsageLogger;
 	/**
@@ -498,7 +504,7 @@ export type AuthApiKeyOptions = {
 	 */
 	accountIds?: readonly string[];
 	/**
-	 * Service tier the request will ask for (`/fast`, `/fast ultra`). Selection
+	 * Service tier the request will ask for (`/fast`, `/ultrafast`). Selection
 	 * prefers a credential that offers it — an entitled OAuth account, kept even
 	 * on paid overage, else a stored or environment API key — and falls back to
 	 * ordinary balancing across the rest once those are blocked or refused the
@@ -602,6 +608,8 @@ export interface OAuthLoginIdentity {
 	accountId?: string;
 	orgId?: string;
 	orgName?: string;
+	/** The login is stored but lacks the provider's `required-scope`: signed in, provider off. */
+	accessOff?: boolean;
 }
 
 /** Failure while resolving access to one OAuth account. */
@@ -806,6 +814,13 @@ export type MarkUsageLimitOptions = {
 	 * extending the block counts as provider timing regardless.
 	 */
 	providerTimed?: boolean;
+	/**
+	 * Refusal text. When it names only the requested model (Devin "rate limit
+	 * for this model"), `modelId` is blocked on the credential instead of the
+	 * whole account, whose other models still serve, until the provider-stated
+	 * reset rather than any account usage-report window.
+	 */
+	errorMessage?: string;
 	baseUrl?: string;
 	modelId?: string;
 	apiKey?: string;
@@ -986,6 +1001,17 @@ export interface CredentialsApi {
 	 * `false` when no active row with this ID exists.
 	 */
 	disable(id: number, disabledCause: string): Promise<boolean>;
+	/**
+	 * Compare-and-set {@link disable} for the auth-broker `POST
+	 * /v1/credential/:id/disable-if-matches` route: disables the row only while
+	 * its wire-redacted form still serializes to `expectedWireData` and the
+	 * stored row is unchanged. `"missing"` when no active row has this ID.
+	 */
+	disableIfWireMatches(
+		id: number,
+		expectedWireData: string,
+		disabledCause: string,
+	): "disabled" | "mismatch" | "missing";
 	/**
 	 * Disabled credential tombstones for display surfaces (`omp usage`,
 	 * broker `GET /v1/credentials/disabled`). Empty when the backing store
@@ -1383,6 +1409,11 @@ export interface UsageApi {
 	 */
 	providerFor(provider: Provider): UsageProvider | undefined;
 	/**
+	 * HTTP status (401/403) of the active usage failure cooldown for this stored
+	 * row's most recently collected report, including reports read from cache.
+	 */
+	authRejection(provider: Provider, credentialId: number): number | undefined;
+	/**
 	 * Return model ids whose live reports map to a quantitative usage scope.
 	 * Provider strategies supply model/tier mapping when available; otherwise
 	 * only explicitly matching model ids and account-wide shared limits count.
@@ -1446,8 +1477,21 @@ export interface HealthApi {
 	check(options?: CheckCredentialsOptions): Promise<CredentialHealthResult[]>;
 }
 
+/** Local block state for a stored credential in the request's managed pool. */
+export interface CredentialBlockStatus {
+	credentialId: number;
+	blockedUntilMs?: number;
+	/** The effective deadline is known from the provider, not a guessed backoff. */
+	providerTimed?: boolean;
+}
+
 /** Usage-limit blocking and credential rotation operations. */
 export interface LimitsApi {
+	/**
+	 * Read stored credential blocks for this session and model without resolving keys
+	 * or probing usage. Does not include credentials shadowed by an override.
+	 */
+	credentialBlocks(provider: string, sessionId: string | undefined, modelId: string): CredentialBlockStatus[];
 	/**
 	 * Marks the current session's credential as temporarily blocked due to usage limits.
 	 * Uses usage reports to determine accurate reset time when available.
@@ -1505,8 +1549,7 @@ export interface LimitsApi {
 	/**
 	 * Forget every recorded refusal of `serviceTier` on `modelId` for a provider
 	 * and drop its cached usage reports, so the next request probes each
-	 * credential for the tier again. For re-arming the tier (`/fast on`) once
-	 * the user has fixed what the provider refused.
+	 * credential for the tier again after the user fixes the reason for refusal.
 	 */
 	rearmServiceTier(provider: string, serviceTier: ServiceTier, modelId: string): Promise<void>;
 	/** Invalidate a credential matching an API key after authentication failure. */

@@ -14,6 +14,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 
 import {
+	cfgGitChildRepoDiscovery,
 	cfgStatusLineContextLine,
 	cfgStatusLineLeftSegments,
 	cfgSymbolPreset,
@@ -95,6 +96,16 @@ describe("InteractiveMode live settings", () => {
 		expect(mode.hideThinkingBlock).toBe(true);
 	});
 
+	it("invalidates the idle checkout on both child discovery transitions", async () => {
+		const invalidate = vi.spyOn(mode.statusLine, "invalidateVcs");
+		cfgGitChildRepoDiscovery.set(session.settings, false);
+		await Promise.resolve();
+		expect(invalidate).toHaveBeenCalledTimes(1);
+		cfgGitChildRepoDiscovery.set(session.settings, true);
+		await Promise.resolve();
+		expect(invalidate).toHaveBeenCalledTimes(2);
+	});
+
 	it("coalesces restored agent registrations and renders their final state", async () => {
 		const sync = vi.spyOn(mode, "syncRunningSubagentBadge");
 		const badge = vi.spyOn(mode.statusLine, "setRunningSubagents");
@@ -119,17 +130,17 @@ describe("InteractiveMode live settings", () => {
 		}
 	});
 
-	it("keeps an explicitly configured unicode status bar after Glyph Protocol confirmation", async () => {
-		cfgSymbolPreset.set(session.settings, "unicode");
-		await themeService.setSymbolPreset("unicode");
-		reportGlyphProtocol(true);
-		expect(themeService.getThemePreferences().symbolPreset).toBe("unicode");
-		expect(currentTheme().symbols.preset).toBe("unicode");
-	});
-
-	it("upgrades an unconfigured unicode status bar after Glyph Protocol confirmation", async () => {
-		await themeService.setSymbolPreset("unicode");
-		reportGlyphProtocol(true);
-		expect(themeService.getThemePreferences().symbolPreset).toBe("nerd");
-	});
+	it.each([
+		[true, "unicode"],
+		[false, "nerd"],
+	] as const)(
+		"honors explicit symbol preference after Glyph Protocol confirmation (%s)",
+		async (explicit, expected) => {
+			if (explicit) cfgSymbolPreset.set(session.settings, "unicode");
+			await themeService.setSymbolPreset("unicode");
+			reportGlyphProtocol(true);
+			expect(themeService.getThemePreferences().symbolPreset).toBe(expected);
+			if (explicit) expect(currentTheme().symbols.preset).toBe("unicode");
+		},
+	);
 });

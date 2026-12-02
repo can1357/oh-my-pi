@@ -38,7 +38,7 @@ import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMeta
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
-const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait"];
+const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
 
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
@@ -477,7 +477,7 @@ export function validateSystemPromptTemplates(value: unknown): Record<string, st
 }
 
 /**
- * Per-model system prompt: model-selector substring (case-insensitive) → Handlebars template path. Config-file only.
+ * Per-model system prompt: model-selector substring (case-insensitive) → template path. Config-file only.
  * Templates should be copies of the bundled `src/prompts/system/system-prompt.md`; see docs/system-prompt-customization.md.
  */
 export const cfgSystemPromptTemplates = register({
@@ -1102,6 +1102,24 @@ export const cfgProvidersWebSearchTimeoutSeconds = register({
 	},
 });
 
+/**
+ * Whether OpenAI API web search may fetch live pages. Off sends
+ * `external_web_access: false`, so search reads only OpenAI's cached index;
+ * healthcare configurations then search only their clinical index.
+ */
+export const cfgProvidersOpenaiExternalWebAccess = register({
+	id: "providers.openaiExternalWebAccess",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "OpenAI Live Web Search",
+		description:
+			"Let OpenAI API web search fetch live pages. Off, it searches only OpenAI's cached index; healthcare models search only their clinical index.",
+	},
+});
+
 export const cfgProvidersFireworksTier = register({
 	id: "providers.fireworksTier",
 	type: "enum",
@@ -1614,6 +1632,19 @@ export const cfgCodexResetsSalvageHorizonHours = register({
 	},
 });
 
+export const cfgCodexResetsExpirySalvage = register({
+	id: "codexResets.expirySalvage",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Codex Reset Expiry Salvage",
+		description:
+			"Spend saved Codex resets that are about to expire, even when no chat window is exhausted (a full reset forfeits any remaining weekly headroom and restarts the window). Off: auto-redeem only restores an exhausted, blocked account, and expiring credits are left to lapse, including the 5-minute last chance.",
+	},
+});
+
 /** Codex saved-reset auto-redeem policy (`codexResets.*`). */
 export const cfgCodexResets = combine({
 	autoRedeem5h: cfgCodexResetsAutoRedeem5h,
@@ -1621,6 +1652,7 @@ export const cfgCodexResets = combine({
 	minBlockedMinutes: cfgCodexResetsMinBlockedMinutes,
 	keepCredits: cfgCodexResetsKeepCredits,
 	salvageHorizonHours: cfgCodexResetsSalvageHorizonHours,
+	expirySalvage: cfgCodexResetsExpirySalvage,
 });
 
 /** Whether automatic reset redemption asks first, spends, or remains disabled. */

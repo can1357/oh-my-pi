@@ -1,3 +1,4 @@
+import { segmentGraphemes } from "../graphemes";
 import {
 	BufferLine,
 	type BufferState,
@@ -8,13 +9,13 @@ import {
 	sharedBlankCell,
 } from "./buffer";
 
-const segmenter = new Intl.Segmenter();
-
 /** Construction options supported by the headless virtual terminal. */
 export interface TerminalOptions {
 	cols?: number;
 	rows?: number;
 	scrollback?: number;
+	/** Treat `\n` as `\r\n`, as xterm does: output that no PTY line discipline translated starts each line at column 0. */
+	convertEol?: boolean;
 	allowProposedApi?: boolean;
 	disableStdin?: boolean;
 }
@@ -96,6 +97,7 @@ export class Terminal {
 	readonly modes: TerminalModes = { applicationCursorKeysMode: false };
 
 	#scrollback: number;
+	readonly #convertEol: boolean;
 	#normal: BufferState;
 	#alternate: BufferState;
 	#active: BufferState;
@@ -125,6 +127,7 @@ export class Terminal {
 		this.cols = Math.max(2, Math.floor(options.cols ?? 80));
 		this.rows = Math.max(1, Math.floor(options.rows ?? 24));
 		this.#scrollback = Math.max(0, Math.floor(options.scrollback ?? 1_000));
+		this.#convertEol = options.convertEol ?? false;
 		this.#scrollBottom = this.rows - 1;
 		this.#normal = createState(this.cols, this.rows);
 		this.#alternate = createState(this.cols, this.rows);
@@ -147,6 +150,19 @@ export class Terminal {
 		const text = typeof data === "string" ? data : this.#decoder.decode(data, { stream: true });
 		this.#parse(text);
 		if (callback) queueMicrotask(callback);
+	}
+
+	/**
+	 * Drops the normal buffer's scrollback rows, leaving the screen, the cursor and the parser
+	 * mid-sequence as they are. Not in xterm: a reader that copies rows out as they scroll off the
+	 * screen calls it to keep the buffer from trimming rows it has not read.
+	 */
+	discardScrollback(): void {
+		const normal = this.#normal;
+		if (normal.baseY === 0) return;
+		normal.lines = normal.lines.slice(normal.baseY);
+		normal.baseY = 0;
+		normal.viewportY = 0;
 	}
 
 	/** Changes the terminal grid and reflows wrapped normal-buffer lines. */
@@ -254,7 +270,7 @@ export class Terminal {
 			while (clusterEnd < end && !(text.charCodeAt(clusterEnd) < 0x80 && text.charCodeAt(clusterEnd - 1) < 0x80)) {
 				clusterEnd++;
 			}
-			for (const part of segmenter.segment(text.slice(index, clusterEnd))) this.#print(part.segment);
+			for (const part of segmentGraphemes(text.slice(index, clusterEnd))) this.#print(part.segment);
 			index = clusterEnd;
 		}
 	}
@@ -274,6 +290,7 @@ export class Terminal {
 			case "\n":
 			case "\v":
 			case "\f":
+				if (this.#convertEol) this.#active.cursorX = 0;
 				this.#lineFeed(false);
 				break;
 			case "\r":

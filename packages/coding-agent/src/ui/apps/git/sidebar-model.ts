@@ -12,8 +12,9 @@ import { batch, computed, type KeyEvent, type Signal, signal, type TextEdit, unt
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { GitCommitMessage, SidebarAction } from "../../../cli/git-tui/model/sidebar";
 import type { ChangedFile, GitViewState, HeadCommit } from "../../../cli/git-tui/model/state";
+import { applyEdit } from "../../overlays/panels/common";
 import { editLine, type LineState } from "../../overlays/settings/line-edit";
-import { applyTextEdit, caretLine, EMPTY_LINE, editMultiline, lineAt } from "./text-edit";
+import { caretLine, EMPTY_LINE, editMultiline, lineAt } from "./text-edit";
 import { type FileEntry, pathEntries, treeEntries } from "./tree";
 
 /** Summary length the counter counts down from. */
@@ -740,7 +741,7 @@ export class SidebarModel {
 	applyEdit(edit: TextEdit): boolean {
 		const field = this.#activeField();
 		if (!field) return false;
-		const next = applyTextEdit(untrack(field), edit);
+		const next = applyEdit(untrack(field), edit);
 		if (next) field.set(next);
 		return true;
 	}

@@ -1,13 +1,10 @@
 /**
- * Functional tests for {@link SqlSessionStorage}. Driven by a real
- * `Bun.SQL` SQLite instance (in-memory) so the storage exercises actual
- * SQL execution, not a hand-rolled mock. PostgreSQL/MySQL statements are
- * covered by the dialect-specific query suite below, which inspects the
- * statements built at construction, and live by
+ * Functional tests for {@link SqlSessionStorage} against a real in-memory `Bun.SQL` SQLite instance.
+ * PostgreSQL/MySQL statements are covered by capturing the SQL the query builder renders, and live by
  * sql-session-storage-dialects.test.ts when a server is configured.
  */
 
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { listAllSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
@@ -25,15 +22,31 @@ const SQLITE_SCHEMA = [
 	`CREATE TABLE omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms INTEGER NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len INTEGER)`,
 	`CREATE TABLE omp_session_files_parts (path TEXT NOT NULL, start_offset INTEGER NOT NULL, content TEXT NOT NULL, PRIMARY KEY (path, start_offset))`,
 ];
+const NO_FULL_CONTENT_SELECT = /SELECT\s+content\s+AS\s+content/i;
 
-async function createSqlite(): Promise<{ client: InstanceType<typeof SQL>; storage: SqlSessionStorage }> {
+let clients: SQL[] = [];
+afterEach(async () => {
+	await Promise.all(clients.map(client => client.end()));
+	clients = [];
+});
+
+function newClient(): SQL {
 	const client = new SQL("sqlite::memory:");
-	const storage = await SqlSessionStorage.create({ client });
-	return { client, storage };
+	clients.push(client);
+	return client;
+}
+
+async function createSqlite(): Promise<{ client: SQL; storage: SqlSessionStorage }> {
+	const client = newClient();
+	return { client, storage: await SqlSessionStorage.create({ client }) };
+}
+
+async function selectRows(client: SQL, sql: string, values?: unknown[]): Promise<unknown[]> {
+	return (await client.unsafe(sql, values)) as unknown[];
 }
 
 /** Wrap a SQLite client so every statement the storage issues is recorded. */
-function recordQueries(client: InstanceType<typeof SQL>): { client: SqlSessionStorageClient; queries: string[] } {
+function recordQueries(client: SQL): { client: SqlSessionStorageClient; queries: string[] } {
 	const queries: string[] = [];
 	const wrapped: SqlSessionStorageClient = {
 		options: client.options,
@@ -62,19 +75,14 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 
 		expect(storage.existsSync("/sessions/p/a.jsonl")).toBe(true);
 		expect(await storage.readText("/sessions/p/a.jsonl")).toBe("line1\nline2\n");
-
 		expect(await readStoredSessions(client, "omp_session_files")).toEqual([
 			{ path: "/sessions/p/a.jsonl", content: "line1\nline2\n" },
 		]);
-
-		const stat = storage.statSync("/sessions/p/a.jsonl");
-		expect(stat.size).toBe(12);
-		expect(typeof stat.mtimeMs).toBe("number");
-		await client.end();
+		expect(storage.statSync("/sessions/p/a.jsonl").size).toBe(12);
 	});
 
-	it("create() warms the metadata index without reading session content", async () => {
-		const client = new SQL("sqlite::memory:");
+	it("createTable: false skips DDL and warms the metadata index without reading session content", async () => {
+		const client = newClient();
 		for (const ddl of SQLITE_SCHEMA) await client.unsafe(ddl);
 		await client.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, '', ?, ?)`, [
 			"/sessions/p/huge.jsonl",
@@ -85,162 +93,113 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			"/sessions/p/huge.jsonl",
 			"0123456789",
 		]);
-
 		const { client: wrapped, queries } = recordQueries(client);
+
 		const storage = await SqlSessionStorage.create({ client: wrapped, createTable: false });
 		expect(storage.statSync("/sessions/p/huge.jsonl").size).toBe(10);
+		expect(queries.some(query => query.startsWith("CREATE TABLE"))).toBe(false);
 		expect(queries.filter(query => /\bcontent\b/i.test(query))).toEqual([]);
-		await client.end();
+
+		await storage.writeText("/s/x.jsonl", "ok");
+		expect(await storage.readText("/s/x.jsonl")).toBe("ok");
 	});
 
 	it("listFilesSync returns only direct children matching the glob", async () => {
-		const { client, storage } = await createSqlite();
-		await storage.writeText("/dir/a.jsonl", "x");
-		await storage.writeText("/dir/b.jsonl", "y");
-		await storage.writeText("/dir/sub/c.jsonl", "z"); // nested — not a direct child
-		await storage.writeText("/dir/note.bak", "skip");
-
+		const { storage } = await createSqlite();
+		for (const path of ["/dir/a.jsonl", "/dir/b.jsonl", "/dir/sub/c.jsonl", "/dir/note.bak"]) {
+			await storage.writeText(path, "x");
+		}
 		expect(storage.listFilesSync("/dir", "*.jsonl").sort()).toEqual(["/dir/a.jsonl", "/dir/b.jsonl"]);
 		expect(storage.listFilesSync("/dir", "*.bak")).toEqual(["/dir/note.bak"]);
-		await client.end();
 	});
 
 	it("listAllSessions finds SQL-only sessions across every project directory", async () => {
-		const { client, storage } = await createSqlite();
+		const { storage } = await createSqlite();
 		await storage.writeText("/sessions/projA/a.jsonl", '{"type":"session","id":"session-a","cwd":"/work/a"}\n');
 		await storage.writeText("/sessions/projB/b.jsonl", '{"type":"session","id":"session-b","cwd":"/work/b"}\n');
 
 		const sessions = await listAllSessions(storage, "/sessions");
 
 		expect(sessions.map(session => session.id).sort()).toEqual(["session-a", "session-b"]);
-		await client.end();
 	});
 
-	it("writer.append appends to SQL after drain", async () => {
+	it("writer appends reach SQL; flags='w' truncates the existing row", async () => {
 		const { client, storage } = await createSqlite();
+		const contentOf = (path: string) => readStoredSession(client, "omp_session_files", path);
+
 		const writer = storage.openWriter("/sessions/p/session.jsonl");
 		await writer.append('{"type":"session"}\n');
 		await writer.append('{"type":"message"}\n');
-
-		// Reads await queued appends and fetch content from SQL.
 		expect(await storage.readText("/sessions/p/session.jsonl")).toBe('{"type":"session"}\n{"type":"message"}\n');
-
 		await storage.drain();
-		expect(await readStoredSession(client, "omp_session_files", "/sessions/p/session.jsonl")).toBe(
-			'{"type":"session"}\n{"type":"message"}\n',
-		);
-
+		expect(await contentOf("/sessions/p/session.jsonl")).toBe('{"type":"session"}\n{"type":"message"}\n');
 		await writer.close();
-		await client.end();
-	});
 
-	it("flags='w' truncates both mirror and SQL row", async () => {
-		const { client, storage } = await createSqlite();
 		await storage.writeText("/sessions/p/keep.jsonl", "old content\n");
-
-		const writer = storage.openWriter("/sessions/p/keep.jsonl", { flags: "w" });
-		await writer.append("fresh\n");
-		await writer.close();
-
+		const truncating = storage.openWriter("/sessions/p/keep.jsonl", { flags: "w" });
+		await truncating.append("fresh\n");
+		await truncating.close();
 		expect(await storage.readText("/sessions/p/keep.jsonl")).toBe("fresh\n");
-		expect(await readStoredSession(client, "omp_session_files", "/sessions/p/keep.jsonl")).toBe("fresh\n");
-		await client.end();
+		expect(await contentOf("/sessions/p/keep.jsonl")).toBe("fresh\n");
 	});
 
 	it("statSync mtimes are strictly monotonic across rapid writes", async () => {
-		const { client, storage } = await createSqlite();
-		await storage.writeText("/s/a", "1");
-		await storage.writeText("/s/b", "2");
-		await storage.writeText("/s/c", "3");
-		const a = storage.statSync("/s/a").mtimeMs;
-		const b = storage.statSync("/s/b").mtimeMs;
-		const c = storage.statSync("/s/c").mtimeMs;
+		const { storage } = await createSqlite();
+		for (const path of ["/s/a", "/s/b", "/s/c"]) await storage.writeText(path, "1");
+		const [a, b, c] = ["/s/a", "/s/b", "/s/c"].map(path => storage.statSync(path).mtimeMs);
 		expect(b).toBeGreaterThan(a);
 		expect(c).toBeGreaterThan(b);
-		await client.end();
 	});
 
 	it("drain() surfaces writer errors so background failures are observable", async () => {
-		const client = new SQL("sqlite::memory:");
-		const storage = await SqlSessionStorage.create({ client });
+		const { client, storage } = await createSqlite();
 		const writer = storage.openWriter("/sessions/p/fail.jsonl");
-
-		// Force a SQL error: drop the table so the next append throws.
 		await client.unsafe("DROP TABLE omp_session_files");
 		void writer.append("doomed\n").catch(() => {});
 
 		await expect(storage.drain()).rejects.toThrow();
-		expect(writer.getError()).toBeDefined();
-		await client.end();
+		expect(writer.getError()).toBeInstanceOf(Error);
 	});
 
-	it("deleteSessionWithArtifacts removes JSONL plus any sidecar keys", async () => {
+	it.each(["s1", "odd%_#name"])("deleteSessionWithArtifacts removes JSONL plus sidecar keys (%s)", async name => {
 		const { client, storage } = await createSqlite();
-		await storage.writeText("/sessions/p/s1.jsonl", "session\n");
-		await storage.writeText("/sessions/p/s1/draft.txt", "draft body");
-		await storage.writeText("/sessions/p/s1/sub/notes", "more");
-		await storage.writeText("/sessions/p/other.jsonl", "untouched\n");
+		const doomed = [`/sessions/p/${name}.jsonl`, `/sessions/p/${name}/draft.txt`, `/sessions/p/${name}/sub/notes`];
+		for (const path of [...doomed, "/sessions/p/other.jsonl"]) await storage.writeText(path, "x");
 
-		await storage.deleteSessionWithArtifacts("/sessions/p/s1.jsonl");
+		await storage.deleteSessionWithArtifacts(doomed[0]);
 
-		expect(storage.existsSync("/sessions/p/s1.jsonl")).toBe(false);
-		expect(storage.existsSync("/sessions/p/s1/draft.txt")).toBe(false);
-		expect(storage.existsSync("/sessions/p/s1/sub/notes")).toBe(false);
-		expect(storage.existsSync("/sessions/p/other.jsonl")).toBe(true);
-
-		const remaining = (await client.unsafe(`SELECT path FROM omp_session_files ORDER BY path`)) as Array<{
-			path: string;
-		}>;
-		expect(remaining.map(r => r.path)).toEqual(["/sessions/p/other.jsonl"]);
-		await client.end();
-	});
-
-	it("rename moves content and mtime atomically inside the mirror and the DB", async () => {
-		const { client, storage } = await createSqlite();
-		await storage.writeText("/sessions/p/orig.jsonl", "payload\n");
-		const originalMtime = storage.statSync("/sessions/p/orig.jsonl").mtimeMs;
-
-		await storage.rename("/sessions/p/orig.jsonl", "/sessions/p/renamed.jsonl");
-		expect(storage.existsSync("/sessions/p/orig.jsonl")).toBe(false);
-		expect(await storage.readText("/sessions/p/renamed.jsonl")).toBe("payload\n");
-		expect(storage.statSync("/sessions/p/renamed.jsonl").mtimeMs).toBe(originalMtime);
-
-		expect(await readStoredSessions(client, "omp_session_files")).toEqual([
-			{ path: "/sessions/p/renamed.jsonl", content: "payload\n" },
+		for (const path of doomed) expect(storage.existsSync(path)).toBe(false);
+		expect(await selectRows(client, `SELECT path FROM omp_session_files`)).toEqual([
+			{ path: "/sessions/p/other.jsonl" },
 		]);
-		await client.end();
 	});
 
-	it("rename overwrites an existing destination (parity with fs.rename)", async () => {
+	it("rename moves content and mtime over an existing destination; same-path keeps the row; missing → ENOENT", async () => {
 		const { client, storage } = await createSqlite();
 		await storage.writeText("/sessions/p/a.jsonl", "from-a\n");
 		await storage.writeText("/sessions/p/b.jsonl", "from-b\n");
+		const originalMtime = storage.statSync("/sessions/p/a.jsonl").mtimeMs;
 
 		await storage.rename("/sessions/p/a.jsonl", "/sessions/p/b.jsonl");
 		expect(storage.existsSync("/sessions/p/a.jsonl")).toBe(false);
+		expect(storage.statSync("/sessions/p/b.jsonl").mtimeMs).toBe(originalMtime);
+		await storage.rename("/sessions/p/b.jsonl", "/sessions/p/b.jsonl");
 		expect(await storage.readText("/sessions/p/b.jsonl")).toBe("from-a\n");
 		expect(await readStoredSessions(client, "omp_session_files")).toEqual([
 			{ path: "/sessions/p/b.jsonl", content: "from-a\n" },
 		]);
-		await client.end();
+
+		await client.unsafe(`DELETE FROM omp_session_files`);
+		await expect(storage.rename("/sessions/p/b.jsonl", "/sessions/p/b.jsonl")).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		await expect(storage.rename("/sessions/p/missing.jsonl", "/sessions/p/new.jsonl")).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		await expect(storage.unlink("/sessions/p/ghost.jsonl")).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
-	it("rename to the same path preserves the row", async () => {
-		const { client, storage } = await createSqlite();
-		const sessionPath = "/sessions/p/same.jsonl";
-		await storage.writeText(sessionPath, "keep-me\n");
-
-		await storage.rename(sessionPath, sessionPath);
-
-		expect(storage.existsSync(sessionPath)).toBe(true);
-		expect(await storage.readText(sessionPath)).toBe("keep-me\n");
-
-		await client.unsafe(`DELETE FROM omp_session_files WHERE path = ?`, [sessionPath]);
-		await expect(storage.rename(sessionPath, sessionPath)).rejects.toMatchObject({ code: "ENOENT" });
-		await client.end();
-	});
-
-	it("rename rolls back destination deletion when moving the source fails", async () => {
+	it("rename failures leave the destination intact (rolled back move, externally deleted source)", async () => {
 		const { client, storage } = await createSqlite();
 		const source = "/sessions/p/source.jsonl";
 		const destination = "/sessions/p/destination.jsonl";
@@ -252,44 +211,18 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		);
 
 		await expect(storage.rename(source, destination)).rejects.toThrow("move rejected");
-
 		expect(await storage.readText(source)).toBe("source\n");
 		expect(await storage.readText(destination)).toBe("destination\n");
-		await client.end();
-	});
 
-	it("rename rejects an externally deleted source without deleting the destination", async () => {
-		const { client, storage } = await createSqlite();
-		const source = "/sessions/p/source.jsonl";
-		const destination = "/sessions/p/destination.jsonl";
-		await storage.writeText(source, "source\n");
-		await storage.writeText(destination, "destination\n");
 		await client.unsafe(`DELETE FROM omp_session_files WHERE path = ?`, [source]);
-
 		await expect(storage.rename(source, destination)).rejects.toMatchObject({ code: "ENOENT" });
-
-		expect(await storage.readText(destination)).toBe("destination\n");
 		expect(await readStoredSessions(client, "omp_session_files")).toEqual([
 			{ path: destination, content: "destination\n" },
 		]);
-		await client.end();
-	});
-
-	it("rename rejects a missing source, including a same-path rename", async () => {
-		const { client, storage } = await createSqlite();
-
-		await expect(storage.rename("/sessions/p/missing.jsonl", "/sessions/p/new.jsonl")).rejects.toMatchObject({
-			code: "ENOENT",
-		});
-		await expect(storage.rename("/sessions/p/missing.jsonl", "/sessions/p/missing.jsonl")).rejects.toMatchObject({
-			code: "ENOENT",
-		});
-		await client.end();
 	});
 
 	it("refresh() reloads the mirror from SQL after out-of-band writes", async () => {
 		const { client, storage } = await createSqlite();
-		// Simulate a peer process inserting directly.
 		await client.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, ?, ?, ?)`, [
 			"/peer/x.jsonl",
 			"from peer\n",
@@ -299,83 +232,30 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		expect(storage.existsSync("/peer/x.jsonl")).toBe(false);
 
 		await storage.refresh();
-		expect(storage.existsSync("/peer/x.jsonl")).toBe(true);
 		expect(await storage.readText("/peer/x.jsonl")).toBe("from peer\n");
-		await client.end();
 	});
 
-	it("readTextSlices returns byte windows from the head and tail", async () => {
-		const { client, storage } = await createSqlite();
-		await storage.writeText("/sessions/p/big.jsonl", "abcdefghij");
-
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 4, 0))[0]).toBe("abcd");
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 100, 0))[0]).toBe("abcdefghij");
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 0, 0))[0]).toBe("");
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 0, 3))[1]).toBe("hij");
-		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 0, 100))[1]).toBe("abcdefghij");
-		expect(await storage.readTextSlices("/sessions/p/big.jsonl", 4, 3)).toEqual(["abcd", "hij"]);
-		await client.end();
-	});
-
-	it("persists title updates as indexed fields across storage reloads", async () => {
-		const client = new SQL("sqlite::memory:");
+	it("readTextSlices returns head/tail byte windows via bounded SQL substrings", async () => {
+		const { client, queries } = recordQueries(newClient());
 		const storage = await SqlSessionStorage.create({ client });
-		const sessionPath = "/sessions/p/titled.jsonl";
-		const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
-		await storage.writeText(
-			sessionPath,
-			`${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${header}`,
-		);
-
-		await storage.updateSessionTitle(sessionPath, { title: "New", source: "user", updatedAt: "t2" });
-
-		expect(JSON.parse((await storage.readText(sessionPath)).split("\n")[0])).toMatchObject({
-			type: "title",
-			title: "New",
-			source: "user",
-			updatedAt: "t2",
-		});
-		expect(JSON.parse((await storage.readTextSlices(sessionPath, 256, 0))[0].split("\n")[0])).toMatchObject({
-			type: "title",
-			title: "New",
-			source: "user",
-			updatedAt: "t2",
-		});
-
-		const reloaded = await SqlSessionStorage.create({ client });
-		expect(JSON.parse((await reloaded.readText(sessionPath)).split("\n")[0])).toMatchObject({
-			type: "title",
-			title: "New",
-			source: "user",
-			updatedAt: "t2",
-		});
-		expect(JSON.parse((await reloaded.readTextSlices(sessionPath, 256, 0))[0].split("\n")[0])).toMatchObject({
-			type: "title",
-			title: "New",
-			source: "user",
-			updatedAt: "t2",
-		});
-		await client.end();
-	});
-
-	it("readTextSlices uses bounded SQL byte substrings instead of a full content select", async () => {
-		const sqlite = new SQL("sqlite::memory:");
-		const { client, queries } = recordQueries(sqlite);
-		const storage = await SqlSessionStorage.create({ client });
-		await storage.writeText("/sessions/p/big.jsonl", "abcdefghij");
+		const path = "/sessions/p/big.jsonl";
+		await storage.writeText(path, "abcdefghij");
 
 		queries.length = 0;
-		expect(await storage.readTextSlices("/sessions/p/big.jsonl", 4, 3)).toEqual(["abcd", "hij"]);
+		expect(await storage.readTextSlices(path, 4, 3)).toEqual(["abcd", "hij"]);
 		expect(queries).toHaveLength(1);
 		expect(queries[0]).toContain("substr(cast(content AS blob)");
-		expect(queries[0]).not.toMatch(/SELECT\s+content\s+AS\s+content/i);
-		await sqlite.end();
+		expect(queries[0]).not.toMatch(NO_FULL_CONTENT_SELECT);
+
+		expect((await storage.readTextSlices(path, 100, 0))[0]).toBe("abcdefghij");
+		expect((await storage.readTextSlices(path, 0, 0))[0]).toBe("");
+		expect((await storage.readTextSlices(path, 0, 100))[1]).toBe("abcdefghij");
 	});
 
 	it("warms the index and takes a slice in as many queries at 10,000 parts as at 10", async () => {
 		const counts: Array<{ warm: number; slice: number }> = [];
 		for (const partCount of [10, 10_000]) {
-			const sqlite = new SQL("sqlite::memory:");
+			const sqlite = newClient();
 			const seeded = await SqlSessionStorage.create({ client: sqlite });
 			const writer = seeded.openWriter("/sessions/p/long.jsonl");
 			for (let part = 0; part < partCount; part++) await writer.append(`{"n":${part},"s":"😀"}\n`);
@@ -388,71 +268,49 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			expect(head.startsWith('{"n":0,"s":"😀"}\n{"n":1,')).toBe(true);
 			expect(tail.endsWith(`{"n":${partCount - 2},"s":"😀"}\n{"n":${partCount - 1},"s":"😀"}\n`)).toBe(true);
 			counts.push({ warm, slice: queries.length - warm });
-			await sqlite.end();
 		}
 		expect(counts[1]).toEqual(counts[0]);
 	});
 
-	it("custom table name is honored", async () => {
-		const client = new SQL("sqlite::memory:");
+	it("persists title updates as indexed fields across storage reloads", async () => {
+		const { client, storage } = await createSqlite();
+		const sessionPath = "/sessions/p/titled.jsonl";
+		const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
+		await storage.writeText(
+			sessionPath,
+			`${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${header}`,
+		);
+
+		await storage.updateSessionTitle(sessionPath, { title: "New", source: "user", updatedAt: "t2" });
+
+		const expected = { type: "title", title: "New", source: "user", updatedAt: "t2" };
+		for (const target of [storage, await SqlSessionStorage.create({ client })]) {
+			expect(JSON.parse((await target.readText(sessionPath)).split("\n")[0])).toMatchObject(expected);
+			const [head] = await target.readTextSlices(sessionPath, 256, 0);
+			expect(JSON.parse(head.split("\n")[0])).toMatchObject(expected);
+		}
+	});
+
+	it("honors a custom table name and rejects unsafe identifiers", async () => {
+		const client = newClient();
 		const storage = await SqlSessionStorage.create({ client, table: "agent_sessions" });
 		await storage.writeText("/sessions/p/x.jsonl", "hello\n");
 		expect(await readStoredSessions(client, "agent_sessions")).toEqual([
 			{ path: "/sessions/p/x.jsonl", content: "hello\n" },
 		]);
-		await client.end();
-	});
-
-	it("rejects table names that aren't safe identifiers", async () => {
-		const client = new SQL("sqlite::memory:");
 		await expect(SqlSessionStorage.create({ client, table: "drop table users; --" })).rejects.toThrow(
 			/table name must match/,
 		);
-		await client.end();
 	});
 
 	it("refuses table names too long to leave room for the _parts table", async () => {
-		const client = new SQL("sqlite::memory:");
+		const client = newClient();
 		await expect(SqlSessionStorage.create({ client, table: "t".repeat(58) })).rejects.toThrow(
 			/table name must match/,
 		);
 		const storage = await SqlSessionStorage.create({ client, table: "t".repeat(57) });
 		await storage.writeText("/s/x.jsonl", "ok\n");
 		expect(await readStoredSession(client, "t".repeat(57), "/s/x.jsonl")).toBe("ok\n");
-		await client.end();
-	});
-
-	it("LIKE special chars in artifact paths don't blow up the prefix sweep", async () => {
-		const { client, storage } = await createSqlite();
-		// Path containing `%`, `_`, and the escape char `#`.
-		await storage.writeText("/sessions/p/odd%_#name.jsonl", "session\n");
-		await storage.writeText("/sessions/p/odd%_#name/draft.txt", "sidecar");
-		await storage.writeText("/sessions/p/sibling.jsonl", "untouched");
-
-		await storage.deleteSessionWithArtifacts("/sessions/p/odd%_#name.jsonl");
-		expect(storage.existsSync("/sessions/p/odd%_#name.jsonl")).toBe(false);
-		expect(storage.existsSync("/sessions/p/odd%_#name/draft.txt")).toBe(false);
-		expect(storage.existsSync("/sessions/p/sibling.jsonl")).toBe(true);
-
-		const remaining = (await client.unsafe(`SELECT path FROM omp_session_files`)) as Array<{ path: string }>;
-		expect(remaining.map(r => r.path)).toEqual(["/sessions/p/sibling.jsonl"]);
-		await client.end();
-	});
-
-	it("unlink on a missing key throws ENOENT", async () => {
-		const { client, storage } = await createSqlite();
-		await expect(storage.unlink("/sessions/p/ghost.jsonl")).rejects.toMatchObject({ code: "ENOENT" });
-		await client.end();
-	});
-
-	it("createTable: false skips the DDL (consumer manages migrations)", async () => {
-		const client = new SQL("sqlite::memory:");
-		// Pre-create the tables with the documented schema.
-		for (const ddl of SQLITE_SCHEMA) await client.unsafe(ddl);
-		const storage = await SqlSessionStorage.create({ client, createTable: false });
-		await storage.writeText("/s/x.jsonl", "ok");
-		expect(await storage.readText("/s/x.jsonl")).toBe("ok");
-		await client.end();
 	});
 });
 
@@ -471,11 +329,10 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 			{ path: "/sessions/p/first.jsonl", content: lines.join("") },
 			{ path: "/sessions/p/second.jsonl", content: lines.join("") },
 		]);
-		await client.end();
 	});
 
 	it("keeps a title update that races a create-if-missing which conflicts and rolls back", async () => {
-		const client = new SQL("sqlite::memory:");
+		const client = newClient();
 		// `stale` loads before the sessions below exist, so each of its creates conflicts.
 		const stale = await SqlSessionStorage.create({ client });
 		const storage = await SqlSessionStorage.create({ client });
@@ -509,7 +366,6 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 			expect(JSON.parse(titleLine)).toMatchObject({ type: "title", title: `New ${n}`, source: "user" });
 			expect(await reloaded.readText(`/sessions/p/taken-${n}.jsonl`)).toBe("taken\n");
 		}
-		await client.end();
 	});
 
 	it("lets clients of one file in one process take turns without waiting out the busy timeout", async () => {
@@ -635,8 +491,9 @@ const START_UP_OPENING = [
 	expect.stringMatching(/^SELECT pg_advisory_xact_lock\(\d+\)$/),
 ];
 
+/** Records every rendered query of a stub client reporting `adapter` (Postgres/MySQL can't run in-process). */
 function capturingClient(
-	adapter: "postgres" | "mysql",
+	adapter: string,
 	server: FakeServer = {},
 ): {
 	client: SqlSessionStorageClient;
@@ -847,30 +704,11 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		expect(storage.adapter).toBe("mysql");
 	});
 
-	it("rejects clients reporting an unknown adapter without an override", async () => {
-		const client: SqlSessionStorageClient = {
-			options: { adapter: "weirdb" },
-			async unsafe() {
-				return [];
-			},
-			async transaction(callback) {
-				return callback(client);
-			},
-		};
-		await expect(SqlSessionStorage.create({ client })).rejects.toThrow(/unable to infer adapter/);
-	});
-
-	it("explicit `adapter` option overrides the reported adapter", async () => {
-		const client: SqlSessionStorageClient = {
-			options: { adapter: "" }, // empty / missing
-			async unsafe() {
-				return [];
-			},
-			async transaction(callback) {
-				return callback(client);
-			},
-		};
-		const storage = await SqlSessionStorage.create({ client, adapter: "postgres" });
+	it("rejects an unknown reported adapter unless `adapter` overrides it", async () => {
+		await expect(SqlSessionStorage.create({ client: capturingClient("weirdb").client })).rejects.toThrow(
+			/unable to infer adapter/,
+		);
+		const storage = await SqlSessionStorage.create({ client: capturingClient("").client, adapter: "postgres" });
 		expect(storage.adapter).toBe("postgres");
 	});
 });

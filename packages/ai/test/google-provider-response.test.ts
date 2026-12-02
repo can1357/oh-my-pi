@@ -5,44 +5,15 @@ import type {
 	AssistantMessage,
 	Context,
 	FetchImpl,
-	Model,
 	ProviderResponseMetadata,
 	StreamOptions,
 } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { geminiModel, userMessage } from "./helpers/uai7";
 
-const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
+const context: Context = { messages: [userMessage("hi", 1)] };
 
-const geminiModel: Model<"google-generative-ai"> = buildModel({
-	id: "gemini-3-flash",
-	name: "Gemini 3 Flash",
-	api: "google-generative-ai",
-	provider: "google",
-	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 32_000,
-});
-
-const vertexModel: Model<"google-vertex"> = buildModel({
-	id: "gemini-3-flash",
-	name: "Gemini 3 Flash (Vertex)",
-	api: "google-vertex",
-	provider: "google-vertex",
-	baseUrl: "",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 32_000,
-});
-
-interface BodyState {
-	/** True once the provider, not the runtime's response prefetch, has read the answer bytes. */
-	delivered: boolean;
-}
+const gemini = geminiModel("google-generative-ai");
+const vertex = geminiModel("google-vertex");
 
 function assistantText(message: AssistantMessage): string {
 	return message.content
@@ -51,42 +22,38 @@ function assistantText(message: AssistantMessage): string {
 		.join("");
 }
 
-function chunk(text: string, finishReason: string, continuationToken?: string): unknown {
-	return {
+/** The first pull is Bun prefetch; only the read that obtains bytes counts as delivered. */
+function segment(text: string, requestId: string, continuationToken?: string, headerName = "x-goog-request-id") {
+	const payload = {
 		candidates: [
 			{
 				content: { role: "model", parts: [{ text }] },
-				finishReason,
-				...(continuationToken ? { continuationToken } : {}),
+				finishReason: continuationToken ? "CONTINUATION" : "STOP",
+				continuationToken,
 			},
 		],
 		usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
 	};
-}
-
-/**
- * SSE body that withholds its bytes from the first pull. Bun prefetches a
- * Response body once when the response is created; the provider's own read is
- * the pull that actually receives the answer.
- */
-function trackedSse(payload: unknown, requestId: string, state: BodyState, headerName = "x-goog-request-id"): Response {
-	const bytes = new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
-	let primed = false;
+	let pulls = 0;
 	const body = new ReadableStream<Uint8Array>({
 		pull(controller) {
-			if (!primed) {
-				primed = true;
-				return;
-			}
-			state.delivered = true;
-			controller.enqueue(bytes);
+			if (++pulls === 1) return;
+			controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`));
 			controller.close();
 		},
 	});
-	return new Response(body, {
-		status: 200,
-		headers: { "content-type": "text/event-stream", [headerName]: requestId },
-	});
+	return {
+		response: new Response(body, { headers: { "content-type": "text/event-stream", [headerName]: requestId } }),
+		delivered: () => pulls > 1,
+	};
+}
+
+function recordResponses(delivered: (requestId: string | null | undefined) => boolean) {
+	const seen: Array<{ status: number; requestId: string | null | undefined; delivered: boolean }> = [];
+	const onResponse = ({ status, requestId }: ProviderResponseMetadata) => {
+		seen.push({ status, requestId, delivered: delivered(requestId) });
+	};
+	return { seen, onResponse };
 }
 
 function queue(responses: Response[]): FetchImpl {
@@ -110,7 +77,7 @@ interface Held {
  * the answer is delivered while the observer is still waiting.
  */
 async function holdFirstNotification(
-	state: BodyState,
+	delivered: () => boolean,
 	start: (onResponse: NonNullable<StreamOptions["onResponse"]>) => Promise<AssistantMessage>,
 ): Promise<{ held: Held; result: AssistantMessage }> {
 	const entered = Promise.withResolvers<Held>();
@@ -120,7 +87,7 @@ async function holdFirstNotification(
 			response,
 			modelId: model?.id,
 			provider: model?.provider,
-			delivered: state.delivered,
+			delivered: delivered(),
 		});
 		await gate.promise;
 	});
@@ -154,47 +121,44 @@ async function holdFirstNotification(
 
 describe("direct Google response observers", () => {
 	it("tells the Gemini observer about headers before the answer is read, and waits for that observer", async () => {
-		const state: BodyState = { delivered: false };
-		const { held, result } = await holdFirstNotification(state, onResponse =>
-			streamGoogle(geminiModel, context, {
+		const answer = segment("hello", "gem-1");
+		const { held, result } = await holdFirstNotification(answer.delivered, onResponse =>
+			streamGoogle(gemini, context, {
 				apiKey: "k",
-				fetch: queue([trackedSse(chunk("hello", "STOP"), "gem-1", state)]),
+				fetch: queue([answer.response]),
 				onResponse,
 			}).result(),
 		);
 
 		expect(result.stopReason).toBe("stop");
 		expect(assistantText(result)).toBe("hello");
-		expect(state.delivered).toBe(true);
-		expect(held.modelId).toBe(geminiModel.id);
-		expect(held.provider).toBe("google");
-		expect(held.response.status).toBe(200);
-		expect(held.response.requestId).toBe("gem-1");
-		expect(held.response.headers["x-goog-request-id"]).toBe("gem-1");
+		expect(answer.delivered()).toBe(true);
+		expect(held).toMatchObject({
+			modelId: gemini.id,
+			provider: "google",
+			response: { status: 200, requestId: "gem-1", headers: { "x-goog-request-id": "gem-1" } },
+		});
 	});
 
 	it("tells the observer about a resumed Gemini segment and skips a rejected resume", async () => {
-		const first: BodyState = { delivered: false };
-		const resume: BodyState = { delivered: false };
-		const seen: Array<{ status: number; requestId: string | null | undefined; delivered: boolean }> = [];
-		const result = await streamGoogle(geminiModel, context, {
+		const first = segment("Hello", "gem-1", "seg-1");
+		const resumed = segment(" world", "gem-2", undefined, "x-request-id");
+		const { seen, onResponse } = recordResponses(requestId => (requestId === "gem-2" ? resumed : first).delivered());
+		const result = await streamGoogle(gemini, context, {
 			apiKey: "k",
 			maxRetryDelayMs: 0,
+			onResponse,
 			fetch: queue([
-				trackedSse(chunk("Hello", "CONTINUATION", "seg-1"), "gem-1", first),
+				first.response,
 				new Response("busy", { status: 503, headers: { "x-goog-request-id": "gem-rejected" } }),
-				trackedSse(chunk(" world", "STOP"), "gem-2", resume, "x-request-id"),
+				resumed.response,
 			]),
-			onResponse: response => {
-				const body = response.requestId === "gem-2" ? resume : first;
-				seen.push({ status: response.status, requestId: response.requestId, delivered: body.delivered });
-			},
 		}).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(assistantText(result)).toBe("Hello world");
-		expect(first.delivered).toBe(true);
-		expect(resume.delivered).toBe(true);
+		expect(first.delivered()).toBe(true);
+		expect(resumed.delivered()).toBe(true);
 		expect(seen).toEqual([
 			{ status: 200, requestId: "gem-1", delivered: false },
 			{ status: 200, requestId: "gem-2", delivered: false },
@@ -230,21 +194,17 @@ describe("direct Google response observers", () => {
 			}
 
 			const urls: string[] = [];
-			const state: BodyState = { delivered: false };
-			const seen: Array<{ status: number; requestId: string | null | undefined; delivered: boolean }> = [];
-			const fetch: FetchImpl = async input => {
-				const url = String(input);
-				urls.push(url);
-				if (url.includes("us-central1-aiplatform.googleapis.com")) {
-					return new Response("missing", { status: 404, headers: { "x-goog-request-id": "vertex-miss" } });
-				}
-				return trackedSse(chunk("ok", "STOP"), "vertex-hit", state);
-			};
-			const result = await streamGoogleVertex(vertexModel, context, {
+			const answer = segment("ok", "vertex-hit");
+			const { seen, onResponse } = recordResponses(answer.delivered);
+			const result = await streamGoogleVertex(vertex, context, {
 				apiKey: "k",
-				fetch,
-				onResponse: response => {
-					seen.push({ status: response.status, requestId: response.requestId, delivered: state.delivered });
+				onResponse,
+				fetch: async input => {
+					const url = String(input);
+					urls.push(url);
+					return url.includes("us-central1-aiplatform.googleapis.com")
+						? new Response("missing", { status: 404, headers: { "x-goog-request-id": "vertex-miss" } })
+						: answer.response;
 				},
 			}).result();
 
@@ -252,7 +212,7 @@ describe("direct Google response observers", () => {
 			expect(urls[1]).toContain("https://aiplatform.googleapis.com/");
 			expect(result.stopReason).toBe("stop");
 			expect(assistantText(result)).toBe("ok");
-			expect(state.delivered).toBe(true);
+			expect(answer.delivered()).toBe(true);
 			expect(seen).toEqual([{ status: 200, requestId: "vertex-hit", delivered: false }]);
 		},
 		60_000,

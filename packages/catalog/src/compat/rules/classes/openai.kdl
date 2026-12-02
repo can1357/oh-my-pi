@@ -1,6 +1,12 @@
 // Model-lineage compat for "openai"; regenerated from the frozen census using class taxonomy selectors.
 
 class "openai" {
+	revision "=6.1" {
+		// Terra alone was measured: 25% fewer prompt tokens with near-tied held-out recall.
+		models token="terra" {
+			snapcompact-variant "8on16-bw"
+		}
+	}
 	// Replaces the o-series mandatory-reasoning fallback. o-series and GPT-5+
 	// reject explicit sampling params (`temperature`, `top_p`) with a 400 on
 	// every serving host (#5606), whichever API fronts them.
@@ -108,6 +114,22 @@ class "openai" {
 			web-search-model "gpt-6-luna"
 			hosted-image #true
 			image-model "gpt-image-2"
+		}
+		// Healthcare configurations search their dedicated clinical index only
+		// when the healthcare id itself runs `web_search`; the gpt-6-luna swap
+		// would search the general web instead.
+		// https://help.openai.com/en/articles/20001656
+		models "gpt-6-astra-healthcare" {
+			web-search-model "gpt-6-astra-healthcare"
+		}
+		models "gpt-6.1-sol-healthcare" {
+			web-search-model "gpt-6.1-sol-healthcare"
+		}
+		models "gpt-6.2-astra-healthcare" {
+			web-search-model "gpt-6.2-astra-healthcare"
+		}
+		models "gpt-6.2-sol-healthcare" {
+			web-search-model "gpt-6.2-sol-healthcare"
 		}
 	}
 	on-api "openai-codex-responses" {

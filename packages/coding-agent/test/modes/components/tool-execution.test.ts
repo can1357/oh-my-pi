@@ -40,41 +40,22 @@ const throwingRows = {
 };
 
 describe("extension tool cards", () => {
-	it("keeps the card drawable when a renderCall rows object throws while painting", () => {
-		const tool = {
-			name: "graphify_graph",
-			label: "Graphify Graph",
-			description: "renders a graph",
-			parameters: { type: "object", additionalProperties: true },
-			renderCall: () => throwingRows,
-			async execute() {
-				return { content: [{ type: "text", text: "ok" }] };
-			},
-		} as unknown as AgentTool;
-		let text = "";
-		expect(() => {
-			text = presentExtensionCall(tool, {});
-		}).not.toThrow();
-		expect(text).toContain("th.bold is not a function");
-	});
-
-	it("keeps the card drawable when a renderResult rows object throws while painting", () => {
-		const tool = {
-			name: "crashy_result_renderer",
-			label: "Crashy Result Renderer",
-			description: "renders result output",
-			parameters: { type: "object", additionalProperties: true },
-			renderResult: () => throwingRows,
-			async execute() {
-				return { content: [{ type: "text", text: "raw" }] };
-			},
-		} as unknown as AgentTool;
-		let text = "";
-		expect(() => {
-			text = presentExtensionCall(tool, {}, "raw result");
-		}).not.toThrow();
-		expect(text).toContain("th.bold is not a function");
-	});
+	it.each(["renderCall", "renderResult"])(
+		"keeps the card drawable when a %s rows object throws while painting",
+		hook => {
+			const tool = {
+				name: "crashy_renderer",
+				label: "Crashy Renderer",
+				description: "renders",
+				parameters: { type: "object", additionalProperties: true },
+				[hook]: () => throwingRows,
+				async execute() {
+					return { content: [{ type: "text", text: "raw" }] };
+				},
+			} as unknown as AgentTool;
+			expect(presentExtensionCall(tool, {}, "raw result")).toContain("th.bold is not a function");
+		},
+	);
 
 	it("renders a same-named extension tool result with the generic card, not the built-in's", () => {
 		const resultText = "recalled postgres memory";

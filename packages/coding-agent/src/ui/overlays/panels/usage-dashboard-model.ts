@@ -19,6 +19,7 @@ import {
 	summarizeUsageResetCredits,
 	type UsageResetSummary,
 } from "../../../session/usage-display";
+import type { AiuTotals } from "../../../session/aiu-billing";
 import { listKeyId } from "../../../config/keybindings/matchers";
 
 export type { UnavailableUsageAccount };
@@ -216,13 +217,9 @@ export function buildProviderCards(
 			[...declared].sort((a, b) => (b.fraction ?? -1) - (a.fraction ?? -1)).slice(0, CARD_MAX_WINDOWS),
 		);
 		const ordered = [...declared.filter(row => leading.has(row)), ...declared.filter(row => !leading.has(row))];
-		const windows: QuotaRow[] = ordered.map(row => ({
-			label: row.label,
-			windowTag: ordered.some(other => other !== row && other.label === row.label) ? row.tag : undefined,
-			fraction: row.fraction,
-			status: row.status,
-			resetMs: row.resetMs,
-			amount: row.amount,
+		const windows: QuotaRow[] = ordered.map(({ tag, ...row }, i) => ({
+			...row,
+			windowTag: ordered.some((other, j) => j !== i && other.label === row.label) ? tag : undefined,
 		}));
 		const resetCredits = resetCreditsOf(providerReports, nowMs);
 		const daybreak = providerReports.flatMap((report, index) =>
@@ -428,11 +425,15 @@ export function resetLabel(nowMs: number, resetMs: number): { text: string; titl
 
 export type UsageView = "overview" | "detail";
 
-export interface UsageDashboardOptions {
+export interface UsageDashboardData {
 	readonly reports: UsageReport[];
+	readonly sessionAiu?: AiuTotals;
 	readonly unavailableAccounts?: readonly UnavailableUsageAccount[];
+}
+
+export interface UsageDashboardOptions extends UsageDashboardData {
 	/** The full `/usage` report of `reports` for Details, per content width. */
-	readonly renderDetail: (width: number, reports: UsageReport[]) => string;
+	readonly renderDetail: (width: number, data: UsageDashboardData) => string;
 	/**
 	 * Stream daily activity: push stored rows at once, again after a sync.
 	 * Rejecting before any push shows the history as unavailable; after one,
@@ -440,7 +441,7 @@ export interface UsageDashboardOptions {
 	 */
 	readonly loadActivity: (push: (points: DailyActivityPoint[]) => void, signal: AbortSignal) => Promise<void>;
 	/** Re-fetch the reports (`r`); null when nothing came back. */
-	readonly refresh?: () => Promise<UsageReport[] | null>;
+	readonly refresh?: () => Promise<UsageDashboardData | null>;
 	readonly onClose: () => void;
 	/** Terminal rows (the sheet fills them). */
 	readonly terminalRows: () => number;
@@ -451,9 +452,9 @@ export interface UsageDashboardOptions {
 export class UsageDashboardModel {
 	/** Bumped on every change either face shows. */
 	readonly rev = signal(0);
-	reports: UsageReport[];
-	cards: ProviderCard[];
-	nowMs: number;
+	data: UsageDashboardData;
+	cards!: ProviderCard[];
+	nowMs!: number;
 	view: UsageView = "overview";
 	/** Terminal scroll of the body (clamped by the painter per width). */
 	scroll = 0;
@@ -473,10 +474,16 @@ export class UsageDashboardModel {
 	readonly loaded: Promise<void>;
 
 	constructor(readonly options: UsageDashboardOptions) {
-		this.reports = options.reports;
-		this.nowMs = this.now();
-		this.cards = buildProviderCards(this.reports, this.nowMs, options.unavailableAccounts);
+		this.data = { reports: options.reports, unavailableAccounts: options.unavailableAccounts };
+		this.#setData(this.data);
 		this.loaded = this.#load();
+	}
+
+	#setData(data: UsageDashboardData): void {
+		this.data = data;
+		this.nowMs = this.now();
+		this.cards = buildProviderCards(data.reports, this.nowMs, data.unavailableAccounts);
+		this.#detail = null;
 	}
 
 	now(): number {
@@ -512,12 +519,12 @@ export class UsageDashboardModel {
 
 	/** Newest report time (0 without reports). */
 	fetchedAt(): number {
-		return Math.max(0, ...this.reports.map(report => report.fetchedAt ?? 0));
+		return Math.max(0, ...this.data.reports.map(report => report.fetchedAt ?? 0));
 	}
 
 	detailLines(width: number): string[] {
 		if (this.#detail?.width !== width) {
-			this.#detail = { width, lines: this.options.renderDetail(width, this.reports).split("\n") };
+			this.#detail = { width, lines: this.options.renderDetail(width, this.data).split("\n") };
 		}
 		return this.#detail.lines;
 	}
@@ -540,14 +547,9 @@ export class UsageDashboardModel {
 		this.refreshError = null;
 		this.touch();
 		try {
-			const reports = await refresh();
+			const data = await refresh();
 			if (this.#closed) return;
-			if (reports) {
-				this.reports = reports;
-				this.nowMs = this.now();
-				this.cards = buildProviderCards(reports, this.nowMs, this.options.unavailableAccounts);
-				this.#detail = null;
-			}
+			if (data) this.#setData(data);
 		} catch (error) {
 			this.refreshError = error instanceof Error ? error.message : String(error);
 		} finally {
@@ -571,43 +573,16 @@ export class UsageDashboardModel {
 
 	/** Terminal keys; true when handled. */
 	key(id: string): boolean {
-		switch (listKeyId(id)) {
-			case "escape":
-			case "q":
-				this.back();
-				return true;
-			case "r":
-				void this.refresh();
-				return true;
-			case "tab":
-				this.setView(this.view === "overview" ? "detail" : "overview");
-				return true;
-			case "enter":
-			case "d":
-				if (this.view !== "overview") return false;
-				this.setView("detail");
-				return true;
-			case "up":
-				this.scrollBy(-1);
-				return true;
-			case "down":
-				this.scrollBy(1);
-				return true;
-			case "pageUp":
-				this.scrollBy(-this.viewportRows);
-				return true;
-			case "pageDown":
-				this.scrollBy(this.viewportRows);
-				return true;
-			case "home":
-				this.scroll = 0;
-				this.touch();
-				return true;
-			case "end":
-				this.scrollBy(Number.MAX_SAFE_INTEGER);
-				return true;
-			default:
-				return false;
-		}
+		const key = listKeyId(id);
+		const rows = this.viewportRows;
+		const scroll: Record<string, number> = { up: -1, down: 1, pageUp: -rows, pageDown: rows, home: -Infinity };
+		if (Object.hasOwn(scroll, key)) this.scrollBy(scroll[key]!);
+		else if (key === "end") this.scrollBy(Number.MAX_SAFE_INTEGER);
+		else if (key === "escape" || key === "q") this.back();
+		else if (key === "r") void this.refresh();
+		else if (key === "tab") this.setView(this.view === "overview" ? "detail" : "overview");
+		else if ((key === "enter" || key === "d") && this.view === "overview") this.setView("detail");
+		else return false;
+		return true;
 	}
 }

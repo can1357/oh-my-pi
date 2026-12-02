@@ -1,15 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import {
-	ConcatSink,
-	getBlobsDir,
-	isEisdir,
-	isEnoent,
-	isEnotdir,
-	parseJsonlLenient,
-	peekFile,
-} from "@oh-my-pi/pi-utils";
+import { ConcatSink, getBlobsDir, isEisdir, isEnoent, isEnotdir, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
 import {
@@ -27,7 +19,7 @@ import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
-import { SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix } from "./session-header-id";
+import { readSessionHeaderPrefix, SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
 	parseTitleSlotLine,
@@ -191,18 +183,10 @@ export function parseSessionContent(content: string): SessionLoadResult {
 	};
 }
 
-/** First read; holds the title slot and any real header, so the full limit is read only for outliers. */
-const SESSION_HEADER_FIRST_READ = 16 * 1024;
-
-/** {@link sessionHeaderIdFromPrefix} result when the window ends inside the first record. */
-const HEADER_INCOMPLETE = Symbol("header-incomplete");
-
 /**
- * The session id in `filePath`'s header, or `undefined` when the storage holds
- * nothing there or it does not start with a valid session header. A file
- * backend reads {@link SESSION_HEADER_FIRST_READ} bytes, and up to
- * {@link SESSION_HEADER_READ_LIMIT} only when the first record runs past them;
- * a key-indexed backend reads the same prefix window through the storage.
+ * Read the session id from the header without parsing the rest of the transcript: `undefined` when the storage holds
+ * nothing at `filePath` or it does not start with a valid session header. A key-indexed backend reads the same
+ * bounded prefix ({@link SESSION_HEADER_READ_LIMIT}) through the storage.
  */
 export async function readSessionHeaderId(
 	filePath: string,
@@ -213,14 +197,7 @@ export async function readSessionHeaderId(
 			const [prefix] = await storage.readTextSlices(filePath, SESSION_HEADER_READ_LIMIT, 0);
 			return sessionHeaderIdFromPrefix(new TextEncoder().encode(prefix));
 		}
-		const id = await peekFile(filePath, SESSION_HEADER_FIRST_READ, prefix =>
-			prefix.length < SESSION_HEADER_FIRST_READ
-				? sessionHeaderIdFromPrefix(prefix)
-				: (sessionHeaderIdFromPrefix(prefix) ?? HEADER_INCOMPLETE),
-		);
-		if (id !== HEADER_INCOMPLETE) return id;
-		const full = await peekFile(filePath, SESSION_HEADER_READ_LIMIT, prefix => sessionHeaderIdFromPrefix(prefix));
-		return full ?? undefined;
+		return (await readSessionHeaderPrefix(filePath))?.header.id;
 	} catch (err) {
 		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
 		throw err;

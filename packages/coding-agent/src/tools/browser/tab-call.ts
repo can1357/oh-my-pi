@@ -10,168 +10,42 @@ export interface TabCallStep {
 	args: unknown[];
 }
 
+/** Method names from a whitespace-separated list, in order. */
+const methodList = (names: string): readonly string[] => names.trim().split(/\s+/);
+
 /** Tab helpers whose resolved value is returned directly. */
-export const TAB_VALUE_METHODS: readonly string[] = [
-	"url",
-	"title",
-	"goto",
-	"back",
-	"forward",
-	"reload",
-	"pushState",
-	"frames",
-	"dialog",
-	"handleDialog",
-	"setDialogs",
-	"observe",
-	"ariaSnapshot",
-	"a11y",
-	"webmcpList",
-	"webmcpInvoke",
-	"webmcpEvents",
-	"screenshot",
-	"diffScreenshot",
-	"pdf",
-	"extract",
-	"click",
-	"dblclick",
-	"hover",
-	"focus",
-	"check",
-	"uncheck",
-	"keyDown",
-	"keyUp",
-	"mouseMove",
-	"mouseDown",
-	"mouseUp",
-	"clickAt",
-	"wheel",
-	"highlight",
-	"type",
-	"fill",
-	"press",
-	"scroll",
-	"drag",
-	"scrollIntoView",
-	"select",
-	"uploadFile",
-	"waitForUrl",
-	"text",
-	"html",
-	"value",
-	"attr",
-	"count",
-	"box",
-	"styles",
-	"isVisible",
-	"isEnabled",
-	"isChecked",
-	"waitForText",
-	"evaluate",
-	"emulate",
-	"devices",
-	"clipboardRead",
-	"clipboardWrite",
-	"clipboardCopy",
-	"clipboardPaste",
-	"cookies",
-	"setCookies",
-	"clearCookies",
-	"storage",
-	"setStorage",
-	"clearStorage",
-	"saveState",
-	"loadState",
-	"addInitScript",
-	"removeInitScript",
-	"initScripts",
-	"waitForDownload",
-	"downloads",
-	"console",
-	"errors",
-	"clearConsole",
-	"traceStart",
-	"traceStop",
-	"profileStart",
-	"profileStop",
-	"metrics",
-	"route",
-	"unroute",
-	"routes",
-	"requests",
-	"request",
-	"clearRequests",
-	"harStart",
-	"harStop",
-	"allowedDomains",
-	"vitals",
-	"reactEnable",
-	"reactTree",
-	"reactInspect",
-	"reactRenders",
-	"reactSuspense",
-	"recordStart",
-	"recordStop",
-	"recordRestart",
-	"recording",
-];
+const TAB_VALUE_METHODS = methodList(`
+	url title goto back forward reload pushState frames dialog handleDialog setDialogs observe ariaSnapshot a11y
+	webmcpList webmcpInvoke webmcpEvents screenshot diffScreenshot pdf extract click dblclick hover focus check
+	uncheck keyDown keyUp mouseMove mouseDown mouseUp clickAt wheel highlight type fill press scroll drag
+	scrollIntoView select uploadFile waitForUrl text html value attr count box styles isVisible isEnabled
+	isChecked waitForText evaluate emulate devices clipboardRead clipboardWrite clipboardCopy clipboardPaste
+	cookies setCookies clearCookies storage setStorage clearStorage saveState loadState addInitScript
+	removeInitScript initScripts waitForDownload downloads console errors clearConsole traceStart traceStop
+	profileStart profileStop metrics route unroute routes requests request clearRequests harStart harStop
+	allowedDomains vitals reactEnable reactTree reactInspect reactRenders reactSuspense recordStart recordStop
+	recordRestart recording
+`);
 
 /** Tab helpers whose handle-or-null result is returned as a boolean. */
-export const TAB_PRESENCE_METHODS: readonly string[] = ["waitFor", "waitForSelector"];
+const TAB_PRESENCE_METHODS = methodList("waitFor waitForSelector");
 
 /** Tab helpers that return an element or frame handle for one subsequent method call. */
-export const TAB_HANDLE_METHODS: readonly string[] = ["id", "ref", "frame"];
+const TAB_HANDLE_METHODS = methodList("id ref frame");
 
 /** Methods allowed on element handles returned by tab.id() and tab.ref(). */
-export const ELEMENT_METHODS: readonly string[] = [
-	"click",
-	"dblclick",
-	"check",
-	"uncheck",
-	"highlight",
-	"type",
-	"fill",
-	"press",
-	"hover",
-	"focus",
-	"select",
-	"uploadFile",
-	"scrollIntoView",
-	"boundingBox",
-	"isVisible",
-	"isHidden",
-	"text",
-	"html",
-	"value",
-	"attr",
-	"styles",
-	"isEnabled",
-	"isChecked",
-	"evaluate",
-];
+const ELEMENT_METHODS = methodList(`
+	click dblclick check uncheck highlight type fill press hover focus select uploadFile scrollIntoView
+	boundingBox isVisible isHidden text html value attr styles isEnabled isChecked evaluate
+`);
 
 /** Methods allowed on frame handles returned by tab.frame(). */
-export const FRAME_METHODS: readonly string[] = [
-	"click",
-	"fill",
-	"type",
-	"press",
-	"text",
-	"html",
-	"value",
-	"attr",
-	"count",
-	"isVisible",
-	"ariaSnapshot",
-	"evaluate",
-	"waitFor",
-	"waitForSelector",
-	"screenshot",
-];
+const FRAME_METHODS = methodList(`
+	click fill type press text html value attr count isVisible ariaSnapshot evaluate waitFor waitForSelector
+	screenshot
+`);
 
 const DIRECT_METHODS_DESCRIPTION = [...TAB_VALUE_METHODS, ...TAB_PRESENCE_METHODS].join(", ");
-const ELEMENT_METHODS_DESCRIPTION = ELEMENT_METHODS.join(", ");
-const FRAME_METHODS_DESCRIPTION = FRAME_METHODS.join(", ");
 
 /** Validated shape of a helper call chain, shared by code rendering and direct in-process dispatch. */
 export type ParsedTabCall =
@@ -198,29 +72,24 @@ function renderElementStep(step: TabCallStep): string {
 
 /** Validate and classify an allowlisted tab helper or handle call chain. */
 export function parseTabCall(chain: readonly TabCallStep[]): ParsedTabCall {
-	if (chain.length === 0) {
-		throw new ToolError("Action 'call' requires a non-empty 'chain'.");
-	}
+	if (chain.length === 0) throw new ToolError("Action 'call' requires a non-empty 'chain'.");
 	if (chain.length > 2) {
 		throw new ToolError("Call chains support one element-handle hop at most; use tab.run(fn) for longer sequences.");
 	}
 
 	const root = chain[0]!;
-	if (TAB_VALUE_METHODS.includes(root.method)) {
+	const direct = TAB_VALUE_METHODS.includes(root.method)
+		? "value"
+		: TAB_PRESENCE_METHODS.includes(root.method)
+			? "presence"
+			: undefined;
+	if (direct) {
 		if (chain.length === 2) {
 			throw new ToolError(
 				`Only tab.id(n)/tab.ref(id)/tab.frame(selector) results accept a chained call; got tab.${root.method}().`,
 			);
 		}
-		return { kind: "value", step: normalizeWaitStep(root) };
-	}
-	if (TAB_PRESENCE_METHODS.includes(root.method)) {
-		if (chain.length === 2) {
-			throw new ToolError(
-				`Only tab.id(n)/tab.ref(id)/tab.frame(selector) results accept a chained call; got tab.${root.method}().`,
-			);
-		}
-		return { kind: "presence", step: normalizeWaitStep(root) };
+		return { kind: direct, step: normalizeWaitStep(root) };
 	}
 	if (TAB_HANDLE_METHODS.includes(root.method)) {
 		const isFrame = root.method === "frame";
@@ -234,9 +103,8 @@ export function parseTabCall(chain: readonly TabCallStep[]): ParsedTabCall {
 		const handleStep = chain[1]!;
 		const methods = isFrame ? FRAME_METHODS : ELEMENT_METHODS;
 		if (!methods.includes(handleStep.method)) {
-			const description = isFrame ? FRAME_METHODS_DESCRIPTION : ELEMENT_METHODS_DESCRIPTION;
 			throw new ToolError(
-				`Unknown ${isFrame ? "frame" : "element"} method "${handleStep.method}". ${isFrame ? "Frame" : "Element"} handles support: ${description}.`,
+				`Unknown ${isFrame ? "frame" : "element"} method "${handleStep.method}". ${isFrame ? "Frame" : "Element"} handles support: ${methods.join(", ")}.`,
 			);
 		}
 		return {

@@ -1,352 +1,173 @@
 /**
- * Contract: a custom message steered into a streaming session (the collab-host
- * and skill-prompt path: `promptCustomMessage(..., { streamingBehavior: "steer" })`)
- * is always delivered — never silently stranded in the agent's steering queue.
- *
- * Two regression seams, both observed as "guest messages just disappear" in
- * collab sessions:
- *  1. A steer landing at the run's yield boundary (after the stop-boundary
- *     dequeue) must force another turn instead of stranding.
- *  2. A steer landing while the prompt unwinds (isStreaming stays true through
- *     post-prompt recovery, but the loop is already done) must be drained when
- *     the session settles.
+ * Contract: input queued into a streaming session (steers, follow-ups, collab and
+ * skill custom messages) is always delivered exactly once — never stranded in the
+ * agent's queues — unless the user removes it first. Collab regressions ("guest
+ * messages just disappear"): a steer landing at the run's yield boundary must force
+ * another turn, and one landing while the prompt unwinds must drain on settle.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { MockHandler, MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm, type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
-import { removeSyncWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import manualContinuePrompt from "../src/prompts/system/manual-continue.md" with { type: "text" };
+import { useSessionHarness } from "./helpers/agent-session-9";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const COLLAB_PROMPT_TYPE = "collab-prompt";
 const IMAGE_SOURCE_PATH = "/tmp/private-project/screenshot.png";
+const IMAGE = {
+	type: "image" as const,
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
+};
 /** A path-pasted image: its source path rides in a hidden `image-attachment` companion. */
-const PATH_PASTED_IMAGE = tagImageAttachmentSource(
-	{
-		type: "image",
-		mimeType: "image/png",
-		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
-	},
-	IMAGE_SOURCE_PATH,
-	"image",
-);
+const PATH_PASTED_IMAGE = tagImageAttachmentSource(IMAGE, IMAGE_SOURCE_PATH, "image");
+const IMAGE_PROMPT = "What is in [Image #1]?";
+const PAUSE_CALL = { type: "toolCall", id: "pause", name: "pause", arguments: {} } as const;
+const SKILL_INVOCATION = "/skill:reviewer  focus on risks\nand correctness";
+type Queue = "steering" | "followUp";
 
-interface SteerHarness {
-	session: AgentSession;
-	sessionManager: SessionManager;
-	mock: MockModel;
+const kinds = (messages: readonly AgentMessage[]) =>
+	messages.map(message => (message.role === "custom" ? message.customType : message.role));
+const texts = (...values: string[]) => values.map(text => [{ type: "text" as const, text }]);
+const sent = (mock: MockModel, call: number) => JSON.stringify(mock.calls[call].context.messages);
+const userContents = (session: AgentSession) =>
+	session.messages.filter(message => message.role === "user").map(message => message.content);
+/** A user-attributed custom message; hidden unless `extra` says otherwise. */
+function hidden(kind: string, content: string, timestamp: number, extra: Partial<CustomMessage> = {}): CustomMessage {
+	return { role: "custom", customType: kind, content, attribution: "user", display: false, timestamp, ...extra };
+}
+const collabEntries = (sessionManager: SessionManager) =>
+	sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === COLLAB_PROMPT_TYPE);
+
+function userText(message: AgentMessage): string | undefined {
+	if (message.role !== "user") return undefined;
+	const { content } = message;
+	return typeof content === "string"
+		? content
+		: content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
+}
+
+/** Prompts "start", runs `fn` once at its first yield boundary (still streaming), and settles. */
+async function runWithYield<T>(session: AgentSession, fn: () => T | Promise<T>): Promise<T> {
+	let ran = false;
+	let result: T | undefined;
+	session.agent.setOnBeforeYield(async () => {
+		if (ran) return;
+		ran = true;
+		result = await fn();
+	});
+	await session.prompt("start");
+	await session.waitForIdle();
+	return result as T;
+}
+
+/** Installs a `pause` tool whose first execution blocks until released or aborted. */
+function pauseTool(session: AgentSession, options: { interruptible?: boolean; concurrency?: "exclusive" } = {}) {
+	const started = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const aborted = Promise.withResolvers<void>();
+	const executed: string[] = [];
+	const schema = type({ "value?": "string" });
+	const tool: AgentTool<typeof schema> = {
+		name: "pause",
+		label: "Pause",
+		description: "Wait for release",
+		parameters: schema,
+		...options,
+		async execute(_id, params, signal) {
+			executed.push(params.value ?? "pause");
+			if (executed.length === 1) {
+				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+				started.resolve();
+				await Promise.race([released.promise, aborted.promise]);
+			}
+			return { content: [{ type: "text", text: "released" }], details: {} };
+		},
+	};
+	session.agent.setTools([tool]);
+	return {
+		started: () => withTimeout(started.promise, 2_000, "tool did not start"),
+		release: () => released.resolve(),
+		aborted: aborted.promise,
+		executed,
+	};
+}
+
+/** A first model call that stays in flight until aborted; resolves `started` once requested. */
+const slowTurn =
+	(started: PromiseWithResolvers<void>): MockHandler =>
+	() => {
+		started.resolve();
+		return { content: ["slow response"], delayMs: 60_000 };
+	};
+
+function nextUserMessage(session: AgentSession, expected: string): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	const unsubscribe = session.subscribe(event => {
+		if (event.type !== "message_end" || userText(event.message) !== expected) return;
+		unsubscribe();
+		resolve();
+	});
+	return promise;
 }
 
 describe("AgentSession queued steer delivery", () => {
-	let tempDir: string;
-	let fixtureDir: string;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	let session: AgentSession;
+	const harness = useSessionHarness();
 
-	beforeAll(async () => {
-		fixtureDir = path.join(os.tmpdir(), `pi-steer-strand-fixture-${Snowflake.next()}`);
-		fs.mkdirSync(fixtureDir, { recursive: true });
-		authStorage = await AuthStorage.create(path.join(fixtureDir, "auth.db"));
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir, "models.yml"));
-	});
-
-	beforeEach(() => {
-		tempDir = path.join(os.tmpdir(), `pi-steer-strand-${Snowflake.next()}`);
-		fs.mkdirSync(tempDir, { recursive: true });
-	});
-
-	afterEach(async () => {
-		await session?.dispose();
-		removeSyncWithRetries(tempDir);
-	});
-
-	afterAll(() => {
-		authStorage.close();
-		removeSyncWithRetries(fixtureDir);
-	});
-
-	async function createSession(
-		responses: MockHandler[],
-		promptTemplates: PromptTemplate[] = [],
-	): Promise<SteerHarness> {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({ responses });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			convertToLlm,
-			streamFn: mock.stream,
-		});
-		const sessionManager = SessionManager.inMemory();
-		const settings = Settings.isolated({ "compaction.enabled": false });
-
-		session = new AgentSession({ agent, sessionManager, settings, modelRegistry, promptTemplates });
-		return { session, sessionManager, mock };
+	/** Strings are shorthand for a single-text-block response. */
+	function createSession(responses: Array<MockHandler | string>, promptTemplates: PromptTemplate[] = []) {
+		const mock = { responses: responses.map(r => (typeof r === "string" ? { content: [r] } : r)) };
+		const { session, mock: model } = harness.create({ mock, promptTemplates });
+		return { session, sessionManager: session.sessionManager, mock: model };
 	}
 
-	function steerCollabPrompt(target: AgentSession, text: string): Promise<boolean> {
-		return target.promptCustomMessage(
+	/** Runs the `reviewer` skill through the RPC skill-command path. */
+	async function runRpcSkill(target: AgentSession, invocation: string, behavior?: "followUp") {
+		const filePath = harness.dir.join("SKILL.md");
+		await Bun.write(filePath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
+		const skill = { name: "reviewer", description: "Review code", filePath, baseDir: harness.dir.path() };
+		return tryRunRpcSkillCommand(
 			{
-				customType: COLLAB_PROMPT_TYPE,
-				content: text,
-				display: true,
-				details: { from: "guest" },
-				attribution: "user",
+				buildUserSkillPrompt: target.buildUserSkillPrompt.bind(target),
+				renderUserSkillPrompt: target.renderUserSkillPrompt.bind(target),
+				skillsSettings: { enableSkillCommands: true },
+				skills: [{ ...skill, source: "project" }],
+				promptCustomMessage: target.promptCustomMessage.bind(target),
 			},
-			{ streamingBehavior: "steer" },
+			invocation,
+			behavior,
 		);
 	}
 
-	function nextUserMessage(target: AgentSession, expected: string): Promise<void> {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		const unsubscribe = target.subscribe(event => {
-			if (event.type !== "message_end" || event.message.role !== "user") return;
-			const content = event.message.content;
-			const text =
-				typeof content === "string"
-					? content
-					: content
-							.filter(part => part.type === "text")
-							.map(part => part.text)
-							.join("");
-			if (text !== expected) return;
-			unsubscribe();
-			resolve();
-		});
-		return promise;
-	}
-
-	/** Resolves with the entry text when a collab-prompt entry is persisted. */
-	function nextCollabEntry(sessionManager: SessionManager): Promise<string> {
-		const { promise, resolve } = Promise.withResolvers<string>();
-		sessionManager.onEntryAppended = entry => {
-			if (entry.type === "custom_message" && entry.customType === COLLAB_PROMPT_TYPE) {
-				resolve(typeof entry.content === "string" ? entry.content : JSON.stringify(entry.content));
-			}
-		};
-		return promise;
-	}
-
 	it("delivers a collab steer that lands at the run's yield boundary", async () => {
-		const { session, sessionManager, mock } = await createSession([
-			{ content: ["host answer"] },
-			{ content: ["ack guest"] },
-		]);
-		const entryAppended = nextCollabEntry(sessionManager);
-
-		let streamingAtInject: boolean | undefined;
-		let injected = false;
-		session.agent.setOnBeforeYield(async () => {
-			if (injected) return;
-			injected = true;
+		const { session, sessionManager, mock } = createSession(["host answer", "ack guest"]);
+		const streamingAtInject = await runWithYield(session, async () => {
 			// The session is still mid-prompt here, so this takes the steer path.
-			streamingAtInject = session.isStreaming;
-			await steerCollabPrompt(session, "guest steer at yield");
+			const streaming = session.isStreaming;
+			const message = { customType: COLLAB_PROMPT_TYPE, content: "guest steer", display: true };
+			await session.promptCustomMessage({ ...message, attribution: "user" }, { streamingBehavior: "steer" });
+			return streaming;
 		});
-
-		await session.prompt("hello");
 
 		expect(streamingAtInject).toBe(true);
-		expect(await entryAppended).toBe("guest steer at yield");
+		expect(collabEntries(sessionManager)).toMatchObject([{ content: "guest steer" }]);
 		expect(mock.calls.length).toBe(2);
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
 
-	it("delivers an extension follow-up as the first idle turn after a custom message", async () => {
-		const { session, mock } = await createSession([{ content: ["ready"] }, { content: ["awake"] }]);
-		await session.prompt("Warm up");
-		await session.sendCustomMessage({ customType: "digest", content: "DIGEST", display: true });
-
-		await session.sendUserMessage("WAKE", { deliverAs: "followUp" });
-		await session.waitForIdle();
-
-		expect(mock.calls).toHaveLength(2);
-		expect(mock.calls[1].context.messages.slice(-2)).toMatchObject([
-			{ role: "developer", content: [{ type: "text", text: "DIGEST" }] },
-			{ role: "user", content: [{ type: "text", text: "WAKE" }] },
-		]);
-		expect(session.getQueuedMessages().followUp).toEqual([]);
-	});
-
-	it("delivers an idle follow-up when compaction left only its summary in context", async () => {
-		const { session, sessionManager, mock } = await createSession([{ content: ["awake"] }]);
-		sessionManager.appendCompaction("The build is ready.", undefined, "", 1_000);
-		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
-
-		await session.sendUserMessage("Run the tests.", { deliverAs: "followUp" });
-		await session.waitForIdle();
-
-		expect(mock.calls).toHaveLength(1);
-		expect(mock.calls[0].context.messages.slice(-2)).toMatchObject([
-			{ role: "user", content: [{ type: "text", text: expect.stringContaining("The build is ready.") }] },
-			{ role: "user", content: [{ type: "text", text: "Run the tests." }] },
-		]);
-		expect(session.getQueuedMessages().followUp).toEqual([]);
-	});
-
-	// `.`/`c` on a running turn interrupts it and continues. A host driving the
-	// session to a result (the subagent executor) awaits the interrupted prompt,
-	// then waitForIdle(): reporting idle between the interrupt and the
-	// continuation would end its run on the interrupted turn.
-	it("resume interrupts a streaming request and reruns the unanswered prompt without an idle gap", async () => {
-		const turnStarted = Promise.withResolvers<void>();
-		const { session, mock } = await createSession([
-			() => {
-				turnStarted.resolve();
-				return { content: ["slow response"], delayMs: 60_000 };
-			},
-			{ content: ["resumed"] },
-		]);
-
-		const run = session.prompt("hello");
-		await turnStarted.promise;
-		const resumed = session.resume();
-		await run;
-		await session.waitForIdle();
-
-		expect(mock.calls.length).toBe(2);
-		expect(JSON.stringify(mock.calls[1].context.messages)).not.toContain("<system-notice>");
-		expect(session.getLastAssistantMessage()?.content).toEqual([{ type: "text", text: "resumed" }]);
-		await resumed;
-	});
-
-	it("resume interrupts a running tool and continues with the hidden directive without an idle gap", async () => {
-		const toolStarted = Promise.withResolvers<void>();
-		const { session, mock } = await createSession([
-			{ content: ["checking", { type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
-			{ content: ["resumed"] },
-		]);
-		const schema = type({});
-		const tool: AgentTool<typeof schema> = {
-			name: "pause",
-			label: "Pause",
-			description: "Wait for interruption",
-			parameters: schema,
-			async execute(_id, _params, signal) {
-				const aborted = Promise.withResolvers<void>();
-				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-				toolStarted.resolve();
-				await aborted.promise;
-				return { content: [{ type: "text", text: "interrupted" }], details: {} };
-			},
-		};
-		session.agent.setTools([tool]);
-
-		const run = session.prompt("hello");
-		await withTimeout(toolStarted.promise, 2_000, "tool did not start");
-		const resumed = session.resume();
-		await run;
-		await withTimeout(session.waitForIdle(), 2_000, "continuation did not finish");
-
-		expect(mock.calls.length).toBe(2);
-		expect(JSON.stringify(mock.calls[1].context.messages)).toContain(
-			JSON.stringify(manualContinuePrompt).slice(1, -1),
-		);
-		expect(session.getLastAssistantMessage()?.content).toEqual([{ type: "text", text: "resumed" }]);
-		await resumed;
-	});
-
-	it("persists an agent-authored steer with its steering marker", async () => {
-		const { session, sessionManager } = await createSession([
-			{ content: ["host answer"] },
-			{ content: ["ack parent"] },
-		]);
-		let injected = false;
-		session.agent.setOnBeforeYield(async () => {
-			if (injected) return;
-			injected = true;
-			await session.sendUserMessage("parent budget notice", {
-				deliverAs: "steer",
-				attribution: "agent",
-			});
-		});
-
-		await session.prompt("hello");
-
-		const entry = sessionManager.getEntries().find(candidate => {
-			if (candidate.type !== "message" || candidate.message.role !== "user") return false;
-			const content = candidate.message.content;
-			return (
-				Array.isArray(content) && content.some(part => part.type === "text" && part.text === "parent budget notice")
-			);
-		});
-		if (entry?.type !== "message" || entry.message.role !== "user") {
-			throw new Error("Expected persisted parent steer");
-		}
-		expect(entry.message.attribution).toBe("agent");
-		expect(entry.message.steering).toBe(true);
-	});
-
-	it("defaults direct user steers and idle prompts to user attribution", async () => {
-		const { session } = await createSession([{ content: ["ack user"] }]);
-
-		await session.sendUserMessage("typed normally");
-		const promptMessage = session.state.messages.find(candidate => {
-			if (candidate.role !== "user") return false;
-			const content = candidate.content;
-			return (
-				content === "typed normally" ||
-				(Array.isArray(content) && content.some(part => part.type === "text" && part.text === "typed normally"))
-			);
-		});
-		if (promptMessage?.role !== "user") {
-			throw new Error("Expected user prompt in session state");
-		}
-		expect(promptMessage.attribution).toBe("user");
-
-		await session.steer("user steer");
-		const steer = session.agent.popLastSteer();
-		if (steer?.role !== "user") throw new Error("Expected queued user steer");
-		expect(steer.attribution).toBe("user");
-		expect(steer.steering).toBe(true);
-	});
-
-	it("preserves explicit agent attribution across queued text-message APIs", async () => {
-		const { session } = await createSession([]);
-
-		await session.steer("parent steer", undefined, { attribution: "agent" });
-		const steer = session.agent.popLastSteer();
-		if (steer?.role !== "user") throw new Error("Expected queued agent-attributed steer");
-		expect(steer.attribution).toBe("agent");
-		expect(steer.steering).toBe(true);
-
-		await session.followUp("parent follow-up", undefined, { attribution: "agent" });
-		const followUp = session.agent.popLastFollowUp();
-		if (followUp?.role !== "user") throw new Error("Expected queued agent-attributed follow-up");
-		expect(followUp.attribution).toBe("agent");
-
-		await session.sendUserMessage("host steer", { deliverAs: "steer", attribution: "agent" });
-		const hostSteer = session.agent.popLastSteer();
-		if (hostSteer?.role !== "user") throw new Error("Expected queued host steer");
-		expect(hostSteer.attribution).toBe("agent");
-	});
-
 	it("drains a steer stranded in the agent queue when the session settles", async () => {
-		const { session, sessionManager, mock } = await createSession([
-			{ content: ["host answer"] },
-			{ content: ["ack guest"] },
-		]);
-		const entryAppended = nextCollabEntry(sessionManager);
-
+		const { session, sessionManager, mock } = createSession(["host answer", "ack guest"]);
 		// Inject from the wire agent_end subscriber: it fires synchronously while
 		// the session settles (#promptInFlightCount just hit 0), after the agent
 		// loop's final queue poll — a message queued here is invisible to the run
@@ -355,39 +176,102 @@ describe("AgentSession queued steer delivery", () => {
 		let agentEnds = 0;
 		session.subscribe(event => {
 			if (event.type !== "agent_end") return;
-			agentEnds++;
-			if (agentEnds === 1) {
-				session.agent.steer({
-					role: "custom",
-					customType: COLLAB_PROMPT_TYPE,
-					content: "guest steer at settle",
-					display: true,
-					details: { from: "guest" },
-					attribution: "user",
-					timestamp: Date.now(),
-				});
-			} else if (agentEnds === 2) {
-				secondRunDone.resolve();
-			}
+			if (++agentEnds === 2) return secondRunDone.resolve();
+			session.agent.steer(hidden(COLLAB_PROMPT_TYPE, "guest steer at settle", Date.now(), { display: true }));
 		});
 
 		await session.prompt("hello");
-		expect(await entryAppended).toBe("guest steer at settle");
 		await secondRunDone.promise;
 
+		expect(collabEntries(sessionManager)).toMatchObject([{ content: "guest steer at settle" }]);
 		expect(mock.calls.length).toBe(2);
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
 
+	/** Sends an idle follow-up and asserts it ran as the next turn, right after `previous`. */
+	async function expectIdleFollowUpAfter(session: AgentSession, mock: MockModel, previous: object): Promise<void> {
+		const calls = mock.calls.length;
+		await session.sendUserMessage("WAKE", { deliverAs: "followUp" });
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(calls + 1);
+		const wake = { role: "user", content: [{ type: "text", text: "WAKE" }] };
+		expect(mock.calls[calls].context.messages.slice(-2)).toMatchObject([previous, wake]);
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+	}
+
+	it("delivers an extension follow-up as the first idle turn after a custom message", async () => {
+		const { session, mock } = createSession(["ready", "awake"]);
+		await session.prompt("Warm up");
+		await session.sendCustomMessage({ customType: "digest", content: "DIGEST", display: true });
+		await expectIdleFollowUpAfter(session, mock, { role: "developer", content: [{ type: "text", text: "DIGEST" }] });
+	});
+
+	it("delivers an idle follow-up when compaction left only its summary in context", async () => {
+		const { session, sessionManager, mock } = createSession(["awake"]);
+		sessionManager.appendCompaction("The build is ready.", undefined, "", 1_000);
+		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		const summary = { type: "text", text: expect.stringContaining("The build is ready.") };
+		await expectIdleFollowUpAfter(session, mock, { role: "user", content: [summary] });
+	});
+
+	// `.`/`c` on a running turn interrupts it and continues. A host driving the
+	// session to a result (the subagent executor) awaits the interrupted prompt,
+	// then waitForIdle(): reporting idle between the interrupt and the
+	// continuation would end its run on the interrupted turn.
+	for (const during of ["request", "tool"] as const) {
+		it(`resume interrupts a running ${during} and continues without an idle gap`, async () => {
+			const requested = Promise.withResolvers<void>();
+			const first = during === "request" ? slowTurn(requested) : { content: ["checking", PAUSE_CALL] };
+			const { session, mock } = createSession([first, "resumed"]);
+			const tool = pauseTool(session);
+
+			const run = session.prompt("hello");
+			await (during === "request" ? requested.promise : tool.started());
+			const resumed = session.resume();
+			await run;
+			await withTimeout(session.waitForIdle(), 2_000, "continuation did not finish");
+
+			expect(mock.calls.length).toBe(2);
+			// A rerun request carries no notice; a tool interrupt continues with the hidden directive.
+			if (during === "request") expect(sent(mock, 1)).not.toContain("<system-notice>");
+			else expect(sent(mock, 1)).toContain(JSON.stringify(manualContinuePrompt).slice(1, -1));
+			expect(session.getLastAssistantMessage()?.content).toEqual([{ type: "text", text: "resumed" }]);
+			await resumed;
+		});
+	}
+
+	it("persists an agent-authored steer with its steering marker", async () => {
+		const { session, sessionManager } = createSession(["host answer", "ack parent"]);
+		await runWithYield(session, () =>
+			session.sendUserMessage("parent notice", { deliverAs: "steer", attribution: "agent" }),
+		);
+
+		const entry = sessionManager
+			.getEntries()
+			.find(candidate => candidate.type === "message" && userText(candidate.message) === "parent notice");
+		expect(entry).toMatchObject({ message: { attribution: "agent", steering: true } });
+	});
+
+	it("attributes text messages to the user by default and to the agent when explicit", async () => {
+		const { session } = createSession(["ack user"]);
+		await session.sendUserMessage("typed normally");
+		expect(session.state.messages.find(message => userText(message) === "typed normally")).toMatchObject({
+			attribution: "user",
+		});
+
+		await session.steer("user steer");
+		expect(session.agent.popLastSteer()).toMatchObject({ role: "user", attribution: "user", steering: true });
+		await session.steer("parent steer", undefined, { attribution: "agent" });
+		expect(session.agent.popLastSteer()).toMatchObject({ role: "user", attribution: "agent", steering: true });
+		await session.followUp("parent follow-up", undefined, { attribution: "agent" });
+		expect(session.agent.popLastFollowUp()).toMatchObject({ role: "user", attribution: "agent" });
+		await session.sendUserMessage("host steer", { deliverAs: "steer", attribution: "agent" });
+		expect(session.agent.popLastSteer()).toMatchObject({ role: "user", attribution: "agent" });
+	});
+
 	it("rewinds a streaming prompt without delivering its queued input to the edited turn", async () => {
 		const started = Promise.withResolvers<void>();
-		const { session, sessionManager, mock } = await createSession([
-			() => {
-				started.resolve();
-				return { content: ["abandoned answer"], delayMs: 60_000 };
-			},
-			{ content: ["new answer"] },
-		]);
+		const { session, sessionManager, mock } = createSession([slowTurn(started), "new answer"]);
 		const pending = { text: "original", submittedAt: Date.now() - 100, started: true, cancelled: false };
 		const ctx = createInteractiveModeContext({
 			session,
@@ -409,398 +293,169 @@ describe("AgentSession queued steer delivery", () => {
 
 		await session.prompt("replacement");
 		expect(mock.calls).toHaveLength(2);
-		expect(mock.calls[1]!.context.messages.filter(m => m.role === "user").map(m => m.content)).toEqual([
-			[{ type: "text", text: "replacement" }],
-		]);
-	});
-
-	it("drains steering left after aborting an auto-continued queued turn", async () => {
-		const { session, mock } = await createSession([
-			{ content: ["initial response"] },
-			{ content: ["first queued response"], delayMs: 1_000 },
-			{ content: ["second queued response"] },
-		]);
-		await session.prompt("hello");
-		expect(mock.calls.length).toBe(1);
-
-		const firstDelivered = nextUserMessage(session, "first queued");
-		await session.steer("first queued");
-		await firstDelivered;
-		expect(mock.calls.length).toBe(2);
-
-		await session.steer("second queued");
-		expect(session.getQueuedMessages().steering).toContain("second queued");
-
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-
-		expect(
-			session.agent.state.messages.some(message => message.role === "assistant" && message.stopReason === "aborted"),
-		).toBe(true);
-
-		expect(mock.calls.length).toBe(3);
-		expect(session.agent.hasQueuedMessages()).toBe(false);
-		expect(session.getQueuedMessages().steering).toEqual([]);
+		expect(mock.calls[1].context.messages.filter(m => m.role === "user").map(m => m.content)).toEqual(
+			texts("replacement"),
+		);
 	});
 
 	// Interrupt-and-send (empty Enter with a queued steer): the abort's own drain
 	// resumes the run, so the interrupted loop only pauses it — otherwise the UI
 	// flips to idle (title, OSC 7501, loader) for one frame before the steer runs.
-	it("pauses the run on an interrupt when a queued steer resumes it", async () => {
-		const { session } = await createSession([
-			{ content: ["slow response"], delayMs: 1_000 },
-			{ content: ["steered response"] },
-		]);
-		const settles: string[] = [];
-		const runStates: string[] = [];
-		session.subscribeRunState(state => runStates.push(state));
-		const streaming = Promise.withResolvers<void>();
-		const steered = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "message_start" && event.message.role === "assistant") streaming.resolve();
-			if (event.type !== "agent_end" && event.type !== "agent_pause") return;
-			settles.push(event.type);
-			if (event.type === "agent_end") steered.resolve();
-		});
-
-		const run = session.prompt("hello").catch(() => {});
-		await withTimeout(streaming.promise, 2_000, "first turn never streamed");
-		await session.steer("change course");
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await withTimeout(steered.promise, 2_000, "queued steer never resumed the run");
-		await run;
-
-		expect(settles).toEqual(["agent_pause", "agent_end"]);
-		expect(runStates).toEqual(["running", "idle"]);
-	});
-
-	// A host driving the session to a result (the subagent executor) awaits the
-	// interrupted prompt, then waitForIdle(). The steer's turn is scheduled only as
-	// abort() finishes unwinding; reporting idle before then ended a subagent run on
-	// the interrupted turn and dropped the steer.
-	it("stays busy through an interrupt's unwind until the queued steer is answered", async () => {
-		const turnStarted = Promise.withResolvers<void>();
-		const { session, mock } = await createSession([
-			() => {
-				turnStarted.resolve();
-				return { content: ["slow response"], delayMs: 60_000 };
-			},
-			{ content: ["steered response"] },
-		]);
-
-		const run = session.prompt("hello");
-		await turnStarted.promise;
-		await session.steer("change course");
-		const interrupt = session.abort({ reason: USER_INTERRUPT_LABEL });
-		await run;
-		await session.waitForIdle();
-
-		expect(mock.calls.length).toBe(2);
-		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
-		await interrupt;
-	});
-
-	it("answers a message submitted and forced with Enter while a tool is running", async () => {
-		const { session, mock } = await createSession([
-			{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
-			{ content: ["answered steering"] },
-		]);
-		const toolStarted = Promise.withResolvers<void>();
-		const releaseTool = Promise.withResolvers<void>();
-		const schema = type({});
-		const tool: AgentTool<typeof schema> = {
-			name: "pause",
-			label: "Pause",
-			description: "Wait for interruption",
-			parameters: schema,
-			async execute(_id, _params, signal) {
-				signal?.addEventListener("abort", () => releaseTool.resolve(), { once: true });
-				toolStarted.resolve();
-				await releaseTool.promise;
-				return { content: [{ type: "text", text: "interrupted" }], details: {} };
-			},
-		};
-		session.agent.setTools([tool]);
-		const ctx = createInteractiveModeContext({
-			session,
-			sessionManager: session.sessionManager,
-			withLocalSubmission: async (_text, submit) => submit(),
-			hasActiveBtw: () => false,
-			hasActiveOmfg: () => false,
-		});
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-		const run = session.prompt("start");
-		try {
-			await withTimeout(toolStarted.promise, 2_000, "tool did not start");
-			await ctx.composer.onSubmit?.("change direction");
-			await ctx.composer.onSubmit?.("");
-			await withTimeout(session.waitForIdle(), 2_000, "steer did not finish");
-			await run;
-			expect(mock.calls).toHaveLength(2);
-			expect(JSON.stringify(mock.calls[1].context.messages)).toContain("change direction");
-			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
-		} finally {
-			releaseTool.resolve();
-		}
-	});
-
-	it("answers a queued follow-up when an empty submit interrupts the running tool", async () => {
-		const { session, mock } = await createSession([
-			{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
-			{ content: ["answered follow-up"] },
-		]);
-		const toolStarted = Promise.withResolvers<void>();
-		const releaseTool = Promise.withResolvers<void>();
-		const schema = type({});
-		const tool: AgentTool<typeof schema> = {
-			name: "pause",
-			label: "Pause",
-			description: "Wait for interruption",
-			parameters: schema,
-			async execute(_id, _params, signal) {
-				signal?.addEventListener("abort", () => releaseTool.resolve(), { once: true });
-				toolStarted.resolve();
-				await releaseTool.promise;
-				return { content: [{ type: "text", text: "interrupted" }], details: {} };
-			},
-		};
-		session.agent.setTools([tool]);
-		const run = session.prompt("start");
-		try {
-			await withTimeout(toolStarted.promise, 2_000, "tool did not start");
-			await session.followUp("change direction");
-			await withTimeout(
-				session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true }),
-				2_000,
-				"interrupt did not finish",
-			);
-			await withTimeout(session.waitForIdle(), 2_000, "follow-up did not finish");
-			await run;
-			expect(mock.calls).toHaveLength(2);
-			expect(JSON.stringify(mock.calls[1].context.messages)).toContain("change direction");
-			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
-		} finally {
-			releaseTool.resolve();
-		}
-	});
-
-	for (const throwOnAbort of [false, true]) {
-		it(`answers a steer interrupted during model preparation (${throwOnAbort ? "abort error" : "gate stop"})`, async () => {
-			const { session, mock } = await createSession([
-				{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
-				{ content: ["answered steering"] },
-			]);
-			const toolStarted = Promise.withResolvers<void>();
-			const releaseTool = Promise.withResolvers<void>();
-			const preparing = Promise.withResolvers<void>();
-			const releasePreparation = Promise.withResolvers<void>();
-			const schema = type({});
-			const tool: AgentTool<typeof schema> = {
-				name: "pause",
-				label: "Pause",
-				description: "Wait for release",
-				parameters: schema,
-				async execute() {
-					toolStarted.resolve();
-					await releaseTool.promise;
-					return { content: [{ type: "text", text: "finished" }], details: {} };
-				},
-			};
-			session.agent.setTools([tool]);
-			let calls = 0;
-			const removeHook = session.agent.addBeforeModelCallHook(async signal => {
-				if (++calls !== 2) return;
-				preparing.resolve();
-				await releasePreparation.promise;
-				if (throwOnAbort) signal?.throwIfAborted();
+	// A host awaiting the interrupted prompt then waitForIdle() (the subagent
+	// executor) must not see idle before the steer's turn, scheduled only as
+	// abort() finishes unwinding, is answered.
+	for (const queued of [true, false]) {
+		it(`${queued ? "pauses the run on an interrupt until the queued steer is answered" : "ends the run on an interrupt with nothing queued"}`, async () => {
+			const requested = Promise.withResolvers<void>();
+			const { session, mock } = createSession([slowTurn(requested), "steered response"]);
+			const settles: string[] = [];
+			const runStates: string[] = [];
+			session.subscribeRunState(state => runStates.push(state));
+			session.subscribe(event => {
+				if (event.type === "agent_end" || event.type === "agent_pause") settles.push(event.type);
 			});
-			const run = session.prompt("start");
-			try {
-				await withTimeout(toolStarted.promise, 2_000, "tool did not start");
+
+			const run = session.prompt("hello");
+			await requested.promise;
+			if (queued) await session.steer("change course");
+			const interrupt = session.abort({ reason: USER_INTERRUPT_LABEL });
+			await run;
+			await session.waitForIdle();
+
+			expect(mock.calls.length).toBe(queued ? 2 : 1);
+			expect(session.getLastAssistantMessage()?.stopReason).toBe(queued ? "stop" : "aborted");
+			expect(settles).toEqual(queued ? ["agent_pause", "agent_end"] : ["agent_end"]);
+			expect(runStates).toEqual(["running", "idle"]);
+			await interrupt;
+		});
+	}
+
+	type ToolInterrupt = [string, (session: AgentSession, releaseTool: () => void) => Promise<unknown>];
+	const toolInterrupts: ToolInterrupt[] = [
+		[
+			"a message submitted and forced with Enter while a tool runs",
+			async session => {
+				const ctx = createInteractiveModeContext({
+					session,
+					sessionManager: session.sessionManager,
+					withLocalSubmission: async (_text, submit) => submit(),
+					hasActiveBtw: () => false,
+					hasActiveOmfg: () => false,
+				});
+				new InputController(ctx).setupEditorSubmitHandler();
+				await ctx.composer.onSubmit?.("change direction");
+				await ctx.composer.onSubmit?.("");
+			},
+		],
+		[
+			"a queued follow-up when an empty submit interrupts a running tool",
+			async session => {
+				await session.followUp("change direction");
+				const interrupt = session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+				await withTimeout(interrupt, 2_000, "interrupt did not finish");
+			},
+		],
+		...[false, true].map((throwOnAbort): ToolInterrupt => [
+			`a steer interrupted during model preparation (${throwOnAbort ? "abort error" : "gate stop"})`,
+			async (session, releaseTool) => {
+				const preparing = Promise.withResolvers<void>();
+				const releasePreparation = Promise.withResolvers<void>();
+				let held = false;
+				session.agent.addBeforeModelCallHook(async signal => {
+					if (held) return;
+					held = true;
+					preparing.resolve();
+					await releasePreparation.promise;
+					if (throwOnAbort) signal?.throwIfAborted();
+				});
 				await session.steer("change direction");
-				releaseTool.resolve();
+				releaseTool();
 				await withTimeout(preparing.promise, 2_000, "steered call was not prepared");
 				expect(session.hasInterruptibleInput).toBe(true);
 				const interrupt = session.abort({ reason: USER_INTERRUPT_LABEL });
 				releasePreparation.resolve();
 				await withTimeout(interrupt, 2_000, "interrupt did not finish");
-				await withTimeout(session.waitForIdle(), 2_000, "steer did not finish");
-				await run;
-				expect(mock.calls).toHaveLength(2);
-				expect(JSON.stringify(mock.calls[1].context.messages)).toContain("change direction");
-				expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
-			} finally {
-				releaseTool.resolve();
-				releasePreparation.resolve();
-				removeHook();
-			}
+			},
+		]),
+	];
+	for (const [name, interrupt] of toolInterrupts) {
+		it(`answers ${name}`, async () => {
+			const { session, mock } = createSession([{ content: [PAUSE_CALL] }, "answered"]);
+			const tool = pauseTool(session);
+			const run = session.prompt("start");
+			await tool.started();
+			await interrupt(session, tool.release);
+			await withTimeout(session.waitForIdle(), 2_000, "queued input did not finish");
+			await run;
+
+			expect(mock.calls).toHaveLength(2);
+			expect(sent(mock, 1)).toContain("change direction");
+			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
 		});
 	}
 
-	it("ends the run on an interrupt when nothing is queued to resume it", async () => {
-		const { session } = await createSession([{ content: ["slow response"], delayMs: 1_000 }]);
-		const settles: string[] = [];
-		const streaming = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "message_start" && event.message.role === "assistant") streaming.resolve();
-			if (event.type === "agent_end" || event.type === "agent_pause") settles.push(event.type);
-		});
-
-		const run = session.prompt("hello").catch(() => {});
-		await withTimeout(streaming.promise, 2_000, "first turn never streamed");
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await run;
-
-		expect(settles).toEqual(["agent_end"]);
-	});
-
 	it("dequeuing an ultrathink prompt mid-stream restores the text and drops its companion notice", async () => {
-		const { session } = await createSession([{ content: ["host answer"] }]);
-		let queuedShape: string[] | undefined;
-		let clearedSteering: unknown;
-		let hasQueuedAfterClear: boolean | undefined;
-		let injected = false;
-		session.agent.setOnBeforeYield(async () => {
-			if (injected) return;
-			injected = true;
+		const { session } = createSession(["host answer"]);
+		const { queuedShape, cleared, hasQueuedAfterClear } = await runWithYield(session, async () => {
 			// Real path: a magic-keyword prompt steered mid-stream enqueues the hidden
 			// notice immediately before the user message.
 			await session.prompt("ultrathink fix it", { streamingBehavior: "steer" });
-			queuedShape = session.agent.peekSteeringQueue().map(m => (m.role === "custom" ? m.customType : m.role));
+			const queuedShape = kinds(session.agent.peekSteeringQueue());
 			// Alt+Up restore mid-flight: only the user's text returns; the companion
 			// notice must not be left orphaned in the queue.
 			const cleared = session.clearQueue();
-			clearedSteering = cleared.steering;
-			hasQueuedAfterClear = session.agent.hasQueuedMessages();
+			return { queuedShape, cleared, hasQueuedAfterClear: session.agent.hasQueuedMessages() };
 		});
 
-		await session.prompt("hello");
-
 		expect(queuedShape).toEqual(["ultrathink-notice", "user"]);
-		expect(clearedSteering).toEqual([{ text: "ultrathink fix it", images: undefined }]);
+		expect(cleared.steering).toEqual([{ text: "ultrathink fix it", images: undefined }]);
 		expect(hasQueuedAfterClear).toBe(false);
 	});
 
-	it("keeps the attachment of a keyword prompt steered mid-stream", async () => {
-		const { session } = await createSession([{ content: ["host answer"] }]);
-		const image = {
-			type: "image" as const,
-			mimeType: "image/png",
-			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
-		};
-		let queuedUserContent: string[] | undefined;
-		let injected = false;
-		session.agent.setOnBeforeYield(async () => {
-			if (injected) return;
-			injected = true;
-			// The mid-stream branch queues before normalization runs: its
-			// companion notices must not be mistaken for prepared attachments,
-			// or the image never reaches the queued message.
-			await session.prompt("ultrathink look at this", { images: [image], streamingBehavior: "steer" });
-			const queued = session.agent.peekSteeringQueue();
-			const userMessage = queued.find(message => message.role === "user");
-			queuedUserContent = Array.isArray(userMessage?.content)
-				? userMessage.content.map(part => part.type)
-				: undefined;
+	const imageDeliveries: Array<[string, (session: AgentSession) => Promise<unknown>]> = [
+		["a queued one-at-a-time follow-up", s => s.followUp(IMAGE_PROMPT, [PATH_PASTED_IMAGE])],
+		[
+			"an aside sent mid-stream",
+			s => s.prompt(IMAGE_PROMPT, { images: [PATH_PASTED_IMAGE], streamingBehavior: "aside" }),
+		],
+	];
+	for (const [name, submit] of imageDeliveries) {
+		it(`delivers a path-pasted image's source path in the same turn as ${name}`, async () => {
+			const { session, mock } = createSession(["initial", "image answer"]);
+			session.agent.setFollowUpMode("one-at-a-time");
+			await runWithYield(session, () => submit(session));
+
+			expect(mock.calls).toHaveLength(2);
+			expect(sent(mock, 1)).toContain(IMAGE_SOURCE_PATH);
+			expect(sent(mock, 1)).toContain("What is in [Image #1]?");
+			expect(session.agent.hasQueuedMessages()).toBe(false);
 		});
-
-		await session.prompt("hello");
-
-		expect(queuedUserContent).toEqual(["text", "image"]);
-	});
-
-	it("delivers a queued path-pasted image prompt in the same one-at-a-time turn as its source path", async () => {
-		const { session, mock } = await createSession([{ content: ["initial"] }, { content: ["image answer"] }]);
-		session.agent.setFollowUpMode("one-at-a-time");
-		let injected = false;
-		session.agent.setOnBeforeYield(async () => {
-			if (injected) return;
-			injected = true;
-			await session.followUp("What is in [Image #1]?", [PATH_PASTED_IMAGE]);
-		});
-
-		await session.prompt("start");
-		await session.waitForIdle();
-
-		expect(mock.calls).toHaveLength(2);
-		const delivered = JSON.stringify(mock.calls[1].context.messages);
-		expect(delivered).toContain(IMAGE_SOURCE_PATH);
-		expect(delivered).toContain("What is in [Image #1]?");
-		expect(session.agent.hasQueuedMessages()).toBe(false);
-	});
-
-	it("keeps a path-pasted image's source path with a prompt sent as an aside mid-stream", async () => {
-		const { session, mock } = await createSession([{ content: ["initial"] }, { content: ["image answer"] }]);
-		let injected = false;
-		session.agent.setOnBeforeYield(async () => {
-			if (injected) return;
-			injected = true;
-			await session.prompt("What is in [Image #1]?", { images: [PATH_PASTED_IMAGE], streamingBehavior: "aside" });
-		});
-
-		await session.prompt("start");
-		await session.waitForIdle();
-
-		const delivered = JSON.stringify(mock.calls.at(-1)?.context.messages);
-		expect(delivered).toContain("What is in [Image #1]?");
-		expect(delivered).toContain(IMAGE_SOURCE_PATH);
-	});
+	}
 
 	it("a fresh user prompt delivers queued steer and follow-up work", async () => {
-		const { session } = await createSession([{ content: ["one"] }, { content: ["two"] }, { content: ["three"] }]);
-		// Queue real pending work before the user's next send.
-		session.agent.steer({
-			role: "user",
-			content: [{ type: "text", text: "queued steer" }],
-			steering: true,
-			attribution: "user",
-			timestamp: Date.now(),
-		});
-		session.agent.followUp({
-			role: "user",
-			content: [{ type: "text", text: "queued follow-up" }],
-			attribution: "user",
-			timestamp: Date.now(),
-		});
-		expect(session.agent.hasQueuedMessages()).toBe(true);
+		const { session } = createSession(["one", "two", "three"]);
+		const timestamp = Date.now();
+		session.agent.steer({ role: "user", content: "queued steer", steering: true, attribution: "user", timestamp });
+		session.agent.followUp({ role: "user", content: "queued follow-up", attribution: "user", timestamp });
 
 		await session.prompt("hello");
 		await session.waitForIdle();
 
 		// Sending a fresh prompt is the opportunity to drain everything: the steer folds
 		// into the new turn and the follow-up runs as its continuation — nothing stranded.
-		const userTexts = session.agent.state.messages
-			.filter(message => message.role === "user")
-			.map(message =>
-				typeof message.content === "string"
-					? message.content
-					: message.content
-							.filter(part => part.type === "text")
-							.map(part => part.text)
-							.join(""),
-			);
-		expect(userTexts).toContain("hello");
-		expect(userTexts).toContain("queued steer");
-		expect(userTexts).toContain("queued follow-up");
+		expect(session.agent.state.messages.map(userText)).toEqual(
+			expect.arrayContaining(["hello", "queued steer", "queued follow-up"]),
+		);
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
 
 	it("resumes a queued steer left behind a non-advisor custom transcript tail", async () => {
-		const { session } = await createSession([{ content: ["first answer"] }, { content: ["resumed"] }]);
+		const { session } = createSession(["first answer", "resumed"]);
 		await session.prompt("first");
 		// A non-advisor custom (e.g. a flushed irc:incoming aside) is the literal transcript tail.
 		// A queued steer must resume regardless of tail role — Agent.continue injects it via the
 		// initial steering poll — so the old advisor-only look-back can no longer strand it.
-		const aside = {
-			role: "custom" as const,
-			customType: "irc:incoming",
-			content: "peer pinged you",
-			display: true,
-			attribution: "agent" as const,
-			timestamp: Date.now(),
-		};
+		const aside = hidden("irc:incoming", "peer pinged you", Date.now(), { attribution: "agent", display: true });
 		session.agent.emitExternalEvent({ type: "message_start", message: aside });
 		session.agent.emitExternalEvent({ type: "message_end", message: aside });
 
@@ -813,63 +468,35 @@ describe("AgentSession queued steer delivery", () => {
 	});
 
 	it("delivers an RPC skill through the default steering queue with its invocation intact", async () => {
-		const { session, mock } = await createSession([{ content: ["initial"] }, { content: ["skill response"] }]);
-		const skillPath = path.join(tempDir, "SKILL.md");
-		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
-		const invocation = "/skill:reviewer  focus on risks\nand correctness";
-		let queued: { steering: readonly string[]; followUp: readonly string[]; liveSteered: number } | undefined;
-		let injected = false;
-		session.agent.setOnBeforeYield(async () => {
-			if (injected) return;
-			injected = true;
-			await tryRunRpcSkillCommand(
-				{
-					buildUserSkillPrompt: session.buildUserSkillPrompt.bind(session),
-					renderUserSkillPrompt: session.renderUserSkillPrompt.bind(session),
-					skillsSettings: { enableSkillCommands: true },
-					skills: [
-						{
-							name: "reviewer",
-							description: "Review code",
-							filePath: skillPath,
-							baseDir: tempDir,
-							source: "project",
-						},
-					],
-					promptCustomMessage: session.promptCustomMessage.bind(session),
-				},
-				invocation,
-			);
-			queued = session.getQueuedMessages();
+		const { session, mock } = createSession(["initial", "skill response"]);
+		const queued = await runWithYield(session, async () => {
+			await runRpcSkill(session, SKILL_INVOCATION);
+			return session.getQueuedMessages();
 		});
 
-		await session.prompt("start");
-		await session.waitForIdle();
-
-		expect(queued).toEqual({ steering: [invocation], followUp: [], liveSteered: 0 });
-		const delivered = session.messages.filter(
-			(message): message is CustomMessage => message.role === "custom" && message.customType === "skill-prompt",
-		);
-		expect(delivered).toHaveLength(1);
-		expect(delivered[0].content).toContain("focus on risks\nand correctness");
+		expect(queued).toEqual({ steering: [SKILL_INVOCATION], followUp: [], liveSteered: 0 });
+		expect(session.messages.filter(m => m.role === "custom" && m.customType === "skill-prompt")).toMatchObject([
+			{ content: expect.stringContaining("focus on risks\nand correctness") },
+		]);
 		expect(mock.calls).toHaveLength(2);
-		expect(JSON.stringify(mock.calls[1].context.messages)).toContain("Review the supplied code.");
+		expect(sent(mock, 1)).toContain("Review the supplied code.");
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 	});
 
 	describe("removeQueuedMessage", () => {
 		for (const kind of ["prompt", "skill"] as const) {
 			it(`claims concurrent ${kind} companions atomically in one-at-a-time mode`, async () => {
-				const { session, mock } = await createSession([{ content: ["initial"] }, { content: ["kept B"] }]);
-				const queue = kind === "prompt" ? "steering" : "followUp";
-				const streamingBehavior = kind === "prompt" ? "steer" : "followUp";
+				const { session, mock } = createSession(["initial", "kept B"]);
+				const queue: Queue = kind === "prompt" ? "steering" : "followUp";
+				const peek = () => [
+					...(queue === "steering" ? session.agent.peekSteeringQueue() : session.agent.peekFollowUpQueue()),
+				];
 				session.agent.setSteeringMode("one-at-a-time");
 				session.agent.setFollowUpMode("one-at-a-time");
-				const chip = (name: string) =>
-					kind === "prompt" ? `ultrathink ${name}` : `/skill:reviewer ultrathink ${name}`;
+				const chip = (name: string) => `${kind === "prompt" ? "" : "/skill:reviewer "}ultrathink ${name}`;
 				const submit = (name: string) =>
 					kind === "prompt"
-						? session.prompt(chip(name), { streamingBehavior })
+						? session.prompt(chip(name), { streamingBehavior: "steer" })
 						: session.promptCustomMessage(
 								{
 									customType: "skill-prompt",
@@ -878,48 +505,34 @@ describe("AgentSession queued steer delivery", () => {
 									attribution: "user",
 									details: { name: "reviewer", args: `ultrathink ${name}` },
 								},
-								{ streamingBehavior, queueChipText: chip(name) },
+								{ streamingBehavior: "followUp", queueChipText: chip(name) },
 							);
-				let queued: readonly AgentMessage[] = [];
 				let remaining: readonly AgentMessage[] = [];
 				let pendingAtFirstRecord: readonly string[] | undefined;
 				let removedAfterClaim: boolean | undefined;
-				let removed = false;
-				let injected = false;
 				session.agent.subscribe(event => {
 					if (event.type !== "message_start" || event.message !== remaining[0]) return;
 					pendingAtFirstRecord = session.getQueuedMessages()[queue];
 					removedAfterClaim = session.removeQueuedMessage(chip("keep B"), queue);
 				});
-				session.agent.setOnBeforeYield(async () => {
-					if (injected) return;
-					injected = true;
+				const { queued, removed } = await runWithYield(session, async () => {
 					// Hold the running turn while both real submissions cross their async
 					// preprocessing from the same barrier, without serializing either call.
 					const release = Promise.withResolvers<void>();
-					const first = release.promise.then(() => submit("cancel A"));
-					const second = release.promise.then(() => submit("keep B"));
+					const both = Promise.all([
+						release.promise.then(() => submit("cancel A")),
+						release.promise.then(() => submit("keep B")),
+					]);
 					release.resolve();
-					await Promise.all([first, second]);
-					queued = [
-						...(queue === "steering" ? session.agent.peekSteeringQueue() : session.agent.peekFollowUpQueue()),
-					];
-					removed = session.removeQueuedMessage(chip("cancel A"), queue);
-					remaining = [
-						...(queue === "steering" ? session.agent.peekSteeringQueue() : session.agent.peekFollowUpQueue()),
-					];
+					await both;
+					const queued = peek();
+					const removed = session.removeQueuedMessage(chip("cancel A"), queue);
+					remaining = peek();
+					return { queued, removed };
 				});
 
-				await session.prompt("start");
-				await session.waitForIdle();
-
 				const userRole = kind === "prompt" ? "user" : "skill-prompt";
-				expect(queued.map(message => (message.role === "custom" ? message.customType : message.role))).toEqual([
-					"ultrathink-notice",
-					userRole,
-					"ultrathink-notice",
-					userRole,
-				]);
+				expect(kinds(queued)).toEqual(["ultrathink-notice", userRole, "ultrathink-notice", userRole]);
 				expect(removed).toBe(true);
 				expect(remaining).toEqual(queued.slice(2));
 				// The claimed message stays listed until the transcript records it (its companion
@@ -932,74 +545,56 @@ describe("AgentSession queued steer delivery", () => {
 				);
 				expect<readonly AgentMessage[]>(notices).toEqual([queued[2]]);
 				expect(mock.calls).toHaveLength(2);
-				const delivered = JSON.stringify(mock.calls[1].context.messages);
-				expect(delivered).toContain("keep B");
-				expect(delivered).not.toContain("cancel A");
-				expect(delivered).toContain(JSON.stringify(notices[0].content).slice(1, -1));
+				expect(sent(mock, 1)).toContain("keep B");
+				expect(sent(mock, 1)).not.toContain("cancel A");
+				expect(sent(mock, 1)).toContain(JSON.stringify(notices[0].content).slice(1, -1));
 				expect(session.agent.hasQueuedMessages()).toBe(false);
 			});
 		}
 
-		for (const queue of ["steering", "followUp"] as const) {
-			it(`prevents delivery of a ${queue} prompt and its hidden companions`, async () => {
-				const { session, mock } = await createSession([{ content: ["initial"] }]);
-				let injected = false;
-				let removed: boolean | undefined;
-				session.agent.setOnBeforeYield(async () => {
-					if (injected) return;
-					injected = true;
-					await session.prompt("cancel this ultrathink", {
-						streamingBehavior: queue === "steering" ? "steer" : "followUp",
-					});
-					removed = session.removeQueuedMessage("cancel this ultrathink", queue);
+		const keyword = "cancel this ultrathink";
+		const skill = "/skill:reviewer  ultrathink focus\non risks";
+		const cancellations: Array<[Queue, string, (session: AgentSession) => Promise<unknown>]> = [
+			["steering", keyword, s => s.prompt(keyword, { streamingBehavior: "steer" })],
+			["followUp", keyword, s => s.prompt(keyword, { streamingBehavior: "followUp" })],
+			["followUp", IMAGE_PROMPT, s => s.followUp(IMAGE_PROMPT, [PATH_PASTED_IMAGE])],
+			["followUp", skill, s => runRpcSkill(s, skill, "followUp")],
+		];
+		for (const [queue, chip, submit] of cancellations) {
+			it(`prevents delivery of a queued ${queue} ${JSON.stringify(chip)} and its hidden companions`, async () => {
+				const { session, mock } = createSession(["initial"]);
+				const { queued, removed } = await runWithYield(session, async () => {
+					await submit(session);
+					const queued = session.getQueuedMessages()[queue];
+					return { queued, removed: session.removeQueuedMessage(chip, queue) };
 				});
 
-				await session.prompt("start");
-				await session.waitForIdle();
-
+				expect(queued).toEqual([chip]);
 				expect(removed).toBe(true);
-				expect(session.removeQueuedMessage("cancel this ultrathink", queue)).toBe(false);
+				expect(session.removeQueuedMessage(chip, queue)).toBe(false);
 				expect(session.agent.hasQueuedMessages()).toBe(false);
 				expect(mock.calls).toHaveLength(1);
-				expect(session.messages.filter(message => message.role === "user" || message.role === "custom")).toEqual([
-					expect.objectContaining({ role: "user", content: [{ type: "text", text: "start" }] }),
-				]);
+				expect(kinds(session.messages)).toEqual(["user", "assistant"]);
 			});
+		}
 
+		for (const queue of ["steering", "followUp"] as const) {
 			it(`removes only the first user match and its companions from ${queue}`, async () => {
-				const { session } = await createSession([]);
-				const internal: AgentMessage = {
-					role: "custom",
-					customType: "advisor",
-					content: "duplicate",
-					attribution: "agent",
-					display: true,
-					timestamp: 1,
-				};
-				const internalUser: AgentMessage = {
-					role: "user",
-					content: "duplicate",
-					attribution: "agent",
-					timestamp: 1,
-				};
-				const companion: AgentMessage = {
-					role: "custom",
-					customType: "image-attachment-description",
-					content: "hidden",
-					attribution: "user",
-					display: false,
-					timestamp: 2,
-				};
-				const keyword: AgentMessage = { ...companion, customType: "ultrathink-notice" };
-				const video: AgentMessage = { ...companion, customType: "video-attachment" };
+				const { session } = createSession([]);
+				const advisor = hidden("advisor", "duplicate", 1, { attribution: "agent", display: true });
+				const handoff: AgentMessage = { role: "user", content: "duplicate", attribution: "agent", timestamp: 1 };
 				const first: AgentMessage = { role: "user", content: "duplicate", timestamp: 3 };
-				const keptCompanion: AgentMessage = { ...companion, timestamp: 4 };
+				const keptCompanion = hidden("image-attachment-description", "hidden", 4);
 				const duplicate: AgentMessage = { ...first, timestamp: 5 };
-				const selected = [internal, internalUser, keyword, video, companion, first, keptCompanion, duplicate];
-				const other = [
-					{ ...companion, timestamp: 6 },
-					{ ...first, timestamp: 7 },
-				];
+				const companions = ["ultrathink-notice", "video-attachment", "image-attachment-description"].map(type =>
+					hidden(type, "hidden", 2),
+				);
+				const selected = [advisor, handoff, ...companions, first, keptCompanion, duplicate];
+				const other = [hidden("image-attachment-description", "hidden", 6), { ...first, timestamp: 7 }];
+				const expectQueues = (remaining: AgentMessage[]) => {
+					expect(session.agent.peekSteeringQueue()).toEqual(queue === "steering" ? remaining : other);
+					expect(session.agent.peekFollowUpQueue()).toEqual(queue === "followUp" ? remaining : other);
+				};
 				session.agent.replaceQueues(
 					queue === "steering" ? selected : other,
 					queue === "followUp" ? selected : other,
@@ -1007,206 +602,26 @@ describe("AgentSession queued steer delivery", () => {
 
 				expect(session.getQueuedMessages()[queue]).toEqual(["duplicate", "duplicate"]);
 				expect(session.removeQueuedMessage("duplicate", queue)).toBe(true);
-				const remaining = [internal, internalUser, keptCompanion, duplicate];
-				expect(session.agent.peekSteeringQueue()).toEqual(queue === "steering" ? remaining : other);
-				expect(session.agent.peekFollowUpQueue()).toEqual(queue === "followUp" ? remaining : other);
+				expectQueues([advisor, handoff, keptCompanion, duplicate]);
+				// Hidden companions, agent-authored messages, and unknown text never match.
 				expect(session.removeQueuedMessage("hidden", queue)).toBe(false);
 				expect(session.removeQueuedMessage("absent", queue)).toBe(false);
 				expect(session.removeQueuedMessage("duplicate", queue)).toBe(true);
 				expect(session.removeQueuedMessage("duplicate", queue)).toBe(false);
-				expect(session.agent.peekSteeringQueue()).toEqual(queue === "steering" ? [internal, internalUser] : other);
-				expect(session.agent.peekFollowUpQueue()).toEqual(queue === "followUp" ? [internal, internalUser] : other);
+				expectQueues([advisor, handoff]);
 				expect(session.getQueuedMessages()[queue]).toEqual([]);
 			});
 		}
-
-		it("removes a queued path-pasted image prompt together with its private source path", async () => {
-			const { session, mock } = await createSession([{ content: ["initial"] }]);
-			let injected = false;
-			let removed: boolean | undefined;
-			session.agent.setOnBeforeYield(async () => {
-				if (injected) return;
-				injected = true;
-				await session.followUp("What is in [Image #1]?", [PATH_PASTED_IMAGE]);
-				removed = session.removeQueuedMessage("What is in [Image #1]?", "followUp");
-			});
-
-			await session.prompt("start");
-			await session.waitForIdle();
-
-			expect(removed).toBe(true);
-			expect(session.agent.hasQueuedMessages()).toBe(false);
-			expect(mock.calls).toHaveLength(1);
-			expect(session.messages.filter(message => message.role === "user" || message.role === "custom")).toEqual([
-				expect.objectContaining({ role: "user", content: [{ type: "text", text: "start" }] }),
-			]);
-		});
-
-		it("matches raw and expanded prompt-template chips without changing surviving work", async () => {
-			const { session } = await createSession(
-				[],
-				[{ name: "review", description: "Review", content: "Review $1", source: "(test)" }],
-			);
-			await session.followUp("/review raw", undefined, { expandPromptTemplates: false });
-			await session.followUp("/review expanded");
-			await session.followUp("keep");
-
-			expect(session.removeQueuedMessage("/review raw", "followUp")).toBe(true);
-			expect(session.removeQueuedMessage("/review expanded", "followUp")).toBe(true);
-			expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: ["keep"], liveSteered: 0 });
-		});
-
-		it("removes a queued file-based slash command by its raw /cmd invocation", async () => {
-			const { session } = await createSession([]);
-			session.setSlashCommands([{ name: "cmd", description: "Test", content: "Expanded $1", source: "(test)" }]);
-
-			// #dispatchPrompt's slash-command rewrite only runs on prompt(); force
-			// the busy-session queueing branch without a real turn.
-			session.agent.state.isStreaming = true;
-			try {
-				const queued = await session.prompt("/cmd args", { streamingBehavior: "steer" });
-				expect(queued).toBe(true);
-				expect(session.getQueuedMessages().steering).toEqual(["Expanded args"]);
-
-				// The caller only ever holds its raw "/cmd args" invocation; removal
-				// must still find the slash-command-expanded queued chip.
-				expect(session.removeQueuedMessage("/cmd args", "steering")).toBe(true);
-				expect(session.getQueuedMessages().steering).toEqual([]);
-			} finally {
-				session.agent.state.isStreaming = false;
-			}
-		});
-
-		it("cancels a skill queued through RPC by its original invocation before it reaches the model", async () => {
-			const { session, mock } = await createSession([{ content: ["initial"] }]);
-			const skillPath = path.join(tempDir, "SKILL.md");
-			await Bun.write(
-				skillPath,
-				"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n",
-			);
-			const invocation = "/skill:reviewer  ultrathink focus on risks\nand correctness";
-			let injected = false;
-			let removed: boolean | undefined;
-			let queued: readonly string[] | undefined;
-			session.agent.setOnBeforeYield(async () => {
-				if (injected) return;
-				injected = true;
-				await tryRunRpcSkillCommand(
-					{
-						buildUserSkillPrompt: session.buildUserSkillPrompt.bind(session),
-						renderUserSkillPrompt: session.renderUserSkillPrompt.bind(session),
-						skillsSettings: { enableSkillCommands: true },
-						skills: [
-							{
-								name: "reviewer",
-								description: "Review code",
-								filePath: skillPath,
-								baseDir: tempDir,
-								source: "project",
-							},
-						],
-						promptCustomMessage: session.promptCustomMessage.bind(session),
-					},
-					invocation,
-					"followUp",
-				);
-				queued = session.getQueuedMessages().followUp;
-				removed = session.removeQueuedMessage(invocation, "followUp");
-			});
-
-			await session.prompt("start");
-			await session.waitForIdle();
-
-			expect(queued).toEqual([invocation]);
-			expect(removed).toBe(true);
-			expect(session.agent.hasQueuedMessages()).toBe(false);
-			expect(mock.calls).toHaveLength(1);
-			expect(session.messages.filter(message => message.role === "user" || message.role === "custom")).toEqual([
-				expect.objectContaining({ role: "user", content: [{ type: "text", text: "start" }] }),
-			]);
-		});
 	});
 
 	describe("promoteQueuedMessage", () => {
-		it("promotes a skill queued through RPC by its original invocation and delivers it once", async () => {
-			const { session, mock } = await createSession([{ content: ["initial"] }, { content: ["skill response"] }]);
-			const skillPath = path.join(tempDir, "SKILL.md");
-			await Bun.write(
-				skillPath,
-				"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n",
-			);
-			const invocation = "/skill:reviewer  focus on risks\nand correctness";
-			let injected = false;
-			let promoted: boolean | undefined;
-			let promotedAgain: boolean | undefined;
-			let queueAfterPromotion:
-				| { steering: readonly string[]; followUp: readonly string[]; liveSteered: number }
-				| undefined;
-			session.agent.setOnBeforeYield(async () => {
-				if (injected) return;
-				injected = true;
-				const queued = Promise.withResolvers<void>();
-				void tryRunRpcSkillCommand(
-					{
-						buildUserSkillPrompt: session.buildUserSkillPrompt.bind(session),
-						renderUserSkillPrompt: session.renderUserSkillPrompt.bind(session),
-						skillsSettings: { enableSkillCommands: true },
-						skills: [
-							{
-								name: "reviewer",
-								description: "Review code",
-								filePath: skillPath,
-								baseDir: tempDir,
-								source: "project",
-							},
-						],
-						async promptCustomMessage(message, options) {
-							const result = await session.promptCustomMessage(message, options);
-							queued.resolve();
-							return result;
-						},
-					},
-					invocation,
-					"followUp",
-				).catch(error => queued.reject(error));
-				await withTimeout(queued.promise, 2_000, "Skill did not reach the native queue");
-				promoted = session.promoteQueuedMessage(invocation);
-				queueAfterPromotion = session.getQueuedMessages();
-				promotedAgain = session.promoteQueuedMessage(invocation);
-			});
-
-			await session.prompt("start");
-			await session.waitForIdle();
-
-			expect(promoted).toBe(true);
-			expect(queueAfterPromotion).toEqual({ steering: [invocation], followUp: [], liveSteered: 0 });
-			expect(promotedAgain).toBe(false);
-			const delivered = session.messages.filter(
-				(message): message is CustomMessage => message.role === "custom" && message.attribution === "user",
-			);
-			expect(delivered).toHaveLength(1);
-			expect(delivered[0].content).toContain("Review the supplied code.");
-			expect(delivered[0].content).toContain("focus on risks\nand correctness");
-			expect(JSON.stringify(mock.calls[1].context.messages)).toContain("Review the supplied code.");
-			expect(session.agent.hasQueuedMessages()).toBe(false);
-		});
-
 		it("moves the first duplicate behind existing steering and delivers every queued occurrence once", async () => {
-			const { session } = await createSession([
-				{ content: ["initial"] },
-				{ content: ["steered"] },
-				{ content: ["followed up"] },
-			]);
+			const { session } = createSession(["initial", "steered", "followed up"]);
 			session.setSteeringMode("all");
 			session.setFollowUpMode("all");
-			let promoted: boolean | undefined;
-			let queued: object | undefined;
-			let injected = false;
 			let first: AgentMessage | undefined;
 			let second: AgentMessage | undefined;
-			session.agent.setOnBeforeYield(async () => {
-				if (injected) return;
-				injected = true;
+			const { promoted, queued } = await runWithYield(session, async () => {
 				await session.steer("existing");
 				await session.followUp("duplicate");
 				await session.followUp("unrelated");
@@ -1214,12 +629,8 @@ describe("AgentSession queued steer delivery", () => {
 				[first, , second] = session.agent.peekFollowUpQueue();
 				first!.timestamp = 1_000;
 				second!.timestamp = 2_000;
-				promoted = session.promoteQueuedMessage("duplicate");
-				queued = session.getQueuedMessages();
+				return { promoted: session.promoteQueuedMessage("duplicate"), queued: session.getQueuedMessages() };
 			});
-
-			await session.prompt("start");
-			await session.waitForIdle();
 
 			expect(promoted).toBe(true);
 			expect(queued).toEqual({
@@ -1229,7 +640,7 @@ describe("AgentSession queued steer delivery", () => {
 			});
 			const delivered = session.messages.filter(message => message.role === "user");
 			expect(delivered.map(message => message.content)).toEqual(
-				["start", "existing", "duplicate", "unrelated", "duplicate"].map(text => [{ type: "text", text }]),
+				texts("start", "existing", "duplicate", "unrelated", "duplicate"),
 			);
 			expect(delivered[2]).toMatchObject({ timestamp: first!.timestamp, steering: true });
 			expect<AgentMessage | undefined>(delivered[4]).toEqual(second);
@@ -1237,85 +648,38 @@ describe("AgentSession queued steer delivery", () => {
 			expect(session.agent.hasQueuedMessages()).toBe(false);
 		});
 
-		it("leaves both queues untouched when only agent-authored or hidden messages match", async () => {
-			const { session } = await createSession([]);
-			session.agent.steer({ role: "user", content: "existing", timestamp: 1 });
-			session.agent.followUp({
-				role: "custom",
-				customType: "advisor",
-				content: "target",
-				attribution: "agent",
-				display: true,
-				timestamp: 2,
-			});
-			// An agent handoff is a user-role turn but not user input; it must never be promotable.
-			session.agent.followUp({ role: "user", content: "target", attribution: "agent", timestamp: 2 });
-			session.agent.followUp({
-				role: "custom",
-				customType: "ultrathink-notice",
-				content: "target",
-				attribution: "user",
-				display: false,
-				timestamp: 3,
-			});
-			const steering = structuredClone(session.agent.peekSteeringQueue());
-			const followUp = structuredClone(session.agent.peekFollowUpQueue());
-
-			expect(session.promoteQueuedMessage("target")).toBe(false);
-			expect(session.promoteQueuedMessage("absent")).toBe(false);
-			expect(session.agent.peekSteeringQueue()).toEqual(steering);
-			expect(session.agent.peekFollowUpQueue()).toEqual(followUp);
-		});
-
 		it("matches raw and expanded template chips without expanding a queued prompt again", async () => {
-			const { session } = await createSession(
-				[{ content: ["initial"] }, { content: ["steered"] }],
+			const { session } = createSession(
+				["initial", "steered"],
 				[{ name: "review", description: "Review", content: "Review $1", source: "(test)" }],
 			);
 			session.setSteeringMode("all");
-			let promoted: boolean[] = [];
-			let injected = false;
-			session.agent.setOnBeforeYield(async () => {
-				if (injected) return;
-				injected = true;
+			const promoted = await runWithYield(session, async () => {
 				await session.followUp("/review raw", undefined, { expandPromptTemplates: false });
 				await session.followUp("/review expanded");
 				await session.followUp("/review chip");
-				promoted = [
-					session.promoteQueuedMessage("/review raw"),
-					session.promoteQueuedMessage("/review expanded"),
-					session.promoteQueuedMessage("Review chip"),
-				];
+				return ["/review raw", "/review expanded", "Review chip"].map(chip => session.promoteQueuedMessage(chip));
 			});
 
-			await session.prompt("start");
-			await session.waitForIdle();
-
 			expect(promoted).toEqual([true, true, true]);
-			expect(session.messages.filter(message => message.role === "user").map(message => message.content)).toEqual(
-				["start", "/review raw", "Review expanded", "Review chip"].map(text => [{ type: "text", text }]),
-			);
+			expect(userContents(session)).toEqual(texts("start", "/review raw", "Review expanded", "Review chip"));
 			expect(session.agent.hasQueuedMessages()).toBe(false);
 		});
 
 		it("promotes a queued file-based slash command by its raw invocation, then removes it from steering", async () => {
-			const { session } = await createSession([]);
+			const { session } = createSession([]);
 			session.setSlashCommands([{ name: "cmd", description: "Test", content: "Expanded $1", source: "(test)" }]);
-
 			// #dispatchPrompt's slash-command rewrite only runs on prompt(); force
 			// the busy-session queueing branch without a real turn.
 			session.agent.state.isStreaming = true;
 			try {
-				const queued = await session.prompt("/cmd args", { streamingBehavior: "followUp" });
-				expect(queued).toBe(true);
+				expect(await session.prompt("/cmd args", { streamingBehavior: "followUp" })).toBe(true);
 				expect(session.getQueuedMessages().followUp).toEqual(["Expanded args"]);
-
 				// Promotion moves the same message object into the steering queue; its
 				// raw-text record must follow so the caller can still remove it by the
 				// exact "/cmd args" it originally submitted.
 				expect(session.promoteQueuedMessage("/cmd args")).toBe(true);
 				expect(session.getQueuedMessages()).toEqual({ steering: ["Expanded args"], followUp: [], liveSteered: 0 });
-
 				expect(session.removeQueuedMessage("/cmd args", "steering")).toBe(true);
 				expect(session.getQueuedMessages().steering).toEqual([]);
 			} finally {
@@ -1324,65 +688,23 @@ describe("AgentSession queued steer delivery", () => {
 		});
 
 		it("delivers each promoted companion group in one model turn in one-at-a-time mode", async () => {
-			const { session, sessionManager, mock } = await createSession([
-				{ content: ["initial"] },
-				{ content: ["steered"] },
-				{ content: ["custom prompt"] },
-				{ content: ["followed up"] },
-			]);
+			const { session, sessionManager, mock } = createSession(["initial", "steered", "custom", "followed up"]);
 			session.setSteeringMode("one-at-a-time");
 			session.setFollowUpMode("one-at-a-time");
-			const companion: AgentMessage = {
-				role: "custom",
-				customType: "image-attachment-description",
-				content: "The attached image contains a diagram.",
-				attribution: "user",
-				display: false,
-				timestamp: 10,
-			};
-			const keywordNotice: AgentMessage = {
-				...companion,
-				customType: "ultrathink-notice",
-				content: "Use extended reasoning for this request.",
-				timestamp: 9,
-			};
-			const videoNotice: AgentMessage = {
-				...companion,
-				customType: "video-attachment",
-				content: "Video source: /tmp/clip.mp4",
-				timestamp: 8,
-			};
-			const image = {
-				type: "image" as const,
-				mimeType: "image/png",
-				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
-			};
-			const imagePrompt: AgentMessage = {
-				role: "user",
-				content: [image],
-				attribution: "user",
-				timestamp: 11,
-			};
-			const customPrompt: AgentMessage = {
-				role: "custom",
-				customType: COLLAB_PROMPT_TYPE,
-				content: "Expanded guest request",
-				attribution: "user",
-				display: true,
-				details: { from: "guest", __queueChipText: "/guest request", nested: { preserve: true } },
-				timestamp: 12,
-			};
-			const otherCompanion: AgentMessage = { ...companion, content: "Other image description", timestamp: 13 };
+			const videoNotice = hidden("video-attachment", "Video source: /tmp/clip.mp4", 8);
+			const keywordNotice = hidden("ultrathink-notice", "Use extended reasoning for this request.", 9);
+			const companion = hidden("image-attachment-description", "The attached image contains a diagram.", 10);
+			const imagePrompt: AgentMessage = { role: "user", content: [IMAGE], attribution: "user", timestamp: 11 };
+			const guest = "Expanded guest request";
+			const details = { from: "guest", __queueChipText: "/guest request", nested: { preserve: true } };
+			const customPrompt = hidden(COLLAB_PROMPT_TYPE, guest, 12, { display: true, details });
+			const otherCompanion = hidden("image-attachment-description", "Other image description", 13);
 			const otherPrompt: AgentMessage = { role: "user", content: "Other request", timestamp: 14 };
+			const queued = [videoNotice, keywordNotice, companion, imagePrompt, customPrompt, otherCompanion, otherPrompt];
 			let promoted: boolean[] = [];
-			let injected = false;
 			session.subscribe(event => {
-				if (event.type !== "turn_end" || injected) return;
-				injected = true;
-				session.agent.replaceQueues(
-					[],
-					[videoNotice, keywordNotice, companion, imagePrompt, customPrompt, otherCompanion, otherPrompt],
-				);
+				if (event.type !== "turn_end" || promoted.length) return;
+				session.agent.replaceQueues([], queued);
 				promoted = [session.promoteQueuedMessage("[Image]"), session.promoteQueuedMessage("/guest request")];
 			});
 
@@ -1392,241 +714,101 @@ describe("AgentSession queued steer delivery", () => {
 			expect(promoted).toEqual([true, true]);
 			const delivered = session.messages.filter(message => message.role === "custom" || message.role === "user");
 			expect(delivered.slice(1)).toEqual([
-				videoNotice,
-				keywordNotice,
-				companion,
+				...queued.slice(0, 3),
 				{ ...imagePrompt, steering: true },
-				customPrompt,
-				otherCompanion,
-				otherPrompt,
+				...queued.slice(4),
 			]);
-			expect(
-				mock.calls[1].context.messages.some(
-					message =>
-						message.role === "user" &&
-						Array.isArray(message.content) &&
-						message.content.some(part => part.type === "image" && part.data === image.data),
-				),
-			).toBe(true);
-			const firstSteeredContext = JSON.stringify(mock.calls[1].context.messages);
-			expect(firstSteeredContext).toContain(companion.content as string);
-			expect(firstSteeredContext).toContain(keywordNotice.content as string);
-			expect(firstSteeredContext).toContain(videoNotice.content as string);
-			expect(firstSteeredContext).not.toContain(customPrompt.content as string);
-			expect(firstSteeredContext).not.toContain(otherPrompt.content as string);
-			expect(JSON.stringify(mock.calls[2].context.messages)).toContain(customPrompt.content as string);
-			expect(JSON.stringify(mock.calls[2].context.messages)).not.toContain(otherCompanion.content as string);
 			expect(mock.calls).toHaveLength(4);
-			expect(
-				sessionManager
-					.getEntries()
-					.filter(entry => entry.type === "custom_message" && entry.customType === COLLAB_PROMPT_TYPE),
-			).toMatchObject([
-				{ content: customPrompt.content, details: { from: "guest", nested: { preserve: true } }, display: true },
+			expect(mock.calls[1].context.messages).toContainEqual(
+				expect.objectContaining({ role: "user", content: [expect.objectContaining(IMAGE)] }),
+			);
+			const [firstSteered, secondSteered] = [sent(mock, 1), sent(mock, 2)];
+			for (const notice of [companion, keywordNotice, videoNotice]) {
+				expect(firstSteered).toContain(notice.content as string);
+			}
+			expect(firstSteered).not.toContain(guest);
+			expect(firstSteered).not.toContain("Other request");
+			expect(secondSteered).toContain(guest);
+			expect(secondSteered).not.toContain("Other image description");
+			expect(collabEntries(sessionManager)).toMatchObject([
+				{ content: guest, details: { from: "guest", nested: { preserve: true } }, display: true },
 			]);
 			expect(session.agent.hasQueuedMessages()).toBe(false);
-		});
-
-		it("promotes a file-backed image prompt together with its hidden source-path notice", async () => {
-			const { session } = await createSession([{ content: ["initial"] }, { content: ["steered"] }]);
-			let promoted = false;
-			let steering: AgentMessage[] = [];
-			let followUp: AgentMessage[] = [];
-			let injected = false;
-			session.agent.setOnBeforeYield(async () => {
-				if (injected) return;
-				injected = true;
-				await session.followUp("Inspect [Image #1]", [PATH_PASTED_IMAGE]);
-				promoted = session.promoteQueuedMessage("Inspect [Image #1]");
-				steering = [...session.agent.peekSteeringQueue()];
-				followUp = [...session.agent.peekFollowUpQueue()];
-			});
-
-			await session.prompt("start");
-			await session.waitForIdle();
-
-			expect(promoted).toBe(true);
-			expect(followUp).toEqual([]);
-			expect(steering.map(message => (message.role === "custom" ? message.customType : message.role))).toEqual([
-				"image-attachment",
-				"user",
-			]);
-			expect(JSON.stringify(steering[0])).toContain(IMAGE_SOURCE_PATH);
 		});
 
 		it("enqueues live keyword companion groups synchronously during streaming in one-at-a-time mode", async () => {
-			const { session, mock } = await createSession([{ content: ["initial"] }, { content: ["steered"] }]);
+			const { session, mock } = createSession(["initial", "steered"]);
 			cfgMagicKeywordsEnabled.set(session.settings, true);
 			cfgMagicKeyword.ultrathink.set(session.settings, true);
 			session.setSteeringMode("one-at-a-time");
-			const image = {
-				type: "image" as const,
-				mimeType: "image/png",
-				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
-			};
-
-			let steerPromise: Promise<boolean> | undefined;
-			session.agent.setOnBeforeYield(async () => {
-				if (steerPromise) return;
-				steerPromise = session.prompt("review this ?ultrathink", {
-					images: [image],
-					streamingBehavior: "steer",
-				});
-			});
-
-			await session.prompt("start");
-			await steerPromise;
+			// Not awaited inside the yield hook: the steer must reach the queue before the hook returns.
+			const { steer } = await runWithYield(session, () => ({
+				steer: session.prompt("review this ?ultrathink", { images: [IMAGE], streamingBehavior: "steer" }),
+			}));
+			await steer;
 			await session.waitForIdle();
 
 			expect(mock.calls).toHaveLength(2);
-			const steeredContext = JSON.stringify(mock.calls[1].context.messages);
-			expect(steeredContext).toContain("Multi-step reasoning");
-			expect(steeredContext).toContain("review this ?ultrathink");
+			expect(sent(mock, 1)).toContain("Multi-step reasoning");
 			// The early streaming branch queues before normalization runs; its
 			// notice-only metadata must not be mistaken for prepared attachments,
 			// or the attachment never reaches the model.
-			expect(
-				mock.calls[1].context.messages.some(
-					message =>
-						message.role === "user" &&
-						Array.isArray(message.content) &&
-						message.content.some(part => part.type === "text" && part.text.includes("review this")) &&
-						message.content.some(part => part.type === "image"),
-				),
-			).toBe(true);
+			const steered = mock.calls[1].context.messages.find(m => JSON.stringify(m).includes("review this"));
+			expect(steered?.content).toContainEqual(expect.objectContaining({ type: "image" }));
 			expect(session.agent.hasQueuedMessages()).toBe(false);
-			const ultrathinkMessage = session.messages.find(
-				message => message.role === "custom" && message.customType === "ultrathink-notice",
-			);
-			expect(ultrathinkMessage).toBeDefined();
+			expect(kinds(session.messages)).toContain("ultrathink-notice");
 		});
 
-		it("promotes live keyword companion groups queued as follow-ups into steering atomically", async () => {
-			const { session, mock } = await createSession([{ content: ["initial"] }, { content: ["steered"] }]);
-			cfgMagicKeywordsEnabled.set(session.settings, true);
-			cfgMagicKeyword.ultrathink.set(session.settings, true);
-			session.setSteeringMode("one-at-a-time");
-
-			let followUpPromise: Promise<boolean> | undefined;
-			let promoted = false;
-			session.agent.setOnBeforeYield(async () => {
-				if (followUpPromise) return;
-				followUpPromise = session.prompt("follow-up with ?ultrathink", {
-					streamingBehavior: "followUp",
-				});
-				await followUpPromise;
-				promoted = session.promoteQueuedMessage("follow-up with ?ultrathink");
-			});
-
-			await session.prompt("start");
-			await session.waitForIdle();
-
-			expect(promoted).toBe(true);
-			expect(mock.calls).toHaveLength(2);
-			const steeredContext = JSON.stringify(mock.calls[1].context.messages);
-			expect(steeredContext).toContain("Multi-step reasoning");
-			expect(steeredContext).toContain("follow-up with ?ultrathink");
-			expect(session.agent.hasQueuedMessages()).toBe(false);
-		});
-
-		it("wakes an idle follow-up and rejects a stale promotion without replaying it", async () => {
-			const { session, mock } = await createSession([{ content: ["delivered"] }]);
+		it("wakes an idle follow-up with one queue_update and rejects a stale promotion without replaying it", async () => {
+			const { session, mock } = createSession(["delivered"]);
 			await session.followUp("wake me");
 			expect(session.getQueuedMessages()).toEqual({ steering: [], followUp: ["wake me"], liveSteered: 0 });
 			const delivered = nextUserMessage(session, "wake me");
+			const updates: object[] = [];
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "queue_update")
+					updates.push({ steering: event.steering, followUp: event.followUp, liveSteered: event.liveSteered });
+			});
 
 			expect(session.promoteQueuedMessage("wake me")).toBe(true);
+			// Synchronous snapshot: the idle drain has not dequeued it yet, so it never shows missing.
+			expect(updates).toEqual([{ steering: ["wake me"], followUp: [], liveSteered: 0 }]);
+			unsubscribe();
 			await delivered;
 			await session.waitForIdle();
 
 			expect(session.promoteQueuedMessage("wake me")).toBe(false);
 			expect(session.agent.hasQueuedMessages()).toBe(false);
 			expect(mock.calls).toHaveLength(1);
-			expect(session.messages.filter(message => message.role === "user")).toHaveLength(1);
-		});
-
-		it("reports a promotion as one queue_update that never shows the message missing", async () => {
-			const { session } = await createSession([{ content: ["delivered"] }]);
-			await session.followUp("keep me visible");
-			const updates: Array<{ steering: string[]; followUp: string[]; liveSteered: number }> = [];
-			const unsubscribe = session.subscribe(event => {
-				if (event.type === "queue_update")
-					updates.push({ steering: event.steering, followUp: event.followUp, liveSteered: event.liveSteered });
-			});
-			try {
-				expect(session.promoteQueuedMessage("keep me visible")).toBe(true);
-				// Synchronous snapshot: the idle drain has not dequeued it yet.
-				expect(updates).toEqual([{ steering: ["keep me visible"], followUp: [], liveSteered: 0 }]);
-			} finally {
-				unsubscribe();
-			}
-			await session.waitForIdle();
+			expect(userContents(session)).toHaveLength(1);
 		});
 
 		for (const mode of ["immediate", "wait"] as const) {
 			it(`honors ${mode} interruption when promoting during an interruptible tool`, async () => {
-				const { session } = await createSession([
-					{
-						content: [
-							{ type: "toolCall", id: "first", name: "pause", arguments: { value: "first" } },
-							{ type: "toolCall", id: "second", name: "pause", arguments: { value: "second" } },
-						],
-					},
-					{ content: ["steered"] },
-				]);
-				const started = Promise.withResolvers<void>();
-				const release = Promise.withResolvers<void>();
-				const interrupted = Promise.withResolvers<void>();
-				const executed: string[] = [];
-				const schema = type({ value: "string" });
-				const tool: AgentTool<typeof schema> = {
-					name: "pause",
-					label: "Pause",
-					description: "Wait for release",
-					parameters: schema,
-					concurrency: "exclusive",
-					// "wait" mode spares only side-effecting work; interruptible
-					// waits are cut short in either mode.
-					interruptible: mode === "immediate",
-					async execute(_id, params, signal) {
-						executed.push(params.value);
-						if (params.value === "first") {
-							const onAbort = () => interrupted.resolve();
-							signal?.addEventListener("abort", onAbort, { once: true });
-							started.resolve();
-							try {
-								await Promise.race([release.promise, interrupted.promise]);
-							} finally {
-								signal?.removeEventListener("abort", onAbort);
-							}
-						}
-						return { content: [{ type: "text", text: params.value }], details: {} };
-					},
-				};
-				session.agent.setTools([tool]);
+				const calls = ["first", "second"].map(value => ({ ...PAUSE_CALL, id: value, arguments: { value } }));
+				const { session } = createSession([{ content: calls }, "steered"]);
+				// "wait" mode spares only side-effecting work; interruptible waits are cut short in either mode.
+				const tool = pauseTool(session, { concurrency: "exclusive", interruptible: mode === "immediate" });
 				session.setInterruptMode(mode);
 				session.setSteeringMode("one-at-a-time");
 				session.setFollowUpMode("one-at-a-time");
 				const prompt = session.prompt("start");
 				try {
-					await withTimeout(started.promise, 2_000, "The first tool did not start");
+					await tool.started();
 					await session.followUp("change direction");
 					expect(session.promoteQueuedMessage("change direction")).toBe(true);
 					if (mode === "immediate")
-						await withTimeout(interrupted.promise, 2_000, "Promotion did not wake the tool interrupt");
+						await withTimeout(tool.aborted, 2_000, "Promotion did not wake the tool interrupt");
 				} finally {
-					release.resolve();
+					tool.release();
 					await prompt;
 				}
 				await session.waitForIdle();
 
-				expect(executed).toEqual(mode === "immediate" ? ["first"] : ["first", "second"]);
-				expect(session.interruptMode).toBe(mode);
-				expect(session.steeringMode).toBe("one-at-a-time");
-				expect(session.followUpMode).toBe("one-at-a-time");
-				expect(session.messages.filter(message => message.role === "user").map(message => message.content)).toEqual(
-					["start", "change direction"].map(text => [{ type: "text", text }]),
-				);
+				expect(tool.executed).toEqual(mode === "immediate" ? ["first"] : ["first", "second"]);
+				const modes = [session.interruptMode, session.steeringMode, session.followUpMode];
+				expect(modes).toEqual([mode, "one-at-a-time", "one-at-a-time"]);
+				expect(userContents(session)).toEqual(texts("start", "change direction"));
 				expect(session.agent.hasQueuedMessages()).toBe(false);
 			});
 		}

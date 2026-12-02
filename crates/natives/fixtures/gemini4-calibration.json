@@ -1,0 +1,63 @@
+{
+  "model": "google/gemini-4-argon",
+  "endpoint": "google-vertex/global",
+  "provider": "Google",
+  "rows": [
+    {
+      "name": "anchor",
+      "text": "a",
+      "prompt": 32,
+      "completion": 1,
+      "cost": 0.000074,
+      "created": 1795958360
+    },
+    {
+      "name": "indic",
+      "text": "कल सुबह पहाड़ के छोटे गाँव से बस चलेगी। सड़क की मरम्मत के कारण रास्ता बदल सकता है।\nபுதிய பாலத்தின் கீழ் தண்ணீர் மெதுவாக ஓடுகிறது. பயணிகள் காலை நேரத்தில் சந்தைக்கு வந்தார்கள்.\nಹಳೆಯ ನಿಲ್ದಾಣದ ಪಕ್ಕದಲ್ಲಿ ಹೊಸ ಅಂಗಡಿಯನ್ನು ತೆರೆಯಲಾಗಿದೆ. മഴ തുടങ്ങിയപ്പോൾ കുട്ടികൾ വീട്ടിലേക്ക് മടങ്ങി. আগামী সপ্তাহে নদীর পাশে আমরা গাছ লাগাব।",
+      "prompt": 124,
+      "completion": 1,
+      "cost": 0.000258,
+      "created": 1795958364
+    },
+    {
+      "name": "cjk",
+      "text": "桌上的茶杯已经凉了，窗外的雨却还没有停。请把今天的会议安排写在白板上。\n春になると公園の桜が咲き、近所の子どもたちが集まります。時刻表を確認してから、乗り換えが少ない道を選びました。\n老师问大家为什么轮船能浮在水面上，又用纸做了一个小实验。昨日買ったパンを少し温めて、みんなで分けました。",
+      "prompt": 115,
+      "completion": 1,
+      "cost": 0.00024,
+      "created": 1795958367
+    },
+    {
+      "name": "hangul",
+      "text": "오늘 아침에는 평소보다 일찍 일어나 강가를 걸었습니다. 오래된 다리 아래에서 작은 새들이 물고기를 기다리고 있었습니다.\n박물관 안내문을 읽고 가장 조용한 전시실부터 천천히 둘러보세요. 버스가 정류장에 도착하면 기사님께 다음 환승 장소를 물어보기로 했습니다.\n마을 사람들이 함께 심은 나무에 어느새 연둣빛 새잎이 돋았습니다.",
+      "prompt": 119,
+      "completion": 1,
+      "cost": 0.000248,
+      "created": 1795958374
+    },
+    {
+      "name": "arabic",
+      "text": "في الصباح الباكر فتح الخباز باب المخبز ووضع الأرغفة على الرف الخشبي. كانت الشوارع هادئة قبل أن تصل الحافلة الأولى إلى المحطة.\nلطفاً نام ایستگاه و زمان حرکت قطار بعدی را روی کاغذ بنویسید. بچه‌ها در حیاط مدرسه یک باغچه کوچک درست کردند و هر هفته به آن آب می‌دهند.\nمسافر نے نقشہ دیکھا اور دریا کے کنارے والی سڑک اختیار کی۔",
+      "prompt": 137,
+      "completion": 1,
+      "cost": 0.000284,
+      "created": 1795958379
+    },
+    {
+      "name": "latin",
+      "text": "The instrument records the pressure before the valve opens; compare the two readings after ten minutes.\nUn pêcheur a préparé le dîner près du vieux phare. Mañana tomaremos el último tren para llegar al pueblo más pequeño de la región.\nDie Schlüssel liegen auf dem Küchentisch, neben der halb geöffneten Zeitung. Bij het station kocht ze een kaartje en vroeg hoe laat de volgende trein vertrok.\nPóźnym wieczorem wiatr ucichł, więc wyszliśmy na krótki spacer wzdłuż brzegu.",
+      "prompt": 145,
+      "completion": 1,
+      "cost": 0.0003,
+      "created": 1795958381
+    },
+    {
+      "name": "control",
+      "text": "fn update(queue: &mut Vec<Job>, limit: usize) -> bool {\n    // bounded work, no locks held during I/O\n    while queue.len() > limit { queue.pop(); }\n    queue.is_empty()\n}\n{\"id\":\"2f77e451-8f3a-4e89-8996-f91ae8e019c1\",\"ok\":true,\"n\":12345}\nPOST /v1/objects/123?offset=512 HTTP/1.1\r\nAccept: application/json\r\n\r\n",
+      "prompt": 167,
+      "completion": 1,
+      "cost": 0.000344,
+      "created": 1795958385
+    }
+  ]
+}

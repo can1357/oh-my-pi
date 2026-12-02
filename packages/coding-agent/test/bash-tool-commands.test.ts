@@ -15,12 +15,16 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/types";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
@@ -72,36 +76,163 @@ function bashSession(tools: readonly Tool[], overrides: Partial<ToolSession> = {
 	};
 }
 
-async function run(tool: BashTool, command: string) {
-	const result = await tool.execute("bash-tool-commands", { command });
+/** The context the agent loop hands a tool call; tool commands reach the run's hooks through it. */
+function agentContext(): AgentToolContext {
+	return {
+		sessionManager: SessionManager.inMemory(),
+		modelRegistry: {} as AgentToolContext["modelRegistry"],
+		model: undefined,
+		isIdle: () => false,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+	};
+}
+
+/** Auto-background threshold of the verdict-hold tests: long enough for the shell to reach `propose`. */
+const HOLD_THRESHOLD_MS = 500;
+
+/**
+ * Resolve `verdict` once the proposal was asked and the auto-background threshold has passed. Real time:
+ * the native shell runs the line on the platform clock, which fake timers do not drive.
+ */
+async function answerPastThreshold(asked: Promise<void>, verdict: PromiseWithResolvers<void>): Promise<void> {
+	await asked;
+	await Bun.sleep(HOLD_THRESHOLD_MS + 300);
+	verdict.resolve();
+}
+
+async function run(tool: BashTool, command: string, context?: AgentToolContext) {
+	const result = await tool.execute("bash-tool-commands", { command }, undefined, undefined, context);
 	const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 	return { result, text };
 }
 
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {
-	it("runs a mounted tool and records one dispatch", async () => {
-		const executed: unknown[] = [];
-		const { result, text } = await run(new BashTool(bashSession([flagTool("fake", executed)])), "fake --flag v");
+	it("pipes an adopted service's log tail and unregisters it without stopping the process", async () => {
+		const daemon = await IsolatedDaemon.create();
+		const output = path.join(cwd, "service.log");
+		await Bun.write(output, "");
+		const child = Bun.spawn(["/bin/sh", "-c", "printf 'earlier\\nlatest\\n'; exec sleep 30"], {
+			stdout: Bun.file(output),
+			stderr: "ignore",
+		});
+		try {
+			await waitFor(async () => (await Bun.file(output).text()).includes("latest"), "service output", 1_000);
+			const tool = new BashTool(
+				bashSession([], {
+					settings: Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false }),
+				}),
+			);
 
-		expect(text).toContain("fake:v");
-		expect(executed).toEqual([{ flag: "v" }]);
-		expect(result.details?.toolCommands).toEqual([
-			expect.objectContaining({ tool: "fake", mode: "execute", exitCode: 0, args: { flag: "v" } }),
-		]);
+			const added = await run(tool, `o2ctl services add adopted ${child.pid}`);
+			expect(added.text).toContain(`pid ${child.pid}`);
+			const status = await run(tool, "o2ctl services status adopted");
+			expect(status.text).toContain(`pid ${child.pid}`);
+			const tail = await run(tool, "o2ctl services logs adopted --lines 1 | sed 's/^/tail: /'");
+			expect(tail.text).toContain("tail: latest");
+			expect(tail.text).not.toContain("earlier");
+			const invalid = await run(tool, "o2ctl services logs adopted --lines 0");
+			expect(invalid.result.isError).toBe(true);
+
+			const detached = await run(tool, "o2ctl services detach adopted");
+			expect(detached.result.isError).not.toBe(true);
+			expect((await run(tool, "o2ctl services list")).text).not.toContain("adopted");
+			expect(isAlive(child.pid)).toBe(true);
+			expect(await Bun.file(output).text()).toBe("earlier\nlatest\n");
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+			await daemon.dispose();
+		}
 	});
 
-	it("records two tools of one line in invocation order", async () => {
-		const tool = new BashTool(bashSession([flagTool("fake"), flagTool("other")]));
-		const { result, text } = await run(tool, "fake --flag a; other --flag b");
+	it("restarts a managed service from its command and can stop its replacement", async () => {
+		const daemon = await IsolatedDaemon.create();
+		try {
+			const settings = Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false });
+			const tool = new BashTool(bashSession([], { settings }));
+			const launched = await tool.execute("test-launch", {
+				name: "managed",
+				command: "printf 'ready\\n'; exec sleep 30",
+				pty: false,
+				ready: { log: "^ready$", timeout: 2 },
+			});
+			const firstPid = launched.details?.service?.pid;
+			if (firstPid === undefined) throw new Error("Managed service did not start");
+			daemon.track(firstPid);
+			const restarted = await run(tool, "o2ctl services restart managed");
+			const secondPid = Number(/\bpid (\d+)/.exec(restarted.text)?.[1]);
+			if (!secondPid) throw new Error(`Managed service did not restart: ${restarted.text}`);
+			daemon.track(secondPid);
+			expect(secondPid).not.toBe(firstPid);
+			expect(isAlive(firstPid)).toBe(false);
+			expect(isAlive(secondPid)).toBe(true);
 
-		expect(text.indexOf("fake:a")).toBeGreaterThanOrEqual(0);
-		expect(text.indexOf("other:b")).toBeGreaterThan(text.indexOf("fake:a"));
-		expect(result.details?.toolCommands?.map(dispatch => dispatch.tool)).toEqual(["fake", "other"]);
+			const stopped = await run(tool, "o2ctl services stop managed");
+			expect(stopped.text).toContain("exited");
+			expect(isAlive(secondPid)).toBe(false);
+		} finally {
+			await daemon.dispose();
+		}
+	});
+
+	it("records mounted commands and their parsed arguments in invocation order", async () => {
+		const executed: unknown[] = [];
+		const tool = new BashTool(bashSession([flagTool("fake", executed), flagTool("other", executed)]));
+		const { result, text } = await run(tool, "fake --flag a; other --flag b");
+		expect(text).toMatch(/fake:a[\s\S]*other:b/);
+		expect(executed).toEqual([{ flag: "a" }, { flag: "b" }]);
+		expect(result.details?.toolCommands).toMatchObject([
+			{ tool: "fake", mode: "execute", exitCode: 0, args: { flag: "a" } },
+			{ tool: "other", mode: "execute", exitCode: 0, args: { flag: "b" } },
+		]);
 	});
 
 	it("pipes a tool's stdout into the next command", async () => {
 		const { text } = await run(new BashTool(bashSession([flagTool("fake")])), "fake --flag piped | tr a-z A-Z");
 		expect(text).toContain("FAKE:PIPED");
+	});
+
+	it("redirects a large result whole, not its display spill (#21396)", async () => {
+		const json = JSON.stringify({ label: "payload", data: "x".repeat(120_000) });
+		const emptySchema = type({});
+		const large = wrapToolWithMetaNotice<AgentTool<typeof emptySchema>>({
+			name: "large",
+			label: "Large",
+			description: "Returns JSON past the artifact spill threshold.",
+			parameters: emptySchema,
+			async execute() {
+				return { content: [{ type: "text", text: json }] };
+			},
+		});
+		const out = path.join(cwd, "out.json");
+
+		const { result } = await run(new BashTool(bashSession([large])), `large > '${out}'`, agentContext());
+
+		expect(result.isError).not.toBe(true);
+		expect(await Bun.file(out).text()).toBe(`${json}\n`);
+	});
+
+	it("keeps a tool's notices out of its stdout when the caller passes no context", async () => {
+		const emptySchema = type({});
+		const limited = wrapToolWithMetaNotice<AgentTool<typeof emptySchema>>({
+			name: "limited",
+			label: "Limited",
+			description: "Returns rows with a result-limit notice.",
+			parameters: emptySchema,
+			async execute() {
+				return {
+					content: [{ type: "text", text: "row" }],
+					details: { meta: { limits: { resultLimit: { reached: 1, suggestion: 2 } } } },
+				};
+			},
+		});
+		const out = path.join(cwd, "out.txt");
+		const tool = new BashTool(bashSession([limited], { getToolContext: agentContext }));
+
+		await run(tool, `limited > '${out}'`);
+
+		expect(await Bun.file(out).text()).toBe("row\n");
 	});
 
 	it("prints a tool's usage for --help without executing it", async () => {
@@ -143,29 +274,17 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
-	it("runs the tool, not a shell function of the same name from an earlier call", async () => {
+	it.each([
+		{ kind: "function", define: "fake() { echo shadowed; }", inspect: "declare -f fake" },
+		{ kind: "alias", define: "shopt -s expand_aliases; alias fake='echo shadowed'", inspect: "alias fake" },
+	])("runs a mounted tool before a conflicting shell $kind", async ({ define, inspect }) => {
 		const executed: unknown[] = [];
 		const tool = new BashTool(bashSession([flagTool("fake", executed)]));
-
-		await run(tool, "fake() { echo from-function; }");
-		expect((await run(tool, "declare -f fake")).text).toContain("from-function");
+		await run(tool, define);
+		expect((await run(tool, inspect)).text).toContain("shadowed");
 		const { text } = await run(tool, "fake --flag v");
-
 		expect(text).toContain("fake:v");
-		expect(text).not.toContain("from-function");
-		expect(executed).toEqual([{ flag: "v" }]);
-	});
-
-	it("runs the tool, not an alias of the same name from an earlier call", async () => {
-		const executed: unknown[] = [];
-		const tool = new BashTool(bashSession([flagTool("fake", executed)]));
-
-		await run(tool, "shopt -s expand_aliases; alias fake='echo from-alias'");
-		expect((await run(tool, "alias fake")).text).toContain("from-alias");
-		const { text } = await run(tool, "fake --flag v");
-
-		expect(text).toContain("fake:v");
-		expect(text).not.toContain("from-alias");
+		expect(text).not.toContain("shadowed");
 		expect(executed).toEqual([{ flag: "v" }]);
 	});
 
@@ -213,6 +332,105 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		expect(text).toContain("fake:v");
 		expect(createTerminal).toHaveBeenCalledTimes(1);
 	});
+
+	it("waits on a plan proposal's verdict in the foreground past the auto-background threshold (#21296)", async () => {
+		const manager = new AsyncJobManager({});
+		const verdict = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
+		let proposals = 0;
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => {
+					proposals++;
+					asked.resolve();
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		try {
+			const pending = run(tool, "propose my-plan", agentContext());
+			// The user answers well after the threshold; real time, since the native shell runs the line.
+			await answerPastThreshold(asked.promise, verdict);
+			const { result, text } = await pending;
+			expect(result.details?.async).toBeUndefined();
+			expect(text).toContain("approved my-plan");
+			expect(proposals).toBe(1);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("holds a line that runs a program beside the proposal in the foreground while the user decides", async () => {
+		const manager = new AsyncJobManager({});
+		const verdict = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<void>();
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": HOLD_THRESHOLD_MS }),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => {
+					asked.resolve();
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		try {
+			const pending = run(tool, "propose my-plan && echo decided", agentContext());
+			await answerPastThreshold(asked.promise, verdict);
+			const { result, text } = await pending;
+			expect(result.details?.async).toBeUndefined();
+			expect(text).toContain("decided");
+		} finally {
+			await manager.dispose();
+		}
+	});
+
+	it("does not count the time the user takes on a proposal against the call's deadline", async () => {
+		const verdict = Promise.withResolvers<void>();
+		const tool = new BashTool(
+			bashSession([], {
+				peekPlanProposalHandler: () => async title => {
+					await verdict.promise;
+					return { content: [{ type: "text", text: `approved ${title}` }] };
+				},
+			}),
+		);
+		// A 1 s deadline; the user answers after 2 s, then the line goes on.
+		const pending = tool.execute(
+			"bash-tool-commands",
+			{ command: "propose my-plan && echo decided", timeout: 1 },
+			undefined,
+			undefined,
+			agentContext(),
+		);
+		setTimeout(() => verdict.resolve(), 2_000);
+		const result = await pending;
+		const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("approved my-plan");
+		expect(text).toContain("decided");
+	});
+
+	it("still auto-backgrounds a line that runs a program beside the proposal", async () => {
+		const manager = new AsyncJobManager({});
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated({ "bash.autoBackground.thresholdMs": 50 }),
+				asyncJobManager: manager,
+				peekPlanProposalHandler: () => async title => ({ content: [{ type: "text", text: `approved ${title}` }] }),
+			}),
+		);
+		try {
+			const { result } = await run(tool, "propose my-plan && sleep 1", agentContext());
+			expect(result.details?.async?.state).toBe("running");
+			await manager.waitForAll();
+		} finally {
+			await manager.dispose();
+		}
+	});
 });
 
 describe.skipIf(process.platform === "win32")("tool commands in eval sh()", () => {
@@ -233,6 +451,9 @@ describe.skipIf(process.platform === "win32")("tool commands in eval sh()", () =
 });
 
 describe("eval sh() bash interceptor (#20033)", () => {
+	beforeEach(async () => {
+		await Bun.write(path.join(cwd, "f.txt"), "content");
+	});
 	function interceptedSession(enabled: boolean): ToolSession {
 		return bashSession([], {
 			settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bashInterceptor.enabled": enabled }),
@@ -241,7 +462,6 @@ describe("eval sh() bash interceptor (#20033)", () => {
 	}
 
 	it("refuses a matching command with the interceptor's guidance", async () => {
-		await Bun.write(path.join(cwd, "f.txt"), "content");
 		const result = await runEvalShell({ command: "cat f.txt" }, { session: interceptedSession(true) });
 		expect(result.exitCode).toBe(1);
 		expect(result.output).toStartWith("Blocked:");
@@ -250,7 +470,6 @@ describe("eval sh() bash interceptor (#20033)", () => {
 	});
 
 	it("runs non-matching commands, and everything when disabled", async () => {
-		await Bun.write(path.join(cwd, "f.txt"), "content");
 		const ok = await runEvalShell({ command: "echo hi" }, { session: interceptedSession(true) });
 		expect(ok).toEqual({ output: "hi\n", exitCode: 0 });
 		const off = await runEvalShell({ command: "cat f.txt" }, { session: interceptedSession(false) });

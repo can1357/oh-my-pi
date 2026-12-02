@@ -35,6 +35,7 @@ import type {
 	Context,
 	ClientUsageReport,
 	ClientUsageSummary,
+	CredentialBlockStatus,
 	CredentialDisabledEvent,
 	CredentialHealthResult,
 	CredentialRotation,
@@ -174,6 +175,10 @@ export type AuthStorageProtocol = {
 	"credentials.remove": RpcMethod<[provider: string], void>;
 	"credentials.removeById": RpcMethod<[provider: string, credentialId: number], boolean>;
 	"credentials.disable": RpcMethod<[id: number, disabledCause: string], boolean>;
+	"credentials.disableIfWireMatches": RpcMethod<
+		[id: number, expectedWireData: string, disabledCause: string],
+		"disabled" | "mismatch" | "missing"
+	>;
 	"credentials.listDisabled": RpcMethod<[provider?: string, signal?: AbortSignal], DisabledCredentialSummary[]>;
 	"credentials.snapshot": RpcMethod<[], AuthCredentialSnapshot>;
 
@@ -257,6 +262,7 @@ export type AuthStorageProtocol = {
 	"usage.clientSummary": RpcMethod<[sinceMs: number], ClientUsageSummary>;
 	/** Sync hooks of the returned provider are `rpcSync` wrappers. */
 	"usage.providerFor": RpcMethod<[provider: Provider], UsageProvider | undefined>;
+	"usage.authRejection": RpcMethod<[provider: Provider, credentialId: number], number | undefined>;
 	"usage.reportingModelIds": RpcMethod<
 		[provider: Provider, modelIds: readonly string[], reports: readonly UsageReport[]],
 		string[]
@@ -268,6 +274,10 @@ export type AuthStorageProtocol = {
 	"health.model": RpcMethod<[provider: Provider, options: ModelUsageHealthOptions], ModelUsageHealth>;
 	"health.check": RpcMethod<[options?: WireCheckCredentialsOptions], CredentialHealthResult[]>;
 
+	"limits.credentialBlocks": RpcMethod<
+		[provider: string, sessionId: string | undefined, modelId: string],
+		CredentialBlockStatus[]
+	>;
 	"limits.markReached": RpcMethod<
 		[provider: string, sessionId: string | undefined, options?: MarkUsageLimitOptions],
 		UsageLimitMarkResult
@@ -421,7 +431,7 @@ export type ModelRegistryProtocol = {
 	>;
 	refreshDiscoverableProviders: RpcMethod<[providerIds: string[], strategy: ModelRefreshStrategy], void>;
 	refreshRuntimeProviders: RpcMethod<[strategy: ModelRefreshStrategy], void>;
-	hydrateCredentialScopedModelCaches: RpcMethod<[], void>;
+	hydrateCredentialScopedModelCaches: RpcMethod<[providers?: readonly string[]], void>;
 	reapplyModelPolicies: RpcMethod<[], void>;
 	refreshInBackground: RpcMethod<[strategy: ModelRefreshStrategy], void>;
 	/** Sync. */

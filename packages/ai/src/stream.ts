@@ -2,10 +2,12 @@ import * as crypto from "node:crypto";
 import { scheduler } from "node:timers/promises";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
+	hasVertexUrlTemplate,
 	isVertexAnthropicRawPredictUrl,
 	isVertexExpressOpenAIUrl,
 	isVertexRawPredictUrl,
 	resolveVertexEndpointHost,
+	vertexUrlTemplateValues,
 } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	defaultSupportedEffort,
@@ -47,7 +49,6 @@ import { type FactoryDroidOptions, streamFactoryDroid } from "./providers/factor
 import { streamGitLabDuo } from "./providers/gitlab-duo";
 import { type GitLabDuoWorkflowOptions, streamGitLabDuoWorkflow } from "./providers/gitlab-duo-workflow";
 import type { GoogleOptions } from "./providers/google";
-import { perturbContext } from "./prompts/perturbation";
 import { getVertexAccessToken } from "./providers/google-auth";
 import type { GoogleInteractionsOptions } from "./providers/google-interactions";
 import type { GoogleVertexOptions } from "./providers/google-vertex";
@@ -356,18 +357,13 @@ function transformVertexAnthropicBody(bodyText: string): string {
 }
 
 function resolveVertexRequest(input: string | URL | Request): string | URL | Request {
-	const project = $env.GOOGLE_CLOUD_PROJECT || $env.GCP_PROJECT || $env.GCLOUD_PROJECT;
-	const location = $env.GOOGLE_VERTEX_LOCATION || $env.GOOGLE_CLOUD_LOCATION || $env.VERTEX_LOCATION;
-	if (!project || !location) return input;
+	const values = vertexUrlTemplateValues();
+	if (!values) return input;
+	const { project, location } = values;
 
 	const rewriteUrl = (url: string): string => {
-		const hasPlaceholder =
-			url.includes("{project}") ||
-			url.includes("{location}") ||
-			url.includes("%7Bproject%7D") ||
-			url.includes("%7Blocation%7D");
 		const host = resolveVertexEndpointHost(location);
-		const rewritten = hasPlaceholder
+		const rewritten = hasVertexUrlTemplate(url)
 			? url
 					.replace("https://{location}-aiplatform.googleapis.com", `https://${host}`)
 					.replace("https://%7Blocation%7D-aiplatform.googleapis.com", `https://${host}`)
@@ -453,7 +449,6 @@ function streamDispatch<TApi extends Api>(
 	limited: boolean,
 ): AssistantMessageEventStream {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
-	context = perturbContext(model, context);
 	assertProviderEnabled(model.provider);
 	const requestOptions = withSupportedSamplingParams(
 		model,
@@ -697,6 +692,8 @@ function isRetryableUpstreamError(
 	status: number | undefined,
 	message: string | undefined,
 ): boolean {
+	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
+	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
@@ -1470,6 +1467,7 @@ function mapOptionsForApi<TApi extends Api>(
 		fetch: options?.fetch,
 		fallbacks: options?.fallbacks,
 		acceptEmptyResponse: options?.acceptEmptyResponse,
+		onDiscardedAttempt: options?.onDiscardedAttempt,
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
 		anthropicCompaction: options?.anthropicCompaction,

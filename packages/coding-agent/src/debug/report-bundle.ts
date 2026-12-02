@@ -4,7 +4,7 @@
  * Creates a .tar.gz archive with session data, logs, system info, and optional profiling data.
  */
 
-import type { Dirent, Stats } from "node:fs";
+import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { WorkProfile } from "@oh-my-pi/pi-natives";
@@ -253,13 +253,6 @@ async function addDirectoryToArchive(
 	}
 }
 
-/** Get recent log entries for display (tail-limited to avoid OOM on large files). */
-export async function getLogText(): Promise<string> {
-	// The file transport batches writes; include this process's latest records.
-	logger.flush();
-	return readLastLines(getLogPath(), MAX_LOG_LINES);
-}
-
 /**
  * Ids of the session and its subagents, found the way `/export` finds subagent
  * transcripts, so other JSONL artifacts never pull in an unrelated session.
@@ -411,166 +404,96 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
 	};
 }
 
-/** A tool artifact file old enough for {@link clearArtifactCache} to remove. */
-interface ExpiredArtifact {
+/** One session artifact directory, `<sessions>/<project>/<session>/`, and when its session was last used. */
+interface ArtifactDir {
 	path: string;
-	size: number;
-	mtime: Date;
-	/** Identity the walk saw, so a removal can refuse a file replaced since. */
-	dev: number;
-	ino: number;
+	/** Newer of the directory's and its transcript's (`<session>.jsonl`) mtime; a resumed session stays fresh. */
+	lastUsed: Date;
 }
 
-/**
- * A tool artifact's file name: `<id>.<tool>.log`, as `ArtifactManager`
- * allocates it (the tool segment is sanitized to `[A-Za-z0-9_-]`). Nothing
- * else in a session's artifacts tree is a cache: transcripts and their
- * sidecars, `/btw` conversations, the unsent prompt draft and annotation
- * drafts are user data.
- */
-const TOOL_ARTIFACT_NAME = /^\d+\.[A-Za-z0-9_-]+\.log$/;
-
-/** Entries of `dir`, or none when it is missing or unreadable. */
-async function readEntries(dir: string): Promise<Dirent[]> {
+/** Subdirectories of `dir`, skipping dot-entries (locks, markers). Missing or unreadable dirs yield nothing. */
+async function subdirectories(dir: string): Promise<string[]> {
 	try {
-		return await fs.readdir(dir, { withFileTypes: true });
+		const entries = await fs.readdir(dir, { withFileTypes: true });
+		return entries.filter(entry => entry.isDirectory() && !entry.name.startsWith(".")).map(entry => entry.name);
 	} catch {
 		return [];
 	}
 }
 
 /**
- * A real directory (not a symlink, not replaced by one) that resolves to the
- * place the walk expects: `expected` is the real sessions root joined with the
- * path below it, so a directory swapped for a symlink after the walk read it
- * resolves elsewhere and is refused.
+ * Session artifact directories under `sessionsDir`. Sessions live in one folder per project
+ * (`<project>/<session>.jsonl`), each with its artifact directory beside it (`<project>/<session>/`);
+ * project folders and transcripts are never artifacts.
  */
-async function isExpectedDirectory(dir: string, expected: string): Promise<boolean> {
-	try {
-		const stat = await fs.lstat(dir);
-		return stat.isDirectory() && (await fs.realpath(dir)) === expected;
-	} catch {
-		return false;
-	}
-}
-
-/**
- * Visit every tool artifact ({@link TOOL_ARTIFACT_NAME}) under the sessions
- * root last modified before `cutoff`: a regular file inside a session's
- * artifacts tree (`<sessions>/<project>/<session>/…`, at any depth), reached
- * without following a symlink. Never a file directly in the sessions root or
- * in a project directory: under `session.storage: file` the project
- * directories hold the session transcripts themselves.
- */
-async function visitExpiredArtifacts(
-	sessionsDir: string,
-	cutoff: Date,
-	visit: (artifact: ExpiredArtifact, expectedDir: string) => Promise<void> | void,
-): Promise<void> {
-	let realRoot: string;
-	try {
-		realRoot = await fs.realpath(sessionsDir);
-	} catch {
-		return;
-	}
-	const expectedOf = (dir: string): string => path.join(realRoot, path.relative(sessionsDir, dir));
-	const walk = async (dir: string): Promise<void> => {
-		if (!(await isExpectedDirectory(dir, expectedOf(dir)))) return;
-		for (const entry of await readEntries(dir)) {
-			const entryPath = path.join(dir, entry.name);
-			if (entry.isDirectory()) {
-				await walk(entryPath);
-				continue;
-			}
-			if (!entry.isFile() || !TOOL_ARTIFACT_NAME.test(entry.name)) continue;
-			let stat: Stats;
+async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
+	const dirs: ArtifactDir[] = [];
+	for (const project of await subdirectories(sessionsDir)) {
+		const projectDir = path.join(sessionsDir, project);
+		for (const session of await subdirectories(projectDir)) {
+			const dirPath = path.join(projectDir, session);
+			let lastUsed: Date;
 			try {
-				stat = await fs.lstat(entryPath);
+				lastUsed = (await fs.stat(dirPath)).mtime;
 			} catch {
 				continue;
 			}
-			if (!stat.isFile() || stat.mtime >= cutoff) continue;
-			await visit(
-				{ path: entryPath, size: stat.size, mtime: stat.mtime, dev: stat.dev, ino: stat.ino },
-				expectedOf(dir),
-			);
-		}
-	};
-	for (const project of await readEntries(sessionsDir)) {
-		if (!project.isDirectory()) continue;
-		const projectDir = path.join(sessionsDir, project.name);
-		if (!(await isExpectedDirectory(projectDir, expectedOf(projectDir)))) continue;
-		for (const session of await readEntries(projectDir)) {
-			if (session.isDirectory()) await walk(path.join(projectDir, session.name));
+			try {
+				const transcriptMtime = (await fs.stat(`${dirPath}.jsonl`)).mtime;
+				if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
+			} catch {
+				// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
+			}
+			dirs.push({ path: dirPath, lastUsed });
 		}
 	}
+	return dirs;
 }
 
-/** Count and size of the tool artifacts {@link clearArtifactCache} would remove for the same `daysOld`. */
+/** Total bytes of regular files under `dir`, recursively. */
+async function directorySize(dir: string): Promise<number> {
+	let total = 0;
+	try {
+		for (const entry of await fs.readdir(dir, { recursive: true, withFileTypes: true })) {
+			if (!entry.isFile()) continue;
+			try {
+				total += (await fs.stat(path.join(entry.parentPath, entry.name))).size;
+			} catch {
+				// Removed while scanning
+			}
+		}
+	} catch {
+		// Inaccessible directory
+	}
+	return total;
+}
+
+/** Count, total size, and oldest last use of the session artifact directories under `sessionsDir`. */
 export async function getArtifactCacheStats(
 	sessionsDir: string,
-	daysOld: number,
 ): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
-	const cutoff = new Date();
-	cutoff.setDate(cutoff.getDate() - daysOld);
-	let count = 0;
+	const dirs = await listArtifactDirs(sessionsDir);
 	let totalSize = 0;
 	let oldestDate: Date | null = null;
-	await visitExpiredArtifacts(sessionsDir, cutoff, artifact => {
-		count++;
-		totalSize += artifact.size;
-		if (!oldestDate || artifact.mtime < oldestDate) oldestDate = artifact.mtime;
-	});
-	return { count, totalSize, oldestDate };
+	for (const dir of dirs) {
+		totalSize += await directorySize(dir.path);
+		if (!oldestDate || dir.lastUsed < oldestDate) oldestDate = dir.lastUsed;
+	}
+	return { count: dirs.length, totalSize, oldestDate };
 }
 
-/**
- * Remove the tool artifacts last modified more than `daysOld` days ago (see
- * {@link visitExpiredArtifacts}), then the directories inside a session's
- * artifacts tree that the removal left empty. Nothing but `<id>.<tool>.log`
- * files is removed, and never a session or project directory, whatever
- * `session.storage` holds the transcripts.
- *
- * Right before each removal the file's directory must still resolve to where
- * the walk found it and the file must still be the one it saw (same device,
- * inode and mtime, still older than the cutoff), so a directory swapped for a
- * symlink or a file replaced since the walk is left alone. Node offers no
- * `unlinkat`, so the check and the removal remain two calls; the window
- * between them is what is left. Returns the number of files removed.
- */
-export async function clearArtifactCache(sessionsDir: string, daysOld: number): Promise<{ removed: number }> {
+/** Remove session artifact directories whose session was last used more than `daysOld` days ago; transcripts stay. */
+export async function clearArtifactCache(sessionsDir: string, daysOld: number = 30): Promise<{ removed: number }> {
 	const cutoff = new Date();
 	cutoff.setDate(cutoff.getDate() - daysOld);
 	let removed = 0;
-	const emptied = new Map<string, string>();
-	await visitExpiredArtifacts(sessionsDir, cutoff, async (artifact, expectedDir) => {
-		const dir = path.dirname(artifact.path);
+	for (const dir of await listArtifactDirs(sessionsDir)) {
+		if (dir.lastUsed >= cutoff) continue;
 		try {
-			if (!(await isExpectedDirectory(dir, expectedDir))) return;
-			const now = await fs.lstat(artifact.path);
-			const same = now.isFile() && now.dev === artifact.dev && now.ino === artifact.ino;
-			if (!same || now.mtime.getTime() !== artifact.mtime.getTime() || now.mtime >= cutoff) return;
-			await fs.unlink(artifact.path);
+			await fs.rm(dir.path, { recursive: true, force: true });
+			removed++;
 		} catch {
-			return; // Removed or replaced since the walk listed it.
-		}
-		removed++;
-		// Ancestors below the session's own artifacts directory, which a live
-		// session keeps writing into: `<sessions>/<project>/<session>/<dir>…`.
-		let ancestor = dir;
-		let expected = expectedDir;
-		while (path.relative(sessionsDir, ancestor).split(path.sep).length > 2) {
-			emptied.set(ancestor, expected);
-			ancestor = path.dirname(ancestor);
-			expected = path.dirname(expected);
-		}
-	});
-	// Deepest first, so a parent is tried after its emptied children.
-	for (const [dir, expected] of [...emptied].sort(([a], [b]) => b.length - a.length)) {
-		try {
-			if (await isExpectedDirectory(dir, expected)) await fs.rmdir(dir);
-		} catch {
-			// Not empty (it holds a transcript or a newer artifact), or already gone.
+			// Skip directories that cannot be removed
 		}
 	}
 	return { removed };

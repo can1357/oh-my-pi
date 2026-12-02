@@ -103,7 +103,7 @@ describe("/tan clone cleanup storage", () => {
 			const ctx = {
 				session: {
 					isStreaming: false,
-					agent: { promptCacheKey: undefined },
+					agent: { promptCacheKey: undefined, normalizedTools: () => [] },
 					model,
 					asyncJobManager: { register },
 					sessionId: "parent-session",
@@ -209,7 +209,7 @@ describe("/tan clone cleanup storage", () => {
 		const ctx = {
 			session: {
 				isStreaming: false,
-				agent: { promptCacheKey: undefined },
+				agent: { promptCacheKey: undefined, normalizedTools: () => [] },
 				model,
 				asyncJobManager: { register },
 				sessionId: "parent-session",

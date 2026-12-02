@@ -11,9 +11,11 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
+import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
@@ -39,6 +41,10 @@ export interface PeerReport {
 
 /** Identity and run options of a test worker session. */
 export interface AgentsProbeOpenOptions {
+	/** Persist the session under this directory (its transcript becomes the registered session file). */
+	sessionDir?: string;
+	/** Extension-root policy the session inherits (a main function, as a worker spawn's). */
+	extensionRoots?: () => EffectiveExtensionRoots;
 	sessionFile?: string;
 	gated?: boolean;
 	monitored?: boolean;
@@ -53,6 +59,8 @@ export interface AgentsProbe {
 	open(id: string, options: AgentsProbeOpenOptions): Promise<string>;
 	/** As {@link open}, but through `registerIfAvailable(…, null)`, the call a spawn on a worker makes. */
 	openAvailable(id: string, options: { sessionFile?: string }): Promise<string>;
+	/** What the worker-homed session of `id` itself reports: tree-inclusive credits and extension roots. */
+	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined; extensionRoots: EffectiveExtensionRoots }>;
 	/** Run a prompt and report the actual model and effort passed to its provider. */
 	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
 	/** Emit a tool call on a specific session, even after another session takes its id. */
@@ -105,7 +113,7 @@ let threadName = "";
 let gate = Promise.withResolvers<void>();
 let gateOpen = false;
 
-async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
+async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({
@@ -127,7 +135,10 @@ async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(),
+		sessionManager: options.sessionDir
+			? SessionManager.create(options.sessionDir, options.sessionDir)
+			: SessionManager.inMemory(),
+		extensionRoots: options.extensionRoots,
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
@@ -146,7 +157,7 @@ function local(id: string): AgentSession {
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
 	open: async (id, options) => {
-		const session = await makeSession(id, options.gated === true);
+		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();
 		registry.register({
 			id,
@@ -155,7 +166,7 @@ const probe: AgentsProbe = {
 			parentId: options.parentId,
 			parentSessionKey: options.parentSessionKey,
 			session,
-			sessionFile: options.sessionFile ?? null,
+			sessionFile: options.sessionFile ?? session.sessionFile ?? null,
 			status: "idle",
 		});
 		registry.syncSessionStatus(id, session);
@@ -177,6 +188,10 @@ const probe: AgentsProbe = {
 		if (!ref) throw new Error(`${id} is taken`);
 		return session.instanceKey;
 	},
+	localSpend: async id => ({
+		aiu: local(id).getSessionStats().aiu,
+		extensionRoots: local(id).effectiveExtensionRoots,
+	}),
 	prompt: async (id, text) => {
 		selections.delete(id);
 		await local(id).prompt(text);

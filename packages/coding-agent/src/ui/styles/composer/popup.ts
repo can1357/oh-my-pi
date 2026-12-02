@@ -13,7 +13,17 @@
  *   with a scrollbar in the last column while rows are hidden (accent thumb,
  *   muted track).
  */
-import type { TspText } from "@oh-my-pi/pi-wire";
+import type {
+	TspPickerGroup,
+	TspPickerItem,
+	TspPickerLevel,
+	TspPickerProps,
+	TspPickerScope,
+	TspSpan,
+	TspText,
+} from "@oh-my-pi/pi-wire";
+import { mentionScopeStyle } from "../../../autocomplete/mentions/scopes";
+import { mentionStyle } from "../../../autocomplete/mentions/style";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -192,3 +202,228 @@ function paintPopup(node: UiNode, cx: PaintContext): Block {
 }
 
 defineRolePainter("overlay", "omp.autocomplete", paintPopup);
+
+/** Terminal-only display data for the modeless unified mention picker (`omp.mention-picker`). */
+export type MentionPopupTerm = {
+	readonly maxLines: number;
+	/** Leading glyph of each row by picker item id, styled in the row's color. */
+	readonly glyphs?: Readonly<Record<string, TspSpan>>;
+};
+
+function isPickerGroup(entry: string | TspPickerGroup): entry is TspPickerGroup {
+	return typeof entry !== "string";
+}
+
+/** Badges (in their tones) and chips after a row's label, minus badges its detail already says. */
+function mentionTags(item: TspPickerItem, detail: string): TspSpan[] {
+	const tags: TspSpan[] = [];
+	const detailLower = detail.toLowerCase();
+	for (const badge of item.badges ?? []) {
+		if (!detailLower.includes(badge.text.toLowerCase())) tags.push({ t: badge.text, s: badge.tone ?? "muted" });
+	}
+	for (const chip of item.chips ?? []) tags.push({ t: chip.text, s: chip.on ? "accent" : "muted" });
+	return tags;
+}
+
+/** The plain text of a row's tags, as {@link mentionTags} lays them out. */
+function tagText(tags: readonly TspSpan[]): string {
+	return tags.map(tag => tag.t).join(" ");
+}
+
+function factText(item: TspPickerItem, colId: string): string {
+	const val = item.facts?.[colId];
+	if (val === undefined) return "";
+	return typeof val === "number" ? String(val) : plain(val);
+}
+
+/**
+ * The scope strip heading the popup (the picker's `scopes`): one `<glyph> Label` cell per scope,
+ * the active one (its `scope`) in its category's color on the selection background, the rest dim.
+ * When the strip overflows, the cells drop their labels, then the last cells go.
+ */
+function paintMentionScopes(
+	scopes: readonly TspPickerScope[],
+	active: string | undefined,
+	cx: PaintContext,
+	indent: string,
+): string {
+	const cell = (scope: TspPickerScope, caption: string): string => {
+		const style = mentionScopeStyle(scope.id);
+		const glyph = (style && cx.theme.symbols.symbol(style.symbol)) || "·";
+		const body = ` ${glyph}${caption ? ` ${caption}` : ""} `;
+		return scope.id === active
+			? cx.theme.bg("selectedBg", cx.theme.style(`${style?.color ?? "accent"} strong`, body))
+			: cx.theme.fg("dim", body);
+	};
+	const room = cx.width - visibleWidth(indent);
+	const forms: readonly ((scope: TspPickerScope) => string)[] = [
+		scope => cell(scope, plain(scope.label)),
+		scope => cell(scope, ""),
+	];
+	let cells: string[] = [];
+	for (const form of forms) {
+		cells = scopes.map(form);
+		if (visibleWidth(cells.join("")) <= room) break;
+	}
+	while (cells.length > 0 && visibleWidth(cells.join("")) > room) cells.pop();
+	return `${indent}${cells.join("")}`;
+}
+
+function renderLevelFooter(cx: PaintContext, level: TspPickerLevel, width: number): string {
+	const steps = level.steps
+		.map(step =>
+			step.id === level.value ? cx.theme.fg("accent", `[${step.label}]`) : cx.theme.fg("muted", step.label),
+		)
+		.join(" ");
+	const line = `  ${cx.theme.fg("muted", `${level.label}:`)} ${steps}  ${cx.theme.fg("dim", "⇧←/→")}`;
+	return truncate(line, width, "");
+}
+
+function paintMentionPopup(node: UiNode, cx: PaintContext): Block {
+	// Role painter is registered solely on `picker` nodes.
+	const props = node.props() as TspPickerProps & { term?: MentionPopupTerm };
+	const items = props.items ?? [];
+	const term = props.term ?? { maxLines: 10 };
+	const marker = `${cx.theme.symbols.symbol("nav.cursor")} `;
+	const blank = " ".repeat(visibleWidth(marker));
+	// A cell pads its glyph by one: a column short of the marker, the first glyph sits over the rows'.
+	const strip = props.scopes?.length ? [paintMentionScopes(props.scopes, props.scope, cx, blank.slice(1))] : [];
+	if (items.length === 0) {
+		// A scope that lists nothing still shows where Tab is, and says so once its rows are in.
+		if (strip.length === 0) return EMPTY_BLOCK;
+		const empty = props.state === "loading" ? "" : plain(props.empty);
+		return { rows: empty ? [...strip, truncate(`${blank}${cx.theme.fg("dim", empty)}`, cx.width, "")] : strip };
+	}
+	const order = props.order ?? items.map(item => item.id);
+	const selectedId = props.selected ?? undefined;
+	const level = props.level ?? undefined;
+
+	const byId = new Map<string, TspPickerItem>();
+	for (const item of items) byId.set(item.id, item);
+
+	const rows: string[] = [...strip];
+	const listBudget = Math.max(3, term.maxLines - strip.length - (level ? 1 : 0));
+
+	const colGap = 2;
+	const colIds = (props.columns ?? []).map(col => col.id);
+	const contentWidth = Math.max(16, Math.min(cx.width - 1, 108));
+
+	// Measure aligned column widths across all visible items so every column lines up vertically.
+	let widestGlyph = 1;
+	let widestLabel = 0;
+	let widestDetail = 0;
+	let widestTags = 0;
+	const factWidths: number[] = colIds.map(() => 0);
+
+	const glyphOf = (item: TspPickerItem): TspSpan =>
+		term.glyphs?.[item.id] ?? { t: item.dot ? "●" : "·", ...(item.dot ? { s: item.dot } : {}) };
+	for (const item of items) {
+		widestGlyph = Math.max(widestGlyph, visibleWidth(glyphOf(item).t));
+		widestLabel = Math.max(widestLabel, visibleWidth(plain(item.label)));
+		const detail = plain(item.detail);
+		widestDetail = Math.max(widestDetail, visibleWidth(detail));
+		widestTags = Math.max(widestTags, visibleWidth(tagText(mentionTags(item, detail))));
+		for (let i = 0; i < colIds.length; i++) {
+			factWidths[i] = Math.max(factWidths[i]!, visibleWidth(factText(item, colIds[i]!)));
+		}
+	}
+
+	const prefixWidth = visibleWidth(marker) + widestGlyph + 1;
+	const activeFacts = colIds
+		.map((id, i) => ({ id, width: Math.min(14, factWidths[i]!) }))
+		.filter(col => col.width > 0);
+	const factsTotal = activeFacts.reduce((sum, col) => sum + colGap + col.width, 0);
+	const tagsCol = widestTags > 0 ? Math.min(18, widestTags) : 0;
+	const tagsTotal = tagsCol > 0 ? colGap + tagsCol : 0;
+
+	const availForMain = Math.max(10, contentWidth - prefixWidth - factsTotal - tagsTotal);
+	const labelCol = Math.min(30, Math.max(10, Math.min(widestLabel, Math.floor(availForMain * 0.55))));
+	const remainingForDetail = availForMain - labelCol - colGap;
+	const detailCol = widestDetail > 0 && remainingForDetail >= 8 ? Math.min(48, widestDetail, remainingForDetail) : 0;
+
+	type PaintedEntry = { readonly line: string; readonly isSelected: boolean; readonly isHeader: boolean };
+	const painted: PaintedEntry[] = [];
+
+	for (const entry of order) {
+		if (isPickerGroup(entry)) {
+			// A category head: `<glyph> Files (5)`, the glyph in the category's color.
+			const style = mentionStyle(entry.group);
+			const icon = style && cx.theme.symbols.symbol(style.symbol);
+			const lead = style && icon ? `${cx.theme.fg(style.color, icon)} ` : "";
+			const head = entry.count === undefined ? plain(entry.label) : `${plain(entry.label)} (${entry.count})`;
+			const line = `${blank}${lead}${cx.theme.fg("dim", head)}`;
+			painted.push({ line: truncate(line, contentWidth, ""), isSelected: false, isHeader: true });
+			continue;
+		}
+		const item = byId.get(entry);
+		if (!item) continue;
+		const isSelected = item.id === selectedId;
+		const glyph = glyphOf(item);
+		const label = plain(item.label);
+		const detail = plain(item.detail);
+		const tags = mentionTags(item, detail);
+		// The selected row keeps its glyph and tag colors; its marker, label, detail and facts take the accent.
+		const rest = isSelected ? "accent" : "muted";
+
+		const glyphPad = " ".repeat(Math.max(1, widestGlyph - visibleWidth(glyph.t) + 1));
+		const labelStr = truncate(label, labelCol, "…");
+		const hasRightCols = detailCol > 0 || tagsCol > 0 || activeFacts.length > 0;
+		const labelCell = hasRightCols
+			? `${labelStr}${" ".repeat(Math.max(0, labelCol - visibleWidth(labelStr)))}`
+			: labelStr;
+
+		const trailingCols: string[] = [];
+		if (detailCol > 0) {
+			const d = truncate(detail, detailCol, "…");
+			trailingCols.push(`${cx.theme.fg(rest, d)}${" ".repeat(Math.max(0, detailCol - visibleWidth(d)))}`);
+		}
+		if (tagsCol > 0) {
+			const t = truncate(tags.map(tag => cx.theme.style(tag.s, tag.t)).join(" "), tagsCol, "…");
+			trailingCols.push(`${t}${" ".repeat(Math.max(0, tagsCol - visibleWidth(t)))}`);
+		}
+		for (const col of activeFacts) {
+			const f = truncate(factText(item, col.id), col.width, "");
+			trailingCols.push(`${" ".repeat(Math.max(0, col.width - visibleWidth(f)))}${cx.theme.fg(rest, f)}`);
+		}
+
+		const tail =
+			trailingCols.length > 0 ? `${" ".repeat(colGap)}${trailingCols.join(" ".repeat(colGap))}`.trimEnd() : "";
+		const lead = isSelected ? cx.theme.fg("accent", marker) : blank;
+		const name = isSelected ? cx.theme.fg("accent", labelCell) : labelCell;
+		const line = `${lead}${cx.theme.style(glyph.s ?? "muted", glyph.t)}${glyphPad}${name}${tail}`;
+		painted.push({ line: truncate(line, contentWidth, ""), isSelected, isHeader: false });
+	}
+
+	// Window around the selected row, keeping its group header visible when right above it.
+	let selectedIdx = painted.findIndex(entry => entry.isSelected);
+	if (selectedIdx < 0) selectedIdx = 0;
+	const total = painted.length;
+	let start = 0;
+	if (total > listBudget) {
+		start = Math.max(0, Math.min(selectedIdx - Math.floor(listBudget / 2), total - listBudget));
+		if (start > 0 && painted[start - 1]?.isHeader && selectedIdx === start) start--;
+	}
+	const slice = painted.slice(start, start + listBudget);
+	const needsBar = total > listBudget;
+	const thumb = needsBar ? Math.max(1, Math.floor((listBudget * listBudget) / total)) : 0;
+	const at = needsBar ? Math.round((start / Math.max(1, total - listBudget)) * (slice.length - thumb)) : 0;
+
+	for (let i = 0; i < slice.length; i++) {
+		const line = slice[i]!.line;
+		if (!needsBar) {
+			rows.push(line);
+		} else {
+			const pad = " ".repeat(Math.max(0, contentWidth - visibleWidth(line)));
+			const bar = i >= at && i < at + thumb ? cx.theme.fg("accent", "█") : cx.theme.fg("muted", "│");
+			rows.push(`${line}${pad}${bar}`);
+		}
+	}
+
+	if (level) {
+		rows.push(renderLevelFooter(cx, level, cx.width));
+	}
+
+	return { rows };
+}
+
+defineRolePainter("picker", "omp.mention-picker", paintMentionPopup);

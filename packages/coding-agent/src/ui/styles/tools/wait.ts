@@ -233,7 +233,7 @@ function treeRows<T>(
 }
 
 /** The collapsed completion log. */
-function compactRows(paint: WaitPaint, term: WaitTermJobs, sorted: readonly JobSnapshot[]): string[] {
+function compactRows(paint: WaitPaint, sorted: readonly JobSnapshot[]): string[] {
 	const { theme, width } = paint;
 	const rows: string[] = [];
 	const indent = " ".repeat(visibleWidth(statusIcon(paint.cx, "success")) + 1);
@@ -314,7 +314,7 @@ function jobsRows(paint: WaitPaint, term: WaitTermJobs): string[] {
 	const sorted = sortJobs(jobs);
 	const compact = !paint.expanded && jobs.length > 0;
 	const items = compact
-		? compactRows(paint, term, sorted)
+		? compactRows(paint, sorted)
 		: treeRows(paint, sorted, "job", (job, rowWidth) => jobItem(paint, job, term, rowWidth));
 	const agentRows =
 		agents.length === 0
@@ -349,7 +349,7 @@ function paintWait(node: UiNode, cx: PaintContext): Block {
 		width,
 		expanded: term.expanded === true,
 		partial: term.spinning === true,
-		live: term.spinning === true && !cx.reduceMotion,
+		live: term.spinning === true && cx.spinnerInterval > 0,
 	};
 	return { rows: jobsRows(paint, wait) };
 }
