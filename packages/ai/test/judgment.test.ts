@@ -100,11 +100,11 @@ const luna = model("gpt-6-luna-decisions", "openai-decisions", "openai", "https:
 const clefUrl = "https://api.cloudflare.com/client/v4/accounts/<account>/ai/run";
 const clef = model("@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", clefUrl, TEXT_ONLY);
 const visionClef = model("@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", clefUrl);
-const gatewayClef = model(
+const proxiedClef = model(
 	"@cf/cloudflare/clef",
 	"workers-ai-systemone",
 	"opencode-cf",
-	"https://gateway.example/workers-ai/run",
+	"https://clef-proxy.example/workers-ai/run",
 );
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
@@ -1176,13 +1176,13 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 		expect(sent).toHaveLength(0);
 	});
 
-	it("routes Workers AI through a gateway URL without an account id and decodes unwrapped responses", async () => {
+	it("posts Workers AI to a base URL without <account> with no account id, decoding the bare System One body", async () => {
 		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
-		const judge = createNativeJudge(gatewayClef, { apiKey: "gateway-token", fetch });
+		const judge = createNativeJudge(proxiedClef, { apiKey: "proxy-token", fetch });
 		await withEnv({ CLOUDFLARE_ACCOUNT_ID: undefined }, async () => {
 			const result = await judge.judge({ state, questions: URGENT, images: IMAGE_REFS });
-			expect(sent[0].url).toBe("https://gateway.example/workers-ai/run/@cf/cloudflare/clef");
-			expect(sent[0].headers.get("authorization")).toBe("Bearer gateway-token");
+			expect(sent[0].url).toBe("https://clef-proxy.example/workers-ai/run/@cf/cloudflare/clef");
+			expect(sent[0].headers.get("authorization")).toBe("Bearer proxy-token");
 			expect(sent[0].body).toEqual({ state, model: "clef", questions: URGENT, images: IMAGE_URLS });
 			expect(result.answers.urgent.noul).toBe(0.98);
 			expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
