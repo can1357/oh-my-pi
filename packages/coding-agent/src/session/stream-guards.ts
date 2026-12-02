@@ -256,7 +256,7 @@ export class LoopGuards {
 		const detection = this.#cellCallLoopGuard.recordCall(
 			this.#host.settings,
 			call,
-			result && { toolCallId: call.id, content: result.content, useless: result.useless },
+			result && { toolCallId: call.id, content: result.content, useless: result.useless, noop: result.noop },
 			unresolved,
 		);
 		if (!detection) return;
