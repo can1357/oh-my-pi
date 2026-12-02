@@ -391,25 +391,32 @@ describe("runGcCommand blob sweep", () => {
 		expect(await exists(orphan.file)).toBe(false);
 	});
 
-	test("aborts blob deletion when a gzip archive fails after yielding valid references", async () => {
+	test("deletes no blob when a gzip archive fails after yielding valid references", async () => {
 		const referenced = await writeBlob("partial-archive-reference");
 		const orphan = await writeBlob("partial-archive-orphan");
+		const archive = path.join(archiveDir(), "broken.jsonl.gz");
 		const bytes = gzipSync(`${blobRef(referenced.hash)}\n${"{}\n".repeat(12 * 1024)}`);
-		await Bun.write(path.join(archiveDir(), "broken.jsonl.gz"), bytes.subarray(0, -4));
+		await Bun.write(archive, bytes.subarray(0, -4));
 
-		await expect(blobGc()).rejects.toThrow();
+		const result = await blobGc();
+
+		expect(result.blobs).toMatchObject({ wouldDelete: 0, deleted: 0 });
+		expect(result.blobs?.errors).toEqual([expect.stringContaining(archive)]);
 
 		for (const kept of [referenced.file, orphan.file]) expect(await exists(kept)).toBe(true);
 		expect(await exists(gcLock())).toBe(false);
 	});
 
-	test("aborts blob deletion when a journal read fails after a complete record", async () => {
+	test("deletes no blob when a journal read fails after a complete record", async () => {
 		const orphan = await writeBlob("read-error-orphan");
 		const session = await writeSession("read-error");
 		const error = Object.assign(new Error("journal read failed"), { code: "EIO" });
 		spyFileStreams(new Map([[session, [new TextEncoder().encode("{}\n")]]]), error);
 
-		await expect(blobGc()).rejects.toThrow("journal read failed");
+		const result = await blobGc();
+
+		expect(result.blobs).toMatchObject({ wouldDelete: 0, deleted: 0 });
+		expect(result.blobs?.errors).toEqual([expect.stringContaining("journal read failed")]);
 
 		expect(await exists(orphan.file)).toBe(true);
 		expect(await exists(gcLock())).toBe(false);
@@ -1702,6 +1709,60 @@ describe("runGcCommand session compression", () => {
 		expect(await scheduleGcAutoCompress(root)).toBeUndefined();
 		expect(await Bun.file(path.join(root, GC_AUTO_COMPRESS_LOG)).text()).toContain("compress skipped: unsupported");
 		expect(await snapshot(file)).toEqual(before);
+	});
+});
+
+describe("runGcCommand unreadable entries", () => {
+	// Root reads any directory, and Windows ignores POSIX modes.
+	const canDenyReads = process.platform !== "win32" && process.getuid?.() !== 0;
+
+	test.skipIf(!canDenyReads)("an unreadable session directory is reported, and every phase still runs", async () => {
+		const batches = fakeCompressionBackend();
+		const blocked = path.join(getSessionsDir(root), "-mac-sync");
+		await fs.mkdir(blocked, { recursive: true });
+		const archivable = await writeSession("archive-me", "complete", { ageDays: 30 });
+		// Kept by the newest-global retention, so it is still in place to compress.
+		const compressible = await writeSession("compress-me", "complete", { project: "other" });
+		await fs.appendFile(compressible, `${JSON.stringify({ type: "custom", data: "line ".repeat(4000) })}\n`);
+		await agePath(compressible, 25);
+		await writeSession("newest", "complete", { ageDays: 20 });
+		const orphan = await writeBlob("unreadable-dir-orphan");
+		await fs.chmod(blocked, 0o000);
+		let result: GcResult;
+		try {
+			result = await runGcCommand({
+				flags: {
+					agentDir: root,
+					stale: true,
+					strip: true,
+					blobs: true,
+					archive: true,
+					compress: true,
+					wal: true,
+					apply: true,
+					coldArchiveAfterDays: 1,
+					compressAfterDays: 1,
+					retainNewestGlobal: 2,
+					retainNewestPerCwd: 0,
+				},
+			});
+		} finally {
+			await fs.chmod(blocked, 0o755);
+		}
+
+		const skipped = [expect.stringMatching(/-mac-sync: EACCES/)];
+		expect(result.strip?.errors).toEqual(skipped);
+		expect(result.blobs?.errors).toEqual(skipped);
+		expect(result.archive?.errors).toEqual(skipped);
+		expect(result.compress?.errors).toEqual(skipped);
+		// Sessions in readable directories are still archived and compressed.
+		expect(result.archive?.archived).toBe(1);
+		expect(await exists(archivable)).toBe(false);
+		expect(batches.flat()).toContain(compressible);
+		// A directory gc could not read may reference any blob, so none is deleted.
+		expect(result.blobs).toMatchObject({ wouldDelete: 0, deleted: 0 });
+		expect(await exists(orphan.file)).toBe(true);
+		expect(result.wal).toBeDefined();
 	});
 });
 
