@@ -4,7 +4,7 @@
  * messages (Enter) and those waiting for the turn to yield (Ctrl+Q).
  *
  * - Natively (role `omp.queue`): a stack of pills, one per message: a `send`
- *   icon for a steering message or an `inbox` icon for one waiting for the
+ *   icon for a steering message or a `clock` icon for one waiting for the
  *   yield (role `omp.queue.icon.<kind>`), the text on one line, the total
  *   (`2 queued`) in the first pill when several wait, and an Edit control
  *   (`omp.queue.edit`) whose click sends `queue.edit` — answered like the
@@ -67,7 +67,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 					<row key={`${label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={label}>
 						<icon
 							key="icon"
-							name={group.kind === "steering" ? "send" : "inbox"}
+							name={group.kind === "steering" ? "send" : "clock"}
 							role={`omp.queue.icon.${group.kind}`}
 						/>
 						<text key="text" text={queuedLine(message)} wrap="none" truncate="end" grow={1} />

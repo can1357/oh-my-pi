@@ -544,7 +544,7 @@
 						"k": "icon",
 						"key": "icon",
 						"p": {
-							"name": "inbox",
+							"name": "clock",
 							"role": "omp.queue.icon.follow-up"
 						}
 					},
