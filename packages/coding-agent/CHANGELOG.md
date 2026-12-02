@@ -17,7 +17,7 @@
 
 ### Fixed
 
-- In RPC mode, a client that stops reading stdout can no longer fill the disk or keep the process from exiting: the output spool is capped at 128 MiB and shutdown waits at most 30 seconds for pending output, then exits with code `1` ([#21437](https://github.com/can1357/oh-my-pi/pull/21437) by [@Xytronix](https://github.com/Xytronix))
+- In RPC mode, a client that stops reading stdout can no longer fill the disk or keep the process from exiting: the output spool holds at most 128 MiB of undelivered output, and shutdown gives up on pending output after 30 seconds without progress, exiting with code `1` ([#21437](https://github.com/can1357/oh-my-pi/pull/21437) by [@Xytronix](https://github.com/Xytronix))
 - "Approve and compact context" on a plan session too small to compact now executes on the selected (or pre-plan) model instead of staying on the plan model; `/compact` and the model picker's compact-first switch report "Nothing to compact" as a warning instead of "Compaction failed" ([#21409](https://github.com/can1357/oh-my-pi/issues/21409))
 - `omp models` / `omp models find` no longer run `!command` API keys or headers from models.yml while listing; only `omp models refresh` runs them ([#21217](https://github.com/can1357/oh-my-pi/pull/21217) by [@dev-dami](https://github.com/dev-dami))
 - A mounted tool command's output over the artifact spill threshold now reaches a pipe or redirect whole (`tool > out.json`, `tool | jq`), instead of the shortened display view with an elision marker and artifact notice ([#21396](https://github.com/can1357/oh-my-pi/issues/21396))
