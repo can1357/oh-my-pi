@@ -45,6 +45,9 @@ class "openai" {
 	tier "terra" glob="*-terra"
 	tier "terra" glob="*-terra-*"
 	tier "terra" glob="*-terra.*"
+	tier "cyber" glob="*-cyber"
+	tier "cyber" glob="*-cyber-*"
+	tier "cyber" glob="*-cyber.*"
 
 	revision prefix="chatgpt-"
 	revision prefix="gpt-" anywhere=#true
