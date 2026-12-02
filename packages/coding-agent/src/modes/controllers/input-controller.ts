@@ -3882,7 +3882,7 @@ export class InputController {
 		this.ctx.showStatus(`Tool output expansion: ${this.ctx.toolOutputExpanded ? "enabled" : "disabled"}`);
 	}
 
-	/** `app.tools.toggleVisibility`: tool activity detailed → concise → hidden → detailed. */
+	/** `app.tools.toggleVisibility`: tool activity detailed → concise → grouped → hidden → detailed. */
 	cycleToolActivity(): void {
 		const next =
 			TOOL_ACTIVITY_MODES[(TOOL_ACTIVITY_MODES.indexOf(this.ctx.toolActivity) + 1) % TOOL_ACTIVITY_MODES.length]!;

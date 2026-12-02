@@ -30,7 +30,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { TspText } from "@oh-my-pi/pi-wire";
+import type { TspCardStatus, TspText } from "@oh-my-pi/pi-wire";
 import type {
 	TranscriptBlock as PresentedTranscriptBlock,
 	TranscriptEvent,
@@ -42,6 +42,18 @@ import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-
 import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
+import {
+	joinsToolRun,
+	type RunItem,
+	type RunMember,
+	runSummary,
+	sameRunItem,
+	sameRuns,
+	type ToolRun,
+	toolRuns,
+	type UsageMark,
+} from "./tool-runs";
+import { UsageRow, type UsageRowProps } from "../../ui/overlays/panels/usage-row";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
 import { capturePage } from "../../tools/browser/page-shot";
@@ -64,6 +76,7 @@ import type { BlockOptions, Shell, TranscriptBlock, ViewList } from "../../ui/sh
 import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
 import type { FleetView } from "../../ui/fleet/types";
+import { actionKey } from "../../ui/keys/hints";
 import { cardExpansion } from "../../ui/transcript/expansion";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
@@ -77,7 +90,7 @@ import {
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
-import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
+import { ReadGroup, ReadGroupBlock, readBlock, type ReadResult, type ReadStatus } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
 import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
@@ -126,7 +139,7 @@ export interface PresenterHost {
 	 * Where blocks mount (`transcript`), the host whose scrollback a changed presentation replays
 	 * (none: no scrollback), and where a block opens a page of its own (a bash card's inspector).
 	 */
-	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
+	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size" | "native">;
 	readonly viewSession: AgentViewSession;
 	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
 	readonly obfuscator?: () => SecretObfuscator | undefined;
@@ -207,8 +220,102 @@ export class TranscriptPresenter {
 		return resolver;
 	};
 
+	/** What each block is to the tool runs around it; a block without one ends a run. */
+	readonly #runItems = new WeakMap<TranscriptBlock, Accessor<RunItem>>();
+	/** Bumped when a block's item is recorded: the block is listed before its mount returns. */
+	readonly #runItemsRevision = signal(0);
+	/** Runs the user opened in Tern, by a member, until the transcript-wide expand state next changes. */
+	readonly #openedRuns = signal<ReadonlySet<RunMember>>(new Set());
+	/** A member's last drawn form: what it keeps while a staged rebuild holds its block out of the list. */
+	readonly #lastGrouped = new WeakMap<RunMember, ToolPresentation>();
+	readonly #runs: Accessor<ReadonlyMap<RunMember | UsageMark, ToolRun>>;
+
 	constructor(host: PresenterHost) {
 		this.#host = host;
+		this.#runs = computed(
+			(): ReadonlyMap<RunMember | UsageMark, ToolRun> => {
+				if (host.display.toolActivity() !== "grouped") return new Map();
+				this.#runItemsRevision();
+				return toolRuns(host.shell.transcript.blocks().map(block => this.#runItems.get(block)?.() ?? "break"));
+			},
+			{ equals: sameRuns },
+		);
+	}
+
+	/** How a call no extension presenter answered for draws in the current mode. */
+	#stockPresentation(member: RunMember): ToolPresentation {
+		const mode = this.#host.display.toolActivity();
+		if (mode !== "grouped") return mode === "concise" ? "concise" : "full";
+		const run = this.#runs().get(member);
+		// A staged rebuild lists only its own blocks: the shown ones keep their rows until it commits.
+		if (!run) return (this.#host.shell.transcript.staged ? this.#lastGrouped.get(member) : undefined) ?? "concise";
+		const shown = this.#groupedPresentation(member, run);
+		this.#lastGrouped.set(member, shown);
+		return shown;
+	}
+
+	#groupedPresentation(member: RunMember, run: ToolRun): ToolPresentation {
+		if (!this.#folded(run)) return "concise";
+		if (run[0] !== member) return "hidden";
+		const onOpen = (): void => this.#openedRuns.set(new Set([...this.#openedRuns.peek(), member]));
+		return {
+			compact: { ...runSummary(run, this.#host.shell.native() ? "" : actionKey("app.tools.expand")), onOpen },
+		};
+	}
+
+	#folded(run: ToolRun): boolean {
+		const opened = this.#openedRuns();
+		return run.length > 1 && !run.some(member => opened.has(member));
+	}
+
+	#closeRuns(): void {
+		if (this.#openedRuns.peek().size > 0) this.#openedRuns.set(new Set());
+	}
+
+	/** A request's usage row: it folds with the run of the calls above it. */
+	presentUsage(props: UsageRowProps): TranscriptBlock {
+		const { display, shell } = this.#host;
+		const mark: UsageMark = { usage: true };
+		let last = false;
+		const hidden = computed(() => {
+			if (display.toolActivity() !== "grouped" || display.toolOutputExpanded()) return false;
+			const run = this.#runs().get(mark);
+			// As for a call: a staged rebuild lists only its own blocks.
+			last = run ? this.#folded(run) : shell.transcript.staged && last;
+			return last;
+		});
+		const block = this.#mount(() => {
+			this.#watchGrouped(() => block, hidden);
+			return (
+				<col hidden={() => hidden() || undefined}>
+					<UsageRow {...props} />
+				</col>
+			);
+		}, {});
+		this.#joinRuns(block, () => mark);
+		this.#settle(block);
+		return block;
+	}
+
+	/** Replay history when a grouped row of `block` changes after it reached scrollback. */
+	#watchGrouped(block: () => TranscriptBlock | undefined, shown: Accessor<unknown>): void {
+		const { display } = this.#host;
+		let last: string | undefined;
+		effect(() => {
+			const folded = display.toolActivity() === "grouped" && !display.toolOutputExpanded();
+			const key = folded ? JSON.stringify(shown()) : undefined;
+			if (key !== undefined && last !== undefined && key !== last) {
+				const own = untrack(block);
+				if (own && untrack(() => this.#host.shell.transcript.retired(own))) this.#oweReplay();
+			}
+			last = key;
+		});
+	}
+
+	/** Record what `block` is to the tool runs around it. */
+	#joinRuns(block: TranscriptBlock, item: Accessor<RunItem>): void {
+		this.#runItems.set(block, item);
+		this.#runItemsRevision.set(this.#runItemsRevision.peek() + 1);
 	}
 
 	readonly #obfuscator = (): SecretObfuscator | undefined => {
@@ -345,6 +452,7 @@ export class TranscriptPresenter {
 			request: signal<RequestTrace | undefined>(undefined),
 		};
 		const thinkingRate = signal(0);
+		const drawn = signal(false);
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
@@ -361,7 +469,11 @@ export class TranscriptPresenter {
 			figureCell: display.figureCell,
 			figureRows: display.figureRows,
 			embedHost: { cwd: () => sessionManager.getCwd(), capturePage },
-			showToolResultImages: () => display.toolActivity() !== "hidden",
+			// A folded run's images stay in its calls' cards, as their output does.
+			showToolResultImages: () =>
+				display.toolActivity() !== "hidden" &&
+				(display.toolActivity() !== "grouped" || display.toolOutputExpanded()),
+			onDrawn: value => drawn.set(value),
 			tableCharts: display.tableCharts,
 			toolResultMedia: signals.toolResultMedia,
 			linkTargets: signals.linkTargets,
@@ -427,6 +539,7 @@ export class TranscriptPresenter {
 			return <AssistantMessageBlock model={model} />;
 		};
 		const block = this.#mount(factory, { before: options?.before });
+		this.#joinRuns(block, () => (drawn() ? "break" : "gap"));
 		const view: AssistantView = {
 			block,
 			model,
@@ -532,7 +645,12 @@ export class TranscriptPresenter {
 		return pending;
 	}
 
-	#presentCard(spec: ToolCallSpec, builtIn: boolean, before: TranscriptBlock | undefined): PendingTool {
+	#presentCard(
+		spec: ToolCallSpec,
+		builtIn: boolean,
+		before: TranscriptBlock | undefined,
+		derived = false,
+	): PendingTool {
 		const { display } = this.#host;
 		const renderer = builtIn ? undefined : legacyRenderer(spec.tool);
 		// A same-named tool that is not the built-in (an extension's) without hooks draws the
@@ -560,6 +678,31 @@ export class TranscriptPresenter {
 		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
 		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		const presentedId = signal(spec.id);
+		const member: RunMember = {
+			tool: call.name,
+			label: call.label,
+			args: call.facts.args,
+			status: call.status,
+			...(derived ? { derived } : {}),
+		};
+		const answer = computed(() => {
+			const result = call.facts.result();
+			return this.presentationOf({
+				type: "toolCall",
+				id: presentedId(),
+				toolName: call.name,
+				args: call.facts.args(),
+				...(result ? { result } : {}),
+				isError: result?.isError === true,
+				// What omp's own card draws: a viewport-only Bash card shows its job frames as static
+				// results, so a presenter sees no partial-to-final flip when its rows reach scrollback.
+				isPartial: result === undefined || call.facts.partial(),
+			});
+		});
+		const runItem = computed(() => callRunItem(answer(), member));
+		const shown = computed(() => toolPresentation(answer(), () => this.#stockPresentation(member)), {
+			equals: samePresentation,
+		});
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
@@ -576,7 +719,10 @@ export class TranscriptPresenter {
 			}
 			effect(() => {
 				const value = display.toolOutputExpanded();
-				untrack(() => call.setExpanded(value));
+				untrack(() => {
+					call.setExpanded(value);
+					if (value) this.#closeRuns();
+				});
 			});
 			effect(() => {
 				const value = display.toolActivity() !== "hidden";
@@ -586,25 +732,12 @@ export class TranscriptPresenter {
 				const value = display.showImages();
 				untrack(() => call.setShowImages(value));
 			});
-			const answer = computed(() => {
-				const result = call.facts.result();
-				return this.presentationOf({
-					type: "toolCall",
-					id: presentedId(),
-					toolName: call.name,
-					args: call.facts.args(),
-					...(result ? { result } : {}),
-					isError: result?.isError === true,
-					// What omp's own card draws: a viewport-only Bash card shows its job frames as static
-					// results, so a presenter sees no partial-to-final flip when its rows reach scrollback.
-					isPartial: result === undefined || call.facts.partial(),
-				});
-			});
 			effect(() => {
-				const presentation = toolPresentation(answer(), display.toolActivity());
+				const presentation = shown();
 				untrack(() => call.setPresentation(presentation));
 			});
 			this.#watchPresentation(() => block, answer);
+			this.#watchGrouped(() => block, shown);
 			// The Spotlight notice of a shaped result rides after its card (native only: the terminal draws nothing).
 			const notice = (): JSXNode => {
 				const result = call.facts.result();
@@ -613,6 +746,7 @@ export class TranscriptPresenter {
 			return [<ToolBlock call={call} />, notice];
 		};
 		const block = this.#mount(factory, { before, compact: () => call.facts.presentation() !== "full" });
+		this.#joinRuns(block, runItem);
 		const settleIfFinal = (result: ToolCallResult, partial: boolean): void => {
 			if (partial) return;
 			if (spec.name === "wait" && result.isError !== true && isWaitingPollDetails(result.details)) return;
@@ -678,7 +812,7 @@ export class TranscriptPresenter {
 				...(at !== undefined ? { timestamp: at } : {}),
 			};
 			// The built-in presenter: the change carries the built-in's details.
-			const pending = this.#presentCard(spec, true, undefined);
+			const pending = this.#presentCard(spec, true, undefined, true);
 			this.register(pending.block, { kind: "tool", tool: pending });
 			pending.setExecutionStarted(change.id, at);
 			pending.updateResult(change.result, false, change.id, at);
@@ -742,6 +876,30 @@ export class TranscriptPresenter {
 		const finals = signal<ReadonlyMap<string, ToolCallResult>>(new Map());
 		// The last answer per read: one changing while the group has rows in scrollback replays history.
 		const answers = new Map<string, string>();
+		const members = new Map<string, RunMember>();
+		const memberOf = (id: string): RunMember => {
+			const entry = () => group.entries().find(candidate => candidate.id === id);
+			const member = members.get(id) ?? {
+				tool: "read",
+				label: "Read",
+				args: () => entry()?.args,
+				status: () => readCardStatus(entry()?.status, group.sealed()),
+			};
+			members.set(id, member);
+			return member;
+		};
+		const runItem = computed(
+			(): RunItem => {
+				// A read opened by itself draws in full, so it cannot head or sit inside a folded run.
+				const opened = !display.toolOutputExpanded() && group.entries().some(entry => entry.expanded);
+				if (opened) return "break";
+				const items = group
+					.entries()
+					.map(entry => callRunItem(this.presentationOf(readBlock(entry)), memberOf(entry.id)));
+				return items.includes("break") ? "break" : items.flatMap(item => (Array.isArray(item) ? item : []));
+			},
+			{ equals: sameRunItem },
+		);
 		group.setPresenter(read => {
 			const answer = this.presentationOf(read);
 			const key = JSON.stringify(answer ?? null);
@@ -749,12 +907,15 @@ export class TranscriptPresenter {
 			answers.set(read.id, key);
 			if (last !== undefined && last !== key && untrack(() => this.#host.shell.transcript.retired(block)))
 				this.#oweReplay();
-			return toolPresentation(answer, display.toolActivity());
+			return toolPresentation(answer, () => this.#stockPresentation(memberOf(read.id)));
 		});
 		const factory = () => {
 			effect(() => {
 				const value = display.toolOutputExpanded();
-				untrack(() => group.setExpanded(value));
+				untrack(() => {
+					group.setExpanded(value);
+					if (value) this.#closeRuns();
+				});
 			});
 			effect(() => {
 				const value = display.toolActivity() !== "hidden";
@@ -765,11 +926,16 @@ export class TranscriptPresenter {
 				this.#presenters();
 				untrack(() => group.refreshPresentation());
 			});
+			this.#watchGrouped(
+				() => block,
+				() => group.entries().map(entry => group.presentation(entry)),
+			);
 			const notices = (): JSXNode[] =>
 				[...finals().entries()].map(([id, result]) => this.#spotlightNotice(id, result));
 			return [ReadGroupBlock({ group }), notices];
 		};
 		const block = this.#mount(factory, { before: options?.before, compact: group.compact });
+		this.#joinRuns(block, runItem);
 		const pending: PendingTool = {
 			block,
 			group,
@@ -956,12 +1122,29 @@ function eventFace(
 	);
 }
 
+/** Rows compare by what they draw; a run row's `onOpen` does the same for any of its makes. */
+function samePresentation(a: ToolPresentation, b: ToolPresentation): boolean {
+	return a === b || (typeof a === "object" && JSON.stringify(a) === JSON.stringify(b));
+}
+
+/** What a call is to the tool runs around it, given the extension presenters' `answer`. */
+function callRunItem(answer: TranscriptPresentation, member: RunMember): RunItem {
+	if (answer === "hidden") return "gap";
+	return answer === undefined && joinsToolRun(member.tool) ? [member] : "break";
+}
+
+function readCardStatus(status: ReadStatus | undefined, sealed: boolean): TspCardStatus {
+	if (status === "error") return "error";
+	if (status !== "pending") return "done";
+	return sealed ? "cancelled" : "running";
+}
+
 /**
  * A presenters' answer as a tool card's presentation (a string label or row loses its control
- * sequences); without an answer the call draws as `display.toolActivity` says.
+ * sequences); without an answer the call draws as `display.toolActivity` says (`stock`).
  */
-function toolPresentation(answer: TranscriptPresentation, mode: ToolActivityMode): ToolPresentation {
-	if (answer === undefined) return mode === "concise" ? "concise" : "full";
+function toolPresentation(answer: TranscriptPresentation, stock: () => ToolPresentation): ToolPresentation {
+	if (answer === undefined) return stock();
 	if (answer === "full") return "full";
 	if (answer === "hidden" || answer === "compact") return answer;
 	const { label, rows } = answer.compact;

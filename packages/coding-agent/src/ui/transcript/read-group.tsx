@@ -99,6 +99,19 @@ export type ReadPresenter = (block: {
 	readonly isPartial: boolean;
 }) => ToolPresentation | undefined;
 
+/** The transcript block presenters are asked about for a read. */
+export function readBlock(entry: ReadEntry): Parameters<ReadPresenter>[0] {
+	return {
+		type: "toolCall",
+		id: entry.id,
+		toolName: "read",
+		args: entry.args,
+		result: entry.result,
+		isError: entry.status === "error",
+		isPartial: entry.status === "pending",
+	};
+}
+
 /** A read result as the group receives it. */
 export interface ReadResult {
 	readonly content: readonly {
@@ -634,7 +647,10 @@ export class ReadGroup {
 		}
 		const id = key.slice(1);
 		if (key.startsWith("c")) {
-			if (!collapsed) this.#update(id, entry => ({ ...entry, expanded: true }));
+			const entry = collapsed ? undefined : this.#entries().find(candidate => candidate.id === id);
+			const shown = entry && this.presentation(entry);
+			if (typeof shown === "object" && shown.compact.onOpen) shown.compact.onOpen();
+			else if (entry) this.#update(id, current => ({ ...current, expanded: true }));
 			return;
 		}
 		if (key.startsWith("p") || key.startsWith("m")) this.#update(id, entry => ({ ...entry, expanded: !collapsed }));
@@ -645,17 +661,7 @@ export class ReadGroup {
 		this.#presentationEpoch();
 		if (entry.expanded) return "full";
 		const presenter = this.#presenter();
-		return (
-			presenter?.({
-				type: "toolCall",
-				id: entry.id,
-				toolName: "read",
-				args: entry.args,
-				result: entry.result,
-				isError: entry.status === "error",
-				isPartial: entry.status === "pending",
-			}) ?? "full"
-		);
+		return presenter?.(readBlock(entry)) ?? "full";
 	}
 
 	/** Summary rows of `entries` (merged per file and request). */
@@ -726,6 +732,8 @@ export type ReadGroupTerm = {
 	/** A presenter's compact row of one read. */
 	readonly presented?: {
 		readonly status: ReadStatus;
+		/** Status the row draws in place of the read's (a run's summary). */
+		readonly compactStatus?: TspCardStatus;
 		/** The read's concise row (`display.toolActivity: concise`). */
 		readonly activityLine?: HubRecentLine;
 		/** The presenter's label, else the read's path after `Read`. */
@@ -900,7 +908,7 @@ interface GroupNodeProps {
 function GroupNode(props: GroupNodeProps): JSXNode {
 	const { group, entries } = props;
 	const rows = group.rows(entries);
-	const status = group.status(entries);
+	const status = props.compact?.status ?? group.status(entries);
 	const previews = entries.filter(entry => entry.status !== "error" && group.previews(entry));
 	const body: JSXNode[] = [];
 	let collapsible = previews.length > 0;
@@ -992,7 +1000,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			<tool
 				key={props.nodeKey}
 				name="read"
-				title="Read"
+				title={compact.status ? "" : "Read"}
 				status={status}
 				frame="inline"
 				collapsible
@@ -1003,8 +1011,8 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 				targetKind={compact.label !== undefined ? "text" : head.targetKind}
 				href={compact.label !== undefined ? undefined : head.href}
 				hovercard={compact.label !== undefined ? undefined : head.peek}
-				meta={head.meta}
-				badges={head.badges}
+				meta={compact.status ? undefined : head.meta}
+				badges={compact.status ? undefined : head.badges}
 				preview={compactRows.length > 0 ? { lines: compactRows.length } : "none"}
 				tone={status === "error" ? "error" : undefined}
 				hidden={props.hidden}
@@ -1056,6 +1064,7 @@ function groupTerm(
 			look: "read-group",
 			presented: {
 				status: entry.status,
+				...(compact.status ? { compactStatus: compact.status } : {}),
 				...(activityLine ? { activityLine } : {}),
 				...(compact.label !== undefined ? { label: compact.label } : {}),
 				path: shortenPath(entry.path),
