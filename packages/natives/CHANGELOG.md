@@ -13,7 +13,7 @@
 
 ### Changed
 
-- The Parallel reader backend posts to the GA `/v1/extract` endpoint without the `parallel-beta` header, instead of `/v1beta/extract`
+- The Parallel reader backend posts to the GA `/v1/extract` endpoint without the `parallel-beta` header, instead of `/v1beta/extract` ([#21443](https://github.com/can1357/oh-my-pi/pull/21443) by [@Xytronix](https://github.com/Xytronix))
 - Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
 
 ### Fixed

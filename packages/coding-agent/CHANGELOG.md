@@ -75,7 +75,7 @@
 
 ### Changed
 
-- Parallel web search with an API key and the Parallel URL reader call the GA `/v1/search` and `/v1/extract` endpoints instead of the beta ones; search stays in `fast` mode, and the 10,000-character per-result excerpt cap becomes a 100,000-character total over the default 10 results
+- Parallel web search with an API key and the Parallel URL reader call the GA `/v1/search` and `/v1/extract` endpoints instead of the beta ones; search stays in `fast` mode, and the 10,000-character per-result excerpt cap becomes a 100,000-character total over the default 10 results ([#21443](https://github.com/can1357/oh-my-pi/pull/21443) by [@Xytronix](https://github.com/Xytronix))
 - The eval `commit` helper's `amend=True` can amend any HEAD commit the draft was made on, including your own, instead of only commits it made in the same session; it refuses when HEAD moved after the draft
 - The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own
 - Background `bash` and `eval` jobs use two-token command/title slugs (e.g. `cargo-build`, `bun-test`, `eval-py`) with `-2`/`-3` suffixes on repeat instead of `bg_N`, and foreground commands that finish before auto-backgrounding no longer leave numbering gaps
