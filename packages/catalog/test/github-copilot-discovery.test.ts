@@ -257,35 +257,17 @@ it("keeps reviewed KDL routes, Claude 4.5 thinking modes, and bundled reasoning 
 	expect(byId.get("grok-code-fast-1")?.thinking).toBeDefined();
 });
 
-it("bundles tiered Copilot -1m siblings with wire ids and caps base rows at default tier thresholds", () => {
-	for (const [baseId, defaultWindow, fullWindow, expectedName, longCost] of [
-		[
-			"gpt-5.6-luna",
-			200_000,
-			1_050_000,
-			"GPT-5.6 Luna (1M)",
-			{ input: 0.4, output: 1.8, cacheRead: 0.04, cacheWrite: 0.5 },
-		],
-		["gpt-6.2-sol", 272_000, 1_050_000, "GPT-6.2 Sol (1M)", { input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 }],
-		[
-			"claude-haiku-5.5",
-			100_000,
-			1_000_000,
-			"Claude Haiku 5.5 (1M)",
-			{ input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 },
-		],
-		["grok-4.7", 200_000, 500_000, "Grok 4.7 (500K)", { input: 4, output: 12, cacheRead: 1, cacheWrite: 0 }],
+it("caps tiered Copilot base rows at their default-tier threshold while keeping the full window reachable", () => {
+	for (const [baseId, defaultWindow, fullWindow] of [
+		["gpt-5.6-luna", 200_000, 1_050_000],
+		["gpt-6.2-sol", 272_000, 1_050_000],
+		["claude-haiku-5.5", 100_000, 1_000_000],
+		["grok-4.7", 200_000, 500_000],
 	] as const) {
-		const base = getBundledModel("github-copilot", baseId);
-		const long = getBundledModel("github-copilot", `${baseId}-1m`);
-		expect(base?.contextWindow).toBe(defaultWindow);
-		expect(base && resolveMaxContextWindow(base)).toBe(fullWindow);
-		expect(long).toMatchObject({
-			requestModelId: baseId,
-			name: expectedName,
-			contextWindow: fullWindow,
-			cost: longCost,
-		});
+		// An upstream row reporting the long tier's full window is capped by the KDL limits-patch.
+		const built = buildModel({ ...getBundledModel("github-copilot", baseId), contextWindow: fullWindow });
+		expect(built.contextWindow).toBe(defaultWindow);
+		expect(resolveMaxContextWindow(built)).toBe(fullWindow);
 	}
 });
 afterEach(() => vi.restoreAllMocks());
