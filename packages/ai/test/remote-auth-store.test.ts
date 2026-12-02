@@ -15,6 +15,7 @@ import {
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { snapshotResponseSchema } from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
+import { serializeCredential } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type {
 	UsageAmount,
@@ -1134,6 +1135,22 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		const third = await store.fetchUsageReports();
 		expect(third).not.toBe(first!);
 		expect(third).toEqual([nonPooled]);
+	});
+
+	test("tryDisableAuthCredentialIfMatches leaves a rotated row and disables a matching one", () => {
+		const stale = oauth({ access: "stale-access", email: "a@example.com" });
+		const rotated = { ...stale, access: "rotated-access" };
+		const { client, store } = offlineStore({ initialSnapshot: snapshot([entry(1, rotated)]) });
+		const disable = vi.spyOn(client, "disableCredential").mockResolvedValue({ ok: true });
+		const expectedData = (credential: RemoteOAuthCredential) => serializeCredential("anthropic", credential)!.data;
+
+		expect(store.tryDisableAuthCredentialIfMatches(1, expectedData(stale), "refresh failed")).toBe(false);
+		expect(disable).not.toHaveBeenCalled();
+		expect(store.listAuthCredentials("anthropic").map(row => row.id)).toEqual([1]);
+
+		expect(store.tryDisableAuthCredentialIfMatches(1, expectedData(rotated), "refresh failed")).toBe(true);
+		expect(disable).toHaveBeenCalledWith(1, "refresh failed");
+		expect(store.listAuthCredentials("anthropic")).toEqual([]);
 	});
 
 	test("rejects a refreshed credential whose identity leaves the account pool", async () => {
