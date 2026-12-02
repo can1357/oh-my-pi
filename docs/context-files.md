@@ -181,7 +181,7 @@ When a successful `read`, `write`, `edit`, or `ast_edit` call touches a path bel
 ```xml
 <system-notice id="nested-context">
 Context files for directories below the working directory, loaded because a tool touched a path in them. ...
-<file path="/abs/path/to/repo/packages/api/AGENTS.md">
+<file path="/abs/path/to/repo/packages/api/AGENTS.md" scope="/abs/path/to/repo/packages/api">
 ...package content...
 </file>
 </system-notice>

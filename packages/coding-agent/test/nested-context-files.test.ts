@@ -55,6 +55,10 @@ describe("Nested context files", () => {
 			"rewritten/x.ts": "foo();\n",
 			"moved/AGENTS.md": "MOVE-RULES",
 			"moved/x.txt": "x\n",
+			"fenced/AGENTS.md": "FENCE-RULES\n\n```sh\nmake",
+			"fenced/x.txt": "x\n",
+			"configured/.omp/AGENTS.md": "CONFIG-RULES",
+			"configured/x.txt": "x\n",
 		};
 		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(root, file), content);
 		authStorage = await AuthStorage.create(path.join(temp.path(), "auth.db"));
@@ -138,6 +142,20 @@ describe("Nested context files", () => {
 				details: { paths: [path.join(root, "pkg/AGENTS.md"), path.join(root, "pkg/src/CLAUDE.md")] },
 			}),
 		]);
+	});
+
+	it("closes a code fence a file leaves open, and still sends the file once", async () => {
+		const session = await open();
+		const contexts = await drive(session, [[read("fenced/x.txt")], [read("fenced/x.txt")]]);
+		expect(contexts[1]).toContain("make\n```\n</file>");
+		expect(delivered(session)).toHaveLength(1);
+	});
+
+	it("names the directory a config-directory file governs", async () => {
+		const session = await open();
+		const contexts = await drive(session, [[read("configured/x.txt")]]);
+		const file = path.join(root, "configured/.omp/AGENTS.md");
+		expect(contexts[1]).toContain(`<file path="${file}" scope="${path.join(root, "configured")}">`);
 	});
 
 	it("delivers one message for a batch of parallel calls", async () => {

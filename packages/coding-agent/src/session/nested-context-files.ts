@@ -146,9 +146,10 @@ export class NestedContextFiles {
 		const found = await loadProjectContextFiles({ cwd: scope, disabledExtensions });
 		return (this.#options.excludeAgentsMd ? withoutAgentsMd(found) : found).flatMap(file =>
 			// Project files only (user files carry no depth), and only the scope's own: its ancestors are scopes too.
-			// Trimmed as the notice renders it, so `take()` finds a delivered file in its message.
+			// Formatted with any open fence closed, as startup renders context files, and trimmed as the
+			// notice renders it, so `take()` finds a delivered file in its message.
 			file.depth !== undefined && relativePathWithinNormalizedRoot(scope, file.path) !== null
-				? [{ path: file.path, content: file.content.trim(), scope }]
+				? [{ path: file.path, content: prompt.format(prompt.closeCodeFence(file.content)).trim(), scope }]
 				: [],
 		);
 	}
