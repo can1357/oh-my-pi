@@ -216,6 +216,7 @@ const EVENT_SHAPES = {
 	],
 	select: [{ ...UI, item: isString }],
 	activate: [{ ...UI, item: isString }],
+	range: [{ ...UI, from: isNumber, to: isNumber }],
 	action: [
 		{ ...UI, act: isString, value: optional(isString), mods: optional(isStrings), checked: optional(isBoolean) },
 	],
