@@ -188,6 +188,21 @@ describe("persisted thinking controls", () => {
 		expect(withThinkingCapability(model, dbPath)).toBe(model);
 	});
 
+	it("does not let a partial result overwrite fresh complete evidence, but lets complete evidence replace partial", () => {
+		const model = buildModel(spec());
+		const complete = capability();
+		writeThinkingCapability(model, complete, dbPath);
+		const partial = capability({ efforts: [Effort.Low], partial: true });
+		expect(writeThinkingCapability(model, partial, dbPath)).toEqual(complete);
+		expect(readThinkingCapability(model, dbPath)).toEqual(complete);
+
+		const stale = capability({ checkedAt: Date.now() - 31 * 86_400_000 });
+		writeThinkingCapability(model, stale, dbPath);
+		expect(writeThinkingCapability(model, partial, dbPath)).toEqual(partial);
+		expect(writeThinkingCapability(model, complete, dbPath)).toEqual(complete);
+		expect(readThinkingCapability(model, dbPath)).toEqual(complete);
+	});
+
 	it("learns binary toggles without inventing effort parameters and maps native modes", () => {
 		const model = buildModel(spec());
 		const binaryFormats: readonly ("zai" | "qwen")[] = ["zai", "qwen"];
