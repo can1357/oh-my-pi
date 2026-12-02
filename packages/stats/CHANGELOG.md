@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Kept GPT 5.6 Luna and Sol, and GPT 6 Astra, as separate rows in the stats judge panel, and labelled Gemini 4 Argon as `argon 4` ([#16849](https://github.com/can1357/oh-my-pi/issues/16849)).
+- Kept GPT 5.6 Luna and Sol, and GPT 6 Astra, as separate rows in the stats judge panel, and labelled Gemini 4 Argon as `argon 4` ([#16849](https://github.com/can1357/oh-my-pi/issues/16849), [#21391](https://github.com/can1357/oh-my-pi/pull/21391) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.4.1] - 2026-12-01
 
