@@ -10,6 +10,7 @@
  * `Response` tree.
  */
 import { formatCompactAge, sanitizeText } from "@oh-my-pi/pi-utils";
+import { SEARCH_PROVIDER_LABELS } from "../../web/search/provider-types";
 import { PREVIEW_LIMITS, sanitizeDisplayLines } from "../../utils/render-utils";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
@@ -103,6 +104,8 @@ const PROVIDER_NAMES: Readonly<Record<string, string>> = {
 	tavily: "Tavily",
 };
 
+const SEARCH_LABELS: Readonly<Record<string, string>> = SEARCH_PROVIDER_LABELS;
+
 const AUTH_MODES: Readonly<Record<string, string>> = { api_key: "API", oauth: "OAuth" };
 
 const EXCERPT_LINES = PREVIEW_LIMITS.COLLAPSED_LINES;
@@ -122,7 +125,7 @@ function excerptLines(snippet: string | undefined): string[] | undefined {
 /** A provider id as people read it. */
 export function providerName(provider: string | undefined): string {
 	if (!provider) return "Web";
-	return PROVIDER_NAMES[provider] ?? `${provider[0]!.toUpperCase()}${provider.slice(1)}`;
+	return PROVIDER_NAMES[provider] ?? SEARCH_LABELS[provider] ?? `${provider[0]!.toUpperCase()}${provider.slice(1)}`;
 }
 
 /** A source's age: `5m`, `3h`, `2d`, `1w`, `4mo`, `2y`; none when fresh. */

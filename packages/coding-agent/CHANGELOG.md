@@ -14,6 +14,7 @@
 - `providers.openaiExternalWebAccess: false` limits OpenAI API web search to OpenAI's cached index with no live page fetches; healthcare models then search only their clinical index
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
+- Added the keyless Firecrawl Developer Index search engine (`web/firecrawl-dev`) for GitHub issues, pull requests and documentation; `site:github.com/<owner>/<repo>` scopes it to one repository ([#21342](https://github.com/can1357/oh-my-pi/pull/21342) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

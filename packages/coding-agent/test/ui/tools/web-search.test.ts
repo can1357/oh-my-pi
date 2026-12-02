@@ -4,9 +4,16 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../../../src/ui/styles/tools/web-search";
-import { type WebSearchResponse, webSearchPresenter } from "../../../src/ui/tools/web-search";
+import { type WebSearchResponse, providerName, webSearchPresenter } from "../../../src/ui/tools/web-search";
 import { bodyNodes, toolNode, toolScreenSuite } from "./presenter-corpus";
 
+test("providerName reads the canonical search labels for engines the legacy map does not name", () => {
+	expect(providerName("firecrawl-dev")).toBe("Firecrawl Developer Index");
+	expect(providerName("hackernews")).toBe("Hacker News");
+	expect(providerName("exa")).toBe("Exa");
+	expect(providerName("something-new")).toBe("Something-new");
+	expect(providerName(undefined)).toBe("Web");
+});
 toolScreenSuite("web_search", "web_search", webSearchPresenter);
 
 const URL = "https://example.com/docs";
