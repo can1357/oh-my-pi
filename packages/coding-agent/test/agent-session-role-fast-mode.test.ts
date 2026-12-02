@@ -217,31 +217,40 @@ describe("role model fast mode", () => {
 		}
 	}
 
-	it("starts a new session on the default role's preference and records it", async () => {
-		await startSession({}, started => {
+	it("starts a new main session on the default role's preference and records it", async () => {
+		await startSession({ seedRoleFast: true }, started => {
 			expect(started.serviceTierByFamily.anthropic).toBe("priority");
 			expect(started.sessionManager.getEntries().some(entry => entry.type === "service_tier_change")).toBe(true);
 		});
 	});
 
-	it("starts a role without a preference on standard once another role has one, as a switch back to it does", async () => {
+	it("starts a main session whose role has no preference on standard once another role has one, as a switch back to it does", async () => {
 		const settings = Settings.isolated({
 			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
 			modelRoleFast: { smol: true },
 			"tier.anthropic": "priority",
 		});
-		await startSession({ settings }, started => {
+		await startSession({ settings, seedRoleFast: true }, started => {
 			expect(started.serviceTierByFamily.anthropic).toBeUndefined();
 			expect(started.isFastModeEnabled()).toBe(false);
 		});
 	});
 
-	it.each([
-		["an explicit tier option", { openAIServiceTier: null }],
-		["a subagent", { taskDepth: 1 }],
-	] as const)("leaves the startup tier alone for %s", async (_name, extra) => {
-		await startSession(extra, started => {
+	it("lets an explicit tier option win over a main session's role preference", async () => {
+		await startSession({ seedRoleFast: true, openAIServiceTier: null }, started => {
 			expect(started.serviceTierByFamily.anthropic).toBeUndefined();
+		});
+	});
+
+	// Internal one-shot sessions (commit, security scan, compress) pick their model from another role:
+	// the default role's preference must not reach them, so they keep running on tier.*.
+	it.each([
+		["leaves priority billing off", { modelRoleFast: { default: true } }, undefined],
+		["keeps a configured tier.* value", { modelRoleFast: { smol: true }, "tier.anthropic": "priority" }, "priority"],
+	] as const)("a session without the seeding opt-in %s", async (_name, overrides, tier) => {
+		const settings = Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5" }, ...overrides });
+		await startSession({ settings }, started => {
+			expect(started.serviceTierByFamily.anthropic).toBe(tier);
 		});
 	});
 });

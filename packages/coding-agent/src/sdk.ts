@@ -736,6 +736,12 @@ export interface CreateAgentSessionOptions {
 	/** OpenAI service-tier override for this session. `null` omits `service_tier`. */
 	openAIServiceTier?: ServiceTier | null;
 	/**
+	 * Start a new session on its role's `modelRoleFast` preference, as a switch to that role would.
+	 * Set for the CLI's main session (interactive, print, RPC, ACP); internal sessions that pick their
+	 * model from another role (commit, security scan, compress) leave it off and run on `tier.*`.
+	 */
+	seedRoleFast?: boolean;
+	/**
 	 * Highest prompt-cache warming mode for this session's main loop; the
 	 * effective mode is the lower of this and `providers.cacheWarming`.
 	 * Defaults to `"idle"` (the setting alone decides). Task subagents pass
@@ -5131,7 +5137,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// would, recorded so a resume restores it; a resumed session keeps the tier its transcript (or
 		// the tier.* settings) gives it, and explicit tier options win.
 		const startupRoleFast =
-			model && !hasExistingSession && !isSubagentSession && !persistInitialServiceTier
+			model && options.seedRoleFast && !hasExistingSession && !persistInitialServiceTier
 				? settings.getRoleSwitchFast(options.modelRole ?? "default")
 				: undefined;
 		if (model && startupRoleFast !== undefined) {
