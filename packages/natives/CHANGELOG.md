@@ -18,6 +18,7 @@
 ### Fixed
 
 - Commits made by the commit helper take their identity and run their hooks from the file `GIT_CONFIG_GLOBAL` names, as `git commit` does ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926))
+- `$!` for a backgrounded `env VAR=… program &` is now the program's OS pid, so `o2ctl services add <name> "$!"` works; other `env` forms and `xargs`/`find -exec` jobs keep their virtual pid ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria))
 
 ## [19.4.1] - 2026-12-01
 
