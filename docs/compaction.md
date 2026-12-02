@@ -455,9 +455,10 @@ After navigation with summary:
 `prepareBranchEntries(...)` then:
 
 1. First pass: collect cumulative file ops from all summarized entries, including prior pi-generated `branch_summary` details.
-2. Second pass: walk newest → oldest, adding messages until token budget is reached.
-3. Prefer preserving recent context.
-4. May still include large summary entries near budget edge for continuity.
+2. Second pass: walk newest → oldest, adding messages until token budget is reached. Each message costs the tokens of its own summarizer transcript; one over the remaining budget is measured again beside the newer messages already kept, because a converter can send it shorter there.
+3. Then drop the oldest messages until the selection, converted and serialized together as the request sends it, fits the budget (turn labels, separators, and text a converter adds only for messages converted together count).
+4. Prefer preserving recent context.
+5. May still include large summary entries near budget edge for continuity.
 
 Compaction entries are included as messages (`compactionSummary`) during branch summarization input.
 

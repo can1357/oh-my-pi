@@ -13,6 +13,7 @@ import {
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isImageBlock } from "@oh-my-pi/pi-ai/types";
 import { replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
@@ -21,6 +22,7 @@ import { isRecord, materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
+import { wrapFileMention } from "./compaction/messages";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
 import type { AgentMessage } from "./types";
 
@@ -138,6 +140,15 @@ export interface TokenizerOptions {
 	 * reasoning or its signature. Default: true.
 	 */
 	nativeHistoryReplay?: boolean;
+	/**
+	 * Text the counted input carries in place of each image block, snapcompact
+	 * frames included: a request that sends no images (the coding-agent's
+	 * `images.blockImages` notice, or its notice for a model that cannot read
+	 * them). Each image then counts this text, not its pixels; a request that
+	 * collapses a run of adjacent images into one notice is overcounted by the
+	 * rest. Unset, each image is charged at its pixel size.
+	 */
+	imagePlaceholder?: string;
 }
 
 /**
@@ -179,11 +190,6 @@ function byteLength(text: string): number {
 
 function sumFragments(text: string | string[], perFragment: (t: string) => number): number {
 	return Array.isArray(text) ? text.reduce((sum, t) => sum + perFragment(t), 0) : perFragment(text);
-}
-
-/** Whether `value`, a field of an app role read as data, is an image block a request can carry. */
-function isImageBlock(value: unknown): value is ImageContent {
-	return isRecord(value) && value.type === "image" && typeof value.data === "string";
 }
 
 interface NativeTokenCount {
@@ -233,24 +239,33 @@ function createMessageCounter(options: natives.MessageCounterOptions): natives.M
 
 /**
  * The options of a {@link Tokenizer}'s message counter. Its hooks read only
- * `frameBilling` and `model`, never the Tokenizer: the counter holds each hook
- * as a GC root for as long as it lives, so a hook that reached the Tokenizer
- * would keep the Tokenizer, and the counter with it, alive for the rest of the
- * process.
+ * `frameBilling`, `model` and `imagePlaceholderTokens`, never the Tokenizer:
+ * the counter holds each hook as a GC root for as long as it lives, so a hook
+ * that reached the Tokenizer would keep the Tokenizer, and the counter with it,
+ * alive for the rest of the process.
  */
 function messageCounterOptions(
 	encoding: natives.Encoding | null,
 	frameBilling: snapcompact.FrameBilling,
 	model: ModelIdentity | undefined,
+	imagePlaceholderTokens: number | undefined,
 ): natives.MessageCounterOptions {
 	return {
 		encoding: encoding ?? undefined,
 		estimate: testEnv,
-		// {@link Tokenizer.imageTokens} for an image block a request carries.
-		image: image =>
-			isImageBlock(image) ? estimateImageTokens(base64ImageSize(image.data), image.detail, frameBilling.rule) : 0,
-		// One snapcompact frame at the model's price for its pixel size; unreadable frames cost the ceiling.
+		// {@link Tokenizer.imageTokens} for an image block a request carries, or the tokens of the
+		// {@link Tokenizer.imagePlaceholder} the counted input carries in its place.
+		image: image => {
+			if (!isImageBlock(image)) return 0;
+			if (imagePlaceholderTokens !== undefined) return imagePlaceholderTokens;
+			// The guard vouches for `data` alone; `detail` is optional on an image block.
+			const block: Pick<ImageContent, "data" | "detail"> = image;
+			return estimateImageTokens(base64ImageSize(block.data), block.detail, frameBilling.rule);
+		},
+		// One snapcompact frame at the model's price for its pixel size; unreadable frames cost the ceiling,
+		// and a frame the counted input carries as text its placeholder.
 		frame: data => {
+			if (imagePlaceholderTokens !== undefined) return imagePlaceholderTokens;
 			const size = base64ImageSize(data);
 			return size ? snapcompact.frameTokens(frameBilling, size) : snapcompact.FRAME_TOKEN_ESTIMATE;
 		},
@@ -318,9 +333,10 @@ interface MessageEstimate {
  * is fixed at construction, so a cached count can never straddle two
  * encodings. An `Agent` owns one for its active model (swapping the instance
  * when the model's encoding, image or thinking-replay pricing, replay
- * identity or native-history replay state changes); one-shot flows construct
- * their own for the model that will be billed. Gemini 4 Argon uses a
- * calibrated text estimate; models without a counter use o200k_base.
+ * identity, native-history replay state or image placeholder changes);
+ * one-shot flows construct their own for the model that will be billed.
+ * Gemini 4 Argon uses a calibrated text estimate; models without a counter
+ * use o200k_base.
  */
 export class Tokenizer {
 	readonly #encoding: natives.Encoding | null;
@@ -344,6 +360,10 @@ export class Tokenizer {
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
 	/** Whether the counted request replays native Responses history; see {@link TokenizerOptions}. */
 	readonly nativeHistoryReplay: boolean;
+	/** What the counted input carries in place of each image; see {@link TokenizerOptions}. */
+	readonly imagePlaceholder: string | undefined;
+	/** Tokens of {@link imagePlaceholder}: a fixed string under a fixed encoding, so counted once. */
+	readonly #imagePlaceholderTokens: number | undefined;
 
 	/**
 	 * Prices one message off its JS object; the walk, the string reads and
@@ -362,10 +382,9 @@ export class Tokenizer {
 	/**
 	 * Per-message estimate memo. Keyed by message identity, deliberately not a
 	 * symbol-tagged property: callers spread messages to derive throwaway
-	 * variants for counting (`estimateBranchSummaryTokens` does
-	 * `countMessage({ ...message, content: truncated })`), and a property-borne
-	 * cache would ride along the spread. Identity keying gives clones a fresh
-	 * count.
+	 * variants for counting (`countMessage({ ...message, content: kept })`),
+	 * and a property-borne cache would ride along the spread. Identity keying
+	 * gives clones a fresh count.
 	 */
 	#estimates = new WeakMap<AgentMessage, MessageEstimate>();
 
@@ -398,7 +417,12 @@ export class Tokenizer {
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
-		this.#counter = createMessageCounter(messageCounterOptions(this.#encoding, this.#frameBilling, this.#model));
+		this.imagePlaceholder = options?.imagePlaceholder;
+		this.#imagePlaceholderTokens =
+			this.imagePlaceholder === undefined ? undefined : this.countTokens(this.imagePlaceholder);
+		this.#counter = createMessageCounter(
+			messageCounterOptions(this.#encoding, this.#frameBilling, this.#model, this.#imagePlaceholderTokens),
+		);
 	}
 
 	get encoding(): natives.Encoding | null {
@@ -439,7 +463,8 @@ export class Tokenizer {
 	 * (prune/shake/strip-images) calls `invalidateMessageCache`; streaming
 	 * assistants bypass the memo entirely (see the message-cache settle-gate
 	 * invariant). Image blocks charge {@link imageTokens}, the same estimate
-	 * the native remote-compaction probe applies.
+	 * the native remote-compaction probe applies, or the text of the
+	 * {@link imagePlaceholder} the counted input carries in their place.
 	 */
 	countMessage(message: AgentMessage, options?: MessageCountOptions): number {
 		const floored = options?.excludeEncryptedReasoning === true;
@@ -486,6 +511,12 @@ export class Tokenizer {
 		return estimateImageTokens(size, detail, this.#frameBilling.rule);
 	}
 
+	/** What an image block costs the counted input: its {@link imagePlaceholder} text, else {@link imageTokens}. */
+	#imageBlockTokens(image: Pick<ImageContent, "data" | "detail">): number {
+		if (this.#imagePlaceholderTokens !== undefined) return this.#imagePlaceholderTokens;
+		return this.imageTokens(base64ImageSize(image.data), image.detail);
+	}
+
 	/**
 	 * Whether `message`'s signed reasoning reaches this reader natively: from
 	 * the same model, host and wire, or from another Claude model on the same
@@ -519,6 +550,22 @@ export class Tokenizer {
 	}
 
 	/**
+	 * Whether `message`'s native Anthropic server-tool blocks reach this reader:
+	 * `transformMessages` replays them only to an Anthropic Messages model on
+	 * the provider that produced them, and only that wire sends them. Without a
+	 * reader model every block is charged.
+	 */
+	#receivesServerToolBlocks(message: AssistantMessage): boolean {
+		const reader = this.#model;
+		return (
+			reader === undefined ||
+			(reader.api === "anthropic-messages" &&
+				message.api === "anthropic-messages" &&
+				message.provider === reader.provider)
+		);
+	}
+
+	/**
 	 * The replayed native Responses reasoning {@link countMessage} charges
 	 * across `messages`: the part of a count that changes with the reading
 	 * model. A replay whose backend reported no reasoning tokens counts at the
@@ -538,8 +585,39 @@ export class Tokenizer {
 	}
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
+		const role: string = message.role;
+		// A custom message kept out of context is in no request: `convertMessageToLlm`
+		// drops it, and so does the coding-agent's `convertToLlm`.
+		if (role === "custom" && "excludeFromContext" in message && message.excludeFromContext) return 0;
+		if (role === "fileMention") return this.#measureFileMention(message);
 		if (message.role !== "assistant") return this.#counter.count(message);
 		return this.#counter.count(message, this.#replayPlan(message, excludeEncryptedReasoning, latestTurn));
+	}
+
+	/**
+	 * Tokens the coding-agent's `convertToLlm` sends for a `fileMention`
+	 * (`@file`) message: each file's path and content in its `<file>` wrapper
+	 * ({@link wrapFileMention}), and each attached image at the rate the user
+	 * arm charges it. The newline joining one mentioned file to the next adds
+	 * a few tokens this leaves out. Declaration merging keeps the role out of
+	 * this package's union, so every field is read as data.
+	 */
+	#measureFileMention(message: AgentMessage): number {
+		if (!("files" in message) || !Array.isArray(message.files)) return 0;
+		const files: readonly unknown[] = message.files;
+		const fragments: string[] = [];
+		let extra = 0;
+		for (const file of files) {
+			if (!isRecord(file)) continue;
+			fragments.push(
+				wrapFileMention(
+					typeof file.path === "string" ? file.path : "",
+					typeof file.content === "string" ? file.content : "",
+				),
+			);
+			if (isImageBlock(file.image)) extra += this.#imageBlockTokens(file.image);
+		}
+		return fragments.length === 0 ? extra : extra + this.countTokens(fragments);
 	}
 
 	/**
@@ -568,7 +646,9 @@ export class Tokenizer {
 			thinking: this.#thinkingReplay(message),
 			signatures: chargesPayload && !replaysPayload,
 			redacted: chargesPayload,
-			serverTools: !excludeEncryptedReasoning,
+			// The provider still bills a native server-tool block on same-provider
+			// replay; another reader is not sent it.
+			serverTools: !excludeEncryptedReasoning && this.#receivesServerToolBlocks(message),
 			reasoningTokens: replaysPayload ? replayed : 0,
 			// The visible text undercounts a native replay: the provider rebuilds
 			// the full reasoning from its signature, billed at the turn's output
@@ -662,7 +742,8 @@ export class Tokenizer {
 			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
+			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
+			options?.imagePlaceholder === this.imagePlaceholder
 		);
 	}
 }
