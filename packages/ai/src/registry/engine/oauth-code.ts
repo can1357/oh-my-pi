@@ -64,6 +64,7 @@ export async function resolveCallbackOptions(
 		callbackPath: callback.path,
 		callbackHostname: callback.hostname,
 		allowPortFallback: forwardedPort === undefined && callback.portFallback,
+		fallbackPort: forwardedPort === undefined ? callback.fallbackPort : undefined,
 		manualInputOnly: callback.manualOnly,
 		nativeScheme: callback.nativeScheme,
 	};
