@@ -62,9 +62,13 @@ function imageFromBase64DataUrl(imageUrl: unknown): ImageContent | undefined {
 
 function modelBoundaryImageCacheKey(image: ImageContent, resize: ImageResizeOptions | undefined): string {
 	// String, not JSON: JSON.stringify turns Infinity into null, which would collide with an unset cap.
-	const resizeKey = [resize?.maxWidth, resize?.maxHeight, resize?.minDimension, resize?.maxBytes, resize?.jpegQuality]
-		.map(value => String(value))
-		.join(",");
+	const resizeKey = [
+		resize?.maxWidth,
+		resize?.maxHeight,
+		resize?.minDimension,
+		resize?.maxBytes,
+		resize?.jpegQuality,
+	].join(",");
 	return `${resizeKey}:${image.mimeType}:${image.data.length}:${image.data.slice(0, 32)}:${image.data.slice(-32)}:${String(Bun.hash(image.data))}`;
 }
 
