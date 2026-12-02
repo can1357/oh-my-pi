@@ -53,11 +53,31 @@ export async function stageRunnerScript(dirName: string, ext: string, script: st
 }
 
 /**
- * Whether a memoized runner path is still safe to reuse. On POSIX the parent
- * dir is re-checked with the owner guard: after a tmp sweep another account
+ * Stage `files` (name → content) together in one directory under `os.tmpdir()/<dirName>-<uid>`, named
+ * by their content, and return that directory: for files an interpreter finds by directory, as Python
+ * finds `sitecustomize` on `PYTHONPATH`. Ownership checks and self-healing as {@link stageRunnerScript}.
+ */
+export async function stageRunnerFiles(dirName: string, files: Record<string, string>): Promise<string> {
+	const memoized = stagedPaths.get(dirName);
+	if (memoized) {
+		if (isReusableStagedPath(memoized, files)) return memoized;
+		stagedPaths.delete(dirName);
+	}
+	const dir = path.join(await resolveStagingDir(dirName), Bun.hash(JSON.stringify(files)).toString(36));
+	for (const name in files) {
+		const target = path.join(dir, name);
+		if (!fs.existsSync(target)) await Bun.write(target, files[name]);
+	}
+	stagedPaths.set(dirName, dir);
+	return dir;
+}
+
+/**
+ * Whether a memoized staged path (a directory holding `files`, when given) is still safe to reuse.
+ * On POSIX the parent dir is re-checked with the owner guard: after a tmp sweep another account
  * can recreate the predictable per-uid dir and plant the hashed runner name.
  */
-function isReusableStagedPath(target: string): boolean {
+function isReusableStagedPath(target: string, files?: Record<string, string>): boolean {
 	if (process.getuid) {
 		const dir = path.dirname(target);
 		try {
@@ -70,7 +90,11 @@ function isReusableStagedPath(target: string): boolean {
 			return false;
 		}
 	}
-	return fs.existsSync(target);
+	if (!files) return fs.existsSync(target);
+	for (const name in files) {
+		if (!fs.existsSync(path.join(target, name))) return false;
+	}
+	return true;
 }
 
 async function resolveStagingDir(dirName: string): Promise<string> {

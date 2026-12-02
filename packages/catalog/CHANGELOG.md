@@ -5,6 +5,17 @@
 ### Fixed
 
 - Fixed Vercel AI Gateway `meta/muse-spark-1.3-contributor` requests failing with HTTP 400: its output budget is capped to 131072 tokens like `1.2-contributor`, and the 1M context window is unchanged ([#10705](https://github.com/can1357/oh-my-pi/issues/10705), [#19948](https://github.com/can1357/oh-my-pi/pull/19948) by [@JamieJ5926](https://github.com/JamieJ5926))
+- `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
+- Regional and alternate deployments show their vendor's logo: Kimi Code (Global), SiliconFlow (China), xAI Grok OAuth, GitLab Duo Agent, QwenCloud Token Plan, MiniMax Token Plan (China), Xiaomi Token Plans, Fire Pass, Muse Code, Cloudflare Workers AI, OpenCode Go, Ollama Cloud, Antigravity CLI, Amazon Bedrock Mantle and Apple Foundation Models
+
+### Changed
+
+- Changed the default model for the google and google-vertex providers to gemini-4-neon
+- Renamed the Google auth label to "Gemini API key" and added a matching connected-state name
+
+### Fixed
+
+- ai& models are named by their upstream model name instead of their description; the description shows in model details
 
 ## [19.4.1] - 2026-12-01
 

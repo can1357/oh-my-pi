@@ -1,10 +1,12 @@
 import { ToolError } from "../../tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
+import { trackRun } from "./shared/file-tracking";
 import {
 	errorFromRunPayload,
 	evalErrorPayload,
 	type SessionSnapshot,
+	type RunTouchLog,
 	type ToolReply,
 	type Transport,
 	type WorkerInbound,
@@ -239,7 +241,7 @@ export class WorkerCore {
 				}
 				return;
 			case "run":
-				void this.#runOne(msg.runId, msg.code, msg.filename, msg.snapshot);
+				void this.#runOne(msg.runId, msg.code, msg.filename, msg.snapshot, msg.touchLog);
 				return;
 			case "tool":
 				void this.#invokeTool(msg);
@@ -305,7 +307,13 @@ export class WorkerCore {
 		}
 	}
 
-	async #runOne(runId: string, code: string, filename: string, snapshot: SessionSnapshot): Promise<void> {
+	async #runOne(
+		runId: string,
+		code: string,
+		filename: string,
+		snapshot: SessionSnapshot,
+		touchLog: RunTouchLog | undefined,
+	): Promise<void> {
 		const active: ActiveRun = { runId, filename, floatingRejections: [] };
 		this.#runs.set(runId, active);
 		const hooks: RuntimeHooks = {
@@ -319,14 +327,18 @@ export class WorkerCore {
 			this.#omittedLateRejections = 0;
 		}
 		let result: RunResult;
+		let untrack: (() => void) | undefined;
 		try {
 			const runtime = this.#ensureRuntime(snapshot, runId);
+			// An isolated worker owns its realm's modules; inline, the realm is the host's.
+			if (touchLog && this.#options.mode === "isolated") untrack = trackRun(touchLog, () => runtime.touchLog());
 			runtime.setCwd(snapshot.cwd);
 			runtime.syncPreludes(snapshot.preludes ?? []);
 			const value = await runtime.run(code, filename, hooks, {
 				runId,
 				cwd: snapshot.cwd,
 				localRoots: snapshot.localRoots ?? {},
+				touchLog,
 			});
 			runtime.echo(value, hooks);
 			result = { type: "result", runId, ok: true };
@@ -340,6 +352,7 @@ export class WorkerCore {
 			await Bun.sleep(0);
 			result = foldFloatingRejections(active, result, hooks);
 		} finally {
+			untrack?.();
 			this.#runs.delete(runId);
 			this.#rememberCellFile(filename);
 			this.#transport.send(result);
