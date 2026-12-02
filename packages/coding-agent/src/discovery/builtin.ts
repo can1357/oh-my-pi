@@ -5,6 +5,7 @@
  */
 import * as path from "node:path";
 import { getAgentDir, logger, normalizePathForComparison, parseFrontmatter, tryParseJson } from "@oh-my-pi/pi-utils";
+import { YAML } from "bun";
 import { getManagedSkillsDir, MANAGED_SKILLS_PROVIDER_ID } from "../autolearn/managed-skills";
 import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
@@ -25,6 +26,8 @@ import { expandTilde } from "../tools/path-utils";
 import {
 	discoverRuleFromMarkdown,
 	createSourceMeta,
+	CUSTOM_TOOL_EXTENSIONS,
+	customToolFromFile,
 	discoverExtensionModulePaths,
 	expandEnvVarsDeep,
 	getExtensionNameFromPath,
@@ -37,10 +40,9 @@ import {
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "./helpers";
-import { NATIVE_PROVIDER_DISPLAY_NAME, NATIVE_PROVIDER_ID, readNativeSettingsFiles } from "./native-settings";
 
-const PROVIDER_ID = NATIVE_PROVIDER_ID;
-const DISPLAY_NAME = NATIVE_PROVIDER_DISPLAY_NAME;
+const PROVIDER_ID = "native";
+const DISPLAY_NAME = "OMP";
 const DESCRIPTION = "Native OMP configuration from ~/.omp and .omp/";
 const PRIORITY = 100;
 
@@ -717,48 +719,8 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 
 		fileLoadPromises.push(
 			loadFilesFromDir<CustomTool>(ctx, toolsDir, PROVIDER_ID, level, {
-				extensions: ["json", "md", "ts", "js", "sh", "bash", "py"],
-				transform: (name, content, path, source) => {
-					if (name.endsWith(".json")) {
-						const data = tryParseJson<{ name?: string; description?: string }>(content);
-						const toolName = data?.name || name.replace(/\.json$/, "");
-						const description =
-							typeof data?.description === "string" && data.description.trim()
-								? data.description
-								: `${toolName} custom tool`;
-						return {
-							name: toolName,
-							path,
-							description,
-							level,
-							_source: source,
-						};
-					}
-					if (name.endsWith(".md")) {
-						const { frontmatter } = parseFrontmatter(content, { source: path });
-						const toolName = (frontmatter.name as string) || name.replace(/\.md$/, "");
-						const description =
-							typeof frontmatter.description === "string" && frontmatter.description.trim()
-								? String(frontmatter.description)
-								: `${toolName} custom tool`;
-						return {
-							name: toolName,
-							path,
-							description,
-							level,
-							_source: source,
-						};
-					}
-					// Executable tool files (.ts, .js, .sh, .bash, .py)
-					const toolName = name.replace(/\.(ts|js|sh|bash|py)$/, "");
-					return {
-						name: toolName,
-						path,
-						description: `${toolName} custom tool`,
-						level,
-						_source: source,
-					};
-				},
+				extensions: CUSTOM_TOOL_EXTENSIONS,
+				transform: (name, content, filePath, source) => customToolFromFile(name, content, filePath, source, level),
 			}),
 		);
 
@@ -815,13 +777,50 @@ registerProvider<CustomTool>(toolCapability.id, {
 async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 	const items: Settings[] = [];
 	const warnings: string[] = [];
-	for (const { dir, level } of await getConfigDirs(ctx)) {
-		const read = await readNativeSettingsFiles(dir);
-		warnings.push(...read.warnings);
-		for (const file of read.files) {
-			items.push({ ...file, level, _source: createSourceMeta(PROVIDER_ID, file.path, level) });
+
+	const parseYamlSettings = (content: string, filePath: string): Record<string, unknown> | null => {
+		try {
+			const data = YAML.parse(content);
+			if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+			return data as Record<string, unknown>;
+		} catch {
+			warnings.push(`Failed to parse ${filePath}`);
+			return null;
 		}
+	};
+
+	for (const { dir, level } of await getConfigDirs(ctx)) {
+		const settingsPath = path.join(dir, "settings.json");
+		const settingsContent = await readFile(settingsPath);
+		if (settingsContent) {
+			const data = tryParseJson<Record<string, unknown>>(settingsContent);
+			if (data) {
+				items.push({
+					path: settingsPath,
+					data,
+					level,
+					_source: createSourceMeta(PROVIDER_ID, settingsPath, level),
+				});
+			} else {
+				warnings.push(`Failed to parse ${settingsPath}`);
+			}
+		}
+
+		const configPath = path.join(dir, "config.yml");
+		const configContent = await readFile(configPath);
+		if (!configContent) continue;
+
+		const data = parseYamlSettings(configContent, configPath);
+		if (!data) continue;
+
+		items.push({
+			path: configPath,
+			data,
+			level,
+			_source: createSourceMeta(PROVIDER_ID, configPath, level),
+		});
 	}
+
 	return { items, warnings };
 }
 

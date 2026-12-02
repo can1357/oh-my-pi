@@ -1,9 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * A request's usage under its answer: natively one quiet line (`18:02 ·
- * Δ 6.2s · in 18K · out 640 · cache 12K · ttft 0.9s`) with throughput as a
- * `rate` and the full timestamp in the tooltip; in the terminal a dim metric
- * strip with icons (`⤵ 18K  ⤴ 640  💾 12K`) under a blank row.
+ * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
+ * ttft 0.9s`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
@@ -59,42 +57,43 @@ function stamped(props: UsageRowProps): props is UsageRowProps & { timestamp: nu
 	return props.timestamp !== undefined && Number.isFinite(props.timestamp) && props.timestamp > 0;
 }
 
+/** Turn time, tokens and ttft in display order: the native line prefixes `label`, the terminal strip shows `icon`. */
+function sharedMetrics(props: UsageRowProps): (UsageMetric & { readonly label?: string })[] {
+	const { usage, turnElapsedMs, ttftMs } = props;
+	const metrics: (UsageMetric & { readonly label?: string })[] = [];
+	if (turnElapsedMs !== undefined && turnElapsedMs > 0)
+		metrics.push({ value: `Δ ${formatDuration(Math.round(turnElapsedMs))}` });
+	metrics.push({ label: "in", icon: "icon.input", value: formatNumber(usage.input + usage.cacheWrite) });
+	metrics.push({ label: "out", icon: "icon.output", value: formatNumber(usage.output) });
+	if (usage.cacheRead > 0) metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(usage.cacheRead) });
+	if (ttftMs && ttftMs > 0)
+		metrics.push({ label: "ttft", icon: "icon.time", value: `${(ttftMs / 1000).toFixed(1)}s` });
+	return metrics;
+}
+
 /** The terminal strip's metrics. */
 export function usageMetrics(props: UsageRowProps): UsageMetric[] {
-	const { usage } = props;
-	const metrics: UsageMetric[] = [];
-	if (stamped(props)) metrics.push({ value: stamp(props.timestamp, false) });
-	if (props.turnElapsedMs !== undefined && props.turnElapsedMs > 0)
-		metrics.push({ value: `Δ ${formatDuration(Math.round(props.turnElapsedMs))}` });
-	metrics.push({ icon: "icon.input", value: formatNumber(usage.input + usage.cacheWrite) });
-	metrics.push({ icon: "icon.output", value: formatNumber(usage.output) });
-	if (usage.cacheRead > 0) metrics.push({ icon: "icon.cache", value: formatNumber(usage.cacheRead) });
-	if (props.ttftMs && props.ttftMs > 0)
-		metrics.push({ icon: "icon.time", value: `${(props.ttftMs / 1000).toFixed(1)}s` });
+	const metrics: UsageMetric[] = stamped(props) ? [{ value: stamp(props.timestamp, false) }] : [];
+	for (const { icon, value } of sharedMetrics(props)) metrics.push(icon ? { icon, value } : { value });
 	const rate = throughput(props);
 	if (rate !== undefined) metrics.push({ icon: "icon.throughput", value: `${rate.toFixed(1)}/s` });
 	return metrics;
 }
 
 export function UsageRow(props: UsageRowProps): JSXNode {
-	const { usage } = props;
 	const rate = throughput(props);
 	const metrics = usageMetrics(props);
+	const shared = sharedMetrics(props).map(({ label, value }) => (label ? `${label} ${value}` : value));
 	return () => {
 		const hour12 = read(props.hour12);
-		const parts: string[] = [];
+		const parts = [...shared];
 		if (stamped(props)) {
-			parts.push(
+			parts.unshift(
 				hour12
 					? new Date(props.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12 })
 					: stamp(props.timestamp, false).slice(11, 16),
 			);
 		}
-		if (props.turnElapsedMs !== undefined && props.turnElapsedMs > 0)
-			parts.push(`Δ ${formatDuration(Math.round(props.turnElapsedMs))}`);
-		parts.push(`in ${formatNumber(usage.input + usage.cacheWrite)}`, `out ${formatNumber(usage.output)}`);
-		if (usage.cacheRead > 0) parts.push(`cache ${formatNumber(usage.cacheRead)}`);
-		if (props.ttftMs && props.ttftMs > 0) parts.push(`ttft ${(props.ttftMs / 1000).toFixed(1)}s`);
 		return (
 			<row
 				role="omp.usage.turn"

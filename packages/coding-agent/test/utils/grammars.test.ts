@@ -6,6 +6,7 @@ import { installGrammar } from "@oh-my-pi/pi-coding-agent/utils/grammars";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const RELEASE = "grammars-test";
+// The wasm magic + version header, then random bytes.
 const WASM = new Uint8Array([
 	0x00,
 	0x61,
@@ -48,26 +49,17 @@ describe("wasm grammar install", () => {
 		server.stop(true);
 	});
 
-	it("installs the verified grammar at <dir>/<file>", async () => {
+	it.each([
+		["installs the verified grammar at <dir>/<file>", WASM_SHA256, true],
+		["rejects a digest mismatch without leaving files behind", "0".repeat(64), false],
+	])("%s", async (_name, sha256, installed) => {
 		using tempDir = TempDir.createSync("@omp-grammar-install-");
-		const info = grammarInfo("testlang-ok.wasm", WASM_SHA256);
+		const info = grammarInfo("testlang.wasm", sha256);
 		const dest = path.join(tempDir.path(), info.file);
 
-		expect(await installGrammar(info, tempDir.path())).toBe(true);
-
-		expect(await Bun.file(dest).bytes()).toEqual(WASM);
-		expect(fs.existsSync(`${dest}.part`)).toBe(false);
-		expect(fs.existsSync(`${dest}.zst.part`)).toBe(false);
-	});
-
-	it("rejects a digest mismatch without leaving files behind", async () => {
-		using tempDir = TempDir.createSync("@omp-grammar-mismatch-");
-		const info = grammarInfo("testlang-bad.wasm", "0".repeat(64));
-		const dest = path.join(tempDir.path(), info.file);
-
-		expect(await installGrammar(info, tempDir.path())).toBe(false);
-
-		expect(fs.existsSync(dest)).toBe(false);
+		expect(await installGrammar(info, tempDir.path())).toBe(installed);
+		if (installed) expect(await Bun.file(dest).bytes()).toEqual(WASM);
+		else expect(fs.existsSync(dest)).toBe(false);
 		expect(fs.existsSync(`${dest}.part`)).toBe(false);
 		expect(fs.existsSync(`${dest}.zst.part`)).toBe(false);
 	});

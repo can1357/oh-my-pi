@@ -12,7 +12,6 @@ import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { IrcBus } from "../../src/irc/bus";
 import { InputController } from "../../src/modes/controllers/input-controller";
 import { SessionFocusController } from "../../src/modes/controllers/session-focus-controller";
 import { SessionStatusLine } from "../../src/modes/interactive/status-line";
@@ -24,7 +23,7 @@ import type { AgentViewSession } from "../../src/session/agent-session-handle";
 import { AuthStorage } from "../../src/session/auth-storage";
 import type { RestoredQueuedMessage } from "../../src/session/agent-session-types";
 import type { SessionEntriesDelta, SessionRestorableQueue } from "../../src/thread/session-mirror";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import type { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
@@ -36,27 +35,21 @@ import { Composer } from "../../src/ui/composer/composer";
 import { statusSegs } from "../../src/ui/status/status-line";
 import type { FocusProbe, FocusProbeGlobals } from "../fixtures/focus-view-worker";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { mirrorOf as mirrorOfSession, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
-const cleanups: Array<() => unknown> = [];
+const cleanups = useAgentGlobals();
 let settingsState: SettingsTestState | undefined;
 
 beforeEach(async () => {
 	settingsState = beginSettingsTest();
 	await Settings.init({ inMemory: true });
-	AgentRegistry.resetGlobalForTests();
-	AgentLifecycleManager.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
 });
 
-afterEach(async () => {
-	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-	IrcBus.resetGlobalForTests();
+afterEach(() => {
 	restoreSettingsTestState(settingsState);
 	settingsState = undefined;
 });
@@ -91,23 +84,8 @@ async function startWorker(): Promise<FocusProbe> {
 	return probe.promise;
 }
 
-/**
- * Wait for a condition fed by another thread (mirror patches, worker-side
- * state). No in-process clock reaches a real worker; this waits on the
- * condition itself, never a guessed duration.
- */
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!(await check())) {
-		if (Date.now() > deadline) throw new Error("condition not met in time");
-		await Bun.sleep(10);
-	}
-}
-
 function mirrorOf(id: string): RemoteAgentSession {
-	const session = AgentRegistry.global().get(id)?.session;
-	if (!(session instanceof RemoteAgentSession)) throw new Error(`expected a worker session mirror for ${id}`);
-	return session;
+	return mirrorOfSession(AgentRegistry.global().get(id)?.session);
 }
 
 function textOf(message: AgentMessage | null | undefined): string {
@@ -278,9 +256,9 @@ describe("focused view of a worker-homed agent session", () => {
 		const remote = mirrorOf("W1");
 		const applyView = remote.applyView.bind(remote);
 		const snapshots: Array<SessionEntriesDelta | undefined> = [];
-		const onView = vi.spyOn(remote, "applyView").mockImplementation((state, entries) => {
+		const onView = vi.spyOn(remote, "applyView").mockImplementation((state, entries, tokenRate) => {
 			snapshots.push(entries);
-			applyView(state, entries);
+			applyView(state, entries, tokenRate);
 		});
 		cleanups.push(() => onView.mockRestore());
 		const view = focusHarness();

@@ -1,191 +1,69 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { Context } from "@oh-my-pi/pi-ai/types";
+import { sseResponse } from "./helpers/tai12";
+import { testModel, userMessage } from "./helpers/uai7";
+import { assistantTurn, capturePayload } from "./helpers/uai8";
 
-const model: Model<"google-generative-ai"> = buildModel({
+const model = testModel({
 	id: "gemini-3-pro-preview",
-	name: "Gemini 3 Pro Preview",
 	api: "google-generative-ai",
 	provider: "google",
-	baseUrl: "",
 	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 32_000,
 });
-
-async function captureGooglePayload(
-	context: Context,
-): Promise<{ config: { systemInstruction?: unknown }; contents: unknown[] }> {
-	let captured: { config: { systemInstruction?: unknown }; contents: unknown[] } | undefined;
-	const fetchMock: FetchImpl = async () =>
-		new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
-
-	await streamGoogle(model, context, {
-		apiKey: "test-key",
-		onPayload: payload => {
-			captured = payload as { config: { systemInstruction?: unknown }; contents: unknown[] };
-		},
-		fetch: fetchMock,
-	}).result();
-
-	expect(captured).toBeDefined();
-	return captured!;
+const sig = "QUJDRA==";
+const apiKey = "test-key";
+const answer = { type: "text", text: "answer", textSignature: sig } as const;
+type Payload = { config: { systemInstruction?: unknown }; contents: unknown[] };
+function capture(context: Context): Promise<Payload> {
+	return capturePayload(streamGoogle, model, context, { apiKey });
 }
 
-describe("Google provider system prompts", () => {
-	it("sends every system prompt block as systemInstruction text parts", async () => {
-		const payload = await captureGooglePayload({
-			systemPrompt: ["primary instruction", "secondary instruction"],
-			messages: [{ role: "user", content: "hello", timestamp: 1 }],
-		});
+it("sends every system prompt block as systemInstruction text parts", async () => {
+	const payload = await capture({ systemPrompt: ["primary", "secondary"], messages: [userMessage("hello")] });
+	expect(payload.config.systemInstruction).toEqual({ parts: [{ text: "primary" }, { text: "secondary" }] });
+	expect(payload.contents).toEqual([{ role: "user", parts: [{ text: "hello" }] }]);
+});
 
-		expect(payload.config.systemInstruction).toEqual({
-			parts: [{ text: "primary instruction" }, { text: "secondary instruction" }],
+it.each([
+	[
+		model.id,
+		sig,
+		{ thought: true, text: "thought", thoughtSignature: sig },
+		{ text: "answer", thoughtSignature: sig },
+	],
+	[model.id, undefined, { thought: true, text: "thought" }, { text: "answer", thoughtSignature: sig }],
+	["gemini-2.5-pro", sig, { text: renderDemotedThinking(model.id, "thought") }, { text: "answer" }],
+] as const)(
+	"replays history from %s with signature %s without adding user turns",
+	async (source, signature, thought, text) => {
+		const message = assistantTurn({
+			api: model.api,
+			provider: model.provider,
+			model: source,
+			content: [{ type: "thinking", thinking: "thought", thinkingSignature: signature }, answer],
 		});
-		expect(payload.contents).toEqual([{ role: "user", parts: [{ text: "hello" }] }]);
-	});
+		const payload = await capture({ systemPrompt: ["stable", "cacheable"], messages: [message] });
+		expect(payload.contents).toEqual([{ role: "model", parts: [thought, text] }]);
+	},
+);
 
-	it("does not inject extra user turns before signed model history", async () => {
-		const payload = await captureGooglePayload({
-			systemPrompt: ["stable instruction", "cacheable instruction"],
-			messages: [
-				{
-					role: "assistant",
-					api: "google-generative-ai",
-					provider: "google",
-					model: model.id,
-					content: [{ type: "thinking", thinking: "prior thought", thinkingSignature: "QUJDRA==" }],
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "stop",
-					timestamp: 1,
-				},
-			],
-		});
-
-		expect(payload.contents[0]).toEqual({
-			role: "model",
-			parts: [{ thought: true, text: "prior thought", thoughtSignature: "QUJDRA==" }],
-		});
-		expect(payload.contents).toHaveLength(1);
-	});
-
-	it("replays the same model's unsigned thinking as an unsigned thought part", async () => {
-		const payload = await captureGooglePayload({
-			messages: [
-				{
-					role: "assistant",
-					api: "google-generative-ai",
-					provider: "google",
-					model: model.id,
-					content: [
-						{ type: "thinking", thinking: "unsigned prior thought" },
-						{ type: "text", text: "answer", textSignature: "QUJDRA==" },
-					],
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "stop",
-					timestamp: 1,
-				},
-			],
-		});
-
-		expect(payload.contents[0]).toEqual({
-			role: "model",
-			parts: [
-				{ thought: true, text: "unsigned prior thought" },
-				{ text: "answer", thoughtSignature: "QUJDRA==" },
-			],
-		});
-	});
-
-	it("replays a signature-only thought part after reply text as the thought part it was", async () => {
-		const frame = {
-			candidates: [
-				{
-					content: {
-						role: "model",
-						parts: [
-							{ text: "answer" },
-							{ thought: true, text: "", thoughtSignature: "QUJDRA==" },
-							{ text: " more" },
-						],
-					},
-					finishReason: "STOP",
-				},
-			],
-		};
-		const sse: FetchImpl = async () =>
-			new Response(`data: ${JSON.stringify(frame)}\n\n`, {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		const reply = await streamGoogle(
-			model,
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
-			{
-				apiKey: "test-key",
-				fetch: sse,
-			},
-		).result();
-		expect(reply.content).toMatchObject([
-			{ type: "text", text: "answer" },
-			{ type: "thinking", thinking: "", thinkingSignature: "QUJDRA==" },
-			{ type: "text", text: " more" },
-		]);
-
-		const payload = await captureGooglePayload({ messages: [reply] });
-		expect(payload.contents[0]).toEqual({
-			role: "model",
-			parts: [{ text: "answer" }, { thought: true, text: "", thoughtSignature: "QUJDRA==" }, { text: " more" }],
-		});
-	});
-
-	it("demotes another model's thinking to fenced text without its signatures", async () => {
-		const payload = await captureGooglePayload({
-			messages: [
-				{
-					role: "assistant",
-					api: "google-generative-ai",
-					provider: "google",
-					model: "gemini-2.5-pro",
-					content: [
-						{ type: "thinking", thinking: "other model's thought", thinkingSignature: "QUJDRA==" },
-						{ type: "text", text: "answer", textSignature: "QUJDRA==" },
-					],
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "stop",
-					timestamp: 1,
-				},
-			],
-		});
-
-		expect(payload.contents[0]).toEqual({
-			role: "model",
-			parts: [{ text: renderDemotedThinking(model.id, "other model's thought") }, { text: "answer" }],
-		});
-	});
+it("round-trips a signature-only thought between visible text parts", async () => {
+	const parts = [{ text: "answer" }, { thought: true, text: "", thoughtSignature: sig }, { text: " more" }];
+	const reply = await streamGoogle(
+		model,
+		{ messages: [userMessage("hi")] },
+		{
+			apiKey,
+			fetch: async () =>
+				sseResponse([{ candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }] }]),
+		},
+	).result();
+	expect(reply.content).toMatchObject([
+		{ type: "text", text: "answer" },
+		{ type: "thinking", thinking: "", thinkingSignature: sig },
+		{ type: "text", text: " more" },
+	]);
+	expect((await capture({ messages: [reply] })).contents).toEqual([{ role: "model", parts }]);
 });

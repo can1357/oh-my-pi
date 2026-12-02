@@ -14,26 +14,26 @@ function fakeStream() {
 
 describe("streamSink", () => {
 	it("splits large writes for a ConPTY host at line terminators, keeping every byte", () => {
-		const rows = Array.from({ length: 600 }, (_, i) => `\x1b[${i + 1};1Hrow ${i} ${"é".repeat(30)}\r`).join("");
-		const chunks = chunkForConPTY(rows);
-		expect(chunks.length).toBeGreaterThan(1);
-		expect(chunks.join("")).toBe(rows);
-		for (const chunk of chunks) {
-			expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(CONPTY_CHUNK_BYTES);
-			expect(chunk.endsWith("\r")).toBe(true);
-		}
+		const row = `\x1b[2;1Hrow ${"é".repeat(30)}\r`;
+		const text = row.repeat(1 + Math.floor(CONPTY_CHUNK_BYTES / Buffer.byteLength(row)));
 		const { writes, stream } = fakeStream();
-		streamSink(stream, { conpty: () => true }).write(rows);
-		expect(writes).toEqual(chunks);
+		streamSink(stream, { conpty: () => true }).write(text);
+		expect(writes).toHaveLength(2);
+		expect(writes.join("")).toBe(text);
+		for (const chunk of writes) {
+			expect(Buffer.byteLength(chunk)).toBeLessThanOrEqual(CONPTY_CHUNK_BYTES);
+			expect(chunk).toEndWith("\r");
+		}
 	});
 
 	it("never splits a CRLF pair or a surrogate pair", () => {
 		const text = `${"a".repeat(9)}\r\n${"😀".repeat(10)}`;
-		for (const chunk of chunkForConPTY(text, 10)) {
+		const chunks = chunkForConPTY(text, 10);
+		for (const chunk of chunks) {
 			expect(chunk.endsWith("\r")).toBe(false);
 			expect(/[\ud800-\udbff]$/.test(chunk)).toBe(false);
 		}
-		expect(chunkForConPTY(text, 10).join("")).toBe(text);
+		expect(chunks.join("")).toBe(text);
 	});
 
 	it("writes once outside ConPTY and reports the backlog", () => {

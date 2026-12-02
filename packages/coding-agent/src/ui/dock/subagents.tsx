@@ -21,10 +21,9 @@ import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel } from "@oh-my-pi/pi-wire";
-import { labelEchoesHandle } from "../../task/label";
 import type { ObservableSession } from "../../task/session-observer-registry";
-import { formatTaskId, isWaitingOnOwnWork } from "../../task/task-details";
-import { shortenEmbeddedPaths, shortenToolArgumentPaths } from "../../utils/render-utils";
+import { formatTaskId, isWaitingOnOwnWork, labelEchoesHandle } from "../../task/task-details";
+import { HomeTextMemo, shortenEmbeddedPaths, shortenToolArgumentPaths } from "../../utils/render-utils";
 import "../styles/dock";
 
 /** The tool call a live-preview row shows. */
@@ -96,6 +95,26 @@ function oneLine(text: string): string {
 	return replaceTabs(text).replace(/\s*[\r\n]+\s*/g, " ↵ ");
 }
 
+/** A call's intent as its preview row words it; the HUD redraws every listed agent per observer change. */
+const intentDetails = new HomeTextMemo(intent => shortenEmbeddedPaths(replaceTabs(toolIntentLabel(intent))));
+/** A call's arguments as its preview row words them, by argument key. */
+const argsDetails = new Map<string | undefined, HomeTextMemo>();
+
+/** The preview row's words for a call's arguments. */
+function argsDetail(args: string, argsKey: string | undefined): string {
+	let memo = argsDetails.get(argsKey);
+	if (!memo) {
+		memo = new HomeTextMemo(source => shortenToolArgumentPaths(replaceTabs(source), argsKey));
+		argsDetails.set(argsKey, memo);
+	}
+	return memo.get(args);
+}
+
+/** An assignment's muted preview, for an agent without a description. */
+const assignmentPreviews = new HomeTextMemo(assignment =>
+	shortenEmbeddedPaths(replaceTabs(sanitizeText(assignment))).replace(/\s*[\r\n]+\s*/g, " ↵ "),
+);
+
 /** The call a running agent's preview row shows, from its progress. */
 function previewCall(session: ObservableSession): SubagentCall | undefined {
 	const progress = session.progress;
@@ -113,9 +132,9 @@ function previewCall(session: ObservableSession): SubagentCall | undefined {
 		: (writing ?? recent);
 	if (!call) return undefined;
 	const detail = call.intent
-		? shortenEmbeddedPaths(replaceTabs(toolIntentLabel(call.intent)))
+		? intentDetails.get(call.intent)
 		: call.args
-			? shortenToolArgumentPaths(replaceTabs(call.args), call.argsKey)
+			? argsDetail(call.args, call.argsKey)
 			: undefined;
 	const live = running !== undefined || writing !== undefined;
 	return {
@@ -137,9 +156,7 @@ export function subagentEntries(sessions: readonly ObservableSession[], modelBad
 		const distinct = description && !labelEchoesHandle(session.id, description) ? oneLine(description) : undefined;
 		const assignment = distinct ? undefined : (progress?.assignment ?? progress?.task)?.trim();
 		const preview =
-			assignment && !labelEchoesHandle(session.id, assignment)
-				? shortenEmbeddedPaths(replaceTabs(sanitizeText(assignment))).replace(/\s*[\r\n]+\s*/g, " ↵ ")
-				: undefined;
+			assignment && !labelEchoesHandle(session.id, assignment) ? assignmentPreviews.get(assignment) : undefined;
 		const identity = progress?.resolvedModelIdentity ?? progress?.resolvedModel;
 		const agent = session.agent ?? progress?.agent;
 		const call = previewCall(session);

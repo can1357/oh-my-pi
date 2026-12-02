@@ -15,6 +15,7 @@ import { resolveUsedFraction } from "../usage";
 import type {
 	ClientUsageReport,
 	ClientUsageSummary,
+	CredentialRankingContext,
 	UsageCredential,
 	UsageFetchParams,
 	UsageHistoryEntry,
@@ -49,7 +50,7 @@ import type { AuthCredential, OAuthCredential, ObservedUsageInput, UsageApi } fr
 import {
 	dedupeUsageReports,
 	isUsageLimitExhausted,
-	usageReportingModelIds,
+	scopedUsageLimits,
 	usageReportMetadataValue,
 	usageReportScopeAccountId,
 } from "./usage-report";
@@ -111,8 +112,6 @@ export interface UsageServiceDeps {
 	usageProviders: (provider: Provider) => UsageProvider | undefined;
 	fetch: typeof fetch;
 	requestTimeoutMs: number;
-	/** Store owner: no ambient credentials or API-key rows that may require caller-local resolution. */
-	storedOAuthOnly?: boolean;
 	/** The key inference would send (the auth cascade); `usesRequestKey` adapters probe with it. */
 	requestKey: (provider: Provider) => Promise<string | undefined>;
 	logger: UsageLogger;
@@ -425,6 +424,7 @@ export class UsageService implements UsageApi {
 			const report = await providerImpl.fetchUsage(params, {
 				fetch: this.fetch,
 				logger: this.logger,
+				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
 				...(previousReport ? { previousReport } : {}),
 			});
 			// Attribute the report to the credential's organization. The orgId and
@@ -467,6 +467,23 @@ export class UsageService implements UsageApi {
 		}
 	}
 
+	/**
+	 * Hold every account on the endpoint for the provider's failure backoff, or the server's
+	 * `Retry-After` when longer. The hold lives in the shared cache, so other sessions stop probing too.
+	 */
+	#recordRateLimit(request: UsageRequestDescriptor, retryAfter: string | null): void {
+		const key = this.#deps.cache.throttleKey(request);
+		const now = Date.now();
+		const seconds = Number(retryAfter ?? Number.NaN);
+		const headerUntil = Number.isFinite(seconds) ? now + seconds * 1000 : Date.parse(retryAfter ?? "");
+		const expiresAt = Math.max(
+			now + (this.providerFor(request.provider)?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS),
+			Number.isFinite(headerUntil) ? headerUntil : 0,
+			this.#deps.cache.get<null>(key)?.expiresAt ?? 0,
+		);
+		this.#deps.cache.set(key, { value: null, expiresAt });
+	}
+
 	/** Cache a credential report with jitter and failure cooldown. */
 	async #fetchUsageCached(
 		request: UsageRequestDescriptor,
@@ -487,6 +504,10 @@ export class UsageService implements UsageApi {
 
 		const failure = this.#deps.cache.get<number | null>(failureKey);
 		if (failure && failure.expiresAt > now) {
+			return this.#deps.cache.lastGood(cacheKey);
+		}
+		const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
+		if (throttle && throttle.expiresAt > now) {
 			return this.#deps.cache.lastGood(cacheKey);
 		}
 
@@ -752,7 +773,6 @@ export class UsageService implements UsageApi {
 			if (!providerImpl) continue;
 			const baseUrl = options?.baseUrlResolver?.(provider);
 			if (providerImpl.usesRequestKey === true) {
-				if (this.#deps.storedOAuthOnly) continue;
 				// Probe with exactly the key inference would send, never every stored row.
 				let apiKey: string | undefined;
 				try {
@@ -779,8 +799,14 @@ export class UsageService implements UsageApi {
 				if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
 				continue;
 			}
+			// Probe with the key requests send (KeyCascade): a runtime or models.yml
+			// key outranks stored rows, extension keys and env keys, and an
+			// unresolvable one fails closed instead of exposing an ambient env key.
+			const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
+			const configKey = this.#deps.overrides.configKey(providerId);
+			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
 			let entries = this.#deps.pool.entries(providerId);
-			if (entries.length > 0) {
+			if (entries.length > 0 && !runtimeKey && configKey === undefined) {
 				const dedupedEntries = await this.#deps.pool.pruneDuplicates(providerId, entries);
 				if (dedupedEntries.length !== entries.length) {
 					this.#deps.pool.replace(providerId, dedupedEntries);
@@ -788,37 +814,7 @@ export class UsageService implements UsageApi {
 				entries = dedupedEntries;
 			}
 
-			// A declared OAuth bearer env list means usage probes must ignore stored
-			// API keys and borrowed API-key env aliases. Even when an API-key row
-			// exists, fall back to the provider's own OAuth env bearer.
-			const oauthTokenEnv = authPolicyFor(providerId)?.oauthTokenEnv;
-			if (oauthTokenEnv) {
-				let hasUsableStoredOAuthCredential = false;
-				for (const entry of entries) {
-					if (entry.credential.type !== "oauth") continue;
-					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
-					if (providerImpl.supports && !providerImpl.supports(request)) continue;
-					// Same stored-row attribution contract as the generic loop
-					// below (e.g. xai-oauth probes take this path).
-					request.credentialId = entry.id;
-					requests.push(request);
-					hasUsableStoredOAuthCredential = true;
-				}
-				const oauthToken = this.#deps.storedOAuthOnly ? undefined : $pickenv(...oauthTokenEnv);
-				if (!hasUsableStoredOAuthCredential && oauthToken) {
-					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
-					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
-				}
-				continue;
-			}
-
-			if (entries.length === 0) {
-				if (this.#deps.storedOAuthOnly) continue;
-				// Probe with the key requests send (KeyCascade): a models.yml apiKey
-				// outranks extension and env keys, and an unresolvable one fails
-				// closed instead of exposing an ambient env key.
-				const runtimeKey = this.#deps.overrides.runtimeKey(providerId);
-				const configKey = this.#deps.overrides.configKey(providerId);
+			if (runtimeKey || configKey !== undefined || (!oauthTokenEnv && entries.length === 0)) {
 				// A models.yml key belongs to its gateway, not necessarily to the public
 				// provider sharing its id. Only use it with an explicitly registered usage
 				// adapter. Built-in adapters can ignore baseUrl and call a fixed public host.
@@ -847,11 +843,33 @@ export class UsageService implements UsageApi {
 				continue;
 			}
 
+			// A declared OAuth bearer env list means usage probes must ignore stored
+			// API keys and borrowed API-key env aliases. Even when an API-key row
+			// exists, fall back to the provider's own OAuth env bearer.
+			if (oauthTokenEnv) {
+				let hasUsableStoredOAuthCredential = false;
+				for (const entry of entries) {
+					if (entry.credential.type !== "oauth") continue;
+					const request = oauthUsageRequest(provider, entry.credential, baseUrl);
+					if (providerImpl.supports && !providerImpl.supports(request)) continue;
+					// Same stored-row attribution contract as the generic loop
+					// below (e.g. xai-oauth probes take this path).
+					request.credentialId = entry.id;
+					requests.push(request);
+					hasUsableStoredOAuthCredential = true;
+				}
+				const oauthToken = $pickenv(...oauthTokenEnv);
+				if (!hasUsableStoredOAuthCredential && oauthToken) {
+					const request = usageRequest(provider, { type: "oauth", accessToken: oauthToken }, baseUrl);
+					if (!providerImpl.supports || providerImpl.supports(request)) requests.push(request);
+				}
+				continue;
+			}
+
 			for (const entry of entries) {
 				const credential = entry.credential;
 				let request: UsageRequestDescriptor;
 				if (credential.type === "api_key") {
-					if (this.#deps.storedOAuthOnly) continue;
 					// Stored keys may be references (env var name, "!command") —
 					// resolve to the actual secret before it reaches a provider
 					// fetcher's Authorization header. Unresolvable references are
@@ -898,7 +916,6 @@ export class UsageService implements UsageApi {
 	): Promise<UsageReport | null> {
 		// A paused provider is never probed, not even through the broker's per-credential hook.
 		if (providerPauseReason(provider) !== undefined) return null;
-		if (this.#deps.storedOAuthOnly && credential.type === "api_key") return null;
 		// Store-level hook (e.g. `RemoteAuthCredentialStore`) is authoritative
 		// when present for OAuth: the broker already aggregates usage from a
 		// less-throttled IP, and falling back to the local per-credential fetch
@@ -933,7 +950,24 @@ export class UsageService implements UsageApi {
 	 * Label-only or ambiguous tier limits are excluded rather than guessed.
 	 */
 	reportingModelIds(provider: Provider, modelIds: readonly string[], reports: readonly UsageReport[]): string[] {
-		return usageReportingModelIds(provider, modelIds, reports, this.#deps.strategies(provider));
+		const strategy = this.#deps.strategies(provider);
+		const providerReports = reports.filter(report => report.provider === provider);
+		if (providerReports.length === 0) return [];
+		const seen = new Set<string>();
+		const reporting: string[] = [];
+		for (const modelId of modelIds) {
+			if (seen.has(modelId)) continue;
+			seen.add(modelId);
+			const context: CredentialRankingContext = { modelId };
+			const hasUsage = providerReports.some(report => {
+				const limits = strategy
+					? scopedUsageLimits(strategy, report, context)
+					: report.limits.filter(limit => limit.scope.shared === true || limit.scope.modelId === modelId);
+				return limits.some(limit => isUsageLimitExhausted(limit) || resolveUsedFraction(limit) !== undefined);
+			});
+			if (hasUsage) reporting.push(modelId);
+		}
+		return reporting;
 	}
 
 	/**

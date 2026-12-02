@@ -28,7 +28,6 @@ export function ThemeSelector(props: ThemeSelectorProps): JSXNode {
 			icon="ink"
 			noun="themes"
 			items={props.themes.map(themeItem)}
-			initial={props.current}
 			current={[props.current]}
 			confirmLabel="Apply"
 			query=""

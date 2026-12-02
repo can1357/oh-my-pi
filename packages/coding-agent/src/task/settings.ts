@@ -508,7 +508,7 @@ export const cfgTaskEnableLsp = register({
 	},
 });
 
-/** Allow interactive instances on this machine to discover and message each other's agents. */
+/** Allow interactive and RPC instances on this machine to discover and message each other's agents. */
 export const cfgTaskCrossInstance = register({
 	id: "task.crossInstance",
 	type: "boolean",
@@ -525,7 +525,7 @@ export const cfgTaskMaxRecursionDepth = register({
 	id: "task.maxRecursionDepth",
 	protocolDefault: ["rpc", "acp"],
 	type: "number",
-	default: 2,
+	default: 1,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",

@@ -60,6 +60,7 @@ fn session_with(dir: &Path, extra: &[(&str, &str)], vfs: Option<VfsFs>) -> Sessi
 		fs,
 		vfs,
 		runtime: tokio::runtime::Handle::current(),
+		extras: None,
 		output_decoding: None,
 	})
 	.unwrap()
@@ -187,6 +188,9 @@ async fn each_name_runs_its_own_dialect() {
 		("bash -c 'echo ${BASH_VERSION+bash}${ZSH_VERSION+zsh}'".to_owned(), "bash\n"),
 		("zsh -fc 'echo ${BASH_VERSION+bash}${ZSH_VERSION+zsh}'".to_owned(), "zsh\n"),
 		("zsh -fc 'x=ab; print -r -- ${(U)x}'".to_owned(), "AB\n"),
+		("bash --version | head -n1 | cut -d' ' -f1-2".to_owned(), "GNU bash,\n"),
+		("zsh --version | cut -d' ' -f1-2".to_owned(), "zsh 5.9\n"),
+		("zsh --help | head -n1".to_owned(), "Usage: zsh [<options>] [<argument> ...]\n"),
 	] {
 		assert_eq!(out(&mut s, &command).await, expected, "{command}");
 	}
@@ -291,6 +295,9 @@ async fn children_inherit_exports_only_and_change_nothing() {
 	let dir = tempfile::tempdir().unwrap();
 	std::fs::create_dir(dir.path().join("sub")).unwrap();
 	let mut s = engine_session(dir.path());
+	// The cases expect `x`, `z`, `w`, `CDPATH` and the functions `g` and `a`
+	// unset; the host may export any of them.
+	out(&mut s, "unset x z w CDPATH; unset -f g a").await;
 	let cwd = dir.path().display();
 	for (command, expected) in [
 		("x=1; export y=2; z=3 bash -c 'echo \"${x-unset} $y $z\"'", "unset 2 3\n".to_owned()),

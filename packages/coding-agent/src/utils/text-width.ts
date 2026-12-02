@@ -17,6 +17,8 @@ const SGR_SEQUENCE = /\x1b\[([0-9:;]*)m/g;
 
 const SGR_RESET = "\x1b[0m";
 
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
+
 function ellipsisText(kind: Ellipsis): string {
 	switch (kind) {
 		case Ellipsis.Ascii:
@@ -99,6 +101,8 @@ export function truncateToWidth(
 	if (!pad && !text.includes("\x1b]66") && text.length * 3 <= maxWidth) {
 		return text;
 	}
+	// Printable ASCII is one cell per unit: a row that fits is returned as is, without a native call.
+	if (!pad && text.length <= maxWidth && PRINTABLE_ASCII.test(text)) return text;
 	const kind = (typeof ellipsisKind === "string" ? Ellipsis.Omit : ellipsisKind) ?? Ellipsis.Unicode;
 	const truncated = nativeTruncateToWidth(text, maxWidth, kind, pad ?? false, DEFAULT_TAB_WIDTH);
 	return preserveTruncatedBackground(text, truncated, kind);
@@ -130,16 +134,6 @@ export function replaceTabs(text: string): string {
 /** Tabs expanded and line breaks collapsed to spaces, for text confined to one rendered row. */
 export function singleLine(text: string): string {
 	return replaceTabs(text).replace(/[\r\n]+/g, " ");
-}
-
-// Grapheme segmenter (shared instance)
-const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
-/**
- * Get the shared grapheme segmenter instance.
- */
-export function getSegmenter(): Intl.Segmenter {
-	return segmenter;
 }
 
 /**

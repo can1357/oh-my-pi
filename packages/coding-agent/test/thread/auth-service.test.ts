@@ -2,16 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MessageChannel } from "node:worker_threads";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
 import type { MainThreadLink } from "../../src/thread/protocol";
-import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { WorkerPeer } from "../../src/thread/services";
 import { authService } from "../../src/thread/services/auth";
 import type { AuthProbe, AuthTestGlobals } from "../fixtures/auth-service-worker";
+import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
 
 const PROVIDER = "unit-oauth-thread";
 const LANE = "cred:thread-test";
@@ -61,33 +60,12 @@ describe("auth thread service", () => {
 		);
 		registry = new ModelRegistry(storage, modelsPath, { cacheDbPath: path.join(tempDir, "models.db") });
 
-		const spawned = new Worker(new URL("../fixtures/auth-service-worker.ts", import.meta.url).href, {
-			type: "module",
-		});
-		worker = spawned;
-		const channel = new MessageChannel();
-		const counter = new SharedArrayBuffer(4);
-		const { promise: ready, resolve: onReady } = Promise.withResolvers<void>();
-		const readyListener = (event: MessageEvent): void => {
-			if (event.data?.ready) {
-				spawned.removeEventListener("message", readyListener);
-				onReady();
-			}
-		};
-		spawned.addEventListener("message", readyListener);
-		spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
-		await ready;
-		const mainLink: MainThreadLink = new RpcLink(
-			{
-				send: frame => spawned.postMessage(frame),
-				listen: handler => {
-					const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
-					spawned.addEventListener("message", listener);
-					return () => spawned.removeEventListener("message", listener);
-				},
-			},
-			{ name: "main↔auth-fixture", syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
+		const spawned = await spawnLinkedWorker(
+			new URL("../fixtures/auth-service-worker.ts", import.meta.url),
+			"main↔auth-fixture",
 		);
+		worker = spawned.worker;
+		const mainLink: MainThreadLink = spawned.link;
 		link = mainLink;
 		mainLink.handle("ping", nonce => nonce);
 		peer = { threadId: "w1", link: mainLink };
@@ -168,16 +146,25 @@ describe("auth thread service", () => {
 		expect((await probe.generations()).length).toBe(seen);
 	});
 
-	it("updates worker auth availability when the main credential pool changes", async () => {
-		const providers = [PROVIDER, "unit-other"];
-		expect(await probe.sourceKinds(providers)).toEqual([undefined, undefined]);
+	it("answers worker auth availability from one cached batch until main's credentials change", async () => {
+		// Main lists stored providers once per batch.
+		const batches = vi.spyOn(storage.credentials, "all");
+		const keyless = vi.spyOn(storage.keys, "keyless");
+		// The first lookup brings every bundled provider along with the asked one.
+		expect(await probe.sourceKinds([PROVIDER, "anthropic", "openai"])).toHaveLength(3);
+		expect(batches).toHaveBeenCalledTimes(1);
+		const answered = new Set(keyless.mock.calls.map(([provider]) => provider));
+		for (const provider of [PROVIDER, "anthropic", "openai"]) expect(answered.has(provider)).toBe(true);
 
-		// The generation bump reaches the worker before the next probe (frames are ordered).
+		// A provider main did not list costs an answer of its own, not another batch.
+		expect(await probe.sourceKinds([PROVIDER, "unit-other"])).toEqual([undefined, undefined]);
+		expect(await probe.sourceKinds([PROVIDER, "unit-other", "anthropic"])).toHaveLength(3);
+		expect(batches).toHaveBeenCalledTimes(1);
+
+		// The generation bump reaches the worker before this probe call (frames are ordered).
 		await storeAccounts();
-		expect(await probe.sourceKinds(providers)).toEqual(["oauth", undefined]);
-
-		await storage.credentials.remove(PROVIDER);
-		expect(await probe.sourceKinds(providers)).toEqual([undefined, undefined]);
+		expect(await probe.sourceKinds([PROVIDER, "unit-other"])).toEqual(["oauth", undefined]);
+		expect(batches).toHaveBeenCalledTimes(2);
 	});
 
 	it("resolves a worker's OAuth identity from main once main stores an account after the worker saw none", async () => {

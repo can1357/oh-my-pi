@@ -146,29 +146,24 @@ describe("advisor classifier-refusal fallback", () => {
 		return { s, advisorRequests, review, controls };
 	}
 
-	it("keeps a refusal fallback past the cooldown a provider failure would observe", async () => {
-		const { s, advisorRequests, review } = await startSession("refusal");
-		const refusals = advisorRequests.filter(id => id === advisorPrimary.id).length;
-		expect(refusals).toBeGreaterThan(0);
-		expect(advisorRequests.at(-1)).toBe(advisorFallback.id);
+	it.each([
+		["refusal", false],
+		["refusal", true],
+		["overloaded", false],
+		["overloaded", true],
+	] as const)("handles cooldown after %s (fallback also refuses=%s)", async (failure, fallbackRefuses) => {
+		const { s, advisorRequests, review } = await startSession(failure, { fallbackRefuses });
+		const fallback = fallbackRefuses ? secondFallback : advisorFallback;
+		expect(advisorRequests).toContain(advisorPrimary.id);
+		expect(advisorRequests).toContain(advisorFallback.id);
+		expect(s.getAdvisorAgent()?.state.model.id).toBe(fallback.id);
 
-		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
-		await review("second turn after the cooldown window");
-		await review("third turn after the cooldown window");
-
-		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals);
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorFallback.id);
-	});
-
-	it("still returns a provider-failure fallback to its primary after the cooldown", async () => {
-		const { s, advisorRequests, review } = await startSession("overloaded");
-		const failures = advisorRequests.filter(id => id === advisorPrimary.id).length;
-
+		const start = advisorRequests.length;
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
 		await review("turn after the cooldown window");
-
-		expect(advisorRequests.filter(id => id === advisorPrimary.id).length).toBeGreaterThan(failures);
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
+		const expected = failure === "refusal" ? fallback.id : advisorPrimary.id;
+		expect(advisorRequests.slice(start)).toEqual([expected]);
+		expect(s.getAdvisorAgent()?.state.model.id).toBe(expected);
 	});
 
 	it("retries the refusing primary after the session compacts", async () => {
@@ -184,29 +179,5 @@ describe("advisor classifier-refusal fallback", () => {
 
 		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals + 1);
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
-	});
-
-	it("returns to a primary that only overloaded when a later fallback refuses", async () => {
-		const { s, advisorRequests, review } = await startSession("overloaded", { fallbackRefuses: true });
-		expect(advisorRequests).toContain(advisorFallback.id);
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(secondFallback.id);
-
-		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
-		await review("turn after the cooldown window");
-
-		expect(advisorRequests.at(-1)).toBe(advisorPrimary.id);
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
-	});
-
-	it("stays pinned when the primary refuses and a fallback refuses too", async () => {
-		const { s, advisorRequests, review } = await startSession("refusal", { fallbackRefuses: true });
-		const primaryRequests = advisorRequests.filter(id => id === advisorPrimary.id).length;
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(secondFallback.id);
-
-		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
-		await review("turn after the cooldown window");
-
-		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(primaryRequests);
-		expect(s.getAdvisorAgent()?.state.model.id).toBe(secondFallback.id);
 	});
 });

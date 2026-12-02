@@ -1,13 +1,15 @@
 #!/usr/bin/env bun
 /**
  * Test fixture: stdio MCP server with lazy tool loaders, shaped like Kata's
- * `load_*` tools. `tools/list` starts with only the loaders; either loader adds
- * `extra_tool`.
+ * `load_*` tools. `tools/list` starts with only the loaders and the unloader;
+ * either loader adds `extra_tool`, and the unloader drops it again.
  *
  * - `load_extra` pushes `notifications/tools/list_changed` before it replies,
  *   so the change lands while the call is still running (Kata's order).
  * - `load_extra_late` replies first and announces the change only afterwards,
  *   once no call to the server is running.
+ * - `unload_extra` drops `extra_tool` and announces it as `load_extra` does,
+ *   before it replies.
  *
  * With {@link LIST_DELAY_ENV} set, each `tools/list` answer is computed when the
  * request arrives but sent that many milliseconds later, so a refresh can still
@@ -17,6 +19,7 @@ import * as readline from "node:readline";
 
 export const LOADER_TOOL = "load_extra";
 export const LATE_LOADER_TOOL = "load_extra_late";
+export const UNLOADER_TOOL = "unload_extra";
 export const LOADED_TOOL = "extra_tool";
 export const LIST_DELAY_ENV = "LAZY_LOADER_LIST_DELAY_MS";
 
@@ -67,6 +70,7 @@ function startServer(): void {
 							description: "Load the extra tool, announced late",
 							inputSchema: emptySchema,
 						},
+						{ name: UNLOADER_TOOL, description: "Unload the extra tool", inputSchema: emptySchema },
 						...(loaded ? [{ name: LOADED_TOOL, description: "The extra tool", inputSchema: emptySchema }] : []),
 					],
 				};
@@ -77,6 +81,10 @@ function startServer(): void {
 					loaded = true;
 					if (name === LOADER_TOOL) announce();
 					else announceLate = true;
+				}
+				if (name === UNLOADER_TOOL && loaded) {
+					loaded = false;
+					announce();
 				}
 				result = { content: [{ type: "text", text: "ok" }] };
 				break;

@@ -1,17 +1,8 @@
 /**
- * Per-task prewalk-suitability classifier for `prewalk.auto`.
- *
- * Asks the native System One judge one choice question about where a request's
- * expensive reasoning belongs: up front (`prewalk`: the active model
- * investigates and plans, the cheap target finishes), throughout (`primary`:
- * stay on the active model), or nowhere (`direct`: nothing worth handing off
- * from). This is not a difficulty classifier (see `auto-thinking/classifier.ts`)
- * and it trusts only the calibrated native probabilities, so a prompted chat or
- * on-device model never stands in for the native judge.
- *
- * Resolves `undefined` when there is nothing to judge: no native backend, or a
- * low-signal request ("ok", "thanks"). Throws on every other failure (no key,
- * malformed answer, abort, timeout); the caller treats both as "do not arm".
+ * Per-task prewalk-suitability classifier for `prewalk.auto`: one native System One judge question on where a
+ * request's expensive reasoning belongs: up front (`prewalk`: the active model plans, the cheap target finishes),
+ * throughout (`primary`), or nowhere (`direct`). Not a difficulty classifier (see `auto-thinking/classifier.ts`); it
+ * trusts only calibrated native probabilities, so no prompted or on-device model stands in for the native judge.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { type ChoiceAnswer, judgeQuestions } from "@oh-my-pi/pi-ai";
@@ -31,10 +22,7 @@ export const AUTO_PREWALK_MIN_PROBABILITY = 0.7;
 /** A judgment slower than this gives way to the unmodified turn; an optimization never makes the user wait longer. */
 export const AUTO_PREWALK_TIMEOUT_MS = 4000;
 
-/**
- * `escalate` budget: every routed task waits for the judge before setup, so a slow answer gives way sooner. Measured
- * p50 194 ms, p95 240 ms.
- */
+/** `escalate` budget: every routed task waits for the judge before setup (measured p50 194 ms, p95 240 ms). */
 export const AUTO_PREWALK_ESCALATE_TIMEOUT_MS = 1000;
 
 const ROUTES: readonly PrewalkRoute[] = ["prewalk", "primary", "direct"];
@@ -69,25 +57,21 @@ function userRequestText(message: AgentMessage): string | undefined {
 }
 
 /**
- * The newest substantive user request and the agent's newest reply after it.
- * Acknowledgements ("ok", "thanks") are not requests, so the scan looks past them.
+ * The judge state: `request` leads and is authoritative; the newest substantive earlier request (acknowledgements
+ * like "ok" are skipped) and the agent's newest reply after it follow when the transcript has them.
  */
-function recentContext(history: readonly AgentMessage[]): { request?: string; response?: string } {
-	let response: string | undefined;
-	for (let index = history.length - 1; index >= 0; index--) {
-		const message = history[index]!;
-		response ??= assistantText(message);
-		const request = userRequestText(message);
-		if (request && !isLowSignalTitleInput(request)) return { request, response };
-	}
-	return { response };
-}
-
-/** `request` leads and is authoritative; the earlier pair is included only when the transcript has one. */
 function buildState(input: AutoPrewalkInput): Record<string, string> {
 	const state: Record<string, string> = { request: preprocessTinyMessage(input.request) };
-	const { request, response } = recentContext(input.history);
-	if (request) state.previous_request = preprocessTinyMessage(request);
+	let response: string | undefined;
+	for (let index = input.history.length - 1; index >= 0; index--) {
+		const message = input.history[index]!;
+		response ??= assistantText(message);
+		const request = userRequestText(message);
+		if (request && !isLowSignalTitleInput(request)) {
+			state.previous_request = preprocessTinyMessage(request);
+			break;
+		}
+	}
 	if (response) state.previous_response = preprocessTinyMessage(response);
 	return state;
 }

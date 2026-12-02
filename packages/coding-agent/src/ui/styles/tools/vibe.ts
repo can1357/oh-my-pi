@@ -16,7 +16,7 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { elapsedAt } from "@oh-my-pi/pi-tui/term/painters/elapsed";
-import { SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-tui/term/painters/spinner";
+import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -64,13 +64,6 @@ function railRows(theme: Theme, head: string, body: readonly string[], foot?: st
 
 function cutRows(rows: readonly string[], width: number): string[] {
 	return rows.map(row => truncate(row, width));
-}
-
-/** The old status spinner index at the terminal clock (0 while stopped). */
-function spinnerIndex(cx: PaintContext): number {
-	const frames = cx.theme.symbols.spinnerFrames.length;
-	if (cx.reduceMotion || frames === 0) return 0;
-	return Math.floor(cx.now() / SPINNER_INTERVAL_MS) % frames;
 }
 
 function paintLine(node: UiNode, props: ToolProps, term: VibeTerm, cx: PaintContext): string[] {
@@ -128,7 +121,12 @@ function paintComposer(node: UiNode, props: ToolProps, term: VibeTerm, cx: Paint
 	if (visible.length === 0) visible.push("");
 	const last = visible.length - 1;
 	if (lines.length > max) visible[last] = `${visible[last]} …`;
-	else if (spinner && isActive(props) && (spinnerIndex(cx) & 1) === 0)
+	// The cursor blinks on the spinner clock; with decorative motion off it stays shown.
+	else if (
+		spinner &&
+		isActive(props) &&
+		(cx.reduceMotion || (spinnerIndex(cx, theme.symbols.spinnerFrames.length) & 1) === 0)
+	)
 		visible[last] = `${visible[last]}${theme.fg("accent", CURSOR)}`;
 	const body = visible.map((line, index) =>
 		index === 0 ? `${theme.fg("accent", ">")} ${theme.fg("toolOutput", line)}` : `  ${theme.fg("toolOutput", line)}`,
@@ -141,12 +139,14 @@ function paintComposer(node: UiNode, props: ToolProps, term: VibeTerm, cx: Paint
 	return cutRows(railRows(theme, head, body, foot), cx.width);
 }
 
-/** The status glyph of a wall card. */
-function cardMark(cx: PaintContext, status: string | undefined): string {
+/** The status glyph of a wall card; only a `live` card (one whose id sweeps) spins. */
+function cardMark(cx: PaintContext, status: string | undefined, live: boolean): string {
 	const theme = cx.theme;
 	switch (status) {
 		case "running":
-			return cx.reduceMotion ? theme.fg("accent", theme.symbols.symbol("status.running")) : spinnerGlyph(cx);
+			return live && cx.spinnerInterval !== 0
+				? spinnerGlyph(cx)
+				: theme.fg("accent", theme.symbols.symbol("status.running"));
 		case "pending":
 			return theme.fg("muted", theme.symbols.symbol("status.pending"));
 		case "error":
@@ -169,7 +169,7 @@ function paintCard(card: UiNode, cx: PaintContext, expanded: boolean): string[] 
 	const head = props.head ?? [];
 	const idSpan = head[0];
 	const live = idSpan?.fx === "shimmer";
-	const parts = [cardMark(cx, props.status)];
+	const parts = [cardMark(cx, props.status, live)];
 	const children = card.children();
 	const meta = children[0];
 	const badge = meta?.children().find(child => child.kind === "badge");
