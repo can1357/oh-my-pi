@@ -36,13 +36,13 @@ test.each([
 	["summary", `   ${bar}`],
 	["summary", `${bar} prose`],
 ])("a %s row %j that only resembles a record stays plain", (fmt, line) => {
-	expect(styledAs(fmt, line).rows).toEqual([line]);
+	expect(styledAs(fmt, line)).toEqual([line]);
 });
 
 test("numbered rows color only the body after the first path:N: prefix, Windows drives included", () => {
 	const ts = 'const text = "a:17:b";';
 	const py = 'def match(s: str = "case:72:"):';
-	expect(styledAs("numbered", `src/a.ts:17:${ts}\nC:\\my dir\\b.py:200:${py}\nc:7:return 3;`).rows).toEqual([
+	expect(styledAs("numbered", `src/a.ts:17:${ts}\nC:\\my dir\\b.py:200:${py}\nc:7:return 3;`)).toEqual([
 		...block("typescript", ["src/a.ts:17:"], [ts]),
 		...block("python", ["C:\\my dir\\b.py:200:"], [py]),
 		...block("c", ["c:7:"], ["return 3;"]),
@@ -52,7 +52,7 @@ test("numbered rows color only the body after the first path:N: prefix, Windows 
 test("cat -n rows keep the padded number and tab plain and highlight the file as one block", () => {
 	const source = ["/* a", "   b */", "const x = 1;"];
 	const heads = source.map((_, k) => `${String(k + 1).padStart(6)}\t`);
-	const { rows } = styledAs("numbered:ts", source.map((row, k) => heads[k] + row).join("\n"));
+	const rows = styledAs("numbered:ts", source.map((row, k) => heads[k] + row).join("\n"));
 	expect(rows).toEqual(block("typescript", heads, source));
 });
 
@@ -61,33 +61,30 @@ test("a match and its context are adjacent lines of the file: one block", () => 
 	const heads = ["src/a.ts-3-", "src/a.ts:4:", "src/a.ts-5-"];
 	const orphans = ["src/b.ts-6-export const y = 2;", "--", "src/a.ts-9-orphan context"];
 	const lines = [...source.map((row, k) => heads[k] + row), ...orphans];
-	expect(styledAs("numbered", lines.join("\n")).rows).toEqual([...block("typescript", heads, source), ...orphans]);
+	expect(styledAs("numbered", lines.join("\n"))).toEqual([...block("typescript", heads, source), ...orphans]);
 });
 
-test("a number-only prefix takes the read file's grammar, leaves tabs intact and folds to the tail", () => {
+test("a number-only prefix takes the read file's grammar and leaves tabs intact", () => {
 	const body = '\tconst s = "x.ts:4:next";';
-	const { spans, rows } = styledAs("numbered:ts", `1:import a;\r\n009:${body}\r\n`, 2);
+	const rows = styledAs("numbered:ts", `1:import a;\r\n009:${body}\r\n`, 2);
 	expect(rows[1]).toEqual(block("typescript", ["009:"], [body])[0]);
-	expect(spans.map(span => span.t).join("")).toBe(`… 1 earlier line\n009:${body}\n`);
 });
 
 test("match rows color the text after the path in that path's grammar", () => {
 	const heads = ["src/two words.ts:", "C:/repo/src\\a.ts:"];
 	const code = "const x = 1;";
-	expect(styledAs("matches", heads.map(head => head + code).join("\n")).rows).toEqual(
+	expect(styledAs("matches", heads.map(head => head + code).join("\n"))).toEqual(
 		heads.flatMap(head => block("typescript", [head], [code])),
 	);
 });
 
 test("selected rows don't share an open comment", () => {
 	const matches = ["foo(); /* start", "const y = 2; /* note */"];
-	expect(styledAs("rows:ts", matches.join("\n")).rows).toEqual(
-		matches.map(line => highlightSpans(line, "typescript")[0]),
-	);
+	expect(styledAs("rows:ts", matches.join("\n"))).toEqual(matches.map(line => highlightSpans(line, "typescript")[0]));
 });
 
 test("path lists color the file name", () => {
-	expect(styledAs("paths", "src/my file.ts\nsrc/").rows).toEqual([
+	expect(styledAs("paths", "src/my file.ts\nsrc/")).toEqual([
 		[
 			{ t: "src/", s: "dim" },
 			{ t: "my file.ts", s: "customMessageLabel" },
@@ -97,7 +94,7 @@ test("path lists color the file name", () => {
 });
 
 test("git summaries color a leading commit hash and a diffstat bar", () => {
-	const [hash, stat] = styledAs("summary", `abcd123${hashTail}\n${bar}`).rows;
+	const [hash, stat] = styledAs("summary", `abcd123${hashTail}\n${bar}`);
 	expect(hash).toEqual([{ t: "abcd123", s: "accent" }, { t: hashTail }]);
 	expect(stat).toContainEqual({ t: "+", s: "toolDiffAdded" });
 	expect(stat).toContainEqual({ t: "-", s: "toolDiffRemoved" });
@@ -127,7 +124,7 @@ function pathsOf(row: TspText): string | string[] {
 }
 
 test("diffstat rows style each path and keep a --compact-summary note out of it", () => {
-	expect(styledAs("summary", DIFFSTAT.join("\n")).rows.map(pathsOf)).toEqual([
+	expect(styledAs("summary", DIFFSTAT.join("\n")).map(pathsOf)).toEqual([
 		["added.rs"],
 		["dir with space/f | g.ts"],
 		["img.bin"],
@@ -142,7 +139,7 @@ test("diffstat rows style each path and keep a --compact-summary note out of it"
 test("folding traced source keeps multiline tokens in context without styling adjacent terminal rows", () => {
 	const source = "/* comment\nconst nested = 42;\n*/";
 	const format = { kind: "traced", ranges: [{ first: 1, end: 4, format: "typescript" }] } as const;
-	const { rows } = styledBashOutput(`notice\n${source}`, format, 2);
+	const rows = styledBashOutput(`notice\n${source}`, format, 2);
 	expect(rows[0]).toBe("notice");
 	expect(rows.slice(-2)).toEqual(highlightSpans(source, "typescript").slice(-2));
 });
@@ -150,7 +147,7 @@ test("folding traced source keeps multiline tokens in context without styling ad
 test("JSON fallback only colors intact, visible rows outside traced ranges", () => {
 	const lines = ["[1]", "\t[2]", "[3] cut…", '[4] {"uncolored":true}'];
 	const ranges = [{ first: 1, end: 2, format: PATH_LIST }];
-	const { rows } = styledBashOutput(lines.join("\n"), { kind: "traced", ranges }, 3, 3, true, true);
+	const rows = styledBashOutput(lines.join("\n"), { kind: "traced", ranges }, 3, 3, true, true);
 	expect(rows.slice(0, 3)).toEqual(lines.slice(0, 3));
 	expect(rows[3]).toEqual(expect.arrayContaining([{ t: "4", s: "syntaxNumber" }, { t: ' {"uncolored":true}' }]));
 });

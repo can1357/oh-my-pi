@@ -505,6 +505,7 @@ export interface TspDiffProps {
 export interface TspAnsiProps {
 	/** Raw terminal output (SGR, OSC 8, `\r`, `\b` allowed). */
 	text?: string;
+	// Line formats of `text`, once Tern defines their shape: formats?: readonly TspOutputFormat[];
 	/** Keep the tail in view as text arrives. */
 	follow?: boolean;
 	preview?: TspPreview;

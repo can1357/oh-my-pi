@@ -57,8 +57,8 @@ export function styledBashRows(output: UiNode | undefined, theme: Theme, tail?: 
 		const { text = "", lang } = output.props() as TspCodeProps;
 		// Tabs are syntax in some grammars (a Makefile recipe): expand them after tokenizing.
 		rows = highlightCode(text.replaceAll("\r\n", "\n"), lang, theme);
-	} else if (output?.kind === "text") {
-		// The styled rows are terminal-only metadata, outside the native text wire schema.
+	} else if (output?.kind === "ansi") {
+		// The styled rows are terminal-only metadata, outside the native wire schema.
 		rows = (output.props() as { term?: BashOutputTerm }).term?.rows;
 	}
 	if (!rows) return undefined;

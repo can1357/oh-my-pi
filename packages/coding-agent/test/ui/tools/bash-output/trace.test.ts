@@ -83,7 +83,7 @@ test("a split CRLF from one writer aligns Unicode code on both sides of stderr",
 	const text = [first, "notice", last].join("\r\n");
 	const format = tracedBashOutput(trace, text);
 	if (!format) throw new Error("expected attributed output");
-	expect(styledBashOutput(text, format, undefined).rows).toEqual([
+	expect(styledBashOutput(text, format, undefined)).toEqual([
 		highlightSpans(first, "typescript")[0]!,
 		"notice",
 		highlightSpans(last, "typescript")[0]!,

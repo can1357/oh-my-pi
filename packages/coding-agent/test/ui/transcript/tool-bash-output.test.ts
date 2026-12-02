@@ -4,11 +4,10 @@ import type { UiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { TspTextProps } from "@oh-my-pi/pi-wire";
 import { findChild } from "../../../src/ui/styles/tools/bash";
 import { RunOutput } from "../../../src/ui/tools/run";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
-import { runTraced, textColors, tokenColor, toolCall, withToolBlock } from "../../helpers/tool-text";
+import { runTraced, termRows, textColors, tokenColor, toolCall, withToolBlock } from "../../helpers/tool-text";
 
 const env = staticEnvironment(loadThemeSync("dark"));
 
@@ -46,10 +45,10 @@ test("unclassified live output colors leading JSON but yields to the program's o
 	withBashCard("my-report", (call, tree) => {
 		const text = '  {"key":1} suffix\nlog: [2]';
 		call.updateResult({ content: [{ type: "text", text }] }, true);
-		const props = findChild(tree, "output")?.props() as TspTextProps;
-		expect(props.spans?.filter(s => s.s === "syntaxNumber").map(s => s.t)).toEqual(["1"]);
+		const spans = termRows(findChild(tree, "output"))?.flatMap(row => (typeof row === "string" ? [] : row));
+		expect(spans?.filter(s => s.s === "syntaxNumber").map(s => s.t)).toEqual(["1"]);
 		call.updateResult({ content: [{ type: "text", text: `${text}\x1b[0m` }] }, false);
-		expect(findChild(tree, "output")?.kind).toBe("ansi");
+		expect(termRows(findChild(tree, "output"))).toBeUndefined();
 	});
 });
 
@@ -87,7 +86,7 @@ test("a native batch colors each reader’s source, not mixed rows or output fro
 		expect(colors(rows, "1:def answer")[2]).toBe(keyword);
 
 		call.updateResult({ content: [{ type: "text", text: displayed.replace("café", "cafe") }] }, false);
-		expect(findChild(tree, "output")?.kind).toBe("ansi");
+		expect(termRows(findChild(tree, "output"))).toBeUndefined();
 	});
 });
 
@@ -143,15 +142,13 @@ test("opening a folded Bash card restores wrapped filenames and closing it hides
 		call.updateResult({ content: [{ type: "text", text }] }, false);
 		const rows = paintNode(env, tree, 80).rows.map(row => Bun.stripANSI(row));
 		expect(rows.some(row => row.includes("3 earlier lines, showing 10 of 13"))).toBe(true);
-		const hiddenName = () => {
-			const props = findChild(tree, "output")?.props() as TspTextProps;
-			return props.spans?.find(span => span.t === hidden);
-		};
-		expect(hiddenName()).toBeUndefined();
+		const painted = () => paintNode(env, tree, 80).rows;
+		const shown = () => painted().some(row => Bun.stripANSI(row).includes("界界界"));
+		expect(shown()).toBe(false);
 		call.toggle(false);
-		expect(hiddenName()?.s).toBe("customMessageLabel");
+		expect(new Set(textColors(painted(), "界界界"))).toEqual(new Set([tokenColor("customMessageLabel")]));
 		call.toggle(true);
-		expect(hiddenName()).toBeUndefined();
+		expect(shown()).toBe(false);
 	});
 });
 

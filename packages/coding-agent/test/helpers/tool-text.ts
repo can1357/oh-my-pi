@@ -10,6 +10,7 @@ import { isShellTrace } from "@oh-my-pi/pi-wire";
 import "../../src/ui/styles/tools";
 import "../../src/ui/tools";
 import { printRows } from "../../src/ui/print-rows";
+import type { BashOutputTerm } from "../../src/ui/tools/bash-output/output";
 import { ToolBlock, ToolCall, type ToolCallResult } from "../../src/ui/transcript/tool-block";
 
 export interface ToolTextInput {
@@ -22,6 +23,15 @@ export interface ToolTextInput {
 	readonly width?: number;
 	/** Host render context (badge settings, job state). */
 	readonly renderContext?: Readonly<Record<string, unknown>>;
+}
+
+/** The rows an output node styles for the terminal, if any. */
+export function termRows(node: UiNode | undefined): BashOutputTerm["rows"] | undefined {
+	const props: unknown = node?.props();
+	if (typeof props !== "object" || props === null || !("term" in props)) return undefined;
+	// Only `BashRunOutput` sets `term` on an output node.
+	const term = props.term as BashOutputTerm | undefined;
+	return term?.rows;
 }
 
 /** The {@link ToolCall} for `input`, args complete and its result (if any) applied. */

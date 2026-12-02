@@ -3,7 +3,7 @@ import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { classifyJsonPrefix, jsonContainerEnd } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { COLUMN_ELLIPSIS } from "../../../tools/streaming-output";
-import { earlierLinesText, PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
+import { PREVIEW_WINDOW_ROWS } from "../../styles/tools/frame";
 import { styleLspRows } from "../lsp-output";
 import { pathSpans } from "../search-common";
 import { fileLanguage, type NumberedSearchOutput } from "./format";
@@ -272,9 +272,9 @@ function styleBashRows(
 }
 
 /**
- * Native spans for the folded (`previewLines`) or open view, and the logical rows behind them. While
- * folded, the last `styledLines` rows are styled too (a taller terminal preview); earlier rows stay plain.
- * `columnCut`: the column cap cut rows, which end in the ellipsis.
+ * The terminal's styled rows. While folded (`previewLines`), only the last `styledLines` rows are styled
+ * (a taller terminal preview); earlier rows stay plain. `columnCut`: the column cap cut rows, which end in
+ * the ellipsis.
  */
 export function styledBashOutput(
 	text: string,
@@ -283,22 +283,9 @@ export function styledBashOutput(
 	styledLines = previewLines,
 	columnCut = false,
 	detectJson = false,
-): { spans: TspSpan[]; rows: TspText[] } {
+): TspText[] {
 	const lines = text.split(LINE_BREAK);
 	const firstStyled =
 		previewLines === undefined ? 0 : Math.max(0, lines.length - Math.max(previewLines, styledLines ?? previewLines));
-	return foldBashRows(styleBashRows(lines, format, firstStyled, columnCut, detectJson), previewLines);
-}
-
-/** Native text spans for the same tail window the terminal draws. */
-export function foldBashRows(rows: TspText[], previewLines?: number): { rows: TspText[]; spans: TspSpan[] } {
-	const hidden = previewLines === undefined ? 0 : Math.max(0, rows.length - previewLines);
-	const spans: TspSpan[] = hidden ? [{ t: earlierLinesText(hidden), s: "dim" }] : [];
-	for (let i = hidden; i < rows.length; i++) {
-		const row = rows[i]!;
-		if (i > 0) spans.push({ t: "\n" });
-		if (typeof row === "string") spans.push({ t: row });
-		else for (const span of row) spans.push(span);
-	}
-	return { rows, spans };
+	return styleBashRows(lines, format, firstStyled, columnCut, detectJson);
 }

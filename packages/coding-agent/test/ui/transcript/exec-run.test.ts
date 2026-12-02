@@ -24,7 +24,7 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import "../../../src/ui/styles/transcript/exec-run";
 import { type ExecCompletion, ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
-import { runTraced } from "../../helpers/tool-text";
+import { runTraced, termRows } from "../../helpers/tool-text";
 
 // This file publishes corpus themes as the active theme; put the previous one back for later files.
 const restoreTheme = currentTheme();
@@ -150,24 +150,22 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 		const run = new ExecRun({ kind: "bash", source: "my-report" });
 		const { rows, output } = runView(run);
 		run.appendOutput('progress\n["value"');
-		expect(output()?.kind).toBe("ansi");
+		expect(termRows(output())).toBeUndefined();
 		run.appendOutput(", 7] done");
 		const row = rows().find(r => Bun.stripANSI(r).includes("] done"));
 		expect(row).toContain(dark.fg("syntaxNumber", "7"));
 		run.setComplete(0, false, { output: 'message ["value", 7]' });
-		expect(output()?.kind).toBe("ansi");
+		expect(termRows(output())).toBeUndefined();
 	});
 
 	test("a long live log keeps JSON colors and normalizes split CRLF in native rows", () => {
 		const run = new ExecRun({ kind: "bash", source: "my-report" });
 		const { output } = runView(run);
 		run.appendOutput(`${"progress\r\n".repeat(120)}[42]\r`);
-		expect(output()?.kind).toBe("ansi"); // A bare CR could still be cursor movement.
+		expect(termRows(output())).toBeUndefined(); // A bare CR could still be cursor movement.
 		run.appendOutput("\nnext");
-		expect(output()?.props()).toMatchObject({
-			text: expect.stringMatching(/progress\n\[42\]\nnext$/),
-			spans: expect.arrayContaining([{ t: "42", s: "syntaxNumber" }]),
-		});
+		expect(output()?.props()).toMatchObject({ text: expect.stringMatching(/progress\n\[42\]\nnext$/) });
+		expect(termRows(output())).toContainEqual(expect.arrayContaining([{ t: "42", s: "syntaxNumber" }]));
 	});
 
 	test("a traced compound command colors each part by its own writer", async () => {
