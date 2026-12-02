@@ -10,7 +10,9 @@ async function runCliProcess(args: string[], env: Record<string, string>) {
 	const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
-		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir(), ...env },
+		// The child's startup fills an unset or empty `PI_CONFIG_FILES` from `.env` files, which may spell it
+		// `OMP_CONFIG_FILES`; a lone delimiter keeps it set while naming no overlay file.
+		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir(), PI_CONFIG_FILES: path.delimiter, ...env },
 	});
 	const [exitCode, output, error] = await Promise.all([
 		proc.exited,
