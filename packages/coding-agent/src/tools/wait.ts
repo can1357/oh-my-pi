@@ -379,9 +379,29 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		}
 		// Refreshes owned-service tracking only; jobs are in-process, so a hung
 		// daemon must not turn every wait into an error.
+		const awaitRefresh = async (pending: Promise<unknown>): Promise<void> => {
+			try {
+				await pending;
+			} catch (error) {
+				// An interrupt landing during the refresh (most often the notice
+				// of the job this wait is for) ends the wait as one landing just
+				// after it does: the checks below and the aborted wake path.
+				if (signal?.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
+			}
+		};
+		// Set while the refresh is still out after a job settled first.
+		let pendingRefresh: Promise<unknown> | undefined;
 		if (cfgLaunchEnabled.get(this.session.settings)) {
 			const refresh = listServicesTolerant(this.session, signal);
-			void refresh.catch(() => {});
+			let refreshed = false;
+			void refresh.then(
+				() => {
+					refreshed = true;
+				},
+				() => {
+					refreshed = true;
+				},
+			);
 			// A job that settles while the daemon is still being reached ends the wait without it (#16303).
 			const settled = (manager?.getRunningJobs({ ownerId: senderId }) ?? []).map(job =>
 				job.promise.then(
@@ -389,14 +409,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					() => {},
 				),
 			);
-			try {
-				await Promise.race([refresh, ...settled]);
-			} catch (error) {
-				// An interrupt landing during the refresh (most often the notice
-				// of the job this wait is for) ends the wait as one landing just
-				// after it does: the checks below and the aborted wake path.
-				if (signal?.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
-			}
+			await awaitRefresh(Promise.race([refresh, ...settled]));
+			if (!refreshed) pendingRefresh = refresh;
 			const handOff = messaging && handOffMail(messaging);
 			if (handOff) {
 				await handOff;
@@ -414,6 +428,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				settledAtEntry,
 			});
 		}
+		// Nothing settled to return: service state decides what is left to wait for.
+		if (pendingRefresh) await awaitRefresh(pendingRefresh);
 		const serviceRunning = hasLiveOwnedService(this.session);
 		const cycle = messaging && !serviceRunning ? watchedAgentBlockedOnCaller(messaging, jobs) : undefined;
 		if (cycle) {
