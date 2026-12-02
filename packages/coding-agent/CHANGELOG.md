@@ -40,6 +40,7 @@
 - Fixed your latest instruction going missing after switching from an image-capable model to a text-only one in a session compacted with snapcompact; the text that replaces the archive's images now keeps your recent prompts ([#8792](https://github.com/can1357/oh-my-pi/issues/8792), [#21146](https://github.com/can1357/oh-my-pi/pull/21146) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Subagents no longer each keep a name-colour entry in memory for the rest of the session in modes that never draw agent colours, such as RPC ([#21154](https://github.com/can1357/oh-my-pi/pull/21154) by [@sjawhar](https://github.com/sjawhar)).
 - A model whose request address omp cannot form is no longer offered. A Claude-on-Vertex row carries its address as a template (`https://{location}-aiplatform.googleapis.com/v1/projects/{project}/…`), which only `GOOGLE_CLOUD_PROJECT`, `GCP_PROJECT` or `GCLOUD_PROJECT` with `GOOGLE_VERTEX_LOCATION`, `GOOGLE_CLOUD_LOCATION` or `VERTEX_LOCATION` fill; with either unset the request went to the host `{location}-aiplatform.googleapis.com` and failed to resolve. Gemini rows on Vertex, whose api composes its own URL, are unaffected ([#21158](https://github.com/can1357/oh-my-pi/pull/21158) by [@sjawhar](https://github.com/sjawhar)).
+- `edit` no longer writes literal carriage returns into files or file names when an `apply_patch`, `patch`, or streaming preview payload separates its rows with `\r\n` ([#21251](https://github.com/can1357/oh-my-pi/pull/21251) by [@eggpeat](https://github.com/eggpeat))
 
 ### Changed
 
