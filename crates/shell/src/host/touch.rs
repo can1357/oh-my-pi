@@ -268,7 +268,7 @@ mod tests {
 	use std::path::{Path, PathBuf};
 
 	use bstr::{BStr, BString};
-	use omp_vfs::{TouchBefore, report_touch};
+	use omp_vfs::report_touch;
 
 	use super::*;
 	use crate::bash::{CmdTag, JobId, Lineage, PgroupSpec, RunId, SigSet, StdioSpec, Vpid};
@@ -380,7 +380,7 @@ mod tests {
 	#[test]
 	fn shares_a_touch_route_across_pipeline_stages() {
 		let scratch = tempfile::tempdir().expect("scratch directory");
-		let file = scratch.path().join("notes.md");
+		let file = omp_vfs::change_path(&scratch.path().join("notes.md"));
 		std::fs::write(&file, "one\n").expect("write");
 		let id = "shell-test-pipeline";
 		let heard = Arc::new(Heard::default());
@@ -392,16 +392,16 @@ mod tests {
 				.expect("a touch route")
 				.0
 		};
-		let send = |before| report_touch(id, &file, before);
+		let send = || report_touch(id, &file);
 		let take = || std::mem::take(&mut *heard.0.lock());
 		let change = |before: &str, after: &str| {
 			vec![(file.clone(), Some(before.as_bytes().to_vec()), Some(after.as_bytes().to_vec()))]
 		};
 
-		assert!(!send(TouchBefore::Disk));
+		assert!(!send());
 		let first = launch();
 		let second = launch();
-		assert!(send(TouchBefore::Disk));
+		assert!(send());
 		std::fs::write(&file, "two\n").expect("write");
 		drop(first);
 		assert!(take().is_empty());
@@ -411,12 +411,12 @@ mod tests {
 		assert_eq!(take(), change("one\n", "three\n"));
 
 		let next = launch();
-		assert!(send(TouchBefore::Disk));
+		assert!(send());
 		std::fs::write(&file, "four\n").expect("write");
 		active.close_routes();
-		assert!(send(TouchBefore::Disk));
+		assert!(send());
 		drop(next);
 		assert_eq!(take(), change("three\n", "four\n"));
-		assert!(!send(TouchBefore::Disk));
+		assert!(!send());
 	}
 }
