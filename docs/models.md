@@ -767,7 +767,7 @@ Extensions can register providers at runtime (`pi.registerProvider(...)`), inclu
 - model replacement/append for a provider
 - custom stream handler registration for new API IDs
 - custom OAuth provider registration
-- `fetchDynamicModels` for a credential-aware live roster (cached with a default 24-hour TTL)
+- `fetchDynamicModels` for a credential-aware live roster (cached with the model-manager default two-hour TTL)
 - custom usage reporting and OAuth `modifyModels` projections reapplied after catalog rebuilds
 
 ## Auth and API key resolution order
