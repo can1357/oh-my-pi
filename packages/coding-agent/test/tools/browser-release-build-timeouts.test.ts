@@ -1,13 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { isPuppeteerTimeout, loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
-import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { getTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { type Page, TimeoutError } from "puppeteer-core";
 import { chromiumAvailable } from "./chromium-probe";
+import { browserInvoker, cleanUpBrowser, managedChromiumSession } from "../helpers/ucodingagen7";
 
 // Release builds minify class names, and Puppeteer names each error after its class, so its
 // timeouts are named like `Og` in the shipped binary. These tests rename the class the same way.
@@ -26,30 +23,12 @@ const server = Bun.serve({
 const baseUrl = `http://127.0.0.1:${server.port}`;
 
 afterAll(async () => {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
+	await cleanUpBrowser();
 	server.stop(true);
 }, 30_000);
 
 function createHost() {
-	const session: ToolSession = {
-		cwd: process.cwd(),
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			// Managed Chromium, whether or not omp's WebKit engine is installed on this machine.
-			"browser.webkit": false,
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-	const prelude = createBrowserPrelude(session);
-	return (parameters: unknown) =>
-		prelude.invoke(parameters, { session, toolCallId: "browser-release-build-timeouts-test" });
+	return browserInvoker(managedChromiumSession(), "browser-release-build-timeouts");
 }
 
 test("raises a main-frame wait past its timeout as Puppeteer's timeout, still named TimeoutError", async () => {

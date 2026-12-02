@@ -14,8 +14,8 @@
 //! build) appends its per-workload medians, plus the user-space instructions
 //! of one counted run per mode (Linux `perf_event_open`; `-` where the
 //! kernel refuses a counter), to
-//! `$CARGO_TARGET_TMPDIR/pi-shell-overhead-runs.txt`, and prints the rows
-//! over every run in that file: the median over runs of each run's median
+//! `pi-shell-overhead-runs.txt` beside the benchmark executable, and prints the
+//! rows over every run in that file: the median over runs of each run's median
 //! ratio, the spread of those ratios (min..max), and the instruction ratio
 //! (median over runs). A row passes when the time ratio is within its
 //! target, or when the instruction ratio is within it and the time ratio
@@ -24,7 +24,7 @@
 //! alternate the builds, five runs each:
 //!
 //! ```text
-//! rm -f target/tmp/pi-shell-overhead-runs.txt
+//! rm -f target/release/deps/pi-shell-overhead-runs.txt
 //! for r in 1 2 3 4 5; do
 //!   cango bench -p omp-shell --bench overhead
 //!   cango bench -p omp-shell --features no-safepoint-check --bench overhead
@@ -76,9 +76,6 @@ const MAX_SAFEPOINT_PCT: f64 = 3.0;
 
 /// Built without the per-op control-word check.
 const NO_SAFEPOINT_CHECK: bool = cfg!(feature = "no-safepoint-check");
-
-/// The runs of both builds, one line per run and workload.
-const RUNS: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/pi-shell-overhead-runs.txt");
 
 /// User-space instruction counts of this thread (Linux performance
 /// counters).
@@ -314,13 +311,19 @@ fn main() {
 		);
 		runs.push(Run { check, workload: workload.name().to_owned(), ns, instructions });
 	}
-	let text = runs
-		.iter()
-		.fold(std::fs::read_to_string(RUNS).unwrap_or_default(), |mut text, r| {
-			let _ = writeln!(text, "{}", r.line());
-			text
-		});
-	std::fs::write(RUNS, &text).expect("write the runs file");
+	// Both feature builds run from the same directory, even with a custom Cargo
+	// build-dir.
+	let runs_file = std::env::current_exe()
+		.expect("benchmark path")
+		.with_file_name("pi-shell-overhead-runs.txt");
+	let text =
+		runs
+			.iter()
+			.fold(std::fs::read_to_string(&runs_file).unwrap_or_default(), |mut text, r| {
+				let _ = writeln!(text, "{}", r.line());
+				text
+			});
+	std::fs::write(&runs_file, &text).expect("write the runs file");
 	let all: Vec<Run> = text.lines().filter_map(Run::parse).collect();
 	for (workload, _) in WORKLOADS {
 		let name = workload.name();
@@ -350,7 +353,7 @@ fn main() {
 			(!i.is_empty()).then(|| median(&mut i))
 		};
 		let (Some(with), Some(without)) = (none(true), none(false)) else {
-			println!("safepoint {name}: needs runs of both builds in {RUNS}");
+			println!("safepoint {name}: needs runs of both builds in {}", runs_file.display());
 			continue;
 		};
 		// Each run of one build against the other build's median: the spread.

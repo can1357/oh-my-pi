@@ -1,196 +1,162 @@
 import { Database, type Statement } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
+import { expect, it, spyOn } from "bun:test";
 import { resetEmbeddingProviderForTests, setEmbeddingProviderForTests } from "@oh-my-pi/pi-mnemopi/core/embeddings";
+import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { currentLoopPhase, TempDir } from "@oh-my-pi/pi-utils";
+import { environment, owned } from "./helpers/Umnemopi1";
 
-let checking = false;
-let monitoredExecutions = 0;
-let violations: { method: string; sql: string; stack: string | undefined }[] = [];
-const spies: { mockRestore(): void }[] = [];
-let memory: Mnemopi | undefined;
-let root: TempDir | undefined;
-const featureEnv = ["MNEMOPI_POLYPHONIC_RECALL", "MNEMOPI_ENHANCED_RECALL", "MNEMOPI_PROACTIVE_LINKING"];
-let savedEnv: (string | undefined)[] = [];
-
-function record(method: string, sql: string): void {
-	if (!checking) return;
-	monitoredExecutions++;
-	if (!currentLoopPhase()?.startsWith("mnemopi.")) {
-		violations.push({ method, sql, stack: new Error().stack?.split("\n").slice(1, 7).join("\n") });
-	}
-}
-
-function restoreSqlSpies(): void {
-	for (const spy of spies.splice(0).reverse()) spy.mockRestore();
-}
-
-function spyOnSql(): void {
+function watchSql() {
+	const violations: { method: string; sql: string; stack: string | undefined }[] = [];
+	const spies: { mockRestore(): void }[] = [];
 	const wrapped = new WeakSet<Statement>();
-	const wrap = (statement: Statement): Statement => {
-		if (wrapped.has(statement)) return statement;
-		wrapped.add(statement);
-		// Bun installs execution methods on each statement, and query() caches instances.
-		for (const method of ["all", "get", "run", "values", "iterate", "raw"] as const) {
-			const original = statement[method];
-			spies.push(
-				spyOn(statement, method).mockImplementation((...args: unknown[]) => {
-					record(`Statement.${method}`, String(statement));
-					return Reflect.apply(original, statement, args);
-				}),
-			);
+	let active = true;
+	let executions = 0;
+	function record(method: string, sql: string): void {
+		if (!active) return;
+		executions++;
+		if (!currentLoopPhase()?.startsWith("mnemopi.")) {
+			violations.push({ method, sql, stack: new Error().stack?.split("\n").slice(1, 7).join("\n") });
 		}
-		return statement;
+	}
+	for (const method of ["query", "prepare"] as const) {
+		const original = Database.prototype[method];
+		spies.push(
+			spyOn(Database.prototype, method).mockImplementation(function (
+				this: Database,
+				sql: string,
+				...args: unknown[]
+			) {
+				const statement: Statement = Reflect.apply(original, this, [sql, ...args]);
+				// Bun statement methods are instance-owned, and query() can return a cached instance.
+				if (!wrapped.has(statement)) {
+					wrapped.add(statement);
+					for (const operation of ["all", "get", "run", "values", "iterate", "raw"] as const) {
+						const execute = statement[operation];
+						spies.push(
+							spyOn(statement, operation).mockImplementation((...args: unknown[]) => {
+								record(`Statement.${operation}`, sql);
+								return Reflect.apply(execute, statement, args);
+							}),
+						);
+					}
+				}
+				return statement;
+			} as typeof original),
+		);
+	}
+	for (const method of ["run", "exec"] as const) {
+		const original = Database.prototype[method];
+		spies.push(
+			spyOn(Database.prototype, method).mockImplementation(function (
+				this: Database,
+				sql: string,
+				...args: unknown[]
+			) {
+				record(`Database.${method}`, sql);
+				return Reflect.apply(original, this, [sql, ...args]);
+			} as typeof original),
+		);
+	}
+	return {
+		violations,
+		get executions() {
+			return executions;
+		},
+		pause(work: () => void) {
+			active = false;
+			try {
+				work();
+			} finally {
+				active = true;
+			}
+		},
+		[Symbol.dispose]() {
+			for (const spy of spies.reverse()) spy.mockRestore();
+		},
 	};
-	const query = Database.prototype.query;
-	const prepare = Database.prototype.prepare;
-	const run = Database.prototype.run;
-	const exec = Database.prototype.exec;
-	spies.push(
-		spyOn(Database.prototype, "query").mockImplementation(function (
-			this: Database,
-			...args: Parameters<typeof query>
-		) {
-			return wrap(Reflect.apply(query, this, args));
-		} as typeof query),
-		spyOn(Database.prototype, "prepare").mockImplementation(function (
-			this: Database,
-			...args: Parameters<typeof prepare>
-		) {
-			return wrap(Reflect.apply(prepare, this, args));
-		} as typeof prepare),
-		spyOn(Database.prototype, "run").mockImplementation(function (this: Database, ...args: Parameters<typeof run>) {
-			record("Database.run", args[0]);
-			return Reflect.apply(run, this, args);
-		} as typeof run),
-		spyOn(Database.prototype, "exec").mockImplementation(function (this: Database, ...args: Parameters<typeof exec>) {
-			record("Database.exec", args[0]);
-			return Reflect.apply(exec, this, args);
-		} as typeof exec),
-	);
 }
 
-beforeEach(() => {
-	checking = false;
-	monitoredExecutions = 0;
-	violations = [];
-	savedEnv = featureEnv.map(key => process.env[key]);
-	for (const key of featureEnv) delete process.env[key];
-	spyOnSql();
-	expect(currentLoopPhase()).toBeUndefined();
-	checking = true;
-	try {
-		using control = new Database(":memory:");
-		control.query("SELECT 1").get();
-	} finally {
-		checking = false;
-	}
-	expect(violations).toHaveLength(1);
-	violations = [];
-	monitoredExecutions = 0;
-	root = TempDir.createSync("@mnemopi-loop-phase-");
+it.each([false, true])("labels every SQLite execution in facade flows (polyphonic=%s)", async polyphonic => {
+	using _settings = environment({
+		MNEMOPI_POLYPHONIC_RECALL: undefined,
+		MNEMOPI_ENHANCED_RECALL: undefined,
+		MNEMOPI_PROACTIVE_LINKING: undefined,
+	});
+	using root = TempDir.createSync();
+	const dbPath = root.join("mnemopi.db");
+	let extractionCalls = 0;
+	let consolidated = 0;
 	setEmbeddingProviderForTests({
-		embed: async function* (texts: readonly string[]) {
-			await Promise.resolve();
+		async *embed(texts) {
 			yield texts.map(() => [0.1, 0.2, 0.3]);
 		},
 		available: () => true,
 	});
-});
-
-afterEach(async () => {
-	checking = false;
 	try {
-		await memory?.flushExtractions();
-		memory?.close();
-	} finally {
-		memory = undefined;
-		restoreSqlSpies();
-		resetEmbeddingProviderForTests();
-		for (const [index, key] of featureEnv.entries()) {
-			if (savedEnv[index] === undefined) delete process.env[key];
-			else process.env[key] = savedEnv[index];
+		using monitor = watchSql();
+		{
+			using control = new Database(":memory:");
+			control.query("SELECT 1").get();
 		}
-		await root?.remove();
-		root = undefined;
-	}
-});
-
-describe("Mnemopi SQLite loop-phase coverage", () => {
-	for (const polyphonic of [false, true]) {
-		it(`labels every statement in ${polyphonic ? "cached polyphonic" : "default linear"} facade flows`, async () => {
-			const dbPath = root!.join("mnemopi.db");
-			let extractionCalls = 0;
-			let consolidatedItems = 0;
-			expect(currentLoopPhase()).toBeUndefined();
-			checking = true;
-			try {
-				memory = new Mnemopi({
+		expect(monitor.violations.splice(0)).toHaveLength(1);
+		{
+			using memory = owned(
+				new Mnemopi({
 					dbPath,
-					sessionId: "loop-phase-bank",
-					channelId: "loop-phase-bank",
+					sessionId: "bank",
+					channelId: "bank",
 					proactiveLinking: true,
 					polyphonicRecall: polyphonic,
 					enhancedRecall: polyphonic,
 					embeddings: { disabled: false, model: "loop-phase-test" },
 					llm: {
 						enabled: true,
-						complete: async () => {
+						complete: () => {
 							extractionCalls++;
-							await Promise.resolve();
-							return JSON.stringify({ facts: ["The user prefers invariant espresso"] });
+							return '{"facts":["The user prefers invariant espresso"]}';
 						},
 					},
-				});
-				const ids = [
-					"Alice owns the espresso launch checklist",
-					"The espresso launch checklist lives in the ops wiki",
-					"The espresso launch checklist covers rollback",
-				].map(content => memory!.remember(content, { source: "test", extract: true, scope: "bank" }));
+				}),
+			);
+			try {
+				const query = "espresso launch checklist";
+				const ids = ["belongs to Alice", "lives in the ops wiki", "covers rollback"].map(suffix =>
+					memory.remember(`The ${query} ${suffix}`, { source: "test", extract: true, scope: "bank" }),
+				);
 				await memory.flushExtractions();
-				expect(await memory.recall("espresso launch checklist", 5)).not.toHaveLength(0);
-				const options = { includeFacts: true, channelId: "loop-phase-bank" };
-				const first = await memory.recallEnhanced("espresso launch checklist", 5, options);
-				expect(first).not.toHaveLength(0);
+				expect((await memory.recall(query, 5)).map(row => row.id)).toContain(ids[0]);
+				const options = { includeFacts: true, channelId: "bank" };
+				const first = await memory.recallEnhanced(query, 5, options);
+				expect(first.map(row => row.id)).toContain(ids[0]);
 				if (polyphonic) {
-					expect(await memory.recallEnhanced("espresso launch checklist", 5, options)).toEqual(first);
+					expect(await memory.recallEnhanced(query, 5, options)).toEqual(first);
 					expect(memory.beam.caches.queryCache?.stats()).toMatchObject({ hits: 1, misses: 1 });
 				}
 				expect(memory.get(ids[0])).not.toBeNull();
 				expect(memory.update(ids[0], "Alice owns the revised espresso launch checklist")).toBe(true);
 				await memory.flushExtractions();
 				expect(memory.forget(ids[2])).toBe(true);
-				expect(memory.getStats().total_memories).toBeGreaterThan(0);
-				// sleep() requires timestamps older than half the working-memory TTL.
-				checking = false;
-				memory.beam.db.run("UPDATE working_memory SET timestamp = ? WHERE id IN (?, ?, ?)", [
-					"2000-01-01T00:00:00.000Z",
-					...ids,
-				]);
-				expect(currentLoopPhase()).toBeUndefined();
-				checking = true;
-				consolidatedItems = memory.sleep(false).items_consolidated ?? 0;
-				await memory.flushExtractions();
-				memory.close();
-				memory = undefined;
+				expect(memory.getStats().total_memories).toBe(2);
+				monitor.pause(() => {
+					memory.beam.db.run("UPDATE working_memory SET timestamp = '2000-01-01T00:00:00.000Z'");
+				});
+				consolidated = memory.sleep(false).items_consolidated ?? 0;
 			} finally {
-				checking = false;
+				await memory.flushExtractions();
 			}
-
-			// Read persisted rows after removing the spy, so fixture SQL is never checked.
-			restoreSqlSpies();
-			using db = new Database(dbPath, { readonly: true });
-			expect(extractionCalls).toBe(3);
-			const embeddings = db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM memory_embeddings").get();
-			const facts = db
-				.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM facts WHERE object = ?")
-				.get("The user prefers invariant espresso");
-			expect(embeddings!.count).toBeGreaterThan(0);
-			expect(facts!.count).toBeGreaterThan(0);
-			expect(consolidatedItems).toBeGreaterThan(0);
-			expect(monitoredExecutions).toBeGreaterThan(0);
-			expect(currentLoopPhase()).toBeUndefined();
-			expect(violations).toEqual([]);
-		});
+		}
+		expect(monitor.executions).toBeGreaterThan(1);
+		expect(currentLoopPhase()).toBeUndefined();
+		expect(monitor.violations).toEqual([]);
+	} finally {
+		resetEmbeddingProviderForTests();
 	}
+
+	using db = new Database(dbPath, { readonly: true });
+	expect(extractionCalls).toBe(3);
+	expect(consolidated).toBeGreaterThan(0);
+	expect(db.query("SELECT 1 FROM memory_embeddings LIMIT 1").get()).not.toBeNull();
+	expect(
+		db.query("SELECT 1 FROM facts WHERE object = 'The user prefers invariant espresso' LIMIT 1").get(),
+	).not.toBeNull();
 });

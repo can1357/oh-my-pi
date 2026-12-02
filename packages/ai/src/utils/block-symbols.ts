@@ -1,3 +1,5 @@
+import { parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils/json-parse";
+
 /** Stores streamed tool-call argument JSON for live renderers and parser recovery. */
 export const kStreamingPartialJson = Symbol("provider.block.partialJson");
 
@@ -24,6 +26,24 @@ export const kStreamingBlockIndex = Symbol("provider.block.index");
 
 /** Stores the last parsed argument prefix length for throttled streaming JSON parsing. */
 export const kStreamingLastParseLen = Symbol("provider.block.lastParseLen");
+
+/** Appends `delta` to a tool call's streamed argument JSON and refreshes its parsed `arguments` (throttled). */
+export function appendStreamingArguments(
+	block: {
+		arguments: Record<string, unknown>;
+		[kStreamingPartialJson]?: string;
+		[kStreamingLastParseLen]?: number;
+	},
+	delta: string,
+): void {
+	const partialJson = (block[kStreamingPartialJson] ?? "") + delta;
+	block[kStreamingPartialJson] = partialJson;
+	const throttled = parseStreamingJsonThrottled(partialJson, block[kStreamingLastParseLen] ?? 0);
+	if (throttled) {
+		block.arguments = throttled.value;
+		block[kStreamingLastParseLen] = throttled.parsedLen;
+	}
+}
 
 /**
  * The Cursor interaction envelope's `call_id` for a streamed tool-call block.
@@ -75,6 +95,20 @@ export function isCursorExecResolved(block: CursorExecResolvedCarrier | null | u
  */
 export function copyCursorExecResolved(target: CursorExecResolvedCarrier, source: CursorExecResolvedCarrier): void {
 	if (source[kCursorExecResolved] === true) target[kCursorExecResolved] = true;
+}
+
+/**
+ * Mirrors a source toolCall's streaming symbols (partial JSON, Cursor exec marker) onto a
+ * projected copy, so stream projectors that rebuild blocks keep the state symbol keys carry.
+ */
+export function syncToolCallSymbols(
+	target: StreamingPartialJsonCarrier & CursorExecResolvedCarrier,
+	source: StreamingPartialJsonCarrier & CursorExecResolvedCarrier,
+): void {
+	const partialJson = getStreamingPartialJson(source);
+	if (partialJson === undefined) clearStreamingPartialJson(target);
+	else setStreamingPartialJson(target, partialJson);
+	copyCursorExecResolved(target, source);
 }
 
 /**

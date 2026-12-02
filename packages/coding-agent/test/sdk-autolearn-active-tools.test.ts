@@ -1,138 +1,62 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { afterAll, describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
-// Guards the auto-learn tool ACTIVATION wiring in createAgentSession: createTools
-// force-includes manage_skill into the built registry for an enabled top-level
-// session, but an explicit `toolNames` whitelist would otherwise drop it from the
-// active set — so the SDK must re-activate it (mirroring the `yield` invariant),
-// or the nudge/guidance would point at a tool the model cannot call. No memory
-// backend is configured (manage_skill needs only `autolearn.enabled`), so the
-// session starts without a heavy backend.
-describe("createAgentSession auto-learn tool activation", () => {
-	let registryDir: string;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	const sessions: AgentSession[] = [];
-	function noDiscoveryOptions() {
-		return {
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
-		};
-	}
+// An explicit `toolNames` whitelist would drop force-included tools from the active set, so the SDK must
+// re-activate them (mirroring the `yield` invariant), or guidance points at a tool the model cannot call.
+describe("createAgentSession force-included tool activation", () => {
+	const kit = new LeanSessionKit("@pi-autolearn-active-");
+	afterAll(() => kit[Symbol.asyncDispose]());
 
-	beforeAll(async () => {
-		registryDir = path.join(os.tmpdir(), `pi-autolearn-active-${Snowflake.next()}`);
-		fs.mkdirSync(registryDir, { recursive: true });
-		authStorage = await AuthStorage.create(path.join(registryDir, "auth.db"));
-		modelRegistry = new ModelRegistry(authStorage);
-	});
-
-	afterAll(async () => {
-		await Promise.all(sessions.map(session => session.dispose().catch(() => {})));
-		authStorage.close();
-		if (fs.existsSync(registryDir)) removeSyncWithRetries(registryDir);
-	});
-
-	async function activeToolNames(settings: Settings): Promise<string[]> {
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			...noDiscoveryOptions(),
-			toolNames: ["read"],
-		});
-		sessions.push(session);
-		return session.getActiveToolNames();
-	}
-
-	it("activates force-included manage_skill in a restricted top-level session", async () => {
-		const names = await activeToolNames(Settings.isolated({ "autolearn.enabled": true }));
-		expect(names).toContain("read");
-		// Built by createTools' force-include AND activated by the SDK's explicit-list
-		// re-inclusion, so guidance/controller point at a callable tool.
-		expect(names).toContain("manage_skill");
+	it.each<{
+		name: string;
+		settings: Record<string, unknown>;
+		options: Partial<CreateAgentSessionOptions>;
+		active: string[];
+		inactive?: string[];
+	}>([
+		{
+			name: "activates manage_skill in a restricted auto-learn session",
+			settings: { "autolearn.enabled": true },
+			options: { toolNames: ["read"] },
+			active: ["read", "manage_skill"],
+		},
+		{
+			name: "omits manage_skill from a restricted session when auto-learn is off",
+			settings: {},
+			options: { toolNames: ["read"] },
+			active: ["read"],
+			inactive: ["manage_skill"],
+		},
+		{
+			name: "activates checkpoint with an explicit rewind",
+			settings: { "checkpoint.enabled": true },
+			options: { toolNames: ["rewind"], requireYieldTool: true },
+			active: ["checkpoint", "rewind"],
+		},
+		{
+			name: "activates rewind with an explicit checkpoint in a restricted session",
+			settings: { "checkpoint.enabled": true },
+			options: { toolNames: ["checkpoint"], requireYieldTool: true, restrictToolNames: true },
+			active: ["checkpoint", "rewind"],
+		},
+	])("$name", async ({ settings, options, active, inactive = [] }) => {
+		const names = (await kit.start({ settings: Settings.isolated(settings), ...options })).getActiveToolNames();
+		for (const name of active) expect(names).toContain(name);
+		for (const name of inactive) expect(names).not.toContain(name);
 	});
 
 	it("initializes the selected memory backend before an auto-learn session can run", async () => {
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
+		const session = await kit.start({
 			settings: Settings.isolated({
 				"autolearn.enabled": true,
 				"memory.backend": "hindsight",
 				"hindsight.apiUrl": "http://127.0.0.1:1",
 				"hindsight.mentalModelsEnabled": false,
 			}),
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			...noDiscoveryOptions(),
 			toolNames: ["read"],
 		});
-		sessions.push(session);
-
 		expect(session.getHindsightSessionState()).toBeDefined();
-	});
-
-	it("omits manage_skill from a restricted session when auto-learn is off", async () => {
-		const names = await activeToolNames(Settings.isolated({}));
-		expect(names).toContain("read");
-		expect(names).not.toContain("manage_skill");
-	});
-
-	it("activates checkpoint and rewind when only rewind is in an explicit toolNames list", async () => {
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "checkpoint.enabled": true }),
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			...noDiscoveryOptions(),
-			toolNames: ["rewind"],
-			requireYieldTool: true,
-		});
-		sessions.push(session);
-		const names = session.getActiveToolNames();
-		expect(names).toContain("checkpoint");
-		expect(names).toContain("rewind");
-	});
-
-	it("activates checkpoint and rewind in a restricted session with one-sided toolNames", async () => {
-		const { session } = await createAgentSession({
-			cwd: registryDir,
-			agentDir: registryDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "checkpoint.enabled": true }),
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			...noDiscoveryOptions(),
-			toolNames: ["checkpoint"],
-			requireYieldTool: true,
-			restrictToolNames: true,
-		});
-		sessions.push(session);
-		const names = session.getActiveToolNames();
-		expect(names).toContain("checkpoint");
-		expect(names).toContain("rewind");
 	});
 });

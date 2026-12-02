@@ -1,17 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The extension link browser: the session's replies on the alternate screen,
- * so links an extension owns (registered link schemes) that scrolled into
- * the terminal's history can still be picked.
- *
- * The terminal draws the replies' prose with every extension link label
- * tagged (typing a tag picks its link; a click on a label picks it too),
- * scrolled with ↑/↓, PgUp/PgDn, Home/End and the wheel; Esc closes. It opens
- * at the bottom. A Tern terminal clicks extension links in the transcript
- * itself: natively the browser is a card listing every extension link of the
- * replies, a pick activates it.
- *
- * The terminal look is `omp.overlay.linkBrowser` (`src/ui/styles/pickers/link-browser.ts`).
+ * The extension link browser: the session's replies on the alternate screen, so extension links (registered link
+ * schemes) that scrolled into the terminal's history can still be picked. The terminal draws the replies' prose
+ * with each link label tagged (type the tag or click the label), scrolled by keys and wheel, opening at the bottom;
+ * Tern (which clicks such links in the transcript itself) gets a card listing them. Terminal look:
+ * `omp.overlay.linkBrowser` (`src/ui/styles/pickers/link-browser.ts`).
  */
 import { computed, type JSXNode, type KeyEvent, read, type Reactive, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { lexMarkdown, type Token, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
@@ -84,52 +77,40 @@ export function LinkBrowser(props: LinkBrowserProps): JSXNode {
 	const typed = signal("");
 	let sheet: UiNode | undefined;
 
+	const measure = () => (sheet ? linkBrowserMeasure(sheet) : undefined);
+
 	/** Scroll by `delta` rows from where the last paint showed the body. */
 	const scroll = (delta: number | "top" | "bottom"): void => {
-		const measure = sheet ? linkBrowserMeasure(sheet) : undefined;
-		const max = measure?.max ?? 0;
+		const max = measure()?.max ?? 0;
 		const from = Math.min(offset(), max);
-		const next = delta === "top" ? 0 : delta === "bottom" ? max : Math.max(0, Math.min(max, from + delta));
-		offset.set(next);
+		offset.set(delta === "top" ? 0 : delta === "bottom" ? max : Math.max(0, Math.min(max, from + delta)));
 	};
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
-		const page = Math.max(1, (sheet ? linkBrowserMeasure(sheet)?.visible : undefined) ?? 1) - 1;
 		if (matchesSelectCancel(key)) {
 			props.onClose();
 			return true;
 		}
-		switch (selectKeyId(key)) {
-			case "up":
-				scroll(-1);
-				return true;
-			case "down":
-				scroll(1);
-				return true;
-			case "pageUp":
-				scroll(-Math.max(1, page));
-				return true;
-			case "pageDown":
-				scroll(Math.max(1, page));
-				return true;
-			case "home":
-				scroll("top");
-				return true;
-			case "end":
-				scroll("bottom");
-				return true;
-		}
-		if (!/^[a-z]$/.test(key.id)) return true;
-		const measure = sheet ? linkBrowserMeasure(sheet) : undefined;
-		if (!measure || measure.crowded) return true;
-		const next = typed() + key.id;
-		const matching = measure.tags.filter(hint => hint.tag.startsWith(next));
-		const picked = matching.length === 1 && matching[0]!.tag === next ? matching[0]! : undefined;
-		if (matching.length === 0 || picked) {
-			typed.set("");
+		const shown = measure();
+		const page = Math.max(1, (shown?.visible ?? 1) - 1);
+		const moves: Record<string, number | "top" | "bottom"> = {
+			up: -1,
+			down: 1,
+			pageUp: -page,
+			pageDown: page,
+			home: "top",
+			end: "bottom",
+		};
+		const move = moves[selectKeyId(key)];
+		if (move !== undefined) scroll(move);
+		else if (/^[a-z]$/.test(key.id) && shown && !shown.crowded) {
+			const next = typed() + key.id;
+			const matching = shown.tags.filter(hint => hint.tag.startsWith(next));
+			const picked = matching.length === 1 && matching[0]!.tag === next ? matching[0] : undefined;
+			typed.set(matching.length === 0 || picked ? "" : next);
 			if (picked) props.onActivate(picked.url);
-		} else typed.set(next);
+		}
 		return true;
 	};
 

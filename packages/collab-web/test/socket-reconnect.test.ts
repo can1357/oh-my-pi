@@ -1,116 +1,78 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import { GuestClient } from "../src/lib/client";
-import { encodeBase64Url } from "../src/lib/link";
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import type { GuestClient } from "../src/lib/client";
+import { guestClient } from "./helpers/Ucollabweb1";
 
 const NativeWebSocket = globalThis.WebSocket;
-const LINK = `transient-network-room#${encodeBase64Url(new Uint8Array(32))}`;
+const sockets: ScriptedWebSocket[] = [];
+let client: GuestClient;
 
 class ScriptedWebSocket {
 	static readonly CONNECTING = 0;
 	static readonly OPEN = 1;
-	static readonly CLOSING = 2;
 	static readonly CLOSED = 3;
-	static instances: ScriptedWebSocket[] = [];
-
-	readonly url: string;
-	binaryType = "arraybuffer";
-	onclose: ((event: CloseEvent) => void) | null = null;
-	onerror: ((event: Event) => void) | null = null;
-	onmessage: ((event: MessageEvent) => void) | null = null;
-	onopen: ((event: Event) => void) | null = null;
 	readyState = ScriptedWebSocket.CONNECTING;
+	onopen?: (event: Event) => void;
+	onclose?: (event: CloseEvent) => void;
+	onmessage?: (event: MessageEvent) => void;
 
-	constructor(url: string | URL) {
-		this.url = String(url);
-		ScriptedWebSocket.instances.push(this);
+	constructor() {
+		sockets.push(this);
 	}
 
-	send(_data: unknown): void {}
+	send(): void {}
 
 	open(): void {
 		this.readyState = ScriptedWebSocket.OPEN;
 		this.onopen?.(new Event("open"));
 	}
 
-	message(data: string): void {
-		this.onmessage?.(new MessageEvent("message", { data }));
-	}
-
-	relayClose(code: number, reason: string): void {
+	close(code = 1000, reason = "closed"): void {
+		if (this.readyState === ScriptedWebSocket.CLOSED) return;
 		this.readyState = ScriptedWebSocket.CLOSED;
 		this.onclose?.(new CloseEvent("close", { code, reason }));
 	}
-
-	close(code = 1000, reason = "closed"): void {
-		if (this.readyState === ScriptedWebSocket.CLOSED) return;
-		this.relayClose(code, reason);
-	}
 }
 
-function installScriptedWebSocket(): void {
-	ScriptedWebSocket.instances = [];
+beforeEach(() => {
+	vi.useFakeTimers();
+	vi.spyOn(Math, "random").mockReturnValue(0.5);
 	Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: ScriptedWebSocket });
-}
-
-function restoreNativeWebSocket(): void {
-	Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: NativeWebSocket });
-}
-
-function instance(index: number): ScriptedWebSocket {
-	const ws = ScriptedWebSocket.instances[index];
-	if (!ws) throw new Error(`WebSocket instance ${index} was not created`);
-	return ws;
-}
+	client = guestClient();
+	client.connect();
+	sockets[0]!.open();
+});
 
 afterEach(() => {
-	restoreNativeWebSocket();
+	client.close();
+	sockets.length = 0;
+	Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: NativeWebSocket });
 	vi.restoreAllMocks();
 	vi.useRealTimers();
 });
 
-describe("browser guest room recovery", () => {
-	it("stays reconnecting while a dropped host recreates the room", () => {
-		vi.useFakeTimers();
-		vi.spyOn(Math, "random").mockReturnValue(0.5);
-		installScriptedWebSocket();
-		const client = new GuestClient(LINK, "tester");
+it("stays reconnecting with backoff while a dropped host recreates the room", () => {
+	const first = sockets[0]!;
+	expect(client.getSnapshot().phase).toBe("waiting");
+	first.onmessage?.(new MessageEvent("message", { data: '{"t":"room-closed"}' }));
+	expect(client.getSnapshot().phase).not.toBe("ended");
+	first.close(4001, "room closed");
+	expect(client.getSnapshot().phase).toBe("reconnecting");
 
-		try {
-			client.connect();
-			instance(0).open();
-			expect(client.getSnapshot().phase).toBe("waiting");
+	vi.advanceTimersByTime(1_000);
+	const retry = sockets[1]!;
+	retry.open();
+	retry.close(4004, "no such room");
+	expect(client.getSnapshot().phase).toBe("reconnecting");
+	vi.advanceTimersByTime(1_000);
+	expect(sockets).toHaveLength(2);
+	vi.advanceTimersByTime(1_000);
+	sockets[2]!.open();
+	expect(client.getSnapshot().phase).toBe("reconnecting");
+});
 
-			instance(0).message('{"t":"room-closed"}');
-			expect(client.getSnapshot().phase).not.toBe("ended");
-			instance(0).relayClose(4001, "room closed");
-			expect(client.getSnapshot().phase).toBe("reconnecting");
-
-			vi.advanceTimersByTime(1_000);
-			instance(1).open();
-			instance(1).relayClose(4004, "no such room");
-			expect(client.getSnapshot().phase).toBe("reconnecting");
-
-			vi.advanceTimersByTime(1_000);
-			expect(ScriptedWebSocket.instances).toHaveLength(2);
-			vi.advanceTimersByTime(1_000);
-			instance(2).open();
-			expect(client.getSnapshot().phase).toBe("reconnecting");
-		} finally {
-			client.close();
-		}
-	});
-
-	it("ends an initial join when the room does not exist", () => {
-		vi.useFakeTimers();
-		installScriptedWebSocket();
-		const client = new GuestClient(LINK, "tester");
-
-		client.connect();
-		instance(0).open();
-		instance(0).relayClose(4004, "no such room");
-
-		expect(client.getSnapshot()).toMatchObject({ phase: "ended", endedReason: "no such room" });
-		vi.advanceTimersByTime(30_000);
-		expect(ScriptedWebSocket.instances).toHaveLength(1);
-	});
+it("ends an initial join without retry when the room does not exist", () => {
+	sockets[0]!.close(4004, "no such room");
+	expect(client.getSnapshot()).toMatchObject({ phase: "ended", endedReason: "no such room" });
+	vi.advanceTimersByTime(30_000);
+	expect(sockets).toHaveLength(1);
 });

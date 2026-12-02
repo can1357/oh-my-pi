@@ -6,9 +6,10 @@
  * bold and centred. A text chip shows its first lines muted; an image or
  * video chip its picture centred, where the terminal draws images as cells
  * of text (kitty Unicode placeholders, the only form that fits between the
- * card's borders), else its glyph.
+ * card's borders), else its glyph. While its image still loads (a `progress`
+ * child), the glyph over a bar filled as far as it is along.
  */
-import type { TspImageProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import type { TspImageProps, TspProgressProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { pictureRows } from "@oh-my-pi/pi-tui/term/painters/image";
@@ -25,7 +26,11 @@ export type ChipCardTerm = {
 
 const INNER_COLS = 12;
 const INNER_ROWS = 4;
+/** Rows a chip card band paints: the 12×4 card interior plus its top and bottom borders. */
+export const CHIP_BAND_ROWS = INNER_ROWS + 2;
 const CARD_GAP = 2;
+/** Cells of a loading chip's progress bar. */
+const BAR_COLS = 10;
 
 function plain(text: TspText | undefined): string {
 	if (text === undefined) return "";
@@ -70,9 +75,19 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 	};
 	const children = node.children();
 	const kind = props.term?.kind ?? "paste";
-	const caption = textOf(children.at(-1));
+	const caption = textOf(children.findLast(child => child.kind === "text"));
+	const progress = children.find(child => child.kind === "progress");
 	let interior: string[];
-	if (kind === "paste") {
+	if (progress) {
+		const glyph = theme.symbols.symbol(`chip.${kind}`);
+		const value = (progress.props() as TspProgressProps).value;
+		// Unknown progress leaves the bar empty.
+		const filled = value === null ? 0 : Math.round(Math.min(1, Math.max(0, value)) * BAR_COLS);
+		const bar = `${ink("━".repeat(filled))}${theme.fg("dim", "─".repeat(BAR_COLS - filled))}`;
+		const pad = " ".repeat(Math.max(0, Math.floor((BAR_COLS - visibleWidth(glyph)) / 2)));
+		const head = `${pad}${theme.fg("muted", glyph)}${" ".repeat(Math.max(0, BAR_COLS - visibleWidth(glyph) - pad.length))}`;
+		interior = centred([head, bar], BAR_COLS);
+	} else if (kind === "paste") {
 		const lines = textOf(children[0]).split("\n").slice(0, INNER_ROWS);
 		interior = Array.from({ length: INNER_ROWS }, (_, i) => {
 			const line = truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "");

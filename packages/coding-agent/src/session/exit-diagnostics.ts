@@ -3,9 +3,17 @@ import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
 import type { SessionEntry } from "./session-entries";
+import type { SessionManager } from "./session-manager";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
 export const SESSION_EXIT_CUSTOM_TYPE = "session_exit";
+/** Persisted boundary between activations of a top-level session. */
+export const SESSION_ACTIVATION_CUSTOM_TYPE = "session_activation";
+
+/** Record a persisted root session becoming active before it starts new work. */
+export function recordSessionActivation(manager: SessionManager): void {
+	if (manager.getSessionFile()) manager.appendCustomEntry(SESSION_ACTIVATION_CUSTOM_TYPE);
+}
 
 /**
  * Compact projection of tool-call arguments persisted with the start marker.
@@ -98,6 +106,54 @@ function readSessionExit(entry: SessionEntry): SessionExitData | undefined {
 		recordedAt,
 		pendingToolCalls: readPendingToolCalls(entry.data.pendingToolCalls),
 	};
+}
+
+/**
+ * Subagents `omp --restore` goes on with as background jobs, keyed by the id of the
+ * parent's `task` call that spawned them. A restored turn whose cut-off batch holds
+ * such a call must not replay it: the replay would spawn them a second time.
+ */
+export type ContinuingSubagents = Readonly<Record<string, readonly string[]>>;
+
+/**
+ * The `continuing` subagents spawned by a call of the branch's last tool batch since
+ * its last user prompt: the batch a restored turn would otherwise replay.
+ */
+export function continuingFromLastBatch(entries: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
+	return lastToolBatch(entries)?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
+}
+
+/**
+ * Whether a call of the branch's last tool batch since its last user prompt started
+ * running (a `tool_execution_start` marker follows the batch). Its effects may have
+ * landed even when its result did not, so a restored turn must not replay the batch.
+ */
+export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
+	const batch = lastToolBatch(entries);
+	if (!batch) return false;
+	const callIds = new Set(batch.callIds);
+	for (let index = batch.index + 1; index < entries.length; index++) {
+		const marker = readToolExecutionStart(entries[index]!);
+		if (marker && callIds.has(marker.toolCallId)) return true;
+	}
+	return false;
+}
+
+/** The branch's last tool batch since its last user prompt: its assistant entry's index and call ids. */
+function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callIds: string[] } | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index]!;
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (message.role === "user") return undefined;
+		if (message.role !== "assistant" || !message.content.some(isToolCallContent)) continue;
+		const callIds: string[] = [];
+		for (const part of message.content) {
+			if (part.type === "toolCall") callIds.push(part.id);
+		}
+		return { index, callIds };
+	}
+	return undefined;
 }
 
 /** Why an interrupted-turn abort record ends a turn its process never finished. */
@@ -383,6 +439,21 @@ export function summarizeToolArguments(args: unknown): ToolArgumentSummary | und
 		summary.path = truncateSummaryField(args.path);
 	}
 	return summary.command !== undefined || summary.path !== undefined ? summary : undefined;
+}
+
+/**
+ * When each tool call among `entries` began running (wall-clock ms), by call id, from its
+ * `tool_execution_start` marker: a transcript rebuild times the replayed call's run from it.
+ */
+export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<string, number> {
+	const starts = new Map<string, number>();
+	for (const entry of entries) {
+		const start = readToolExecutionStart(entry);
+		if (!start) continue;
+		const at = Date.parse(start.startedAt);
+		if (Number.isFinite(at)) starts.set(start.toolCallId, at);
+	}
+	return starts;
 }
 
 function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | undefined {

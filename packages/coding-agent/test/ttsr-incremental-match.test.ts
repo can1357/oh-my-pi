@@ -28,10 +28,31 @@ function names(rules: Rule[]): string[] {
 	return rules.map(match => match.name);
 }
 
+function matching(...rules: Rule[]): TtsrManager {
+	const manager = new TtsrManager({ enabled: true });
+	for (const candidate of rules) manager.addRule(candidate);
+	return manager;
+}
+
+function measured(needle: string, fn: () => void): number {
+	// Work, rather than wall time, distinguishes a rescan from an incremental scan.
+	let scanned = 0;
+	const test = RegExp.prototype.test;
+	const spy = vi.spyOn(RegExp.prototype, "test").mockImplementation(function (this: RegExp, input: string) {
+		if (this.source.includes(needle)) scanned += input.length;
+		return test.call(this, input);
+	});
+	try {
+		fn();
+	} finally {
+		spy.mockRestore();
+	}
+	return scanned;
+}
+
 describe("TTSR incremental stream matching", () => {
 	it("matches a single-line condition split across deltas deep into a long stream", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule(rule("forbidden", "FORBIDDEN_\\w+\\("));
+		const manager = matching(rule("forbidden", "FORBIDDEN_\\w+\\("));
 		expect(manager.checkDelta(FILLER, TEXT)).toEqual([]);
 		expect(manager.checkDelta("call FORBID", TEXT)).toEqual([]);
 		expect(manager.checkDelta("DEN_api", TEXT)).toEqual([]);
@@ -83,8 +104,7 @@ describe("TTSR incremental stream matching", () => {
 	});
 
 	it("finds a condition spanning lines on the final check of a long stream", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule(rule("begin-end", "BEGIN\\s+END"));
+		const manager = matching(rule("begin-end", "BEGIN\\s+END"));
 		manager.checkDelta(FILLER, TEXT);
 		manager.checkDelta("BEGIN\n", TEXT);
 		manager.checkDelta("END\n", TEXT);
@@ -92,8 +112,7 @@ describe("TTSR incremental stream matching", () => {
 	});
 
 	it("scans growing snapshots incrementally and fully once final", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule(rule("forbidden", "FORBIDDEN"));
+		const manager = matching(rule("forbidden", "FORBIDDEN"));
 		manager.addRule(rule("begin-end", "BEGIN\\s+END"));
 		let snapshot = FILLER;
 		expect(manager.checkSnapshot(snapshot, TEXT, { final: false })).toEqual([]);
@@ -107,8 +126,7 @@ describe("TTSR incremental stream matching", () => {
 	});
 
 	it("bounds match excerpts and collapses multiline whitespace without including the whole stream", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule(rule("begin-end", "BEGIN\\s+END"));
+		const manager = matching(rule("begin-end", "BEGIN\\s+END"));
 		const snapshot = `${"before ".repeat(100)}BEGIN\n\tEND${" after".repeat(100)}`;
 		expect(names(manager.checkSnapshot(snapshot, TEXT))).toEqual(["begin-end"]);
 		const excerpt = manager.matchExcerpt("begin-end", TEXT);
@@ -119,8 +137,7 @@ describe("TTSR incremental stream matching", () => {
 	});
 
 	it("limits long regex matches and replaces the excerpt when a snapshot is rewritten", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule(rule("long", "TOKEN_\\w+"));
+		const manager = matching(rule("long", "TOKEN_\\w+"));
 		expect(names(manager.checkSnapshot(`TOKEN_${"x".repeat(1_000)}`, TEXT))).toEqual(["long"]);
 		expect(manager.matchExcerpt("long", TEXT)!.length).toBeLessThanOrEqual(241);
 		expect(manager.matchExcerpt("long", TEXT)).toEndWith("…");
@@ -129,8 +146,7 @@ describe("TTSR incremental stream matching", () => {
 	});
 
 	it("leaves a non-interrupting rule to the final check", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule({ ...rule("warn", "WARN_ME"), interruptMode: "never" });
+		const manager = matching({ ...rule("warn", "WARN_ME"), interruptMode: "never" });
 		expect(manager.checkDelta("WARN_ME\n", TEXT)).toEqual([]);
 		expect(manager.checkDelta(FILLER, TEXT)).toEqual([]);
 		expect(names(manager.checkDelta("", TEXT, { final: true }))).toEqual(["warn"]);
@@ -138,23 +154,20 @@ describe("TTSR incremental stream matching", () => {
 	});
 
 	it("names a non-interrupting rule the stream already broke when another rule interrupts it", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule({ ...rule("warn", "WARN_ME"), interruptMode: "never" });
+		const manager = matching({ ...rule("warn", "WARN_ME"), interruptMode: "never" });
 		manager.addRule({ ...rule("stop", "STOP_NOW"), interruptMode: "always" });
 		expect(manager.checkDelta("WARN_ME\n", TEXT)).toEqual([]);
 		expect(names(manager.checkDelta("STOP_NOW", TEXT)).sort()).toEqual(["stop", "warn"]);
 	});
 
 	it("omits zero-width excerpts without losing the rule match", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule(rule("assertion", "(?=[\\s\\S]*FORBIDDEN)"));
+		const manager = matching(rule("assertion", "(?=[\\s\\S]*FORBIDDEN)"));
 		expect(names(manager.checkSnapshot(`${FILLER}FORBIDDEN`, TEXT))).toEqual(["assertion"]);
 		expect(manager.matchExcerpt("assertion", TEXT)).toBeUndefined();
 	});
 
 	it("isolates excerpts between streams and discards them at stream boundaries", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule({ ...rule("token", "TOKEN_\\w+"), scope: ["tool"] });
+		const manager = matching({ ...rule("token", "TOKEN_\\w+"), scope: ["tool"] });
 		const first: TtsrMatchContext = { source: "tool", streamKey: "toolcall:first" };
 		const second: TtsrMatchContext = { source: "tool", streamKey: "toolcall:second" };
 		manager.checkSnapshot("TOKEN_first", first);
@@ -169,29 +182,18 @@ describe("TTSR incremental stream matching", () => {
 	});
 
 	it("matches a condition that arrives late in a snapshot growing in small chunks, scanning each chunk once", () => {
-		const manager = new TtsrManager({ enabled: true });
-		manager.addRule(rule("forbidden", `FORBIDDEN_\\w+\\(${NATIVE_ONLY}`));
-		// Count regex input instead of timing it: wall-clock ratios flake under load.
-		const test = RegExp.prototype.test;
-		let scanned = 0;
-		const spy = vi.spyOn(RegExp.prototype, "test").mockImplementation(function (this: RegExp, input: string) {
-			if (this.source.includes("FORBIDDEN_")) scanned += input.length;
-			return test.call(this, input);
-		});
-		try {
-			let snapshot = "";
+		const manager = matching(rule("forbidden", `FORBIDDEN_\\w+\\(${NATIVE_ONLY}`));
+		let snapshot = "";
+		const scanned = measured("FORBIDDEN_", () => {
 			for (let index = 0; index < 2_000; index++) {
 				snapshot += "const value = compute(input);\n";
 				expect(manager.checkSnapshot(snapshot, TEXT, { final: false })).toEqual([]);
 			}
 			snapshot += "FORBIDDEN_api(1);\n";
 			expect(names(manager.checkSnapshot(snapshot, TEXT))).toEqual(["forbidden"]);
-			// Every chunk is read; a whole-buffer rescan per update would read the stream ~1000 times over.
-			expect(scanned).toBeGreaterThanOrEqual(snapshot.length);
-			expect(scanned).toBeLessThan(2 * snapshot.length);
-		} finally {
-			spy.mockRestore();
-		}
+		});
+		expect(scanned).toBeGreaterThanOrEqual(snapshot.length);
+		expect(scanned).toBeLessThan(2 * snapshot.length);
 	});
 
 	describe("one long unterminated line (raw tool-argument JSON escapes its newlines)", () => {
@@ -211,24 +213,14 @@ describe("TTSR incremental stream matching", () => {
 		}
 
 		it("reads the line a bounded number of times instead of once per delta", () => {
-			const manager = new TtsrManager({ enabled: true });
-			manager.addRule(toolRule("force-push", `git\\s+push\\s+--force${NATIVE_ONLY}`));
+			const manager = matching(toolRule("force-push", `git\\s+push\\s+--force${NATIVE_ONLY}`));
 			const wire = JSON.stringify({ command: "echo ok\n".repeat(8_192) });
-			const test = RegExp.prototype.test;
-			let scanned = 0;
-			const spy = vi.spyOn(RegExp.prototype, "test").mockImplementation(function (this: RegExp, input: string) {
-				if (this.source.includes("push")) scanned += input.length;
-				return test.call(this, input);
-			});
-			try {
+			const scanned = measured("push", () => {
 				for (const matches of stream(manager, wire)) expect(matches).toEqual([]);
 				expect(manager.checkDelta("", TOOL, { final: true })).toEqual([]);
-				// Rescanning the whole line on every 16-character delta reads it ~2000 times over.
-				expect(scanned).toBeGreaterThanOrEqual(wire.length);
-				expect(scanned).toBeLessThan(16 * wire.length);
-			} finally {
-				spy.mockRestore();
-			}
+			});
+			expect(scanned).toBeGreaterThanOrEqual(wire.length);
+			expect(scanned).toBeLessThan(16 * wire.length);
 		});
 
 		it("still reports a match deep in the line mid-stream, and exactly on the final check", () => {
@@ -236,8 +228,7 @@ describe("TTSR incremental stream matching", () => {
 			const wire = JSON.stringify({ command: `${filler}git push --force origin main\n${filler}` });
 			const matchEnd = wire.indexOf("--force") + "--force".length;
 
-			const manager = new TtsrManager({ enabled: true });
-			manager.addRule(toolRule("force-push", "git\\s+push\\s+--force"));
+			const manager = matching(toolRule("force-push", "git\\s+push\\s+--force"));
 			const results = stream(manager, wire);
 			const firstHit = results.findIndex(matches => names(matches).includes("force-push"));
 			expect(firstHit).toBeGreaterThanOrEqual(0);
@@ -245,8 +236,7 @@ describe("TTSR incremental stream matching", () => {
 			expect(firstHit * DELTA + DELTA).toBeGreaterThanOrEqual(matchEnd);
 			expect(firstHit * DELTA).toBeLessThanOrEqual(matchEnd * 1.25 + DELTA);
 
-			const finalOnly = new TtsrManager({ enabled: true });
-			finalOnly.addRule(toolRule("force-push", "git\\s+push\\s+--force"));
+			const finalOnly = matching(toolRule("force-push", "git\\s+push\\s+--force"));
 			const cut = matchEnd + 64;
 			stream(finalOnly, wire.slice(0, cut));
 			expect(names(finalOnly.checkDelta("", TOOL, { final: true }))).toEqual(["force-push"]);
@@ -254,89 +244,59 @@ describe("TTSR incremental stream matching", () => {
 	});
 });
 
+function inspectWrite(matcherDigest: TtsrTool["matcherDigest"], args: Record<string, unknown>) {
+	const tools = [{ name: "write", matcherDigest }];
+	const inspector = new TtsrToolInspector(
+		() => tools,
+		() => "/repo",
+	);
+	const call: ToolCall = { type: "toolCall", id: "call-1", name: "write", arguments: args };
+	return { digest: () => inspector.digest(call), paths: () => inspector.matchContext(call, 0).filePaths };
+}
+
 describe("TTSR tool inspection cache", () => {
-	it("re-inspects arguments an in-band stream grows in place", () => {
-		const write: TtsrTool = {
-			name: "write",
-			matcherDigest: args =>
-				args && typeof args === "object" && "content" in args && typeof args.content === "string"
-					? args.content
-					: undefined,
-		};
-		const inspector = new TtsrToolInspector(
-			() => [write],
-			() => "/repo",
-		);
-		const args: Record<string, unknown> = { path: "src/a", content: "safe" };
-		const toolCall: ToolCall = { type: "toolCall", id: "call-1", name: "write", arguments: args };
-		expect(inspector.digest(toolCall)).toBe("safe");
-		expect(inspector.matchContext(toolCall, 0).filePaths).toContain("src/a");
-
-		args.path = "src/a.ts";
-		args.content = "safe FORBIDDEN";
-		expect(inspector.digest(toolCall)).toBe("safe FORBIDDEN");
-		expect(inspector.matchContext(toolCall, 0).filePaths).toContain("src/a.ts");
-	});
-
 	it("re-inspects reused arguments rewritten to same-length values, including nested ones", () => {
-		const write: TtsrTool = {
-			name: "write",
-			// Reads a nested field too, so a nested in-place edit changes the digest.
-			matcherDigest: args => {
-				if (!args || typeof args !== "object" || !("content" in args) || typeof args.content !== "string") {
-					return undefined;
-				}
-				const meta = "meta" in args && args.meta && typeof args.meta === "object" ? args.meta : undefined;
-				const mode = meta && "mode" in meta && typeof meta.mode === "string" ? meta.mode : "";
-				return `${args.content}:${mode}`;
-			},
-		};
-		const inspector = new TtsrToolInspector(
-			() => [write],
-			() => "/repo",
-		);
 		const meta = { mode: "a" };
-		const args: Record<string, unknown> = { path: "a.ts", content: "safe", meta };
-		const toolCall: ToolCall = { type: "toolCall", id: "call-1", name: "write", arguments: args };
-		expect(inspector.digest(toolCall)).toBe("safe:a");
-		expect(inspector.matchContext(toolCall, 0).filePaths).toContain("a.ts");
+		const args = { path: "a.ts", content: "safe", meta };
+		const { digest, paths } = inspectWrite(input => {
+			const data = input as typeof args;
+			return `${data.content}:${data.meta.mode}`;
+		}, args);
+		expect(digest()).toBe("safe:a");
+		expect(paths()).toContain("a.ts");
 
 		args.path = "b.ts";
 		args.content = "evil";
-		expect(inspector.digest(toolCall)).toBe("evil:a");
-		expect(inspector.matchContext(toolCall, 0).filePaths).toContain("b.ts");
+		expect(digest()).toBe("evil:a");
+		expect(paths()).toContain("b.ts");
 
 		meta.mode = "b";
-		expect(inspector.digest(toolCall)).toBe("evil:b");
+		expect(digest()).toBe("evil:b");
+		args.path = "renamed.ts";
+		args.content = "different length";
+		expect(digest()).toBe("different length:b");
+		expect(paths()).toContain("renamed.ts");
 	});
 
 	it("reuses an unchanged inspection and re-inspects when a key or a value's type changes", () => {
 		let digests = 0;
-		const write: TtsrTool = {
-			name: "write",
-			matcherDigest: args => {
-				digests++;
-				return JSON.stringify(args);
-			},
-		};
-		const inspector = new TtsrToolInspector(
-			() => [write],
-			() => "/repo",
-		);
 		const args: Record<string, unknown> = { path: "a.ts", count: 1 };
-		const toolCall: ToolCall = { type: "toolCall", id: "call-1", name: "write", arguments: args };
-		inspector.digest(toolCall);
-		inspector.digest(toolCall);
+		const { digest } = inspectWrite(input => {
+			digests++;
+			return JSON.stringify(input);
+		}, args);
+		digest();
+		digest();
 		expect(digests).toBe(1);
 
 		args.count = "1";
-		expect(inspector.digest(toolCall)).toBe('{"path":"a.ts","count":"1"}');
+		expect(digest()).toBe('{"path":"a.ts","count":"1"}');
 		args.extra = null;
-		expect(inspector.digest(toolCall)).toBe('{"path":"a.ts","count":"1","extra":null}');
+		expect(digest()).toBe('{"path":"a.ts","count":"1","extra":null}');
 		// A renamed key keeps the value and the snapshot's length.
 		delete args.extra;
 		args.other = null;
-		expect(inspector.digest(toolCall)).toBe('{"path":"a.ts","count":"1","other":null}');
+		expect(digest()).toBe('{"path":"a.ts","count":"1","other":null}');
 		expect(digests).toBe(4);
 	});
 });

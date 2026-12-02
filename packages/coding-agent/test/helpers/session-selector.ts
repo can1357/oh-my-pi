@@ -3,10 +3,22 @@
  * session rows, its picker focused as the overlay focuses it, keys routed as
  * the terminal backend routes them. Picks and cancels are recorded.
  */
-import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import {
+	SessionSearch,
+	type SessionSelectorEntry,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { SessionSelector, type SessionSelectorProps } from "../../src/ui/overlays/pickers/session-selector";
 import { mountOverlay } from "./overlay-terminal";
+
+/** The final search order once every fuzzy candidate has been visited. */
+export function rankSessionSearchMatches<T extends SessionSelectorEntry>(sessions: T[], query: string): T[] {
+	const search = new SessionSearch(sessions, query);
+	const scan = search.fuzzyMatches();
+	let result = scan.next();
+	while (!result.done) result = scan.next();
+	return search.rank([], result.value);
+}
 
 /** A session row in `/work` (or `cwd`) modified at `modified`. */
 export function sessionEntry(

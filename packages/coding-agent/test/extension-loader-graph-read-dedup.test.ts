@@ -19,89 +19,47 @@ describe("Extension Loader Graph Read Dedup", () => {
 		reads = new Map<string, number>();
 
 		const realBunFile = Bun.file.bind(Bun);
-
-		const spyImpl = (path: string | URL, options?: BlobPropertyBag): BunFile => {
-			const handle = realBunFile(path, options);
-			if (typeof path === "string") {
-				const key = fs.existsSync(path) ? fs.realpathSync(path) : path;
-				const bump = () => {
-					reads.set(key, (reads.get(key) ?? 0) + 1);
-				};
-
-				return new Proxy(handle, {
-					get(target: BunFile, prop: string | symbol, recv: unknown): unknown {
-						if (prop === "text" || prop === "arrayBuffer" || prop === "bytes" || prop === "json") {
-							const original = Reflect.get(target, prop, recv) as ((...a: unknown[]) => unknown) | undefined;
-							if (typeof original === "function") {
-								return (...methodArgs: unknown[]): unknown => {
-									bump();
-									return original.apply(target, methodArgs);
-								};
-							}
-						}
-						return Reflect.get(target, prop, recv);
-					},
-				});
-			}
-			return handle;
-		};
-		fileSpy = spyOn(Bun, "file").mockImplementation(spyImpl as typeof Bun.file);
+		fileSpy = spyOn(Bun, "file").mockImplementation(((file: string | URL, options?: BlobPropertyBag): BunFile => {
+			const handle = realBunFile(file, options);
+			if (typeof file !== "string") return handle;
+			return new Proxy(handle, {
+				get(target, prop, recv) {
+					const original: unknown = Reflect.get(target, prop, recv);
+					if (!["text", "arrayBuffer", "bytes", "json"].includes(String(prop)) || typeof original !== "function")
+						return original;
+					return (...args: unknown[]) => {
+						const key = fs.existsSync(file) ? fs.realpathSync(file) : file;
+						reads.set(key, (reads.get(key) ?? 0) + 1);
+						return Reflect.apply(original, target, args);
+					};
+				},
+			});
+		}) as typeof Bun.file);
 	});
 
 	afterEach(() => {
-		if (fileSpy) {
-			fileSpy.mockRestore();
-		}
-		if (tempDir) {
-			tempDir.removeSync();
-		}
+		fileSpy?.mockRestore();
+		tempDir?.removeSync();
 	});
 
 	it("should read each extension module from disk exactly once", async () => {
-		const cwd = tempDir.absolute();
-		const extDir = path.join(cwd, "ext");
-		fs.mkdirSync(extDir, { recursive: true });
-
-		// Deduplication is depth-independent; a moderate chain catches repeated traversal without making fixture I/O the test.
-		const numModules = 16;
-		for (let i = 0; i < numModules; i++) {
-			const modPath = path.join(extDir, `mod-${i}.ts`);
-			let content = `export const v${i} = ${i};\n`;
-			if (i < numModules - 1) {
-				content += `import "./mod-${i + 1}.ts";\n`;
-			}
-			fs.writeFileSync(modPath, content, "utf-8");
+		const cwd = fs.realpathSync(tempDir.absolute());
+		const modules = Array.from({ length: 8 }, (_, i) => `mod-${i}.ts`);
+		for (const [index, file] of modules.entries()) {
+			const next = modules[index + 1];
+			await Bun.write(path.join(cwd, file), next ? `import "./${next}";` : "export const leaf = 1;");
 		}
+		const entry = path.join(cwd, "index.ts");
+		await Bun.write(
+			entry,
+			`import "./mod-0.ts";
+			export default pi => pi.registerCommand("dedup", { handler: async () => {} });`,
+		);
 
-		const entryPath = path.join(extDir, "index.ts");
-		const entryContent = `import "./mod-0.ts";
-export default function(pi) {
-    const { Type } = pi.typebox;
-    pi.registerTool({
-        name: "dedup-tool",
-        label: "dedup-tool",
-        description: "Test tool",
-        parameters: Type.Object({}),
-        execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
-    });
-}
-`;
-		fs.writeFileSync(entryPath, entryContent, "utf-8");
-
-		const result = await loadExtensions([entryPath], cwd);
-
-		expect(result.errors).toHaveLength(0);
-		expect(result.extensions[0].tools.has("dedup-tool")).toBe(true);
-
-		const checkReadCount = (filePath: string) => {
-			const real = fs.existsSync(filePath) ? fs.realpathSync(filePath) : filePath;
-			expect(reads.get(real) ?? 0).toBe(1);
-		};
-
-		checkReadCount(entryPath);
-		for (let i = 0; i < numModules; i++) {
-			checkReadCount(path.join(extDir, `mod-${i}.ts`));
-		}
+		const result = await loadExtensions([entry], cwd);
+		expect(result.errors).toEqual([]);
+		expect(result.extensions[0].commands.has("dedup")).toBe(true);
+		for (const file of ["index.ts", ...modules]) expect(reads.get(path.join(cwd, file))).toBe(1);
 	});
 
 	it("resolves shared imports once per directory and reuses the CommonJS native-addon scan's source", async () => {
@@ -130,9 +88,7 @@ export default function(pi) {
 			const mod = (await loadLegacyPiModule(entry)) as { total: number };
 			expect(mod.total).toBe(12);
 			expect(reads.get(bridge)).toBe(1);
-			const sharedDirs = resolve.mock.calls
-				.filter(([specifier]) => specifier === "./shared")
-				.map(([, dir]) => dir);
+			const sharedDirs = resolve.mock.calls.filter(([specifier]) => specifier === "./shared").map(([, dir]) => dir);
 			expect(sharedDirs.sort()).toEqual([root, nested].sort());
 		} finally {
 			resolve.mockRestore();
@@ -165,30 +121,13 @@ export default function(pi) {
 	});
 
 	it("should read graph modules skipped by the initial import from disk at import time", async () => {
-		const cwd = tempDir.absolute();
-		const extDir = path.join(cwd, "ext");
-		fs.mkdirSync(extDir, { recursive: true });
+		const lazy = tempDir.join("lazy.ts");
+		const entry = tempDir.join("index.ts");
+		await Bun.write(lazy, 'export const value = "before";');
+		await Bun.write(entry, 'export const readLazy = async () => (await import("./lazy.ts")).value;');
+		const ns = (await loadLegacyPiModule(entry)) as { readLazy(): Promise<string> };
 
-		const lazyPath = path.join(extDir, "lazy.ts");
-		fs.writeFileSync(lazyPath, `export const value = "before";\n`, "utf-8");
-
-		// The fixture's dynamic import is the loading boundary under test: the
-		// graph scan collects `./lazy.ts` at load time, but nothing imports it
-		// until `readLazy()` runs.
-		const entryPath = path.join(extDir, "index.ts");
-		const entryContent = `export async function readLazy(): Promise<string> {
-	const mod = await import("./lazy.ts");
-	return mod.value;
-}
-`;
-		fs.writeFileSync(entryPath, entryContent, "utf-8");
-
-		const ns = (await loadLegacyPiModule(entryPath)) as { readLazy(): Promise<string> };
-
-		// Edit the module after load but before its first import: the loader
-		// must serve the on-disk content, not a stale load-time snapshot.
-		fs.writeFileSync(lazyPath, `export const value = "after";\n`, "utf-8");
-
+		await Bun.write(lazy, 'export const value = "after";');
 		expect(await ns.readLazy()).toBe("after");
 	});
 });

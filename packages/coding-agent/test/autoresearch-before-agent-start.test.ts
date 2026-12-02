@@ -13,40 +13,28 @@ import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-// Reproduces issue #3665: when the upstream system prompt resolution leaves
-// `event.systemPrompt` unset, the autoresearch handler must still render its
-// own block instead of crashing with `event.systemPrompt.join is not a function`.
-
-interface CapturedHandlers {
-	session_start?: ExtensionHandler<SessionStartEvent>;
-	before_agent_start?: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>;
-}
-
-function buildHarness(): { handlers: CapturedHandlers; activeTools: string[] } {
-	const handlers: CapturedHandlers = {};
+/** Registers the autoresearch extension against a stub API and starts its session in `cwd`. */
+async function startedHandler(cwd: string) {
+	const handlers: Record<string, ExtensionHandler<unknown, unknown>> = {};
 	const activeTools: string[] = [];
-	const api = {
-		appendEntry(): void {},
+	const noop = () => {};
+	createAutoresearchExtension({
+		appendEntry: noop,
 		exec: async () => ({ code: 0, stderr: "", stdout: "" }),
-		on(event: string, handler: ExtensionHandler<unknown, unknown>): void {
-			(handlers as Record<string, ExtensionHandler<unknown, unknown>>)[event] = handler;
+		on: (event: string, handler: ExtensionHandler<unknown, unknown>) => {
+			handlers[event] = handler;
 		},
-		registerCommand(): void {},
-		registerShortcut(): void {},
-		registerTool(): void {},
-		getActiveTools: (): string[] => [...activeTools],
-		setActiveTools: async (names: string[]): Promise<void> => {
+		registerCommand: noop,
+		registerShortcut: noop,
+		registerTool: noop,
+		getActiveTools: () => [...activeTools],
+		setActiveTools: async (names: string[]) => {
 			activeTools.splice(0, activeTools.length, ...names);
 		},
-		sendUserMessage(): void {},
-		sendMessage(): void {},
-	} as unknown as ExtensionAPI;
-	createAutoresearchExtension(api);
-	return { handlers, activeTools };
-}
-
-function makeCtx(cwd: string): ExtensionContext {
-	return {
+		sendUserMessage: noop,
+		sendMessage: noop,
+	} as unknown as ExtensionAPI);
+	const ctx = {
 		cwd,
 		hasUI: false,
 		hasPendingMessages: () => false,
@@ -64,6 +52,18 @@ function makeCtx(cwd: string): ExtensionContext {
 			],
 		},
 	} as unknown as ExtensionContext;
+	const sessionStart = handlers.session_start as ExtensionHandler<SessionStartEvent> | undefined;
+	const beforeAgentStart = handlers.before_agent_start as
+		| ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>
+		| undefined;
+	if (!sessionStart || !beforeAgentStart)
+		throw new Error("autoresearch must register session_start and before_agent_start");
+	await sessionStart({ type: "session_start" } as SessionStartEvent, ctx);
+	return async (systemPrompt: string[] | undefined) => {
+		const event = { type: "before_agent_start", reason: "prompt", prompt: "kick off", systemPrompt };
+		const result = (await beforeAgentStart(event as BeforeAgentStartEvent, ctx)) as BeforeAgentStartEventResult;
+		return result.systemPrompt as string[];
+	};
 }
 
 describe("autoresearch before_agent_start handler", () => {
@@ -74,14 +74,13 @@ describe("autoresearch before_agent_start handler", () => {
 		dbDir = TempDir.createSync("@pi-autoresearch-bas-test-");
 		process.env.OMP_AUTORESEARCH_DB_DIR = dbDir.path();
 		cwdDir = TempDir.createSync("@pi-autoresearch-bas-cwd-");
-		vi.spyOn(vcs, "git").mockReturnValue({
-			currentBranch: async () => "autoresearch/test",
-		} as unknown as VcsGitRepo);
+		const gitDir = `${cwdDir.path()}/.git`;
+		vi.spyOn(vcs, "git").mockReturnValue({ currentBranch: async () => "autoresearch/test" } as unknown as VcsGitRepo);
 		vi.spyOn(vcs, "gitInfo").mockReturnValue({
-			commonDir: `${cwdDir.path()}/.git`,
-			gitDir: `${cwdDir.path()}/.git`,
-			gitEntryPath: `${cwdDir.path()}/.git`,
-			headPath: `${cwdDir.path()}/.git/HEAD`,
+			commonDir: gitDir,
+			gitDir,
+			gitEntryPath: gitDir,
+			headPath: `${gitDir}/HEAD`,
 			isReftable: false,
 			repoRoot: cwdDir.path(),
 		});
@@ -95,52 +94,15 @@ describe("autoresearch before_agent_start handler", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("renders an autoresearch block when event.systemPrompt is undefined (issue #3665)", async () => {
-		const { handlers } = buildHarness();
-		if (!handlers.session_start || !handlers.before_agent_start) {
-			throw new Error("Autoresearch extension should register both session_start and before_agent_start");
-		}
-
-		const ctx = makeCtx(cwdDir.path());
-		await handlers.session_start({ type: "session_start" } as SessionStartEvent, ctx);
-
-		// Crash repro: upstream leaves event.systemPrompt unset; handler must
-		// not throw, and the rendered block must still contain the autoresearch
-		// header so the model gets its mode-specific instructions.
-		const event = {
-			type: "before_agent_start",
-			prompt: "kick off",
-			images: undefined,
-			systemPrompt: undefined,
-		} as unknown as BeforeAgentStartEvent;
-
-		const result = (await handlers.before_agent_start(event, ctx)) as BeforeAgentStartEventResult;
-		expect(result).toBeDefined();
-		expect(Array.isArray(result.systemPrompt)).toBe(true);
-		const blocks = result.systemPrompt as string[];
+	// #3665: an unset upstream system prompt crashed with `event.systemPrompt.join is not a function`.
+	it("renders the autoresearch block without an upstream system prompt (issue #3665)", async () => {
+		const blocks = await (await startedHandler(cwdDir.path()))(undefined);
 		expect(blocks).toHaveLength(1);
 		expect(blocks[0]).toContain("Autoresearch Mode");
 	});
 
-	it("joins event.systemPrompt blocks into the rendered base prompt", async () => {
-		const { handlers } = buildHarness();
-		if (!handlers.session_start || !handlers.before_agent_start) {
-			throw new Error("Autoresearch extension should register both session_start and before_agent_start");
-		}
-
-		const ctx = makeCtx(cwdDir.path());
-		await handlers.session_start({ type: "session_start" } as SessionStartEvent, ctx);
-
-		const event: BeforeAgentStartEvent = {
-			type: "before_agent_start",
-			reason: "prompt",
-			prompt: "kick off",
-			systemPrompt: ["alpha block", "beta block"],
-		};
-
-		const result = (await handlers.before_agent_start(event, ctx)) as BeforeAgentStartEventResult;
-		expect(result).toBeDefined();
-		const rendered = (result.systemPrompt as string[])[0];
-		expect(rendered.startsWith("alpha block\n\nbeta block")).toBe(true);
+	it("joins upstream system prompt blocks into the rendered base prompt", async () => {
+		const [rendered] = await (await startedHandler(cwdDir.path()))(["alpha block", "beta block"]);
+		expect(rendered?.startsWith("alpha block\n\nbeta block")).toBe(true);
 	});
 });

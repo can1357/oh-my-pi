@@ -1,13 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { isFastembedModelCached } from "../src/core/fastembed-model-cache";
 
-// The agent shows download activity whenever this reports false, so it must
-// match fastembed@3's `<cacheDir>/<Qdrant repo>/` layout and its
-// fetch-only-missing-files behavior.
-describe("isFastembedModelCached", () => {
+it("recognizes only complete fastembed@3 models in the Qdrant layout", async () => {
+	await using root = await TempDir.create();
+	const model = "fast-multilingual-e5-large";
+	const repo = "Qdrant_multilingual-e5-large-onnx";
 	const files = [
 		"model.onnx",
 		"model.onnx_data",
@@ -16,34 +15,13 @@ describe("isFastembedModelCached", () => {
 		"config.json",
 		"special_tokens_map.json",
 	];
-	let cacheDir: string;
-
-	beforeEach(async () => {
-		cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "mnemopi-fastembed-"));
-	});
-
-	afterEach(async () => {
-		await fs.rm(cacheDir, { recursive: true, force: true });
-	});
-
-	async function populate(dir: string, names: readonly string[]): Promise<void> {
-		await Promise.all(names.map(name => Bun.write(path.join(cacheDir, dir, name), "x")));
-	}
-
-	it("reports a model cached only when every weight and tokenizer file is present", async () => {
-		await populate("Qdrant_multilingual-e5-large-onnx", files);
-		expect(await isFastembedModelCached("fast-multilingual-e5-large", cacheDir)).toBe(true);
-
-		await fs.rm(path.join(cacheDir, "Qdrant_multilingual-e5-large-onnx", "model.onnx_data"));
-		expect(await isFastembedModelCached("fast-multilingual-e5-large", cacheDir)).toBe(false);
-	});
-
-	it("ignores the fastembed@2 tarball layout keyed by model name", async () => {
-		await populate("fast-multilingual-e5-large", files);
-		expect(await isFastembedModelCached("fast-multilingual-e5-large", cacheDir)).toBe(false);
-	});
-
-	it("reports unknown models as not cached", async () => {
-		expect(await isFastembedModelCached("custom", cacheDir)).toBe(false);
-	});
+	const populate = (dir: string) => Promise.all(files.map(name => Bun.write(root.join(dir, name), "x")));
+	const cached = (id = model) => isFastembedModelCached(id, root.path());
+	await populate(model);
+	expect(await cached()).toBe(false);
+	await populate(repo);
+	expect(await cached()).toBe(true);
+	expect(await cached("custom")).toBe(false);
+	await fs.rm(root.join(repo, "model.onnx_data"));
+	expect(await cached()).toBe(false);
 });

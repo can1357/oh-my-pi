@@ -1,8 +1,8 @@
-{{#if interrupted}}Ask interrupted by message. Answers the user gave before it:{{else}}{{#if timedOut}}No answer before the timeout; submitted the form's current values:{{else}}User answers:{{/if}}{{/if}}
+{% if interrupted %}Ask interrupted by message. Answers the user gave before it:{% else %}{% if timedOut %}No answer before the timeout; submitted the form's current values:{% else %}User answers:{% endif %}{% endif %}
 {{json}}
-{{#if notes}}
+{% if notes %}
 Option notes:
-{{#each notes}}
-- {{question}}: {{option}} [{{name}}={{jsonStringify value}}] — {{text}}
-{{/each}}
-{{/if}}
+{% for note in notes %}
+- {{ note.question }}: {{ note.option }} [{{ note.name }}={{ note.value | tojson }}] — {{ note.text }}
+{% endfor %}
+{% endif %}

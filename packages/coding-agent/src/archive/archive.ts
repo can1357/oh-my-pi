@@ -1,20 +1,8 @@
 /**
- * Read-only views over the user's local history, backing the `archive` eval
- * prelude: recent projects, their sessions with idle recaps, prompt history,
- * and session search over titles, recaps, and transcripts.
- *
- * Sources: session JSONL files under the sessions root (stat-ordered; only the
- * listed files get a bounded header/tail scan, never a full transcript read),
- * history.db (prompt history, the title index, and the recap journal), and
- * the transcript index (transcripts.db).
- * Each view returns plain records and a compact text rendering the prelude
- * prints. Records carry every declared key: an absent value is `null`, never
- * a missing key, so Python callers can index them directly.
- *
- * Scopes are resolved by the caller: a project is an absolute working
- * directory, and `undefined` spans every project. A time window narrows each
- * view to what happened within it. Tool calls, text matches, and transcript
- * records live in `activity.ts`.
+ * Read-only views over the user's local history backing the `archive` eval prelude: recent projects, sessions with
+ * idle recaps, prompt history, and session search. Records carry every declared key (absent values are `null`) so
+ * Python callers can index them directly. A `cwd` of `undefined` spans every project. Tool calls, text matches, and
+ * transcript records live in `activity.ts`.
  */
 import * as path from "node:path";
 import { previewLine, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
@@ -46,9 +34,7 @@ import {
 /** A listed session. Times are ISO-8601. */
 export interface ArchiveSession {
 	id: string;
-	/** Session JSONL file. */
 	file: string;
-	/** Working directory the session ran in. */
 	project: string;
 	/** Title, else first prompt, else a timestamp label. */
 	title: string;
@@ -62,7 +48,6 @@ export interface ArchiveSession {
 
 /** A project with its newest session. */
 export interface ArchiveProject {
-	/** Working directory; pass it as `project` to scope other views. */
 	path: string;
 	/** Session files in the project, empty ones included. */
 	sessions: number;
@@ -73,11 +58,9 @@ export interface ArchiveProject {
 /** A unique prompt from prompt history, with its latest submission's provenance. */
 export interface ArchivePrompt {
 	text: string;
-	/** Latest submission time. */
 	at: string;
 	project: string | null;
 	session: string | null;
-	/** Submissions of this exact prompt. */
 	uses: number;
 }
 
@@ -89,13 +72,10 @@ export interface ArchiveRecap {
 	project: string;
 }
 
-/** Text in a session that answered a search. */
+/** Text in a session that answered a search; messages are cut to a snippet, `at` is `null` for titles. */
 export interface ArchiveMatch {
-	/** The title, an idle recap, or a user or assistant message of the transcript. */
 	source: "title" | "recap" | "user" | "assistant";
-	/** The whole title or recap; a message is cut to a snippet around the hit. */
 	text: string;
-	/** When the recap was journaled or the message sent; `null` for titles. */
 	at: string | null;
 }
 
@@ -105,13 +85,10 @@ export interface ArchiveSearchHit extends ArchiveSession {
 	matches: ArchiveMatch[];
 }
 
-/** One session with its full recap journal and prompt history. */
+/** One session with its full recap journal and newest prompts, both oldest first. */
 export interface ArchiveSessionDetail extends ArchiveSession {
-	/** Session file this one was forked from. */
 	parent: string | null;
-	/** Every journaled recap, oldest first. */
 	recaps: ArchiveRecap[];
-	/** Newest prompts submitted in this session, oldest first. */
 	prompts: ArchivePrompt[];
 }
 
@@ -128,100 +105,95 @@ export interface ArchiveScope {
 	limit: number;
 }
 
-/** Display width of a prompt preview in listings; records keep the full text. */
 const PROMPT_PREVIEW_WIDTH = 160;
-/** Display width of a prompt inside a session detail view. */
 const PROMPT_DETAIL_WIDTH = 600;
 /** Matching recaps and messages printed under a search hit; records keep them all. */
 const SEARCH_MATCH_LINES = 3;
-/** Newest matching messages a search hit carries. */
 const SEARCH_MESSAGE_MATCHES = 5;
 /** How long a search waits for the index to catch up before answering from what it holds. */
 const TRANSCRIPT_SYNC_WAIT_MS = 1000;
 /** A sync completed this recently, in any process, spares a search its catch-up. */
 const TRANSCRIPT_FRESH_MS = 30_000;
-/**
- * Listed id length. 13 characters cover the 48-bit millisecond timestamp of a
- * UUIDv7 id (and 48 random bits of a UUIDv4), so listed prefixes stay unique
- * in practice while every view accepts any unique prefix.
- */
+/** 13 characters cover a UUIDv7's 48-bit millisecond timestamp, so listed prefixes stay unique in practice. */
 const SHORT_ID_LENGTH = 13;
+const TRANSCRIPTS_LAG_NOTICE =
+	"Transcript index is still catching up: messages of recent or not yet indexed sessions may be missing.";
+
+/** `none` when there are no records, else `header` then each record's lines; past `shown` records, an overflow note. */
+export function listing<T>(
+	records: readonly T[],
+	none: string,
+	header: string,
+	render: (record: T) => string[],
+	shown = records.length,
+): string {
+	const lines = records.length === 0 ? [none] : [header];
+	for (const record of records.slice(0, shown)) lines.push(...render(record));
+	if (records.length > shown) lines.push(`… ${records.length - shown} more in the returned records`);
+	return lines.join("\n");
+}
 
 /** Recent projects, newest activity first. */
 export async function archiveProjects(limit: number, window?: TimeWindow): Promise<ArchiveView<ArchiveProject[]>> {
 	const projects = await listRecentProjects(limit, { window });
-	const latest = await withExactMessageCounts(projects.map(project => project.latest));
-	const recaps = latestRecaps(projects.map(project => project.latest.id));
+	const latest = await sessionsWithRecaps(projects.map(project => project.latest));
 	const records = projects.map((project, index) => ({
 		path: project.cwd,
 		sessions: project.sessionCount,
 		lastActive: project.latest.modified.toISOString(),
-		latest: toArchiveSession(latest[index], recaps.get(project.latest.id)),
+		latest: latest[index],
 	}));
 	const span = windowLabel(window);
-	if (records.length === 0) return { text: `No projects with sessions${span}.`, records };
-	const lines = [`Recent projects${span}, newest first:`];
-	for (const project of records) {
-		lines.push(
-			`- ${shortenPath(project.path)} · ${formatCount("session", project.sessions)} · active ${ago(project.lastActive)}`,
-			`  latest ${shortId(project.latest.id)} · ${project.latest.title}`,
-		);
-		if (project.latest.recap) lines.push(`  recap: ${previewLine(project.latest.recap, TRUNCATE_LENGTHS.RECAP)}`);
-	}
-	return { text: lines.join("\n"), records };
+	const text = listing(records, `No projects with sessions${span}.`, `Recent projects${span}, newest first:`, p => [
+		`- ${shortenPath(p.path)} · ${formatCount("session", p.sessions)} · active ${ago(p.lastActive)}`,
+		`  latest ${shortId(p.latest.id)} · ${p.latest.title}`,
+		...(p.latest.recap ? [`  recap: ${previewLine(p.latest.recap, TRUNCATE_LENGTHS.RECAP)}`] : []),
+	]);
+	return { text, records };
 }
 
 /** Newest non-empty sessions of one project (`cwd`) or of every project. */
 export async function archiveSessions(scope: ArchiveScope): Promise<ArchiveView<ArchiveSession[]>> {
-	const sessions = await withExactMessageCounts(
-		await listRecentSessions({
-			limit: scope.limit,
-			sessionDir: scope.cwd ? sessionDirForCwd(scope.cwd) : undefined,
-			window: scope.window,
-		}),
+	const sessionDir = scope.cwd ? sessionDirForCwd(scope.cwd) : undefined;
+	const records = await sessionsWithRecaps(
+		await listRecentSessions({ limit: scope.limit, sessionDir, window: scope.window }),
 	);
-	const recaps = latestRecaps(sessions.map(session => session.id));
-	const records = sessions.map(session => toArchiveSession(session, recaps.get(session.id)));
-	if (records.length === 0) return { text: `No sessions ${scopeLabel(scope)}.`, records };
-	const lines = [`Sessions ${scopeLabel(scope)}, newest first:`];
-	for (const session of records) {
-		lines.push(sessionLine(session, scope.cwd));
-		if (session.recap) lines.push(`  recap: ${previewLine(session.recap, TRUNCATE_LENGTHS.RECAP)}`);
-	}
-	return { text: lines.join("\n"), records };
+	const label = scopeLabel(scope);
+	const text = listing(records, `No sessions ${label}.`, `Sessions ${label}, newest first:`, session => [
+		sessionLine(session, scope.cwd),
+		...(session.recap ? [`  recap: ${previewLine(session.recap, TRUNCATE_LENGTHS.RECAP)}`] : []),
+	]);
+	return { text, records };
 }
 
 /**
- * Sessions in scope whose indexed title, a journaled recap, or a user or
- * assistant message holds every `query` term as words ({@link WordQuery}),
- * newest activity first. Within a window, recaps and messages must fall in it
- * and a title match needs the session active in it. Brings the transcript
- * index up to date first, answering from what it holds when that takes longer
- * than {@link TRANSCRIPT_SYNC_WAIT_MS}; the listing then says so.
+ * Sessions in scope whose indexed title, a journaled recap, or a user or assistant message holds every `query` term
+ * as words, newest activity first. Within a window, recaps and messages must fall in it and a title match needs the
+ * session active in it. Brings the transcript index up to date first, answering from what it holds (and saying so)
+ * when that takes longer than {@link TRANSCRIPT_SYNC_WAIT_MS}.
  */
 export async function archiveSearch(query: string, scope: ArchiveScope): Promise<ArchiveView<ArchiveSearchHit[]>> {
 	const words = wordQuery(query);
 	const caughtUp = words ? await transcriptsCaughtUp() : true;
 	const records = words ? await searchSessions(words, scope) : [];
 	const subject = `${scopeLabel(scope)} matching ${JSON.stringify(query)}`;
-	const lines = records.length === 0 ? [`No sessions ${subject}.`] : [`Sessions ${subject}, newest first:`];
-	for (const hit of records) {
-		lines.push(sessionLine(hit, scope.cwd));
+	let text = listing(records, `No sessions ${subject}.`, `Sessions ${subject}, newest first:`, hit => {
 		// The session line already shows the title.
 		const shown = hit.matches.filter(match => match.source !== "title");
+		const lines = [sessionLine(hit, scope.cwd)];
 		for (const match of shown.slice(0, SEARCH_MATCH_LINES)) {
 			const width = match.source === "recap" ? TRUNCATE_LENGTHS.RECAP : PROMPT_PREVIEW_WIDTH;
 			lines.push(`  ${match.source}: ${previewLine(match.text, width)}`);
 		}
 		if (shown.length > SEARCH_MATCH_LINES) lines.push(`  … ${shown.length - SEARCH_MATCH_LINES} more`);
-	}
-	if (!caughtUp) lines.push(TRANSCRIPTS_LAG_NOTICE);
-	return { text: lines.join("\n"), records };
+		return lines;
+	});
+	if (!caughtUp) text += `\n${TRANSCRIPTS_LAG_NOTICE}`;
+	return { text, records };
 }
 
 /** The newest `scope.limit` sessions matching `words`, each with its matches. */
-async function searchSessions(words: WordQuery, scope: ArchiveScope): Promise<ArchiveSearchHit[]> {
-	const { cwd, window, limit } = scope;
+async function searchSessions(words: WordQuery, { cwd, window, limit }: ArchiveScope): Promise<ArchiveSearchHit[]> {
 	const matches = new Map<string, ArchiveMatch[]>();
 	const add = (session: string, match: ArchiveMatch) => {
 		const found = matches.get(session);
@@ -239,23 +211,17 @@ async function searchSessions(words: WordQuery, scope: ArchiveScope): Promise<Ar
 	// The index knows every synced session's file; a directory scan would cost more than the search.
 	const files = indexedSessionFiles(ids, cwd);
 	if (files.length === 0) return [];
-	const sessions = await withExactMessageCounts(await listRecentSessions({ limit, files, window }));
+	const sessions = await sessionsWithRecaps(await listRecentSessions({ limit, files, window }));
 	const listed = sessions.map(session => session.id);
 	for (const match of transcriptMatches(words, listed, SEARCH_MESSAGE_MATCHES, window)) {
 		add(match.sessionId, { source: match.role, text: match.snippet, at: new Date(match.at).toISOString() });
 	}
-	const recaps = latestRecaps(listed);
-	return sessions.map(session => ({
-		...toArchiveSession(session, recaps.get(session.id)),
-		matches: matches.get(session.id) ?? [],
-	}));
+	return sessions.map(session => ({ ...session, matches: matches.get(session.id) ?? [] }));
 }
 
 /**
- * Brings the transcript index up to date, off this thread, unless a sync
- * completed within {@link TRANSCRIPT_FRESH_MS}; waits up to
- * {@link TRANSCRIPT_SYNC_WAIT_MS}. False while the sync still runs (here or in
- * another process) or after it failed; true when there is no index to sync.
+ * Brings the transcript index up to date off this thread unless a sync completed within {@link TRANSCRIPT_FRESH_MS}.
+ * False while the sync still runs (here or in another process) or after it failed.
  */
 async function transcriptsCaughtUp(): Promise<boolean> {
 	if (isTranscriptIndexFresh(TRANSCRIPT_FRESH_MS)) return true;
@@ -269,8 +235,7 @@ async function transcriptsCaughtUp(): Promise<boolean> {
 }
 
 /**
- * One session by id prefix or absolute file path, with every recap and its
- * newest `limit` prompts.
+ * One session by id prefix or absolute file path, with every recap and its newest `limit` prompts.
  *
  * @throws {ToolError} when no session or several sessions match, or the file is not a session.
  */
@@ -296,17 +261,15 @@ export async function archiveSession(idOrFile: string, limit: number): Promise<A
 	const lines = [`Session ${record.id} · ${record.title}`, facts.join(" · "), `file ${shortenPath(record.file)}`];
 	if (record.parent) lines.push(`forked from ${shortenPath(record.parent)}`);
 	lines.push("");
-	if (recaps.length === 0) lines.push("No recaps journaled.");
-	else {
-		lines.push("Recaps, oldest first:");
-		for (const recap of recaps) lines.push(`- ${ago(recap.at)}: ${previewLine(recap.text, TRUNCATE_LENGTHS.RECAP)}`);
-	}
-	if (prompts.length === 0) lines.push("No prompts in prompt history.");
-	else {
-		const more = prompts.length === limit ? `latest ${limit}, ` : "";
-		lines.push(`Prompts, ${more}oldest first:`);
-		for (const prompt of prompts) lines.push(`- ${ago(prompt.at)}: ${previewLine(prompt.text, PROMPT_DETAIL_WIDTH)}`);
-	}
+	const more = prompts.length === limit ? `latest ${limit}, ` : "";
+	lines.push(
+		listing(recaps, "No recaps journaled.", "Recaps, oldest first:", recap => [
+			`- ${ago(recap.at)}: ${previewLine(recap.text, TRUNCATE_LENGTHS.RECAP)}`,
+		]),
+		listing(prompts, "No prompts in prompt history.", `Prompts, ${more}oldest first:`, prompt => [
+			`- ${ago(prompt.at)}: ${previewLine(prompt.text, PROMPT_DETAIL_WIDTH)}`,
+		]),
+	);
 	return { text: lines.join("\n"), records: record };
 }
 
@@ -314,38 +277,33 @@ export async function archiveSession(idOrFile: string, limit: number): Promise<A
 export function archivePrompts(query: string | undefined, scope: ArchiveScope): ArchiveView<ArchivePrompt[]> {
 	const history = HistoryStorage.open();
 	const filter = { cwd: scope.cwd, window: scope.window };
+	const words = query === undefined ? undefined : wordQuery(query);
 	let entries: HistoryEntry[] = [];
 	if (query === undefined) entries = history.getRecent(scope.limit, filter);
-	else {
-		const words = wordQuery(query);
-		if (words) entries = history.searchWords(words, scope.limit, filter);
-	}
+	else if (words) entries = history.searchWords(words, scope.limit, filter);
 	const records = entries.map(toArchivePrompt);
 	const subject = query ? `${scopeLabel(scope)} matching ${JSON.stringify(query)}` : scopeLabel(scope);
-	if (records.length === 0) return { text: `No prompts ${subject}.`, records };
-	const lines = [`Prompts ${subject}, newest first:`];
-	for (const prompt of records) {
+	const text = listing(records, `No prompts ${subject}.`, `Prompts ${subject}, newest first:`, prompt => {
 		const facts = [ago(prompt.at)];
 		if (!scope.cwd && prompt.project) facts.push(shortenPath(prompt.project));
 		if (prompt.session) facts.push(shortId(prompt.session));
 		if (prompt.uses > 1) facts.push(`used ${prompt.uses}×`);
-		lines.push(`- ${facts.join(" · ")}`, `  ${previewLine(prompt.text, PROMPT_PREVIEW_WIDTH)}`);
-	}
-	return { text: lines.join("\n"), records };
+		return [`- ${facts.join(" · ")}`, `  ${previewLine(prompt.text, PROMPT_PREVIEW_WIDTH)}`];
+	});
+	return { text, records };
 }
 
 /** Journaled idle recaps in scope, newest first. */
 export function archiveRecaps(scope: ArchiveScope): ArchiveView<ArchiveRecap[]> {
 	const records = listSessionRecaps({ cwd: scope.cwd, window: scope.window, limit: scope.limit }).map(toArchiveRecap);
-	if (records.length === 0) return { text: `No recaps ${scopeLabel(scope)}.`, records };
-	const lines = [`Recaps ${scopeLabel(scope)}, newest first:`];
-	for (const recap of records) {
+	const label = scopeLabel(scope);
+	const text = listing(records, `No recaps ${label}.`, `Recaps ${label}, newest first:`, recap => {
 		const facts = [ago(recap.at)];
 		if (!scope.cwd) facts.push(shortenPath(recap.project));
 		facts.push(shortId(recap.session));
-		lines.push(`- ${facts.join(" · ")}`, `  ${previewLine(recap.text, TRUNCATE_LENGTHS.RECAP)}`);
-	}
-	return { text: lines.join("\n"), records };
+		return [`- ${facts.join(" · ")}`, `  ${previewLine(recap.text, TRUNCATE_LENGTHS.RECAP)}`];
+	});
+	return { text, records };
 }
 
 /**
@@ -404,9 +362,15 @@ async function withExactMessageCounts(sessions: SessionInfo[]): Promise<SessionI
 	);
 }
 
-/** Shown after a listing answered while the transcript index still syncs. */
-const TRANSCRIPTS_LAG_NOTICE =
-	"Transcript index is still catching up: messages of recent or not yet indexed sessions may be missing.";
+/** Archive records of `sessions` with exact message counts and each one's newest recap. */
+async function sessionsWithRecaps(sessions: SessionInfo[]): Promise<ArchiveSession[]> {
+	const counted = await withExactMessageCounts(sessions);
+	const latest = new Map<string, string>();
+	for (const row of listSessionRecaps({ sessionIds: counted.map(session => session.id) })) {
+		if (!latest.has(row.sessionId)) latest.set(row.sessionId, row.recap);
+	}
+	return counted.map(session => toArchiveSession(session, latest.get(session.id)));
+}
 
 /** One listing line: `id · age · [project ·] msgs · [status ·] title`; the project shows only across projects. */
 function sessionLine(session: ArchiveSession, cwd: string | undefined): string {
@@ -416,15 +380,6 @@ function sessionLine(session: ArchiveSession, cwd: string | undefined): string {
 	if (session.status && session.status !== "complete" && session.status !== "unknown") facts.push(session.status);
 	facts.push(session.title);
 	return `- ${facts.join(" · ")}`;
-}
-
-/** Newest recap per session id. */
-function latestRecaps(sessionIds: string[]): Map<string, string> {
-	const latest = new Map<string, string>();
-	for (const row of listSessionRecaps({ sessionIds })) {
-		if (!latest.has(row.sessionId)) latest.set(row.sessionId, row.recap);
-	}
-	return latest;
 }
 
 function toArchiveSession(info: SessionInfo, recap: string | undefined): ArchiveSession {
@@ -444,12 +399,13 @@ function toArchiveSession(info: SessionInfo, recap: string | undefined): Archive
 }
 
 function toArchivePrompt(entry: HistoryEntry): ArchivePrompt {
+	const { prompt: text, created_at, cwd, sessionId, useCount: uses } = entry;
 	return {
-		text: entry.prompt,
-		at: new Date(entry.created_at * 1000).toISOString(),
-		project: entry.cwd ?? null,
-		session: entry.sessionId ?? null,
-		uses: entry.useCount,
+		text,
+		at: new Date(created_at * 1000).toISOString(),
+		project: cwd ?? null,
+		session: sessionId ?? null,
+		uses,
 	};
 }
 
