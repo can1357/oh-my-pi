@@ -1,5 +1,6 @@
 import { type LucideIcon, Monitor, Moon, Sun } from "lucide-react";
-import { type ThemePreference, useThemePreference } from "../useSystemTheme";
+import type { ButtonHTMLAttributes } from "react";
+import type { ThemePreference, ThemeStore } from "../theme-store";
 
 const NEXT_PREFERENCE: Record<ThemePreference, ThemePreference> = {
 	system: "light",
@@ -19,22 +20,29 @@ const PREFERENCE_LABEL: Record<ThemePreference, string> = {
 	dark: "Dark theme",
 };
 
-/** Cycles system → light → dark. */
-export function ThemeToggle() {
-	const { preference, setPreference } = useThemePreference();
+/** Props for {@link ThemeToggle}; remaining button attributes style the host app's button. */
+export interface ThemeToggleProps extends Omit<
+	ButtonHTMLAttributes<HTMLButtonElement>,
+	"type" | "onClick" | "aria-label" | "title"
+> {
+	store: ThemeStore;
+	iconSize: number;
+}
+
+/** Cycles `store`'s preference system → light → dark; shared by the stats and collab shells. */
+export function ThemeToggle({ store, iconSize, ...buttonProps }: ThemeToggleProps) {
+	const { preference, setPreference } = store.useThemePreference();
 	const Icon = PREFERENCE_ICON[preference];
 
 	return (
 		<button
+			{...buttonProps}
 			type="button"
-			className="btn"
-			data-variant="ghost"
-			data-icon="true"
 			onClick={() => setPreference(NEXT_PREFERENCE[preference])}
 			aria-label={`${PREFERENCE_LABEL[preference]} (click to switch)`}
 			title={`${PREFERENCE_LABEL[preference]} — click to switch`}
 		>
-			<Icon size={15} />
+			<Icon size={iconSize} />
 		</button>
 	);
 }

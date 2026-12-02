@@ -1,6 +1,11 @@
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
-import { type ArtifactAllocator, type OutputArtifactError, OutputSink } from "../tools/streaming-output";
+import {
+	type ArtifactAllocator,
+	type OutputArtifactError,
+	OutputSink,
+	type OutputSummary,
+} from "../tools/streaming-output";
 import { statusEventKey } from "../tools/details/eval";
 import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -12,7 +17,9 @@ import {
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import { registerPyToolBridge } from "./py/tool-bridge";
+import { type TouchScopeVars, touchScopeEnv } from "./touch-hook/env";
 import type { EvalDisplayOutput } from "./types";
+import type { FileChange } from "../tools/file-changes";
 
 /**
  * Constructor for a language executor's cancellation error. Each backend
@@ -81,6 +88,10 @@ export interface KernelExecutorBaseOptions {
 	emitStatus?: (event: JsStatusEvent) => void;
 	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the cell's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
+	/** Journal the cell's file changes that are otherwise reported only when it ends (its Python's own I/O). */
+	syncFileChanges?: () => Promise<void>;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
@@ -89,22 +100,79 @@ export interface KernelExecutorBaseOptions {
 	claimKernelRestartNotice?: () => boolean;
 }
 
-/** Normalised execution result produced by {@link executeWithKernelBase}. */
-export interface KernelExecutionResult {
+/** Output of one eval cell, common to the JS VM and Python kernel executors. */
+export interface EvalCellResult {
+	/** Combined stdout + stderr output (sanitized, possibly truncated) */
 	output: string;
+	/** Execution exit code (0 ok, 1 error, undefined if cancelled) */
 	exitCode: number | undefined;
+	/** Whether the execution was cancelled via signal */
 	cancelled: boolean;
+	/** Whether the output was truncated */
 	truncated: boolean;
-	artifactId: string | undefined;
+	/** Artifact ID if full output was saved to artifact storage */
+	artifactId?: string;
 	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
 	artifactElidedBytes?: number;
 	artifactError?: OutputArtifactError;
+	/** Total number of lines in the output stream */
 	totalLines: number;
+	/** Total number of bytes in the output stream */
 	totalBytes: number;
+	/** Number of lines included in the output text */
 	outputLines: number;
+	/** Number of bytes included in the output text */
 	outputBytes: number;
+	/** Images, views and status events the cell emitted, in order */
 	displayOutputs: EvalDisplayOutput[];
+}
+
+/** Normalised execution result produced by {@link executeWithKernelBase}. */
+export interface KernelExecutionResult extends EvalCellResult {
+	artifactId: string | undefined;
+	/** Whether stdin was requested */
 	stdinRequested: boolean;
+}
+
+/**
+ * Settles session resets before a cell runs. With `reset`, starts it unless one is already in flight for
+ * `sessionKey` (concurrent resets coalesce: the in-flight one already yields a fresh context); without it, only
+ * waits for an in-flight reset so the cell runs on the rebuilt context.
+ */
+export function settleSessionReset(
+	resettingSessions: Map<string, Promise<void>>,
+	sessionKey: string,
+	reset?: () => Promise<unknown>,
+): Promise<void> | undefined {
+	const inFlight = resettingSessions.get(sessionKey);
+	if (inFlight) return inFlight.catch(() => undefined);
+	if (!reset) return;
+	const resetPromise = reset().then(() => undefined);
+	resettingSessions.set(sessionKey, resetPromise);
+	return resetPromise.finally(() => resettingSessions.delete(sessionKey));
+}
+
+/** Project a drained output sink plus the cell's outcome onto a {@link KernelExecutionResult}. */
+function kernelResultFromDump(
+	dumped: OutputSummary,
+	displayOutputs: EvalDisplayOutput[],
+	outcome: { exitCode: number | undefined; cancelled: boolean; stdinRequested: boolean },
+): KernelExecutionResult {
+	return {
+		exitCode: outcome.exitCode,
+		cancelled: outcome.cancelled,
+		truncated: dumped.truncated,
+		output: dumped.output,
+		artifactId: dumped.artifactId ?? undefined,
+		artifactElidedBytes: dumped.artifactElidedBytes,
+		artifactError: dumped.artifactError,
+		totalLines: dumped.totalLines,
+		totalBytes: dumped.totalBytes,
+		outputLines: dumped.outputLines,
+		outputBytes: dumped.outputBytes,
+		displayOutputs,
+		stdinRequested: outcome.stdinRequested,
+	};
 }
 
 /** Opens the first cell run on a replacement runtime: what earlier cells defined is gone. */
@@ -352,6 +420,10 @@ export const MANAGED_KERNEL_ENV_KEYS = [
 	"PI_TOOL_BRIDGE_TOKEN",
 	"PI_TOOL_BRIDGE_SESSION",
 	"PI_EVAL_LOCAL_ROOTS",
+	"PI_TOUCH_SOCK",
+	"PI_TOUCH_ROOTS",
+	"PI_TOUCH_SKIP",
+	"PI_TOUCH_SYNC",
 ] as const;
 
 interface ManagedKernelEnvOptions {
@@ -360,6 +432,10 @@ interface ManagedKernelEnvOptions {
 	bridgeSessionId?: string;
 	bridge?: { url: string; token: string };
 	localRoots?: Record<string, string>;
+	/** Touch channel of the cell (`PI_TOUCH_SOCK`: Unix-domain socket or Windows named pipe; see `touch-log.ts`). */
+	touchSock?: string;
+	/** Worktree scope of the cell's touch log (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`). */
+	touchScope?: TouchScopeVars | null;
 }
 interface ManagedKernelEnvPolicy {
 	sparse?: boolean;
@@ -375,6 +451,7 @@ export function buildManagedKernelEnvPatch(
 	policy?: ManagedKernelEnvPolicy,
 ): KernelEnvPatch {
 	const localRoots = options.localRoots;
+	const hasTouch = Boolean(options.touchSock);
 	if (policy?.sparse) {
 		const patch: Record<string, string | undefined> = {};
 		if (options.sessionFile) patch.PI_SESSION_FILE = options.sessionFile;
@@ -385,8 +462,13 @@ export function buildManagedKernelEnvPatch(
 			patch.PI_TOOL_BRIDGE_SESSION = options.bridgeSessionId ?? "";
 		}
 		if (localRoots) patch.PI_EVAL_LOCAL_ROOTS = JSON.stringify(localRoots);
+		if (options.touchSock) patch.PI_TOUCH_SOCK = options.touchSock;
+		if (hasTouch) Object.assign(patch, touchScopeEnv(options.touchScope, { sync: true }));
 		return patch;
 	}
+	const scopeVars: Record<string, string | undefined> = hasTouch
+		? touchScopeEnv(options.touchScope, { sync: true })
+		: {};
 	return {
 		PI_SESSION_FILE: options.sessionFile ?? null,
 		PI_ARTIFACTS_DIR: options.artifactsDir ?? null,
@@ -394,6 +476,10 @@ export function buildManagedKernelEnvPatch(
 		PI_TOOL_BRIDGE_TOKEN: options.bridge?.token ?? null,
 		PI_TOOL_BRIDGE_SESSION: options.bridge && options.bridgeSessionId ? options.bridgeSessionId : null,
 		PI_EVAL_LOCAL_ROOTS: localRoots && Object.keys(localRoots).length > 0 ? JSON.stringify(localRoots) : null,
+		PI_TOUCH_SOCK: options.touchSock ?? null,
+		PI_TOUCH_ROOTS: scopeVars.PI_TOUCH_ROOTS ?? null,
+		PI_TOUCH_SKIP: scopeVars.PI_TOUCH_SKIP ?? null,
+		PI_TOUCH_SYNC: scopeVars.PI_TOUCH_SYNC ?? null,
 	};
 }
 
@@ -546,6 +632,8 @@ export async function executeWithKernelBase<
 					shieldedSignal: abortShield.signal,
 					emitStatus,
 					onReply: options.onReply,
+					onFileChange: options.onFileChange,
+					syncFileChanges: options.syncFileChanges,
 					abortRequested: () => {
 						return abortShield.abortRequested;
 					},
@@ -578,60 +666,26 @@ export async function executeWithKernelBase<
 				: result.kernelKilled && !abortShield.abortRequested
 					? "kernel died mid-cell; completion uncertain, not replayed"
 					: undefined;
-			const dumped = await sink.dump(annotation);
-			return {
+			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: !!result.stdinRequested,
-			};
+			});
 		}
 
 		if (result.stdinRequested) {
-			const dumped = await sink.dump("stdin unsupported");
-			return {
+			return kernelResultFromDump(await sink.dump("stdin unsupported"), displayOutputs, {
 				exitCode: 1,
 				cancelled: false,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: true,
-			};
+			});
 		}
 
-		const exitCode = result.status === "ok" ? 0 : 1;
-		const dumped = await sink.dump();
-		return {
-			exitCode,
+		return kernelResultFromDump(await sink.dump(), displayOutputs, {
+			exitCode: result.status === "ok" ? 0 : 1,
 			cancelled: false,
-			truncated: dumped.truncated,
-			output: dumped.output,
-			artifactId: dumped.artifactId ?? undefined,
-			artifactElidedBytes: dumped.artifactElidedBytes,
-			artifactError: dumped.artifactError,
-			totalLines: dumped.totalLines,
-			totalBytes: dumped.totalBytes,
-			outputLines: dumped.outputLines,
-			outputBytes: dumped.outputBytes,
-			displayOutputs,
 			stdinRequested: false,
-		};
+		});
 	} catch (err) {
 		if (
 			isCancellationError(err, cancelledErrorClass, { signal: abortShield.signal, deadlineMs }) ||
@@ -642,21 +696,11 @@ export async function executeWithKernelBase<
 			const dumped = await sink.dump(
 				timedOut ? formatTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs) : undefined,
 			);
-			return {
+			return kernelResultFromDump(dumped, displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
-				truncated: dumped.truncated,
-				output: dumped.output,
-				artifactId: dumped.artifactId ?? undefined,
-				artifactElidedBytes: dumped.artifactElidedBytes,
-				artifactError: dumped.artifactError,
-				totalLines: dumped.totalLines,
-				totalBytes: dumped.totalBytes,
-				outputLines: dumped.outputLines,
-				outputBytes: dumped.outputBytes,
-				displayOutputs,
 				stdinRequested: false,
-			};
+			});
 		}
 		const error = toError(err);
 		logger.error(`${errorLogLabel} execution failed`, { error: error.message });

@@ -3,10 +3,12 @@
  * Background activity the session reports into the transcript, each a status
  * block hidden with tool activity, plus the IRC coordination cards:
  *
- * - `AsyncResult` (`async-result`): one `✔ Background job completed [type] id
- *   (duration)` row per finished job, its artifact-error and minimizer rows
- *   beneath. A registered extension renderer owns the card (#14131); the
- *   built-in rows stand in while it declines or when it throws.
+ * - `AsyncResult` (`async-result`): one `✔ Background job completed|failed|cancelled
+ *   [type] id (duration)` row per finished job, its artifact-error and minimizer rows
+ *   beneath; natively a receipt per job (`omp.fleet.receipt`, as a finished
+ *   agent leaves) over those notes, task jobs left to their agents' receipts
+ *   and task cards. A registered extension renderer owns the card (#14131);
+ *   the built-in block stands in while it declines or when it throws.
  * - `LaunchCompletion` (`launch-completion`): one `Supervised process
  *   completed|failed name (exit N) (duration)` row per exited service.
  * - `AsyncNotify` (`async-notify`): one `Background job output` /
@@ -19,19 +21,21 @@
  * `omp.activity` (`panel.ts`), the `omp.custom` frame (`frame.ts`) and the
  * `omp.irc.*` cards (`src/ui/styles/tools/irc.ts`).
  */
-import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatCount, formatDuration } from "@oh-my-pi/pi-utils";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
+import { type TspSpan, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { PersistedSnapshot } from "../../../daemon/daemon-types";
 import type { AsyncNotifyDetails } from "../../../session/transcript/messages";
 import { formatArtifactErrorNotice, type OutputMeta } from "../../../tools/output-meta-format";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
+import { FleetReceipt, receiptLine } from "../../fleet/thread";
+import type { Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
 import { type FramedMessage, type FrameRenderer, MessageFrame } from "./frame";
-import { StatusBlock, type StatusRow } from "./notices";
+import { Notice, StatusBlock, type StatusRow } from "./notices";
 import { ToolActivity } from "./panel";
 
 /** A native row's trailing facts: each after a dim ` · `, absent ones skipped. */
@@ -61,7 +65,13 @@ function ActivityRows(props: { rows: readonly StatusRow[]; visible: Reactive<boo
 export interface AsyncResultJob {
 	readonly jobId?: string;
 	readonly type?: string;
+	/** How it ended (`completed`, `failed`, `cancelled`); older sessions did not record it. */
+	readonly status?: string;
 	readonly label?: string;
+	/** What it was for, in the model's words (the `i` of the call that started it). */
+	readonly intent?: string;
+	/** A command's exit code. */
+	readonly exitCode?: number;
 	readonly durationMs?: number;
 	readonly meta?: Pick<OutputMeta, "artifactError" | "minimized">;
 }
@@ -73,50 +83,126 @@ export interface AsyncResultDetails extends Omit<AsyncResultJob, "meta"> {
 	readonly meta?: Pick<OutputMeta, "artifactError">;
 }
 
-/** Rows of an `async-result` message; `indent` pads them (default 1). */
-export function asyncResultRows(details: AsyncResultDetails | undefined, indent?: number): StatusRow[] {
-	const jobs: readonly AsyncResultJob[] = details?.jobs?.length
-		? details.jobs
-		: [
-				{
-					jobId: details?.jobId,
-					type: details?.type,
-					label: details?.label,
-					durationMs: details?.durationMs,
-				},
-			];
-	const success = currentTheme().symbols.symbol("status.success");
-	const rows: StatusRow[] = [];
-	const note = (text: string, tone: "warning" | "info"): StatusRow => ({
+/** The jobs of an `async-result` message: its batch, or the one job older sessions wrote inline. */
+function asyncResultJobs(details: AsyncResultDetails | undefined): readonly AsyncResultJob[] {
+	if (details?.jobs?.length) return details.jobs;
+	return [{ jobId: details?.jobId, type: details?.type, label: details?.label, durationMs: details?.durationMs }];
+}
+
+/** A note row under a finished job (or the whole delivery), `indent` cells in. */
+function noteRow(text: string, tone: "warning" | "info", indent: number | undefined): StatusRow {
+	return {
 		parts: [{ text, color: tone === "warning" ? "warning" : "dim" }],
 		indent,
 		native: {
 			tone,
 			message: [tone === "warning" ? { t: text } : { t: text, s: "dim" }],
 		},
-	});
-	for (const job of jobs) {
+	};
+}
+
+/** The notes under `job`: what its capture lost and what the minimizer cut. */
+function jobNotes(job: AsyncResultJob, indent: number | undefined): StatusRow[] {
+	const notes: StatusRow[] = [];
+	if (job.meta?.artifactError)
+		notes.push(noteRow(formatArtifactErrorNotice(job.meta.artifactError), "warning", indent));
+	if (job.meta?.minimized) notes.push(noteRow(`Minimized: ${formatMinimized(job.meta.minimized)}`, "info", indent));
+	return notes;
+}
+
+/** The delivery's own note: its capture failure, if any. */
+function deliveryNote(details: AsyncResultDetails | undefined, indent: number | undefined): StatusRow | undefined {
+	const error = details?.meta?.artifactError;
+	return error ? noteRow(formatArtifactErrorNotice(error), "warning", indent) : undefined;
+}
+
+interface JobOutcome {
+	readonly tone: "success" | "warning" | "error";
+	readonly symbol: string;
+	readonly label: string;
+}
+/** How a finished job's row reads; any other status (or none, from older sessions) reads as completed. */
+const JOB_COMPLETED: JobOutcome = { tone: "success", symbol: "status.success", label: "Background job completed" };
+const JOB_OUTCOMES: Readonly<Record<string, JobOutcome>> = {
+	failed: { tone: "error", symbol: "status.error", label: "Background job failed" },
+	cancelled: { tone: "warning", symbol: "status.warning", label: "Background job cancelled" },
+};
+
+/** Rows of an `async-result` message; `indent` pads them (default 1). */
+export function asyncResultRows(details: AsyncResultDetails | undefined, indent?: number): StatusRow[] {
+	const symbols = currentTheme().symbols;
+	const rows: StatusRow[] = [];
+	for (const job of asyncResultJobs(details)) {
 		const jobId = job.jobId ?? "unknown";
 		const type = job.type ?? "job";
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
+		const outcome = job.status && Object.hasOwn(JOB_OUTCOMES, job.status) ? JOB_OUTCOMES[job.status] : JOB_COMPLETED;
 		rows.push({
 			parts: [
-				{ text: `${success} Background job completed`, color: "success" },
+				{ text: `${symbols.symbol(outcome.symbol)} ${outcome.label}`, color: outcome.tone },
 				{ text: `[${type}]`, color: "dim" },
 				{ text: jobId, color: "accent" },
 				duration ? { text: `(${duration})`, color: "dim" } : undefined,
 			],
 			indent,
 			native: {
-				tone: "success",
-				message: [{ t: "Background job completed" }, ...statusFacts([type, jobId, duration])],
+				tone: outcome.tone,
+				message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
 			},
 		});
-		if (job.meta?.artifactError) rows.push(note(formatArtifactErrorNotice(job.meta.artifactError), "warning"));
-		if (job.meta?.minimized) rows.push(note(`Minimized: ${formatMinimized(job.meta.minimized)}`, "info"));
+		rows.push(...jobNotes(job, indent));
 	}
-	if (details?.meta?.artifactError) rows.push(note(formatArtifactErrorNotice(details.meta.artifactError), "warning"));
+	const note = deliveryNote(details, indent);
+	if (note) rows.push(note);
 	return rows;
+}
+
+/** The receipt a job other than a task leaves: its id (Show unfolds its tool card) over what it was for, else its label. */
+function jobReceipt(job: AsyncResultJob): Receipt {
+	const name = job.jobId ?? "unknown";
+	const line = receiptLine(sanitizeText(job.intent ? toolIntentLabel(job.intent) : (job.label ?? "")));
+	return {
+		ref: name,
+		kind: "job",
+		name,
+		status: job.status === "failed" ? "failed" : job.status === "cancelled" ? "stopped" : "done",
+		...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
+		...(job.exitCode ? { exitCode: job.exitCode } : {}),
+		summary: line === name ? "" : line,
+	};
+}
+
+/** A note as the native block draws it. */
+function NoteRow(props: { row: StatusRow }): JSXNode {
+	return <Notice tone={props.row.native.tone} message={props.row.native.message} />;
+}
+
+/**
+ * Finished background jobs, hidden with tool activity: the terminal draws {@link asyncResultRows}
+ * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
+ * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
+ * draws nothing; a delivery with nothing else is hidden.
+ */
+function AsyncResultBlock(props: {
+	details: AsyncResultDetails | undefined;
+	indent?: number;
+	visible: Reactive<boolean>;
+}): JSXNode {
+	const { details, indent } = props;
+	const jobs = asyncResultJobs(details).filter(job => job.type !== "task");
+	const note = deliveryNote(details, indent);
+	const empty = jobs.length === 0 && note === undefined;
+	return (
+		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())}>
+			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
+				{jobs.map(job => [
+					<FleetReceipt details={jobReceipt(job)} />,
+					...jobNotes(job, indent).map(row => <NoteRow row={row} />),
+				])}
+				{note && <NoteRow row={note} />}
+			</col>
+		</ToolActivity>
+	);
 }
 
 /** An `async-result` message (its `details`: {@link AsyncResultDetails}). */
@@ -132,16 +218,15 @@ export interface AsyncResultProps {
 }
 
 /**
- * Finished background jobs. Without a renderer: the rows. With one: an
- * `omp.custom` frame around its output, or around the rows while it returns
- * nothing or throws (the frame sets them one cell in, so they drop their own pad).
+ * Finished background jobs. Without a renderer: the built-in block. With one: an
+ * `omp.custom` frame around its output, or around the block while it returns
+ * nothing or throws (the frame sets it one cell in, so its rows drop their own pad).
  */
 export function AsyncResult(props: AsyncResultProps): JSXNode {
 	const details = props.message.details as AsyncResultDetails | undefined;
 	const custom = props.renderer;
-	if (!custom) return <ActivityRows rows={asyncResultRows(details)} visible={props.visible} />;
-	const rows = asyncResultRows(details, 0);
-	const fallback = (): JSXNode => <ActivityRows rows={rows} visible={props.visible} />;
+	if (!custom) return <AsyncResultBlock details={details} visible={props.visible} />;
+	const fallback = (): JSXNode => <AsyncResultBlock details={details} indent={0} visible={props.visible} />;
 	const renderer: FrameRenderer = expanded => {
 		try {
 			return custom(expanded) ?? fallback();

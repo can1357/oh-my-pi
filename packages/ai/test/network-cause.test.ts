@@ -1,10 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { postOpenAIStream } from "@oh-my-pi/pi-ai/utils/openai-http";
 
 const OFFLINE_ANTHROPIC =
 	"No internet connection: couldn't reach api.anthropic.com (getaddrinfo ETIMEOUT). Check your network or proxy and try again.";
+
+function errno(code: string, message: string): Error {
+	return Object.assign(new Error(message), { code });
+}
 
 function bunDnsFailure(host = "api.anthropic.com"): TypeError {
 	return Object.assign(new TypeError(`getaddrinfo ETIMEOUT ${host}`), { code: "ETIMEOUT" });
@@ -24,9 +27,7 @@ describe("classifyNetworkCause", () => {
 	});
 
 	it("walks the cause chain for a Bun socket-open failure that names no host", () => {
-		const inner = Object.assign(new Error("Was there a typo in the url or port?"), {
-			code: "FailedToOpenSocket",
-		});
+		const inner = errno("FailedToOpenSocket", "Was there a typo in the url or port?");
 		const outer = new TypeError("fetch failed", { cause: inner });
 
 		expect(AIError.classifyNetworkCause(outer)).toEqual({
@@ -42,8 +43,8 @@ describe("classifyNetworkCause", () => {
 	});
 
 	it("descends into AggregateError branches for a Node ECONNREFUSED", () => {
-		const errno = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:443"), { code: "ECONNREFUSED" });
-		const err = new TypeError("fetch failed", { cause: new AggregateError([errno]) });
+		const failure = errno("ECONNREFUSED", "connect ECONNREFUSED 127.0.0.1:443");
+		const err = new TypeError("fetch failed", { cause: new AggregateError([failure]) });
 
 		expect(AIError.classifyNetworkCause(err)?.kind).toBe("refused");
 		expect(AIError.networkFailureMessage(err, "http://127.0.0.1:443/v1/chat/completions")).toBe(
@@ -60,9 +61,7 @@ describe("classifyNetworkCause", () => {
 	});
 
 	it("classifies a certificate verification failure as tls, not a dead network", () => {
-		const err = Object.assign(new Error("unable to verify the first certificate"), {
-			code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-		});
+		const err = errno("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "unable to verify the first certificate");
 
 		expect(AIError.classifyNetworkCause(err)?.kind).toBe("tls");
 		expect(AIError.networkFailureMessage(err, "https://api.openai.com/v1/responses")).toBe(
@@ -131,18 +130,12 @@ describe("network failure classification flags", () => {
 
 		const causes: Record<AIError.NetworkFailureKind, unknown> = {
 			offline: new TypeError("fetch failed", {
-				cause: Object.assign(new Error("connect ENETUNREACH 1.2.3.4:443"), { code: "ENETUNREACH" }),
+				cause: errno("ENETUNREACH", "connect ENETUNREACH 1.2.3.4:443"),
 			}),
 			// Detail the errno alternatives do not list: coverage must come from the sentence.
 			unreachable: new Error("getaddrinfo EAI_NONAME api.anthropic.com"),
-			refused: new TypeError("fetch failed", {
-				cause: new AggregateError([
-					Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8080"), { code: "ECONNREFUSED" }),
-				]),
-			}),
-			tls: Object.assign(new Error("unable to verify the first certificate"), {
-				code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-			}),
+			refused,
+			tls: errno("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "unable to verify the first certificate"),
 		};
 
 		for (const [kind, cause] of Object.entries(causes) as [AIError.NetworkFailureKind, unknown][]) {
@@ -161,58 +154,40 @@ describe("network failure classification flags", () => {
 	});
 });
 
-describe("postOpenAIStream transport rejection", () => {
-	it("names the host and cause instead of the runtime's bare DNS text", async () => {
-		const networkError = bunDnsFailure("api.openai.com");
-		const fetchImpl: FetchImpl = async () => {
-			throw networkError;
-		};
+const refused = new TypeError("fetch failed", {
+	cause: new AggregateError([
+		Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8080"), { code: "ECONNREFUSED" }),
+	]),
+});
 
-		const error = await postOpenAIStream({
-			url: "https://api.openai.com/v1/chat/completions",
-			headers: {},
-			body: {},
-			signal: new AbortController().signal,
-			fetch: fetchImpl,
-			maxAttempts: 1,
-		}).then(
-			() => undefined,
-			(err: unknown) => err,
-		);
-
-		expect(error).toBeInstanceOf(Error);
-		expect((error as Error).message).toBe(
-			"No internet connection: couldn't reach api.openai.com (getaddrinfo ETIMEOUT). Check your network or proxy and try again.",
-		);
-		expect((error as Error).cause).toBe(networkError);
-	});
-
-	it("names a refused connection through fetchWithRetry's undici wrap", async () => {
-		// undici nests the errno under `fetch failed`, and fetchWithRetry flattens
-		// the text to `Network error: ` (the AggregateError has no message), so the
-		// errno survives only on the wrapped error's `cause`.
-		const errno = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:8080"), { code: "ECONNREFUSED" });
-		const fetchFailed = new TypeError("fetch failed", { cause: new AggregateError([errno]) });
-		const fetchImpl: FetchImpl = async () => {
-			throw fetchFailed;
-		};
-
-		const error = await postOpenAIStream({
-			url: "http://127.0.0.1:8080/v1/chat/completions",
-			headers: {},
-			body: {},
-			signal: new AbortController().signal,
-			fetch: fetchImpl,
-			maxAttempts: 1,
-		}).then(
-			() => undefined,
-			(err: unknown) => err,
-		);
-
-		if (!(error instanceof Error)) throw new Error(`Expected a rejected Error, got ${String(error)}`);
-		expect(error.message).toBe(
-			"Couldn't connect to 127.0.0.1:8080 (connection refused). Check that the server is running and reachable.",
-		);
-		expect(AIError.isProviderRetryableError(error)).toBe(true);
-	});
+// Bun puts the raw errno on the error itself; undici nests it under an AggregateError.
+it.each([
+	[
+		"https://api.openai.com",
+		bunDnsFailure("api.openai.com"),
+		"No internet connection: couldn't reach api.openai.com (getaddrinfo ETIMEOUT). Check your network or proxy and try again.",
+	],
+	[
+		"http://127.0.0.1:8080",
+		refused,
+		"Couldn't connect to 127.0.0.1:8080 (connection refused). Check that the server is running and reachable.",
+	],
+] as const)("maps transport rejection for %s to a host-specific diagnostic", async (origin, cause, message) => {
+	const error = await postOpenAIStream({
+		url: `${origin}/v1/chat/completions`,
+		headers: {},
+		body: {},
+		signal: new AbortController().signal,
+		fetch: async () => {
+			throw cause;
+		},
+		maxAttempts: 1,
+	}).then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+	expect(error).toBeInstanceOf(Error);
+	expect(error).toHaveProperty("message", message);
+	expect(AIError.isProviderRetryableError(error)).toBe(true);
+	if (cause !== refused) expect(error).toHaveProperty("cause", cause);
 });

@@ -1,8 +1,4 @@
-/**
- * Every terminal look the app registers (kind and role painters, role widgets,
- * picker/tool looks). The shell imports this once so a running app never falls
- * back to a generic painter for a screen whose own module was not loaded.
- */
+/** Every terminal look the app registers, imported once so no screen falls back to a generic painter. */
 import "./advisor-config/look";
 import "./apps/autoresearch/look";
 import "./apps/git/app";

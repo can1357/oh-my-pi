@@ -2,6 +2,7 @@
  * Pure helpers shared by tool renderers. Host-agnostic; no DOM beyond
  * `globalThis` feature probes, no host package imports.
  */
+import { parseJsonStringArray } from "@oh-my-pi/pi-utils/json";
 import type { ToolResultImage, ToolResultLike } from "./types";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -49,20 +50,7 @@ export function shortenPath(p: string): string {
  */
 export function scopePaths(args: Record<string, unknown>): string[] {
 	const raw = args.path ?? args.paths;
-	if (typeof raw === "string") {
-		const trimmed = raw.trim();
-		if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-			try {
-				const parsed: unknown = JSON.parse(trimmed);
-				if (Array.isArray(parsed) && parsed.every((p): p is string => typeof p === "string")) {
-					return parsed;
-				}
-			} catch {
-				// Not valid JSON — treat the whole string as one path.
-			}
-		}
-		return [raw];
-	}
+	if (typeof raw === "string") return parseJsonStringArray(raw) ?? [raw];
 	if (Array.isArray(raw)) return raw.filter((p): p is string => typeof p === "string");
 	return [];
 }

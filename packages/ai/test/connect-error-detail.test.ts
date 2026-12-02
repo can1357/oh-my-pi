@@ -69,10 +69,8 @@ describe("summarizeConnectErrorDetails", () => {
 	});
 });
 
-describe("hasRetryableCursorErrorDetail", () => {
-	it("trusts isRetryable only on Cursor's aiserver.v1.ErrorDetails entry", () => {
-		const retryable = { debug: { error: "ERROR_OPENAI", details: { isRetryable: true } } };
-		expect(hasRetryableCursorErrorDetail([{ type: "aiserver.v1.ErrorDetails", ...retryable }])).toBe(true);
-		expect(hasRetryableCursorErrorDetail([{ type: "google.rpc.ErrorInfo", ...retryable }])).toBe(false);
-	});
+it("trusts isRetryable only on Cursor's aiserver.v1.ErrorDetails entry", () => {
+	const retryable = { debug: { error: "ERROR_OPENAI", details: { isRetryable: true } } };
+	expect(hasRetryableCursorErrorDetail([{ type: "aiserver.v1.ErrorDetails", ...retryable }])).toBe(true);
+	expect(hasRetryableCursorErrorDetail([{ type: "google.rpc.ErrorInfo", ...retryable }])).toBe(false);
 });

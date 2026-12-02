@@ -22,7 +22,7 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
 /**
  * The one fetch every inference request goes through. Per call it applies, in
  * order: the inference User-Agent default, `NODE_EXTRA_CA_CERTS`, the
- * per-provider proxy, and `PI_REQ_DEBUG` request/response recording — then
+ * proxy, and `PI_REQ_DEBUG` request/response recording — then
  * calls `fetchImpl` (or the model's default fetch) exactly once.
  *
  * A request whose signal already aborted is refused with the signal's reason,
@@ -46,6 +46,8 @@ export function transportFetch(
 		given ??
 		(model.provider === "anthropic" && model.api === "anthropic-messages" ? lazyCoworkFetch : globalThis.fetch);
 	const proxyUrl = getProxyForProvider(model.provider);
+	// Cowork uses node:https, which does not read the standard proxy variables.
+	const proxyFallback = base === lazyCoworkFetch ? "standard" : undefined;
 
 	const fetch: TransportFetch = async (input, init) => {
 		// A wrapper above the transport (body compression) can still be preparing
@@ -59,7 +61,7 @@ export function transportFetch(
 		init = withInferenceUserAgent(input, init);
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
-		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
+		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
 		if (!isRequestDebugEnabled()) return base(input, init);
 		const session = await createFetchRequestDebugSession(input, init);
 		return session.wrapResponse(await base(input, init));

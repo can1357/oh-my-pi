@@ -8,6 +8,7 @@ import {
 	STATS_DASHBOARD_HOSTNAME_HEADER,
 	STATS_DASHBOARD_SECURITY_VERSION,
 } from "../../stats/src/port-conflict";
+import { runBun } from "./helpers/Ucodingagen30";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
@@ -32,35 +33,22 @@ it.skipIf(process.platform === "win32")(
 		});
 		try {
 			const home = tempDir.path();
-			// Run outside any Tern pane the test runner sits in: with TERN_* set, omp opens the
-			// dashboard in that pane (replacing its block) instead of the stub opener on PATH.
-			const hostEnv: Record<string, string | undefined> = {};
-			for (const key in process.env) if (!key.startsWith("TERN_")) hostEnv[key] = process.env[key];
-			const proc = Bun.spawn([process.execPath, cliEntry, "stats", "--port", String(existing.port)], {
-				cwd: home,
-				env: {
-					...hostEnv,
-					HOME: home,
-					USERPROFILE: home,
-					PI_CODING_AGENT_DIR: tempDir.join("agent"),
-					OMP_PROFILE: "",
-					PI_PROFILE: "",
-					XDG_CONFIG_HOME: tempDir.join("config"),
-					XDG_CACHE_HOME: tempDir.join("cache"),
-					XDG_DATA_HOME: tempDir.join("data"),
-					XDG_STATE_HOME: tempDir.join("state"),
-					PATH: `${home}${path.delimiter}${process.env.PATH ?? ""}`,
-					NO_COLOR: "1",
-				},
-				stdin: "ignore",
-				stdout: "pipe",
-				stderr: "pipe",
+			// TERN_* would open the real pane instead of the PATH stub.
+			const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("TERN_")));
+			const { exitCode, stdout, stderr } = await runBun([cliEntry, "stats", "--port", String(existing.port)], home, {
+				...env,
+				HOME: home,
+				USERPROFILE: home,
+				PI_CODING_AGENT_DIR: tempDir.join("agent"),
+				OMP_PROFILE: "",
+				PI_PROFILE: "",
+				XDG_CONFIG_HOME: tempDir.join("config"),
+				XDG_CACHE_HOME: tempDir.join("cache"),
+				XDG_DATA_HOME: tempDir.join("data"),
+				XDG_STATE_HOME: tempDir.join("state"),
+				PATH: `${home}${path.delimiter}${process.env.PATH ?? ""}`,
+				NO_COLOR: "1",
 			});
-			const [exitCode, stdout, stderr] = await Promise.all([
-				proc.exited,
-				new Response(proc.stdout).text(),
-				new Response(proc.stderr).text(),
-			]);
 			const url = `http://${STATS_DASHBOARD_HOSTNAME}:${existing.port}`;
 			expect(exitCode, stderr).toBe(0);
 			expect(stdout).toContain(`Dashboard available at: ${url}`);

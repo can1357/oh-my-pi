@@ -9,6 +9,7 @@ Host -> wrapper:
   {"type": "tool", "id": str, "op": "describe", "names": [str]}
   {"type": "tool", "id": str, "op": "call", "name": str, "args": dict}
   {"type": "tool_cancel", "id": str}              # caller gave up: cancel an async tool call
+  {"type": "memory", "id": str, "releaseAbove": int?}  # measure; above releaseAbove and idle, release first
   {"type": "interrupt", "id": str}                # interrupt this cell; a SIGINT follows
   {"type": "exit"}                                # graceful shutdown
 
@@ -21,6 +22,7 @@ Wrapper -> host:
                               "detail"?: str, "url"?: str, "providerFile"?: dict}}
   {"type": "status",      "id": ..., "event": {"op": str, ...}}
   {"type": "reply",       "id": ..., "value": <tool envelope>}
+                              (memory: {"footprint": int|null, "released"?: {"caches": int, "footprint": int|null}})
   {"type": "error",       "id": ..., "ename": str, "evalue": str, "traceback": [str]}
   {"type": "done",        "id": ..., "status": "ok"|"error",
                               "executionCount": int, "cancelled": bool}
@@ -41,6 +43,7 @@ import builtins
 import codecs
 import contextvars
 import functools
+import gc
 import inspect
 import io
 import itertools
@@ -2066,6 +2069,53 @@ def _end_exec_sigint() -> None:
         _install_idle_sigint()
 
 
+_INTERRUPT_EVENT_ENV = "PI_PYTHON_INTERRUPT_EVENT"
+_SYNCHRONIZE = 0x00100000
+_INFINITE = 0xFFFFFFFF
+_WAIT_OBJECT_0 = 0
+
+
+def _interrupt_running_cell() -> None:
+    """Deliver SIGINT to the main thread as a console Ctrl+C would.
+
+    Between cells SIGINT is ignored; the handler check also keeps a stale
+    interrupt from reaching the default handler, which ends the process.
+    """
+    if _STATE.active_executions > 0 and signal.getsignal(signal.SIGINT) is _exec_sigint_handler:
+        signal.raise_signal(signal.SIGINT)
+
+
+def _start_windows_interrupt_watcher() -> None:
+    """Interrupt the running cell each time the host sets its named event.
+
+    The host cannot signal the runner on Windows: Bun's ``kill("SIGINT")``
+    there terminates the process, and the control channel is not read while a
+    cell runs (see ``_serve_windows``). ``raise_signal`` runs Python's C
+    handler, which wakes ``time.sleep`` and the event loop like Ctrl+C.
+    """
+    name = os.environ.pop(_INTERRUPT_EVENT_ENV, None)
+    if os.name != "nt" or not name:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.OpenEventW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    handle = kernel32.OpenEventW(_SYNCHRONIZE, False, name)
+    if not handle:
+        sys.__stderr__.write(f"omp: cannot open interrupt event {name}: WinError {ctypes.get_last_error()}\n")
+        return
+
+    def watch() -> None:
+        while kernel32.WaitForSingleObject(handle, _INFINITE) == _WAIT_OBJECT_0:
+            _interrupt_running_cell()
+
+    threading.Thread(target=watch, name="omp-interrupt-watcher", daemon=True).start()
+
+
 _MANAGED_ENV_KEYS = (
     "PI_SESSION_FILE",
     "PI_ARTIFACTS_DIR",
@@ -2073,6 +2123,10 @@ _MANAGED_ENV_KEYS = (
     "PI_TOOL_BRIDGE_TOKEN",
     "PI_TOOL_BRIDGE_SESSION",
     "PI_EVAL_LOCAL_ROOTS",
+    "PI_TOUCH_SOCK",
+    "PI_TOUCH_ROOTS",
+    "PI_TOUCH_SKIP",
+    "PI_TOUCH_SYNC",
 )
 
 
@@ -2279,6 +2333,200 @@ def _handle_tool_request(req: dict) -> None:
         _CURRENT_RID.reset(token)
 
 
+# ---------------------------------------------------------------------------
+# Memory requests
+# ---------------------------------------------------------------------------
+
+_LRU_CACHE_WRAPPER = type(functools.lru_cache(maxsize=None)(lambda: None))
+
+
+@functools.cache
+def _footprint_reader() -> Callable[[], int] | None:
+    """Reader of the bytes this process holds in RAM, compressed or swapped out; ``None`` off macOS, Linux and Windows.
+
+    macOS: ``phys_footprint`` (Activity Monitor's Memory column). Linux: resident plus swapped.
+    Windows: private bytes.
+    """
+    if sys.platform.startswith("linux"):
+
+        def read_linux() -> int:
+            total = 0
+            with open("/proc/self/status", encoding="ascii") as status:
+                for line in status:
+                    key, _, value = line.partition(":")
+                    if key in ("VmRSS", "VmSwap"):
+                        total += int(value.split()[0]) * 1024
+            return total
+
+        return read_linux
+
+    import ctypes
+
+    if sys.platform == "darwin":
+
+        class RusageInfoV0(ctypes.Structure):
+            _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
+                (name, ctypes.c_uint64)
+                for name in (
+                    "user_time",
+                    "system_time",
+                    "pkg_idle_wkups",
+                    "interrupt_wkups",
+                    "pageins",
+                    "wired_size",
+                    "resident_size",
+                    "phys_footprint",
+                    "proc_start_abstime",
+                    "proc_exit_abstime",
+                )
+            ]
+
+        proc_pid_rusage = ctypes.CDLL(None).proc_pid_rusage
+        proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        proc_pid_rusage.restype = ctypes.c_int
+
+        def read_darwin() -> int:
+            info = RusageInfoV0()
+            if proc_pid_rusage(os.getpid(), 0, ctypes.byref(info)) != 0:
+                raise OSError("proc_pid_rusage failed")
+            return int(info.phys_footprint)
+
+        return read_darwin
+
+    if os.name == "nt":
+        from ctypes import wintypes
+
+        class ProcessMemoryCountersEx(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                (name, ctypes.c_size_t)
+                for name in (
+                    "PeakWorkingSetSize",
+                    "WorkingSetSize",
+                    "QuotaPeakPagedPoolUsage",
+                    "QuotaPagedPoolUsage",
+                    "QuotaPeakNonPagedPoolUsage",
+                    "QuotaNonPagedPoolUsage",
+                    "PagefileUsage",
+                    "PeakPagefileUsage",
+                    "PrivateUsage",
+                )
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        get_info = kernel32.K32GetProcessMemoryInfo
+        get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCountersEx), wintypes.DWORD]
+        get_info.restype = wintypes.BOOL
+
+        def read_windows() -> int:
+            counters = ProcessMemoryCountersEx()
+            counters.cb = ctypes.sizeof(counters)
+            if not get_info(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return int(counters.PrivateUsage)
+
+        return read_windows
+
+    return None
+
+
+def _memory_footprint() -> int | None:
+    """Bytes this process holds (see ``_footprint_reader``), or ``None`` when the platform does not say."""
+    try:
+        reader = _footprint_reader()
+        return reader() if reader else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _cell_caches() -> list[Any]:
+    """``functools.lru_cache``/``cache`` wrappers of functions defined in cells: globals and methods of cell classes."""
+    found: dict[int, Any] = {}
+
+    def visit(value: Any) -> None:
+        if isinstance(value, (staticmethod, classmethod)):
+            value = value.__func__
+        if (
+            isinstance(value, _LRU_CACHE_WRAPPER)
+            and getattr(getattr(value, "__wrapped__", None), "__globals__", None) is _STATE.user_ns
+        ):
+            found[id(value)] = value
+
+    for value in list(_STATE.user_ns.values()):
+        visit(value)
+        if isinstance(value, type) and value.__module__ == "__main__":
+            for member in list(vars(value).values()):
+                visit(member)
+    return list(found.values())
+
+
+def _trim_heap() -> None:
+    """Return the pages glibc keeps after frees to the OS; other allocators offer no such call."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not glibc (musl has no malloc_trim)
+
+
+def _release_memory() -> int:
+    """Clear the caches of cell-defined functions, collect garbage and trim the heap; returns how many caches held entries."""
+    cleared = 0
+    for cache in _cell_caches():
+        if cache.cache_info().currsize:
+            cache.cache_clear()
+            cleared += 1
+    gc.collect()
+    _trim_heap()
+    return cleared
+
+
+def _start_memory_request(req: dict) -> None:
+    """Serve a memory request on its own thread, so a release never blocks the control channel."""
+    threading.Thread(
+        target=_handle_memory_request,
+        args=(req,),
+        name=f"omp-memory-{req.get('id')}",
+        daemon=True,
+    ).start()
+
+
+def _handle_memory_request(req: dict) -> None:
+    """Reply with the footprint; above ``releaseAbove`` with no cell or tool call in flight, release memory first."""
+    rid = str(req.get("id"))
+    status = "ok"
+    _emit({"type": "started", "id": rid})
+    try:
+        footprint = _memory_footprint()
+        reply: dict[str, Any] = {"footprint": footprint}
+        threshold = req.get("releaseAbove")
+        if (
+            footprint is not None
+            and isinstance(threshold, int)
+            and footprint > threshold
+            and not _STATE.executing_tasks
+            and not _TOOL_CALLS
+        ):
+            reply["released"] = {"caches": _release_memory(), "footprint": _memory_footprint()}
+        _emit({"type": "reply", "id": rid, "value": reply})
+    except BaseException as exc:  # noqa: BLE001 - protocol errors must settle the request
+        status = "error"
+        _emit_error(rid, exc)
+    finally:
+        _emit(
+            {
+                "type": "done",
+                "id": rid,
+                "status": status,
+                "executionCount": _STATE.execution_count,
+                "cancelled": False,
+            }
+        )
+
+
 async def _handle_request_async(req: dict) -> None:
     rid = str(req.get("id"))
     token = _CURRENT_RID.set(rid)
@@ -2469,6 +2717,9 @@ def _read_stdin(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, stdin) ->
         if req.get("type") == "tool_cancel":
             _cancel_tool_request(str(req.get("id")))
             continue
+        if req.get("type") == "memory":
+            _start_memory_request(req)
+            continue
         if req.get("type") == "interrupt":
             _request_interrupt(loop, str(req.get("id")))
             continue
@@ -2559,6 +2810,9 @@ async def _serve_windows(loop: asyncio.AbstractEventLoop, stdin) -> None:
         if req.get("type") == "tool_cancel":
             _cancel_tool_request(str(req.get("id")))
             continue
+        if req.get("type") == "memory":
+            _start_memory_request(req)
+            continue
         if req.get("type") == "interrupt":
             continue  # read only between cells, after the cell it named settled
         try:
@@ -2575,6 +2829,7 @@ async def _main_async() -> None:
     _install_idle_sigint()
     _start_parent_watchdog()
     _start_capture_drain()
+    _start_windows_interrupt_watcher()
 
     stdin = _CONTROL_IN
     if stdin is None:

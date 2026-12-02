@@ -14,6 +14,8 @@ import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
+	listenWorkerErrors,
+	logWorkerMessage,
 	resolveWorkerSpawnCmd,
 	workerEnvFromParent,
 } from "../../subprocess/worker-client";
@@ -31,22 +33,32 @@ import {
 	EvalKernelNotRunningError,
 	formatKernelRestartNotice,
 	type SessionOwners,
+	settleSessionReset,
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
 import { updateEvalState } from "../state";
-import type { EvalDisplayOutput, EvalToolDescriptor, EvalToolInvokeResult } from "../types";
+import {
+	type EvalDisplayOutput,
+	type EvalToolDescriptor,
+	type EvalToolInvokeResult,
+	parseEvalToolDescriptors,
+} from "../types";
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
 import { callSessionTool, type JsStatusEvent } from "./tool-bridge";
+import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
-import type {
-	EvalPreludeSource,
-	JsToolRequest,
-	RunErrorPayload,
-	SessionSnapshot,
-	WorkerInbound,
-	WorkerOutbound,
-	WorkerOutboxMessage,
+import {
+	type EvalPreludeSource,
+	errorFromRunPayload,
+	type JsToolRequest,
+	type RunErrorPayload,
+	type RunTouchLog,
+	evalErrorPayload,
+	type SessionSnapshot,
+	type WorkerInbound,
+	type WorkerOutbound,
+	type WorkerOutboxMessage,
 } from "./worker-protocol";
 
 export { rewriteImports, wrapCode } from "./shared/rewrite-imports";
@@ -58,6 +70,10 @@ export interface VmRunState {
 	onDisplay?: (output: EvalDisplayOutput) => void;
 	/** Shows the user `out://` replies of the run's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the run's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
+	/** Journal the run's own file I/O so far ({@link EvalPreludeContext.syncFileChanges}). */
+	syncFileChanges?: () => Promise<void>;
 }
 
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
@@ -186,33 +202,17 @@ export async function executeInVmContext(options: {
 	code: string;
 	filename: string;
 	timeoutMs?: number;
+	/** Where the run logs what it changes (`shared/file-tracking.ts`). */
+	touchLog?: RunTouchLog;
 	runState: VmRunState;
 }): Promise<{ value: unknown }> {
 	const { sessionKey } = options;
-	if (options.reset) {
-		// Coalesce concurrent resets: an existing in-flight reset already
-		// produces a fresh context, so a follow-up `reset: true` cell should
-		// just wait for it rather than failing the user-visible call.
-		const inFlight = resettingSessions.get(sessionKey);
-		if (inFlight) await inFlight.catch(() => undefined);
-		else {
-			const resetPromise = resetVmContext(sessionKey);
-			resettingSessions.set(
-				sessionKey,
-				resetPromise.then(() => undefined),
-			);
-			try {
-				await resetPromise;
-			} finally {
-				resettingSessions.delete(sessionKey);
-			}
-		}
-	} else {
-		// Internal coordination: wait for any in-flight reset to settle and
-		// then run on the freshly-rebuilt context.
-		const inFlight = resettingSessions.get(sessionKey);
-		if (inFlight) await inFlight.catch(() => undefined);
-	}
+	const resetting = settleSessionReset(
+		resettingSessions,
+		sessionKey,
+		options.reset ? () => resetVmContext(sessionKey) : undefined,
+	);
+	if (resetting) await resetting;
 	const session = await acquireSession(
 		sessionKey,
 		{
@@ -299,18 +299,7 @@ export async function invokeJsTool(
 		return { ok: true, value: envelope.value };
 	}
 
-	const rawTools = Array.isArray(envelope.tools) ? envelope.tools : [];
-	const tools: EvalToolDescriptor[] = [];
-	for (const rawTool of rawTools) {
-		if (!isRecord(rawTool)) continue;
-		const { name, description, parameters } = rawTool;
-		if (typeof name !== "string" || typeof description !== "string" || !isRecord(parameters)) continue;
-		tools.push({ name, description, parameters, language: "js" });
-	}
-	const missing = Array.isArray(envelope.missing)
-		? envelope.missing.filter((name): name is string => typeof name === "string")
-		: [];
-	return { ok: true, tools, missing };
+	return { ok: true, ...parseEvalToolDescriptors(envelope, "js") };
 }
 
 /** Whether `sessionKey` has a retained, live JS worker. */
@@ -489,6 +478,7 @@ async function runOnce(
 		code: string;
 		filename: string;
 		timeoutMs?: number;
+		touchLog?: RunTouchLog;
 		runState: VmRunState;
 	},
 ): Promise<{ value: unknown }> {
@@ -546,7 +536,14 @@ async function runOnce(
 			packageRoot: session.packageRoot,
 			packageEnvironment: session.packageEnvironment,
 		};
-		session.worker.send({ type: "run", runId, code: options.code, filename: options.filename, snapshot });
+		session.worker.send({
+			type: "run",
+			runId,
+			code: options.code,
+			filename: options.filename,
+			snapshot,
+			touchLog: options.touchLog,
+		});
 		return await promise;
 	} finally {
 		options.runState.signal?.removeEventListener("abort", onAbort);
@@ -773,6 +770,8 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
 			onReply: pending.runState.onReply,
+			onFileChange: pending.runState.onFileChange,
+			syncFileChanges: pending.runState.syncFileChanges,
 			emitStatus: (event: JsStatusEvent) => {
 				trackDeferPhase(pending, event);
 				pending.runState.onDisplay?.({ type: "status", event });
@@ -780,7 +779,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		});
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
-		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: toErrorPayload(error) } });
+		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalErrorPayload(error) } });
 	} finally {
 		pending.toolCalls.delete(msg.id);
 		// Last call of a run whose worker result was withheld: settle it now.
@@ -886,30 +885,7 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 		if (payload.stack) err.stack = payload.stack;
 		return err;
 	}
-	const ctor = payload.isToolError ? ToolError : Error;
-	const error = new ctor(payload.message);
-	if (payload.name) error.name = payload.name;
-	if (payload.stack) error.stack = payload.stack;
-	return error;
-}
-
-function toErrorPayload(error: unknown): RunErrorPayload {
-	if (error instanceof Error) {
-		return {
-			name: error.name,
-			message: error.message,
-			stack: error.stack,
-			isAbort: error.name === "AbortError" || error.name === "ToolAbortError",
-			isToolError: error instanceof ToolError || error.name === "ToolError",
-		};
-	}
-	return { message: String(error) };
-}
-
-function logWorkerMessage(msg: Extract<WorkerOutbound, { type: "log" }>): void {
-	if (msg.level === "debug") logger.debug(msg.msg, msg.meta);
-	else if (msg.level === "warn") logger.warn(msg.msg, msg.meta);
-	else logger.error(msg.msg, msg.meta);
+	return errorFromRunPayload(payload);
 }
 
 async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, reason: string): Promise<T> {
@@ -1055,18 +1031,11 @@ function wrapBunWorker(worker: Worker, outbox: MessagePort): JsEvalWorkerHandle 
 			return () => handlers.delete(handler);
 		},
 		onError(handler) {
-			const onError = (event: ErrorEvent): void => handler(errorFromWorkerEvent(event));
-			const onMessageError = (event: MessageEvent): void =>
-				handler(new ToolError(`JS eval worker message error: ${String(event.data)}`));
-			const onClose = (): void => handler(new Error("JS eval worker exited"));
-			worker.addEventListener("error", onError);
-			worker.addEventListener("messageerror", onMessageError);
-			worker.addEventListener("close", onClose);
-			return () => {
-				worker.removeEventListener("error", onError);
-				worker.removeEventListener("messageerror", onMessageError);
-				worker.removeEventListener("close", onClose);
-			};
+			return listenWorkerErrors(worker, handler, {
+				event: errorFromWorkerEvent,
+				messageError: data => new ToolError(`JS eval worker message error: ${String(data)}`),
+				exit: () => new Error("JS eval worker exited"),
+			});
 		},
 		async close() {
 			const { promise: closed, resolve } = Promise.withResolvers<boolean>();

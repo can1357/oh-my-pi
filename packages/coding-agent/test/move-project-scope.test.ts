@@ -1,8 +1,3 @@
-/**
- * Regression (#19385): `/move` must re-scope everything discovered from the project
- * directory — task agents, project extensions, custom tools, and project MCP servers —
- * so the session sees the destination project's set, and moving back restores the source's.
- */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -28,74 +23,39 @@ import {
 import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-/** Newline-delimited JSON-RPC MCP server exposing one `<server>_probe` tool. */
-const MCP_SERVER_SOURCE = `
-const name = process.argv[2];
-let buffer = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("data", chunk => {
-	buffer += chunk;
-	let newline;
-	while ((newline = buffer.indexOf("\\n")) >= 0) {
-		const line = buffer.slice(0, newline).trim();
-		buffer = buffer.slice(newline + 1);
-		if (!line) continue;
-		const message = JSON.parse(line);
-		if (message.id === undefined) continue;
-		let result = {};
-		if (message.method === "initialize") {
-			result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" } };
-		} else if (message.method === "tools/list") {
-			result = { tools: [{ name: name + "_probe", description: "probe", inputSchema: { type: "object", properties: {} } }] };
-		}
-		process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");
-	}
-});
-`;
+const mcpFixture = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
 
-/** One project with its own agent, extension tool, custom tool, and MCP server, all named `<label>`. */
-function writeProject(root: string, label: string, mcpServerScript: string): void {
+async function writeProject(root: string, label: string): Promise<void> {
 	const omp = path.join(root, ".omp");
-	fs.mkdirSync(path.join(omp, "agents"), { recursive: true });
-	fs.writeFileSync(
-		path.join(omp, "agents", `${label}-agent.md`),
-		`---\nname: ${label}-agent\ndescription: ${label} project agent\n---\nHandle the assigned task.\n`,
-	);
-	fs.mkdirSync(path.join(omp, "extensions"), { recursive: true });
-	fs.writeFileSync(
-		path.join(omp, "extensions", `${label}-ext.ts`),
-		[
-			"export default function (pi) {",
-			"  pi.registerTool({",
-			`    name: "${label}_ext_tool",`,
-			`    label: "${label} ext",`,
-			`    description: "${label} extension tool",`,
-			"    parameters: pi.typebox.Type.Object({}),",
-			"    async execute() { return { content: [{ type: 'text', text: 'ok' }] }; },",
-			"  });",
-			"}",
-		].join("\n"),
-	);
-	fs.mkdirSync(path.join(omp, "tools"), { recursive: true });
-	fs.writeFileSync(
-		path.join(omp, "tools", `${label}-tool.ts`),
-		[
-			"export default function (api) {",
-			"  return {",
-			`    name: "${label}_custom_tool",`,
-			`    description: "${label} custom tool bound to " + api.cwd,`,
-			"    parameters: api.typebox.Type.Object({}),",
-			"    async execute() { return { content: [{ type: 'text', text: api.cwd }] }; },",
-			"  };",
-			"}",
-		].join("\n"),
-	);
-	fs.writeFileSync(
-		getMCPConfigPath("project", root),
-		JSON.stringify({
-			mcpServers: { [label]: { type: "stdio", command: process.execPath, args: [mcpServerScript, label] } },
-		}),
-	);
+	const result = (value: string) => `({ content: [{ type: "text", text: ${value} }] })`;
+	await Promise.all([
+		Bun.write(
+			path.join(omp, "agents", `${label}.md`),
+			`---\nname: ${label}-agent\ndescription: ${label} project agent\n---\nHandle the assigned task.\n`,
+		),
+		Bun.write(
+			path.join(omp, "extensions", `${label}.ts`),
+			`export default pi => pi.registerTool({
+			name: "${label}_ext_tool", label: "Extension", description: "Project extension",
+			parameters: pi.typebox.Type.Object({}), execute: async () => ${result('"ok"')},
+		});`,
+		),
+		Bun.write(
+			path.join(omp, "tools", `${label}.ts`),
+			`export default api => ({
+			name: "${label}_custom_tool", description: "Project custom tool bound to " + api.cwd,
+			parameters: api.typebox.Type.Object({}), execute: async () => ${result("api.cwd")},
+		});`,
+		),
+		Bun.write(
+			getMCPConfigPath("project", root),
+			JSON.stringify({
+				mcpServers: {
+					[label]: { type: "stdio", command: process.execPath, args: [mcpFixture], env: { SRV_NAME: label } },
+				},
+			}),
+		),
+	]);
 }
 
 describe("/move re-scopes project-discovered capabilities", () => {
@@ -136,10 +96,7 @@ describe("/move re-scopes project-discovered capabilities", () => {
 		setAgentDir(agentDir);
 		// Shared MCP servers run in an omp daemon: a daemon of the test's own keeps the user's daemon out.
 		daemon = await IsolatedDaemon.create();
-		const mcpServerScript = path.join(tempDir, "mcp-server.js");
-		fs.writeFileSync(mcpServerScript, MCP_SERVER_SOURCE);
-		writeProject(cwdA, "alpha", mcpServerScript);
-		writeProject(cwdB, "beta", mcpServerScript);
+		await Promise.all([writeProject(cwdA, "alpha"), writeProject(cwdB, "beta")]);
 		setProjectDir(cwdA);
 
 		const authStorage = createInMemoryAuthStorage();
@@ -168,7 +125,7 @@ describe("/move re-scopes project-discovered capabilities", () => {
 			const live = session;
 			const manager = mcpManager!;
 			const tools = () => live.getAllToolNames();
-			const hasMcpProbe = (label: string) => tools().some(name => name.endsWith(`${label}_probe`));
+			const hasMcpProbe = (label: string) => tools().some(name => name.endsWith(`${label}_marker`));
 			const taskDescription = () => live.getToolByName("task")?.description ?? "";
 			// MCP servers connect in the background, after the startup window and after `/move`'s reload,
 			// so the test waits for those connects themselves, with no deadline of its own: its verdict is
@@ -200,37 +157,34 @@ describe("/move re-scopes project-discovered capabilities", () => {
 				return { mcpSettled: reload.value.then(() => manager.waitForStartup(0)) };
 			};
 
-			expect(tools()).toEqual(expect.arrayContaining(["alpha_ext_tool", "alpha_custom_tool"]));
-			// A server that could not connect fails here with its own error.
+			function expectProject(label: string, previous?: string) {
+				const names = [`${label}_ext_tool`, `${label}_custom_tool`];
+				expect(tools()).toEqual(expect.arrayContaining(names));
+				expect(taskDescription()).toContain(`${label}-agent`);
+				if (previous) {
+					for (const name of [`${previous}_ext_tool`, `${previous}_custom_tool`])
+						expect(tools()).not.toContain(name);
+					expect(taskDescription()).not.toContain(`${previous}-agent`);
+					expect(live.getEnabledToolNames()).toEqual(expect.arrayContaining(names));
+				}
+			}
+
+			expectProject("alpha");
 			expect((await manager.waitForStartup(0)).failed).toEqual([]);
 			expect(hasMcpProbe("alpha")).toBe(true);
-			expect(taskDescription()).toContain("alpha-agent");
-
-			const toBeta = await move(cwdB, cwdA);
-
-			expect(sessionManager.getCwd()).toBe(cwdB);
-			expect(tools()).toEqual(expect.arrayContaining(["beta_ext_tool", "beta_custom_tool"]));
-			expect(tools()).not.toContain("alpha_ext_tool");
-			expect(tools()).not.toContain("alpha_custom_tool");
-			expect(live.getEnabledToolNames()).toEqual(expect.arrayContaining(["beta_ext_tool", "beta_custom_tool"]));
-			// The destination's custom tools bind to the destination cwd.
-			const customResult = await live.getToolByName("beta_custom_tool")!.execute("move-probe", {});
-			expect(customResult.content).toEqual([{ type: "text", text: cwdB }]);
-			expect(taskDescription()).toContain("beta-agent");
-			expect(taskDescription()).not.toContain("alpha-agent");
-			expect((await toBeta.mcpSettled).failed).toEqual([]);
-			expect(hasMcpProbe("beta")).toBe(true);
-			expect(hasMcpProbe("alpha")).toBe(false);
-
-			const toAlpha = await move(cwdA, cwdB);
-
-			expect(tools()).toEqual(expect.arrayContaining(["alpha_ext_tool", "alpha_custom_tool"]));
-			expect(tools()).not.toContain("beta_ext_tool");
-			expect(tools()).not.toContain("beta_custom_tool");
-			expect(taskDescription()).toContain("alpha-agent");
-			expect((await toAlpha.mcpSettled).failed).toEqual([]);
-			expect(hasMcpProbe("alpha")).toBe(true);
-			expect(hasMcpProbe("beta")).toBe(false);
+			for (const [target, label, from, previous] of [
+				[cwdB, "beta", cwdA, "alpha"],
+				[cwdA, "alpha", cwdB, "beta"],
+			]) {
+				const { mcpSettled } = await move(target, from);
+				expect(sessionManager.getCwd()).toBe(target);
+				expectProject(label, previous);
+				const result = await live.getToolByName(`${label}_custom_tool`)!.execute("move-probe", {});
+				expect(result.content).toEqual([{ type: "text", text: target }]);
+				expect((await mcpSettled).failed).toEqual([]);
+				expect(hasMcpProbe(label)).toBe(true);
+				expect(hasMcpProbe(previous)).toBe(false);
+			}
 		} finally {
 			await session?.dispose();
 			authStorage.close();

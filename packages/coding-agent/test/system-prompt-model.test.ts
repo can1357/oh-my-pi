@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,69 +14,7 @@ import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { cleanupTempHome } from "./helpers/temp-home-cleanup";
 
-const EMPTY_TREE = {
-	rootPath: "",
-	rendered: "",
-	truncated: false,
-	totalLines: 0,
-	agentsMdFiles: [],
-};
-
-async function expectPromptDateFromStartupTimezone(options: {
-	tempDir: string;
-	tempHomeDir: string;
-	timeZone: string;
-	now: string;
-	expectedDate: string;
-	rejectedDate: string;
-}): Promise<void> {
-	const scenarioPath = path.join(options.tempDir, "prompt-date-timezone.test.ts");
-	await Bun.write(
-		scenarioPath,
-		`import { setSystemTime } from "bun:test";
-import { renderDateCwdReminder } from ${JSON.stringify(
-			path.resolve(import.meta.dir, "../src/session/date-cwd-reminder.ts"),
-		)};
-import { formatLocalCalendarDate } from ${JSON.stringify(path.resolve(import.meta.dir, "../src/utils/local-date.ts"))};
-
-setSystemTime(new Date(process.env.OMP_TEST_NOW!));
-try {
-	// The date/cwd reminder is built per request in the startup local timezone;
-	// the system prompt no longer embeds the date (#7404).
-	const reminder = renderDateCwdReminder(formatLocalCalendarDate(), "/cwd");
-	if (!reminder.includes(\`Today: \${process.env.OMP_EXPECTED_DATE}\`)) {
-		throw new Error(\`Reminder did not contain expected local date:\\n\${reminder}\`);
-	}
-	if (reminder.includes(\`Today: \${process.env.OMP_REJECTED_DATE}\`)) {
-		throw new Error(\`Reminder contained rejected UTC date:\\n\${reminder}\`);
-	}
-} finally {
-	setSystemTime();
-}
-`,
-	);
-	const child = Bun.spawn([process.execPath, scenarioPath], {
-		cwd: options.tempDir,
-		env: {
-			...process.env,
-			HOME: options.tempHomeDir,
-			TZ: options.timeZone,
-			OMP_TEST_NOW: options.now,
-			OMP_EXPECTED_DATE: options.expectedDate,
-			OMP_REJECTED_DATE: options.rejectedDate,
-		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		new Response(child.stdout).text(),
-		new Response(child.stderr).text(),
-		child.exited,
-	]);
-	expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
-}
-
-describe("system prompt model identifier", () => {
+describe("system prompt workstation block", () => {
 	let tempDir = "";
 	let tempHomeDir = "";
 	let originalHome: string | undefined;
@@ -90,42 +28,66 @@ describe("system prompt model identifier", () => {
 
 	afterEach(cleanupTempHome(() => ({ tempDir, tempHomeDir, originalHome })));
 
-	it("renders the model identifier into the workstation block when provided", async () => {
-		const { systemPrompt } = await buildSystemPrompt({
-			cwd: tempDir,
-			contextFiles: [],
-			skills: [],
-			rules: [],
-			toolNames: [],
-			workspaceTree: { ...EMPTY_TREE, rootPath: tempDir },
-			model: "anthropic/claude-opus-4",
-		});
+	const render = async (model?: string) =>
+		(
+			await buildSystemPrompt({
+				cwd: tempDir,
+				contextFiles: [],
+				skills: [],
+				rules: [],
+				toolNames: [],
+				workspaceTree: { rootPath: tempDir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+				model,
+			})
+		).systemPrompt.join("\n\n");
 
-		expect(systemPrompt.join("\n\n")).toContain("Model: anthropic/claude-opus-4");
+	it("renders the model line into the workstation block only when a model is provided", async () => {
+		expect(await render("anthropic/claude-opus-4")).toContain("Model: anthropic/claude-opus-4");
+		expect(await render()).not.toContain("Model:");
+	});
+
+	// Regression (#4141): Bun on macOS 15+ makes `os.version()` return "unknown"; the block must identify the
+	// host from platform + release instead.
+	it(`identifies the host even when os.version() returns "unknown"`, async () => {
+		spyOn(os, "version").mockReturnValue("unknown");
+		spyOn(os, "platform").mockReturnValue("darwin");
+		spyOn(os, "release").mockReturnValue("25.5.0");
+		try {
+			const rendered = await render();
+			expect(rendered).toContain("OS: darwin 25.5.0");
+			expect(rendered).not.toContain("unknown");
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	it("renders the first-turn reminder date from the startup local timezone rather than UTC", async () => {
-		await expectPromptDateFromStartupTimezone({
-			tempDir,
-			tempHomeDir,
-			timeZone: "America/Los_Angeles",
-			now: "2026-07-01T03:15:00Z",
-			expectedDate: "2026-06-30",
-			rejectedDate: "2026-07-01",
-		});
-	});
-
-	it("omits the model line when no model is provided", async () => {
-		const { systemPrompt } = await buildSystemPrompt({
+		// The timezone is fixed at process start, so the scenario runs in a child process.
+		const scenarioPath = path.join(tempDir, "prompt-date-timezone.test.ts");
+		const source = (file: string) => JSON.stringify(path.resolve(import.meta.dir, "../src", file));
+		await Bun.write(
+			scenarioPath,
+			`import { setSystemTime } from "bun:test";
+import { renderDateCwdReminder } from ${source("session/date-cwd-reminder.ts")};
+import { formatLocalCalendarDate } from ${source("utils/local-date.ts")};
+setSystemTime(new Date("2026-07-01T03:15:00Z"));
+const reminder = renderDateCwdReminder(formatLocalCalendarDate(), "/cwd");
+setSystemTime();
+if (!reminder.includes("Today: 2026-06-30") || reminder.includes("Today: 2026-07-01")) throw new Error(reminder);
+`,
+		);
+		const child = Bun.spawn([process.execPath, scenarioPath], {
 			cwd: tempDir,
-			contextFiles: [],
-			skills: [],
-			rules: [],
-			toolNames: [],
-			workspaceTree: { ...EMPTY_TREE, rootPath: tempDir },
+			env: { ...process.env, HOME: tempHomeDir, TZ: "America/Los_Angeles" },
+			stdout: "pipe",
+			stderr: "pipe",
 		});
-
-		expect(systemPrompt.join("\n\n")).not.toContain("Model:");
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
 	});
 });
 
@@ -142,133 +104,72 @@ describe("AgentSession model-change prompt refresh", () => {
 	});
 
 	afterEach(async () => {
-		if (session) {
-			await session.dispose();
-			session = undefined;
-		}
+		await session?.dispose();
+		session = undefined;
 		authStorage.close();
 		removeSyncWithRetries(tempDir);
 	});
 
-	function pickTwoModels(): [Model, Model] {
-		const all = modelRegistry.getAll();
-		const first = all[0];
-		const second = all.find(m => m.provider !== first.provider || m.id !== first.id);
-		if (!first || !second) throw new Error("Expected at least two distinct models in the registry");
-		return [first, second];
+	/** Two distinct registry models where `second` satisfies `accept`. */
+	function pickModels(accept: (first: Model, second: Model) => boolean, first = modelRegistry.getAll()[0]) {
+		const second = modelRegistry
+			.getAll()
+			.find(model => (model.provider !== first.provider || model.id !== first.id) && accept(first, model));
+		if (!first || !second) throw new Error("Expected two distinct matching models in the registry");
+		return [first, second] as const;
 	}
 
-	function pickTwoModelsWithSameTaskPolicy(): [Model, Model] {
-		const all = modelRegistry.getAll();
-		const first = all[0];
-		const second = all.find(
-			model =>
-				(model.provider !== first.provider || model.id !== first.id) &&
-				resolveDelegationBias(model) === resolveDelegationBias(first),
+	/** Starts a session on `from` (prompt "initial"), switches to `to`, and returns how often the prompt rebuilt. */
+	async function switchModel(from: Model, to: Model, includeModelInPrompt: boolean, prompt: () => string[]) {
+		authStorage.keys.setRuntime(from.provider, "key-a");
+		authStorage.keys.setRuntime(to.provider, "key-b");
+		let rebuilds = 0;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: from, systemPrompt: ["initial"], tools: [], messages: [] },
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated({ "compaction.enabled": false, includeModelInPrompt }),
+			modelRegistry,
+			toolRegistry: new Map(),
+			rebuildSystemPrompt: async () => {
+				rebuilds++;
+				return { systemPrompt: prompt() };
+			},
+		});
+		await session.setModel(to);
+		return { session, rebuilds: () => rebuilds };
+	}
+
+	it("rebuilds the prompt with the new model when includeModelInPrompt is enabled, once per change", async () => {
+		const [modelA, modelB] = pickModels(() => true);
+		const rendered = () => [`model:${session?.model ? `${session.model.provider}/${session.model.id}` : ""}`];
+		const { session: active, rebuilds } = await switchModel(modelA, modelB, true, rendered);
+		expect(rebuilds()).toBe(1);
+		expect(active.agent.state.systemPrompt).toEqual([`model:${modelB.provider}/${modelB.id}`]);
+
+		// Re-selecting the same model leaves the rendered model unchanged → no rebuild.
+		await active.setModel(modelB);
+		expect(rebuilds()).toBe(1);
+	});
+
+	it("rebuilds a hidden-model prompt only when the task policy changes", async () => {
+		const [sameA, sameB] = pickModels(
+			(first, second) => resolveDelegationBias(first) === resolveDelegationBias(second),
 		);
-		if (!first || !second) throw new Error("Expected two distinct models with the same delegation bias");
-		return [first, second];
-	}
+		const same = await switchModel(sameA, sameB, false, () => ["unchanged"]);
+		expect(same.rebuilds()).toBe(0);
+		expect(same.session.agent.state.systemPrompt).toEqual(["initial"]);
+		await same.session.dispose();
 
-	function pickModelsAcrossTaskPolicies(): [Model, Model] {
 		const all = modelRegistry.getAll();
 		const gated = all.find(model => resolveDelegationBias(model) === "gated");
 		const restrained = all.find(model => resolveDelegationBias(model) === "restrained");
 		if (!gated || !restrained) throw new Error("Expected gated and restrained delegation models");
-		return [gated, restrained];
-	}
-
-	function newSession(
-		model: Model,
-		settings: Settings,
-		rebuild: () => Promise<{ systemPrompt: string[] }>,
-	): AgentSession {
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: {
-				model,
-				systemPrompt: ["initial"],
-				tools: [],
-				messages: [],
-			},
-		});
-		const created = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			toolRegistry: new Map(),
-			rebuildSystemPrompt: async () => rebuild(),
-		});
-		return created;
-	}
-
-	it("rebuilds the prompt with the new model when includeModelInPrompt is enabled", async () => {
-		const [modelA, modelB] = pickTwoModels();
-		authStorage.keys.setRuntime(modelA.provider, "key-a");
-		authStorage.keys.setRuntime(modelB.provider, "key-b");
-
-		let rebuildCount = 0;
-		session = newSession(modelA, Settings.isolated({ "compaction.enabled": false }), async () => {
-			rebuildCount++;
-			const active = session?.model;
-			return {
-				systemPrompt: [`model:${active ? `${active.provider}/${active.id}` : ""}`],
-			};
-		});
-
-		await session.setModel(modelB);
-		expect(rebuildCount).toBe(1);
-		expect(session.agent.state.systemPrompt).toEqual([`model:${modelB.provider}/${modelB.id}`]);
-
-		// Re-selecting the same model leaves the rendered model unchanged → no rebuild.
-		await session.setModel(modelB);
-		expect(rebuildCount).toBe(1);
-	});
-
-	it("does not rebuild a hidden-model prompt when the task policy stays the same", async () => {
-		const [modelA, modelB] = pickTwoModelsWithSameTaskPolicy();
-		authStorage.keys.setRuntime(modelA.provider, "key-a");
-		authStorage.keys.setRuntime(modelB.provider, "key-b");
-
-		let rebuildCount = 0;
-		session = newSession(
-			modelA,
-			Settings.isolated({
-				"compaction.enabled": false,
-				includeModelInPrompt: false,
-			}),
-			async () => {
-				rebuildCount++;
-				return { systemPrompt: ["unchanged"] };
-			},
-		);
-
-		await session.setModel(modelB);
-		expect(rebuildCount).toBe(0);
-		expect(session.agent.state.systemPrompt).toEqual(["initial"]);
-	});
-
-	it("rebuilds a hidden-model prompt when the task policy changes", async () => {
-		const [modelA, modelB] = pickModelsAcrossTaskPolicies();
-		authStorage.keys.setRuntime(modelA.provider, "key-a");
-		authStorage.keys.setRuntime(modelB.provider, "key-b");
-
-		let rebuildCount = 0;
-		session = newSession(
-			modelA,
-			Settings.isolated({
-				"compaction.enabled": false,
-				includeModelInPrompt: false,
-			}),
-			async () => {
-				rebuildCount++;
-				return { systemPrompt: ["policy changed"] };
-			},
-		);
-
-		await session.setModel(modelB);
-		expect(rebuildCount).toBe(1);
-		expect(session.agent.state.systemPrompt).toEqual(["policy changed"]);
+		const changed = await switchModel(gated, restrained, false, () => ["policy changed"]);
+		expect(changed.rebuilds()).toBe(1);
+		expect(changed.session.agent.state.systemPrompt).toEqual(["policy changed"]);
 	});
 });

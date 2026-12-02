@@ -36,10 +36,15 @@ function mount(): Root {
 }
 
 /** A unique key per test: the query cache is module-global. */
-function freshKey(): string {
-	keySeq++;
-	return `query-test-${keySeq}`;
-}
+const freshKey = () => `query-test-${++keySeq}`;
+
+/** A fetcher that never settles, recording each request's signal into `signals`. */
+const pendingFetcher =
+	(signals: AbortSignal[]) =>
+	({ signal }: { signal: AbortSignal }) => {
+		signals.push(signal);
+		return Promise.withResolvers<number>().promise;
+	};
 
 afterEach(async () => {
 	const activeRoot = root;
@@ -61,10 +66,7 @@ describe("query store shared requests", () => {
 	it("aborts a shared request only when its last waiter leaves", () => {
 		const key = JSON.stringify([freshKey()]);
 		const signals: AbortSignal[] = [];
-		const fetcher = ({ signal }: { signal: AbortSignal }) => {
-			signals.push(signal);
-			return Promise.withResolvers<number>().promise;
-		};
+		const fetcher = pendingFetcher(signals);
 		const first = loadQuery(key, 1, fetcher);
 		const second = loadQuery(key, 1, fetcher);
 		expect(second).toBe(first);
@@ -92,28 +94,9 @@ function Probe({ queryKey, enabled, fetcher }: ProbeProps) {
 }
 
 describe("useQuery request release", () => {
-	it("aborts the in-flight request when the query is disabled", async () => {
-		const signals: AbortSignal[] = [];
-		const fetcher = ({ signal }: { signal: AbortSignal }) => {
-			signals.push(signal);
-			return Promise.withResolvers<number>().promise;
-		};
-		const key = freshKey();
-		const view = mount();
-		await act(async () => view.render(<Probe queryKey={key} enabled fetcher={fetcher} />));
-		expect(signals).toHaveLength(1);
-		expect(signals[0].aborted).toBe(false);
-
-		await act(async () => view.render(<Probe queryKey={key} enabled={false} fetcher={fetcher} />));
-		expect(signals[0].aborted).toBe(true);
-	});
-
 	it("keeps a shared request alive until the last consumer is disabled", async () => {
 		const signals: AbortSignal[] = [];
-		const fetcher = ({ signal }: { signal: AbortSignal }) => {
-			signals.push(signal);
-			return Promise.withResolvers<number>().promise;
-		};
+		const fetcher = pendingFetcher(signals);
 		const key = freshKey();
 		const view = mount();
 		const render = (a: boolean, b: boolean) =>
