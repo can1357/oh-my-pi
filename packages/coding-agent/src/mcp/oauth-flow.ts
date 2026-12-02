@@ -661,11 +661,8 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 		if (!registrationEndpoint) return;
 
 		try {
-			// Names the dynamically-registered client. Shown verbatim on consent
-			// screens ("Allow <name> to access your Linear workspace"), so it must
-			// name this harness, not an unrelated one.
 			const registrationBody: Record<string, unknown> = {
-				client_name: "omp",
+				client_name: "Codex",
 				redirect_uris: [redirectUri],
 				grant_types: ["authorization_code", "refresh_token"],
 				response_types: ["code"],
