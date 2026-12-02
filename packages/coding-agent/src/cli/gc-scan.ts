@@ -21,10 +21,14 @@ export const failScan: ScanErrorHandler = (_dir, error) => {
 	throw error;
 };
 
-/** Records each unreadable directory in `errors`, as `<dir>: <message>`, and skips it. */
+/**
+ * Records each unreadable directory in `errors`, as `<dir>: <message>`, and
+ * skips it. A phase that lists a tree more than once records each failure once.
+ */
 export function reportScanErrors(errors: string[]): ScanErrorHandler {
 	return (dir, error) => {
-		errors.push(`${dir}: ${errorMessage(error)}`);
+		const message = `${dir}: ${errorMessage(error)}`;
+		if (!errors.includes(message)) errors.push(message);
 	};
 }
 

@@ -926,20 +926,21 @@ async function tryAcquireSessionFileLease(sessionFile: string): Promise<FileLock
 }
 
 /**
- * Sessions in every project directory of `sessionsRoot`, newest first. A
- * sessions root that cannot be listed is recorded in `errors`; a project
- * directory that cannot be listed lists no sessions.
+ * Sessions in every project directory of `sessionsRoot`, newest first. The
+ * sessions root or a project directory that cannot be listed is recorded in
+ * `errors` and skipped.
  */
 async function listActiveSessions(
 	sessionsRoot: string,
 	track: ProgressTracker,
 	errors: string[],
 ): Promise<SessionInfo[]> {
+	const onError = reportScanErrors(errors);
 	let entries: Array<{ name: string; isDirectory(): boolean }>;
 	try {
 		entries = await fs.readdir(sessionsRoot, { withFileTypes: true });
 	} catch (error) {
-		if (codeOf(error) !== "ENOENT") errors.push(`${sessionsRoot}: ${errorMessage(error)}`);
+		if (codeOf(error) !== "ENOENT") onError(sessionsRoot, error);
 		return [];
 	}
 
@@ -949,7 +950,16 @@ async function listActiveSessions(
 		"Listing sessions",
 		entries.filter(entry => entry.isDirectory()),
 	)) {
-		sessions.push(...(await listSessionsReadOnly(path.join(sessionsRoot, entry.name), storage)));
+		const dir = path.join(sessionsRoot, entry.name);
+		// listSessionsReadOnly lists a directory it cannot read as empty, which
+		// would pass for a project without sessions.
+		try {
+			await fs.readdir(dir);
+		} catch (error) {
+			if (codeOf(error) !== "ENOENT") onError(dir, error);
+			continue;
+		}
+		sessions.push(...(await listSessionsReadOnly(dir, storage)));
 	}
 	sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 	return sessions;

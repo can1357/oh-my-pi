@@ -1764,6 +1764,34 @@ describe("runGcCommand unreadable entries", () => {
 		expect(await exists(orphan.file)).toBe(true);
 		expect(result.wal).toBeDefined();
 	});
+
+	test.skipIf(!canDenyReads)("an unreadable project directory leaves archived sessions' stats in place", async () => {
+		const parent = path.join(sessionsDir("-proj-a"), "20260626_parent.jsonl");
+		const blocked = sessionsDir("-proj-b");
+		const timestamp = "2026-06-26T12:00:00.000Z";
+		const shared = msgEntry("shared-assistant", null, { role: "assistant", content: [] }, timestamp);
+		await writeJsonl(parent, [header("parent", { timestamp }), shared], 90);
+		// A retained child sharing the parent's rows, in a directory gc cannot list.
+		const child = path.join(blocked, "20260726_child.jsonl");
+		await writeJsonl(child, [header("child", { timestamp, parentSession: parent }), shared]);
+		seedStats({
+			messages: [[parent, "shared-assistant", Date.parse(timestamp)]],
+			file_offsets: [[parent, 10, 1]],
+		});
+		await fs.chmod(blocked, 0o000);
+		let result: GcResult;
+		try {
+			result = await archiveGc();
+		} finally {
+			await fs.chmod(blocked, 0o755);
+		}
+
+		expect(result.archive).toMatchObject({ archived: 1, statsRowsDeleted: 0 });
+		expect(hasErrorStartingWith(result, `stats cleanup scan: ${blocked}: EACCES`)).toBe(true);
+		expect(stats("SELECT session_file, entry_id FROM messages")).toEqual([
+			{ session_file: parent, entry_id: "shared-assistant" },
+		]);
+	});
 });
 
 describe("runGcCommand replay data stripping", () => {
