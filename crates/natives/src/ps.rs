@@ -215,6 +215,21 @@ impl Process {
 	pub fn start_time(&self) -> Option<f64> {
 		start_time_ms(self.inner.pid())
 	}
+
+	/// The kernel's mark of this process's start: with the pid it names this
+	/// process alone for the life of the boot, and no clock moves it. On Linux
+	/// the boot's id (`/proc/sys/kernel/random/boot_id`, read once per
+	/// process) and the start in clock ticks since that boot (`/proc/<pid>/stat`
+	/// field 22); on macOS the boot session's UUID (`kern.bootsessionuuid`,
+	/// read once) and the kernel's unique id of the process, which no other
+	/// process of that boot has; on Windows the creation time the kernel
+	/// recorded. Null once the process has exited, or when the mark cannot be
+	/// read (no descriptor left, a sandbox that hides the boot id), which
+	/// proves nothing about the process.
+	#[napi]
+	pub fn start_mark(&self) -> Option<String> {
+		pinned_start_mark(&self.inner)
+	}
 }
 
 impl Process {
@@ -307,6 +322,89 @@ fn start_time_ms(pid: i32) -> Option<f64> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn start_time_ms(_pid: i32) -> Option<f64> {
 	None
+}
+
+/// [`Process::start_mark`] of the pinned `process`. The mark is read by pid
+/// and kept only when the pin still holds after the read: the pid named this
+/// process throughout, so no other process's start was read.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn pinned_start_mark(process: &core_process::Process) -> Option<String> {
+	let mark = read_start_mark(process.pid())?;
+	(process.status() == CoreProcessStatus::Running).then_some(mark)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn pinned_start_mark(_process: &core_process::Process) -> Option<String> {
+	None
+}
+
+/// The boot's id and the start of `pid` in clock ticks since that boot.
+#[cfg(target_os = "linux")]
+fn read_start_mark(pid: i32) -> Option<String> {
+	Some(format!("{}:{}", boot_id()?, omp_builtins::proc_sys::start_time(pid)?))
+}
+
+/// The boot session's UUID and the kernel's unique id of `pid`, a count no
+/// process of that boot shares. Its start time (`pbi_start_tvsec`) is no
+/// mark: a wall-clock time taken at fork, which a pid reused after the clock
+/// stepped back can repeat.
+#[cfg(target_os = "macos")]
+fn read_start_mark(pid: i32) -> Option<String> {
+	Some(format!("{}:{}", boot_id()?, omp_builtins::proc_sys::unique_id(pid)?))
+}
+
+/// The creation time of `pid` (FILETIME ticks), which the kernel records once.
+#[cfg(windows)]
+fn read_start_mark(pid: i32) -> Option<String> {
+	use omp_builtins::proc_sys as sys;
+	let handle =
+		sys::open_process(u32::try_from(pid).ok()?, sys::PROCESS_QUERY_LIMITED_INFORMATION)?;
+	Some(sys::process_times(&handle)?.0.to_string())
+}
+
+/// This boot's id, read once per process: a read that fails is `None` and
+/// tried again at the next call; the first that succeeds is kept, so no later
+/// failure (no descriptor left) can change a mark.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn boot_id() -> Option<&'static str> {
+	static BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+	if let Some(id) = BOOT_ID.get() {
+		return Some(id);
+	}
+	let id = read_boot_id()?;
+	Some(BOOT_ID.get_or_init(|| id))
+}
+
+/// The UUID the kernel draws at each boot.
+#[cfg(target_os = "linux")]
+fn read_boot_id() -> Option<String> {
+	let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+	let id = id.trim();
+	(!id.is_empty()).then(|| id.to_owned())
+}
+
+/// The UUID the kernel draws at each boot.
+#[cfg(target_os = "macos")]
+fn read_boot_id() -> Option<String> {
+	let mut buf = [0u8; 64];
+	let mut len = buf.len();
+	// SAFETY: the name is NUL-terminated, `buf` is writable for `len` bytes,
+	// and no new value is set.
+	let rc = unsafe {
+		libc::sysctlbyname(
+			c"kern.bootsessionuuid".as_ptr(),
+			buf.as_mut_ptr().cast(),
+			&raw mut len,
+			std::ptr::null_mut(),
+			0,
+		)
+	};
+	if rc != 0 {
+		return None;
+	}
+	let id = std::str::from_utf8(buf.get(..len)?).ok()?;
+	let id = id.trim_end_matches('\0').trim();
+	(!id.is_empty()).then(|| id.to_owned())
 }
 
 /// A live process, as an environment scan or a pid lookup found it.
@@ -553,8 +651,8 @@ mod tests {
 	use omp_shell::sys::proc::{self, ProcState};
 
 	use super::{
-		KillProcessFamilyOptions, TaggedProcess, kill_process_family, list_processes_with_env_prefix,
-		process_info, process_output_files,
+		KillProcessFamilyOptions, Process, TaggedProcess, kill_process_family,
+		list_processes_with_env_prefix, process_info, process_output_files,
 	};
 
 	const TAG: &str = "OMP_PS_TEST_TAG";
@@ -835,5 +933,55 @@ wait"#,
 		let btime = super::boot_secs_from_proc_stat().expect("btime readable on the test host");
 		let clock = super::boot_secs_from_clock().expect("clock fallback");
 		assert!((clock - btime).abs() < 2.0, "clock boot time {clock} vs btime {btime}");
+	}
+
+	/// What the daemon relies on in `startMark`: one process pinned twice has
+	/// one mark, this test process (started earlier) has another, and once
+	/// the pinned process has exited its pin reads no mark, never another
+	/// process's. Linux counts the start in 10 ms clock ticks and a mark
+	/// names a process only with its pid, so the child is spawned only once a
+	/// thread started here is a tick later than this process: forked within
+	/// this process's tick, the child would have the same mark.
+	#[test]
+	fn start_mark_names_one_process() {
+		#[cfg(target_os = "linux")]
+		{
+			let started = start_ticks_in("/proc/self/stat");
+			while std::thread::spawn(|| start_ticks_in("/proc/thread-self/stat"))
+				.join()
+				.unwrap()
+				<= started
+			{}
+		}
+		let mut tagged = Tagged::new();
+		let pid = tagged.sleeper("mark", libc::SIG_DFL, Stdio::null());
+		let (first, again) = (
+			Process::from_pid(pid).expect("pin the child"),
+			Process::from_pid(pid).expect("pin the child again"),
+		);
+		let mark = first.start_mark().expect("the child's mark");
+		assert_eq!(again.start_mark().as_deref(), Some(mark.as_str()), "one process, one mark");
+		let own = Process::from_pid(std::process::id() as i32).expect("pin this process");
+		let own = own.start_mark().expect("this process's mark");
+		assert_ne!(mark, own, "a process started earlier has another mark");
+		#[cfg(target_os = "linux")]
+		{
+			let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+			assert!(mark.starts_with(&format!("{}:", boot.trim())), "{mark}");
+		}
+		drop(tagged);
+		assert_eq!(first.start_mark(), None, "an exited process has no mark");
+	}
+
+	/// The start in a task's `stat` at `path`: field 22, clock ticks since
+	/// boot, the count of Linux's start mark.
+	#[cfg(target_os = "linux")]
+	fn start_ticks_in(path: &str) -> u64 {
+		let stat = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+		// Field 3, the state, is the first after the name.
+		stat
+			.rsplit_once(") ")
+			.and_then(|(_, rest)| rest.split(' ').nth(22 - 3)?.parse().ok())
+			.unwrap_or_else(|| panic!("{path}: no start time in {stat:?}"))
 	}
 }

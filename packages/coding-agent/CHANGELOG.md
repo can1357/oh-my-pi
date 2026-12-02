@@ -21,6 +21,7 @@
 - Home and End in `/resume` jump to the first and last session
 - `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
 - `edit` applies a `*** Replace Block` that quotes the old text before a `*** Replace` as a Find/Replace of that text, and reads a `*** Replace` right under a body-less `*** Replace Block` as restating its action, instead of rejecting both
+- A restarted daemon no longer adopts or terminates another process that took a unit's pid within the second the unit started in, and no longer loses a detached unit, or leaves a crashed daemon's unit running, after a wall-clock step: each unit's process is pinned by its start mark. A process the daemon cannot verify (no descriptor left) is no longer taken for gone or signalled by its pid: a detached unit stays on the board, and `send` and `stop` refuse with the reason
 
 ### Changed
 

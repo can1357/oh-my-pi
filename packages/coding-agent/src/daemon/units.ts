@@ -20,7 +20,14 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
-import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
+import {
+	adoptChild,
+	type PinnedProcess,
+	type ProcessPin,
+	processStartTime,
+	spawnManagedChild,
+	verifyProcess,
+} from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
 import {
@@ -157,6 +164,8 @@ interface UnitEntry {
 	/** The idle timer fires no earlier than this: a lease holder's connection dropped and it may reconnect. */
 	idleNotBefore?: number;
 	pidStartedAt?: number;
+	/** `Process.startMark()` of the unit's pid, when it could be read; compared exactly before a signal. */
+	pidStartMark?: string;
 	outputOffset: number;
 	completion: StoredCompletionState;
 	pendingCompletions: DaemonCompletionEvent[];
@@ -478,6 +487,18 @@ async function terminateAdopted(target: Process, timeoutMs: number): Promise<voi
 	target.killTree(os.constants.signals.SIGTERM);
 	if (await target.waitForExit({ timeoutMs })) return;
 	killProcessFamily([target.pid]);
+}
+
+/** What pins a unit's recorded pid to its process. */
+function pidPin(entry: UnitEntry): ProcessPin {
+	return { startMark: entry.pidStartMark, startedAt: entry.pidStartedAt };
+}
+
+/** Why a unit's process was not signalled: its bare pid might name another process. */
+function unverifiedError(entry: UnitEntry, reason: string): Error {
+	return new Error(
+		`Unit ${entry.snapshot.key} process ${entry.snapshot.pids[0]} cannot be verified (${reason}); it was not signalled`,
+	);
 }
 
 function defaultProcPolicy(proc: ProcSpec, hold: UnitPolicy["hold"] | undefined): UnitPolicy {
@@ -868,10 +889,10 @@ export class UnitTable {
 				if (operation.signal === "SIGINT") runtime.pty.write("\u0003");
 				else runtime.pty.kill();
 			} else {
-				const pid = entry.snapshot.pids[0];
-				const processRef = pid === undefined ? null : Process.fromPid(pid);
-				if (!processRef) throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
-				processRef.killTree(SIGNAL_NUMBER[operation.signal]);
+				const found = verifyProcess(entry.snapshot.pids[0], pidPin(entry));
+				if (found.state === "unverified") throw unverifiedError(entry, found.reason);
+				if (found.state === "gone") throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
+				found.process.killTree(SIGNAL_NUMBER[operation.signal]);
 			}
 		}
 		return { unit: copySnapshot(entry.snapshot) };
@@ -1098,8 +1119,11 @@ export class UnitTable {
 			}
 			const runtime = entry.procRuntime;
 			if (!runtime) continue;
-			if (survive === "none") await this.#stopEntry(entry, 2_000, "daemon replaced");
-			else if (runtime.restartTimer) {
+			if (survive === "none") {
+				await this.#stopEntry(entry, 2_000, "daemon replaced").catch(error =>
+					logger.warn("Unit stop failed", { id: entry.snapshot.id, error: errorMessage(error) }),
+				);
+			} else if (runtime.restartTimer) {
 				// A relaunch racing the exec opens fds this image never records; the successor (or abortReexec) relaunches.
 				clearTimeout(runtime.restartTimer);
 				runtime.restartTimer = undefined;
@@ -1233,7 +1257,11 @@ export class UnitTable {
 				this.#persist(entry);
 				continue;
 			}
-			if (!isTerminal(entry.snapshot.state)) await this.#stopEntry(entry, 2_000, "daemon exited");
+			if (!isTerminal(entry.snapshot.state)) {
+				await this.#stopEntry(entry, 2_000, "daemon exited").catch(error =>
+					logger.warn("Unit stop failed", { id: entry.snapshot.id, error: errorMessage(error) }),
+				);
+			}
 			clearTimeout(runtime?.restartTimer);
 			await runtime?.log?.close();
 		}
@@ -1596,6 +1624,7 @@ export class UnitTable {
 		snapshot.state = "running";
 		snapshot.pids = [pid];
 		entry.pidStartedAt = target.startTime() ?? undefined;
+		entry.pidStartMark = target.startMark() ?? undefined;
 		snapshot.startedAt = entry.pidStartedAt ?? snapshot.createdAt;
 		const files = processOutputFiles(pid);
 		const output = files.stdout ?? files.stderr;
@@ -1837,6 +1866,7 @@ export class UnitTable {
 		entry.outputOffset = 0;
 		entry.childFds = undefined;
 		entry.pidStartedAt = undefined;
+		entry.pidStartMark = undefined;
 		syncReadyPending(entry);
 		runtime.notify?.notifier.stop();
 		runtime.notify = this.#armNotify(entry);
@@ -1858,13 +1888,16 @@ export class UnitTable {
 
 	#setPid(entry: UnitEntry, pid: number): void {
 		entry.snapshot.pids = [pid];
-		entry.pidStartedAt = processStartTime(pid);
+		this.#trackPidStart(entry);
 		this.#transition(entry);
 	}
 
+	/** Pin the unit's pid against reuse: its start mark, and its start time, shown and kept for older daemons. */
 	#trackPidStart(entry: UnitEntry): void {
 		const pid = entry.snapshot.pids[0];
-		entry.pidStartedAt = pid === undefined ? undefined : processStartTime(pid);
+		const target = pid === undefined ? null : Process.fromPid(pid);
+		entry.pidStartedAt = target?.startTime() ?? undefined;
+		entry.pidStartMark = target?.startMark() ?? undefined;
 	}
 
 	#ptyHandlers(entry: UnitEntry, launch: number, session: PtySession): (error: Error | null, chunk: string) => void {
@@ -2176,8 +2209,7 @@ export class UnitTable {
 		const launch = runtime.launch;
 		await this.#readDetachedOutput(entry, launch);
 		if (launch !== runtime.launch || (runtime.detached && !runtime.detached.exited)) return;
-		const pid = entry.snapshot.pids[0];
-		if (pid !== undefined && isSameProcess(pid, entry.pidStartedAt)) return;
+		if (verifyProcess(entry.snapshot.pids[0], pidPin(entry)).state !== "gone") return;
 		await this.#settleProc(entry, launch);
 	}
 
@@ -2228,6 +2260,7 @@ export class UnitTable {
 		snapshot.readyPending = undefined;
 		snapshot.idleAt = undefined;
 		entry.pidStartedAt = undefined;
+		entry.pidStartMark = undefined;
 		entry.childFds = undefined;
 		clearTimeout(entry.idleTimer);
 		entry.idleTimer = undefined;
@@ -2338,6 +2371,9 @@ export class UnitTable {
 		}
 		await this.#refreshDetached(entry);
 		if (entry.removedByDetach || isTerminal(entry.snapshot.state)) return;
+		const found = verifyProcess(entry.snapshot.pids[0], pidPin(entry));
+		// A process that cannot be verified is reached only through the PTY's own handle: its bare pid may name another.
+		if (found.state === "unverified" && !runtime.pty) throw unverifiedError(entry, found.reason);
 		runtime.stopRequested = true;
 		runtime.stopReason = reason;
 		runtime.notify?.notifier.stop();
@@ -2353,11 +2389,9 @@ export class UnitTable {
 		}
 		entry.snapshot.state = "stopping";
 		this.#transition(entry);
-		const pid = entry.snapshot.pids[0];
-		const processRef = pid === undefined ? null : Process.fromPid(pid);
-		if (processRef && entry.snapshot.adopted) await terminateAdopted(processRef, timeoutMs);
-		else if (processRef)
-			await processRef.terminate({ group: true, gracefulMs: timeoutMs, timeoutMs: timeoutMs + 1_000 });
+		if (found.state === "same" && entry.snapshot.adopted) await terminateAdopted(found.process, timeoutMs);
+		else if (found.state === "same")
+			await found.process.terminate({ group: true, gracefulMs: timeoutMs, timeoutMs: timeoutMs + 1_000 });
 		else runtime.pty?.kill();
 		const settled = await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs + 1_000);
 		if (!settled && runtime.pty) runtime.pty.kill();
@@ -2423,6 +2457,7 @@ export class UnitTable {
 		});
 		entry.snapshot = { ...stored.snapshot, leases: 0, idleAt: undefined };
 		entry.pidStartedAt = stored.pidStartedAt;
+		entry.pidStartMark = stored.pidStartMark;
 		entry.outputOffset = stored.outputOffset;
 		entry.completion = stored.completion;
 		entry.pendingCompletions = stored.pendingCompletions;
@@ -2483,12 +2518,19 @@ export class UnitTable {
 		this.#byIdentity.set(identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key), entry);
 		const runtime = entry.procRuntime;
 		const pid = stored.snapshot.pids[0] ?? stored.pid;
-		const alive =
-			wasLive &&
-			stored.snapshot.state !== "stopping" &&
-			pid !== undefined &&
-			isSameProcess(pid, stored.pidStartedAt);
-		if (alive && survive === "detached") {
+		const found: PinnedProcess = wasLive ? verifyProcess(pid, pidPin(entry)) : { state: "gone" };
+		// A record of a daemon from before marks, matched by its start time: pinned by its mark from now on.
+		if (found.state === "same") entry.pidStartMark ??= found.process.startMark() ?? undefined;
+		const running = found.state !== "gone" && stored.snapshot.state !== "stopping";
+		const alive = running && found.state === "same";
+		if (running && survive === "detached") {
+			if (found.state === "unverified") {
+				logger.warn("Restored a detached unit whose process cannot be verified; it is not signalled", {
+					id: stored.id,
+					pid,
+					reason: found.reason,
+				});
+			}
 			if (stored.snapshot.state === "restarting") entry.snapshot.state = proc?.ready ? "starting" : "running";
 			// The saved offset lags what the last daemon reported: read to the end before arming notify.
 			try {
@@ -2507,7 +2549,7 @@ export class UnitTable {
 			this.#persist(entry);
 			return;
 		}
-		if (alive && survive === "exec" && this.#resumed && stored.childFds) {
+		if (alive && pid !== undefined && survive === "exec" && this.#resumed && stored.childFds) {
 			if (await this.#adoptExec(entry, stored.childFds, pid)) return;
 		}
 		if (survive === "exec" && this.#resumed && stored.snapshot.state === "restarting") {
@@ -2518,18 +2560,27 @@ export class UnitTable {
 			);
 			return;
 		}
-		if (wasLive && pid !== undefined && isSameProcess(pid, stored.pidStartedAt)) {
-			const target = Process.fromPid(pid);
-			if (target && stored.snapshot.adopted) await terminateAdopted(target, 500);
-			else await target?.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
+		if (found.state === "same") {
+			if (stored.snapshot.adopted) await terminateAdopted(found.process, 500);
+			else await found.process.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
+		} else if (found.state === "unverified") {
+			logger.warn("Left the process of a unit the last daemon ran: it cannot be verified, so it is not signalled", {
+				id: stored.id,
+				pid,
+				reason: found.reason,
+			});
 		}
 		if (wasLive) {
 			entry.snapshot.state = "exited";
 			entry.snapshot.pids = [];
 			entry.snapshot.exitedAt = Date.now();
-			entry.snapshot.exitReason = "daemon exited";
+			entry.snapshot.exitReason =
+				found.state === "unverified"
+					? `daemon exited; process ${pid} cannot be verified (${found.reason}) and was left running`
+					: "daemon exited";
 			entry.snapshot.readyPending = undefined;
 			entry.pidStartedAt = undefined;
+			entry.pidStartMark = undefined;
 			runtime.stopRequested = true;
 			const owner = stored.owner;
 			if (owner && entry.completion.capable && entry.pendingCompletions.length === 0) {
@@ -2559,6 +2610,7 @@ export class UnitTable {
 				const child = adoptChild({
 					pid,
 					startedAt: entry.pidStartedAt ?? processStartTime(pid) ?? Date.now(),
+					startMark: entry.pidStartMark,
 					stdin: fds.stdin,
 					stdout: fds.stdout,
 					stderr: fds.stderr,
@@ -2748,6 +2800,7 @@ export class UnitTable {
 				snapshot: { ...snapshot, leases: 0, idleAt: undefined },
 				pid: snapshot.pids[0],
 				pidStartedAt: entry.pidStartedAt,
+				pidStartMark: entry.pidStartMark,
 				childFds: entry.childFds,
 				moduleState: entry.moduleRuntime?.state,
 				outputOffset: entry.outputOffset,

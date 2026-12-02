@@ -62,13 +62,15 @@ export interface ManagedChild {
 	pauseOutput(): Promise<void>;
 	/** Read again after {@link pauseOutput}; no-op when not paused. */
 	resumeOutput(): void;
-	/** Serializable handle (pid, start time, fds) for {@link ModuleContext.adoptChild}. */
+	/** Serializable handle (pid, start time and mark, fds) for {@link ModuleContext.adoptChild}. */
 	state(): ManagedChildState;
 }
 
 export interface ManagedChildState {
 	pid: number;
 	startedAt: number;
+	/** `Process.startMark()` of `pid`, when it could be read; adoption then compares it exactly. */
+	startMark?: string;
 	stdin: number;
 	stdout: number;
 	stderr: number;

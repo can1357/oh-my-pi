@@ -17,7 +17,7 @@ import {
 	type UnitSnapshot,
 } from "./protocol";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 /** Daemon-owned fds a `survive: "exec"` unit needs after an in-place re-exec. */
 export type StoredChildFds =
@@ -41,8 +41,10 @@ export interface StoredUnit {
 	proc?: ProcSpec;
 	snapshot: UnitSnapshot;
 	pid?: number;
-	/** `Process.startTime()` of `pid`; guards re-adoption against pid reuse. */
+	/** `Process.startTime()` of `pid`: what a daemon from before marks pins it by, and shown as its start. */
 	pidStartedAt?: number;
+	/** `Process.startMark()` of `pid`: pins it against pid reuse whatever the wall clock did. */
+	pidStartMark?: string;
 	childFds?: StoredChildFds;
 	/** `ModuleUnit.snapshot()` captured before a re-exec. */
 	moduleState?: unknown;
@@ -65,6 +67,7 @@ interface UnitRow {
 	snapshot: string;
 	pid: number | null;
 	pid_started_at: number | null;
+	pid_start_mark: string | null;
 	child_fds: string | null;
 	module_state: string | null;
 	output_offset: number;
@@ -76,6 +79,12 @@ interface UnitRow {
 interface EnvRow {
 	hash: string;
 	env: string;
+}
+
+/** A pid's start mark as stored: with the launch it was read in. */
+interface StoredStartMark {
+	generation: string;
+	mark: string;
 }
 
 function migrate(db: Database): void {
@@ -108,6 +117,7 @@ function migrate(db: Database): void {
 			db.run(`CREATE INDEX IF NOT EXISTS units_identity ON units(kind, scope_key, key)`);
 			db.run(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
 		}
+		if (version < 2) db.run("ALTER TABLE units ADD COLUMN pid_start_mark TEXT");
 		db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 	})();
 }
@@ -118,8 +128,20 @@ function serializeEnv(env: Record<string, string>): string {
 	return JSON.stringify(sorted);
 }
 
+/**
+ * The stored mark, when the unit's launch is the one it was read in. A daemon from before marks
+ * leaves the column as it was when it relaunches a unit under a new pid: such a row is matched by
+ * its start time, as that daemon wrote it.
+ */
+function decodeStartMark(text: string | null, generation: string): string | undefined {
+	if (text === null) return undefined;
+	const stored = JSON.parse(text) as StoredStartMark;
+	return stored.generation === generation ? stored.mark : undefined;
+}
+
 function decodeRow(row: UnitRow, env: Record<string, string> | undefined): StoredUnit {
 	const procBase = row.proc === null ? undefined : (JSON.parse(row.proc) as Omit<ProcSpec, "env">);
+	const snapshot = JSON.parse(row.snapshot) as UnitSnapshot;
 	return {
 		id: row.id,
 		kind: row.kind,
@@ -128,9 +150,10 @@ function decodeRow(row: UnitRow, env: Record<string, string> | undefined): Store
 		label: row.label,
 		policy: JSON.parse(row.policy) as UnitPolicy,
 		proc: procBase ? { ...procBase, env: env ?? {} } : undefined,
-		snapshot: JSON.parse(row.snapshot) as UnitSnapshot,
+		snapshot,
 		pid: row.pid ?? undefined,
 		pidStartedAt: row.pid_started_at ?? undefined,
+		pidStartMark: decodeStartMark(row.pid_start_mark, snapshot.generation),
 		childFds: row.child_fds === null ? undefined : (JSON.parse(row.child_fds) as StoredChildFds),
 		moduleState: row.module_state === null ? undefined : JSON.parse(row.module_state),
 		outputOffset: row.output_offset,
@@ -212,6 +235,10 @@ export class DaemonStore {
 			hash = new Bun.CryptoHasher("sha256").update(envText).digest("hex");
 			proc = JSON.stringify(rest);
 		}
+		const startMark: StoredStartMark | undefined =
+			unit.pidStartMark === undefined
+				? undefined
+				: { generation: unit.snapshot.generation, mark: unit.pidStartMark };
 		const values = {
 			$id: unit.id,
 			$kind: unit.kind,
@@ -225,6 +252,7 @@ export class DaemonStore {
 			$snapshot: JSON.stringify(unit.snapshot),
 			$pid: unit.pid ?? null,
 			$pid_started_at: unit.pidStartedAt ?? null,
+			$pid_start_mark: startMark === undefined ? null : JSON.stringify(startMark),
 			$child_fds: unit.childFds === undefined ? null : JSON.stringify(unit.childFds),
 			$module_state: unit.moduleState === undefined ? null : JSON.stringify(unit.moduleState),
 			$output_offset: unit.outputOffset,
@@ -241,15 +269,17 @@ export class DaemonStore {
 			this.#db
 				.query(
 					`INSERT INTO units (id, kind, scope, scope_key, key, label, policy, proc, env_hash, snapshot, pid,
-						pid_started_at, child_fds, module_state, output_offset, owner, completion, pending_completions, updated_at)
+						pid_started_at, pid_start_mark, child_fds, module_state, output_offset, owner, completion, pending_completions,
+						updated_at)
 					VALUES ($id, $kind, $scope, $scope_key, $key, $label, $policy, $proc, $env_hash, $snapshot, $pid,
-						$pid_started_at, $child_fds, $module_state, $output_offset, $owner, $completion, $pending_completions, $updated_at)
+						$pid_started_at, $pid_start_mark, $child_fds, $module_state, $output_offset, $owner, $completion,
+						$pending_completions, $updated_at)
 					ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, scope = excluded.scope, scope_key = excluded.scope_key,
 						key = excluded.key, label = excluded.label, policy = excluded.policy, proc = excluded.proc,
 						env_hash = excluded.env_hash, snapshot = excluded.snapshot, pid = excluded.pid,
-						pid_started_at = excluded.pid_started_at, child_fds = excluded.child_fds,
-						module_state = excluded.module_state, output_offset = excluded.output_offset, owner = excluded.owner,
-						completion = excluded.completion, pending_completions = excluded.pending_completions,
+						pid_started_at = excluded.pid_started_at, pid_start_mark = excluded.pid_start_mark,
+						child_fds = excluded.child_fds, module_state = excluded.module_state, output_offset = excluded.output_offset,
+						owner = excluded.owner, completion = excluded.completion, pending_completions = excluded.pending_completions,
 						updated_at = excluded.updated_at`,
 				)
 				.run({ ...values, $updated_at: Date.now() });

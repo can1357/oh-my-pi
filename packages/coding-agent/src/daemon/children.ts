@@ -18,13 +18,66 @@ export function processStartTime(pid: number): number | undefined {
 	return Process.fromPid(pid)?.startTime() ?? undefined;
 }
 
+/** Whether the running `target` started at `startedAt`, within the tolerance; an unknown start matches any. */
+function startedAround(target: Process, startedAt: number | undefined): boolean {
+	if (startedAt === undefined) return true;
+	const observed = target.startTime();
+	return observed !== null && Math.abs(observed - startedAt) <= START_TIME_TOLERANCE_MS;
+}
+
 /** Whether `pid` is alive and is still the process that started at `startedAt`. */
 export function isSameProcess(pid: number, startedAt: number | undefined): boolean {
-	const process = Process.fromPid(pid);
-	if (!process || process.status() !== "running") return false;
-	if (startedAt === undefined) return true;
-	const observed = process.startTime();
-	return observed !== null && Math.abs(observed - startedAt) <= START_TIME_TOLERANCE_MS;
+	const target = Process.fromPid(pid);
+	return target !== null && target.status() === "running" && startedAround(target, startedAt);
+}
+
+/**
+ * What pins a recorded pid to one process: its `Process.startMark()`, and its start time, which is
+ * all a record of a daemon from before marks carries.
+ */
+export interface ProcessPin {
+	startMark?: string;
+	startedAt?: number;
+}
+
+/** What a recorded pid names now; `process` is the pinned reference to signal it through. */
+export type PinnedProcess =
+	| { state: "same"; process: Process }
+	| { state: "gone" }
+	| { state: "unverified"; reason: string };
+
+/**
+ * The process `pin` recorded at `pid`, if it still runs. A pin with a mark is compared exactly: the
+ * mark names one process for the life of the boot, so neither a wall-clock step nor a pid reused
+ * within the same second passes for it. A pin without one keeps the start-time comparison. A live
+ * pid that cannot be pinned (no descriptor left), or whose mark cannot be read, is `unverified`:
+ * neither gone nor safe to signal.
+ */
+export function verifyProcess(pid: number | undefined, pin: ProcessPin): PinnedProcess {
+	if (pid === undefined) return { state: "gone" };
+	const target = Process.fromPid(pid);
+	if (!target) return pidInUse(pid) ? { state: "unverified", reason: "it cannot be pinned" } : { state: "gone" };
+	if (target.status() !== "running") return { state: "gone" };
+	if (pin.startMark === undefined) {
+		return startedAround(target, pin.startedAt) ? { state: "same", process: target } : { state: "gone" };
+	}
+	const mark = target.startMark();
+	if (mark === null) {
+		return target.status() === "running"
+			? { state: "unverified", reason: "its start mark cannot be read" }
+			: { state: "gone" };
+	}
+	return mark === pin.startMark ? { state: "same", process: target } : { state: "gone" };
+}
+
+/** Whether some process holds `pid`: signal 0 reaches it, or only a permission keeps it out. */
+function pidInUse(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
 }
 
 /** Output delivered to a sink, buffered until the sink is attached. */
@@ -59,6 +112,7 @@ class RawManagedChild implements ManagedChild {
 	readonly pid: number;
 	readonly exited: Promise<ChildExit>;
 	readonly #startedAt: number;
+	readonly #startMark: string | undefined;
 	readonly #fds: { stdin: number; stdout: number; stderr: number };
 	readonly #stdin: FdStream;
 	readonly #stdoutStream: FdStream;
@@ -71,8 +125,9 @@ class RawManagedChild implements ManagedChild {
 	constructor(state: ManagedChildState) {
 		this.pid = state.pid;
 		this.#startedAt = state.startedAt;
+		this.#startMark = state.startMark;
 		this.#fds = { stdin: state.stdin, stdout: state.stdout, stderr: state.stderr };
-		const { pid, startedAt } = state;
+		const { pid, startedAt, startMark } = state;
 		const stdin = new FdStream(state.stdin);
 		this.#stdin = stdin;
 		const stdout = new FdStream(state.stdout);
@@ -99,7 +154,7 @@ class RawManagedChild implements ManagedChild {
 					pid,
 					error: error instanceof Error ? error.message : String(error),
 				});
-				while (isSameProcess(pid, startedAt)) await Bun.sleep(250);
+				while (verifyProcess(pid, { startMark, startedAt }).state !== "gone") await Bun.sleep(250);
 				exit = {};
 			}
 			// Output written right before exit is still in the pipes. The grace timer is cleared
@@ -166,24 +221,29 @@ class RawManagedChild implements ManagedChild {
 	}
 
 	state(): ManagedChildState {
-		return { pid: this.pid, startedAt: this.#startedAt, ...this.#fds };
+		return { pid: this.pid, startedAt: this.#startedAt, startMark: this.#startMark, ...this.#fds };
 	}
 }
 
 /** Spawn `spec` in its own process group with three raw pipes. The env is used exactly as given. */
 export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
 	const raw = spawnRaw({ application: spec.application, args: spec.args, env: spec.env, cwd: spec.cwd });
+	const pinned = Process.fromPid(raw.pid);
 	return new RawManagedChild({
 		pid: raw.pid,
-		startedAt: processStartTime(raw.pid) ?? Date.now(),
+		startedAt: pinned?.startTime() ?? Date.now(),
+		startMark: pinned?.startMark() ?? undefined,
 		stdin: raw.stdin,
 		stdout: raw.stdout,
 		stderr: raw.stderr,
 	});
 }
 
-/** Re-attach to a child that survived a re-exec; undefined when the pid is gone or now names another process. */
+/**
+ * Re-attach to a child that survived a re-exec; undefined when the pid is gone, now names another
+ * process, or cannot be verified.
+ */
 export function adoptChild(state: ManagedChildState): ManagedChild | undefined {
-	if (!isSameProcess(state.pid, state.startedAt)) return undefined;
+	if (verifyProcess(state.pid, state).state !== "same") return undefined;
 	return new RawManagedChild(state);
 }

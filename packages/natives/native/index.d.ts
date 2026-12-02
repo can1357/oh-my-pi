@@ -727,6 +727,19 @@ export declare class Process {
    * platform reports it; a pid-reuse guard for re-adopting processes.
    */
   startTime(): number | null
+  /**
+   * The kernel's mark of this process's start: with the pid it names this
+   * process alone for the life of the boot, and no clock moves it. On Linux
+   * the boot's id (`/proc/sys/kernel/random/boot_id`, read once per
+   * process) and the start in clock ticks since that boot (`/proc/<pid>/stat`
+   * field 22); on macOS the boot session's UUID (`kern.bootsessionuuid`,
+   * read once) and the kernel's unique id of the process, which no other
+   * process of that boot has; on Windows the creation time the kernel
+   * recorded. Null once the process has exited, or when the mark cannot be
+   * read (no descriptor left, a sandbox that hides the boot id), which
+   * proves nothing about the process.
+   */
+  startMark(): string | null
 }
 
 /** Stateful PTY session for interactive stdin/stdout passthrough. */
