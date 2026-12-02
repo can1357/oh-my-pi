@@ -216,10 +216,14 @@ External runtimes reject unless explicitly supported:
 - **Follow-up lifecycle.** `task.maxRuntimeMs` bounds the initial spawn turn.
   After a keep-alive handle is retained, parent cancellation still aborts and
   disposes it; follow-up turns are adaptor-owned and are not deadline-bounded
-  by core. Accepted `deliverMessage` calls and runtime `running` status events
-  suspend the idle TTL; at initial settlement a handle that is already running
-  (a queued follow-up with no idle edge) is not reaped, a genuine `idle` status
-  re-arms the TTL, and a failed/disposed handle is retired immediately.
+  by core. A completed result earned while the parent cancelled is preserved,
+  but a handle is never retained once the lifetime signal is aborted. Accepted
+  `deliverMessage` calls and runtime `running` status events suspend the idle
+  TTL; at initial settlement a handle that is already running (a queued
+  follow-up with no idle edge) is not reaped, a genuine `idle` status re-arms
+  the TTL, and a failed/disposed handle is retired immediately. A delivery
+  receipt reconciles the runtime's actual status and cannot overwrite a newer
+  idle or terminal edge that arrived while the hand-off was in flight.
 - Hub parity is optional. Hub focus is never promised for an external handle;
   an adaptor may expose its own UI while the protocol stays transport-neutral.
 

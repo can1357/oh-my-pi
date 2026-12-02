@@ -276,6 +276,8 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const keepAlive = request.keepAlive !== false;
 	let idleTimer: ReturnType<typeof setTimeout> | undefined;
 	let turnSettled = false;
+	/** Bumped by every runtime status edge so a delivery receipt cannot overwrite a newer one. */
+	let statusVersion = 0;
 	let releaseLive: (() => void) | undefined;
 	let disposed = false;
 	let handle: TaskRuntimeHandle | undefined;
@@ -309,7 +311,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	};
 	const cleanupTimeoutMs = options.cleanupTimeoutMs ?? EXTERNAL_CLEANUP_TIMEOUT_MS;
 	/** Await one cleanup step, but never past the bound (a hung cancel must not block dispose/result). */
-	const settleStep = async (work: Promise<unknown>, step: string): Promise<void> => {
+	const settleStep = async (start: () => Promise<unknown>, step: string): Promise<void> => {
 		const deadline = Promise.withResolvers<void>();
 		const timer = setTimeout(() => {
 			logger.warn("External runtime cleanup timed out", { agentId: id, step, timeoutMs: cleanupTimeoutMs });
@@ -317,6 +319,9 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		}, cleanupTimeoutMs);
 		unrefTimer(timer);
 		try {
+			// Invoke inside the boundary: a runtime that throws synchronously must
+			// not skip dispose or escape as an unhandled rejection.
+			const work = Promise.resolve().then(start);
 			await Promise.race([
 				work.then(
 					() => {},
@@ -335,8 +340,8 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	};
 	/** Cancel then dispose one handle; each step is independently bounded. */
 	const retireHandle = async (target: TaskRuntimeHandle, reason: string | undefined): Promise<void> => {
-		await settleStep(target.cancel(reason), "cancel");
-		await settleStep(target.dispose(), "dispose");
+		await settleStep(() => target.cancel(reason), "cancel");
+		await settleStep(() => target.dispose(), "dispose");
 	};
 	/**
 	 * Detach host-owned state immediately, then run bounded runtime cleanup.
@@ -355,7 +360,13 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			ref = undefined;
 		}
 		const target = handle;
-		return target ? retireHandle(target, reason) : Promise.resolve();
+		if (!target) return Promise.resolve();
+		return retireHandle(target, reason).catch(error =>
+			logger.debug("External runtime retirement failed", {
+				agentId: id,
+				error: error instanceof Error ? error.message : String(error),
+			}),
+		);
 	};
 	let outputBuffer = "";
 	let outputBytes = 0;
@@ -488,6 +499,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 				onModel(event.display, event.identity);
 				break;
 			case "status":
+				statusVersion += 1;
 				if (event.status === "idle") {
 					if (ref && !disposed) AgentRegistry.global().setStatus(id, "idle", ref);
 					scheduleIdleTtl();
@@ -588,10 +600,32 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 				if (controller.signal.aborted) {
 					return { outcome: "rejected", error: abortReason ?? "Cancelled" };
 				}
+				const version = statusVersion;
 				try {
 					const delivery = await handle.deliverMessage(message, mode);
-					if (delivery.outcome === "rejected") retireIfTerminal();
-					else markBusy();
+					if (delivery.outcome === "rejected") {
+						retireIfTerminal();
+						return delivery;
+					}
+					// A status edge during the hand-off is newer than the receipt:
+					// never let acceptance clear its idle reaper or revive a dead handle.
+					if (statusVersion !== version) {
+						retireIfTerminal();
+						return delivery;
+					}
+					const current = handle?.status;
+					if (current === "failed" || current === "cancelled" || current === "disposed") {
+						retireIfTerminal();
+					} else if (current === "idle" && handle?.isRunning !== true) {
+						// Already idle after acceptance: keep (or start) the reaper,
+						// rather than pretending the delivery started a new turn.
+						if (idleTimer === undefined) {
+							if (ref) AgentRegistry.global().setStatus(id, "idle", ref);
+							scheduleIdleTtl();
+						}
+					} else {
+						markBusy();
+					}
 					return delivery;
 				} catch (error) {
 					retireIfTerminal();
@@ -648,6 +682,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const keepLive =
 		keepAlive &&
 		!aborted &&
+		!controller.signal.aborted &&
 		outcome === "completed" &&
 		handle !== undefined &&
 		handleStatus !== "failed" &&
@@ -664,7 +699,11 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			scheduleIdleTtl();
 		}
 	} else {
-		void disposeExternal(aborted ? (turn?.error ?? abortReason) : undefined);
+		// A completed result earned while the parent cancelled is preserved, but
+		// a dead lifetime must never leave a retained live handle behind.
+		void disposeExternal(
+			aborted ? (turn?.error ?? abortReason) : controller.signal.aborted ? abortReason : undefined,
+		);
 	}
 
 	const rawOutput = turn?.output ?? outputBuffer;

@@ -791,6 +791,177 @@ describe("external runtime driver", () => {
 		expect(getLiveExternalAgent("Remote")).toBeUndefined();
 		await fs.rm(artifactsDir, { recursive: true, force: true });
 	});
+
+	it.each([
+		["a busy handle", "running", 30],
+		["an idle handle with the TTL disabled", "idle", 0],
+	] as const)(
+		"preserves a completed result without retaining a handle after parent abort (%s)",
+		async (_label, status, idleTtlMs) => {
+			const runStarted = Promise.withResolvers<void>();
+			const disposed = Promise.withResolvers<void>();
+			TaskRuntimeRegistry.global().register(
+				fakeRuntime({
+					status: () => status,
+					onRun: async (_emit, signal) => {
+						runStarted.resolve();
+						return new Promise<TaskRuntimeTurnResult>(resolve => {
+							if (signal.aborted) return resolve({ outcome: "completed", output: "finished" });
+							signal.addEventListener("abort", () => resolve({ outcome: "completed", output: "finished" }), {
+								once: true,
+							});
+						});
+					},
+					onDispose: () => disposed.resolve(),
+				}),
+				"ext",
+			);
+			const sess = session({ "task.agentIdleTtlMs": idleTtlMs });
+			const policy = await resolveEffectiveSubagentPolicy(request({ session: sess }));
+			const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-aborted-complete-"));
+			const parent = new AbortController();
+			const running = runExternalSubagent({
+				request: request({ session: sess, signal: parent.signal }),
+				policy,
+				id: "Remote",
+				artifactsDir,
+				maxRuntimeMs: 0,
+				cancelGraceMs: 50,
+				agentControl: {
+					grant: () => ({
+						version: 1,
+						operations: [],
+						scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+					}),
+					list: async () => [],
+					task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+					send: async () => ({ outcome: "rejected" as const }),
+					wait: async () => ({ timedOut: true }),
+					cancel: async () => ({ status: "not_found", message: "" }),
+					status: async () => undefined,
+				},
+			});
+			await runStarted.promise;
+			parent.abort();
+			const result = await running;
+			expect(result.exitCode).toBe(0);
+			expect(result.aborted).toBe(false);
+			expect(getLiveExternalAgent("Remote")).toBeUndefined();
+			await disposed.promise;
+			await fs.rm(artifactsDir, { recursive: true, force: true });
+		},
+	);
+
+	it("keeps a newer idle edge when a delivery receipt resolves afterwards", async () => {
+		let host: TaskRuntimeSpawnRequest["host"] | undefined;
+		const disposed = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				status: () => "idle",
+				onSpawn: request => {
+					host = request.host;
+				},
+				onDeliver: async () => {
+					host?.emit({ type: "status", status: "idle" });
+					await Promise.resolve();
+					return { outcome: "queued" };
+				},
+				onDispose: () => disposed.resolve(),
+			}),
+			"ext",
+		);
+		const sess = session({ "task.agentIdleTtlMs": 30 });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: sess }));
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-idle-receipt-"));
+		await runExternalSubagent({
+			request: request({ session: sess }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		const receipt = await IrcBus.global().send({ from: "Parent", to: "Remote", body: "queued follow-up" });
+		expect(receipt.outcome).toBe("injected");
+		// The idle edge raised during the hand-off re-armed the reaper; the
+		// later receipt must not clear it, so the TTL still retires the handle.
+		await disposed.promise;
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("survives synchronous cancel and dispose throws", async () => {
+		const cancelled = Promise.withResolvers<void>();
+		const disposed = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			{
+				id: "fake",
+				label: "Fake fake",
+				kind: "external",
+				capabilities: capabilities(),
+				async spawn() {
+					return {
+						runtimeId: "fake",
+						capabilities: capabilities(),
+						status: "running",
+						isRunning: true,
+						async runTurn() {
+							return { outcome: "completed" as const, output: "done" };
+						},
+						cancel() {
+							cancelled.resolve();
+							throw new Error("sync cancel");
+						},
+						dispose() {
+							disposed.resolve();
+							throw new Error("sync dispose");
+						},
+					};
+				},
+			},
+			"ext",
+		);
+		const policy = await resolveEffectiveSubagentPolicy(request());
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-sync-throw-"));
+		const result = await runExternalSubagent({
+			request: request({ keepAlive: false }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		await cancelled.promise;
+		await disposed.promise;
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
+		expect(AgentRegistry.global().get("Remote")).toBeUndefined();
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
 });
 
 describe("remote native dispatch", () => {
