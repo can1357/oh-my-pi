@@ -309,7 +309,7 @@ describe("pause screen", () => {
 					getAgentSession: () => session,
 				}),
 			);
-			const turn = root.run([wait, parallelTool], event => {
+			const turn = root.run([wait as unknown as AgentTool, parallelTool], event => {
 				if (event.type === "tool_execution_update" && event.toolName === wait.name) waitEntered.resolve();
 				if (event.type === "tool_execution_end" && event.toolName === parallelTool.name) parallelDone.resolve();
 			});

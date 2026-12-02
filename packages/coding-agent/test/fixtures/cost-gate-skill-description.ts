@@ -151,7 +151,7 @@ try {
 					mcpServerName: "attribution",
 					mcpToolName: "check",
 					async execute() {
-						return { content: [{ type: "text", text: "ok" }] };
+						return { content: [{ type: "text" as const, text: "ok" }] };
 					},
 				},
 			],
