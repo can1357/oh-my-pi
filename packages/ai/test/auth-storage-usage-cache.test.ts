@@ -258,7 +258,7 @@ describe("AuthStorage usage cache: last-good failure fallback", () => {
 	])("ignores reports cached under $name cache version", async ({ seededVersion, cacheVersion }) => {
 		const { provider, state } = sourcedProvider("fresh", cacheVersion);
 		const { store, storage } = await setup({ provider });
-		const key = `${seededVersion}:anthropic:https://api.anthropic.com:oauth|account:account-1|email:a@example.com`;
+		const key = `${seededVersion}:anthropic:default:oauth|account:account-1|email:a@example.com`;
 		seedCache(store, key, makeReport("a@example.com"), Date.now() + 60_000);
 
 		expect((await firstReport(storage)).metadata?.source).toBe("fresh");
@@ -778,7 +778,7 @@ describe("AuthStorage usage cache: terminal refresh failure", () => {
 	])("expired token + $kind refresh failure: keepsLastGood=$keepsLastGood", async ({ error, keepsLastGood }) => {
 		const row = oauthRow(3, "expired@example.com", Date.now() - 1000);
 		const { store, storage } = await setup({ refreshOAuthCredential: failRefresh(error) }, [row]);
-		const key = "3:anthropic:https://api.anthropic.com:oauth|account:account-3|email:expired@example.com";
+		const key = "3:anthropic:default:oauth|account:account-3|email:expired@example.com";
 		seedCache(store, key, makeReport("expired@example.com"), 1);
 		const fetchSpy = stubClaude(null);
 
