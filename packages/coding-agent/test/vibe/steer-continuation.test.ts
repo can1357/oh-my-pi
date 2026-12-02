@@ -13,6 +13,7 @@ import type { ExecutorOptions, FollowUpTurnOptions } from "@oh-my-pi/pi-coding-a
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 
 const OWNER = "vibe-parent";
@@ -111,5 +112,23 @@ describe("vibe turn settlement around a late steer", () => {
 		expect(sent.mode).toBe("queued");
 		expect((await followUp.promise).message).toBe("during settle");
 		expect(steer).not.toHaveBeenCalled();
+	});
+
+	it("stops waiting on a continuation once the worker's session detaches without reporting idle", async () => {
+		const waiting = Promise.withResolvers<void>();
+		const live: Partial<AgentSession> = {
+			isStreaming: true,
+			steer: async () => {},
+			subscribeRunState: () => {
+				waiting.resolve();
+				return () => {};
+			},
+		};
+		const { spawned, release } = await spawnWorker(live, "running");
+		release();
+		const turn = manager.getJob(spawned.jobId)?.promise;
+		await waiting.promise;
+		AgentRegistry.global().unregister(spawned.id);
+		await withTimeout(turn ?? Promise.resolve(), 2_000, "turn kept waiting on a disposed worker");
 	});
 });
