@@ -61,7 +61,7 @@ export interface KiroRequest {
 				max_tokens?: number;
 		  }
 		| { thinking: { type: "disabled" } }
-		| { reasoning: { mode: "standard"; effort: string } };
+		| { reasoning: { effort: string } };
 }
 
 const CONTINUATION_PROMPT = prompt.render(continuationPrompt);
@@ -169,7 +169,7 @@ function requestFields(
 		if (!thinking.suppressWhenOff) return undefined;
 		if (thinking.mode === "anthropic-adaptive") return { thinking: { type: "disabled" } };
 		// Discovery sets `suppressWhenOff` on an effort ladder only when it advertises `none`.
-		if (thinking.mode === "effort") return { reasoning: { mode: "standard", effort: "none" } };
+		if (thinking.mode === "effort") return { reasoning: { effort: "none" } };
 		return undefined;
 	}
 	if (thinking.mode === "anthropic-adaptive") {
@@ -184,7 +184,9 @@ function requestFields(
 		};
 	}
 	if (thinking.mode === "effort") {
-		return { reasoning: { mode: "standard", effort: thinking.effortMap?.[effort] ?? effort } };
+		// Only `effort`: schemas that list `reasoning.mode` default it to `standard`,
+		// and the others forbid extra properties, so sending `mode` 400s there.
+		return { reasoning: { effort: thinking.effortMap?.[effort] ?? effort } };
 	}
 	return undefined;
 }
