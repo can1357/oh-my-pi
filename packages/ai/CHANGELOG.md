@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `ToolResultMessage.inputDigest`, a keyed digest of the arguments the tool received, written by the agent loop at dispatch ([#20925](https://github.com/can1357/oh-my-pi/pull/20925) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Fixed Codex and OpenAI Responses usage recording cache writes as 0 when the provider reported only `cache_write_tokens_details` TTL buckets ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria))

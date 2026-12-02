@@ -9,6 +9,7 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core/agent-loop";
 import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
+import { digestToolInput } from "@oh-my-pi/pi-agent-core/tool-input-digest";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -551,6 +552,226 @@ describe("agentLoop with AgentMessage", () => {
 		expect(executed).toEqual([{ label: "x", i: "INDEX" }]);
 		const traced = assistants(messages)[0].content.find(content => content.type === "toolCall");
 		expect(traced?.type === "toolCall" ? traced.intent : undefined).toBe(expectedIntent);
+	});
+
+	it("writes on each result the digest of the arguments its tool received", async () => {
+		const execute = async () => ({ content: [{ type: "text" as const, text: "ok" }] });
+		const plain: AgentTool = {
+			name: "plain",
+			label: "Plain",
+			description: "Tool without `i`",
+			parameters: type({ label: "string" }),
+			execute,
+		};
+		const owner: AgentTool = {
+			name: "owner",
+			label: "Owner",
+			description: "Tool whose schema owns `i`",
+			parameters: type({ label: "string", i: "string" }),
+			execute,
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [plain, owner] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "tool-1", name: "plain", arguments: { label: "x", i: "Look" } },
+						{ type: "toolCall", id: "tool-2", name: "owner", arguments: { label: "x", i: "INDEX" } },
+						{ type: "toolCall", id: "tool-3", name: "plain", arguments: { label: "x" } },
+						{ type: "toolCall", id: "tool-4", name: "plain", arguments: {} },
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, intentTracing: true };
+		const stream = agentLoop([createUserMessage("run")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+		const results = messages.filter(message => message.role === "toolResult") as ToolResultMessage[];
+		expect(results.map(result => [result.toolCallId, result.inputDigest])).toEqual([
+			// Intent tracing stripped `i` before the tool received the arguments.
+			["tool-1", digestToolInput({ label: "x" })],
+			["tool-2", digestToolInput({ label: "x", i: "INDEX" })],
+			["tool-3", digestToolInput({ label: "x" })],
+			// Validation failed: the tool never ran.
+			["tool-4", undefined],
+		]);
+		const calls = messages.flatMap(message =>
+			message.role === "assistant" ? message.content.filter(block => block.type === "toolCall") : [],
+		);
+		// The record keeps `i`; only the tool's arguments lost it.
+		expect(calls[0]?.arguments).toEqual({ label: "x", i: "Look" });
+	});
+
+	it("keys each digest with the host's inputDigestKey", async () => {
+		const installKey = new Uint8Array(32).fill(5);
+		const tool: AgentTool = {
+			name: "plain",
+			label: "Plain",
+			description: "Tool without `i`",
+			parameters: type({ label: "string" }),
+			execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		};
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "plain", arguments: { label: "x" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			inputDigestKey: () => installKey,
+		};
+		const stream = agentLoop(
+			[createUserMessage("run")],
+			{ systemPrompt: [""], messages: [], tools: [tool] },
+			config,
+			undefined,
+			mock.stream,
+		);
+		for await (const _event of stream) {
+			// drain
+		}
+		const result = (await stream.result()).find(message => message.role === "toolResult") as
+			| ToolResultMessage
+			| undefined;
+		expect(result?.inputDigest).toBe(digestToolInput({ label: "x" }, () => installKey) as string);
+		expect(result?.inputDigest).not.toBe(digestToolInput({ label: "x" }) as string);
+	});
+
+	it("digests a beforeToolCall revision as the tool received it, its `i` included", async () => {
+		const executed: unknown[] = [];
+		const tool: AgentTool = {
+			name: "plain",
+			label: "Plain",
+			description: "Tool without `i`",
+			parameters: type({ label: "string" }),
+			async execute(_toolCallId, params) {
+				executed.push(params);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "plain", arguments: { label: "x", i: "Look" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			intentTracing: true,
+			beforeToolCall: async () => ({ args: { label: "y", i: "hook" } }),
+		};
+		const stream = agentLoop([createUserMessage("run")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+		const call = messages
+			.flatMap(message => (message.role === "assistant" ? message.content : []))
+			.find(block => block.type === "toolCall");
+		const result = messages.find(message => message.role === "toolResult") as ToolResultMessage | undefined;
+		// A revision is not re-stripped, so its `i` reaches the tool.
+		expect(executed).toEqual([{ label: "y", i: "hook" }]);
+		expect(call?.type === "toolCall" && call.arguments).toEqual({ label: "y", i: "hook" });
+		expect(result?.inputDigest).toBe(digestToolInput({ label: "y", i: "hook" }) as string);
+	});
+
+	it("digests exactly what each tool received, never what its record says", async () => {
+		const executed: Record<string, unknown> = {};
+		const execute: AgentTool["execute"] = async (toolCallId, params) => {
+			executed[toolCallId] = structuredClone(params);
+			return { content: [{ type: "text", text: "ok" }] };
+		};
+		const plain: AgentTool = {
+			name: "plain",
+			label: "Plain",
+			description: "Tool without `i`",
+			parameters: type({ label: "string" }),
+			execute,
+		};
+		const json: AgentTool = {
+			name: "json",
+			label: "Json",
+			description: "JSON-schema tool with an optional field",
+			parameters: {
+				type: "object",
+				properties: { label: { type: "string" }, note: { type: "string" } },
+				required: ["label"],
+			} as unknown as AgentTool["parameters"],
+			execute,
+		};
+		const mutating: AgentTool = {
+			name: "mutating",
+			label: "Mutating",
+			description: "Tool that rewrites its arguments while it runs",
+			parameters: type({ label: "string" }),
+			async execute(toolCallId, params) {
+				(params as Record<string, unknown>).label = "after";
+				executed[toolCallId] = structuredClone(params);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [plain, json, mutating] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "edited", name: "plain", arguments: { label: "x", i: "Look" } },
+						{ type: "toolCall", id: "untouched", name: "plain", arguments: { label: "x", i: "Look" } },
+						{ type: "toolCall", id: "revised", name: "plain", arguments: { label: "x" } },
+						{ type: "toolCall", id: "normalized", name: "json", arguments: { label: "x", note: null } },
+						{
+							type: "toolCall",
+							id: "normalizedEdited",
+							name: "json",
+							arguments: { label: "x", note: null },
+						},
+						{ type: "toolCall", id: "mutated", name: "mutating", arguments: { label: "x" } },
+					],
+				},
+				{ content: ["done"] },
+			],
+		});
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			intentTracing: true,
+			beforeToolCall: ({ toolCall, args }) => {
+				// In place: reaches the tool but not the recorded block.
+				if (toolCall.id === "edited" || toolCall.id === "normalizedEdited") args.label = "y";
+				return toolCall.id === "revised" ? { args: { label: "z" } } : undefined;
+			},
+		};
+		const stream = agentLoop([createUserMessage("run")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+		const results = messages.filter(message => message.role === "toolResult") as ToolResultMessage[];
+		expect(executed).toEqual({
+			edited: { label: "y" },
+			untouched: { label: "x" },
+			revised: { label: "z" },
+			normalized: { label: "x" },
+			normalizedEdited: { label: "y" },
+			mutated: { label: "after" },
+		});
+		expect(results.map(result => [result.toolCallId, result.inputDigest])).toEqual([
+			["edited", digestToolInput({ label: "y" })],
+			["untouched", digestToolInput({ label: "x" })],
+			["revised", digestToolInput({ label: "z" })],
+			["normalized", digestToolInput({ label: "x" })],
+			["normalizedEdited", digestToolInput({ label: "y" })],
+			// Captured at receipt, before the tool rewrote its arguments.
+			["mutated", digestToolInput({ label: "x" })],
+		]);
 	});
 
 	it("dispatches a tool call appended by transformAssistantMessage on a stop turn", async () => {

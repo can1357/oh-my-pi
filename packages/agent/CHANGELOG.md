@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `SupersedePruneConfig.dedupeIdentical` to blank older copies of a tool result that a later call returned again for the same input digest and identical output ([#20925](https://github.com/can1357/oh-my-pi/pull/20925) by [@Xytronix](https://github.com/Xytronix))
+- Added `AgentLoopConfig.inputDigestKey` (and the matching `Agent` option) to key `ToolResultMessage.inputDigest`; without it dedupe never pairs results across a restart ([#20925](https://github.com/can1357/oh-my-pi/pull/20925) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Context estimates now count replayed GitHub Copilot reasoning summaries without charging for the encrypted state. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))

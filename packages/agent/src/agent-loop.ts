@@ -86,6 +86,7 @@ import {
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
 } from "./tool-context";
+import { digestToolInput } from "./tool-input-digest";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
 import type {
 	AgentContext,
@@ -3558,6 +3559,7 @@ async function executeToolCalls(
 			reportedContext: [] as string[],
 			executionArgs: prepared.executionArgs,
 			transformError: prepared.transformError,
+			inputDigest: undefined as string | undefined,
 		};
 	});
 
@@ -3695,6 +3697,7 @@ async function executeToolCalls(
 			isError,
 			...(result.useless && !isError ? { useless: true } : {}),
 			...(result.noop && !isError ? { noop: true } : {}),
+			...(record.inputDigest !== undefined ? { inputDigest: record.inputDigest } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;
@@ -3828,6 +3831,9 @@ async function executeToolCalls(
 					if (coerced.malformed || result.isError) isError = true;
 					completedToolExecution = true;
 					executionStarted = true;
+					// The committed result came from the arguments speculation ran
+					// with, which the claim matched to these only in JSON form.
+					record.inputDigest = speculativeOutcome.inputDigest;
 				}
 
 				if (!completedToolExecution) {
@@ -3860,9 +3866,14 @@ async function executeToolCalls(
 					}
 					let rawResult: unknown;
 					try {
+						// Digest at receipt: anything the tool does to its arguments
+						// afterwards is outside the input it was given. The host key
+						// provider runs here, ahead of the final cancellation check.
+						const inputDigest = digestToolInput(executionArgs, config.inputDigestKey);
 						// Context construction and stream cleanup can also cancel;
 						// nothing may await or call host code after this final check.
 						if (abortBeforeToolExecution()) return;
+						record.inputDigest = inputDigest;
 						executionStarted = true;
 						rawResult = await tool.execute(
 							toolCall.id,

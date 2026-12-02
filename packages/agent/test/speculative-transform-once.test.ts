@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { digestToolInput } from "@oh-my-pi/pi-agent-core/tool-input-digest";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core/types";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage, createUserMessage } from "./helpers";
@@ -40,8 +42,9 @@ describe("speculative transform reuse", () => {
 				{ content: ["done"] },
 			],
 		});
+		const installKey = new Uint8Array(32).fill(3);
 
-		await agentLoop(
+		const messages = await agentLoop(
 			[createUserMessage("run")],
 			{ systemPrompt: [""], messages: [], tools: [tool] },
 			{
@@ -51,6 +54,7 @@ describe("speculative transform reuse", () => {
 				beforeToolCall: async () => {
 					hookCalls++;
 				},
+				inputDigestKey: () => installKey,
 				speculativeToolExecution: {
 					enabled: true,
 					host: { authorize: () => ({ allowed: true, deferBeforeToolCall: true }) },
@@ -66,6 +70,9 @@ describe("speculative transform reuse", () => {
 		expect(transformCalls).toBe(1);
 		expect(speculativePaths).toEqual(["/tmp/spec-once#t1"]);
 		expect(ordinaryPaths).toEqual([]);
+		// The committed result records the arguments speculation ran with, under the loop's key.
+		const result = messages.find(message => message.role === "toolResult") as ToolResultMessage | undefined;
+		expect(result?.inputDigest).toBe(digestToolInput({ path: "/tmp/spec-once#t1" }, () => installKey) as string);
 	});
 
 	it("revalidates an out-of-order speculative read after earlier shared effects settle", async () => {

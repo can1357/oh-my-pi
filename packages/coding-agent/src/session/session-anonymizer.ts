@@ -412,6 +412,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"encryptedContent",
 		"signature",
 		"hash",
+		"inputDigest",
 		"preserveData",
 		"outputSchema",
 		"retryFallback",
