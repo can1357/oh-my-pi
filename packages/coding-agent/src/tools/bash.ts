@@ -1165,7 +1165,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (this.#cappedParams?.variant !== variant || this.#cappedParams.maxTimeout !== maxTimeout) {
 			const ceiling = clampTimeout("bash", TOOL_TIMEOUTS.bash.max, maxTimeout);
 			const description = `${BASH_TIMEOUT_DESCRIPTION}; configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${ceiling}s)`;
-			const schema = variant.merge({ "timeout?": type("number").describe(description) }) as BashToolSchema;
+			// Same shape as the variant, only the description differs; merge on a union loses the inference.
+			const schema = variant.merge({
+				"timeout?": type("number").describe(description),
+			}) as unknown as BashToolSchema;
 			this.#cappedParams = { variant, maxTimeout, schema };
 		}
 		return this.#cappedParams.schema;
