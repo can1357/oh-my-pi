@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `images.autoResize` is replaced by `images.noAutoResize` (off by default): images are resized unless you turn it on, and an existing `images.autoResize: false` is dropped rather than carried over
+
 ### Added
 
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
@@ -17,7 +21,7 @@
 - A mounted tool command's output over the artifact spill threshold now reaches a pipe or redirect whole (`tool > out.json`, `tool | jq`), instead of the shortened display view with an elision marker and artifact notice ([#21396](https://github.com/can1357/oh-my-pi/issues/21396))
 - Python installed through proto now works in `omp setup python --check` and Python eval ([#21364](https://github.com/can1357/oh-my-pi/issues/21364), [#21418](https://github.com/can1357/oh-my-pi/pull/21418) by [@J4ck1e2000](https://github.com/J4ck1e2000))
 - ACP prompts now return a JSON-RPC error when the final provider request fails instead of reporting a successful `end_turn` ([#11644](https://github.com/can1357/oh-my-pi/issues/11644), [#21417](https://github.com/can1357/oh-my-pi/pull/21417) by [@J4ck1e2000](https://github.com/J4ck1e2000))
-- Attached images keep their original size when `images.autoResize` is off, instead of being resized to 1568 px ([#18196](https://github.com/can1357/oh-my-pi/issues/18196), [#20432](https://github.com/can1357/oh-my-pi/pull/20432) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Attached images keep their original size when the new `images.noAutoResize` is on, instead of always being resized to 1568 px ([#18196](https://github.com/can1357/oh-my-pi/issues/18196), [#20432](https://github.com/can1357/oh-my-pi/pull/20432) by [@JamieJ5926](https://github.com/JamieJ5926))
 - The bash tool schema now names the configured `tools.maxTimeout` ceiling and its effective clamp before the model calls the tool, so timeouts stay attainable ([#21328](https://github.com/can1357/oh-my-pi/issues/21328), [#21381](https://github.com/can1357/oh-my-pi/pull/21381) by [@koeria](https://github.com/koeria))
 - Quota-paused advisors retry the queued review without losing their conversation when a credential becomes available for their provider ([#20551](https://github.com/can1357/oh-my-pi/issues/20551), [#21145](https://github.com/can1357/oh-my-pi/pull/21145) by [@J4ck1e2000](https://github.com/J4ck1e2000))
 - Backgrounded `bash` and `eval` calls now show their deadline without implying the job has already stopped ([#21227](https://github.com/can1357/oh-my-pi/issues/21227), [#21250](https://github.com/can1357/oh-my-pi/pull/21250) by [@Bensonluo](https://github.com/Bensonluo))

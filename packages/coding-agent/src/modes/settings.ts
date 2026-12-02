@@ -344,16 +344,16 @@ export const cfgTerminalShowImages = register({
 	},
 });
 
-export const cfgImagesAutoResize = register({
-	id: "images.autoResize",
+export const cfgImagesNoAutoResize = register({
+	id: "images.noAutoResize",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "appearance",
 		group: "Images",
-		label: "Auto-Resize Images",
+		label: "Keep Original Image Size",
 		description:
-			"Resize large images to 1568px max for model compatibility. When off, attached and @file images keep their original size. Images from extension before_agent_start payloads and custom messages stay capped either way. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded at full size when off.",
+			"Stop resizing large images to 1568px max for model compatibility: attached and @file images keep their original size, which a provider may reject. Images from extension before_agent_start payloads and custom messages stay capped either way. Images that extension context hooks add are not resized, except WebP a model cannot decode, which is re-encoded at full size when on.",
 	},
 });
 

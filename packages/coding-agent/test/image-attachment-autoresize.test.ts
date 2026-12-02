@@ -1,9 +1,9 @@
 /**
  * Images the user attaches to a prompt, and `@file` image mentions, reach the
- * model through the same normalization step. `images.autoResize` must decide
- * whether that step resizes them; it previously always resized to 1568px.
+ * model through the same normalization step. They are resized to 1568px unless
+ * `images.noAutoResize` is on.
  *
- * Failure mode if this regresses: with auto-resize off, a 3840x2160 screenshot
+ * Failure mode if this regresses: with `images.noAutoResize` on, a 3840x2160 screenshot
  * is silently downscaled to 1568x882 before it is stored in the session, so the
  * model and the transcript never see the full-size image the user kept on. The
  * same holds when that WebP is replayed to a model that cannot decode WebP.
@@ -40,7 +40,8 @@ async function createSession(autoResize: boolean): Promise<{ session: AgentSessi
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
 		"todo.enabled": false,
-		"images.autoResize": autoResize,
+		// Resizing is the default: only the opt-out is ever written.
+		...(autoResize ? {} : { "images.noAutoResize": true }),
 	});
 	const session = new AgentSession({
 		agent: new Agent({
@@ -114,8 +115,8 @@ function sseDone(): Response {
 	});
 }
 
-describe("image attachments honour images.autoResize", () => {
-	it("keeps a directly attached image at full size when images.autoResize is off", async () => {
+describe("image attachments honour images.noAutoResize", () => {
+	it("keeps a directly attached image at full size when images.noAutoResize is on", async () => {
 		const { session, mock } = await createSession(false);
 		const data = await makeLargePng();
 
@@ -130,7 +131,7 @@ describe("image attachments honour images.autoResize", () => {
 		expect(image.mimeType).toBe("image/png");
 	});
 
-	it("resizes a directly attached image to a 1568px longest edge when images.autoResize is on", async () => {
+	it("resizes a directly attached image to a 1568px longest edge by default", async () => {
 		const { session } = await createSession(true);
 		const data = await makeLargePng();
 
@@ -165,7 +166,7 @@ describe("image attachments honour images.autoResize", () => {
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			settings: Settings.isolated({ "compaction.enabled": false, "images.autoResize": false }),
+			settings: Settings.isolated({ "compaction.enabled": false, "images.noAutoResize": true }),
 			model: buildVisionModel(),
 			disableExtensionDiscovery: true,
 			skills: [],
