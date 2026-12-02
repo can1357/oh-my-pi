@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Draft-07 JSON Schema exports preserve property names and default values that contain schema keywords.
+- Draft-07 JSON Schema exports preserve property names and default values that contain schema keywords ([#21400](https://github.com/can1357/oh-my-pi/pull/21400) by [@yyydddkkk](https://github.com/yyydddkkk)).
 
 ## [18.17.0] - 2026-11-06
 
