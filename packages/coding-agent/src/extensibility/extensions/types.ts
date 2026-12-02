@@ -911,6 +911,20 @@ export interface ExtensionContext {
 	 */
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
 	/**
+	 * Answer a pending tool approval (see `tool_approval_requested`) as if the user picked `answer` in
+	 * its dialog; the host's dialog closes and the user is told an extension answered. `session` and
+	 * grant answers apply exactly as from the dialog (session approval, `always-ask-cached` grants).
+	 * First answer wins: false when the call is not pending (unknown, already answered, aborted, or not
+	 * `answerable`) or the prompt does not offer `answer` (no `session` label, or a grant scope it does not list).
+	 * An answer given while the call's turn is being aborted is discarded and the call fails closed.
+	 */
+	resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer): boolean;
+	/**
+	 * Tool approvals still awaiting an answer, oldest first, as `tool_approval_requested` reported them,
+	 * including the live `signal`: an extension that connects mid-prompt can still cancel its remote work.
+	 */
+	getPendingToolApprovals(): ToolApprovalRequestedEvent[];
+	/**
 	 * Open the interactive plan review on the newest plan file, like `/plan-review`, while the
 	 * session is idle. True once a review is awaiting an answer (an already-open review is kept,
 	 * not replaced), without waiting for a choice. False, without aborting anything or showing
@@ -1492,22 +1506,53 @@ export interface InputEvent {
 // Tool Events
 // ============================================================================
 
+/**
+ * A tool call is waiting for approval. `prompt` is the approval dialog's own text and choices, so an
+ * extension can relay it elsewhere (another device, a chat) and answer with `ctx.resolveToolApproval(event.approvalId, answer)`.
+ * The prompt stays open until the first answer: the host's dialog or an extension, whichever comes first.
+ * `tool_approval_resolved` and the host dialog wait until every handler of this event returns, so
+ * handlers should hand long work (a remote round-trip) off rather than await it; a resolve made inside
+ * a handler answers the call before any dialog opens. Only `answerable` calls take an extension's answer.
+ */
 export interface ToolApprovalRequestedEvent {
 	type: "tool_approval_requested";
 	sessionId: string;
+	/**
+	 * Unique to this approval within the runner; pass it to `ctx.resolveToolApproval`. Unlike `toolCallId`
+	 * (the provider's), it never repeats across concurrent agent loops sharing the runner.
+	 */
+	approvalId: string;
 	toolCallId: string;
 	toolName: string;
 	reason?: string;
 	approvalMode: ApprovalMode;
+	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
+	prompt: ExtensionApprovalPrompt;
+	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
+	safetyChecks: boolean;
+	/**
+	 * Aborts when the call is aborted (Esc, a session switch). The call then stops waiting on handlers and the
+	 * approval closes: hand it to remote work so it stops too. Absent when the call has no abort signal.
+	 */
+	signal?: AbortSignal;
+	/**
+	 * Whether `ctx.resolveToolApproval` can answer this call. False when only the host can: a host without a
+	 * UI (the call fails closed), provider safety checks, or a prompt raised by `tools.restrictedFolders`.
+	 */
+	answerable: boolean;
 }
 
 export interface ToolApprovalResolvedEvent {
 	type: "tool_approval_resolved";
 	sessionId: string;
+	/** The `approvalId` of the `tool_approval_requested` event this resolves. */
+	approvalId: string;
 	toolCallId: string;
 	toolName: string;
 	approved: boolean;
 	reason?: string;
+	/** `extension` when `ctx.resolveToolApproval` gave the answer; `user` for the host's dialog, an abort or a headless refusal. */
+	by: "user" | "extension";
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
