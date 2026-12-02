@@ -544,64 +544,127 @@ describe("advisor", () => {
 			expect(delivered).toHaveLength(4);
 		});
 
-		it("defers non-blockers per update and flushes the backlog on the next completed update", async () => {
+		it("defers only nits per update; concerns and blockers route immediately", async () => {
 			const { tool, delivered, say } = adviseHarness();
 			const note = "The result still needs a focused regression test.";
 			tool.beginUpdate(true);
-			expect(await say(note)).toContain("Queued for the end of the turn");
-			await say(note);
+			expect(await say(note)).toContain("Delivered.");
 			await say("A destructive command is running.", "blocker");
-			expect(delivered).toEqual([{ note: "A destructive command is running.", severity: "blocker" }]);
+			expect(delivered).toEqual([
+				{ note, severity: "concern" },
+				{ note: "A destructive command is running.", severity: "blocker" },
+			]);
 
 			tool.beginUpdate(true);
+			expect(await say("Minor naming cleanup.", "nit")).toContain("Queued for the end of the turn");
 			await say("Minor naming cleanup.", "nit");
-			await say("Minor   naming cleanup.", "concern");
+			expect(delivered).toHaveLength(2);
 			tool.beginUpdate(false);
-			expect(delivered.slice(1)).toEqual([
-				{ note, severity: "concern" },
-				{ note: "Minor naming cleanup.", severity: "concern" },
-			]);
+			expect(delivered.slice(2)).toEqual([{ note: "Minor naming cleanup.", severity: "nit" }]);
 			await say(note);
 			expect(delivered).toHaveLength(3);
 		});
 
-		it("flushes every deferred concern past the per-update budget on a late catch-up (#10271)", async () => {
-			const { tool, notes, say } = adviseHarness();
-			const concerns = ["Scope navigation.", "BFS has no pill controls.", "Dispatched KeyboardEvent is untrusted."];
-			for (const note of concerns) {
+		it("routes a concern escalation of a queued nit immediately without freeing its budget slot", async () => {
+			const { tool, delivered, say } = adviseHarness(1);
+			const escalated = { note: "Same   point raised repeatedly.", severity: "concern" };
+			tool.beginUpdate(true);
+			await say("Same point raised repeatedly.", "nit");
+			expect(delivered).toEqual([]);
+			await say(escalated.note);
+			expect(delivered).toEqual([escalated]);
+			await say("Same point raised repeatedly.", "nit");
+			await say("Same point raised repeatedly.");
+			await say("Another live concern.");
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([escalated]);
+		});
+
+		it("does not refund a routed concern's slot when its pending nit escalates again to blocker", async () => {
+			const { tool, delivered, say } = adviseHarness(1);
+			const note = "The write path drops buffered data.";
+			tool.beginUpdate(true);
+			await say(note, "nit");
+			await say(note);
+			await say(note, "blocker");
+			await say("Another distinct concern.");
+			await say("Another distinct nit.", "nit");
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([
+				{ note, severity: "concern" },
+				{ note, severity: "blocker" },
+			]);
+		});
+
+		it("preserves an older pending nit when its concern escalation exceeds the current update budget", async () => {
+			const { tool, delivered, say } = adviseHarness(1);
+			const note = "Check the lock lifetime.";
+			const live = { note: "A separate live concern.", severity: "concern" };
+			tool.beginUpdate(true);
+			await say(note, "nit");
+			tool.beginUpdate(true);
+			await say(live.note);
+			await say(note);
+			expect(delivered).toEqual([live]);
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([live, { note, severity: "nit" }]);
+			tool.beginUpdate(false);
+			await say(note);
+			expect(delivered).toEqual([live, { note, severity: "nit" }, { note, severity: "concern" }]);
+		});
+
+		it("releases only a still-pending nit's budget slot when it escalates directly to blocker", async () => {
+			const { tool, delivered, say } = adviseHarness(1);
+			const note = "The migration has no rollback.";
+			tool.beginUpdate(true);
+			await say(note, "nit");
+			await say(note, "blocker");
+			await say("Check the rollback lock.");
+			tool.flushDeferredNotes();
+			expect(delivered).toEqual([
+				{ note, severity: "blocker" },
+				{ note: "Check the rollback lock.", severity: "concern" },
+			]);
+		});
+
+		it("flushes every deferred nit past the per-update budget on a late catch-up (#10271)", async () => {
+			const { tool, notes, say } = adviseHarness(1);
+			const nits = ["Scope navigation.", "BFS has no pill controls.", "Dispatched KeyboardEvent is untrusted."];
+			for (const note of nits) {
 				tool.beginUpdate(true);
-				await say(note);
+				await say(note, "nit");
 			}
 			expect(notes()).toEqual([]);
 			tool.beginUpdate(false);
-			expect(notes()).toEqual(concerns);
+			expect(notes()).toEqual(nits);
 		});
 
 		it("drops in-progress notes past the budget without promising delivery (#3520)", async () => {
 			const { tool, notes, say } = adviseHarness(1);
 			tool.beginUpdate(true);
-			expect(await say("First mid-turn concern.")).toContain("Queued for the end of the turn");
-			for (const note of ["Second mid-turn concern.", "Third mid-turn concern."]) {
-				const text = await say(note);
+			expect(await say("First mid-turn nit.", "nit")).toContain("Queued for the end of the turn");
+			for (const note of ["Second mid-turn nit.", "Third mid-turn nit."]) {
+				const text = await say(note, "nit");
 				expect(text).toContain("Dropped:");
 				expect(text).toContain("budget");
 				expect(text).not.toContain("delivered automatically");
 				expect(text).not.toContain("queued");
 			}
 			tool.beginUpdate(false);
-			expect(notes()).toEqual(["First mid-turn concern."]);
+			expect(notes()).toEqual(["First mid-turn nit."]);
 		});
 
-		it("lets a concern displace a pending nit of the same update while blockers deliver live", async () => {
+		it("routes a concern immediately and drops the same-update pending nit it displaces", async () => {
 			const { tool, delivered, say } = adviseHarness(1);
 			tool.beginUpdate(true);
 			await say("Nit: rename the helper.", "nit");
 			await say("Concern: the helper drops the lock early.");
 			await say("Blocker: the write path is broken.", "blocker");
-			expect(delivered).toEqual([{ note: "Blocker: the write path is broken.", severity: "blocker" }]);
 			tool.beginUpdate(false);
-			expect(delivered[1]).toEqual({ note: "Concern: the helper drops the lock early.", severity: "concern" });
-			expect(delivered).toHaveLength(2);
+			expect(delivered).toEqual([
+				{ note: "Concern: the helper drops the lock early.", severity: "concern" },
+				{ note: "Blocker: the write path is broken.", severity: "blocker" },
+			]);
 		});
 
 		it("keeps a prior update's pending reservation when the current update displaces its own", async () => {
@@ -610,11 +673,11 @@ describe("advisor", () => {
 			await say("Nit from the first review.", "nit");
 			tool.beginUpdate(true);
 			await say("Nit from the second review.", "nit");
-			expect(await say("Concern from the second review.")).toContain("Queued for the end of the turn");
+			expect(await say("Concern from the second review.")).toContain("Delivered.");
 			tool.beginUpdate(false);
 			expect(delivered).toEqual([
-				{ note: "Nit from the first review.", severity: "nit" },
 				{ note: "Concern from the second review.", severity: "concern" },
+				{ note: "Nit from the first review.", severity: "nit" },
 			]);
 		});
 
@@ -671,7 +734,7 @@ describe("advisor", () => {
 			const { tool, delivered, say } = adviseHarness(1);
 			const escalated = { note: "THE MIGRATION DROPS THE USERS TABLE WITHOUT A BACKUP!", severity: "blocker" };
 			tool.beginUpdate(true);
-			await say("The migration drops the users table without a backup.");
+			await say("The migration drops the users table without a backup.", "nit");
 			expect(delivered).toEqual([]);
 			tool.beginUpdate(true);
 			await say(escalated.note, "blocker");
@@ -696,11 +759,11 @@ describe("advisor", () => {
 		it("resetDeliveredNotes resets the guard and the pending backlog together", async () => {
 			const { tool, notes, say } = adviseHarness(1);
 			tool.beginUpdate(true);
-			await say("Queued but never flushed.");
+			await say("Queued but never flushed.", "nit");
 			tool.resetDeliveredNotes();
 			tool.flushDeferredNotes();
 			expect(notes()).toEqual([]);
-			await say("Queued but never flushed.");
+			await say("Queued but never flushed.", "nit");
 			expect(notes()).toEqual(["Queued but never flushed."]);
 		});
 
@@ -3184,10 +3247,10 @@ describe("advisor", () => {
 			),
 			// Live headless advice keeps the normal channels until the primary finishes.
 			[{ ...base, severity: "nit", streaming: true, preserveOnly: true }, "aside"],
-			...interrupting.map(
-				severity => [{ ...base, severity, streaming: true, preserveOnly: true }, "steer"] as const,
-			),
-			// A non-interrupting note goes to the aside queue unless idle on a terminal answer.
+			[{ ...base, severity: "concern", streaming: true, preserveOnly: true }, "aside"],
+			[{ ...base, severity: "blocker", streaming: true, preserveOnly: true }, "steer"],
+			// A nit rides the aside queue only while the loop is live; nothing polls it once idle or aborting.
+			[{ ...base, severity: "nit", streaming: true }, "aside"],
 			[
 				{
 					...base,
@@ -3197,15 +3260,15 @@ describe("advisor", () => {
 					streaming: true,
 					aborting: true,
 				},
-				"aside",
+				"preserve",
 			],
-			[{ ...base, severity: undefined, continueSeverity: "nit" }, "aside"],
-			// Concern/blocker steer when no user interrupt is in effect.
-			...interrupting.flatMap(severity =>
-				[true, false].map(
-					streaming => [{ ...base, severity, continueSeverity: "blocker", streaming }, "steer"] as const,
-				),
-			),
+			[{ ...base, severity: undefined, continueSeverity: "nit" }, "preserve"],
+			// Idle mid-work, concern/blocker steer a triggered turn; a streaming primary is only interrupted by a blocker.
+			...interrupting.map(severity => [{ ...base, severity, continueSeverity: "blocker" }, "steer"] as const),
+			[{ ...base, severity: "concern", streaming: true }, "aside"],
+			[{ ...base, severity: "blocker", streaming: true }, "steer"],
+			// Abort teardown without a user interrupt steers.
+			[{ ...base, severity: "concern", streaming: true, aborting: true }, "steer"],
 			// After a terminal answer the continue threshold decides; #5628: a blocker always continues.
 			[{ ...terminal, severity: undefined, continueSeverity: "nit" }, "steer"],
 			[{ ...terminal, severity: "nit" }, "preserve"],
@@ -3217,16 +3280,16 @@ describe("advisor", () => {
 			[{ ...terminal, severity: "concern", preserveOnly: true }, "preserve"],
 			[{ ...terminal, severity: "concern", interruptImmuneTurnActive: true }, "preserve"],
 			[{ ...terminal, severity: "blocker", interruptImmuneTurnActive: true }, "steer"],
-			// Immune turns downgrade a concern to aside but still steer a blocker (#5628).
+			// Immune turns preserve an idle concern, leave a streaming one on the aside queue, and still steer a blocker (#5628).
+			[{ ...base, severity: "concern", interruptImmuneTurnActive: true }, "preserve"],
 			[{ ...base, severity: "concern", streaming: true, interruptImmuneTurnActive: true }, "aside"],
 			[{ ...base, severity: "blocker", interruptImmuneTurnActive: true }, "steer"],
 			[{ ...base, severity: "blocker", autoResumeSuppressed: true, interruptImmuneTurnActive: true }, "preserve"],
-			// Suppressed: preserve while idle or aborting (no auto-resume), steer once streaming again.
+			// Suppressed: preserve while idle or aborting (no auto-resume), deliver once streaming again.
 			...interrupting.map(severity => [{ ...base, severity, autoResumeSuppressed: true }, "preserve"] as const),
 			[{ ...base, severity: "blocker", autoResumeSuppressed: true, streaming: true, aborting: true }, "preserve"],
-			...interrupting.map(
-				severity => [{ ...base, severity, autoResumeSuppressed: true, streaming: true }, "steer"] as const,
-			),
+			[{ ...base, severity: "concern", autoResumeSuppressed: true, streaming: true }, "aside"],
+			[{ ...base, severity: "blocker", autoResumeSuppressed: true, streaming: true }, "steer"],
 		] as const)("%o → %s", (input, channel) => {
 			expect(resolveAdvisorDeliveryChannel(input)).toBe(channel);
 		});
