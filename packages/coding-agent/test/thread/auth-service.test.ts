@@ -150,7 +150,12 @@ describe("auth thread service", () => {
 		const { a, b } = await storeAccounts();
 		const unblock = Date.now() + 60_000;
 		for (const credentialId of [a, b]) {
-			storage.blocks.upsert({ credentialId, providerKey: `${PROVIDER}:oauth`, blockScope: "", blockedUntilMs: unblock });
+			storage.blocks.upsert({
+				credentialId,
+				providerKey: `${PROVIDER}:oauth`,
+				blockScope: "",
+				blockedUntilMs: unblock,
+			});
 		}
 		expect(await probe.credentialBlocks(PROVIDER, "review-model")).toEqual([
 			expect.objectContaining({ credentialId: a, blockedUntilMs: unblock }),
