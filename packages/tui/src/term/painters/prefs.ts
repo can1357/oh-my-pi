@@ -17,6 +17,7 @@
  */
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow } from "@oh-my-pi/pi-wire";
+import { caretGlyphOf } from "../../field";
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
 import { sliceCells, spaces, truncate, visibleWidth, wrap } from "../../text/width";
@@ -242,7 +243,10 @@ function formField(
 	return { rows, controlAt };
 }
 
-/** A single-line text field: prompt, the text around an inverted caret cell, scrolled to keep the caret shown. */
+/**
+ * A single-line text field: prompt, the text around an inverted caret cell, scrolled to keep the caret shown.
+ * Past the end, the caret cell shows the dictation mic when one is showing (see `caretGlyphOf`).
+ */
 export function inputLine(text: string, cursor: number, width: number, prompt = "> "): string {
 	const room = width - visibleWidth(prompt);
 	if (room <= 0) return sliceCells(prompt, 0, width).text;
@@ -264,7 +268,8 @@ export function inputLine(text: string, cursor: number, width: number, prompt = 
 		.slice(start, caret)
 		.map(g => g.segment)
 		.join("");
-	const under = graphemes[caret]?.segment ?? " ";
+	const mic = atEnd ? caretGlyphOf() : undefined;
+	const under = mic ?? graphemes[caret]?.segment ?? " ";
 	const after = graphemes
 		.slice(caret + 1)
 		.map(g => g.segment)
@@ -272,7 +277,7 @@ export function inputLine(text: string, cursor: number, width: number, prompt = 
 	const beforeWidth = visibleWidth(before);
 	const underWidth = visibleWidth(under);
 	const tail = sliceCells(after, 0, Math.max(0, room - beforeWidth - underWidth), true).text;
-	const line = `${before}\x1b[7m${under}\x1b[27m${tail}`;
+	const line = mic === undefined ? `${before}\x1b[7m${under}\x1b[27m${tail}` : `${before}${under}${tail}`;
 	return prompt + line + spaces(Math.max(0, room - (beforeWidth + underWidth + visibleWidth(tail))));
 }
 

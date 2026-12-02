@@ -20,6 +20,7 @@ import {
 	type Accessor,
 	createRoot,
 	createSurface,
+	type EditableField,
 	effect,
 	type Host,
 	type HostOptions,
@@ -330,6 +331,11 @@ export class Shell {
 	/** Move keyboard focus; `null` returns it to the home node. */
 	focus(node: UiNode | null): void {
 		this.surface.focus(node ?? this.#home);
+	}
+
+	/** The editable field the keys sent to `from` (default: the focused node) type into, or null (see {@link Surface.editableField}). */
+	editableField(from?: UiNode | null): EditableField | null {
+		return this.surface.editableField(from);
 	}
 
 	/** Where focus rests when nothing else holds it (the composer's editor). */

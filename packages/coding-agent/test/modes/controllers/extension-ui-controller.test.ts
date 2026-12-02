@@ -660,6 +660,23 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.steering()).toEqual(["keep the build dir", "earlier message"]);
 	});
 
+	it("runs the composer's push-to-talk on a held key, taking back the spaces the hold typed", async () => {
+		const { h, pending } = approving();
+		const gestures: string[] = [];
+		h.composer.setSpaceHold(["space"], {
+			enabled: () => true,
+			onStart: () => gestures.push("start"),
+			onEnd: () => gestures.push("end"),
+		});
+		h.term.type("    ");
+		expect(gestures).toEqual(["start"]);
+		expect(h.composer.text()).toBe("");
+		expect(h.approvalSlot()).toBe(true);
+		h.composer.setSpaceHold([], undefined);
+		h.press("escape");
+		expect(await pending).toBe("deny");
+	});
+
 	it("one steer denies every approval of its batch, queued or requested later, until it is delivered", async () => {
 		const h = makeHarness();
 		h.steerOnSubmit();

@@ -1,7 +1,7 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
-import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
+import type { Accessor, EditableField, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
 import type { TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { CollabController } from "../collab/controller";
@@ -1024,6 +1024,8 @@ export interface InteractiveModeContext {
 	handleRenameCommand(title: string): Promise<void>;
 	handleMemoryCommand(text: string): Promise<void>;
 	handleSTTToggle(): Promise<void>;
+	/** The text field the keyboard types into (the focused one, or the composer's while the approval prompt holds it); dictation and copy-prompt act on it. */
+	focusedField(): EditableField | null;
 	/** Space-bar push-to-talk into `target`: a recognized hold starts dictation and its release stops
 	 *  it. Gated on `stt.enabled`, so a disabled STT leaves the space bar typing normally. */
 	dictationSpaceHold(target: DictationTarget): SpaceHoldHandler;
