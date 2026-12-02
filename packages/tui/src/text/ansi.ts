@@ -127,11 +127,11 @@ export function sgrPair(style: (text: string) => string): [string, string] {
 	return at === -1 ? ["", ""] : [styled.slice(0, at), styled.slice(at + 1)];
 }
 
-/** Attribute SGR codes (bold, faint, italic, underline, blink, inverse, hidden, strike, overline). */
-const ATTRIBUTE_CODES: ReadonlySet<number> = new Set([1, 2, 3, 4, 5, 7, 8, 9, 53]);
+/** Attribute SGR codes (bold, faint, italic, underline, blink, inverse, hidden, strike, double-underline, overline). */
+const ATTRIBUTE_CODES: ReadonlySet<number> = new Set([1, 2, 3, 4, 5, 7, 8, 9, 21, 53]);
 
-/** Attribute-off codes with the attribute code each turns off (22 is handled apart: it ends both 1 and 2). */
-const ATTRIBUTE_ON: Readonly<Record<number, number>> = { 23: 3, 24: 4, 25: 5, 27: 7, 28: 8, 29: 9, 55: 53 };
+/** Attribute-off codes with the attribute code each turns off (22 ends 1/2; 24 ends 4/21). */
+const ATTRIBUTE_ON: Readonly<Record<number, number>> = { 23: 3, 25: 5, 27: 7, 28: 8, 29: 9, 55: 53 };
 
 /**
  * The SGR state in effect after a run of styled text: foreground, background,
@@ -164,7 +164,16 @@ export class SgrState {
 				if (head === 38) this.#fg = raw;
 				else if (head === 48) this.#bg = raw;
 				else if (head === 58) this.#underlineColor = raw;
-				else if (head === 4) this.#attributes.add(4);
+				else if (head === 4) {
+					const sub = Number(raw.slice(raw.indexOf(":") + 1));
+					if (sub === 0) {
+						this.#attributes.delete(4);
+						this.#attributes.delete(21);
+					} else {
+						this.#attributes.delete(21);
+						this.#attributes.add(4);
+					}
+				}
 				continue;
 			}
 			const code = raw === "" ? 0 : Number(raw);
@@ -183,11 +192,19 @@ export class SgrState {
 			else if (code === 59) this.#underlineColor = undefined;
 			else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) this.#fg = raw;
 			else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) this.#bg = raw;
-			else if (ATTRIBUTE_CODES.has(code)) this.#attributes.add(code);
-			else if (code === 21) this.#attributes.delete(4);
+			else if (code === 4) {
+				this.#attributes.delete(21);
+				this.#attributes.add(4);
+			} else if (code === 21) {
+				this.#attributes.delete(4);
+				this.#attributes.add(21);
+			} else if (ATTRIBUTE_CODES.has(code)) this.#attributes.add(code);
 			else if (code === 22) {
 				this.#attributes.delete(1);
 				this.#attributes.delete(2);
+			} else if (code === 24) {
+				this.#attributes.delete(4);
+				this.#attributes.delete(21);
 			} else if (ATTRIBUTE_ON[code] !== undefined) this.#attributes.delete(ATTRIBUTE_ON[code]);
 		}
 	}
@@ -212,6 +229,18 @@ export class SgrState {
 	/** The SGR that sets the active background, or undefined when none is. */
 	get background(): string | undefined {
 		return this.#bg === undefined ? undefined : `\x1b[${this.#bg}m`;
+	}
+
+	/** Whether active SGR styling visibly paints a blank space cell (background, inverse, underline, strike, or overline). */
+	get paintsBlank(): boolean {
+		return (
+			this.#bg !== undefined ||
+			this.#attributes.has(4) ||
+			this.#attributes.has(21) ||
+			this.#attributes.has(7) ||
+			this.#attributes.has(9) ||
+			this.#attributes.has(53)
+		);
 	}
 
 	/** One SGR sequence re-establishing the whole state ("" when plain). */

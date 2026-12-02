@@ -67,6 +67,12 @@
 
 ### Fixed
 
+- Fixed copying text from the terminal picking up trailing spaces on unstyled rows ([#20787](https://github.com/can1357/oh-my-pi/pull/20787) by [@Quantum-Quasar](https://github.com/Quantum-Quasar))
+- Improved performance when editing large documents and updating or closing views with many reactive values.
+- Fixed pane resizing in Herdr to avoid repeated redraw loops.
+- Fixed SIXEL and iTerm2 images overflowing rows, scrolling the terminal unexpectedly, or rendering incorrectly when they extend beyond the visible screen.
+- Fixed fast Vietnamese Telex input on Windows so characters are no longer dropped or duplicated.
+- Streaming code blocks now enter terminal scrollback as they move off screen, rather than waiting until the block is complete.
 - Bottom-aligned inline docks stay on the last row during transcript updates and resizes, while prompts in short sessions no longer jump to the bottom during a resize. An explicit display reset still starts a fresh viewport ([#20912](https://github.com/can1357/oh-my-pi/pull/20912) by [@thebtf](https://github.com/thebtf)).
 - Navigating question options with the arrow keys in Tern no longer scrolls the chat back to the question on every keypress.
 - Editing large documents and updating or closing views with many reactive values is faster.
