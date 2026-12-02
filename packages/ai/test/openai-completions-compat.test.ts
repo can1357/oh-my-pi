@@ -391,6 +391,23 @@ describe("openai-completions compatibility", () => {
 			});
 		});
 
+		it("gives Zhipu GLM-5.4 the GLM-5.2 dialect: tool streaming and the full output cap", async () => {
+			const glm54 = completionsModel({
+				id: "glm-5.4",
+				provider: "zhipu-coding-plan",
+				baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
+				reasoning: true,
+				maxTokens: 131_072,
+			});
+			const payload = await capturePayload(glm54, withRead, { reasoning: "max", maxTokens: 200_000 });
+			expectFields(payload, {
+				thinking: { type: "enabled" },
+				reasoning_effort: "max",
+				tool_stream: true,
+				max_tokens: 131_072,
+			});
+		});
+
 		it("keeps Z.AI tool streaming disabled for native Kimi reasoning models", async () => {
 			expect(kimiZai.compat).toMatchObject({ thinkingFormat: "zai", supportsReasoningEffort: true });
 			const payload = await capturePayload(kimiZai, withRead, {
