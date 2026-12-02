@@ -338,6 +338,9 @@ pub struct AsciiGraph {
 	pub grid:         HashMap<GridCoord, NodeId>,
 	pub column_width: HashMap<i32, i32>,
 	pub row_height:   HashMap<i32, i32>,
+	/// What the last layout added to gap columns (`true`) and rows to keep
+	/// subgraph frames clear, keyed by (is a column, index).
+	pub frame_growth: HashMap<(bool, i32), i32>,
 	pub subgraphs:    Vec<AsciiSubgraph>,
 	pub config:       AsciiConfig,
 	/// Offset applied to all drawing coords to make room for subgraph borders.
@@ -372,6 +375,15 @@ pub fn render(
 }
 
 impl AsciiGraph {
+	/// Column widths when `columns`, else row heights.
+	pub const fn grid_sizes(&mut self, columns: bool) -> &mut HashMap<i32, i32> {
+		if columns {
+			&mut self.column_width
+		} else {
+			&mut self.row_height
+		}
+	}
+
 	/// Sum of all column widths.
 	pub fn total_width(&self) -> i32 {
 		self.column_width.values().sum()

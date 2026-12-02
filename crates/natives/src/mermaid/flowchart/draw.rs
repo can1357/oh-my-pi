@@ -1091,11 +1091,7 @@ pub fn draw_subgraph_box(graph: &AsciiGraph, sg: SubgraphId) -> Canvas {
 }
 
 /// Draw a subgraph label and return its placement offset.
-fn draw_subgraph_label(
-	graph: &AsciiGraph,
-	sg: SubgraphId,
-	avoid_heads: bool,
-) -> (Canvas, DrawingCoord) {
+fn draw_subgraph_label(graph: &AsciiGraph, sg: SubgraphId) -> (Canvas, DrawingCoord) {
 	let Some(bounds) = graph.subgraphs.get(sg) else {
 		return (Canvas::new(1, 1), DrawingCoord::new(0, 0));
 	};
@@ -1105,18 +1101,14 @@ fn draw_subgraph_label(
 		return (Canvas::new(1, 1), DrawingCoord::new(0, 0));
 	}
 	let mut canvas = Canvas::new(width + 1, height + 1);
-	for (x, y, cell) in subgraph_title_cells(graph, sg, avoid_heads) {
+	for (x, y, cell) in subgraph_title_cells(graph, sg) {
 		canvas.set(x, y, cell);
 	}
 	(canvas, DrawingCoord::new(bounds.min_x, bounds.min_y))
 }
 
 /// The cells of a subgraph's title, relative to its bounding-box origin.
-fn subgraph_title_cells(
-	graph: &AsciiGraph,
-	sg: SubgraphId,
-	avoid_heads: bool,
-) -> Vec<(i32, i32, Cell)> {
+fn subgraph_title_cells(graph: &AsciiGraph, sg: SubgraphId) -> Vec<(i32, i32, Cell)> {
 	let mut title = Vec::new();
 	let Some(sg) = graph.subgraphs.get(sg) else {
 		return title;
@@ -1128,11 +1120,10 @@ fn subgraph_title_cells(
 		let text_width = display_width(line) as i32;
 		let home = (width / 2 - text_width / 2).max(1);
 		let row = sg.min_y + y;
-		// A narrower layout can center the title over a head entering its
-		// first node. Slide the title only onto an empty span of the same row.
-		let x = if avoid_heads
-			&& (home..home + text_width)
-				.any(|x| graph.role_canvas.get(sg.min_x + x, row) == Some(&Some(CharRole::Arrow)))
+		// A title centered over an arrowhead slides along its row to the
+		// nearest empty span.
+		let x = if (home..home + text_width)
+			.any(|x| graph.role_canvas.get(sg.min_x + x, row) == Some(&Some(CharRole::Arrow)))
 		{
 			(1..=width - text_width)
 				.filter(|&x| (x..x + text_width).all(|c| graph.canvas.is_space_at(sg.min_x + c, row)))
@@ -1356,7 +1347,7 @@ fn draw_labels(
 		.enumerate()
 		.filter(|(_, bounds)| !bounds.nodes.is_empty())
 		.flat_map(|(sg, bounds)| {
-			subgraph_title_cells(graph, sg, false)
+			subgraph_title_cells(graph, sg)
 				.into_iter()
 				.map(|(x, y, _)| (bounds.min_x + x, bounds.min_y + y))
 		})
@@ -1856,7 +1847,7 @@ fn draw_once(
 		if graph.subgraphs[sg].nodes.is_empty() {
 			continue;
 		}
-		let (label, offset) = draw_subgraph_label(graph, sg, !labels.is_empty());
+		let (label, offset) = draw_subgraph_label(graph, sg);
 		graph.canvas.merge(offset, use_ascii, &[&label]);
 		fill_roles_from_canvas(&mut graph.role_canvas, &label, offset, CharRole::Text);
 	}
@@ -2006,6 +1997,7 @@ mod tests {
 			offset_x:     0,
 			offset_y:     0,
 			bundles:      Vec::new(),
+			frame_growth: HashMap::new(),
 		}
 	}
 

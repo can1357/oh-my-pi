@@ -1090,6 +1090,106 @@ mod tests {
 		}
 	}
 
+	/// At a padding of 1, a subgraph frame keeps off a box beside it and off
+	/// the frame next to it, and keeps all four corners.
+	#[test]
+	fn compact_padding_keeps_frames_off_boxes_outside_them() {
+		let charts = [
+			"flowchart TD\nsubgraph S0\nA\nend\nA --> C\nB --> C",
+			"flowchart TD\nsubgraph S0\nA\nend\nsubgraph S1\nB\nend\nA --> C\nB --> C",
+			"flowchart LR\nsubgraph S0\nA\nB\nend\nC --> A\nC --> D",
+		];
+		for (padding_x, padding_y) in [(1, 5), (1, 1)] {
+			let options = RenderOptions {
+				color_mode: Some(ColorMode::None),
+				padding_x,
+				padding_y,
+				..RenderOptions::default()
+			};
+			for source in charts {
+				let art = render(source, &options).unwrap();
+				// Box names are the single letters after the header line.
+				let body = source.split_once('\n').unwrap().1;
+				for name in ["A", "B", "C", "D"]
+					.into_iter()
+					.filter(|name| body.contains(name))
+				{
+					assert_clean_box(&art, name, name);
+				}
+				let grid = cells(&art);
+				for title in ["S0", "S1"]
+					.into_iter()
+					.filter(|title| source.contains(title))
+				{
+					let (top, left, bottom, right) =
+						node_box(&grid, title).unwrap_or_else(|| panic!("no frame for {title}:\n{art}"));
+					let corners =
+						[grid[top][left], grid[top][right], grid[bottom][left], grid[bottom][right]];
+					assert_eq!(corners, ['┌', '┐', '└', '┘'], "{title} corners:\n{art}");
+				}
+			}
+		}
+	}
+
+	/// A frame stacked under another keeps the title rows above its box at
+	/// the default padding, as the upper frame does.
+	#[test]
+	fn stacked_frames_keep_their_title_rows() {
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art =
+			render("flowchart LR\nsubgraph S0\nN2\nend\nsubgraph S1\nN0\nend\nN0 --> N1", &options)
+				.unwrap();
+		let grid = cells(&art);
+		let top = |name: &str| {
+			node_box(&grid, name)
+				.unwrap_or_else(|| panic!("no {name}:\n{art}"))
+				.0
+		};
+		assert_eq!(top("N0") - top("S1"), top("N2") - top("S0"), "{art}");
+	}
+
+	/// At padding 1 a route through the gap a frame needs runs beside the
+	/// frame's wall, not along it.
+	#[test]
+	fn compact_padding_keeps_routes_off_frame_walls() {
+		let options = RenderOptions {
+			padding_x: 1,
+			padding_y: 1,
+			color_mode: Some(ColorMode::None),
+			..RenderOptions::default()
+		};
+		let art =
+			render("flowchart LR\nsubgraph S0\nN3\nend\nN1 --> N0\nN1 --> N2", &options).unwrap();
+		let grid = cells(&art);
+		let (_, left, bottom, right) =
+			node_box(&grid, "S0").unwrap_or_else(|| panic!("no S0:\n{art}"));
+		assert!(grid[bottom][left + 1..right].iter().all(|&c| c == '─'), "{art}");
+	}
+
+	/// A subgraph title slides off an arrowhead in its row, with or without
+	/// edge labels: blanking the titles shows no head they were hiding.
+	#[test]
+	fn subgraph_titles_leave_arrowheads_visible() {
+		let source = "flowchart TD\nsubgraph S0\nN0\nN1\nN2\nend\nsubgraph S1\nN3\nN4\nend\nN1 --> \
+		              N4\nN1 --> N4\nN8 --> N7\nN3 --> N6\nN4 --> N6\nN6 --> N7\nN0 --> N3\nN2 --> \
+		              N4\nN7 --> N8\nN1 --> N0\nN0 --> N1\nN4 --> N7\nN7 --> N6\nN3 --> N2";
+		let blank = source
+			.replace("subgraph S0", "subgraph S0 [\" \"]")
+			.replace("subgraph S1", "subgraph S1 [\" \"]");
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 1,
+			padding_y: 1,
+			..RenderOptions::default()
+		};
+		let heads = |source: &str| {
+			let art = render(source, &options).unwrap();
+			(art.matches(['▲', '▼', '◄', '►']).count(), art)
+		};
+		let ((titled, art), (blanked, _)) = (heads(source), heads(&blank));
+		assert_eq!(titled, blanked, "{art}");
+	}
+
 	/// A long label on a two-column segment into a box fits between the
 	/// corner and the arrowhead instead of running over the box.
 	#[test]

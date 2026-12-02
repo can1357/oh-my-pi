@@ -75,6 +75,7 @@ pub fn convert(parsed: &MermaidGraph, config: AsciiConfig) -> AsciiGraph {
 		offset_x: 0,
 		offset_y: 0,
 		bundles: Vec::new(),
+		frame_growth: HashMap::new(),
 	}
 }
 
