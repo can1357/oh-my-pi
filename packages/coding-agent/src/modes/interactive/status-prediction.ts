@@ -2,12 +2,12 @@
  * The status bar a fresh session will most likely show, kept in the startup cache so
  * the next launch's first frame draws the real bar before any session exists.
  *
- * The live bar's session-independent facts (model, thinking level, fast mode, the
- * context a fresh session starts with, compaction thresholds, the bar's settings) are
- * predicted from the last session that ran here. Everything a session fills in later
- * (usage, git, quota, jobs) starts empty, as the live bar shows it before its first
- * fetch. The same status line draws both; the live one replaces the prediction once
- * the interactive mode attaches.
+ * The session-independent facts (model, thinking level, fast mode, compaction
+ * thresholds, the bar's settings) are resolved from the persisted config once per
+ * launch; the context a fresh session starts with is the last one measured here.
+ * Everything a session fills in later (usage, git, quota, jobs) starts empty, as the
+ * live bar shows it before its first fetch. The same status line draws both; the live
+ * one replaces the prediction once the interactive mode attaches.
  */
 import * as os from "node:os";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -18,7 +18,13 @@ import {
 	STATUS_LINE_SEGMENT_IDS,
 	STATUS_LINE_SEPARATOR_VALUES,
 } from "../../config/status-line-schema";
-import type { StatusContext, StatusFacts, StatusLineSettings, StatusModel } from "../../ui/status/facts";
+import {
+	type StatusContext,
+	type StatusFacts,
+	type StatusLineSettings,
+	type StatusModel,
+	statusModel,
+} from "../../ui/status/facts";
 import type { StatusLineView } from "../types";
 
 /** The facts a fresh session's bar shows before the session reports anything. */
@@ -39,32 +45,6 @@ export type PredictedStatusFacts = Pick<
 export interface StatusPrediction {
 	readonly settings: StatusLineSettings;
 	readonly facts: PredictedStatusFacts;
-}
-
-/** What a fresh session differs in from the live bar's session. */
-export interface FreshSession {
-	/** The occupancy a fresh session starts with (system prompt and tools). */
-	readonly context: StatusContext;
-	/** The fast tier realized by the configured service tier, if any. */
-	readonly fastTier: StatusFacts["fastTier"];
-}
-
-/** The prediction a live bar makes for the next launch's fresh session. */
-export function predictStatus(facts: StatusFacts, settings: StatusLineSettings, fresh: FreshSession): StatusPrediction {
-	return {
-		settings,
-		facts: {
-			...(facts.model ? { model: facts.model } : {}),
-			...(facts.thinkingLevel !== undefined ? { thinkingLevel: facts.thinkingLevel } : {}),
-			...(facts.autoThinking !== undefined ? { autoThinking: facts.autoThinking } : {}),
-			...(facts.compaction ? { compaction: facts.compaction } : {}),
-			...(facts.profile !== undefined ? { profile: facts.profile } : {}),
-			usingSubscription: facts.usingSubscription,
-			autoCompact: facts.autoCompact,
-			...(fresh.fastTier ? { fastTier: fresh.fastTier } : {}),
-			context: fresh.context,
-		},
-	};
 }
 
 /** A fresh session's status-bar inputs on the configured default role (`resolveStartupDefaultStatus`). */
@@ -90,13 +70,7 @@ export function withStartupDefault(prediction: StatusPrediction, update: Startup
 		settings: prediction.settings,
 		facts: {
 			...facts,
-			model: {
-				id: model.id,
-				...(model.name ? { name: model.name } : {}),
-				...(model.provider ? { provider: model.provider } : {}),
-				thinking: model.thinking !== undefined,
-				...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
-			},
+			model: statusModel(model),
 			...(update.thinkingLevel !== undefined ? { thinkingLevel: update.thinkingLevel } : {}),
 			autoThinking: update.autoThinking,
 			usingSubscription: update.usingSubscription,

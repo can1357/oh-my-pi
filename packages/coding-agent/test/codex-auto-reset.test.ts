@@ -1,24 +1,14 @@
 /**
- * Planner fixtures for spending saved Codex rate-limit resets. Pure and
- * offline — no `redeemResetCredit`, no `fetch`, no credit is ever spent. Each
- * case asserts the produced actions (or the exact skip reason) so a future
- * change to one gate can't silently flip another.
- *
- * Two rules under test:
- * - `blocked-account` (trigger `blocked` only): eligibility comes from the
- *   exact exhausted normalized chat windows — 5h and/or weekly, regardless of
- *   which base limit slot carries them; a banked reset also clears a 5h-only
- *   block (openai/codex#28525). The natural unblock is the LATEST reset among
- *   the exhausted windows.
- *   Candidates span ALL accounts, active first.
- * - `expiring-credit` (any trigger): use-it-or-lose-it salvage of credits
- *   whose `expiresAt` falls inside the horizon, gated by meaningful usage
- *   outside the last five minutes — never by the reserve. Imminent expiry
- *   bypasses the horizon, usage gate, and non-terminal deferrals, but retains
- *   consent, live credit eligibility, terminal dedupe, and account cooldown.
+ * Offline planner fixtures for spending saved Codex rate-limit resets (no credit is ever spent).
+ * - `blocked-account` (trigger `blocked` only): eligibility from the exact exhausted 5h and/or weekly
+ *   windows, whichever limit slot carries them; a banked reset also clears a 5h-only block
+ *   (openai/codex#28525). The natural unblock is the LATEST exhausted-window reset. All accounts, active first.
+ * - `expiring-credit` (any trigger): salvage of credits expiring inside the horizon, gated by meaningful
+ *   usage, never by the reserve. Imminent expiry bypasses the horizon, usage gate, and non-terminal
+ *   deferrals, but keeps consent, live credit eligibility, terminal dedupe, and account cooldown.
  */
 import { describe, expect, it } from "bun:test";
-import type { UsageReport } from "@oh-my-pi/pi-ai";
+import type { ResetCreditAccountStatus, UsageReport } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ATTEMPT_COOLDOWN_MS,
@@ -26,6 +16,7 @@ import {
 	type CodexResetPlanInput,
 	IMMINENT_RESET_EXPIRY_MS,
 	isTerminalRedeemOutcome,
+	overlayLiveResetCredits,
 	planCodexResetRedemptions,
 	resetWindowMode,
 	SALVAGE_MIN_USED_FRACTION,
@@ -49,127 +40,159 @@ const CREDENTIAL_ID_BY_ACCOUNT: Record<string, number> = {
 	"acct-a": 3,
 	"acct-b": 4,
 };
-const IDENTITY = { accountId: ACCOUNT_ID, email: EMAIL };
 
+/**
+ * Per-account knobs; an explicit `undefined` omits the field: weekly limit
+ * (`weeklyUsed`), a window's `resetsAt` (`*ResetInMs`, offsets from NOW), or
+ * `resetCredits` (`credits`, i.e. older broker / parse failure).
+ * `creditExpiries`/`creditStatuses` describe each banked credit.
+ */
 interface AccountOpts {
-	accountId?: string | undefined;
-	email?: string | undefined;
-	/** Weekly usedFraction; `undefined` omits the weekly limit entirely. */
-	weeklyUsed?: number | undefined;
-	/** Weekly `resetsAt = NOW + this`; `undefined` omits the timestamp. */
-	weeklyResetInMs?: number | undefined;
-	/** Primary (5h) usedFraction. Defaults to HEADROOM so weekly cases stay isolated. */
+	accountId?: string;
+	email?: string;
+	orgId?: string;
+	weeklyUsed?: number;
+	weeklyResetInMs?: number;
 	primaryUsed?: number;
-	/** Primary `resetsAt = NOW + this`; `undefined` omits the timestamp. */
-	primaryResetInMs?: number | undefined;
-	/** Normalized primary window id; defaults to `5h`. */
+	primaryResetInMs?: number;
 	primaryWindowId?: string;
-	/** Normalized primary window duration, when reported. */
 	primaryWindowDurationMs?: number;
-	/** `availableCount`; `undefined` omits `resetCredits` (older broker / parse failure). */
-	credits?: number | undefined;
-	/** Per-credit `expiresAt = NOW + offset` (ISO). */
+	credits?: number;
 	creditExpiries?: (number | undefined)[];
-	/** Per-credit status, paired with `creditExpiries`. */
 	creditStatuses?: string[];
 	credentialId?: number;
 	limitReached?: boolean;
 	fetchedAgoMs?: number;
 }
 
-/** Build a synthetic openai-codex `UsageReport` for one account. */
+/** Build a synthetic openai-codex `UsageReport` for one account (weekly exhausted, 5h half used). */
 function report(opts: AccountOpts = {}): UsageReport {
-	const accountId = "accountId" in opts ? opts.accountId : ACCOUNT_ID;
-	const email = "email" in opts ? opts.email : EMAIL;
-	const weeklyUsed = "weeklyUsed" in opts ? opts.weeklyUsed : 1.0;
-	const weeklyResetInMs = "weeklyResetInMs" in opts ? opts.weeklyResetInMs : 3 * DAY;
-	const primaryResetInMs = "primaryResetInMs" in opts ? opts.primaryResetInMs : 2 * HOUR;
-	const credits = "credits" in opts ? opts.credits : 1;
-	const primaryWindowId = opts.primaryWindowId ?? "5h";
+	const o: AccountOpts = {
+		accountId: ACCOUNT_ID,
+		email: EMAIL,
+		weeklyUsed: 1,
+		weeklyResetInMs: 3 * DAY,
+		primaryResetInMs: 2 * HOUR,
+		credits: 1,
+		...opts,
+	};
+	const resetsAt = (offset: number | undefined) => (offset === undefined ? {} : { resetsAt: NOW + offset });
+	const windowId = o.primaryWindowId ?? "5h";
+	const label = windowId === "7d" ? "7 Days" : "5 Hour";
 	const limits: UsageReport["limits"] = [
 		{
 			id: "openai-codex:primary",
-			label: primaryWindowId === "7d" ? "7 Days" : "5 Hour",
-			scope: { provider: "openai-codex", accountId, windowId: primaryWindowId },
-			window: {
-				id: primaryWindowId,
-				label: primaryWindowId === "7d" ? "7 Days" : "5 Hour",
-				...(opts.primaryWindowDurationMs === undefined ? {} : { durationMs: opts.primaryWindowDurationMs }),
-				...(primaryResetInMs === undefined ? {} : { resetsAt: NOW + primaryResetInMs }),
-			},
-			amount: { usedFraction: opts.primaryUsed ?? 0.5, unit: "percent" },
+			label,
+			scope: { provider: "openai-codex", accountId: o.accountId, windowId },
+			window: { id: windowId, label, durationMs: o.primaryWindowDurationMs, ...resetsAt(o.primaryResetInMs) },
+			amount: { usedFraction: o.primaryUsed ?? 0.5, unit: "percent" },
 		},
 	];
-	if (weeklyUsed !== undefined) {
+	if (o.weeklyUsed !== undefined) {
 		limits.push({
 			id: "openai-codex:secondary",
 			label: "Weekly",
-			scope: { provider: "openai-codex", accountId },
-			window: {
-				id: "7d",
-				label: "Weekly",
-				...(weeklyResetInMs === undefined ? {} : { resetsAt: NOW + weeklyResetInMs }),
-			},
-			amount: { usedFraction: weeklyUsed, unit: "percent" },
+			scope: { provider: "openai-codex", accountId: o.accountId },
+			window: { id: "7d", label: "Weekly", ...resetsAt(o.weeklyResetInMs) },
+			amount: { usedFraction: o.weeklyUsed, unit: "percent" },
 		});
 	}
+	const credits = o.creditExpiries?.map((offset, index) => ({
+		status: o.creditStatuses?.[index] ?? "available",
+		expiresAt: offset === undefined ? undefined : new Date(NOW + offset).toISOString(),
+	}));
 	return {
 		provider: "openai-codex",
-		fetchedAt: NOW - (opts.fetchedAgoMs ?? 0),
+		fetchedAt: NOW - (o.fetchedAgoMs ?? 0),
 		limits,
-		resetCredits:
-			credits === undefined
-				? undefined
-				: {
-						availableCount: credits,
-						credits: opts.creditExpiries?.map((offset, index) => ({
-							status: opts.creditStatuses?.[index] ?? "available",
-							expiresAt: offset === undefined ? undefined : new Date(NOW + offset).toISOString(),
-						})),
-					},
+		resetCredits: o.credits === undefined ? undefined : { availableCount: o.credits, credits },
 		metadata: {
-			accountId,
-			email,
-			resetCreditCredentialId: opts.credentialId ?? CREDENTIAL_ID_BY_ACCOUNT[accountId ?? ""] ?? 100,
-			limitReached: opts.limitReached ?? true,
+			accountId: o.accountId,
+			email: o.email,
+			orgId: o.orgId,
+			resetCreditCredentialId: o.credentialId ?? CREDENTIAL_ID_BY_ACCOUNT[o.accountId ?? ""] ?? 100,
+			limitReached: o.limitReached ?? true,
 		},
 	};
 }
 
-/** Build a planner input around reports, with overridable knobs. */
-function input(reports: UsageReport[] | null, overrides: Partial<CodexResetPlanInput> = {}): CodexResetPlanInput {
+type In = Partial<CodexResetPlanInput>;
+type Case = [name: string, reports: UsageReport[] | null, overrides: In];
+
+/** Default planner settings with overrides. */
+function cfg(overrides: Partial<CodexResetPlanInput["settings"]> = {}): CodexResetPlanInput["settings"] {
 	return {
+		modes: ALL,
+		minBlockedMinutes: 60,
+		keepCredits: 0,
+		salvageHorizonMs: 12 * HOUR,
+		expirySalvage: true,
+		...overrides,
+	};
+}
+
+function plan(reports: UsageReport[] | null, overrides: In = {}) {
+	return planCodexResetRedemptions({
 		nowMs: NOW,
 		trigger: "blocked",
 		provider: "openai-codex",
 		modelId: "gpt-5.3-codex",
-		settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 0, salvageHorizonMs: 12 * HOUR, expirySalvage: true },
-		identity: IDENTITY,
+		settings: cfg(),
+		identity: { accountId: ACCOUNT_ID, email: EMAIL },
 		reports,
 		attemptedKeys: new Set<string>(),
 		deferredUntilByKey: new Map<string, number>(),
 		lastAttemptAtByAccount: new Map<string, number>(),
 		...overrides,
-	};
+	});
 }
 
-describe("planCodexResetRedemptions: blocked-account", () => {
-	it("restores a weekly-only block (5h has headroom) far from the natural reset", () => {
-		const plan = planCodexResetRedemptions(input([report()]));
-		expect(plan.actions).toEqual([
+/** Assert nothing was planned and the given skip was recorded. */
+function expectSkip(
+	result: { actions: unknown[]; skipped: unknown[] },
+	rule: string,
+	reason: string,
+	accountKey = ACCOUNT_KEY,
+) {
+	expect(result.actions).toEqual([]);
+	expect(result.skipped).toContainEqual({ accountKey, rule, reason });
+}
+
+const sweep = (overrides: In = {}): In => ({ trigger: "sweep", ...overrides });
+const SIB = { accountId: "acct-sib", email: "sib@example.com" };
+const A = { accountId: "acct-a", email: "a@example.com" };
+const B = { accountId: "acct-b", email: "b@example.com" };
+const BLOCKED_KEY = blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY);
+const SALVAGE_KEY = salvageAttemptKey(ACCOUNT_KEY, NOW + 2 * HOUR);
+const IMMINENT_KEY = salvageAttemptKey(ACCOUNT_KEY, NOW + IMMINENT_RESET_EXPIRY_MS);
+const TARGET = { provider: "openai-codex", credentialId: CREDENTIAL_ID, accountId: ACCOUNT_ID, email: EMAIL };
+const SIB_KEY = "openai-codex|-|2";
+const KEY_A = "openai-codex|-|3";
+const KEY_B = "openai-codex|-|4";
+const fiveHour = (opts: AccountOpts = {}) => report({ primaryUsed: 1, weeklyUsed: 0.8, ...opts });
+const healthy = (opts: AccountOpts = {}) => report({ weeklyUsed: 0.5, primaryUsed: 0.6, limitReached: false, ...opts });
+const salvageable = (opts: AccountOpts = {}) => report({ weeklyUsed: 0.8, creditExpiries: [2 * HOUR], ...opts });
+const imminent = (opts: AccountOpts = {}) => report({ creditExpiries: [IMMINENT_RESET_EXPIRY_MS], ...opts });
+const live = (ms: number, overrides: Partial<CodexResetPlanInput> = {}) => ({
+	activeBlockUnblockAtMs: NOW + ms,
+	...overrides,
+});
+const deferred = (key: string, untilMs: number) => ({ deferredUntilByKey: new Map([[key, NOW + untilMs]]) });
+
+describe("planCodexResetRedemptions", () => {
+	it("emits the full action shape for a weekly block and an expiring-credit salvage", () => {
+		const common = {
+			window: "weekly" as const,
+			target: TARGET,
+			accountKey: ACCOUNT_KEY,
+			label: EMAIL,
+			availableCount: 1,
+		};
+		expect(plan([report()]).actions).toEqual([
 			{
+				...common,
 				reason: "blocked-account",
-				window: "weekly",
-				target: {
-					provider: "openai-codex",
-					credentialId: CREDENTIAL_ID,
-					accountId: ACCOUNT_ID,
-					email: EMAIL,
-				},
-				accountKey: ACCOUNT_KEY,
-				attemptKey: blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY),
-				label: EMAIL,
-				availableCount: 1,
+				attemptKey: BLOCKED_KEY,
 				weeklyUsedFraction: 1.0,
 				remainingMs: 3 * DAY,
 				expiresInMs: undefined,
@@ -177,463 +200,11 @@ describe("planCodexResetRedemptions: blocked-account", () => {
 				active: true,
 			},
 		]);
-	});
-
-	it("restores a weekly block reported in the primary limit slot", () => {
-		const plan = planCodexResetRedemptions(
-			input([
-				report({
-					primaryUsed: 1,
-					primaryResetInMs: 42 * HOUR,
-					primaryWindowId: "7d",
-					primaryWindowDurationMs: 7 * DAY,
-					weeklyUsed: undefined,
-				}),
-			]),
-		);
-		expect(plan.actions).toEqual([
-			expect.objectContaining({
-				remainingMs: 42 * HOUR,
-				blockedWindows: ["weekly"],
-				weeklyUsedFraction: 1,
-			}),
-		]);
-	});
-
-	it("restores a 5h-only block: a banked reset clears it too (openai/codex#28525)", () => {
-		const plan = planCodexResetRedemptions(input([report({ primaryUsed: 1.0, weeklyUsed: 0.8 })]));
-		expect(plan.actions).toEqual([
-			expect.objectContaining({
-				reason: "blocked-account",
-				attemptKey: blockedAttemptKey(ACCOUNT_KEY, NOW + 2 * HOUR),
-				remainingMs: 2 * HOUR,
-				blockedWindows: ["5h"],
-			}),
-		]);
-	});
-
-	it("unblocks at the LATEST exhausted-window reset when both are exhausted", () => {
-		const plan = planCodexResetRedemptions(input([report({ primaryUsed: 1.0, weeklyUsed: 1.0 })]));
-		expect(plan.actions).toEqual([
-			expect.objectContaining({
-				remainingMs: 3 * DAY,
-				attemptKey: blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY),
-				blockedWindows: ["5h", "weekly"],
-			}),
-		]);
-	});
-
-	it("restores at exactly the 0.999 exhaustion threshold", () => {
-		const plan = planCodexResetRedemptions(input([report({ weeklyUsed: 0.999 })]));
-		expect(plan.actions).toHaveLength(1);
-	});
-
-	it("skips when no chat window is exhausted", () => {
-		const plan = planCodexResetRedemptions(input([report({ weeklyUsed: 0.4, primaryUsed: 0.9 })]));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "no-exhausted-window",
-		});
-	});
-
-	it("skips a nearly-but-not-fully exhausted weekly window", () => {
-		const plan = planCodexResetRedemptions(input([report({ weeklyUsed: 0.995 })]));
-		expect(plan.actions).toEqual([]);
-	});
-
-	it("skips when the provider omitted the weekly limit and 5h has headroom", () => {
-		const plan = planCodexResetRedemptions(input([report({ weeklyUsed: undefined })]));
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "no-exhausted-window",
-		});
-	});
-
-	it("skips when the wire flag does not confirm the block", () => {
-		const plan = planCodexResetRedemptions(input([report({ limitReached: false })]));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "not-limit-reached",
-		});
-	});
-
-	it("skips when the natural unblock is only minutes away (weekly)", () => {
-		const plan = planCodexResetRedemptions(input([report({ weeklyResetInMs: 2 * 60_000 })]));
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "reset-too-soon",
-		});
-	});
-
-	it("skips a 5h-only block whose reset is closer than minBlockedMinutes", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ primaryUsed: 1.0, weeklyUsed: 0.8, primaryResetInMs: 30 * 60_000 })]),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "reset-too-soon",
-		});
-	});
-
-	it("skips a reset already in the past (treated as too-soon)", () => {
-		const plan = planCodexResetRedemptions(input([report({ weeklyResetInMs: -60_000 })]));
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "reset-too-soon",
-		});
-	});
-
-	it("skips an implausibly distant weekly reset (more than one window length away)", () => {
-		const plan = planCodexResetRedemptions(input([report({ weeklyResetInMs: 8 * DAY })]));
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "reset-implausible",
-		});
-	});
-
-	it("bounds 5h plausibility by the 5h window length, not the weekly one", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ primaryUsed: 1.0, weeklyUsed: 0.8, primaryResetInMs: 8 * HOUR })]),
-		);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "reset-implausible",
-		});
-	});
-
-	it("skips when any exhausted window lacks a reset timestamp", () => {
-		const both = report({ primaryUsed: 1.0, weeklyUsed: 1.0, weeklyResetInMs: undefined });
-		const plan = planCodexResetRedemptions(input([both]));
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "no-reset-time",
-		});
-	});
-
-	it("skips an account with zero credits", () => {
-		const plan = planCodexResetRedemptions(input([report({ credits: 0 })]));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({ accountKey: ACCOUNT_KEY, rule: "account", reason: "no-credits" });
-	});
-
-	it("skips when resetCredits is undefined (cannot verify availability)", () => {
-		const plan = planCodexResetRedemptions(input([report({ credits: undefined })]));
-		expect(plan.skipped).toContainEqual({ accountKey: ACCOUNT_KEY, rule: "account", reason: "credits-unknown" });
-	});
-
-	it("respects the reserve: 1 credit with keepCredits 1 is held back", () => {
-		const plan = planCodexResetRedemptions(
-			input([report()], {
-				settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 1, salvageHorizonMs: 0, expirySalvage: true },
-			}),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({ accountKey: ACCOUNT_KEY, rule: "blocked-account", reason: "reserve" });
-	});
-
-	it("restores above the reserve: 2 credits with keepCredits 1", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ credits: 2 })], {
-				settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 1, salvageHorizonMs: 0, expirySalvage: true },
-			}),
-		);
-		expect(plan.actions).toMatchObject([{ reason: "blocked-account", availableCount: 2 }]);
-	});
-
-	it("skips a block episode that was already attempted", () => {
-		const plan = planCodexResetRedemptions(
-			input([report()], { attemptedKeys: new Set([blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY)]) }),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "already-attempted",
-		});
-	});
-
-	it("treats +20s resetsAt jitter as the same block bucket", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyResetInMs: 3 * DAY + 20_000 })], {
-				attemptedKeys: new Set([blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY)]),
-			}),
-		);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "already-attempted",
-		});
-	});
-
-	it("falls back to the per-account cooldown when jitter crosses the minute boundary", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyResetInMs: 3 * DAY + 40_000 })], {
-				attemptedKeys: new Set([blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY)]),
-				lastAttemptAtByAccount: new Map([[ACCOUNT_KEY, NOW - 10_000]]),
-			}),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({ accountKey: ACCOUNT_KEY, rule: "blocked-account", reason: "cooldown" });
-	});
-
-	it("parks a deferred episode until its retry time, then allows it again", () => {
-		const key = blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY);
-		const parked = planCodexResetRedemptions(
-			input([report()], { deferredUntilByKey: new Map([[key, NOW + 60_000]]) }),
-		);
-		expect(parked.actions).toEqual([]);
-		expect(parked.skipped).toContainEqual({ accountKey: ACCOUNT_KEY, rule: "blocked-account", reason: "deferred" });
-		const resumed = planCodexResetRedemptions(input([report()], { deferredUntilByKey: new Map([[key, NOW - 1]]) }));
-		expect(resumed.actions).toHaveLength(1);
-	});
-
-	// --- live 429 evidence: the report layer can serve a pre-block snapshot
-	// (in-flight adoption, last-good-on-failure under IP throttling), so the
-	// parsed unblock timestamp from the live error is authoritative for the
-	// active account.
-
-	it("restores from live 429 evidence when the fresh report still shows a healthy account", () => {
-		const staleFlag = report({ weeklyUsed: 0.5, primaryUsed: 0.6, limitReached: false });
-		const plan = planCodexResetRedemptions(input([staleFlag], { activeBlockUnblockAtMs: NOW + 3 * DAY }));
-		expect(plan.actions).toEqual([
-			expect.objectContaining({
-				reason: "blocked-account",
-				accountKey: ACCOUNT_KEY,
-				attemptKey: blockedAttemptKey(ACCOUNT_KEY, NOW + 3 * DAY),
-				remainingMs: 3 * DAY,
-				blockedWindows: ["weekly"],
-				active: true,
-			}),
-		]);
-	});
-
-	it("leaves a short live block's window unknown: it fits either chat window", () => {
-		const staleFlag = report({ weeklyUsed: 0.5, primaryUsed: 0.6, limitReached: false });
-		const plan = planCodexResetRedemptions(input([staleFlag], { activeBlockUnblockAtMs: NOW + 2 * HOUR }));
-		expect(plan.actions).toMatchObject([{ blockedWindows: [], window: undefined, remainingMs: 2 * HOUR }]);
-	});
-
-	it("still gates live evidence on minBlockedMinutes and plausibility", () => {
-		const staleFlag = report({ weeklyUsed: 0.5, limitReached: false });
-		const soon = planCodexResetRedemptions(input([staleFlag], { activeBlockUnblockAtMs: NOW + 30 * 60_000 }));
-		expect(soon.actions).toEqual([]);
-		expect(soon.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "reset-too-soon",
-		});
-		const absurd = planCodexResetRedemptions(input([staleFlag], { activeBlockUnblockAtMs: NOW + 9 * DAY }));
-		expect(absurd.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "reset-implausible",
-		});
-	});
-
-	it("prefers exact report windows over the live hint when the report shows the block", () => {
-		const fresh = report({ weeklyUsed: 1.0 });
-		const plan = planCodexResetRedemptions(input([fresh], { activeBlockUnblockAtMs: NOW + 2 * HOUR }));
-		// Weekly resetsAt (3d) wins over the 2h hint: per-window data is more precise.
-		expect(plan.actions).toMatchObject([{ remainingMs: 3 * DAY, blockedWindows: ["weekly"] }]);
-	});
-
-	it("applies live evidence only to the active report, never a sibling", () => {
-		const sibling = report({
-			accountId: "acct-sib",
-			email: "sib@example.com",
-			weeklyUsed: 0.5,
-			limitReached: false,
-		});
-		const plan = planCodexResetRedemptions(input([sibling], { activeBlockUnblockAtMs: NOW + 3 * DAY }));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: "openai-codex|-|2",
-			rule: "blocked-account",
-			reason: "not-limit-reached",
-		});
-	});
-
-	it("does not invent a credential target from stale or missing usage", () => {
-		const stale = planCodexResetRedemptions(
-			input([report({ fetchedAgoMs: 11 * 60_000 })], { activeBlockUnblockAtMs: NOW + 3 * DAY }),
-		);
-		expect(stale.actions).toEqual([]);
-		expect(stale.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "account",
-			reason: "stale-report",
-		});
-		expect(planCodexResetRedemptions(input(null, { activeBlockUnblockAtMs: NOW + 3 * DAY })).actions).toEqual([]);
-	});
-
-	it("disables the rule for Spark models (reset vs Spark meter is unknown)", () => {
-		const plan = planCodexResetRedemptions(input([report()], { modelId: "gpt-5.3-codex-spark" }));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({ accountKey: "*", rule: "blocked-account", reason: "spark-model" });
-	});
-
-	it("disables the rule when the active model is not Codex", () => {
-		const plan = planCodexResetRedemptions(input([report()], { provider: "anthropic" }));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({ accountKey: "*", rule: "blocked-account", reason: "wrong-provider" });
-	});
-
-	it("never restores from a sweep trigger", () => {
-		const plan = planCodexResetRedemptions(input([report()], { trigger: "sweep" }));
-		expect(plan.actions).toEqual([]);
-	});
-
-	it("governs a restore by its blocked window's consent", () => {
-		const settings = {
-			modes: { "5h": "yes", weekly: "no" },
-			minBlockedMinutes: 60,
-			keepCredits: 0,
-			salvageHorizonMs: 0,
-			expirySalvage: true,
-		} as const;
-		const weekly = planCodexResetRedemptions(input([report()], { settings }));
-		expect(weekly.actions).toEqual([]);
-		expect(weekly.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "blocked-account",
-			reason: "window-disabled",
-		});
-		// A live wait running past every reported reset proves weekly, even when the
-		// pre-block report shows only 5h exhausted (its 5h window resets in 2h).
-		const stale = report({ primaryUsed: 1, weeklyUsed: 0.5 });
-		const plan = (liveMs?: number) =>
-			planCodexResetRedemptions(input([stale], { settings, activeBlockUnblockAtMs: liveMs && NOW + liveMs }));
-		expect(plan(3 * DAY).actions).toEqual([]);
-		expect(plan(3 * HOUR).actions).toEqual([]);
-		// A hint that only echoes the reported 5h reset stays a 5h block.
-		expect(plan(2 * HOUR).actions).toMatchObject([{ window: "5h" }]);
-		expect(plan().actions).toMatchObject([{ window: "5h" }]);
-	});
-
-	it("returns nothing when the policy is disabled", () => {
-		const plan = planCodexResetRedemptions(
-			input([report()], {
-				settings: { modes: {}, minBlockedMinutes: 60, keepCredits: 0, salvageHorizonMs: 0, expirySalvage: true },
-			}),
-		);
-		expect(plan).toEqual({ actions: [], skipped: [{ accountKey: "*", rule: "account", reason: "disabled" }] });
-	});
-
-	it("skips a stale usage report", () => {
-		const plan = planCodexResetRedemptions(input([report({ fetchedAgoMs: 11 * 60_000 })]));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({ accountKey: ACCOUNT_KEY, rule: "account", reason: "stale-report" });
-	});
-
-	it("plans without an active identity (pool-wide, account marked inactive)", () => {
-		const plan = planCodexResetRedemptions(input([report()], { identity: undefined }));
-		expect(plan.actions).toMatchObject([{ reason: "blocked-account", active: false }]);
-	});
-
-	it("restores an exhausted sibling when the active account has no credits", () => {
-		const active = report({ credits: 0 });
-		const sibling = report({ accountId: "acct-sib", email: "sib@example.com", credits: 2 });
-		const plan = planCodexResetRedemptions(input([active, sibling]));
-		expect(plan.actions).toMatchObject([
-			{ reason: "blocked-account", accountKey: "openai-codex|-|2", label: "sib@example.com", active: false },
-		]);
-	});
-
-	it("never restores a sibling outside the session's account pool when the active account has no credits", () => {
-		const active = report({ credits: 0 });
-		const excluded = report({ accountId: "acct-sib", email: "sib@example.com", credits: 2 });
-		const plan = planCodexResetRedemptions(
-			input([active, excluded], { permitsCredential: credentialId => credentialId === CREDENTIAL_ID }),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: "openai-codex|-|2",
-			rule: "blocked-account",
-			reason: "outside-account-pool",
-		});
-	});
-
-	it("prefers the active account over an otherwise better sibling", () => {
-		const active = report({ credits: 1 });
-		const sibling = report({ accountId: "acct-sib", email: "sib@example.com", credits: 3 });
-		const plan = planCodexResetRedemptions(input([active, sibling]));
-		expect(plan.actions[0]).toMatchObject({ accountKey: ACCOUNT_KEY, active: true });
-	});
-
-	it("restores a sibling that spends without a prompt before an active account that needs one", () => {
-		const active = report();
-		const sibling = report({ accountId: "acct-sib", email: "sib@example.com", primaryUsed: 1, weeklyUsed: 0.5 });
-		const settings = {
-			modes: { "5h": "yes", weekly: "unset" },
-			minBlockedMinutes: 60,
-			keepCredits: 0,
-			salvageHorizonMs: 0,
-			expirySalvage: true,
-		} as const;
-		const plan = planCodexResetRedemptions(input([active, sibling], { settings }));
-		expect(plan.actions[0]).toMatchObject({ window: "5h", active: false });
-	});
-
-	it("does not treat a Team seat sharing the workspace account id as the active account", () => {
-		// Team seats report the workspace account id; only the email tells them apart.
-		const active = report({ creditExpiries: [5 * DAY] });
-		const teammate = report({ email: "teammate@example.com", credentialId: 2, creditExpiries: [2 * DAY] });
-		const plan = planCodexResetRedemptions(input([active, teammate]));
-		expect(plan.actions[0]).toMatchObject({ accountKey: ACCOUNT_KEY, active: true });
-	});
-
-	it("breaks sibling ties by soonest credit expiry", () => {
-		const a = report({ accountId: "acct-a", email: "a@example.com", creditExpiries: [5 * DAY] });
-		const b = report({ accountId: "acct-b", email: "b@example.com", creditExpiries: [2 * DAY] });
-		const plan = planCodexResetRedemptions(input([a, b], { identity: undefined }));
-		expect(plan.actions[0]).toMatchObject({ accountKey: "openai-codex|-|4" });
-	});
-
-	it("emits at most one restore action even with several blocked candidates", () => {
-		const a = report({ accountId: "acct-a", email: "a@example.com" });
-		const b = report({ accountId: "acct-b", email: "b@example.com" });
-		const plan = planCodexResetRedemptions(input([a, b], { identity: undefined }));
-		expect(plan.actions.filter(action => action.reason === "blocked-account")).toHaveLength(1);
-	});
-
-	it("ignores non-Codex reports and empty inputs", () => {
-		const foreign = { ...report(), provider: "anthropic" } as UsageReport;
-		expect(planCodexResetRedemptions(input([foreign])).actions).toEqual([]);
-		expect(planCodexResetRedemptions(input(null)).actions).toEqual([]);
-	});
-});
-
-describe("planCodexResetRedemptions: expiring-credit", () => {
-	it("salvages a credit expiring inside the horizon on a well-used window", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.8, limitReached: false, creditExpiries: [2 * HOUR] })], { trigger: "sweep" }),
-		);
-		expect(plan.actions).toEqual([
+		expect(plan([salvageable({ limitReached: false })], sweep()).actions).toEqual([
 			{
+				...common,
 				reason: "expiring-credit",
-				window: "weekly",
-				target: {
-					provider: "openai-codex",
-					credentialId: CREDENTIAL_ID,
-					accountId: ACCOUNT_ID,
-					email: EMAIL,
-				},
-				accountKey: ACCOUNT_KEY,
-				attemptKey: salvageAttemptKey(ACCOUNT_KEY, NOW + 2 * HOUR),
-				label: EMAIL,
-				availableCount: 1,
+				attemptKey: SALVAGE_KEY,
 				weeklyUsedFraction: 0.8,
 				salvageWindow: "weekly",
 				salvageUsedFraction: 0.8,
@@ -643,352 +214,397 @@ describe("planCodexResetRedemptions: expiring-credit", () => {
 		]);
 	});
 
-	it("salvages at exactly the horizon boundary", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.8, creditExpiries: [12 * HOUR] })], { trigger: "sweep" }),
-		);
-		expect(plan.actions).toHaveLength(1);
+	const BLOCKED = { reason: "blocked-account" };
+	const SALVAGE = { reason: "expiring-credit" };
+	const zeroHorizon = sweep({ settings: cfg({ keepCredits: 5, salvageHorizonMs: 0 }) });
+	const noSalvage = cfg({ expirySalvage: false });
+	const light = (ms: number) => report({ weeklyUsed: 0.1, primaryUsed: 0.1, creditExpiries: [ms] });
+	const weeklyInPrimarySlot = report({
+		primaryUsed: 1,
+		primaryResetInMs: 42 * HOUR,
+		primaryWindowId: "7d",
+		primaryWindowDurationMs: 7 * DAY,
+		weeklyUsed: undefined,
 	});
-
-	it("governs a salvage by the weekly key when both chat windows are equally full", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ primaryUsed: 1, weeklyUsed: 1, limitReached: false, creditExpiries: [2 * HOUR] })], {
-				trigger: "sweep",
-				settings: {
-					modes: { "5h": "yes", weekly: "no" },
-					minBlockedMinutes: 60,
-					keepCredits: 0,
-					salvageHorizonMs: 12 * HOUR,
-					expirySalvage: true,
+	it.each<[...Case, Record<string, unknown>[]]>([
+		// blocked-account
+		[
+			"weekly block in the primary limit slot",
+			[weeklyInPrimarySlot],
+			{},
+			[{ remainingMs: 42 * HOUR, blockedWindows: ["weekly"], weeklyUsedFraction: 1 }],
+		],
+		[
+			"5h-only block: a banked reset clears it too (openai/codex#28525)",
+			[fiveHour()],
+			{},
+			[
+				{
+					...BLOCKED,
+					attemptKey: blockedAttemptKey(ACCOUNT_KEY, NOW + 2 * HOUR),
+					remainingMs: 2 * HOUR,
+					blockedWindows: ["5h"],
 				},
-			}),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "expiring-credit",
-			reason: "window-disabled",
+			],
+		],
+		[
+			"LATEST reset",
+			[fiveHour({ weeklyUsed: 1 })],
+			{},
+			[{ attemptKey: BLOCKED_KEY, blockedWindows: ["5h", "weekly"] }],
+		],
+		["exactly the 0.999 exhaustion threshold", [report({ weeklyUsed: 0.999 })], {}, [BLOCKED]],
+		["above the reserve", [report({ credits: 2 })], { settings: cfg({ keepCredits: 1 }) }, [{ availableCount: 2 }]],
+		["deferred episode after its retry time", [report()], deferred(BLOCKED_KEY, -1), [BLOCKED]],
+		// Live 429 evidence: the report layer can serve a pre-block snapshot, so the
+		// parsed unblock timestamp from the live error is authoritative for the active account.
+		[
+			"live 429 evidence over a healthy report",
+			[healthy()],
+			live(3 * DAY),
+			[{ ...BLOCKED, attemptKey: BLOCKED_KEY, blockedWindows: ["weekly"], active: true }],
+		],
+		["short live block (either window)", [healthy()], live(2 * HOUR), [{ blockedWindows: [], window: undefined }]],
+		[
+			"report windows over a live hint",
+			[report()],
+			live(2 * HOUR),
+			[{ remainingMs: 3 * DAY, blockedWindows: ["weekly"] }],
+		],
+		["no target invented from missing usage", null, live(3 * DAY), []],
+		["sweep trigger never restores", [report()], sweep(), []],
+		["non-Codex reports", [{ ...report(), provider: "anthropic" } as UsageReport], {}, []],
+		["inactive without an identity", [report()], { identity: undefined }, [{ ...BLOCKED, active: false }]],
+		[
+			"exhausted sibling when the active account has no credits",
+			[report({ credits: 0 }), report({ ...SIB, credits: 2 })],
+			{},
+			[{ ...BLOCKED, accountKey: SIB_KEY, label: SIB.email, active: false }],
+		],
+		["active over a better sibling", [report(), report({ ...SIB, credits: 3 })], {}, [{ accountKey: ACCOUNT_KEY }]],
+		[
+			"prompt-free sibling before an active account needing a prompt",
+			[report(), fiveHour({ ...SIB, weeklyUsed: 0.5 })],
+			{ settings: cfg({ modes: { "5h": "yes", weekly: "unset" } }) },
+			[{ window: "5h", active: false }],
+		],
+		[
+			// Team seats report the workspace account id; only the email tells them apart.
+			"Team seat sharing the workspace account id is not the active account",
+			[
+				report({ creditExpiries: [5 * DAY] }),
+				report({ email: "teammate@example.com", credentialId: 2, creditExpiries: [2 * DAY] }),
+			],
+			{},
+			[{ accountKey: ACCOUNT_KEY, active: true }],
+		],
+		[
+			"one restore, sibling ties broken by soonest credit expiry",
+			[report({ ...A, creditExpiries: [5 * DAY] }), report({ ...B, creditExpiries: [2 * DAY] })],
+			{ identity: undefined },
+			[{ ...BLOCKED, accountKey: KEY_B }],
+		],
+		["block, expiry salvage off", [report({ creditExpiries: [2 * HOUR] })], { settings: noSalvage }, [BLOCKED]],
+		// expiring-credit
+		["salvage at exactly the horizon boundary", [salvageable({ creditExpiries: [12 * HOUR] })], sweep(), [SALVAGE]],
+		[
+			"5h-exhausted account with a light week (openai/codex#28525 shape)",
+			[salvageable({ weeklyUsed: 0.2, primaryUsed: 1 })],
+			sweep(),
+			[{ ...SALVAGE, salvageWindow: "5h", salvageUsedFraction: 1 }],
+		],
+		[
+			"salvage at exactly the minimum used fraction",
+			[salvageable({ weeklyUsed: SALVAGE_MIN_USED_FRACTION, primaryUsed: 0 })],
+			sweep(),
+			[{ salvageWindow: "weekly", salvageUsedFraction: SALVAGE_MIN_USED_FRACTION }],
+		],
+		[
+			"5h value, no weekly",
+			[salvageable({ weeklyUsed: undefined, primaryUsed: 0.9 })],
+			sweep(),
+			[{ salvageWindow: "5h" }],
+		],
+		["salvage bypasses the reserve", [salvageable()], sweep({ settings: cfg({ keepCredits: 5 }) }), [SALVAGE]],
+		["deferred salvage after its retry time", [salvageable()], sweep(deferred(SALVAGE_KEY, -1)), [SALVAGE]],
+		[
+			"expired, exactly-expiring, and non-available imminent credits",
+			[
+				salvageable({
+					creditExpiries: [-1, 0, IMMINENT_RESET_EXPIRY_MS],
+					creditStatuses: ["available", "available", "redeemed"],
+				}),
+			],
+			sweep(),
+			[],
+		],
+		["zero horizon disables broader salvage", [salvageable()], sweep({ settings: cfg({ salvageHorizonMs: 0 }) }), []],
+		["zero horizon still salvages 1 ms before expiry", [light(1)], zeroHorizon, [{ ...SALVAGE, expiresInMs: 1 }]],
+		[
+			"zero horizon at exactly five minutes",
+			[light(5 * 60_000)],
+			zeroHorizon,
+			[{ ...SALVAGE, expiresInMs: 5 * 60_000 }],
+		],
+		["zero horizon skips just past five minutes", [light(5 * 60_000 + 1)], zeroHorizon, []],
+		[
+			"zero or unknown usage salvages every eligible account, soonest first",
+			[
+				report({ accountId: "acct-a", primaryUsed: 0, weeklyUsed: 0, creditExpiries: [IMMINENT_RESET_EXPIRY_MS] }),
+				{ ...report({ accountId: "acct-b", creditExpiries: [60_000] }), limits: [] },
+			],
+			zeroHorizon,
+			[
+				{ ...SALVAGE, accountKey: KEY_B, salvageWindow: undefined, salvageUsedFraction: undefined },
+				{ ...SALVAGE, accountKey: KEY_A, salvageWindow: "weekly", salvageUsedFraction: 0 },
+			],
+		],
+		[
+			"several accounts per sweep, soonest expiry first",
+			[
+				report({ ...A, weeklyUsed: 0.9, creditExpiries: [5 * HOUR] }),
+				report({ ...B, weeklyUsed: 0.7, creditExpiries: [2 * HOUR] }),
+			],
+			sweep({ identity: undefined }),
+			[{ accountKey: KEY_B }, { accountKey: KEY_A }],
+		],
+		[
+			"no double-spend on an account the blocked rule restores",
+			[
+				report({ creditExpiries: [2 * HOUR] }),
+				salvageable({ ...SIB, limitReached: false, creditExpiries: [3 * HOUR] }),
+			],
+			{},
+			[
+				{ ...BLOCKED, accountKey: ACCOUNT_KEY },
+				{ ...SALVAGE, accountKey: SIB_KEY },
+			],
+		],
+	])("plans %s", (_name, reports, overrides, expected) => {
+		expect(plan(reports, overrides).actions).toMatchObject(expected);
+	});
+
+	const stale = report({ fetchedAgoMs: 11 * 60_000 });
+	const skips: Record<string, [...Case, reason: string, accountKey?: string][]> = {
+		"blocked-account": [
+			["no chat window exhausted", [report({ weeklyUsed: 0.4, primaryUsed: 0.9 })], {}, "no-exhausted-window"],
+			["nearly-but-not-fully exhausted weekly", [report({ weeklyUsed: 0.995 })], {}, "no-exhausted-window"],
+			["weekly limit omitted, 5h has headroom", [report({ weeklyUsed: undefined })], {}, "no-exhausted-window"],
+			["wire flag does not confirm the block", [report({ limitReached: false })], {}, "not-limit-reached"],
+			["natural unblock minutes away", [report({ weeklyResetInMs: 2 * 60_000 })], {}, "reset-too-soon"],
+			["5h-only block under minBlockedMinutes", [fiveHour({ primaryResetInMs: 30 * 60_000 })], {}, "reset-too-soon"],
+			["live evidence under minBlockedMinutes", [healthy()], live(30 * 60_000), "reset-too-soon"],
+			["weekly reset beyond one window length", [report({ weeklyResetInMs: 8 * DAY })], {}, "reset-implausible"],
+			["5h reset beyond the 5h window length", [fiveHour({ primaryResetInMs: 8 * HOUR })], {}, "reset-implausible"],
+			["implausible live evidence", [healthy()], live(9 * DAY), "reset-implausible"],
+			[
+				"exhausted window, no reset time",
+				[fiveHour({ weeklyUsed: 1, weeklyResetInMs: undefined })],
+				{},
+				"no-reset-time",
+			],
+			["reserve holds back 1 credit", [report()], { settings: cfg({ keepCredits: 1 }) }, "reserve"],
+			["already-attempted episode", [report()], { attemptedKeys: new Set([BLOCKED_KEY]) }, "already-attempted"],
+			[
+				"+20s resetsAt jitter is the same block bucket",
+				[report({ weeklyResetInMs: 3 * DAY + 20_000 })],
+				{ attemptedKeys: new Set([BLOCKED_KEY]) },
+				"already-attempted",
+			],
+			[
+				"jitter across the minute boundary falls back to the account cooldown",
+				[report({ weeklyResetInMs: 3 * DAY + 40_000 })],
+				{ attemptedKeys: new Set([BLOCKED_KEY]), lastAttemptAtByAccount: new Map([[ACCOUNT_KEY, NOW - 10_000]]) },
+				"cooldown",
+			],
+			["deferred episode before its retry time", [report()], deferred(BLOCKED_KEY, 60_000), "deferred"],
+			["live evidence never applies to a sibling", [healthy(SIB)], live(3 * DAY), "not-limit-reached", SIB_KEY],
+			["Spark model", [report()], { modelId: "gpt-5.3-codex-spark" }, "spark-model", "*"],
+			["non-Codex active model", [report()], { provider: "anthropic" }, "wrong-provider", "*"],
+			[
+				"sibling outside the session's account pool",
+				[report({ credits: 0 }), report({ ...SIB, credits: 2 })],
+				{ permitsCredential: credentialId => credentialId === CREDENTIAL_ID },
+				"outside-account-pool",
+				SIB_KEY,
+			],
+		],
+		account: [
+			["zero credits", [report({ credits: 0 })], {}, "no-credits"],
+			["unknown credits", [report({ credits: undefined })], {}, "credits-unknown"],
+			["stale usage report", [stale], {}, "stale-report"],
+			["stale usage report despite live evidence", [stale], live(3 * DAY), "stale-report"],
+			["unknown credits at imminent expiry", [imminent({ credits: undefined })], sweep(), "credits-unknown"],
+			["zero credits at imminent expiry", [imminent({ credits: 0 })], sweep(), "no-credits"],
+		],
+		"expiring-credit": [
+			[
+				"weekly consent governs equally full windows",
+				[salvageable({ primaryUsed: 1, weeklyUsed: 1, limitReached: false })],
+				sweep({ settings: cfg({ modes: { "5h": "yes", weekly: "no" } }) }),
+				"window-disabled",
+			],
+			["credit outside the horizon", [salvageable({ creditExpiries: [13 * HOUR] })], sweep(), "no-expiring-credit"],
+			["both windows mostly free", [light(2 * HOUR)], sweep(), "window-mostly-free"],
+			[
+				"no weekly limit, 5h free",
+				[salvageable({ weeklyUsed: undefined, primaryUsed: 0 })],
+				sweep(),
+				"window-mostly-free",
+			],
+			["usage gate just past five minutes", [light(IMMINENT_RESET_EXPIRY_MS + 1)], sweep(), "window-mostly-free"],
+			["terminal dedupe", [salvageable()], sweep({ attemptedKeys: new Set([SALVAGE_KEY]) }), "already-attempted"],
+			[
+				"terminal dedupe at imminent expiry",
+				[salvageable({ creditExpiries: [IMMINENT_RESET_EXPIRY_MS] })],
+				sweep({ attemptedKeys: new Set([IMMINENT_KEY]) }),
+				"already-attempted",
+			],
+			["deferred salvage before its retry time", [salvageable()], sweep(deferred(SALVAGE_KEY, 60_000)), "deferred"],
+			...[IMMINENT_RESET_EXPIRY_MS, 2 * HOUR].map((ms): [...Case, string, string] => [
+				`expiry salvage off, credit ${ms} ms from expiry`,
+				[report({ weeklyUsed: 0.7, creditExpiries: [ms] })],
+				sweep({ settings: noSalvage }),
+				"disabled",
+				"*",
+			]),
+		],
+	};
+	for (const [rule, rows] of Object.entries(skips)) {
+		// Rest params keep Bun from treating a missing optional key as a `done` callback.
+		it.each(rows)(`skips ${rule}: %s`, (...[, reports, overrides, reason, accountKey]) => {
+			expectSkip(plan(reports, overrides), rule, reason, accountKey);
+		});
+	}
+
+	it.each<Case>([
+		["returns nothing when the policy is disabled", [report()], { settings: cfg({ modes: {} }) }],
+		["never salvages imminent credits without consent", [imminent()], sweep({ settings: cfg({ modes: {} }) })],
+	])("%s", (_name, reports, overrides) => {
+		expect(plan(reports, overrides)).toEqual({
+			actions: [],
+			skipped: [{ accountKey: "*", rule: "account", reason: "disabled" }],
 		});
 	});
 
-	it("leaves credits outside the horizon alone", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.8, creditExpiries: [13 * HOUR] })], { trigger: "sweep" }),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "expiring-credit",
-			reason: "no-expiring-credit",
-		});
-	});
-
-	it("ignores expired, exactly-expiring, and non-available imminent credits", () => {
-		const plan = planCodexResetRedemptions(
-			input(
-				[
-					report({
-						weeklyUsed: 0.8,
-						creditExpiries: [-1, 0, IMMINENT_RESET_EXPIRY_MS],
-						creditStatuses: ["available", "available", "redeemed"],
-					}),
-				],
-				{ trigger: "sweep" },
-			),
-		);
-		expect(plan.actions).toEqual([]);
+	it("governs a restore by its blocked window's consent", () => {
+		const settings = cfg({ modes: { "5h": "yes", weekly: "no" }, salvageHorizonMs: 0 });
+		expectSkip(plan([report()], { settings }), "blocked-account", "window-disabled");
+		// A live wait running past every reported reset proves weekly, even when the
+		// pre-block report shows only 5h exhausted (its 5h window resets in 2h).
+		const stale = report({ primaryUsed: 1, weeklyUsed: 0.5 });
+		const consent = (liveMs?: number) =>
+			plan([stale], { settings, activeBlockUnblockAtMs: liveMs && NOW + liveMs }).actions;
+		expect(consent(3 * DAY)).toEqual([]);
+		expect(consent(3 * HOUR)).toEqual([]);
+		// A hint that only echoes the reported 5h reset stays a 5h block.
+		expect(consent(2 * HOUR)).toMatchObject([{ window: "5h" }]);
+		expect(consent()).toMatchObject([{ window: "5h" }]);
 	});
 
 	it.each([undefined, "not-a-date"])("ignores missing or invalid credit expiry %s", expiresAt => {
-		const candidate = report({ weeklyUsed: 0.8, creditExpiries: [undefined] });
+		const candidate = salvageable({ creditExpiries: [undefined] });
 		candidate.resetCredits!.credits![0]!.expiresAt = expiresAt;
-		const plan = planCodexResetRedemptions(input([candidate], { trigger: "sweep" }));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "expiring-credit",
-			reason: "no-expiring-credit",
-		});
-	});
-
-	it("skips when both chat windows are mostly free (nothing worth restoring)", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.1, primaryUsed: 0.1, creditExpiries: [2 * HOUR] })], { trigger: "sweep" }),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "expiring-credit",
-			reason: "window-mostly-free",
-		});
-	});
-
-	it("salvages a 5h-exhausted account with a light week (openai/codex#28525 shape)", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.2, primaryUsed: 1.0, creditExpiries: [2 * HOUR] })], { trigger: "sweep" }),
-		);
-		expect(plan.actions).toMatchObject([
-			{ reason: "expiring-credit", salvageWindow: "5h", salvageUsedFraction: 1.0 },
-		]);
-	});
-
-	it("salvages at exactly the minimum used fraction", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: SALVAGE_MIN_USED_FRACTION, primaryUsed: 0, creditExpiries: [2 * HOUR] })], {
-				trigger: "sweep",
-			}),
-		);
-		expect(plan.actions).toMatchObject([{ salvageWindow: "weekly", salvageUsedFraction: SALVAGE_MIN_USED_FRACTION }]);
-	});
-
-	it("judges value from the 5h window when the weekly limit is missing", () => {
-		const missingWeekly = planCodexResetRedemptions(
-			input([report({ weeklyUsed: undefined, primaryUsed: 0.9, creditExpiries: [2 * HOUR] })], { trigger: "sweep" }),
-		);
-		expect(missingWeekly.actions).toMatchObject([{ salvageWindow: "5h", salvageUsedFraction: 0.9 }]);
-		const bothMissing = planCodexResetRedemptions(
-			input([report({ weeklyUsed: undefined, primaryUsed: 0, creditExpiries: [2 * HOUR] })], { trigger: "sweep" }),
-		);
-		expect(bothMissing.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "expiring-credit",
-			reason: "window-mostly-free",
-		});
-	});
-
-	it("bypasses the reserve — a dying credit preserves nothing", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.8, creditExpiries: [2 * HOUR] })], {
-				trigger: "sweep",
-				settings: {
-					modes: ALL,
-					minBlockedMinutes: 60,
-					keepCredits: 5,
-					salvageHorizonMs: 12 * HOUR,
-					expirySalvage: true,
-				},
-			}),
-		);
-		expect(plan.actions).toHaveLength(1);
-	});
-
-	it.each([2 * HOUR, IMMINENT_RESET_EXPIRY_MS])("retains terminal salvage dedupe with %i ms left", expiresInMs => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.8, creditExpiries: [expiresInMs] })], {
-				trigger: "sweep",
-				attemptedKeys: new Set([salvageAttemptKey(ACCOUNT_KEY, NOW + expiresInMs)]),
-			}),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "expiring-credit",
-			reason: "already-attempted",
-		});
-	});
-
-	it("parks a deferred salvage (e.g. after nothing_to_reset) until its retry time", () => {
-		const key = salvageAttemptKey(ACCOUNT_KEY, NOW + 2 * HOUR);
-		const base = [report({ weeklyUsed: 0.8, creditExpiries: [2 * HOUR] })];
-		const parked = planCodexResetRedemptions(
-			input(base, { trigger: "sweep", deferredUntilByKey: new Map([[key, NOW + 60_000]]) }),
-		);
-		expect(parked.actions).toEqual([]);
-		expect(parked.skipped).toContainEqual({ accountKey: ACCOUNT_KEY, rule: "expiring-credit", reason: "deferred" });
-		const resumed = planCodexResetRedemptions(
-			input(base, { trigger: "sweep", deferredUntilByKey: new Map([[key, NOW - 1]]) }),
-		);
-		expect(resumed.actions).toHaveLength(1);
-	});
-
-	it("disables only broader salvage with a zero horizon", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.8, creditExpiries: [2 * HOUR] })], {
-				trigger: "sweep",
-				settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 0, salvageHorizonMs: 0, expirySalvage: true },
-			}),
-		);
-		expect(plan.actions).toEqual([]);
-	});
-
-	it("spends only on exhausted blocks when expiry salvage is off, last chance included", () => {
-		const settings = {
-			modes: ALL,
-			minBlockedMinutes: 60,
-			keepCredits: 0,
-			salvageHorizonMs: 12 * HOUR,
-			expirySalvage: false,
-		};
-		for (const expiresInMs of [IMMINENT_RESET_EXPIRY_MS, 2 * HOUR]) {
-			const plan = planCodexResetRedemptions(
-				input([report({ weeklyUsed: 0.7, creditExpiries: [expiresInMs] })], { trigger: "sweep", settings }),
-			);
-			expect(plan.actions).toEqual([]);
-			expect(plan.skipped).toContainEqual({ accountKey: "*", rule: "expiring-credit", reason: "disabled" });
-		}
-		const blocked = planCodexResetRedemptions(input([report({ creditExpiries: [2 * HOUR] })], { settings }));
-		expect(blocked.actions).toMatchObject([{ reason: "blocked-account" }]);
-	});
-
-	it("salvages at five minutes inclusively despite a zero horizon", () => {
-		const base = input([], {
-			trigger: "sweep",
-			settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 5, salvageHorizonMs: 0, expirySalvage: true },
-		});
-		for (const expiresInMs of [1, 5 * 60_000, 5 * 60_000 + 1]) {
-			const plan = planCodexResetRedemptions({
-				...base,
-				reports: [report({ weeklyUsed: 0.1, primaryUsed: 0.1, creditExpiries: [expiresInMs] })],
-			});
-			if (expiresInMs <= 5 * 60_000) {
-				expect(plan.actions).toMatchObject([{ reason: "expiring-credit", expiresInMs }]);
-				expect(plan.actions).toHaveLength(1);
-			} else {
-				expect(plan.actions).toEqual([]);
-			}
-		}
-	});
-
-	it("keeps the wider-horizon usage threshold just outside five minutes", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ weeklyUsed: 0.1, primaryUsed: 0.1, creditExpiries: [IMMINENT_RESET_EXPIRY_MS + 1] })], {
-				trigger: "sweep",
-			}),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "expiring-credit",
-			reason: "window-mostly-free",
-		});
-	});
-
-	it("salvages zero or unknown usage on every eligible account, soonest first", () => {
-		const zero = report({
-			accountId: "acct-a",
-			primaryUsed: 0,
-			weeklyUsed: 0,
-			creditExpiries: [IMMINENT_RESET_EXPIRY_MS],
-		});
-		const unknown = report({ accountId: "acct-b", creditExpiries: [60_000] });
-		unknown.limits = [];
-		const plan = planCodexResetRedemptions(
-			input([zero, unknown], {
-				trigger: "sweep",
-				settings: { modes: ALL, minBlockedMinutes: 60, keepCredits: 5, salvageHorizonMs: 0, expirySalvage: true },
-			}),
-		);
-		expect(plan.actions).toMatchObject([
-			{
-				reason: "expiring-credit",
-				accountKey: "openai-codex|-|4",
-				salvageWindow: undefined,
-				salvageUsedFraction: undefined,
-			},
-			{
-				reason: "expiring-credit",
-				accountKey: "openai-codex|-|3",
-				salvageWindow: "weekly",
-				salvageUsedFraction: 0,
-			},
-		]);
-		expect(plan.actions).toHaveLength(2);
-	});
-
-	it("never salvages imminent credits without consent", () => {
-		const plan = planCodexResetRedemptions(
-			input([report({ creditExpiries: [IMMINENT_RESET_EXPIRY_MS] })], {
-				trigger: "sweep",
-				settings: {
-					modes: {},
-					minBlockedMinutes: 60,
-					keepCredits: 0,
-					salvageHorizonMs: 12 * HOUR,
-					expirySalvage: true,
-				},
-			}),
-		);
-		expect(plan).toEqual({ actions: [], skipped: [{ accountKey: "*", rule: "account", reason: "disabled" }] });
-	});
-
-	it.each([undefined, 0])("requires live available credits for imminent salvage (count %s)", credits => {
-		const plan = planCodexResetRedemptions(
-			input([report({ credits, creditExpiries: [IMMINENT_RESET_EXPIRY_MS] })], { trigger: "sweep" }),
-		);
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "account",
-			reason: credits === undefined ? "credits-unknown" : "no-credits",
-		});
+		expectSkip(plan([candidate], sweep()), "expiring-credit", "no-expiring-credit");
 	});
 
 	it("requires a live credential target even for imminent salvage", () => {
-		const candidate = report({ creditExpiries: [IMMINENT_RESET_EXPIRY_MS] });
+		const candidate = imminent();
 		delete candidate.metadata!.resetCreditCredentialId;
-		const plan = planCodexResetRedemptions(input([candidate], { trigger: "sweep" }));
-		expect(plan.actions).toEqual([]);
-		expect(plan.skipped).toContainEqual({ accountKey: "*", rule: "account", reason: "credits-unknown" });
+		expectSkip(plan([candidate], sweep()), "account", "credits-unknown", "*");
 	});
 
 	it("ignores long deferrals at imminent expiry but retains the full account cooldown", () => {
-		const expiresInMs = IMMINENT_RESET_EXPIRY_MS;
-		const key = salvageAttemptKey(ACCOUNT_KEY, NOW + expiresInMs);
-		const base = input([report({ weeklyUsed: 0, primaryUsed: 0, creditExpiries: [expiresInMs] })], {
-			trigger: "sweep",
-			deferredUntilByKey: new Map([[key, NOW + HOUR]]),
-			lastAttemptAtByAccount: new Map([[ACCOUNT_KEY, NOW - ATTEMPT_COOLDOWN_MS + 1]]),
-		});
-		const cooling = planCodexResetRedemptions(base);
-		expect(cooling.actions).toEqual([]);
-		expect(cooling.skipped).toContainEqual({
-			accountKey: ACCOUNT_KEY,
-			rule: "expiring-credit",
-			reason: "cooldown",
-		});
-		const resumed = planCodexResetRedemptions({
-			...base,
-			lastAttemptAtByAccount: new Map([[ACCOUNT_KEY, NOW - ATTEMPT_COOLDOWN_MS]]),
-		});
-		expect(resumed.actions).toMatchObject([{ reason: "expiring-credit", attemptKey: key }]);
+		const reports = [imminent({ weeklyUsed: 0, primaryUsed: 0 })];
+		const at = (lastAttemptMs: number) =>
+			plan(reports, {
+				...sweep(deferred(IMMINENT_KEY, HOUR)),
+				lastAttemptAtByAccount: new Map([[ACCOUNT_KEY, NOW - lastAttemptMs]]),
+			});
+		expectSkip(at(ATTEMPT_COOLDOWN_MS - 1), "expiring-credit", "cooldown");
+		expect(at(ATTEMPT_COOLDOWN_MS).actions).toMatchObject([{ reason: "expiring-credit", attemptKey: IMMINENT_KEY }]);
 	});
+});
 
-	it("salvages several accounts in one sweep, soonest expiry first", () => {
-		const a = report({ accountId: "acct-a", email: "a@example.com", weeklyUsed: 0.9, creditExpiries: [5 * HOUR] });
-		const b = report({ accountId: "acct-b", email: "b@example.com", weeklyUsed: 0.7, creditExpiries: [2 * HOUR] });
-		const plan = planCodexResetRedemptions(input([a, b], { trigger: "sweep", identity: undefined }));
-		expect(plan.actions.map(action => action.accountKey)).toEqual(["openai-codex|-|4", "openai-codex|-|3"]);
+describe("overlayLiveResetCredits", () => {
+	const TEAM = "acct-team";
+	const ORG = "org-team";
+	const status = (credentialId: number, email: string, active: boolean): ResetCreditAccountStatus => ({
+		provider: "openai-codex",
+		credentialId,
+		accountId: TEAM,
+		email,
+		active,
+		availableCount: 1,
+		credits: [{ id: `credit-${credentialId}`, status: "available" }],
 	});
+	const teamStatuses = [status(1, "a@team.com", false), status(2, "b@team.com", true)].map(row => ({
+		...row,
+		orgId: ORG,
+	}));
 
-	it("does not double-spend an account the blocked rule already restores", () => {
-		const blocked = report({ creditExpiries: [2 * HOUR] });
-		const sibling = report({
-			accountId: "acct-sib",
-			email: "sib@example.com",
-			weeklyUsed: 0.8,
-			limitReached: false,
-			creditExpiries: [3 * HOUR],
+	it("pins each Team member's report to its own credential, so a weekly block spends only that member's reset (#20619)", () => {
+		// Same workspace accountId, different members: A is 5h-only blocked, B is weekly blocked.
+		const reports = [
+			report({ accountId: TEAM, orgId: ORG, email: "a@team.com", primaryUsed: 1, weeklyUsed: 0.3 }),
+			report({ accountId: TEAM, orgId: ORG, email: "B@team.com", weeklyUsed: 1 }),
+		];
+		const merged = overlayLiveResetCredits(reports, teamStatuses, { synthesizeActive: true, nowMs: NOW })!;
+		expect(merged.map(r => r.metadata?.resetCreditCredentialId)).toEqual([1, 2]);
+		const planned = plan(merged, {
+			identity: { accountId: TEAM, orgId: ORG, email: "b@team.com" },
+			settings: cfg({ modes: { "5h": "no", weekly: "yes" }, expirySalvage: false }),
 		});
-		const plan = planCodexResetRedemptions(input([blocked, sibling]));
-		expect(plan.actions).toMatchObject([
-			{ reason: "blocked-account", accountKey: ACCOUNT_KEY },
-			{ reason: "expiring-credit", accountKey: "openai-codex|-|2" },
+		expect(planned.actions).toMatchObject([
+			{ reason: "blocked-account", window: "weekly", target: { credentialId: 2 } },
 		]);
+	});
+
+	it("keeps one login's workspaces apart when they share the email", () => {
+		const statuses = [
+			{ ...status(1, EMAIL, false), accountId: "acct-a" },
+			{ ...status(2, EMAIL, true), accountId: "acct-b" },
+		];
+		const reports = ["acct-b", "acct-a"].map(accountId => {
+			const usage = report({ accountId });
+			return { ...usage, metadata: { ...usage.metadata, accountId: undefined } };
+		});
+		const merged = overlayLiveResetCredits(reports, statuses)!;
+		expect(merged.map(r => r.metadata?.resetCreditCredentialId)).toEqual([2, 1]);
+	});
+
+	it("does not spend a reset based on a whole report with conflicting workspace scopes", () => {
+		const usage = report({ accountId: "acct-a" });
+		const mixed = {
+			...usage,
+			metadata: { ...usage.metadata, accountId: undefined },
+			limits: usage.limits.map(limit =>
+				limit.id === "openai-codex:secondary"
+					? { ...limit, scope: { ...limit.scope, accountId: "acct-b" } }
+					: limit,
+			),
+		};
+		const merged = overlayLiveResetCredits([mixed], [{ ...status(1, EMAIL, false), accountId: "acct-a" }]);
+		expect(plan(merged).actions).toEqual([]);
+	});
+
+	it("strips credits from a report several credentials could own", () => {
+		const merged = overlayLiveResetCredits(
+			[report({ accountId: TEAM, orgId: ORG, email: undefined, credentialId: 9 })],
+			teamStatuses,
+		)!;
+		expect(merged[0]?.resetCredits).toBeUndefined();
+		expect(plan(merged).actions).toEqual([]);
 	});
 });
 
 describe("codexResets policy plumbing", () => {
 	it("classifies consume outcomes: spent/settled stay buried, refusals defer", () => {
-		// Terminal: the credit is gone or provably unusable — the episode stays settled.
-		expect(isTerminalRedeemOutcome("reset")).toBe(true);
-		expect(isTerminalRedeemOutcome("already_redeemed")).toBe(true);
-		expect(isTerminalRedeemOutcome("no_credit")).toBe(true);
-		// Non-terminal: the credit is still banked — the executor must release the
-		// attempt key and defer, or an early `nothing_to_reset` would bury a live
-		// credit for the rest of the process.
-		expect(isTerminalRedeemOutcome("nothing_to_reset")).toBe(false);
-		expect(isTerminalRedeemOutcome("http_500")).toBe(false);
-		expect(isTerminalRedeemOutcome("credit_list_failed")).toBe(false);
+		// Terminal: the credit is gone or provably unusable. Non-terminal: still banked,
+		// so the executor must release the attempt key and defer.
+		for (const code of ["reset", "already_redeemed", "no_credit"]) expect(isTerminalRedeemOutcome(code)).toBe(true);
+		for (const code of ["nothing_to_reset", "http_500", "credit_list_failed"])
+			expect(isTerminalRedeemOutcome(code)).toBe(false);
 	});
 
 	it("governs an unknown chat window by the less permissive of 5h and weekly", () => {

@@ -9,21 +9,20 @@ import * as net from "node:net";
 import * as path from "node:path";
 import * as tls from "node:tls";
 import * as zlib from "node:zlib";
+import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { PtySession } from "@oh-my-pi/pi-natives";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import xterm from "@oh-my-pi/pi-utils/vterm";
 
 const DEFAULT_PROXY_HOST = "127.0.0.1";
 const DEFAULT_PROXY_PORT = 8080;
-const DEFAULT_COMMAND = "claude";
-const DEFAULT_MESSAGE = "hi";
-const DEFAULT_TIMEOUT_MS = 120_000;
-const DEFAULT_INPUT_DELAY_MS = 3_000;
 const DEFAULT_COLS = 120;
 const DEFAULT_ROWS = 40;
 const DOUBLE_CRLF = Buffer.from("\r\n\r\n", "latin1");
 const CRLF = Buffer.from("\r\n", "latin1");
+const EMPTY = Buffer.alloc(0);
 const TEXT_DECODER = new TextDecoder();
+const BAD_REQUEST = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 
 // Debug-only local MITM certificate. Claude is launched with
 // NODE_TLS_REJECT_UNAUTHORIZED=0, so the certificate has no trust value; it only
@@ -82,20 +81,20 @@ export interface HeaderEntry {
 	value: string;
 }
 
-export interface CapturedRequest {
-	method: string;
-	path: string;
+interface CapturedHttpMessage {
 	version: string;
 	headers: HeaderEntry[];
 	body: string;
 }
 
-export interface CapturedResponse {
+export interface CapturedRequest extends CapturedHttpMessage {
+	method: string;
+	path: string;
+}
+
+export interface CapturedResponse extends CapturedHttpMessage {
 	statusCode: number | undefined;
 	statusMessage: string;
-	version: string;
-	headers: HeaderEntry[];
-	body: string;
 }
 
 export interface CapturedMessagesExchange {
@@ -104,47 +103,10 @@ export interface CapturedMessagesExchange {
 	response: CapturedResponse;
 }
 
-export interface ClaudeMessagesProxyOptions {
-	host?: string;
-	port?: number;
-	upstreamTlsRejectUnauthorized?: boolean;
-}
-
-interface ParsedHttpMessage {
-	startLine: string;
-	method?: string;
-	path?: string;
-	version: string;
-	statusCode?: number;
-	statusMessage?: string;
-	headers: HeaderEntry[];
-	body: Buffer;
-}
-
-interface ConnectTarget {
-	host: string;
-	port: number;
-	display: string;
-}
-
-type BodyMode = { kind: "none" } | { kind: "fixed"; length: number } | { kind: "chunked" } | { kind: "until-end" };
-
-interface ParserState {
-	head: Omit<ParsedHttpMessage, "body">;
-	bodyMode: BodyMode;
-}
-
-interface ChunkedParseResult {
-	complete: boolean;
-	consumed: number;
-	body: Buffer;
-}
-
-interface CaptureWaiter {
-	resolve: (exchange: CapturedMessagesExchange) => void;
-	reject: (error: Error) => void;
-	timer: NodeJS.Timeout;
-}
+export type ClaudeMessagesProxyOptions = Pick<
+	ClaudeTraceCommandArgs,
+	"host" | "port" | "upstreamTlsRejectUnauthorized"
+>;
 
 export interface ClaudeTraceCommandArgs {
 	command?: string;
@@ -158,239 +120,179 @@ export interface ClaudeTraceCommandArgs {
 	upstreamTlsRejectUnauthorized?: boolean;
 }
 
-const XtermTerminal = xterm.Terminal;
+/** Request fields are empty on responses; status fields are unset on requests. */
+interface ParsedHttpMessage {
+	method: string;
+	path: string;
+	version: string;
+	statusCode?: number;
+	statusMessage: string;
+	headers: HeaderEntry[];
+	body: Buffer;
+}
+
+interface ConnectTarget {
+	host: string;
+	port: number;
+	display: string;
+}
+
+/** Fixed byte length (0 = no body), chunked transfer, or read until the connection ends. */
+type BodyMode = number | "chunked" | "until-end";
+
+type ParsedHead = Omit<ParsedHttpMessage, "body"> & { bodyMode: BodyMode };
 
 function headerValue(headers: readonly HeaderEntry[], name: string): string | undefined {
-	for (const header of headers) {
-		if (header.name.toLowerCase() === name) return header.value;
-	}
-	return undefined;
-}
-
-function hasChunkedTransfer(headers: readonly HeaderEntry[]): boolean {
-	const value = headerValue(headers, "transfer-encoding");
-	return (
-		value
-			?.toLowerCase()
-			.split(",")
-			.some(part => part.trim() === "chunked") === true
-	);
-}
-
-function contentLength(headers: readonly HeaderEntry[]): number {
-	const value = headerValue(headers, "content-length");
-	if (!value) return 0;
-	const parsed = Number.parseInt(value, 10);
-	if (!Number.isSafeInteger(parsed) || parsed < 0) {
-		throw new Error(`Invalid Content-Length header: ${value}`);
-	}
-	return parsed;
-}
-interface PendingCapturedRequest {
-	target: string;
-	request: CapturedRequest;
+	return headers.find(header => header.name.toLowerCase() === name)?.value;
 }
 
 function parseHeaders(headText: string): { startLine: string; headers: HeaderEntry[] } {
-	const lines = headText.split("\r\n");
-	const startLine = lines[0] ?? "";
+	const [startLine = "", ...lines] = headText.split("\r\n");
 	const headers: HeaderEntry[] = [];
-	for (let i = 1; i < lines.length; i++) {
-		const line = lines[i]!;
+	for (const line of lines) {
 		const colon = line.indexOf(":");
-		if (colon <= 0) continue;
-		headers.push({ name: line.slice(0, colon), value: line.slice(colon + 1).trim() });
+		if (colon > 0) headers.push({ name: line.slice(0, colon), value: line.slice(colon + 1).trim() });
 	}
 	return { startLine, headers };
 }
 
-function parseRequestStartLine(startLine: string): Pick<ParsedHttpMessage, "method" | "path" | "version"> {
-	const parts = startLine.split(/\s+/u);
-	return {
-		method: parts[0] ?? "",
-		path: parts[1] ?? "",
-		version: parts[2] ?? "",
-	};
+function isValidPort(port: number): boolean {
+	return Number.isSafeInteger(port) && port > 0 && port <= 65535;
 }
 
-function parseResponseStartLine(
-	startLine: string,
-): Pick<ParsedHttpMessage, "statusCode" | "statusMessage" | "version"> {
-	const match = /^(HTTP\/\d(?:\.\d)?)\s+(\d{3})(?:\s+(.*))?$/u.exec(startLine);
-	if (!match) return { version: "", statusCode: undefined, statusMessage: "" };
-	return {
-		version: match[1]!,
-		statusCode: Number.parseInt(match[2]!, 10),
-		statusMessage: match[3] ?? "",
-	};
-}
-
-function responseHasNoBody(statusCode: number | undefined): boolean {
-	if (statusCode === undefined) return false;
-	return (statusCode >= 100 && statusCode < 200) || statusCode === 204 || statusCode === 304;
-}
-
-function parseChunkedBody(buffer: Buffer): ChunkedParseResult {
+/** Decoded chunked body and the bytes it spans (including trailers), or null while incomplete. */
+function parseChunkedBody(buffer: Buffer): { end: number; body: Buffer } | null {
 	let offset = 0;
 	const chunks: Buffer[] = [];
 	while (true) {
 		const lineEnd = buffer.indexOf(CRLF, offset);
-		if (lineEnd < 0) return { complete: false, consumed: 0, body: Buffer.alloc(0) };
+		if (lineEnd < 0) return null;
 		const sizeLine = buffer.subarray(offset, lineEnd).toString("latin1");
-		const semicolon = sizeLine.indexOf(";");
-		const sizeText = (semicolon >= 0 ? sizeLine.slice(0, semicolon) : sizeLine).trim();
-		const size = Number.parseInt(sizeText, 16);
-		if (!Number.isSafeInteger(size) || size < 0) {
-			throw new Error(`Invalid chunk size: ${sizeLine}`);
-		}
+		const size = Number.parseInt(sizeLine.split(";", 1)[0]!.trim(), 16);
+		if (!Number.isSafeInteger(size) || size < 0) throw new Error(`Invalid chunk size: ${sizeLine}`);
 		const dataStart = lineEnd + CRLF.length;
 		if (size === 0) {
-			if (buffer.length < dataStart + CRLF.length) return { complete: false, consumed: 0, body: Buffer.alloc(0) };
+			if (buffer.length < dataStart + CRLF.length) return null;
 			if (buffer.subarray(dataStart, dataStart + CRLF.length).equals(CRLF)) {
-				return { complete: true, consumed: dataStart + CRLF.length, body: Buffer.concat(chunks) };
+				return { end: dataStart + CRLF.length, body: Buffer.concat(chunks) };
 			}
 			const trailerEnd = buffer.indexOf(DOUBLE_CRLF, dataStart);
-			if (trailerEnd < 0) return { complete: false, consumed: 0, body: Buffer.alloc(0) };
-			return { complete: true, consumed: trailerEnd + DOUBLE_CRLF.length, body: Buffer.concat(chunks) };
+			if (trailerEnd < 0) return null;
+			return { end: trailerEnd + DOUBLE_CRLF.length, body: Buffer.concat(chunks) };
 		}
 		const chunkEnd = dataStart + size;
-		if (buffer.length < chunkEnd + CRLF.length) return { complete: false, consumed: 0, body: Buffer.alloc(0) };
+		if (buffer.length < chunkEnd + CRLF.length) return null;
 		chunks.push(buffer.subarray(dataStart, chunkEnd));
 		offset = chunkEnd + CRLF.length;
 	}
 }
 
+function resolveBodyMode(isResponse: boolean, status: number | undefined, headers: readonly HeaderEntry[]): BodyMode {
+	if (status !== undefined && ((status >= 100 && status < 200) || status === 204 || status === 304)) return 0;
+	const transferEncoding = headerValue(headers, "transfer-encoding")?.toLowerCase();
+	if (transferEncoding?.split(",").some(part => part.trim() === "chunked")) return "chunked";
+	const lengthHeader = headerValue(headers, "content-length");
+	const length = lengthHeader ? Number.parseInt(lengthHeader, 10) : 0;
+	if (!Number.isSafeInteger(length) || length < 0) throw new Error(`Invalid Content-Length header: ${lengthHeader}`);
+	return length === 0 && isResponse ? "until-end" : length;
+}
+
+/** Incremental HTTP/1.x parser for one direction of a keep-alive connection. */
 class HttpMessageParser {
-	readonly #kind: "request" | "response";
-	#buffer = Buffer.alloc(0);
-	#state: ParserState | null = null;
+	readonly #isResponse: boolean;
+	#buffer = EMPTY;
+	#head: ParsedHead | null = null;
 
 	constructor(kind: "request" | "response") {
-		this.#kind = kind;
+		this.#isResponse = kind === "response";
 	}
 
-	push(chunk: Buffer): ParsedHttpMessage[] {
+	/** Messages completed by `chunk`; `final` (connection end) also completes a read-until-close body. */
+	push(chunk: Buffer, final = false): ParsedHttpMessage[] {
 		if (chunk.length > 0) {
-			const data = Buffer.from(chunk);
-			this.#buffer = this.#buffer.length === 0 ? data : Buffer.concat([this.#buffer, data]);
+			this.#buffer = this.#buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([this.#buffer, chunk]);
 		}
-		return this.#drain(false);
-	}
-
-	finish(): ParsedHttpMessage[] {
-		return this.#drain(true);
-	}
-
-	#bodyMode(head: Omit<ParsedHttpMessage, "body">): BodyMode {
-		if (this.#kind === "response" && responseHasNoBody(head.statusCode)) return { kind: "none" };
-		if (hasChunkedTransfer(head.headers)) return { kind: "chunked" };
-		const length = contentLength(head.headers);
-		if (length > 0) return { kind: "fixed", length };
-		if (this.#kind === "response") return { kind: "until-end" };
-		return { kind: "none" };
-	}
-
-	#parseHead(): ParserState | null {
-		const headerEnd = this.#buffer.indexOf(DOUBLE_CRLF);
-		if (headerEnd < 0) return null;
-		const headText = this.#buffer.subarray(0, headerEnd).toString("latin1");
-		const { startLine, headers } = parseHeaders(headText);
-		this.#buffer = this.#buffer.subarray(headerEnd + DOUBLE_CRLF.length);
-		if (this.#kind === "request") {
-			const request = parseRequestStartLine(startLine);
-			const head = { startLine, headers, ...request };
-			return { head, bodyMode: this.#bodyMode(head) };
-		}
-		const response = parseResponseStartLine(startLine);
-		const head = { startLine, headers, ...response };
-		return { head, bodyMode: this.#bodyMode(head) };
-	}
-
-	#drain(final: boolean): ParsedHttpMessage[] {
 		const messages: ParsedHttpMessage[] = [];
-		while (true) {
-			if (!this.#state) {
-				const state = this.#parseHead();
-				if (!state) break;
-				this.#state = state;
+		while ((this.#head ??= this.#parseHead())) {
+			const { bodyMode, ...head } = this.#head;
+			let end: number;
+			let body: Buffer;
+			if (bodyMode === "chunked") {
+				const chunked = parseChunkedBody(this.#buffer);
+				if (!chunked) break;
+				({ end, body } = chunked);
+			} else {
+				end = bodyMode === "until-end" ? (final ? this.#buffer.length : -1) : bodyMode;
+				if (end < 0 || this.#buffer.length < end) break;
+				body = this.#buffer.subarray(0, end);
 			}
-			const state = this.#state;
-			if (state.bodyMode.kind === "none") {
-				messages.push({ ...state.head, body: Buffer.alloc(0) });
-				this.#state = null;
-				continue;
-			}
-			if (state.bodyMode.kind === "fixed") {
-				if (this.#buffer.length < state.bodyMode.length) break;
-				const body = this.#buffer.subarray(0, state.bodyMode.length);
-				this.#buffer = this.#buffer.subarray(state.bodyMode.length);
-				messages.push({ ...state.head, body });
-				this.#state = null;
-				continue;
-			}
-			if (state.bodyMode.kind === "chunked") {
-				const result = parseChunkedBody(this.#buffer);
-				if (!result.complete) break;
-				this.#buffer = this.#buffer.subarray(result.consumed);
-				messages.push({ ...state.head, body: result.body });
-				this.#state = null;
-				continue;
-			}
-			if (!final) break;
-			const body = this.#buffer;
-			this.#buffer = Buffer.alloc(0);
-			messages.push({ ...state.head, body });
-			this.#state = null;
+			this.#buffer = this.#buffer.subarray(end);
+			this.#head = null;
+			messages.push({ ...head, body });
 		}
 		return messages;
+	}
+
+	#parseHead(): ParsedHead | null {
+		const headerEnd = this.#buffer.indexOf(DOUBLE_CRLF);
+		if (headerEnd < 0) return null;
+		const { startLine, headers } = parseHeaders(this.#buffer.subarray(0, headerEnd).toString("latin1"));
+		this.#buffer = this.#buffer.subarray(headerEnd + DOUBLE_CRLF.length);
+		if (!this.#isResponse) {
+			const [method = "", path = "", version = ""] = startLine.split(/\s+/u);
+			return {
+				method,
+				path,
+				version,
+				statusMessage: "",
+				headers,
+				bodyMode: resolveBodyMode(false, undefined, headers),
+			};
+		}
+		const match = /^(HTTP\/\d(?:\.\d)?)\s+(\d{3})(?:\s+(.*))?$/u.exec(startLine);
+		const statusCode = match ? Number.parseInt(match[2]!, 10) : undefined;
+		return {
+			method: "",
+			path: "",
+			version: match?.[1] ?? "",
+			statusCode,
+			statusMessage: match?.[3] ?? "",
+			headers,
+			bodyMode: resolveBodyMode(true, statusCode, headers),
+		};
 	}
 }
 
 function parseConnectTarget(raw: string): ConnectTarget | null {
-	if (!raw) return null;
-	if (raw.startsWith("[")) {
+	const bracketed = raw.startsWith("[");
+	let host: string;
+	let portText: string | undefined;
+	if (bracketed) {
 		const end = raw.indexOf("]");
 		if (end < 0) return null;
-		const host = raw.slice(1, end);
-		const portText = raw.startsWith(":", end + 1) ? raw.slice(end + 2) : "443";
-		const port = Number.parseInt(portText, 10);
-		if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) return null;
-		return { host, port, display: `[${host}]:${port}` };
+		host = raw.slice(1, end);
+		if (raw.startsWith(":", end + 1)) portText = raw.slice(end + 2);
+	} else {
+		const colon = raw.lastIndexOf(":");
+		host = colon >= 0 ? raw.slice(0, colon) : raw;
+		if (colon >= 0) portText = raw.slice(colon + 1);
+		if (!host) return null;
 	}
-	const colon = raw.lastIndexOf(":");
-	const host = colon >= 0 ? raw.slice(0, colon) : raw;
-	const portText = colon >= 0 ? raw.slice(colon + 1) : "443";
-	const port = Number.parseInt(portText, 10);
-	if (!host || !Number.isSafeInteger(port) || port <= 0 || port > 65535) return null;
-	return { host, port, display: `${host}:${port}` };
+	const port = Number.parseInt(portText ?? "443", 10);
+	if (!isValidPort(port)) return null;
+	return { host, port, display: bracketed ? `[${host}]:${port}` : `${host}:${port}` };
 }
 
-function pathNameFromRequestTarget(requestTarget: string): string {
+function isMessagesPath(requestTarget: string): boolean {
+	let pathname = requestTarget;
 	if (requestTarget.startsWith("http://") || requestTarget.startsWith("https://")) {
 		try {
-			return new URL(requestTarget).pathname;
-		} catch {
-			return requestTarget;
-		}
+			pathname = new URL(requestTarget).pathname;
+		} catch {}
+	} else {
+		pathname = requestTarget.split("?", 1)[0]!;
 	}
-	const query = requestTarget.indexOf("?");
-	return query >= 0 ? requestTarget.slice(0, query) : requestTarget;
-}
-
-function isMessagesRequest(message: ParsedHttpMessage): boolean {
-	return pathNameFromRequestTarget(message.path ?? "") === "/v1/messages";
-}
-
-// Claude Code fires a background warmup/classification call on its small fast
-// model (a haiku variant, ANTHROPIC_SMALL_FAST_MODEL) before sending the user's
-// real message. Skip it so the capture lands on the actual prompt.
-function isBackgroundModelRequest(message: ParsedHttpMessage): boolean {
-	try {
-		const parsed = JSON.parse(decodeBody(message.headers, message.body)) as { model?: unknown };
-		return typeof parsed.model === "string" && parsed.model.toLowerCase().includes("haiku");
-	} catch {
-		return false;
-	}
+	return pathname === "/v1/messages";
 }
 
 function decodeBody(headers: readonly HeaderEntry[], body: Buffer): string {
@@ -399,62 +301,38 @@ function decodeBody(headers: readonly HeaderEntry[], body: Buffer): string {
 		if (encoding === "gzip") return zlib.gunzipSync(body).toString("utf8");
 		if (encoding === "br") return zlib.brotliDecompressSync(body).toString("utf8");
 		if (encoding === "deflate") return zlib.inflateSync(body).toString("utf8");
-	} catch {
-		return TEXT_DECODER.decode(body);
-	}
+	} catch {}
 	return TEXT_DECODER.decode(body);
 }
 
-function toCapturedRequest(message: ParsedHttpMessage): CapturedRequest {
-	return {
-		method: message.method ?? "",
-		path: message.path ?? "",
-		version: message.version,
-		headers: message.headers,
-		body: decodeBody(message.headers, message.body),
-	};
+// Claude Code fires a background warmup/classification call on its small fast
+// model (a haiku variant, ANTHROPIC_SMALL_FAST_MODEL) before sending the user's
+// real message. Skip it so the capture lands on the actual prompt.
+function isBackgroundModelBody(body: string): boolean {
+	try {
+		const { model } = JSON.parse(body) as { model?: unknown };
+		return typeof model === "string" && classifyModel("anthropic", model, { lenient: true }).family === "haiku";
+	} catch {
+		return false;
+	}
 }
 
-function toCapturedResponse(message: ParsedHttpMessage): CapturedResponse {
-	return {
-		statusCode: message.statusCode,
-		statusMessage: message.statusMessage ?? "",
-		version: message.version,
-		headers: message.headers,
-		body: decodeBody(message.headers, message.body),
-	};
+/** One message's section of the capture report. */
+function formatPart(title: string, startLine: string, message: CapturedHttpMessage): string[] {
+	const headers = message.headers.map(header => `${header.name}: ${header.value}`).join("\n");
+	return [`## ${title}`, startLine.trim(), "", "### Headers", headers, "", "### Body", message.body, ""];
 }
 
-function formatHeaders(headers: readonly HeaderEntry[]): string {
-	return headers.map(header => `${header.name}: ${header.value}`).join("\n");
-}
-
-export function formatCapturedMessagesExchange(exchange: CapturedMessagesExchange): string {
-	const requestHeaders = formatHeaders(exchange.request.headers);
-	const responseHeaders = formatHeaders(exchange.response.headers);
-	const responseLine =
-		`${exchange.response.version || "HTTP"} ${exchange.response.statusCode ?? ""} ${exchange.response.statusMessage}`.trim();
+export function formatCapturedMessagesExchange({ target, request, response }: CapturedMessagesExchange): string {
 	return [
-		`# /v1/messages capture (${exchange.target})`,
+		`# /v1/messages capture (${target})`,
 		"",
-		"## Request",
-		`${exchange.request.method} ${exchange.request.path} ${exchange.request.version}`.trim(),
-		"",
-		"### Headers",
-		requestHeaders,
-		"",
-		"### Body",
-		exchange.request.body,
-		"",
-		"## Response",
-		responseLine,
-		"",
-		"### Headers",
-		responseHeaders,
-		"",
-		"### Body",
-		exchange.response.body,
-		"",
+		...formatPart("Request", `${request.method} ${request.path} ${request.version}`, request),
+		...formatPart(
+			"Response",
+			`${response.version || "HTTP"} ${response.statusCode ?? ""} ${response.statusMessage}`,
+			response,
+		),
 	].join("\n");
 }
 
@@ -463,9 +341,9 @@ export class ClaudeMessagesProxy {
 	readonly #requestedPort: number;
 	readonly #upstreamTlsRejectUnauthorized: boolean;
 	#server: net.Server | null = null;
-	#sockets = new Set<net.Socket | tls.TLSSocket>();
+	#sockets = new Set<net.Socket>();
 	#completed: CapturedMessagesExchange[] = [];
-	#waiters: CaptureWaiter[] = [];
+	#waiters: PromiseWithResolvers<CapturedMessagesExchange>[] = [];
 	#stopped = false;
 	#port = 0;
 
@@ -473,14 +351,6 @@ export class ClaudeMessagesProxy {
 		this.#host = options.host ?? DEFAULT_PROXY_HOST;
 		this.#requestedPort = options.port ?? DEFAULT_PROXY_PORT;
 		this.#upstreamTlsRejectUnauthorized = options.upstreamTlsRejectUnauthorized ?? true;
-	}
-
-	get host(): string {
-		return this.#host;
-	}
-
-	get port(): number {
-		return this.#port;
 	}
 
 	get url(): string {
@@ -492,10 +362,9 @@ export class ClaudeMessagesProxy {
 		const server = net.createServer(socket => this.#handleConnection(socket));
 		this.#server = server;
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
-		const onError = (error: Error) => reject(error);
-		server.once("error", onError);
+		server.once("error", reject);
 		server.listen(this.#requestedPort, this.#host, () => {
-			server.off("error", onError);
+			server.off("error", reject);
 			const address = server.address();
 			if (!address || typeof address === "string") {
 				reject(new Error("Proxy did not bind to a TCP address"));
@@ -510,21 +379,15 @@ export class ClaudeMessagesProxy {
 	async stop(): Promise<void> {
 		this.#stopped = true;
 		for (const waiter of this.#waiters.splice(0)) {
-			clearTimeout(waiter.timer);
 			waiter.reject(new Error("Proxy stopped before a /v1/messages response completed"));
 		}
-		for (const socket of this.#sockets) {
-			socket.destroy();
-		}
+		for (const socket of this.#sockets) socket.destroy();
 		this.#sockets.clear();
 		const server = this.#server;
 		this.#server = null;
 		if (!server) return;
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
-		server.close(error => {
-			if (error) reject(error);
-			else resolve();
-		});
+		server.close(error => (error ? reject(error) : resolve()));
 		await promise;
 	}
 
@@ -532,35 +395,32 @@ export class ClaudeMessagesProxy {
 		const existing = this.#completed.shift();
 		if (existing) return Promise.resolve(existing);
 		if (this.#stopped) return Promise.reject(new Error("Proxy is stopped"));
-		const { promise, resolve, reject } = Promise.withResolvers<CapturedMessagesExchange>();
+		const waiter = Promise.withResolvers<CapturedMessagesExchange>();
+		this.#waiters.push(waiter);
 		const timer = setTimeout(() => {
-			const index = this.#waiters.findIndex(waiter => waiter.resolve === resolve);
+			const index = this.#waiters.indexOf(waiter);
 			if (index >= 0) this.#waiters.splice(index, 1);
-			reject(new Error("Timed out waiting for a completed /v1/messages response"));
+			waiter.reject(new Error("Timed out waiting for a completed /v1/messages response"));
 		}, timeoutMs);
-		this.#waiters.push({ resolve, reject, timer });
-		return promise;
+		return waiter.promise.finally(() => clearTimeout(timer));
 	}
 
 	#complete(exchange: CapturedMessagesExchange): void {
 		const waiter = this.#waiters.shift();
-		if (waiter) {
-			clearTimeout(waiter.timer);
-			waiter.resolve(exchange);
-			return;
-		}
-		this.#completed.push(exchange);
+		if (waiter) waiter.resolve(exchange);
+		else this.#completed.push(exchange);
 	}
 
-	#track<T extends net.Socket | tls.TLSSocket>(socket: T): T {
+	#track<T extends net.Socket>(socket: T): T {
 		this.#sockets.add(socket);
 		socket.once("close", () => this.#sockets.delete(socket));
 		return socket;
 	}
 
+	/** Buffer the proxy request head, then tunnel CONNECT through the MITM or forward plain HTTP. */
 	#handleConnection(socket: net.Socket): void {
 		this.#track(socket);
-		let buffer = Buffer.alloc(0);
+		let buffer = EMPTY;
 		const onData = (chunk: Buffer) => {
 			const data = Buffer.from(chunk);
 			buffer = buffer.length === 0 ? data : Buffer.concat([buffer, data]);
@@ -569,51 +429,37 @@ export class ClaudeMessagesProxy {
 			socket.off("data", onData);
 			const head = buffer.subarray(0, headerEnd).toString("latin1");
 			const rest = buffer.subarray(headerEnd + DOUBLE_CRLF.length);
-			this.#handleProxyRequest(socket, head, rest);
+			const [method, requestTarget = ""] = (head.split("\r\n", 1)[0] ?? "").split(/\s+/u);
+			if (method !== "CONNECT") {
+				this.#forward(socket, head, requestTarget, rest);
+				return;
+			}
+			const target = parseConnectTarget(requestTarget);
+			if (!target) socket.end(BAD_REQUEST);
+			else
+				socket.write("HTTP/1.1 200 Connection Established\r\n\r\n", () =>
+					this.#openMitmTunnel(socket, target, rest),
+				);
 		};
 		socket.on("data", onData);
 		socket.on("error", () => socket.destroy());
 	}
 
-	#handleProxyRequest(socket: net.Socket, head: string, rest: Buffer): void {
-		const firstLine = head.split("\r\n", 1)[0] ?? "";
-		const parts = firstLine.split(/\s+/u);
-		if (parts[0] === "CONNECT") {
-			const target = parseConnectTarget(parts[1] ?? "");
-			if (!target) {
-				socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-				return;
-			}
-			socket.write("HTTP/1.1 200 Connection Established\r\n\r\n", () => this.#openMitmTunnel(socket, target, rest));
-			return;
-		}
-		this.#handleForwardProxyRequest(socket, head, rest);
-	}
-
-	#handleForwardProxyRequest(socket: net.Socket, head: string, rest: Buffer): void {
-		const firstLine = head.split("\r\n", 1)[0] ?? "";
-		const parts = firstLine.split(/\s+/u);
-		const targetUrl = parts[1] ?? "";
+	#forward(socket: net.Socket, head: string, targetUrl: string, rest: Buffer): void {
 		let target: ConnectTarget | null = null;
 		if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
 			try {
-				const parsed = new URL(targetUrl);
-				const isHttps = parsed.protocol === "https:";
-				const port = parsed.port ? Number.parseInt(parsed.port, 10) : isHttps ? 443 : 80;
-				if (Number.isSafeInteger(port) && port > 0 && port <= 65535) {
-					target = { host: parsed.hostname, port, display: `${parsed.hostname}:${port}` };
-				}
+				const { hostname, port: portText, protocol } = new URL(targetUrl);
+				const port = portText ? Number.parseInt(portText, 10) : protocol === "https:" ? 443 : 80;
+				if (isValidPort(port)) target = { host: hostname, port, display: `${hostname}:${port}` };
 			} catch {}
 		}
 		if (!target) {
-			const headers = parseHeaders(head).headers;
-			const hostHeader = headerValue(headers, "host");
-			if (hostHeader) {
-				target = parseConnectTarget(hostHeader);
-			}
+			const hostHeader = headerValue(parseHeaders(head).headers, "host");
+			if (hostHeader) target = parseConnectTarget(hostHeader);
 		}
 		if (!target) {
-			socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+			socket.end(BAD_REQUEST);
 			return;
 		}
 		const upstream = this.#track(
@@ -637,39 +483,39 @@ export class ClaudeMessagesProxy {
 				ALPNProtocols: ["http/1.1"],
 			}),
 		);
-		if (rest.length > 0) {
-			clientTls.unshift(rest);
-		}
-		const upstreamTlsSocket: tls.TLSSocket = tls.connect({
-			host: target.host,
-			port: target.port,
-			servername: net.isIP(target.host) ? undefined : target.host,
-			rejectUnauthorized: this.#upstreamTlsRejectUnauthorized,
-			ALPNProtocols: ["http/1.1"],
-		});
-		// Annotate: `tls.connect` infers `any` under some @types/node versions,
-		// which would leave the "data" listener parameter untyped below.
-		const upstreamTls = this.#track(upstreamTlsSocket);
+		if (rest.length > 0) clientTls.unshift(rest);
+		// Explicit type argument: `tls.connect` infers `any` under some @types/node versions.
+		const upstreamTls = this.#track<tls.TLSSocket>(
+			tls.connect({
+				host: target.host,
+				port: target.port,
+				servername: net.isIP(target.host) ? undefined : target.host,
+				rejectUnauthorized: this.#upstreamTlsRejectUnauthorized,
+				ALPNProtocols: ["http/1.1"],
+			}),
+		);
 		const requestParser = new HttpMessageParser("request");
 		const responseParser = new HttpMessageParser("response");
-		const responseQueue: Array<PendingCapturedRequest | null> = [];
+		// One slot per request in pipeline order; null marks requests that are not captured.
+		const responseQueue: Array<Omit<CapturedMessagesExchange, "response"> | null> = [];
 		const flushResponses = (messages: ParsedHttpMessage[]) => {
-			for (const message of messages) {
+			for (const { statusCode, statusMessage, version, headers, body } of messages) {
 				const pending = responseQueue.shift();
 				if (!pending) continue;
-				this.#complete({ ...pending, response: toCapturedResponse(message) });
+				const response = { statusCode, statusMessage, version, headers, body: decodeBody(headers, body) };
+				this.#complete({ ...pending, response });
 			}
 		};
 		clientTls.on("data", chunk => {
 			const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
 			upstreamTls.write(data);
-			const messages = requestParser.push(data);
-			for (const message of messages) {
-				if (!isMessagesRequest(message) || isBackgroundModelRequest(message)) {
-					responseQueue.push(null);
-					continue;
-				}
-				responseQueue.push({ target: target.display, request: toCapturedRequest(message) });
+			for (const { method, path, version, headers, body: raw } of requestParser.push(data)) {
+				const body = isMessagesPath(path) ? decodeBody(headers, raw) : undefined;
+				responseQueue.push(
+					body === undefined || isBackgroundModelBody(body)
+						? null
+						: { target: target.display, request: { method, path, version, headers, body } },
+				);
 			}
 		});
 		upstreamTls.on("data", chunk => {
@@ -677,15 +523,10 @@ export class ClaudeMessagesProxy {
 			clientTls.write(data);
 			flushResponses(responseParser.push(data));
 		});
-		clientTls.on("end", () => {
-			try {
-				requestParser.finish();
-			} catch {}
-			upstreamTls.end();
-		});
+		clientTls.on("end", () => upstreamTls.end());
 		upstreamTls.on("end", () => {
 			try {
-				flushResponses(responseParser.finish());
+				flushResponses(responseParser.push(EMPTY, true));
 			} catch {}
 			clientTls.end();
 		});
@@ -702,20 +543,14 @@ async function shutdownPty(session: PtySession, runPromise: Promise<unknown>): P
 	try {
 		session.kill();
 	} catch {}
-	try {
-		await runPromise;
-	} catch {}
+	await runPromise.catch(() => {});
 }
 
 export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}): Promise<CapturedMessagesExchange> {
-	const proxy = new ClaudeMessagesProxy({
-		host: args.host ?? DEFAULT_PROXY_HOST,
-		port: args.port ?? DEFAULT_PROXY_PORT,
-		upstreamTlsRejectUnauthorized: args.upstreamTlsRejectUnauthorized,
-	});
+	const proxy = new ClaudeMessagesProxy(args);
 	await proxy.start();
 	const session = new PtySession();
-	const terminal = new XtermTerminal({
+	const terminal = new xterm.Terminal({
 		cols: DEFAULT_COLS,
 		rows: DEFAULT_ROWS,
 		disableStdin: true,
@@ -727,63 +562,54 @@ export async function runClaudeMessagesCapture(args: ClaudeTraceCommandArgs = {}
 			session.write(data);
 		} catch {}
 	});
-	const command = args.command ?? DEFAULT_COMMAND;
-	const timeoutMs = args.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-	const message = args.message ?? DEFAULT_MESSAGE;
-	const cwd = path.resolve(args.cwd ?? process.cwd());
-	const env = {
-		HTTPS_PROXY: proxy.url,
-		HTTP_PROXY: proxy.url,
-		NODE_TLS_REJECT_UNAUTHORIZED: "0",
-		TERM: "xterm-256color",
-	};
+	const timeoutMs = args.timeoutMs ?? 120_000;
 	let ptyOutput = "";
 	const runPromise = session.start(
 		{
-			command,
-			cwd,
+			command: args.command ?? "claude",
+			cwd: path.resolve(args.cwd ?? process.cwd()),
 			timeoutMs,
-			env,
+			env: {
+				HTTPS_PROXY: proxy.url,
+				HTTP_PROXY: proxy.url,
+				NODE_TLS_REJECT_UNAUTHORIZED: "0",
+				TERM: "xterm-256color",
+			},
 			cols: DEFAULT_COLS,
 			rows: DEFAULT_ROWS,
 		},
 		(error, chunk) => {
 			if (error || !chunk) return;
-			ptyOutput += chunk;
-			if (ptyOutput.length > 20_000) ptyOutput = ptyOutput.slice(-20_000);
+			ptyOutput = (ptyOutput + chunk).slice(-20_000);
 			terminal.write(chunk);
 		},
 	);
 	try {
 		const outputSuffix = () => (ptyOutput.trim() ? `\n\nClaude output:\n${ptyOutput}` : "");
 		void (async () => {
-			await Bun.sleep(args.inputDelayMs ?? DEFAULT_INPUT_DELAY_MS);
+			await Bun.sleep(args.inputDelayMs ?? 3_000);
 			try {
-				session.write(`${message}\r`);
+				session.write(`${args.message ?? "hi"}\r`);
 			} catch (error) {
 				ptyOutput += `\n[omp input write failed: ${errorMessage(error)}]\n`;
 			}
 		})();
 		const captureRace = proxy.waitForCapture(timeoutMs).then(
 			exchange => ({ kind: "capture" as const, exchange }),
-			error => ({ kind: "capture-error" as const, error }),
+			(error: unknown) => ({ kind: "capture-error" as const, error }),
 		);
 		const ptyRace = runPromise.then(
 			() => ({ kind: "pty-exit" as const }),
-			error => ({ kind: "pty-error" as const, error }),
+			(error: unknown) => ({ kind: "pty-error" as const, error }),
 		);
 		const first = await Promise.race([captureRace, ptyRace]);
-		if (first.kind === "capture") {
+		if (first.kind === "capture-error") throw new Error(`${errorMessage(first.error)}${outputSuffix()}`);
+		// The PTY exited first: give an in-flight response a moment to complete.
+		const result =
+			first.kind === "capture" ? first : await Promise.race([captureRace, Bun.sleep(250).then(() => first)]);
+		if (result.kind === "capture") {
 			await shutdownPty(session, runPromise);
-			return first.exchange;
-		}
-		if (first.kind === "capture-error") {
-			throw new Error(`${errorMessage(first.error)}${outputSuffix()}`);
-		}
-		const late = await Promise.race([captureRace, Bun.sleep(250).then(() => ({ kind: "late-timeout" as const }))]);
-		if (late.kind === "capture") {
-			await shutdownPty(session, runPromise);
-			return late.exchange;
+			return result.exchange;
 		}
 		if (first.kind === "pty-error") {
 			throw new Error(
@@ -802,6 +628,8 @@ export async function runClaudeTraceCommand(args: ClaudeTraceCommandArgs = {}): 
 		`Starting Claude trace proxy on ${args.host ?? DEFAULT_PROXY_HOST}:${args.port ?? DEFAULT_PROXY_PORT}\n`,
 	);
 	const exchange = await runClaudeMessagesCapture(args);
-	const output = args.json ? `${JSON.stringify(exchange, null, 2)}\n` : formatCapturedMessagesExchange(exchange);
-	process.stdout.write(output.endsWith("\n") ? output : `${output}\n`);
+	// The formatted report already ends with a newline.
+	process.stdout.write(
+		args.json ? `${JSON.stringify(exchange, null, 2)}\n` : formatCapturedMessagesExchange(exchange),
+	);
 }

@@ -73,13 +73,14 @@ function parseYamlRecord(metadata: string, repairTabs: boolean): Record<string, 
 	return loaded as Record<string, unknown>;
 }
 
-export class FrontmatterError extends Error {
+/** A parse failure that keeps its source; `toString` adds the source and the cause's stack, so loaders can log one detailed report. */
+export class SourceParseError extends Error {
 	constructor(
+		message: string,
 		error: Error,
 		readonly source?: unknown,
 	) {
-		super(`Failed to parse YAML frontmatter (${source}): ${error.message}`, { cause: error });
-		this.name = "FrontmatterError";
+		super(message, { cause: error });
 	}
 
 	override toString(): string {
@@ -94,6 +95,13 @@ export class FrontmatterError extends Error {
 			details.push(`Stack:\n${this.stack}`);
 		}
 		return details.join("\n\n");
+	}
+}
+
+export class FrontmatterError extends SourceParseError {
+	constructor(error: Error, source?: unknown) {
+		super(`Failed to parse YAML frontmatter (${source}): ${error.message}`, error, source);
+		this.name = "FrontmatterError";
 	}
 }
 

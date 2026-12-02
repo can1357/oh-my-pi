@@ -24,53 +24,35 @@ function rewriteSegment(text: string, ompCmd: readonly string[]): string | undef
 	if (tokens[index] !== "worktree" || tokens[index + 1] !== "add") return undefined;
 	index += 2;
 
-	let branchFlag: "-b" | "-B" | undefined;
-	let branch: string | undefined;
+	let branch: [flag: string, name: string] | undefined;
 	let detach = false;
 	let quiet = false;
 	let flagsEnded = false;
 	const positionals: string[] = [];
 	while (index < tokens.length) {
 		const token = tokens[index++];
-		if (!flagsEnded && token === "--") {
-			flagsEnded = true;
-			continue;
-		}
-		if (!flagsEnded && (token === "-b" || token === "-B")) {
-			if (branchFlag) return undefined;
+		if (flagsEnded || !token.startsWith("-")) positionals.push(token);
+		else if (token === "--") flagsEnded = true;
+		else if (token === "-b" || token === "-B") {
 			const value = tokens[index++];
-			if (!value) return undefined;
-			branchFlag = token;
-			branch = value;
-			continue;
-		}
-		if (!flagsEnded && (token === "--detach" || token === "-d")) {
-			detach = true;
-			continue;
-		}
-		if (!flagsEnded && (token === "-q" || token === "--quiet")) {
-			quiet = true;
-			continue;
-		}
-		if (!flagsEnded && token.startsWith("-")) return undefined;
-		positionals.push(token);
+			if (branch || !value) return undefined;
+			branch = [token, value];
+		} else if (token === "--detach" || token === "-d") detach = true;
+		else if (token === "-q" || token === "--quiet") quiet = true;
+		else return undefined;
 	}
 	if (positionals.length < 1 || positionals.length > 2) return undefined;
 
 	const argv = [...ompCmd, "worktree", "add"];
 	if (cwd) argv.push("-C", cwd);
-	if (branchFlag && branch) argv.push(branchFlag, branch);
+	if (branch) argv.push(...branch);
 	if (detach) argv.push("--detach");
 	if (quiet) argv.push("-q");
 	argv.push("--", ...positionals);
 	return argv.map(shellQuote).join(" ");
 }
 
-/**
- * Rewrites supported `git worktree add` shell segments through omp so worktree
- * creation uses clone-first materialization. Unsupported shell syntax and git
- * flags are deliberately left for git to handle unchanged.
- */
+/** Route supported `git worktree add` segments through omp (clone-first materialization); anything else is left to git. */
 export function rewriteGitWorktreeAdd(command: string, ompCmd: readonly string[]): string {
 	const segments = extractFlatShellCommandSegments(command);
 	if (segments.length === 0 || segments.some(segment => segment.pipedStdin)) return command;

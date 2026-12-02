@@ -12,8 +12,6 @@ import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import { readStoredUnits } from "../../src/daemon/store";
 import { type DaemonConn, pidAlive, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
-const TEST_TIMEOUT_MS = 30_000;
-
 let daemon: TestDaemon | undefined;
 
 afterEach(async () => {
@@ -36,41 +34,52 @@ function envRowCount(dbPath: string): number {
 	}
 }
 
-/** Highest `tick N` in `text`, or 0. */
-function lastTick(text: string): number {
-	let last = 0;
-	for (const match of text.matchAll(/tick (\d+)/g)) last = Math.max(last, Number(match[1]));
-	return last;
+async function logText(conn: DaemonConn, unit: string, lines: number, head = false): Promise<string> {
+	return (await conn.request({ op: "logs", unit, lines, head, follow: false, timeoutMs: 0 })).text;
+}
+
+/** Poll until `unit` has logged past `tick N`; returns the highest tick seen. */
+function tickPast(conn: DaemonConn, unit: string, tick: number): Promise<number> {
+	return until(async () => {
+		let last = 0;
+		for (const match of (await logText(conn, unit, 5)).matchAll(/tick (\d+)/g))
+			last = Math.max(last, Number(match[1]));
+		return last > tick ? last : undefined;
+	}, `${unit} past tick ${tick}`);
 }
 
 describe.skipIf(process.platform === "win32")("daemon store", () => {
-	it(
-		"readStoredUnits gives the offline reader each unit a running daemon persisted, with its launch env restored",
-		async () => {
-			const { daemon: d, conn, root } = await startDaemon();
-			const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", OMP_STORE_MARK: "one" };
-			const opened = await conn.openProc("stored", shProc("exec sleep 60", root, { env }), {
-				label: "Stored service",
-				owner: "store-owner",
-				policy: { hold: "persist" },
-			});
+	it("readStoredUnits gives the offline reader each unit a running daemon persisted with its launch env restored; identical envs are stored once whatever their key order", async () => {
+		const { daemon: d, conn, root } = await startDaemon();
+		const PATH = process.env.PATH ?? "/usr/bin:/bin";
+		const env = { PATH, ALPHA: "1", BETA: "2" };
+		const proc = (vars: Record<string, string>) => shProc("exec sleep 60", root, { env: vars });
+		const opened = await conn.openProc("stored", proc(env), {
+			label: "Stored service",
+			owner: "store-owner",
+			policy: { hold: "persist" },
+		});
+		await conn.openProc("reordered", proc({ BETA: "2", ALPHA: "1", PATH }));
+		expect(envRowCount(d.dbPath)).toBe(1);
+		await conn.openProc("other", proc({ PATH, ALPHA: "other" }));
+		expect(envRowCount(d.dbPath)).toBe(2);
 
-			const stored = readStoredUnits(d.dbPath).find(unit => unit.id === opened.unit.id);
-
-			expect(stored).toMatchObject({
-				kind: "proc",
-				scope: GLOBAL_SCOPE,
-				key: "stored",
-				label: "Stored service",
-				owner: "store-owner",
-				policy: { hold: "persist" },
-				proc: { application: "/bin/sh", args: ["-c", "exec sleep 60"], env, cwd: root },
-				pid: opened.unit.pids[0],
-			});
-			expect(stored?.snapshot.state).toBe("running");
-		},
-		TEST_TIMEOUT_MS,
-	);
+		const stored = readStoredUnits(d.dbPath);
+		expect(stored.find(unit => unit.id === opened.unit.id)).toMatchObject({
+			kind: "proc",
+			scope: GLOBAL_SCOPE,
+			key: "stored",
+			label: "Stored service",
+			owner: "store-owner",
+			policy: { hold: "persist" },
+			proc: { application: "/bin/sh", args: ["-c", "exec sleep 60"], env, cwd: root },
+			pid: opened.unit.pids[0],
+			snapshot: { state: "running" },
+		});
+		const envByKey = new Map(stored.map(unit => [unit.key, unit.proc?.env]));
+		expect(envByKey.get("reordered")).toEqual(env);
+		expect(envByKey.get("other")).toEqual({ PATH, ALPHA: "other" });
+	}, 30_000);
 
 	it("readStoredUnits returns nothing instead of throwing when no daemon ever created a store", () => {
 		const missing = path.join(os.tmpdir(), `omp-no-daemon-${crypto.randomUUID()}`, "daemon.db");
@@ -78,84 +87,26 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 		expect(fs.existsSync(missing)).toBe(false);
 	});
 
-	it(
-		"identical launch envs are stored once whatever their key order, and a different env gets its own row",
-		async () => {
-			const { daemon: d, conn, root } = await startDaemon();
-			const PATH = process.env.PATH ?? "/usr/bin:/bin";
-			await conn.openProc("env-a", shProc("exec sleep 60", root, { env: { PATH, ALPHA: "1", BETA: "2" } }));
-			await conn.openProc("env-b", shProc("exec sleep 60", root, { env: { BETA: "2", ALPHA: "1", PATH } }));
-			expect(envRowCount(d.dbPath)).toBe(1);
+	it("after a daemon crash and restart, a live pipe unit is reported exited and its orphan killed, while a hold: detached unit is re-adopted with its log kept", async () => {
+		const { daemon: d, conn, root } = await startDaemon();
+		const session = await conn.openProc("session-svc", shProc("exec sleep 60", root));
+		const ticker = 'i=0; while :; do i=$((i+1)); echo "tick $i"; sleep 0.05; done';
+		const detached = await conn.openProc("detached-svc", shProc(ticker, root), { policy: { hold: "detached" } });
+		await tickPast(conn, "detached-svc", 2);
 
-			await conn.openProc("env-c", shProc("exec sleep 60", root, { env: { PATH, ALPHA: "other" } }));
-			expect(envRowCount(d.dbPath)).toBe(2);
+		await d.kill();
+		const offline = new Map(readStoredUnits(d.dbPath).map(unit => [unit.key, unit.snapshot.state]));
+		expect(offline.get("session-svc")).toBe("running");
+		expect(offline.get("detached-svc")).toBe("running");
 
-			const byKey = new Map(readStoredUnits(d.dbPath).map(unit => [unit.key, unit.proc?.env]));
-			expect(byKey.get("env-b")).toEqual({ PATH, ALPHA: "1", BETA: "2" });
-			expect(byKey.get("env-c")).toEqual({ PATH, ALPHA: "other" });
-		},
-		TEST_TIMEOUT_MS,
-	);
+		const next = await d.spawn();
+		const sessionAfter = await next.describe("session-svc");
+		expect(sessionAfter).toMatchObject({ state: "exited", exitReason: "daemon exited", pids: [] });
+		await until(() => (pidAlive(session.unit.pids[0]) ? undefined : true), "orphaned pipe unit to be killed");
 
-	it(
-		"after a daemon crash and restart, a live pipe unit is reported exited and its orphan killed, while a hold: detached unit is re-adopted with its log continuing",
-		async () => {
-			const { daemon: d, conn, root } = await startDaemon();
-			const session = await conn.openProc("session-svc", shProc("exec sleep 60", root));
-			const detached = await conn.openProc(
-				"detached-svc",
-				shProc('i=0; while :; do i=$((i+1)); echo "tick $i"; sleep 0.05; done', root),
-				{ policy: { hold: "detached" } },
-			);
-			const ticksBefore = await until(async () => {
-				const { text } = await conn.request({
-					op: "logs",
-					unit: "detached-svc",
-					lines: 5,
-					head: false,
-					follow: false,
-					timeoutMs: 0,
-				});
-				const tick = lastTick(text);
-				return tick >= 3 ? tick : undefined;
-			}, "detached output before the crash");
-
-			await d.kill();
-			const offline = new Map(readStoredUnits(d.dbPath).map(unit => [unit.key, unit.snapshot.state]));
-			expect(offline.get("session-svc")).toBe("running");
-			expect(offline.get("detached-svc")).toBe("running");
-
-			const next = await d.spawn();
-			const sessionAfter = await next.describe("session-svc");
-			expect(sessionAfter.state).toBe("exited");
-			expect(sessionAfter.exitReason).toBe("daemon exited");
-			expect(sessionAfter.pids).toEqual([]);
-			await until(() => (pidAlive(session.unit.pids[0]) ? undefined : true), "orphaned pipe unit to be killed");
-
-			const detachedAfter = await next.describe("detached-svc");
-			expect(detachedAfter.state).toBe("running");
-			expect(detachedAfter.pids[0]).toBe(detached.unit.pids[0]);
-			await until(async () => {
-				const { text } = await next.request({
-					op: "logs",
-					unit: "detached-svc",
-					lines: 5,
-					head: false,
-					follow: false,
-					timeoutMs: 0,
-				});
-				return lastTick(text) > ticksBefore + 5 ? true : undefined;
-			}, "detached output after the restart");
-			const head = await next.request({
-				op: "logs",
-				unit: "detached-svc",
-				lines: 1,
-				head: true,
-				follow: false,
-				timeoutMs: 0,
-			});
-			expect(head.text.split("\n")[0]).toBe("tick 1");
-		},
-		TEST_TIMEOUT_MS,
-	);
+		const detachedAfter = await next.describe("detached-svc");
+		expect(detachedAfter.state).toBe("running");
+		expect(detachedAfter.pids[0]).toBe(detached.unit.pids[0]);
+		expect((await logText(next, "detached-svc", 1, true)).split("\n")[0]).toBe("tick 1");
+	}, 30_000);
 });

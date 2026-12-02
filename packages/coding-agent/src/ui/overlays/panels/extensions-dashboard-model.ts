@@ -10,6 +10,7 @@
 import type { Accessor } from "@oh-my-pi/pi-tui";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import { tabAt } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ExtensionDashboardRuntime } from "../../../extensibility/inventory/extension-dashboard";
@@ -383,11 +384,9 @@ export class ExtensionDashboardModel {
 			bodyLine >= 0 && bodyLine < layout.contentRows && col >= 2 && col < 2 + layout.left + 3 + layout.right;
 		const overList = inBody && innerCol < layout.left;
 		const overInspector = inBody && innerCol >= layout.left + 3;
-		const tabAt = () => {
-			const zone = layout.zones.find(
-				entry => entry.line === tabLine && innerCol >= entry.start && innerCol < entry.end,
-			);
-			return zone ? this.tabViews()[zone.index] : undefined;
+		const tabUnderPointer = () => {
+			const id = tabAt(layout.tabs, tabLine, innerCol);
+			return id === undefined ? undefined : this.tabViews().find(view => view.id === id);
 		};
 		if (event.button === "wheel-up" || event.button === "wheel-down") {
 			const delta = event.button === "wheel-down" ? 1 : -1;
@@ -397,12 +396,12 @@ export class ExtensionDashboardModel {
 				this.inspectorScroll = Math.max(0, Math.min(this.inspectorScroll + delta, max));
 			}
 		} else if (event.action === "move" || event.action === "drag") {
-			const tab = overTabs ? tabAt() : undefined;
+			const tab = overTabs ? tabUnderPointer() : undefined;
 			this.hoverTab = tab && !tab.muted ? tab.id : null;
 			this.list.setHoverIndex(overList ? this.list.hitTest(bodyLine) : null);
 		} else if (event.button === "left" && event.action === "press") {
 			if (overTabs) {
-				const tab = tabAt();
+				const tab = tabUnderPointer();
 				if (tab) this.selectTab(tab.id);
 			} else if (overList) this.list.handleClick(bodyLine);
 		}

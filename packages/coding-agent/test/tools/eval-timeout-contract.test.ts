@@ -3,37 +3,20 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { jsBackend, pythonBackend } from "@oh-my-pi/pi-coding-agent/eval";
-import type { ExecutorBackendResult } from "@oh-my-pi/pi-coding-agent/eval/backend";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TOOL_TIMEOUTS } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
+import { evalResult, toolSession } from "../helpers/ucodingagen7";
 
 function makeSession(settings: Settings, asyncJobManager?: AsyncJobManager): ToolSession {
-	return {
-		cwd: "/tmp/eval-timeout-contract",
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => null,
+	return toolSession("/tmp/eval-timeout-contract", {
 		settings,
 		asyncJobManager,
-	};
+	});
 }
 
-function result(): ExecutorBackendResult {
-	return {
-		output: "done",
-		exitCode: 0,
-		cancelled: false,
-		truncated: false,
-		artifactId: undefined,
-		totalLines: 1,
-		totalBytes: 4,
-		outputLines: 1,
-		outputBytes: 4,
-		displayOutputs: [],
-	};
-}
+const result = evalResult("done");
 
 describe("eval timeout admission contract", () => {
 	afterEach(() => vi.restoreAllMocks());
@@ -46,7 +29,9 @@ describe("eval timeout admission contract", () => {
 		{ label: "fractional deadline", timeout: 1.25, effective: 1.25 },
 		{ label: "omitted deadline", effective: 30 },
 		{ label: "capped default", cap: 4, effective: 4 },
-		{ label: "disabled deadline", timeout: 0, cap: 5, effective: 0 },
+		{ label: "disabled deadline", timeout: 0, effective: 0 },
+		// #21164: a positive tools.maxTimeout bounds `timeout: 0` too.
+		{ label: "zero under a configured ceiling", timeout: 0, cap: 5, effective: 5 },
 	]) {
 		it(`discloses a changed supplied deadline before execution (${label})`, async () => {
 			const settings = Settings.isolated(cap === undefined ? {} : { "tools.maxTimeout": cap });
@@ -60,7 +45,7 @@ describe("eval timeout admission contract", () => {
 				} else {
 					expect(updates).toEqual([]);
 				}
-				return result();
+				return result;
 			});
 			const output = await new EvalTool(makeSession(settings)).execute(
 				"timeout-admission",
@@ -131,7 +116,7 @@ describe("eval timeout admission contract", () => {
 			const aborted = Promise.withResolvers<void>();
 			options.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
 			await aborted.promise;
-			return { ...result(), cancelled: true };
+			return { ...result, cancelled: true };
 		});
 		try {
 			const output = await new EvalTool(makeSession(settings, manager)).execute("background-timeout", {

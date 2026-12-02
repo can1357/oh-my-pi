@@ -1,11 +1,5 @@
-/**
- * Per-agent settings migrations, advisor defaults for spawned sessions, and
- * discovery of nested per-subagent `__advisor.jsonl` transcripts.
- */
-import { afterEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { describe, expect, it } from "bun:test";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -20,37 +14,24 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 describe("per-agent settings migrations", () => {
-	let agentDir = "";
-	afterEach(() => {
-		if (agentDir) fs.rmSync(agentDir, { recursive: true, force: true });
-	});
+	async function load(config: string): Promise<Settings> {
+		await using dir = await TempDir.create("@omp-advisor-migration-");
+		await Bun.write(dir.join("config.yml"), config);
+		const settings = await Settings.loadReadOnly({ agentDir: dir.path(), cwd: dir.path() });
+		return settings;
+	}
 
-	const load = async (configYml: string): Promise<Settings> => {
-		agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-advisor-migration-"));
-		fs.writeFileSync(path.join(agentDir, "config.yml"), configYml);
-		return await Settings.loadReadOnly({ agentDir, cwd: agentDir });
-	};
-
-	it("migrates nested advisor.subagents=true to task.agentAdvisor task=on", async () => {
-		const settings = await load("advisor:\n  subagents: true\n");
-		expect(cfgTaskAgentAdvisor.get(settings)).toEqual({ task: "on" });
-	});
-
-	it("migrates flat advisor.subagents=true", async () => {
-		const settings = await load('"advisor.subagents": true\n');
-		expect(cfgTaskAgentAdvisor.get(settings)).toEqual({ task: "on" });
-	});
-
-	it("migrates advisor.subagents=false to task=off so a lower layer keeps overriding", async () => {
-		// Migration runs per config file: a project-level `false` must survive as
-		// an explicit "off" or a migrated global `true` would win the merge.
-		const settings = await load("advisor:\n  subagents: false\n");
-		expect(cfgTaskAgentAdvisor.get(settings)).toEqual({ task: "off" });
-	});
-
-	it("keeps an explicit task.agentAdvisor entry over the legacy toggle", async () => {
-		const settings = await load('advisor:\n  subagents: true\ntask:\n  agentAdvisor:\n    task: "off"\n');
-		expect(cfgTaskAgentAdvisor.get(settings)).toEqual({ task: "off" });
+	it.each([
+		["nested true", "advisor:\n  subagents: true\n", "on"],
+		["flat true", '"advisor.subagents": true\n', "on"],
+		["explicit false", "advisor:\n  subagents: false\n", "off"],
+		[
+			"new value beats legacy toggle",
+			'advisor:\n  subagents: true\ntask:\n  agentAdvisor:\n    task: "off"\n',
+			"off",
+		],
+	] as const)("migrates advisor settings with %s", async (_name, config, task) => {
+		expect(cfgTaskAgentAdvisor.get(await load(config))).toEqual({ task });
 	});
 
 	it("normalizes boolean per-agent prewalk, prewalk-auto and advisor overrides", async () => {
@@ -82,62 +63,39 @@ describe("createSubagentSettings advisor default", () => {
 	});
 });
 
-/** Minimal current-version session JSONL: header + one user/assistant exchange. */
 function sessionFixtureJsonl(id: string): string {
-	const timestamp = new Date().toISOString();
-	const header = { type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd: "/tmp" };
-	const userEntry = {
-		type: "message",
-		id: "m1",
-		parentId: null,
-		timestamp,
-		message: { role: "user", content: "hello", timestamp: 1 },
-	};
-	const assistantEntry = {
-		type: "message",
-		id: "m2",
-		parentId: "m1",
-		timestamp,
-		message: {
-			role: "assistant",
-			content: [{ type: "text", text: "reply" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "test-model",
-			usage: {},
-			stopReason: "stop",
-			timestamp: 2,
+	const timestamp = "2026-01-01T00:00:00.000Z";
+	const entries = [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp, cwd: "/tmp" },
+		{
+			type: "message",
+			id: "m1",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: "hello", timestamp: 1 },
 		},
-	};
-	return `${JSON.stringify(header)}\n${JSON.stringify(userEntry)}\n${JSON.stringify(assistantEntry)}\n`;
+	];
+	return `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
 }
 
-describe("subagent advisor transcript discovery", () => {
-	it("registers nested per-subagent __advisor.jsonl transcripts under their owning subagent", async () => {
-		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-subagent-advisor-"));
-		try {
-			// Main session advisor: <session>/__advisor.jsonl. Subagent advisor:
-			// one level deeper, <session>/<SubId>/__advisor.jsonl — the recorder
-			// derives the directory from the subagent's own session file.
-			fs.writeFileSync(path.join(dir, "main.jsonl"), sessionFixtureJsonl("main"));
-			fs.mkdirSync(path.join(dir, "main", "Sub1"), { recursive: true });
-			fs.writeFileSync(path.join(dir, "main", "__advisor.jsonl"), sessionFixtureJsonl("main-advisor"));
-			fs.writeFileSync(path.join(dir, "main", "Sub1.jsonl"), sessionFixtureJsonl("sub1"));
-			fs.writeFileSync(path.join(dir, "main", "Sub1", "__advisor.jsonl"), sessionFixtureJsonl("sub1-advisor"));
+it("registers nested advisor transcripts under the parent that owns them", async () => {
+	await using dir = await TempDir.create("@omp-subagent-advisor-");
+	for (const [file, id] of [
+		["main.jsonl", "main"],
+		["main/__advisor.jsonl", "main-advisor"],
+		["main/Sub1.jsonl", "sub1"],
+		["main/Sub1/__advisor.jsonl", "sub1-advisor"],
+	]) {
+		await Bun.write(dir.join(file), sessionFixtureJsonl(id));
+	}
+	const registry = new AgentRegistry();
+	await registerPersistedSubagents(registry, dir.join("main.jsonl"));
 
-			const registry = new AgentRegistry();
-			await registerPersistedSubagents(registry, path.join(dir, "main.jsonl"));
-
-			expect(registry.get("Sub1")?.kind).toBe("sub");
-			const mainAdvisor = registry.get(`${MAIN_AGENT_ID}/advisor`);
-			expect(mainAdvisor?.kind).toBe("advisor");
-			expect(mainAdvisor?.parentId).toBe(MAIN_AGENT_ID);
-			const subAdvisor = registry.get("Sub1/advisor");
-			expect(subAdvisor?.kind).toBe("advisor");
-			expect(subAdvisor?.parentId).toBe("Sub1");
-			expect(subAdvisor?.sessionFile).toBe(path.join(dir, "main", "Sub1", "__advisor.jsonl"));
-		} finally {
-			fs.rmSync(dir, { recursive: true, force: true });
-		}
+	expect(registry.get("Sub1")?.kind).toBe("sub");
+	expect(registry.get(`${MAIN_AGENT_ID}/advisor`)).toMatchObject({ kind: "advisor", parentId: MAIN_AGENT_ID });
+	expect(registry.get("Sub1/advisor")).toMatchObject({
+		kind: "advisor",
+		parentId: "Sub1",
+		sessionFile: dir.join("main/Sub1/__advisor.jsonl"),
 	});
 });

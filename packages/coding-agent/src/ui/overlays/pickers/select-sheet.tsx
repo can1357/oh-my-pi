@@ -1,16 +1,10 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The small selector sheet (thinking level, queue mode, theme, show images,
- * session account, …): a `picker` docked as child `picker` of a column, with
- * `Select ⏎` / `Close esc` actions.
- *
- * The sheet owns its selection. A Tern terminal (or the terminal backend's
- * `picker` widget) reports what the user did: `select` moves the selection
- * (and previews it through `onHighlight`), `activate` or `confirm` picks the
- * item, `close`/`cancel` cancels. Events addressed to any other keypath are
- * not the sheet's.
+ * The selector sheet (thinking level, queue mode, theme, accounts, plugins, …): a `picker` keyed
+ * {@link PICKER_KEY} in a column. It owns the selection: `select` moves it (previewed through `onHighlight`),
+ * `activate` or the `confirm` action picks, `close`/`cancel` cancels; other keypaths' events are not its own.
  */
-import { type Accessor, type JSXNode, read, type Reactive, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, read, type Reactive, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import type { TspPickerAction, TspPickerColumn, TspPickerItem, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { cancelKbd, confirmKbd } from "../../keys/hints";
@@ -45,41 +39,38 @@ export interface SelectSheetProps {
 	readonly subtitle?: Reactive<TspPickerProps["subtitle"]>;
 	readonly icon?: string;
 	readonly noun?: string;
+	readonly layout?: TspPickerProps["layout"];
 	readonly items: Reactive<readonly TspPickerItem[]>;
-	/** The item selected at open (default: the first). */
-	readonly initial?: string;
+	readonly empty?: string;
+	/** Items in use; the first is selected at open (default: the first item). */
 	readonly current?: readonly string[];
+	/** The selection, when the host reads it too. */
+	readonly selected?: Signal<string | null>;
 	readonly columns?: readonly TspPickerColumn[];
 	/** The primary action's label (default `Select`). */
 	readonly confirmLabel?: string;
+	/** The action bar (default: confirm and close); acts besides confirm/close/cancel go to `onAction`. */
+	readonly actions?: Reactive<readonly TspPickerAction[]>;
 	/** The search text (omp's filter); absent: no search field. */
 	readonly query?: Reactive<string>;
 	/** The search caret (UTF-16 offset). */
 	readonly cursor?: Reactive<number>;
-	/** The terminal look. */
 	readonly term?: Reactive<PickerTerm>;
-	/** The user picked `id`. */
 	onPick(id: string): void;
+	/** Treat the legacy `cancel` action as `close` (default: true). */
+	readonly acceptCancelAction?: boolean;
 	onCancel(): void;
-	/** The selection moved to `id`. */
 	onHighlight?(id: string): void;
-}
-
-/** The selection state of a select sheet. */
-export interface SelectSheetState {
-	readonly selected: Accessor<string | null>;
-	select(id: string): void;
+	onAction?(act: string): void;
 }
 
 /** A select sheet (see the module docs). */
 export function SelectSheet(props: SelectSheetProps): JSXNode {
 	const items = (): readonly TspPickerItem[] => read(props.items);
-	const first = items()[0]?.id ?? null;
-	const selected = signal<string | null>(
-		props.initial !== undefined && items().some(item => item.id === props.initial) ? props.initial : first,
-	);
-	const has = (id: string): boolean => items().some(item => item.id === id);
-	const actions = [
+	const has = (id: string | undefined): id is string => items().some(item => item.id === id);
+	const initial = props.current?.[0];
+	const selected = props.selected ?? signal<string | null>(has(initial) ? initial : (items()[0]?.id ?? null));
+	const actions = props.actions ?? [
 		pickerAction("confirm", props.confirmLabel ?? "Select", confirmKbd(), { primary: true }),
 		closeAction(),
 	];
@@ -92,15 +83,16 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 				icon={props.icon}
 				noun={props.noun ?? "options"}
 				size="md"
-				layout="rows"
+				layout={props.layout ?? "rows"}
 				preview="none"
 				query={() => (props.query === undefined ? null : read(props.query))}
 				cursor={() => (props.query === undefined ? undefined : (read(props.cursor) ?? 0))}
 				items={items}
 				selected={selected}
 				current={props.current}
+				empty={props.empty}
 				columns={props.columns}
-				actions={actions}
+				actions={() => read(actions)}
 				confirm={null}
 				term={() => read(props.term)}
 				onSelect={id => {
@@ -114,11 +106,11 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 					props.onPick(id);
 				}}
 				onAction={act => {
-					if (act === "close" || act === "cancel") props.onCancel();
+					if (act === "close" || (act === "cancel" && props.acceptCancelAction !== false)) props.onCancel();
 					else if (act === "confirm") {
 						const id = selected();
 						if (id !== null) props.onPick(id);
-					}
+					} else props.onAction?.(act);
 				}}
 			/>
 		</col>
