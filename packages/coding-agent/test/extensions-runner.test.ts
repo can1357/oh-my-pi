@@ -1662,6 +1662,16 @@ describe("ExtensionRunner", () => {
 			]);
 		});
 
+		it("refuses a headless call without approval handlers before rendering its prompt", async () => {
+			const formatApprovalDetails = vi.fn((): string[] => {
+				throw new Error("formatter failed");
+			});
+			await expect(
+				exec({ ...approvalTool, formatApprovalDetails }, bareRunner(), {}, toolContext()),
+			).rejects.toThrow('Tool "dangerous_tool" requires approval but no interactive UI available.');
+			expect(formatApprovalDetails).not.toHaveBeenCalled();
+		});
+
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
 			const runner = bareRunner();
 			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
@@ -1958,7 +1968,9 @@ describe("ExtensionRunner", () => {
 					async (_title: string, _options: string[], dialogOptions?: ExtensionUIDialogOptions) => {
 						dialogSignal = dialogOptions?.signal;
 						opened.resolve();
-						await new Promise<void>(resolve => dialogSignal?.addEventListener("abort", () => resolve()));
+						const closed = Promise.withResolvers<void>();
+						dialogSignal?.addEventListener("abort", () => closed.resolve());
+						await closed.promise;
 						return undefined;
 					},
 				);
@@ -2117,7 +2129,9 @@ describe("ExtensionRunner", () => {
 					async (_title: string, _options: string[], dialogOptions?: ExtensionUIDialogOptions) => {
 						opened.push(() => {});
 						if (opened.length === 2) bothOpen.resolve();
-						await new Promise<void>(resolve => dialogOptions?.signal?.addEventListener("abort", () => resolve()));
+						const closed = Promise.withResolvers<void>();
+						dialogOptions?.signal?.addEventListener("abort", () => closed.resolve());
+						await closed.promise;
 						return undefined;
 					},
 				);
