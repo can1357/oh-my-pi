@@ -182,7 +182,7 @@ const CRITICAL_RM_TEXT_PATTERNS = [
 	/\bsudo\s+rm\b/i, // any `sudo rm`.
 ];
 
-/** Bash syntax the simple-command reading does not follow: a substitution, a parameter, a backtick, a comment or a continuation. A redirect is read as a word, see isCriticalRemoval. */
+/** Bash syntax the simple-command reading does not follow: a substitution, a parameter, a backtick, a comment or a continuation. A redirect is read as a word, see isProtectedOperand. */
 const UNREAD_BASH_SYNTAX = /[`$#]|\\\n/;
 
 /** Commands that print, read, move or test text and never run an argument as a command line. `rg` and `git grep` are left out: `--pre` and `-O` run one. `printf` is left out: `printf -v` assigns a string that a later command can run (a zsh function, a bash hash entry). */
@@ -216,6 +216,14 @@ const TEXT_ONLY_GIT_SUBCOMMANDS = new Set(["add", "blame", "diff", "log", "show"
 const RM_PROTECTED_OPERAND = new RegExp(`^(?:${RM_PROTECTED_TARGET.source})$`, "u");
 
 /**
+ * Whether an rm operand is a protected root. A redirect glued to the operand ends it, as the shell reads it: `/>/dev/null`
+ * deletes `/`. The operand's text before its first `<` or `>` is the path.
+ */
+function isProtectedOperand(operand: string): boolean {
+	return RM_PROTECTED_OPERAND.test(operand.split(/[<>]/, 1)[0] ?? "");
+}
+
+/**
  * Whether one simple command is a critical rm: its command word is rm, and it either passes
  * `--no-preserve-root` among its options, or takes a recursive or force flag before a protected root.
  * Options are read as rm reads them. Every operand from the first one on is checked, after `--` as well,
@@ -227,9 +235,9 @@ function isCriticalRmCall(words: readonly string[]): boolean {
 	let recursiveOrForce = false;
 	for (const [index, word] of args.entries()) {
 		if (word === "--")
-			return recursiveOrForce && args.slice(index + 1).some(operand => RM_PROTECTED_OPERAND.test(operand));
+			return recursiveOrForce && args.slice(index + 1).some(isProtectedOperand);
 		if (word.length < 2 || !word.startsWith("-")) {
-			return recursiveOrForce && args.slice(index).some(operand => RM_PROTECTED_OPERAND.test(operand));
+			return recursiveOrForce && args.slice(index).some(isProtectedOperand);
 		}
 		if (word === "--no-preserve-root") return true;
 		if (/^(?:-[a-z]*[rf][a-z]*|--recursive|--force)$/i.test(word)) recursiveOrForce = true;
@@ -281,15 +289,7 @@ const RM_RUN_WORD = /(?:^|[/$])(?:rm|sudo)$/i;
  */
 function isCriticalRemoval(command: string): boolean {
 	const simple = tokenizeShellSegments(command);
-	if (!UNREAD_BASH_SYNTAX.test(command) && simple.every(isJudgedSimpleCommand)) {
-		return simple.some(
-			words =>
-				isCriticalRmCall(words) ||
-				// A redirect glued to an operand (`rm -rf />/dev/null`) hides the root in its word, so the rm text is matched too.
-				((words[0] ?? "").toLowerCase() === "rm" &&
-					CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(words.join(" ")))),
-		);
-	}
+	if (!UNREAD_BASH_SYNTAX.test(command) && simple.every(isJudgedSimpleCommand)) return simple.some(isCriticalRmCall);
 	return (
 		CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(command)) ||
 		simple.some(words => {

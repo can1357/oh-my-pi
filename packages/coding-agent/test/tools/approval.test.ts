@@ -435,6 +435,8 @@ describe("bash critical patterns", () => {
 			override: true,
 			reason: "Critical pattern detected",
 		});
+		expect(bashApproval("rm -rf 'backup of /etc'")).toBe("exec");
+		expect(bashApproval("rm foo 'sudo rm bar'")).toBe("exec");
 	});
 
 	it.each(["pwd && nice rm -rf \"/\"", "pwd && nohup rm -rf '/'", "pwd && timeout 5 r\\m -rf /"])(
