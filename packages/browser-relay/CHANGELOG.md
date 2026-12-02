@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
 ### Added
 
 - Added a session switcher to the side panel that lists your previous chats so you can pick one and continue it.

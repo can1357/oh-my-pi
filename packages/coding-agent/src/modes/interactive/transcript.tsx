@@ -75,6 +75,7 @@ import {
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
+import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
 import type {
@@ -506,13 +507,13 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
-		const fleet = spec.name === "task" && builtIn ? this.#host.fleet : undefined;
+		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
 		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		const presentedId = signal(spec.id);
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
 		// draws its look (not with tool activity hidden or a compact presentation). A replayed one
-		// does not hold (a rebuild would pin the transcript behind it).
+		// (its result dated by history) does not hold (a rebuild would pin the transcript behind it).
 		const striking = spec.name === "todo" ? signal(false) : undefined;
 		let strikeEnd: Timer | undefined;
 		const factory = () => {
@@ -570,9 +571,15 @@ export class TranscriptPresenter {
 			call,
 			updateArgs: args => call.updateArgs(args),
 			updateStreamPreview: preview => call.updateStreamPreview(preview),
-			updateResult: (result, partial) => {
-				call.updateResult(result, partial);
-				if (striking && !partial && completesTasks(result) && untrack(call.facts.startedAt) !== undefined) {
+			updateResult: (result, partial, _toolCallId, at) => {
+				call.updateResult(result, partial, at);
+				if (
+					striking &&
+					at === undefined &&
+					!partial &&
+					completesTasks(result) &&
+					untrack(call.facts.startedAt) !== undefined
+				) {
 					clearTimeout(strikeEnd);
 					striking.set(true);
 					strikeEnd = setTimeout(() => striking.set(false), TODO_STRIKE_HOLD_MS);
@@ -580,7 +587,7 @@ export class TranscriptPresenter {
 				settleIfFinal(result, partial);
 			},
 			setArgsComplete: () => call.setArgsComplete(),
-			setExecutionStarted: () => call.setExecutionStarted(),
+			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
 			parkAsBackground: () => {},
 			seal: () => {
 				call.seal();
@@ -588,6 +595,33 @@ export class TranscriptPresenter {
 			},
 			rename: newId => presentedId.set(newId),
 		};
+	}
+
+	/**
+	 * Mount the files a settled `toolName` call changed outside the edit tools (`details.changes`:
+	 * `sed -i` in a bash run, the Python an eval cell ran), each as the settled card of the edit or
+	 * write call that would have made the change, after what the transcript holds. `at` dates them
+	 * (a replayed result's time; default now).
+	 */
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
+		const { viewSession } = this.#host;
+		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
+			const spec: ToolCallSpec = {
+				name: change.name,
+				args: change.args,
+				// The built-in's card (its label, edit mode) even when an extension tool took the name.
+				tool: viewSession.hasBuiltInTool(change.name) ? viewSession.getToolByName(change.name) : undefined,
+				id: change.id,
+				cwd: viewSession.sessionManager.getCwd(),
+				...(at !== undefined ? { timestamp: at } : {}),
+			};
+			// The built-in presenter: the change carries the built-in's details.
+			const pending = this.#presentCard(spec, true, undefined);
+			this.register(pending.block, { kind: "tool", tool: pending });
+			pending.setExecutionStarted(change.id, at);
+			pending.updateResult(change.result, false, change.id, at);
+			pending.seal();
+		}
 	}
 
 	/** A built-in `write` to a reply URL: its content drawn as assistant prose. */

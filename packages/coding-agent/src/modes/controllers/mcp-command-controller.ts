@@ -662,7 +662,7 @@ export class MCPCommandController {
 		]);
 	}
 
-	/** /mcp list: configured, discovered, disabled, and built-in-replaced servers. */
+	/** /mcp list: configured, discovered, mounted, disabled, and built-in-replaced servers. */
 	async #handleList(): Promise<void> {
 		const cwd = getProjectDir();
 		const userPath = getMCPConfigPath("user", cwd);
@@ -678,12 +678,15 @@ export class MCPCommandController {
 		const configServerNames = new Set(configured.flatMap(c => Object.keys(c.servers)));
 		const disabledServerNames = new Set(userConfig.disabledServers ?? []);
 
-		// Runtime-discovered servers not in config files
 		const manager = this.#ctx.mcpManager;
+		// Servers `o2ctl mcp mount` connected for this process
+		const mountedServers = manager?.listServers().filter(server => server.origin === "mounted") ?? [];
+		const mountedNames = new Set(mountedServers.map(server => server.name));
+		// Runtime-discovered servers not in config files
 		const discoveredServers: { name: string; source: SourceMeta }[] = [];
 		if (manager) {
 			for (const name of await collectMcpServerNames(this.#ctx, { userConfig, projectConfig })) {
-				if (configServerNames.has(name) || disabledServerNames.has(name)) continue;
+				if (configServerNames.has(name) || disabledServerNames.has(name) || mountedNames.has(name)) continue;
 				const source = manager.getSource(name);
 				if (source) discoveredServers.push({ name, source });
 			}
@@ -693,6 +696,7 @@ export class MCPCommandController {
 		if (
 			configServerNames.size === 0 &&
 			discoveredServers.length === 0 &&
+			mountedServers.length === 0 &&
 			disabledServerNames.size === 0 &&
 			!builtinDrops?.size
 		) {
@@ -731,6 +735,13 @@ export class MCPCommandController {
 				items.map(({ name }) => `  ${fg("accent", name)}${statusOf(name)}`),
 			);
 		}
+		section(
+			"Mounted",
+			" (o2ctl mcp mount, not saved):",
+			mountedServers.map(
+				server => `  ${fg("accent", server.name)}${statusOf(server.name)} ${fg("dim", `[${server.transport}]`)}`,
+			),
+		);
 		// Third-party servers disabled via /mcp disable
 		const disabledRows = [...disabledServerNames]
 			.filter(name => !configServerNames.has(name))

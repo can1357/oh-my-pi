@@ -288,6 +288,60 @@ describe("ensureSharedBrowser", () => {
 		expect(stub.units.get(NAME)?.state).toBe("exited");
 	});
 
+	it("waits for a freshly started Chrome whose DevTools endpoint answers late instead of stopping it", async () => {
+		// Regression (#21292): Chrome printed `DevTools listening on ws://…` but its first /json/version
+		// probe went unanswered; the single probe stopped the healthy Chrome and failed the open.
+		stub.launch = () => ({ readyMatch: devtools(9150), pids: [7171] });
+		let probes = 0;
+		spyOn(attach, "probeCdpStatus").mockImplementation(async () => (++probes >= 3 ? 200 : null));
+
+		const endpoint = await attachShared();
+
+		expect(new URL(endpoint.wsEndpoint).port).toBe("9150");
+		expect(stub.opens).toHaveLength(1);
+		expect(stub.stops).toEqual([]);
+		expect(stub.units.get(NAME)?.state).toBe("running");
+		await endpoint.lease.release();
+	});
+
+	it("drops the daemon lease when the open is aborted while a fresh Chrome's endpoint stays silent", async () => {
+		stub.launch = () => ({ readyMatch: devtools(9170), pids: [9191] });
+		const controller = new AbortController();
+		spyOn(attach, "probeCdpStatus").mockImplementation(async () => {
+			controller.abort();
+			return null;
+		});
+
+		await expect(ensureSharedBrowser({ projectDir, headless: true, signal: controller.signal })).rejects.toThrow();
+
+		expect(stub.leases.size).toBe(0);
+	});
+
+	it("reports that Chrome exited, not that it was silent, when it dies after printing its DevTools endpoint", async () => {
+		stub.launch = () => ({ readyMatch: devtools(9160), pids: [8181] });
+		spyOn(attach, "probeCdpStatus").mockImplementation(async () => {
+			const unit = stub.units.get(NAME);
+			if (unit) {
+				unit.state = "exited";
+				unit.exitCode = 0;
+				unit.pids = [];
+			}
+			return null;
+		});
+
+		const error = await attachShared().then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect(error).toBeInstanceOf(Error);
+		const message = (error as Error).message;
+		expect(message).toContain("exited with code 0 after printing its DevTools endpoint");
+		expect(message).not.toContain("did not answer");
+		// Nothing left to stop: the exit was Chrome's own.
+		expect(stub.stops).toEqual([]);
+	});
+
 	it("drops the daemon lease once when the handle is disposed, and a later reconnect does not retake it", async () => {
 		seedLiveUnit(9201);
 		answering.add(9201);

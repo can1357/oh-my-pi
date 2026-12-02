@@ -29,6 +29,7 @@ import { isLowSignalTitleInput, isNoTitleSentinel, normalizeGeneratedTitle } fro
 import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
+import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { reportProgramResume } from "./program-resume";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -345,36 +346,6 @@ export async function generateSessionTitle(
 	}
 }
 
-export async function generateTitleOnline(
-	firstMessage: string,
-	registry: ModelRegistry,
-	settings: Settings,
-	sessionId?: string,
-	currentModel?: Model<Api>,
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined,
-	signal?: AbortSignal,
-	customSystemPrompt?: string,
-	credentialSourceSessionId?: string,
-	onUsage?: TitleUsageReporter,
-): Promise<string | null> {
-	const models = getTitleModels(registry, settings, currentModel);
-	if (models.length === 0) {
-		logger.warn("title-generator: no title model found", { titleSessionId: sessionId, reason: "no-title-model" });
-		return null;
-	}
-	return generateTitleOnlineWithModels(
-		firstMessage,
-		models,
-		registry,
-		sessionId,
-		metadataResolver,
-		signal,
-		customSystemPrompt,
-		credentialSourceSessionId,
-		onUsage,
-	);
-}
-
 async function generateTitleOnlineWithModels(
 	firstMessage: string,
 	models: Model<Api>[],
@@ -669,11 +640,6 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
 	return sanitizeTerminalTitlePart(baseName);
 }
 
-export function formatSessionTerminalTitle(sessionName: string | undefined, cwd?: string): string {
-	const label = sanitizeTerminalTitlePart(sessionName) ?? getFallbackTerminalTitle(cwd);
-	return label ? `${DEFAULT_TERMINAL_TITLE}: ${label}` : DEFAULT_TERMINAL_TITLE;
-}
-
 /**
  * Set the terminal title through the native Win32 API or OSC 0.
  *
@@ -880,11 +846,11 @@ export const TERMINAL_TITLE_SPINNER_STYLES: Record<TerminalTitleSpinnerStyle, re
 	line: ["-", "\\", "|", "/"],
 };
 
-/** WSL stdout still crosses ConPTY at the `wslhost` boundary, so its working title stays static (`:`). */
+/** WSL (ConPTY cost) and VS Code (each title change redraws the tab list, dropping close clicks) keep the working title static (`:`). */
 const isStaticTitleHost = (
 	platform: NodeJS.Platform = process.platform,
 	env: NodeJS.ProcessEnv = $env as NodeJS.ProcessEnv,
-): boolean => isWsl(platform, env);
+): boolean => isWsl(platform, env) || detectTerminalId(env) === "vscode";
 const STATIC_TITLE_WORKING_SEPARATOR = ":";
 /** The user's turn: the title reads like a shell prompt awaiting input. */
 const TITLE_IDLE_SEPARATOR = ">";
@@ -1063,7 +1029,7 @@ function startTerminalTitleSpinner(): void {
 
 /**
  * Reflect the agent run state in the terminal title's separator: `working`
- * animates (static `:` under WSL), `idle` shows `>` (your turn), and
+ * animates (static `:` under WSL and VS Code), `idle` shows `>` (your turn), and
  * `attention` shows `!` (agent blocked on you). Gated off by `tui.titleState`.
  */
 export function setTerminalTitleState(state: TerminalTitleState): void {

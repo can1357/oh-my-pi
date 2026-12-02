@@ -462,6 +462,9 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 /** Custom message type for hidden interrupted-thinking continuity context. */
 export const INTERRUPTED_THINKING_MESSAGE_TYPE = "interrupted-thinking";
 
+/** Custom message type naming the subagents a restored turn must not spawn again (`omp --restore`). */
+export const RESTORED_SUBAGENTS_MESSAGE_TYPE = "restored-subagents";
+
 /** Custom message type for the transient checkpoint-active reminder. */
 export const CHECKPOINT_ACTIVE_REMINDER_TYPE = "checkpoint-active-reminder";
 
@@ -1133,6 +1136,16 @@ export function invalidateConvertToLlmArrayCache(messages: AgentMessage[]): void
 	convertArrayCache.delete(messages);
 }
 
+/**
+ * Swap a running loop's live history for `replacement` in place. The loop reads
+ * this array (not `Agent.state.messages`) before its next model call, so a
+ * mid-run rewrite of the agent state alone would still send the old history.
+ */
+export function replaceLiveMessages(live: AgentMessage[], replacement: AgentMessage[]): void {
+	live.splice(0, live.length, ...replacement);
+	invalidateConvertToLlmArrayCache(live);
+}
+
 registerMessageCacheInvalidator(message => {
 	steeringWrapperCache.delete(message);
 	convertCache.delete(message);
@@ -1285,7 +1298,7 @@ interface VoiceScope {
 }
 
 /** A prompt the user wrote: typed, a `/skill:` invocation, or a collab peer's prompt; never agent-sent or synthetic. */
-function isUserWrittenPrompt(m: AgentMessage): boolean {
+export function isUserWrittenPrompt(m: AgentMessage): boolean {
 	if (m.role === "user") return m.attribution !== "agent" && m.synthetic !== true;
 	return m.role === "custom" && !m.excludeFromContext && isUserTurnInitiator(m);
 }

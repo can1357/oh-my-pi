@@ -30,7 +30,7 @@ import type {
 import { flattenLine } from "../../text/sanitize";
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
-import { formatKeyCaps, keyHintPlatform } from "../../theme/keys";
+import { formatKeyCaps, keyHintPlatform, keyStyleOf } from "../../theme/keys";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit, type PaintContext, type Painter } from "../paint";
 import { nodeState } from "../widgets";
@@ -354,17 +354,19 @@ export function actionHint(actions: readonly TspPickerAction[] | undefined): str
 	return parts.join(" · ");
 }
 
-/** Draw keycaps in the theme's symbol preset, preserving chords and alternative keys. */
+/** Draw keycaps in the theme's glyphs, preserving chords and alternative keys. */
 export function keyCapsFor(theme: Theme, keys: readonly string[]): string {
-	return formatKeyCaps(keys, { preset: theme.symbols.preset, platform: keyHintPlatform() });
+	return formatKeyCaps(keys, keyStyleOf(theme.symbols, keyHintPlatform()));
 }
 
-/** Draw enabled picker action hints with keycaps in the theme's symbol preset. */
+/** Draw enabled picker action hints with keycaps in the theme's glyphs. */
 export function actionHintFor(theme: Theme, actions: readonly TspPickerAction[] | undefined): string {
 	const parts: string[] = [];
 	for (const action of actions ?? []) {
 		if (!action.keys || action.keys.length === 0 || action.disabled) continue;
-		parts.push(`${keyCapsFor(theme, action.keys)} ${action.label.toLowerCase()}`);
+		const keycaps = keyCapsFor(theme, action.keys);
+		const label = action.label.toLowerCase();
+		parts.push(keycaps === "" ? label : `${keycaps} ${label}`);
 	}
 	return parts.join(" · ");
 }

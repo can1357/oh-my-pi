@@ -676,9 +676,10 @@ async function openOnKind(
 		const tab = result.tab;
 		const url = tab.info.url;
 		const title = tab.info.title ?? "";
-		// Both the open line and the persisted Eval status use this display URL: a relay page is the user's own
-		// browser, whose redirects can carry auth state in the query.
-		details.url = kind.kind === "relay" ? redactUrlForLog(url, "omit") : url;
+		// Both the open line and the persisted Eval status use this display URL, which an Eval cell prints even when
+		// it never shows the tab: query, fragment and userinfo are dropped, as redirects and signed links carry
+		// tokens there. The full address stays readable through `tab.url()`.
+		details.url = redactUrlForLog(url, "omit");
 		details.viewport = tab.info.viewport;
 		const verb = result.created ? "Opened" : "Reused";
 		// One line: the tab and its browser, where it landed unless that is the URL the call asked for, and its title.
