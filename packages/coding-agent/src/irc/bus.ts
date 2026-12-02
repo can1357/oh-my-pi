@@ -293,7 +293,11 @@ export class IrcBus implements IrcBusApi {
 			return {
 				to: message.to,
 				outcome: "failed",
-				error: `Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
+				error: `Unknown agent "${message.to}". agent://<id> reaches this session's own agents; ${
+					mesh
+						? "another omp instance in this project is agent://<pid> or agent://<session-id> (list them with agent://peers)"
+						: "another omp process is reachable only with the `task.crossInstance` setting enabled in both sessions (they must run in the same project directory); otherwise use that process's own terminal channel"
+				}. Read history:// for known local agents.`,
 			};
 		}
 		// Advisor refs are observability-only transcripts, never messageable peers.
