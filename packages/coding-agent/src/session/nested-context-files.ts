@@ -11,7 +11,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AfterToolCallContext, AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { isRecord, prompt, relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, relativePathWithinNormalizedRoot } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { cfgDisabledExtensions } from "../extensibility/settings";
 import { extractUriScheme } from "../internal-urls/parse";
@@ -124,14 +124,16 @@ export class NestedContextFiles {
 	/**
 	 * The scope's files, discovered on its first touch. Discovery reads through the process-wide fs
 	 * cache, which only `/new` and `/clear` reset, so a later pass before {@link clear} would find
-	 * the same files; a failed one is retried on the next touch.
+	 * the same files. A failed one loads nothing, rather than failing the tool call that touched the
+	 * scope, and is retried on the next touch.
 	 */
 	#filesIn(scope: string): Promise<NestedContextFile[]> {
 		let files = this.#discovered.get(scope);
 		if (!files) {
 			files = this.#discover(scope).catch(error => {
 				this.#discovered.delete(scope);
-				throw error;
+				logger.warn("Nested context file discovery failed", { scope, error: String(error) });
+				return [];
 			});
 			this.#discovered.set(scope, files);
 		}
@@ -144,8 +146,9 @@ export class NestedContextFiles {
 		const found = await loadProjectContextFiles({ cwd: scope, disabledExtensions });
 		return (this.#options.excludeAgentsMd ? withoutAgentsMd(found) : found).flatMap(file =>
 			// Project files only (user files carry no depth), and only the scope's own: its ancestors are scopes too.
+			// Trimmed as the notice renders it, so `take()` finds a delivered file in its message.
 			file.depth !== undefined && relativePathWithinNormalizedRoot(scope, file.path) !== null
-				? [{ path: file.path, content: file.content, scope }]
+				? [{ path: file.path, content: file.content.trim(), scope }]
 				: [],
 		);
 	}

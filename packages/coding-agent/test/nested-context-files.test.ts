@@ -38,15 +38,15 @@ describe("Nested context files", () => {
 		root = path.join(temp.path(), "repo");
 		const files: Record<string, string> = {
 			"AGENTS.md": "ROOT-RULES",
-			"pkg/AGENTS.md": "PKG-RULES",
+			"pkg/AGENTS.md": "PKG-RULES\n\n",
 			"pkg/src/CLAUDE.md": "SRC-RULES",
 			"pkg/src/a.ts": "export const a = 1;\n",
 			"pkg/node_modules/dep/AGENTS.md": "DEP-RULES",
 			"pkg/node_modules/dep/index.js": "module.exports = 1;\n",
 			".hidden/AGENTS.md": "HIDDEN-RULES",
 			".hidden/notes.txt": "hidden\n",
-			"imports/AGENTS.md": "IMPORTS-RULES\n@notes.md",
-			"imports/notes.md": "IMPORTED-NOTES",
+			"imports/AGENTS.md": "IMPORTS-RULES\n@notes.md\n",
+			"imports/notes.md": "IMPORTED-NOTES\n",
 			"imports/x.txt": "x\n",
 			"written/AGENTS.md": "WRITE-RULES",
 			"edited/AGENTS.md": "EDIT-RULES",
@@ -174,10 +174,11 @@ describe("Nested context files", () => {
 		expect(contexts[1]).toContain("MOVE-RULES");
 	});
 
-	it("expands @ imports in a nested file", async () => {
+	it("expands @ imports in a nested file and sends it once", async () => {
 		const session = await open();
-		const contexts = await drive(session, [[read("imports/x.txt")]]);
+		const contexts = await drive(session, [[read("imports/x.txt")], [read("imports/x.txt")]]);
 		expect(contexts[1]).toContain("IMPORTED-NOTES");
+		expect(delivered(session)).toHaveLength(1);
 	});
 
 	it("skips dependency and hidden directories but not their parents", async () => {
