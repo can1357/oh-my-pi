@@ -2348,20 +2348,26 @@ export class Composer {
 		});
 		const fieldTerm = computed((): EditorTerm => {
 			const m = mode();
-			const terminal = this.#caret() === "terminal";
+			// The mic glyph (push-to-talk) takes the caret's place: the hardware cursor and Vim's block step aside.
+			const glyph = this.#caretGlyph();
+			const terminal = this.#caret() === "terminal" && glyph === undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
 			return {
 				decor: termDecor(),
 				caret: terminal ? "none" : m === "insert" || m === "replace" ? "underline" : "block",
-				caretEnd: terminal ? "none" : m === null || m === "insert" || m === "replace" ? "bar" : "block",
+				caretEnd: terminal
+					? "none"
+					: glyph !== undefined || m === null || m === "insert" || m === "replace"
+						? "bar"
+						: "block",
 				// Its keys away under the terminal's own cursor, the field draws no hint; a notice still shows.
 				placeholder:
 					this.#notice() ??
 					(this.#shownPrediction() || (terminal && this.#faint()) ? null : (this.#placeholder() ?? null)),
 				...(sel ? { selection: { from: sel.from, to: sel.to } } : {}),
 				caretOverflow: caretOverflow(shape(), paddingX),
-				...(this.#caretGlyph() ? { caretGlyph: this.#caretGlyph() } : {}),
+				...(glyph !== undefined ? { caretGlyph: glyph } : {}),
 			};
 		});
 		const composerTerm = computed((): ComposerTerm => ({
