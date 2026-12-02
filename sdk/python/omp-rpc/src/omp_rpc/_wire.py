@@ -735,6 +735,21 @@ class BashResult:
     """The embedded shell's final `ShellTrace` of the run; only when the caller asked for one."""
     fork: ShellForkOutcome | None = None
     """Set when the command overlapped another one on the session's persistent shell and ran in a fork of it."""
+    direnv_failure: DirenvLoadFailure | None = None
+    """The cwd's allowed `.envrc` failed or timed out, so the command ran without its environment."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class DirenvLoadFailed:
+    type: Literal["failed"] = "failed"
+    envrc: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class DirenvLoadTimeout:
+    type: Literal["timeout"] = "timeout"
+    envrc: str
+    timeout_ms: float
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1849,6 +1864,10 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
+DirenvLoadFailure: TypeAlias = DirenvLoadFailed | DirenvLoadTimeout
+"""Why an allowed `.envrc` did not load, discriminated by `type`."""
+
+
 RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
@@ -2232,6 +2251,24 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         images=optional(payload, "images", array(parse_image_content), path),
         trace=optional(payload, "trace", decode_json_object, path),
         fork=optional(payload, "fork", parse_shell_fork_outcome, path),
+        direnv_failure=optional(payload, "direnvFailure", parse_direnv_load_failure, path),
+    )
+
+
+def parse_direnv_load_failed(value: object, path: str = "DirenvLoadFailed") -> DirenvLoadFailed:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["failed"]]', literal(frozenset({"failed"}))), path)
+    return DirenvLoadFailed(
+        envrc=required(payload, "envrc", decode_str, path),
+    )
+
+
+def parse_direnv_load_timeout(value: object, path: str = "DirenvLoadTimeout") -> DirenvLoadTimeout:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["timeout"]]', literal(frozenset({"timeout"}))), path)
+    return DirenvLoadTimeout(
+        envrc=required(payload, "envrc", decode_str, path),
+        timeout_ms=required(payload, "timeoutMs", decode_float, path),
     )
 
 
@@ -3460,6 +3497,10 @@ def parse_usage_limit_state(value: object, path: str = "UsageLimitState") -> Usa
     return dispatch("stage", _USAGE_LIMIT_STATE_CASES)(value, path)
 
 
+def parse_direnv_load_failure(value: object, path: str = "DirenvLoadFailure") -> DirenvLoadFailure:
+    return dispatch("type", _DIRENV_LOAD_FAILURE_CASES)(value, path)
+
+
 def parse_rpc_agent_event(value: object, path: str = "RpcAgentEvent") -> RpcAgentEvent:
     return dispatch("type", _RPC_AGENT_EVENT_CASES)(value, path)
 
@@ -3476,6 +3517,12 @@ def parse_notification(value: object, path: str = "notification") -> RpcNotifica
 _USAGE_LIMIT_STATE_CASES: Final[dict[str, Decoder[UsageLimitState]]] = {
         "low_priority": parse_usage_limit_low_priority,
         "wrap_up": parse_usage_limit_wrap_up,
+}
+
+
+_DIRENV_LOAD_FAILURE_CASES: Final[dict[str, Decoder[DirenvLoadFailure]]] = {
+        "failed": parse_direnv_load_failed,
+        "timeout": parse_direnv_load_timeout,
 }
 
 
@@ -4358,6 +4405,9 @@ __all__ = [
     "DictationEndEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
+    "DirenvLoadFailed",
+    "DirenvLoadFailure",
+    "DirenvLoadTimeout",
     "EditorUiRequest",
     "Effort",
     "ExtensionError",
@@ -4561,6 +4611,9 @@ __all__ = [
     "parse_dictation_end_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
+    "parse_direnv_load_failed",
+    "parse_direnv_load_failure",
+    "parse_direnv_load_timeout",
     "parse_editor_ui_request",
     "parse_extension_error",
     "parse_extension_ui_request",

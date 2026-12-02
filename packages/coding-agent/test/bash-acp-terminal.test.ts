@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -104,6 +105,17 @@ describe("BashTool ACP terminal routing", () => {
 		// Completed tool updates must not refer clients to the released terminal.
 		expect(result.details?.terminalId).toBeUndefined();
 		expect(releaseSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("tells the model a timed-out direnv load ran the client terminal command without its environment", async () => {
+		spyOn(direnvModule, "loadDirenvEnv").mockResolvedValue({
+			type: "timeout",
+			envrc: "/repo/.envrc",
+			timeoutMs: 30_000,
+		});
+		const { tool } = acpTerminal({ currentOutput: async () => ({ output: "ran\n", truncated: false }) });
+		const result = await tool.execute("call-direnv", { command: "echo ran" });
+		expect(textOf(result)).toContain("[direnv: /repo/.envrc timed out after 30s; ran without its environment]");
 	});
 
 	it("passes the live session identity on every run and blanks the file once unpersisted", async () => {

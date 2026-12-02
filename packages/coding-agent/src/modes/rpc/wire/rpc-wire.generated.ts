@@ -576,7 +576,23 @@ export interface BashResult {
 	trace?: Record<string, unknown>;
 	/** Set when the command overlapped another one on the session's persistent shell and ran in a fork of it. */
 	fork?: ShellForkOutcome;
+	/** The cwd's allowed `.envrc` failed or timed out, so the command ran without its environment. */
+	direnvFailure?: DirenvLoadFailure;
 }
+
+export interface DirenvLoadFailed {
+	type: "failed";
+	envrc: string;
+}
+
+export interface DirenvLoadTimeout {
+	type: "timeout";
+	envrc: string;
+	timeoutMs: number;
+}
+
+/** Why an allowed `.envrc` did not load, discriminated by `type`. */
+export type DirenvLoadFailure = DirenvLoadFailed | DirenvLoadTimeout;
 
 export interface ShellForkOutcome {
 	/** What the command set carried back into the session's shell; `false`: it stayed in the fork. */

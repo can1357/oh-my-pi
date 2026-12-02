@@ -230,33 +230,55 @@ async function allowedFile(
 	return found?.allowed === 0 && typeof found.path === "string" && path.isAbsolute(found.path) ? found.path : null;
 }
 
+/**
+ * An `.envrc` that should have loaded but did not: it exited non-zero (or the
+ * load threw), or it outran its time budget. A blocked or denied `.envrc` is
+ * not a failure, and neither is a load the caller cancelled.
+ */
+export type DirenvLoadFailure =
+	| { readonly type: "failed"; readonly envrc: string }
+	| { readonly type: "timeout"; readonly envrc: string; readonly timeoutMs: number };
+
+export type DirenvLoadResult =
+	| { readonly type: "loaded"; readonly diff: DirenvExportDiff }
+	/** No `.envrc`, not allowed, unsafe trust roots, or cancelled by the caller. */
+	| { readonly type: "skipped" }
+	| DirenvLoadFailure;
+
+const SKIPPED: DirenvLoadResult = { type: "skipped" };
+
 /** Load a project environment with omp-shell's native direnv builtin. */
 export async function loadDirenvEnv(
 	cwd: string,
 	opts?: { timeoutMs?: number; signal?: AbortSignal },
-): Promise<DirenvExportDiff | null> {
+): Promise<DirenvLoadResult> {
 	let signal = opts?.signal;
+	const timeoutMs = opts?.timeoutMs ?? cfgBashDirenvLoadTimeoutMs.default;
+	// The file under evaluation once one is found; stopping before that loads nothing.
+	let loading: string | undefined;
+	const interrupted = (): DirenvLoadResult =>
+		opts?.signal?.aborted || !loading ? SKIPPED : { type: "timeout", envrc: loading, timeoutMs };
 	try {
-		const budget = AbortSignal.timeout(opts?.timeoutMs ?? cfgBashDirenvLoadTimeoutMs.default);
+		const budget = AbortSignal.timeout(timeoutMs);
 		signal = signal ? AbortSignal.any([signal, budget]) : budget;
 		signal.throwIfAborted();
 		const key = path.resolve(cwd);
 		const miss = misses.get(key);
-		if (miss !== undefined && Date.now() - miss < MISS_TTL_MS) return null;
+		if (miss !== undefined && Date.now() - miss < MISS_TTL_MS) return SKIPPED;
 		const candidate = await findEnvrc(await fs.realpath(key), true);
 		if (!candidate) {
 			if (misses.size >= CACHE_MAX) misses.clear();
 			misses.set(key, Date.now());
-			return null;
+			return SKIPPED;
 		}
 		const candidateDir = path.dirname(candidate);
 		const base = cleanEnv();
 		// XDG bases should be absolute. A relative base would allow a repository
 		// to supply files where the embedded builtin expects the user's trust store.
 		if (!base.HOME && (!base.XDG_DATA_HOME || !base.XDG_CACHE_HOME || !(base.XDG_CONFIG_HOME || base.DIRENV_CONFIG)))
-			return null;
+			return SKIPPED;
 		for (const name of TRUST_ROOT_VARS) {
-			if (base[name] && !path.isAbsolute(base[name])) return null;
+			if (base[name] && !path.isAbsolute(base[name])) return SKIPPED;
 		}
 		const cached = exportCache.get(candidate);
 		if (
@@ -265,7 +287,7 @@ export async function loadDirenvEnv(
 			(cached.envrc === candidate || (await findEnvrc(candidateDir)) === cached.envrc) &&
 			(await watchesUnchanged(cached.watches, signal))
 		)
-			return cached.diff;
+			return { type: "loaded", diff: cached.diff };
 		exportCache.delete(candidate);
 		const config = await configWatches(base);
 		signal.throwIfAborted();
@@ -274,18 +296,26 @@ export async function loadDirenvEnv(
 		// must not mask a parent's .envrc or change its startup directory.
 		const envrc =
 			path.basename(candidate) === ".env" ? await allowedFile(shell, candidateDir, signal, base) : candidate;
-		if (!envrc) return null;
+		if (!envrc) return SKIPPED;
+		loading = envrc;
 		const dir = path.dirname(envrc);
 		const rc = await statWatch(envrc);
 		const loadStartedNs = BigInt(Math.trunc((performance.timeOrigin + performance.now()) * 1e6));
 		const { exitCode, stdout } = await runBuiltin(shell, "export json", dir, signal, base);
-		if (signal.aborted || exitCode !== 0 || !stdout.trim()) return null;
+		if (signal.aborted) return interrupted();
+		if (exitCode !== 0) {
+			// The builtin exits 1 on a blocked .envrc too, and on any failing one
+			// whatever its own status: only an allowed one is a load failure.
+			if ((await allowedFile(shell, dir, signal, base)) !== envrc) return signal.aborted ? interrupted() : SKIPPED;
+			return { type: "failed", envrc };
+		}
+		if (!stdout.trim()) return SKIPPED;
 		const diff = parseDirenvExport(stdout);
-		if (diff.set.DIRENV_REQUIRED || diff.set.DIRENV_FILE !== envrc) return null;
+		if (diff.set.DIRENV_REQUIRED || diff.set.DIRENV_FILE !== envrc) return SKIPPED;
 		if (diff.unset.length === 0 && Object.keys(diff.set).every(name => name.startsWith("DIRENV_"))) {
 			// The builtin's public export protocol returns only its bookkeeping
 			// and exits successfully on denial. Don't merge that state into Bash.
-			if ((await allowedFile(shell, dir, signal, base)) !== envrc) return null;
+			if ((await allowedFile(shell, dir, signal, base)) !== envrc) return signal.aborted ? interrupted() : SKIPPED;
 		}
 		// High-resolution stats supplement direnv's whole-second watch protocol.
 		// Pin the pre-run envrc and config stats, never ones taken after execution.
@@ -296,10 +326,10 @@ export async function loadDirenvEnv(
 				exportCache.set(candidate, { base, envrc, diff, watches: [rc, ...config, ...watches] });
 			}
 		}
-		return signal.aborted ? null : diff;
+		return signal.aborted ? interrupted() : { type: "loaded", diff };
 	} catch (err) {
-		if (!signal?.aborted)
-			logger.warn("embedded direnv load failed", { cwd, error: err instanceof Error ? err.message : String(err) });
-		return null;
+		if (signal?.aborted) return interrupted();
+		logger.warn("embedded direnv load failed", { cwd, error: err instanceof Error ? err.message : String(err) });
+		return loading ? { type: "failed", envrc: loading } : SKIPPED;
 	}
 }

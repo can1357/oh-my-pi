@@ -49,6 +49,7 @@ import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import type { DirenvLoadFailure } from "../exec/direnv";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -62,6 +63,7 @@ import {
 } from "../internal-urls/url-filesystem";
 import { PipeTextSources, TextTap } from "../job-widgets";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
+import bashDirenvFailureTemplate from "../prompts/tools/bash-direnv-failure.md" with { type: "text" };
 import type {
 	ClientBridgeTerminalExitStatus,
 	ClientBridgeTerminalHandle,
@@ -693,6 +695,16 @@ const FORK_JOBS_NOTICE = "[jobs invisible to later calls]";
  * the flag with nothing after it.
  */
 const ENDED_BY_EXIT_NOTICE = "[ended by exit/errexit]";
+
+/** Tells the model the cwd's allowed `.envrc` failed or timed out, so the command ran without its environment. */
+function formatDirenvFailureNotice(failure: DirenvLoadFailure): string {
+	return prompt
+		.render(bashDirenvFailureTemplate, {
+			envrc: failure.envrc,
+			timeoutSeconds: failure.type === "timeout" ? Math.max(1, Math.round(failure.timeoutMs / 1000)) : undefined,
+		})
+		.trim();
+}
 
 /**
  * Names what a command changed in the session shell that the next call starts without: a `cd`
@@ -1476,6 +1488,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const wallTimeNoticeEmitted = wallTimeMs !== undefined && wallTimeMs >= WALL_TIME_NOTICE_MIN_MS;
 		if (wallTimeNoticeEmitted) {
 			notices.push(formatWallTimeNotice(wallTimeMs));
+		}
+		if ("direnvFailure" in result && result.direnvFailure) {
+			notices.push(formatDirenvFailureNotice(result.direnvFailure));
 		}
 		if (options.notices) {
 			for (const notice of options.notices) {
@@ -2441,6 +2456,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					},
 				)
 			: undefined;
+		if (backendPreflight?.direnvFailure)
+			pendingNotices.push(formatDirenvFailureNotice(backendPreflight.direnvFailure));
 
 		// Route through the client terminal when the client advertises the terminal capability.
 		// Skip when pty=true (PTY needs the local terminal UI), the cwd is a URL
