@@ -128,6 +128,8 @@ export interface AssistantMessageModel {
 	readonly cacheInvalidation?: Reactive<CacheInvalidation | undefined>;
 	readonly servedModelMismatch?: Reactive<ServedModelMismatch | undefined>;
 	readonly turnUsage?: Reactive<TurnUsageSummary | undefined>;
+	/** Told whether the block draws any row, now and on each change. */
+	readonly onDrawn?: (drawn: boolean) => void;
 	/** A TTSR rule rewound this partial answer. */
 	readonly rewound?: Reactive<boolean>;
 	/** Whether a host handles transcript actions (controls are only shown when one does). */
@@ -573,6 +575,17 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
 	const slots = computed(() => [...parts().keys()], { equals: sameSlots });
+	const drawn = (): boolean =>
+		parts().size > 0 ||
+		[model.servedModelMismatch, model.cacheInvalidation, model.turnUsage, model.rewound].some(
+			marker => marker !== undefined && Boolean(read<unknown>(marker)),
+		);
+	const onDrawn = model.onDrawn;
+	if (onDrawn)
+		effect(() => {
+			const value = drawn();
+			untrack(() => onDrawn(value));
+		});
 	const thinkingDots = (): { tokens: number; rate: number } | undefined => {
 		const current = reply();
 		if (!current || !flag(model.hideThinking, false) || flag(model.finalized, false)) return undefined;

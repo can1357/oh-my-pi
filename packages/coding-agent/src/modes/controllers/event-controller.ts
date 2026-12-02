@@ -72,7 +72,7 @@ import { displaceableBy } from "../utils/displaceable";
 import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
 import { ComposerPredictionController } from "./composer-prediction-controller";
-import { recapBlock, usageRowBlock } from "./event-blocks";
+import { recapBlock } from "./event-blocks";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
 
@@ -2199,15 +2199,13 @@ export class EventController {
 					// A usage row below a waiting poll closes its displacement window: the poll stays as history.
 					this.#resolveDisplaceablePoll();
 					const { usage, duration, ttft, timestamp } = event.message;
-					this.ctx.present(() =>
-						usageRowBlock({
-							usage,
-							durationMs: duration,
-							ttftMs: ttft,
-							timestamp,
-							turnElapsedMs: turnElapsed,
-						}),
-					);
+					this.ctx.presentUsage({
+						usage,
+						durationMs: duration,
+						ttftMs: ttft,
+						timestamp,
+						turnElapsedMs: turnElapsed,
+					});
 				}
 			}
 			if (displayMessage === event.message) this.ctx.transcriptBlocks.set(event.message, streaming.block);

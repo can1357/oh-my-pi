@@ -5,6 +5,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import type { UsageRowProps } from "../ui/overlays/panels/usage-row";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -6511,6 +6512,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	presentAssistant(message?: AssistantMessage, options?: PresentAssistantOptions): AssistantView {
 		return this.#presenter.presentAssistant(message, options);
+	}
+
+	presentUsage(props: UsageRowProps): TranscriptBlock {
+		return this.#presenter.presentUsage(props);
 	}
 
 	createTranscriptReplica(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica {

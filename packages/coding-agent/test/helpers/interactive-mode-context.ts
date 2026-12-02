@@ -341,6 +341,9 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		presentExecRun: vi.fn((...args: Parameters<TranscriptPresenter["presentExecRun"]>) =>
 			presenter().presentExecRun(...args),
 		),
+		presentUsage: vi.fn((...args: Parameters<TranscriptPresenter["presentUsage"]>) =>
+			presenter().presentUsage(...args),
+		),
 		presentEvent: vi.fn((...args: Parameters<TranscriptPresenter["presentEvent"]>) =>
 			presenter().presentEvent(...args),
 		),

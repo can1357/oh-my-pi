@@ -42,7 +42,7 @@ export interface ReplicaHost {
 	/** The mode, for what a replay reads of it (the viewed session, settings). */
 	readonly mode: ReplayTarget;
 	/** The shell showing the replica: where one of its blocks opens a page of its own (a bash card's inspector). */
-	readonly shell: Pick<Shell, "overlays" | "size">;
+	readonly shell: Pick<Shell, "overlays" | "size" | "native">;
 	/** The session view's display flags; the replica expands tool output on its own. */
 	readonly display: DisplayFlags;
 	/** What the session's message faces read; the replica's prompts act on nothing. */
@@ -72,7 +72,13 @@ export class TranscriptReplica {
 		const mode = host.mode;
 		const transcript = this.#transcript;
 		const presenter = new TranscriptPresenter({
-			shell: { transcript, host: undefined, overlays: host.shell.overlays, size: () => host.shell.size() },
+			shell: {
+				transcript,
+				host: undefined,
+				overlays: host.shell.overlays,
+				size: () => host.shell.size(),
+				native: host.shell.native,
+			},
 			get viewSession() {
 				return mode.viewSession;
 			},
@@ -122,6 +128,11 @@ export class TranscriptReplica {
 			},
 			presentReadGroup: options => drawn(presenter.presentReadGroup(options)),
 			presentExecRun: (run, options) => drawn(presenter.presentExecRun(run, options)),
+			presentUsage: props => {
+				const block = presenter.presentUsage(props);
+				if (!own) head.push(block);
+				return block;
+			},
 		};
 
 		const replayed: { readonly entry: TranscriptEntryLike; readonly message: AgentMessage }[] = [];
