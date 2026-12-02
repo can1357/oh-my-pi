@@ -5,6 +5,7 @@
 ### Fixed
 
 - Multi-line pastes under tmux with `extended-keys` now keep their line breaks instead of inserting `[106;5u` text and corrupting the screen ([#21159](https://github.com/can1357/oh-my-pi/issues/21159)).
+- Inline images in Warp are no longer squashed into strips: Warp now uses the iTerm2 image protocol ([#21109](https://github.com/can1357/oh-my-pi/issues/21109), [#21238](https://github.com/can1357/oh-my-pi/pull/21238) by [@koeria](https://github.com/koeria))
 
 ## [19.4.1] - 2026-12-01
 
