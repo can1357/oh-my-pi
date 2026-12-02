@@ -1066,6 +1066,13 @@ export function getLastChangelogVersionPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "last-changelog-version", "state");
 }
 
+/** Get the one-time foreign config review marker, adopting it when XDG relocates it. */
+export function getForeignConfigReviewedPath(agentDir?: string): string {
+	const marker = dirs.agentSubdir(agentDir, "foreign-config-reviewed", "state");
+	adoptLegacyFile(path.join(agentDir ?? dirs.agentDir, "foreign-config-reviewed"), marker);
+	return marker;
+}
+
 /** Get the path to history.db (SQLite database for session history). */
 export function getHistoryDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "history.db", "data");
@@ -1094,6 +1101,12 @@ export function getDocumentConversionCacheDir(agentDir?: string): string {
 export function getComposerCacheDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, path.join("cache", "composer.db"), "cache");
 }
+
+/** Get the parsed task-agent cache file. */
+export function getTaskAgentsCachePath(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, path.join("cache", "task-agents.bin"), "cache");
+}
+
 /** Get the skill descriptions database (~/.omp/agent/skill-descriptions.db; XDG default: $XDG_DATA_HOME/omp/skill-descriptions.db). */
 export function getSkillDescriptionsDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "skill-descriptions.db", "data");
