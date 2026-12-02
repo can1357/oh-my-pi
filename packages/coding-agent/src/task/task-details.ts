@@ -240,7 +240,7 @@ export interface AgentProgress extends WireAgentProgress {
 	stage?: string;
 	/**
 	 * What the agent says shows its progress live (one line, ≤ 200 chars), e.g.
-	 * "BENCH lines in bg_2 pipe:1, tok_s higher is better, target 70% of roofline";
+	 * "BENCH lines in cargo-bench pipe:1, tok_s higher is better, target 70% of roofline";
 	 * from the probe reply. Feeds the job widget author's brief; never rendered.
 	 */
 	watch?: string;
