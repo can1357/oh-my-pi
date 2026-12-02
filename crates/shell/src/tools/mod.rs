@@ -673,15 +673,16 @@ impl Child {
 	/// `redirect` is appended to the command (`>&2`).
 	///
 	/// With [`Child::reports`], a command that [`ShellApi::runs_as_program`]
-	/// classifies as an external program (including a host command that
-	/// defers to `PATH` for `argv`) runs in a subshell that stands for the
-	/// program ([`Script::as_program`]): neither `set -x` nor the caller's
-	/// DEBUG, ERR or RETURN trap sees it. On Unix, that subshell `exec`s the
-	/// program: the shell's `exec` finds it as it finds any command (its
-	/// hash table, `PATH`; a name with a separator as written), and an
-	/// `exec` that fails ends the subshell with [`Child::refusal`] instead
-	/// of the shell's diagnostic ([`Script::refusal_to_host`]). On non-Unix
-	/// targets it keeps `"$@"` so the existing not-found wording stays.
+	/// classifies as an external program (including a host command that defers
+	/// to `PATH` for `argv`, and a self-shell in a detached lineage) runs in a
+	/// subshell that stands for the program ([`Script::as_program`]): neither
+	/// `set -x` nor the caller's DEBUG, ERR or RETURN trap sees it. On Unix,
+	/// that subshell `exec`s the program: the shell's `exec` finds it as it
+	/// finds any command (its hash table, `PATH`; a name with a separator as
+	/// written), and an `exec` that fails ends the subshell with
+	/// [`Child::refusal`] instead of the shell's diagnostic
+	/// ([`Script::refusal_to_host`]). On non-Unix targets it keeps `"$@"` so
+	/// the existing not-found wording stays.
 	fn start(
 		&mut self,
 		api: &mut ShellApi<'_, '_>,
@@ -696,8 +697,8 @@ impl Child {
 			turn.log.measure(self.label);
 		}
 		// A function, builtin, or non-deferred host command runs as `"$@"`;
-		// any other command is a program.
-		let program = self.reports && api.runs_as_program(&argv);
+		// any other command is a program (including a detached self-shell).
+		let program = self.reports && api.runs_as_program(&argv, detached);
 		// Only Unix hands a failed `exec` back to the host as an `errno`; on
 		// other platforms the child keeps `"$@"` so the existing not-found
 		// wording stays, while `as_program` still drops `xtrace` and shell

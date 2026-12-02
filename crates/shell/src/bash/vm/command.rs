@@ -1842,12 +1842,15 @@ fn resolve(
 
 /// Whether `argv` resolves to an external program (a `PATH` search or path)
 /// rather than a shell function, builtin, or in-process host command that
-/// does not defer to `PATH` ([`Host::defers_to_path`]).
+/// does not defer to `PATH` ([`Host::defers_to_path`]). With `detached` (or
+/// an already-detached caller lineage), [`Resolved::SelfShell`] resolves to
+/// `PATH` too, matching `lookup`.
 pub(super) fn runs_as_program(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
 	vp: &Vproc,
 	argv: &[BString],
+	detached: bool,
 ) -> Result<bool, StoreError> {
 	let Some(name) = argv.first() else {
 		return Ok(false);
@@ -1873,6 +1876,7 @@ pub(super) fn runs_as_program(
 	}
 	Ok(match resolved {
 		Resolved::NotFound | Resolved::External(_) => true,
+		Resolved::SelfShell if detached || vp.lineage.detached => true,
 		Resolved::Tool(_) | Resolved::Native(_) | Resolved::SelfShell => {
 			cx.host.defers_to_path(BStr::new(name), argv)
 		},
@@ -2192,7 +2196,10 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					cx.host
 						.resolve(BStr::new(&name), exec::mode_of(vp), rctx)
 						.into()
-				} else if exec.exec_as.is_none()
+				} else if (exec.exec_as.is_none()
+					|| (!denied
+						&& matches!(exec.control, Some(Transfer::Exec))
+						&& vp.runs.front().is_some_and(|run| run.refusal_to_host)))
 					&& vp.lineage.detached
 					&& cx.host.resolve(BStr::new(&name), exec::mode_of(vp), rctx) == Resolved::SelfShell
 				{

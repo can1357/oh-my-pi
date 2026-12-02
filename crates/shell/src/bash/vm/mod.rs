@@ -555,8 +555,8 @@ pub struct Kernel {
 	/// Signal death associated with the most recently reported run.
 	pub reported_signal:    Option<(RunId, i32)>,
 	/// Errors of `exec`s that failed, replacing a run submitted with
-	/// [`Script::refusal_to_host`], pending its completion report; not
-	/// imaged, as callouts do not survive frame restoration.
+	/// [`Script::refusal_to_host`], pending its completion report; imaged
+	/// (host callouts stay pending across a restore).
 	pub exec_refusals:      HashMap<RunId, i32>,
 	/// Refusal associated with the most recently reported run.
 	pub reported_refusal:   Option<(RunId, i32)>,

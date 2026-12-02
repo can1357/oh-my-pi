@@ -663,6 +663,88 @@ async fn timeout_and_nohup_treat_deferred_builtins_as_programs() {
 	);
 }
 
+/// A bare self-shell (`sh`, `bash`, `zsh`) under `nohup` (or inside an
+/// already-detached lineage) resolves to `PATH` when runnable, so `nohup`
+/// classifies it as a program: `set -x` does not trace the hidden shell
+/// command a second time, and a refused start reports GNU's message rather
+/// than the shell's. A shell function of the same name still runs as a
+/// function, and non-detached `timeout 5 sh -c …` still runs in-engine.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nohup_treats_detached_self_shell_as_program() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	// Runnable `#!` script named `sh` whose interpreter does not exist:
+	// `PATH` finds it, `execve` fails `ENOENT` -> 127 under `nohup`, 126
+	// (`bad interpreter`) if handled by the shell.
+	std::fs::create_dir(p.join("mi")).unwrap();
+	let mi_sh = p.join("mi/sh");
+	std::fs::write(&mi_sh, "#!/nonexistent/interpreter\n").unwrap();
+	std::fs::set_permissions(&mi_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+	// Non-executable `sh` on `PATH`: `execvp` refuses with `EACCES` (126).
+	std::fs::create_dir(p.join("bad")).unwrap();
+	let bad_sh = p.join("bad/sh");
+	std::fs::write(&bad_sh, "echo nope\n").unwrap();
+	std::fs::set_permissions(&bad_sh, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+	let mi_path = p.join("mi").display().to_string();
+	let bad_path = p.join("bad").display().to_string();
+
+	let mut s = session_in(p, &[("LC_ALL", "C")]);
+	let ran = run(&mut s, "set -x; nohup sh -c :").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(0, "", "+ nohup sh -c :\n"),
+		"nohup trace"
+	);
+
+	let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", &mi_path)]);
+	let ran = run(&mut s, "nohup sh -c :").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(127, "", "nohup: failed to run command 'sh': No such file or directory\n"),
+		"nohup missing interpreter"
+	);
+
+	let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", &bad_path)]);
+	let ran = run(&mut s, "nohup sh -c :").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(126, "", "nohup: failed to run command 'sh': Permission denied\n"),
+		"nohup denied PATH entry"
+	);
+
+	let mut s = session_in(p, &[("LC_ALL", "C")]);
+	let ran = run(&mut s, "set -x; nohup timeout 5 sh -c :").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(0, "", "+ nohup timeout 5 sh -c :\n+ timeout 5 sh -c :\n"),
+		"nohup timeout trace"
+	);
+
+	let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", &mi_path)]);
+	let ran = run(&mut s, "nohup timeout 5 sh -c :").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(127, "", "timeout: failed to run command 'sh': No such file or directory\n"),
+		"nohup timeout refusal"
+	);
+
+	let mut s = session_in(p, &[("LC_ALL", "C")]);
+	let ran = run(&mut s, "sh() { echo fn \"$@\"; }; nohup sh -c :").await;
+	assert_eq!((ran.status, ran.stdout.as_str(), ran.stderr.as_str()), (0, "fn -c :\n", ""));
+
+	let mut s = session_in(p, &[("LC_ALL", "C")]);
+	let ran = run(&mut s, "timeout 5 sh -c 'type cat'").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(0, "cat is a shell builtin\n", "")
+	);
+}
+
 /// A file the lookup finds but none may run (no execute bit, a directory, a
 /// `#!` interpreter without one): `xargs` tries the first line only, stops,
 /// and exits 126 with its own `Command could not be run: permission denied`,
