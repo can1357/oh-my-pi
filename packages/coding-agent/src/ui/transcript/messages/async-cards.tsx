@@ -3,8 +3,8 @@
  * Background activity the session reports into the transcript, each a status
  * block hidden with tool activity, plus the IRC coordination cards:
  *
- * - `AsyncResult` (`async-result`): one `✔ Background job completed [type] id
- *   (duration)` row per finished job, its artifact-error and minimizer rows
+ * - `AsyncResult` (`async-result`): one `✔ Background job completed|failed|cancelled
+ *   [type] id (duration)` row per finished job, its artifact-error and minimizer rows
  *   beneath; natively a receipt per job (`omp.fleet.receipt`, as a finished
  *   agent leaves) over those notes, task jobs left to their agents' receipts
  *   and task cards. A registered extension renderer owns the card (#14131);
@@ -116,25 +116,37 @@ function deliveryNote(details: AsyncResultDetails | undefined, indent: number | 
 	return error ? noteRow(formatArtifactErrorNotice(error), "warning", indent) : undefined;
 }
 
+/** How a finished job's row reads: its tone, glyph and verb. Jobs older sessions wrote without a status read as completed. */
+function jobOutcome(status: string | undefined): {
+	tone: "success" | "warning" | "error";
+	symbol: string;
+	label: string;
+} {
+	if (status === "failed") return { tone: "error", symbol: "status.error", label: "Background job failed" };
+	if (status === "cancelled") return { tone: "warning", symbol: "status.warning", label: "Background job cancelled" };
+	return { tone: "success", symbol: "status.success", label: "Background job completed" };
+}
+
 /** Rows of an `async-result` message; `indent` pads them (default 1). */
 export function asyncResultRows(details: AsyncResultDetails | undefined, indent?: number): StatusRow[] {
-	const success = currentTheme().symbols.symbol("status.success");
+	const symbols = currentTheme().symbols;
 	const rows: StatusRow[] = [];
 	for (const job of asyncResultJobs(details)) {
 		const jobId = job.jobId ?? "unknown";
 		const type = job.type ?? "job";
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
+		const outcome = jobOutcome(job.status);
 		rows.push({
 			parts: [
-				{ text: `${success} Background job completed`, color: "success" },
+				{ text: `${symbols.symbol(outcome.symbol)} ${outcome.label}`, color: outcome.tone },
 				{ text: `[${type}]`, color: "dim" },
 				{ text: jobId, color: "accent" },
 				duration ? { text: `(${duration})`, color: "dim" } : undefined,
 			],
 			indent,
 			native: {
-				tone: "success",
-				message: [{ t: "Background job completed" }, ...statusFacts([type, jobId, duration])],
+				tone: outcome.tone,
+				message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
 			},
 		});
 		rows.push(...jobNotes(job, indent));
