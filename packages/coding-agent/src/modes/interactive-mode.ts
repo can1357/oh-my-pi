@@ -417,6 +417,7 @@ import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } fro
 import {
 	type Accessor,
 	batch,
+	computed,
 	createRoot,
 	effect,
 	type JSXNode,
@@ -1770,9 +1771,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.hud.deferred.maxRows.set(deferredMaxRows(rows));
 			});
 		});
-		// A chip appearing or leaving changes the terminal attachment band's height: re-reserve the editor's rows.
+		// A chip appearing or leaving changes the terminal attachment band's height: re-reserve the
+		// editor's rows. `chipsBandRows()` reads the draft text, so a `computed` guards the effect:
+		// it re-evaluates per keystroke but only re-fires the effect when the row count changes.
+		const chipsBandRows = computed(() => this.composer.chipsBandRows());
 		this.#effect(() => {
-			this.composer.chipsBandRows();
+			chipsBandRows();
 			untrack(() => this.#syncEditorMaxHeight());
 		});
 		try {
@@ -3395,11 +3399,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#syncEditorMaxHeight(): void {
+		const native = this.shell.native();
 		// The terminal's attachment band (the chips' card) takes rows above the editor; reserve them
-		// so a draft with attached images cannot push the composer past the screen's bottom.
-		const lines = computeEditorMaxHeight(this.shell.size().rows, this.composer.chipsBandRows());
+		// so a draft with attached images cannot push the composer past the screen's bottom. Only the
+		// native shell mounts the band — under Tern, `frame.tsx` never paints chips, so reserving
+		// there would shrink the editor for a band that never appears.
+		const reservedRows = native ? this.composer.chipsBandRows() : 0;
+		const lines = computeEditorMaxHeight(this.shell.size().rows, reservedRows);
 		// The terminal composer's two border rows come out of the budget; Tern's editor has none.
-		this.composer.setMaxLines(this.shell.native() ? lines : Math.max(1, lines - 2));
+		this.composer.setMaxLines(native ? lines : Math.max(1, lines - 2));
 	}
 
 	/** Charts under tables per `tui.autoGraph`: `smart` asks the judge; `auto` only while it is native (checked per table). */
