@@ -82,8 +82,6 @@
 - Releasing a session drops the compaction-count memo so it no longer retains the discarded transcript and tool results ([#21369](https://github.com/can1357/oh-my-pi/pull/21369) by [@milkyway0308](https://github.com/milkyway0308)).
 - Skill, mention and attachment chips in the composer are no longer underlined as misspelled, autocorrected or offered spelling suggestions ([#21377](https://github.com/can1357/oh-my-pi/pull/21377) by [@aleister1102](https://github.com/aleister1102))
 - Browser tabs opened with `persist: true` no longer keep their headless or WebKit browser running after you leave their conversation with `/new`, `/delete`, `/clear` or `/resume` of another session; they return to idle close. Forks and branches keep them, and relay pages stay open ([#21359](https://github.com/can1357/oh-my-pi/issues/21359), based on [#21386](https://github.com/can1357/oh-my-pi/pull/21386) by [@joesphan](https://github.com/joesphan))
-- In Tern, a turn's consecutive tool cards fold as one run: thinking opens the first card, the usage line closes the last, and no empty block sits between them ([#20975](https://github.com/can1357/oh-my-pi/pull/20975) by [@Xytronix](https://github.com/Xytronix))
-- A turn that ends in grouped reads keeps its usage line inside that read group, which later reads continue ([#20975](https://github.com/can1357/oh-my-pi/pull/20975) by [@Xytronix](https://github.com/Xytronix))
 - Fixed reading a spill (`local://<N>.log`) cutting long lines at the column cap, so long single-line output such as JSON can be read without `:raw` ([#13947](https://github.com/can1357/oh-my-pi/pull/13947) by [@pedropaulovc](https://github.com/pedropaulovc))
 
 ### Changed

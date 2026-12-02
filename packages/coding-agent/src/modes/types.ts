@@ -80,11 +80,7 @@ import type {
 } from "../ui/shell";
 import type { StatusFacts, StatusLineSettings } from "../ui/status/facts";
 import type { ExecRun } from "../ui/transcript/exec-run";
-import type {
-	AssistantMessageModel,
-	HostedThinking,
-	ToolResultMedia,
-} from "../ui/transcript/messages/assistant-message";
+import type { AssistantMessageModel, ToolResultMedia } from "../ui/transcript/messages/assistant-message";
 import type { ReadGroup } from "../ui/transcript/read-group";
 import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
 import type { EventBus } from "../utils/event-bus";
@@ -277,8 +273,6 @@ export interface AssistantView {
 	readonly errorPinned: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
-	/** The reply's thinking as its first tool card draws it natively (see {@link ToolCall.hostThinking}). */
-	readonly thinking: HostedThinking;
 }
 
 /** A shown `!`/`$` run's presentation. */
@@ -405,8 +399,8 @@ export interface CwdChangeOptions {
 
 export interface RenderSessionContextOptions {
 	updateFooter?: boolean;
-	/** Live blocks of tool calls, by call id, that remain the sole render owner across a rebuild. */
-	preservedLiveTools?: ReadonlyMap<string, PendingTool>;
+	/** Tool calls whose existing live block remains the sole render owner across a rebuild. */
+	preservedLiveToolCallIds?: ReadonlySet<string>;
 }
 
 export interface RenderInitialMessagesOptions {

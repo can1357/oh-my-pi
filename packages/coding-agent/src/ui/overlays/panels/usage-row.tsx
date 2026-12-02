@@ -2,7 +2,6 @@
 /**
  * A request's usage under its answer: natively one quiet line (`18:02 · Δ 6.2s · in 18K · out 640 · cache 12K ·
  * ttft 0.9s`, throughput as a `rate`); in the terminal a dim metric strip with icons (`⤵ 18K  ⤴ 640  💾 12K`).
- * Natively the same line may close the turn's last tool card instead (role `omp.usage`).
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
@@ -81,8 +80,7 @@ export function usageMetrics(props: UsageRowProps): UsageMetric[] {
 	return metrics;
 }
 
-/** `role`: `omp.usage` for the line inside a tool card's body, else the turn's own row. */
-export function UsageRow(props: UsageRowProps & { readonly role?: "omp.usage" }): JSXNode {
+export function UsageRow(props: UsageRowProps): JSXNode {
 	const rate = throughput(props);
 	const metrics = usageMetrics(props);
 	const shared = sharedMetrics(props).map(({ label, value }) => (label ? `${label} ${value}` : value));
@@ -98,7 +96,7 @@ export function UsageRow(props: UsageRowProps & { readonly role?: "omp.usage" })
 		}
 		return (
 			<row
-				role={props.role ?? "omp.usage.turn"}
+				role="omp.usage.turn"
 				gap="none"
 				align="baseline"
 				title={stamped(props) ? stamp(props.timestamp, hour12) : undefined}
