@@ -23,6 +23,7 @@ import { createInputContext, nextCall } from "./helpers/tcodingagen16";
 
 type Clipboard = ConstructorParameters<typeof InputController>[1];
 
+const PLATFORM_DESCRIPTOR = Object.getOwnPropertyDescriptor(process, "platform")!;
 const ONE_PX_PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
 	"base64",
@@ -57,6 +58,7 @@ async function withImageSettings() {
 }
 
 afterEach(() => {
+	Object.defineProperty(process, "platform", PLATFORM_DESCRIPTOR);
 	vi.restoreAllMocks();
 	resetSettingsForTest();
 });
@@ -374,11 +376,19 @@ describe("bracketed paste into the composer", () => {
 	it.each(["bracketed paste", "OSC 5522"])(
 		"pastes plain text instead of the staged RTFD path from %s",
 		async source => {
-			const path = "/Users/timmy/Library/Group Containers/group.com.apple.coreservices.useractivityd/example.rtfd";
-			const pastedPath = path.replace("Group Containers", "Group\\ Containers");
+			Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "darwin" });
+			const stagedPath = path.join(
+				os.homedir(),
+				"Library/Group Containers/group.com.apple.coreservices.useractivityd/example.rtfd",
+			);
+			const pastedPath = stagedPath.replace("Group Containers", "Group\\ Containers");
 			const copiedText = "Text copied on iPhone";
 			const readText = vi.fn(async () => copiedText);
-			const t = wired({ readImage: async () => null, readText, readMacFileUrls: async () => [path] });
+			const t = wired({
+				readImage: async () => null,
+				readText,
+				readMacFileUrls: async () => [stagedPath],
+			});
 			t.fn.shell.paste.mockImplementation((text: string) => {
 				t.input.dispatch(t.ctx, { type: "paste", paste: { text } });
 				return true;
@@ -407,12 +417,17 @@ describe("bracketed paste into the composer", () => {
 	);
 
 	it("keeps a pasted RTFD path when the clipboard file URL belongs to another item", async () => {
-		const pastedPath = "/tmp/staged-example.rtfd";
+		Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "darwin" });
+		const stagedPath = path.join(
+			os.homedir(),
+			"Library/Group Containers/group.com.apple.coreservices.useractivityd/staged-example.rtfd",
+		);
+		const pastedPath = stagedPath.replace("Group Containers", "Group\\ Containers");
 		const readText = vi.fn(async () => "unrelated clipboard text");
 		const t = wired({
 			readImage: async () => null,
 			readText,
-			readMacFileUrls: async () => ["/tmp/other.rtfd"],
+			readMacFileUrls: async () => [path.join(path.dirname(stagedPath), "other.rtfd")],
 		});
 		const inserted = nextCall(t.insertText);
 
@@ -421,5 +436,48 @@ describe("bracketed paste into the composer", () => {
 		await inserted;
 		expect(t.editor.text()).toBe(pastedPath);
 		expect(readText).not.toHaveBeenCalled();
+	});
+
+	it("keeps a real RTFD file path outside the Universal Clipboard staging directory", async () => {
+		Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "darwin" });
+		const pastedPath = "/tmp/Notes.rtfd";
+		const readText = vi.fn(async () => "Notes.rtfd");
+		const t = wired({
+			readImage: async () => null,
+			readText,
+			readMacFileUrls: async () => [pastedPath],
+		});
+		const inserted = nextCall(t.insertText);
+
+		t.paste(pastedPath);
+
+		await inserted;
+		expect(t.editor.text()).toBe(pastedPath);
+		expect(readText).not.toHaveBeenCalled();
+	});
+
+	it("keeps the staged path if the clipboard changes between the file URL and text reads", async () => {
+		Object.defineProperty(process, "platform", { ...PLATFORM_DESCRIPTOR, value: "darwin" });
+		const stagedPath = path.join(
+			os.homedir(),
+			"Library/Group Containers/group.com.apple.coreservices.useractivityd/staged-example.rtfd",
+		);
+		const pastedPath = stagedPath.replace("Group Containers", "Group\\ Containers");
+		const readMacFileUrls = vi
+			.fn()
+			.mockResolvedValueOnce([stagedPath])
+			.mockResolvedValueOnce(["/tmp/replacement.rtfd"]);
+		const t = wired({
+			readImage: async () => null,
+			readText: async () => "Replacement clipboard text",
+			readMacFileUrls,
+		});
+		const inserted = nextCall(t.insertText);
+
+		t.paste(pastedPath);
+
+		await inserted;
+		expect(t.editor.text()).toBe(pastedPath);
+		expect(readMacFileUrls).toHaveBeenCalledTimes(2);
 	});
 });
