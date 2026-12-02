@@ -1199,18 +1199,18 @@ impl GitRepo {
 	/// or else the shared `hooks` directory, which linked worktrees read from
 	/// the common dir. `None` when the hook is missing or not executable.
 	pub fn hook_path(&self, name: &str) -> Result<Option<PathBuf>> {
-		self.hook_path_in(&self.gix()?, name)
+		Ok(self.hook_path_in(&self.gix()?, name))
 	}
 
 	/// [`Self::hook_path`] read through `repo`'s config; the commit path passes
 	/// its handle so a `core.hooksPath` from `GIT_CONFIG_GLOBAL` applies.
-	fn hook_path_in(&self, repo: &gix::Repository, name: &str) -> Result<Option<PathBuf>> {
+	fn hook_path_in(&self, repo: &gix::Repository, name: &str) -> Option<PathBuf> {
 		let dir = repo.config_snapshot().string("core.hooksPath").map_or_else(
 			|| self.info().common_dir.join("hooks"),
 			|value| self.root().join(value.to_str_lossy().as_ref()),
 		);
 		let hook = dir.join(name);
-		Ok(hook_is_executable(&hook).then_some(hook))
+		hook_is_executable(&hook).then_some(hook)
 	}
 
 	/// Remove a linked worktree, returning false when dirty and not forced.
@@ -1344,7 +1344,7 @@ fn run_commit_hook(
 	options: &CommitOptions,
 ) -> Result<()> {
 	let configured = hook_configured(repo, name);
-	let mut command = match repository.hook_path_in(repo, name)? {
+	let mut command = match repository.hook_path_in(repo, name) {
 		// Windows CreateProcess cannot execute a shebang script directly.
 		Some(hook) if !configured && !cfg!(windows) => Command::new(hook),
 		None if !configured => return Ok(()),
