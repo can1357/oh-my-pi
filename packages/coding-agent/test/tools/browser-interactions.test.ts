@@ -833,10 +833,11 @@ await tab.fill("#q", "to base64");
 const results = await tab.text("#results");
 await tab.fill("#opens", " ");
 await tab.fill("#hops", "x");
-await tab.fill("#flip", "x");
-return { boxKeys, results, events: await tab.evaluate(() => window.events) };`;
+const flip = await tab.fill("#flip", "x").then(() => "", error => error.message);
+return { boxKeys, results, flip, events: await tab.evaluate(() => window.events) };`;
 		expect(await runInTab(html, code, 25)).toEqual({
 			results: "to base64 active:false",
+			flip: expect.stringContaining("could not verify the value"),
 			events: [
 				"beforeinput:q::",
 				"input:q::to base64",
@@ -882,6 +883,118 @@ await tab.fill("#q", "");
 return { value: await tab.value("#q"), reported: await tab.evaluate(() => window.reported) };`;
 		expect(await runInTab(clearedHtml, code, 25)).toEqual({ value: "", reported: ["input:", "change:"] });
 	}, 40_000);
+
+	test("reports when Chromium text input is blocked, redirected, or only partly typed", async () => {
+		const html = `<!doctype html>
+<input id="blocked" onbeforeinput="event.preventDefault()">
+<input id="partial" value="99" onfocus="this.setSelectionRange(1, 1)" onbeforeinput="if (event.data === 'b') event.preventDefault()">
+<div id="editor" contenteditable><input id="redirect" value="keep me" onfocus="this.parentElement.focus()">Keep the editor</div>
+<iframe id="inner" srcdoc="<textarea id='field' onbeforeinput='event.preventDefault()'></textarea>"></iframe>`;
+		const code = `const refusal = op => op().then(() => "", error => error.message);
+const handle = await tab.waitFor("#partial");
+const frame = await tab.frame("#inner");
+return {
+  blockedFill: await refusal(() => tab.fill("#blocked", "hello")),
+  partialType: await refusal(() => handle.type("abc")),
+  frameType: await refusal(() => frame.type("#field", "hello")),
+  redirectFill: await refusal(() => tab.fill("#redirect", "hello")),
+  redirectType: await refusal(() => tab.type("#redirect", "hello")),
+  partial: await tab.value("#partial"),
+  redirected: await tab.value("#redirect"),
+  editor: await tab.text("#editor"),
+};`;
+		const mismatch = expect.stringContaining("did not retain the requested value");
+		const unfocused = expect.stringContaining("did not take focus");
+		expect(await runInTab(html, code)).toEqual({
+			blockedFill: mismatch,
+			partialType: mismatch,
+			frameType: mismatch,
+			redirectFill: unfocused,
+			redirectType: unfocused,
+			partial: "9ac9",
+			redirected: "keep me",
+			editor: "Keep the editor",
+		});
+	}, 30_000);
+
+	test("checks React-controlled inputs after their handlers, without faking a declined update", async () => {
+		const fixtures = path.join(import.meta.dir, "../fixtures");
+		const [react, reactDom] = await Promise.all([
+			Bun.file(path.join(fixtures, "react-18.3.1.production.min.js")).text(),
+			Bun.file(path.join(fixtures, "react-dom-18.3.1.production.min.js")).text(),
+		]);
+		const html = `<!doctype html><div id="root"></div>
+<script>${react}</script><script>${reactDom}</script>
+<script>
+window.events = [];
+const h = React.createElement;
+function Form() {
+	const [text, setText] = React.useState("60");
+	const [checked, setChecked] = React.useState(false);
+	const update = (label, setter, key) => e => {
+		events.push([label, e.target[key], e.nativeEvent.isTrusted]);
+		setter(e.target[key]);
+	};
+	return h("div", null,
+		h("input", { id: "text", value: text, onChange: update("text", setText, "value") }),
+		h("input", { id: "fixed", value: "kept", onChange: () => {} }),
+		h("input", { id: "check", type: "checkbox", checked, onChange: update("check", setChecked, "checked") }),
+		h("input", { id: "fixed-check", type: "checkbox", checked: true, onChange: () => {} }),
+		h("output", { id: "model" }, JSON.stringify({ text, checked }))
+	);
+}
+ReactDOM.createRoot(document.querySelector("#root")).render(h(Form));
+</script>`;
+		const code = `const refusal = op => op().then(() => "", error => error.message);
+const field = await tab.waitFor("#text");
+await field.fill("96");
+await field.fill("");
+await tab.type("#text", "7");
+await tab.check("#check");
+await tab.check("#check");
+const fixed = await refusal(() => tab.fill("#fixed", "ignored"));
+const clear = await refusal(() => tab.fill("#fixed", ""));
+const fixedCheck = await refusal(async () => (await tab.waitFor("#fixed-check")).uncheck());
+return {
+  fixed, clear, fixedCheck,
+  model: JSON.parse(await tab.text("#model")),
+  text: await tab.value("#fixed"),
+  checked: await tab.evaluate(() => document.querySelector("#fixed-check").checked),
+  events: await tab.evaluate(() => window.events),
+};`;
+		expect(await runInTab(html, code)).toEqual({
+			fixed: expect.stringContaining("did not retain the requested value"),
+			clear: expect.stringContaining("did not retain the requested value"),
+			fixedCheck: expect.stringContaining("did not become unchecked"),
+			model: { text: "7", checked: true },
+			text: "kept",
+			checked: true,
+			events: [
+				["text", "96", true],
+				["text", "", false], // Empty fill uses the native setter and bubbles input to React.
+				["text", "7", true],
+				["check", true, true],
+			],
+		});
+	}, 30_000);
+
+	test("verifies Chromium fills against native normalization but not a page resetting a picker", async () => {
+		const html = `<!doctype html>
+<input id="number" type="number"><input id="text"><input id="email" type="email" multiple>
+<input id="date" type="date" value="2026-01-01" oninput="queueMicrotask(() => this.value = '2026-01-01')">`;
+		const code = `await tab.fill("#number", " +.5 ");
+await tab.fill("#text", "one\\r\\ntwo\\n");
+await tab.fill("#email", " a@b , c@d ");
+const reset = await tab.fill("#date", "2026-10-12").then(() => "", error => error.message);
+return [await tab.value("#number"), await tab.value("#text"), await tab.value("#email"), await tab.value("#date"), reset];`;
+		expect(await runInTab(html, code)).toEqual([
+			".5",
+			"one two",
+			"a@b,c@d",
+			"2026-01-01",
+			expect.stringContaining("did not retain the requested value"),
+		]);
+	}, 30_000);
 
 	test("fills and clears a rich-text editor that keeps its own model", async () => {
 		// Like Slate and Lexical, the editor applies input to its own model through beforeinput, renders
@@ -1281,6 +1394,32 @@ return { ...state, nested, shadowed, rightClick };`;
 			nested: expect.stringContaining("covered by <button.box>"),
 			shadowed: expect.stringContaining("covered by"),
 			rightClick: expect.stringContaining("covered by <span.box>"),
+		});
+	}, 30_000);
+
+	test("does not overwrite page-owned switches or a cancelled checkbox click", async () => {
+		const html = `<!doctype html>
+<input id="cancel" type="checkbox" onclick="event.preventDefault()">
+<button id="fixed" role="switch" aria-checked="false">Fixed</button>
+<button id="switch" role="switch" aria-checked="false"
+  onclick="if (event.isTrusted) this.setAttribute('aria-checked', 'true')">Toggle</button>
+<input id="radio" type="radio" checked oninput="this.checked = true">`;
+		const code = `const refusal = op => op().then(() => "", error => error.message);
+await tab.check("#switch");
+return {
+  cancelled: await refusal(() => tab.check("#cancel")),
+  fixed: await refusal(() => tab.check("#fixed")),
+  radio: await refusal(() => tab.uncheck("#radio")),
+  state: await tab.evaluate(() => [document.querySelector("#cancel").checked,
+    document.querySelector("#fixed").getAttribute("aria-checked"),
+    document.querySelector("#switch").getAttribute("aria-checked"),
+    document.querySelector("#radio").checked]),
+};`;
+		expect(await runInTab(html, code)).toEqual({
+			cancelled: expect.stringContaining("did not become checked"),
+			fixed: expect.stringContaining("did not become checked"),
+			radio: expect.stringContaining("did not become unchecked"),
+			state: [false, "false", "true", true],
 		});
 	}, 30_000);
 

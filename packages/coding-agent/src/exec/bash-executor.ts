@@ -554,12 +554,6 @@ export function heldShellProcesses(agentSessionKey: string | undefined): HeldPro
 	return held;
 }
 
-function resolveShellCwd(cwd: string | undefined): string | undefined {
-	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
-	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
-	return cwd;
-}
-
 /** Translate `ShellMinimizerSettings` into native `MinimizerOptions`, or `undefined` when disabled. */
 export function buildMinimizerOptions(group: ShellMinimizerSettings): MinimizerOptions | undefined {
 	if (!group.enabled) return undefined;
@@ -819,7 +813,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		!isPersistentShellCdCommand(command);
 	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
-	const commandCwd = resolveShellCwd(options?.cwd);
+	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
+	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
+	const commandCwd = options?.cwd;
 	const virtualCwd = commandCwd !== undefined && URL_CWD_RE.test(commandCwd);
 	if (virtualCwd && (usePty || !options?.filesystem)) {
 		throw new Error(`Working directory ${commandCwd} needs the embedded shell with an injected filesystem`);

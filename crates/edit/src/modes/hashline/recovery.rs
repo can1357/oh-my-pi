@@ -65,30 +65,115 @@ fn edit_anchors(edit: &Edit) -> Vec<Anchor> {
 	}
 }
 
-fn build_line_map(previous: &str, current: &str) -> HashMap<u32, u32> {
-	let mut map = HashMap::new();
-	let mut previous_line = 1_u32;
-	let mut current_line = 1_u32;
+/// A run of lines an intervening change left untouched: `count` lines from
+/// `previous` line `old` sit at `current` line `new`.
+struct UnchangedRun {
+	old:   u32,
+	new:   u32,
+	count: u32,
+}
+
+/// The untouched runs of `previous → current`, ascending in both numberings,
+/// and `current`'s line count as the diff tokenises it (a final newline ends
+/// the last line rather than opening an empty one).
+fn unchanged_runs(previous: &str, current: &str) -> (Vec<UnchangedRun>, u32) {
+	let mut runs = Vec::new();
+	let (mut old, mut new) = (1_u32, 1_u32);
 	for run in omp_diff::line_runs_str(previous, current) {
 		if run.added {
-			current_line += run.count;
+			new += run.count;
 		} else if run.removed {
-			previous_line += run.count;
+			old += run.count;
 		} else {
-			for offset in 0..run.count {
-				map.insert(previous_line + offset, current_line + offset);
-			}
-			previous_line += run.count;
-			current_line += run.count;
+			runs.push(UnchangedRun { old, new, count: run.count });
+			old += run.count;
+			new += run.count;
 		}
 	}
-	map
+	(runs, new - 1)
+}
+
+fn build_line_map(previous: &str, current: &str) -> HashMap<u32, u32> {
+	unchanged_runs(previous, current)
+		.0
+		.into_iter()
+		.flat_map(|run| (0..run.count).map(move |offset| (run.old + offset, run.new + offset)))
+		.collect()
 }
 
 /// The map from `previous`'s line numbers to `current`'s that recovery remaps
 /// anchors with: only lines an intervening change left untouched.
 pub(crate) fn current_line_map(previous: &str, current: &str) -> HashMap<u32, u32> {
 	build_line_map(previous, current)
+}
+
+/// Where a line numbered against an earlier version sits in the current file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relocation {
+	/// The line is untouched; it sits at this current number.
+	Exact(u32),
+	/// The line was rewritten: the change left rows in its place, and this is
+	/// the one nearest to where the line was. It holds the rewrite, not the
+	/// line itself.
+	Changed(u32),
+	/// The line was removed with nothing in its place; this is an untouched
+	/// row bracketing the removal, an unrelated line.
+	Removed(u32),
+}
+
+/// Where each of `lines`, numbered against `previous`, sits in `current`.
+///
+/// A line an intervening change left untouched maps [`Relocation::Exact`].
+/// Otherwise the estimate is the shift of its nearest untouched neighbour (the
+/// one above on a tie), clamped into the span that change occupies in
+/// `current` between those neighbours: [`Relocation::Changed`] when that span
+/// holds rows, [`Relocation::Removed`] when the change only removed lines and
+/// the span collapses to the two untouched rows bracketing the removal. With
+/// no untouched line at all there is no correspondence, so the number passes
+/// through as [`Relocation::Changed`]. Line 0 (no row) stays exact.
+pub(crate) fn relocate_lines(previous: &str, current: &str, lines: &[u32]) -> Vec<Relocation> {
+	let (runs, line_count) = unchanged_runs(previous, current);
+	let line_count = i64::from(line_count);
+	lines
+		.iter()
+		.map(|&line| {
+			if line == 0 {
+				return Relocation::Exact(0);
+			}
+			let index = runs.partition_point(|run| run.old + run.count <= line);
+			let next = runs.get(index);
+			if let Some(run) = next
+				&& run.old <= line
+			{
+				return Relocation::Exact(run.new + (line - run.old));
+			}
+			let above = index.checked_sub(1).map(|i| &runs[i]);
+			let nearest = match (above, next) {
+				(Some(above), Some(below))
+					if line - (above.old + above.count - 1) > below.old - line =>
+				{
+					below
+				},
+				(Some(run), _) | (None, Some(run)) => run,
+				(None, None) => return Relocation::Changed(line),
+			};
+			let offset = i64::from(nearest.new) - i64::from(nearest.old);
+			// The changed span in `current` between the untouched neighbours.
+			let lo = above.map_or(1, |run| i64::from(run.new + run.count));
+			let hi = next.map_or(line_count, |run| i64::from(run.new) - 1);
+			let removed = lo > hi;
+			let (lo, hi) = if removed { (hi, lo) } else { (lo, hi) };
+			let estimate = (i64::from(line) + offset)
+				.clamp(lo, hi)
+				.clamp(1, line_count.max(1));
+			let estimate = u32::try_from(estimate).unwrap_or(u32::MAX);
+			if removed {
+				Relocation::Removed(estimate)
+			} else {
+				Relocation::Changed(estimate)
+			}
+		})
+		.collect()
 }
 
 fn duplicated_values(lines: &[&str]) -> HashSet<String> {
@@ -560,4 +645,56 @@ pub fn try_recover(
 		first_changed_line: applied.first_changed_line,
 		warnings,
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{Relocation::*, relocate_lines};
+
+	fn numbered(lines: &[&str]) -> String {
+		lines.join("\n")
+	}
+
+	#[test]
+	fn relocate_lines_follows_untouched_lines_and_estimates_changed_ones() {
+		let previous = numbered(&["a", "b", "c", "d", "e", "f"]);
+		// Two lines inserted above `b`, `d` rewritten in place.
+		let current = numbered(&["a", "x", "y", "b", "c", "D", "e", "f"]);
+		assert_eq!(relocate_lines(&previous, &current, &[1, 2, 4, 6]), [
+			Exact(1),
+			Exact(4),
+			Changed(6),
+			Exact(8)
+		]);
+	}
+
+	#[test]
+	fn relocate_lines_brackets_a_removed_line_with_its_neighbours() {
+		let previous = numbered(&["a", "b", "c", "d", "e"]);
+		// `c` removed and two lines inserted at the top: `b` sits at 4, `d` at 5.
+		// The removed line ties between its neighbours and takes the shift of
+		// the one above, clamped to the row after it.
+		let current = numbered(&["x", "y", "a", "b", "d", "e"]);
+		assert_eq!(relocate_lines(&previous, &current, &[3]), [Removed(5)]);
+	}
+
+	#[test]
+	fn relocate_lines_reports_a_removed_line_whose_neighbour_slid_into_its_number() {
+		let previous = numbered(&["a", "b", "c", "d"]);
+		// `c` removed: `d` now holds number 3. That row is not the line.
+		let current = numbered(&["a", "b", "d"]);
+		assert_eq!(relocate_lines(&previous, &current, &[3]), [Removed(3)]);
+	}
+
+	#[test]
+	fn relocate_lines_reports_trailing_lines_removed_before_a_final_newline() {
+		// The final newline ends `b`; it opens no row the removal could land
+		// in, so `c` is bracketed by `b` alone.
+		assert_eq!(relocate_lines("a\nb\nc\n", "a\nb\n", &[3]), [Removed(2)]);
+	}
+
+	#[test]
+	fn relocate_lines_passes_numbers_through_without_any_untouched_line() {
+		assert_eq!(relocate_lines("a\nb", "x\ny\nz", &[0, 2]), [Exact(0), Changed(2)]);
+	}
 }
