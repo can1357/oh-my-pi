@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { clearConfigValueCache, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
+import { resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { runBun } from "./helpers/Ucodingagen30";
 
@@ -11,8 +11,6 @@ const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
  * while listing, yet request-time resolution of the same value still executes it (#18438).
  */
 describe("omp models command-backed credentials", () => {
-	afterEach(() => clearConfigValueCache());
-
 	it("lists configured providers without executing their !command API keys", async () => {
 		using dir = TempDir.createSync("@models-command-key-");
 		const sentinel = dir.join("sentinel");
