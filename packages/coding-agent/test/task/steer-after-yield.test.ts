@@ -101,6 +101,8 @@ it("settles on the steered yield even when message preparation outlasts the earl
 			task: "report",
 			index: 0,
 			id: AGENT_ID,
+			// A structured result: the worker finishes through `yield`, the path the steer races.
+			outputSchema: {},
 			modelOverride: "mock/mock-model",
 			authStorage,
 			modelRegistry,
