@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { liveAfterGc } from "../helpers/gc";
 import { assistantMsg, userMsg } from "../utilities";
 
 describe("SessionManager.getCompactionCount", () => {
@@ -25,5 +26,19 @@ describe("SessionManager.getCompactionCount", () => {
 		expect(session.getCompactionCount()).toBe(1);
 		session.appendCompaction("summary 3", undefined, second, 1000);
 		expect(session.getCompactionCount()).toBe(2);
+	});
+
+	it("releases transcript entries after disposal even when compaction counts were queried", async () => {
+		const session = SessionManager.inMemory();
+		const refs = Array.from({ length: 8 }, (_, index) => {
+			const id = session.appendMessage(userMsg(`prompt ${index}`));
+			const entry = session.getEntries().find(entry => entry.id === id);
+			if (!entry) throw new Error("Missing appended entry");
+			return new WeakRef(entry);
+		});
+		expect(session.getCompactionCount()).toBe(0);
+		session.releaseRetainedEntries();
+		expect(await liveAfterGc(refs)).toBeLessThanOrEqual(1);
+		expect(session.getEntries()).toHaveLength(0);
 	});
 });
