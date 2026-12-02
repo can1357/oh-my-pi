@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- `wait` returns as soon as a background job finishes, or the call is cancelled, while the background-service daemon is still being reached, instead of holding until it answers ([#16303](https://github.com/can1357/oh-my-pi/issues/16303))
 - ACP tool calls waiting on `session/request_permission` emit `tool_approval_requested` / `tool_approval_resolved` to extensions, so status and hook extensions see the permission wait ([#18637](https://github.com/can1357/oh-my-pi/issues/18637))
 - A vibe worker steered as it yields keeps running and delivers the answer to the steer, instead of being reported dead as unrecoverable ([#16490](https://github.com/can1357/oh-my-pi/issues/16490))
 - Headless browsers on Linux that present as Windows report an x86 architecture and a Windows 11 platform version through client hints, instead of the host's `arm` and `10.0` ([#15979](https://github.com/can1357/oh-my-pi/issues/15979))
