@@ -14,6 +14,7 @@
 - `providers.openaiExternalWebAccess: false` limits OpenAI API web search to OpenAI's cached index with no live page fetches; healthcare models then search only their clinical index
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
+- Selecting `web/tavily` explicitly (a `web` role entry or `omp q --model web/tavily`) now works without a Tavily API key through Tavily's rate-limited keyless mode; the automatic chain still uses Tavily only when a key is configured, and `providers.webKeyless: false` turns keyless Tavily off
 
 ### Fixed
 
