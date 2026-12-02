@@ -1414,30 +1414,41 @@ fn run_commit_hook(
 /// Give a hook the helper executes itself what git's `setup_path()` exports to
 /// every hook `git commit` runs: `GIT_EXEC_PATH`, and that directory first on
 /// `PATH`. Formatters test the variable to detect hook mode and otherwise stage
-/// the whole worktree diff. Both stay inherited when `git --exec-path` fails.
+/// the whole worktree diff. Both stay inherited when [`git_exec_path`] has no
+/// answer.
 fn export_git_exec_path(command: &mut Command, cwd: &Path) {
-	static EXEC_PATH: OnceLock<Option<String>> = OnceLock::new();
-	let exec_path = EXEC_PATH.get_or_init(|| {
-		let args = ["--exec-path".to_owned()];
-		let out = super::cli::run_sync(cwd, &args, super::cli::SYNC_TIMEOUT).ok()?;
-		let path = out.stdout.trim_end_matches(['\r', '\n']);
-		(out.exit_code == 0 && !path.is_empty()).then(|| path.to_owned())
-	});
-	let Some(exec_path) = exec_path else {
+	let Some(exec_path) = git_exec_path(cwd) else {
 		return;
 	};
 	// Git keeps the exported value verbatim, but anchors the PATH entry
 	// before starting the hook so it survives a change of directory.
-	let mut path = if Path::new(exec_path).is_absolute() {
-		OsString::from(exec_path)
-	} else {
-		cwd.join(exec_path).into_os_string()
-	};
+	let mut path = cwd.join(&exec_path).into_os_string();
 	if let Some(inherited) = std::env::var_os("PATH") {
 		path.push(if cfg!(windows) { ";" } else { ":" });
 		path.push(inherited);
 	}
 	command.env("GIT_EXEC_PATH", exec_path).env("PATH", path);
+}
+
+/// Git's exec directory as `git --exec-path` resolves it: a non-empty
+/// `GIT_EXEC_PATH` verbatim, bytes intact, else the installation's built-in
+/// directory. `None` when git cannot report the built-in directory or reports
+/// one that is not UTF-8, which the captured output can only hold lossily.
+fn git_exec_path(cwd: &Path) -> Option<OsString> {
+	if let Some(path) = std::env::var_os("GIT_EXEC_PATH").filter(|path| !path.is_empty()) {
+		return Some(path);
+	}
+	static BUILT_IN: OnceLock<Option<String>> = OnceLock::new();
+	BUILT_IN
+		.get_or_init(|| {
+			let args = ["--exec-path".to_owned()];
+			let out = super::cli::run_sync(cwd, &args, super::cli::SYNC_TIMEOUT).ok()?;
+			let path = out.stdout.trim_end_matches(['\r', '\n']);
+			(out.exit_code == 0 && !path.is_empty() && !path.contains(char::REPLACEMENT_CHARACTER))
+				.then(|| path.to_owned())
+		})
+		.as_ref()
+		.map(OsString::from)
 }
 
 /// Whether any `hook.<id>.event` names the hook `name`. Git (2.54+) runs such
@@ -3213,15 +3224,18 @@ mod tests {
 		assert_eq!(fs::read_to_string(&log).unwrap(), expected);
 	}
 
-	/// Compare native and helper hook environments with an unset or relative
-	/// `GIT_EXEC_PATH`. The PATH entry must work even after the hook changes
-	/// directories.
+	/// Compare native and helper hook environments with an unset, relative, or
+	/// non-UTF-8 `GIT_EXEC_PATH`. The PATH entry must work even after the hook
+	/// changes directories, and the exported bytes must stay intact.
 	#[cfg(unix)]
 	#[test]
 	fn commit_hooks_see_git_exec_path_like_git_commit() {
+		use std::os::unix::ffi::OsStrExt;
 		const TEST: &str = "git::mutate::tests::commit_hooks_see_git_exec_path_like_git_commit";
 		if std::env::var_os("OMP_VCS_HOOK_EXEC_PATH_CHILD").is_none() {
-			for exec_path in [None, Some("relative-git-exec")] {
+			let relative = OsStr::new("relative-git-exec");
+			let non_utf8 = OsStr::from_bytes(b"/tmp/git-exec-\xff");
+			for exec_path in [None, Some(relative), Some(non_utf8)] {
 				let mut command = Command::new(std::env::current_exe().unwrap());
 				command
 					.args(["--exact", TEST])
@@ -3256,8 +3270,8 @@ mod tests {
 			),
 		);
 		git(&root, &["commit", "-q", "--allow-empty", "-m", "native"]);
-		let native = fs::read_to_string(&log).unwrap();
-		assert!(!native.starts_with("unset\n"), "{native}");
+		let native = fs::read(&log).unwrap();
+		assert!(!native.starts_with(b"unset\n"), "{}", String::from_utf8_lossy(&native));
 		let alt = alternate_index(&temp);
 		repo
 			.commit_create("helper", &CommitOptions {
@@ -3266,7 +3280,7 @@ mod tests {
 				..Default::default()
 			})
 			.unwrap();
-		assert_eq!(fs::read_to_string(&log).unwrap(), native);
+		assert_eq!(fs::read(&log).unwrap(), native);
 	}
 
 	/// Config-defined hooks (`hook.<id>.event`, git 2.54+) run exactly when
