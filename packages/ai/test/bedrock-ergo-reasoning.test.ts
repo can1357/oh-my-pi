@@ -155,6 +155,34 @@ describe("Bedrock encrypted reasoning", () => {
 		]);
 	});
 
+	it("replays only the encrypted form when a turn has both summary and encrypted reasoning", async () => {
+		const context: Context = {
+			messages: [
+				userMessage("Think first"),
+				assistantTurn({
+					api: "bedrock-converse-stream",
+					provider: "amazon-bedrock",
+					model: MODEL_ID,
+					content: [
+						{ type: "thinking", thinking: "Summary of the reasoning", summary: true },
+						{ type: "redactedThinking", data: "ZW5jcnlwdGVk" },
+						{ type: "text", text: "391" },
+					],
+				}),
+				userMessage("Continue"),
+			],
+		};
+		const payload = await capturePayload<
+			Payload,
+			Model<"bedrock-converse-stream">,
+			Parameters<typeof streamBedrock>[2]
+		>(streamBedrock, ergoModel(), context, { bearerToken: "test-token", cacheRetention: "none" });
+		expect(payload.messages?.[1]?.content).toEqual([
+			{ reasoningContent: { redactedContent: "ZW5jcnlwdGVk" } },
+			{ text: "391" },
+		]);
+	});
+
 	it("keeps an interrupted encrypted block out of the replay history", async () => {
 		const result: AssistantMessage = await streamBedrock(ergoModel(), BEDROCK_TEST_CONTEXT, {
 			bearerToken: "test-token",
