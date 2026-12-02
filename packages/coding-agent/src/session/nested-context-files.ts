@@ -166,12 +166,14 @@ function touchedPaths(toolName: string, details: unknown): string[] {
 			const { resolvedPath, touchesNoFiles } = details as WriteToolDetails;
 			return resolvedPath && !touchesNoFiles ? [resolvedPath] : [];
 		}
-		// `apply_patch` is the edit tool's wire name in apply_patch mode.
+		// `apply_patch` is the edit tool's wire name in apply_patch mode; a move touches the directory it left too.
 		case "edit":
 		case "apply_patch": {
-			const { path: filePath, perFileResults } = details as Partial<EditToolDetails>;
-			if (perFileResults) return perFileResults.flatMap(file => (file.isError ? [] : [file.path]));
-			return filePath ? [filePath] : [];
+			const { path: filePath, sourcePath, perFileResults } = details as Partial<EditToolDetails>;
+			const files: Array<{ path?: string; sourcePath?: string }> = perFileResults?.filter(file => !file.isError) ?? [
+				{ path: filePath, sourcePath },
+			];
+			return files.flatMap(file => [file.path, file.sourcePath].filter(link => typeof link === "string"));
 		}
 		case "ast_edit": {
 			// Display paths, relative to the cwd the call ran in; internal URLs stay URLs.

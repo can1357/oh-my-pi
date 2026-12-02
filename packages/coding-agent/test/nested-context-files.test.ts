@@ -53,6 +53,8 @@ describe("Nested context files", () => {
 			"edited/x.txt": "before\n",
 			"rewritten/AGENTS.md": "AST-RULES",
 			"rewritten/x.ts": "foo();\n",
+			"moved/AGENTS.md": "MOVE-RULES",
+			"moved/x.txt": "x\n",
 		};
 		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(root, file), content);
 		authStorage = await AuthStorage.create(path.join(temp.path(), "auth.db"));
@@ -67,7 +69,7 @@ describe("Nested context files", () => {
 	});
 
 	async function open(
-		options: { nested?: boolean; noContextFiles?: boolean; excludeAgentsMd?: boolean } = {},
+		options: { nested?: boolean; noContextFiles?: boolean; excludeAgentsMd?: boolean; editMode?: string } = {},
 		sessionManager = SessionManager.inMemory(root),
 	) {
 		const { session } = await createAgentSession({
@@ -78,7 +80,7 @@ describe("Nested context files", () => {
 			toolNames: ["read", "write", "edit", "ast_edit"],
 			settings: Settings.isolated({
 				"contextFiles.nested": options.nested ?? true,
-				"edit.mode": "replace",
+				"edit.mode": options.editMode ?? "replace",
 				"edit.enforceSeenLines": false,
 				"archive.enabled": false,
 				"async.enabled": false,
@@ -162,6 +164,14 @@ describe("Nested context files", () => {
 		const session = await open();
 		const contexts = await drive(session, [[call]]);
 		expect(contexts[1]).toContain(marker);
+	});
+
+	it("loads the files of the directory a move leaves", async () => {
+		const session = await open({ editMode: "apply_patch" });
+		const patch = "*** Begin Patch\n*** Update File: moved/x.txt\n*** Move to: x.txt\n*** End Patch";
+		const contexts = await drive(session, [[{ name: "apply_patch", arguments: { input: patch } }]]);
+		expect(await Bun.file(path.join(root, "x.txt")).text()).toBe("x\n");
+		expect(contexts[1]).toContain("MOVE-RULES");
 	});
 
 	it("expands @ imports in a nested file", async () => {
