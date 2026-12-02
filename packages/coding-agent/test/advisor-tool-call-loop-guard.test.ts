@@ -196,12 +196,12 @@ describe("advisor tool-call loop guard", () => {
 		return { advisor, contexts, reviewStarts };
 	}
 
-	/** Run `advise` as a concern delivered into a live primary, which must queue one steer. */
+	/** Run `advise` as a blocker delivered into a live primary (only a blocker interrupts a running turn), which must queue one steer. */
 	async function steerLive(advisor: Agent, note: string): Promise<void> {
 		const advise = advisor.state.tools.find(tool => tool.name === "advise")!;
 		live().agent.state.isStreaming = true;
 		try {
-			await advise.execute(note, { note, severity: "concern" });
+			await advise.execute(note, { note, severity: "blocker" });
 			await new Promise<void>(resolve => setImmediate(resolve));
 			expect(live().agent.peekSteeringQueue()).toHaveLength(1);
 			live().agent.clearSteeringQueue();
@@ -441,9 +441,9 @@ describe("advisor tool-call loop guard", () => {
 		await live().agent.waitForIdle();
 		expect(
 			live().agent.state.messages.some(message => JSON.stringify(message).includes("hash pin still present")),
-		).toBe(false);
-		expect(completions()).toBe(2);
-		expect(seen(reviewStarts.at(-1)!)).toBe(2);
+		).toBe(true);
+		expect(completions()).toBe(3);
+		expect(seen(reviewStarts.at(-1)!)).toBe(3);
 	});
 
 	it("reviews a todo-reminder continuation after a final review", async () => {
@@ -593,7 +593,7 @@ describe("advisor tool-call loop guard", () => {
 				.find(tool => tool.name === "advise")!
 				.execute("next-note", {
 					note: "The next operation overwrites the destination file.",
-					severity: "concern",
+					severity: "blocker",
 				});
 			await new Promise<void>(resolve => setImmediate(resolve));
 			expect(live().agent.peekSteeringQueue()).toHaveLength(1);
