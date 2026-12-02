@@ -8,21 +8,13 @@
 
 ### Added
 
-- Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
-- **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
-- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt (cards, reads, notices and `!`/`$` runs between two prompts) into one row that reads in Tern's own fold idiom, `Worked for 4m · Bash ×3 · Read ×1`: the span's wall time, then each kind with its count (unnamed activity as `+N more`). Cards you opened fold too. Prompts, assistant replies, anything still running and the current turn stay as they are. `Ctrl+O` or the row's own fold toggle (in Tern too) opens the span under the row; folding the row stows it again. `display.autoCollapseToolActivity` (off by default) does the same on each new prompt for the turn above it, leaving cards and spans you opened open ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
-
-### Changed
-
-- The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
-- Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
-- Tool cards report elapsed time from when the card first appeared, so thinking or queue time before execution counts ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
 - Each file a bash run or eval cell changes outside the edit tools (`sed -i`, redirections, the programs it runs, a JS cell's `node:fs`/`Bun.write` writes, eval's `sh()`/`write()`) now follows the call in the transcript as its own Edit or Write card
 - What the programs the agent runs write is now recorded as the agent's edits, so `/commit` and `commit.draft()` preselect it instead of listing it as Unrecorded: on Linux any program (`sed`, `rustfmt`, `cargo fix`, …), elsewhere Python, Node and Bun, under bash, `sh()` and in eval cells
 - `providers.openaiExternalWebAccess: false` limits OpenAI API web search to OpenAI's cached index with no live page fetches; healthcare models then search only their clinical index
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
+- `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt (cards, reads, notices and `!`/`$` runs between two prompts) into one row that reads in Tern's own fold idiom, `Worked for 4m · Bash ×3 · Read ×1`: the span's wall time, then each kind with its count (unnamed activity as `+N more`). Cards you opened fold too. Prompts, assistant replies, anything still running and the current turn stay as they are. `Ctrl+O` or the row's own fold toggle (in Tern too) opens the span under the row; folding the row stows it again. `display.autoCollapseToolActivity` (off by default) does the same on each new prompt for the turn above it, leaving cards and spans you opened open ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
@@ -93,6 +85,7 @@
 - In Tern, `/resume` sends only the sessions in sight, so jumping with End or scrolling through tens of thousands of sessions stays quick (needs a Tern with picker windowing)
 - Bash `pgrep`/`pkill`/`pidwait` read unquoted pattern words as one phrase: `pkill -f bun test` matches `bun test`, no longer every process mentioning `bun` or `test`
 - `/login` group rows show whether one of their sign-in methods is connected, like single-provider rows
+- Tool cards report elapsed time from when the card first appeared, so thinking or queue time before execution counts ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.1] - 2026-12-01
 
