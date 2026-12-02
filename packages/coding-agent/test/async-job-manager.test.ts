@@ -676,6 +676,45 @@ describe("AsyncJobManager", () => {
 		expect(await manager.drainDeliveries({ timeoutMs: 200 })).toBe(true);
 	});
 
+	test.each([
+		["scoped", { ownerId: "Main" }],
+		["manager-wide", undefined],
+	])("%s delivery drain skips a parked held delivery and waits on the waking one", async (_name, filter) => {
+		const heldStarted = Promise.withResolvers<void>();
+		const heldTaken = Promise.withResolvers<void>();
+		const nowStarted = Promise.withResolvers<void>();
+		const nowReleased = Promise.withResolvers<void>();
+		const delivered: string[] = [];
+		const manager = new AsyncJobManager({});
+		const heldJobId = manager.register("bash", "held", async () => "held result", {
+			ownerId: "Main",
+			deliver: "idle",
+		});
+		manager.registerDeliverySink("Main", async jobId => {
+			if (jobId === heldJobId) {
+				heldStarted.resolve();
+				await heldTaken.promise;
+			} else {
+				nowStarted.resolve();
+				await nowReleased.promise;
+			}
+			delivered.push(jobId);
+		});
+		await manager.waitForAll();
+		await heldStarted.promise;
+		const nowJobId = manager.register("bash", "now", async () => "now result", { ownerId: "Main" });
+		await manager.waitForAll();
+		await nowStarted.promise;
+
+		const drained = manager.drainDeliveries({ timeoutMs: 500, filter });
+		nowReleased.resolve();
+		expect(await drained).toBe(true);
+		expect(delivered).toEqual([nowJobId]);
+
+		heldTaken.resolve();
+		await manager.dispose();
+	});
+
 	test("cancelAll and job queries filter by ownerId", async () => {
 		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
 		const body = async ({ signal }: { signal: AbortSignal }) => {

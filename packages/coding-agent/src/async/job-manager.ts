@@ -891,10 +891,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState {
-		// A held push (see AsyncJob.deliver) waits for the owner's next turn: no drain or wake waits on it.
-		const waking = (delivery: AsyncJobDelivery) => this.#jobs.get(delivery.jobId)?.deliver !== "idle";
-		const deliveries = this.#filterDeliveries(filter).filter(waking);
-		const inFlightDeliveries = this.#filterInFlightDeliveries(filter).filter(waking);
+		const deliveries = this.#filterDeliveries(filter);
+		const inFlightDeliveries = this.#filterInFlightDeliveries(filter);
 		const nextRetryAt = deliveries.reduce<number | undefined>((next, delivery) => {
 			if (next === undefined) return delivery.nextAttemptAt;
 			return Math.min(next, delivery.nextAttemptAt);
@@ -1482,14 +1480,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	#filterDeliveries(filter?: AsyncJobFilter): AsyncJobDelivery[] {
-		return this.#deliveries.filter(
-			delivery => (!filter || delivery.ownerId === filter.ownerId) && !this.isDeliverySuppressed(delivery.jobId),
-		);
+		return this.#deliveries.filter(delivery => this.#drainable(delivery, filter));
 	}
 
 	#filterInFlightDeliveries(filter?: AsyncJobFilter): AsyncJobDelivery[] {
-		return this.#inFlightDeliveries.filter(
-			delivery => (!filter || delivery.ownerId === filter.ownerId) && !this.isDeliverySuppressed(delivery.jobId),
+		return this.#inFlightDeliveries.filter(delivery => this.#drainable(delivery, filter));
+	}
+
+	/**
+	 * Whether a drain or wake waits on this delivery. A held push (see AsyncJob.deliver) does not: its sink receipt
+	 * stays parked until the owner's next turn or a `wait` takes it.
+	 */
+	#drainable(delivery: AsyncJobDelivery, filter?: AsyncJobFilter): boolean {
+		return (
+			(!filter || delivery.ownerId === filter.ownerId) &&
+			!this.isDeliverySuppressed(delivery.jobId) &&
+			this.#jobs.get(delivery.jobId)?.deliver !== "idle"
 		);
 	}
 
@@ -1497,8 +1503,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		while (true) {
 			let selected: AsyncJobDelivery | undefined;
 			for (const delivery of this.#deliveries) {
-				if (delivery.ownerId !== filter.ownerId) continue;
-				if (this.isDeliverySuppressed(delivery.jobId)) continue;
+				if (!this.#drainable(delivery, filter)) continue;
 				if (!selected || delivery.nextAttemptAt < selected.nextAttemptAt) {
 					selected = delivery;
 				}
