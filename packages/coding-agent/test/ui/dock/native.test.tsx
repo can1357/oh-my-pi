@@ -133,11 +133,11 @@ test.each([
 	[
 		"queue",
 		[
-			{ kind: "steering", label: "Steering", messages: ["also update the README"] },
-			{ kind: "follow-up", label: "After yield", messages: ["then summarize\nthe diff"] },
+			{ kind: "steering", messages: ["also update the README"] },
+			{ kind: "follow-up", messages: ["then summarize\nthe diff"] },
 		],
 	],
-	["queueOne", [{ kind: "steering", label: "Steering", messages: ["one"] }]],
+	["queueOne", [{ kind: "steering", messages: ["one"] }]],
 ] as const)("queued messages: %s", (fixture, groups) => {
 	const model = new QueueModel();
 	model.groups.set(groups.map(group => ({ ...group, messages: [...group.messages] })));

@@ -187,8 +187,8 @@ describe("UiHelpers.renderInitialMessages", () => {
 		await harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
 
 		expect(harness.ctx.hud.queue.groups()).toEqual([
-			{ kind: "steering", label: "Steering", messages: ["steer now"] },
-			{ kind: "follow-up", label: "After yield", messages: ["queued one", "queued two"] },
+			{ kind: "steering", messages: ["steer now"] },
+			{ kind: "follow-up", messages: ["queued one", "queued two"] },
 		]);
 	});
 
