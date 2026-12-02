@@ -4,6 +4,16 @@ import { logger, TempDir, toError } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
 
 const READ_BYTES = 64 * 1024;
+// Accommodate a maximum-sized (64 MiB) v2 logical frame plus base64 framing.
+const DEFAULT_MAX_SPOOL_BYTES = 128 * 1024 * 1024;
+const DEFAULT_CLOSE_TIMEOUT_MS = 30_000;
+
+export interface RpcOutputWriterOptions {
+	/** Maximum on-disk size of a live spool, including already-read bytes. */
+	maxSpoolBytes?: number;
+	/** Absolute delivery deadline from the first close(), not a task timeout. */
+	closeTimeoutMs?: number;
+}
 
 interface Spool {
 	dir: TempDir;
@@ -21,12 +31,18 @@ export class RpcOutputWriter {
 	#pendingWrites = 0;
 	#failure: Error | undefined;
 	#closing = false;
+	readonly #maxSpoolBytes: number;
+	readonly #closeTimeoutMs: number;
+	#closeTimer: NodeJS.Timeout | undefined;
 	#completion: { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } | undefined;
 
 	constructor(
 		private readonly sink: Writable,
 		private readonly onFailure: (error: Error) => void,
+		options: RpcOutputWriterOptions = {},
 	) {
+		this.#maxSpoolBytes = options.maxSpoolBytes ?? DEFAULT_MAX_SPOOL_BYTES;
+		this.#closeTimeoutMs = options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS;
 		sink.on("drain", this.#onDrain);
 		sink.on("error", this.#onError);
 		sink.on("close", this.#onClose);
@@ -37,6 +53,7 @@ export class RpcOutputWriter {
 		if (this.#failure || this.#closing) return;
 		try {
 			for (const line of frames) {
+				if (this.#failure || this.#closing) break;
 				if (this.#blocked || this.#pumping || this.#spool) this.#append(line);
 				else this.#write(line);
 			}
@@ -49,7 +66,12 @@ export class RpcOutputWriter {
 		this.#closing = true;
 		if (this.#failure) throw this.#failure;
 		if (this.#pendingWrites || this.#spool || this.#pumping) {
-			this.#completion ??= Promise.withResolvers<void>();
+			if (!this.#completion) {
+				this.#completion = Promise.withResolvers<void>();
+				this.#closeTimer = setTimeout(() => {
+					this.#fail(new Error(`RPC output delivery timed out after ${this.#closeTimeoutMs}ms`));
+				}, this.#closeTimeoutMs);
+			}
 			await this.#completion.promise;
 		}
 		this.sink.off("drain", this.#onDrain);
@@ -68,6 +90,10 @@ export class RpcOutputWriter {
 	}
 
 	#append(line: string): void {
+		// Bound physical disk usage, not only unread bytes: the file retains its
+		// consumed prefix until fully drained. Check before allocating or writing.
+		if (Buffer.byteLength(line) > this.#maxSpoolBytes - (this.#spool?.written ?? 0))
+			throw new Error(`RPC output spool limit of ${this.#maxSpoolBytes} bytes exceeded`);
 		if (!this.#spool) {
 			const dir = TempDir.createSync("@omp-rpc-output-");
 			try {
@@ -141,11 +167,17 @@ export class RpcOutputWriter {
 	}
 
 	#settle(): void {
-		if (!this.#pendingWrites && !this.#spool && !this.#pumping && !this.#failure) this.#completion?.resolve();
+		if (!this.#pendingWrites && !this.#spool && !this.#pumping && !this.#failure) {
+			clearTimeout(this.#closeTimer);
+			this.#closeTimer = undefined;
+			this.#completion?.resolve();
+		}
 	}
 
 	#fail(error: unknown): void {
 		if (this.#failure) return;
+		clearTimeout(this.#closeTimer);
+		this.#closeTimer = undefined;
 		this.#failure = toError(error);
 		try {
 			this.#removeSpool();
