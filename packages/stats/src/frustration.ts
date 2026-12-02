@@ -124,6 +124,11 @@ export function getFrustrationJobStatus(): FrustrationJobStatus {
 	return { ...currentJob };
 }
 
+/** The named GPT variant in a model id (`gpt-5.6-luna`), so distinct variants of one revision stay apart. */
+function gptVariant(model: string): string | undefined {
+	return /(?:^|[-.])(luna|sol|astra)(?![a-z])/i.exec(model)?.[1]?.toLowerCase();
+}
+
 /**
  * Merge per-(model, provider) rows into catalog identities (`class/family/revision`)
  * so provider and spelling variants share a row. Classified rows sort by class,
@@ -135,7 +140,10 @@ export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): Frus
 		const identity = classifyModel(row.provider ?? "", row.model, { lenient: true });
 		const classified = identity.class !== "unknown" && identity.revision !== undefined;
 		const family = identity.family ?? null;
-		const key = classified ? `${identity.class}/${family ?? ""}/${identity.revision}` : row.model;
+		const variant = gptVariant(row.model);
+		const key = classified
+			? `${identity.class}/${family ?? ""}/${identity.revision}${variant ? `/${variant}` : ""}`
+			: row.model;
 		const existing = merged.get(key);
 		if (existing) {
 			existing.messages += row.messages;
@@ -152,7 +160,7 @@ export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): Frus
 		const shortRevision = revision?.replace(/(?:\.0)+$/, "");
 		merged.set(key, {
 			key,
-			label: shortRevision ? [family, shortRevision].filter(Boolean).join(" ") : row.model,
+			label: shortRevision ? [family, variant, shortRevision].filter(Boolean).join(" ") : row.model,
 			modelClass: identity.class,
 			family,
 			revision,

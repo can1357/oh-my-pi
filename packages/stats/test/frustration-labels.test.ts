@@ -1,0 +1,31 @@
+import { describe, expect, it } from "bun:test";
+import { type FrustrationModelRow } from "@oh-my-pi/omp-stats/db";
+import { mergeFrustrationRows } from "@oh-my-pi/omp-stats/frustration";
+
+const row = (model: string): FrustrationModelRow => ({
+	provider: null,
+	model,
+	firstSeen: 1,
+	messages: 1,
+	judged: 1,
+	annoyed: 0,
+	atAssistant: 0,
+	angry: 0,
+});
+
+describe("judge panel model grouping", () => {
+	it("keeps GPT 5.6 Luna and Sol separate", () => {
+		const merged = mergeFrustrationRows([row("gpt-5.6-luna"), row("gpt-5.6-sol")]);
+		expect(merged).toHaveLength(2);
+	});
+
+	it("keeps GPT 6 Astra, Luna and Sol separate", () => {
+		const merged = mergeFrustrationRows([row("gpt-6-astra"), row("gpt-6-luna"), row("gpt-6-sol")]);
+		expect(merged).toHaveLength(3);
+	});
+
+	it("labels Gemini 4 Argon as 'argon 4'", () => {
+		const merged = mergeFrustrationRows([row("gemini-4-argon")]);
+		expect(merged[0]!.label).toBe("argon 4");
+	});
+});
