@@ -10,7 +10,7 @@ import {
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type, type Type } from "@oh-my-pi/omptype";
+import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
 	AgentToolContext,
@@ -529,13 +529,7 @@ function resolveBashPatternDecision(
 	return { kind: "unmatched" };
 }
 
-function bashTimeoutDescription(maxTimeout?: number): string {
-	const base = `timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
-	// With a configured ceiling, name it so the model can request a timeout it can actually get (#21328).
-	return maxTimeout !== undefined && maxTimeout > 0
-		? `${base}; configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("bash", TOOL_TIMEOUTS.bash.max, maxTimeout)}s)`
-		: base;
-}
+const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
 
 // Blank stays valid: some tool-call layers spell an unset field as "".
 const SERVICE_NAME = type(/^(?:\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$/).describe(
@@ -549,94 +543,51 @@ const SERVICE_READY = type({
 	"timeout?": type("number").describe("seconds to wait for readiness; default 30"),
 }).describe("service readiness; needs log or port");
 
-function bashSchemaSet(maxTimeout?: number) {
-	const timeout = type("number").describe(bashTimeoutDescription(maxTimeout));
-	const base = type({
-		command: type("string"),
-		"timeout?": timeout,
-		"pty?": "boolean",
-	});
-	const withAsync = type({
-		command: "string",
-		"timeout?": timeout,
-		"pty?": "boolean",
-		"async?": "boolean",
-		"notify?": "string",
-	});
-	// Without an interactive UI a finite command's `pty` can only fall back, so those sessions are not
-	// offered it; services keep it, since the daemon gives them a terminal of their own.
-	return {
-		base,
-		withAsync,
-		withService: type({
-			command: "string",
-			"timeout?": timeout,
-			"pty?": "boolean",
-			"notify?": "string",
-			"name?": SERVICE_NAME,
-			"ready?": SERVICE_READY,
-		}),
-		withAsyncAndService: type({
-			command: "string",
-			"timeout?": timeout,
-			"pty?": "boolean",
-			"async?": "boolean",
-			"notify?": "string",
-			"name?": SERVICE_NAME,
-			"ready?": SERVICE_READY,
-		}),
-		baseNoPty: base.omit("pty"),
-		withAsyncNoPty: withAsync.omit("pty"),
-	};
-}
+const bashSchemaBase = type({
+	command: type("string"),
+	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
+	"pty?": "boolean",
+});
 
-interface BashSchemaSet {
-	base: Type<{ command: string; timeout?: number; pty?: boolean }>;
-	withAsync: Type<{ command: string; timeout?: number; pty?: boolean; async?: boolean; notify?: string }>;
-	withService: Type<{
-		command: string;
-		timeout?: number;
-		pty?: boolean;
-		notify?: string;
-		name?: string;
-		ready?: ServiceReady;
-	}>;
-	withAsyncAndService: Type<{
-		command: string;
-		timeout?: number;
-		pty?: boolean;
-		async?: boolean;
-		notify?: string;
-		name?: string;
-		ready?: ServiceReady;
-	}>;
-	baseNoPty: Type<{ command: string; timeout?: number }>;
-	withAsyncNoPty: Type<{ command: string; timeout?: number; async?: boolean; notify?: string }>;
-}
+const bashSchemaWithAsync = type({
+	command: "string",
+	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
+	"pty?": "boolean",
+	"async?": "boolean",
+	"notify?": "string",
+});
+
+const bashSchemaWithService = type({
+	command: "string",
+	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
+	"pty?": "boolean",
+	"notify?": "string",
+	"name?": SERVICE_NAME,
+	"ready?": SERVICE_READY,
+});
+
+const bashSchemaWithAsyncAndService = type({
+	command: "string",
+	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
+	"pty?": "boolean",
+	"async?": "boolean",
+	"notify?": "string",
+	"name?": SERVICE_NAME,
+	"ready?": SERVICE_READY,
+});
+
+// Without an interactive UI a finite command's `pty` can only fall back, so those sessions are not
+// offered it; services keep it, since the daemon gives them a terminal of their own.
+const bashSchemaBaseNoPty = bashSchemaBase.omit("pty");
+const bashSchemaWithAsyncNoPty = bashSchemaWithAsync.omit("pty");
+
 type BashToolSchema =
-	| BashSchemaSet["base"]
-	| BashSchemaSet["withAsync"]
-	| BashSchemaSet["withService"]
-	| BashSchemaSet["withAsyncAndService"]
-	| BashSchemaSet["baseNoPty"]
-	| BashSchemaSet["withAsyncNoPty"];
-
-// One schema set per configured `tools.maxTimeout` ceiling, cached so per-session lookups stay cheap.
-// Bounded: each entry rebuilds on miss, so evicting a stale ceiling only costs one schema re-creation.
-const BASH_SCHEMA_CACHE_LIMIT = 8;
-const bashSchemaCache = new Map<number, BashSchemaSet>();
-function bashSchemasFor(maxTimeout?: number): BashSchemaSet {
-	const key = maxTimeout ?? 0;
-	let set = bashSchemaCache.get(key);
-	if (set) return set;
-	set = bashSchemaSet(maxTimeout);
-	if (bashSchemaCache.size >= BASH_SCHEMA_CACHE_LIMIT) {
-		const oldest = bashSchemaCache.keys().next().value;
-		if (oldest !== undefined) bashSchemaCache.delete(oldest);
-	}
-	bashSchemaCache.set(key, set);
-	return set;
-}
+	| typeof bashSchemaBase
+	| typeof bashSchemaWithAsync
+	| typeof bashSchemaWithService
+	| typeof bashSchemaWithAsyncAndService
+	| typeof bashSchemaBaseNoPty
+	| typeof bashSchemaWithAsyncNoPty;
 
 export interface BashToolInput {
 	command: string;
@@ -1207,11 +1158,25 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 	/** Schema variant for the live `async.enabled`/`launch.enabled` settings, PTY availability, and `tools.maxTimeout`. */
 	get parameters(): BashToolSchema {
+		const variant = this.#schemaVariant();
+		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
+		if (!(maxTimeout > 0)) return variant;
+		// Name the configured ceiling so the model can request a timeout it can actually get (#21328).
+		if (this.#cappedParams?.variant !== variant || this.#cappedParams.maxTimeout !== maxTimeout) {
+			const ceiling = clampTimeout("bash", TOOL_TIMEOUTS.bash.max, maxTimeout);
+			const description = `${BASH_TIMEOUT_DESCRIPTION}; configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${ceiling}s)`;
+			const schema = variant.merge({ "timeout?": type("number").describe(description) }) as BashToolSchema;
+			this.#cappedParams = { variant, maxTimeout, schema };
+		}
+		return this.#cappedParams.schema;
+	}
+	#cappedParams?: { variant: BashToolSchema; maxTimeout: number; schema: BashToolSchema };
+
+	#schemaVariant(): BashToolSchema {
 		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
-		const set = bashSchemasFor(cfgToolsMaxTimeout.get(this.session.settings));
-		if (this.#launchEnabled) return asyncEnabled ? set.withAsyncAndService : set.withService;
-		if (this.#ptyAvailable) return asyncEnabled ? set.withAsync : set.base;
-		return asyncEnabled ? set.withAsyncNoPty : set.baseNoPty;
+		if (this.#launchEnabled) return asyncEnabled ? bashSchemaWithAsyncAndService : bashSchemaWithService;
+		if (this.#ptyAvailable) return asyncEnabled ? bashSchemaWithAsync : bashSchemaBase;
+		return asyncEnabled ? bashSchemaWithAsyncNoPty : bashSchemaBaseNoPty;
 	}
 
 	/** Whether `o2ctl mcp` is served: the session has MCP. */
