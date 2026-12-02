@@ -202,6 +202,8 @@ function hasForkApiKeyOverride(argv: string[]): boolean {
 export class CommandController {
 	/** The report shown: docked above the composer, or a focused sheet/page (`sheet`). */
 	#report: { readonly dispose: () => void; readonly sheet?: OverlayHandle } | undefined;
+	/** Bumped when a report opens or the transcript resets; a report built across an await opens only if it is unchanged. */
+	#reportEpoch = 0;
 	#forkTerminalDependencies: ForkTerminalDependencies;
 	/** The watcher serving the queued `/compact`, while one runs. */
 	#yieldCompactionWatcher: Promise<void> | undefined;
@@ -232,6 +234,7 @@ export class CommandController {
 	 * describe what is gone.
 	 */
 	clearCommandReport(): void {
+		this.#reportEpoch++;
 		this.#clearReport();
 		this.#closeReportSheet();
 	}
@@ -274,6 +277,7 @@ export class CommandController {
 			},
 		});
 		this.#report = { dispose, sheet };
+		this.#reportEpoch++;
 	}
 
 	/**
@@ -324,6 +328,7 @@ export class CommandController {
 		placement.set("inline");
 		this.ctx.shell.dock.slot("report").set(() => node);
 		this.#report = { dispose };
+		this.#reportEpoch++;
 	}
 
 	/** A titled markdown report; see {@link showCommandReport}. */
@@ -1047,7 +1052,12 @@ export class CommandController {
 			return;
 		}
 		// Validate capacity before tokenizing the whole history into a snapshot.
-		const breakdown = computeSessionContextBreakdown(session, await estimateSessionSnapcompactSavings(session));
+		// The savings estimate can wait on the first font scan; a session switch or another report
+		// opened meanwhile supersedes this one.
+		const epoch = this.#reportEpoch;
+		const snapcompact = await estimateSessionSnapcompactSavings(session);
+		if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
+		const breakdown = computeSessionContextBreakdown(session, snapcompact);
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
 			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
 			return;
