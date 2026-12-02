@@ -1,7 +1,11 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CompactionCancelledError, type CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	CompactionCancelledError,
+	type CompactionOutcome,
+	ManualCompactionNoOpError,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	getEnvApiKey,
 	getProviderDetails,
@@ -2321,7 +2325,10 @@ export class CommandController {
 				this.ctx.shell.host?.replayHistory({ preserveDock: true });
 			}
 		} catch (error) {
-			if (error instanceof CompactionCancelledError) {
+			if (error instanceof ManualCompactionNoOpError) {
+				// Nothing changed and the transcript is already compact: callers proceed as after a summary.
+				if (inView()) this.ctx.showWarning(error.message);
+			} else if (error instanceof CompactionCancelledError) {
 				outcome = "cancelled";
 				if (inView()) this.ctx.showError("Compaction cancelled");
 			} else {
