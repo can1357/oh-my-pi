@@ -5,6 +5,29 @@
 ### Fixed
 
 - Fixed the edit tool moving the line ending of an untouched line onto a duplicate of that line in a mixed CRLF and LF file, so each untouched line keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926)).
+### Added
+
+- MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
+
+### Fixed
+
+- Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
+- Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
+- `browser.open` no longer fails with "did not answer on its DevTools endpoint" when a freshly started shared Chromium is slow to serve its DevTools endpoint, and reports a Chrome that exited after printing that endpoint as an exit ([#21292](https://github.com/can1357/oh-my-pi/issues/21292))
+- An extension that keeps the base system prompt in `before_agent_start` (appending to it or changing its later blocks) no longer makes the first request repeat every MCP and extension tool command in a "Tool command inventory changed" notice ([#21168](https://github.com/can1357/oh-my-pi/issues/21168))
+- ACP clients now see a background `task` agent's new run after it is messaged once its first run ended: the run reports progress and its result on the original `task` call ([#21169](https://github.com/can1357/oh-my-pi/issues/21169))
+- In ACP plan mode, `propose` now waits for the plan approval as long as the user takes instead of being backgrounded after 60 s, which made the agent propose again every minute and pile up approval dialogs ([#21296](https://github.com/can1357/oh-my-pi/issues/21296))
+- Home and End in `/resume` jump to the first and last session
+- `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
+
+### Changed
+
+- The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own
+- Background `bash` and `eval` jobs use two-token command/title slugs (e.g. `cargo-build`, `bun-test`, `eval-py`) with `-2`/`-3` suffixes on repeat instead of `bg_N`, and foreground commands that finish before auto-backgrounding no longer leave numbering gaps
+- `/resume` across all projects (Tab) lists sessions newest or best match first, each naming its folder, instead of grouping them by folder, so a large project no longer hides sessions from others
+- In Tern, `/resume` sends only the sessions in sight, so jumping with End or scrolling through tens of thousands of sessions stays quick (needs a Tern with picker windowing)
+- Bash `pgrep`/`pkill`/`pidwait` read unquoted pattern words as one phrase: `pkill -f bun test` matches `bun test`, no longer every process mentioning `bun` or `test`
+- `/login` group rows show whether one of their sign-in methods is connected, like single-provider rows
 
 ## [19.4.1] - 2026-12-01
 
