@@ -172,8 +172,8 @@ fn next_wait(mb: &Arc<Mailbox>) -> Option<Wait> {
 pub(super) struct State {
 	/// The process umask when the spawner was created: `posix_spawn` cannot
 	/// set one, so specs asking for another take the fork path.
-	umask:     Option<u32>,
-	groups:    Mutex<Groups>,
+	umask:       Option<u32>,
+	groups:      Mutex<Groups>,
 	/// Optional libc extension: without it `posix_spawn` cannot set the cwd
 	/// (glibc < 2.29), so such libcs take the fork path. The gate also keeps
 	/// `POSIX_SPAWN_SETSID` (glibc 2.26+) off libcs older than that, where
@@ -181,7 +181,11 @@ pub(super) struct State {
 	/// into "the cwd is already right, skip `addchdir`": glibc 2.17–2.25 would
 	/// then reach `posix_spawn` and fail every `Place::Session` spawn.
 	#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-	add_chdir: Option<posix::AddChdir>,
+	add_chdir:   Option<posix::AddChdir>,
+	/// What each abandon escalation did ([`Escalation`]), in the order the
+	/// externals were dropped.
+	#[cfg(test)]
+	escalations: Mutex<Vec<Arc<Mutex<Escalation>>>>,
 }
 
 /// Scopes the spawner created, for leak checks.
@@ -273,20 +277,119 @@ impl Scope {
 	/// debugger's stopped inferior, a `setsid` daemon) is no longer in the
 	/// scope, and its parent's TERM may have left it to init.
 	/// Identity-pinned; a `Process` scope has nothing beyond the pid (and
-	/// no family: [`UnixProc::family`]).
-	fn sweep(self, family: &[ProcInfo]) {
+	/// no family: [`UnixProc::family`]). Returns how many processes it sent
+	/// KILL; one that refuses it does not spare the rest.
+	fn sweep(self, family: &[ProcInfo]) -> usize {
 		if matches!(self, Self::Process { .. }) {
-			return;
+			return 0;
 		}
 		let Ok(table) = proc::list() else {
-			return;
+			return 0;
 		};
 		let doomed = proc::family(&table, family);
 		let me = std::process::id() as i32;
 		let rest = table
 			.iter()
 			.filter(|p| p.pid != me && self.contains(p) && !doomed.iter().any(|d| d.pid == p.pid));
-		proc::signal_each(doomed.iter().chain(rest), libc::SIGKILL);
+		proc::signal_each(doomed.iter().chain(rest), libc::SIGKILL)
+	}
+
+	/// The live (not zombie) processes of the scope.
+	#[cfg(test)]
+	fn members(self) -> io::Result<Vec<ProcInfo>> {
+		let mut all = match self {
+			Self::Group(id) => proc::group_members(id)?,
+			Self::Session(id) => proc::session_members(id)?,
+			Self::Process { pid } => proc::info(pid).into_iter().collect(),
+		};
+		all.retain(|p| p.state != ProcState::Zombie);
+		Ok(all)
+	}
+}
+
+/// What the abandon escalation of one external did, as it recorded it
+/// ([`NativeSpawner::escalations`](super::NativeSpawner::escalations)): what
+/// tests assert on, rather than on how long a process took to go on a busy
+/// host.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct Escalation {
+	/// The scope's id: session, group, or the external's own pid.
+	pub scope:     i32,
+	/// The external still ran when its `ExtProc` was dropped (rather than
+	/// having exited without the engine collecting it).
+	pub running:   bool,
+	/// When the `ExtProc` was dropped.
+	pub abandoned: Instant,
+	/// The KILL step, once it ran.
+	pub fired:     Option<Fired>,
+}
+
+/// The KILL step of an [`Escalation`].
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub struct Fired {
+	/// When it was due: the deadline the escalation waited for.
+	pub due:    Instant,
+	/// When it ran.
+	pub at:     Instant,
+	/// The scope's live processes just before it: what TERM and the grace
+	/// left.
+	pub alive:  Result<Vec<ProcInfo>, String>,
+	/// KILL went to the scope: its leader still ran.
+	pub killed: bool,
+	/// How many processes the sweep after it sent KILL, once it ran.
+	pub swept:  Option<usize>,
+}
+
+/// Where an abandon escalation records what it does ([`Escalation`]): in
+/// test builds only, a no-op otherwise.
+#[derive(Clone)]
+struct Journal(#[cfg(test)] Arc<Mutex<Escalation>>);
+
+impl Journal {
+	/// The record of the escalation of `scope`, whose `ExtProc` was dropped
+	/// at `abandoned` while it ran (`running`) or after it exited, opened in
+	/// `state`.
+	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
+	fn open(state: &State, scope: Scope, running: bool, abandoned: Instant) -> Self {
+		#[cfg(test)]
+		{
+			let entry =
+				Arc::new(Mutex::new(Escalation { scope: scope.id(), running, abandoned, fired: None }));
+			state.escalations.lock().push(Arc::clone(&entry));
+			Self(entry)
+		}
+		#[cfg(not(test))]
+		{
+			let _ = (state, scope, running, abandoned);
+			Self()
+		}
+	}
+
+	/// The KILL step, due at `due`, runs now on `scope`; `killed` when it
+	/// sends KILL to the scope. Called before the signal goes out.
+	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
+	fn fire(&self, scope: Scope, killed: bool, due: Instant) {
+		#[cfg(test)]
+		{
+			let at = Instant::now();
+			let alive = scope.members().map_err(|e| e.to_string());
+			self.0.lock().fired = Some(Fired { due, at, alive, killed, swept: None });
+		}
+		#[cfg(not(test))]
+		let _ = (self, scope, killed, due);
+	}
+
+	/// The sweep after the KILL step sent KILL to `swept` processes.
+	#[cfg_attr(not(test), expect(clippy::missing_const_for_fn, reason = "records in test builds"))]
+	fn swept(&self, swept: usize) {
+		#[cfg(test)]
+		if let Some(fired) = &mut self.0.lock().fired {
+			fired.swept = Some(swept);
+		}
+		#[cfg(not(test))]
+		let _ = (self, swept);
 	}
 }
 
@@ -299,7 +402,21 @@ impl State {
 			groups: Mutex::new(Groups { list: Vec::new(), next_sweep: SWEEP }),
 			#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 			add_chdir: posix::add_chdir(),
+			#[cfg(test)]
+			escalations: Mutex::new(Vec::new()),
 		}
+	}
+
+	/// What each abandon escalation did so far, in the order the externals
+	/// were dropped.
+	#[cfg(test)]
+	pub(super) fn escalations(&self) -> Vec<Escalation> {
+		self
+			.escalations
+			.lock()
+			.iter()
+			.map(|entry| entry.lock().clone())
+			.collect()
 	}
 
 	/// The process umask when the spawner was created.
@@ -1861,7 +1978,8 @@ impl Drop for UnixProc {
 			self.unpark();
 			return;
 		}
-		match life.abandon(Instant::now(), grace) {
+		let now = Instant::now();
+		match life.abandon(now, grace) {
 			Abandon::Exited => {
 				drop(life);
 				if !self.reaped {
@@ -1877,7 +1995,8 @@ impl Drop for UnixProc {
 				drop(life);
 				self.term_outside_scope(&family);
 				self.shared.state.reap(self.pid);
-				escalate_at(&self.tracker, self.scope, sweep_at, family);
+				let journal = Journal::open(&self.shared.state, self.scope, false, now);
+				escalate_at(&self.tracker, self.scope, sweep_at, family, journal);
 			},
 			Abandon::Escalate { term, kill_at } => {
 				// Under the lock: the waiter cannot record the exit and reap
@@ -1889,7 +2008,8 @@ impl Drop for UnixProc {
 				let _ = self.scope.signal(Signal::Cont);
 				drop(life);
 				self.term_outside_scope(&family);
-				escalate_at(&self.tracker, self.scope, kill_at, family);
+				let journal = Journal::open(&self.shared.state, self.scope, true, now);
+				escalate_at(&self.tracker, self.scope, kill_at, family, journal);
 				// Parked: a waiter observes the exit and reaps.
 				#[cfg(target_os = "linux")]
 				self.unpark();
@@ -1900,37 +2020,54 @@ impl Drop for UnixProc {
 
 /// [`escalate`] on a thread of its own; at once when no thread can be
 /// started (KILL now rather than never).
-fn escalate_at(tracker: &Arc<Tracker>, scope: Scope, kill_at: Instant, family: Vec<ProcInfo>) {
+fn escalate_at(
+	tracker: &Arc<Tracker>,
+	scope: Scope,
+	kill_at: Instant,
+	family: Vec<ProcInfo>,
+	journal: Journal,
+) {
 	let waiter = Arc::clone(tracker);
-	// A failed thread spawn drops its closure: share the family with it.
+	// A failed thread spawn drops its closure: share the family and the
+	// journal with it.
 	let family: Arc<[ProcInfo]> = family.into();
 	let theirs = Arc::clone(&family);
+	let fallback = journal.clone();
 	let started = thread::Builder::new()
 		.name("obash-kill".into())
 		.stack_size(SMALL_STACK)
-		.spawn(move || escalate(&waiter, scope, kill_at, &theirs));
+		.spawn(move || escalate(&waiter, scope, kill_at, &theirs, &journal));
 	if started.is_err() {
 		let now = Instant::now();
 		tracker.lock().schedule_kill(now);
-		escalate(tracker, scope, now, &family);
+		escalate(tracker, scope, now, &family, &fallback);
 	}
 }
 
 /// After `kill_at`: KILL the scope if its leader is still running (under the
 /// lock, so it is unreaped), then every straggler left in a group or session
 /// and every process of `family` and its descendants (identity-pinned).
-fn escalate(tracker: &Tracker, scope: Scope, kill_at: Instant, family: &[ProcInfo]) {
+/// `journal` records each step.
+fn escalate(
+	tracker: &Tracker,
+	scope: Scope,
+	kill_at: Instant,
+	family: &[ProcInfo],
+	journal: &Journal,
+) {
 	let now = Instant::now();
 	if kill_at > now {
 		thread::sleep(kill_at - now);
 	}
 	{
 		let mut life = tracker.lock();
-		if life.take_kill(Instant::now().max(kill_at)) {
+		let kill = life.take_kill(Instant::now().max(kill_at));
+		journal.fire(scope, kill, kill_at);
+		if kill {
 			let _ = scope.signal(Signal::Kill);
 		}
 	}
-	scope.sweep(family);
+	journal.swept(scope.sweep(family));
 }
 
 fn leftover_procs(shared: &Shared) -> io::Result<Vec<(Scope, ProcInfo)>> {
