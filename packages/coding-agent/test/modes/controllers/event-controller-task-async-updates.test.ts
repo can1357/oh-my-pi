@@ -170,6 +170,17 @@ describe("EventController async update finalization", () => {
 		expect(isSettled(group.block.node)).toBe(true);
 	});
 
+	it("keeps the replies of a call still executing live across agent_start", async () => {
+		const fixture = setup();
+		await fixture.start("tc-hub", "bash", { command: "wait" });
+		await fixture.feed(
+			update("tc-hub", "bash", { content: [{ type: "text", text: "partial" }], details: { replies: ["hello"] } }),
+		);
+		expect(fixture.controller.liveToolReplies().length).toBe(1);
+		await fixture.feed({ type: "agent_start" });
+		expect(fixture.controller.liveToolReplies().length).toBe(1);
+	});
+
 	it.each([
 		["early", "completed", "Worker produced the final report."],
 		["replay", "failed", "Worker failed to read its input."],
