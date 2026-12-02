@@ -8,17 +8,14 @@ import type { DaemonClient, DaemonOp } from "@oh-my-pi/pi-coding-agent/daemon/pr
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const MARKER = "omp-bash-cd-root-marker";
 const FILESYSTEM_ROOT = path.resolve("/");
 
 function sessionFor(cwd: string): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
+	return toolSession(cwd, {
 		skills: [],
-		getSessionFile: () => null,
-		getSessionSpawns: () => null,
 		settings: Settings.isolated({
 			"async.enabled": false,
 			"bash.autoBackground.enabled": false,
@@ -26,7 +23,7 @@ function sessionFor(cwd: string): ToolSession {
 			"bashInterceptor.enabled": false,
 		}),
 		getClientBridge: () => undefined,
-	};
+	});
 }
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {

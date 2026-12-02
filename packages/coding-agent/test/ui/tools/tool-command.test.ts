@@ -2,7 +2,7 @@ import type { ToolCommandInput, ToolCommandMounted } from "../../../src/ui/tools
 import { toolCommandPresenter } from "../../../src/ui/tools/tool-command";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
-import { type ToolCaseInputs, type ToolScreen, toolScreenSuite } from "./screens";
+import { type ToolCaseInputs, toolScreenSuite } from "./screens";
 
 /** A component drawing `text` wrapped at the width (an extension's plain text). */
 function textRows(text: string): ExtensionRows {
@@ -26,7 +26,7 @@ function mounted(merge: boolean): ToolCommandMounted {
 	};
 }
 
-export const toolCommandScreen: ToolScreen = {
+toolScreenSuite({
 	dir: "tools/tool-command",
 	name: "tool-command",
 	presenter: toolCommandPresenter as never,
@@ -38,6 +38,4 @@ export const toolCommandScreen: ToolScreen = {
 			return { ...input, resolveMounted: () => renderer };
 		},
 	},
-};
-
-toolScreenSuite(toolCommandScreen);
+});

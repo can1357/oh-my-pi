@@ -189,14 +189,17 @@ pub fn read_script(
 		return Err(ScriptError::new(dollar0, &path, "Is a directory", 126));
 	}
 	let mut text = Vec::new();
-	file
+	(&mut file)
+		.take(80)
 		.read_to_end(&mut text)
 		.map_err(|err| ScriptError::new(dollar0, &path, &strerror(&err), 126))?;
-	let head = &text[..text.len().min(80)];
-	let first_line = head.split(|&c| c == b'\n').next().unwrap_or(head);
+	let first_line = text.split(|&c| c == b'\n').next().unwrap_or(&text);
 	if first_line.contains(&0) {
 		return Err(ScriptError::new(dollar0, &path, "cannot execute binary file", 126));
 	}
+	file
+		.read_to_end(&mut text)
+		.map_err(|err| ScriptError::new(dollar0, &path, &strerror(&err), 126))?;
 	Ok((path, text))
 }
 
@@ -405,22 +408,11 @@ pub fn start(argv: &[BString], whole_stdin: bool) -> Start {
 			return Start::Exit(err.status());
 		},
 	};
-	let zsh = args.mode.dialect() == Dialect::Zsh;
 	if args.help {
-		let text = if zsh {
-			zsh_help_text(argv.first().map_or(&b"zsh"[..], |a| a.as_slice()), &args)
-		} else {
-			invocation::help_text(&args.shell_name)
-		};
-		return Start::Exit(i32::from(print_out(&text)));
+		return Start::Exit(i32::from(print_out(&args.help_text())));
 	}
 	if args.version {
-		let text = if zsh {
-			zsh_version_text()
-		} else {
-			invocation::version_text()
-		};
-		return Start::Exit(i32::from(print_out(&text)));
+		return Start::Exit(i32::from(print_out(&args.version_text())));
 	}
 	// bash lists the options and goes on: a failed write does not stop it.
 	if let Some(text) = args.listing_text() {
@@ -434,50 +426,6 @@ pub fn start(argv: &[BString], whole_stdin: bool) -> Start {
 			Start::Exit(i32::from(err.status))
 		},
 	}
-}
-
-/// zsh 5.9 `printhelp`: the usage with `argv[0]` as given, then the option
-/// list. Its shape depends only on whether the options before `--help` set
-/// `SHOPTIONLETTERS` (the emulation's defaults apply after the parse): set,
-/// the `-b` line goes and the sh option letters are listed. The list is
-/// zsh's own output, kept verbatim (including its off-by-one `Option
-/// aliases` equivalents).
-fn zsh_help_text(argzero: &[u8], args: &ShellArgs) -> Vec<u8> {
-	let sh_letters = args
-		.zsh_options
-		.iter()
-		.rev()
-		.find(|(opt, _)| *opt == ZshOpt::Shoptionletters)
-		.is_some_and(|&(_, on)| on);
-	let body: &[u8] = if sh_letters {
-		include_bytes!("zsh_help_sh.txt")
-	} else {
-		include_bytes!("zsh_help.txt")
-	};
-	let mut out = b"Usage: ".to_vec();
-	out.extend_from_slice(argzero);
-	out.extend_from_slice(b" [<options>] [<argument> ...]\n");
-	out.extend_from_slice(body);
-	out
-}
-
-/// zsh 5.9 `--version`: `zsh 5.9 (MACHTYPE-VENDOR-OSTYPE)` as configure
-/// names the build host (`arm64-apple-darwinN.0`, `x86_64-pc-linux-gnu`,
-/// MSYS2's `x86_64-pc-msys` on Windows).
-fn zsh_version_text() -> Vec<u8> {
-	let arch = std::env::consts::ARCH;
-	let vendor = if arch == "x86_64" { "pc" } else { "unknown" };
-	let host = if cfg!(target_os = "macos") {
-		let release = crate::sys::uname::uname().map_or_default(|(_, release, _)| release);
-		let major = release.split(|&c| c == b'.').next().unwrap_or_default();
-		let cpu = if arch == "aarch64" { "arm64" } else { arch };
-		format!("{cpu}-apple-darwin{}.0", String::from_utf8_lossy(major))
-	} else if cfg!(windows) {
-		format!("{arch}-{vendor}-msys")
-	} else {
-		format!("{arch}-{vendor}-linux-gnu")
-	};
-	format!("zsh 5.9 ({host})\n").into_bytes()
 }
 
 /// The process shell: the command line `argv` (`argv[0]` names the shell)

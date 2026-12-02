@@ -2,9 +2,10 @@ import { describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { ModelControls, type ModelControlsHost } from "@oh-my-pi/pi-coding-agent/session/model-controls";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
 	BUILTIN_SLASH_COMMANDS,
 	buildTuiBuiltinSlashCommands,
@@ -13,23 +14,12 @@ import {
 	type SlashCommandRuntime,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
-import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
-import { type ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
-const command = lookupBuiltinSlashCommand("effort");
-
-interface Harness {
-	outputs: string[];
-	runtime: SlashCommandRuntime;
-	tuiRuntime: TuiSlashCommandRuntime;
-	level: () => ConfiguredThinkingLevel | undefined;
-	configChanges: () => number;
-	controls: ModelControls;
-}
-
-function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: Effort } = {}): Harness {
+function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ceiling?: Effort } = {}) {
 	const outputs: string[] = [];
+	const events: string[] = [];
 	let configured: ConfiguredThinkingLevel | undefined;
 	let configChanges = 0;
 	const model = {
@@ -38,9 +28,7 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 		reasoning: options.reasoning ?? true,
 		thinking: { efforts: options.efforts ?? [Effort.Low, Effort.Medium, Effort.High] },
 	} as unknown as Model;
-	// Real ModelControls, so the selector list under test is the production one
-	// rather than a double: the exercised paths read the active model's supported
-	// efforts and push the resolved level at the agent.
+	// Real ModelControls: the selector list under test is the production one.
 	const controls = new ModelControls(
 		{
 			agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
@@ -63,27 +51,35 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 		getAvailableThinkingLevels: () => controls.getAvailableThinkingLevels(),
 		getAvailableEffortSelectors: () => controls.getAvailableEffortSelectors(),
 	} as unknown as AgentSession;
-	const tuiRuntime = { ctx: { session, viewSession: session } } as unknown as TuiSlashCommandRuntime;
+	const ctx = {
+		session,
+		viewSession: session,
+		showThinkingSelector: () => events.push("picker"),
+		showStatus: (message: string) => events.push(`status:${message}`),
+		showError: (message: string) => events.push(`error:${message}`),
+	} as unknown as InteractiveModeContext;
+	const runtime = {
+		session,
+		output: (text: string) => outputs.push(text),
+		notifyConfigChanged: () => configChanges++,
+	} as unknown as SlashCommandRuntime;
+	const effort = buildTuiBuiltinSlashCommands({ ctx } as TuiSlashCommandRuntime).find(item => item.name === "effort");
 	return {
 		outputs,
-		runtime: {
-			session,
-			output: (text: string) => {
-				outputs.push(text);
-			},
-			notifyConfigChanged: () => {
-				configChanges++;
-			},
-		} as unknown as SlashCommandRuntime,
-		tuiRuntime,
+		events,
+		controls,
+		effort,
 		level: () => configured,
 		configChanges: () => configChanges,
-		controls,
+		completions: async (prefix = "") =>
+			(await Promise.resolve(effort?.getArgumentCompletions?.(prefix)))?.map(item => item.label),
+		run: (args: string) =>
+			lookupBuiltinSlashCommand("effort")!.handle!(
+				{ name: "effort", args, text: `/effort ${args}`.trim() },
+				runtime,
+			),
+		tui: (input: string) => executeBuiltinSlashCommand(input, { ctx, draftDetached: true }),
 	};
-}
-
-async function run(h: Harness, args: string): Promise<void> {
-	await command!.handle!({ name: "effort", args, text: `/effort ${args}`.trim() }, h.runtime);
 }
 
 describe("/effort slash command", () => {
@@ -91,32 +87,31 @@ describe("/effort slash command", () => {
 		const provider = new CombinedAutocompleteProvider([...BUILTIN_SLASH_COMMANDS], process.cwd());
 		for (const query of ["/thinking", "/intelligence"]) {
 			const suggestions = await provider.getSuggestions([query], 0, query.length);
-			const resolved = suggestions?.items.map(item => lookupBuiltinSlashCommand(item.value)?.name);
-			expect(resolved).toContain("effort");
+			expect(suggestions?.items.map(item => lookupBuiltinSlashCommand(item.value)?.name)).toContain("effort");
 		}
 		const h = harness();
-		expect(await executeBuiltinSlashCommand("/thinking high", { ...h.tuiRuntime, draftDetached: true })).toBe(false);
+		expect(await h.tui("/thinking high")).toBe(false);
 		expect(h.level()).toBeUndefined();
 	});
 
-	it("completes only effort levels exposed by the active model", async () => {
+	it("completes exactly the model's effort selectors that the cycle walks", async () => {
 		const h = harness({ efforts: [Effort.Low, Effort.Medium] });
-		const effort = buildTuiBuiltinSlashCommands(h.tuiRuntime).find(item => item.name === "effort");
-		const completions = await Promise.resolve(effort?.getArgumentCompletions?.(""));
-		expect(completions?.map(item => item.label)).toEqual(["off", "auto", "low", "medium"]);
-		expect(effort?.getInlineHint?.("x")).toBeNull();
-		expect(effort?.getInlineHint?.("me")).toBe("dium");
-		expect(effort?.getInlineHint?.("me ")).toBeNull();
-		expect(effort?.getInlineHint?.("low")).toBeNull();
+		expect(await h.completions()).toEqual(["off", "auto", "low", "medium"]);
+		// One source of truth: keyboard cycling enumerates the same selectors as the dropdown.
+		expect(Array.from({ length: 4 }, () => String(h.controls.cycleThinkingLevel()))).toEqual(
+			(await h.completions()) ?? [],
+		);
+		expect(h.effort?.getInlineHint?.("x")).toBeNull();
+		expect(h.effort?.getInlineHint?.("me")).toBe("dium");
+		expect(h.effort?.getInlineHint?.("me ")).toBeNull();
+		expect(h.effort?.getInlineHint?.("low")).toBeNull();
 	});
 
 	it("rejects levels above the session ceiling and keeps cycling within it", async () => {
 		const h = harness({ ceiling: Effort.Low });
-		const thinking = buildTuiBuiltinSlashCommands(h.tuiRuntime).find(item => item.name === "effort");
-		const choices = await thinking?.getArgumentCompletions?.("");
-		expect(choices?.map(item => item.label)).toEqual(["off", "auto", "low"]);
-		expect(thinking?.getInlineHint?.("hi")).toBeNull();
-		await run(h, "high");
+		expect(await h.completions()).toEqual(["off", "auto", "low"]);
+		expect(h.effort?.getInlineHint?.("hi")).toBeNull();
+		await h.run("high");
 		expect(h.level()).toBeUndefined();
 		expect(h.outputs[0]).toContain("Unknown thinking level: high");
 		expect(h.configChanges()).toBe(0);
@@ -124,100 +119,53 @@ describe("/effort slash command", () => {
 		expect(cycled).toEqual([ThinkingLevel.Off, AUTO_THINKING, ThinkingLevel.Low, ThinkingLevel.Off]);
 	});
 
-	it("offers exactly the selectors the cycle walks", async () => {
-		const h = harness({ efforts: [Effort.Low, Effort.Medium] });
-		const effort = buildTuiBuiltinSlashCommands(h.tuiRuntime).find(item => item.name === "effort");
-		const completions = await Promise.resolve(effort?.getArgumentCompletions?.(""));
-		const controls = h.controls;
-		const cycled: ConfiguredThinkingLevel[] = [];
-		for (let step = 0; step < 4; step++) {
-			const next = controls.cycleThinkingLevel();
-			if (next === undefined) break;
-			cycled.push(next);
-		}
-		// One source of truth: the dropdown and keyboard cycling must enumerate
-		// the same selectors, so a second hardcoded list in either surface fails.
-		expect(completions?.map(item => item.label)).toEqual(cycled.slice(0, 4));
-	});
-
-	it("reports the configured level and the model's selectable levels", async () => {
+	it("reports the configured level and selectable levels, and sets a supported level as current", async () => {
 		const h = harness();
-		await run(h, "");
+		await h.run("");
 		expect(h.outputs[0]).toContain("model default");
 		expect(h.outputs[0]).toContain("off, auto, low, medium, high");
-	});
-
-	it("sets a concrete level the model supports", async () => {
-		const h = harness();
-		await run(h, "high");
+		await h.run("high");
 		expect(h.level()).toBe(ThinkingLevel.High);
-		expect(h.outputs[0]).toContain("set to high");
+		expect(h.outputs[1]).toContain("set to high");
 		expect(h.configChanges()).toBe(1);
-
-		await run(h, "");
-		expect(h.outputs[1]).toContain("Thinking: high");
-
-		const thinking = buildTuiBuiltinSlashCommands(h.tuiRuntime).find(item => item.name === "effort");
-		const narrowed = await Promise.resolve(thinking?.getArgumentCompletions?.("hi"));
+		await h.run("");
+		expect(h.outputs[2]).toContain("Thinking: high");
+		const narrowed = await Promise.resolve(h.effort?.getArgumentCompletions?.("hi"));
 		expect(narrowed?.map(item => [item.label, item.description])).toEqual([
 			["high", expect.stringContaining("(current)")],
 		]);
 	});
 
-	it("accepts off and auto", async () => {
+	it.each([
+		["off", ThinkingLevel.Off],
+		["auto", AUTO_THINKING],
+		// Unambiguous abbreviations work like the --thinking flag.
+		["med", ThinkingLevel.Medium],
+	])("accepts %j", async (args, level) => {
 		const h = harness();
-		await run(h, "off");
-		expect(h.level()).toBe(ThinkingLevel.Off);
-		await run(h, "auto");
-		expect(h.level()).toBe(AUTO_THINKING);
+		await h.run(args);
+		expect(h.level()).toBe(level);
 	});
 
-	it("accepts unambiguous abbreviations like the --thinking flag", async () => {
-		const h = harness();
-		await run(h, "med");
-		expect(h.level()).toBe(ThinkingLevel.Medium);
-	});
-
-	it("rejects levels the model does not expose instead of silently clamping", async () => {
-		const h = harness({ efforts: [Effort.Low, Effort.Medium] });
-		await run(h, "xhigh");
+	it.each([
+		// A level the model does not expose is rejected instead of silently clamped.
+		["xhigh", "Unknown thinking level: xhigh", { efforts: [Effort.Low, Effort.Medium] }],
+		["inherit", "Unknown thinking level", {}],
+		["turbo", "Unknown thinking level", {}],
+		["high", "test/test-model has no adjustable thinking level.", { reasoning: false }],
+	])("rejects %j", async (args, message, options) => {
+		const h = harness(options);
+		await h.run(args);
 		expect(h.level()).toBeUndefined();
-		expect(h.outputs[0]).toContain("Unknown thinking level: xhigh");
+		expect(h.outputs).toEqual([expect.stringContaining(message)]);
 		expect(h.configChanges()).toBe(0);
-	});
-
-	it("rejects inherit and unknown selectors", async () => {
-		const h = harness();
-		await run(h, "inherit");
-		await run(h, "turbo");
-		expect(h.level()).toBeUndefined();
-		expect(h.outputs).toHaveLength(2);
-		for (const output of h.outputs) expect(output).toContain("Unknown thinking level");
-	});
-
-	it("explains that a non-reasoning model has no thinking dial", async () => {
-		const h = harness({ reasoning: false });
-		await run(h, "high");
-		expect(h.level()).toBeUndefined();
-		expect(h.outputs[0]).toContain("test/test-model has no adjustable thinking level.");
 	});
 
 	it("opens the picker bare, sets a level by name, and reports bad levels in the TUI", async () => {
 		const h = harness({ efforts: [Effort.Low, Effort.Medium] });
-		const events: string[] = [];
-		const ctx = {
-			...h.tuiRuntime.ctx,
-			showThinkingSelector: () => events.push("picker"),
-			showStatus: (message: string) => events.push(`status:${message}`),
-			showError: (message: string) => events.push(`error:${message}`),
-		} as unknown as InteractiveModeContext;
-
-		await executeBuiltinSlashCommand("/effort", { ctx, draftDetached: true });
-		await executeBuiltinSlashCommand("/effort med", { ctx, draftDetached: true });
-		await executeBuiltinSlashCommand("/effort xhigh", { ctx, draftDetached: true });
-
+		for (const input of ["/effort", "/effort med", "/effort xhigh"]) await h.tui(input);
 		expect(h.level()).toBe(ThinkingLevel.Medium);
-		expect(events).toEqual([
+		expect(h.events).toEqual([
 			"picker",
 			"status:Thinking set to medium.",
 			expect.stringContaining("error:Unknown thinking level: xhigh"),
@@ -226,17 +174,8 @@ describe("/effort slash command", () => {
 
 	it("tells a non-reasoning TUI session there is nothing to pick, and errors on a level", async () => {
 		const h = harness({ reasoning: false });
-		const events: string[] = [];
-		const ctx = {
-			...h.tuiRuntime.ctx,
-			showThinkingSelector: () => events.push("picker"),
-			showStatus: (message: string) => events.push(`status:${message}`),
-			showError: (message: string) => events.push(`error:${message}`),
-		} as unknown as InteractiveModeContext;
-
-		await executeBuiltinSlashCommand("/effort", { ctx, draftDetached: true });
-		await executeBuiltinSlashCommand("/effort high", { ctx, draftDetached: true });
-		expect(events).toEqual([
+		for (const input of ["/effort", "/effort high"]) await h.tui(input);
+		expect(h.events).toEqual([
 			"status:test/test-model has no adjustable thinking level.",
 			"error:test/test-model has no adjustable thinking level.",
 		]);

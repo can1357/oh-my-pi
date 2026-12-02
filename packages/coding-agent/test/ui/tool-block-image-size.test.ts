@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { imagePlaceholder } from "../../src/ui/transcript/tool-block";
 
 /** JPEG whose SOF0 sits after a 64-byte APP1 segment, past any short header prefix. */
@@ -16,16 +16,12 @@ function webp(width: number, height: number): string {
 	return Buffer.from([...Buffer.from("RIFF"), body.length, 0, 0, 0, ...body]).toString("base64");
 }
 
-describe("tool result image placeholder", () => {
-	test("reports JPEG pixel size", () => {
-		expect(imagePlaceholder({ data: jpeg(1280, 720), mimeType: "image/jpeg" })).toBe(
-			"[Image: [image/jpeg] 1280x720]",
-		);
-	});
-
-	test("reports WebP pixel size", () => {
-		expect(imagePlaceholder({ data: webp(1000, 677), mimeType: "image/webp" })).toBe(
-			"[Image: [image/webp] 1000x677]",
-		);
-	});
+test.each([
+	["jpeg", jpeg, 1280, 720],
+	["webp", webp, 1000, 677],
+])("reports pixel size for %s image placeholders", (format, encode, width, height) => {
+	const mimeType = `image/${format}`;
+	expect(imagePlaceholder({ data: encode(width, height), mimeType })).toBe(
+		`[Image: [${mimeType}] ${width}x${height}]`,
+	);
 });

@@ -121,6 +121,11 @@ interface DefinitionBase {
 	 */
 	validate?: (raw: unknown) => void;
 	/**
+	 * Rejects malformed raw layer structures (e.g. non-array scoped containers) before
+	 * {@link configuredValue} flattens path-scoped entries on file load/reload.
+	 */
+	validateRaw?: (raw: unknown) => void;
+	/**
 	 * Canonicalizes a value on its way in — text parsed by {@link Setting.parse} and every
 	 * `set`/`override` — e.g. flooring request limits. May throw like `validate`.
 	 */
@@ -727,6 +732,15 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 			const expected = this.enumValues ? `one of ${this.enumValues.join(", ")}` : `a ${this.definition.type}`;
 			throw new Error(`Invalid value for ${this.id}: ${Bun.inspect(value)} (expected ${expected})`);
 		}
+	}
+
+	/**
+	 * Registry plumbing run by `Settings` on every load/reload for the merged, not yet path-scope-resolved value.
+	 *
+	 * @throws Error when `raw` fails `validateRaw`.
+	 */
+	checkRaw(raw: unknown): void {
+		this.definition.validateRaw?.(raw);
 	}
 
 	/**
