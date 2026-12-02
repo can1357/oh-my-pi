@@ -849,7 +849,7 @@ export class SessionMaintenance {
 		run.controller.abort();
 	}
 
-	/** Marks a reply whose length or overflow stop must await a speculative handoff before maintenance. */
+	/** Marks replies that settle during a speculative handoff. Completed stops skip maintenance. Same-model length or overflow stops await the handoff. */
 	get handoffSpeculationAssistantTimestamp(): number | undefined {
 		return this.#handoffSpeculationAssistantTimestamp;
 	}

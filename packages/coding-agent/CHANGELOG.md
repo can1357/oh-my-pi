@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Fixed skipped `session_stop` extension hooks at the end of main-session turns, including when a speculative handoff is still generating. Completed replies in that window do not trigger an automatic retry ([#20917](https://github.com/can1357/oh-my-pi/pull/20917) by [@sjawhar](https://github.com/sjawhar))
+- Fixed skipped `session_stop` extension hooks at the end of main-session turns, including when a speculative handoff is still generating. Completed replies in that window do not trigger an automatic retry. If a stop-hook continuation never starts, the turn emits one terminal `agent_end` and its continuation text stays out of later prompts ([#20917](https://github.com/can1357/oh-my-pi/pull/20917) by [@sjawhar](https://github.com/sjawhar))
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
 - Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
 - `browser.open` no longer fails with "did not answer on its DevTools endpoint" when a freshly started shared Chromium is slow to serve its DevTools endpoint, and reports a Chrome that exited after printing that endpoint as an exit ([#21292](https://github.com/can1357/oh-my-pi/issues/21292))
@@ -20,6 +20,7 @@
 
 ### Changed
 
+- `session_stop` hooks now also run when a main-session turn ends after a successful `yield`, a trailing tool call, blocked compaction, or failed maintenance. On these paths, every handler runs, but neither `continue` nor `block` can restart the turn ([#20917](https://github.com/can1357/oh-my-pi/pull/20917) by [@sjawhar](https://github.com/sjawhar))
 - The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own
 - Background `bash` and `eval` jobs use two-token command/title slugs (e.g. `cargo-build`, `bun-test`, `eval-py`) with `-2`/`-3` suffixes on repeat instead of `bg_N`, and foreground commands that finish before auto-backgrounding no longer leave numbering gaps
 - `/resume` across all projects (Tab) lists sessions newest or best match first, each naming its folder, instead of grouping them by folder, so a large project no longer hides sessions from others

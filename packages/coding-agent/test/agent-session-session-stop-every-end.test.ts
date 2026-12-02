@@ -46,7 +46,7 @@ interface Fixture {
 }
 interface Options {
 	family?: Family;
-	settings?: Parameters<typeof Settings.isolated>[0];
+	settings?: Readonly<Record<string, unknown>>;
 	tools?: AgentTool[];
 	kind?: "main" | "sub";
 	jobs?: AsyncJobManager;

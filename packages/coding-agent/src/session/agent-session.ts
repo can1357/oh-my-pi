@@ -804,6 +804,7 @@ const noOpUIContext = createNoOpUIContext(() => false);
 
 type AgentEndEvent = Extract<AgentEvent, { type: "agent_end" }>;
 
+/** How a main-session loop ended, used to select its `session_stop` continuation policy. */
 export type StopRoute =
 	| "normal"
 	| "no-assistant-message"
@@ -816,6 +817,7 @@ export type StopRoute =
 	| "compaction-blocked"
 	| "maintenance-failed";
 
+/** Whether a `session_stop` handler can restart the turn with `continue` or `block`. */
 export type StopContinuation = "allowed" | "refused";
 
 const STOP_CONTINUATION: Record<StopRoute, StopContinuation> = {
@@ -6248,10 +6250,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Record a continuation that foreground compaction prevents this loop from starting. */
-	#compactionSkipsAgentContinue(request: ScheduledAgentContinueRequest): boolean {
-		if (!this.isCompacting) return false;
-		if (request.loopEpoch === this.#runEpoch) this.#compactionSkippedContinueEpoch = request.loopEpoch;
-		return true;
+	#recordCompactionSkippedContinue(loopEpoch: number): void {
+		if (loopEpoch === this.#runEpoch) this.#compactionSkippedContinueEpoch = loopEpoch;
 	}
 
 	async #runAgentContinue(
@@ -6308,12 +6308,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					await this.agent.waitForIdle();
 					await this.#drainInFlightEventHandlers();
-					if (
-						signal.aborted ||
-						this.#isDisposed ||
-						this.#abortInProgress ||
-						this.#compactionSkipsAgentContinue(request)
-					) {
+					if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
+						return { status: "skipped", reason: "session-unavailable" };
+					}
+					if (this.isCompacting) {
+						this.#recordCompactionSkippedContinue(request.loopEpoch);
 						return { status: "skipped", reason: "session-unavailable" };
 					}
 					if (request.options.generation !== undefined && this.#promptGeneration !== request.options.generation) {
@@ -6359,13 +6358,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#schedulePostPromptTask(
 			async signal => {
 				try {
+					if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
+						this.#skipAgentContinue("session-unavailable", request);
+						return;
+					}
 					// Foreground compaction may be replacing history or reconnecting persistence.
-					if (
-						signal.aborted ||
-						this.#isDisposed ||
-						this.#abortInProgress ||
-						this.#compactionSkipsAgentContinue(request)
-					) {
+					if (this.isCompacting) {
+						this.#recordCompactionSkippedContinue(request.loopEpoch);
 						this.#skipAgentContinue("session-unavailable", request);
 						return;
 					}
@@ -6393,7 +6392,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						// A request made by the active turn's agent_end is its next step,
 						// not a duplicate of that turn. Wait until it settles before starting.
 						await active.promise;
-						if (signal.aborted || this.#isDisposed || this.#compactionSkipsAgentContinue(request)) {
+						if (signal.aborted || this.#isDisposed) {
+							this.#skipAgentContinue("session-unavailable", request);
+							return;
+						}
+						if (this.isCompacting) {
+							this.#recordCompactionSkippedContinue(request.loopEpoch);
 							this.#skipAgentContinue("session-unavailable", request);
 							return;
 						}
