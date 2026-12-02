@@ -645,6 +645,7 @@ import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
 } from "./context-settings";
@@ -16390,6 +16391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const stateContext = this.sessionManager.buildSessionContext({
 			maxFrameDataBytes: frameDataBytesBudget(this.model),
 			model: this.model,
+			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
 		const displayContext = this.#withEvalStateContext(deobfuscateSessionContext(stateContext, this.#obfuscator));
 		this.replaceMessagesFromSessionContext(displayContext.messages);
@@ -16423,6 +16425,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const rawContext = this.sessionManager.buildSessionContext({
 				maxFrameDataBytes: frameDataBytesBudget(this.model),
 				model: this.model,
+				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 			});
 			return {
 				editorText,

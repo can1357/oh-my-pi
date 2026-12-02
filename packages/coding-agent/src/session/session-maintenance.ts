@@ -142,6 +142,7 @@ import {
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
 	cfgCompactionMethodOrder,
+	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
 	cfgSnapcompactShape,
 } from "./context-settings";
@@ -772,6 +773,7 @@ export class SessionMaintenance {
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model: this.#model,
+			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		};
 	}
 
@@ -4710,7 +4712,8 @@ export class SessionMaintenance {
 				continue;
 			}
 			const hasFrames =
-				message.role === "compactionSummary" && (message.blocks !== undefined || message.images !== undefined);
+				message.role === "compactionSummary" &&
+				(message.blocks !== undefined || message.retainedPrompts !== undefined || message.images !== undefined);
 			(hasFrames ? archives : rest).push(message);
 		}
 		return (
@@ -5499,6 +5502,7 @@ export class SessionMaintenance {
 		}
 		const cached = cache.get(reader.key);
 		if (cached?.view === view) return cached.message;
+		// The view replaces only the archive; the retained prompts travel in `retainedPrompts`, untouched.
 		const blocks = this.#host.sessionManager.snapcompactHistoryBlocks(view.archive);
 		const images = blocks.filter(block => block.type === "image");
 		const readerMessage: CompactionSummaryMessage = {
