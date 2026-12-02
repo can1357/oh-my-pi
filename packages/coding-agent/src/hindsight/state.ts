@@ -639,7 +639,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
 		const { context, ok } = await this.recallForContext(truncated, signal);
-		if (!ok) return undefined;
+		// A cancelled turn (Esc) sends nothing, so the next prompt is still the first turn.
+		if (signal?.aborted) return undefined;
+		// A failed recall still consumes the first turn, like Mnemopi's failed relevance check: the request goes out
+		// without `<memories>`, and a later success would insert them into a system prompt the
+		// provider has already cached (#21424). Nothing is persisted, so a resume recalls afresh.
+		if (!ok) return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
 
 		return {
 			context: context ?? undefined,
