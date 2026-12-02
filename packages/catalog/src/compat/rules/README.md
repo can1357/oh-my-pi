@@ -77,10 +77,10 @@ The glob is anchored, ASCII-case-insensitive, and matched against the lowercased
 A tier rule has the same shape as a family rule (one name, a required `glob`, an optional `priority`) and is written inside a class block:
 
 ```kdl
-tier "luna" glob="gpt-*-luna"
+tier "luna" glob="*-luna"
 ```
 
-Tiers match the same bare name as families and rank the same way, but they are a separate axis: a tier never changes the family, so family-keyed rules keep applying. The tier of a model is the `tier` field on its identity, and no tier is produced when no tier glob matches. A tie between equal-ranked tier globs is an ambiguity error, or no tier when classification is lenient. The checked-in `openai` class declares the GPT tiers (`luna`, `sol`, `astra`, `terra`); because the glob is matched against the bare name, a routing prefix such as `team-sol/` cannot select a tier.
+Tiers match the same bare name as families and rank the same way, but they are a separate axis: a tier never changes the family, so family-keyed rules keep applying. The tier of a model is the `tier` field on its identity, and no tier is produced when no tier glob matches. A tie between equal-ranked tier globs is an ambiguity error, or no tier when classification is lenient. The checked-in `openai` class declares the GPT tiers (`luna`, `sol`, `astra`, `terra`) with globs on the token after a `-` or `.`; because the glob is matched against the bare name, a routing prefix such as `team-sol/` cannot select a tier.
 
 ### Revision extraction
 

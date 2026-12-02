@@ -125,8 +125,8 @@ export function getFrustrationJobStatus(): FrustrationJobStatus {
 }
 
 /**
- * Merge per-(model, provider) rows into catalog identities (`class/family/revision`)
- * so provider and spelling variants share a row. Classified rows sort by class,
+ * Merge per-(model, provider) rows into catalog identities (`class/family/revision`,
+ * plus `/tier` when the identity carries one) so provider and spelling variants share a row. Classified rows sort by class,
  * then revision ascending, then family; unclassified rows follow by first use.
  */
 export function mergeFrustrationRows(rows: readonly FrustrationModelRow[]): FrustrationModelStats[] {

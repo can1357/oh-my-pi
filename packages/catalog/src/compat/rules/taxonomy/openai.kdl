@@ -32,15 +32,19 @@ class "openai" {
 	// Spark is its own Codex lane (independent meter, own context budget).
 	family "codex-spark" glob="*codex-spark*" priority=20
 
-	// GPT tiers name a product tier inside a GPT revision. Globs match the bare id, so a routing prefix (`team-sol/`) cannot name one.
-	tier "luna" glob="gpt-*-luna"
-	tier "luna" glob="gpt-*-luna-*"
-	tier "sol" glob="gpt-*-sol"
-	tier "sol" glob="gpt-*-sol-*"
-	tier "astra" glob="gpt-*-astra"
-	tier "astra" glob="gpt-*-astra-*"
-	tier "terra" glob="gpt-*-terra"
-	tier "terra" glob="gpt-*-terra-*"
+	// GPT tiers name a product tier by its token after a `-` or `.`. Globs match the bare id (routing prefixes such as `team-sol/` are already stripped), and they do not require a `gpt-` start, so `chatgpt-` and `openai.gpt-` ids keep their tier.
+	tier "luna" glob="*-luna"
+	tier "luna" glob="*-luna-*"
+	tier "luna" glob="*-luna.*"
+	tier "sol" glob="*-sol"
+	tier "sol" glob="*-sol-*"
+	tier "sol" glob="*-sol.*"
+	tier "astra" glob="*-astra"
+	tier "astra" glob="*-astra-*"
+	tier "astra" glob="*-astra.*"
+	tier "terra" glob="*-terra"
+	tier "terra" glob="*-terra-*"
+	tier "terra" glob="*-terra.*"
 
 	revision prefix="chatgpt-"
 	revision prefix="gpt-" anywhere=#true
