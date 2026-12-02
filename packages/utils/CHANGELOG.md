@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- A rate limit stated as hours and minutes ("will reset in 9 hours 45 minutes", as Devin words its per-model limits) is now waited out and blocked in full, instead of retried up to 59 minutes early ([#21471](https://github.com/can1357/oh-my-pi/pull/21471) by [@will-bogusz](https://github.com/will-bogusz))
+- A rate limit stated as hours and minutes ("will reset in 9 hours 45 minutes", as Devin words its per-model limits) now blocks the model or login, and sets the retry wait, for the minutes too instead of only the whole hours ([#21471](https://github.com/can1357/oh-my-pi/pull/21471) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.1] - 2026-12-01
 
