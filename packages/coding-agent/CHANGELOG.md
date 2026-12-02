@@ -54,6 +54,7 @@
 - Releasing a session drops the compaction-count memo so it no longer retains the discarded transcript and tool results ([#21369](https://github.com/can1357/oh-my-pi/pull/21369) by [@milkyway0308](https://github.com/milkyway0308)).
 - Skill, mention and attachment chips in the composer are no longer underlined as misspelled, autocorrected or offered spelling suggestions ([#21377](https://github.com/can1357/oh-my-pi/pull/21377) by [@aleister1102](https://github.com/aleister1102))
 - Browser tabs opened with `persist: true` no longer keep their headless or WebKit browser running after you leave their conversation with `/new`, `/delete`, `/clear` or `/resume` of another session; they return to idle close. Forks and branches keep them, and relay pages stay open ([#21359](https://github.com/can1357/oh-my-pi/issues/21359), based on [#21386](https://github.com/can1357/oh-my-pi/pull/21386) by [@joesphan](https://github.com/joesphan))
+- Hindsight no longer retries a failed first-turn recall on later prompts or resume, preventing a late memory block from rewriting the prompt cache ([#21424](https://github.com/can1357/oh-my-pi/issues/21424))
 
 ### Changed
 

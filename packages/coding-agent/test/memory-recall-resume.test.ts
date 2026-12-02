@@ -872,7 +872,7 @@ describe("Hindsight recall across a resume", () => {
 			bankId,
 			recallTags,
 			config: { ...config, ...overrides },
-			session: { sessionManager, subscribe: () => () => {} } as never,
+			session: { sessionManager, subscribe: () => () => {}, emitNotice: vi.fn() } as never,
 			banksSet: new Set(),
 		});
 	}
@@ -904,5 +904,20 @@ describe("Hindsight recall across a resume", () => {
 			const state = startHindsight(await SessionManager.open(sessionFile, sessions), bankId, "gamma-3", scope);
 			expect(await hindsightFirstTurn(state)).toContain("gamma-3");
 		}
+	});
+
+	it("keeps the first turn's prompt memory-free on resume after Hindsight recovers", async () => {
+		const dir = tempDir();
+		const live = startHindsight(newSession(dir), "project", "The deploy host is alpha-7.");
+		vi.spyOn(live.client, "recall").mockRejectedValueOnce(new Error("recall unavailable"));
+		expect(await hindsightFirstTurn(live)).toBeUndefined();
+		const sessionFile = await writeTranscript(live.session.sessionManager);
+
+		const resumed = startHindsight(
+			await SessionManager.open(sessionFile, dir.join("sessions")),
+			"project",
+			"The deploy host is beta-9.",
+		);
+		expect(await hindsightFirstTurn(resumed)).toBeUndefined();
 	});
 });

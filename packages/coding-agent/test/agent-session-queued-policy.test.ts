@@ -306,8 +306,8 @@ describe("queued user delivery policy", () => {
 		},
 	);
 
-	it.each(BACKENDS)("retries failed real %s recall on the next committed turn", async backendId => {
-		const fx = await setupMemory(backendId, attempt => {
+	it("retries failed real mnemopi recall on the next committed turn", async () => {
+		const fx = await setupMemory("mnemopi", attempt => {
 			if (attempt === 1) throw new Error("recall unavailable");
 			return "recovered recall";
 		});
@@ -317,6 +317,20 @@ describe("queued user delivery policy", () => {
 		expect(fx.prompt(1)).toContain("recovered recall");
 		await session.prompt("already recalled");
 		expect(fx.recalls()).toBe(2);
+	});
+
+	it("keeps the system prompt unchanged after a failed first-turn Hindsight recall", async () => {
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		await session.prompt("lookup unavailable");
+		await session.steer("lookup recovered");
+		await session.waitForIdle();
+
+		expect(fx.requests).toHaveLength(2);
+		expect(fx.requests[1].systemPrompt).toEqual(fx.requests[0].systemPrompt);
+		expect(fx.recalls()).toBe(1);
 	});
 
 	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {

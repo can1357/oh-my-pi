@@ -92,7 +92,7 @@ export interface MemoryBackendStartOptions {
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
 }
 
-/** A successful recall, including an empty result, staged until user-turn delivery. */
+/** First-turn recall context and bookkeeping staged until user-turn delivery. */
 export interface MemoryPromptPreparation {
 	context?: string;
 	/**
@@ -166,7 +166,7 @@ export interface MemoryBackend {
 	 * This is the only place a backend can affect the very first answer of a
 	 * fresh session. Context is appended to the winning base prompt at delivery;
 	 * commit publishes the cached snippet and first-turn consumption together.
-	 * Return undefined for an ineligible or failed recall, not an empty success.
+	 * Omit context to commit a turn without injecting memories; return undefined when there is nothing to commit.
 	 */
 	beforeAgentStartPrompt?(
 		session: AgentSession,

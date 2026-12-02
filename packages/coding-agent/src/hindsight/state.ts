@@ -638,8 +638,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.config.recallMaxQueryChars,
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
-		const { context, ok } = await this.recallForContext(truncated, signal);
-		if (!ok) return undefined;
+		const { context } = await this.recallForContext(truncated, signal);
+		if (signal?.aborted) return undefined;
+		// Once a turn is delivered, even a failed recall must stay empty so a later
+		// turn or resume cannot insert memories into the already-sent system prompt.
 
 		return {
 			context: context ?? undefined,
@@ -647,7 +649,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		};
 	}
 
-	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means it found nothing. */
+	/** Adopts a first-turn recall unless a newer turn or reset superseded it; `""` means no memories were sent. */
 	#commitRecall(generation: number, context: string, persist: boolean): boolean {
 		if (this.#recallGeneration !== generation) return false;
 		this.hasRecalledForFirstTurn = true;
