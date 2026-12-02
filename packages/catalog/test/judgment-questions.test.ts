@@ -26,3 +26,17 @@ test.each<[string, Api, string, number | undefined]>([
 ])("%s via %s on %s caps at %p questions", (id, api, provider, max) => {
 	expect(resolveJudgmentQuestionsMax(buildModel(spec(api, provider, id)))).toBe(max);
 });
+
+test("a model's own maxQuestions caps an id no catalog rule identifies", () => {
+	const model = buildModel(spec("typesafe", "my-gateway", "vendor-internal-7", { maxQuestions: 16 }));
+	expect(resolveJudgmentQuestionsMax(model)).toBe(16);
+});
+
+test("a model's own maxQuestions replaces the catalog cap", () => {
+	const model = buildModel(spec("typesafe", "my-openjev", "openjev-4b", { maxQuestions: 8 }));
+	expect(resolveJudgmentQuestionsMax(model)).toBe(8);
+});
+
+test("an unset maxQuestions leaves an unidentified judge uncapped", () => {
+	expect(resolveJudgmentQuestionsMax(buildModel(spec("typesafe", "my-gateway", "vendor-internal-7")))).toBeUndefined();
+});

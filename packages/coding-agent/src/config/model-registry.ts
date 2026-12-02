@@ -6280,6 +6280,8 @@ export interface ProviderConfigInput {
 		supportsTools?: boolean;
 		/** Snapcompact frame shape, replacing the model line's default (see `Model.snapcompactShape`). */
 		snapcompactShape?: Model<Api>["snapcompactShape"];
+		/** Most questions one System One judgment request may carry (see `Model.maxQuestions`). */
+		maxQuestions?: number;
 		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 		contextWindow: number;
 		/** Optional larger window selected by the extended-context policy. */

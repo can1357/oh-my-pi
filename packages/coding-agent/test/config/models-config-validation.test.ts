@@ -67,6 +67,20 @@ describe("ModelsConfigSchema model fields", () => {
 		expect(ModelsConfigSchema(config("cl200k"))).toBeInstanceOf(OmpErrors);
 	});
 
+	test("accepts a positive integer maxQuestions in models and modelOverrides and rejects others", () => {
+		const config = (maxQuestions: unknown) =>
+			providerWith({
+				models: [{ id: "judge-a", api: "typesafe", maxQuestions }],
+				modelOverrides: { "judge-b": { maxQuestions } },
+			});
+		expect(ModelsConfigSchema(config(16))).not.toBeInstanceOf(OmpErrors);
+		expect(getModelsConfigSchema()(config(16))).not.toBeInstanceOf(OmpErrors);
+		for (const bad of [0, -1, 1.5, "16"]) {
+			expect(ModelsConfigSchema(config(bad))).toBeInstanceOf(OmpErrors);
+			expect(getModelsConfigSchema()(config(bad))).toBeInstanceOf(OmpErrors);
+		}
+	});
+
 	test("checks snapcompactShape variants and frame-size bounds in models and modelOverrides", () => {
 		const config = (snapcompactShape: unknown) =>
 			providerWith({
