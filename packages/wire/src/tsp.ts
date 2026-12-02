@@ -942,7 +942,7 @@ export interface TspPickerLevel {
 	label: string;
 	/** An icon drawn in place of the label. */
 	icon?: string;
-	/** A dim note after the value in its chip (the model switcher: the highlighted model's provider). */
+	/** A dim note after the value in its chip (the model switcher: the highlighted model's `provider/id`). */
 	detail?: string;
 	/** Its steps, low to high: the terminal heats the track up the ladder (color, then motion). */
 	steps: readonly { id: string; label: string }[];
@@ -1042,6 +1042,13 @@ export interface TspPickerProps {
 	current?: readonly string[];
 	/** Total before filtering, for the head count ("12 of 1,604"). */
 	total?: number;
+	/**
+	 * `order` is entries `at … at + order.length - 1` of a list `size` entries long (item ids only, no group
+	 * headers). Tern lays the list out at full length, draws the entries it lacks as placeholders, and asks for
+	 * them with `range` once they scroll into sight; the count reads `size`. Needs the terminal feature `window`;
+	 * `tiles` and `flow:"up"` draw `order` alone.
+	 */
+	window?: { at: number; size: number };
 	/**
 	 * Where the preview children go: beside the list, below it, nowhere, or `"aside"`: a glass card of their own
 	 * beside an anchored `md` sheet, on the side with more free room, sharing the sheet's vertical edge; the card
@@ -1599,6 +1606,8 @@ export type TspEvent =
 	| { ev: "toggle"; sf: string; id: string; open: boolean; item?: string }
 	| { ev: "select"; sf: string; id: string; item: string }
 	| { ev: "activate"; sf: string; id: string; item: string }
+	/** A windowed picker's placeholder rows `from … to - 1` (whole-list indices) came into sight. */
+	| { ev: "range"; sf: string; id: string; from: number; to: number }
 	/** A click or `swipe` action; a `menu` check or radio row adds its new `checked` state. */
 	| {
 			ev: "action";

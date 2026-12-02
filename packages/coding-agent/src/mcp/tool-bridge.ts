@@ -318,9 +318,12 @@ async function formatMCPContent(
 				}
 				break;
 			}
-			case "resource_link":
-				appendText(`[Resource: ${item.uri}]`);
+			case "resource_link": {
+				// Title and description tell the model whether the link is worth reading.
+				const header = item.mimeType ? `[Resource: ${item.uri} (${item.mimeType})]` : `[Resource: ${item.uri}]`;
+				appendText([header, item.title ?? item.name, item.description].filter(Boolean).join("\n"));
 				break;
+			}
 		}
 	}
 	flushText();

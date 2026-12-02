@@ -429,7 +429,11 @@ describe("resolved compat detection", () => {
 		],
 		[chatSpec({ baseUrl: "https://proxy.example/mistral.ai/v1" }), { requiresAssistantAfterToolResult: true }],
 		// Gemini 4 answers user text after a function response with MALFORMED_RESPONSE; 3.x does not.
-		[routerSpec({ id: "google/gemini-4-neon" }), { foldUserAfterToolResult: true }],
+		[routerSpec({ id: "google/gemini-4-neon" }), { foldUserAfterToolResult: true, reasoningOpaqueReplay: false }],
+		[
+			chatSpec({ provider: "github-copilot", id: "gemini-4-neon", baseUrl: "https://api.githubcopilot.com" }),
+			{ foldUserAfterToolResult: true, reasoningOpaqueReplay: true },
+		],
 		[respSpec({ id: "gemini-4-neon", baseUrl: "https://proxy.example/v1" }), { foldUserAfterToolResult: true }],
 		[routerSpec({ id: "google/gemini-3.1-pro" }), { foldUserAfterToolResult: false }],
 		// vLLM's Llama 3 templates reject multi-call assistant turns; Llama 4 takes parallel calls.
@@ -522,6 +526,15 @@ describe("resolved compat detection", () => {
 			expectFields(resolveModelPolicy(modelSpec).compat, expected);
 		},
 	);
+
+	it("omits reasoningOpaqueReplay on Copilot responses specs", () => {
+		expect(
+			"reasoningOpaqueReplay" in
+				resolveModelPolicy(
+					respSpec({ provider: "github-copilot", id: "gemini-4-neon", baseUrl: "https://api.githubcopilot.com" }),
+				).compat,
+		).toBe(false);
+	});
 
 	it("turns configuration_update on for GPT-6 on any host except OpenRouter, with spec overrides last", () => {
 		const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1", reasoning: true };

@@ -627,6 +627,21 @@ export class CredentialBlocks implements BlocksApi {
 		}
 	}
 
+	/**
+	 * A fresh interactive login supersedes the auth and policy verdicts recorded
+	 * against the old authorization (auth, refresh-failure, account and org
+	 * policy). Quota blocks stay: usage is per account, not per token. A still
+	 * denied account is re-blocked by its next refused request.
+	 */
+	clearForLogin(provider: string, credentialId: number): void {
+		const providerKey = providerTypeKey(provider, "oauth");
+		const persisted = this.#readPersistedCredentialBlockScopes(credentialId, providerKey);
+		for (const scope of PROTECTED_BLOCK_SCOPES) {
+			if (this.#exactBlockedUntil(credentialId, providerKey, scope, persisted) === undefined) continue;
+			this.clearScope(provider, credentialId, providerKey, scope);
+		}
+	}
+
 	/** Providers whose stale usage-limit blocks a healthy live report may clear. */
 	supportsHealing(provider: Provider): boolean {
 		return this.#deps.strategies(provider)?.healableBlockScopes !== undefined;
