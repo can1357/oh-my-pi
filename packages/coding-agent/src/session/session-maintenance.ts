@@ -1641,7 +1641,10 @@ export class SessionMaintenance {
 					: `${this.#model.id} is text-only`;
 				throw snapcompactFailure(`snapcompact needs a vision-capable model (${reason})`);
 			} else if (snapcompactReady) {
-				const renderScan = this.#snapcompactPreflight(
+				// The scanned shape belongs to the model it was resolved for; the preflight's font scan
+				// and the yield below both let a model switch land.
+				const scannedModel = this.#model;
+				const renderScan = await this.#snapcompactPreflight(
 					preparation,
 					snapcompactIncludeThinking,
 					snapcompactShapeSetting,
@@ -1653,8 +1656,6 @@ export class SessionMaintenance {
 					);
 				}
 				// The preflight and the render each block the loop for a long history; let it breathe between them.
-				// The yield lets a model switch land, and the scanned shape belongs to the model it was resolved for.
-				const scannedModel = this.#model;
 				await Bun.sleep(0);
 				if (this.#model !== scannedModel) {
 					throw snapcompactFailure("snapcompact stopped: the active model changed while it was preparing");
@@ -4461,26 +4462,27 @@ export class SessionMaintenance {
 	 * Pick the snapcompact shape for `preparation`'s history and check the font can render it.
 	 * The resolved shape is what {@link snapcompact.compact} would pick from the same probe text,
 	 * so callers pass it through instead of letting compact resolve it again.
-	 * Runs as the `compaction.snapcompact` loop phase: serializing and scanning a long history blocks the loop.
+	 * Serializing a long history runs as the `compaction.snapcompact` loop phase; the font scan
+	 * runs on a native worker, since its first call in a process reads every installed font.
 	 */
-	#snapcompactPreflight(
+	async #snapcompactPreflight(
 		preparation: CompactionPreparation,
 		includeThinking: boolean,
 		shapeSetting: snapcompact.ShapeVariantName | "auto",
-	): snapcompact.ShapeScan {
-		return withLoopPhase("compaction.snapcompact", () => {
+	): Promise<snapcompact.ShapeScan> {
+		const probeText = withLoopPhase("compaction.snapcompact", () => {
 			const text = snapcompact.serializeConversation(
 				convertToLlm(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
 				{ includeThinking },
 			);
-			const probeText = snapcompact.renderabilityProbeText(
+			return snapcompact.renderabilityProbeText(
 				text,
 				preparation.previousPreserveData,
 				preparation.previousSummary,
 				includeThinking,
 			);
-			return snapcompact.resolveShapeAndScan(probeText, this.#model, shapeSetting);
 		});
+		return snapcompact.resolveShapeAndScan(probeText, this.#model, shapeSetting);
 	}
 
 	#snapcompactFramePayloadBytes(result: snapcompact.CompactionResult): number {
@@ -6152,7 +6154,10 @@ export class SessionMaintenance {
 			let snapcompactBlocker: string | undefined;
 			if (action === "snapcompact" && compactionPrep.kind !== "fromHook") {
 				const snapcompactIncludeThinking = snapcompact.readerIncludesThinking(this.#model);
-				const renderScan = this.#snapcompactPreflight(
+				// The scanned shape and frame cap belong to the model they were sized for; the preflight's
+				// font scan and the yield below both let a model switch land.
+				const scannedModel = this.#model;
+				const renderScan = await this.#snapcompactPreflight(
 					preparation,
 					snapcompactIncludeThinking,
 					cfgSnapcompactShape.get(this.#host.settings),
@@ -6175,8 +6180,6 @@ export class SessionMaintenance {
 							"snapcompact: kept history alone exceeds the context budget; trying the next preferred compaction method.";
 					} else {
 						// The preflight and the render each block the loop for a long history; let it breathe between them.
-						// The yield lets a model switch land, and the scanned shape and frame cap belong to the model they were sized for.
-						const scannedModel = this.#model;
 						await Bun.sleep(0);
 						if (this.#model !== scannedModel) {
 							logger.warn("Snapcompact skipped: the active model changed during preflight", {

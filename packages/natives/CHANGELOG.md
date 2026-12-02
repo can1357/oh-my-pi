@@ -7,6 +7,10 @@
 - `ShellDeadline`, a shell run deadline the host can pause and resume, passed to `Shell.run` as `deadline`; paused time does not count against the run.
 - `ShellFilesystem.onFileChange` now also reports what programs a shell run launches changed: on Linux every program in the process tree (seccomp), elsewhere any Python, Node or Bun, which report over the touch channel named by `PI_TOUCH_SOCK` (a Unix socket, or a named pipe on Windows). Added `TouchSession`, `resolveTouchScope()` and `hasSeccompTracking()`.
 
+### Breaking Changes
+
+- `resolveSnapcompactFont()` returns a promise and runs on a worker; the first lookup reads only each face's `cmap` table instead of the whole font file once per face ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
+
 ### Changed
 
 - Mermaid flowchart and state diagram edges without a label now drop a zigzag when a straighter route of the same length is free ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
