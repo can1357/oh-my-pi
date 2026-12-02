@@ -25,7 +25,7 @@
 - Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as a locked one or one whose relative `gitdir` names a checkout that exists ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar))
 - Shell reads now keep at most 256 MiB. `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read` on input that never ends fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
 - Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree is spelled with a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255))
-- Fixed the built-in `rsync` printing the non-ASCII bytes of a file name as they are when the shell's locale is C or POSIX, where rsync 3.5.1 escapes each one (`ünï` as `\#303\#274n\#303\#257`). It now escapes each byte the locale's charset cannot represent, as rsync does; a UTF-8 locale and `--8-bit-output` still print the name as it is
+- Fixed the built-in `rsync` printing the non-ASCII bytes of file names unescaped in the C/POSIX locale or in a locale that is not installed; like rsync 3.5.1, it now escapes what the locale's charset cannot represent ([#21326](https://github.com/can1357/oh-my-pi/pull/21326) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.0] - 2026-11-30
 

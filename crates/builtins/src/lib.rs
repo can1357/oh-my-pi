@@ -37,6 +37,7 @@ mod stdio;
 	feature = "util.env",
 	feature = "util.fold",
 	feature = "util.grep",
+	feature = "util.rsync",
 	feature = "util.sed",
 	feature = "util.sort",
 	feature = "util.uniq"

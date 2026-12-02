@@ -35,9 +35,13 @@ pub(crate) fn side_charset(spec: &[u8], am_server: bool) -> &[u8] {
 }
 
 /// The locale charset from the environment (`LC_ALL`, then `LC_CTYPE`, then
-/// `LANG`), the way `nl_langinfo(CODESET)` reports it after
-/// `setlocale(LC_CTYPE, "")`: the codeset after `.` (without an `@modifier`),
-/// ASCII for the C/POSIX locale, and `""` (iconv's own default) otherwise.
+/// `LANG`, an empty value as unset), as upstream's `default_charset()` reads
+/// it: `nl_langinfo(CODESET)` after `setlocale(LC_CTYPE, "")`. On Unix libc
+/// names the codeset of the locale ([`crate::locale::ctype_codeset`]), and a
+/// locale the system cannot load leaves the C locale's ASCII, as it leaves
+/// rsync's `setlocale` in C. Elsewhere it is the codeset after `.` (without
+/// an `@modifier`), ASCII for the C/POSIX locale, and `""` (iconv's own
+/// default) otherwise.
 pub(crate) fn locale_charset(env: &dyn Fn(&str) -> Option<String>) -> String {
 	let value = ["LC_ALL", "LC_CTYPE", "LANG"]
 		.iter()
@@ -45,14 +49,19 @@ pub(crate) fn locale_charset(env: &dyn Fn(&str) -> Option<String>) -> String {
 	let Some(value) = value else {
 		return ascii_codeset().to_owned();
 	};
-	if value == "C" || value == "POSIX" {
-		return ascii_codeset().to_owned();
-	}
-	let value = value.split('@').next().unwrap_or("");
-	match value.split_once('.') {
-		Some((_, codeset)) if !codeset.is_empty() => codeset.to_owned(),
-		_ if value.eq_ignore_ascii_case("UTF-8") => "UTF-8".to_owned(),
-		_ => String::new(),
+	#[cfg(unix)]
+	return crate::locale::ctype_codeset(&value).unwrap_or_else(|| ascii_codeset().to_owned());
+	#[cfg(not(unix))]
+	{
+		if value == "C" || value == "POSIX" {
+			return ascii_codeset().to_owned();
+		}
+		let value = value.split('@').next().unwrap_or("");
+		match value.split_once('.') {
+			Some((_, codeset)) if !codeset.is_empty() => codeset.to_owned(),
+			_ if value.eq_ignore_ascii_case("UTF-8") => "UTF-8".to_owned(),
+			_ => String::new(),
+		}
 	}
 }
 
@@ -68,8 +77,9 @@ fn ascii_codeset() -> &'static str {
 /// represent is printed as `\#ddd`, the rest as it is.
 #[derive(Clone, Default)]
 pub(crate) enum MsgCharset {
-	/// The C/POSIX locale (and any locale libc cannot name a codeset for):
-	/// no byte above 0x7F converts, so every one of them is escaped.
+	/// The C/POSIX locale, also the one rsync stays in when the locale the
+	/// environment names does not load: no byte above 0x7F converts, so every
+	/// one of them is escaped. Off Unix, also a locale named without a codeset.
 	#[default]
 	Ascii,
 	/// A UTF-8 locale: valid sequences pass, each byte of an invalid one is escaped.
@@ -399,6 +409,8 @@ mod tests {
 		assert_eq!(side_charset(b"", false), b"");
 	}
 
+	/// Off Unix the charset is read from the locale's name.
+	#[cfg(not(unix))]
 	#[test]
 	fn locale_charset_from_env() {
 		let env = |pairs: &'static [(&'static str, &'static str)]| {
@@ -409,6 +421,50 @@ mod tests {
 		assert_eq!(locale_charset(&env(&[("LC_CTYPE", "UTF-8")])), "UTF-8");
 		assert_eq!(locale_charset(&env(&[("LANG", "C")])), ascii_codeset());
 		assert_eq!(locale_charset(&env(&[])), ascii_codeset());
+	}
+
+	/// On Unix the charset is the codeset libc loads for the locale, as rsync
+	/// 3.5.1 gets it (`setlocale(LC_CTYPE, "")`, then `nl_langinfo(CODESET)`):
+	/// a locale that is not installed (`xx_YY.UTF-8`) leaves the C locale, so
+	/// every byte above 0x7F is escaped, as rsync escapes it there. `LC_ALL`
+	/// wins over `LC_CTYPE`, which wins over `LANG`, and an empty value is
+	/// unset. glibc's `en_US`, named without a codeset, is ISO-8859-1 where it
+	/// is installed. Failure mode: the codeset read from the name, so names
+	/// print unescaped under a UTF-8 locale rsync cannot load.
+	#[cfg(unix)]
+	#[test]
+	fn locale_charset_is_the_codeset_libc_loads() {
+		use crate::locale::locale_loadable;
+		const MISSING: &str = "xx_YY.UTF-8";
+		let charset = |pairs: &[(&str, &str)]| {
+			locale_charset(&|k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned()))
+		};
+		let check = |pairs: &[(&str, &str)]| match MsgCharset::for_locale(&charset(pairs)) {
+			MsgCharset::Ascii => "ascii",
+			MsgCharset::Utf8 => "utf8",
+			MsgCharset::Other(_) => "other",
+			MsgCharset::Bytes => "bytes",
+		};
+		assert_eq!(check(&[]), "ascii");
+		assert_eq!(check(&[("LANG", "C")]), "ascii");
+		assert_eq!(check(&[("LC_ALL", "POSIX"), ("LANG", "C")]), "ascii");
+		if locale_loadable(MISSING, libc::LC_CTYPE_MASK) {
+			eprintln!("skipping the {MISSING} rows: this C library loads it");
+		} else {
+			assert_eq!(check(&[("LANG", MISSING)]), "ascii");
+			assert_eq!(check(&[("LC_CTYPE", MISSING), ("LANG", "C")]), "ascii");
+		}
+		let utf8 = if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" };
+		if locale_loadable(utf8, libc::LC_CTYPE_MASK) {
+			assert_eq!(charset(&[("LANG", utf8)]), "UTF-8");
+			assert_eq!(check(&[("LC_ALL", ""), ("LC_CTYPE", utf8), ("LANG", "C")]), "utf8");
+			assert_eq!(check(&[("LC_ALL", "C"), ("LC_CTYPE", utf8)]), "ascii");
+		} else {
+			eprintln!("skipping the {utf8} rows: the locale is not installed");
+		}
+		if cfg!(all(target_os = "linux", target_env = "gnu")) && locale_loadable("en_US", libc::LC_CTYPE_MASK) {
+			assert_eq!(charset(&[("LANG", "en_US")]), "ISO-8859-1");
+		}
 	}
 
 	#[cfg(unix)]

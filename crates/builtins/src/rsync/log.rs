@@ -1102,12 +1102,25 @@ mod tests {
 		assert_eq!(out.bytes(), name.to_vec());
 	}
 
+	/// The iconv check for `charset`, or `None`, said on stderr, where this
+	/// platform's iconv cannot open it (musl, or a glibc without its gconv
+	/// modules): a test of the iconv path skips there instead of failing.
+	#[cfg(unix)]
+	fn iconv_charset(charset: &str) -> Option<MsgCharset> {
+		let check = MsgCharset::for_locale(charset);
+		if matches!(check, MsgCharset::Other(_)) {
+			return Some(check);
+		}
+		eprintln!("skipping: this iconv cannot open {charset}");
+		None
+	}
+
 	/// A locale charset that is neither ASCII nor UTF-8 is checked through
 	/// iconv: Latin-1's own `é` (0xE9) prints, where a UTF-8 locale escapes it.
 	#[cfg(unix)]
 	#[test]
 	fn other_locale_charsets_print_what_they_can_represent() {
-		let latin1 = MsgCharset::for_locale("ISO-8859-1");
+		let Some(latin1) = iconv_charset("ISO-8859-1") else { return };
 		let (logger, out, _) = client(LogConfig { charset: latin1, ..LogConfig::default() });
 		logger.rprintf(LogCode::Info, b"caf\xe9\n");
 		assert_eq!(out.bytes(), b"caf\xe9\n".to_vec());
@@ -1127,12 +1140,11 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn stateful_charsets_keep_their_shift_state_across_an_escape() {
-		let jis = MsgCharset::for_locale("ISO-2022-JP");
-		assert!(matches!(jis, MsgCharset::Other(_)), "this iconv cannot open ISO-2022-JP");
-		let (logger, out, _) = client(LogConfig { charset: jis, ..LogConfig::default() });
+		let Some(jis) = iconv_charset("ISO-2022-JP") else { return };
+		let (logger, out, _) = client(LogConfig { charset: jis.clone(), ..LogConfig::default() });
 		logger.rprintf(LogCode::Info, b"\x1b$B0!\xff0!\x1b(Bx\n");
 		assert_eq!(out.bytes(), b"\\#033$B0!\\#3770!\\#033(Bx\n".to_vec());
-		let (logger, out, _) = client(LogConfig { charset: MsgCharset::for_locale("ISO-2022-JP"), ..LogConfig::default() });
+		let (logger, out, _) = client(LogConfig { charset: jis, ..LogConfig::default() });
 		logger.rprintf(LogCode::Info, b"\x1b$B0!\n");
 		logger.rprintf(LogCode::Info, b"x\n");
 		assert_eq!(out.bytes(), b"\\#033$B0!\nx\n".to_vec());

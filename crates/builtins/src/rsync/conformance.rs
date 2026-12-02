@@ -134,17 +134,14 @@ const UTF8_LOCALE: &str = if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF
 /// place, the default charset of `--iconv` (`iconv::locale_charset`).
 const C_LOCALE: &str = "C";
 
-/// The reference rsync 3.5.1 binary, when one is installed (Homebrew's, or
-/// the first on `PATH`). Other versions are skipped: the builtin's output is
-/// byte-for-byte 3.5.1's. The rsync daemon tests use it too.
+/// An rsync installed here whose `--version` output `accept`s (Homebrew's, or
+/// the first on `PATH`), with that output; `what` names it in the failure.
+/// The rsync daemon tests use it too.
 ///
-/// A run that cannot compare says so instead of passing:
-/// - with `RSYNC_REFERENCE_REQUIRED` set (by a test run that must compare,
-///   such as a CI job that installs rsync 3.5.1), no 3.5.1 fails the caller;
-/// - a 3.5.1 built without the checksums and compressors the builtin
-///   offers (xxhash, lz4, zstd) fails it too, since its transfers differ
-///   from the builtin's for that reason alone.
-pub(super) fn reference() -> Option<PathBuf> {
+/// A run that cannot compare says so instead of passing: with
+/// `RSYNC_REFERENCE_REQUIRED` set (by a test run that must compare, such as a
+/// CI job that installs rsync 3.5.1), finding none fails the caller.
+pub(super) fn installed_rsync(what: &str, accept: impl Fn(&str) -> bool) -> Option<(PathBuf, String)> {
 	let mut candidates = vec![PathBuf::from("/opt/homebrew/bin/rsync")];
 	if let Some(path) = std::env::var_os("PATH") {
 		candidates.extend(std::env::split_paths(&path).map(|d| d.join("rsync")));
@@ -152,13 +149,24 @@ pub(super) fn reference() -> Option<PathBuf> {
 	let found = candidates.into_iter().find_map(|p| {
 		let o = Command::new(&p).arg("--version").env_clear().output().ok()?;
 		let version = String::from_utf8_lossy(&o.stdout).into_owned();
-		version.starts_with("rsync  version 3.5.1  protocol version 33\n").then_some((p, version))
+		accept(&version).then_some((p, version))
 	});
-	let Some((path, version)) = found else {
+	if found.is_none() {
 		let required = std::env::var_os("RSYNC_REFERENCE_REQUIRED").is_some_and(|v| !v.is_empty());
-		assert!(!required, "no rsync 3.5.1 on PATH, and RSYNC_REFERENCE_REQUIRED is set");
-		return None;
-	};
+		assert!(!required, "no {what} on PATH, and RSYNC_REFERENCE_REQUIRED is set");
+	}
+	found
+}
+
+/// The reference rsync 3.5.1 binary the transfer suites compare with, when
+/// one is installed ([`installed_rsync`]). Other versions are skipped: the
+/// builtin's output is byte-for-byte 3.5.1's. A 3.5.1 built without the
+/// checksums and compressors the builtin offers (xxhash, lz4, zstd) fails
+/// the caller, since its transfers differ from the builtin's for that reason
+/// alone.
+fn reference() -> Option<PathBuf> {
+	let (path, version) =
+		installed_rsync("rsync 3.5.1", |version| version.starts_with("rsync  version 3.5.1  protocol version 33\n"))?;
 	let missing: Vec<&str> = ["xxh128", "lz4", "zstd"].into_iter().filter(|name| !version.contains(name)).collect();
 	assert!(missing.is_empty(), "the reference {} was built without {missing:?}:\n{version}", path.display());
 	Some(path)

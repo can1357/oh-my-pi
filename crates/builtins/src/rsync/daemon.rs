@@ -1023,15 +1023,18 @@ mod tests {
 	}
 
 	/// The reference binary as a real daemon: module listing and a password
-	/// login, over TCP. The reference is the conformance suite's rsync 3.5.1,
-	/// so the test runs wherever that suite does (and fails like it where
-	/// `RSYNC_REFERENCE_REQUIRED` asks for one): openrsync (`/usr/bin/rsync`
-	/// on macOS) has no daemon mode, and older distro rsyncs (3.2.x, protocol
-	/// 31) negotiate down.
+	/// login, over TCP. Any samba rsync 3.x that speaks protocol 33 serves it:
+	/// neither depends on a checksum or a compressor, which only the transfer
+	/// suites' rsync 3.5.1 must offer. It is found as the conformance suite
+	/// finds its reference, so the test fails like the suite where
+	/// `RSYNC_REFERENCE_REQUIRED` asks for one and none is installed.
+	/// openrsync (`/usr/bin/rsync` on macOS) has no daemon mode, and older
+	/// distro rsyncs (3.2.x, protocol 31) negotiate down.
 	#[cfg(unix)]
 	#[test]
 	fn live_reference_daemon_listing_and_auth() {
-		let Some(rsync) = crate::rsync::conformance::reference() else {
+		let protocol_33 = |version: &str| version.starts_with("rsync  version 3.") && version.contains("protocol version 33");
+		let Some((rsync, _)) = crate::rsync::conformance::installed_rsync("rsync 3.x of protocol 33", protocol_33) else {
 			return;
 		};
 		let rsync = rsync.as_path();
