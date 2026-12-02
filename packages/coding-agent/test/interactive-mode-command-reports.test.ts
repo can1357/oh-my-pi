@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { cfgSnapcompactSystemPrompt } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import * as snapcompact from "@oh-my-pi/snapcompact";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 /** Whether `node` is `root` or inside it. */
@@ -108,12 +111,45 @@ describe("InteractiveMode command reports", () => {
 		expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
 	});
 
-	it("does not open a context report whose transcript was reset while its estimate was pending", async () => {
-		goNative();
-		const pending = h.mode.handleContextCommand();
-		h.mode.resetTranscript();
-		await pending;
+	it.each(["model", "settings", "system prompt", "history", "transcript reset", "unchanged context"])(
+		"checks whether a context report is still current after font resolution: %s",
+		async change => {
+			goNative();
+			const { mode, session, modelRegistry } = h;
+			cfgSnapcompactSystemPrompt.override(session.settings, "all");
+			const entered = Promise.withResolvers<void>();
+			const frames = Promise.withResolvers<number>();
+			vi.spyOn(snapcompact, "frames").mockImplementation(() => {
+				entered.resolve();
+				return frames.promise;
+			});
 
-		expect(h.mode.shell.overlays.open()).toBe(false);
-	});
+			const pending = mode.handleContextCommand();
+			try {
+				await withTimeout(entered.promise, 2000, "context report did not begin resolving a font");
+				switch (change) {
+					case "model":
+						session.agent.setModel(modelRegistry.find("openai-codex", "gpt-6.1-sol")!);
+						break;
+					case "settings":
+						cfgSnapcompactSystemPrompt.override(session.settings, "none");
+						break;
+					case "system prompt":
+						session.agent.setSystemPrompt(["Updated system prompt"]);
+						break;
+					case "history":
+						session.agent.appendMessage({ role: "user", content: "New turn", timestamp: 0 });
+						break;
+					case "transcript reset":
+						mode.resetTranscript();
+						break;
+				}
+			} finally {
+				frames.resolve(1);
+				await pending;
+			}
+
+			expect(mode.shell.overlays.open()).toBe(change === "unchanged context");
+		},
+	);
 });
