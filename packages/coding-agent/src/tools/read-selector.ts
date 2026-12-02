@@ -1,7 +1,7 @@
-import type { LineRange } from "./line-ranges";
+import { type LineRange, mergeLineRanges, parseLineRanges } from "./line-ranges";
 import { parseTailCount } from "./path-utils";
-import { mergeLineRanges, parseLineRanges } from "./line-ranges";
 import { ToolError } from "./tool-errors";
+
 /** Parsed representation of a path-embedded selector. */
 export type ParsedSelector =
 	| { kind: "none" }
@@ -9,25 +9,18 @@ export type ParsedSelector =
 	| { kind: "conflicts" }
 	| { kind: "image" }
 	| { kind: "lines"; ranges: [LineRange, ...LineRange[]]; raw?: boolean }
-	/**
-	 * `:-N` — the last N lines. Needs the source's line count before it can be sliced.
-	 * `ranges` holds the other chunks of a comma list that mixes them in (`:1-12,-15`).
-	 */
+	/** `:-N`, the last N lines; `ranges` holds the other chunks of a mixed list (`:1-12,-15`). */
 	| { kind: "tail"; count: number; ranges?: [LineRange, ...LineRange[]]; raw?: boolean };
 
-/**
- * A selector whose bounds are absolute — every kind except `tail`. Slicing
- * helpers take this type so a tail selector cannot silently read from the head;
- * callers convert with {@link resolveTailSelector} once the line count is known.
- */
+/** A selector with absolute bounds, so a tail cannot silently read from the head; see {@link resolveTailSelector}. */
 export type ResolvedSelector = Exclude<ParsedSelector, { kind: "tail" }>;
 
-/** Returns true when the selector requested verbatim/raw output (alone or combined with a range). */
+/** Whether the selector requested verbatim/raw output (alone or combined with a range). */
 export function isRawSelector(parsed: ParsedSelector): boolean {
 	return parsed.kind === "raw" || ((parsed.kind === "lines" || parsed.kind === "tail") && parsed.raw === true);
 }
 
-/** Returns true when the selector requested multiple line ranges. */
+/** Whether the selector requested multiple line ranges. */
 export function isMultiRange(parsed: ParsedSelector): boolean {
 	return (
 		(parsed.kind === "lines" && parsed.ranges.length > 1) || (parsed.kind === "tail" && parsed.ranges !== undefined)
@@ -35,47 +28,40 @@ export function isMultiRange(parsed: ParsedSelector): boolean {
 }
 
 /**
- * Pin a `:-N` tail selector to absolute lines against a source of `totalLines`
- * lines; every other selector passes through unchanged. The last N lines become
- * one inclusive range clamped to the source (`totalLines - N + 1` .. `totalLines`),
- * so downstream slicing, context expansion, and out-of-bounds reporting behave
- * exactly as for an explicit `:N-M`. Ranges listed with the tail join it in
- * ascending order, merged where they overlap or touch.
+ * Pin a `:-N` tail selector to absolute lines against a source of `totalLines` lines; other selectors pass
+ * through. The last N lines become one inclusive range clamped to the source, so downstream slicing behaves
+ * exactly as for an explicit `:N-M`; ranges listed with the tail join it, merged where they overlap or touch.
  */
 export function resolveTailSelector(parsed: ParsedSelector, totalLines: number): ResolvedSelector {
 	if (parsed.kind !== "tail") return parsed;
 	const startLine = Math.max(1, totalLines - parsed.count + 1);
-	const endLine = Math.max(startLine, totalLines);
-	if (!parsed.ranges) return { kind: "lines", ranges: [{ startLine, endLine }], raw: parsed.raw };
-	return { kind: "lines", ranges: mergeLineRanges([...parsed.ranges, { startLine, endLine }]), raw: parsed.raw };
+	const tail = { startLine, endLine: Math.max(startLine, totalLines) };
+	return { kind: "lines", ranges: mergeLineRanges([...(parsed.ranges ?? []), tail]), raw: parsed.raw };
 }
+
+/** Bare selector keywords and the selector each one names. */
+const KEYWORD_SELECTORS: Record<string, ParsedSelector> = {
+	raw: { kind: "raw" },
+	conflicts: { kind: "conflicts" },
+	img: { kind: "image" },
+};
 
 function selectorChunkLooksReadLike(chunk: string): boolean {
-	const lower = chunk.toLowerCase();
 	return (
-		lower === "raw" ||
-		lower === "conflicts" ||
-		lower === "img" ||
+		Object.hasOwn(KEYWORD_SELECTORS, chunk.toLowerCase()) ||
 		/^-\d+(?:[-+]\d+)?$/.test(chunk) ||
 		parseLineRanges(chunk) !== null
-	);
-}
-
-function invalidSelector(sel: string): ToolError {
-	return new ToolError(
-		`Invalid selector ':${sel}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).`,
 	);
 }
 
 /** Parse a bare (non-compound) chunk as a line-range list, a tail count, or a list mixing both. */
 function parseRangeOrTail(chunk: string, raw: boolean): ParsedSelector | null {
 	const ranges = parseLineRanges(chunk);
-	if (ranges) return raw ? { kind: "lines", ranges, raw } : { kind: "lines", ranges };
+	if (ranges) return { kind: "lines", ranges, ...(raw && { raw }) };
 	// A list with tails (`1-12,-15`, `-15`) keeps the longest tail.
-	const parts = chunk.split(",");
 	let count = 0;
 	const listed: string[] = [];
-	for (const part of parts) {
+	for (const part of chunk.split(",")) {
 		const partCount = parseTailCount(part);
 		if (partCount !== null) count = Math.max(count, partCount);
 		else listed.push(part);
@@ -87,50 +73,35 @@ function parseRangeOrTail(chunk: string, raw: boolean): ParsedSelector | null {
 }
 
 export function parseSel(sel: string | undefined): ParsedSelector {
-	if (!sel || sel.length === 0) return { kind: "none" };
-
-	// Compound selector: `1-50:raw`, `raw:1-50`, or `raw:-60`. Split into chunks
-	// and accept exactly one line range (possibly multi) or tail plus the literal
-	// `raw`. Selector-like compounds that are not in that accepted set are invalid
-	// rather than "none"; otherwise `read` can silently widen a malformed selector
-	// like `local://5.log:conflicts:1-1` while `grep` rejects it.
-	if (sel.includes(":")) {
-		const chunks = sel.split(":");
-		if (chunks.length === 2) {
-			const [a, b] = chunks as [string, string];
-			const aIsRaw = a.toLowerCase() === "raw";
-			const bIsRaw = b.toLowerCase() === "raw";
-			const rangeChunk = aIsRaw ? b : bIsRaw ? a : null;
-			const rawChunk = aIsRaw ? a : bIsRaw ? b : null;
-			if (rangeChunk !== null && rawChunk !== null) {
-				const parsed = parseRangeOrTail(rangeChunk, true);
-				if (parsed) return parsed;
-			}
-		}
-		if (chunks.every(selectorChunkLooksReadLike)) throw invalidSelector(sel);
-		// Unrecognized compound — fall through (sqlite/archive/url consume their own colon syntax).
-		return { kind: "none" };
+	if (!sel) return { kind: "none" };
+	if (!sel.includes(":")) {
+		const keyword = sel.toLowerCase();
+		if (Object.hasOwn(KEYWORD_SELECTORS, keyword)) return { ...KEYWORD_SELECTORS[keyword]! };
+		// Unrecognized selectors fall through; sqlite/archive/url readers consume their own colon syntax.
+		return parseRangeOrTail(sel, false) ?? { kind: "none" };
 	}
-
-	if (sel.toLowerCase() === "raw") return { kind: "raw" };
-	if (sel.toLowerCase() === "conflicts") return { kind: "conflicts" };
-	if (sel.toLowerCase() === "img") return { kind: "image" };
-	const parsed = parseRangeOrTail(sel, false);
-	if (parsed) return parsed;
-	// Unrecognized selectors fall through; sqlite/archive/url readers consume their own colon syntax.
+	// Compound selector: `1-50:raw`, `raw:1-50`, or `raw:-60` — one range list or tail plus the literal `raw`.
+	// Other selector-like compounds are invalid rather than "none", or `read` would silently widen a
+	// malformed selector like `local://5.log:conflicts:1-1` while `grep` rejects it.
+	const chunks = sel.split(":");
+	if (chunks.length === 2) {
+		const [a, b] = chunks as [string, string];
+		const rangeChunk = a.toLowerCase() === "raw" ? b : b.toLowerCase() === "raw" ? a : null;
+		const parsed = rangeChunk === null ? null : parseRangeOrTail(rangeChunk, true);
+		if (parsed) return parsed;
+	}
+	if (chunks.every(selectorChunkLooksReadLike)) {
+		throw new ToolError(
+			`Invalid selector ':${sel}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).`,
+		);
+	}
+	// Unrecognized compound — fall through (sqlite/archive/url consume their own colon syntax).
 	return { kind: "none" };
 }
 
-/**
- * Convert a single-range selector to the offset/limit pair used by internal pagination.
- * Returns the FIRST range only — multi-range callers MUST branch on `isMultiRange` before
- * calling this helper.
- */
+/** Offset/limit of a selector's FIRST range for internal pagination; multi-range callers branch on `isMultiRange` first. */
 export function selToOffsetLimit(parsed: ResolvedSelector): { offset?: number; limit?: number } {
-	if (parsed.kind === "lines") {
-		const first = parsed.ranges[0];
-		const limit = first.endLine !== undefined ? first.endLine - first.startLine + 1 : undefined;
-		return { offset: first.startLine, limit };
-	}
-	return {};
+	if (parsed.kind !== "lines") return {};
+	const { startLine, endLine } = parsed.ranges[0];
+	return { offset: startLine, limit: endLine !== undefined ? endLine - startLine + 1 : undefined };
 }

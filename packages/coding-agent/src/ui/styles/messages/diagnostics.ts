@@ -1,8 +1,4 @@
-/**
- * Late diagnostics (`card` role `omp.diagnostics.late`): the edit/write
- * diagnostics tree titled "Late diagnostics", one cell in (five diagnostics
- * and a `… N more` row while collapsed).
- */
+/** Late diagnostics (`card` `omp.diagnostics.late`): the edit/write diagnostics tree, capped while collapsed. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { fixtureModel } from "./helpers/ucatalog1";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
@@ -8,18 +9,12 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 // the rules must restore the model card.
 //   https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2
 function discovered(id: string): ModelSpec<"anthropic-messages"> {
-	return {
-		id,
-		name: id,
-		api: "anthropic-messages",
-		provider: "anthropic",
+	return fixtureModel(id, "anthropic-messages", "anthropic", {
 		baseUrl: "https://api.anthropic.com/v1",
 		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1,
 		maxTokens: 1,
-	};
+	});
 }
 
 describe("anthropic Fable/Mythos 5.2 discovered rows", () => {

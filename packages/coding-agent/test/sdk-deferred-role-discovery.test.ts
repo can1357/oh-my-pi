@@ -1,119 +1,128 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import type { CreateAgentSessionOptions, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
-// Regression for #8863: a deferred `--model @<role>` whose role maps to a model
-// on a discovery-backed provider (ollama/oMLX/llama-swap) must trigger the
-// online-if-uncached discovery refresh. Before the fix the deferred guard in
-// sdk.ts treated the role's expanded `configuredPatterns` as a resolved runtime
-// match, so `runtimeResolved` was `true`, the fallback refresh was skipped, and
-// resolution failed with `Model "@<role>" not found`.
-describe("createAgentSession deferred role alias on discoverable provider (#8863)", () => {
-	let tempDir: string;
-	let modelsJsonPath: string;
-	let authStorage: AuthStorage;
-	const savedOllamaEnv: Record<string, string | undefined> = {};
+const ENV_KEYS = ["LM_STUDIO_BASE_URL", "OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH"] as const;
+const savedEnv = ENV_KEYS.map(key => [key, Bun.env[key]] as const);
 
-	beforeEach(async () => {
-		for (const key of ["OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH"] as const) {
-			savedOllamaEnv[key] = Bun.env[key];
-			delete Bun.env[key];
+const runtimeProvider: ExtensionFactory = pi => {
+	pi.registerProvider("runtime-provider", {
+		baseUrl: "https://runtime.example.com/v1",
+		apiKey: "RUNTIME_KEY",
+		api: "openai-completions",
+		models: [
+			{
+				id: "runtime-model",
+				name: "Runtime Model",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128000,
+				maxTokens: 8192,
+			},
+		],
+	});
+};
+
+interface RoleCase {
+	issue: string;
+	/** `models.yml` content; written before the registry loads, so its discovery cache starts cold. */
+	providers?: Record<string, unknown>;
+	/** Discovery endpoints: exact URL → JSON body; anything else 404s. */
+	routes?: Record<string, unknown>;
+	keys: string[];
+	role: [string, string];
+	options?: Partial<CreateAgentSessionOptions>;
+}
+
+// Each case: a role resolves to a model the SDK cannot see in its static+cached startup catalog, while (in most
+// cases) a stray bundled-provider key would win `pickDefaultAvailableModel` and mask the still-unresolved role.
+const CASES: RoleCase[] = [
+	{
+		// Extensions register their providers after the SDK's early `defaultRoleSpec` resolution.
+		issue: "#3569 default role on an extension-registered provider",
+		keys: ["openai"],
+		role: ["default", "runtime-provider/runtime-model"],
+		options: { extensions: [runtimeProvider] },
+	},
+	{
+		// Discovery-only local providers ship no bundled models; main.ts discovers only after createAgentSession.
+		issue: "#6114 default role on discovery-only LM Studio",
+		routes: { "http://127.0.0.1:1234/v1/models": { data: [{ id: "qwen3-coder-30b" }] } },
+		keys: ["openai"],
+		role: ["default", "lm-studio/qwen3-coder-30b"],
+	},
+	{
+		issue: "#6162 default role on a models.yml openai-models-list provider",
+		providers: {
+			"my-provider": {
+				baseUrl: "https://example.com/v1",
+				api: "openai-completions",
+				apiKey: "MY_API_KEY",
+				discovery: { type: "openai-models-list" },
+			},
+		},
+		routes: { "https://example.com/v1/models": { data: [{ id: "some-model" }] } },
+		keys: ["my-provider", "openai"],
+		role: ["default", "my-provider/some-model"],
+	},
+	{
+		// A deferred `--model @<role>` used to treat the role's expanded patterns as resolved and skip the refresh.
+		issue: "#8863 deferred @smol on a discoverable ollama provider",
+		providers: {
+			ollama: {
+				baseUrl: "http://127.0.0.1:11434/v1",
+				api: "openai-completions",
+				auth: "none",
+				discovery: { type: "ollama" },
+			},
+		},
+		routes: {
+			"http://127.0.0.1:11434/api/tags": { models: [{ name: "phi3" }] },
+			"http://127.0.0.1:11434/api/show": { capabilities: ["completion"] },
+		},
+		keys: [],
+		role: ["smol", "ollama/phi3"],
+		options: { modelPattern: "@smol", taskDepth: 1, agentId: "SubAgent" },
+	},
+];
+
+describe("startup role resolution against providers outside the startup catalog", () => {
+	let kit: LeanSessionKit | undefined;
+	beforeEach(() => {
+		for (const key of ENV_KEYS) delete Bun.env[key];
+	});
+	afterEach(async () => {
+		for (const [key, value] of savedEnv) {
+			if (value === undefined) delete Bun.env[key];
+			else Bun.env[key] = value;
 		}
-		tempDir = path.join(os.tmpdir(), `pi-test-sdk-deferred-role-${Snowflake.next()}`);
-		fs.mkdirSync(tempDir, { recursive: true });
-		modelsJsonPath = path.join(tempDir, "models.json");
-		authStorage = await AuthStorage.create(":memory:");
+		await kit?.[Symbol.asyncDispose]();
+		kit = undefined;
 	});
 
-	afterEach(() => {
-		for (const key of ["OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH"] as const) {
-			const original = savedOllamaEnv[key];
-			if (original === undefined) delete Bun.env[key];
-			else Bun.env[key] = original;
-		}
-		authStorage.close();
-		if (tempDir && fs.existsSync(tempDir)) removeSyncWithRetries(tempDir);
-	});
-
-	const mockOllamaDiscovery = (modelNames: string[], endpoint = "http://127.0.0.1:11434"): FetchImpl => {
-		return async input => {
-			const url = String(input);
-			if (url === `${endpoint}/api/tags`) {
-				return new Response(JSON.stringify({ models: modelNames.map(name => ({ name })) }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			if (url === `${endpoint}/api/show`) {
-				return new Response(JSON.stringify({ capabilities: ["completion"] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		};
-	};
-
-	it("refreshes discoverable providers so @smol resolves to the discovered model", async () => {
-		fs.writeFileSync(
-			modelsJsonPath,
-			JSON.stringify({
-				providers: {
-					ollama: {
-						baseUrl: "http://127.0.0.1:11434/v1",
-						api: "openai-completions",
-						auth: "none",
-						discovery: { type: "ollama" },
+	it.each(CASES)("$issue", async ({ providers, routes = {}, keys, role: [role, target], options }) => {
+		kit = new LeanSessionKit("@pi-sdk-role-discovery-", {
+			keys,
+			registry: (authStorage, modelsPath) => {
+				if (providers) fs.writeFileSync(modelsPath, JSON.stringify({ providers }));
+				return new ModelRegistry(authStorage, modelsPath, {
+					fetch: async input => {
+						const body = routes[String(input)];
+						return body ? Response.json(body) : new Response("not found", { status: 404 });
 					},
-				},
-			}),
-		);
-		// Fresh registry with no discovery cache: the ollama model is only
-		// reachable through a refresh, which the deferred path must perform.
-		const modelRegistry = new ModelRegistry(authStorage, modelsJsonPath, {
-			fetch: mockOllamaDiscovery(["phi3"]),
+				});
+			},
 		});
-		const settings = Settings.isolated({
-			modelRoles: { smol: "ollama/phi3" },
-			"compaction.enabled": false,
+		const session = await kit.start({
+			model: undefined,
+			settings: Settings.isolated({ modelRoles: { [role]: target }, "compaction.enabled": false }),
+			toolNames: ["read"],
+			...options,
 		});
-
-		let session: AgentSession | undefined;
-		try {
-			const result = await createAgentSession({
-				cwd: tempDir,
-				agentDir: tempDir,
-				sessionManager: SessionManager.inMemory(tempDir),
-				authStorage,
-				modelRegistry,
-				settings,
-				modelPattern: "@smol",
-				disableExtensionDiscovery: true,
-				skills: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				enableMCP: false,
-				enableLsp: false,
-				skipPythonPreflight: true,
-				taskDepth: 1,
-				agentId: "SubAgent",
-			});
-			session = result.session;
-
-			expect(result.session.model?.provider).toBe("ollama");
-			expect(result.session.model?.id).toBe("phi3");
-		} finally {
-			session?.dispose();
-		}
+		expect(`${session.model?.provider}/${session.model?.id}`).toBe(target);
 	});
 });

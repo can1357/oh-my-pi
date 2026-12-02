@@ -28,7 +28,6 @@ rust_library(
 
 rust_test(
     name = "ast_test",
-    compile_data = ["src/language/testdata/ini.wasm"],
     crate_features = ["wasm"],
     crate = ":ast",
     edition = "2024",

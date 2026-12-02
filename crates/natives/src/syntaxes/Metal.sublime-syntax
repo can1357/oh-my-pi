@@ -1,0 +1,175 @@
+%YAML 1.2
+---
+# Stencil's own Metal Shading Language grammar (C++-based): preprocessor
+# directives, [[attributes]], function qualifiers and address spaces,
+# scalar, vector, matrix, texture and other built-in types, template
+# arguments, calls, strings, characters and suffixed numeric literals.
+name: Metal
+file_extensions:
+  - metal
+scope: source.metal
+
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  # A `<` opening a template argument list: right after a name, with a `>`
+  # ahead on the line past only names, numbers, commas, `::`, `*` and nested
+  # lists (so `a < b;` and `a < b && c > d` stay comparisons).
+  template_open: '(?<=\w)\s*<(?![<=])(?=[\w\s,:*<>]*>)'
+
+contexts:
+  main:
+    - include: comments
+    - include: preprocessor
+    - include: strings
+    - include: attributes
+    - include: declarations
+    - include: keywords
+    - include: types
+    - include: literals
+    - include: calls
+    - include: templates
+    - include: operators
+    - include: punctuation
+
+  comments:
+    - match: //.*$\n?
+      scope: comment.line.double-slash.metal
+    - match: /\*
+      push:
+        - meta_scope: comment.block.metal
+        - match: \*/
+          pop: true
+
+  preprocessor:
+    - match: ^\s*(#\s*(?:include|import))\b\s*(<[^>\n]*>|"[^"\n]*")?
+      captures:
+        1: keyword.control.directive.include.metal
+        2: string.quoted.other.include.metal
+    - match: ^\s*(#\s*(?:define|undef))\s+({{ident}})
+      captures:
+        1: keyword.control.directive.define.metal
+        2: entity.name.constant.preprocessor.metal
+    - match: ^\s*(#\s*{{ident}})
+      captures:
+        1: keyword.control.directive.metal
+
+  strings:
+    - match: '"'
+      push:
+        - meta_scope: string.quoted.double.metal
+        - match: \\.
+          scope: constant.character.escape.metal
+        - match: '"'
+          pop: true
+        - match: $\n?
+          pop: true
+    - match: '''(?:\\.|[^''\\\n])*'''
+      scope: string.quoted.single.metal
+
+  # `[[buffer(0)]]`, `[[position, invariant]]`: names are attributes, their
+  # arguments ordinary code.
+  attributes:
+    - match: \[\[
+      scope: punctuation.definition.annotation.begin.metal
+      push: attribute
+
+  attribute:
+    - meta_scope: meta.annotation.metal
+    - match: \]\]
+      scope: punctuation.definition.annotation.end.metal
+      pop: true
+    - match: (?=[;{}])
+      pop: true
+    - include: comments
+    - match: \(
+      scope: punctuation.section.group.begin.metal
+      push: attribute-arguments
+    - match: '{{ident}}(?:\s*::\s*{{ident}})*'
+      scope: storage.modifier.attribute.metal
+    - match: ','
+      scope: punctuation.separator.metal
+
+  attribute-arguments:
+    - match: \)
+      scope: punctuation.section.group.end.metal
+      pop: true
+    - match: (?=[;{}]|\]\])
+      pop: true
+    - include: main
+
+  declarations:
+    - match: \b(struct|class|union|enum(?:\s+(?:class|struct))?)\s+({{ident}})
+      captures:
+        1: keyword.declaration.metal
+        2: entity.name.type.metal
+
+  keywords:
+    - match: \b(?:if|else|for|while|do|switch|case|default|break|continue|return|goto)\b
+      scope: keyword.control.metal
+    - match: \b(?:kernel|vertex|fragment)\b
+      scope: storage.modifier.function.metal
+    - match: \b(?:device|constant|thread|threadgroup|threadgroup_imageblock|ray_data|object_data)\b
+      scope: storage.modifier.address-space.metal
+    - match: \b(?:static|const|constexpr|inline|extern|volatile|mutable|explicit|virtual|friend|public|private|protected|thread_local|alignas|noexcept)\b
+      scope: storage.modifier.metal
+    - match: \b(?:struct|class|union|enum|namespace|using|typedef|template|typename|operator|static_assert|sizeof|alignof|decltype|auto|new|delete)\b
+      scope: keyword.other.metal
+    - match: \b(?:true|false|nullptr)\b
+      scope: constant.language.metal
+
+  types:
+    - match: \b(?:bool|u?char|u?short|u?int|u?long|half|float|double|bfloat|void|size_t|ptrdiff_t|u?int(?:8|16|32|64)_t|signed|unsigned)\b
+      scope: storage.type.metal
+    - match: \b(?:packed_)?(?:bool|u?char|u?short|u?int|u?long|half|float|bfloat)[234](?:x[234])?\b
+      scope: support.type.metal
+    - match: \b(?:texture(?:1d|2d|3d|cube)(?:_ms)?(?:_array)?|texture_buffer|depth(?:2d|cube)(?:_ms)?(?:_array)?|sampler|array(?:_ref)?|vec|matrix|atomic(?:_(?:bool|int|uint|ulong|float))?|imageblock|simdgroup_(?:half|float|bfloat)8x8|simdgroup_matrix|(?:primitive_|instance_)?acceleration_structure|intersector|intersection_result|intersection_query|intersection_function_table|visible_function_table|mesh_grid_properties|patch_control_point)\b
+      scope: support.type.metal
+
+  literals:
+    - match: \b0[xX][0-9a-fA-F']+[uUlL]*(?!\w)
+      scope: constant.numeric.hex.metal
+    - match: \b0[bB][01']+[uUlL]*(?!\w)
+      scope: constant.numeric.binary.metal
+    - match: (?<![\w.])(?:[0-9][0-9']*\.?[0-9']*|\.[0-9][0-9']*)(?:[eE][+-]?[0-9]+)?[fFhHlLuU]*(?!\w)
+      scope: constant.numeric.decimal.metal
+
+  calls:
+    - match: '\b{{ident}}(?=\s*\()'
+      scope: variable.function.metal
+
+  templates:
+    - match: '{{template_open}}'
+      scope: punctuation.definition.generic.begin.metal
+      push: template
+
+  template:
+    - meta_scope: meta.generic.metal
+    - match: '>'
+      scope: punctuation.definition.generic.end.metal
+      pop: true
+    # A malformed list ends with its statement instead of leaking past it.
+    - match: (?=[;{}])
+      pop: true
+    - include: main
+
+  operators:
+    - match: '->'
+      scope: punctuation.accessor.arrow.metal
+    - match: '::'
+      scope: punctuation.accessor.double-colon.metal
+    - match: '<<=?|>>=?|&&|\|\||\+\+|--|[-+*/%&|^~!<>=]=?|\?'
+      scope: keyword.operator.metal
+
+  punctuation:
+    - match: '\.'
+      scope: punctuation.accessor.dot.metal
+    - match: '[{}]'
+      scope: punctuation.section.block.metal
+    - match: '[()]'
+      scope: punctuation.section.group.metal
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.metal
+    - match: '[,:]'
+      scope: punctuation.separator.metal
+    - match: ;
+      scope: punctuation.terminator.metal

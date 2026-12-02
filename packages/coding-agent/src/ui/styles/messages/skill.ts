@@ -1,15 +1,4 @@
-/**
- * Skill invocations (`card` role `omp.skill`).
- *
- * - Callout (the skill led the draft): a `userMessageBg` box one row and one
- *   cell in, behind a `customMessageLabel` rail (`▎`) down its left edge; the
- *   skill chip as a soft pill and the muted prompt size head it, the rest of
- *   the draft follows as bubble Markdown.
- * - Inline (the skill sat mid-prompt): the draft as a user bubble with the
- *   chip inline; expanded, a callout with the chip and the prompt follows.
- * - Expanded, the callout ends with a muted `prompt` subhead and the loaded
- *   skill prompt.
- */
+/** Skill invocations (`card` `omp.skill`): a callout box or an inline chip in the user bubble, the skill prompt when expanded. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";

@@ -8,7 +8,7 @@ import {
 	getTerminalSessionsDir,
 	getWorktreesDir,
 	hashPath,
-	relativePathWithinRoot,
+	relativePathWithinNormalizedRoot,
 	resolveEquivalentPath,
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
@@ -136,10 +136,9 @@ interface DefaultSessionDirNames {
 function getDefaultSessionDirName(cwd: string): DefaultSessionDirNames {
 	const resolvedCwd = path.resolve(cwd);
 	const canonicalCwd = resolveEquivalentPath(resolvedCwd);
-	const home = os.homedir();
-	const canonicalHome = resolveEquivalentPath(home);
-	const tempRoot = os.tmpdir();
-	const canonicalTempRoot = resolveEquivalentPath(tempRoot);
+	// `resolveEquivalentPath` expands Windows 8.3 aliases, so a short `%TEMP%` and a long cwd compare equal.
+	const canonicalHome = resolveEquivalentPath(os.homedir());
+	const canonicalTempRoot = resolveEquivalentPath(os.tmpdir());
 	const homeRelative = path.relative(canonicalHome, canonicalCwd);
 	const tempRelative = path.relative(canonicalTempRoot, canonicalCwd);
 	const inHome = isRelativeWithin(homeRelative);
@@ -261,6 +260,20 @@ export function sessionDirForCwd(cwd: string, sessionsRoot: string = getSessions
 	return path.join(sessionsRoot, getDefaultSessionDirName(cwd).encodedDirName);
 }
 
+/** Current and legacy bucket names a project may already have on disk. */
+export function sessionDirNamesForCwd(cwd: string): Set<string> {
+	const names = getDefaultSessionDirName(cwd);
+	const legacy = new Set([
+		names.encodedDirName,
+		encodeLegacyAbsoluteSessionDirName(names.resolvedCwd),
+		encodeLegacyAbsoluteSessionDirName(resolveEquivalentPath(cwd)),
+		names.hashedDirName,
+	]);
+	if (names.shadowedHomeDirName) legacy.add(names.shadowedHomeDirName);
+	if (names.shadowedHomeHashedDirName) legacy.add(names.shadowedHomeHashedDirName);
+	return legacy;
+}
+
 /** Session buckets for both backends, including removed worktrees whose sessions can be resumed. */
 export async function worktreeSessionDirs(
 	cwd: string,
@@ -359,7 +372,13 @@ export async function computeDefaultSessionDirAsync(
 }
 
 function* prepareProjectSessionDir(
-	{ encodedDirName, hashedDirName, shadowedHomeDirName, shadowedHomeHashedDirName, resolvedCwd }: DefaultSessionDirNames,
+	{
+		encodedDirName,
+		hashedDirName,
+		shadowedHomeDirName,
+		shadowedHomeHashedDirName,
+		resolvedCwd,
+	}: DefaultSessionDirNames,
 	storage: SessionStorage,
 	sessionsRoot: string,
 	requestedRoot: string,
@@ -493,8 +512,38 @@ function writeIfChangedSync(file: string, content: string): void {
  */
 function isFoundByManagedScan(file: string): boolean {
 	if (!file.endsWith(".jsonl")) return false;
-	const relative = relativePathWithinRoot(getSessionsDir(), file);
-	return relative !== null && !relative.split(path.sep).some(segment => segment.startsWith("."));
+	const root = getSessionsDir();
+	try {
+		const present = fs.lstatSync(file, { throwIfNoEntry: false });
+		if (!present) {
+			// A lazy transcript in an ordinary root/bucket needs no realpath: aliases
+			// at or above root are shared by the scan. A dangling leaf link is not absent.
+			const bucket = path.dirname(file);
+			if (path.dirname(bucket) === root && !fs.lstatSync(bucket, { throwIfNoEntry: false })?.isSymbolicLink()) {
+				return !path.basename(bucket).startsWith(".") && !path.basename(file).startsWith(".");
+			}
+		}
+
+		const realRoot = fs.realpathSync(root);
+		let existing = file;
+		if (!present) {
+			// Keep markers for missing custom paths. For a candidate under the physical
+			// root, check its nearest existing ancestor so a bucket link cannot escape.
+			if (relativePathWithinNormalizedRoot(realRoot, file) === null) return false;
+			do {
+				if (path.basename(existing).startsWith(".")) return false;
+				const parent = path.dirname(existing);
+				if (parent === existing) return false;
+				existing = parent;
+			} while (!fs.lstatSync(existing, { throwIfNoEntry: false }));
+		}
+		const relative = relativePathWithinNormalizedRoot(realRoot, fs.realpathSync(existing));
+		if (relative === null || relative.startsWith(".") || relative.includes(`${path.sep}.`)) return false;
+		return !present || relative.endsWith(".jsonl");
+	} catch {
+		// Inaccessible entries or dangling links are not provably covered by the scan.
+		return false;
+	}
 }
 
 /**

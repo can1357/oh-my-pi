@@ -6,7 +6,6 @@ import { dueDatedCard, dueEffectiveRate } from "./pricing";
 import type {
 	Api,
 	EffectiveTokenCost,
-	KnownProvider,
 	Model,
 	ModelCost,
 	ModelPricingStatus,
@@ -30,7 +29,7 @@ let bundledCatalogHash: string | undefined;
 export function getBundledCatalogHash(): string {
 	return (bundledCatalogHash ??= Bun.hash(JSON.stringify(modelsData)).toString(36));
 }
-const bundledProviders: readonly KnownProvider[] = Object.freeze(getCatalogProviders(catalog) as KnownProvider[]);
+const bundledProviders: readonly GeneratedProvider[] = Object.freeze(getCatalogProviders(catalog));
 const bundledProviderSet = new Set<string>(bundledProviders);
 const modelRegistry = new Map<string, Map<string, Model<Api>>>();
 
@@ -67,8 +66,21 @@ export function getBundledModel<TApi extends Api = Api>(provider: GeneratedProvi
 	return providerModels?.get(modelId) as Model<TApi>;
 }
 
+/** Resolve a `<provider>/<model-id>` spec (e.g. a CLI `--model` value) to a bundled model; throws when malformed or unknown. */
+export function resolveBundledModelSpec(
+	spec: string,
+	label = "model",
+): { provider: GeneratedProvider; model: Model<Api> } {
+	const slash = spec.indexOf("/");
+	if (slash <= 0) throw new Error(`${label} must be <provider>/<model-id>, got "${spec}"`);
+	const provider = spec.slice(0, slash);
+	const model = getBundledModel(provider, spec.slice(slash + 1));
+	if (!model) throw new Error(`unknown model "${spec}" (not in bundled catalog)`);
+	return { provider, model };
+}
+
 /** List providers with bundled rows; the array is shared and frozen. */
-export function getBundledProviders(): readonly KnownProvider[] {
+export function getBundledProviders(): readonly GeneratedProvider[] {
 	return bundledProviders;
 }
 
@@ -103,6 +115,14 @@ function bundledSliceProvider(models: readonly unknown[]): string | undefined {
 /** Only catalog-owned slices have immutable membership and shared read-only rows. */
 export function isBundledModelSlice(models: readonly unknown[]): boolean {
 	return bundledSliceProvider(models) !== undefined;
+}
+
+/** Digest of a nonempty bundled slice, without decoding its rows. Empty and legacy slices use the normal resolver. */
+export function getBundledProviderModelHash(provider: string): string | undefined {
+	const hash = catalog.data.providerHashes?.[provider];
+	return typeof hash === "string" && catalog.data.providers.find(row => row[0] === provider)?.[2].length
+		? hash
+		: undefined;
 }
 
 /** Only unmodified generator-materialized slices have a precomputed content digest. */

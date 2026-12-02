@@ -4,7 +4,7 @@ import { formatShortSha, pushLine } from "./gh-format";
 import type { GlToolDetails } from "./details/gitlab";
 import { ToolError } from "./tool-errors";
 import { normalizeOptionalString, normalizeText, requireNonEmpty } from "./gh-common";
-import { FIXED_UNIT_MS, parseSearchDateBound, RELATIVE_DURATION_PATTERN, resolveSearchLimit } from "./gh-search";
+import { parseSearchDateBound, relativeDurationBound, resolveSearchLimit } from "./gh-search";
 import { assertGitlabHostTrustedForEnvToken, resolveDefaultGitlabProjectMemoized } from "./glab-mr";
 import {
 	buildGlTextResult,
@@ -41,23 +41,9 @@ type SearchScope =
 
 export function toGitlabIsoDateBound(raw: string, boundary: "start" | "end", now: Date = new Date()): string {
 	const trimmed = raw.trim();
-	const relMatch = RELATIVE_DURATION_PATTERN.exec(trimmed);
-	if (relMatch) {
-		const count = Number(relMatch[1]);
-		const unit = relMatch[2]!.toLowerCase();
-		const fixedMs = FIXED_UNIT_MS[unit];
-		let bound: Date;
-		if (fixedMs !== undefined) {
-			bound = new Date(now.getTime() - count * fixedMs);
-		} else {
-			bound = new Date(now);
-			if (unit === "mo") {
-				bound.setUTCMonth(bound.getUTCMonth() - count);
-			} else {
-				bound.setUTCFullYear(bound.getUTCFullYear() - count);
-			}
-		}
-		return bound.toISOString();
+	const relativeBound = relativeDurationBound(trimmed, now);
+	if (relativeBound) {
+		return relativeBound.toISOString();
 	}
 	if (ISO_DATE_ONLY_PATTERN.test(trimmed)) {
 		const [yearStr, monthStr, dayStr] = trimmed.split("-");
@@ -155,11 +141,27 @@ function scopeLabel(scope: SearchScope): string {
 	return scope.ref ? scope.ref.full : `${scope.host} (global)`;
 }
 
-export async function executeSearchMrs(
+/** The API path of `resource` (`issues`, `merge_requests`, `search`) under the searched project, group, or instance. */
+function scopedEndpoint(scope: SearchScope, resource: string): string {
+	return scope.scope === "project"
+		? `projects/${encodeProjectPath(scope.ref.path)}/${resource}`
+		: scope.scope === "group"
+			? `groups/${encodeProjectPath(scope.ref.path)}/${resource}`
+			: resource;
+}
+
+/**
+ * The scope, state, limit and query of an MR or issue list search; `kind` and `expectedStates` word the error for a
+ * state outside `allowedStates`.
+ */
+async function resolveListSearch(
 	session: ToolSession,
 	params: GitlabInput,
 	signal: AbortSignal | undefined,
-): Promise<AgentToolResult<GlToolDetails>> {
+	allowedStates: ReadonlySet<string>,
+	kind: string,
+	expectedStates: string,
+): Promise<{ scope: SearchScope; state: string; limit: number; query: string | undefined }> {
 	const scope = await resolveSearchScope(
 		session.cwd,
 		normalizeOptionalString(params.repo),
@@ -167,28 +169,29 @@ export async function executeSearchMrs(
 		signal,
 	);
 	const state = normalizeOptionalString(params.state) ?? "all";
-	if (!ALLOWED_MR_STATES.has(state)) {
-		throw new ToolError(`Invalid MR search state '${state}'. Expected opened, closed, merged, or all.`);
+	if (!allowedStates.has(state)) {
+		throw new ToolError(`Invalid ${kind} search state '${state}'. Expected ${expectedStates}.`);
 	}
-	const limit = resolveSearchLimit(params.limit);
-	const query = normalizeOptionalString(params.query);
-	const reviewers = cleanStringList(params.reviewer);
-	if (reviewers.length > 1) {
-		throw new ToolError(
-			"GitLab merge request search supports at most one reviewer; pass a single username in reviewer.",
-		);
-	}
-	const endpoint =
-		scope.scope === "project"
-			? `projects/${encodeProjectPath(scope.ref.path)}/merge_requests`
-			: scope.scope === "group"
-				? `groups/${encodeProjectPath(scope.ref.path)}/merge_requests`
-				: "merge_requests";
+	return { scope, state, limit: resolveSearchLimit(params.limit), query: normalizeOptionalString(params.query) };
+}
 
-	const items = await glabApiJson<GlMrApi[]>(
+/**
+ * Fetch an MR or issue list: the shared state/search/author/assignee/date filters around the resource's own
+ * `filters`, newest update first.
+ */
+async function fetchListSearch<T>(
+	session: ToolSession,
+	params: GitlabInput,
+	signal: AbortSignal | undefined,
+	search: { scope: SearchScope; state: string; limit: number; query: string | undefined },
+	resource: "merge_requests" | "issues",
+	filters: Record<string, string | undefined>,
+): Promise<T[]> {
+	const { scope, state, limit, query } = search;
+	return await glabApiJson<T[]>(
 		session.cwd,
 		scope.host,
-		endpoint,
+		scopedEndpoint(scope, resource),
 		{
 			query: {
 				...(scope.scope === "global" ? { scope: "all" } : {}),
@@ -196,11 +199,7 @@ export async function executeSearchMrs(
 				search: query,
 				author_username: normalizeOptionalString(params.author),
 				...buildAssigneeQueryParam(params.assignee),
-				reviewer_username: reviewers[0],
-				labels: formatCommaList(params.label),
-				source_branch: normalizeOptionalString(params.sourceBranch),
-				target_branch: normalizeOptionalString(params.targetBranch),
-				wip: params.draft !== undefined ? (params.draft ? "yes" : "no") : undefined,
+				...filters,
 				...buildDateQueryParams(
 					params.dateField,
 					normalizeOptionalString(params.since),
@@ -213,12 +212,50 @@ export async function executeSearchMrs(
 		},
 		signal,
 	);
+}
 
-	const lines = [`# GitLab merge requests search`, ""];
-	pushLine(lines, "Scope", scopeLabel(scope));
-	pushLine(lines, "Query", query);
-	pushLine(lines, "State", state);
-	pushLine(lines, "Results", items.length);
+/** The heading and scope/query/state/count lines of an MR or issue search result. */
+function listSearchHeader(
+	title: string,
+	search: { scope: SearchScope; state: string; query: string | undefined },
+	count: number,
+): string[] {
+	const lines = [`# ${title}`, ""];
+	pushLine(lines, "Scope", scopeLabel(search.scope));
+	pushLine(lines, "Query", search.query);
+	pushLine(lines, "State", search.state);
+	pushLine(lines, "Results", count);
+	return lines;
+}
+
+export async function executeSearchMrs(
+	session: ToolSession,
+	params: GitlabInput,
+	signal: AbortSignal | undefined,
+): Promise<AgentToolResult<GlToolDetails>> {
+	const search = await resolveListSearch(
+		session,
+		params,
+		signal,
+		ALLOWED_MR_STATES,
+		"MR",
+		"opened, closed, merged, or all",
+	);
+	const reviewers = cleanStringList(params.reviewer);
+	if (reviewers.length > 1) {
+		throw new ToolError(
+			"GitLab merge request search supports at most one reviewer; pass a single username in reviewer.",
+		);
+	}
+	const items = await fetchListSearch<GlMrApi>(session, params, signal, search, "merge_requests", {
+		reviewer_username: reviewers[0],
+		labels: formatCommaList(params.label),
+		source_branch: normalizeOptionalString(params.sourceBranch),
+		target_branch: normalizeOptionalString(params.targetBranch),
+		wip: params.draft !== undefined ? (params.draft ? "yes" : "no") : undefined,
+	});
+
+	const lines = listSearchHeader("GitLab merge requests search", search, items.length);
 	if (items.length === 0) {
 		lines.push("", "No merge requests found.");
 	} else {
@@ -238,7 +275,7 @@ export async function executeSearchMrs(
 		}
 	}
 	return buildGlTextResult(lines.join("\n").trim(), undefined, {
-		repo: scope.scope === "project" ? scope.ref.full : undefined,
+		repo: search.scope.scope === "project" ? search.scope.ref.full : undefined,
 	});
 }
 
@@ -247,55 +284,19 @@ export async function executeSearchIssues(
 	params: GitlabInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GlToolDetails>> {
-	const scope = await resolveSearchScope(
-		session.cwd,
-		normalizeOptionalString(params.repo),
-		normalizeOptionalString(params.group),
+	const search = await resolveListSearch(
+		session,
+		params,
 		signal,
+		ALLOWED_ISSUE_STATES,
+		"issue",
+		"opened, closed, or all",
 	);
-	const state = normalizeOptionalString(params.state) ?? "all";
-	if (!ALLOWED_ISSUE_STATES.has(state)) {
-		throw new ToolError(`Invalid issue search state '${state}'. Expected opened, closed, or all.`);
-	}
-	const limit = resolveSearchLimit(params.limit);
-	const query = normalizeOptionalString(params.query);
-	const endpoint =
-		scope.scope === "project"
-			? `projects/${encodeProjectPath(scope.ref.path)}/issues`
-			: scope.scope === "group"
-				? `groups/${encodeProjectPath(scope.ref.path)}/issues`
-				: "issues";
+	const items = await fetchListSearch<GlIssueApi>(session, params, signal, search, "issues", {
+		labels: formatCommaList(params.label),
+	});
 
-	const items = await glabApiJson<GlIssueApi[]>(
-		session.cwd,
-		scope.host,
-		endpoint,
-		{
-			query: {
-				...(scope.scope === "global" ? { scope: "all" } : {}),
-				state,
-				search: query,
-				author_username: normalizeOptionalString(params.author),
-				...buildAssigneeQueryParam(params.assignee),
-				labels: formatCommaList(params.label),
-				...buildDateQueryParams(
-					params.dateField,
-					normalizeOptionalString(params.since),
-					normalizeOptionalString(params.until),
-				),
-				per_page: limit,
-				order_by: "updated_at",
-				sort: "desc",
-			},
-		},
-		signal,
-	);
-
-	const lines = [`# GitLab issues search`, ""];
-	pushLine(lines, "Scope", scopeLabel(scope));
-	pushLine(lines, "Query", query);
-	pushLine(lines, "State", state);
-	pushLine(lines, "Results", items.length);
+	const lines = listSearchHeader("GitLab issues search", search, items.length);
 	if (items.length === 0) {
 		lines.push("", "No issues found.");
 	} else {
@@ -311,7 +312,7 @@ export async function executeSearchIssues(
 		}
 	}
 	return buildGlTextResult(lines.join("\n").trim(), undefined, {
-		repo: scope.scope === "project" ? scope.ref.full : undefined,
+		repo: search.scope.scope === "project" ? search.scope.ref.full : undefined,
 	});
 }
 
@@ -332,17 +333,11 @@ export async function executeSearchCode(
 	);
 	const limit = resolveSearchLimit(params.limit);
 	const refName = normalizeOptionalString(params.ref);
-	const endpoint =
-		scope.scope === "project"
-			? `projects/${encodeProjectPath(scope.ref.path)}/search`
-			: scope.scope === "group"
-				? `groups/${encodeProjectPath(scope.ref.path)}/search`
-				: "search";
 
 	const items = await glabApiJson<GlSearchCodeItemApi[]>(
 		session.cwd,
 		scope.host,
-		endpoint,
+		scopedEndpoint(scope, "search"),
 		{
 			query: {
 				scope: "blobs",
@@ -402,16 +397,10 @@ export async function executeSearchCommits(
 
 	let items: GlSearchCommitItemApi[];
 	if (query) {
-		const endpoint =
-			scope.scope === "project"
-				? `projects/${encodeProjectPath(scope.ref.path)}/search`
-				: scope.scope === "group"
-					? `groups/${encodeProjectPath(scope.ref.path)}/search`
-					: "search";
 		items = await glabApiJson<GlSearchCommitItemApi[]>(
 			session.cwd,
 			scope.host,
-			endpoint,
+			scopedEndpoint(scope, "search"),
 			{
 				query: {
 					scope: "commits",

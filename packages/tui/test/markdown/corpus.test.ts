@@ -49,20 +49,16 @@ function expectRows(actual: readonly string[], expected: readonly string[]): voi
 	expect(firstCellDiff(expected, actual)).toBeNull();
 }
 
-const samples = (await listCases("markdown/*")).filter(file => !file.startsWith("markdown/streaming/"));
-
-describe("markdown samples", () => {
-	for (const file of samples) {
-		describe(file, async () => {
-			const corpusCase = await loadCase(file);
-			const inputs = corpusCase.inputs as SampleInputs;
-			const options = sampleOptions(corpusCase);
-			const stage = corpusCase.stages[0]!;
-			for (const width in stage.rows) {
-				const expected = stage.rows[width]!;
-				it(`width ${width}`, () => expectRows(renderMarkdown(inputs.text, Number(width), options), expected));
-			}
-		});
+describe("markdown samples", async () => {
+	for (const file of await listCases("markdown/*")) {
+		if (file.startsWith("markdown/streaming/")) continue;
+		const corpusCase = await loadCase(file);
+		const { text } = corpusCase.inputs as SampleInputs;
+		const options = sampleOptions(corpusCase);
+		const rows = corpusCase.stages[0]!.rows;
+		for (const width in rows) {
+			it(`${file} width ${width}`, () => expectRows(renderMarkdown(text, Number(width), options), rows[width]!));
+		}
 	}
 });
 
@@ -77,21 +73,15 @@ describe("markdown streaming sample", async () => {
 		const done = index === corpusCase.stages.length - 1;
 		const text = index === 0 ? "" : (prefixes[index - 1] ?? prefixes.at(-1)!);
 		for (const width in stage.rows) {
-			const expected = stage.rows[width]!;
 			it(`${stage.label} width ${width}`, () =>
-				expectRows(renderMarkdown(text, Number(width), { ...options, stream: !done }), expected));
+				expectRows(renderMarkdown(text, Number(width), { ...options, stream: !done }), stage.rows[width]!));
 		}
 	});
 });
 
 interface NativeNode {
 	readonly k: string;
-	readonly p?: {
-		readonly text?: string;
-		readonly stream?: boolean;
-		readonly role?: string;
-		readonly collapsed?: boolean;
-	};
+	readonly p?: { readonly text?: string; readonly stream?: boolean; readonly role?: string };
 	readonly c?: readonly NativeNode[];
 }
 
@@ -121,19 +111,21 @@ function findRows(rows: readonly string[], block: readonly string[], from: numbe
 
 /**
  * Transcript screens resolve relative link targets into the node's text but
- * keep showing the written href; that rewrite belongs to the screen.
+ * keep showing the written href; that rewrite belongs to the screen. With
+ * thinking hidden, the section draws a placeholder instead of its body.
  */
-const SCREEN_OWNED: Readonly<Record<string, true>> = {
-	"relative link with resolved target|link targets resolved": true,
-	// Thinking hidden: the section draws a placeholder instead of its body.
-	"streaming with thinking hidden|streaming 10%": true,
-	"streaming with thinking hidden|streaming 30%": true,
-	"streaming with thinking hidden|streaming 55%": true,
-	"streaming with thinking hidden|streaming 80%": true,
-	"streaming with thinking hidden|streaming 100%": true,
-	"streaming with thinking hidden|final message": true,
-	"streaming with thinking hidden|finalized": true,
-};
+const SCREEN_OWNED = new Set([
+	"relative link with resolved target|link targets resolved",
+	...[
+		"streaming 10%",
+		"streaming 30%",
+		"streaming 55%",
+		"streaming 80%",
+		"streaming 100%",
+		"final message",
+		"finalized",
+	].map(stage => `streaming with thinking hidden|${stage}`),
+]);
 
 describe("assistant message markdown", async () => {
 	const theme = loadThemeSync("dark");
@@ -142,7 +134,7 @@ describe("assistant message markdown", async () => {
 		corpusCase.stages.forEach((stage, index) => {
 			const blocks = markdownBlocks(stageNative(corpusCase, index) as NativeNode);
 			if (blocks.length === 0) return;
-			const skip = SCREEN_OWNED[`${corpusCase.case}|${stage.label}`] === true;
+			const skip = SCREEN_OWNED.has(`${corpusCase.case}|${stage.label}`);
 			for (const width in stage.rows) {
 				const expected = stage.rows[width]!;
 				it.skipIf(skip)(`${corpusCase.case} / ${stage.label} width ${width}`, () => {

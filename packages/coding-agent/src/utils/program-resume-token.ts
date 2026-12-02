@@ -1,3 +1,5 @@
+import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
+
 /** Environment variable carrying the per-terminal OSC 7577 token. */
 export const OSC_7577_TOKEN_ENV = "OSC7577_TOKEN";
 
@@ -7,16 +9,15 @@ const TOKEN_PATTERN = /^[A-Za-z0-9_-]{22,64}$/;
 let token: string | undefined;
 
 /**
- * Capture `OSC7577_TOKEN` from `process.env` into memory and immediately delete
- * it from `process.env` so no child process inherits it. Safe to call multiple
+ * Capture `OSC7577_TOKEN` from `process.env` into memory and immediately remove
+ * it from `process.env` and the OS environment so no child process (native
+ * shell, PTY, `ptree`/`child_process` spawns) inherits it. Safe to call multiple
  * times; a newly set env value replaces any previously captured token.
  */
 export function captureProgramResumeToken(): string | undefined {
 	const raw = process.env[OSC_7577_TOKEN_ENV];
 	if (raw !== undefined) {
-		try {
-			delete process.env[OSC_7577_TOKEN_ENV];
-		} catch {}
+		unsetEnv([OSC_7577_TOKEN_ENV]);
 		token = TOKEN_PATTERN.test(raw) ? raw : undefined;
 	}
 	return token;

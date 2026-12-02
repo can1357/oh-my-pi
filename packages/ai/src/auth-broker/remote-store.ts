@@ -9,6 +9,7 @@
  */
 import * as os from "node:os";
 import { getAppName, getInstallId, logger, postmortem } from "@oh-my-pi/pi-utils";
+import { credentialDataMatches } from "../auth/sqlite-credential-store";
 import type { AuthCredentialStore } from "../auth/store";
 import {
 	type AuthCredential,
@@ -26,13 +27,7 @@ import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import type { ClientUsageIdentity, ObservedUsageEntry, UsageReport } from "../usage";
 import { raceSignal } from "../auth/abort";
-import {
-	type AuthBrokerClient,
-	AuthBrokerError,
-	AuthBrokerStreamUnsupportedError,
-	type FetchSnapshotResult,
-	isBrokerNoRouteBody,
-} from "./client";
+import { type AuthBrokerClient, type FetchSnapshotResult, isBrokerNoRouteBody } from "./client";
 import { compareCredentialBlockSnapshots } from "./protocol";
 import type {
 	CredentialBlockSnapshot,
@@ -543,12 +538,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 					} catch (error) {
 						if (this.#closed || this.#backgroundAbort.signal.aborted) break;
 						if (watchdog.idled()) continue;
-						if (error instanceof AuthBrokerStreamUnsupportedError) {
+						if (error instanceof AIError.AuthBrokerStreamUnsupportedError) {
 							this.#streamingUnsupported = true;
 							logger.debug("auth-broker snapshot stream unsupported; falling back to long-poll");
 							continue;
 						}
-						if (error instanceof AuthBrokerError && error.status === 404) {
+						if (error instanceof AIError.AuthBrokerError && error.status === 404) {
 							// A proxy 404: transient while the broker restarts, or permanent
 							// when the proxy never routes the stream. Keep credentials
 							// syncing with a long-poll, then try the stream again.
@@ -960,14 +955,30 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return true;
 	}
 
-	tryDisableAuthCredentialIfMatches(id: number, _expectedData: string, disabledCause: string): boolean {
+	/**
+	 * Compare-and-set against the mirrored snapshot: a row a peer rotated (and the
+	 * broker already re-published) no longer matches `expectedData`, so it stays.
+	 * A match removes the row optimistically and asks the broker to disable it
+	 * under the same compare-and-set, which catches rotations this client has not
+	 * yet received; on a broker-side mismatch the snapshot is re-fetched so the
+	 * row reappears. Brokers predating `disable-if-matches` disable by id, so
+	 * there those unseen rotations are not guarded.
+	 */
+	tryDisableAuthCredentialIfMatches(id: number, expectedData: string, disabledCause: string): boolean {
 		this.#noteActivity();
 		const found = this.#snapshot.credentials.find(entry => entry.id === id);
-		if (!found) return false;
+		if (!found || !credentialDataMatches(found.provider, found.credential, expectedData)) return false;
 		this.#removeCredentialById(id);
-		void this.#client.disableCredential(id, disabledCause).catch(error => {
-			logger.warn("auth-broker disable propagation failed", { id, error: String(error) });
-		});
+		void this.#client
+			.disableCredentialIfMatches(id, expectedData, disabledCause)
+			.then(outcome => {
+				if (outcome === "disabled") return;
+				logger.info("auth-broker disable refused: credential changed on broker", { id });
+				return this.refreshSnapshot();
+			})
+			.catch(error => {
+				logger.warn("auth-broker disable propagation failed", { id, error: String(error) });
+			});
 		return true;
 	}
 
@@ -1689,11 +1700,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 					entries,
 				});
 			} catch (error) {
-				const status = error instanceof AuthBrokerError ? error.status : undefined;
+				const status = error instanceof AIError.AuthBrokerError ? error.status : undefined;
 				// Only the broker's own 404 means the endpoint is missing; a proxy
 				// 404 (no route yet while the broker restarts) retries next flush.
 				const missingEndpoint =
-					error instanceof AuthBrokerError && error.status === 404 && isBrokerNoRouteBody(error.body);
+					error instanceof AIError.AuthBrokerError && error.status === 404 && isBrokerNoRouteBody(error.body);
 				if (status === 400 || missingEndpoint || status === 501) {
 					// Broker predates the endpoint or its request schema (or the store
 					// can't persist) — stop trying for the life of this process.

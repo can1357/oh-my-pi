@@ -1,293 +1,150 @@
 /**
- * Regression: a provider whose streamed tool-call id never materializes until
- * agent-loop's `done`-time mint (`ensureUniqueToolCallIds`) surfaces the id
- * change only on the final message snapshot — the last `message_update` still
- * carries `""`, so the delta-driven `#migrateStreamedToolCallId` replay in
- * `#handleMessageUpdate` never fires and `#handleMessageEnd` must reconcile the
- * per-index ids itself. Without that replay the `""`-keyed card ghosts: it shows
- * 'running' until `#sealAbandonedForegroundTools` while `tool_execution_start`
- * under the minted id finds no card and mounts a second one — a visible ghost
- * per empty-id call, plus a lost stream preview (held under the pre-mint id).
+ * Regression: a provider whose streamed tool-call id only materializes at agent-loop's `done`-time
+ * mint (`ensureUniqueToolCallIds`) shows the change only on the final snapshot, so
+ * `#handleMessageEnd` must reconcile per-index ids itself. Otherwise the `""`-keyed card ghosts
+ * while `tool_execution_start` under the minted id mounts a second one and loses the stream preview.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isSettled } from "@oh-my-pi/pi-tui";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import type { TranscriptBlock } from "../../../src/ui/shell";
 import { initTheme } from "../../../src/ui/theme/service";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { createModeTerminal } from "../../helpers/mode-terminal";
+import {
+	assistantMessage,
+	feed,
+	messageUpdate,
+	toolEnd,
+	toolStart,
+	useInteractiveMode,
+} from "../../helpers/tcodingagen17";
 import { blockText, transcriptText } from "../../helpers/transcript-text";
 
-beforeAll(() => {
-	initTheme();
+beforeAll(() => initTheme());
+
+const call = (id: string, name: string, args: Record<string, unknown>): ToolCall => ({
+	type: "toolCall",
+	id,
+	name,
+	arguments: args,
 });
-
-function makeStreamingMessage(content: AssistantMessage["content"]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		stopReason: "stop",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: Date.now(),
-	};
-}
-
-// Contexts built by a test; their pending tool cards are sealed in afterEach.
-const contexts: InteractiveModeContext[] = [];
-
-function createFixture(streamingMessage: AssistantMessage) {
-	const ctx = createInteractiveModeContext({ streamingMessage });
-	ctx.streaming = ctx.presentAssistant();
-	contexts.push(ctx);
-	const controller = new EventController(ctx);
-	return { controller, ctx };
-}
-
-/** Tool cards in the transcript. */
-function cards(ctx: InteractiveModeContext): PendingTool[] {
-	const found: PendingTool[] = [];
-	for (const block of ctx.shell.transcript.blocks()) {
-		const entry = ctx.transcriptEntry(block);
-		if (entry?.kind === "tool" && entry.tool.call) found.push(entry.tool);
-	}
-	return found;
-}
+const argsA = { file_path: "/tmp/a.ts", content: "x" };
+const argsB = { file_path: "/tmp/b.ts", content: "y" };
 
 describe("EventController reconciles streamed tool-call ids at message_end", () => {
+	// Contexts built by a test; their pending tool cards are sealed in afterEach.
+	const contexts: InteractiveModeContext[] = [];
+
+	function setup(streaming: AssistantMessage = assistantMessage()) {
+		const ctx = createInteractiveModeContext({ streamingMessage: streaming });
+		ctx.streaming = ctx.presentAssistant();
+		contexts.push(ctx);
+		const controller = new EventController(ctx);
+		const cards = (): PendingTool[] =>
+			ctx.shell.transcript.blocks().flatMap(block => {
+				const entry = ctx.transcriptEntry(block);
+				return entry?.kind === "tool" && entry.tool.call ? [entry.tool] : [];
+			});
+		return { ctx, controller, cards, feed: (...events: object[]) => feed(controller, ...events) };
+	}
+
+	beforeEach(async () => {
+		await Settings.init({ inMemory: true, cwd: process.cwd(), overrides: { "display.smoothStreaming": false } });
+	});
 	afterEach(() => {
 		for (const ctx of contexts.splice(0)) for (const tool of ctx.pendingTools.values()) tool.seal();
 		resetSettingsForTest();
 		vi.restoreAllMocks();
 	});
 
-	it("settles the streamed empty-id card under the minted id — no ghost card at execution start", async () => {
-		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		const args = { file_path: "/tmp/a.ts", content: "x" };
-		// The call streams under a never-materialized id; agent-loop mints the id
-		// only on the final snapshot, so no delta ever shows the change.
-		const streamed = makeStreamingMessage([{ type: "toolCall", id: "", name: "write", arguments: args }]);
-		const minted = makeStreamingMessage([{ type: "toolCall", id: "call_1", name: "write", arguments: args }]);
-		const { controller, ctx } = createFixture(streamed);
+	it("settles the streamed empty-id card under the minted id, renamed, with no ghost at execution start", async () => {
+		const streamed = assistantMessage([call("", "write", argsA)]);
+		const { ctx, controller, cards, feed } = setup(streamed);
+		await feed(messageUpdate(streamed));
+		const card = ctx.pendingTools.get("");
+		if (!card?.rename) throw new Error("Expected the streamed card");
+		const rename = vi.spyOn(card, "rename");
 
-		await controller.handleEvent({
-			type: "message_update",
-			message: streamed,
-			assistantMessageEvent: undefined as never,
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		const streamedCard = ctx.pendingTools.get("");
-		expect(streamedCard).toBeDefined();
+		await feed({ type: "message_end", message: assistantMessage([call("call_1", "write", argsA)]) });
+		// Presenters and refreshes by the final id see the live card.
+		expect(rename).toHaveBeenCalledWith("call_1");
+		await feed(toolStart("call_1", "write", argsA));
 
-		await controller.handleEvent({
-			type: "message_end",
-			message: minted,
-		} as Extract<AgentSessionEvent, { type: "message_end" }>);
-		await controller.handleEvent({
-			type: "tool_execution_start",
-			toolCallId: "call_1",
-			toolName: "write",
-			args,
-			intent: undefined,
-		} as Extract<AgentSessionEvent, { type: "tool_execution_start" }>);
-
-		// ONE card — the streamed card migrated under the minted id and execution
-		// reused it. Without the message_end reconciliation a second card mounts
-		// under `call_1` and the streamed `""` card ghosts until sealed.
-		expect(ctx.pendingTools.get("call_1")).toBe(streamedCard);
-		expect(ctx.pendingTools.has("")).toBe(false);
 		expect([...ctx.pendingTools.keys()]).toEqual(["call_1"]);
-		expect(cards(ctx)).toHaveLength(1);
+		expect(ctx.pendingTools.get("call_1")).toBe(card);
+		expect(cards()).toHaveLength(1);
 		controller.dispose();
 	});
 
 	it("keeps one settled card per sibling when a reused id splits at message_end", async () => {
-		// Failure mode if this regresses: both siblings stream under ONE reused id
-		// (`call-1`), sharing the single `pendingTools` entry. agent-loop's repair
-		// re-keys the second at `done` (`call-1_dup1`), and the naive per-index
-		// migration moves that one shared card to `call-1_dup1` — index 0 (still
-		// `call-1`) is left with NO streamed card (reverse ghost): its args and
-		// stream preview ride its sibling's card while its own card only appears
-		// at `tool_execution_start`. Invariant: after message_end +
-		// tool_execution_start for both siblings, exactly ONE settled card per id,
-		// no ghost, and the streamed card (with its preview) is a real card of the
-		// id that keeps it.
-		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		const argsA = { file_path: "/tmp/a.ts", content: "x" };
-		const argsB = { file_path: "/tmp/b.ts", content: "y" };
-		const streamed = makeStreamingMessage([
-			{ type: "toolCall", id: "call-1", name: "write", arguments: argsA },
-			{ type: "toolCall", id: "call-1", name: "write", arguments: argsB },
-		]);
-		const minted = makeStreamingMessage([
-			{ type: "toolCall", id: "call-1", name: "write", arguments: argsA },
-			{ type: "toolCall", id: "call-1_dup1", name: "write", arguments: argsB },
-		]);
-		const { controller, ctx } = createFixture(streamed);
+		// Both siblings stream under one reused id, sharing one card; agent-loop re-keys the second
+		// at `done`. The still-referenced id keeps the streamed card (and preview); the sibling gets its own.
+		const streamed = assistantMessage([call("call-1", "write", argsA), call("call-1", "write", argsB)]);
+		const { ctx, controller, cards, feed } = setup(streamed);
+		await feed(messageUpdate(streamed));
+		const shared = ctx.pendingTools.get("call-1")!;
+		const preview = vi.spyOn(shared, "updateStreamPreview");
+		const args = vi.spyOn(shared, "updateArgs");
+		await feed({ type: "tool_stream_update", toolCallId: "call-1", update: { text: "writing" } });
+		expect(preview).toHaveBeenCalledWith({ text: "writing" });
 
-		await controller.handleEvent({
-			type: "message_update",
-			message: streamed,
-			assistantMessageEvent: undefined as never,
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		// During streaming BOTH indices share the one `call-1` entry.
-		const sharedCard = ctx.pendingTools.get("call-1");
-		expect(sharedCard).toBeDefined();
-		const previewSpy = vi.spyOn(sharedCard!, "updateStreamPreview");
-		const argsSpy = vi.spyOn(sharedCard!, "updateArgs");
-		await controller.handleEvent({
-			type: "tool_stream_update",
-			toolCallId: "call-1",
-			update: { text: "writing" },
-		} as Extract<AgentSessionEvent, { type: "tool_stream_update" }>);
-		expect(previewSpy).toHaveBeenCalledWith({ text: "writing" });
-
-		await controller.handleEvent({
+		await feed({
 			type: "message_end",
-			message: minted,
-		} as Extract<AgentSessionEvent, { type: "message_end" }>);
-		// The still-referenced `call-1` keeps the streamed card (with its preview);
-		// the re-keyed sibling must not steal it — it picks up its own card at
-		// tool_execution_start.
-		expect(ctx.pendingTools.get("call-1")).toBe(sharedCard);
+			message: assistantMessage([call("call-1", "write", argsA), call("call-1_dup1", "write", argsB)]),
+		});
+		expect(ctx.pendingTools.get("call-1")).toBe(shared);
 		expect(ctx.pendingTools.has("call-1_dup1")).toBe(false);
-		// The kept card renders its own call's args — not the sibling's, which
-		// was the last writer on the shared card while the id was still shared.
-		expect(argsSpy).toHaveBeenLastCalledWith(argsA, "call-1");
+		// The kept card renders its own args, not the sibling's (the last writer while shared).
+		expect(args).toHaveBeenLastCalledWith(argsA, "call-1");
 
-		await controller.handleEvent({
-			type: "tool_execution_start",
-			toolCallId: "call-1",
-			toolName: "write",
-			args: argsA,
-			intent: undefined,
-		} as Extract<AgentSessionEvent, { type: "tool_execution_start" }>);
-		await controller.handleEvent({
-			type: "tool_execution_start",
-			toolCallId: "call-1_dup1",
-			toolName: "write",
-			args: argsB,
-			intent: undefined,
-		} as Extract<AgentSessionEvent, { type: "tool_execution_start" }>);
-		const splitCard = ctx.pendingTools.get("call-1_dup1");
-		expect(ctx.pendingTools.get("call-1")).toBe(sharedCard);
-		expect(splitCard).toBeDefined();
-		expect(splitCard).not.toBe(sharedCard);
+		await feed(toolStart("call-1", "write", argsA), toolStart("call-1_dup1", "write", argsB));
+		const split = ctx.pendingTools.get("call-1_dup1");
+		expect(ctx.pendingTools.get("call-1")).toBe(shared);
+		expect(split).toBeDefined();
+		expect(new Set(cards())).toEqual(new Set([shared, split!]));
 
-		// Exactly one card per id in the transcript: the streamed card the kept id
-		// owns, plus the card the split sibling picked up at execution start.
-		const shown = cards(ctx);
-		expect(shown).toHaveLength(2);
-		expect(shown.some(card => card === sharedCard)).toBe(true);
-		expect(shown.some(card => card === splitCard)).toBe(true);
-
-		await controller.handleEvent({
-			type: "tool_execution_end",
-			toolCallId: "call-1",
-			toolName: "write",
-			result: { content: [{ type: "text", text: "ok:a" }], details: {} },
-			isError: false,
-		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
-		await controller.handleEvent({
-			type: "tool_execution_end",
-			toolCallId: "call-1_dup1",
-			toolName: "write",
-			result: { content: [{ type: "text", text: "ok:b" }], details: {} },
-			isError: false,
-		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
-		// Both siblings settled — no card stuck pending.
+		await feed(toolEnd("call-1", "write", "ok:a"), toolEnd("call-1_dup1", "write", "ok:b"));
 		expect(ctx.pendingTools.size).toBe(0);
 		controller.dispose();
 	});
 
 	it("retires later output after a provider replay discards a streamed tool preview", async () => {
-		await Settings.init({ inMemory: true, overrides: { "display.smoothStreaming": false } });
-		const staleCall = {
-			type: "toolCall" as const,
-			id: "discarded-attempt",
-			name: "write",
-			arguments: { path: "/tmp/stale.ts", content: "draft" },
-		};
-		const streamed = makeStreamingMessage([
+		const stale = call("discarded-attempt", "write", { path: "/tmp/stale.ts", content: "draft" });
+		const streamed = assistantMessage([
 			{ type: "thinking", thinking: "First attempt" },
 			{ type: "thinking", thinking: "Still preparing" },
-			staleCall,
+			stale,
 		]);
-		const { controller, ctx } = createFixture(streamed);
+		const { ctx, controller } = setup(streamed);
+		const dispatch = async (...events: object[]) => {
+			for (const event of events) await controller.dispatchSessionEvent(event as never);
+		};
 		try {
-			await controller.dispatchSessionEvent({
-				type: "message_update",
-				message: streamed,
-				assistantMessageEvent: { type: "toolcall_start", contentIndex: 2, partial: streamed },
-			});
-			// Flush the first preview before the transport retries.
-			await controller.dispatchSessionEvent({
-				type: "tool_stream_update",
-				toolCallId: staleCall.id,
-				toolName: staleCall.name,
-				update: {},
-			});
-			const staleCard = ctx.pendingTools.get(staleCall.id);
+			await dispatch(
+				messageUpdate(streamed, { type: "toolcall_start", contentIndex: 2 }),
+				// Flush the first preview before the transport retries.
+				{ type: "tool_stream_update", toolCallId: stale.id, toolName: stale.name, update: {} },
+			);
+			const staleCard = ctx.pendingTools.get(stale.id);
 			expect(staleCard?.call).toBeDefined();
 
-			const restart = makeStreamingMessage([]);
-			const recoveredCall = {
-				type: "toolCall" as const,
-				id: "recovered-attempt",
-				name: "write",
-				arguments: { path: "/tmp/recovered.ts", content: "complete" },
-			};
-			const recovered = makeStreamingMessage([{ type: "thinking", thinking: "Recovered attempt" }, recoveredCall]);
-			// Agent-loop represents a second provider `start` as message_update.
-			// Its empty snapshot can be coalesced away by the next delta.
-			await controller.dispatchSessionEvent({
-				type: "message_update",
-				message: restart,
-				assistantMessageEvent: { type: "start", partial: restart },
-			});
-			await controller.dispatchSessionEvent({
-				type: "message_update",
-				message: recovered,
-				assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, partial: recovered },
-			});
-			await controller.dispatchSessionEvent({ type: "message_end", message: recovered });
-			await controller.dispatchSessionEvent({
-				type: "tool_execution_start",
-				toolCallId: recoveredCall.id,
-				toolName: recoveredCall.name,
-				args: recoveredCall.arguments,
-			});
-			await controller.dispatchSessionEvent({
-				type: "tool_execution_end",
-				toolCallId: recoveredCall.id,
-				toolName: recoveredCall.name,
-				result: { content: [{ type: "text", text: "Written" }], details: {} },
-				isError: false,
-			});
+			const recoveredCall = call("recovered-attempt", "write", { path: "/tmp/recovered.ts", content: "complete" });
+			const recovered = assistantMessage([{ type: "thinking", thinking: "Recovered attempt" }, recoveredCall]);
+			// A second provider `start` arrives as message_update; its empty snapshot may be coalesced away.
+			await dispatch(
+				messageUpdate(assistantMessage(), { type: "start" }),
+				messageUpdate(recovered, { type: "toolcall_start", contentIndex: 1 }),
+				{ type: "message_end", message: recovered },
+				toolStart(recoveredCall.id, "write", recoveredCall.arguments),
+				toolEnd(recoveredCall.id, "write", "Written"),
+			);
 
-			ctx.presentAssistant(makeStreamingMessage([{ type: "text", text: "Following final answer" }]));
+			ctx.presentAssistant(assistantMessage("Following final answer"));
 			// A finished reply settles on the next microtask.
 			await Promise.resolve();
-			// Nothing pins retirement: every block is settled, so the terminal can move all of
-			// them into scrollback.
+			// Nothing pins retirement: every block can move into scrollback.
 			for (const block of ctx.shell.transcript.blocks()) expect(isSettled(block.node)).toBe(true);
 			const rendered = transcriptText(ctx.shell, 100);
 			expect(rendered).toContain("Following final answer");
@@ -303,49 +160,25 @@ describe("EventController reconciles streamed tool-call ids at message_end", () 
 
 	it.each(["mounted", "deferred"] as const)(
 		"retires a running read after replay drops its %s sibling preview",
-		async previewState => {
-			await Settings.init({ inMemory: true, overrides: { "display.smoothStreaming": false } });
-			const empty = makeStreamingMessage([]);
-			const { controller, ctx } = createFixture(empty);
+		async state => {
+			const { ctx, controller, feed } = setup();
 			try {
-				const preview = makeStreamingMessage([
-					{ type: "toolCall", id: "executing-read", name: "read", arguments: { path: "/tmp/running.ts" } },
-					{
-						type: "toolCall",
-						id: "discarded-read",
-						name: "read",
-						arguments: previewState === "mounted" ? { path: "/tmp/discarded.ts" } : {},
-					},
+				const preview = assistantMessage([
+					call("executing-read", "read", { path: "/tmp/running.ts" }),
+					call("discarded-read", "read", state === "mounted" ? { path: "/tmp/discarded.ts" } : {}),
 				]);
-				await controller.handleEvent({
-					type: "message_update",
-					message: preview,
-					assistantMessageEvent: { type: "toolcall_start", contentIndex: 1, partial: preview },
-				});
-				await controller.handleEvent({
-					type: "tool_execution_start",
-					toolCallId: "executing-read",
-					toolName: "read",
-					args: { path: "/tmp/running.ts" },
-				});
+				await feed(
+					messageUpdate(preview, { type: "toolcall_start", contentIndex: 1 }),
+					toolStart("executing-read", "read", { path: "/tmp/running.ts" }),
+				);
 				const group = ctx.pendingTools.get("executing-read");
 				if (!group?.group) throw new Error("Expected a grouped read");
-				expect(ctx.pendingTools.get("discarded-read")).toBe(previewState === "mounted" ? group : undefined);
-				await controller.handleEvent({
-					type: "message_update",
-					message: empty,
-					assistantMessageEvent: { type: "start", partial: empty },
-				});
+				expect(ctx.pendingTools.get("discarded-read")).toBe(state === "mounted" ? group : undefined);
+				await feed(messageUpdate(assistantMessage(), { type: "start" }));
 
 				expect(blockText(group.block, 100)).not.toContain("discarded.ts");
 				expect(isSettled(group.block.node)).toBe(false);
-				await controller.handleEvent({
-					type: "tool_execution_end",
-					toolCallId: "executing-read",
-					toolName: "read",
-					result: { content: [{ type: "text", text: "Read completed" }], details: {} },
-					isError: false,
-				});
+				await feed(toolEnd("executing-read", "read", "Read completed"));
 				expect(isSettled(group.block.node)).toBe(true);
 				expect(ctx.pendingTools.size).toBe(0);
 			} finally {
@@ -355,44 +188,20 @@ describe("EventController reconciles streamed tool-call ids at message_end", () 
 	);
 
 	it("replaces post-tool text when a replay reuses an id whose preview card was deferred", async () => {
-		await Settings.init({ inMemory: true, overrides: { "display.smoothStreaming": false } });
-		const empty = makeStreamingMessage([]);
-		const { controller, ctx } = createFixture(empty);
+		const { ctx, controller, feed } = setup();
+		const segment = (args: Record<string, unknown>, text: string) =>
+			messageUpdate(assistantMessage([call("reused-read", "read", args), { type: "text", text }]), {
+				type: "text_delta",
+				contentIndex: 1,
+				delta: text,
+			});
 		try {
-			const abandoned = makeStreamingMessage([
-				{ type: "toolCall", id: "reused-read", name: "read", arguments: {} },
-				{ type: "text", text: "Discarded assistant segment" },
-			]);
-			await controller.handleEvent({
-				type: "message_update",
-				message: abandoned,
-				assistantMessageEvent: {
-					type: "text_delta",
-					contentIndex: 1,
-					delta: "Discarded assistant segment",
-					partial: abandoned,
-				},
-			});
+			await feed(segment({}, "Discarded assistant segment"));
 			expect(ctx.pendingTools.has("reused-read")).toBe(false);
-			await controller.handleEvent({
-				type: "message_update",
-				message: empty,
-				assistantMessageEvent: { type: "start", partial: empty },
-			});
-			const recovered = makeStreamingMessage([
-				{ type: "toolCall", id: "reused-read", name: "read", arguments: { path: "/tmp/recovered.ts" } },
-				{ type: "text", text: "Recovered assistant segment" },
-			]);
-			await controller.handleEvent({
-				type: "message_update",
-				message: recovered,
-				assistantMessageEvent: {
-					type: "text_delta",
-					contentIndex: 1,
-					delta: "Recovered assistant segment",
-					partial: recovered,
-				},
-			});
+			await feed(
+				messageUpdate(assistantMessage(), { type: "start" }),
+				segment({ path: "/tmp/recovered.ts" }, "Recovered assistant segment"),
+			);
 			const rendered = transcriptText(ctx.shell, 100);
 			expect(rendered).toContain("Recovered assistant segment");
 			expect(rendered).not.toContain("Discarded assistant segment");
@@ -400,283 +209,68 @@ describe("EventController reconciles streamed tool-call ids at message_end", () 
 			controller.dispose();
 		}
 	});
-
-	it("hands the migrated card its final id, so presenters and refreshes see it", async () => {
-		// Regression guard: the reused card keeping its streamed id, so presenters saw `""` and a
-		// refresh by the final id missed the live card.
-		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		const args = { file_path: "/tmp/a.ts", content: "x" };
-		const streamed = makeStreamingMessage([{ type: "toolCall", id: "", name: "write", arguments: args }]);
-		const minted = makeStreamingMessage([{ type: "toolCall", id: "call_1", name: "write", arguments: args }]);
-		const { controller, ctx } = createFixture(streamed);
-		await controller.handleEvent({
-			type: "message_update",
-			message: streamed,
-			assistantMessageEvent: undefined as never,
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		const card = ctx.pendingTools.get("");
-		if (!card?.rename) throw new Error("Expected the streamed card");
-		const rename = vi.spyOn(card, "rename");
-
-		await controller.handleEvent({ type: "message_end", message: minted } as Extract<
-			AgentSessionEvent,
-			{ type: "message_end" }
-		>);
-
-		expect(rename).toHaveBeenCalledWith("call_1");
-		expect(ctx.pendingTools.get("call_1")).toBe(card);
-		controller.dispose();
-	});
 });
 
 describe("InteractiveMode re-keys a streamed tool card when its id changes mid-stream", () => {
 	const CMD = "which psql";
 	const READ_PATH = "src/index.ts";
+	const bash = (id: string) => call(id, "bash", { command: CMD });
+	const toolUse = (content: AssistantMessage["content"]) => assistantMessage(content, { stopReason: "toolUse" });
 
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	let mode: InteractiveMode;
-	let session: AgentSession;
-	let tempDir: TempDir;
-	let settingsDir: TempDir;
+	const fixture = useInteractiveMode({ streaming: true });
+	const { send } = fixture;
 
-	function bashToolCall(id: string): ToolCall {
-		return { type: "toolCall", id, name: "bash", arguments: { command: CMD } };
-	}
+	const blocksShowing = (text: string) =>
+		fixture.mode.shell.transcript.blocks().filter(block => blockText(block).includes(text));
 
-	function toolUseMessage(content: AssistantMessage["content"]): AssistantMessage {
-		return { ...makeStreamingMessage(content), stopReason: "toolUse" };
-	}
-
-	/** Transcript blocks whose painted rows contain `text`. */
-	function blocksShowing(text: string): TranscriptBlock[] {
-		return mode.shell.transcript.blocks().filter(block => blockText(block).includes(text));
-	}
-
-	beforeAll(async () => {
-		resetSettingsForTest();
-		settingsDir = TempDir.createSync("@pi-streamed-tool-id-settings-");
-		await Settings.init({ inMemory: true, cwd: settingsDir.path() });
-		authStorage = await AuthStorage.create(":memory:");
-		modelRegistry = new ModelRegistry(authStorage);
-	});
-
-	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-streamed-tool-id-");
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
-
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
-			modelRegistry,
-		});
-		// The session is constructed with no tools; bash is a built-in in real
-		// sessions, so provenance-gated rendering must treat it as one here.
-		vi.spyOn(session, "hasBuiltInTool").mockReturnValue(true);
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			createModeTerminal().frame,
+	/** Streams `at(from)`, then a delta that fills its id to `at(to)`. */
+	async function streamIdChange(at: (id: string) => ToolCall, from: string, to: string) {
+		await send(
+			{ type: "agent_start" },
+			{ type: "message_start", message: toolUse([]) },
+			messageUpdate(toolUse([at(from)]), { type: "toolcall_start", contentIndex: 0 }),
+			messageUpdate(toolUse([at(to)]), { type: "toolcall_delta", contentIndex: 0, delta: "{}" }),
 		);
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
-	});
-
-	afterEach(async () => {
-		mode?.stop();
-		vi.restoreAllMocks();
-		await session?.dispose();
-		tempDir?.removeSync();
-	});
-
-	afterAll(() => {
-		authStorage.close();
-		settingsDir.removeSync();
-		resetSettingsForTest();
-	});
-
-	async function runToolCallToCompletion(id: string): Promise<void> {
-		const ec = mode.eventController;
-		await ec.handleEvent({
-			type: "tool_execution_start",
-			toolCallId: id,
-			toolName: "bash",
-			args: { command: CMD },
-		} as Extract<AgentSessionEvent, { type: "tool_execution_start" }>);
-		await ec.handleEvent({
-			type: "tool_execution_end",
-			toolCallId: id,
-			toolName: "bash",
-			result: { content: [{ type: "text", text: "(no output)" }] },
-			isError: true,
-		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
-		await ec.handleEvent({ type: "message_end", message: toolUseMessage([bashToolCall(id)]) } as Extract<
-			AgentSessionEvent,
-			{ type: "message_end" }
-		>);
 	}
 
-	it("re-keys a streamed tool card when its id is populated after the block appears", async () => {
-		const ec = mode.eventController;
-		await ec.handleEvent({ type: "agent_start" } as Extract<AgentSessionEvent, { type: "agent_start" }>);
-		await ec.handleEvent({ type: "message_start", message: toolUseMessage([]) } as Extract<
-			AgentSessionEvent,
-			{ type: "message_start" }
-		>);
-		// Provider (e.g. GitHub Copilot) streams the tool block before its id: the
-		// first delta carries an empty id, a later delta populates it.
-		await ec.handleEvent({
-			type: "message_update",
-			message: toolUseMessage([bashToolCall("")]),
-			assistantMessageEvent: {
-				type: "toolcall_start",
-				contentIndex: 0,
-				partial: toolUseMessage([bashToolCall("")]),
-			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
+	// Copilot streams the block before its id (empty, then filled) or grows a piped id across deltas.
+	it.each([
+		["populated after the block appears", "", "call-real"],
+		["grown across deltas (piped copilot id)", "call-x", "call-x|abc123=="],
+	])("reuses one bash card when its id is %s", async (_label, from, to) => {
+		await streamIdChange(bash, from, to);
 		expect(blocksShowing(CMD)).toHaveLength(1);
-		await ec.handleEvent({
-			type: "message_update",
-			message: toolUseMessage([bashToolCall("call-real")]),
-			assistantMessageEvent: {
-				type: "toolcall_delta",
-				contentIndex: 0,
-				delta: "{}",
-				partial: toolUseMessage([bashToolCall("call-real")]),
-			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		// The populated id must reuse the existing card, not spawn a second one.
-		expect(blocksShowing(CMD)).toHaveLength(1);
-		await ec.handleEvent({
-			type: "message_end",
-			message: toolUseMessage([bashToolCall("call-real")]),
-		} as Extract<AgentSessionEvent, { type: "message_end" }>);
-		await runToolCallToCompletion("call-real");
+		await send(
+			{ type: "message_end", message: toolUse([bash(to)]) },
+			toolStart(to, "bash", { command: CMD }),
+			toolEnd(to, "bash", "(no output)", { isError: true }),
+			{ type: "message_end", message: toolUse([bash(to)]) },
+		);
 		expect(blocksShowing(CMD)).toHaveLength(1);
 		// The result routes into the surviving card (no orphaned pending preview).
-		expect(transcriptText(mode.shell)).toContain("(no output)");
+		expect(transcriptText(fixture.mode.shell)).toContain("(no output)");
 	});
 
 	it("re-keys a grouped read when its id is populated after the block appears", async () => {
-		const ec = mode.eventController;
-		const readAt = (id: string): ToolCall => ({
-			type: "toolCall",
-			id,
-			name: "read",
-			arguments: { path: READ_PATH, i: "Inspect entrypoint" },
-		});
-		await ec.handleEvent({ type: "agent_start" } as Extract<AgentSessionEvent, { type: "agent_start" }>);
-		await ec.handleEvent({ type: "message_start", message: toolUseMessage([]) } as Extract<
-			AgentSessionEvent,
-			{ type: "message_start" }
-		>);
-		await ec.handleEvent({
-			type: "message_update",
-			message: toolUseMessage([readAt("")]),
-			assistantMessageEvent: {
-				type: "toolcall_start",
-				contentIndex: 0,
-				partial: toolUseMessage([readAt("")]),
-			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		await ec.handleEvent({
-			type: "message_update",
-			message: toolUseMessage([readAt("read-real")]),
-			assistantMessageEvent: {
-				type: "toolcall_delta",
-				contentIndex: 0,
-				delta: "{}",
-				partial: toolUseMessage([readAt("read-real")]),
-			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-
-		expect(mode.pendingTools.has("")).toBeFalse();
-		expect(mode.pendingTools.has("read-real")).toBeTrue();
+		await streamIdChange(id => call(id, "read", { path: READ_PATH, i: "Inspect entrypoint" }), "", "read-real");
+		expect(fixture.mode.pendingTools.has("")).toBeFalse();
+		expect(fixture.mode.pendingTools.has("read-real")).toBeTrue();
 		expect(blocksShowing(READ_PATH)).toHaveLength(1);
 	});
 
-	it("re-keys a streamed tool card when its id grows across deltas (piped copilot id)", async () => {
-		const ec = mode.eventController;
-		await ec.handleEvent({ type: "agent_start" } as Extract<AgentSessionEvent, { type: "agent_start" }>);
-		await ec.handleEvent({ type: "message_start", message: toolUseMessage([]) } as Extract<
-			AgentSessionEvent,
-			{ type: "message_start" }
-		>);
-		await ec.handleEvent({
-			type: "message_update",
-			message: toolUseMessage([bashToolCall("call-x")]),
-			assistantMessageEvent: {
-				type: "toolcall_start",
-				contentIndex: 0,
-				partial: toolUseMessage([bashToolCall("call-x")]),
-			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		await ec.handleEvent({
-			type: "message_update",
-			message: toolUseMessage([bashToolCall("call-x|abc123==")]),
-			assistantMessageEvent: {
-				type: "toolcall_delta",
-				contentIndex: 0,
-				delta: "{}",
-				partial: toolUseMessage([bashToolCall("call-x|abc123==")]),
-			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		expect(blocksShowing(CMD)).toHaveLength(1);
-		await ec.handleEvent({
-			type: "message_end",
-			message: toolUseMessage([bashToolCall("call-x|abc123==")]),
-		} as Extract<AgentSessionEvent, { type: "message_end" }>);
-		await runToolCallToCompletion("call-x|abc123==");
-		expect(blocksShowing(CMD)).toHaveLength(1);
-	});
-
 	it("settles a held server-resolved completion after the tool-call id is re-keyed", async () => {
-		const ec = mode.eventController;
-		const todoAt = (id: string): ToolCall => ({ type: "toolCall", id, name: "todo", arguments: {} });
-		await ec.handleEvent({ type: "agent_start" } as Extract<AgentSessionEvent, { type: "agent_start" }>);
-		await ec.handleEvent({ type: "message_start", message: toolUseMessage([]) } as Extract<
-			AgentSessionEvent,
-			{ type: "message_start" }
-		>);
-		// The todo block streams before its id (placeholder empty id).
-		await ec.handleEvent({
-			type: "message_update",
-			message: toolUseMessage([todoAt("")]),
-			assistantMessageEvent: {
-				type: "toolcall_start",
-				contentIndex: 0,
-				partial: toolUseMessage([todoAt("")]),
-			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		// A server-resolved completion (Cursor todo) arrives under the REAL id
-		// before the id delta — no card is keyed by it yet, so it is held.
-		await ec.handleEvent({
-			type: "tool_execution_end",
-			toolCallId: "todo-real",
-			toolName: "todo",
-			result: { content: [{ type: "text", text: "todo done" }], details: { phases: [] } },
-			isError: false,
-		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
-		expect(mode.pendingTools.has("todo-real")).toBeFalse();
-
-		// A later delta fills the real id: the re-key must consume the held
-		// completion and settle the migrated card, not leave it pending.
-		await ec.handleEvent({
-			type: "message_update",
-			message: toolUseMessage([todoAt("todo-real")]),
-			assistantMessageEvent: {
-				type: "toolcall_delta",
-				contentIndex: 0,
-				delta: "{}",
-				partial: toolUseMessage([todoAt("todo-real")]),
-			},
-		} as Extract<AgentSessionEvent, { type: "message_update" }>);
-		expect(mode.pendingTools.has("todo-real")).toBeFalse();
-		expect(mode.pendingTools.has("")).toBeFalse();
+		const todo = (id: string) => call(id, "todo", {});
+		await send(
+			{ type: "agent_start" },
+			{ type: "message_start", message: toolUse([]) },
+			messageUpdate(toolUse([todo("")]), { type: "toolcall_start", contentIndex: 0 }),
+			// A server-resolved completion (Cursor todo) arrives under the real id before the id delta: held.
+			toolEnd("todo-real", "todo", "todo done", { details: { phases: [] } }),
+		);
+		expect(fixture.mode.pendingTools.has("todo-real")).toBeFalse();
+		// The re-key consumes the held completion and settles the migrated card.
+		await send(messageUpdate(toolUse([todo("todo-real")]), { type: "toolcall_delta", contentIndex: 0, delta: "{}" }));
+		expect(fixture.mode.pendingTools.has("todo-real")).toBeFalse();
+		expect(fixture.mode.pendingTools.has("")).toBeFalse();
 	});
 });

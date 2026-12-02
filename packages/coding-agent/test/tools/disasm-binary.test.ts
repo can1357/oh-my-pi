@@ -2,36 +2,33 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { cfgBinjaInstall } from "@oh-my-pi/pi-coding-agent/binja/install";
+import { cfgBinjaInstallDir } from "@oh-my-pi/pi-coding-agent/binja/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgDisasmBackend } from "@oh-my-pi/pi-coding-agent/disasm/active";
+import { cfgDisassembler } from "@oh-my-pi/pi-coding-agent/disasm/settings";
 import { formatDatabaseHandle, parseDatabaseHandle } from "@oh-my-pi/pi-coding-agent/disasm/protocol";
 import { ghidraHostSupported } from "@oh-my-pi/pi-coding-agent/ghidra/platform";
 import { isExecutableHeader, parseFatSlices, selectSlice, splitSliceRef } from "@oh-my-pi/pi-coding-agent/disasm/store";
 import { type BinaryView, parseBinaryView } from "@oh-my-pi/pi-coding-agent/tools/read-binary";
 
 describe("isExecutableHeader", () => {
-	const cases: Array<[string, number[], boolean]> = [
+	const machO = (magic: number[]) => [...magic, 0, 0, 0, 0];
+	it.each<[string, number[], boolean]>([
 		["ELF", [0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00], true],
-		[
-			"PE (DOS header, e_lfanew=0x80)",
-			[0x4d, 0x5a, ...Array.from({ length: 58 }, () => 0), 0x80, 0x00, 0x00, 0x00],
-			true,
-		],
+		["PE (DOS header, e_lfanew=0x80)", [0x4d, 0x5a, ...Array<number>(58).fill(0), 0x80, 0x00, 0x00, 0x00], true],
 		["8-byte MZ blob", [0x4d, 0x5a, 0xff, 0xfe, 0xc0, 0xc0, 0x90, 0x91], false],
-		["Mach-O 32 BE", [0xfe, 0xed, 0xfa, 0xce, 0, 0, 0, 0], true],
-		["Mach-O 32 LE", [0xce, 0xfa, 0xed, 0xfe, 0, 0, 0, 0], true],
-		["Mach-O 64 BE", [0xfe, 0xed, 0xfa, 0xcf, 0, 0, 0, 0], true],
-		["Mach-O 64 LE", [0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0], true],
+		["Mach-O 32 BE", machO([0xfe, 0xed, 0xfa, 0xce]), true],
+		["Mach-O 32 LE", machO([0xce, 0xfa, 0xed, 0xfe]), true],
+		["Mach-O 64 BE", machO([0xfe, 0xed, 0xfa, 0xcf]), true],
+		["Mach-O 64 LE", machO([0xcf, 0xfa, 0xed, 0xfe]), true],
 		["fat Mach-O, nfat_arch=2", [0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x02], true],
 		["Java 8 class", [0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x34], false],
 		["PNG", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], false],
 		["shorter than 4 bytes", [0x7f, 0x45, 0x4c], false],
-	];
-	for (const [name, bytes, expected] of cases) {
-		it(`${name} → ${expected}`, () => {
-			expect(isExecutableHeader(new Uint8Array(bytes))).toBe(expected);
-		});
-	}
+	])("%s → %p", (_name, bytes, expected) => {
+		expect(isExecutableHeader(new Uint8Array(bytes))).toBe(expected);
+	});
 });
 
 /** Big-endian fat header; each entry is `[cputype, cpusubtype, offset, size]`. */
@@ -65,6 +62,8 @@ describe("universal Mach-O slices", () => {
 
 	it("names slices like lipo, masking capability bits", () => {
 		expect(parseFatSlices(yes)?.map(s => s.arch)).toEqual(["x86_64", "arm64e", "arm64.12"]);
+		// A slice table cut short is not a universal binary.
+		expect(parseFatSlices(yes.subarray(0, yes.length - 1))).toBeNull();
 	});
 
 	it("reads 64-bit fat_arch offsets", () => {
@@ -72,18 +71,10 @@ describe("universal Mach-O slices", () => {
 		expect(slices).toEqual([{ arch: "arm64", cpuType: 0x0100000c, offset: 0x1_0000_0000, size: 0x10 }]);
 	});
 
-	it("rejects a slice table cut short", () => {
-		expect(parseFatSlices(yes.subarray(0, yes.length - 1))).toBeNull();
-	});
-
-	it("defaults to the host CPU slice rather than the first", () => {
+	it("defaults to the host CPU slice rather than the first, and lists available slices for an unknown arch", () => {
 		const slices = parseFatSlices(yes) ?? [];
-		const expected = process.arch === "arm64" ? "arm64e" : "x86_64";
-		expect(selectSlice(slices).arch).toBe(expected);
-	});
-
-	it("lists available slices for an unknown arch", () => {
-		expect(() => selectSlice(parseFatSlices(yes) ?? [], "ppc")).toThrow("no ppc slice; available: x86_64, arm64e");
+		expect(selectSlice(slices).arch).toBe(process.arch === "arm64" ? "arm64e" : "x86_64");
+		expect(() => selectSlice(slices, "ppc")).toThrow("no ppc slice; available: x86_64, arm64e");
 	});
 
 	it("splits a trailing :@arch off a db reference", () => {
@@ -94,19 +85,16 @@ describe("universal Mach-O slices", () => {
 });
 
 describe("parseBinaryView", () => {
-	const cases: Array<[string, BinaryView]> = [
+	it.each<[string, BinaryView]>([
 		["", { kind: "overview" }],
 		["overview", { kind: "overview" }],
 		["imports", { kind: "imports" }],
 		["main:asm", { kind: "asm", target: "main" }],
 		["xrefs:0x401000", { kind: "xrefs", target: "0x401000" }],
 		["sub_1000", { kind: "pseudocode", target: "sub_1000" }],
-	];
-	for (const [view, expected] of cases) {
-		it(`${JSON.stringify(view)} → ${expected.kind}`, () => {
-			expect(parseBinaryView(view)).toEqual(expected);
-		});
-	}
+	])("%p → %p", (view, expected) => {
+		expect(parseBinaryView(view)).toEqual(expected);
+	});
 
 	it("rejects xrefs without a target", () => {
 		expect(() => parseBinaryView("xrefs:")).toThrow("xrefs needs a target");
@@ -138,83 +126,62 @@ describe("disassembler backend selection", () => {
 		}
 	});
 
-	it("prefers an idalib install", () => {
-		const settings = Settings.isolated({ "ida.installDir": withIdalib });
-		expect(cfgDisasmBackend.get(settings)).toBe("ida");
+	const ghidra = () => (ghidraHostSupported() ? "ghidra" : undefined);
+	const ida = (installed: boolean) => (installed ? withIdalib : withoutIdalib);
+	const binja = (installed: boolean) => (installed ? withBinja : withoutBinja);
+
+	it.each<[string, string | undefined, boolean, boolean | undefined, () => string | undefined]>([
+		["prefers an idalib install", undefined, true, undefined, () => "ida"],
+		["disables every backend even with an idalib install", "none", true, undefined, () => undefined],
+		["does not fall back when IDA is selected but unavailable", "ida", false, undefined, () => undefined],
+		["falls back to Ghidra without idalib on supported hosts", undefined, false, undefined, ghidra],
+		["honors explicit Ghidra selection despite an idalib install", "ghidra", true, undefined, ghidra],
+		["keeps IDA first in auto when Binary Ninja is installed too", undefined, true, true, () => "ida"],
+		["never picks Binary Ninja in auto, even as the only backend installed", undefined, false, true, ghidra],
+		["honors explicit Binary Ninja selection despite an idalib install", "binja", true, true, () => "binja"],
+		["does not fall back when Binary Ninja is selected but unavailable", "binja", true, false, () => undefined],
+	])("%s", (_name, backend, idaInstalled, binjaInstalled, expected) => {
+		const settings = Settings.isolated({
+			...(backend && { "disassembler.backend": backend }),
+			"ida.installDir": ida(idaInstalled),
+			...(binjaInstalled !== undefined && { "binja.installDir": binja(binjaInstalled) }),
+		});
+		expect<string | undefined>(cfgDisasmBackend.get(settings)).toBe(expected());
 	});
 
-	it("disables every backend even with an idalib install", () => {
-		expect(
-			cfgDisasmBackend.get(Settings.isolated({ "disassembler.backend": "none", "ida.installDir": withIdalib })),
-		).toBeUndefined();
-	});
+	it("does not probe Binary Ninja in auto, but observes its install when explicitly selected", async () => {
+		const settings = Settings.isolated({ "ida.installDir": withIdalib, "binja.installDir": withoutBinja });
+		const changes: unknown[] = [];
+		const stop = cfgDisasmBackend.listen(settings, backend => {
+			changes.push(backend);
+		});
+		try {
+			expect(cfgDisasmBackend.get(settings)).toBe("ida");
+			expect(settings.valueCache[cfgBinjaInstall.slot]).toBeUndefined();
+			cfgBinjaInstallDir.override(settings, withBinja);
+			await Promise.resolve();
+			expect(settings.valueCache[cfgBinjaInstall.slot]).toBeUndefined();
+			expect(changes).toEqual([]);
 
-	it("does not fall back when IDA is explicitly selected but unavailable", () => {
-		expect(
-			cfgDisasmBackend.get(Settings.isolated({ "disassembler.backend": "ida", "ida.installDir": withoutIdalib })),
-		).toBeUndefined();
-	});
-
-	it("falls back to Ghidra without idalib on supported hosts", () => {
-		const settings = Settings.isolated({ "ida.installDir": withoutIdalib });
-		expect(cfgDisasmBackend.get(settings)).toBe(ghidraHostSupported() ? "ghidra" : undefined);
-	});
-
-	it("honors explicit Ghidra selection despite an idalib install", () => {
-		expect(
-			cfgDisasmBackend.get(Settings.isolated({ "disassembler.backend": "ghidra", "ida.installDir": withIdalib })),
-		).toBe(ghidraHostSupported() ? "ghidra" : undefined);
-	});
-
-	it("keeps IDA first in auto when Binary Ninja is installed too", () => {
-		const settings = Settings.isolated({ "ida.installDir": withIdalib, "binja.installDir": withBinja });
-		expect(cfgDisasmBackend.get(settings)).toBe("ida");
-	});
-
-	it("never picks Binary Ninja in auto, even where it is the only backend installed", () => {
-		const settings = Settings.isolated({ "ida.installDir": withoutIdalib, "binja.installDir": withBinja });
-		expect(cfgDisasmBackend.get(settings)).toBe(ghidraHostSupported() ? "ghidra" : undefined);
-	});
-
-	it("honors explicit Binary Ninja selection despite an idalib install", () => {
-		expect(
-			cfgDisasmBackend.get(
-				Settings.isolated({
-					"disassembler.backend": "binja",
-					"ida.installDir": withIdalib,
-					"binja.installDir": withBinja,
-				}),
-			),
-		).toBe("binja");
-	});
-
-	it("does not fall back when Binary Ninja is explicitly selected but unavailable", () => {
-		expect(
-			cfgDisasmBackend.get(
-				Settings.isolated({
-					"disassembler.backend": "binja",
-					"ida.installDir": withIdalib,
-					"binja.installDir": withoutBinja,
-				}),
-			),
-		).toBeUndefined();
+			cfgDisassembler.override(settings, "binja");
+			await Promise.resolve();
+			cfgBinjaInstallDir.override(settings, withoutBinja);
+			await Promise.resolve();
+			expect(changes).toEqual(["binja", undefined]);
+		} finally {
+			stop();
+		}
 	});
 });
 
 describe("database handles", () => {
 	const instance = "0b9d2a52-6c1f-4f0e-9a57-3d1c5e8f7a10";
 
-	it("round-trips a Binary Ninja handle", () => {
+	it("round-trips a Binary Ninja handle, rejects a non-backend host, and leaves ordinary paths to the caller", () => {
 		const handle = formatDatabaseHandle({ backend: "binja", id: "1a2b3c4d5e6f7a8b-true", instance });
 		expect(handle).toBe(`dsm://binja/1a2b3c4d5e6f7a8b-true/${instance}`);
 		expect(parseDatabaseHandle(handle)).toEqual({ backend: "binja", id: "1a2b3c4d5e6f7a8b-true", instance });
-	});
-
-	it("rejects a handle whose host is not a backend", () => {
 		expect(() => parseDatabaseHandle(`dsm://radare/1a2b3c4d5e6f7a8b-true/${instance}`)).toThrow("Invalid dsm handle");
-	});
-
-	it("leaves ordinary paths to the caller", () => {
 		expect(parseDatabaseHandle("/tmp/binja/sample")).toBeUndefined();
 	});
 });
