@@ -65,6 +65,9 @@ export type SessionsLookTerm = PickerTerm & {
 };
 
 type SessionStatusLook = readonly [tone: string, symbol: string, label: string];
+/** Title columns a session row keeps before its model label takes any room. */
+const MIN_TITLE_BESIDE_MODEL = 24;
+
 const STATUS: Readonly<Record<string, SessionStatusLook>> = {
 	interrupted: ["warning", "status.warning", "interrupted"],
 	aborted: ["muted", "status.aborted", "aborted"],
@@ -190,9 +193,16 @@ function listRows(
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
 		const metadata = `${row.age}  ${row.size}`;
-		// The model joins the trailing metadata when it fits, truncating on its
-		// own so it never costs the age or size their place on the row.
-		const modelRoom = rowWidth - gutter - 8 - visibleWidth(metadata) - (row.model ? 2 : 0);
+		// The model joins the trailing metadata only with what the title can spare beyond a
+		// readable minimum; it truncates on its own. 3 = the space before the trail and the model's separator.
+		const modelRoom =
+			rowWidth -
+			gutter -
+			visibleWidth(pin) -
+			visibleWidth(badges) -
+			MIN_TITLE_BESIDE_MODEL -
+			visibleWidth(metadata) -
+			3;
 		const model = row.model && modelRoom > 3 ? `  ${truncate(row.model, modelRoom)}` : "";
 		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size;
 		const withFacts = visibleWidth(trail) + gutter + 4 <= rowWidth;
