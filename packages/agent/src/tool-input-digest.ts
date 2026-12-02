@@ -25,9 +25,9 @@
  *   intrinsic accessors, never through properties the object could shadow, and
  *   only an object carrying its intrinsic prototype qualifies (or
  *   `Buffer.prototype` for a Buffer, its own brand).
- * - A subtree reached through several references encodes once per reference,
- *   like a copy: a tool reading values cannot tell sharing from copying without
- *   mutating its input.
+ * - A subtree reached through several references encodes in full once, then as
+ *   a reference to that first occurrence: a tool can tell sharing from copying
+ *   (`===`, or by mutating one path), so the two never digest alike.
  *
  * Everything else has no canonical form and gets no digest, so its result is
  * never deduped: functions and accessor properties (a callable's identity says
@@ -180,6 +180,8 @@ function sortStrings(keys: string[]): void {
 class CanonicalEncoder {
 	readonly #hasher: Bun.CryptoHasher;
 	readonly #ancestors = new Set<object>();
+	/** Every object encoded so far, by first-occurrence ordinal. */
+	readonly #seen = new Map<object, number>();
 	#pending = "";
 	#length = 0;
 	#nodes = 0;
@@ -247,6 +249,12 @@ class CanonicalEncoder {
 	#object(value: object): void {
 		// A proxy runs host traps on every reflective read.
 		if (types.isProxy(value) || this.#ancestors.has(value)) throw NO_CANONICAL_FORM;
+		const first = this.#seen.get(value);
+		if (first !== undefined) {
+			this.#emit(`@${first};`);
+			return;
+		}
+		this.#seen.set(value, this.#seen.size);
 		this.#ancestors.add(value);
 		const proto: unknown = Object.getPrototypeOf(value);
 		const head = Object.isExtensible(value) ? "{x" : "{-";

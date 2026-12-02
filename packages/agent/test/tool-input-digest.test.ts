@@ -4,17 +4,33 @@ import { digestToolInput } from "@oh-my-pi/pi-agent-core/tool-input-digest";
 const T0 = Date.UTC(2026, 10, 28, 12, 0, 0);
 
 describe("digestToolInput", () => {
-	test("equal inputs digest alike, whatever their key order or sharing", () => {
-		const shared = { path: "src", list: [1, 2] };
+	test("equal inputs digest alike, whatever their key order", () => {
 		expect(digestToolInput({ a: 1, b: "x", c: [true, null] })).toBe(
 			digestToolInput({ c: [true, null], b: "x", a: 1 }) as string,
-		);
-		expect(digestToolInput({ p: shared, q: shared })).toBe(
-			digestToolInput({ p: { path: "src", list: [1, 2] }, q: { list: [1, 2], path: "src" } }) as string,
 		);
 		expect(digestToolInput({ at: new Date(T0), tags: new Set(["a"]), bytes: new Uint8Array([1, 2]) })).toBe(
 			digestToolInput({ bytes: new Uint8Array([1, 2]), tags: new Set(["a"]), at: new Date(T0) }) as string,
 		);
+	});
+
+	test("a shared subtree never digests like two equal copies, and equal sharing digests alike", () => {
+		const shared = { path: "src", list: [1, 2] };
+		const sharedDigest = digestToolInput({ p: shared, q: shared });
+		expect(typeof sharedDigest).toBe("string");
+		expect(sharedDigest).not.toBe(
+			digestToolInput({ p: { path: "src", list: [1, 2] }, q: { list: [1, 2], path: "src" } }) as string,
+		);
+		const again = { list: [1, 2], path: "src" };
+		expect(digestToolInput({ q: again, p: again })).toBe(sharedDigest as string);
+		// Two views over one buffer alias each other's bytes; two buffers do not.
+		const buffer = new ArrayBuffer(2);
+		expect(digestToolInput({ a: new Uint8Array(buffer), b: new Uint8Array(buffer) })).not.toBe(
+			digestToolInput({ a: new Uint8Array(2), b: new Uint8Array(2) }) as string,
+		);
+		// Each repeat costs one reference, so sharing 2^40 paths deep stays cheap.
+		let node: unknown = "leaf";
+		for (let level = 0; level < 40; level++) node = [node, node];
+		expect(typeof digestToolInput(node)).toBe("string");
 	});
 
 	test("digests only match under the same key", () => {
@@ -127,8 +143,6 @@ describe("digestToolInput", () => {
 				return this.#start;
 			}
 		}
-		let node: unknown = "leaf";
-		for (let level = 0; level < 40; level++) node = [node, node];
 		let deep: unknown = [];
 		for (let level = 0; level < 200_000; level++) deep = [deep];
 		const inputs: unknown[] = [
@@ -156,7 +170,6 @@ describe("digestToolInput", () => {
 			new ArrayBuffer(2, { maxByteLength: 4 }),
 			new SharedArrayBuffer(2),
 			Object(1),
-			node,
 			deep,
 		];
 		for (const input of inputs) expect(digestToolInput(input)).toBeUndefined();
