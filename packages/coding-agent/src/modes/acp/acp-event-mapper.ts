@@ -575,6 +575,7 @@ function isCommandToolName(toolName: string): boolean {
 	return toolName === "bash" || toolName === "shell" || toolName === "exec";
 }
 
+/** Formats the title used in ACP tool-call updates and permission requests. */
 export function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
 	if (isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);

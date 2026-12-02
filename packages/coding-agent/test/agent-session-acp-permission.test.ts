@@ -279,12 +279,21 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 		undefined,
 		settings,
 	);
+	let waits = 0;
+	runner.setUserWaitTracker(async dialog => {
+		waits++;
+		return await dialog();
+	});
 	const tool = makeFakeTool("write");
 	const wrapped = new ExtensionToolWrapper(tool, runner);
-	await createSession([wrapped], { bridge, extensionRunner: runner });
-	const context = { settings, sessionManager: manager } as unknown as AgentToolContext;
-	await wrapped.execute("write-1", { path: "test.txt", content: "hello" }, undefined, undefined, context);
-	await wrapped.execute("write-2", { path: "next.txt", content: "world" }, undefined, undefined, context);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	await run("write", { path: "test.txt", content: "hello" }, { id: "write-1" });
+	await run("write", { path: "next.txt", content: "world" }, { id: "write-2" });
 	expect(tool.executeCalls).toBe(2);
 	expect(requests).toHaveLength(1);
 	expect(requests[0]!.call).toMatchObject({
@@ -294,6 +303,10 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 		rawInput: { path: "test.txt", content: "hello" },
 	});
 	expect(requests[0]!.options.map(option => option.kind)).toEqual(["allow_once", "allow_always", "reject_once"]);
+	expect(requests[0]!.options.find(option => option.kind === "allow_always")?.name).toBe(
+		"Always allow in this session",
+	);
+	expect(waits).toBe(1);
 });
 
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
@@ -320,9 +333,13 @@ it("keeps explicit prompt per-call and rejects unknown ACP choices without execu
 	);
 	const tool = makeFakeTool("write");
 	const wrapped = new ExtensionToolWrapper(tool, runner);
-	await createSession([wrapped], { bridge, extensionRunner: runner });
-	const context = { settings, sessionManager: manager } as unknown as AgentToolContext;
-	await expect(wrapped.execute("write-denied", {}, undefined, undefined, context)).rejects.toThrow("denied by user");
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	await expect(run("write", {}, { id: "write-denied" })).rejects.toThrow("denied by user");
 	expect(tool.executeCalls).toBe(0);
 	expect(optionsSeen[0]!.map(option => option.kind)).toEqual(["allow_once", "reject_once"]);
 });
@@ -344,12 +361,17 @@ it("keeps always-ask-cached on the existing UI path with an ACP bridge", async (
 	);
 	const tool = makeFakeTool("write");
 	const wrapped = new ExtensionToolWrapper(tool, runner);
-	await createSession([wrapped], { bridge, extensionRunner: runner });
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask-cached" },
+	});
+	await session!.setActiveToolsByName(["write"]);
 	const hasUi = spyOn(runner, "hasUI").mockReturnValue(true);
-	const select = spyOn(runner, "getUIContext").mockReturnValue({ select: async () => "Approve" } as never);
+	const ui = runner.getUIContext();
+	const select = spyOn(runner, "getUIContext").mockReturnValue({ ...ui, select: async () => "Approve" });
 	try {
-		const context = { settings, sessionManager: manager } as unknown as AgentToolContext;
-		await wrapped.execute("cached-write", {}, undefined, undefined, context);
+		await run("write", {}, { id: "cached-write" });
 		expect(tool.executeCalls).toBe(1);
 		expect(select).toHaveBeenCalled();
 		expect(bridge.requests).toHaveLength(0);
@@ -357,6 +379,41 @@ it("keeps always-ask-cached on the existing UI path with an ACP bridge", async (
 		hasUi.mockRestore();
 		select.mockRestore();
 	}
+});
+
+it("includes free-form edit targets in the ACP permission title and locations", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const edit = new EditTool(makeToolSession(bridge));
+	const wrapped = new ExtensionToolWrapper(edit as AgentTool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["edit"]);
+	const target = tempDir.join("approval-edit.txt");
+	await Bun.write(target, "old\n");
+	const input = `*** Begin Patch\n*** Update File: ${target}\n@@\n-old\n+new\n*** End Patch\n`;
+	await run("edit", { input });
+	expect(await Bun.file(target).text()).toBe("new\n");
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.title).toContain("approval-edit.txt");
+	expect(bridge.requests[0]!.locations).toEqual([
+		expect.objectContaining({ path: expect.stringContaining("approval-edit.txt") }),
+	]);
 });
 
 it("eval applies a custom-wire patch exactly once through the canonical tool's ACP gate", async () => {

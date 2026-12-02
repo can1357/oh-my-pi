@@ -552,19 +552,32 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								option.kind === "allow_once" ||
 								option.kind === "reject_once" ||
 								(option.kind === "allow_always" && sessionScope !== undefined),
+						).map(option =>
+							option.kind === "allow_always" ? { ...option, name: "Always allow in this session" } : option,
 						);
-						const outcome = await bridge.requestPermission!(
-							{
-								toolCallId,
-								toolName: this.tool.name,
-								title: buildToolTitle(this.tool.name, effectiveParams, undefined),
-								kind: mapToolKind(this.tool.name, effectiveParams),
-								status: "pending",
-								rawInput: effectiveParams,
-								locations: extractPermissionLocations(effectiveParams, this.runner.cwd),
-							},
-							options,
-							signal,
+						// The edit tool inspects free-form patches to find every affected path.
+						const editTargets =
+							this.tool.name === "edit" ? this.tool.approvalCacheTargets?.(resolvedArgs) : undefined;
+						const outcome = await this.runner.waitForUser(() =>
+							bridge.requestPermission!(
+								{
+									toolCallId,
+									toolName: this.tool.name,
+									title: editTargets?.length
+										? `edit: ${editTargets.join(", ")}`
+										: buildToolTitle(this.tool.name, effectiveParams, undefined),
+									kind: mapToolKind(this.tool.name, effectiveParams),
+									status: "pending",
+									rawInput: effectiveParams,
+									locations: extractPermissionLocations(
+										effectiveParams,
+										this.runner.cwd,
+										editTargets ? [...editTargets] : undefined,
+									),
+								},
+								options,
+								signal,
+							),
 						);
 						if (outcome.outcome !== "selected") return "deny";
 						const option = options.find(candidate => candidate.optionId === outcome.optionId);

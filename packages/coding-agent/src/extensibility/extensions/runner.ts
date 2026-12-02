@@ -637,6 +637,7 @@ export class ExtensionRunner {
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
+	/** ACP client capabilities used by tool approval prompts in this session. */
 	clientBridge: ClientBridge | undefined;
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
@@ -1212,6 +1213,11 @@ export class ExtensionRunner {
 	 */
 	setUserWaitTracker(track: UserWaitTracker): void {
 		this.#trackUserWait = track;
+	}
+
+	/** Tracks a direct client approval request as a wait for the user. */
+	waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
+		return this.#trackUserWait ? this.#trackUserWait(dialog) : dialog();
 	}
 
 	/** Waits until the interactive transcript can show the tool call being approved. */
