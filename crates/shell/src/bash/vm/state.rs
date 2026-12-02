@@ -2004,51 +2004,25 @@ fn option_lists<E>(mut on: impl FnMut(OptId) -> Result<bool, E>) -> Result<(BStr
 	Ok((set, shopt))
 }
 
-/// Turn `opt` off in `image` and, in the bash dialect, refresh its cached
-/// `SHELLOPTS` when `opt` was on. When `SHELLOPTS` is globally exported and
-/// not shadowed by a function scope (`scoped_shellopts`), strips `EXPORT`
-/// from the refreshed variable and returns the caller's exported
-/// `(b"SHELLOPTS", value)` so external programs keep the caller's value.
-pub fn clear_image_option(
-	image: &mut Image,
-	dialect: Dialect,
-	scoped_shellopts: bool,
-	opt: OptId,
-) -> Option<(BString, BString)> {
+/// Turn `opt` off in `image`. When `sync_shellopts` is true and `opt` was
+/// on in the bash dialect, refresh the cached readonly `SHELLOPTS` in place
+/// while preserving its attributes (including `EXPORT`) so later `export`,
+/// `export -n`, and `set` changes inside the subshell act on the single live
+/// variable.
+pub fn clear_image_option(image: &mut Image, dialect: Dialect, opt: OptId, sync_shellopts: bool) {
 	if !opt_value(opt, image.get(Key::Opt(opt))) {
-		return None;
+		return;
 	}
 	image.put(Key::Opt(opt), Record::Opt(false));
-	if dialect != Dialect::Bash {
-		return None;
+	if !sync_shellopts || dialect != Dialect::Bash {
+		return;
 	}
-	let current = image.var(b"SHELLOPTS");
-	let exported = if scoped_shellopts {
-		None
-	} else {
-		current.and_then(|v| {
-			if v.attrs.contains(Attrs::EXPORT)
-				&& !v.attrs.contains(Attrs::INVISIBLE)
-				&& let VarValue::Str(s) = &v.value
-			{
-				Some((BString::from(b"SHELLOPTS"), s.clone()))
-			} else {
-				None
-			}
-		})
-	};
-	let attrs = current.map_or(Attrs::READONLY, |v| {
-		let attrs = v.attrs.with(Attrs::READONLY);
-		if exported.is_some() {
-			attrs.without(Attrs::EXPORT)
-		} else {
-			attrs
-		}
-	});
+	let attrs = image
+		.var(b"SHELLOPTS")
+		.map_or(Attrs::READONLY, |v| v.attrs.with(Attrs::READONLY));
 	let Ok((set, _)) =
 		option_lists::<core::convert::Infallible>(|o| Ok(opt_value(o, image.get(Key::Opt(o)))));
 	image.set_var(b"SHELLOPTS", Some(Var::scalar(set, attrs)));
-	exported
 }
 
 /// Every `set -o` and `shopt` option back to its default, as bash's

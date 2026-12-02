@@ -533,6 +533,72 @@ async fn callout_xtrace_reset_syncs_shellopts_without_rewriting_exported_value()
 	);
 }
 
+/// Inside an in-process callout (`env eval`), `export -n SHELLOPTS`,
+/// re-exporting `SHELLOPTS`, `unset SHELLOPTS`, and `set -o`/`set +o`
+/// changes govern the `SHELLOPTS` entry handed to a child program, rather
+/// than a stale snapshot of the caller's exported `SHELLOPTS`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callout_builtin_shellopts_changes_reach_programs() {
+	let unexport = "set -x; export SHELLOPTS; env eval 'export -n SHELLOPTS; /usr/bin/env'";
+	let ran = run(&mut session(), unexport).await;
+	assert_eq!(ran.status, 0, "export -n: {}", ran.stderr);
+	let entries: Vec<&str> = ran
+		.stdout
+		.lines()
+		.filter(|line| line.starts_with("SHELLOPTS="))
+		.collect();
+	assert!(entries.is_empty(), "export -n SHELLOPTS left stale entry in env: {entries:?}");
+
+	let reexport =
+		"set -x; export SHELLOPTS; env eval 'export -n SHELLOPTS; export SHELLOPTS; /usr/bin/env'";
+	let ran = run(&mut session(), reexport).await;
+	assert_eq!(ran.status, 0, "re-export: {}", ran.stderr);
+	let entries: Vec<&str> = ran
+		.stdout
+		.lines()
+		.filter_map(|line| line.strip_prefix("SHELLOPTS="))
+		.collect();
+	assert_eq!(entries.len(), 1, "re-export emitted unexpected SHELLOPTS entries: {entries:?}");
+	assert!(
+		!entries[0].split(':').any(|opt| opt == "xtrace"),
+		"re-export kept caller xtrace: {:?}",
+		entries[0]
+	);
+
+	let set_opts =
+		"set -x; export SHELLOPTS; env eval 'set -o noglob; set +o braceexpand; /usr/bin/env'";
+	let ran = run(&mut session(), set_opts).await;
+	assert_eq!(ran.status, 0, "set -o/+o: {}", ran.stderr);
+	let entries: Vec<&str> = ran
+		.stdout
+		.lines()
+		.filter_map(|line| line.strip_prefix("SHELLOPTS="))
+		.collect();
+	assert_eq!(entries.len(), 1, "set -o/+o emitted unexpected SHELLOPTS entries: {entries:?}");
+	assert!(
+		entries[0].split(':').any(|opt| opt == "noglob")
+			&& !entries[0].split(':').any(|opt| opt == "braceexpand")
+			&& !entries[0].split(':').any(|opt| opt == "xtrace"),
+		"set -o/+o did not update exported SHELLOPTS: {:?}",
+		entries[0]
+	);
+
+	let unset = "set -x; export SHELLOPTS; env eval 'unset SHELLOPTS 2>/dev/null; /usr/bin/env'";
+	let ran = run(&mut session(), unset).await;
+	assert_eq!(ran.status, 0, "unset: {}", ran.stderr);
+	let entries: Vec<&str> = ran
+		.stdout
+		.lines()
+		.filter_map(|line| line.strip_prefix("SHELLOPTS="))
+		.collect();
+	assert_eq!(entries.len(), 1, "unset emitted unexpected SHELLOPTS entries: {entries:?}");
+	assert!(
+		!entries[0].split(':').any(|opt| opt == "xtrace"),
+		"unset kept caller xtrace: {:?}",
+		entries[0]
+	);
+}
+
 /// The commands xargs runs run none of the caller's DEBUG or ERR traps,
 /// even under `set -T` and `set -E`, as a program's children run none:
 /// each trap runs in the caller, once, for xargs, however many commands
