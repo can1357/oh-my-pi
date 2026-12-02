@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tool execution contexts include the traced intent when intent tracing is enabled ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-)).
+
 ### Fixed
 
 - Context estimates now count replayed GitHub Copilot reasoning summaries without charging for the encrypted state. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))
