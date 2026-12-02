@@ -521,6 +521,28 @@ describe("/mcp auth commands", () => {
 			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
 		});
 
+		test("prefers the triggering tool challenge's resource over the probe's", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			rejectConnect(new Error('HTTP 401: WWW-Authenticate: Bearer resource="https://probe.example.com/mcp"'));
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			const { controller, showError } = createController();
+			await controller.handleMCPAuthChallenge("envserver", {
+				wwwAuthenticate: [`Bearer resource="${CHALLENGED_RESOURCE}"`],
+			});
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(authUrls[0]?.origin).toBe(PIN);
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(tokenRequests[0]?.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
+		});
+
 		test("explicit oauth client credentials win under a pin", async () => {
 			await writeEnvServer({
 				oauth: { authorizationServer: PIN, clientId: "cfg-client", clientSecret: "cfg-secret" },

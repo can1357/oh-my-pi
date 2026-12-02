@@ -665,7 +665,7 @@ export async function discoverOAuthEndpoints(
 					authorizationUrl: oauthData.authorization_url || String(oauthData.authorizationUrl),
 					tokenUrl: oauthData.token_url || String(oauthData.tokenUrl),
 					issuerUrl: readIssuerUrl(oauthData) ?? readIssuerUrl(metadata),
-					registrationUrl: readRegistrationUrl(oauthData),
+					registrationUrl: readRegistrationUrl(oauthData) ?? readRegistrationUrl(metadata),
 					clientId:
 						typeof oauthData.client_id === "string"
 							? oauthData.client_id

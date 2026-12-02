@@ -23,6 +23,7 @@ import { MCPManager } from "./manager";
 import {
 	analyzeAuthError,
 	discoverOAuthEndpoints,
+	extractOAuthChallengeResource,
 	fetchResourceMetadataScopes,
 	insufficientScopeOf,
 	type OAuthEndpoints,
@@ -455,6 +456,11 @@ export async function resolveMcpOAuthEndpointsFromServer(
 		? new Error(`${connectionError?.message ?? "HTTP 401"}\n${opts.authChallenge.wwwAuthenticate.join("\n")}`)
 		: connectionError!;
 	const authResult = analyzeAuthError(authError, "url" in config ? config.url : undefined);
+	// The probe error precedes the tool's challenge in `authError`; its first-match
+	// resource would shadow the audience the triggering challenge actually asks for.
+	const challengedResource =
+		(opts.authChallenge && extractOAuthChallengeResource(new Error(opts.authChallenge.wwwAuthenticate.join("\n")))) ||
+		authResult.resource;
 	let oauth = authorizationServer === undefined && authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
@@ -463,7 +469,7 @@ export async function resolveMcpOAuthEndpointsFromServer(
 			signal: opts.signal,
 			authorizationServer,
 			// A pin replaces the inline endpoints, not the resource's audience hint.
-			challengedResource: authorizationServer === undefined ? undefined : authResult.resource,
+			challengedResource: authorizationServer === undefined ? undefined : challengedResource,
 		});
 	}
 	if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {
