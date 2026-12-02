@@ -924,7 +924,10 @@ export declare class ShellDeadline {
   constructor(timeoutMs: number)
   /** Stop the clock until the matching `resume()`. */
   pause(): void
-  /** End one `pause()`; the last one restarts the clock with the time that was left. */
+  /**
+   * End one `pause()`; the last one restarts the clock with the time that was
+   * left.
+   */
   resume(): void
   /** Milliseconds left before the deadline elapses; `null` while paused. */
   remainingMs(): number | null

@@ -10,7 +10,7 @@ import {
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
+import { type, type Type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
 	AgentToolContext,
@@ -590,7 +590,29 @@ function bashSchemaSet(maxTimeout?: number) {
 	};
 }
 
-type BashSchemaSet = ReturnType<typeof bashSchemaSet>;
+interface BashSchemaSet {
+	base: Type<{ command: string; timeout?: number; pty?: boolean }>;
+	withAsync: Type<{ command: string; timeout?: number; pty?: boolean; async?: boolean; notify?: string }>;
+	withService: Type<{
+		command: string;
+		timeout?: number;
+		pty?: boolean;
+		notify?: string;
+		name?: string;
+		ready?: ServiceReady;
+	}>;
+	withAsyncAndService: Type<{
+		command: string;
+		timeout?: number;
+		pty?: boolean;
+		async?: boolean;
+		notify?: string;
+		name?: string;
+		ready?: ServiceReady;
+	}>;
+	baseNoPty: Type<{ command: string; timeout?: number }>;
+	withAsyncNoPty: Type<{ command: string; timeout?: number; async?: boolean; notify?: string }>;
+}
 type BashToolSchema =
 	| BashSchemaSet["base"]
 	| BashSchemaSet["withAsync"]
@@ -600,14 +622,19 @@ type BashToolSchema =
 	| BashSchemaSet["withAsyncNoPty"];
 
 // One schema set per configured `tools.maxTimeout` ceiling, cached so per-session lookups stay cheap.
+// Bounded: each entry rebuilds on miss, so evicting a stale ceiling only costs one schema re-creation.
+const BASH_SCHEMA_CACHE_LIMIT = 8;
 const bashSchemaCache = new Map<number, BashSchemaSet>();
 function bashSchemasFor(maxTimeout?: number): BashSchemaSet {
 	const key = maxTimeout ?? 0;
 	let set = bashSchemaCache.get(key);
-	if (!set) {
-		set = bashSchemaSet(maxTimeout);
-		bashSchemaCache.set(key, set);
+	if (set) return set;
+	set = bashSchemaSet(maxTimeout);
+	if (bashSchemaCache.size >= BASH_SCHEMA_CACHE_LIMIT) {
+		const oldest = bashSchemaCache.keys().next().value;
+		if (oldest !== undefined) bashSchemaCache.delete(oldest);
 	}
+	bashSchemaCache.set(key, set);
 	return set;
 }
 
