@@ -95,14 +95,14 @@ export function attachSpelling(
 		if (!edit.typed || !WORD_END.test(edit.insert)) return;
 		const text = composer.text();
 		const cursor = composer.cursor();
-		// The completed word ends just before the character typed.
-		if (inChip(composer.chipRanges(), cursor - 2, cursor - 1)) return;
 		const { lines, line, col } = position(text, cursor);
 		void service.tryAutocorrect(lines, line, col).then(
 			replacement => {
 				// Typing on since the word ended leaves the correction stale.
 				if (!replacement || composer.text() !== text || composer.cursor() !== cursor) return;
-				composer.replaceRange(cursor - replacement.replaceLen, cursor, replacement.insert);
+				const from = cursor - replacement.replaceLen;
+				if (inChip(composer.chipRanges(), from, cursor)) return;
+				composer.replaceRange(from, cursor, replacement.insert);
 			},
 			() => {},
 		);
@@ -112,13 +112,13 @@ export function attachSpelling(
 		if (key.kind === "release" || !options.isSuggestionsKey(key) || !options.features().typoDetection) return false;
 		const text = composer.text();
 		const cursor = composer.cursor();
-		if (inChip(composer.chipRanges(), cursor - 1, cursor + 1)) return true;
 		const { lines, line, col } = position(text, cursor);
 		void service.getWordReplacements(lines, line, col).then(
 			found => {
 				if (!found || composer.text() !== text || composer.cursor() !== cursor) return;
 				const from = offsetOf(lines, found.line, found.startCol);
-				composer.showReplacements(from, from + (found.endCol - found.startCol), found.items);
+				const to = from + (found.endCol - found.startCol);
+				if (!inChip(composer.chipRanges(), from, to)) composer.showReplacements(from, to, found.items);
 			},
 			() => {},
 		);
