@@ -691,6 +691,13 @@ export interface ExecutorOptions {
 	 * passes its own `getAgentId()`).
 	 */
 	parentAgentId?: string;
+	/**
+	 * True when this subagent descends from an external task runtime. Its own
+	 * spawns must stay native-only, enforced when the spawn policy resolves.
+	 */
+	externalOrigin?: boolean;
+	/** Agent names from the task-tree root through the spawner, for nested cycle checks. */
+	agentAncestry?: readonly string[];
 	/** Runtime identity of the spawning session; names alone can collide across roots. */
 	parentSessionKey?: string;
 	/**
@@ -5645,6 +5652,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					prewalk,
 					spawns: spawnsEnv,
 					taskDepth: childDepth,
+					externalOrigin: options.externalOrigin === true,
+					agentAncestry: options.agentAncestry,
 					// The whole spawn tree shares the root session's observability bus,
 					// so nested lifecycle/progress/event frames reach its surfaces
 					// without leaking into another root session's traffic.

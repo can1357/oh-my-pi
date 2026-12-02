@@ -202,6 +202,11 @@ export interface StructuredSubagentRequest {
 	 */
 	agentAncestry?: readonly string[];
 	/**
+	 * True when the caller descends from an external task runtime. Its spawns
+	 * may start only native OMP agents, enforced at policy resolution.
+	 */
+	externalOrigin?: boolean;
+	/**
 	 * Called once this spawn passed preflight, owns an id, and is about to
 	 * dispatch. A caller reporting admission (agent-control `task`) resolves
 	 * `spawned` here; any earlier rejection rejects the spawn instead.
@@ -546,7 +551,8 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
 	assertPlanControlsAllowed(request, planMode);
-	if (request.agentAncestry?.includes(agentName)) {
+	const ancestry = [...new Set([...(request.session.agentAncestry ?? []), ...(request.agentAncestry ?? [])])];
+	if (ancestry.includes(agentName)) {
 		throw new StructuredSubagentError(
 			"preflight",
 			`Cannot spawn "${agentName}": it is already in this task's agent chain (recursion prevention). Use a different agent type.`,
@@ -615,6 +621,12 @@ export async function resolveEffectiveSubagentPolicy(
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
 	const selection = resolveTaskRuntimeSelection(request.session.settings, effectiveAgent);
 	const external = selection.external;
+	if (external && (request.externalOrigin === true || request.session.externalOrigin === true)) {
+		throw new StructuredSubagentError(
+			"preflight",
+			`Cannot start external runtime "${selection.runtimeId}" from an agent below an external runtime; agent_task may start only native OMP agents (cycle guard: external → OMP → external).`,
+		);
+	}
 	const perCallSelector: unknown = request.perCallModel;
 	let perCallModelGrants: PerCallModelGrants | undefined;
 	let parentActiveModelPattern: string | undefined;
@@ -831,6 +843,16 @@ function buildExecutorOptions(
 	id: string,
 ): ExecutorOptions {
 	const { session } = request;
+	const externalOrigin = request.externalOrigin === true || session.externalOrigin === true;
+	// Keep the remote-origin chain across native generations. Untouched native
+	// spawns carry no ancestry and keep their existing recursion behavior.
+	const ancestryChain = [
+		...(session.agentAncestry ?? []),
+		...(request.agentAncestry ?? []),
+		session.agentName,
+		policy.agent.name,
+	].filter((name): name is string => !!name);
+	const agentAncestry = externalOrigin && ancestryChain.length > 0 ? [...new Set(ancestryChain)] : undefined;
 	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
 	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
@@ -928,6 +950,8 @@ function buildExecutorOptions(
 		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
 		parentTelemetry: session.getTelemetry?.(),
 		parentAgentId: request.parentAgentId ?? session.getAgentId?.() ?? MAIN_AGENT_ID,
+		externalOrigin,
+		agentAncestry,
 		rootSessionId: spawnRootSessionId(session),
 		parentSessionKey: session.getAgentSession?.()?.instanceKey,
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
@@ -1142,8 +1166,23 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		// admitting agent-control calls or holding a wait that outlives it.
 		const lifetime = new AbortController();
 		const externalDepth = (baseOptions.taskDepth ?? 0) + 1;
-		const ancestry = [...(request.agentAncestry ?? []), policy.agent.name];
+		// The external runtime's own chain: ancestors of its OMP spawner, the
+		// spawner itself, then this runtime. Children inherit it so a later
+		// native generation cannot re-enter the external agent.
+		const ancestry = [
+			...new Set(
+				[
+					...(request.session.agentAncestry ?? []),
+					...(request.agentAncestry ?? []),
+					request.session.agentName,
+					policy.agent.name,
+				].filter((name): name is string => !!name),
+			),
+		];
 		request.onAdmitted?.();
+		if (request.parentAgentId !== undefined && request.signal?.aborted) {
+			throw new StructuredSubagentError("preflight", "Spawn cancelled before dispatch.");
+		}
 		try {
 			if (policy.external) {
 				const agentControl = createExternalAgentControl({
@@ -1153,10 +1192,20 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					runtimeId: policy.runtimeId,
 					signal: lifetime.signal,
 					spawnNativeAgent: async spawn => {
+						const ensureLive = (): void => {
+							if (lifetime.signal.aborted) {
+								throw new TaskRuntimeError(
+									"cancelled",
+									"The external runtime was cancelled before the native child was admitted.",
+								);
+							}
+						};
+						ensureLive();
 						const discovery = await discoverAgentsShared(
 							request.session.cwd,
 							request.session.effectiveExtensionRoots?.(),
 						);
+						ensureLive();
 						const target = getAgent(
 							[...discovery.agents, ...(request.session.getSessionAgents?.() ?? [])],
 							spawn.agent,
@@ -1174,10 +1223,12 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 								`agent_task cannot start external runtime "${targetSelection.runtimeId}" from an external runtime; use a native OMP agent (cycle guard).`,
 							);
 						}
+						ensureLive();
 						const childId = await reserveStructuredSubagentId(request.session, { label: spawn.name });
 						// Admission, not dispatch: the caller learns "spawned" only
 						// after the child cleared policy/id allocation, and a blocked
 						// launch rejects instead of returning an unused id.
+						ensureLive();
 						const admitted = Promise.withResolvers<{ id: string; agent: string }>();
 						void runStructuredSubagent({
 							session: request.session,
@@ -1192,7 +1243,14 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 							parentAgentId: id,
 							taskDepth: externalDepth,
 							agentAncestry: ancestry,
-							onAdmitted: () => admitted.resolve({ id: childId, agent: target.name }),
+							// A native generation below an external runtime may not start
+							// another external runtime, even if the runtime selection changes
+							// between the gateway's check and the child's policy resolution.
+							externalOrigin: true,
+							onAdmitted: () => {
+								ensureLive();
+								admitted.resolve({ id: childId, agent: target.name });
+							},
 						}).catch(error => {
 							admitted.reject(error);
 							logger.warn("Agent-control spawn failed", {

@@ -971,6 +971,18 @@ export interface CreateAgentSessionOptions {
 	/** Task recursion depth (for subagent sessions). Default: 0 */
 	taskDepth?: number;
 	/**
+	 * True when this subagent descends from an external task runtime. Its own
+	 * `task` spawns may then start only native OMP agents (no external
+	 * re-entry), enforced at policy resolution.
+	 */
+	externalOrigin?: boolean;
+	/**
+	 * Agent names from the task-tree root through this session's own agent.
+	 * Forwarded to its `ToolSession` so nested spawns can refuse a target
+	 * already in the chain.
+	 */
+	agentAncestry?: readonly string[];
+	/**
 	 * Mark the session as a `/tan` fork: an idle wait then steers the fork to
 	 * wait again while its assignment is blocked.
 	 */
@@ -2798,6 +2810,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
+			agentName: resolvedAgentName,
+			externalOrigin: options.externalOrigin === true,
+			agentAncestry: options.agentAncestry,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,

@@ -207,8 +207,9 @@ export interface TaskRuntimeAgentSendRequest {
 
 export interface TaskRuntimeAgentWaitRequest {
 	/**
-	 * The calling external agent. Naming any other agent is rejected: a wait
-	 * reads only the caller's own mailbox, never a sibling's or parent's.
+	 * Must be the calling external agent when present. A wait reads only the
+	 * caller's own mailbox, never a sibling's or parent's; adaptors may omit
+	 * this field from their schema because naming another agent is rejected.
 	 */
 	readonly agentId?: string;
 	/** Only accept messages from this agent id. */

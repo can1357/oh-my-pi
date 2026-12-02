@@ -316,6 +316,20 @@ export interface ToolSession {
 	restrictToolNames?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** This session's own agent name (frontmatter name), used to extend the spawned-agent ancestry. */
+	agentName?: string;
+	/**
+	 * True when this session descends from an external task runtime. Spawns
+	 * from such a session may start only native OMP agents; external runtimes
+	 * are reserved for the top of an OMP-owned task chain.
+	 */
+	externalOrigin?: boolean;
+	/**
+	 * Agent names from the task-tree root through this session's own agent.
+	 * A spawn whose target is already in this chain is refused, so an external
+	 * runtime cannot re-enter through a native child.
+	 */
+	agentAncestry?: readonly string[];
 	/**
 	 * This session is a `/tan` fork. Its wait guidance keeps waiting while the
 	 * assignment is blocked on a job or service, instead of steering it away

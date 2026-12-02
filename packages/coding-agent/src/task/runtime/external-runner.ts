@@ -34,6 +34,8 @@ import {
 
 /** Grace period between cooperative cancel and terminal disposal. */
 const EXTERNAL_CANCEL_GRACE_MS = 10_000;
+/** Upper bound on each cooperative cleanup step (`cancel`, then `dispose`) before core moves on. */
+const EXTERNAL_CLEANUP_TIMEOUT_MS = 5_000;
 /** Per-event text cap: a misbehaving runtime cannot grow core's progress buffer unboundedly. */
 const EVENT_TEXT_MAX_BYTES = 64 * 1024;
 const RECENT_OUTPUT_MAX_BYTES = 8 * 1024;
@@ -56,6 +58,8 @@ export interface ExternalRuntimeRunOptions {
 	readonly lifetime?: AbortController;
 	/** Cooperative cancel grace before the driver settles a stalled runtime; tests shorten it. */
 	readonly cancelGraceMs?: number;
+	/** Per-step bound on `cancel` then `dispose` during retirement; tests shorten it. */
+	readonly cleanupTimeoutMs?: number;
 }
 
 const ABORTED = Symbol("aborted");
@@ -245,7 +249,12 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		abortReason ??= reason;
 		if (!controller.signal.aborted) controller.abort();
 	};
-	const onParentAbort = () => abort("Cancelled by parent");
+	const onParentAbort = () => {
+		abort("Cancelled by parent");
+		// After the initial turn the handle may be kept alive for follow-ups;
+		// parent cancellation must end it, not only the original turn.
+		if (turnSettled) void disposeExternal("Cancelled by parent");
+	};
 	if (request.signal) {
 		if (request.signal.aborted) abort("Cancelled before start");
 		else request.signal.addEventListener("abort", onParentAbort, { once: true });
@@ -298,33 +307,55 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 			void disposeExternal(`Runtime handle ${status}`);
 		}
 	};
-	/** Cancel then dispose one handle; each step is independently best-effort. */
-	const retireHandle = async (target: TaskRuntimeHandle, reason: string | undefined): Promise<void> => {
+	const cleanupTimeoutMs = options.cleanupTimeoutMs ?? EXTERNAL_CLEANUP_TIMEOUT_MS;
+	/** Await one cleanup step, but never past the bound (a hung cancel must not block dispose/result). */
+	const settleStep = async (work: Promise<unknown>, step: string): Promise<void> => {
+		const deadline = Promise.withResolvers<void>();
+		const timer = setTimeout(() => {
+			logger.warn("External runtime cleanup timed out", { agentId: id, step, timeoutMs: cleanupTimeoutMs });
+			deadline.resolve();
+		}, cleanupTimeoutMs);
+		unrefTimer(timer);
 		try {
-			await target.cancel(reason);
-		} catch (error) {
-			logger.debug("External runtime cancel failed", {
-				agentId: id,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
-		try {
-			await target.dispose();
-		} catch (error) {
-			logger.debug("External runtime dispose failed", {
-				agentId: id,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			await Promise.race([
+				work.then(
+					() => {},
+					error =>
+						logger.debug("External runtime cleanup step failed", {
+							agentId: id,
+							step,
+							error: error instanceof Error ? error.message : String(error),
+						}),
+				),
+				deadline.promise,
+			]);
+		} finally {
+			clearTimeout(timer);
 		}
 	};
-	const disposeExternal = async (reason?: string): Promise<void> => {
-		if (disposed) return;
+	/** Cancel then dispose one handle; each step is independently bounded. */
+	const retireHandle = async (target: TaskRuntimeHandle, reason: string | undefined): Promise<void> => {
+		await settleStep(target.cancel(reason), "cancel");
+		await settleStep(target.dispose(), "dispose");
+	};
+	/**
+	 * Detach host-owned state immediately, then run bounded runtime cleanup.
+	 * Callers may await the returned promise or drop it; task settlement never
+	 * waits for a stalled `cancel`/`dispose`.
+	 */
+	const disposeExternal = (reason?: string): Promise<void> => {
+		if (disposed) return Promise.resolve();
 		disposed = true;
 		if (!controller.signal.aborted) controller.abort();
 		clearIdleTimer();
+		request.signal?.removeEventListener("abort", onParentAbort);
 		releaseLive?.();
-		if (handle) await retireHandle(handle, reason);
-		if (ref) AgentRegistry.global().unregister(id, ref);
+		if (ref) {
+			AgentRegistry.global().unregister(id, ref);
+			ref = undefined;
+		}
+		const target = handle;
+		return target ? retireHandle(target, reason) : Promise.resolve();
 	};
 	let outputBuffer = "";
 	let outputBytes = 0;
@@ -599,7 +630,6 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		}
 	} finally {
 		clearTimeout(timer);
-		request.signal?.removeEventListener("abort", onParentAbort);
 	}
 	turnSettled = true;
 
@@ -614,12 +644,27 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 		progress.resolvedModel = turn.resolvedModel;
 		progress.resolvedModelIdentity = turn.resolvedModelIdentity ?? `${policy.runtimeId}:${turn.resolvedModel}`;
 	}
-	const keepLive = keepAlive && !aborted && outcome === "completed" && handle !== undefined;
+	const handleStatus = handle?.status;
+	const keepLive =
+		keepAlive &&
+		!aborted &&
+		outcome === "completed" &&
+		handle !== undefined &&
+		handleStatus !== "failed" &&
+		handleStatus !== "cancelled" &&
+		handleStatus !== "disposed";
 	if (keepLive) {
-		if (ref) AgentRegistry.global().setStatus(id, "idle", ref);
-		scheduleIdleTtl();
+		// The adaptor may already be running a queued follow-up with no idle
+		// edge (its next turn starts directly); only genuine idleness arms the reaper.
+		const busy = handleStatus === "running" || handleStatus === "starting" || handle?.isRunning === true;
+		if (busy) {
+			markBusy();
+		} else {
+			if (ref) AgentRegistry.global().setStatus(id, "idle", ref);
+			scheduleIdleTtl();
+		}
 	} else {
-		await disposeExternal(aborted ? (turn?.error ?? abortReason) : undefined);
+		void disposeExternal(aborted ? (turn?.error ?? abortReason) : undefined);
 	}
 
 	const rawOutput = turn?.output ?? outputBuffer;
@@ -657,7 +702,7 @@ export async function runExternalSubagent(options: ExternalRuntimeRunOptions): P
 	const structuredOutput = postHocStructuredOutput(policy, fullOutput, exitCode, error);
 	if (structuredOutput?.status === "invalid" && policy.schema.mode === "strict" && exitCode === 0) {
 		// A strict schema failure is a failed turn, exactly as a rejected yield would be.
-		await disposeExternal("Structured output validation failed");
+		void disposeExternal("Structured output validation failed");
 		return finalizeResult({
 			...options,
 			id,

@@ -29,12 +29,13 @@ export interface IrcWaitFilter {
 	/** Only messages from this agent. */
 	from?: string;
 	/**
-	 * Only accept messages from these agents. The external agent-control
-	 * plane passes the caller's live task-tree scope so a wait can never
-	 * consume mail from an agent outside its grant (including when `from`
-	 * is omitted).
+	 * Only accept messages whose sender is in this agent's task tree, evaluated
+	 * against the live registry at delivery (not a call-time snapshot). The
+	 * external agent-control plane passes its own id and scope root so a wait
+	 * can never consume mail outside its grant, and newly admitted descendants
+	 * are accepted while removed senders are rejected.
 	 */
-	senders?: readonly string[];
+	senderScope?: { readonly rootAgentId: string; readonly selfId: string };
 	/**
 	 * Skip broadcast legs and progress notes, which ask the waiter nothing: they
 	 * reach it through ordinary delivery, a non-interrupting aside when it is busy.
@@ -48,10 +49,26 @@ export interface IrcWaitFilter {
 	repliesFrom?: readonly string[];
 }
 
+/** Whether `agentId` is the scope's caller or one of its live descendants. */
+function inTaskScope(
+	registry: AgentRegistryApi,
+	scope: { readonly rootAgentId: string; readonly selfId: string },
+	agentId: string,
+): boolean {
+	const seen = new Set<string>();
+	let current: string | undefined = agentId;
+	while (current !== undefined && !seen.has(current)) {
+		if (current === scope.selfId || current === scope.rootAgentId) return true;
+		seen.add(current);
+		current = registry.get(current)?.parentId;
+	}
+	return false;
+}
+
 /** Whether a bus wait under `filter` consumes `msg`. */
-function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage): boolean {
+function ircWaitAccepts(filter: IrcWaitFilter, msg: IrcMessage, registry: AgentRegistryApi): boolean {
 	if (filter.from !== undefined && msg.from !== filter.from) return false;
-	if (filter.senders !== undefined && !filter.senders.includes(msg.from)) return false;
+	if (filter.senderScope !== undefined && !inTaskScope(registry, filter.senderScope, msg.from)) return false;
 	if (!filter.directOnly || (!msg.broadcast && !msg.progress)) return true;
 	return !msg.progress && (filter.repliesFrom?.includes(msg.from) ?? false);
 }
@@ -427,7 +444,7 @@ export class IrcBus implements IrcBusApi {
 
 		if (options?.drainPending !== false) {
 			// Already-pending mail satisfies the wait without parking a waiter.
-			const pending = this.#takeFromMailbox(agentId, msg => ircWaitAccepts(filter, msg));
+			const pending = this.#takeFromMailbox(agentId, msg => ircWaitAccepts(filter, msg, this.#registry));
 			if (pending) return pending;
 		}
 
@@ -519,7 +536,7 @@ export class IrcBus implements IrcBusApi {
 	#takeMatchingWaiter(message: IrcMessage): IrcWaiter | undefined {
 		const waiters = this.#waiters.get(message.to);
 		if (!waiters) return undefined;
-		const index = waiters.findIndex(waiter => ircWaitAccepts(waiter.filter, message));
+		const index = waiters.findIndex(waiter => ircWaitAccepts(waiter.filter, message, this.#registry));
 		if (index === -1) return undefined;
 		const [waiter] = waiters.splice(index, 1);
 		if (waiters.length === 0) this.#waiters.delete(message.to);

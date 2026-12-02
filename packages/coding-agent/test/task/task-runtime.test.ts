@@ -17,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/runtime/live-handles";
 import { TaskRuntimeRegistry } from "@oh-my-pi/pi-coding-agent/task/runtime/registry";
 import { resolveTaskRuntimeSelection } from "@oh-my-pi/pi-coding-agent/task/runtime/selection";
+import * as selectionModule from "@oh-my-pi/pi-coding-agent/task/runtime/selection";
 import {
 	EXTERNAL_TASK_RUNTIME_DEFAULTS,
 	type TaskRuntime,
@@ -340,16 +341,12 @@ describe("external runtime driver", () => {
 	});
 
 	it("cancels a running turn and disposes the handle", async () => {
-		let cancelled = false;
-		let disposed = false;
+		const cancelled = Promise.withResolvers<void>();
+		const disposed = Promise.withResolvers<void>();
 		TaskRuntimeRegistry.global().register(
 			fakeRuntime({
-				onCancel: () => {
-					cancelled = true;
-				},
-				onDispose: () => {
-					disposed = true;
-				},
+				onCancel: () => cancelled.resolve(),
+				onDispose: () => disposed.resolve(),
 				onRun: async (_emit, signal) =>
 					new Promise<TaskRuntimeTurnResult>(resolve => {
 						if (signal.aborted) return resolve({ outcome: "cancelled", output: "" });
@@ -386,8 +383,8 @@ describe("external runtime driver", () => {
 		});
 		expect(result.aborted).toBe(true);
 		expect(result.exitCode).toBe(1);
-		expect(cancelled).toBe(true);
-		expect(disposed).toBe(true);
+		await cancelled.promise;
+		await disposed.promise;
 		await fs.rm(artifactsDir, { recursive: true, force: true });
 	});
 
@@ -541,7 +538,9 @@ describe("external runtime driver", () => {
 		});
 		const receipt = await IrcBus.global().send({ from: "Parent", to: "Remote", body: "follow up" });
 		expect(receipt.outcome).toBe("injected");
-		expect(deliveryMode).toBe("followUp");
+		// The reconciled handle is already running its queued follow-up, so the
+		// bus delivers this message as an aside, not a fresh follow-up turn.
+		expect(deliveryMode).toBe("aside");
 		// Real-timer check: the TTL must not fire while the follow-up is busy.
 		await Bun.sleep(80);
 		expect(disposedFlag).toBe(false);
@@ -593,6 +592,201 @@ describe("external runtime driver", () => {
 		await IrcBus.global().send({ from: "Parent", to: "Remote", body: "follow up" });
 		handleStatus = "failed";
 		host?.emit({ type: "status", status: "running" });
+		await disposed.promise;
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("detaches and disposes despite a cancel that never settles", async () => {
+		const disposed = Promise.withResolvers<void>();
+		let disposedSettled = false;
+		TaskRuntimeRegistry.global().register(
+			{
+				id: "fake",
+				label: "Fake fake",
+				kind: "external",
+				capabilities: capabilities(),
+				async spawn() {
+					return {
+						runtimeId: "fake",
+						capabilities: capabilities(),
+						status: "running",
+						isRunning: true,
+						async runTurn() {
+							return { outcome: "completed" as const, output: "done" };
+						},
+						async cancel() {
+							return new Promise<void>(() => {});
+						},
+						async dispose() {
+							disposedSettled = true;
+							disposed.resolve();
+						},
+					};
+				},
+			},
+			"ext",
+		);
+		const policy = await resolveEffectiveSubagentPolicy(request());
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-hung-cancel-"));
+		const result = await runExternalSubagent({
+			request: request({ keepAlive: false }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			cleanupTimeoutMs: 20,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		expect(result.exitCode).toBe(0);
+		// Host-owned state is detached before cleanup, so a hung cancel cannot
+		// block the result or leave a stale registration.
+		expect(AgentRegistry.global().get("Remote")).toBeUndefined();
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
+		expect(disposedSettled).toBe(false);
+		await disposed.promise;
+		expect(disposedSettled).toBe(true);
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("does not reap a follow-up that is already running when the initial turn settles", async () => {
+		let handleStatus: TaskRuntimeHandleStatus = "running";
+		let host: TaskRuntimeSpawnRequest["host"] | undefined;
+		let disposedFlag = false;
+		const disposed = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				status: () => handleStatus,
+				onSpawn: request => {
+					host = request.host;
+				},
+				onDispose: () => {
+					disposedFlag = true;
+					disposed.resolve();
+				},
+			}),
+			"ext",
+		);
+		const sess = session({ "task.agentIdleTtlMs": 20 });
+		const policy = await resolveEffectiveSubagentPolicy(request({ session: sess }));
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-queued-followup-"));
+		await runExternalSubagent({
+			request: request({ session: sess }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		// Real timer: the TTL must stay suspended while the adaptor's queued
+		// follow-up is running with no idle edge.
+		await Bun.sleep(60);
+		expect(disposedFlag).toBe(false);
+		handleStatus = "idle";
+		host?.emit({ type: "status", status: "idle" });
+		await disposed.promise;
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("retires a handle that already failed when the initial turn settles", async () => {
+		const disposed = Promise.withResolvers<void>();
+		let disposedFlag = false;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				status: () => "failed",
+				onDispose: () => {
+					disposedFlag = true;
+					disposed.resolve();
+				},
+			}),
+			"ext",
+		);
+		const policy = await resolveEffectiveSubagentPolicy(request());
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-failed-settle-"));
+		await runExternalSubagent({
+			request: request(),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		await disposed.promise;
+		expect(disposedFlag).toBe(true);
+		expect(getLiveExternalAgent("Remote")).toBeUndefined();
+		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it("disposes a kept-alive handle when the parent aborts", async () => {
+		const disposed = Promise.withResolvers<void>();
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onDispose: () => disposed.resolve(),
+			}),
+			"ext",
+		);
+		const policy = await resolveEffectiveSubagentPolicy(request());
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-parent-abort-"));
+		const parent = new AbortController();
+		await runExternalSubagent({
+			request: request({ signal: parent.signal }),
+			policy,
+			id: "Remote",
+			artifactsDir,
+			maxRuntimeMs: 0,
+			agentControl: {
+				grant: () => ({
+					version: 1,
+					operations: [],
+					scope: { rootAgentId: "Main", visibility: "task-tree", maxDepth: 4 },
+				}),
+				list: async () => [],
+				task: async () => ({ id: "x", agent: "task", status: "spawned" as const }),
+				send: async () => ({ outcome: "rejected" as const }),
+				wait: async () => ({ timedOut: true }),
+				cancel: async () => ({ status: "not_found", message: "" }),
+				status: async () => undefined,
+			},
+		});
+		expect(getLiveExternalAgent("Remote")).toBeDefined();
+		parent.abort();
 		await disposed.promise;
 		expect(getLiveExternalAgent("Remote")).toBeUndefined();
 		await fs.rm(artifactsDir, { recursive: true, force: true });
@@ -649,6 +843,8 @@ describe("remote native dispatch", () => {
 			const options = await dispatched.promise;
 			expect(options.parentAgentId).toBe(settled.result.id);
 			expect(options.taskDepth).toBe(1);
+			expect(options.externalOrigin).toBe(true);
+			expect(options.agentAncestry).toContain("remote");
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}
@@ -692,6 +888,144 @@ describe("remote native dispatch", () => {
 			expect(rejection).toBeInstanceOf(Error);
 			if (!(rejection instanceof Error)) throw new Error("a blocked child must reject task()");
 			expect(rejection.message).toMatch(/depth/);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses external runtimes below an external origin at policy resolution", async () => {
+		TaskRuntimeRegistry.global().register(fakeRuntime({ id: "fake" }), "ext");
+		await expect(
+			resolveEffectiveSubagentPolicy(
+				request({ session: session({}, [EXTERNAL_AGENT]), agent: "remote", externalOrigin: true }),
+			),
+		).rejects.toThrow(/below an external runtime/);
+		await expect(
+			resolveEffectiveSubagentPolicy(
+				request({
+					session: Object.assign(session({}, [EXTERNAL_AGENT]), { externalOrigin: true }),
+					agent: "remote",
+				}),
+			),
+		).rejects.toThrow(/below an external runtime/);
+	});
+
+	it("closes the check/use gap when runtime selection changes before dispatch", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [NATIVE_AGENT, EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		let dispatchedCalled = false;
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
+			dispatchedCalled = true;
+			throw new Error("an external child must never dispatch");
+		});
+		const realSelection = selectionModule.resolveTaskRuntimeSelection;
+		let workerChecks = 0;
+		vi.spyOn(selectionModule, "resolveTaskRuntimeSelection").mockImplementation((settings, agent, registry) => {
+			if (agent.name === "worker" && ++workerChecks === 1) {
+				// The gateway check sees a native agent; the child's own policy
+				// resolution (below) reloads settings and sees the external override.
+				const native = TaskRuntimeRegistry.global().require("omp");
+				return { runtime: native, runtimeId: native.id, external: false, capabilities: native.capabilities };
+			}
+			return realSelection(settings, agent, registry);
+		});
+		let rejection: unknown;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onRun: async (_emit, _signal, spawnRequest) => {
+					try {
+						await spawnRequest.host.agents.task({ agent: "worker", task: "child work" });
+					} catch (error) {
+						rejection = error;
+					}
+					return { outcome: "completed", output: "done" };
+				},
+			}),
+			"ext",
+		);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-origin-race-"));
+		const sess = Object.assign(
+			session({ "task.agentRuntimeOverrides": { worker: "fake" } }, [NATIVE_AGENT, EXTERNAL_AGENT]),
+			{ getSessionFile: () => path.join(root, "session.jsonl") },
+		);
+		try {
+			const settled = await runStructuredSubagent({
+				session: sess,
+				invocationKind: "task",
+				assignment: "Do remote work.",
+				agent: "remote",
+				keepAlive: false,
+			});
+			expect(settled.result.exitCode).toBe(0);
+			expect(rejection).toBeInstanceOf(Error);
+			if (!(rejection instanceof Error)) throw new Error("the changed external selection must reject task()");
+			expect(rejection.message).toMatch(/below an external runtime/);
+			expect(dispatchedCalled).toBe(false);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects admission when cancellation crosses a pending spawn hook", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+			agents: [NATIVE_AGENT, EXTERNAL_AGENT],
+			projectAgentsDir: null,
+		});
+		let dispatchedCalled = false;
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async () => {
+			dispatchedCalled = true;
+			throw new Error("a cancelled child must never dispatch");
+		});
+		const hookStarted = Promise.withResolvers<void>();
+		let admissionError: unknown;
+		TaskRuntimeRegistry.global().register(
+			fakeRuntime({
+				onRun: async (_emit, _signal, spawnRequest) => {
+					try {
+						await spawnRequest.host.agents.task({ agent: "worker", task: "child work" });
+					} catch (error) {
+						admissionError = error;
+					}
+					return { outcome: "completed", output: "done" };
+				},
+			}),
+			"ext",
+		);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-admission-cancel-"));
+		const sess = Object.assign(session({}, [NATIVE_AGENT, EXTERNAL_AGENT]), {
+			getSessionFile: () => path.join(root, "session.jsonl"),
+			emitBeforeSubagentSpawn: (event: { agent: string }, signal?: AbortSignal) => {
+				// Only the nested native child blocks; the top-level external spawn
+				// hook runs before the child exists and must not be held open.
+				if (event.agent !== "worker") return Promise.resolve(undefined);
+				hookStarted.resolve();
+				return new Promise<{ block: boolean; reason: string }>(resolve => {
+					if (signal?.aborted) return resolve({ block: true, reason: "cancelled" });
+					signal?.addEventListener("abort", () => resolve({ block: true, reason: "cancelled" }), {
+						once: true,
+					});
+				});
+			},
+		});
+		const parent = new AbortController();
+		try {
+			const running = runStructuredSubagent({
+				session: sess,
+				invocationKind: "task",
+				assignment: "Do remote work.",
+				agent: "remote",
+				keepAlive: false,
+				signal: parent.signal,
+			});
+			await hookStarted.promise;
+			parent.abort();
+			await running;
+			expect(admissionError).toBeInstanceOf(Error);
+			if (!(admissionError instanceof Error)) throw new Error("cancelled admission must reject task()");
+			expect(admissionError.message).toMatch(/cancelled|before .*admitted|no longer live/i);
+			expect(dispatchedCalled).toBe(false);
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}
@@ -818,6 +1152,46 @@ describe("agent-control plane", () => {
 			timedOut: false,
 			message: { from: "Parent", body: "inside the tree" },
 		});
+	});
+
+	it("evaluates the sender scope live at delivery", async () => {
+		AgentRegistry.global().register({ id: "Parent", displayName: "Parent", kind: "sub", session: null });
+		AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "Remote",
+			kind: "sub",
+			parentId: "Parent",
+			session: null,
+		});
+		AgentRegistry.global().register({ id: "Other", displayName: "Other", kind: "main", session: null });
+		const { control } = controlFor("Remote", "Parent");
+
+		// A descendant admitted after the wait starts is accepted at delivery.
+		const pending = control.wait({ timeoutMs: 200 });
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "Child",
+			kind: "sub",
+			parentId: "Remote",
+			session: null,
+		});
+		await IrcBus.global().send({ from: "Child", to: "Remote", body: "fresh child" });
+		expect(await pending).toMatchObject({
+			timedOut: false,
+			message: { from: "Child", body: "fresh child" },
+		});
+
+		// A sender removed before delivery no longer matches the live scope.
+		IrcBus.global().park({ from: "Gone", to: "Remote", body: "stale" });
+		const gone = AgentRegistry.global().register({
+			id: "Gone",
+			displayName: "Gone",
+			kind: "sub",
+			parentId: "Remote",
+			session: null,
+		});
+		AgentRegistry.global().unregister("Gone", gone);
+		expect(await control.wait({ timeoutMs: 25 })).toEqual({ timedOut: true });
 	});
 });
 

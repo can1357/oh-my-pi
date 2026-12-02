@@ -96,6 +96,31 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 		}
 	};
 	const tree = () => scopeTree(parentAgentId, selfId);
+	/** Settle `work` only while this control plane is live; abort wins over late admission. */
+	const raceLive = <T>(work: Promise<T>): Promise<T> => {
+		if (signal.aborted) {
+			work.catch(() => {});
+			return Promise.reject(
+				new TaskRuntimeError("cancelled", `External agent "${selfId}" was cancelled before admission.`),
+			);
+		}
+		const { promise, resolve, reject } = Promise.withResolvers<T>();
+		const onAbort = () => {
+			reject(new TaskRuntimeError("cancelled", `External agent "${selfId}" was cancelled before admission.`));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		work.then(
+			value => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			error => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+		return promise;
+	};
 	const assertInScope = (agentId: string): void => {
 		if (agentId === selfId) return;
 		if (!tree().ids.has(agentId)) {
@@ -149,7 +174,8 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 					`agent_task depth limit reached (${AGENT_CONTROL_MAX_DEPTH}); refusing to extend the external task tree.`,
 				);
 			}
-			const spawned = await services.spawnNativeAgent({ ...request, agent, task });
+			const spawned = await raceLive(services.spawnNativeAgent({ ...request, agent, task }));
+			assertLive();
 			return { id: spawned.id, agent: spawned.agent, status: "spawned" as const };
 		},
 		async send(request: TaskRuntimeAgentSendRequest) {
@@ -186,10 +212,14 @@ export function createExternalAgentControl(services: ExternalAgentControlService
 			);
 			const from = request.from?.trim();
 			if (from) assertInScope(from);
-			// Scope every accepted sender, not just an explicit `from`: a
-			// message from outside the task tree must never satisfy this wait.
-			const senders = from ? [from] : [...tree().ids];
-			const message = await IrcBus.global().wait(selfId, { directOnly: true, senders }, timeoutMs, signal);
+			// Scope every accepted sender live at delivery, not by a call-time
+			// snapshot: newly admitted descendants match, removed senders do not.
+			const message = await IrcBus.global().wait(
+				selfId,
+				{ directOnly: true, ...(from ? { from } : {}), senderScope: { rootAgentId: parentAgentId, selfId } },
+				timeoutMs,
+				signal,
+			);
 			return message
 				? { message: { from: message.from, body: message.body, ts: message.ts }, timedOut: false }
 				: { timedOut: true };

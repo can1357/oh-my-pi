@@ -202,14 +202,24 @@ External runtimes reject unless explicitly supported:
   (cycle guard: external → OMP → external).
 - **Wait is caller-bound.** `wait` reads only the calling external agent's
   mailbox and accepts only senders in its live task-tree scope, even when
-  `from` is omitted; it can never drain a parent's or sibling's mail.
+  `from` is omitted; the scope is evaluated at delivery, so newly admitted
+  descendants are accepted and removed senders are rejected. It can never
+  drain a parent's or sibling's mail.
 - **One lifetime.** The control plane shares the runtime driver's abort
   signal: once `task.maxRuntimeMs` expires or the parent cancels, new control
-  calls are refused, in-flight waits abort, and a handle that arrives from a
-  stalled `spawn()` is disposed instead of leaked.
-- **Follow-up lifecycle.** Accepted `deliverMessage` calls and runtime
-  `running` status events suspend the idle TTL; a genuine `idle` status re-arms
-  it; a failed/disposed handle is retired immediately.
+  calls are refused, in-flight waits abort, admission races are rejected, and a
+  handle that arrives from a stalled `spawn()` or whose child admission crosses
+  the abort is disposed instead of leaked.
+- **Bounded cleanup.** Retirement detaches the registry entry and live handle
+  immediately, then bounds `cancel` and `dispose` separately so a stalled
+  `cancel()` cannot block the task result or prevent disposal.
+- **Follow-up lifecycle.** `task.maxRuntimeMs` bounds the initial spawn turn.
+  After a keep-alive handle is retained, parent cancellation still aborts and
+  disposes it; follow-up turns are adaptor-owned and are not deadline-bounded
+  by core. Accepted `deliverMessage` calls and runtime `running` status events
+  suspend the idle TTL; at initial settlement a handle that is already running
+  (a queued follow-up with no idle edge) is not reaped, a genuine `idle` status
+  re-arms the TTL, and a failed/disposed handle is retired immediately.
 - Hub parity is optional. Hub focus is never promised for an external handle;
   an adaptor may expose its own UI while the protocol stays transport-neutral.
 
@@ -226,7 +236,9 @@ context files, or tool schemas.
 - Parent/child and same-task-tree scoping only; no arbitrary agent discovery.
 - Depth limit and cycle detection on `agent_task`; external targets rejected.
   A remote-spawned native child carries the remote caller's registry parent,
-  absolute depth, and agent ancestry rather than the OMP parent session's.
+  absolute depth, agent ancestry, and external-origin flag; its own spawns may
+  start only native agents, so `external A → native B → external A` is refused
+  at policy resolution rather than only at the gateway check.
 - `wait` reads only the caller's own mailbox and filters senders by the live
   task-tree scope; a remote agent cannot consume a sibling's or parent's mail.
 - Session-bound control object: the grant is created per live external handle,
@@ -271,9 +283,8 @@ states map onto the same handle contract with `workspaceIsolation: "none"`,
 
 ## Reference implementation
 
-The ACP/`agy` reference adaptor lives in a separate repository,
-[`lz37/omp-acp-task-runtime`](https://github.com/lz37/omp-acp-task-runtime),
-and is built strictly against this contract (transport mapping only; no new
+The ACP/`agy` reference adaptor is a separate repository (publication
+pending), built strictly against this contract (transport mapping only; no new
 capabilities). It is **not** part of this core PR and must not be assumed
 present. That implementation is blocked on this API landing.
 
