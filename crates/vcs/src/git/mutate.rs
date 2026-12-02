@@ -3,11 +3,12 @@
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, BTreeSet, HashSet},
-	ffi::OsStr,
+	ffi::{OsStr, OsString},
 	fs,
 	io::{self, Read, Write},
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
+	sync::OnceLock,
 };
 
 use gix::bstr::{BString, ByteSlice};
@@ -1346,7 +1347,11 @@ fn run_commit_hook(
 	let configured = hook_configured(repo, name);
 	let mut command = match repository.hook_path_in(repo, name) {
 		// Windows CreateProcess cannot execute a shebang script directly.
-		Some(hook) if !configured && !cfg!(windows) => Command::new(hook),
+		Some(hook) if !configured && !cfg!(windows) => {
+			let mut command = Command::new(hook);
+			export_git_exec_path(&mut command, repository.root());
+			command
+		},
 		None if !configured => return Ok(()),
 		// Only git runs config-defined hooks, together with the hooks-directory
 		// file in its own order, and through its own shell on Windows, exactly
@@ -1404,6 +1409,29 @@ fn run_commit_hook(
 		stdout:    String::new(),
 		stderr:    String::from_utf8_lossy_owned(output),
 	})
+}
+
+/// Give a hook the helper executes itself what git's `setup_path()` exports to
+/// every hook `git commit` runs: `GIT_EXEC_PATH`, and that directory first on
+/// `PATH`. Formatters test the variable to detect hook mode and otherwise stage
+/// the whole worktree diff. Both stay inherited when `git --exec-path` fails.
+fn export_git_exec_path(command: &mut Command, cwd: &Path) {
+	static EXEC_PATH: OnceLock<Option<String>> = OnceLock::new();
+	let exec_path = EXEC_PATH.get_or_init(|| {
+		let args = ["--exec-path".to_owned()];
+		let out = super::cli::run_sync(cwd, &args, super::cli::SYNC_TIMEOUT).ok()?;
+		let path = out.stdout.trim_end_matches(['\r', '\n']);
+		(out.exit_code == 0 && !path.is_empty()).then(|| path.to_owned())
+	});
+	let Some(exec_path) = exec_path else {
+		return;
+	};
+	let mut path = OsString::from(exec_path);
+	if let Some(inherited) = std::env::var_os("PATH") {
+		path.push(if cfg!(windows) { ";" } else { ":" });
+		path.push(inherited);
+	}
+	command.env("GIT_EXEC_PATH", exec_path).env("PATH", path);
 }
 
 /// Whether any `hook.<id>.event` names the hook `name`. Git (2.54+) runs such
@@ -3177,6 +3205,54 @@ mod tests {
 			.map(|name| format!("{name} sess : 1 1\n"))
 			.collect();
 		assert_eq!(fs::read_to_string(&log).unwrap(), expected);
+	}
+
+	/// Hooks get the `GIT_EXEC_PATH` and exec-path-first `PATH` that `git
+	/// commit` exports even when the parent environment lacks the variable;
+	/// formatters use it to detect hook mode. The test re-runs itself without
+	/// `GIT_EXEC_PATH` so the runner's environment cannot mask the gap.
+	#[cfg(unix)]
+	#[test]
+	fn commit_hooks_see_git_exec_path_like_git_commit() {
+		const TEST: &str = "git::mutate::tests::commit_hooks_see_git_exec_path_like_git_commit";
+		if std::env::var_os("OMP_VCS_HOOK_EXEC_PATH_CHILD").is_none() {
+			let output = Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", TEST])
+				.env("OMP_VCS_HOOK_EXEC_PATH_CHILD", "1")
+				.env_remove("GIT_EXEC_PATH")
+				.output()
+				.unwrap();
+			let stdout = String::from_utf8_lossy(&output.stdout);
+			// A renamed test would run nothing and pass.
+			assert!(
+				output.status.success() && stdout.contains(" 1 passed;"),
+				"{stdout}{}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+			return;
+		}
+		let (temp, repo) = fixture();
+		let log = temp.path().join(".git").join("env");
+		install_hook(
+			&temp,
+			"pre-commit",
+			&format!(
+				"printf '%s\\n%s\\n' \"${{GIT_EXEC_PATH-unset}}\" \"$PATH\" > '{}'",
+				log.display()
+			),
+		);
+		git(temp.path(), &["commit", "-q", "--allow-empty", "-m", "native"]);
+		let native = fs::read_to_string(&log).unwrap();
+		assert!(!native.starts_with("unset\n"), "{native}");
+		let alt = alternate_index(&temp);
+		repo
+			.commit_create("helper", &CommitOptions {
+				allow_empty: true,
+				index_path: Some(alt),
+				..Default::default()
+			})
+			.unwrap();
+		assert_eq!(fs::read_to_string(&log).unwrap(), native);
 	}
 
 	/// Config-defined hooks (`hook.<id>.event`, git 2.54+) run exactly when
