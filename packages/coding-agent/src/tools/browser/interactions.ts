@@ -825,69 +825,76 @@ async function focusTextEntryTarget(
 	signal?: AbortSignal,
 ): Promise<TextFieldSelection | undefined> {
 	const state = await untilAborted(signal, () =>
-		handle.evaluate((el, replacing, textTypes, namespace) => {
-			const node = el as unknown as {
-				isConnected?: boolean;
-				namespaceURI?: string;
-				localName?: string;
-				type?: string;
-				value: string;
-				selectionStart: number | null;
-				selectionEnd: number | null;
-				validity: { badInput: boolean };
-				readOnly?: boolean;
-				isContentEditable?: boolean;
-				focus?: () => void;
-				matches(selector: string): boolean;
-				contains(other: unknown): boolean;
-				getRootNode(): {
-					activeElement?: { isContentEditable?: boolean; contains(other: unknown): boolean } | null;
+		handle.evaluate(
+			(el, replacing, textTypes, namespace) => {
+				const node = el as unknown as {
+					isConnected?: boolean;
+					namespaceURI?: string;
+					localName?: string;
+					type?: string;
+					value: string;
+					selectionStart: number | null;
+					selectionEnd: number | null;
+					validity: { badInput: boolean };
+					readOnly?: boolean;
+					isContentEditable?: boolean;
+					focus?: () => void;
+					matches(selector: string): boolean;
+					contains(other: unknown): boolean;
+					getRootNode(): {
+						activeElement?: { isContentEditable?: boolean; contains(other: unknown): boolean } | null;
+					};
+					ownerDocument: {
+						createRange(): { selectNodeContents(node: unknown): void };
+						getSelection(): { removeAllRanges(): void; addRange(range: unknown): void } | null;
+					};
 				};
-				ownerDocument: {
-					createRange(): { selectNodeContents(node: unknown): void };
-					getSelection(): { removeAllRanges(): void; addRange(range: unknown): void } | null;
-				};
-			};
-			// Focusing a contenteditable puts the caret at its start, which an editor syncs into its own state
-			// and may apply back to the page a task later (Slate renders it), over the selection fill makes. A
-			// fill selects the contents first, so focusing keeps them selected and the editor syncs that.
-			if (replacing && node.isContentEditable) {
-				const range = node.ownerDocument.createRange();
-				range.selectNodeContents(node);
-				const selection = node.ownerDocument.getSelection();
-				selection?.removeAllRanges();
-				selection?.addRange(range);
-			}
-			node.focus?.();
-			if (node.isConnected === false) return { refusal: "detached" as const };
-			if (node.matches(":disabled")) return { refusal: "disabled" as const };
-			if (node.readOnly) return { refusal: "read-only" as const };
-			const kind =
-				node.namespaceURI !== namespace
-					? undefined
-					: node.localName === "textarea"
-						? "textarea"
-						: node.localName === "input" && node.type && textTypes.includes(node.type)
-							? node.type
-							: undefined;
-			// A native text field itself must take focus. Inside a rich editor, the editing host can take it instead.
-			const active = node.getRootNode().activeElement;
-			const focused =
-				active === node ||
-				(!kind && !!active && (node.contains(active) || (active.isContentEditable === true && active.contains(node))));
-			if (!focused) return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
-			if (kind && !replacing) {
-				const selection: TextFieldSelection = {
-					kind,
-					value: node.value,
-					start: node.selectionStart,
-					end: node.selectionEnd,
-					badInput: node.validity.badInput,
-				};
-				return { selection };
-			}
-			return {};
-		}, action === "fill", TEXT_ENTRY_INPUT_TYPES, HTML_NAMESPACE),
+				// Focusing a contenteditable puts the caret at its start, which an editor syncs into its own state
+				// and may apply back to the page a task later (Slate renders it), over the selection fill makes. A
+				// fill selects the contents first, so focusing keeps them selected and the editor syncs that.
+				if (replacing && node.isContentEditable) {
+					const range = node.ownerDocument.createRange();
+					range.selectNodeContents(node);
+					const selection = node.ownerDocument.getSelection();
+					selection?.removeAllRanges();
+					selection?.addRange(range);
+				}
+				node.focus?.();
+				if (node.isConnected === false) return { refusal: "detached" as const };
+				if (node.matches(":disabled")) return { refusal: "disabled" as const };
+				if (node.readOnly) return { refusal: "read-only" as const };
+				const kind =
+					node.namespaceURI !== namespace
+						? undefined
+						: node.localName === "textarea"
+							? "textarea"
+							: node.localName === "input" && node.type && textTypes.includes(node.type)
+								? node.type
+								: undefined;
+				// A native text field itself must take focus. Inside a rich editor, the editing host can take it instead.
+				const active = node.getRootNode().activeElement;
+				const focused =
+					active === node ||
+					(!kind &&
+						!!active &&
+						(node.contains(active) || (active.isContentEditable === true && active.contains(node))));
+				if (!focused) return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+				if (kind && !replacing) {
+					const selection: TextFieldSelection = {
+						kind,
+						value: node.value,
+						start: node.selectionStart,
+						end: node.selectionEnd,
+						badInput: node.validity.badInput,
+					};
+					return { selection };
+				}
+				return {};
+			},
+			action === "fill",
+			TEXT_ENTRY_INPUT_TYPES,
+			HTML_NAMESPACE,
+		),
 	);
 	if (state.refusal === "unfocused" || state.refusal === "field-unfocused") {
 		await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });

@@ -2406,7 +2406,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						event.toolName === "yield" &&
 						!forcedFinalYield &&
 						// A completed work pool has no item left to submit after a steer.
-						!(isRecord(event.result) && isRecord(event.result.details) && event.result.details.complete === true) &&
+						!(
+							isRecord(event.result) &&
+							isRecord(event.result.details) &&
+							event.result.details.complete === true
+						) &&
 						activeSession?.hasQueuedSteering() === true
 					) {
 						// A steer queued behind this yield is input the model has not seen. Ending the run would

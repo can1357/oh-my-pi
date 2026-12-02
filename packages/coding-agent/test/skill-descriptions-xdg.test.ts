@@ -172,9 +172,7 @@ describe("routing hint failure caching and shutdown", () => {
 		const catalog = new RoutingHintCatalog({ store, compress: nextCompressor });
 		expect((await hintsSettled(catalog, [next]))[0]).toBe(next.placeholder);
 		expect(retry).toHaveBeenCalledTimes(changed ? 1 : 0);
-		expect(new RoutingHintCatalog({ store }).hints([next])[0]).toBe(
-			changed ? compressed : next.placeholder,
-		);
+		expect(new RoutingHintCatalog({ store }).hints([next])[0]).toBe(changed ? compressed : next.placeholder);
 	});
 
 	it("stores answers over the word target that fit the character budget", async () => {

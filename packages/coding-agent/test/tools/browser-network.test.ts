@@ -150,7 +150,9 @@ return { body, seen };`;
 		}).catch((error: unknown) => error);
 		const message = failure instanceof Error ? failure.message : "";
 		expect(message).toStartWith("PRIMARY");
-		expect(message).toContain("Browser request interception could not be reset after this run; the tab was reattached");
+		expect(message).toContain(
+			"Browser request interception could not be reset after this run; the tab was reattached",
+		);
 		expect(await run("failed-stuck-interception", `return "next";`)).toBe("next");
 	});
 

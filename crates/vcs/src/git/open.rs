@@ -179,7 +179,7 @@ fn commit_open_options() -> Options {
 	open_options_with(Permission::Allow)
 }
 
-fn open_options_with(git_prefix: Permission) -> Options {
+fn open_options_with(prefix: Permission) -> Options {
 	Options::default()
 		.permissions(Permissions {
 			env:        permissions::Environment {
@@ -188,7 +188,7 @@ fn open_options_with(git_prefix: Permission) -> Options {
 				http_transport:  Permission::Deny,
 				identity:        Permission::Allow,
 				objects:         Permission::Deny,
-				git_prefix,
+				git_prefix:      prefix,
 				other:           Permission::Deny,
 				ssh_prefix:      Permission::Deny,
 			},

@@ -1,6 +1,12 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { type AgentEvent, type AgentTool, type AgentToolContext, agentLoop, agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentEvent,
+	type AgentTool,
+	type AgentToolContext,
+	agentLoop,
+	agentPauseGate,
+} from "@oh-my-pi/pi-agent-core";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockContent, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -240,108 +246,113 @@ describe("pause screen", () => {
 		});
 	});
 
-	it.each(["the worker pauses", "the parallel tool finishes"])("becomes ready with vibe_wait still running after %s", async pendingWork => {
-		vi.useFakeTimers();
-		const manager = new AsyncJobManager({});
-		const workerId = "Main/worker";
-		const workerEntered = Promise.withResolvers<void>();
-		const releaseWorker = Promise.withResolvers<void>();
-		const parallelEntered = Promise.withResolvers<void>();
-		const releaseParallel = Promise.withResolvers<void>();
-		const parallelDone = Promise.withResolvers<void>();
-		const waitEntered = Promise.withResolvers<void>();
-		const parallelTool: AgentTool = {
-			name: "parallel_check",
-			label: "Parallel check",
-			description: "Run an independent check",
-			parameters: type({}),
-			async execute() {
-				parallelEntered.resolve();
-				await releaseParallel.promise;
-				return { content: [{ type: "text", text: "checked" }], details: {} };
-			},
-		};
-		const workerMock = createMockModel({
-			responses: [
-				async () => {
-					workerEntered.resolve();
-					await releaseWorker.promise;
-					return { content: [{ type: "toolCall", name: parallelTool.name, arguments: {} }] };
+	it.each(["the worker pauses", "the parallel tool finishes"])(
+		"becomes ready with vibe_wait still running after %s",
+		async pendingWork => {
+			vi.useFakeTimers();
+			const manager = new AsyncJobManager({});
+			const workerId = "Main/worker";
+			const workerEntered = Promise.withResolvers<void>();
+			const releaseWorker = Promise.withResolvers<void>();
+			const parallelEntered = Promise.withResolvers<void>();
+			const releaseParallel = Promise.withResolvers<void>();
+			const parallelDone = Promise.withResolvers<void>();
+			const waitEntered = Promise.withResolvers<void>();
+			const parallelTool: AgentTool = {
+				name: "parallel_check",
+				label: "Parallel check",
+				description: "Run an independent check",
+				parameters: type({}),
+				async execute() {
+					parallelEntered.resolve();
+					await releaseParallel.promise;
+					return { content: [{ type: "text", text: "checked" }], details: {} };
 				},
-				{ content: ["done"] },
-			],
-		});
-		const worker = loopSession(workerMock);
-		registerSubagent("worker", worker.session);
-		const jobId = manager.register(
-			"task",
-			"worker turn",
-			async () => {
-				await worker.run([parallelTool]);
-				return "worker done";
-			},
-			{ ownerId: "Main", agentId: workerId },
-		);
-		VibeSessionRegistry.global().registerRecordForTests({ id: workerId, ownerId: "Main", jobId });
-
-		const calls: MockContent[] = [{ type: "toolCall", name: "vibe_wait", arguments: { sessions: [workerId], timeout: 60 } }];
-		const hasParallelTool = pendingWork === "the parallel tool finishes";
-		if (hasParallelTool) calls.push({ type: "toolCall", name: parallelTool.name, arguments: {} });
-		const rootMock = createMockModel({ responses: [{ content: calls }, { content: ["done"] }] });
-		const root = loopSession(rootMock);
-		const session = Object.assign(root.session, {
-			getAsyncJobTree: () => ({ running: manager.getRunningJobs() }),
-		}) as unknown as AgentSession;
-		const wait = new VibeWaitTool(
-			vibeParent(manager, {
-				getAgentId: () => "Main",
-				getSessionId: () => "test-parent-session",
-				getAgentSession: () => session,
-			}),
-		);
-		const turn = root.run([wait, parallelTool], event => {
-			if (event.type === "tool_execution_update" && event.toolName === wait.name) waitEntered.resolve();
-			if (event.type === "tool_execution_end" && event.toolName === parallelTool.name) parallelDone.resolve();
-		});
-		try {
-			await workerEntered.promise;
-			await waitEntered.promise;
-			if (hasParallelTool) await parallelEntered.promise;
-			await withPause(session, async run => {
-				const screenAfterPoll = () => {
-					vi.advanceTimersByTime(1_000);
-					return run.screen();
-				};
-				expect(run.screen()).toContain("Unsettled turns: 2");
-				releaseWorker.resolve();
-				await worker.parked;
-				if (hasParallelTool) {
-					expect(screenAfterPoll()).toContain("Unsettled turns: 1");
-					releaseParallel.resolve();
-					await parallelDone.promise;
-				}
-				expect(screenAfterPoll()).toContain("Paused — ready to suspend");
-				expect(session.isStreaming).toBe(true);
-				expect(manager.getJob(jobId)?.status).toBe("running");
+			};
+			const workerMock = createMockModel({
+				responses: [
+					async () => {
+						workerEntered.resolve();
+						await releaseWorker.promise;
+						return { content: [{ type: "toolCall", name: parallelTool.name, arguments: {} }] };
+					},
+					{ content: ["done"] },
+				],
 			});
-			releaseParallel.resolve();
-			await turn;
-			expect(rootMock.calls[1]?.context.messages).toContainEqual(
-				expect.objectContaining({
-					role: "toolResult",
-					toolName: "vibe_wait",
-					content: [expect.objectContaining({ text: expect.stringContaining("worker done") })],
+			const worker = loopSession(workerMock);
+			registerSubagent("worker", worker.session);
+			const jobId = manager.register(
+				"task",
+				"worker turn",
+				async () => {
+					await worker.run([parallelTool]);
+					return "worker done";
+				},
+				{ ownerId: "Main", agentId: workerId },
+			);
+			VibeSessionRegistry.global().registerRecordForTests({ id: workerId, ownerId: "Main", jobId });
+
+			const calls: MockContent[] = [
+				{ type: "toolCall", name: "vibe_wait", arguments: { sessions: [workerId], timeout: 60 } },
+			];
+			const hasParallelTool = pendingWork === "the parallel tool finishes";
+			if (hasParallelTool) calls.push({ type: "toolCall", name: parallelTool.name, arguments: {} });
+			const rootMock = createMockModel({ responses: [{ content: calls }, { content: ["done"] }] });
+			const root = loopSession(rootMock);
+			const session = Object.assign(root.session, {
+				getAsyncJobTree: () => ({ running: manager.getRunningJobs() }),
+			}) as unknown as AgentSession;
+			const wait = new VibeWaitTool(
+				vibeParent(manager, {
+					getAgentId: () => "Main",
+					getSessionId: () => "test-parent-session",
+					getAgentSession: () => session,
 				}),
 			);
-		} finally {
-			root.controller.abort();
-			worker.controller.abort();
-			releaseWorker.resolve();
-			releaseParallel.resolve();
-			await turn;
-			await manager.dispose({ timeoutMs: 100 });
-		}
-	});
+			const turn = root.run([wait, parallelTool], event => {
+				if (event.type === "tool_execution_update" && event.toolName === wait.name) waitEntered.resolve();
+				if (event.type === "tool_execution_end" && event.toolName === parallelTool.name) parallelDone.resolve();
+			});
+			try {
+				await workerEntered.promise;
+				await waitEntered.promise;
+				if (hasParallelTool) await parallelEntered.promise;
+				await withPause(session, async run => {
+					const screenAfterPoll = () => {
+						vi.advanceTimersByTime(1_000);
+						return run.screen();
+					};
+					expect(run.screen()).toContain("Unsettled turns: 2");
+					releaseWorker.resolve();
+					await worker.parked;
+					if (hasParallelTool) {
+						expect(screenAfterPoll()).toContain("Unsettled turns: 1");
+						releaseParallel.resolve();
+						await parallelDone.promise;
+					}
+					expect(screenAfterPoll()).toContain("Paused — ready to suspend");
+					expect(session.isStreaming).toBe(true);
+					expect(manager.getJob(jobId)?.status).toBe("running");
+				});
+				releaseParallel.resolve();
+				await turn;
+				expect(rootMock.calls[1]?.context.messages).toContainEqual(
+					expect.objectContaining({
+						role: "toolResult",
+						toolName: "vibe_wait",
+						content: [expect.objectContaining({ text: expect.stringContaining("worker done") })],
+					}),
+				);
+			} finally {
+				root.controller.abort();
+				worker.controller.abort();
+				releaseWorker.resolve();
+				releaseParallel.resolve();
+				await turn;
+				await manager.dispose({ timeoutMs: 100 });
+			}
+		},
+	);
 
 	// Ctrl+C resumes too, never abort-and-stay-paused.
 	it.each(["escape", "ctrl+c"])("engages the gate for the screen's lifetime and releases it on %s", async key => {
