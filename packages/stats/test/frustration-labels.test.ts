@@ -44,6 +44,11 @@ describe("judge panel model grouping", () => {
 		});
 	});
 
+	it("keeps dot-delimited GPT tiers apart from plain GPT 5.6", () => {
+		const merged = mergeFrustrationRows([row("gpt-5.6"), row("gpt-5.6.luna"), row("gpt-5.6.sol")]);
+		expect(merged.map(stats => stats.label).sort()).toEqual(["gpt 5.6", "gpt luna 5.6", "gpt sol 5.6"]);
+	});
+
 	it("labels Gemini 4 Argon as 'argon 4'", () => {
 		const merged = mergeFrustrationRows([row("gemini-4-argon")]);
 		expect(merged[0]!.label).toBe("argon 4");
