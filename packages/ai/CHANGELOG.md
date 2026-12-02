@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- AI/ML API chat requests sent to `https://api.aimlapi.com` now identify oh-my-pi to the gateway with client-identity headers; requests to any other base URL, and redirects away from that origin, carry none of them ([#17374](https://github.com/can1357/oh-my-pi/pull/17374) by [@hugoaimlapi](https://github.com/hugoaimlapi))
+
 ### Fixed
 
+- Fixed a model or request header spelled in a different case being joined to, instead of replacing, a built-in Kimi Code, ClinePass, or AI/ML API client header ([#17374](https://github.com/can1357/oh-my-pi/pull/17374) by [@hugoaimlapi](https://github.com/hugoaimlapi))
 - Fixed Codex and OpenAI Responses usage recording cache writes as 0 when the provider reported only `cache_write_tokens_details` TTL buckets ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria))
 - Tool-call arguments on OpenAI-compatible chat completions hosts show as they stream, so tool cards fill in and speculative subagent launch can start early ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Claude usage polling probes each account once per cycle whichever API URL form a caller passes, and a 429 holds every account on the endpoint (across sessions) for the server's `Retry-After` instead of letting each account collect its own ([#16950](https://github.com/can1357/oh-my-pi/issues/16950))
@@ -18,8 +23,6 @@
 
 ### Added
 
-- AI/ML API chat requests sent to `https://api.aimlapi.com` now identify oh-my-pi to the gateway with client-identity headers; requests to any other base URL, and redirects away from that origin, carry none of them ([#17374](https://github.com/can1357/oh-my-pi/pull/17374) by [@hugoaimlapi](https://github.com/hugoaimlapi))
-- Thinking blocks in streamed replies now include a `duration` field with the time the model spent thinking, in milliseconds. Saved replies keep their thinking time.
 - Thinking blocks in streamed replies now include a `duration` field giving the model's thinking time in milliseconds. Saved replies keep this value.
 
 ### Fixed
@@ -564,7 +567,6 @@
 
 ### Fixed
 
-- Fixed a model or request header spelled in a different case being joined to, instead of replacing, a built-in Kimi Code, ClinePass, or AI/ML API client header ([#17374](https://github.com/can1357/oh-my-pi/pull/17374) by [@hugoaimlapi](https://github.com/hugoaimlapi))
 - Fixed native judgment requests (TypeSafe, OpenRouter Decisions, OpenAI Decisions, Workers AI) sending credentials in their state unredacted while credential redaction was on ([#17443](https://github.com/can1357/oh-my-pi/pull/17443))
 - Fixed every new Codex session, including each subagent, losing a response and retrying when the native turn lane refuses live steering; once refused, later sessions on the same account, endpoint, and model queue follow-ups for four hours ([#14158](https://github.com/can1357/oh-my-pi/issues/14158), [#17438](https://github.com/can1357/oh-my-pi/pull/17438) by [@wolfiesch](https://github.com/wolfiesch))
 - Fixed Cursor models served through `omp auth-gateway` being told their file and shell tools were unavailable while the client ran the calls anyway, in Cursor's own argument shape (edits failed validation); each call now reaches the client as one of its own tools and the turn stops with `toolUse` until the result comes back ([#17382](https://github.com/can1357/oh-my-pi/pull/17382) by [@eggpeat](https://github.com/eggpeat))
