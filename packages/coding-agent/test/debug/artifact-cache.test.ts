@@ -145,24 +145,69 @@ describe("artifact cache", () => {
 		expect(result).toEqual({ removed: 4 });
 	});
 
+	/**
+	 * On Windows a session whose `<session>/local` reaches 180 characters spills into
+	 * `omp-local/<session id>` under the temporary directory, with or without a session folder.
+	 */
+	it("removes spills from a long session's temporary local root and keeps its other files", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
+		const project = path.join(root, "-project");
+		const sessions = ["long-a", "long-b"].map(id => ({
+			dir: path.join(project, `${id}-${"x".repeat(140)}`),
+			local: path.join(tmpDir, "omp-local", id),
+			header: `${JSON.stringify({ type: "session", id })}\n`,
+		}));
+		const draft = path.join(sessions[0].dir, "draft.txt");
+		await Bun.write(draft, "Unsent prompt");
+		await age(sessions[0].dir, 60);
+		for (const { dir, local, header } of sessions) {
+			expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+			await Bun.write(`${dir}.jsonl`, header);
+			await Bun.write(path.join(local, "1.log"), "Spilled tool output");
+			await Bun.write(path.join(local, "PLAN.md"), "Session plan\n");
+			for (const target of [`${dir}.jsonl`, path.join(local, "1.log"), path.join(local, "PLAN.md"), local]) {
+				await age(target, 60);
+			}
+		}
+		expect(await exists(sessions[1].dir)).toBe(false);
+
+		expect(await clearArtifactCache(root, 30, { platform: "win32", tmpDir })).toEqual({ removed: 2 });
+		for (const { dir, local, header } of sessions) {
+			expect(await exists(path.join(local, "1.log"))).toBe(false);
+			expect(await Bun.file(path.join(local, "PLAN.md")).text()).toBe("Session plan\n");
+			expect(await exists(local)).toBe(true);
+			expect(await Bun.file(`${dir}.jsonl`).text()).toBe(header);
+		}
+		expect(await Bun.file(draft).text()).toBe("Unsent prompt");
+	});
+
 	it("counts only spills and agrees with the clear", async () => {
 		const root = await tempDir("omp-artifact-cache-");
+		const tmpDir = await tempDir("omp-artifact-cache-tmp-");
 		const project = path.join(root, "-project");
 		const now = Math.floor(Date.now() / 1000) * 1000;
-		const fixtures: { name: string; days: number; spills: Record<string, string> }[] = [
+		const fixtures: { name: string; days: number; spills: Record<string, string>; id?: string }[] = [
 			{ name: "stale", days: 60, spills: { "local/1.log": "a", "local/2.log": "bb", "3.bash.log": "ccc" } },
 			{ name: "fresh", days: 1, spills: { "local/1.log": "dddd" } },
 			{ name: "older", days: 90, spills: {} },
+			{ name: `long-${"x".repeat(140)}`, days: 70, spills: {}, id: "long" },
 		];
 		const keptFiles = {
 			"draft.txt": "Unsent prompt",
 			"local/notes.log": "Session notes\n",
 		};
-		for (const { name, days, spills } of fixtures) {
+		const externalSpill = path.join(tmpDir, "omp-local", "long", "1.log");
+		for (const { name, days, spills, id } of fixtures) {
 			const dir = path.join(project, name);
 			const transcript = `${dir}.jsonl`;
 			const when = new Date(now - days * DAY_MS);
-			await Bun.write(transcript, "{}\n");
+			await Bun.write(transcript, id ? `${JSON.stringify({ type: "session", id })}\n` : "{}\n");
+			if (id) {
+				expect(path.resolve(dir, "local").length).toBeGreaterThanOrEqual(180);
+				await Bun.write(externalSpill, "hello");
+				await fs.utimes(externalSpill, when, when);
+			}
 			for (const [file, content] of Object.entries({ ...keptFiles, ...spills })) {
 				const target = path.join(dir, file);
 				await Bun.write(target, content);
@@ -173,13 +218,18 @@ describe("artifact cache", () => {
 			await fs.utimes(dir, when, when);
 		}
 
-		expect(await getArtifactCacheStats(root)).toEqual({
-			count: 4,
-			totalSize: 10,
-			oldestDate: new Date(now - 60 * DAY_MS),
+		const options = { platform: "win32", tmpDir } as const;
+		expect(await getArtifactCacheStats(root, options)).toEqual({
+			count: 5,
+			totalSize: 15,
+			oldestDate: new Date(now - 70 * DAY_MS),
 		});
-		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 3 });
-		for (const { name } of fixtures) {
+		expect(await clearArtifactCache(root, 30, options)).toEqual({ removed: 4 });
+		expect(await exists(path.dirname(externalSpill))).toBe(false);
+		expect(await exists(path.join(tmpDir, "omp-local"))).toBe(true);
+		for (const { name, id } of fixtures) {
+			const transcript = `${path.join(project, name)}.jsonl`;
+			expect(await Bun.file(transcript).text()).toBe(id ? `${JSON.stringify({ type: "session", id })}\n` : "{}\n");
 			for (const [file, content] of Object.entries(keptFiles)) {
 				expect(await Bun.file(path.join(project, name, file)).text(), `${name}/${file}`).toBe(content);
 			}
