@@ -33,6 +33,7 @@ import {
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
+	findTranscriptUsageAnchor,
 	invalidateMessageCache,
 	isTranscriptUsageAnchor,
 	NativeCompactionError,
@@ -69,6 +70,7 @@ import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { isSameModelTurn } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -4910,21 +4912,17 @@ export class SessionMaintenance {
 		);
 		const messages = this.#host.messages();
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
-		// Provider usage describes the active model's last request, so the failed
-		// turn comes off it at the active model's count. The local floor counts
-		// what `model` itself would be sent: another reader drops the active
-		// model's natively replayed reasoning, a cold session drops its own, and
-		// a reader without image input gets each archive as text.
-		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
+		// The local floor counts what `model` itself would be sent: another reader
+		// drops the active model's natively replayed reasoning, a cold session
+		// drops its own, a reader without image input gets each archive as text,
+		// and a request that carries no images sends each as its placeholder text.
 		const tokenizerOptions = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
+			imagePlaceholder: this.#host.agent.imagePlaceholderFor(model),
 		};
 		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
 			? this.#tokenizer
 			: new Tokenizer(model, tokenizerOptions);
-		const storedExcludedTokens = activeExcludedMessage
-			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
-			: 0;
 		const branch = this.#host.sessionManager.getBranch();
 		if (
 			this.#model &&
@@ -4933,7 +4931,9 @@ export class SessionMaintenance {
 			// `model` stands on another compaction boundary than the active model
 			// (it cannot replay a provider-native compaction, or can replay one the
 			// active model cannot), so neither the provider usage nor the live
-			// messages describe what it would be sent: count its own context.
+			// messages describe what it would be sent: count its own context, the
+			// native content it replays included, as for any candidate no usage
+			// describes.
 			const readerMessages = this.#host.buildDisplaySessionContext(model).messages;
 			// The rebuild can return copies (secret deobfuscation), so the failed turn also matches by what
 			// it holds; at most one message is dropped, newest first, so an earlier reply sharing its
@@ -4951,34 +4951,40 @@ export class SessionMaintenance {
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(sentMessages, { excludeEncryptedReasoning: true });
+				tokenizer.countMessages(sentMessages);
 			return readerTokens <= fitBudget;
 		}
-		// Provider usage carries the reasoning the active model's request replayed,
-		// so it moves into `model`'s domain by the difference in replayed
-		// reasoning. Usage leaves out the anchor turn's own output, so this may
-		// subtract reasoning it never held; the local floor below still bounds it.
-		let replayedReasoningShift = 0;
-		if (tokenizer !== this.#tokenizer) {
-			const retained = activeExcludedMessage ? messages.filter(m => m !== activeExcludedMessage) : messages;
-			replayedReasoningShift =
-				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
+		// The status count is the active model's figure: its tokenizer counts
+		// everything after the provider usage it anchors on, or all of it when
+		// nothing anchors. It describes what `model` is sent only when `model` is
+		// the active model and produced that usage.
+		const anchor = findTranscriptUsageAnchor(messages);
+		const usageDescribesModel =
+			this.#model?.api === model.api &&
+			modelsAreEqual(this.#model, model) &&
+			(!anchor || isSameModelTurn(anchor.message, model));
+		const readerMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model);
+		if (!usageDescribesModel) {
+			// No usage describes the request, so count all of it. The local floor leaves to usage the
+			// native content a turn replays (signed or redacted reasoning, Anthropic server-tool blocks),
+			// and `model` can replay it too: a sibling Claude model on the same deployment keeps the
+			// reasoning, and an Anthropic model on the same provider keeps the server-tool blocks. Its
+			// tokenizer charges only what `model`'s request carries.
+			const readerTokens =
+				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
+				tokenizer.countMessages(readerMessages) -
+				(activeExcludedMessage ? tokenizer.countMessage(activeExcludedMessage) : 0);
+			return readerTokens <= fitBudget;
 		}
+		// The failed turn comes off the figure at the active model's count, as
+		// the status count added it, and off the floor at `model`'s.
 		const residualTokens = compactionContextTokens(
-			Math.max(
-				0,
-				(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
-					providerExcludedTokens +
-					replayedReasoningShift,
-			),
-			Math.max(
-				0,
-				this.#estimateStoredContextTokens(
-					[],
-					tokenizer,
-					this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model),
-				) - storedExcludedTokens,
-			),
+			(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
+				(activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0),
+			this.#estimateStoredContextTokens([], tokenizer, readerMessages) -
+				(activeExcludedMessage
+					? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
+					: 0),
 		);
 		return residualTokens <= fitBudget;
 	}

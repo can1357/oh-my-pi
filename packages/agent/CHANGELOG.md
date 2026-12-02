@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AgentOptions.imagePlaceholder`, so the tokenizer counts each image as the text a request sends in its place, and `wrapFileMention(path, content)`, the `<file>` text an `@file` mention sends ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Branch summaries no longer overrun the summarizer's input on branches of many short turns, described images or saved call notices, and the tokenizer no longer charges a model for Anthropic server-tool blocks or another model's redacted thinking its request does not carry, and counts hidden custom messages and `@file` mentions as they are sent ([#20892](https://github.com/can1357/oh-my-pi/pull/20892) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed

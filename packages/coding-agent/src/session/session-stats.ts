@@ -41,6 +41,8 @@ interface PendingContextSnapshot {
 	 * compaction (older epoch) so the latter never out-ranks this snapshot.
 	 */
 	epoch: number;
+	/** The image policy (`Tokenizer.imagePlaceholder`) `promptTokens` was counted under. */
+	imagePlaceholder: string | undefined;
 }
 
 /** Capabilities the stats tracker borrows from its owning session. */
@@ -55,6 +57,58 @@ export interface SessionStatsTrackerHost {
 function correctedPromptTokens(assistant: AssistantMessage): number {
 	const providerPromptTokens = assistant.contextSnapshot?.promptTokens ?? calculatePromptTokens(assistant.usage);
 	return Math.max(0, providerPromptTokens - (assistant.contextSnapshot?.historyRewriteTokensRemoved ?? 0));
+}
+
+/**
+ * Key under which the host stamps an assistant reply with the image policy (`Tokenizer.imagePlaceholder`, or
+ * `null` for images sent) its request was converted under. The policy can change while the request is in
+ * flight, so the snapshot saved with the reply reads this instead of the live one.
+ */
+export const kRequestImagePlaceholder = Symbol("request-image-placeholder");
+
+/**
+ * Whether `message` holds an image: in its content, a `!` run's terminal output, an `@file` mention or a
+ * snapcompact archive.
+ */
+function holdsImage(message: AgentMessage): boolean {
+	switch (message.role) {
+		case "user":
+		case "developer":
+		case "custom":
+		case "hookMessage":
+		case "toolResult":
+			return typeof message.content !== "string" && message.content.some(block => block.type === "image");
+		case "bashExecution":
+			return (message.images?.length ?? 0) > 0;
+		case "fileMention":
+			return message.files.some(file => file.image !== undefined);
+		case "compactionSummary":
+			return message.blocks
+				? message.blocks.some(block => block.type === "image")
+				: (message.images?.length ?? 0) > 0;
+		default:
+			return false;
+	}
+}
+
+/**
+ * Whether the provider prompt `assistant` reports, its reply to `messages` before `anchorIndex`, charged each
+ * image as `tokenizer` counts it: as the same text in its place, or as pixels. Under another image policy, such as
+ * after a switch to a model that cannot read images or a change to `images.blockImages`, its usage anchors a count
+ * only when that prompt carried no image, which costs the same under every policy. A snapshot saved before the
+ * policy was recorded is taken to have charged pixels.
+ */
+function sentImagesAsCounted(
+	assistant: AssistantMessage,
+	messages: readonly AgentMessage[],
+	anchorIndex: number,
+	tokenizer: Tokenizer,
+): boolean {
+	if ((assistant.contextSnapshot?.imagePlaceholder ?? undefined) === tokenizer.imagePlaceholder) return true;
+	for (let index = 0; index < anchorIndex; index++) {
+		if (holdsImage(messages[index])) return false;
+	}
+	return true;
 }
 
 function isUsageWindowBoundary(entry: SessionEntry): boolean {
@@ -320,6 +374,7 @@ export class SessionStatsTracker {
 		const useAnchor =
 			anchorAssistant !== undefined &&
 			anchorIndex !== -1 &&
+			sentImagesAsCounted(anchorAssistant, activeMessages, anchorIndex, tokenizer) &&
 			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch));
 		if (useAnchor && anchorAssistant) {
 			anchored = true;
@@ -332,7 +387,7 @@ export class SessionStatsTracker {
 				pendingTokens,
 				tokenizer,
 			);
-		} else if (pending) {
+		} else if (pending && pending.imagePlaceholder === tokenizer.imagePlaceholder) {
 			anchored = true;
 			usedTokens = this.#anchoredUsedTokens(
 				pending.promptTokens,
@@ -347,7 +402,7 @@ export class SessionStatsTracker {
 
 		if (!anchored && !pending && branchEntries.length === 0) {
 			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
-			if (liveAnchor) {
+			if (liveAnchor && sentImagesAsCounted(liveAnchor.message, activeMessages, liveAnchor.index, tokenizer)) {
 				usedTokens = this.#anchoredUsedTokens(
 					correctedPromptTokens(liveAnchor.message),
 					liveAnchor.message.contextSnapshot ?? current,
@@ -481,9 +536,16 @@ export class SessionStatsTracker {
 	}
 
 	/** Sets or clears the in-flight context snapshot. */
-	setPendingSnapshot(snapshot: Omit<PendingContextSnapshot, "epoch" | "toolSchemaTokens"> | undefined): void {
+	setPendingSnapshot(
+		snapshot: Omit<PendingContextSnapshot, "epoch" | "toolSchemaTokens" | "imagePlaceholder"> | undefined,
+	): void {
 		this.#pendingContextSnapshot = snapshot
-			? { ...snapshot, toolSchemaTokens: this.#currentToolSchemaTokens(), epoch: this.#compactionEpoch }
+			? {
+					...snapshot,
+					toolSchemaTokens: this.#currentToolSchemaTokens(),
+					epoch: this.#compactionEpoch,
+					imagePlaceholder: this.#tokenizer.imagePlaceholder,
+				}
 			: undefined;
 		this.#contextUsageRevision++;
 	}
