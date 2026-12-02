@@ -386,8 +386,22 @@ describe("/mcp auth commands", () => {
 			expect(tokenRequests[0]?.get("client_secret")).toBe("a-secret");
 		});
 
-		test("does not reuse a client from another issuer sharing the token endpoint", async () => {
-			const FOREIGN_ISSUER = "https://foreign.example.com";
+		const FOREIGN_ISSUER = "https://foreign.example.com";
+		test.each([
+			["standard metadata", pinnedMetadata],
+			[
+				"nested metadata",
+				{
+					issuer: PIN,
+					oauth: {
+						issuer: FOREIGN_ISSUER,
+						authorization_url: ENDPOINTS.authorization_endpoint,
+						token_url: TOKEN_URL,
+						client_id: "b-client",
+					},
+				},
+			],
+		])("does not reuse a client from another issuer sharing the token endpoint with %s", async (_, metadata) => {
 			await writeEnvServer({
 				oauth: { authorizationServer: PIN },
 				auth: {
@@ -401,7 +415,7 @@ describe("/mcp auth commands", () => {
 			await seedCredential(TOKEN_URL, FOREIGN_ISSUER);
 			acceptConnect();
 			const tokenRequests: URLSearchParams[] = [];
-			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			routeFetch({ [AUTH_SERVER_METADATA]: metadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
 			const authUrls = loginViaAuthUrl(true);
 
 			await reauth();

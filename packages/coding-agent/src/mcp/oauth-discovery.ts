@@ -632,7 +632,6 @@ export async function discoverOAuthEndpoints(
 				// An authorization server's supported scopes are a catalogue, not a grant request.
 				scopes: protectedScopes ?? metadataScopes,
 				resource,
-				...(authorizationServer !== undefined ? { issuerPinned: true } : {}),
 			};
 		}
 
@@ -659,7 +658,6 @@ export async function discoverOAuthEndpoints(
 										: undefined,
 					scopes: protectedScopes ?? metadataScopes ?? readMetadataScopes(oauthData, scopeOptions),
 					resource,
-					...(authorizationServer !== undefined ? { issuerPinned: true } : {}),
 				};
 			}
 		}
@@ -712,7 +710,14 @@ export async function discoverOAuthEndpoints(
 						const endpoints = issuerOk
 							? findEndpoints(metadata, { includeSupportedScopes: isResourceMetadata })
 							: null;
-						if (endpoints) return endpoints;
+						if (endpoints) {
+							if (authorizationServer !== undefined) {
+								// Only the top-level issuer was validated against the pin.
+								endpoints.issuerUrl = authorizationServer;
+								endpoints.issuerPinned = true;
+							}
+							return endpoints;
+						}
 
 						// The first protected-resource document that lists authorization
 						// servers is authoritative for this resource: queue them and stop
