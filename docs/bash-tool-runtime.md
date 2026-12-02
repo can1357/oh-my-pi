@@ -90,7 +90,7 @@ A hoisted host `cd` target is resolved relative to session cwd and validated via
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
 
-The default timeout is 300 seconds. `timeout: 0` disables the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
+The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
 
 ## 4) Artifact allocation
 

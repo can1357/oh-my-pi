@@ -513,7 +513,9 @@ await Promise.withResolvers().promise;`;
 
 	it("reports an open on one line, naming the page only when it is not the requested URL", async () => {
 		const server = serve((url, request) => {
-			if (url.pathname === "/moved") return Response.redirect(new URL("/landed", request.url).href, 302);
+			if (url.pathname === "/moved") {
+				return Response.redirect(new URL("/landed?token=s3cret#frag", request.url).href, 302);
+			}
 			return html(`<title>${url.pathname === "/landed" ? "Landed" : "Requested page"}</title>`);
 		});
 		const { open } = browserHost();
@@ -528,6 +530,7 @@ await Promise.withResolvers().promise;`;
 		expect(reused).toBe(reused.split("\n")[0]);
 		expect(reused).toStartWith(`Reused tab "${name}" on `);
 		expect(reused).toEndWith(`, at ${landed}, titled "Landed"`);
+		expect(reused).not.toContain("s3cret");
 		expect(await open({ name })).toEndWith(`, at ${landed}, titled "Landed"`);
 	});
 

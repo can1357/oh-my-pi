@@ -365,6 +365,16 @@ describe("hyperlinks", () => {
 		expect(cellGrid(rows)[0]![0]!.link).toBe("https://e.com/d");
 	});
 
+	it("keeps the suffix of a link with nothing visible to click when linkUrls is off", () => {
+		for (const source of [
+			"[](https://e.com/d) x",
+			"[   ](https://e.com/d) x",
+			"[![](https://img.test/a.png)](https://e.com/d) x",
+		]) {
+			expect(plain(source, 80, { linkUrls: false, hyperlinks: true }).join(" ")).toContain("(https://e.com/d)");
+		}
+	});
+
 	it("links through a resolved target while showing the written href", () => {
 		const rows = render("see [x](./a.ts)", 40, {
 			hyperlinks: true,

@@ -28,6 +28,7 @@ const DARK_TRUECOLOR = {
 	dark: true,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
 } as const;
 
 let changes: ThemeChange[];

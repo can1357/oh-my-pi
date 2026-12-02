@@ -393,7 +393,7 @@ describe("agentLoop with AgentMessage", () => {
 		});
 
 		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "thinking", thinking: "Plan." },
+			{ type: "thinking", thinking: "Plan.", duration: expect.any(Number) },
 			{ type: "text", text: "Checking the build." },
 		]);
 		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "developer", "assistant"]);
