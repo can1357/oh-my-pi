@@ -5,6 +5,9 @@
 ### Breaking Changes
 
 - `TerminalIdentity.glyphs` moved to `TerminalCapabilities.glyphs`: a Glyph Protocol confirmation now notifies `onCapabilities` listeners
+### Changed
+
+- Improved terminal rendering throughput and responsiveness by writing POSIX TTY frames asynchronously with backpressure, trimming unstyled trailing spaces, shifting synchronized inline and fullscreen scroll regions, and caching Markdown, diff hunk, and fullscreen transcript layout work ([#21365](https://github.com/can1357/oh-my-pi/pull/21365) by [@asuffield](https://github.com/asuffield)).
 
 ### Fixed
 

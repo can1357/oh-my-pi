@@ -55,4 +55,99 @@ describe("streamSink", () => {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"coalesces async fd writes in FIFO order, propagates fatal fd errors, and discards queued frames on setSyncMode(true)",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-fd-"));
+			try {
+				const outPath = path.join(dir, "fifo.bin");
+				const fd = fs.openSync(outPath, "w");
+				try {
+					const errors: unknown[] = [];
+					const sink = streamSink(
+						{ write: () => true, once: () => {}, isTTY: true, fd },
+						{ conpty: () => false, onError: err => errors.push(err) },
+					);
+					sink.write("first-");
+					sink.write("second-");
+					sink.write("third");
+					let drainCalled = false;
+					sink.onDrain(() => {
+						drainCalled = true;
+					});
+					await sink.flush();
+					expect(drainCalled).toBe(true);
+					expect(sink.pending()).toBe(0);
+					expect(fs.readFileSync(outPath, "utf8")).toBe("first-second-third");
+					expect(errors).toEqual([]);
+
+					// Switching to sync mode discards unstarted async chunks and writes synchronously.
+					sink.write("A".repeat(80 * 1024));
+					sink.setSyncMode?.(true);
+					expect(sink.pending()).toBe(0);
+					await sink.flush();
+					sink.write("!RESTORE!");
+					const content = fs.readFileSync(outPath, "utf8");
+					expect(content).toContain("\x1b[?2026l\x1b\\\x1b[0m\x1b]8;;\x1b\\\x1b[r!RESTORE!");
+					// At most the single 64KB chunk already in-flight + reset prefix was written; the trailing 16KB was discarded.
+					expect(content.length).toBeLessThan(
+						"first-second-third\x1b[?2026l\x1b\\\x1b[0m\x1b]8;;\x1b\\\x1b[r!RESTORE!".length + 64 * 1024 + 1,
+					);
+					sink.write("!SYNC_TAIL!");
+					expect(fs.readFileSync(outPath, "utf8")).toEndWith("!SYNC_TAIL!");
+
+					// Even when a sync write runs immediately while an async write is still in-flight,
+					// reset prefix and payload are emitted in one writeSync call without interleaving.
+					sink.setSyncMode?.(false);
+					sink.write("B".repeat(70 * 1024));
+					sink.setSyncMode?.(true);
+					sink.write("!AFTER_DISCARD!");
+					await sink.flush();
+					const after = fs.readFileSync(outPath, "utf8");
+					expect(after).toContain("\x1b[?2026l\x1b\\\x1b[0m\x1b]8;;\x1b\\\x1b[r!AFTER_DISCARD!");
+					expect(after).toEndWith("!AFTER_DISCARD!");
+
+					// A flush() registered inside an onDrain callback for a second write must not resolve on the first drain.
+					sink.setSyncMode?.(false);
+					let secondFlushed = false;
+					let secondFlushPromise: Promise<void> | undefined;
+					sink.write("batch-one-");
+					sink.onDrain(() => {
+						sink.write("batch-two");
+						secondFlushPromise = sink.flush().then(() => {
+							secondFlushed = true;
+						});
+						expect(secondFlushed).toBe(false);
+					});
+					await sink.flush();
+					await secondFlushPromise;
+					expect(secondFlushed).toBe(true);
+					expect(fs.readFileSync(outPath, "utf8")).toEndWith("batch-one-batch-two");
+				} finally {
+					fs.closeSync(fd);
+				}
+
+				// Read-only fd triggers fatal EBADF via onError without racing on closed fd reuse.
+				const roPath = path.join(dir, "readonly.bin");
+				fs.writeFileSync(roPath, "");
+				const roFd = fs.openSync(roPath, "r");
+				try {
+					const errors: unknown[] = [];
+					const brokenSink = streamSink(
+						{ write: () => true, once: () => {}, isTTY: true, fd: roFd },
+						{ onError: err => errors.push(err) },
+					);
+					brokenSink.write("hello");
+					await brokenSink.flush();
+					expect(errors.length).toBe(1);
+					expect(() => brokenSink.write("after-error")).toThrow();
+				} finally {
+					fs.closeSync(roFd);
+				}
+			} finally {
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
 });
