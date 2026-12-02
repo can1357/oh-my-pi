@@ -152,8 +152,10 @@ rust_library(
 # a test in a user namespace that maps one uid, so those tests (named by their
 # `foreign_owner` modules) run from a target of their own with no sandbox, and
 # the main target skips them. Run that target as root: otherwise each of its
-# tests prints "not run: ..." on stderr and passes. It runs the main target's
-# test binary, so the two cannot differ in what they build.
+# tests prints "not run: ..." on stderr and passes. Such a pass says nothing of
+# another host, so the target runs here each time: `local` keeps it off remote
+# execution and caches, `external` off cached results. It runs the main
+# target's test binary, so the two cannot differ in what they build.
 _FOREIGN_OWNER_TESTS = "::foreign_owner::"
 
 rust_test(
@@ -175,7 +177,7 @@ native_test(
     src = ":builtins_test",
     out = "builtins_foreign_owner_test.bin",
     args = [_FOREIGN_OWNER_TESTS],
-    tags = ["no-sandbox"],
+    tags = ["external", "local"],
     target_compatible_with = select({
         "@platforms//os:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
