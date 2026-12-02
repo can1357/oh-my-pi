@@ -71,6 +71,7 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					terminalRows={screen.rows}
 					fillHeight
 					standalone
+					windowed={() => screen.shell.native() && screen.shell.host?.feature("window") === true}
 					projectName={options.scopeLabel === false ? undefined : path.basename(getProjectDir())}
 					onSelect={session => done.resolve(session as T)}
 					onCancel={() => done.resolve(null)}

@@ -36,7 +36,10 @@ pub(crate) enum ProcMatchMode {
 
 #[derive(Default)]
 struct ProcMatchOptions {
-	patterns:          Vec<String>,
+	/// The pattern operands joined with spaces: `pkill -f bun test` means
+	/// `'bun test'`, not BSD's `bun` or `test`, which signals far more than an
+	/// unquoted phrase intends.
+	pattern:           Option<String>,
 	full:              bool,
 	exact:             bool,
 	ignore_case:       bool,
@@ -750,7 +753,13 @@ fn parse_proc_match_args(
 			index += 1;
 			continue;
 		}
-		options.patterns.push(arg.clone());
+		match &mut options.pattern {
+			Some(pattern) => {
+				pattern.push(' ');
+				pattern.push_str(arg);
+			},
+			None => options.pattern = Some(arg.clone()),
+		}
 		index += 1;
 	}
 
@@ -826,10 +835,7 @@ fn validate_proc_match_options(
 	mode: ProcMatchMode,
 	options: &ProcMatchOptions,
 ) -> std::result::Result<(), (u8, String)> {
-	if !cfg!(target_os = "macos") && options.patterns.len() > 1 {
-		return Err((2, "only one pattern can be provided".to_string()));
-	}
-	if options.patterns.is_empty() && !has_proc_selectors(options) {
+	if options.pattern.is_none() && !has_proc_selectors(options) {
 		return Err((2, "no matching criteria specified".to_string()));
 	}
 	if options.invert && (options.newest || options.oldest) {
@@ -863,14 +869,14 @@ fn has_proc_selectors(options: &ProcMatchOptions) -> bool {
 		|| !options.states.is_empty()
 }
 
-/// Compiles the pattern operands.
+/// Compiles the pattern, if any.
 ///
 /// # Errors
 /// The message for a pattern the C library rejects.
-fn compile_patterns(options: &ProcMatchOptions) -> std::result::Result<Vec<ProcPattern>, String> {
+fn compile_pattern(options: &ProcMatchOptions) -> std::result::Result<Option<ProcPattern>, String> {
 	options
-		.patterns
-		.iter()
+		.pattern
+		.as_deref()
 		.map(|pattern| {
 			ProcPattern::new(pattern, options.ignore_case, options.exact).map_err(|err| {
 				if cfg!(target_os = "macos") {
@@ -880,7 +886,7 @@ fn compile_patterns(options: &ProcMatchOptions) -> std::result::Result<Vec<ProcP
 				}
 			})
 		})
-		.collect()
+		.transpose()
 }
 
 /// Most processes one `pkill` signals; a larger selection is refused ([`kill_refusal`]).
@@ -935,7 +941,7 @@ fn select_processes(
 	mode: ProcMatchMode,
 	options: &mut ProcMatchOptions,
 ) -> std::result::Result<(Vec<proc_snapshot::ProcInfo>, proc_snapshot::HostProcesses), String> {
-	let patterns = compile_patterns(options)?;
+	let pattern = compile_pattern(options)?;
 	let all = proc_snapshot::ProcInfo::all();
 	let host = proc_snapshot::HostProcesses::resolve_in(&all);
 	let host_pid = std::process::id() as i32;
@@ -995,16 +1001,16 @@ fn select_processes(
 		if forbidden.contains(&process.pid()) {
 			continue;
 		}
-		// Read once under `-f`: both the subject the patterns match and the guard
+		// Read once under `-f`: both the subject the pattern matches and the guard
 		// ([`guard_counts`]) read these arguments.
-		let args = (options.full && (guard || !patterns.is_empty())).then(|| process.args());
-		let pattern_matches = patterns.is_empty() || {
+		let args = (options.full && (guard || pattern.is_some())).then(|| process.args());
+		let pattern_matches = pattern.as_ref().is_none_or(|pattern| {
 			let subject = match &args {
 				Some(args) => args.join(" "),
 				None => process.match_name(),
 			};
-			patterns.iter().any(|pattern| pattern.is_match(&subject))
-		};
+			pattern.is_match(&subject)
+		});
 		let selectors_match = (options.parents.is_empty()
 			|| process
 				.ppid()
@@ -1082,7 +1088,7 @@ fn write_proc_match_help(
 		ProcMatchMode::Wait => "wait for matching processes",
 	};
 	writeln!(output, "Usage: {name} [options] [pattern ...]")?;
-	writeln!(output, "{action}")?;
+	writeln!(output, "{action}; pattern words join with spaces into one regex")?;
 	writeln!(
 		output,
 		"  -f full command  -x exact  -i ignore case  -v invert  -n newest  -o oldest"
