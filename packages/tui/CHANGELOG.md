@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `TerminalIdentity.glyphs` moved to `TerminalCapabilities.glyphs`: a Glyph Protocol confirmation now notifies `onCapabilities` listeners
+
 ### Fixed
 
 - Multi-line pastes under tmux with `extended-keys` now keep their line breaks instead of inserting `[106;5u` text and corrupting the screen ([#21159](https://github.com/can1357/oh-my-pi/issues/21159)).

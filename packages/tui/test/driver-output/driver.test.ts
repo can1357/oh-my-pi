@@ -20,7 +20,6 @@ class FakeInput implements TerminalInput {
 		version: null,
 		notify: "osc99",
 		richNotifications: false,
-		glyphs: false,
 	};
 	readonly log: string[] = [];
 	readonly #port: TerminalPort;
