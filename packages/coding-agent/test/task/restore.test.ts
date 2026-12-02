@@ -15,6 +15,7 @@ import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import type { SubagentSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { taskResult } from "../helpers/Ucodingagen10";
@@ -42,6 +43,7 @@ async function writeSubagent(
 	messages: Message[],
 	agent?: string,
 	parentToolCallId?: string,
+	spawnSpec?: Record<string, unknown>,
 ): Promise<string> {
 	const file = path.join(mainFile.slice(0, -6), `${id}.jsonl`);
 	const manager = await SessionManager.open(file, undefined, undefined, {
@@ -55,6 +57,7 @@ async function writeSubagent(
 		tools: ["read", "yield"],
 		agent,
 		parentToolCallId,
+		...(spawnSpec ? { spawnSpec: spawnSpec as unknown as SubagentSpawnSpec } : {}),
 	});
 	for (const message of messages) manager.appendMessage(message);
 	await manager.close();
@@ -388,5 +391,55 @@ describe("restoreSession (omp --restore)", () => {
 		} as unknown as AgentSession;
 
 		expect(await restoreSession(session)).toEqual({ turn: true, subagents: [] });
+	});
+
+	it("holds a restored subagent to the tighter of its stored and the live request budget", async () => {
+		tempDir = TempDir.createSync("@pi-restore-budget-");
+		const cwd = tempDir.path();
+		setSystemTime(new Date("2026-10-09T00:00:00Z"));
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		recordSessionActivation(main);
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		// A spawn parked under a 10-request budget in the run that ended; the live budget is the `task` default, 200.
+		setSystemTime(new Date("2026-10-09T00:01:00Z"));
+		await writeSubagent(mainFile, cwd, "Cut", cutOff, "task", undefined, {
+			v: 1,
+			prompt: { agentSystemPrompt: "sub prompt" },
+			wake: { agent: { name: "task", description: "", source: "bundled" }, softRequestBudget: 10 },
+		});
+		setSystemTime(new Date("2026-10-22T00:00:00Z"));
+		recordSessionActivation(main);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+		setSystemTime();
+		manager = new AsyncJobManager({});
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockResolvedValue({
+			index: 0,
+			id: "Cut",
+			agent: "task",
+			agentSource: "bundled",
+			task: "Cut task",
+			exitCode: 0,
+			output: "finished after the restart",
+			stderr: "",
+			truncated: false,
+			durationMs: 5,
+			tokens: 0,
+			requests: 1,
+		});
+		const session = {
+			sessionManager: active,
+			asyncJobManager: manager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: vi.fn(async () => false),
+		} as unknown as AgentSession;
+
+		expect((await restoreSession(session)).subagents).toEqual(["Cut"]);
+		await manager.getJob("Cut")!.promise;
+
+		expect(followUp.mock.calls[0]![0]).toMatchObject({ id: "Cut", softRequestBudget: 10 });
+		await active.close();
 	});
 });

@@ -38,10 +38,11 @@ import { extractSessionInit } from "../session/session-manager";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
-import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
+import { persistedAgentDefinition, persistedAgentName, tighterLimit } from "./persisted-revive";
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
+import { readSpawnSpec } from "./spawn-spec";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
@@ -185,15 +186,23 @@ async function startRevival(
 	// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
 	session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
 	await session.sessionManager.flush();
+	// The spawn's own wake inputs where the record stores them, its wake limits never looser than the live
+	// settings', as a revive from the stored session holds them; a record an older omp wrote keeps the
+	// runtime-neutral agent and the live wake limits.
+	const wake = readSpawnSpec(init).wake;
+	const liveBudget = softRequestBudgetFor(agentName, session.settings);
 	manager.register(
 		"task",
 		id,
 		async ({ signal }) => {
 			const result = await runSubagentFollowUpTurn({
 				id,
-				agent: persistedAgentDefinition(ref.displayName, init),
+				agent: wake?.agent ?? persistedAgentDefinition(ref.displayName, init),
 				message: init.task,
 				restore: true,
+				index: wake?.index,
+				description: wake?.description,
+				parentToolCallId: wake?.parentToolCallId,
 				continuing,
 				steps,
 				workPoolYieldItems: init.workPoolYieldItems,
@@ -203,8 +212,9 @@ async function startRevival(
 				eventBus: options.eventBus,
 				subagentEventBus: options.subagentEventBus,
 				artifactsDir: path.dirname(sessionFile),
-				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
-				...softRequestBudgetFor(agentName, session.settings),
+				maxRuntimeMs: tighterLimit(wake?.maxRuntimeMs, cfgTaskMaxRuntimeMs.get(session.settings)),
+				softRequestBudget: tighterLimit(wake?.softRequestBudget, liveBudget.softRequestBudget),
+				softRequestBudgetNotice: wake?.softRequestBudgetNotice ?? liveBudget.softRequestBudgetNotice,
 			});
 			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
 			const structuredOutput = result.structuredOutput;

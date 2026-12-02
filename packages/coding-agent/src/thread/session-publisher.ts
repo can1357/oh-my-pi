@@ -52,7 +52,6 @@ import type { AgentMessage, AgentTool, QueuedMessageGate } from "@oh-my-pi/pi-ag
 import type { Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
-import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import { deobfuscateAssistantContent } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -75,10 +74,10 @@ import {
 	type SessionHostProtocol,
 	type SessionQueuedEntry,
 	type SessionRunState,
-	type SessionSettingsSource,
 	type SessionViewState,
 	diffWireValue,
 	meteredDelta,
+	sessionSettingsSource,
 	type TokenRateUpdate,
 	toWireData,
 	type WireStreamUpdate,
@@ -164,18 +163,6 @@ function sameItems(a: readonly unknown[] | null, b: readonly unknown[] | null): 
 	if (!a || !b || a.length !== b.length) return false;
 	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
 	return true;
-}
-
-/** Main-side rebuild recipe of `settings` (see {@link SessionSettingsSource}). */
-function settingsSource(settings: Settings): SessionSettingsSource {
-	const layers: OverlayLayers[] = [];
-	let current: Settings | undefined = settings;
-	while (current && !isRpcProxy(current)) {
-		layers.push(current.overlayLayers());
-		current = current.overlayParent();
-	}
-	layers.reverse();
-	return { base: current ?? null, layers };
 }
 
 /** `entry` as the transcript shows it: model-authored text with secret placeholders restored. */
@@ -578,7 +565,7 @@ export class SessionPublisher {
 			queuedMessages: toWireData(session.getQueuedMessages()),
 			restorableQueue: toWireData({ steering: steering.map(queuedEntry), followUp: followUp.map(queuedEntry) }),
 			ephemeralMaxTokensPreservesRequest: session.ephemeralMaxTokensPreservesRequest(),
-			settings: settingsSource(session.settings),
+			settings: sessionSettingsSource(session.settings),
 		};
 	}
 }
@@ -612,8 +599,12 @@ function localModel(session: AgentSession, model: Model): Model {
 	return session.modelRegistry.find(model.provider, model.id) ?? model;
 }
 
-/** Worker-side implementation of {@link SessionHostProtocol}; commands flush state before their result posts. */
-export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol> = {
+/**
+ * Worker-side implementation of {@link SessionHostProtocol} but for `subagentParentInputs`, which the agents service
+ * adds where it exports the host (`thread/services/agents.ts`): that command serves the revive subsystem, whose
+ * imports reach this module. Commands flush state before their result posts.
+ */
+export const SESSION_HOST_SERVE: Omit<RpcServe<SessionPublisher, SessionHostProtocol>, "subagentParentInputs"> = {
 	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
 	steer: async (publisher, text, images, options) => settle(publisher, publisher.session.steer(text, images, options)),
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),

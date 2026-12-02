@@ -678,6 +678,9 @@ describe("runSubprocess names the main session of its subagent tree", () => {
 			});
 			const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 			vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...catalogAvailable(kind)]);
+			// A cold revive resolves the stored model among every model the registry holds, as `getAll` lists them.
+			const catalogAll = modelRegistry.getAll.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [mock, ...catalogAll()]);
 			const settings = Settings.isolated({
 				// No TTL timer: the test parks explicitly through the same path the timer takes.
 				"task.agentIdleTtlMs": 0,

@@ -399,6 +399,13 @@ export function mockPrewalkModels(registry: ModelRegistry, cwd: string, routeOnl
 			? [row, ...available(kind).filter(model => model.provider !== row.provider || model.id !== row.id)]
 			: [planner, target, ...available(kind)],
 	);
+	const all = registry.getAll.bind(registry);
+	// A registry lists every model it can serve among all its models too; a revive resolves the handoff target there.
+	vi.spyOn(registry, "getAll").mockImplementation(() =>
+		routeOnly
+			? [row, ...all().filter(model => model.provider !== row.provider || model.id !== row.id)]
+			: [planner, target, ...all()],
+	);
 	if (routeOnly) {
 		const create = sdk.createAgentSession;
 		vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {

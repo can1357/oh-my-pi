@@ -16,6 +16,7 @@ import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
 
@@ -418,6 +419,8 @@ export interface PersistedSessionInit {
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
 	 */
 	parentToolCallId?: string;
+	/** Plain-data inputs the subagent was spawned with; a revive builds the session from them. Absent on older files and a `/tan` clone. */
+	spawnSpec?: SubagentSpawnSpec;
 }
 
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */
