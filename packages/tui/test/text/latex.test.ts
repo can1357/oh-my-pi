@@ -170,4 +170,11 @@ describe("renderMathInText", () => {
 		expect(renderMathInText("I paid \\$5 for it.")).toBe("I paid $5 for it.");
 		expect(renderMathInText("Costs $5 and $10 today")).toBe("Costs $5 and $10 today");
 	});
+
+	it("omits SGR 3 for italic commands when italics are disabled", () => {
+		for (const cmd of ["\\emph{hi}", "\\textit{hi}", "\\textsl{hi}"]) {
+			expect(latexToUnicode(cmd)).toContain("\x1b[3m");
+			expect(latexToUnicode(cmd, { italics: false })).toBe("hi");
+		}
+	});
 });

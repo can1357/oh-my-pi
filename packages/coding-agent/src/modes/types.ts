@@ -794,6 +794,12 @@ export interface InteractiveModeContext {
 	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
+	/**
+	 * Mount the files a settled call changed outside the edit tools (its result's `details.changes`),
+	 * each as the card of the edit or write call that would have made the change, after what the
+	 * transcript holds. `at` dates them (a replayed result's time; default now).
+	 */
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void;
 	/** Mount an empty read group (`read.toolResultPreview`, expansion and presenters wired); reads join via `updateArgs`. */
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool;
 	/**
@@ -987,7 +993,7 @@ export interface InteractiveModeContext {
 	handleChangelogCommand(args?: string): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleToolsCommand(): void;
-	handleContextCommand(): void;
+	handleContextCommand(): Promise<void>;
 	handleDumpCommand(): Promise<void>;
 	handleDumpAllCommand(): Promise<void>;
 	handleDumpAnonCommand(): Promise<void>;
@@ -1096,6 +1102,8 @@ export interface InteractiveModeContext {
 	handleBtwEscape(): boolean;
 	/** Gives the keys to the ask waiting above the composer; false when none waits. */
 	focusAsk(): boolean;
+	/** Cancels the ask waiting above the composer, as its Cancel does; false when none waits. */
+	cancelAsk(): boolean;
 	/** Vim for a dialog's text box (start mode, clipboard registers) while `tui.vimMode` is on. */
 	dialogVim(): DialogVim | undefined;
 	/** The composer talks to a `/btw` note (Tern): plain drafts go to its topic as follow-ups. */

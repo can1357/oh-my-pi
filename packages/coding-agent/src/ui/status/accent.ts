@@ -13,7 +13,6 @@
  */
 import { oklchCusp, relativeLuminance } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { accentAtHue, DARK_MAX_LIGHTNESS, isHueClear, majorThemeHues } from "../theme/accent-hue";
 
 type Arc = readonly (readonly [number, number])[];
@@ -106,10 +105,4 @@ export function sessionAccentHex(theme: Theme, title: string | undefined): strin
 		hexCache.set(key, hex);
 	}
 	return hex;
-}
-
-/** Foreground SGR of the session accent for `title` under `theme`; undefined without a title. */
-export function sessionAccentSgr(theme: Theme, title: string | undefined): string | undefined {
-	const hex = sessionAccentHex(theme, title);
-	return hex === undefined ? undefined : fgSgr(hex, theme.depth);
 }

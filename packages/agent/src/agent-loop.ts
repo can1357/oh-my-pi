@@ -602,6 +602,8 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 	// Tools may flag the result contextually useless (zero matches, elapsed
 	// wait) so compaction can elide it once consumed. Errors are never useless.
 	const useless = Boolean(rawObj && "useless" in rawObj && rawObj.useless);
+	// A poll with nothing to wait for; the loop guard counts it even for exempt tools.
+	const noop = Boolean(rawObj && "noop" in rawObj && rawObj.noop);
 
 	if (!Array.isArray(rawContent)) {
 		return {
@@ -658,6 +660,7 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 			providerMetadata,
 			...(isError ? { isError: true } : {}),
 			...(useless && !isError ? { useless: true } : {}),
+			...(noop && !isError ? { noop: true } : {}),
 		},
 		malformed: invalidBlocks > 0 || providerMetadataResult.malformed,
 	};
@@ -3512,6 +3515,7 @@ async function executeToolCalls(
 		preparedDispatchByMessage.get(assistantMessage) ??
 		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
 	const speculationCoordinator = SpeculativeOperationCoordinator.take(assistantMessage);
+	const hasActiveSpeculation = speculationCoordinator ? () => speculationCoordinator.isRunning : undefined;
 
 	const records = toolCalls.map(toolCall => {
 		const prepared = preparedDispatch.get(toolCall.id) ?? {
@@ -3690,6 +3694,7 @@ async function executeToolCalls(
 			providerMetadata: result.providerMetadata,
 			isError,
 			...(result.useless && !isError ? { useless: true } : {}),
+			...(result.noop && !isError ? { noop: true } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;
@@ -3841,6 +3846,7 @@ async function executeToolCalls(
 						toolCalls: toolCallInfos,
 						steeringSignal: steeringSoftController.signal,
 						providerMetadata: toolCall.providerMetadata,
+						...(hasActiveSpeculation ? { hasActiveSpeculation } : {}),
 						...(earlierEffectsSettled ? { earlierEffectsSettled } : {}),
 						addAdditionalContext: context => {
 							if (isNonBlankContext(context)) record.reportedContext.push(context);
@@ -3916,6 +3922,7 @@ async function executeToolCalls(
 							isError: after.isError ?? result.isError,
 							providerMetadata: after.providerMetadata ?? result.providerMetadata,
 							useless: after.useless ?? result.useless,
+							noop: result.noop,
 						});
 						result = coerced.result;
 						isError = coerced.malformed || (after.isError ?? isError);

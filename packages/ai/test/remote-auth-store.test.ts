@@ -15,6 +15,7 @@ import {
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { snapshotResponseSchema } from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
+import { serializeCredential } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type {
 	UsageAmount,
@@ -736,6 +737,77 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		expect(fetchUsage).toHaveBeenCalledTimes(1);
 	});
 
+	/** Remote store that never syncs in the background, so broker-side rotations stay unseen. */
+	async function unsyncedBrokerStore(client = brokerClient()) {
+		const { store } = await brokerStore({ client, streamSnapshots: false, backgroundIdleMs: 0 });
+		const [row] = store.listAuthCredentials("anthropic");
+		if (!row) throw new Error("expected mirrored credential");
+		const expectedData = serializeCredential("anthropic", row.credential)!.data;
+		const disableIfMatches = vi.spyOn(client, "disableCredentialIfMatches");
+		const disable = vi.spyOn(client, "disableCredential");
+		const refreshSnapshot = vi.spyOn(store, "refreshSnapshot");
+		return { store, id: row.id, expectedData, disableIfMatches, disable, refreshSnapshot };
+	}
+
+	test.each([
+		["after the broker reloaded it", true],
+		["underneath the broker's cached row", false],
+	] as const)("the broker refuses to disable a row a peer rotated %s", async (_, reloadBroker) => {
+		const { store, id, expectedData, disableIfMatches, disable, refreshSnapshot } = await unsyncedBrokerStore();
+		const [row] = serverStore.listAuthCredentials("anthropic");
+		if (row?.credential.type !== "oauth") throw new Error("expected OAuth credential");
+		const rotated = { ...row.credential, access: "server-access-rotated", expires: Date.now() + 3_600_000 };
+		serverStore.updateAuthCredential(row.id, rotated);
+		if (reloadBroker) await serverStorage.credentials.reload();
+
+		// The client never saw the rotation, so its snapshot check passes.
+		expect(store.tryDisableAuthCredentialIfMatches(id, expectedData, "refresh failed")).toBe(true);
+		expect(await disableIfMatches.mock.results[0]!.value).toBe("mismatch");
+		await refreshSnapshot.mock.results[0]!.value;
+
+		expect(disable).not.toHaveBeenCalled();
+		expect(serverStore.listAuthCredentials("anthropic").map(entry => entry.credential)).toEqual([
+			expect.objectContaining({ access: "server-access-rotated" }),
+		]);
+		expect(store.listAuthCredentials("anthropic").map(entry => entry.credential)).toEqual([
+			expect.objectContaining({ access: "server-access-rotated", refresh: REMOTE_REFRESH_SENTINEL }),
+		]);
+	});
+
+	test("the broker disables a row still matching the client's snapshot", async () => {
+		const { store, id, expectedData, disableIfMatches, disable, refreshSnapshot } = await unsyncedBrokerStore();
+
+		expect(store.tryDisableAuthCredentialIfMatches(id, expectedData, "refresh failed")).toBe(true);
+		expect(await disableIfMatches.mock.results[0]!.value).toBe("disabled");
+
+		expect(disable).not.toHaveBeenCalled();
+		expect(refreshSnapshot).not.toHaveBeenCalled();
+		expect(serverStore.listAuthCredentials("anthropic")).toEqual([]);
+		expect(store.listAuthCredentials("anthropic")).toEqual([]);
+	});
+
+	test("a broker without disable-if-matches falls back to the unconditional disable", async () => {
+		const client = new AuthBrokerClient({
+			url: handle.url,
+			token,
+			fetchImpl: Object.assign(
+				(input: string | URL | Request, init?: RequestInit) => {
+					const { pathname } = new URL(input instanceof Request ? input.url : input);
+					if (!pathname.endsWith("/disable-if-matches")) return fetch(input, init);
+					return Promise.resolve(Response.json({ error: `No route: POST ${pathname}` }, { status: 404 }));
+				},
+				{ preconnect: fetch.preconnect },
+			),
+		});
+		const { store, id, expectedData, disableIfMatches, disable } = await unsyncedBrokerStore(client);
+
+		expect(store.tryDisableAuthCredentialIfMatches(id, expectedData, "refresh failed")).toBe(true);
+		expect(await disableIfMatches.mock.results[0]!.value).toBe("disabled");
+
+		expect(disable).toHaveBeenCalledWith(id, "refresh failed", undefined);
+		expect(serverStore.listAuthCredentials("anthropic")).toEqual([]);
+	});
+
 	test("client AuthStorage.set forwards api_key login to the broker (replace semantics)", async () => {
 		// A fresh login disables the pre-existing server-side key and replaces it.
 		await serverStore.saveApiKey("kagi", "old-key");
@@ -1134,6 +1206,22 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		const third = await store.fetchUsageReports();
 		expect(third).not.toBe(first!);
 		expect(third).toEqual([nonPooled]);
+	});
+
+	test("tryDisableAuthCredentialIfMatches leaves a rotated row and disables a matching one", () => {
+		const stale = oauth({ access: "stale-access", email: "a@example.com" });
+		const rotated = { ...stale, access: "rotated-access" };
+		const { client, store } = offlineStore({ initialSnapshot: snapshot([entry(1, rotated)]) });
+		const disable = vi.spyOn(client, "disableCredentialIfMatches").mockResolvedValue("disabled");
+		const expectedData = (credential: RemoteOAuthCredential) => serializeCredential("anthropic", credential)!.data;
+
+		expect(store.tryDisableAuthCredentialIfMatches(1, expectedData(stale), "refresh failed")).toBe(false);
+		expect(disable).not.toHaveBeenCalled();
+		expect(store.listAuthCredentials("anthropic").map(row => row.id)).toEqual([1]);
+
+		expect(store.tryDisableAuthCredentialIfMatches(1, expectedData(rotated), "refresh failed")).toBe(true);
+		expect(disable).toHaveBeenCalledWith(1, expectedData(rotated), "refresh failed");
+		expect(store.listAuthCredentials("anthropic")).toEqual([]);
 	});
 
 	test("rejects a refreshed credential whose identity leaves the account pool", async () => {

@@ -15,6 +15,8 @@ export interface SessionSelectorEntry {
 	firstMessage: string;
 	allMessagesText: string;
 	status?: SessionSelectorStatus;
+	/** `provider/model` of the session's last assistant reply; absent when it is not known. */
+	model?: string;
 	/** Path to the parent session when this one was forked. */
 	parentSessionPath?: string;
 }
@@ -40,6 +42,7 @@ function sessionSearchText(session: SessionSelectorEntry): string {
 		session.cwd ?? "",
 		session.allMessagesText.startsWith(session.firstMessage) ? "" : session.firstMessage,
 		session.allMessagesText,
+		session.model ?? "",
 		session.path,
 	];
 	return parts.filter(Boolean).join(" ");
@@ -246,7 +249,7 @@ export interface SessionSelectorOptions<T extends SessionSelectorEntry = Session
 	title?: string;
 	/** Fixed scope label, or false to omit the scope suffix. */
 	scopeLabel?: string | false;
-	/** Group even a single-scope listing by project, e.g. an import picker. */
+	/** Name each session's folder even in a single-scope listing, e.g. an import picker. */
 	showCwd?: boolean;
 	/**
 	 * Reads the live terminal height so the visible window fits the viewport.
