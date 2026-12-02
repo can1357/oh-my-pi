@@ -33,6 +33,7 @@ import {
 	type EnsureLazyRequest,
 } from "../../blob-broker/protocol";
 import { readBlobBrokerSavingsStatus } from "../../blob-broker/savings";
+import { lineReader } from "../../utils/line-reader";
 import type { DaemonModule, ModuleContext, ModuleTunnel, ModuleUnit } from "../module";
 import type { UnitPolicy } from "../protocol";
 
@@ -192,41 +193,31 @@ class BlobUnit implements ModuleUnit {
 		}
 		const peer = new RenderPeer(tunnel, this.#renderTimeoutMs);
 		let owner: string | undefined;
-		let buffered = "";
-		const decoder = new TextDecoder();
 		tunnel.start(
-			chunk => {
-				// Render answers carry whole images: scan only the new text for the line end.
-				const scanFrom = buffered.length;
-				buffered += decoder.decode(chunk, { stream: true });
-				let newline = buffered.indexOf("\n", scanFrom);
-				while (newline >= 0) {
-					const line = buffered.slice(0, newline).trim();
-					buffered = buffered.slice(newline + 1);
-					newline = buffered.indexOf("\n");
-					if (!line) continue;
-					let message: unknown;
-					try {
-						message = JSON.parse(line);
-					} catch {
-						logger.debug("blob render tunnel: malformed line");
-						continue;
-					}
-					if (!isRecord(message)) continue;
-					if (owner === undefined) {
-						const hello = message as Partial<BlobRenderHello>;
-						if (typeof hello.owner !== "string") {
-							peer.close();
-							return;
-						}
-						owner = hello.owner;
-						this.#peers.get(owner)?.close();
-						this.#peers.set(owner, peer);
-						continue;
-					}
-					if (typeof message.id === "number") peer.answer(message as unknown as BlobRenderResponse);
+			lineReader(line => {
+				// A rejected hello closes the peer: drop the rest of its stream.
+				if (peer.closed) return;
+				let message: unknown;
+				try {
+					message = JSON.parse(line);
+				} catch {
+					logger.debug("blob render tunnel: malformed line");
+					return;
 				}
-			},
+				if (!isRecord(message)) return;
+				if (owner === undefined) {
+					const hello = message as Partial<BlobRenderHello>;
+					if (typeof hello.owner !== "string") {
+						peer.close();
+						return;
+					}
+					owner = hello.owner;
+					this.#peers.get(owner)?.close();
+					this.#peers.set(owner, peer);
+					return;
+				}
+				if (typeof message.id === "number") peer.answer(message as unknown as BlobRenderResponse);
+			}),
 			() => {
 				peer.close();
 				if (owner !== undefined && this.#peers.get(owner) === peer) this.#peers.delete(owner);

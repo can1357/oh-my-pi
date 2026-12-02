@@ -52,6 +52,7 @@ import { cleanModelName } from "../src/utils";
 import { mergeCopilotApiHeaders } from "../src/wire/github-copilot";
 import {
 	applyCanonicalLimitFallback,
+	applyCatalogScores,
 	applyGeneratedModelPolicies,
 	applyOllamaCloudOutputCap,
 	applyPricingPeerFallback,
@@ -89,7 +90,15 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  * runtime discovery is authoritative per credential (mirrors the GitLab Duo
  * fallback-only policy below).
  */
-const CREDENTIAL_SCOPED_PROVIDERS = new Set(["arkanecloud", "devin", "sambanova", "otari", "modal", "refuseless"]);
+const CREDENTIAL_SCOPED_PROVIDERS = new Set([
+	"arkanecloud",
+	"devin",
+	"sambanova",
+	"otari",
+	"modal",
+	"refuseless",
+	"verda",
+]);
 /**
  * Providers whose authored seed is the complete documented fallback
  * catalog: their previous-snapshot rows are never resurrected, so an id
@@ -732,10 +741,22 @@ async function generateModels(selectedProvider?: string) {
 		? {}
 		: { ...prevModelsJson };
 	if (selectedProvider !== undefined) delete MODELS[selectedProvider];
+	const regenerated: Model<Api>[] = [];
 	for (const [provider, models] of Object.entries(modelSpecs)) {
 		if (selectedProvider !== undefined && provider !== selectedProvider) continue;
 		MODELS[provider] = Object.fromEntries(
-			Object.entries(sortObj(models)).map(([id, model]) => [id, buildGeneratedModel(model)]),
+			Object.entries(sortObj(models)).map(([id, spec]) => {
+				const model = buildGeneratedModel(spec);
+				regenerated.push(model);
+				return [id, model];
+			}),
+		);
+	}
+	// Without the catalog (fetch failed) rows keep the scores they came with rather than lose all.
+	if (modelsDevModels.length > 0) {
+		applyCatalogScores(
+			regenerated,
+			modelsDevModels.map(spec => buildModel(spec)),
 		);
 	}
 

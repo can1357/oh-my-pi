@@ -1,4 +1,4 @@
-opusic-sys 0.7.5 forces CMAKE_INSTALL_LIBDIR=lib for every platform.
+opusic-sys 0.7.7 forces CMAKE_INSTALL_LIBDIR=lib for every platform.
 Its additional build-host-gated lib64 search therefore never contains the
 bundled archive and makes cross links warn about a nonexistent directory.
 Search only the directory explicitly configured for installation.

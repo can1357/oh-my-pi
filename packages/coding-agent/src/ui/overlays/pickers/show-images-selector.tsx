@@ -19,7 +19,6 @@ export function ShowImagesSelector(props: ShowImagesSelectorProps): JSXNode {
 				{ id: "yes", label: "Yes", detail: "Show images inline in terminal" },
 				{ id: "no", label: "No", detail: "Show text placeholder instead" },
 			]}
-			initial={current}
 			current={[current]}
 			term={{ title: "Show Images", hint: null }}
 			onPick={id => props.onSelect(id === "yes")}

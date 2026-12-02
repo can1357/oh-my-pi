@@ -1,9 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{
-	AsciiGraph, Dir, EdgeId, GridCoord, LayoutDirection,
+	AsciiEdge, AsciiGraph, Dir, EdgeId, GridCoord, LayoutDirection,
 	grid::get_node_subgraph,
-	pathfinder::{get_path, get_path_avoiding, merge_path},
+	pathfinder::{get_path, get_path_avoiding, is_staircase, merge_path, path_cells, straighten},
 };
 use crate::mermaid::text::display_width;
 
@@ -121,10 +121,13 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 
 	let preferred_from = from.offset(preferred);
 	let preferred_to = to.offset(preferred_end);
-	let alternative_from = from.offset(alternative);
-	let alternative_to = to.offset(alternative_end);
 	let preferred_path = get_path(&graph.grid, preferred_from, preferred_to).map(merge_path);
-	let alternative_path = get_path(&graph.grid, alternative_from, alternative_to).map(merge_path);
+	// Equal ports find the same route, and ties go to the preferred one.
+	let alternative_path = if (alternative, alternative_end) == (preferred, preferred_end) {
+		None
+	} else {
+		get_path(&graph.grid, from.offset(alternative), to.offset(alternative_end)).map(merge_path)
+	};
 
 	let (mut start_dir, mut end_dir, mut path) = match (preferred_path, alternative_path) {
 		(Some(preferred_path), Some(alternative_path)) => {
@@ -152,7 +155,7 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 			LayoutDirection::LR => (Dir::Down, Dir::Up),
 			LayoutDirection::TD => (Dir::Right, Dir::Left),
 		};
-		let rerouted = [
+		let pairs = [
 			(preferred, preferred_end),
 			(preferred, alternative_end),
 			(alternative, preferred_end),
@@ -161,9 +164,13 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 			(side_b, side_b),
 			(side_a, side_b),
 			(side_b, side_a),
-		]
-		.into_iter()
-		.filter_map(|(start, end)| {
+		];
+		let candidates = (0..).zip(pairs).filter_map(|(index, (start, end))| {
+			// A repeated pair finds the same route with the same rank, and
+			// `min_by_key` keeps the first of equal ranks.
+			if pairs[..index].contains(&(start, end)) {
+				return None;
+			}
 			let candidate =
 				get_path_avoiding(&graph.grid, from.offset(start), to.offset(end), &all_taken)
 					.map(merge_path)?;
@@ -208,9 +215,8 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 				end,
 				candidate,
 			))
-		})
-		.min_by_key(|(rank, ..)| *rank);
-		if let Some((_, start, end, candidate)) = rerouted {
+		});
+		if let Some((_, start, end, candidate)) = candidates.min_by_key(|(rank, ..)| *rank) {
 			(start_dir, end_dir, path) = (start, end, candidate);
 		}
 	}
@@ -219,6 +225,41 @@ pub fn determine_path(graph: &mut AsciiGraph, edge: EdgeId) {
 		edge.start_dir = start_dir;
 		edge.end_dir = end_dir;
 		edge.path = path;
+	}
+}
+
+/// Flatten the staircases of every routed edge without a label or bundle.
+///
+/// See [`straighten`]. It runs once all edges are routed, so ports stay as
+/// routing chose them, and new cells stay clear of boxes and of every other
+/// route's cells. Edges go in declaration order, and an earlier edge's new
+/// cells can block a later edge, so the result depends on that order.
+pub fn straighten_routes(graph: &mut AsciiGraph) {
+	let eligible = |edge: &AsciiEdge| {
+		edge.bundle.is_none() && edge.text.is_empty() && edge.path.array_windows().any(is_staircase)
+	};
+	if !graph.edges.iter().any(eligible) {
+		return;
+	}
+	let mut taken: HashMap<GridCoord, u32> = HashMap::new();
+	for cell in graph.edges.iter().flat_map(|edge| path_cells(&edge.path)) {
+		*taken.entry(cell).or_default() += 1;
+	}
+	for edge in &mut graph.edges {
+		if !eligible(edge) {
+			continue;
+		}
+		for cell in path_cells(&edge.path) {
+			if let Some(count) = taken.get_mut(&cell) {
+				*count -= 1;
+			}
+		}
+		let path = std::mem::take(&mut edge.path);
+		let taken_by_others = |cell: GridCoord| taken.get(&cell).is_some_and(|&count| count > 0);
+		edge.path = straighten(&graph.grid, path, taken_by_others);
+		for cell in path_cells(&edge.path) {
+			*taken.entry(cell).or_default() += 1;
+		}
 	}
 }
 
@@ -276,22 +317,6 @@ fn route_rank(path: &[GridCoord], cells: &HashSet<GridCoord>) -> (bool, usize, u
 		shared += usize::from(cells.contains(&cell));
 	}
 	(shared == total, shared, path.len())
-}
-
-/// Expand a merged path back into the cells its segments cross. Diagonal jumps
-/// (unroutable fallbacks) walk both axes until each reaches its end.
-fn path_cells(path: &[GridCoord]) -> impl Iterator<Item = GridCoord> + '_ {
-	path
-		.first()
-		.copied()
-		.into_iter()
-		.chain(path.array_windows().flat_map(|&[from, to]| {
-			let (span_x, span_y) = ((to.x - from.x).abs(), (to.y - from.y).abs());
-			let (dx, dy) = ((to.x - from.x).signum(), (to.y - from.y).signum());
-			(1..=span_x.max(span_y)).map(move |step| {
-				GridCoord::new(from.x + dx * step.min(span_x), from.y + dy * step.min(span_y))
-			})
-		}))
 }
 
 fn calculate_line_width(graph: &AsciiGraph, line: [GridCoord; 2]) -> i32 {
@@ -368,10 +393,10 @@ pub fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId) {
 	}
 }
 
-/// When [`label_column`] shifts a label off a node border onto one of the
-/// segment's endpoint columns (`min_x` or `max_x`), only half of that column
-/// lies inside `[center(min_x), center(max_x)]`; size the endpoint column so
-/// its interior half still covers `target_span`.
+/// When the label's column is one of the segment's endpoint columns (`min_x`
+/// or `max_x`), only half of that column lies inside
+/// `[center(min_x), center(max_x)]`; size the endpoint column so its interior
+/// half still covers `target_span`.
 fn required_column_width(
 	graph: &AsciiGraph,
 	min_x: i32,
@@ -379,8 +404,7 @@ fn required_column_width(
 	column: i32,
 	target_span: i32,
 ) -> i32 {
-	let middle = min_x + (max_x - min_x).div_euclid(2);
-	if min_x < max_x && column != middle && (column == min_x || column == max_x) {
+	if min_x < max_x && (column == min_x || column == max_x) {
 		let other_end = if column == min_x { max_x } else { min_x };
 		let other_end_half = graph
 			.column_width

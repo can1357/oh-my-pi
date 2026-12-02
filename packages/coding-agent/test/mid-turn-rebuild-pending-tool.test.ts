@@ -1,21 +1,3 @@
-/**
- * A transcript rebuild while a tool is still executing (subagent focus
- * attach/unfocus, overlay close) must not hide the in-flight call: the
- * assistant turn is persisted at message_end but its toolResult is not, so a
- * rebuild used to strip the dangling toolCall and the agent looked idle while
- * still waiting on the tool.
- *
- * Contracts under test:
- *  - renderSessionContext renders a dangling toolCall as a pending block and,
- *    while the viewed session streams, keeps it tracked in `pendingTools` so
- *    the live event stream lands the result in the SAME component.
- *  - Idle rebuilds seal leftover danglers instead of pinning the transcript
- *    live region with a spinner that can never resolve.
- *  - A tool whose result already landed in the session entries renders once:
- *    the replayed completed block wins over a component still lingering in
- *    `pendingTools`, while genuinely in-flight components (dangling calls,
- *    running background tasks, read groups with a pending sibling) stay live.
- */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -24,7 +6,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import type { PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -47,24 +29,36 @@ const usage = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-/** Assistant turn persisted mid-execution: toolCall present, no toolResult. */
-const danglingAssistant = {
-	role: "assistant",
-	content: [
-		{
-			type: "toolCall",
-			id: "call-1",
-			name: "bash",
-			arguments: { command: "sleep 60" },
-		},
-	],
-	api: "anthropic-messages",
-	provider: "anthropic",
-	model: "claude-sonnet-4-5",
-	stopReason: "toolUse",
-	usage,
-	timestamp: Date.now(),
-} as unknown as AgentMessage;
+function toolUseTurn(content: AssistantMessage["content"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		stopReason: "toolUse",
+		usage,
+		timestamp: 2,
+	};
+}
+
+function call(name: string, args: ToolCall["arguments"], id = "call-1"): ToolCall {
+	return { type: "toolCall", id, name, arguments: args };
+}
+
+function toolResult(tool: ToolCall, text: string, details?: unknown): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: tool.id,
+		toolName: tool.name,
+		content: [{ type: "text", text }],
+		isError: false,
+		details,
+		timestamp: 3,
+	};
+}
+
+const danglingAssistant = toolUseTurn([call("bash", { command: "sleep 60" })]);
 
 function createFixture(opts: { isStreaming: boolean }) {
 	const ctx = createInteractiveModeContext({
@@ -77,7 +71,7 @@ function createFixture(opts: { isStreaming: boolean }) {
 	return { ctx, helpers, controller };
 }
 
-const imageMarks = (ctx: ReturnType<typeof createFixture>["ctx"]) =>
+const imageMarks = (ctx: InteractiveModeContext) =>
 	renderTranscript(ctx)
 		.join("\n")
 		.match(/\[Image: image\/png\]/g);
@@ -131,25 +125,11 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 			const showImages = cfgTerminalShowImages.get(ctx.settings);
 			cfgTerminalShowImages.set(ctx.settings, true);
 			try {
-				const assistant: AssistantMessage = {
-					role: "assistant",
-					content: [
-						{ type: "text", text: "Inspecting the image." },
-						{
-							type: "toolCall",
-							id: "image-read",
-							name: "read",
-							arguments: { path: "pixel.png" },
-						},
-						{ type: "text", text: "Continuing after the read." },
-					],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					stopReason: "toolUse",
-					usage,
-					timestamp: 1,
-				};
+				const assistant = toolUseTurn([
+					{ type: "text", text: "Inspecting the image." },
+					call("read", { path: "pixel.png" }, "image-read"),
+					{ type: "text", text: "Continuing after the read." },
+				]);
 				const result: ToolResultMessage = {
 					role: "toolResult",
 					toolCallId: "image-read",
@@ -285,16 +265,35 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 		return transcriptText(mode.shell).split(CMD).length - 1;
 	}
 
-	function addLiveBash(): PendingTool {
-		const tool = mode.presentToolCall({
-			name: "bash",
-			args: { command: CMD },
+	function presentLive(tool: ToolCall): PendingTool {
+		const pending = mode.presentToolCall({
+			name: tool.name,
+			args: tool.arguments,
 			tool: undefined,
-			id: "call-1",
+			id: tool.id,
 			cwd: tempDir.path(),
 		});
-		mode.pendingTools.set("call-1", tool);
-		return tool;
+		mode.pendingTools.set(tool.id, pending);
+		return pending;
+	}
+
+	function mockReplay(calls: ToolCall[], ...results: ToolResultMessage[]) {
+		const messages: AgentMessage[] = [
+			{ role: "user", content: [{ type: "text", text: "run it" }], timestamp: 1 },
+			toolUseTurn(calls),
+			...results,
+		];
+		const entries = messages.map((message, index): SessionEntry => ({
+			type: "message",
+			id: `m${index}`,
+			parentId: index ? `m${index - 1}` : null,
+			timestamp: new Date(message.timestamp).toISOString(),
+			message,
+		}));
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
+			buildSessionContext(entries, undefined, undefined, { transcript: true }),
+		);
 	}
 
 	/** The transcript's tool entries (cards and read groups). */
@@ -314,225 +313,34 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 		);
 	}
 
-	it("renders a completed tool once when its component lingers in pendingTools during a rebuild", () => {
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "m1",
-				parentId: null,
-				timestamp: Date.now(),
-				message: { role: "user", content: [{ type: "text", text: "run it" }], timestamp: 1 },
-			},
-			{
-				type: "message",
-				id: "m2",
-				parentId: "m1",
-				timestamp: Date.now(),
-				message: {
-					role: "assistant",
-					content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: CMD } }],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					usage,
-					stopReason: "toolUse",
-					timestamp: 2,
-				},
-			},
-			{
-				type: "message",
-				id: "m3",
-				parentId: "m2",
-				timestamp: Date.now(),
-				message: {
-					role: "toolResult",
-					toolCallId: "call-1",
-					toolName: "bash",
-					content: [{ type: "text", text: "" }],
-					isError: false,
-					timestamp: 3,
-				},
-			},
-		] as unknown as SessionEntry[];
-
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
-		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
-		);
-
-		addLiveBash();
-		expect(countCommand()).toBe(1);
+	it.each([false, true])("shows one bash call after rebuilding (completed: %s)", completed => {
+		const bash = call("bash", { command: CMD });
+		mockReplay([bash], ...(completed ? [toolResult(bash, "")] : []));
+		const live = presentLive(bash);
 
 		mode.rebuildChatFromMessages();
 
-		// The replay reconstructs the completed block from the persisted
-		// toolResult; the stale live component must NOT be re-appended on top.
 		expect(countCommand()).toBe(1);
-	});
-
-	it("keeps a genuinely in-flight tool call across a rebuild (still exactly once, still live)", () => {
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "m1",
-				parentId: null,
-				timestamp: Date.now(),
-				message: { role: "user", content: [{ type: "text", text: "run it" }], timestamp: 1 },
-			},
-			{
-				type: "message",
-				id: "m2",
-				parentId: "m1",
-				timestamp: Date.now(),
-				message: {
-					role: "assistant",
-					content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: CMD } }],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					usage,
-					stopReason: "toolUse",
-					timestamp: 2,
-				},
-			},
-		] as unknown as SessionEntry[];
-
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
-		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
-		);
-
-		const live = addLiveBash();
-		mode.rebuildChatFromMessages();
-
-		expect(countCommand()).toBe(1);
-		// The in-flight component is preserved for live routing so the pending
-		// tool's result still lands in the on-screen block.
-		expect(mode.pendingTools.get("call-1")).toBe(live);
+		expect(mode.pendingTools.get(bash.id)).toBe(completed ? undefined : live);
 	});
 
 	it("keeps a still-running background task's live handle across a rebuild", () => {
-		const runningDetails = { async: { state: "running", jobId: "job-1", type: "task" } };
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "m1",
-				parentId: null,
-				timestamp: Date.now(),
-				message: { role: "user", content: [{ type: "text", text: "spawn it" }], timestamp: 1 },
-			},
-			{
-				type: "message",
-				id: "m2",
-				parentId: "m1",
-				timestamp: Date.now(),
-				message: {
-					role: "assistant",
-					content: [
-						{ type: "toolCall", id: "call-1", name: "task", arguments: { description: "run", prompt: "go" } },
-					],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					usage,
-					stopReason: "toolUse",
-					timestamp: 2,
-				},
-			},
-			{
-				type: "message",
-				id: "m3",
-				parentId: "m2",
-				timestamp: Date.now(),
-				message: {
-					role: "toolResult",
-					toolCallId: "call-1",
-					toolName: "task",
-					content: [{ type: "text", text: "running…" }],
-					details: runningDetails,
-					isError: false,
-					timestamp: 3,
-				},
-			},
-		] as unknown as SessionEntry[];
-
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
-		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
-		);
-
-		const live = mode.presentToolCall({
-			name: "task",
-			args: { description: "run", prompt: "go" },
-			tool: undefined,
-			id: "call-1",
-			cwd: tempDir.path(),
-		});
-		live.updateResult(
-			{ content: [{ type: "text", text: "running…" }], details: runningDetails, isError: false },
-			true,
-			"call-1",
-		);
-		mode.pendingTools.set("call-1", live);
+		const task = call("task", { description: "run", prompt: "go" });
+		const running = toolResult(task, "running…", { async: { state: "running", jobId: "job-1", type: "task" } });
+		mockReplay([task], running);
+		const live = presentLive(task);
+		live.updateResult(running, true, task.id);
 
 		mode.rebuildChatFromMessages();
 
-		// The still-running task's live handle must survive the rebuild so a later
-		// tool_execution_update/_end settles it instead of stranding on "running",
-		// without also leaving the replayed snapshot on screen.
-		expect(mode.pendingTools.get("call-1")).toBe(live);
+		expect(mode.pendingTools.get(task.id)).toBe(live);
 		expect(toolEntries()).toHaveLength(1);
 	});
 
 	it("keeps a shared read group attached while a sibling read is still in flight", () => {
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "m1",
-				parentId: null,
-				timestamp: Date.now(),
-				message: { role: "user", content: [{ type: "text", text: "read them" }], timestamp: 1 },
-			},
-			{
-				type: "message",
-				id: "m2",
-				parentId: "m1",
-				timestamp: Date.now(),
-				message: {
-					role: "assistant",
-					content: [
-						{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.txt" } },
-						{ type: "toolCall", id: "call-2", name: "read", arguments: { path: "b.txt" } },
-					],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					usage,
-					stopReason: "toolUse",
-					timestamp: 2,
-				},
-			},
-			{
-				type: "message",
-				id: "m3",
-				parentId: "m2",
-				timestamp: Date.now(),
-				message: {
-					role: "toolResult",
-					toolCallId: "call-1",
-					toolName: "read",
-					content: [{ type: "text", text: "contents of a" }],
-					isError: false,
-					timestamp: 3,
-				},
-			},
-		] as unknown as SessionEntry[];
-
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
-		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
-		);
-
+		const first = call("read", { path: "a.txt" });
+		const second = call("read", { path: "b.txt" }, "call-2");
+		mockReplay([first, second], toolResult(first, "contents of a"));
 		// One group component shared by both read ids, exactly as the live path
 		// wires it (ui-helpers sets the same ReadToolGroupComponent per read id).
 		const group = mode.presentReadGroup();
@@ -557,16 +365,6 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 		// provenance-gated rendering must treat it as one here.
 		vi.spyOn(session, "hasBuiltInTool").mockReturnValue(true);
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
-		const toolUseTurn = (content: AssistantMessage["content"]): AssistantMessage => ({
-			role: "assistant",
-			content,
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			usage,
-			stopReason: "toolUse",
-			timestamp: 2,
-		});
 		const ec = mode.eventController;
 		const memoryPath = "memory://root/rollout_summaries/successful-read";
 		const readCall: ToolCall = {
@@ -601,39 +399,7 @@ describe("InteractiveMode rebuild renders each tool call once", () => {
 			args: readCall.arguments,
 		} as Extract<AgentSessionEvent, { type: "tool_execution_start" }>);
 
-		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "user-success",
-				parentId: null,
-				timestamp: Date.now(),
-				message: { role: "user", content: [{ type: "text", text: "read memory" }], timestamp: 1 },
-			},
-			{
-				type: "message",
-				id: "assistant-success",
-				parentId: "user-success",
-				timestamp: Date.now(),
-				message: toolUseTurn([readCall]),
-			},
-			{
-				type: "message",
-				id: "result-success",
-				parentId: "assistant-success",
-				timestamp: Date.now(),
-				message: {
-					role: "toolResult",
-					toolCallId: readCall.id,
-					toolName: readCall.name,
-					content: [{ type: "text", text: "successful memory contents" }],
-					isError: false,
-					timestamp: 3,
-				},
-			},
-		] as unknown as SessionEntry[];
-		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
-			buildSessionContext(entries, undefined, undefined, { transcript: true }),
-		);
+		mockReplay([readCall], toolResult(readCall, "successful memory contents"));
 		mode.rebuildChatFromMessages();
 
 		expect(blocksShowing(memoryPath)).toHaveLength(1);

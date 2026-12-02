@@ -46,15 +46,12 @@ describe("user message magic-keyword highlighting", () => {
 		expect(raw).not.toContain("orchestrate");
 	});
 
-	it("does not paint a keyword inside an inline code span", () => {
-		const raw = bubbleRaw({ text: "ship the `orchestrate` helper" });
-		expect(raw).toContain("orchestrate");
-	});
-
-	it("does not paint a keyword inside a fenced code block", () => {
-		const raw = bubbleRaw({ text: "intro\n```\norchestrate\n```" });
-		expect(raw).toContain("orchestrate");
-	});
+	it.each(["ship the `orchestrate` helper", "intro\n```\norchestrate\n```"])(
+		"does not paint a keyword inside code: %p",
+		text => {
+			expect(bubbleRaw({ text })).toContain("orchestrate");
+		},
+	);
 });
 
 describe("user message bubble", () => {
@@ -68,6 +65,18 @@ describe("user message bubble", () => {
 		const text = bubbleText({ text: "please inspect [Image #1, 800x600] before continuing" });
 		expect(text).toContain(`${chipLabel("image", 1)} before continuing`);
 		expect(text).not.toContain("[Image #1");
+	});
+
+	it("collapses mention URLs to the chips the composer drew, never leaving them raw", () => {
+		const symbols = currentTheme().symbols;
+		const text = bubbleText({
+			text: "review git://branch/feat/auth and git://diff/main then ssh://prod-db/var/log",
+		});
+		expect(text).toContain(`${symbols.symbol("mention.branch")} feat/auth`);
+		expect(text).toContain(`${symbols.symbol("mention.diff")} vs main`);
+		expect(text).toContain(`${symbols.symbol("mention.ssh")} prod-db:var/log`);
+		expect(text).not.toContain("git://branch/feat/auth");
+		expect(text).not.toContain("ssh://prod-db/var/log");
 	});
 
 	it("draws chips in the symbol preset's glyphs, the ones the composer drew them with", () => {

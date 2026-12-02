@@ -87,6 +87,7 @@ import {
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
+import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -457,6 +458,8 @@ export class TurnRecovery {
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
+	/** Latest known unblock time (epoch ms) of a usage-limit failure, by provider; never a heuristic guess. */
+	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
@@ -491,6 +494,19 @@ export class TurnRecovery {
 	 * that carried it. Anchored like {@link #fallbackRoutedFor}.
 	 */
 	#demotedReasoningOmittedFor: string | undefined;
+	/**
+	 * `provider/id` of models that refused other models' reasoning in that
+	 * session. Models the catalog marks as running the classifier are covered by
+	 * policy; this covers the rest, such as Claude behind a gateway id the
+	 * taxonomy does not recognize.
+	 */
+	#demotedReasoningRefusedModels = new Set<string>();
+	/**
+	 * Session whose branch was last checked for such a refusal, so a resumed
+	 * session restores {@link #demotedReasoningOmittedFor} once instead of
+	 * resending the reasoning and paying for the same refusal again.
+	 */
+	#demotedReasoningRestoredFor: string | undefined;
 	/**
 	 * Whether the current retry saga already resampled a `reasoning_extraction`
 	 * refusal that arrived mid-stream. Cleared in `resolveRetry()`.
@@ -638,13 +654,29 @@ export class TurnRecovery {
 
 	/**
 	 * Whether a request to `model` leaves other models' reasoning out of its
-	 * input: this session turned it off after a refusal, and `model`'s
-	 * classifier refuses reasoning replayed as text.
+	 * input: this session turned it off after a refusal (in this process, or
+	 * recorded on the branch it resumed), and `model`'s classifier refuses
+	 * reasoning replayed as text, per the catalog or because it refused it.
 	 */
 	omitsDemotedReasoning(model: Model): boolean {
+		const sessionManager = this.#host.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		if (this.#demotedReasoningRestoredFor !== sessionId) {
+			this.#demotedReasoningRestoredFor = sessionId;
+			const refusedModels = demotedReasoningRefusals(sessionManager.getBranchView());
+			if (refusedModels.size > 0) {
+				this.#demotedReasoningOmittedFor = sessionId;
+				this.#demotedReasoningRefusedModels = refusedModels;
+			}
+		}
+		return this.#omitsDemotedReasoningFor(model, sessionId);
+	}
+
+	#omitsDemotedReasoningFor(model: Model, sessionId: string): boolean {
 		return (
-			this.#demotedReasoningOmittedFor === this.#host.sessionManager.getSessionId() &&
-			resolveCatalogPolicy(model).classifierCotExtraction === true
+			this.#demotedReasoningOmittedFor === sessionId &&
+			(resolveCatalogPolicy(model).classifierCotExtraction === true ||
+				this.#demotedReasoningRefusedModels.has(`${model.provider}/${model.id}`))
 		);
 	}
 
@@ -882,6 +914,24 @@ export class TurnRecovery {
 		return this.#maybeRestoreRetryFallbackPrimary();
 	}
 
+	/**
+	 * When the provider said its usage limit lifts, from the newest usage-limit failure on
+	 * `provider`: the error's retry-after hint (merged with the stored credential block) or the
+	 * usage report's window reset. Undefined once that moment passed or when only a guess exists.
+	 */
+	usageLimitResetAt(provider: string, nowMs = Date.now()): number | undefined {
+		const at = this.#usageLimitResetAt.get(provider);
+		return at !== undefined && at > nowMs ? at : undefined;
+	}
+
+	#noteUsageLimitResetAt(provider: string, parsedRetryAfterMs: number | undefined, outcome: UsageLimitOutcome): void {
+		const at =
+			parsedRetryAfterMs !== undefined
+				? (outcome.blockedUntilMs ?? Date.now() + parsedRetryAfterMs)
+				: outcome.reportResetAtMs;
+		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
+	}
+
 	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
@@ -902,6 +952,7 @@ export class TurnRecovery {
 		const id = this.#classifyRetryMessage(message);
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
+		if (AIError.isSignedContentRejection(activeModel.api, message)) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		if (requestProvider !== undefined && requestProvider !== activeModel.provider) return false;
@@ -926,12 +977,13 @@ export class TurnRecovery {
 							// Provider-stated timing only when the error text parsed;
 							// the 30-minute fallback is a guess.
 							providerTimed: parsedRetryAfterMs !== undefined,
+							errorMessage,
 							baseUrl: activeModel.baseUrl,
 							modelId: activeModel.id,
 							signal: bookkeepingTimeout,
 						},
 					);
-					return {
+					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: outcome.switched,
 						retryAfterMs,
 						retryAtMs: outcome.retryAtMs,
@@ -940,9 +992,11 @@ export class TurnRecovery {
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
 					};
+					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					return recordedOutcome;
 				} catch (error) {
 					if (!bookkeepingTimeout.aborted) throw error;
-					return {
+					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: false,
 						retryAfterMs,
 						retryAtMs: undefined,
@@ -951,6 +1005,8 @@ export class TurnRecovery {
 						priorBlockedUntilTimed: undefined,
 						reportResetAtMs: undefined,
 					};
+					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					return recordedOutcome;
 				}
 			})();
 			this.#usageLimitOutcomes.set(message, recorded);
@@ -1553,8 +1609,18 @@ export class TurnRecovery {
 		this.removeAssistantMessageFromActiveContext(assistantMessage);
 
 		const branch = this.#host.sessionManager.getBranchView();
-		const persistedEntryId = this.#host.persistedAssistantEntryId(assistantMessage);
-		const branchEntry =
+		const branchEntry = this.#assistantBranchEntry(branch, assistantMessage);
+		if (!branchEntry) {
+			return undefined;
+		}
+		this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
+		return branchEntry.id;
+	}
+
+	/** The branch entry persisting `message`: its recorded entry id, else the last assistant entry with the same content. */
+	#assistantBranchEntry(branch: readonly SessionEntry[], message: AssistantMessage): SessionEntry | undefined {
+		const persistedEntryId = this.#host.persistedAssistantEntryId(message);
+		return (
 			(persistedEntryId === undefined
 				? undefined
 				: branch.find(
@@ -1565,13 +1631,18 @@ export class TurnRecovery {
 				entry =>
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, assistantMessage),
-			);
-		if (!branchEntry) {
-			return undefined;
+					this.#isSameAssistantMessage(entry.message as AssistantMessage, message),
+			)
+		);
+	}
+
+	/** Index of the last assistant message in `messages` that is `message`, or -1. */
+	#assistantIndex(messages: readonly AgentMessage[], message: AssistantMessage): number {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const candidate = messages[i];
+			if (candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message)) return i;
 		}
-		this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
-		return branchEntry.id;
+		return -1;
 	}
 
 	#isSameAssistantMessage(left: AssistantMessage, right: AssistantMessage): boolean {
@@ -1700,14 +1771,7 @@ export class TurnRecovery {
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
-		const model = this.#host.model();
-		const immutableAnthropicThinkingError =
-			model?.api === "anthropic-messages" &&
-			(message.errorStatus === 400 ||
-				message.errorId === 400 ||
-				message.errorMessage?.startsWith("400 ") === true) &&
-			AIError.isImmutableLatestThinkingText(message.errorMessage ?? "");
-		if (immutableAnthropicThinkingError) return false;
+		if (AIError.isSignedContentRejection(this.#host.model()?.api, message)) return false;
 
 		const id = this.#classifyRetryMessage(message);
 		// Context overflow is handled by compaction, not retry.
@@ -1767,14 +1831,7 @@ export class TurnRecovery {
 		// appends the synthetic results after it before the turn ends, so locate it
 		// by walking backwards exactly as `classifyResolvedInterruptedToolTurn` does.
 		const messages = this.#host.agent.state.messages;
-		let assistantIndex = -1;
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const candidate = messages[i];
-			if (candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message)) {
-				assistantIndex = i;
-				break;
-			}
-		}
+		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return false;
 
 		const unexecutedToolCallIds = new Set<string>();
@@ -1823,14 +1880,7 @@ export class TurnRecovery {
 		if (resolvedToolCallIds.length === 0) return undefined;
 
 		const messages = this.#host.agent.state.messages;
-		let assistantIndex = -1;
-		for (let i = messages.length - 1; i >= 0; i--) {
-			const candidate = messages[i];
-			if (candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message)) {
-				assistantIndex = i;
-				break;
-			}
-		}
+		const assistantIndex = this.#assistantIndex(messages, message);
 		if (assistantIndex < 0) return undefined;
 
 		const unresolvedToolCallIds = new Set(resolvedToolCallIds);
@@ -2022,6 +2072,20 @@ export class TurnRecovery {
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
+	}
+
+	/**
+	 * The primary model an active retry fallback stands in for: the model the
+	 * session normally goes back to (on resume, which starts on the role's own
+	 * model unless it is usage-limited, and under the default `cooldown-expiry`
+	 * revert policy for an unpinned fallback), so it must read whatever the
+	 * fallback writes.
+	 */
+	retryFallbackPrimary(): Model | undefined {
+		const active = this.#activeRetryFallback;
+		if (!active) return undefined;
+		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
 	}
 
 	/** Checks whether a fallback selector remains in cooldown. */
@@ -2656,13 +2720,7 @@ export class TurnRecovery {
 		if (this.#isUsagePreflightBlocked(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
-		const immutableAnthropicThinkingError =
-			model.api === "anthropic-messages" &&
-			(message.errorStatus === 400 ||
-				message.errorId === 400 ||
-				message.errorMessage?.startsWith("400 ") === true) &&
-			AIError.isImmutableLatestThinkingText(message.errorMessage ?? "");
-		if (immutableAnthropicThinkingError) return false;
+		if (AIError.isSignedContentRejection(model.api, message)) return false;
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
 		if (this.isClassifierRefusal(message)) return false;
@@ -3187,6 +3245,7 @@ export class TurnRecovery {
 		// reasoning as text: resend it once on this model without that reasoning,
 		// and leave it out for the rest of the session, before walking the chain.
 		// A refusal of a request that carried none would only be refused again.
+		// The category itself proves the classifier, whatever the model id says.
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const stripDemotedReasoning =
 			classifierRefusal &&
@@ -3194,10 +3253,11 @@ export class TurnRecovery {
 			message.stopDetails?.category === "reasoning_extraction" &&
 			(message.demotedReasoningBlocks ?? 0) > 0 &&
 			currentModel !== undefined &&
-			resolveCatalogPolicy(currentModel).classifierCotExtraction === true &&
-			this.#demotedReasoningOmittedFor !== sessionId;
+			!this.#omitsDemotedReasoningFor(currentModel, sessionId);
 		if (stripDemotedReasoning) {
+			if (this.#demotedReasoningOmittedFor !== sessionId) this.#demotedReasoningRefusedModels = new Set();
 			this.#demotedReasoningOmittedFor = sessionId;
+			this.#demotedReasoningRefusedModels.add(`${currentModel.provider}/${currentModel.id}`);
 			delayMs = 0;
 			logger.info("Classifier refused other models' reasoning replayed as text; retrying without it", {
 				model: `${currentModel.provider}/${currentModel.id}`,
@@ -3727,15 +3787,18 @@ export class TurnRecovery {
 	 * the same tool calls directly rather than paying a model call to re-issue
 	 * them.
 	 *
+	 * `replayTools: false` never replays: the model answers from the failed results.
+	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage): Promise<boolean> {
+	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
+		const replayTools = options?.replayTools !== false;
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
 		if (activeTurnEnd !== undefined) {
-			const replayStart = toolReplayStart(messages);
+			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) {
 				await this.#stripForToolReplay(messages, replayStart);
 			} else {
@@ -3755,7 +3818,7 @@ export class TurnRecovery {
 			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
-			const replayStart = toolReplayStart(messages);
+			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
 		}
 
@@ -3808,20 +3871,7 @@ export class TurnRecovery {
 		}
 		const anchor = messages[replayStart - 1] as AssistantMessage;
 		const branch = this.#host.sessionManager.getBranchView();
-		const persistedEntryId = this.#host.persistedAssistantEntryId(anchor);
-		const anchorEntry =
-			(persistedEntryId === undefined
-				? undefined
-				: branch.find(
-						entry =>
-							entry.id === persistedEntryId && entry.type === "message" && entry.message.role === "assistant",
-					)) ??
-			branch.findLast(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, anchor),
-			);
+		const anchorEntry = this.#assistantBranchEntry(branch, anchor);
 		if (anchorEntry) {
 			this.#host.withBashBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);

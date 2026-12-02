@@ -3,6 +3,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { clearApprovalGrants } from "../tools/approval-cache";
+import { VibeSessionRegistry } from "../vibe/runtime";
 import { clearSubmittedText } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
 import { commandConsumed, usage } from "./helpers/parse";
@@ -22,20 +23,25 @@ function advisorUnsettledCount(session: AgentSessionHandle): number {
 		.advisors.filter(advisor => advisor.backlog > 0 && !advisor.isPaused && !advisor.yielded).length;
 }
 
+function turnIsUnsettled(session: AgentSessionHandle): boolean {
+	return !session.agent.isPaused && !VibeSessionRegistry.global().isBlockedOnPausedWorkers(session);
+}
+
 /**
  * Outstanding work for the `/pause` screen. A subagent counts as a turn only
- * while its session streams and is not parked; its task job is deduplicated
- * against that same live set, so a pre-live or stale `running` ref still
- * counts through its job. Advisors of the root and every live subagent count.
+ * while it is live and neither parked nor waiting solely on pause-gated vibe
+ * workers. Its task job is deduplicated against that same live set, so a
+ * pre-live or stale `running` ref still counts through its job. Advisors of the
+ * root and every live subagent count.
  */
 function pauseWorkStatus(root: AgentSession): PauseWorkStatus {
 	const registry = AgentRegistry.global();
 	const liveSubagents = registry.list().filter(ref => ref.kind === "sub" && registry.isRunning(ref));
 	const liveSubagentIds = new Set(liveSubagents.map(ref => ref.id));
-	let unsettledTurns = Number(root.isStreaming && !root.agent.isPaused) + advisorUnsettledCount(root);
+	let unsettledTurns = Number(root.isStreaming && turnIsUnsettled(root)) + advisorUnsettledCount(root);
 	for (const ref of liveSubagents) {
 		if (!ref.session) continue;
-		if (!ref.session.agent.isPaused) unsettledTurns++;
+		if (turnIsUnsettled(ref.session)) unsettledTurns++;
 		unsettledTurns += advisorUnsettledCount(ref.session);
 	}
 	const unfinishedJobs =

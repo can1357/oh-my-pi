@@ -12,6 +12,7 @@ import { seedModels } from "../src/compat/providers";
 import { classifyModel } from "../src/compat/taxonomy";
 import { resolveCursorInput } from "../src/discovery/cursor";
 import { bareModelId, getLongestModelLikeIdSegment } from "../src/identity/id";
+import { CatalogMetricsIndex } from "../src/identity/metrics";
 import { buildModelReferenceIndex, resolveModelReference } from "../src/identity/reference";
 import { isOllamaCloudOutputCapped, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS } from "../src/provider-models/ollama";
 import { providerEntry } from "../src/compat/providers";
@@ -245,6 +246,23 @@ export function applyOllamaCloudOutputCap(models: ModelSpec<Api>[]): void {
 		if (model.provider !== "ollama-cloud" || model.contextWindow === null) continue;
 		if (!isOllamaCloudOutputCapped(model.id)) continue;
 		model.maxTokens = Math.min(model.contextWindow, OLLAMA_CLOUD_MAX_OUTPUT_TOKENS);
+	}
+}
+
+/**
+ * Scores built rows from the live stencil.so catalog (`catalog`, its rows built alike): each
+ * row's `int`/`tps` become what the catalog has for its model, or go when it has none. Rows
+ * reach the generator carrying the previous bundle's scores (snapshot fallbacks, the bundled
+ * references discovery maps through); kept, those would outlive every rescoring upstream.
+ */
+export function applyCatalogScores(models: readonly Model<Api>[], catalog: readonly Model<Api>[]): void {
+	const index = new CatalogMetricsIndex(catalog);
+	for (const model of models) {
+		const scores = index.resolve(model);
+		if (scores?.int === undefined) delete model.int;
+		else model.int = scores.int;
+		if (scores?.tps === undefined) delete model.tps;
+		else model.tps = scores.tps;
 	}
 }
 

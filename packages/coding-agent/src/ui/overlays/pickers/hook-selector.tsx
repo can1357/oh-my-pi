@@ -35,7 +35,7 @@ import { fuzzyFilter } from "../../../utils/fuzzy";
 import { plainInlineMarkdown } from "../../styles/pickers/common";
 import "../../styles/pickers/hook";
 import type { HookLookOption, HookLookTerm } from "../../styles/pickers/hook";
-import { editLine, type LineState } from "../settings/line-edit";
+import { editSearchLine, type LineState } from "../settings/line-edit";
 import { menuCoerce, menuMove } from "./menu";
 import { closeAction, PICKER_KEY, pickerAction } from "./select-sheet";
 import { actionKbd, cancelKbd, confirmKbd } from "../../keys/hints";
@@ -251,13 +251,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 			return true;
 		}
 		if (!searchable || SEARCH_EXCLUDED_KEYS[key.id]) return true;
-		const line = search();
-		if (line.text.length === 0) {
-			// An empty search lets Backspace and a leading space through.
-			if (key.id === "backspace") return true;
-			if (key.text !== undefined && key.text.trim().length === 0) return true;
-		}
-		const next = editLine(line, key);
+		const next = editSearchLine(search(), key);
 		if (next) setQuery(next);
 		return true;
 	};

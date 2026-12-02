@@ -359,43 +359,62 @@ export class STTController {
 		}
 		this.#streamRecorder = null;
 
+		const registry = this.#registry;
+		await this.#settleTranscript(
+			options,
+			"cloud",
+			() => {
+				if (cfgOffline.get(this.#settings) && model.provider !== this.#getSessionProvider?.()) {
+					throw new Error("Dictation is unavailable: the active session provider changed in offline mode.");
+				}
+				const language = cfgSttLanguage.get(this.#settings);
+				return transcribeAudio(
+					model,
+					{
+						audio: encodePcm16Wav(this.#cloudAudio),
+						mimeType: "audio/wav",
+						fileName: "dictation.wav",
+						responseFormat: "json",
+						...(language && { language }),
+					},
+					{
+						apiKey: registry.resolver(model, this.#getSessionId?.()),
+						signal: abort.signal,
+					},
+				).then(result => result.text);
+			},
+			() => this.#cleanupCloud(),
+		);
+	}
+
+	/**
+	 * Await the final transcript, warn on failure unless disposed meanwhile, then insert it,
+	 * run `cleanup`, and return to idle; a disposed controller only cleans up.
+	 */
+	async #settleTranscript(
+		options: SttCallbacks,
+		kind: "cloud" | "live",
+		transcribe: () => Promise<string>,
+		cleanup: () => void,
+	): Promise<void> {
 		let failed = false;
 		let finalText = "";
 		try {
-			if (cfgOffline.get(this.#settings) && model.provider !== this.#getSessionProvider?.()) {
-				throw new Error("Dictation is unavailable: the active session provider changed in offline mode.");
-			}
-			const language = cfgSttLanguage.get(this.#settings);
-			const result = await transcribeAudio(
-				model,
-				{
-					audio: encodePcm16Wav(this.#cloudAudio),
-					mimeType: "audio/wav",
-					fileName: "dictation.wav",
-					responseFormat: "json",
-					...(language && { language }),
-				},
-				{
-					apiKey: this.#registry.resolver(model, this.#getSessionId?.()),
-					signal: abort.signal,
-				},
-			);
-			finalText = result.text.trim();
+			finalText = (await transcribe()).trim();
 		} catch (err) {
 			failed = true;
 			if (!this.#disposed) {
 				const msg = err instanceof Error ? err.message : "Transcription failed";
 				options.showWarning(msg);
-				logger.error("STT cloud transcription failed", { error: msg });
+				logger.error(`STT ${kind} transcription failed`, { error: msg });
 			}
 		}
 		if (this.#disposed) {
-			this.#cleanupCloud();
+			cleanup();
 			return;
 		}
-
 		this.#finishTranscript(finalText, failed, options);
-		this.#cleanupCloud();
+		cleanup();
 		this.#setState("idle", options);
 	}
 
@@ -511,25 +530,12 @@ export class STTController {
 		}
 		this.#streamRecorder = null;
 
-		let failed = false;
-		let finalText = "";
-		try {
-			finalText = (await stream.stop()).trim();
-		} catch (err) {
-			failed = true;
-			if (!this.#disposed) {
-				const msg = err instanceof Error ? err.message : "Transcription failed";
-				options.showWarning(msg);
-				logger.error("STT live transcription failed", { error: msg });
-			}
-		}
-		if (this.#disposed) {
-			this.#cleanupStream();
-			return;
-		}
-		this.#finishTranscript(finalText, failed, options);
-		this.#cleanupStream();
-		this.#setState("idle", options);
+		await this.#settleTranscript(
+			options,
+			"live",
+			() => stream.stop(),
+			() => this.#cleanupStream(),
+		);
 	}
 
 	#cleanupStream(): void {

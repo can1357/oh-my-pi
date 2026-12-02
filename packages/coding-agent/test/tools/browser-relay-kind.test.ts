@@ -5,53 +5,28 @@ import { createBrowserPrelude, resolveBrowserKind, resolveRelayKind } from "@oh-
 import { acquireBrowser, type BrowserKindTag, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import type { RelayKind } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/kind";
 import { DISCARDED_TABS_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { toolSession } from "../helpers/Ucodingagen5";
 
 describe("resolveRelayKind", () => {
-	it("is disabled by default", async () => {
-		expect(await resolveRelayKind(null, {})).toBeNull();
-		expect(await resolveRelayKind({}, {})).toBeNull();
-	});
-
-	it("resolves the default endpoint when the setting enables it", async () => {
-		expect(await resolveRelayKind({ settingEnabled: true }, {})).toEqual({
-			kind: "relay",
-			cdpUrl: (await discoverRelayEndpoints())[0] ?? "",
-		});
-	});
-
-	it("uses the configured URL and trims trailing slashes", async () => {
-		expect(await resolveRelayKind({ settingEnabled: true, url: "http://127.0.0.1:9333///" }, {})).toEqual({
-			kind: "relay",
-			cdpUrl: "http://127.0.0.1:9333",
-		});
-	});
-
-	it("falls back to the default endpoint for a blank URL", async () => {
-		expect(await resolveRelayKind({ settingEnabled: true, url: "   " }, {})).toEqual({
-			kind: "relay",
-			cdpUrl: (await discoverRelayEndpoints())[0] ?? "",
-		});
-	});
-
-	it("PI_BROWSER_RELAY=0 disables the relay even when the setting enables it", async () => {
-		expect(await resolveRelayKind({ settingEnabled: true }, { PI_BROWSER_RELAY: "0" })).toBeNull();
-	});
-
-	it("PI_BROWSER_RELAY=only enables the relay when the setting is off", async () => {
-		expect(await resolveRelayKind({ settingEnabled: false }, { PI_BROWSER_RELAY: "only" })).toEqual({
-			kind: "relay",
-			cdpUrl: (await discoverRelayEndpoints())[0] ?? "",
-		});
-	});
-
-	it("PI_BROWSER_RELAY=1 enables the relay when the setting is off", async () => {
-		expect(await resolveRelayKind({ settingEnabled: false }, { PI_BROWSER_RELAY: "1" })).toEqual({
-			kind: "relay",
-			cdpUrl: (await discoverRelayEndpoints())[0] ?? "",
-		});
+	it.each([
+		["absent options", null, {}, null],
+		["disabled by default", {}, {}, null],
+		["enabled by settings", { settingEnabled: true }, {}, ""],
+		["trimmed URL", { settingEnabled: true, url: "http://127.0.0.1:9333///" }, {}, "http://127.0.0.1:9333"],
+		["blank URL", { settingEnabled: true, url: "   " }, {}, ""],
+		["disabled by env", { settingEnabled: true }, { PI_BROWSER_RELAY: "0" }, null],
+		["required by env", { settingEnabled: false }, { PI_BROWSER_RELAY: "only" }, ""],
+		["enabled by env", { settingEnabled: false }, { PI_BROWSER_RELAY: "1" }, ""],
+	] as const)("resolves the relay when %s", async (_, options, env, endpoint) => {
+		const expected: RelayKind | null =
+			endpoint === null ? null : { kind: "relay", cdpUrl: endpoint || (await discoverRelayEndpoints())[0] || "" };
+		expect(await resolveRelayKind(options, env)).toEqual(expected);
 	});
 });
+
+function sessionWith(settings: Record<string, unknown> = {}, taskDepth?: number) {
+	return toolSession(process.cwd(), { settings: Settings.isolated(settings), taskDepth });
+}
 
 describe("Windows relay acquisition", () => {
 	it("verifies identity before CDP and uses the fixed socket without attempting a restart", async () => {
@@ -140,15 +115,6 @@ describe("browser prelude relay guidance", () => {
 		}
 	});
 
-	const sessionWith = (settings: Record<string, unknown>): ToolSession =>
-		({
-			cwd: process.cwd(),
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated(settings),
-		}) as ToolSession;
-
 	it("tells the model an open without app drives the user's Chrome only while that is what it does", async () => {
 		for (const [settings, env] of [
 			[{ "browser.relay": true }, undefined],
@@ -205,15 +171,7 @@ describe("browser prelude relay guidance", () => {
 });
 
 describe("resolveBrowserKind in a subagent", () => {
-	const subagent = (settings: Record<string, unknown>, taskDepth = 1): ToolSession =>
-		({
-			cwd: process.cwd(),
-			hasUI: false,
-			taskDepth,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated(settings),
-		}) as ToolSession;
+	const subagent = (settings: Record<string, unknown>, taskDepth = 1) => sessionWith(settings, taskDepth);
 	const pane = {
 		TERN_PANE_SOCKET: "/tmp/tern.sock",
 		TERN_PANE: "1",
@@ -222,16 +180,20 @@ describe("resolveBrowserKind in a subagent", () => {
 	};
 
 	it("skips the relay, Tern and cmux the parent would use for an open without app", async () => {
-		expect((await resolveBrowserKind({ action: "open" }, subagent({ "browser.relay": true }), pane)).kind).toBe("headless");
-		expect((await resolveBrowserKind({ action: "open" }, subagent({}), { ...pane, PI_BROWSER_RELAY: "1" })).kind).toBe(
+		expect((await resolveBrowserKind({ action: "open" }, subagent({ "browser.relay": true }), pane)).kind).toBe(
 			"headless",
 		);
 		expect(
-			(await resolveBrowserKind(
-				{ action: "open" },
-				subagent({ "browser.relay": true, "browser.cdpUrl": "http://127.0.0.1:9222" }),
-				pane,
-			)).kind,
+			(await resolveBrowserKind({ action: "open" }, subagent({}), { ...pane, PI_BROWSER_RELAY: "1" })).kind,
+		).toBe("headless");
+		expect(
+			(
+				await resolveBrowserKind(
+					{ action: "open" },
+					subagent({ "browser.relay": true, "browser.cdpUrl": "http://127.0.0.1:9222" }),
+					pane,
+				)
+			).kind,
 		).toBe("connected");
 	});
 
@@ -239,16 +201,20 @@ describe("resolveBrowserKind in a subagent", () => {
 		const forced = { ...pane, PI_BROWSER_TERN: "1", PI_BROWSER_CMUX: "1" };
 		expect((await resolveBrowserKind({ action: "open" }, subagent({}), forced)).kind).toBe("headless");
 		expect(
-			(await resolveBrowserKind({ action: "open" }, subagent({}), {
-				CMUX_SOCKET_PATH: "/tmp/cmux.sock",
-				PI_BROWSER_CMUX: "1",
-				PI_BROWSER_WEBKIT: "0",
-			})).kind,
+			(
+				await resolveBrowserKind({ action: "open" }, subagent({}), {
+					CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+					PI_BROWSER_CMUX: "1",
+					PI_BROWSER_WEBKIT: "0",
+				})
+			).kind,
 		).toBe("headless");
 	});
 
 	it("leaves a /tan clone (task depth 0) on its parent's defaults, which its copied prompt describes", async () => {
-		expect((await resolveBrowserKind({ action: "open" }, subagent({ "browser.relay": true }, 0), pane)).kind).toBe("relay");
+		expect((await resolveBrowserKind({ action: "open" }, subagent({ "browser.relay": true }, 0), pane)).kind).toBe(
+			"relay",
+		);
 	});
 
 	it("still opens the user's Chrome or Tern when the open asks", async () => {
@@ -275,15 +241,7 @@ describe("resolveBrowserKind in a subagent", () => {
 
 describe("relay-only sessions (PI_BROWSER_RELAY=only)", () => {
 	const only = { PI_BROWSER_RELAY: "only" };
-	const sessionAt = (taskDepth: number): ToolSession =>
-		({
-			cwd: process.cwd(),
-			hasUI: false,
-			taskDepth,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated({}),
-		}) as ToolSession;
+	const sessionAt = (taskDepth: number) => sessionWith({}, taskDepth);
 
 	it("sends every open to the relay, a subagent's included", async () => {
 		expect((await resolveBrowserKind({ action: "open" }, sessionAt(0), only)).kind).toBe("relay");

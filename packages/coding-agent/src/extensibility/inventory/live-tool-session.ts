@@ -29,7 +29,10 @@ export function liveToolRecordFromInfo(session: LiveToolSessionLookup, info: Liv
 	return {
 		name: tool.name,
 		label: tool.label,
-		description: tool.description,
+		// Lazy: some descriptions are rendered on read (eval); only the inspector needs it.
+		get description() {
+			return tool.description;
+		},
 		parameters: tool.parameters,
 		hidden: tool.hidden,
 		loadMode: tool.loadMode,

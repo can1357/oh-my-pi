@@ -2,22 +2,19 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { hasFsCode, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { toolSession } from "../helpers/ucodingagen7";
 
 function createSession(cwd: string): ToolSession {
-	return {
-		cwd,
-		hasUI: false,
+	return toolSession(cwd, {
 		getSessionFile: () => path.join(cwd, "session.jsonl"),
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => path.join(cwd, "artifacts"),
-		settings: Settings.isolated(),
 		enableLsp: false,
-	};
+	});
 }
 
 /**

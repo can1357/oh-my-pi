@@ -29,7 +29,7 @@
 
 import { parseArgs } from "node:util";
 import { type Api, AuthStorage, completeSimple, type Model, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
-import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
 import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 
 const DEFAULT_TINY = "openrouter/inclusionai/ling-2.6-flash";
@@ -117,12 +117,7 @@ interface OpenedModel {
 }
 
 async function openModel(modelSpec: string, storage: AuthStorage): Promise<OpenedModel> {
-	const slash = modelSpec.indexOf("/");
-	if (slash <= 0) throw new Error(`model must be <provider>/<model-id>, got "${modelSpec}"`);
-	const provider = modelSpec.slice(0, slash);
-	const modelId = modelSpec.slice(slash + 1);
-	const model = getBundledModel(provider as GeneratedProvider, modelId);
-	if (!model) throw new Error(`unknown model "${modelSpec}" (not in bundled catalog)`);
+	const { provider, model } = resolveBundledModelSpec(modelSpec);
 	const apiKey = await storage.keys.get(provider);
 	if (!apiKey) {
 		throw new Error(`no credentials for provider "${provider}" (run \`omp login\` or set the provider env var)`);
