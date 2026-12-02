@@ -1368,6 +1368,18 @@ fn run_commit_hook(
 	if let Some(index_path) = &options.index_path {
 		command.env("GIT_INDEX_FILE", index_path);
 	}
+	// `git commit` exports `GIT_EXEC_PATH` to hooks even when the parent
+	// environment leaves it unset; without it, a hook cannot tell hook mode
+	// from a plain invocation and may act on the working tree instead of the
+	// alternate index, staging unselected files into the commit.
+	if std::env::var_os("GIT_EXEC_PATH").is_none() {
+		if let Ok(exec_path) = Command::new("git").arg("--exec-path").output() {
+			let exec_path = String::from_utf8_lossy(&exec_path.stdout).trim().to_string();
+			if !exec_path.is_empty() {
+				command.env("GIT_EXEC_PATH", exec_path);
+			}
+		}
+	}
 	if let Some(session) = &options.hook_session {
 		command
 			.env("PI_SESSION_ID", &session.session_id)
@@ -2944,7 +2956,33 @@ mod tests {
 			})
 			.unwrap();
 		assert_eq!(fs::read_to_string(&seen).unwrap(), alt.to_str().unwrap());
-	}
+		}
+
+		/// `git commit` exports `GIT_EXEC_PATH` to hooks even when the parent
+		/// environment leaves it unset; hooks rely on it to detect hook mode and to
+		/// find `git` subcommands, and without it a formatter may act on the working
+		/// tree instead of the alternate index, staging unselected files.
+		#[cfg(unix)]
+		#[test]
+		fn commit_hooks_see_git_exec_path() {
+		use std::os::unix::fs::PermissionsExt;
+		let (temp, repo) = fixture();
+		let hook = temp.path().join(".git").join("hooks").join("pre-commit");
+		fs::create_dir_all(hook.parent().unwrap()).unwrap();
+		let seen = temp.path().join(".git").join("seen-exec-path");
+		fs::write(
+			&hook,
+			format!("#!/bin/sh\nprintf %s \"${{GIT_EXEC_PATH-unset}}\" > '{}'\n", seen.display()),
+		)
+		.unwrap();
+		fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+		repo
+			.commit_create("exec-path", &CommitOptions { allow_empty: true, ..Default::default() })
+			.unwrap();
+		let seen = fs::read_to_string(&seen).unwrap();
+		assert_ne!(seen.trim(), "unset");
+		assert!(!seen.trim().is_empty());
+		}
 
 	#[cfg(unix)]
 	#[test]
