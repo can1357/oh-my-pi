@@ -77,7 +77,7 @@ describe("V8 sandbox eval mode", () => {
 	) {
 		const ownerId = `v8-test-owner-${ownerCounter}`;
 		const sessionId = `v8-test-session-${ownerCounter}`;
-		const settings = Settings.isolated(settingsOverrides);
+		const settings = Settings.isolated({ "eval.v8": true, ...settingsOverrides });
 		const sessionManager = SessionManager.inMemory(cwd);
 		const select = vi.fn(selectHandler);
 		const runner = new ExtensionRunner([], new ExtensionRuntime(), getAgentDir(), sessionManager, modelRegistry);
@@ -1118,10 +1118,11 @@ describe("V8 sandbox eval mode", () => {
 		await expect(
 			restrictedReadTool.execute("json-suffix-restricted", { path: "unique-restricted-json-xyz.json?q=.secret" }),
 		).rejects.toThrow(/restricted/i);
-		const nestedResult = await restrictedReadTool.execute("nested-delimited-check", {
-			path: `package.json;package.json ${path.join(restrictedDir, "unique-restricted-suffix-xyz.txt")}`,
-		});
-		expect(resultText(nestedResult)).not.toContain("SUFFIX_SECRET");
+		await expect(
+			restrictedReadTool.execute("nested-delimited-check", {
+				path: `package.json;package.json ${path.join(restrictedDir, "unique-restricted-suffix-xyz.txt")}`,
+			}),
+		).rejects.toThrow(/not found|restricted/i);
 		const readRestrictions = approvalRestrictions(restrictedHarness.toolSession.settings, cwd);
 		expect(
 			restrictedFolderReason(

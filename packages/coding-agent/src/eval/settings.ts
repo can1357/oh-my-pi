@@ -34,7 +34,7 @@ export const cfgEvalJs = register({
 export const cfgEvalV8 = register({
 	id: "eval.v8",
 	type: "boolean",
-	default: true,
+	default: false,
 	env: "PI_V8",
 	ui: {
 		tab: "shell",

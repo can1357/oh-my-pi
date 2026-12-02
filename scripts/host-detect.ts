@@ -1,4 +1,4 @@
-import { isLinuxMusl } from "../packages/natives/native/v8-eval.js";
+import { isLinuxMusl } from "../packages/natives/native/loader-state.js";
 
 /** Local N-API addon identity derived from a host platform. */
 export interface LocalHostAddon {

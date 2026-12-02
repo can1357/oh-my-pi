@@ -81,19 +81,7 @@ function joinWithOr(items: readonly string[]): string {
 }
 
 function describeLanguageField(langs: readonly EvalLanguageToken[]): string {
-	const hasV8 = langs.includes("v8");
-	const unsandboxed = langs.filter(lang => lang !== "v8");
-	const preferHint =
-		hasV8 && unsandboxed.length > 0
-			? ` (prefer over ${joinWithOr(unsandboxed.map(lang => `"${lang}"`))} when possible)`
-			: "";
-	return langs
-		.map(lang => {
-			const base = EVAL_LANGUAGES[lang].runtime;
-			if (lang === "v8") return `${base}${preferHint}`;
-			return hasV8 ? `${base} (unsandboxed host runtime)` : base;
-		})
-		.join("; ");
+	return langs.map(lang => EVAL_LANGUAGES[lang].runtime).join("; ");
 }
 
 /** Resolved-allowance → enabled language tokens, preserving display order. */
@@ -728,6 +716,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					const verifyDecode = backend.id === "v8";
 					const resized = await resizeImage(output, { excludeWebP, verifyDecode });
 					if (verifyDecode && resized.decodeFailed) {
+						imageNotes.push("omitted an unreadable or unsupported image");
 						continue;
 					}
 					images.push({

@@ -11,7 +11,6 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool, getEvalToolDescription } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { resolveV8EvalBinary } from "@oh-my-pi/pi-natives/v8-eval";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
@@ -228,13 +227,12 @@ describe("eval tool dynamic schema", () => {
 	it("follows eval.py changes made after construction on the next schema read", () => {
 		const session = makeSession({});
 		const tool = new EvalTool(session);
-		const hasV8 = resolveV8EvalBinary() !== null;
-		expect(wireLanguages(tool)).toEqual(hasV8 ? ["js", "py", "v8"] : ["js", "py"]);
+		expect(wireLanguages(tool)).toEqual(["js", "py"]);
 		cfgEvalPy.set(session.settings, false);
-		expect(wireLanguages(tool)).toEqual(hasV8 ? ["js", "v8"] : ["js"]);
+		expect(wireLanguages(tool)).toEqual(["js"]);
 		expect(tool.examples.some(example => "call" in example && example.call.language === "py")).toBe(false);
 		cfgEvalPy.set(session.settings, true);
-		expect(wireLanguages(tool)).toEqual(hasV8 ? ["js", "py", "v8"] : ["js", "py"]);
+		expect(wireLanguages(tool)).toEqual(["js", "py"]);
 	});
 });
 

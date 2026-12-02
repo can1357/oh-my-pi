@@ -1180,6 +1180,12 @@ export interface AgentToolContext {
 	 * calls dispatched outside the loop); absent when the host has no sink.
 	 */
 	addAdditionalContext?(context: string): void;
+	/** Restrict read tools to a single path (disable multi-path/glob expansion). */
+	singlePathOnly?: boolean;
+	/** Disable delimited multi-path splitting when recursing into individual read parts. */
+	noDelimitedSplit?: boolean;
+	/** Cap raw bytes returned by programmatic read calls. */
+	maxRawBytes?: number;
 	/** Present only while the matching outer tool owns its finalized stream session. */
 	[SPECULATIVE_STREAM_SESSION]?: ToolSpeculationStreamSession;
 }

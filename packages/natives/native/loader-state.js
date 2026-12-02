@@ -41,6 +41,42 @@ const SUPPORTED_PLATFORMS = [
 ];
 
 /**
+ * Whether the current Linux process links against musl (read from `/proc/self/exe` PT_INTERP).
+ * @returns {boolean}
+ */
+export function isLinuxMusl() {
+	if (process.platform !== "linux") return false;
+	let fd;
+	try {
+		fd = fs.openSync("/proc/self/exe", "r");
+		const header = Buffer.alloc(64);
+		if (fs.readSync(fd, header, 0, 64, 0) < 64) return false;
+		if (header.readUInt32BE(0) !== 0x7f454c46 || header[4] !== 2 || header[5] !== 1) return false;
+		const phoff = Number(header.readBigUInt64LE(32));
+		const phentsize = header.readUInt16LE(54);
+		const phnum = header.readUInt16LE(56);
+		const tableSize = phentsize * phnum;
+		if (phentsize < 40 || tableSize === 0 || tableSize > 65536) return false;
+		const table = Buffer.alloc(tableSize);
+		if (fs.readSync(fd, table, 0, tableSize, phoff) < tableSize) return false;
+		for (let offset = 0; offset + phentsize <= table.length; offset += phentsize) {
+			if (table.readUInt32LE(offset) !== 3) continue;
+			const interpOffset = Number(table.readBigUInt64LE(offset + 8));
+			const filesz = Number(table.readBigUInt64LE(offset + 32));
+			if (filesz === 0 || filesz > 4096) return false;
+			const interp = Buffer.alloc(filesz);
+			const read = fs.readSync(fd, interp, 0, filesz, interpOffset);
+			return interp.subarray(0, read).toString("utf8").replace(/\0+$/, "").includes("musl");
+		}
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
+	return false;
+}
+
+/**
  * Streaming startup marker, enabled by `PI_DEBUG_STARTUP`. Local copy of the
  * pi-utils helper (this loader cannot depend on pi-utils). Synchronous on
  * purpose: extraction/dlopen hangs must still leave the `:start` marker.

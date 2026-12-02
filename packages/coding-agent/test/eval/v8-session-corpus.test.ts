@@ -85,7 +85,10 @@ describe.skipIf(!hasV8Binary)("V8 sandbox real-world JS session corpus", () => {
 	}) {
 		const ownerId = `v8-corpus-owner-${ownerCounter}`;
 		const sessionId = `v8-corpus-session-${ownerCounter}`;
-		const settings = Settings.isolated(options?.settings ?? { "tools.approvalMode": "always-ask" });
+		const settings = Settings.isolated({
+			"eval.v8": true,
+			...(options?.settings ?? { "tools.approvalMode": "always-ask" }),
+		});
 		const sessionManager = SessionManager.inMemory(cwd);
 		const select = vi.fn(options?.selectHandler ?? (async () => "Approve"));
 		const runner = new ExtensionRunner([], new ExtensionRuntime(), getAgentDir(), sessionManager, modelRegistry);

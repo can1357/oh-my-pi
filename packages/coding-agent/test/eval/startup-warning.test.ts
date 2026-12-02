@@ -35,16 +35,20 @@ afterEach(() => {
 describe("resolvePythonEvalWarning", () => {
 	it("reports a missing Python with JavaScript fallback", async () => {
 		mockProbe();
-		const expectedBackends = resolveV8EvalBinary() !== null ? "JavaScript / V8 Sandbox" : "JavaScript";
 		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated() })).toBe(
-			`Python eval unavailable (Python executable not found on PATH); eval will run ${expectedBackends} only. ${FIX_HINT}`,
+			`Python eval unavailable (Python executable not found on PATH); eval will run JavaScript only. ${FIX_HINT}`,
 		);
 	});
 
 	it("falls back to V8 Sandbox when Python is missing, JS eval is off, and V8 binary is present", async () => {
 		mockProbe();
 		const hasV8 = resolveV8EvalBinary() !== null;
-		expect(await resolvePythonEvalWarning({ cwd: CWD, settings: Settings.isolated({ "eval.js": false }) })).toBe(
+		expect(
+			await resolvePythonEvalWarning({
+				cwd: CWD,
+				settings: Settings.isolated({ "eval.js": false, "eval.v8": true }),
+			}),
+		).toBe(
 			hasV8
 				? `Python eval unavailable (Python executable not found on PATH); eval will run V8 Sandbox only. ${FIX_HINT}`
 				: `Eval tool unavailable: Python executable not found on PATH, and JavaScript/V8 eval are disabled. ${FIX_HINT}`,

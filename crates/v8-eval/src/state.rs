@@ -3,7 +3,7 @@
 //! `format`, and `runtime`.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	io,
 	sync::{
 		Arc,
@@ -23,20 +23,27 @@ use crate::{
 };
 
 const MAX_PENDING_BRIDGE_CALLS: usize = 64;
+const MAX_PENDING_CANCELS: usize = 64;
+
+#[derive(Default)]
+struct RunControlState {
+	active_run_id:   Option<String>,
+	pending_cancels: HashSet<String>,
+}
 
 /// Shared cancellation and OOM state accessed concurrently by the stdin reader
 /// thread and V8 isolate callbacks.
 pub struct RunControl {
-	active_run_id:       Mutex<Option<String>>,
+	state:               Mutex<RunControlState>,
 	cancel_flag:         AtomicBool,
 	heap_limit_exceeded: AtomicBool,
 	isolate_handle:      v8::IsolateHandle,
 }
 
 impl RunControl {
-	pub(crate) const fn new(isolate_handle: v8::IsolateHandle) -> Self {
+	pub(crate) fn new(isolate_handle: v8::IsolateHandle) -> Self {
 		Self {
-			active_run_id: Mutex::new(None),
+			state: Mutex::new(RunControlState::default()),
 			cancel_flag: AtomicBool::new(false),
 			heap_limit_exceeded: AtomicBool::new(false),
 			isolate_handle,
@@ -44,16 +51,21 @@ impl RunControl {
 	}
 
 	pub(crate) fn begin_run(&self, run_id: &str, isolate: &v8::Isolate) {
-		let mut guard = self.active_run_id.lock();
-		self.cancel_flag.store(false, Ordering::Release);
+		let mut guard = self.state.lock();
 		self.heap_limit_exceeded.store(false, Ordering::Release);
-		isolate.cancel_terminate_execution();
-		*guard = Some(run_id.to_string());
+		guard.active_run_id = Some(run_id.to_string());
+		if guard.pending_cancels.remove(run_id) {
+			self.cancel_flag.store(true, Ordering::Release);
+			isolate.terminate_execution();
+		} else {
+			self.cancel_flag.store(false, Ordering::Release);
+			isolate.cancel_terminate_execution();
+		}
 	}
 
 	pub(crate) fn end_run(&self) -> bool {
-		let mut guard = self.active_run_id.lock();
-		*guard = None;
+		let mut guard = self.state.lock();
+		guard.active_run_id = None;
 		self.cancel_flag.swap(false, Ordering::AcqRel)
 	}
 
@@ -72,13 +84,20 @@ impl RunControl {
 	pub fn handle_async_inbound(&self, msg: &V8Inbound) {
 		match msg {
 			V8Inbound::Cancel { run_id } => {
-				// Hold the `active_run_id` lock across `cancel_flag` +
-				// `terminate_execution` so a late `Cancel` for a finishing cell can
-				// never preempt into and abort the subsequent cell.
-				let guard = self.active_run_id.lock();
-				if guard.as_deref() == Some(run_id.as_str()) {
+				// Hold the state lock across `cancel_flag` + `terminate_execution`
+				// so a late `Cancel` for a finishing cell can never preempt into
+				// and abort the subsequent cell, while an early `Cancel` that
+				// arrives before `begin_run` is queued and applied immediately on
+				// `begin_run`.
+				let mut guard = self.state.lock();
+				if guard.active_run_id.as_deref() == Some(run_id.as_str()) {
 					self.cancel_flag.store(true, Ordering::Release);
 					self.isolate_handle.terminate_execution();
+				} else {
+					if guard.pending_cancels.len() >= MAX_PENDING_CANCELS {
+						guard.pending_cancels.clear();
+					}
+					guard.pending_cancels.insert(run_id.clone());
 				}
 			},
 			V8Inbound::Close => self.terminate_on_eof(),
@@ -87,7 +106,7 @@ impl RunControl {
 	}
 
 	pub fn terminate_on_eof(&self) {
-		let _guard = self.active_run_id.lock();
+		let _guard = self.state.lock();
 		self.cancel_flag.store(true, Ordering::Release);
 		self.isolate_handle.terminate_execution();
 	}

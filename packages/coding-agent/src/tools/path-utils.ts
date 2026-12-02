@@ -886,7 +886,6 @@ export function splitDelimitedPathEntrySync(
 	if (normalizedEntry.includes(";")) {
 		const parts = splitNonEmpty("semicolon");
 		if (parts.length >= 2) {
-			if (!routedEntry) return parts;
 			const everyUrlOrExisting = parts.every(part => {
 				if (isRoutedUrl(part)) return true;
 				const partPath = splitPathAndSel(stripQuerySuffix(part)).path;

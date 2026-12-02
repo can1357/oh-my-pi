@@ -26,6 +26,8 @@ export interface DetectCompiledBinaryInput {
 }
 
 export function detectCompiledBinary(input: DetectCompiledBinaryInput): boolean;
+/** Whether the current Linux process links against musl (read from `/proc/self/exe` PT_INTERP). */
+export function isLinuxMusl(): boolean;
 
 
 export interface ShouldStageNodeModulesAddonInput {
