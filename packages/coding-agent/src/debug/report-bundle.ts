@@ -215,13 +215,6 @@ async function addDirectoryToArchive(
 	}
 }
 
-/** Get recent log entries for display (tail-limited to avoid OOM on large files). */
-export async function getLogText(): Promise<string> {
-	// The file transport batches writes; include this process's latest records.
-	logger.flush();
-	return readLastLines(getLogPath(), MAX_LOG_LINES);
-}
-
 /**
  * Ids of the session and its subagents, found the way `/export` finds subagent
  * transcripts, so other JSONL artifacts never pull in an unrelated session.
@@ -373,73 +366,97 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
 	};
 }
 
-/** Calculate total size of artifact cache */
-export async function getArtifactCacheStats(
-	sessionsDir: string,
-): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
-	let count = 0;
-	let totalSize = 0;
-	let oldestDate: Date | null = null;
+/** One session artifact directory, `<sessions>/<project>/<session>/`, and when its session was last used. */
+interface ArtifactDir {
+	path: string;
+	/** Newer of the directory's and its transcript's (`<session>.jsonl`) mtime; a resumed session stays fresh. */
+	lastUsed: Date;
+}
 
+/** Subdirectories of `dir`, skipping dot-entries (locks, markers). Missing or unreadable dirs yield nothing. */
+async function subdirectories(dir: string): Promise<string[]> {
 	try {
-		const sessions = await fs.readdir(sessionsDir, { withFileTypes: true });
+		const entries = await fs.readdir(dir, { withFileTypes: true });
+		return entries.filter(entry => entry.isDirectory() && !entry.name.startsWith(".")).map(entry => entry.name);
+	} catch {
+		return [];
+	}
+}
 
-		for (const session of sessions) {
-			// Artifact directories don't have .jsonl extension
-			if (session.isDirectory()) {
-				const dirPath = path.join(sessionsDir, session.name);
-				try {
-					const stat = await fs.stat(dirPath);
-					const files = await fs.readdir(dirPath);
-					for (const file of files) {
-						const filePath = path.join(dirPath, file);
-						const fileStat = await fs.stat(filePath);
-						if (fileStat.isFile()) {
-							count++;
-							totalSize += fileStat.size;
-						}
-					}
-					if (!oldestDate || stat.mtime < oldestDate) {
-						oldestDate = stat.mtime;
-					}
-				} catch {
-					// Skip inaccessible directories
-				}
+/**
+ * Session artifact directories under `sessionsDir`. Sessions live in one folder per project
+ * (`<project>/<session>.jsonl`), each with its artifact directory beside it (`<project>/<session>/`);
+ * project folders and transcripts are never artifacts.
+ */
+async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
+	const dirs: ArtifactDir[] = [];
+	for (const project of await subdirectories(sessionsDir)) {
+		const projectDir = path.join(sessionsDir, project);
+		for (const session of await subdirectories(projectDir)) {
+			const dirPath = path.join(projectDir, session);
+			let lastUsed: Date;
+			try {
+				lastUsed = (await fs.stat(dirPath)).mtime;
+			} catch {
+				continue;
+			}
+			try {
+				const transcriptMtime = (await fs.stat(`${dirPath}.jsonl`)).mtime;
+				if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
+			} catch {
+				// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
+			}
+			dirs.push({ path: dirPath, lastUsed });
+		}
+	}
+	return dirs;
+}
+
+/** Total bytes of regular files under `dir`, recursively. */
+async function directorySize(dir: string): Promise<number> {
+	let total = 0;
+	try {
+		for (const entry of await fs.readdir(dir, { recursive: true, withFileTypes: true })) {
+			if (!entry.isFile()) continue;
+			try {
+				total += (await fs.stat(path.join(entry.parentPath, entry.name))).size;
+			} catch {
+				// Removed while scanning
 			}
 		}
 	} catch {
-		// Directory doesn't exist
+		// Inaccessible directory
 	}
-
-	return { count, totalSize, oldestDate };
+	return total;
 }
 
-/** Clear artifact cache older than N days */
+/** Count, total size, and oldest last use of the session artifact directories under `sessionsDir`. */
+export async function getArtifactCacheStats(
+	sessionsDir: string,
+): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
+	const dirs = await listArtifactDirs(sessionsDir);
+	let totalSize = 0;
+	let oldestDate: Date | null = null;
+	for (const dir of dirs) {
+		totalSize += await directorySize(dir.path);
+		if (!oldestDate || dir.lastUsed < oldestDate) oldestDate = dir.lastUsed;
+	}
+	return { count: dirs.length, totalSize, oldestDate };
+}
+
+/** Remove session artifact directories whose session was last used more than `daysOld` days ago; transcripts stay. */
 export async function clearArtifactCache(sessionsDir: string, daysOld: number = 30): Promise<{ removed: number }> {
 	const cutoff = new Date();
 	cutoff.setDate(cutoff.getDate() - daysOld);
 	let removed = 0;
-
-	try {
-		const sessions = await fs.readdir(sessionsDir, { withFileTypes: true });
-
-		for (const session of sessions) {
-			if (session.isDirectory()) {
-				const dirPath = path.join(sessionsDir, session.name);
-				try {
-					const stat = await fs.stat(dirPath);
-					if (stat.mtime < cutoff) {
-						await fs.rm(dirPath, { recursive: true, force: true });
-						removed++;
-					}
-				} catch {
-					// Skip inaccessible directories
-				}
-			}
+	for (const dir of await listArtifactDirs(sessionsDir)) {
+		if (dir.lastUsed >= cutoff) continue;
+		try {
+			await fs.rm(dir.path, { recursive: true, force: true });
+			removed++;
+		} catch {
+			// Skip directories that cannot be removed
 		}
-	} catch {
-		// Directory doesn't exist
 	}
-
 	return { removed };
 }
