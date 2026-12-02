@@ -178,7 +178,7 @@ export function throwIfAborted(signal: AbortSignal | undefined, fallbackReason: 
 
 export function isTimeoutReason(reason: unknown): boolean {
 	if (reason instanceof DOMException) return reason.name === "TimeoutError";
-	if (reason instanceof Error) return reason.name === "TimeoutError";
+	if (reason instanceof Error) return reason.name === "TimeoutError" || reason.name === "IdleTimeoutError";
 	return false;
 }
 

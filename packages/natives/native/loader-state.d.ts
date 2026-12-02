@@ -5,6 +5,8 @@ export interface EmbeddedAddonFile {
 	size: number;
 	/** Build-time xxHash64 (hex) of the decompressed addon; names its extraction directory (`embedded-<hash>/`). */
 	hash: string;
+	/** Optional build-time SHA-256 (hex) of the decompressed payload. */
+	sha256?: string;
 	/** Embedded zstd frame holding the addon bytes. */
 	zstdPath: string;
 }
@@ -14,6 +16,7 @@ export interface EmbeddedAddon {
 	version: string;
 	/** The one addon this binary embeds. */
 	file: EmbeddedAddonFile;
+	v8EvalBinary?: EmbeddedAddonFile;
 }
 
 export interface DetectCompiledBinaryInput {
@@ -32,6 +35,7 @@ export interface ShouldStageNodeModulesAddonInput {
 }
 
 export function shouldStageNodeModulesAddon(input: ShouldStageNodeModulesAddonInput): boolean;
+export function stageFileToVersionedDir(sourcePath: string, versionedDir: string, filename: string): string | null;
 
 export interface ResolveLoaderCandidatesInput {
 	/** `pi_natives.<platform>-<arch>.node`. */
@@ -92,6 +96,8 @@ export function extractEmbeddedAddon(input: ExtractEmbeddedAddonInput): string |
 
 /** Where `extractEmbeddedAddon` puts `file`: `<targetDir>/embedded-<hash>/<filename>`. */
 export function embeddedAddonPath(targetDir: string, file: EmbeddedAddonFile): string;
+
+export function verifyOptionalSha256(source: Buffer | Uint8Array | string, expectedSha256?: string): boolean;
 
 export interface PruneStaleEmbeddedAddonsInput {
 	targetDir: string;
@@ -169,3 +175,16 @@ export function missingNativeExportMessage(symbolName: string, addon?: NativeAdd
 export function openNativeAddon(candidate: string): Record<string, unknown>;
 
 export function loadNative(): Record<string, unknown>;
+export function getNativesDir(): string;
+export function resolveLeafPackageDir(platformTag: string, addonFilenames: string[]): string | null;
+export function isWorkspaceCheckoutDir(input: {
+	isCompiledBinary: boolean;
+	platformTag: string;
+	nativeDir: string;
+	platform?: NodeJS.Platform | string;
+}): boolean;
+export function hasMatchingEmbeddedAddon(ctx: {
+	isCompiledBinary: boolean;
+	platformTag: string;
+	packageVersion: string;
+}): boolean;

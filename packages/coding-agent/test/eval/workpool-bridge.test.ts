@@ -98,7 +98,7 @@ describe("workpool model validation", () => {
 		await expect(
 			runEvalWorkpool({ op: "create", name: "denied", agent: "scout", model: "mock/unapproved" }, { session }),
 		).rejects.toThrow(/not approved/);
-		expect(WorkPoolRegistry.global().get("Main", "denied")).toBeUndefined();
+		expect(WorkPoolRegistry.global().getForSession(session, "denied")).toBeUndefined();
 		await expect(
 			runEvalWorkpool({ op: "create", name: "approved", agent: "scout", model: "mock/mock-model" }, { session }),
 		).resolves.toEqual({ name: "approved", agent: "scout", limit: 2 });
@@ -114,7 +114,7 @@ describe("workpool model validation", () => {
 		await expect(
 			runEvalWorkpool({ op: "create", name: "invalid", agent: "scout", model: "@smol" }, { session }),
 		).rejects.toThrow(reason);
-		expect(WorkPoolRegistry.global().get("Main", "invalid")).toBeUndefined();
+		expect(WorkPoolRegistry.global().getForSession(session, "invalid")).toBeUndefined();
 	});
 
 	// Losing the selector between bridge and pool would silently run workers on the agent's own model.

@@ -1,5 +1,6 @@
 import {
 	type AgentTool,
+	type AgentToolContext,
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	validateAgentToolArguments,
@@ -46,7 +47,7 @@ import {
 } from "../../mcp/eval-namespaces";
 import type { JsStatusEvent } from "./shared/types";
 
-const NO_REPLY_SINK =
+export const NO_REPLY_SINK =
 	"out:// replies do not reach the user from here; write to out:// from a foreground eval cell or reply in your final message.";
 
 export type { JsStatusEvent } from "./shared/types";
@@ -64,6 +65,10 @@ export interface ToolBridgeOptions {
 	 * would draw them, so such calls fail instead of reporting a reply nobody sees.
 	 */
 	onReply?: (text: string) => void;
+	/** Optional byte limit enforced by ReadTool on programmatic `:raw` reads. */
+	maxRawBytes?: number;
+	/** Disable multi-path delimiter splitting (`;`/`,`/whitespace) in ReadTool. */
+	singlePathOnly?: boolean;
 }
 
 type ToolValue =
@@ -90,7 +95,7 @@ function toolResultHasError(result: AgentToolResult): boolean {
 	return isRecord(result.details) && result.details.isError === true;
 }
 
-function getTool(session: ToolSession, name: string): AgentTool {
+export function getTool(session: ToolSession, name: string): AgentTool {
 	const tool = session.getToolForEvalBridge ? session.getToolForEvalBridge(name) : session.getToolByName?.(name);
 	if (tool) return tool;
 	// A registry hit means the tool exists, but the session does not expose it here.
@@ -208,54 +213,99 @@ export function bridgeValueFromToolResult(
 	return value;
 }
 
-export function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
-	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));
+export interface SessionToolDispatchPolicy {
+	/** When set, any synthetic `__*` bridge not in this set fails closed. */
+	allowedBridges?: ReadonlySet<string>;
+	authorizeSubagent?: (kind: "agent" | "workpool", args: unknown) => Promise<unknown>;
+	sanitizeJudgmentArgs?: (kind: "judge" | "judge_batch", args: unknown) => Promise<unknown>;
+	validatePreludeCall?: (name: string, parameters: unknown) => void;
 }
 
-async function dispatchSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
-	if (name === "__prelude__") {
-		const request = parsePreludeRequest(args);
-		const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
-		try {
-			// Browser/computer operations own their deadlines. Charging their host
-			// wait to Eval as well can kill its kernel during a first-use browser
-			// install or an explicitly longer navigation. Caller abort still flows
-			// through; only the runtime-work watchdog is paused.
-			const result = await withBridgeTimeoutPause(options.emitStatus, () =>
-				invokeEvalPrelude(request.name, request.parameters, {
-					session: options.session,
-					toolCallId,
-					signal: options.signal,
-					cellTimeoutMs: options.cellTimeoutMs,
-					context: options.session.getToolContext?.(),
-				}),
-			);
-			return bridgeValueFromToolResult(
-				request.name,
-				request.parameters,
-				result,
-				options.emitStatus,
-				summarizePreludeResult(options.session),
-			);
-		} catch (error) {
-			options.emitStatus?.({
-				op: request.name,
-				error: error instanceof Error ? error.message : String(error),
-			});
-			throw error;
+export function buildBridgeToolContext(
+	options: Pick<ToolBridgeOptions, "session" | "parentToolCallId">,
+): AgentToolContext | undefined {
+	const baseContext = options.session.getToolContext?.();
+	return baseContext ? { ...baseContext, programmatic: true, parentToolCallId: options.parentToolCallId } : undefined;
+}
+
+export function callSessionTool(
+	name: string,
+	args: unknown,
+	options: ToolBridgeOptions,
+	policy?: SessionToolDispatchPolicy,
+): Promise<ToolValue> {
+	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options, policy));
+}
+async function runEvalPreludeCall(
+	args: unknown,
+	options: ToolBridgeOptions,
+	policy?: SessionToolDispatchPolicy,
+): Promise<ToolValue> {
+	const request = parsePreludeRequest(args);
+	const toolCallId = `prelude-${request.name}-${crypto.randomUUID()}`;
+	try {
+		policy?.validatePreludeCall?.(request.name, request.parameters);
+		// Browser/computer operations own their deadlines. Charging their host
+		// wait to Eval as well can kill its kernel during a first-use browser
+		// install or an explicitly longer navigation. Caller abort still flows
+		// through; only the runtime-work watchdog is paused.
+		const result = await withBridgeTimeoutPause(options.emitStatus, () =>
+			invokeEvalPrelude(request.name, request.parameters, {
+				session: options.session,
+				toolCallId,
+				signal: options.signal,
+				cellTimeoutMs: options.cellTimeoutMs,
+				context: options.session.getToolContext?.(),
+				validateCall: policy?.validatePreludeCall,
+			}),
+		);
+		return bridgeValueFromToolResult(
+			request.name,
+			request.parameters,
+			result,
+			options.emitStatus,
+			summarizePreludeResult(options.session),
+		);
+	} catch (error) {
+		options.emitStatus?.({
+			op: request.name,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		throw error;
+	}
+}
+
+async function dispatchSessionTool(
+	name: string,
+	args: unknown,
+	options: ToolBridgeOptions,
+	policy?: SessionToolDispatchPolicy,
+): Promise<ToolValue> {
+	if (name.startsWith("__") && policy?.allowedBridges && !policy.allowedBridges.has(name)) {
+		if (name === EVAL_SHELL_BRIDGE_NAME) {
+			throw new ToolError('Shell commands are not supported in V8 sandbox. Use tool.bash(...) or language: "js".');
 		}
+		throw new ToolError(`Unknown eval bridge operation in V8 sandbox: ${name}`);
+	}
+	if (name === "__prelude__") {
+		return await runEvalPreludeCall(args, options, policy);
 	}
 	if (name === EVAL_COMPLETION_BRIDGE_NAME) {
 		return await runEvalCompletion(args, options);
 	}
 	if (name === EVAL_JUDGMENT_BRIDGE_NAME) {
-		return await runEvalJudgment(args, options);
+		const effectiveArgs = policy?.sanitizeJudgmentArgs ? await policy.sanitizeJudgmentArgs("judge", args) : args;
+		return await runEvalJudgment(effectiveArgs, options);
 	}
 	if (name === EVAL_JUDGMENT_BATCH_BRIDGE_NAME) {
-		return await runEvalJudgmentBatch(args, options);
+		const effectiveArgs = policy?.sanitizeJudgmentArgs
+			? await policy.sanitizeJudgmentArgs("judge_batch", args)
+			: args;
+		return await runEvalJudgmentBatch(effectiveArgs, options);
 	}
 	if (name === EVAL_AGENT_BRIDGE_NAME) {
-		return await runEvalAgent(args, options);
+		const effectiveArgs = policy?.authorizeSubagent ? await policy.authorizeSubagent("agent", args) : args;
+		return await runEvalAgent(effectiveArgs, options);
 	}
 	if (name === EVAL_BUDGET_BRIDGE_NAME) {
 		return await runEvalBudget(args, options);
@@ -276,10 +326,14 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 		return runEvalCancel(args, options);
 	}
 	if (name === EVAL_WORKPOOL_BRIDGE_NAME) {
-		return await runEvalWorkpool(args, options);
+		const effectiveArgs = policy?.authorizeSubagent ? await policy.authorizeSubagent("workpool", args) : args;
+		return await runEvalWorkpool(effectiveArgs, options);
 	}
 	if (name === EVAL_MCP_BRIDGE_NAME) {
 		return await runEvalMcpCall(args, options);
+	}
+	if (name.startsWith("__")) {
+		throw new ToolError(`Unknown eval bridge operation: ${name}`);
 	}
 	const call = await runSessionTool(getTool(options.session, name), args, options);
 	return bridgeValueFromToolResult(call.name, call.args, call.result, options.emitStatus);
@@ -306,7 +360,7 @@ async function runEvalMcpCall(args: unknown, options: ToolBridgeOptions): Promis
  * would; reports failures as status events. Returns the canonical name and the
  * validated args with the result.
  */
-async function runSessionTool(
+export async function runSessionTool(
 	tool: AgentTool,
 	args: unknown,
 	options: ToolBridgeOptions,
@@ -368,14 +422,19 @@ async function runSessionTool(
 		const result = await withBridgeTimeoutPause(isMcpTool ? undefined : options.emitStatus, async () => {
 			try {
 				// The script parses the result, so it gets the whole result, not the model's display of it.
-				const context = options.session.getToolContext?.();
-				return await tool.execute(
-					toolCallId,
-					validatedArgs,
-					options.signal,
-					onUpdate,
-					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
-				);
+				const baseBridgeContext = buildBridgeToolContext(options);
+				const hasReadOverrides = options.maxRawBytes !== undefined || Boolean(options.singlePathOnly);
+				const bridgeContext =
+					baseBridgeContext || hasReadOverrides
+						? ({
+								...baseBridgeContext,
+								programmatic: true,
+								parentToolCallId: options.parentToolCallId,
+								...(options.maxRawBytes !== undefined ? { maxRawBytes: options.maxRawBytes } : {}),
+								...(options.singlePathOnly ? { singlePathOnly: true } : {}),
+							} as AgentToolContext)
+						: undefined;
+				return await tool.execute(toolCallId, validatedArgs, options.signal, onUpdate, bridgeContext);
 			} finally {
 				settled = true;
 			}

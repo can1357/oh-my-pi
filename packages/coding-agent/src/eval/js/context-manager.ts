@@ -21,19 +21,21 @@ import {
 } from "../../subprocess/worker-client";
 import { registerOnBoard } from "../../daemon/client";
 import type { ToolSession } from "../../tools";
-import { ToolAbortError } from "../../tools/tool-errors";
 import { ToolError } from "../../tools/tool-errors";
 import { safeSend as safeSendIpc } from "../../utils/ipc";
-import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../bridge-timeout";
 import { getEnabledEvalPreludes } from "../preludes";
 import {
 	abortReasonError,
 	attachSessionOwner,
 	type DisposeByOwnerOptions,
+	disposeRetainedSessionsByOwner,
+	evalErrorFromPayload,
 	EvalKernelNotRunningError,
+	evalToErrorPayload,
 	formatKernelRestartNotice,
 	type SessionOwners,
 	settleSessionReset,
+	trackEvalDeferPhase,
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
 import { updateEvalState } from "../state";
@@ -47,16 +49,13 @@ import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
 import { callSessionTool, type JsStatusEvent } from "./tool-bridge";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
-import {
-	type EvalPreludeSource,
-	errorFromRunPayload,
-	type JsToolRequest,
-	type RunErrorPayload,
-	evalErrorPayload,
-	type SessionSnapshot,
-	type WorkerInbound,
-	type WorkerOutbound,
-	type WorkerOutboxMessage,
+import type {
+	EvalPreludeSource,
+	JsToolRequest,
+	SessionSnapshot,
+	WorkerInbound,
+	WorkerOutbound,
+	WorkerOutboxMessage,
 } from "./worker-protocol";
 
 export { rewriteImports, wrapCode } from "./shared/rewrite-imports";
@@ -328,44 +327,11 @@ export async function disposeAllVmContexts(): Promise<void> {
  * Contexts for `options.keepSessionId` are left untouched.
  */
 export async function disposeVmContextsByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void> {
-	const keepSessionId = options?.keepSessionId;
-	const toKill: JsSession[] = [];
-	for (const session of Array.from(sessions.values())) {
-		if (!session.ownerIds.has(ownerId) || session.sessionId === keepSessionId) continue;
-		if (session.ownerIds.size === 1) {
-			toKill.push(session);
-			continue;
-		}
-		session.ownerIds.delete(ownerId);
-	}
-	const startingToKill: StartingJsSession[] = [];
-	for (const [sessionKey, starting] of Array.from(startingSessions.entries())) {
-		if (sessions.has(sessionKey) || !starting.ownerIds.has(ownerId) || starting.sessionId === keepSessionId) continue;
-		if (starting.ownerIds.size === 1) {
-			startingSessions.delete(sessionKey);
-			startingToKill.push(starting);
-			continue;
-		}
-		starting.ownerIds.delete(ownerId);
-	}
-	for (const [sessionKey, ownerIds] of lostSessions) {
-		if (ownerIds.delete(ownerId) && ownerIds.size === 0) lostSessions.delete(sessionKey);
-	}
-	for (const session of toKill) {
-		if (sessions.get(session.sessionKey) !== session) continue;
-		sessions.delete(session.sessionKey);
-		// The owner may return to this session id (switch back): its next cell must hear the VM state is gone.
-		lostSessions.set(session.sessionKey, new Set(session.ownerIds));
-	}
-	const started = await Promise.allSettled(startingToKill.map(starting => starting.promise));
-	for (const result of started) {
-		if (result.status !== "fulfilled") continue;
-		const session = result.value;
-		if (sessions.get(session.sessionKey) === session) sessions.delete(session.sessionKey);
-		toKill.push(session);
-	}
-	await Promise.all(
-		toKill.map(session => killSession(session, new ToolError("JS context disposed"), { force: false })),
+	await disposeRetainedSessionsByOwner(
+		{ sessions, startingSessions, lostSessions },
+		ownerId,
+		session => killSession(session, new ToolError("JS context disposed"), { force: false }),
+		options,
 	);
 }
 
@@ -437,7 +403,7 @@ function smokeRun(session: JsSession, run: { runId: string; code: string }): Pro
 		if (msg.type !== "result" || msg.runId !== run.runId) return;
 		unsubscribe();
 		if (msg.ok) resolve(text);
-		else reject(errorFromPayload(msg.error));
+		else reject(evalErrorFromPayload(msg.error));
 	});
 	session.worker.send({
 		type: "run",
@@ -647,7 +613,7 @@ async function initWorker(session: JsSession, snapshot: SessionSnapshot, timeout
 		}
 		if (!resolved && msg.type === "init-failed") {
 			resolved = true;
-			rejectReady(errorFromPayload(msg.error));
+			rejectReady(evalErrorFromPayload(msg.error));
 			return;
 		}
 		handleSessionMessage(session, msg);
@@ -706,25 +672,6 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 	}
 }
 
-/**
- * Maintain {@link PendingRun.deferDepth} from the bridge's pause/resume status
- * events so an abort can wait out a critical `agent()` phase instead of
- * settling the cell over a half-applied merge.
- */
-function trackDeferPhase(pending: PendingRun, event: JsStatusEvent): void {
-	if (event.deferExternalAbort !== true) return;
-	if (event.op === EVAL_TIMEOUT_PAUSE_OP) {
-		pending.deferDepth++;
-		pending.deferDrained ??= Promise.withResolvers<void>();
-		return;
-	}
-	if (event.op !== EVAL_TIMEOUT_RESUME_OP || pending.deferDepth === 0) return;
-	pending.deferDepth--;
-	if (pending.deferDepth > 0) return;
-	pending.deferDrained?.resolve();
-	pending.deferDrained = undefined;
-}
-
 async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, { type: "tool-call" }>): Promise<void> {
 	const pending = session.pending.get(msg.runId);
 	// A dead session is only handing over what its runtime sent before it stopped; never start host
@@ -755,13 +702,13 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			cellTimeoutMs: pending.cellTimeoutMs,
 			onReply: pending.runState.onReply,
 			emitStatus: (event: JsStatusEvent) => {
-				trackDeferPhase(pending, event);
+				trackEvalDeferPhase(pending, event);
 				pending.runState.onDisplay?.({ type: "status", event });
 			},
 		});
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
-		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalErrorPayload(error) } });
+		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalToErrorPayload(error) } });
 	} finally {
 		pending.toolCalls.delete(msg.id);
 		// Last call of a run whose worker result was withheld: settle it now.
@@ -780,7 +727,7 @@ function finishPending(pending: PendingRun, msg: Extract<WorkerOutbound, { type:
 		pending.resolve({ value: msg.value });
 		return;
 	}
-	pending.reject(errorFromPayload(msg.error));
+	pending.reject(evalErrorFromPayload(msg.error));
 }
 
 function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: "result" }>): void {
@@ -859,15 +806,6 @@ function safeSend(session: JsSession, msg: WorkerInbound): void {
 	} catch (err) {
 		logger.debug("js worker send failed", { error: err instanceof Error ? err.message : String(err) });
 	}
-}
-
-function errorFromPayload(payload: RunErrorPayload): Error {
-	if (payload.isAbort) {
-		const err = new ToolAbortError(payload.message || "Execution aborted");
-		if (payload.stack) err.stack = payload.stack;
-		return err;
-	}
-	return errorFromRunPayload(payload);
 }
 
 async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, reason: string): Promise<T> {

@@ -27,6 +27,7 @@ import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { EVAL_HANDLE_CONCURRENCY, evalRequestSlots } from "./completion-bridge";
 import { JUDGMENT_BATCH_PROGRESS_EVENT_CHANNEL, type JudgmentBatchProgress } from "./judgment-batch-events";
 import type { JsStatusEvent } from "./js/shared/types";
+import { resolveSessionHandleScope } from "./session-id";
 import {
 	type CellAnswer,
 	loadEvalJudgmentImages,
@@ -119,9 +120,14 @@ function isBatchKey(value: unknown): value is BatchKey {
 	return (typeof value === "string" && value.length > 0) || (typeof value === "number" && Number.isFinite(value));
 }
 
+const MAX_BATCH_ITEMS = 10_000;
+const MAX_BATCH_RETRIES = 5;
+const MAX_BATCHES_PER_SESSION = 32;
+
 function parseItems(value: unknown): BatchInput[] {
 	if (!Array.isArray(value)) throw invalid("items must be an array of { key, state }");
 	if (value.length === 0) throw invalid("items must not be empty");
+	if (value.length > MAX_BATCH_ITEMS) throw invalid(`items must not exceed ${MAX_BATCH_ITEMS}`);
 	const seen = new Set<BatchKey>();
 	return value.map((entry, index) => {
 		if (!isRecord(entry) || !isBatchKey(entry.key)) throw invalid(`item ${index} needs a string or number key`);
@@ -151,7 +157,7 @@ function parseBatchOptions(args: Record<string, unknown>, total: number): BatchO
 	const concurrency = parseCount(args.concurrency, "concurrency", EVAL_HANDLE_CONCURRENCY, EVAL_HANDLE_CONCURRENCY);
 	return {
 		concurrency: concurrency > 0 ? concurrency : EVAL_HANDLE_CONCURRENCY,
-		retries: parseCount(args.retries, "retries", DEFAULT_RETRIES),
+		retries: parseCount(args.retries, "retries", DEFAULT_RETRIES, MAX_BATCH_RETRIES),
 		minOk: parseCount(args.minOk, "minOk", 1, total),
 	};
 }
@@ -172,6 +178,7 @@ function ownerOf(session: ToolSession): string {
 export class JudgmentBatch {
 	readonly id: string;
 	readonly ownerId: string;
+	readonly sessionScope: string;
 	readonly intent: string;
 	readonly total: number;
 	readonly #inputs: BatchInput[];
@@ -202,6 +209,7 @@ export class JudgmentBatch {
 	) {
 		this.id = `jdgb-${Snowflake.next()}`;
 		this.ownerId = ownerOf(session);
+		this.sessionScope = resolveSessionHandleScope(session);
 		this.intent = intent;
 		this.total = inputs.length;
 		this.#inputs = inputs;
@@ -504,13 +512,16 @@ const batches = new Map<string, JudgmentBatch>();
 /** Resolve a batch owned by the calling session. */
 export function getJudgmentBatch(id: string, session: ToolSession): JudgmentBatch | undefined {
 	const batch = batches.get(id);
-	return batch && batch.ownerId === ownerOf(session) ? batch : undefined;
+	return batch && batch.ownerId === ownerOf(session) && batch.sessionScope === resolveSessionHandleScope(session)
+		? batch
+		: undefined;
 }
 
 /** Cancel and forget every batch owned by an agent session. */
-export function releaseJudgmentBatches(ownerId: string): void {
+export function releaseJudgmentBatches(ownerId: string, sessionScope?: string): void {
 	for (const [id, batch] of batches) {
 		if (batch.ownerId !== ownerId) continue;
+		if (sessionScope !== undefined && batch.sessionScope !== sessionScope) continue;
 		batch.cancel();
 		batches.delete(id);
 	}
@@ -533,6 +544,25 @@ export async function runEvalJudgmentBatch(
 	switch (args.op) {
 		case "create": {
 			if (Object.hasOwn(args, "images")) throw invalid("images must be provided on each item");
+			const owner = ownerOf(session);
+			const scope = resolveSessionHandleScope(session);
+			let sessionBatchCount = 0;
+			let oldestFinishedId: string | undefined;
+			for (const [existingId, existingBatch] of batches) {
+				if (existingBatch.ownerId === owner && existingBatch.sessionScope === scope) {
+					sessionBatchCount += 1;
+					if (!existingBatch.status().running && oldestFinishedId === undefined) {
+						oldestFinishedId = existingId;
+					}
+				}
+			}
+			if (sessionBatchCount >= MAX_BATCHES_PER_SESSION) {
+				if (oldestFinishedId !== undefined) {
+					batches.delete(oldestFinishedId);
+				} else {
+					throw new ToolError(`Too many active judge_batch runs in session (limit ${MAX_BATCHES_PER_SESSION})`);
+				}
+			}
 			const items = parseItems(args.items);
 			const questions = parseQuestions(args.questions);
 			const batch = new JudgmentBatch(

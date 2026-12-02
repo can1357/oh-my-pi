@@ -4,8 +4,10 @@
  * `nativeDir/<addon>` into the per-version cache and probes the staged copy first, on Windows node_modules
  * installs only.
  */
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	cleanupStaleNativeVersions,
@@ -13,6 +15,7 @@ import {
 	prepareNativeVersionDir,
 	resolveLoaderCandidates,
 	shouldStageNodeModulesAddon,
+	stageFileToVersionedDir,
 } from "../native/loader-state.js";
 import packageJson from "../package.json" with { type: "json" };
 import { useTempDirs } from "./helpers/tnatives1";
@@ -104,5 +107,42 @@ describe("windows native addon staging", () => {
 		expect((await fs.readdir(nativesDir)).sort()).toEqual(
 			["README.txt", freshVersion, packageJson.version, futureVersion, "not-a-version"].sort(),
 		);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("stages companion binaries by size and reuses a locked Windows target when rename loses a race", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-v8-stage-"));
+		try {
+			const srcDir = path.join(root, "node_modules");
+			const versionedDir = path.join(root, "natives", "19.2.1");
+			await fs.mkdir(srcDir, { recursive: true });
+			const filename = "omp_v8_eval.win32-x64.exe";
+			const sourcePath = path.join(srcDir, filename);
+			const targetPath = path.join(versionedDir, filename);
+			await Bun.write(sourcePath, "companion-binary-payload");
+
+			expect(stageFileToVersionedDir(sourcePath, versionedDir, filename)).toBe(targetPath);
+			expect(await Bun.file(targetPath).text()).toBe("companion-binary-payload");
+
+			// Simulate a second process failing `renameSync` with EBUSY because another
+			// process already published and locked `targetPath` at the matching size.
+			const raceVersionDir = path.join(root, "natives", "19.2.2");
+			const raceTarget = path.join(raceVersionDir, filename);
+			vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+				fsSync.mkdirSync(raceVersionDir, { recursive: true });
+				fsSync.writeFileSync(raceTarget, "companion-binary-payload");
+				const ebusy = Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+				throw ebusy;
+			});
+
+			expect(stageFileToVersionedDir(sourcePath, raceVersionDir, filename)).toBe(raceTarget);
+			const leftovers = (await fs.readdir(raceVersionDir)).filter(entry => entry.endsWith(".tmp"));
+			expect(leftovers).toEqual([]);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 });

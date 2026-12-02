@@ -117,7 +117,7 @@ type ParsedProgram = {
 
 async function tryParseProgram(
 	code: string,
-	errorRecovery = true,
+	options: { errorRecovery?: boolean; jsx?: boolean } = {},
 ): Promise<{ ast: ParsedProgram; recovered: readonly unknown[] } | { error: unknown }> {
 	const { parse } = await loadBabelParser();
 	try {
@@ -129,8 +129,8 @@ async function tryParseProgram(
 			allowNewTargetOutsideFunction: true,
 			allowSuperOutsideMethod: true,
 			allowUndeclaredExports: true,
-			errorRecovery,
-			plugins: ["typescript"],
+			errorRecovery: options.errorRecovery ?? true,
+			plugins: options.jsx ? ["typescript", "jsx"] : ["typescript"],
 		});
 		return { ast: file as unknown as ParsedProgram, recovered: file.errors ?? [] };
 	} catch (error) {
@@ -161,7 +161,7 @@ const WHITESPACE = /\s*/y;
  * Returns `undefined` when Babel accepts the cell.
  */
 async function firstSyntaxError(code: string): Promise<{ index: number; reasonCode: string } | undefined> {
-	const result = await tryParseProgram(code, false);
+	const result = await tryParseProgram(code, { errorRecovery: false });
 	if (!("error" in result)) return undefined;
 	const { error } = result;
 	if (!(error instanceof Error) || !("loc" in error) || !("reasonCode" in error)) return undefined;
@@ -311,8 +311,15 @@ const IMPORT_KEYWORD = "import";
  * Source range of the `import` keyword of a dynamic `import(...)`. Babel parses it as an
  * `ImportExpression` spanning the whole call, which always opens with the keyword.
  */
+function isDynamicImportNode(node: BabelNode): boolean {
+	return (
+		node.type === "ImportExpression" ||
+		(node.type === "CallExpression" && (node.callee as { type?: string } | undefined)?.type === "Import")
+	);
+}
+
 function dynamicImportKeywordRange(node: BabelNode): { start: number; end: number } | undefined {
-	if (node.type !== "ImportExpression") return undefined;
+	if (!isDynamicImportNode(node)) return undefined;
 	return { start: node.start, end: node.start + IMPORT_KEYWORD.length };
 }
 
@@ -328,10 +335,15 @@ function buildOptionsLiteral(node: BabelImportDeclaration): string | undefined {
 	return `{ with: { ${pairs.join(", ")} } }`;
 }
 
-function rewriteImportNode(node: BabelImportDeclaration): string {
+function rewriteImportNode(node: BabelImportDeclaration, callee: "omp" | "native" = "omp"): string {
 	const sourceLiteral = JSON.stringify(node.source.value);
 	const optionsLiteral = buildOptionsLiteral(node);
-	const importCall = buildOmpImportCall(sourceLiteral, optionsLiteral);
+	const importCall =
+		callee === "native"
+			? optionsLiteral
+				? `import(${sourceLiteral}, ${optionsLiteral})`
+				: `import(${sourceLiteral})`
+			: buildOmpImportCall(sourceLiteral, optionsLiteral);
 
 	let defaultName: string | undefined;
 	let namespaceName: string | undefined;
@@ -368,10 +380,11 @@ interface SourceEdit {
 }
 
 /** `code` with every edit applied, spliced from the back so earlier offsets stay valid. */
-function applySourceEdits(code: string, edits: SourceEdit[]): string {
-	edits.sort((a, b) => b.start - a.start);
+function applySourceEdits(code: string, edits: readonly SourceEdit[]): string {
+	if (edits.length === 0) return code;
+	const sorted = [...edits].sort((a, b) => b.start - a.start);
 	let result = code;
-	for (const edit of edits) {
+	for (const edit of sorted) {
 		result = result.slice(0, edit.start) + edit.text + result.slice(edit.end);
 	}
 	return result;
@@ -389,7 +402,10 @@ function insertAfterDirectives(code: string, body: ReadonlyArray<BabelProgramNod
 	return `${code.slice(0, directiveEnd)}${separator}${text}\n${code.slice(directiveEnd)}`;
 }
 
-export async function rewriteImports(code: string): Promise<string> {
+export async function rewriteImports(
+	code: string,
+	options: { callee?: "omp" | "native"; rewriteDynamic?: boolean } = {},
+): Promise<string> {
 	if (!code.includes("import")) return code;
 
 	const ast = await parseProgram(code);
@@ -398,51 +414,31 @@ export async function rewriteImports(code: string): Promise<string> {
 		return code;
 	}
 
+	const callee = options.callee ?? "omp";
+	const rewriteDynamic = options.rewriteDynamic ?? true;
 	const edits: SourceEdit[] = [];
 
-	// Top-level static `import` declarations become `await __omp_import__(...)` calls.
+	// Top-level static `import` declarations become `await __omp_import__(...)` (or native `await import(...)`).
 	for (const node of ast.program.body) {
 		if (node.type !== "ImportDeclaration") continue;
 		const decl = node as unknown as BabelImportDeclaration;
-		edits.push({ start: decl.start, end: decl.end, text: rewriteImportNode(decl) });
+		edits.push({ start: decl.start, end: decl.end, text: rewriteImportNode(decl, callee) });
 	}
 
 	// Dynamic `import(...)` expressions (anywhere) get their `import` keyword swapped for
 	// `__omp_import__` so the specifier resolves against the session cwd instead of the worker
 	// module's URL.
-	walkNodes(ast, node => {
-		const keyword = dynamicImportKeywordRange(node);
-		if (keyword) edits.push({ ...keyword, text: DYNAMIC_IMPORT_CALLEE });
-	});
-
+	if (rewriteDynamic) {
+		walkNodes(ast, node => {
+			const keyword = dynamicImportKeywordRange(node);
+			if (keyword) edits.push({ ...keyword, text: DYNAMIC_IMPORT_CALLEE });
+		});
+	}
 	return applySourceEdits(code, edits);
 }
-export async function collectModuleSourceSpecifiers(code: string): Promise<string[]> {
-	const ast = await parseProgram(code);
-	if (!ast) return [];
-	const sources: string[] = [];
-	for (const node of ast.program.body) {
-		if (
-			(node.type === "ImportDeclaration" ||
-				node.type === "ExportNamedDeclaration" ||
-				node.type === "ExportAllDeclaration") &&
-			typeof (node as BabelModuleSourceDeclaration).source?.value === "string"
-		) {
-			sources.push((node as BabelModuleSourceDeclaration).source!.value);
-		}
-	}
-	return sources;
-}
 
-export async function rewriteModuleSourceSpecifiers(
-	code: string,
-	replacer: (source: string) => string,
-): Promise<string> {
-	const ast = await parseProgram(code);
-	if (!ast) return code;
-
-	const edits: SourceEdit[] = [];
-
+function extractModuleSourceNodes(ast: ParsedProgram): Array<{ value: string; start: number; end: number }> {
+	const sources: Array<{ value: string; start: number; end: number }> = [];
 	for (const node of ast.program.body) {
 		if (
 			node.type !== "ImportDeclaration" &&
@@ -452,26 +448,34 @@ export async function rewriteModuleSourceSpecifiers(
 			continue;
 		}
 		const source = (node as BabelModuleSourceDeclaration).source;
-		if (!source || typeof source.value !== "string") continue;
-		const next = replacer(source.value);
-		if (next === source.value) continue;
-		edits.push({ start: source.start, end: source.end, text: JSON.stringify(next) });
+		if (source && typeof source.value === "string") {
+			sources.push(source);
+		}
 	}
-
-	return applySourceEdits(code, edits);
+	return sources;
 }
 
-export async function rewriteDynamicImports(code: string, callee = "__omp_import__"): Promise<string> {
-	if (!code.includes("import")) return code;
+export async function collectModuleSourceSpecifiers(code: string): Promise<string[]> {
+	const ast = await parseProgram(code);
+	return ast ? extractModuleSourceNodes(ast).map(source => source.value) : [];
+}
+
+export async function transformModuleSourceSpecifiers(
+	code: string,
+	resolve: (specifiers: string[]) => Promise<ReadonlyMap<string, string>> | ReadonlyMap<string, string>,
+): Promise<string> {
 	const ast = await parseProgram(code);
 	if (!ast) return code;
-
+	const sources = extractModuleSourceNodes(ast);
+	if (sources.length === 0) return code;
+	const replacements = await resolve(sources.map(source => source.value));
+	if (replacements.size === 0) return code;
 	const edits: SourceEdit[] = [];
-	walkNodes(ast, node => {
-		const keyword = dynamicImportKeywordRange(node);
-		if (keyword) edits.push({ ...keyword, text: callee });
-	});
-
+	for (const source of sources) {
+		const next = replacements.get(source.value);
+		if (next === undefined || next === source.value) continue;
+		edits.push({ start: source.start, end: source.end, text: JSON.stringify(next) });
+	}
 	return applySourceEdits(code, edits);
 }
 
@@ -1080,23 +1084,51 @@ type TypeScriptStripLoader = "ts" | "tsx";
 
 const TS_TRANSPILER = new Bun.Transpiler({ loader: "ts" });
 const TSX_TRANSPILER = new Bun.Transpiler({ loader: "tsx" });
+const TS_NO_MACRO_TRANSPILER = new Bun.Transpiler({ loader: "ts", macro: false } as unknown as Bun.TranspilerOptions);
+const TSX_NO_MACRO_TRANSPILER = new Bun.Transpiler({ loader: "tsx", macro: false } as unknown as Bun.TranspilerOptions);
+let bunNoMacroVerified = false;
 
-function stripTypeScript(code: string, options: { force?: boolean; loader?: TypeScriptStripLoader } = {}): string {
-	if (!options.force && !LOOKS_LIKE_TS.test(code)) return code;
+/**
+ * Verify once per process that Bun's untyped `macro: false` transpiler option
+ * still rejects `macro:` imports without executing them.
+ */
+export function ensureBunNoMacroSupported(): void {
+	if (bunNoMacroVerified) return;
+	let rejectedMacro = false;
 	try {
-		const transpiler = options.loader === "tsx" ? TSX_TRANSPILER : TS_TRANSPILER;
+		TS_NO_MACRO_TRANSPILER.transformSync('import { cwd } from "macro:node:process"; export const x = cwd();');
+	} catch (error) {
+		rejectedMacro = error instanceof Error && /macro/i.test(error.message);
+	}
+	if (!rejectedMacro) {
+		throw new Error("Bun.Transpiler macro:false guard failed self-check; refusing V8 transpilation.");
+	}
+	bunNoMacroVerified = true;
+}
+
+export function stripTypeScriptSyntax(
+	code: string,
+	options: { force?: boolean; loader?: TypeScriptStripLoader; noMacros?: boolean } = {},
+): string {
+	if (!options.force && !LOOKS_LIKE_TS.test(code)) return code;
+	if (options.noMacros) ensureBunNoMacroSupported();
+	try {
+		const transpiler = options.noMacros
+			? options.loader === "tsx"
+				? TSX_NO_MACRO_TRANSPILER
+				: TS_NO_MACRO_TRANSPILER
+			: options.loader === "tsx"
+				? TSX_TRANSPILER
+				: TS_TRANSPILER;
 		return transpiler.transformSync(code);
-	} catch {
+	} catch (error) {
+		if (options.noMacros && error instanceof Error && /macro/i.test(error.message)) {
+			throw new SyntaxError(`Bun import macros are not supported in the V8 sandbox: ${error.message}`);
+		}
 		// Transpiler failed (e.g. unrecoverable syntax). Hand the original source back so the
 		// downstream rewriter / VM surfaces the real error to the user.
 		return code;
 	}
-}
-export function stripTypeScriptSyntax(
-	code: string,
-	options: { force?: boolean; loader?: TypeScriptStripLoader } = {},
-): string {
-	return stripTypeScript(code, options);
 }
 
 // Heuristic: obvious TS-only tokens, including type-only module syntax. Plain JS using `as`
@@ -1112,7 +1144,7 @@ export async function wrapCode(code: string): Promise<{
 	finalExpressionSuppressed?: boolean;
 }> {
 	const finalExpression = await returnFinalExpression(code);
-	const stripped = stripTypeScript(finalExpression.source);
+	const stripped = stripTypeScriptSyntax(finalExpression.source);
 	const importsRewritten = await rewriteImports(stripped);
 	const needsAsyncWrapper = await requiresAsyncWrapper(importsRewritten);
 	const rewritten = {
@@ -1131,6 +1163,165 @@ export async function wrapCode(code: string): Promise<{
 		source: `(async () => {\n${rewritten.source}\n})()`,
 		asyncWrapped: true,
 		finalExpressionReturned: rewritten.returned,
+		finalExpressionSuppressed: finalExpression.suppressed,
+	};
+}
+
+type BabelAttributeNode = {
+	key: { type: "Identifier"; name: string } | { type: "StringLiteral"; value: string };
+	value: { value: string };
+};
+
+function checkDisallowedAttributes(node: unknown): string | undefined {
+	const record = node as { attributes?: BabelAttributeNode[]; assertions?: BabelAttributeNode[] };
+	const attrs = [...(record.attributes ?? []), ...(record.assertions ?? [])];
+	for (const attr of attrs) {
+		const key = attr.key.type === "Identifier" ? attr.key.name : attr.key.value;
+		if (key !== "type" || attr.value.value !== "json") {
+			return `Import attribute "${key}: ${attr.value.value}" is not supported in the V8 sandbox.`;
+		}
+	}
+	return undefined;
+}
+
+function checkDisallowedModuleSource(source: unknown): string | undefined {
+	if (
+		source &&
+		typeof source === "object" &&
+		"value" in source &&
+		typeof source.value === "string" &&
+		/^\s*macro:/i.test(source.value)
+	) {
+		return 'Bun "macro:" imports are not supported in the V8 sandbox.';
+	}
+	return undefined;
+}
+
+function soleObjectProperty(node: unknown): { key: string; value: unknown } | null {
+	if (!node || typeof node !== "object") return null;
+	const expr = node as { type?: string; properties?: unknown[] };
+	if (expr.type !== "ObjectExpression" || !Array.isArray(expr.properties) || expr.properties.length !== 1) return null;
+	const prop = expr.properties[0] as {
+		type?: string;
+		computed?: boolean;
+		key?: { type?: string; name?: string; value?: string };
+		value?: unknown;
+	};
+	if (prop.type !== "ObjectProperty" || prop.computed) return null;
+	const key = prop.key?.type === "Identifier" ? prop.key.name : prop.key?.value;
+	return typeof key === "string" ? { key, value: prop.value } : null;
+}
+
+function isAllowedJsonImportOptions(optionsNode: unknown): boolean {
+	const outer = soleObjectProperty(optionsNode);
+	if (!outer || (outer.key !== "with" && outer.key !== "assert")) return false;
+	const inner = soleObjectProperty(outer.value);
+	if (!inner || inner.key !== "type") return false;
+	const val = inner.value as { type?: string; value?: unknown } | undefined;
+	return val?.type === "StringLiteral" && val.value === "json";
+}
+
+function checkImportExpression(node: BabelNode): string | undefined {
+	const args = Array.isArray(node.arguments) ? node.arguments : undefined;
+	const source = (node.source ?? args?.[0]) as
+		| { type?: string; value?: unknown; quasis?: Array<{ value?: { raw?: string; cooked?: string } }> }
+		| undefined;
+	if (source?.type === "StringLiteral" && typeof source.value === "string" && /^\s*macro:/i.test(source.value)) {
+		return 'Bun "macro:" imports are not supported in the V8 sandbox.';
+	}
+	if (source?.type === "TemplateLiteral") {
+		const head = source.quasis?.[0]?.value?.cooked ?? source.quasis?.[0]?.value?.raw ?? "";
+		if (/^\s*macro:/i.test(head)) {
+			return 'Bun "macro:" imports are not supported in the V8 sandbox.';
+		}
+	}
+	const optionsNode = node.options ?? args?.[1];
+	if (optionsNode !== undefined && optionsNode !== null && !isAllowedJsonImportOptions(optionsNode)) {
+		return 'Dynamic import() options other than { with: { type: "json" } } are not supported in the V8 sandbox.';
+	}
+	return undefined;
+}
+
+export async function assertValidV8ModuleSyntax(
+	code: string,
+	options: { allowExports?: boolean; failClosed?: boolean; jsx?: boolean } = {},
+): Promise<boolean> {
+	const parsed = await tryParseProgram(code, { jsx: options.jsx });
+	if (!("ast" in parsed) || parsed.recovered.length > 0) {
+		if (options.failClosed) {
+			throw new SyntaxError("Failed to parse module syntax in the V8 sandbox.");
+		}
+		return false;
+	}
+	const ast = parsed.ast;
+	const topLevelNodes = new Set<unknown>(ast.program.body);
+	let disallowedReason: string | undefined;
+	walkNodes(ast, node => {
+		if (disallowedReason) return;
+		if (node.type === "ImportDeclaration") {
+			if (!topLevelNodes.has(node)) {
+				disallowedReason = "Nested import declarations are not supported in the V8 sandbox.";
+				return;
+			}
+			disallowedReason =
+				checkDisallowedModuleSource((node as BabelModuleSourceDeclaration).source) ??
+				checkDisallowedAttributes(node);
+			return;
+		}
+		if (node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") {
+			disallowedReason =
+				checkDisallowedModuleSource((node as BabelModuleSourceDeclaration).source) ??
+				checkDisallowedAttributes(node);
+			if (disallowedReason) return;
+			if (!options.allowExports) {
+				disallowedReason =
+					"Module export and TypeScript import=/typeof import() syntax is not supported in the V8 sandbox.";
+			}
+			return;
+		}
+		if (isDynamicImportNode(node)) {
+			disallowedReason = checkImportExpression(node);
+			return;
+		}
+		if (
+			node.type === "TSImportEqualsDeclaration" ||
+			node.type === "TSExportAssignment" ||
+			node.type === "TSNamespaceExportDeclaration" ||
+			node.type === "TSImportType" ||
+			(!options.allowExports && node.type === "ExportDefaultDeclaration")
+		) {
+			disallowedReason =
+				"Module export and TypeScript import=/typeof import() syntax is not supported in the V8 sandbox.";
+		}
+	});
+	if (disallowedReason) {
+		throw new SyntaxError(disallowedReason);
+	}
+	return true;
+}
+
+export async function wrapV8CellCode(code: string): Promise<{
+	source: string;
+	asyncWrapped: boolean;
+	finalExpressionReturned: boolean | null;
+	finalExpressionSuppressed?: boolean;
+}> {
+	// Validate module/macro syntax BEFORE TypeScript transpilation so Bun.Transpiler never executes macros.
+	if (!(await assertValidV8ModuleSyntax(code))) {
+		return { source: code, asyncWrapped: false, finalExpressionReturned: null };
+	}
+	const finalExpression = await returnFinalExpression(code);
+	const stripped = stripTypeScriptSyntax(finalExpression.source, { noMacros: true });
+	if (stripped !== finalExpression.source) {
+		await assertValidV8ModuleSyntax(stripped, { failClosed: true });
+	}
+	const importsRewritten = await rewriteImports(stripped, { callee: "native", rewriteDynamic: false });
+	const needsAsyncWrapper = await requiresAsyncWrapper(importsRewritten);
+	const demoted = await demoteTopLevelLexicals(importsRewritten, { publishGlobals: needsAsyncWrapper });
+	return {
+		source: needsAsyncWrapper ? `(async () => {\n${demoted}\n})()` : demoted,
+		asyncWrapped: needsAsyncWrapper,
+		finalExpressionReturned: finalExpression.returned,
 		finalExpressionSuppressed: finalExpression.suppressed,
 	};
 }

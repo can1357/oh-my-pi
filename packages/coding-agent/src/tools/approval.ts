@@ -6,7 +6,7 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
 import approvalFolderTemplate from "../prompts/tools/approval-folder.md" with { type: "text" };
@@ -31,6 +31,7 @@ import {
 	type ApprovalGrants,
 	approvalCacheKeyForPath,
 	approvalGrantKey,
+	getApprovalGrants,
 } from "./approval-cache";
 import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders } from "./settings";
 import {
@@ -60,9 +61,14 @@ export interface ResolvedExecuteTimeApproval {
 	userPolicies: Record<string, unknown>;
 }
 
-type ApprovalSubject = Pick<
+export type ApprovalSubject = Pick<
 	AgentTool,
-	"name" | "approval" | "formatApprovalDetails" | "approvalCacheTargets" | "approvalRestrictionPaths"
+	| "name"
+	| "approval"
+	| "formatApprovalDetails"
+	| "approvalCacheTargets"
+	| "approvalRestrictionPaths"
+	| "approvalTouchesFilesystem"
 > & {
 	/**
 	 * Previous public name of this tool, when a rename changed how it mints.
@@ -303,7 +309,9 @@ function isToolTier(value: unknown): value is ToolTier {
 	return typeof value === "string" && TIER_VALUES.has(value as ToolTier);
 }
 
-function normalizeDecision(value: unknown): Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy } {
+export function normalizeApprovalDecision(
+	value: unknown,
+): Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy } {
 	if (isToolTier(value)) {
 		return { tier: value, override: false };
 	}
@@ -336,7 +344,7 @@ function getToolDecision(
 	const approval = tool.approval;
 	const decision: ToolApprovalDecision | undefined =
 		typeof approval === "function" ? approval(args, context, query) : approval;
-	return normalizeDecision(decision);
+	return normalizeApprovalDecision(decision);
 }
 
 /**
@@ -547,6 +555,9 @@ function restrictionSubjects(
 	args: unknown,
 	cwd: string | undefined,
 ): { path: string; recursive: boolean }[] {
+	const extraRestrictionSubjects = (tool.approvalRestrictionPaths?.(args) ?? [])
+		.filter(target => path.isAbsolute(target))
+		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.length > 0) {
 		const subjects: { path: string; recursive: boolean }[] = [];
@@ -558,11 +569,11 @@ function restrictionSubjects(
 				subjects.push({ path: approvalCacheKeyForPath(subject), recursive: treeFolder !== undefined });
 			}
 		}
+		subjects.push(...extraRestrictionSubjects);
 		return subjects;
 	}
-	const subjects = (tool.approvalRestrictionPaths?.(args) ?? [])
-		.filter(target => path.isAbsolute(target))
-		.map(target => ({ path: approvalCacheKeyForPath(target), recursive: false }));
+	const subjects = [...extraRestrictionSubjects];
+	if (tool.approvalTouchesFilesystem?.(args) === false) return subjects;
 	if (cwd === undefined) return subjects;
 	let workingDirectory = cwd;
 	const requested = isRecord(args) ? args.cwd : undefined;
@@ -971,4 +982,55 @@ export function approvalAnswerForChoice(
 		if (choice === grant.alwaysLabel) return { grant: grant.scope, always: true };
 	}
 	return "deny";
+}
+
+/**
+ * Resolve and interactively prompt approval for a non-wrapped bridge subject
+ * (eval preludes and unwrapped subagent fallback). Shared across bridge sites
+ * so missing-UI fail-closed behavior and `context` forwarding cannot drift.
+ */
+export async function authorizeDirectSubject(
+	subject: ApprovalSubject,
+	args: unknown,
+	options: {
+		cwd: string;
+		settings?: Settings;
+		sessionId?: string;
+		context?: AgentToolContext;
+		signal?: AbortSignal;
+		label: string;
+	},
+): Promise<void> {
+	options.signal?.throwIfAborted();
+	const settings = options.context?.settings ?? options.settings;
+	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
+		options.context ?? (settings ? { settings } : undefined),
+	);
+	const grants =
+		mode === "always-ask-cached" && options.sessionId
+			? getApprovalGrants(settings?.getAgentDir(), options.sessionId)
+			: undefined;
+	const resolved = resolveApproval(
+		subject,
+		args,
+		mode,
+		policies,
+		grants,
+		approvalRestrictions(settings, options.cwd),
+		options.context,
+	);
+	if (resolved.policy === "deny") throw denyError(resolved, subject.name);
+	if (resolved.policy !== "prompt") return;
+
+	const ui = options.context?.ui;
+	if (!ui || options.context?.hasUI === false) {
+		throw new Error(
+			`${options.label} requires approval but no interactive UI is available.\n` +
+				`Set tools.approval.${subject.name}: allow or use an interactive UI to approve the call.`,
+		);
+	}
+	const answer = await untilAborted(options.signal, () =>
+		requestApproval(ui, subject, args, { reason: resolved.reason, signal: options.signal }),
+	);
+	if (answer === "deny") throw new Error(`${options.label} denied by user.`);
 }

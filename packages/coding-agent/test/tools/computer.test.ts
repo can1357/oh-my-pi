@@ -740,9 +740,10 @@ describe("computer prelude", () => {
 			await expect(prelude.invoke(parameters, context)).rejects.toThrow(message);
 		}
 		for (const [parameters, approval] of [
-			[{ action: "run", code: "1", read_only: true }, "read"],
+			[{ action: "run", code: "1", read_only: true }, "exec"],
 			[{ action: "run", code: "1", read_only: false }, "exec"],
 			[call(["windows"]), "read"],
+			[{ action: "call", chain: [{ method: "windows", args: [{ __omp_fn: "() => 1" }] }] }, "exec"],
 			[call(["window", "42"], ["ax"]), "read"],
 			[call(["ref", "e1"], ["press"]), "exec"],
 			[call(["launch"]), "exec"],

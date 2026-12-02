@@ -12,6 +12,7 @@ members = [
    "crates/natives",
    "crates/predict",
    "crates/shell",
+   "crates/v8-eval",
    "crates/vcs",
    "crates/vfs",
    "crates/voice",
@@ -306,6 +307,7 @@ base64 = "0.23"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+serde-saphyr = { version = "2.1.1", default-features = false, features = ["serialize", "deserialize"] }
 toml = "1.2"
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -355,12 +357,17 @@ webrtc = "0.21.1"
 # System & Platform
 # ──────────────────────────────────────────────────────────────────────────────
 libc = "0.2.191"
+landlock = "0.4.8"
+rustix = { version = "1.1.4", features = ["process"] }
+seccompiler = { version = "0.5.0", default-features = false }
 windows-sys = { version = "0.61", features = [
    "Win32_Foundation",
    "Win32_Globalization",
    "Win32_Media_Audio",
    "Win32_Media_Multimedia",
    "Win32_Security",
+   "Win32_Security_Authorization",
+   "Win32_Security_Isolation",
    "Win32_Storage_FileSystem",
    "Win32_Storage_ProjectedFileSystem",
    "Win32_System_Com",
@@ -512,6 +519,11 @@ candle-nn = "0.9.2"
 # stay in TypeScript, so no `hub`.
 ptts = { version = "0.7.1", default-features = false, features = ["hf"] }
 
+
+# ──────────────────────────────────────────────────────────────────────────────
+# V8 JavaScript Engine (crates/v8-eval)
+# ──────────────────────────────────────────────────────────────────────────────
+v8 = "152.2.0"
 # ──────────────────────────────────────────────────────────────────────────────
 # Unsorted (added by `cargo add` - move into a section above)
 # ──────────────────────────────────────────────────────────────────────────────

@@ -5,8 +5,9 @@ import type { ToolSession } from "../tools";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "../tools/tool-errors";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
-import { type CompletionAttempt, getCompletionHandle, type CompletionHandleEntry } from "./completion-bridge";
+import { type CompletionAttempt, type CompletionHandleEntry, getCompletionHandle } from "./completion-bridge";
 import type { JsStatusEvent } from "./js/shared/types";
+import { resolveSessionHandleScope } from "./session-id";
 
 /** Synthetic bridge name reserved for waiting on eval handles. */
 export const EVAL_WAIT_BRIDGE_NAME = "__wait__";
@@ -72,6 +73,7 @@ function parseSingleRef(args: unknown): EvalHandleRef {
 
 function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): ResolvedHandle {
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
+	const sessionScope = resolveSessionHandleScope(options.session);
 	if (ref.kind === "agent") {
 		const manager = options.session.asyncJobManager;
 		const job = manager?.getJob(ref.id);
@@ -81,7 +83,7 @@ function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): Re
 		return { ref, job, manager };
 	}
 	const completion = getCompletionHandle(ref.id);
-	if (!completion || completion.ownerId !== ownerId) {
+	if (!completion || completion.ownerId !== ownerId || completion.sessionScope !== sessionScope) {
 		throw new ToolError(`unknown completion handle ${ref.id}; result expired`);
 	}
 	return { ref, completion };

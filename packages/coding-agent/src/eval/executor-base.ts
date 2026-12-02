@@ -8,7 +8,7 @@ import {
 } from "../tools/streaming-output";
 import { statusEventKey } from "../tools/details/eval";
 import type { ToolSession } from "../tools";
-import { ToolAbortError } from "../tools/tool-errors";
+import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
@@ -507,6 +507,133 @@ export interface SessionOwners {
 export interface DisposeByOwnerOptions {
 	/** Sessions with this (language-namespaced) session id keep their kernel and owner registration. */
 	keepSessionId?: string;
+}
+
+export interface RetainedSessionRecord extends SessionOwners {
+	sessionKey: string;
+	sessionId: string;
+}
+
+export interface StartingRetainedSession<TSession extends RetainedSessionRecord> extends SessionOwners {
+	sessionId: string;
+	promise: Promise<TSession>;
+}
+
+/**
+ * Shut down retained eval runtimes owned solely by `ownerId`; runtimes shared
+ * with other owners drop only `ownerId`. Shared by JS and V8 context managers.
+ */
+export async function disposeRetainedSessionsByOwner<
+	TSession extends RetainedSessionRecord,
+	TStarting extends StartingRetainedSession<TSession>,
+>(
+	registry: {
+		sessions: Map<string, TSession>;
+		startingSessions: Map<string, TStarting>;
+		lostSessions: Map<string, Set<string>>;
+	},
+	ownerId: string,
+	killSession: (session: TSession) => Promise<void>,
+	options?: DisposeByOwnerOptions,
+): Promise<void> {
+	const keepSessionId = options?.keepSessionId;
+	const toKill: TSession[] = [];
+	for (const session of Array.from(registry.sessions.values())) {
+		if (!session.ownerIds.has(ownerId) || session.sessionId === keepSessionId) continue;
+		if (session.ownerIds.size === 1) {
+			toKill.push(session);
+			continue;
+		}
+		session.ownerIds.delete(ownerId);
+	}
+	const startingToKill: TStarting[] = [];
+	for (const [sessionKey, starting] of Array.from(registry.startingSessions.entries())) {
+		if (
+			registry.sessions.has(sessionKey) ||
+			!starting.ownerIds.has(ownerId) ||
+			starting.sessionId === keepSessionId
+		) {
+			continue;
+		}
+		if (starting.ownerIds.size === 1) {
+			registry.startingSessions.delete(sessionKey);
+			startingToKill.push(starting);
+			continue;
+		}
+		starting.ownerIds.delete(ownerId);
+	}
+	for (const [sessionKey, ownerIds] of registry.lostSessions) {
+		if (ownerIds.delete(ownerId) && ownerIds.size === 0) registry.lostSessions.delete(sessionKey);
+	}
+	for (const session of toKill) {
+		if (registry.sessions.get(session.sessionKey) !== session) continue;
+		registry.sessions.delete(session.sessionKey);
+		registry.lostSessions.set(session.sessionKey, new Set(session.ownerIds));
+	}
+	const started = await Promise.allSettled(startingToKill.map(starting => starting.promise));
+	for (const result of started) {
+		if (result.status !== "fulfilled") continue;
+		const session = result.value;
+		if (registry.sessions.get(session.sessionKey) === session) registry.sessions.delete(session.sessionKey);
+		toKill.push(session);
+	}
+	await Promise.all(toKill.map(killSession));
+}
+
+/**
+ * Track critical host phases (e.g. isolated worktree setup/merge) whose pause/resume
+ * events set `deferExternalAbort: true`, so an abort waits for them instead of settling
+ * a cell on top of an in-flight git operation.
+ */
+export function trackEvalDeferPhase(
+	pending: { deferDepth: number; deferDrained?: PromiseWithResolvers<void> },
+	event: JsStatusEvent,
+): void {
+	if (event.deferExternalAbort !== true) return;
+	if (event.op === EVAL_TIMEOUT_PAUSE_OP) {
+		pending.deferDepth++;
+		pending.deferDrained ??= Promise.withResolvers<void>();
+		return;
+	}
+	if (event.op !== EVAL_TIMEOUT_RESUME_OP || pending.deferDepth === 0) return;
+	pending.deferDepth--;
+	if (pending.deferDepth > 0) return;
+	pending.deferDrained?.resolve();
+	pending.deferDrained = undefined;
+}
+
+export interface SerializedEvalError {
+	name?: string;
+	message: string;
+	stack?: string;
+	isAbort?: boolean;
+	isToolError?: boolean;
+}
+
+export function evalErrorFromPayload(payload: SerializedEvalError): Error {
+	if (payload.isAbort || payload.name === "AbortError" || payload.name === "ToolAbortError") {
+		const err = new ToolAbortError(payload.message || "Execution aborted");
+		if (payload.stack) err.stack = payload.stack;
+		return err;
+	}
+	const ctor = payload.isToolError || payload.name === "ToolError" ? ToolError : Error;
+	const error = new ctor(payload.message);
+	if (payload.name) error.name = payload.name;
+	if (payload.stack) error.stack = payload.stack;
+	return error;
+}
+
+export function evalToErrorPayload(error: unknown): SerializedEvalError {
+	if (error instanceof Error) {
+		return {
+			name: error.name,
+			message: error.message,
+			stack: error.stack,
+			isAbort: error.name === "AbortError" || error.name === "ToolAbortError",
+			isToolError: error instanceof ToolError || error.name === "ToolError",
+		};
+	}
+	return { message: String(error) };
 }
 
 // ---------------------------------------------------------------------------

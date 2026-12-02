@@ -4083,9 +4083,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#cancelOwnAsyncJobs(reason?: unknown): void {
 		if (this.#runActive) this.#closeRun();
 		if (!this.#agentId) return;
-		releaseCompletionHandles(this.#agentId);
-		releaseJudgmentBatches(this.#agentId);
-		WorkPoolRegistry.global().releaseOwner(this.#agentId);
+		releaseCompletionHandles(this.#agentId, this.getEvalKernelOwnerId());
+		releaseJudgmentBatches(this.#agentId, this.getEvalKernelOwnerId());
+		WorkPoolRegistry.global().releaseOwner(this.#agentId, this.getEvalKernelOwnerId());
 		const manager = this.#asyncJobManager;
 		manager?.cancelAll({ ownerId: this.#agentId }, reason);
 		manager?.evictCompletedJobs({ ownerId: this.#agentId });

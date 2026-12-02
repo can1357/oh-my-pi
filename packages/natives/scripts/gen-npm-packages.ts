@@ -2,6 +2,7 @@
 
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { getV8EvalBinaryFilename } from "../native/v8-eval.js";
 
 export interface LeafTarget {
 	tag: string;
@@ -64,9 +65,16 @@ function expectedAddonFilenames(tag: string): string[] {
 	return [`pi_natives.${tag}.node`];
 }
 
+function expectedCompanionBinaries(tag: string): string[] {
+	const [platform, arch] = tag.split("-");
+	return [getV8EvalBinaryFilename(platform, arch)];
+}
+
+const COMPANION_BINARY_RE = /^omp_v8_eval\.[a-z0-9-]+(?:\.exe)?$/;
+
 function discoverAddonFiles(nativeDir: string, tag: string): Promise<string[]> {
 	return Promise.all(
-		expectedAddonFilenames(tag).map(async filename =>
+		[...expectedAddonFilenames(tag), ...expectedCompanionBinaries(tag)].map(async filename =>
 			(await Bun.file(path.join(nativeDir, filename)).exists()) ? filename : null,
 		),
 	).then(files => files.filter(file => file !== null));
@@ -79,12 +87,25 @@ function selectPrimaryAddonFile(tag: string, files: readonly string[]): string {
 }
 
 export function buildLeafManifest({ tag, os, cpu, files, version }: BuildLeafManifestInput): LeafManifest {
-	const addonFiles = [...new Set(files.map(file => path.basename(file)))];
-	if (addonFiles.length === 0) throw new Error(`No native addon files found for ${tag}`);
-	for (const file of addonFiles) {
-		if (!file.endsWith(".node")) throw new Error(`Leaf ${tag} includes non-addon file: ${file}`);
+	const addonFiles: string[] = [];
+	let hasCompanionBinary = false;
+	for (const file of new Set(files.map(f => path.basename(f)))) {
+		if (file.endsWith(".node")) {
+			addonFiles.push(file);
+		} else if (COMPANION_BINARY_RE.test(file)) {
+			hasCompanionBinary = true;
+		} else {
+			throw new Error(`Leaf ${tag} includes non-addon file: ${file}`);
+		}
 	}
+	if (addonFiles.length === 0) throw new Error(`No native addon files found for ${tag}`);
 	const main = selectPrimaryAddonFile(tag, addonFiles);
+	const manifestFiles = [
+		"*.node",
+		...(hasCompanionBinary ? ["omp_v8_eval.*"] : []),
+		"README.md",
+		...NATIVE_LEAF_LEGAL_FILES,
+	];
 	return {
 		name: `@oh-my-pi/pi-natives-${tag}`,
 		version,
@@ -92,7 +113,7 @@ export function buildLeafManifest({ tag, os, cpu, files, version }: BuildLeafMan
 		os: [os],
 		cpu: [cpu],
 		main: `./${main}`,
-		files: ["*.node", "README.md", ...NATIVE_LEAF_LEGAL_FILES],
+		files: manifestFiles,
 		license: "MIT",
 		repository: {
 			type: "git",

@@ -11,6 +11,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool, getEvalToolDescription } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { resolveV8EvalBinary } from "@oh-my-pi/pi-natives/v8-eval";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgEvalPy } from "@oh-my-pi/pi-coding-agent/eval/settings";
@@ -214,7 +215,7 @@ describe("eval tool dynamic schema", () => {
 	// resolveEvalBackends lets PI_* env flags override settings; neutralize them so the schema follows settings.
 	let savedEnv: Array<[string, string | undefined]>;
 	beforeEach(() => {
-		savedEnv = ["PI_PY", "PI_JS"].map(flag => [flag, Bun.env[flag]]);
+		savedEnv = ["PI_PY", "PI_JS", "PI_V8"].map(flag => [flag, Bun.env[flag]]);
 		for (const [flag] of savedEnv) delete Bun.env[flag];
 	});
 	afterEach(() => {
@@ -227,12 +228,13 @@ describe("eval tool dynamic schema", () => {
 	it("follows eval.py changes made after construction on the next schema read", () => {
 		const session = makeSession({});
 		const tool = new EvalTool(session);
-		expect(wireLanguages(tool)).toEqual(["js", "py"]);
+		const hasV8 = resolveV8EvalBinary() !== null;
+		expect(wireLanguages(tool)).toEqual(hasV8 ? ["js", "py", "v8"] : ["js", "py"]);
 		cfgEvalPy.set(session.settings, false);
-		expect(wireLanguages(tool)).toEqual(["js"]);
+		expect(wireLanguages(tool)).toEqual(hasV8 ? ["js", "v8"] : ["js"]);
 		expect(tool.examples.some(example => "call" in example && example.call.language === "py")).toBe(false);
 		cfgEvalPy.set(session.settings, true);
-		expect(wireLanguages(tool)).toEqual(["js", "py"]);
+		expect(wireLanguages(tool)).toEqual(hasV8 ? ["js", "py", "v8"] : ["js", "py"]);
 	});
 });
 

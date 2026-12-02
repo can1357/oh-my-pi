@@ -101,6 +101,11 @@
       "types": "./native/sqlite-locks.d.ts",
       "import": "./native/sqlite-locks.js",
       "default": "./native/sqlite-locks.js"
+    },
+    "./v8-eval": {
+      "types": "./native/v8-eval.d.ts",
+      "import": "./native/v8-eval.js",
+      "default": "./native/v8-eval.js"
     }
   }
 }
