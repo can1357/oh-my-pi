@@ -19,7 +19,7 @@ import {
 import { daemonClient } from "../../daemon/client";
 import type { UnitPolicy, UnitSnapshot } from "../../daemon/daemon-types";
 import { canonicalProjectDir } from "../../daemon/paths";
-import { type DaemonClient, type OpenRequest, projectScope } from "../../daemon/protocol";
+import { type DaemonClient, type OpenRequest, type OpenResult, projectScope } from "../../daemon/protocol";
 import { workerEnvFromParent } from "../../subprocess/worker-client";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import { probeCdpStatus } from "./attach";
@@ -31,6 +31,12 @@ import { describeUnit, isLiveUnit, type UnitIdentity, UnitLease } from "./unit-l
 const READY_LOG_PATTERN = String.raw`DevTools listening on ws://\S+`;
 const READY_TIMEOUT_MS = 30_000;
 const PROBE_TIMEOUT_MS = 1_500;
+/**
+ * How long a just-started Chrome may take to serve /json/version after printing its endpoint: the listener is up
+ * before startup finishes (a cold first launch answers seconds later), so one silent probe is not a failure.
+ */
+const FRESH_ANSWER_WAIT_MS = 10_000;
+const FRESH_ANSWER_RETRY_MS = 200;
 /** Lines of Chrome's output a failed start reports. */
 const OUTPUT_TAIL_LINES = 6;
 /**
@@ -44,8 +50,8 @@ const SHARED_BROWSER_POLICY: Partial<UnitPolicy> = {
 	restart: "no",
 	survive: "detached",
 };
-/** Longest one client holds the profile claim through a cold start (ready wait plus probe and IPC slack). */
-const PROFILE_CLAIM_WAIT_MS = READY_TIMEOUT_MS + 15_000;
+/** Longest one client holds the profile claim through a cold start (ready and answer waits plus IPC slack). */
+const PROFILE_CLAIM_WAIT_MS = READY_TIMEOUT_MS + FRESH_ANSWER_WAIT_MS + 15_000;
 const PROFILE_CLAIM_RETRY_MS = 100;
 /** Grace given to Chrome to exit before the daemon kills it; matches `omp ps stop`. */
 const STOP_TIMEOUT_MS = 5_000;
@@ -186,29 +192,61 @@ async function openShared(
 	replace: boolean,
 	signal?: AbortSignal,
 ): Promise<SharedBrowserEndpoint | string> {
-	let lease: UnitLease;
+	let opened: OpenResult;
 	try {
-		lease = new UnitLease(client, request, await client.open({ ...request, replace }, signal));
+		opened = await client.open({ ...request, replace }, signal);
 	} catch (error) {
 		throwIfAborted(signal);
 		const message = errorMessage(error);
 		logger.debug("Shared browser open failed", { name: request.key, error: message });
 		return `the daemon refused to start Chrome (${executablePath}): ${message}`;
 	}
+	const lease = new UnitLease(client, request, opened);
 	const unit = lease.unit;
 	const wsEndpoint = wsEndpointOf(unit);
-	if (wsEndpoint && (await probeEndpoint(wsEndpoint))) {
+	let answers: boolean;
+	try {
+		answers = wsEndpoint !== undefined && (await endpointAnswers(client, unit, wsEndpoint, opened.created, signal));
+	} catch (error) {
+		// An abort mid-wait must not leave the lease holding the shared Chrome past its idle policy.
+		await lease.release();
+		throw error;
+	}
+	if (wsEndpoint && answers) {
 		return { wsEndpoint, pid: unit.pids[0], daemonName: request.key, projectDir, lease };
 	}
 	await lease.release();
-	const failure = !isLiveUnit(unit)
-		? `Chrome (${executablePath}) exited${unit.exitCode === undefined ? "" : ` with code ${unit.exitCode}`}${unit.exitReason ? ` (${unit.exitReason})` : ""} before it was ready`
+	// The open-time snapshot predates the probes; only a fresh one tells a Chrome that died from a silent one.
+	const latest = (await describeUnit(client, unit.id, signal)) ?? unit;
+	const exit = `${latest.exitCode === undefined ? "" : ` with code ${latest.exitCode}`}${latest.exitReason ? ` (${latest.exitReason})` : ""}`;
+	const failure = !isLiveUnit(latest)
+		? `Chrome (${executablePath}) exited${exit} ${wsEndpoint ? "after printing its DevTools endpoint" : "before it was ready"}`
 		: !wsEndpoint
 			? `Chrome (${executablePath}) printed no DevTools endpoint within ${READY_TIMEOUT_MS / 1000}s`
-			: `Chrome (${executablePath}) did not answer on its DevTools endpoint`;
+			: `Chrome (${executablePath}) did not answer on its DevTools endpoint${opened.created ? ` within ${FRESH_ANSWER_WAIT_MS / 1000}s` : ""}`;
 	const tail = await outputTail(client, unit.id, signal);
-	await stopUnit(client, unit, signal);
+	if (isLiveUnit(latest)) await stopUnit(client, unit, signal);
 	return tail ? `${failure}; its last output: ${tail}` : failure;
+}
+
+/**
+ * Whether the unit's CDP endpoint answers. A Chrome this open just started gets {@link FRESH_ANSWER_WAIT_MS} while it
+ * stays live; an adopted one has been serving since its own start, so one silent probe condemns it.
+ */
+async function endpointAnswers(
+	client: DaemonClient,
+	unit: UnitSnapshot,
+	wsEndpoint: string,
+	fresh: boolean,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	const deadline = Date.now() + (fresh ? FRESH_ANSWER_WAIT_MS : 0);
+	while (!(await probeEndpoint(wsEndpoint))) {
+		throwIfAborted(signal);
+		if (Date.now() >= deadline || !isLiveUnit(await describeUnit(client, unit.id, signal))) return false;
+		await Bun.sleep(FRESH_ANSWER_RETRY_MS);
+	}
+	return true;
 }
 
 /** Claim the shared profile; null when another client held it past the wait. */

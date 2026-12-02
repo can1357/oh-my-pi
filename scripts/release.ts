@@ -455,9 +455,7 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	// pushing the HEAD commit object id straight into the remote tag ref
 	// (`<sha>:refs/tags/v…`): the push has no dependency on a local tag, and the
 	// commit is reachable from main so maintenance cannot prune it. The local
-	// tag we still create is only for `git describe`; losing it is harmless. The
-	// default Git LFS pre-push hook uploads the branch's LFS objects as part of
-	// this same atomic push — no separate `git lfs push` is needed.
+	// tag we still create is only for `git describe`; losing it is harmless.
 	console.log("Tagging and pushing to remote...");
 	const tagRef = `v${version}`;
 	const sha = (await git(["rev-parse", "HEAD"]).text()).trim();

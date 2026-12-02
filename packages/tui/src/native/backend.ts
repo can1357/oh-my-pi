@@ -109,6 +109,8 @@ function toUiEvent(
 			return { type: "select", key, item: item(event.item) };
 		case "activate":
 			return { type: "activate", key, item: item(event.item) };
+		case "range":
+			return { type: "range", key, from: event.from, to: event.to };
 		case "action":
 			return {
 				type: "action",
