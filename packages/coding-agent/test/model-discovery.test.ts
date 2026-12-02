@@ -304,6 +304,37 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 	const requests = (fetch: RoutedFetch) => fetch.calls.map(call => [call.url, call.headers.get("authorization")]);
 
+	test("a Vertex row whose address no variable fills is not offered", () => {
+		// A partner-model row on Vertex carries its address as a template. The
+		// request path fills it from the environment alone; with nothing to fill
+		// it, the request goes to the host `{location}-aiplatform.googleapis.com`,
+		// which resolves to no address, so the row cannot be used.
+		const templated = getBundledModels("google-vertex").find(
+			model => model.api === "anthropic-messages" && model.baseUrl.includes("{location}"),
+		);
+		expect(templated).toBeDefined();
+		const credentials = { ["api" + "Key"]: "vertex-token" };
+		writeRawModelsJson({ "google-vertex": { ...credentials } });
+		const newRegistry = () =>
+			new ModelRegistry(authStorage, modelsJsonPath, { fetch: async () => Response.json({}) });
+
+		using _project = withEnv("GOOGLE_CLOUD_PROJECT", undefined);
+		using _gcpProject = withEnv("GCP_PROJECT", undefined);
+		using _gcloudProject = withEnv("GCLOUD_PROJECT", undefined);
+		using _vertexLocation = withEnv("GOOGLE_VERTEX_LOCATION", undefined);
+		using _cloudLocation = withEnv("GOOGLE_CLOUD_LOCATION", undefined);
+		using _location = withEnv("VERTEX_LOCATION", undefined);
+		expect(newRegistry().find("google-vertex", templated!.id)).toBeUndefined();
+		// Gemini rows address Vertex without the template: their api composes the
+		// URL, and an API key reaches the global endpoint with no project at all.
+		expect(newRegistry().find("google-vertex", "gemini-3.1-pro-preview")).toBeDefined();
+
+		// Control: the two variables the request path reads make the same row usable, so it is offered.
+		using _setProject = withEnv("GOOGLE_CLOUD_PROJECT", "a-project");
+		using _setLocation = withEnv("GOOGLE_CLOUD_LOCATION", "global");
+		expect(newRegistry().find("google-vertex", templated!.id)).toBeDefined();
+	});
+
 	test("scoped discovery coalesces with an in-flight background refresh", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		const response = Promise.withResolvers<Response>();

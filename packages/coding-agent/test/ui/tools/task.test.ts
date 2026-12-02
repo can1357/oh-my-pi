@@ -7,7 +7,8 @@ import { corpusEnvironment, describeTree, firstDiff, stageNative } from "@oh-my-
 import { stageTest } from "../deviations";
 import "../../../src/ui/styles/tools/task";
 import type { TaskToolDetails } from "../../../src/task/task-details";
-import { noteAgentArrival, resetAgentIdentities } from "../../../src/ui/tools/agent-identity";
+import { AgentRegistry, MAIN_AGENT_ID } from "../../../src/registry/agent-registry";
+import { resetAgentIdentities } from "../../../src/ui/tools/agent-identity";
 import { NestedTaskResults, taskPresenter } from "../../../src/ui/tools/task";
 import { registerSubprocessToolView } from "../../../src/ui/tools/task/subprocess-views";
 import { checkFlowCase, flowCaseFiles, loadFlowCase } from "../transcript/tool-flows";
@@ -30,8 +31,9 @@ const slots = screenCaseFiles("tools/task")
 	.find(Boolean);
 // Colour slots are session state: start from the capture's arrivals, not whatever earlier files left.
 resetAgentIdentities();
+const arrivals = new AgentRegistry();
 slots?.forEach((id, index) => {
-	noteAgentArrival(id, index);
+	if (id !== MAIN_AGENT_ID) arrivals.register({ id, displayName: id, kind: "sub", session: null, createdAt: index });
 });
 
 /** The capture's child tool: inline `lint N` (dim), final `lint final N`. */
