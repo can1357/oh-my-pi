@@ -1,15 +1,28 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { type ChoiceField, type FormBlock, type FormField, type HtmlForm, spansText, type TextField } from "./parse";
+import {
+	type ChoiceField,
+	type FormBlock,
+	type FormField,
+	type HtmlForm,
+	type SwipeCard,
+	spansText,
+	type TextField,
+} from "./parse";
 
-/** Submitted value of one control: text, a number for `number`/`range` inputs, or a group's checked values. */
-export type HtmlFormValue = string | number | string[];
+/**
+ * Submitted value of one control: text, a number for `number`/`range` inputs, a group's checked values, or a
+ * swiped card's verdict.
+ */
+export type HtmlFormValue = string | number | boolean | string[];
 
 /**
  * Submitted form data by control `name`. Radios, single checkboxes and single
  * selects give their value (omitted when nothing is chosen); checkbox groups
- * and multi-selects give an array; text fields always give their text.
- * Disabled options, unnamed controls and buttons never appear; hidden inputs do.
+ * and multi-selects give an array; text fields always give their text; a
+ * `<booldeck>` card gives `true` (swiped right) or `false` (left), omitted when
+ * skipped. Disabled options, unnamed controls and buttons never appear; hidden
+ * inputs do.
  */
 export type HtmlFormData = Record<string, HtmlFormValue>;
 
@@ -155,10 +168,36 @@ export function fieldQuestions(form: HtmlForm): Map<FormField, string> {
 	return questions;
 }
 
+/** Index of the block a card asks its question with: its first text block, or -1. */
+export function cardTitle(card: SwipeCard): number {
+	return card.blocks.findIndex(block => block.kind === "text");
+}
+
+/** The question a card asks: its first text block, else its first picture's alt text, else its name. */
+export function cardQuestion(card: SwipeCard): string {
+	const title = card.blocks[cardTitle(card)];
+	if (title?.kind === "text") return flattenLine(spansText(title.spans));
+	for (const block of card.blocks) {
+		if ((block.kind === "image" || block.kind === "svg") && block.alt) return flattenLine(block.alt);
+	}
+	return card.name;
+}
+
+/** A card's text besides its question ({@link cardQuestion}), blank-line separated, for hosts that cannot draw it. */
+export function cardContext(card: SwipeCard): string {
+	const title = cardTitle(card);
+	return card.blocks
+		.flatMap((block, index) => {
+			const text = index === title ? undefined : blockText(block);
+			return text?.trim() ? [text] : [];
+		})
+		.join("\n\n");
+}
+
 /**
  * Plain text of a context block (paragraph or heading, list, preformatted
- * text, table) for hosts that cannot draw the form; undefined for fields and
- * pictures.
+ * text, table, a diagram's source) for hosts that cannot draw the form;
+ * undefined for fields and pictures.
  */
 export function blockText(block: FormBlock): string | undefined {
 	switch (block.kind) {
@@ -166,6 +205,8 @@ export function blockText(block: FormBlock): string | undefined {
 			return spansText(block.spans);
 		case "pre":
 			return block.text;
+		case "mermaid":
+			return block.source;
 		case "list":
 			return block.items
 				.map((item, index) => `${block.ordered ? `${index + 1}.` : "-"} ${spansText(item)}`)
@@ -243,7 +284,10 @@ export function fieldContexts(form: HtmlForm): Map<FormField, string> {
 	return contexts;
 }
 
-/** Answers of every named field, in form order, with option values shown as their labels. */
+/**
+ * Answers of every named field, in form order, with option values shown as their labels, then of every named
+ * card, its verdict shown as its side's label (`""` when skipped).
+ */
 export function formAnswers(form: HtmlForm, data: HtmlFormData): FormAnswer[] {
 	const questions = fieldQuestions(form);
 	const answers: FormAnswer[] = [];
@@ -254,6 +298,15 @@ export function formAnswers(form: HtmlForm, data: HtmlFormData): FormAnswer[] {
 			name: field.name,
 			question: questions.get(field) ?? field.name,
 			answer: answerText(field, value),
+		});
+	}
+	for (const card of form.cards) {
+		if (!card.name) continue;
+		const value = data[card.name];
+		answers.push({
+			name: card.name,
+			question: cardQuestion(card),
+			answer: value === true ? card.yes : value === false ? card.no : "",
 		});
 	}
 	return answers;

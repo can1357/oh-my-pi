@@ -1,23 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { applyCatalogMetrics, CatalogMetricsIndex } from "@oh-my-pi/pi-catalog/identity/metrics";
-import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
+import { spec } from "./helpers/ucatalog2";
 
-function model(provider: string, id: string, metrics?: { int?: number; tps?: number }): Model<Api> {
-	return buildModel({
-		id,
-		name: id,
-		provider,
-		api: "openai-completions",
-		baseUrl: "https://example.test/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 8192,
-		...metrics,
-	} as ModelSpec<Api>);
-}
+const model = (provider: string, id: string, metrics?: { int?: number; tps?: number }): Model<Api> =>
+	buildModel(spec("openai-completions", provider, id, metrics));
 
 const scored = new CatalogMetricsIndex([
 	model("anthropic", "claude-fable-5-1", { int: 65.7, tps: 66.2 }),
@@ -38,22 +26,20 @@ describe("CatalogMetricsIndex", () => {
 			"us.anthropic.claude-opus-4-1-20250805-v1:0",
 			50.2,
 		],
+		[
+			"dated snapshot never strips to a sibling revision",
+			"amazon-bedrock",
+			"anthropic.claude-opus-4-1-20250805-v1:0",
+			50.2,
+		],
+		["no sibling-revision fallback", "anthropic", "claude-opus-4-1", undefined],
+		["no crossing product lines sharing a revision", "openai", "gpt-5.6-luna", undefined],
+		["no crossing to a pro line", "openai", "gpt-5.5-pro", undefined],
 		["mantle vendor prefix with dotted revision", "bedrock-mantle", "openai.gpt-5.5", 56.3],
 		["effort lane collapses to its base id", "cursor", "claude-fable-5-1-high", 65.7],
 		["namespaced gateway id", "openrouter", "openai/gpt-5.6-terra", 56.6],
-	])("resolves %s", (_label, provider, id, int) => {
+	] as const)("resolves %s", (_label, provider, id, int) => {
 		expect(scored.resolve(model(provider, id))?.int).toBe(int);
-	});
-
-	test("does not cross product lines that share a revision", () => {
-		expect(scored.resolve(model("openai", "gpt-5.6-luna"))).toBeUndefined();
-		expect(scored.resolve(model("openai", "gpt-5.5-pro"))).toBeUndefined();
-	});
-
-	test("does not strip a dated snapshot down to a sibling revision", () => {
-		// `claude-opus-4-1-...` must never fall through to `claude-opus-4`.
-		expect(scored.resolve(model("amazon-bedrock", "anthropic.claude-opus-4-1-20250805-v1:0"))?.int).toBe(50.2);
-		expect(scored.resolve(model("anthropic", "claude-opus-4-1"))).toBeUndefined();
 	});
 
 	test("an incompatible first canonical key falls through to wire candidates before the logical id", () => {

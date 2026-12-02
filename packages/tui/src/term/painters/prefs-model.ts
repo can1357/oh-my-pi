@@ -159,6 +159,12 @@ export function runAt(runs: readonly PrefsRun[], index: number): number {
 	return 0;
 }
 
+/** The row `id` of any section: lets the painter and the widget resolve the row being edited. */
+export function findPrefsRow(props: TspPrefsProps, id: string): TspPrefsRow | undefined {
+	for (const section of props.sections) for (const row of section.rows) if (row.id === id) return row;
+	return undefined;
+}
+
 /** Whether Enter/Space cycles the row's choices in place (a plain enum) instead of opening a menu. */
 export function cyclesInPlace(control: TspPrefsControl): boolean {
 	return control.k === "choice" && control.style === undefined;

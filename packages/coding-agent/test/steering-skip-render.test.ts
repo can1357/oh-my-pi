@@ -9,6 +9,7 @@ beforeAll(async () => {
 }, 15_000);
 
 const SKIP_TEXT = "Skipped due to a queued background completion (job or supervised process).";
+const skipped = { __synthetic: true, source: "interrupt_skipped", executed: false };
 
 function renderTool(
 	name: "edit" | "wait",
@@ -17,20 +18,20 @@ function renderTool(
 		details?: unknown;
 		isError?: boolean;
 	},
-	options: { expanded?: boolean } = {},
+	expanded = false,
 ): string {
 	return toolText({
 		name,
 		args: name === "edit" ? { path: "hub/src/viewer/session.ts" } : {},
 		result,
-		expanded: options.expanded,
+		expanded,
 	}).trim();
 }
 
 describe("mid-turn steering skip rendering", () => {
 	it("hides skipped waits collapsed and expanded", () => {
 		const skipDetails = [
-			{ __synthetic: true, source: "interrupt_skipped", executed: false },
+			skipped,
 			{
 				__interrupted: true,
 				source: "interrupt_skipped",
@@ -45,18 +46,14 @@ describe("mid-turn steering skip rendering", () => {
 				isError: true,
 			};
 			expect(renderTool("wait", result)).toBe("");
-			expect(renderTool("wait", result, { expanded: true })).toBe("");
+			expect(renderTool("wait", result, true)).toBe("");
 		}
 	});
 
 	it("preserves other skipped tool cards and real wait results", () => {
 		const skippedEdit = renderTool("edit", {
 			content: [{ type: "text", text: SKIP_TEXT }],
-			details: {
-				__synthetic: true,
-				source: "interrupt_skipped",
-				executed: false,
-			},
+			details: skipped,
 			isError: true,
 		});
 		expect(skippedEdit).toContain(currentTheme().symbols.symbol("status.info"));

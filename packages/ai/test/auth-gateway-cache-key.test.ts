@@ -1,91 +1,63 @@
 import { describe, expect, it } from "bun:test";
 import { resolvePromptCacheKey } from "@oh-my-pi/pi-ai/auth-gateway/http";
 
+const claudeCodeUserId = JSON.stringify({ device_id: "device", account_uuid: "account", session_id: "cc-session" });
+
 describe("resolvePromptCacheKey", () => {
-	it("prefers body.prompt_cache_key over everything else", () => {
-		const headers = new Headers({ "x-prompt-cache-key": "from-header" });
-		expect(
-			resolvePromptCacheKey(
-				{
-					prompt_cache_key: "from-body",
-					metadata: { session_id: "from-metadata" },
-				},
-				headers,
-			),
-		).toBe("from-body");
-	});
-
-	it("falls back to body.metadata.session_id when prompt_cache_key absent", () => {
-		expect(resolvePromptCacheKey({ metadata: { session_id: "from-metadata" } }, undefined)).toBe("from-metadata");
-	});
-
-	it("falls back to body.metadata.conversation_id", () => {
-		expect(resolvePromptCacheKey({ metadata: { conversation_id: "conv-1" } }, undefined)).toBe("conv-1");
-	});
-
-	it("falls back to the session inside Claude Code's metadata.user_id", () => {
-		const userId = JSON.stringify({ device_id: "device", account_uuid: "account", session_id: "cc-session" });
-		expect(resolvePromptCacheKey({ metadata: { user_id: userId } }, undefined)).toBe("cc-session");
-	});
-
-	it("does not key on an opaque metadata.user_id shared by every conversation of a user", () => {
-		expect(resolvePromptCacheKey({ metadata: { user_id: "user-123" } }, new Headers())).toBeUndefined();
-	});
-
-	it("prefers explicit metadata.prompt_cache_key over session/conversation ids", () => {
-		expect(
-			resolvePromptCacheKey(
-				{ metadata: { prompt_cache_key: "meta-pck", session_id: "sid", conversation_id: "cid" } },
-				undefined,
-			),
-		).toBe("meta-pck");
-	});
-
-	it("falls back to x-prompt-cache-key header when body lacks anything", () => {
-		expect(resolvePromptCacheKey({}, new Headers({ "x-prompt-cache-key": "hdr-pck" }))).toBe("hdr-pck");
-	});
-
-	it("falls back to Claude Code and OpenCode session headers", () => {
-		expect(resolvePromptCacheKey({}, new Headers({ "x-claude-code-session-id": "cc-sid" }))).toBe("cc-sid");
-		expect(resolvePromptCacheKey({}, new Headers({ "x-session-affinity": "oc-sid" }))).toBe("oc-sid");
-	});
-
-	it("falls back to codex session and thread headers in either spelling", () => {
-		expect(resolvePromptCacheKey({}, new Headers({ "session-id": "codex-sid" }))).toBe("codex-sid");
-		expect(resolvePromptCacheKey({}, new Headers({ "thread-id": "codex-tid" }))).toBe("codex-tid");
-		expect(resolvePromptCacheKey({}, new Headers({ session_id: "legacy-sid" }))).toBe("legacy-sid");
-		expect(resolvePromptCacheKey({}, new Headers({ conversation_id: "legacy-cid" }))).toBe("legacy-cid");
-	});
-
-	it("keys on codex-rs session-id over the per-thread id sent alongside it", () => {
-		const headers = new Headers({ "thread-id": "subagent-thread", "session-id": "root-session" });
-		expect(resolvePromptCacheKey({}, headers)).toBe("root-session");
-	});
-
-	it("falls back to vendor-neutral x-session-id / x-conversation-id headers", () => {
-		expect(resolvePromptCacheKey({}, new Headers({ "x-session-id": "x-sid" }))).toBe("x-sid");
-		expect(resolvePromptCacheKey({}, new Headers({ "x-conversation-id": "x-cid" }))).toBe("x-cid");
-	});
-
-	it("returns undefined when nothing resolvable is present", () => {
-		expect(resolvePromptCacheKey({}, new Headers())).toBeUndefined();
-		expect(resolvePromptCacheKey({}, undefined)).toBeUndefined();
-		expect(resolvePromptCacheKey(null, undefined)).toBeUndefined();
-		expect(resolvePromptCacheKey("not-an-object", undefined)).toBeUndefined();
-	});
-
-	it("ignores empty string body fields and empty header values", () => {
-		expect(resolvePromptCacheKey({ prompt_cache_key: "" }, new Headers({ "x-prompt-cache-key": "fallback" }))).toBe(
-			"fallback",
-		);
-	});
-
-	it("ignores non-string body fields", () => {
-		expect(
-			resolvePromptCacheKey(
-				{ prompt_cache_key: 123, metadata: { session_id: { nested: "wrong-type" } } },
-				new Headers({ "x-session-id": "hdr-sid" }),
-			),
-		).toBe("hdr-sid");
+	it.each([
+		[
+			"prefers body.prompt_cache_key over everything else",
+			{ prompt_cache_key: "from-body", metadata: { session_id: "from-metadata" } },
+			{ "x-prompt-cache-key": "from-header" },
+			"from-body",
+		],
+		[
+			"prefers metadata.prompt_cache_key over session/conversation ids",
+			{ metadata: { prompt_cache_key: "meta-pck", session_id: "sid", conversation_id: "cid" } },
+			undefined,
+			"meta-pck",
+		],
+		["falls back to metadata.session_id", { metadata: { session_id: "from-metadata" } }, undefined, "from-metadata"],
+		["falls back to metadata.conversation_id", { metadata: { conversation_id: "conv-1" } }, undefined, "conv-1"],
+		[
+			"reads the session inside Claude Code's metadata.user_id",
+			{ metadata: { user_id: claudeCodeUserId } },
+			undefined,
+			"cc-session",
+		],
+		[
+			"does not key on an opaque metadata.user_id shared by a user's conversations",
+			{ metadata: { user_id: "user-123" } },
+			{},
+			undefined,
+		],
+		["falls back to x-prompt-cache-key", {}, { "x-prompt-cache-key": "hdr-pck" }, "hdr-pck"],
+		["falls back to the Claude Code session header", {}, { "x-claude-code-session-id": "cc-sid" }, "cc-sid"],
+		["falls back to the OpenCode session header", {}, { "x-session-affinity": "oc-sid" }, "oc-sid"],
+		["falls back to the codex session-id header", {}, { "session-id": "codex-sid" }, "codex-sid"],
+		["falls back to the codex thread-id header", {}, { "thread-id": "codex-tid" }, "codex-tid"],
+		["falls back to the legacy session_id header", {}, { session_id: "legacy-sid" }, "legacy-sid"],
+		["falls back to the legacy conversation_id header", {}, { conversation_id: "legacy-cid" }, "legacy-cid"],
+		[
+			"keys on codex-rs session-id over the per-thread id sent alongside it",
+			{},
+			{ "thread-id": "subagent-thread", "session-id": "root-session" },
+			"root-session",
+		],
+		["falls back to x-session-id", {}, { "x-session-id": "x-sid" }, "x-sid"],
+		["falls back to x-conversation-id", {}, { "x-conversation-id": "x-cid" }, "x-cid"],
+		["ignores empty string body fields", { prompt_cache_key: "" }, { "x-prompt-cache-key": "fallback" }, "fallback"],
+		[
+			"ignores non-string body fields",
+			{ prompt_cache_key: 123, metadata: { session_id: { nested: "wrong-type" } } },
+			{ "x-session-id": "hdr-sid" },
+			"hdr-sid",
+		],
+		["returns undefined for an empty body and headers", {}, {}, undefined],
+		["returns undefined without headers", {}, undefined, undefined],
+		["returns undefined for a null body", null, undefined, undefined],
+		["returns undefined for a non-object body", "not-an-object", undefined, undefined],
+	])("%s", (_name, body, headers, expected) => {
+		expect(resolvePromptCacheKey(body, headers && new Headers(headers))).toBe(expected);
 	});
 });

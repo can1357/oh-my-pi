@@ -1,14 +1,4 @@
-/**
- * `tool-command`: a tool command invoked inside a bash run.
- *
- * `--help` is one status row (`✔ srv/tool: --help`); a mounted tool with
- * row-drawing hooks draws its own rows; anything else is the wrapped tool's
- * look (the generic card for tools without one). The same rows appear as a
- * nested card inside the bash frame ({@link toolCommandRows}).
- *
- * Reads {@link ToolCommandTerm} (on the `tool` node, or on the nested
- * `omp.tool.bash.command-tool` column).
- */
+/** `tool-command`: a tool command invoked inside a bash run, drawn as its tool's look ({@link toolCommandRows}). */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";

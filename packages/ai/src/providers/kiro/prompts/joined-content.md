@@ -1,3 +1,5 @@
-{{prefix}}{{#if prefix}}{{#if content}}
+{{prefix}}
+{% if prefix and content %}
 
-{{/if}}{{/if}}{{content}}
+{% endif %}
+{{content}}

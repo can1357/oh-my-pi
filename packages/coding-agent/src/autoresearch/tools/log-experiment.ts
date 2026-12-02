@@ -10,7 +10,7 @@ import { ensureNumericMetricMap, mergeAsi, pathMatchesSpec, sanitizeAsi, tryGitP
 import { formatNum } from "../tool-details";
 import { currentResults, findBaselineSecondary } from "../results-data";
 import { buildExperimentState, computeConfidence, findBestKeptMetric } from "../state";
-import { openAutoresearchStorageIfExists, type SessionRow } from "../storage";
+import { NO_ACTIVE_SESSION_ERROR, openActiveSession, type SessionRow } from "../storage";
 import type { ASIData, ExperimentResult, ExperimentState, LogDetails, NumericMetricMap } from "../tool-details";
 import type { AutoresearchToolFactoryOptions } from "../types";
 
@@ -43,19 +43,9 @@ export function createLogExperimentTool(
 		parameters: logExperimentSchema,
 		defaultInactive: true,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const storage = await openAutoresearchStorageIfExists(ctx.cwd);
-			const currentBranch = (await vcs.git(ctx.cwd)?.currentBranch()) ?? null;
-			const session = storage?.getActiveSessionForBranch(currentBranch) ?? null;
-			if (!storage || !session) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "Error: no active autoresearch session for the current branch. Call init_experiment first.",
-						},
-					],
-				};
-			}
+			const active = await openActiveSession(ctx.cwd);
+			if (!active) return { content: [{ type: "text", text: NO_ACTIVE_SESSION_ERROR }] };
+			const { storage, session } = active;
 			const pendingRun = storage.getPendingRun(session.id);
 			if (!pendingRun) {
 				return {
