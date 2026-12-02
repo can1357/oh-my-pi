@@ -1267,6 +1267,11 @@ export class Composer {
 		return this.#atoms().filter(atom => atom.kind !== "token" && text.includes(atom.label));
 	}
 
+	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
+	chipRanges(): readonly { readonly from: number; readonly to: number }[] {
+		return atomRanges(this.#text(), this.#atoms());
+	}
+
 	/**
 	 * Rows the terminal's attachment band takes above the editor: one 12×4 chip card plus its
 	 * borders while the draft has chips, 0 without (`paintChips` paints a fixed-height band).
