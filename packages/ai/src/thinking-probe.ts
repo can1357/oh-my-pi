@@ -282,18 +282,18 @@ async function learn<TApi extends Api>(
 		const controller = new AbortController();
 		const sharedOptions = { ...options, signal: controller.signal };
 		const promise = probe(model, sharedOptions, run).then(selection => {
-			const capability = selection.persist;
-			if (capability) {
-				writeThinkingCapability(model, capability, options.thinkingCapabilityDbPath);
-				logger.debug("Learned thinking capability", {
-					provider: model.provider,
-					model: model.id,
-					format: capability.format,
-					efforts: capability.efforts,
-					observed: capability.observed,
-				});
-			}
-			return selection.dispatch;
+			if (!selection.persist) return selection.dispatch;
+			const capability = writeThinkingCapability(model, selection.persist, options.thinkingCapabilityDbPath);
+			logger.debug("Learned thinking capability", {
+				provider: model.provider,
+				model: model.id,
+				format: capability.format,
+				efforts: capability.efforts,
+				observed: capability.observed,
+				partial: capability.partial === true,
+			});
+			// A complete row saved by another process outranks this run's partial evidence.
+			return capability === selection.persist ? selection.dispatch : capability;
 		});
 		flight = { controller, promise, waiters: 0 };
 		flights.set(key, flight);

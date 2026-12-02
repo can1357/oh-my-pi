@@ -135,12 +135,7 @@ function cacheKey(model: ProbeModel): ThinkingCapabilityCacheKey | undefined {
 	}
 }
 
-/** Read fresh, validated metadata for this exact provider/API/endpoint/wire id. */
-export function readThinkingCapability(model: ProbeModel, dbPath?: string): ThinkingCapability | undefined {
-	const key = cacheKey(model);
-	if (!key) return undefined;
-	const serialized = readCachedThinkingCapability(key, dbPath);
-	if (serialized === undefined) return undefined;
+function freshCapability(serialized: string): ThinkingCapability | undefined {
 	try {
 		const value: unknown = JSON.parse(serialized);
 		if (!isCapability(value)) return undefined;
@@ -152,11 +147,34 @@ export function readThinkingCapability(model: ProbeModel, dbPath?: string): Thin
 	}
 }
 
-/** Save probe evidence; `partial` evidence expires after a short retry window instead of the full TTL. */
-export function writeThinkingCapability(model: ProbeModel, capability: ThinkingCapability, dbPath?: string): void {
+/** Read fresh, validated metadata for this exact provider/API/endpoint/wire id. */
+export function readThinkingCapability(model: ProbeModel, dbPath?: string): ThinkingCapability | undefined {
 	const key = cacheKey(model);
-	if (!key || !isCapability(capability)) return;
-	writeCachedThinkingCapability(key, JSON.stringify(capability), dbPath);
+	if (!key) return undefined;
+	const serialized = readCachedThinkingCapability(key, dbPath);
+	return serialized === undefined ? undefined : freshCapability(serialized);
+}
+
+/**
+ * Save probe evidence and return the capability now in effect. `partial` evidence expires after a short
+ * retry window and never replaces a fresh complete row another process saved meanwhile; that row is returned instead.
+ */
+export function writeThinkingCapability(
+	model: ProbeModel,
+	capability: ThinkingCapability,
+	dbPath?: string,
+): ThinkingCapability {
+	const key = cacheKey(model);
+	if (!key || !isCapability(capability)) return capability;
+	let complete: ThinkingCapability | undefined;
+	const keep = (stored: string): boolean => {
+		const current = freshCapability(stored);
+		if (current?.partial) return false;
+		complete = current;
+		return complete !== undefined;
+	};
+	writeCachedThinkingCapability(key, JSON.stringify(capability), dbPath, capability.partial ? { keep } : {});
+	return complete ?? capability;
 }
 
 function openAIOverrides(capability: ThinkingCapability): OpenAICompat | undefined {
