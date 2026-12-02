@@ -5,7 +5,7 @@
  */
 import { beforeAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { nativeShell } from "./helpers/native-shell";
+import { type NativeNode, type NativeSurface, nativeShell } from "./helpers/native-shell";
 import { olderBlocks } from "../src/modes/interactive/collapse-older";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
@@ -130,7 +130,7 @@ describe("collapse older tool activity", () => {
 
 describe("collapse older tool activity over Tern", () => {
 	/** The tool node of call `id` as Tern holds it now (anywhere in the session's main region). */
-	function card(ui: Awaited<ReturnType<typeof nativeShell>>, id: string) {
+	function card(ui: { surface(): NativeSurface; children(parent: NativeNode): readonly NativeNode[] }, id: string) {
 		const stack = [...ui.surface().main];
 		while (stack.length > 0) {
 			const node = stack.pop()!;
