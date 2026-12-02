@@ -464,6 +464,12 @@ export async function resolveMcpOAuthEndpointsFromServer(
 			authorizationServer,
 		});
 	}
+	// A pin replaces the inline issuer and endpoints, not the audience the
+	// resource challenged with: keep its RFC 8707 resource when PRM named none.
+	const challengedResource = authResult.authType === "oauth" ? authResult.oauth?.resource : undefined;
+	if (authorizationServer !== undefined && oauth && !oauth.resource && challengedResource) {
+		oauth = { ...oauth, resource: challengedResource };
+	}
 	if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {
 		// JSON-error-body path skips `discoverOAuthEndpoints`; fetch the
 		// advertised protected-resource metadata for the required scopes.
@@ -633,6 +639,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 			type: "oauth",
 			...credentials,
 			tokenUrl: opts.tokenUrl,
+			issuer: opts.issuerUrl,
 			clientId: flow.resolvedClientId?.trim() || resolvedClientId,
 			clientSecret: flow.registeredClientSecret ?? resolvedClientSecret,
 			resource: flow.resource,
@@ -693,6 +700,7 @@ export function persistMcpOAuthResult(
 	result: OAuthFlowResult,
 	opts: {
 		tokenUrl: string;
+		issuer?: string;
 		resource?: string;
 		stripSameOriginResource?: boolean;
 		clientId?: string;
@@ -710,6 +718,7 @@ export function persistMcpOAuthResult(
 			type: "oauth",
 			credentialId: result.credentialId,
 			tokenUrl: opts.tokenUrl,
+			issuer: opts.issuer,
 			clientId,
 			clientSecret: opts.userClientSecret,
 			resource,
@@ -808,14 +817,18 @@ export async function reauthorizeMcpServer(
 	// DCR secrets are embedded in the stored credential and never echoed back
 	// into config files.
 	const runtimeAuth = currentAuth ? expandEnvVarsDeep(currentAuth) : undefined;
-	const configuredClientId = runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
 	const configuredClientSecret = runtimeBaseConfig.oauth?.clientSecret;
 	const existingCredential = lookupMcpOAuthCredentialForServer(authStorage, currentAuth, serverUrl)?.credential;
 	// A pinned issuer must not inherit a client registered with another
-	// authorization server: reuse only credentials bound to this token endpoint.
+	// authorization server: token endpoints need not be unique per issuer.
 	const pinned = oauth.issuerPinned === true;
-	const storedBound = !pinned || existingCredential?.tokenUrl?.trim() === oauth.tokenUrl;
-	const persistedBound = !pinned || runtimeAuth?.tokenUrl?.trim() === oauth.tokenUrl;
+	const storedBound = !pinned || existingCredential?.issuer === oauth.issuerUrl;
+	const persistedBound = !pinned || runtimeAuth?.issuer === oauth.issuerUrl;
+	// Older writebacks copied the persisted client ID into `oauth.clientId`.
+	// An unbound copy without its own configured secret is not a new client.
+	const mirroredClientId =
+		!persistedBound && configuredClientSecret === undefined && found.config.oauth?.clientId === currentAuth?.clientId;
+	const configuredClientId = mirroredClientId ? undefined : runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
 	const persistedClientId = persistedBound ? runtimeAuth?.clientId?.trim() || undefined : undefined;
 	const storedClientId = storedBound ? existingCredential?.clientId?.trim() || undefined : undefined;
 	const discoveredClientId = oauth.clientId?.trim() || undefined;
@@ -926,10 +939,11 @@ export async function reauthorizeMcpServer(
 			// fallback on the next load) before the fresh auth block is added.
 			persistMcpOAuthResult(clearMcpClientAuthSurface(baseConfig), oauthResult, {
 				tokenUrl: oauth.tokenUrl,
-				// Do not turn a configured-only secret into a persisted oauth
-				// client pair by echoing the discovered client id.
+				issuer: oauth.issuerUrl,
+				// Don't echo a managed client ID into the explicit configuration
+				// under a pin, or pair a configured-only secret with a discovered ID.
 				clientId: oauth.clientId,
-				persistOAuthClientId: !hasConfiguredOnlySecret,
+				persistOAuthClientId: !hasConfiguredOnlySecret && (!pinned || configuredClientId !== undefined),
 				userClientSecret,
 				resource: oauthResource,
 				stripSameOriginResource: oauthResourceIsFallback,

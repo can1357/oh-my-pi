@@ -330,11 +330,12 @@ describe("/mcp auth commands", () => {
 	describe("pinned authorization server", () => {
 		const PIN = "https://auth.example.com";
 		const A_TOKEN_URL = "https://other.example.com/token";
-		const seedCredential = (tokenUrl: string) =>
+		const seedCredential = (tokenUrl: string, issuer?: string) =>
 			authStorage.credentials.set(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL), {
 				type: "oauth",
 				...freshTokens("old-access"),
 				tokenUrl,
+				...(issuer === undefined ? {} : { issuer }),
 				clientId: "a-client",
 				clientSecret: "a-secret",
 				scope: "foreign.scope",
@@ -344,7 +345,7 @@ describe("/mcp auth commands", () => {
 
 		test("does not reuse credentials or scopes bound to a foreign token endpoint", async () => {
 			await writeEnvServer({
-				oauth: { authorizationServer: PIN },
+				oauth: { authorizationServer: PIN, clientId: "a-client" },
 				auth: { type: "oauth", tokenUrl: A_TOKEN_URL, clientId: "a-client", clientSecret: "a-secret" },
 			});
 			await seedCredential(A_TOKEN_URL);
@@ -370,9 +371,9 @@ describe("/mcp auth commands", () => {
 			expect(scope).not.toContain("foreign.scope");
 		});
 
-		test("reuses a stored credential bound to the pinned token endpoint", async () => {
+		test("reuses a stored credential bound to the pinned issuer", async () => {
 			await writeEnvServer({ oauth: { authorizationServer: PIN } });
-			await seedCredential(TOKEN_URL);
+			await seedCredential(TOKEN_URL, PIN);
 			acceptConnect();
 			const tokenRequests: URLSearchParams[] = [];
 			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
@@ -383,6 +384,66 @@ describe("/mcp auth commands", () => {
 			expect(authUrls[0]?.searchParams.get("client_id")).toBe("a-client");
 			expect(tokenRequests[0]?.get("client_id")).toBe("a-client");
 			expect(tokenRequests[0]?.get("client_secret")).toBe("a-secret");
+		});
+
+		test("does not reuse a client from another issuer sharing the token endpoint", async () => {
+			const FOREIGN_ISSUER = "https://foreign.example.com";
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN },
+				auth: {
+					type: "oauth",
+					tokenUrl: TOKEN_URL,
+					issuer: FOREIGN_ISSUER,
+					clientId: "a-client",
+					clientSecret: "a-secret",
+				},
+			});
+			await seedCredential(TOKEN_URL, FOREIGN_ISSUER);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.has("client_secret")).toBe(false);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ issuer: PIN });
+			const saved = await savedServer();
+			expect(saved.auth).toMatchObject({ issuer: PIN });
+			// A managed id must not be echoed into explicit config, or it would bypass issuer binding next time.
+			expect(saved.oauth?.clientId).toBeUndefined();
+		});
+
+		const CHALLENGED_RESOURCE = "https://api.example.com/mcp";
+		const METADATA_RESOURCE = "https://gateway.example.com/mcp";
+
+		test.each([
+			["metadata is absent", undefined, CHALLENGED_RESOURCE],
+			["metadata omits resource", {}, CHALLENGED_RESOURCE],
+			["metadata names a resource", { resource: METADATA_RESOURCE }, METADATA_RESOURCE],
+		])("uses the correct resource when a pin replaces inline endpoints and %s", async (_, metadata, resource) => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			rejectConnect(
+				new Error(
+					`HTTP 401: {"authorization_url":"https://inline.example.com/authorize","token_url":"https://inline.example.com/token","resource":"${CHALLENGED_RESOURCE}"}`,
+				),
+			);
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: pinnedMetadata,
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+				...(metadata && { "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": metadata }),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.origin).toBe("https://auth.example.com");
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(resource);
+			expect(tokenRequests[0]?.get("resource")).toBe(resource);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource });
 		});
 
 		test("explicit oauth client credentials win under a pin", async () => {

@@ -66,6 +66,8 @@ export interface MCPAuthConfig {
 	clientSecret?: string;
 	/** MCP resource URI — persisted for OAuth resource indicators during refresh */
 	resource?: string;
+	/** Authorization-server issuer the persisted client belongs to */
+	issuer?: string;
 }
 
 /** Encoding used for outgoing JSON-RPC request ids. */

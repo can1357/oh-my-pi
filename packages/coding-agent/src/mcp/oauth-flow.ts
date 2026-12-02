@@ -93,6 +93,8 @@ export interface MCPStoredOAuthCredential extends OAuthCredential {
 	 * Unset on legacy credentials minted before issue #3502's fix.
 	 */
 	authorizationUrl?: string;
+	/** Issuer (RFC 8414 `issuer`) the client and grant belong to; set when discovery reported one. Pinned reauth reuses a client only when this matches. */
+	issuer?: string;
 	/**
 	 * Scope the grant holds (space-separated): the token response's `scope`
 	 * (RFC 6749 §5.1), else the authorization request's. Sent again on refresh,
