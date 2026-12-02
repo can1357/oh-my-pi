@@ -9,7 +9,7 @@ const MAX_ERROR_BYTES = 4 * 1024;
 const MAX_ERROR_CHARS = 200;
 /** A 429 is retried once when the index asks for at most this wait; longer waits fail the index for this call. */
 const MAX_RETRY_WAIT_MS = 3_000;
-/** Wait before the single 429 retry when the index names no delay. */
+/** Wait before the single retry of a transport failure, or of a 429 that names no delay. */
 const DEFAULT_RETRY_WAIT_MS = 1_000;
 
 /**
@@ -17,12 +17,14 @@ const DEFAULT_RETRY_WAIT_MS = 1_000;
  *
  * Resolves `undefined` on 404 (an unknown work is an empty answer, not a
  * failure). A 429 is retried once after the index's `Retry-After` when that
- * fits {@link MAX_RETRY_WAIT_MS}; the fan-out deadline bounds the rest.
+ * fits {@link MAX_RETRY_WAIT_MS}, and a transport failure (the request never
+ * got a response) once after {@link DEFAULT_RETRY_WAIT_MS}; the fan-out
+ * deadline bounds the rest.
  *
  * # Errors
  * {@link SearchProviderError} tagged `papers`, naming `label`, for any other
- * non-2xx status or an unparsable body; transport failures and aborts
- * propagate from `fetch`.
+ * non-2xx status or an unparsable body. A second transport failure rejects
+ * with that failure; an abort rejects with `Request was aborted`.
  */
 export async function getJson<T>(label: string, url: string, context: SourceContext): Promise<T | undefined> {
 	const headers = { Accept: "application/json", "User-Agent": userAgent(context.email) };
