@@ -38,12 +38,10 @@ export function getSessionCompactionBoundaries(
 
 /**
  * Run the provider's inline-image planner over the session's next request, for the
- * `/context` savings lines. Undefined when no snapcompact inline setting is on. Async:
- * counting frames resolves an installed font on a native worker.
+ * `/context` savings lines. Undefined when no snapcompact inline setting is on;
+ * otherwise counting frames resolves an installed font on a native worker.
  */
-export async function estimateSessionSnapcompactSavings(
-	session: AgentSession,
-): Promise<ContextSavingsEstimate | undefined> {
+export function estimateSessionSnapcompactSavings(session: AgentSession): Promise<ContextSavingsEstimate> | undefined {
 	const renderSystemPrompt = cfgSnapcompactSystemPrompt.get(session.settings);
 	const renderToolResults = cfgSnapcompactToolResults.get(session.settings);
 	if (renderSystemPrompt === "none" && !renderToolResults) return undefined;

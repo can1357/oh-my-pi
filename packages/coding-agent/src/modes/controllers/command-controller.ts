@@ -1047,16 +1047,33 @@ export class CommandController {
 
 	async handleContextCommand(): Promise<void> {
 		const session = this.ctx.session;
-		if (!session.model) {
+		const activeModel = session.model;
+		if (!activeModel) {
 			this.ctx.showWarning("Context usage is unavailable: no model is selected for this session.");
 			return;
 		}
-		// Validate capacity before tokenizing the whole history into a snapshot.
-		// The savings estimate can wait on the first font scan; a session switch or another report
-		// opened meanwhile supersedes this one.
+		// The estimate can wait on the first font scan. Don't pair it with a newer context,
+		// or replace a report opened while it was pending.
 		const epoch = this.#reportEpoch;
-		const snapcompact = await estimateSessionSnapcompactSavings(session);
-		if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
+		const settingsRevision = session.settings.revision;
+		const contextRevision = session.contextUsageRevision;
+		const systemPrompt = session.systemPrompt;
+		const messages = session.messages;
+		const messageCount = messages.length;
+		const estimate = estimateSessionSnapcompactSavings(session);
+		const snapcompact = estimate && (await estimate);
+		if (
+			epoch !== this.#reportEpoch ||
+			session !== this.ctx.session ||
+			activeModel !== session.model ||
+			settingsRevision !== session.settings.revision ||
+			contextRevision !== session.contextUsageRevision ||
+			systemPrompt !== session.systemPrompt ||
+			messages !== session.messages ||
+			messageCount !== messages.length
+		) {
+			return;
+		}
 		const breakdown = computeSessionContextBreakdown(session, snapcompact);
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
 			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
