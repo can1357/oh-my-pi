@@ -558,7 +558,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						// The edit tool inspects free-form patches to find every affected path.
 						const editTargets =
 							this.tool.name === "edit" ? this.tool.approvalCacheTargets?.(resolvedArgs) : undefined;
-						const outcome = await this.runner.waitForUser(() =>
+						const request = (steeringSignal: AbortSignal | undefined) =>
 							bridge.requestPermission!(
 								{
 									toolCallId,
@@ -577,8 +577,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								},
 								options,
 								signal,
-							),
-						);
+								steeringSignal,
+							);
+						const outcome = this.runner.requestAcpPermission
+							? await this.runner.requestAcpPermission(signal, context, request)
+							: await this.runner.waitForUser(() => request(undefined));
 						if (outcome.outcome !== "selected") return "deny";
 						const option = options.find(candidate => candidate.optionId === outcome.optionId);
 						if (option?.kind === "allow_once") return "once";

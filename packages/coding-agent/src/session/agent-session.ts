@@ -395,6 +395,7 @@ import {
 	isSuccessfulCheckpointEntry,
 	semanticToolResult,
 } from "./checkpoint-entries";
+import { requestPermissionWithSteering } from "./acp-permission-steering";
 import type { ClientBridge } from "./client-bridge";
 import {
 	type ClaudeResetAction,
@@ -3093,6 +3094,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			skillsSettings: config.skillsSettings,
 			skillsReloadable: config.skillsReloadable,
 		});
+		if (this.#extensionRunner) {
+			this.#extensionRunner.requestAcpPermission = (signal, context, request) =>
+				requestPermissionWithSteering(sessionToolsHost, signal, context, request);
+		}
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
 		this.#reloadOwnedMcpServers = config.reloadOwnedMcpServers;
 		const ttsrHost: TtsrCoordinatorHost = {

@@ -16,6 +16,8 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
+import { AgentSideConnection, type AnyMessage } from "@oh-my-pi/pi-utils/acp";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type {
@@ -158,7 +160,9 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	const steeringSignal = options.loopSteeringSignal;
 	const agent = new Agent({
 		getApiKey,
-		...(steeringSignal ? { getToolContext: (() => ({ toolCall: { steeringSignal } }) as never) as never } : {}),
+		...(steeringSignal
+			? { getToolContext: (() => ({ toolCall: { steeringSignal, toolCalls: [], index: 0 } }) as never) as never }
+			: {}),
 		initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 		convertToLlm,
 		streamFn: mock?.stream ?? (() => new AssistantMessageEventStream()),
@@ -279,11 +283,6 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 		undefined,
 		settings,
 	);
-	let waits = 0;
-	runner.setUserWaitTracker(async dialog => {
-		waits++;
-		return await dialog();
-	});
 	const tool = makeFakeTool("write");
 	const wrapped = new ExtensionToolWrapper(tool, runner);
 	await createSession([wrapped], {
@@ -292,6 +291,7 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 		settings: { "tools.approvalMode": "always-ask" },
 	});
 	await session!.setActiveToolsByName(["write"]);
+	const waitForUser = spyOn(session!, "waitForUser");
 	await run("write", { path: "test.txt", content: "hello" }, { id: "write-1" });
 	await run("write", { path: "next.txt", content: "world" }, { id: "write-2" });
 	expect(tool.executeCalls).toBe(2);
@@ -306,7 +306,7 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 	expect(requests[0]!.options.find(option => option.kind === "allow_always")?.name).toBe(
 		"Always allow in this session",
 	);
-	expect(waits).toBe(1);
+	expect(waitForUser).toHaveBeenCalledTimes(1);
 });
 
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
@@ -957,6 +957,110 @@ const userSteer = (text: string) => async () => {
 function agentSteer(text: string): void {
 	session!.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
 }
+
+it("cancels the unanswered write permission wire request when the user steers", async () => {
+	const opened = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			if ("method" in frame && frame.method === "session/request_permission") opened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		responses: [toolCallResponse("write-steer", "write", { path: "steer.txt" }), { content: ["steer received"] }],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const prompt = session!.prompt("write something");
+	try {
+		await withTimeout(opened.promise, 5000, "permission was not requested");
+		const permission = frames.find(frame => "method" in frame && frame.method === "session/request_permission");
+		expect(permission).toMatchObject({ params: { toolCall: { toolCallId: "write-steer" } } });
+		if (!permission || !("id" in permission)) throw new Error("Missing permission request id");
+		await userSteer("stop writing")();
+		await withTimeout(prompt, 5000, "steered prompt did not finish");
+		expect(frames).toContainEqual({
+			jsonrpc: "2.0",
+			method: "$/cancel_request",
+			params: { requestId: permission.id },
+		});
+		expect(tool.executeCalls).toBe(0);
+		expect(messageIndex("user", "stop writing")).toBeGreaterThanOrEqual(0);
+	} finally {
+		await inbound.writable.close();
+	}
+});
+
+it("keeps a write permission open in wait mode until the user answers", async () => {
+	const { bridge, opened } = dialogBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+		loopSteeringSignal: loopSteering.signal,
+		responses: [toolCallResponse("write-wait", "write", { path: "wait.txt" }), { content: ["done"] }],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const prompt = session!.prompt("write something");
+	await withTimeout(opened, 5000, "permission was not requested");
+	try {
+		const steer = session!.joinActiveTurn("after approval");
+		expect(await settlesWithin(prompt, 50)).toBe(false);
+		expect(tool.executeCalls).toBe(0);
+		openDialogs.at(-1)!.resolve(selected("allow_once"));
+		expect(await steer).toBe(true);
+		await withTimeout(prompt, 5000, "approved prompt did not finish");
+		expect(tool.executeCalls).toBe(1);
+		expect(messageIndex("user", "after approval")).toBeGreaterThanOrEqual(0);
+	} finally {
+		openDialogs.at(-1)?.resolve({ outcome: "cancelled" });
+	}
+});
 
 it("keeps the dialog open when an agent-authored steer queues mid-dialog", async () => {
 	const deleteTool = makeFakeTool("delete");

@@ -2,7 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { ClientBridge } from "../../session/client-bridge";
+import type { ClientBridge, ClientBridgePermissionOutcome } from "../../session/client-bridge";
 import {
 	type AgentMessage,
 	type AgentTool,
@@ -639,6 +639,12 @@ export class ExtensionRunner {
 	#sessionApprovals = new Set<string>();
 	/** ACP client capabilities used by tool approval prompts in this session. */
 	clientBridge: ClientBridge | undefined;
+	/** Runs ACP permissions with the owning session steering policy. */
+	requestAcpPermission?: (
+		signal: AbortSignal | undefined,
+		context: AgentToolContext | undefined,
+		request: (steeringSignal: AbortSignal) => Promise<ClientBridgePermissionOutcome>,
+	) => Promise<ClientBridgePermissionOutcome>;
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
