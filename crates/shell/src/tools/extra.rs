@@ -423,6 +423,11 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 		.dir()
 		.map(|dir| os_bytes(omp_vfs::normalize_lexically(dir).as_os_str()));
 	script.vproc = VprocSel::NewSubshellWithStdio([stdin, stdout, stderr]);
+	// A command, which the utility runs as a program: neither it nor what it
+	// runs sees the caller's functions, aliases, traps, `set -x` or
+	// `enable -n`, nor do they change the words above. A command line is the
+	// invoking shell's.
+	script.as_program = !matches!(program, Program::Line);
 	(script, plain)
 }
 

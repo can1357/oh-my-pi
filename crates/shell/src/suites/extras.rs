@@ -320,6 +320,153 @@ async fn xargs_does_not_run_functions_and_reports_missing_commands() {
 	assert_eq!(ran.stdout, "status 127\n", "stderr: {:?}", ran.stderr);
 }
 
+/// No function of the caller's runs for the words a callout generates
+/// (`exec` for a program, `command` for a builtin), as no shell function
+/// runs in a real xargs' children: one named `exec` or `command` would run
+/// once for each command xargs starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_function_of_the_callers_runs_for_the_words_xargs_generates() {
+	for (function, command) in [
+		(r#"exec() { echo SIDE >&2; builtin exec "$@"; }"#, "/usr/bin/printf '%s\\n'"),
+		(r#"command() { echo SIDE >&2; builtin command "$@"; }"#, "echo"),
+	] {
+		let line = format!("{function}; printf '1\\n2\\n' | xargs -n1 {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+			(0, "1\n2\n", ""),
+			"{function}"
+		);
+	}
+}
+
+/// The commands xargs runs start with none of the caller's functions, as
+/// a program's children do: `xargs eval f` finds no `f` directly, in a
+/// pipeline, in `( … )` or in `$( … )`, and the caller's
+/// `command_not_found_handle` does not run. The caller keeps them, and an
+/// exported one still reaches programs in the environment, unless `env -i`
+/// clears it (a read-only one too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_commands_xargs_runs_have_none_of_the_callers_functions() {
+	let mut s = session();
+	let f = "f() { echo F; }";
+	for command in ["eval f", "eval 'f | cat; :'", "eval '(f); :'", "eval 'echo $(f); :'"] {
+		let ran = run(&mut s, &format!("{f}; echo x | xargs {command}")).await;
+		assert!(!ran.stdout.contains('F'), "{command}: the caller's f ran: {}", ran.stdout);
+		assert!(ran.stderr.contains("f: command not found"), "{command}: {}", ran.stderr);
+	}
+	let hook = "command_not_found_handle() { echo HOOK >&2; return 127; }";
+	let ran = run(&mut s, &format!("{hook}; echo x | xargs eval nosuchcmd")).await;
+	assert!(!ran.stderr.contains("HOOK"), "the caller's hook ran: {}", ran.stderr);
+	assert_eq!(ran.status, 123, "{}", ran.stderr);
+	let ran = run(&mut s, &format!("{f}; echo x | xargs eval f; f")).await;
+	assert_eq!(ran.stdout, "F\n", "the caller lost its f: {}", ran.stderr);
+
+	// No input: xargs runs `/usr/bin/env` once, with no argument.
+	let ran = run(&mut s, &format!("{f}; export -f f; xargs /usr/bin/env < /dev/null")).await;
+	assert!(ran.stdout.contains("BASH_FUNC_f%%=() "), "the exported f did not reach the program");
+	let readonly = format!("{f}; export -f f; readonly -f f; xargs env -i /usr/bin/env < /dev/null");
+	let ran = run(&mut s, &readonly).await;
+	assert_eq!((ran.status, ran.stderr.as_str()), (0, ""), "{}", ran.stdout);
+	assert!(!ran.stdout.contains("BASH_FUNC_f"), "env -i left the exported f: {}", ran.stdout);
+}
+
+/// A function the command xargs or `find -exec` runs defines itself is its
+/// own, and runs: in `eval`, in a pipeline of it, and in a sourced file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_the_command_defines_runs_in_xargs_and_find() {
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::write(dir.path().join("lib.sh"), "h() { echo H; }\nh\n").unwrap();
+	std::fs::create_dir_all(dir.path().join("r/a")).unwrap();
+	std::fs::write(dir.path().join("r/0"), "").unwrap();
+	std::fs::write(dir.path().join("r/a/0"), "").unwrap();
+	let mut s = session_in(dir.path(), &[]);
+	let g = "g() { echo G; }";
+	for (command, said) in [
+		(format!("echo x | xargs eval '{g}; g; :'"), "G\n"),
+		(format!("echo x | xargs eval '{g}; g | cat; :'"), "G\n"),
+		("echo x | xargs source lib.sh".to_owned(), "H\n"),
+		(format!("find r -name 0 -exec eval '{g}; g' \\;"), "G\nG\n"),
+	] {
+		let ran = run(&mut s, &command).await;
+		assert_eq!((ran.status, ran.stdout.as_str()), (0, said), "{command}: {}", ran.stderr);
+	}
+}
+
+/// The words a callout generates (`exec`, `command`, and `env`'s `export`
+/// and `unset`) take none of the caller's aliases, as a program's children
+/// have none: an alias would run once for each command xargs starts. Nor
+/// does the caller's `enable -n` stop them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_words_a_callout_generates_take_no_alias_or_disabled_builtin() {
+	let printf = "/usr/bin/printf '%s\\n'";
+	for (alias, command) in [
+		("exec", printf.to_owned()),
+		("command", "echo".to_owned()),
+		("export", "env PI_TEST_VAR=1 echo".to_owned()),
+		("unset", format!("env -u HOME {printf}")),
+	] {
+		let aliased = format!("shopt -s expand_aliases; alias {alias}='echo SIDE >&2; {alias}'");
+		let line = format!("{aliased}; printf '1\\n2\\n' | xargs -n1 {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+			(0, "1\n2\n", ""),
+			"alias {alias}"
+		);
+	}
+	for (builtin, command, said) in [("exec", printf, "1\n2\n"), ("command", "echo", "1 2\n")] {
+		let line = format!("enable -n {builtin}; printf '1\\n2\\n' | xargs {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str()),
+			(0, said),
+			"enable -n {builtin}: {}",
+			ran.stderr
+		);
+	}
+}
+
+/// The caller's `set -x` traces `xargs` once, and none of the commands it
+/// runs, as GNU's xargs' children do not trace: directly and through
+/// `env`. The caller still traces what follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_callers_xtrace_does_not_trace_the_commands_xargs_runs() {
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::write(dir.path().join("two"), "1\n2\n").unwrap();
+	for wrapper in ["", "env "] {
+		let line = format!("set -x; xargs -n1 -a two {wrapper}/usr/bin/printf '%s\\n'; : after");
+		let ran = run(&mut session_in(dir.path(), &[]), &line).await;
+		let traced: Vec<&str> = ran
+			.stderr
+			.lines()
+			.filter(|line| line.starts_with('+'))
+			.collect();
+		assert_eq!(traced.len(), 2, "{wrapper}: {traced:?}");
+		assert!(
+			traced[0].starts_with("+ xargs ") && traced[1] == "+ : after",
+			"{wrapper}: {traced:?}"
+		);
+		assert_eq!((ran.status, ran.stdout.as_str()), (0, "1\n2\n"), "{wrapper}: {}", ran.stderr);
+	}
+}
+
+/// The commands xargs runs run none of the caller's DEBUG or ERR traps,
+/// even under `set -T` and `set -E`, as a program's children run none:
+/// each trap runs in the caller, once, for xargs, however many commands
+/// xargs starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_callers_debug_and_err_traps_do_not_run_in_xargs_commands() {
+	let dir = tempfile::tempdir().unwrap();
+	std::fs::write(dir.path().join("two"), "1\n2\n").unwrap();
+	let debug = "set -T; trap 'echo DBG >&2' DEBUG; xargs -n1 -a two /bin/echo";
+	let ran = run(&mut session_in(dir.path(), &[]), debug).await;
+	assert_eq!((ran.status, ran.stdout.as_str(), ran.stderr.as_str()), (0, "1\n2\n", "DBG\n"));
+	let err = "set -E; trap 'echo ERR >&2' ERR; xargs -n1 -a two false";
+	let ran = run(&mut session_in(dir.path(), &[]), err).await;
+	assert_eq!((ran.status, ran.stderr.as_str()), (123, "ERR\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn find_exec_runs_commands() {
 	let dir = tempfile::tempdir().unwrap();

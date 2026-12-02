@@ -21,6 +21,7 @@
 - Fixed `renderHtml` and `Reader` crashing or corrupting superscripts and subscripts after emphasized punctuation ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the built-in `sed` reading an escaped `\$` or `\^` in a regex as an anchor instead of a literal `$` or `^`, so `sed 's/\$/\\$/g'` appended `\$` to every line ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
 - `$!` for a backgrounded `env VAR=… program &` is now the program's OS pid, so `o2ctl services add <name> "$!"` works; other `env` forms and `xargs`/`find -exec` jobs keep their virtual pid ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria))
+- Fixed commands that the embedded shell's `env`, `xargs`, `find -exec` and other utilities run seeing the calling shell's functions, aliases, DEBUG, ERR and RETURN traps, `set -x` and `enable -n`. They now start as a real `env` or `xargs` starts its command: a caller's function or alias named `exec` or `command` no longer runs once for each command, `set -x` no longer traces them, and the caller's traps no longer fire in them. Exported functions still reach programs in the environment.
 
 ## [19.4.1] - 2026-12-01
 
