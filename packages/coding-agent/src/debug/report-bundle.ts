@@ -428,14 +428,16 @@ const SPILL_UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
 const SPILL_LEFTOVER_SUFFIX = new RegExp(String.raw`(?:\.tmp-${SPILL_UUID}|\.\d+\.${SPILL_UUID}\.bak)$`);
 
 /**
- * Start at the session's spill root and descend only from spill roots. Visit each root's
- * direct `local/` child as a leaf, and visit other children only if a regular sibling
- * `<name>.jsonl` makes them spill roots. Never follow symlinks or walk other directories.
- * Select regular legacy spills at roots and regular `<N>.log` spills at `local/` leaves,
- * including write leftovers for both.
+ * Start at the session folder as a spill root. Within each spill root, compare names
+ * without regard to case: a `local/` child has the local role, and any child directory
+ * with a regular sibling `<name>.jsonl` has the root role. A directory can have both
+ * roles in one visit. Only roots look for transcripts and descend into children.
+ * Select regular legacy spills at roots and regular `<N>.log` spills in the local role,
+ * including write leftovers for both. Never follow symlinks.
  */
 async function* sessionSpillDirs(
 	directory: string,
+	isSpillRoot = true,
 	isSpillLocal = false,
 ): AsyncGenerator<{ directory: string; spills: string[] }> {
 	let entries: Dirent[];
@@ -447,24 +449,26 @@ async function* sessionSpillDirs(
 	}
 
 	let transcriptStems: Set<string> | undefined;
-	if (!isSpillLocal) {
+	if (isSpillRoot) {
 		for (const entry of entries) {
 			if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-				(transcriptStems ??= new Set()).add(entry.name.slice(0, -6));
+				(transcriptStems ??= new Set()).add(entry.name.slice(0, -6).toLowerCase());
 			}
 		}
 	}
 
 	let spills: string[] | undefined;
 	for (const entry of entries) {
-		if (!isSpillLocal && entry.isDirectory()) {
-			const isLocal = entry.name === "local";
-			if (isLocal || transcriptStems?.has(entry.name)) {
-				yield* sessionSpillDirs(path.join(directory, entry.name), isLocal);
+		if (isSpillRoot && entry.isDirectory()) {
+			const name = entry.name.toLowerCase();
+			const isLocal = name === "local";
+			const isRoot = transcriptStems?.has(name) ?? false;
+			if (isLocal || isRoot) {
+				yield* sessionSpillDirs(path.join(directory, entry.name), isRoot, isLocal);
 			}
 		} else if (entry.isFile()) {
 			const name = entry.name.replace(SPILL_LEFTOVER_SUFFIX, "");
-			if (isSpillLocal ? spillIdOfFileName(name) !== undefined : LEGACY_SPILL_NAME.test(name)) {
+			if ((isSpillRoot && LEGACY_SPILL_NAME.test(name)) || (isSpillLocal && spillIdOfFileName(name) !== undefined)) {
 				(spills ??= []).push(path.join(directory, entry.name));
 			}
 		}
