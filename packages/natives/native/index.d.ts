@@ -348,6 +348,12 @@ export declare class HighlightStream {
   get supported(): boolean
   /** Highlight the next chunk and advance parser state. */
   push(chunk: string): string
+  /**
+   * Highlight a provisional tail without consuming it. The next push still
+   * starts at the last committed line, even if the provisional line opened a
+   * string or comment.
+   */
+  preview(chunk: string): string
 }
 
 /** One accepted or dialed IPC connection. */
@@ -904,6 +910,24 @@ export declare class Shell {
    * running command.
    */
   pids(): Array<number>
+}
+
+/**
+ * A run's deadline the host can suspend while the run waits on the user.
+ *
+ * Paused time (a tool command waiting on a verdict) does not count, and a
+ * resume continues with the time that was left. Pass it as
+ * [`ShellRunOptions::deadline`]; pauses nest.
+ */
+export declare class ShellDeadline {
+  /** A deadline `timeout_ms` from now. */
+  constructor(timeoutMs: number)
+  /** Stop the clock until the matching `resume()`. */
+  pause(): void
+  /** End one `pause()`; the last one restarts the clock with the time that was left. */
+  resume(): void
+  /** Milliseconds left before the deadline elapses; `null` while paused. */
+  remainingMs(): number | null
 }
 
 /**
@@ -4314,6 +4338,19 @@ export interface SearchResult {
 export declare function setHangulCompatJamoWidthOverride(value: number): void
 
 /**
+ * The kind of work a command did through the shell's filesystem, least to
+ * most consequential, as `onAccess` receives it.
+ */
+export declare enum ShellAccess {
+  /** Read a file's content or listed a directory. */
+  Read = 'read',
+  /** Created, wrote, renamed or removed an entry. */
+  Write = 'write',
+  /** Ran a program outside the process. */
+  Execute = 'execute',
+}
+
+/**
  * The commands the embedded shell adds to bash's own builtins, sorted.
  *
  * For a session started with `sessionEnv` over this process's environment,
@@ -4420,6 +4457,16 @@ export interface ShellFilesystem {
    * 4 MiB each; what a spawned program writes on its own is not.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
+  /**
+   * Called each time the run's work escalates: first `read` (a file read
+   * or a directory listed), then `write` (an entry created, written,
+   * renamed or removed), then `execute` (a program launched outside the
+   * process), each at most once and only upward: a run that writes
+   * before it reads reports `write` alone. Every path counts, host or
+   * URL, tracked by git or not; devices, FIFOs and sockets (`/dev/null`,
+   * a pipe) do not.
+   */
+  onAccess?: (error: Error | null, access: ShellAccess) => void
 }
 
 /** Permissions probed by an `access` request. */
@@ -4756,6 +4803,11 @@ export interface ShellRunOptions {
   env?: Record<string, string>
   /** Timeout in milliseconds before cancelling the command. */
   timeoutMs?: number
+  /**
+   * A deadline the host may pause while the run waits on the user; used in
+   * place of `timeout_ms` when given.
+   */
+  deadline?: ShellDeadline
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**

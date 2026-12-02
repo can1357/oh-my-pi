@@ -8,6 +8,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
+import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import { clearPluginRootsAndCaches } from "../discovery/helpers";
@@ -53,6 +54,7 @@ import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
+import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
 	isMountableAsToolCommand,
 	listToolCommands,
@@ -88,6 +90,8 @@ import {
 } from "./settings";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
+	cfgToolInterceptorEnabled,
+	cfgToolInterceptorRules,
 	cfgToolsApproval,
 	cfgToolsApprovalMode,
 	cfgToolsCommandDocs,
@@ -1125,7 +1129,24 @@ export class SessionTools {
 				scope: "temporary",
 				origin: "top-level",
 			};
-			const info: ToolInfo = { name, description: tool.description, parameters: tool.parameters, sourceInfo };
+			const info: ToolInfo = {
+				name,
+				// Lazy: some descriptions are rendered on read (eval); listing tools must not pay for that.
+				get description() {
+					return tool.description;
+				},
+				// `ToolInfo` is public and mutable: an assignment replaces the getter with a plain value.
+				set description(value) {
+					Object.defineProperty(this, "description", {
+						value,
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					});
+				},
+				parameters: tool.parameters,
+				sourceInfo,
+			};
 			// MCP-backed tools (MCPTool and its adapters) carry the
 			// server, original name and read-only annotation; expose them so
 			// extensions can act on the hint the runtime already keeps.
@@ -1312,29 +1333,29 @@ export class SessionTools {
 					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
+					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
+					const { approvalMode, userPolicies } = resolveApprovalFromContext({
+						autoApprove: this.#autoApprove,
+						settings: this.#host.settings,
+					});
+					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
+					const acpResolved = resolveApproval(
+						target,
+						isRecord(args) ? { ...args } : args,
+						mode,
+						userPolicies,
+						getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
+						restrictions,
+						ctx,
+					);
+					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
 					if (target.name === "bash") {
-						const explicitAutoApprove = this.#isExplicitAutoApproveMode();
-						const { approvalMode, userPolicies } = resolveApprovalFromContext({
-							autoApprove: this.#autoApprove,
-							settings: this.#host.settings,
-						});
-						const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
-						const resolved = resolveApproval(
-							target,
-							args,
-							mode,
-							userPolicies,
-							getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
-							restrictions,
-							ctx,
-						);
-						if (resolved.policy === "deny") throw denyError(resolved, target.name);
-						if (resolved.policy === "allow") {
+						if (acpResolved.policy === "allow") {
 							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 						}
 						// A prompt forced by a critical command or an explicit pattern
 						// remains per-call, even after the client selects Always allow.
-						cacheable = !resolved.override;
+						cacheable = !acpResolved.override;
 					}
 					const permissionIntent = getPermissionIntent(target.name, args);
 					if (!permissionIntent) {
@@ -1352,14 +1373,44 @@ export class SessionTools {
 						: undefined;
 					// Short-circuit on persisted decisions.
 					const persisted = cacheable ? this.#acpPermissionDecisions.get(permissionIntent.cacheKey) : undefined;
-					if (persisted === "allow_always") {
-						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
-					}
 					if (persisted === "reject_always") {
 						throw new ToolError(`Tool call rejected by user (preference)`);
 					}
 					if (signal?.aborted) {
 						throw new ToolAbortError("Permission request cancelled");
+					}
+					if (cfgToolInterceptorEnabled.get(this.#host.settings)) {
+						const aliases = [acpResolved.policyKey, target.customWireName].filter(
+							(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== target.name,
+						);
+						const interception = await untilAborted(signal, () =>
+							checkToolInterception(target.name, args, {
+								availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
+								toolAliases: aliases,
+								policy: persisted === "allow_always" ? "allow" : "prompt",
+								rules: cfgToolInterceptorRules.get(this.#host.settings),
+								judge: () => this.#host.extensionRunner()?.getJudge("tool-interceptor", this.#host.settings),
+								timeoutMs: cfgJudgmentAttemptTimeoutMs.get(this.#host.settings),
+								warnScope: this.#host.settings,
+								signal,
+							}),
+						);
+						if (interception.block) {
+							throw denyError(
+								{
+									policy: "deny",
+									tier: acpResolved.tier,
+									override: true,
+									source: "tool",
+									reason: formatInterceptionDenyReason(interception),
+									...(acpResolved.policyKey ? { policyKey: acpResolved.policyKey } : {}),
+								},
+								target.name,
+							);
+						}
+					}
+					if (persisted === "allow_always") {
+						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 					}
 					type PermissionRaceResult =
 						| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
@@ -2184,7 +2235,7 @@ export class SessionTools {
 		if (!this.#stepNoticesDue) return [];
 		this.#stepNoticesDue = false;
 		const baseDelivered = this.#turnSystemPromptOverride === undefined;
-		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered);
+		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered, baseDelivered);
 		if (mount) this.#consumeToolCommandMountProjection(mount);
 		const notices: Array<CustomMessage | undefined> = [
 			mount?.notice,
@@ -2362,8 +2413,12 @@ export class SessionTools {
 	/** Previews the hidden tool command mount notice and its rendered-content fingerprint. */
 	peekPendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
+		baseRoutesDelivered: boolean;
 	}): PendingNoticePreview<ToolCommandMountNoticeDetails> | undefined {
-		const projection = this.#projectPendingToolCommandMountNotice(options.baseCatalogDelivered);
+		const projection = this.#projectPendingToolCommandMountNotice(
+			options.baseCatalogDelivered,
+			options.baseRoutesDelivered,
+		);
 		if (!projection) return undefined;
 		return {
 			notice: projection.notice,
@@ -2377,9 +2432,13 @@ export class SessionTools {
 	 */
 	takePendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
+		baseRoutesDelivered: boolean;
 		expectedContentKey: string;
 	}): CustomMessage<ToolCommandMountNoticeDetails> | undefined {
-		const projection = this.#projectPendingToolCommandMountNotice(options.baseCatalogDelivered);
+		const projection = this.#projectPendingToolCommandMountNotice(
+			options.baseCatalogDelivered,
+			options.baseRoutesDelivered,
+		);
 		if (!projection) return undefined;
 		const contentMatches = this.#toolCommandNoticeContentKey(projection.notice) === options.expectedContentKey;
 		if (!contentMatches) {
@@ -2427,20 +2486,29 @@ export class SessionTools {
 		this.#pendingToolCommandMountDelta = pending.added.size > 0 || pending.removed.size > 0 ? pending : undefined;
 	}
 
-	#projectPendingToolCommandMountNotice(baseCatalogDelivered: boolean): ToolCommandMountNoticeProjection | undefined {
+	/**
+	 * `baseCatalogDelivered`: the request carries the base prompt's tool-command catalog;
+	 * `baseRoutesDelivered`: it carries the base's route lines too, which ride a later block (the
+	 * append prompt), so an override can keep one and drop the other.
+	 */
+	#projectPendingToolCommandMountNotice(
+		baseCatalogDelivered: boolean,
+		baseRoutesDelivered: boolean,
+	): ToolCommandMountNoticeProjection | undefined {
 		const pending = this.#pendingToolCommandMountDelta;
 		if (!pending) return undefined;
 		this.#ensureAnnouncedMountsSeeded();
 		const announcedMounts = new Set(this.#announcedMounts);
 		// A pending add for a command the outgoing base prompt already lists in its
 		// catalog needs no notice line — but only when the final provider prompt
-		// still carries that base catalog. A `before_agent_start` replacement drops
-		// it, so its additions must remain in the notice. Record prompt-carried
-		// commands announced here, after the final prompt is known and immediately
-		// before delivery. The pending delta remains untouched by rebuilds, letting
+		// still carries that base catalog. A `before_agent_start` replacement that
+		// drops the base's first block drops it, so its additions must remain in
+		// the notice. Record prompt-carried commands announced here, after the
+		// final prompt is known and immediately before delivery. The pending
+		// delta remains untouched by rebuilds, letting
 		// {@link #notifyToolCommandMountDelta} cancel a mount followed by an unmount before
 		// any request is sent (issue #7139 reviews).
-		if (baseCatalogDelivered) {
+		if (baseCatalogDelivered || baseRoutesDelivered) {
 			// Route guidance ships in the same request's append prompt: a pending
 			// add whose route line the committed base prompt already carries with
 			// its catalog summary needs no notice line — the route renders the
@@ -2454,7 +2522,10 @@ export class SessionTools {
 			// the notice is what delivers their docs), and ones mounted after the
 			// base prompt was committed (a frozen prompt never shipped their route).
 			for (const name of pending.added) {
-				if (this.#basePromptToolCommandNames.has(name) || this.#basePromptRoutedToolCommandNames.has(name)) {
+				if (
+					(baseCatalogDelivered && this.#basePromptToolCommandNames.has(name)) ||
+					(baseRoutesDelivered && this.#basePromptRoutedToolCommandNames.has(name))
+				) {
 					announcedMounts.add(name);
 				}
 			}

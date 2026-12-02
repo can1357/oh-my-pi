@@ -178,6 +178,7 @@ function toJobWires(jobs: readonly AsyncJob[]): AsyncJobWire[] {
 function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: JobFeedMirror | undefined) {
 	const result: AsyncJobRegisterOptions = {
 		id: options?.id,
+		slug: options?.slug,
 		ownerId: options?.ownerId,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,

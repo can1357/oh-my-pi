@@ -665,6 +665,8 @@ export class SessionEntryIndex {
 	 */
 	#withUserTurn = new Set<string>();
 	#treePositionMemo: { generation: number; position: SessionTreePosition | undefined } | undefined;
+	/** Compactions counted over `branch` (a branch memo) up to `scanned`: an append to the leaf scans one entry. */
+	#compactionMemo: { branch: readonly SessionEntry[]; scanned: number; count: number } | undefined;
 
 	clear(): void {
 		this.#entriesById.clear();
@@ -803,6 +805,17 @@ export class SessionEntryIndex {
 		const position = memo && sameTreePosition(memo.position, next) ? memo.position : next;
 		this.#treePositionMemo = { generation: this.#generation, position };
 		return position;
+	}
+
+	/** Compaction entries on the active branch: how many times its context was compacted. */
+	compactionCount(): number {
+		const branch = this.branchView();
+		let memo = this.#compactionMemo;
+		if (memo?.branch !== branch) memo = this.#compactionMemo = { branch, scanned: 0, count: 0 };
+		for (; memo.scanned < branch.length; memo.scanned++) {
+			if (branch[memo.scanned]!.type === "compaction") memo.count++;
+		}
+		return memo.count;
 	}
 
 	#computeTreePosition(): SessionTreePosition | undefined {
@@ -4230,6 +4243,11 @@ export class SessionManager {
 	/** The active leaf's place in the session tree ({@link SessionEntryIndex.treePosition}). */
 	getTreePosition(): SessionTreePosition | undefined {
 		return this.#index.treePosition();
+	}
+
+	/** How many times the active branch's context was compacted (the status line's `1M ×2`). */
+	getCompactionCount(): number {
+		return this.#index.compactionCount();
 	}
 
 	/** All direct children of an entry. */
