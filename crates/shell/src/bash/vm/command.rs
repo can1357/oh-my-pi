@@ -5359,18 +5359,8 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 	}
 	let vars = pairs.len();
 	state::exported_funcs(cx.store, vp, &mut pairs)?;
-	for (name, source) in &mut pairs[vars..] {
-		let body = source
-			.strip_prefix(name.as_slice())
-			.and_then(|s| s.strip_prefix(b" () \n"))
-			.unwrap_or(source.as_slice());
-		let mut value = BString::from("() ");
-		value.extend_from_slice(body);
-		let mut key = BString::from("BASH_FUNC_");
-		key.extend_from_slice(name.as_slice());
-		key.extend_from_slice(b"%%");
-		*name = key;
-		*source = value;
+	for pair in &mut pairs[vars..] {
+		*pair = function_env(&pair.0, &pair.1);
 	}
 	// Prefix assignments of the current command shadow everything else.
 	if let Some(e) = vp
@@ -5387,6 +5377,21 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 		}
 	}
 	Ok(EnvView::new(pairs))
+}
+
+/// The environment entry that carries function `name`, whose `declare -f`
+/// text is `source`, to programs: `BASH_FUNC_name%%`, valued `() body`.
+pub(super) fn function_env(name: &[u8], source: &[u8]) -> (BString, BString) {
+	let body = source
+		.strip_prefix(name)
+		.and_then(|s| s.strip_prefix(b" () \n"))
+		.unwrap_or(source);
+	let mut value = BString::from("() ");
+	value.extend_from_slice(body);
+	let mut key = BString::from("BASH_FUNC_");
+	key.extend_from_slice(name);
+	key.extend_from_slice(b"%%");
+	(key, value)
 }
 
 #[cfg(test)]

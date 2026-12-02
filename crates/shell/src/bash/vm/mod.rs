@@ -250,6 +250,15 @@ pub struct Script {
 	/// Immutable source input for a new subshell and its children only.
 	/// Host-owned, like its stdio files; not part of a restored image.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	/// The new subshell stands for a program the caller runs (the command
+	/// of `env`, `xargs` or `find -exec`): it starts with none of the
+	/// caller's functions, aliases or `enable -n`, with `xtrace` off and none
+	/// of its DEBUG, ERR and RETURN traps, even under `functrace` or
+	/// `errtrace`, as a program's children have no shell state. An exported
+	/// function still reaches programs in the environment
+	/// (`BASH_FUNC_name%%`); what the subshell defines or sets itself is its
+	/// own.
+	pub as_program:      bool,
 }
 
 impl Script {
@@ -267,6 +276,7 @@ impl Script {
 			foreign_env:     Vec::new(),
 			unexport_env:    Vec::new(),
 			source_snapshot: None,
+			as_program:      false,
 		}
 	}
 }
@@ -1864,6 +1874,7 @@ impl Shell {
 			foreign_env:  script.foreign_env,
 			unexport_env: script.unexport_env,
 			args:         script.args,
+			as_program:   script.as_program,
 		};
 		let p = &self.procs[parent];
 		let mut fds = p.fds.clone();
@@ -3017,12 +3028,13 @@ fn pause_handles(p: &mut Vproc, on: bool) {
 
 /// What a submitted script changes in the state its new subshell forks
 /// ([`Script::env`], [`Script::foreign_env`], [`Script::unexport_env`],
-/// [`Script::args`]).
+/// [`Script::args`], [`Script::as_program`]).
 struct ForkEdits {
 	env:          Vec<(BString, BString)>,
 	foreign_env:  Vec<(Option<BString>, Option<BString>)>,
 	unexport_env: Vec<BString>,
 	args:         Option<Vec<BString>>,
+	as_program:   bool,
 }
 
 impl ForkEdits {
@@ -3042,12 +3054,23 @@ impl ForkEdits {
 		let Some(image) = vp.image.as_mut() else {
 			return;
 		};
-		if !self.foreign_env.is_empty() {
+		// A program's exported functions are entries of its environment,
+		// ahead of the changes, which then reach them too (`env -i`).
+		let foreign_env: Vec<_> = if self.as_program {
+			hide_shell_commands(image)
+				.into_iter()
+				.map(|(name, value)| (Some(name), Some(value)))
+				.chain(self.foreign_env)
+				.collect()
+		} else {
+			self.foreign_env
+		};
+		if !foreign_env.is_empty() {
 			let mut foreign = match image.get(Key::Misc(MiscKey::ForeignEnv)) {
 				Some(Record::Words(entries)) => entries.clone(),
 				_ => Vec::new(),
 			};
-			for (name, value) in self.foreign_env {
+			for (name, value) in foreign_env {
 				if let Some(name) = name {
 					foreign.retain(|entry| entry.split(|&b| b == b'=').next() != Some(name.as_slice()));
 					if let Some(value) = value {
@@ -3075,6 +3098,14 @@ impl ForkEdits {
 				}
 			}
 		}
+		if self.as_program {
+			use crate::bash::store::TrapKey;
+			// A program has no shell traps and does not trace.
+			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
+				image.del(Key::Trap(key));
+			}
+			image.put(Key::Opt(OptId::Xtrace), Record::Opt(false));
+		}
 		if let Some(args) = self.args {
 			// A copied function scope takes precedence: install the
 			// script's arguments at that level, as `set --` does.
@@ -3088,6 +3119,30 @@ impl ForkEdits {
 			}
 		}
 	}
+}
+
+/// Drops from `image` what a program's children never see of a shell's
+/// commands: its functions, aliases and `enable -n`. Returns the environment
+/// entries of the exported functions (`BASH_FUNC_name%%`), which still reach
+/// programs.
+fn hide_shell_commands(image: &mut Image) -> Vec<(BString, BString)> {
+	use crate::bash::store::Table;
+	let mut hidden = vec![KeyBuf::Misc(MiscKey::DisabledBuiltins)];
+	let mut exported = Vec::new();
+	for table in [Table::Func, Table::Alias, Table::ZshAlias] {
+		image.each_record(table, &mut |key, rec| {
+			if let (Key::Func(name), Record::Func { source, attrs, .. }) = (key, rec)
+				&& attrs.contains(Attrs::EXPORT)
+			{
+				exported.push(command::function_env(name, source));
+			}
+			hidden.push(key.to_buf());
+		});
+	}
+	for key in hidden {
+		image.del(key.as_key());
+	}
+	exported
 }
 
 impl Vproc {
