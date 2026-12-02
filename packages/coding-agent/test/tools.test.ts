@@ -1478,6 +1478,13 @@ describe("Coding Agent Tools", () => {
 			expect(getTextOutput(result)).toContain("[timeout clamped: 0s → 7s]");
 		});
 
+		// #21328: the schema names the configured ceiling so the model can request an attainable timeout.
+		it("advertises the tools.maxTimeout ceiling in the timeout schema", () => {
+			const capped = toolWith(BashTool, { "tools.maxTimeout": 7 });
+			expect(JSON.stringify(capped.parameters)).toContain("effective ceiling 7s");
+			expect(JSON.stringify(bashTool.parameters)).not.toContain("effective ceiling");
+		});
+
 		it("should respect timeout", async () => {
 			// The clamp seam shortens the real kill-on-timeout path. Timeouts settle as a flagged
 			// result (rendered as a warning) rather than a thrown error since #5546.
