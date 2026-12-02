@@ -235,17 +235,22 @@ describe("InputController keybinding setup", () => {
 	});
 
 	it("attaches an image path an enhanced text paste delivers to the composer", async () => {
-		const t = createContext();
-		deliverPastesToComposer(t);
-		const pasted = nextCall(t.fn.shell.paste);
-		const controller = new InputController(t.ctx);
-		const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
-		controller.setupKeyHandlers();
+		for (const [escaped, path] of [
+			["/tmp/Screenshot\\ 2026-10-19\\ at\\ 14.25.32.png", "/tmp/Screenshot 2026-10-19 at 14.25.32.png"],
+			["/tmp/Screenshot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png", "/tmp/Screenshot 2026-12-02, at 1.28.04 PM.png"],
+		]) {
+			const t = createContext();
+			deliverPastesToComposer(t);
+			const pasted = nextCall(t.fn.shell.paste);
+			const controller = new InputController(t.ctx);
+			const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
+			controller.setupKeyHandlers();
 
-		enhancedTextPaste(t, "/tmp/Screenshot\\ 2026-10-19\\ at\\ 14.25.32.png");
-		await pasted;
-		expect(attach).toHaveBeenCalledWith("/tmp/Screenshot 2026-10-19 at 14.25.32.png");
-		expect(t.editor.text()).toBe("");
+			enhancedTextPaste(t, escaped);
+			await pasted;
+			expect(attach).toHaveBeenCalledWith(path);
+			expect(t.editor.text()).toBe("");
+		}
 	});
 
 	it("collapses a large enhanced text paste into the chip a bracketed paste makes", async () => {

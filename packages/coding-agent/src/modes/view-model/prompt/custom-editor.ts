@@ -38,7 +38,12 @@ export interface ComposerNativeState {
 
 const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
 
-const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`])/g;
+/**
+ * Characters a terminal backslash-escapes when it pastes or drops a path (bash `printf %q`'s set,
+ * e.g. macOS's `Screenshot 2026-12-02\, at 1.28.04 PM.png`). `\` before anything else is kept: it is
+ * a Windows separator (`C:\Users\me`).
+ */
+const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
 
 const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 
