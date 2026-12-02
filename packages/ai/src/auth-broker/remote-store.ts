@@ -958,6 +958,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	/**
 	 * Compare-and-set against the mirrored snapshot: a row a peer rotated (and the
 	 * broker already re-published) no longer matches `expectedData`, so it stays.
+	 * Not atomic with the broker, which disables by id: a rotation this client has
+	 * not yet received, or one landing before the POST is handled, is not guarded.
 	 */
 	tryDisableAuthCredentialIfMatches(id: number, expectedData: string, disabledCause: string): boolean {
 		this.#noteActivity();
