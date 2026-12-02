@@ -282,8 +282,8 @@ behavior {
 	// thinking-off actually disables reasoning instead of clamping to the
 	// lowest effort. Ladder ids without `/responses` (deepseek-v4-flash-fast,
 	// gemini-3.7-flash, glm-5.3-flash since 2026-10-14, Qwen3.8-Flash,
-	// Qwen3.8-Max-0902, hy4-preview, space-bunny-alpha), the Qwen3.8 ids (chat
-	// already disables them through `enable_thinking: false`), and
+	// Qwen3.8-Max-0902, hy4-preview, hy4-flash, space-bunny-alpha), the Qwen3.8
+	// ids (chat already disables them through `enable_thinking: false`), and
 	// non-reasoning ids stay on chat completions.
 	api-routes provider="commandcode" default="openai-completions" {
 		route "anthropic-messages" prefix="claude-"
@@ -303,7 +303,7 @@ behavior {
 		route "openai-responses" exact="deepseek/deepseek-v4.1-flash-ultrafast" exact="google/gemini-4-carbon" \
 			exact="gpt-6.1-sol" exact="gpt-6.1-terra" exact="meta/muse-ember" exact="meta/muse-spark-open" \
 			exact="meta/muse-wonder-1.0" exact="mistral/mistral-large-4" exact="moonshotai/Kimi-K3.1-Pro" \
-			exact="nvidia/nemotron-3.5-super-vl" exact="stealth/glyph-cluster:free" exact="tencent/hy4-flash"
+			exact="nvidia/nemotron-3.5-super-vl" exact="stealth/glyph-cluster:free"
 	}
 	// ZenMux fronts Anthropic ids on a dedicated Messages endpoint; every
 	// other namespace stays on chat completions.

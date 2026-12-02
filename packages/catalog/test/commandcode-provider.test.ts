@@ -265,6 +265,7 @@ describe("Command Code provider support", () => {
 
 	test("thinking off sends a real Responses off switch, never a chat-completions `none`", async () => {
 		// Chat completions only accepts low|medium|high|xhigh|max; Responses accepts `reasoning.effort: "none"`.
+		// hy4-flash lists only /chat/completions in supported_endpoints (#21374).
 		const models = await discoverModels([
 			"deepseek/deepseek-v4.1-flash",
 			"deepseek/deepseek-v4-flash-fast",
@@ -273,15 +274,15 @@ describe("Command Code provider support", () => {
 		expect(Object.fromEntries(models.map(model => [model.id, model.api]))).toEqual({
 			"deepseek/deepseek-v4.1-flash": "openai-responses",
 			"deepseek/deepseek-v4-flash-fast": "openai-completions",
-			"tencent/hy4-flash": "openai-responses",
+			"tencent/hy4-flash": "openai-completions",
 		});
 		const { bodies, send } = captureBodies();
 		for (const model of models) await send(model, { disableReasoning: true });
 		const responsesBodies = bodies.filter(entry => entry.url.endsWith("/provider/v1/responses"));
-		expect(responsesBodies).toHaveLength(2);
+		expect(responsesBodies).toHaveLength(1);
 		for (const { body } of responsesBodies) expect(body.reasoning).toEqual({ effort: "none" });
-		const chatBodies = bodies.filter(entry => entry.url.endsWith("/chat/completions"));
-		expect(chatBodies.length).toBeGreaterThan(0);
+		const chatBodies = bodies.filter(entry => entry.url.endsWith("/provider/v1/chat/completions"));
+		expect(chatBodies).toHaveLength(2);
 		for (const { body } of chatBodies) expect(body.reasoning_effort).not.toBe("none");
 	});
 
@@ -637,6 +638,7 @@ describe("Command Code provider support", () => {
 			"thinkingmachines/inkling-2-small:free",
 			"Qwen/Qwen3.8-Max-Prime",
 			"Qwen/Qwen4-Max",
+			"tencent/hy4-flash",
 		]);
 		const models = await discoverModels([...Object.keys(registry), ...Object.keys(documented)]);
 		for (const id in registry) expect(byId(models, id)?.thinking?.efforts, id).toEqual(registry[id]);
