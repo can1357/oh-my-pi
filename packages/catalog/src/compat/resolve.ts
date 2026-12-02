@@ -979,6 +979,7 @@ function resolveBedrockPolicy(spec: ModelSpec<"bedrock-converse-stream">, axes: 
 		promptCacheMode: "none",
 		supportsServerCompaction: false,
 		supportsLongPromptCacheRetention: false,
+		supportsReasoningSummary: false,
 		promptCacheMinimumTokens: 0,
 		promptCacheMaximumCheckpoints: 0,
 		supportsForcedToolChoice: true,

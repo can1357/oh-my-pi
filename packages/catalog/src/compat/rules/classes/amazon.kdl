@@ -1,8 +1,17 @@
 // Model-lineage compat for "amazon"; regenerated from the frozen census using class taxonomy selectors.
 
 class "amazon" {
-	// Explicit Nova cache points on Bedrock Converse (AWS model cards).
+	// Amazon's Ergo reasoning model. Unlike Nova, Ergo rejects the base model id
+	// and only runs through a geo/global inference profile, so model selectors
+	// cover the profile prefixes instead of relying on family alone.
 	on "amazon-bedrock" {
+		models "*amazon.ergo-1.0" {
+			thinking-mode "effort"
+			thinking-efforts "low" "medium" "high" "xhigh" "max"
+			thinking-default-level "medium"
+			thinking-requires-effort #true
+			supports-reasoning-summary #true
+		}
 		family "nova" {
 			// Only the AWS-documented v1:0 deployments; unknown revisions stay
 			// conservative (no inferred cache support).
