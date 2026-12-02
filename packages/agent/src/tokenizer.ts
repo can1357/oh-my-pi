@@ -538,12 +538,13 @@ export class Tokenizer {
 	 * Whether `message`'s opaque reasoning payload (thinking signatures, redacted
 	 * thinking) may reach this reader: everything except what `transformMessages`
 	 * certainly strips from another model's turn, or what Factory's Gemini wire
-	 * drops from a turn not of Google origin. Without a replay reader (no
-	 * model, or a `filterReasoningHistory` target) every payload is charged,
-	 * which overcounts a filtering reader's foreign turns.
+	 * drops from a turn not of Google origin. The rule reads the reader model,
+	 * not the replay reader: a `filterReasoningHistory` target has none, yet its
+	 * request drops another model's payload too. Without a model every payload
+	 * is charged.
 	 */
 	#receivesReasoningPayload(message: AssistantMessage): boolean {
-		const reader = this.#reasoningReader;
+		const reader = this.#model;
 		if (reader === undefined) return true;
 		if (this.#factoryGeminiWire) return keepsFactoryGeminiReasoning(message);
 		return !dropsForeignReasoningPayload(message, reader);

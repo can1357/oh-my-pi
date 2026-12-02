@@ -9,8 +9,9 @@
  */
 import { describe, expect, it } from "bun:test";
 import { Agent, type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -424,5 +425,49 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(maintenance(retained, options).contextFitsModel(sonnet)).toBe(false);
 		// Control: a candidate on another provider is not sent the blocks, so the same window holds the rest.
 		expect(maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
+	});
+
+	// A candidate that filters reasoning history has no native reasoning reader,
+	// so its count charged every turn's redacted thinking, though the request
+	// drops another model's. Judged by that count, a Muse Spark fallback was
+	// rejected for a thinking-heavy Claude history its request leaves out.
+	it("does not charge a filtering candidate another model's redacted thinking, which its request drops", () => {
+		const opus = getBundledModel("anthropic", "claude-opus-5");
+		// OpenRouter's Muse Spark route filters reasoning history.
+		const muse = { ...getBundledModel("openrouter", "meta/muse-spark-1.3"), contextWindow: 2_000 };
+		const sibling = { ...getBundledModel("anthropic", "claude-opus-5-5"), contextWindow: 2_000 };
+		const redacted: AssistantMessage = {
+			role: "assistant",
+			content: [
+				// About 2,000 tokens: more than the candidate's 1,700-token budget.
+				{ type: "redactedThinking", data: "r".repeat(8_000) },
+				{ type: "text", text: "Done." },
+			],
+			api: opus.api,
+			provider: opus.provider,
+			model: opus.id,
+			usage: {
+				input: 100,
+				output: 5_000,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 5_100,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 1,
+		};
+		const retained: Message[] = [user("Question?"), redacted, user("And then?", 2)];
+		const sendsRedacted = (model: Model) =>
+			transformMessages(retained, model).some(
+				message => message.role === "assistant" && message.content.some(block => block.type === "redactedThinking"),
+			);
+		const options = { usageTokens: 5_200, activeModel: opus };
+
+		expect(sendsRedacted(muse)).toBe(false);
+		expect(maintenance(retained, options).contextFitsModel(muse)).toBe(true);
+		// Control: a sibling Claude model is sent the block, so the turn counts at its 5,000 output tokens.
+		expect(sendsRedacted(sibling)).toBe(true);
+		expect(maintenance(retained, options).contextFitsModel(sibling)).toBe(false);
 	});
 });
