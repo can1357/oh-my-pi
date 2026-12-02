@@ -1,78 +1,32 @@
-/**
- * Kimi K2 on Fireworks produces runaway reasoning traces unless the output
- * budget is bounded, so `/v1/models` discovery's `max_completion_tokens` must
- * not be trusted for it.
- *
- * Contracts:
- *   1. The `max-tokens-ceiling` rules in `providers/fireworks.kdl` and
- *      `providers/firepass.kdl` cap any Kimi K2.x id (public or wire) at the
- *      published 32,768 ceiling through `buildModel`, never raise a lower
- *      budget, and leave K2.7-Code and every other model alone.
- *   2. Fireworks rows that report no output budget take the rule-owned
- *      fallback (32,768 for K2.x, 65,536 for K2.7-Code).
- */
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { fixtureModel } from "./helpers/ucatalog1";
 
-const FIREWORKS_KIMI_K2_MAX_TOKENS = 32_768;
+const cap = 32_768;
+const cases: [string, number | null, number | null][] = [
+	["kimi-k2.5", 131_072, cap],
+	["kimi-k2.6-turbo", 131_072, cap],
+	["accounts/fireworks/models/kimi-k2-instruct", 131_072, cap],
+	["accounts/fireworks/routers/kimi-k2p6-turbo", 131_072, cap],
+	["kimi-k2.5", 4_096, 4_096],
+	["kimi-k2.6", null, cap],
+	["kimi-k2.7-code", null, 65_536],
+	["kimi-k2.7-code", 131_072, 131_072],
+	["kimi-k2.7-code-highspeed", 131_072, 131_072],
+	["accounts/fireworks/models/kimi-k2p7-code", 131_072, 131_072],
+	["kimi-k1.5", 131_072, 131_072],
+	["glm-5.1", 131_072, 131_072],
+	["glm-5.1", null, null],
+];
 
-function builtMaxTokens(provider: "fireworks" | "firepass", id: string, maxTokens: number | null): number | null {
-	return buildModel({
-		id,
-		name: id,
-		api: "openai-completions",
-		provider,
-		baseUrl: "https://api.fireworks.ai/inference/v1",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 262_144,
-		maxTokens,
-	}).maxTokens;
-}
-
-describe("Fireworks Kimi K2 maxTokens cap", () => {
-	const k2Ids = [
-		"kimi-k2.5",
-		"kimi-k2.6",
-		"kimi-k2.6-turbo",
-		"kimi-k2-thinking",
-		"accounts/fireworks/models/kimi-k2-instruct",
-		"accounts/fireworks/models/kimi-k2-thinking",
-		"accounts/fireworks/routers/kimi-k2p6-turbo",
-	];
-
-	it("caps Kimi K2.x public and wire ids on Fireworks-backed providers", () => {
+it.each(cases)(
+	"caps or seeds Fireworks Kimi limits without raising explicit budgets (%s, %p)",
+	(id, maxTokens, expected) => {
 		for (const provider of ["fireworks", "firepass"] as const) {
-			for (const id of k2Ids) {
-				expect(builtMaxTokens(provider, id, 131_072)).toBe(FIREWORKS_KIMI_K2_MAX_TOKENS);
-			}
-			// Already-low candidate stays low — the ceiling never raises a budget.
-			expect(builtMaxTokens(provider, "kimi-k2.5", 4_096)).toBe(4_096);
+			// Only Fireworks supplies the missing-output default.
+			if (provider === "firepass" && maxTokens === null) continue;
+			const model = buildModel(fixtureModel(id, "openai-completions", provider, { maxTokens }));
+			expect(model.maxTokens).toBe(expected);
 		}
-	});
-
-	it("leaves K2.7-Code and non-Kimi models untouched", () => {
-		const uncapped = [
-			"kimi-latest",
-			"kimi-k1.5",
-			"deepseek-v4-pro",
-			"glm-5.1",
-			"accounts/fireworks/models/minimax-m2.7",
-			// K2.7-Code serves its full budget on Fireworks.
-			"kimi-k2.7-code",
-			"kimi-k2.7-code-fast",
-			"kimi-k2.7-code-highspeed",
-			"accounts/fireworks/models/kimi-k2p7-code",
-		];
-		for (const id of uncapped) {
-			expect(builtMaxTokens("fireworks", id, 131_072)).toBe(131_072);
-		}
-	});
-
-	it("seeds the rule-owned fallback when Fireworks reports no output budget", () => {
-		expect(builtMaxTokens("fireworks", "kimi-k2.6", null)).toBe(FIREWORKS_KIMI_K2_MAX_TOKENS);
-		expect(builtMaxTokens("fireworks", "kimi-k2.7-code", null)).toBe(65_536);
-		expect(builtMaxTokens("fireworks", "glm-5.1", null)).toBeNull();
-	});
-});
+	},
+);

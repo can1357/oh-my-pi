@@ -20,8 +20,6 @@ import workflowNotice from "../prompts/system/workflow-notice.md" with { type: "
 export interface MagicKeywordContext {
 	/** Enabled tool names for the turn. */
 	tools: readonly string[];
-	/** `task.batch`: whether `task` accepts a `tasks[]` array. */
-	taskBatch: boolean;
 	/** Whether the `scout` agent can be dispatched. */
 	scoutAvailable: boolean;
 	/** `eval.tools.enabled`: whether `@tool`-defined kernel tools exist. */
@@ -72,20 +70,14 @@ export function renderOrchestrateNotice({ tools }: Pick<MagicKeywordContext, "to
 
 /** Hidden notice for "workflowz", shaped by the active task/eval capabilities. */
 export function renderWorkflowNotice({
-	taskBatch,
 	scoutAvailable,
 	evalTools,
 	py,
 	js,
 	freshAgents,
 	perCallModel,
-}: Pick<
-	MagicKeywordContext,
-	"taskBatch" | "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel"
->): string {
-	return prompt
-		.render(workflowNotice, { taskBatch, scoutAvailable, evalTools, py, js, freshAgents, perCallModel })
-		.trim();
+}: Pick<MagicKeywordContext, "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel">): string {
+	return prompt.render(workflowNotice, { scoutAvailable, evalTools, py, js, freshAgents, perCallModel }).trim();
 }
 
 export const MAGIC_KEYWORDS = [

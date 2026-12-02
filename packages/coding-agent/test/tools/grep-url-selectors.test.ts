@@ -7,16 +7,10 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { resultText as getResultText, toolSession } from "../helpers/ucodingagen7";
 
 /** Minified JSON — the pretty-printed rendering of it does not contain `"needle":"x"`. */
 const MINIFIED_JSON = '{"needle":"x"}';
-
-function getResultText(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text ?? "")
-		.join("\n");
-}
 
 describe("GrepTool external URL selectors", () => {
 	let tmpDir: string;
@@ -44,14 +38,11 @@ describe("GrepTool external URL selectors", () => {
 	});
 
 	function createSession(): ToolSession {
-		return {
-			cwd: tmpDir,
-			hasUI: false,
-			getSessionFile: () => null,
+		return toolSession(tmpDir, {
 			getSessionSpawns: () => "*",
 			getArtifactsDir: () => tmpDir,
 			settings: Settings.isolated({ "grep.contextBefore": 0, "grep.contextAfter": 0 }),
-		};
+		});
 	}
 
 	it("searches the verbatim response body when the URL carries the :raw selector (issue #14092)", async () => {

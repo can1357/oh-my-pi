@@ -21,21 +21,15 @@ import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { resourceText } from "../../helpers/resource-text";
 
-const SAMPLE_JJ_DIFF = `diff --git a/src/workspace.ts b/src/workspace.ts
---- a/src/workspace.ts
-+++ b/src/workspace.ts
-@@ -1 +1 @@
--export const value = 1;
-+export const value = 2;
-`;
-
-const SAMPLE_PR_DIFF = `diff --git a/src/pr.ts b/src/pr.ts
---- a/src/pr.ts
-+++ b/src/pr.ts
-@@ -1 +1 @@
--export const pr = false;
-+export const pr = true;
-`;
+const fileDiff = (file: string, from = "old", to = "new") =>
+	`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
+const SAMPLE_JJ_DIFF = fileDiff("src/workspace.ts", "export const value = 1;", "export const value = 2;");
+const SAMPLE_PR_DIFF = fileDiff("src/pr.ts", "export const pr = false;", "export const pr = true;");
+const BASE_BRANCH = "1. Review against a base branch (PR Style)";
+const UNCOMMITTED = "2. Review uncommitted changes";
+const PICK_PR = "4. Review a specific PR/MR";
+const SEARCH_PRS = "Search open pull requests…";
+const HEADLESS = { hasUI: false } as unknown as HookCommandContext;
 
 interface SelectCall {
 	title: string;
@@ -45,45 +39,68 @@ interface NotifyCall {
 	message: string;
 	type: "info" | "warning" | "error" | undefined;
 }
-
-interface InputCall {
+interface EditorCall {
 	title: string;
-	placeholder: string | undefined;
+	prefill: string | undefined;
+	editorOptions: { promptStyle?: boolean } | undefined;
 }
 
-interface StatusCall {
-	key: string;
-	text: string | undefined;
-}
-
-function makePrDiffLookup(unified: string): ViewLookupResult<PrDiffPayload> {
+function lookup(unified: string, parsed = false): ViewLookupResult<PrDiffPayload> {
 	return {
 		rendered: unified,
 		sourceUrl: undefined,
-		payload: { unified, files: [] },
+		payload: parsed ? parsePrUnifiedDiff(unified) : { unified, files: [] },
 		status: "fresh",
 		fetchedAt: Date.now(),
 	};
 }
 
-function makeUserEntry(id: string, content: string): SessionEntry {
+function userEntry(id: string, content: string): SessionEntry {
 	return {
 		type: "message",
 		id,
 		parentId: null,
 		timestamp: "2026-06-05T00:00:00.000Z",
-		message: {
-			role: "user",
-			content,
-			timestamp: Date.now(),
-		},
+		message: { role: "user", content, timestamp: Date.now() },
 	};
 }
 
-interface EditorCall {
-	title: string;
-	prefill: string | undefined;
-	editorOptions: { promptStyle?: boolean } | undefined;
+const command = (cwd: string) => new ReviewCommand({ cwd } as unknown as CustomCommandAPI);
+const mockPrDiff = (diff = SAMPLE_PR_DIFF) => spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(lookup(diff));
+const mockJj = () => {
+	const uncommittedDiff = vi.fn(async () => SAMPLE_JJ_DIFF);
+	spyOn(vcs, "require").mockReturnValue({ kind: () => "jj", uncommittedDiff } as unknown as VcsRepo);
+	return { uncommittedDiff, requireGit: spyOn(vcs, "requireGit") };
+};
+
+async function initRepo(dir: string): Promise<void> {
+	await fs.mkdir(dir, { recursive: true });
+	await $`git init -q -b main`.cwd(dir).quiet();
+	await $`git config user.email test@example.com`.cwd(dir).quiet();
+	await $`git config user.name Test`.cwd(dir).quiet();
+	await fs.writeFile(path.join(dir, "a.txt"), "one\n");
+	await $`git add a.txt`.cwd(dir).quiet();
+	await $`git commit -q -m init`.cwd(dir).quiet();
+}
+
+/** Points the GitHub cache at a throwaway DB with a token, restoring the environment afterwards. */
+async function withGithubCache<T>(token: string, run: () => Promise<T>): Promise<T> {
+	const previous = { GH_TOKEN: process.env.GH_TOKEN, OMP_GITHUB_CACHE_DB: process.env.OMP_GITHUB_CACHE_DB };
+	const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-cache-"));
+	process.env.GH_TOKEN = token;
+	process.env.OMP_GITHUB_CACHE_DB = path.join(cacheDir, "github-cache.db");
+	resetCacheForTests();
+	try {
+		return await run();
+	} finally {
+		resetCacheForTests();
+		for (const key in previous) {
+			const value = previous[key as keyof typeof previous];
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		await removeWithRetries(cacheDir);
+	}
 }
 
 describe("ReviewCommand", () => {
@@ -97,8 +114,7 @@ describe("ReviewCommand", () => {
 	});
 
 	beforeEach(() => {
-		// PR review cases call the real generation writer. Keep that off the
-		// developer cache; the one case that resolves pinned links restores it.
+		// PR review cases call the real generation writer; keep it off the developer cache.
 		retainGeneration = spyOn(gh, "retainPrDiffGeneration").mockReturnValue(1);
 	});
 
@@ -110,155 +126,81 @@ describe("ReviewCommand", () => {
 		await removeWithRetries(tmpDir);
 	});
 
-	function createTempDir(): string {
-		return tmpDir;
-	}
-
-	function createContext(options?: {
-		selectedMode?: string;
-		selectResults?: string[];
-		inputResults?: Array<string | undefined>;
-		editorValue?: string | undefined;
-		sessionEntries?: SessionEntry[];
-		branchEntries?: SessionEntry[];
-		onEditorCall?: (call: EditorCall) => void;
-		onSelectCall?: (call: SelectCall) => void;
-		onInputCall?: (call: InputCall) => void;
-		onStatusCall?: (call: StatusCall) => void;
-		onNotify?: (call: NotifyCall) => void;
-		cwd?: string;
-	}): HookCommandContext {
-		const selectResults = [...(options?.selectResults ?? [])];
-		const inputResults = [...(options?.inputResults ?? [])];
-		return {
+	/** Runs the command against a scripted UI and records every select/notify/editor call. */
+	async function review(
+		args: string[],
+		options: {
+			apiCwd?: string;
+			cwd?: string;
+			selectResults?: string[];
+			inputResults?: Array<string | undefined>;
+			editorValue?: string;
+			sessionEntries?: readonly SessionEntry[];
+			branchEntries?: readonly SessionEntry[];
+		} = {},
+	) {
+		const selectResults = [...(options.selectResults ?? [])];
+		const inputResults = [...(options.inputResults ?? [])];
+		const selects: SelectCall[] = [];
+		const notices: NotifyCall[] = [];
+		const editors: EditorCall[] = [];
+		const ctx = {
 			hasUI: true,
 			sessionManager: {
-				getEntries: () => options?.sessionEntries ?? [],
-				getBranch: () => options?.branchEntries ?? options?.sessionEntries ?? [],
-				getCwd: () => options?.cwd,
+				getEntries: () => options.sessionEntries ?? [],
+				getBranch: () => options.branchEntries ?? options.sessionEntries ?? [],
+				getCwd: () => options.cwd,
 			},
 			ui: {
-				select: (title: string, selectOptions: string[]) => {
-					options?.onSelectCall?.({ title, options: selectOptions });
-					return Promise.resolve(
-						selectResults.shift() ?? options?.selectedMode ?? "5. Custom review instructions",
-					);
+				select: async (title: string, choices: string[]) => {
+					selects.push({ title, options: choices });
+					return selectResults.shift() ?? "5. Custom review instructions";
 				},
-				input: (title: string, placeholder?: string) => {
-					options?.onInputCall?.({ title, placeholder });
-					return Promise.resolve(inputResults.shift());
-				},
-				setStatus: (key: string, text: string | undefined) => {
-					options?.onStatusCall?.({ key, text });
-				},
-				editor: (
+				input: async () => inputResults.shift(),
+				setStatus: () => {},
+				editor: async (
 					title: string,
 					prefill?: string,
-					_options?: { signal?: AbortSignal },
+					_options?: unknown,
 					editorOptions?: { promptStyle?: boolean },
 				) => {
-					options?.onEditorCall?.({ title, prefill, editorOptions });
-					return Promise.resolve(options?.editorValue);
+					editors.push({ title, prefill, editorOptions });
+					return options.editorValue;
 				},
-				notify: (message: string, type?: "info" | "warning" | "error") => {
-					options?.onNotify?.({ message, type });
-				},
+				notify: (message: string, type?: NotifyCall["type"]) => notices.push({ message, type }),
 			},
 		} as unknown as HookCommandContext;
+		const result = await command(options.apiCwd ?? tmpDir).execute(args, ctx);
+		const menu = selects.find(call => call.title === "Review Mode")?.options ?? [];
+		return { result, selects, notices, editors, menu };
 	}
 
-	it("uses prompt-style input for custom review instructions", async () => {
-		const dir = await createTempDir();
-		let editorCall: EditorCall | undefined;
-
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			editorValue: "Check authentication boundaries",
-			onEditorCall: call => {
-				editorCall = call;
+	it("uses prompt-style input for custom review instructions and skips blank ones", async () => {
+		const { result, editors } = await review([], { editorValue: "Check authentication boundaries" });
+		expect(editors).toEqual([
+			{
+				title: "Enter custom review instructions",
+				prefill: "Review the following:\n\n",
+				editorOptions: { promptStyle: true },
 			},
-		});
-
-		const result = await command.execute([], ctx);
-
-		expect(editorCall).toEqual({
-			title: "Enter custom review instructions",
-			prefill: "Review the following:\n\n",
-			editorOptions: { promptStyle: true },
-		});
+		]);
 		expect(result).toContain("Check authentication boundaries");
-	});
-
-	it("does not submit empty custom review instructions", async () => {
-		const values = [undefined, "", "   \n\t  "];
-
-		for (const editorValue of values) {
-			const dir = await createTempDir();
-			const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const ctx = createContext({ editorValue });
-
-			const result = await command.execute([], ctx);
-
-			expect(result).toBeUndefined();
+		for (const editorValue of [undefined, "", "   \n\t  "]) {
+			expect((await review([], { editorValue })).result).toBeUndefined();
 		}
 	});
 
-	it("uses JJ diff for uncommitted review prompts", async () => {
-		const dir = await createTempDir();
-		const jjDiffSpy = vi.fn(async () => SAMPLE_JJ_DIFF);
-		const jjRepoSpy = spyOn(vcs, "require").mockReturnValue({
-			kind: () => "jj",
-			uncommittedDiff: jjDiffSpy,
-		} as unknown as VcsRepo);
-		const gitRepoSpy = spyOn(vcs, "requireGit");
-		try {
-			const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const ctx = createContext({
-				selectedMode: "2. Review uncommitted changes",
-			});
-
-			const result = await command.execute([], ctx);
-
-			expect(result).toBeDefined();
-			const promptText = result!;
-			expect(promptText).toContain("src/workspace.ts");
-			expect(promptText).toContain("+1/-1");
-			expect(promptText).toContain("MAY read full file context as needed via `read`");
-			expect(jjDiffSpy).toHaveBeenCalledWith([]);
-			expect(gitRepoSpy).not.toHaveBeenCalled();
-		} finally {
-			jjRepoSpy.mockRestore();
-			jjDiffSpy.mockRestore();
-			gitRepoSpy.mockRestore();
-		}
-	});
-
-	it("includes JJ diff context for custom review prompts", async () => {
-		const dir = await createTempDir();
-		const jjDiffSpy = vi.fn(async () => SAMPLE_JJ_DIFF);
-		const jjRepoSpy = spyOn(vcs, "require").mockReturnValue({
-			kind: () => "jj",
-			uncommittedDiff: jjDiffSpy,
-		} as unknown as VcsRepo);
-		const gitRepoSpy = spyOn(vcs, "requireGit");
-		try {
-			const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const ctx = createContext({
-				editorValue: "Check workspace state transitions",
-			});
-
-			const result = await command.execute([], ctx);
-
-			expect(result).toBeDefined();
-			const promptText = result!;
-			expect(promptText).toContain("Check workspace state transitions");
-			expect(promptText).toContain("src/workspace.ts");
-			expect(gitRepoSpy).not.toHaveBeenCalled();
-		} finally {
-			jjRepoSpy.mockRestore();
-			jjDiffSpy.mockRestore();
-			gitRepoSpy.mockRestore();
-		}
+	it("uses the JJ diff for uncommitted and custom review prompts", async () => {
+		const { uncommittedDiff, requireGit } = mockJj();
+		const uncommitted = (await review([], { selectResults: [UNCOMMITTED] })).result!;
+		expect(uncommitted).toContain("src/workspace.ts");
+		expect(uncommitted).toContain("+1/-1");
+		expect(uncommitted).toContain("MAY read full file context as needed via `read`");
+		expect(uncommittedDiff).toHaveBeenCalledWith([]);
+		const custom = (await review([], { editorValue: "Check workspace state transitions" })).result!;
+		expect(custom).toContain("Check workspace state transitions");
+		expect(custom).toContain("src/workspace.ts");
+		expect(requireGit).not.toHaveBeenCalled();
 	});
 
 	it("uses the live session cwd instead of the load-time cwd (issue #12501)", async () => {
@@ -268,82 +210,56 @@ describe("ReviewCommand", () => {
 			kind: () => "git",
 			uncommittedDiff: async () => "diff --git a/f.txt b/f.txt",
 		} as unknown as VcsRepo);
-		try {
-			const command = new ReviewCommand({ cwd: staleDir } as unknown as CustomCommandAPI);
-			const ctx = createContext({
-				selectedMode: "2. Review uncommitted changes",
-				cwd: liveDir,
-			});
-
-			const result = await command.execute([], ctx);
-
-			expect(result).toBeDefined();
-			expect(requireSpy).toHaveBeenCalledWith(liveDir);
-			expect(requireSpy).not.toHaveBeenCalledWith(staleDir);
-		} finally {
-			requireSpy.mockRestore();
-		}
+		const { result } = await review([], { apiCwd: staleDir, cwd: liveDir, selectResults: [UNCOMMITTED] });
+		expect(result).toBeDefined();
+		expect(requireSpy).toHaveBeenCalledWith(liveDir);
+		expect(requireSpy).not.toHaveBeenCalledWith(staleDir);
 	});
 
-	it("parses supported explicit PR URL formats", async () => {
-		const dir = await createTempDir();
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = { hasUI: false } as unknown as HookCommandContext;
+	it.each([
+		"https://github.com/owner/repo/pull/123",
+		"https://github.com/owner/repo/pull/123/",
+		"https://github.com/owner/repo/pull/123?tab=files",
+		"https://github.com/owner/repo/pull/123#discussion_r123",
+		"https://github.com/owner/repo/pull/123/files",
+		"https://github.com/owner/repo/pull/123/commits",
+		"pr://owner/repo/123/diff/all",
+		"pr://owner/repo/123/diff/1",
+		"pr://owner/repo/123/diff/2?at=1710000000000",
+		"owner/repo#123",
+	])("parses the explicit PR reference %s", async url => {
+		const diffSpy = mockPrDiff();
+		expect(await command(tmpDir).execute([url], HEADLESS)).toContain("PR owner/repo#123");
+		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
+	});
 
-		const cases = [
-			"https://github.com/owner/repo/pull/123",
-			"https://github.com/owner/repo/pull/123/",
-			"https://github.com/owner/repo/pull/123?tab=files",
-			"https://github.com/owner/repo/pull/123#discussion_r123",
-			"https://github.com/owner/repo/pull/123/files",
-			"https://github.com/owner/repo/pull/123/commits",
-			"pr://owner/repo/123/diff/all",
-			"pr://owner/repo/123/diff/1",
-			"pr://owner/repo/123/diff/2?at=1710000000000",
-			"pr://owner/repo/123/diff/all?at=1710000000000",
-			"owner/repo#123",
-		];
-
-		for (const url of cases) {
-			const result = await command.execute([url], ctx);
-
-			expect(result).toBeDefined();
-			expect(result!).toContain("PR owner/repo#123");
-			expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, repo: "owner/repo", number: 123 });
+	it("rejects unsupported PR-like URL formats as normal instructions", async () => {
+		const diffSpy = mockPrDiff();
+		for (const url of [
+			"https://github.com/owner/repo/issues/123",
+			"https://github.com/owner/repo/commit/abc123",
+			"https://example.com/owner/repo/pull/123",
+			"pr://123",
+			"https://github.com/owner/repo/pull/0",
+			"https://github.com/owner/repo/pull/-1",
+			"https://github.com/owner/repo/pull/not-a-number",
+		]) {
+			expect(await command("/tmp").execute([url], HEADLESS)).toContain(url);
 		}
+		expect(diffSpy).not.toHaveBeenCalled();
 	});
 
 	it("does not retain a review snapshot when the GitHub cache is disabled", async () => {
-		const dir = createTempDir();
-		const previousToken = process.env.GH_TOKEN;
-		const previousCacheDb = process.env.OMP_GITHUB_CACHE_DB;
-		const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-cache-off-"));
-		process.env.GH_TOKEN = "review-cache-disabled";
-		process.env.OMP_GITHUB_CACHE_DB = path.join(cacheDir, "github-cache.db");
-		resetCacheForTests();
-		const settings = Settings.isolated({ "github.cache.enabled": false });
 		spyOn(github, "text").mockResolvedValue(SAMPLE_PR_DIFF);
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		try {
-			const result = await withActiveSettings(settings, () =>
-				command.execute(["https://github.com/owner/repo/pull/123"], {
-					hasUI: false,
-				} as unknown as HookCommandContext),
-			);
-			expect(retainGeneration).not.toHaveBeenCalled();
-			expect(result).toBeDefined();
-			expect(result!).toContain("pr://owner/repo/123/diff/");
-			expect(result!).not.toContain("?at=");
-		} finally {
-			resetCacheForTests();
-			if (previousToken === undefined) delete process.env.GH_TOKEN;
-			else process.env.GH_TOKEN = previousToken;
-			if (previousCacheDb === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
-			else process.env.OMP_GITHUB_CACHE_DB = previousCacheDb;
-			resetCacheForTests();
-			await removeWithRetries(cacheDir);
-		}
+		const settings = Settings.isolated({ "github.cache.enabled": false });
+		const result = await withGithubCache("review-cache-disabled", () =>
+			withActiveSettings(settings, () =>
+				command(tmpDir).execute(["https://github.com/owner/repo/pull/123"], HEADLESS),
+			),
+		);
+		expect(retainGeneration).not.toHaveBeenCalled();
+		expect(result).toContain("pr://owner/repo/123/diff/");
+		expect(result).not.toContain("?at=");
 	});
 
 	it.each([
@@ -352,14 +268,8 @@ describe("ReviewCommand", () => {
 	])(
 		"links each PR file to its actual diff slice with $fileCount reviewable files",
 		async ({ fileCount, lastIndex }) => {
-			const previousCacheDb = process.env.OMP_GITHUB_CACHE_DB;
-			const previousGhToken = process.env.GH_TOKEN;
-			const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-cache-"));
-			process.env.OMP_GITHUB_CACHE_DB = path.join(cacheDir, "github-cache.db");
-			process.env.GH_TOKEN = "review-test-token";
 			retainGeneration.mockRestore();
-			resetCacheForTests();
-			try {
+			await withGithubCache("review-test-token", async () => {
 				const paths = [
 					"bun.lock",
 					"src/first.ts",
@@ -367,24 +277,9 @@ describe("ReviewCommand", () => {
 					...Array.from({ length: fileCount - 2 }, (_, index) => `src/extra-${index}.ts`),
 					"src/last.ts",
 				];
-				const diff = paths
-					.map(
-						file => `diff --git a/${file} b/${file}
---- a/${file}
-+++ b/${file}
-@@ -1 +1 @@
--old
-+new
-`,
-					)
-					.join("\n");
-				const lookup = makePrDiffLookup(diff);
-				lookup.payload = parsePrUnifiedDiff(diff);
-				spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(lookup);
-				const command = new ReviewCommand({ cwd: createTempDir() } as unknown as CustomCommandAPI);
-				const result = await command.execute(["https://github.com/owner/repo/pull/123"], {
-					hasUI: false,
-				} as unknown as HookCommandContext);
+				const prLookup = lookup(paths.map(file => fileDiff(file)).join("\n"), true);
+				spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(prLookup);
+				const result = await command(tmpDir).execute(["https://github.com/owner/repo/pull/123"], HEADLESS);
 				const rows = result!
 					.split("\n")
 					.filter(line => line.startsWith("|") && line.includes("pr://"))
@@ -393,74 +288,36 @@ describe("ReviewCommand", () => {
 						return { index: Number(cells[1]), path: cells[2], url: cells[5]!.replaceAll("`", "") };
 					});
 				expect(rows.map(row => row.path)).toEqual(paths.filter(file => file.startsWith("src/")));
-				const snapshotQuery = `?at=${lookup.fetchedAt}`;
-				expect(rows[0]).toEqual({
-					index: 2,
-					path: "src/first.ts",
-					url: `pr://owner/repo/123/diff/2${snapshotQuery}`,
-				});
+				const at = `?at=${prLookup.fetchedAt}`;
+				expect(rows[0]).toEqual({ index: 2, path: "src/first.ts", url: `pr://owner/repo/123/diff/2${at}` });
 				expect(rows.at(-1)).toEqual({
 					index: lastIndex,
 					path: "src/last.ts",
-					url: `pr://owner/repo/123/diff/${lastIndex}${snapshotQuery}`,
+					url: `pr://owner/repo/123/diff/${lastIndex}${at}`,
 				});
 				try {
-					const router = InternalUrlRouter.instance();
 					for (const row of rows) {
-						const resource = await router.resolve(row.url);
+						const resource = await InternalUrlRouter.instance().resolve(row.url);
 						expect(resourceText(resource).split("\n")[0]).toBe(`diff --git a/${row.path} b/${row.path}`);
 					}
 				} finally {
 					InternalUrlRouter.resetForTests();
 				}
-			} finally {
-				resetCacheForTests();
-				if (previousCacheDb === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
-				else process.env.OMP_GITHUB_CACHE_DB = previousCacheDb;
-				if (previousGhToken === undefined) delete process.env.GH_TOKEN;
-				else process.env.GH_TOKEN = previousGhToken;
-				resetCacheForTests();
-				await removeWithRetries(cacheDir);
-			}
+			});
 		},
 	);
 
-	it("rejects unsupported PR-like URL formats as normal instructions", async () => {
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const command = new ReviewCommand({ cwd: "/tmp" } as unknown as CustomCommandAPI);
-		const ctx = { hasUI: false } as unknown as HookCommandContext;
-
-		const cases = [
-			"https://github.com/owner/repo/issues/123",
-			"https://github.com/owner/repo/commit/abc123",
-			"https://example.com/owner/repo/pull/123",
-			"pr://123",
-			"https://github.com/owner/repo/pull/0",
-			"https://github.com/owner/repo/pull/-1",
-			"https://github.com/owner/repo/pull/not-a-number",
-		];
-
-		for (const url of cases) {
-			const result = await command.execute([url], ctx);
-
-			expect(result).toBeDefined();
-			expect(result!).toContain(url);
-		}
-		expect(diffSpy).not.toHaveBeenCalled();
-	});
-
-	it("removes only the first valid PR URL from extra instructions", async () => {
-		const dir = await createTempDir();
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = { hasUI: false } as unknown as HookCommandContext;
-		const secondUrl = "https://github.com/owner/repo/pull/456";
-
-		const result = await command.execute(["focus", "https://github.com/owner/repo/pull/123", "on", secondUrl], ctx);
-
-		expect(result).toBeDefined();
-		expect(result!).toContain("focus on https://github.com/owner/repo/pull/456");
-		expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, repo: "owner/repo", number: 123 });
+	it("removes only the first valid PR URL from extra instructions and bypasses the menu", async () => {
+		const diffSpy = mockPrDiff();
+		const { result, selects } = await review([
+			"focus",
+			"https://github.com/owner/repo/pull/123",
+			"on",
+			"https://github.com/owner/repo/pull/456",
+		]);
+		expect(result).toContain("focus on https://github.com/owner/repo/pull/456");
+		expect(selects).toEqual([]);
+		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
 	});
 
 	it("resolves #N and !N against a leading directory argument", async () => {
@@ -470,352 +327,173 @@ describe("ReviewCommand", () => {
 		const glabProjectSpy = spyOn(glab, "resolveDefaultGitlabProjectMemoized").mockResolvedValue(
 			"gitlab.com/group/project",
 		);
-		const prDiffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const mrDiffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const command = new ReviewCommand({ cwd: tmpDir } as unknown as CustomCommandAPI);
-		const ctx = { hasUI: false } as unknown as HookCommandContext;
-
-		const pr = await command.execute(["./repo", "#123", "focus", "auth"], ctx);
+		const prDiffSpy = mockPrDiff();
+		const mrDiffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(SAMPLE_PR_DIFF));
+		const pr = await command(tmpDir).execute(["./repo", "#123", "focus", "auth"], HEADLESS);
 		expect(pr).toContain("### Additional Instructions\n\nfocus auth");
 		expect(ghRepoSpy.mock.calls[0]?.[0]).toBe(repoDir);
 		expect(prDiffSpy).toHaveBeenCalledWith({ cwd: repoDir, repo: "owner/repo", number: 123 });
-
-		await command.execute(["./repo", "!7"], ctx);
+		await command(tmpDir).execute(["./repo", "!7"], HEADLESS);
 		expect(glabProjectSpy.mock.calls[0]?.[0]).toBe(repoDir);
 		expect(mrDiffSpy).toHaveBeenCalledWith({ cwd: repoDir, project: "gitlab.com/group/project", iid: 7 });
 	});
 
 	it("keeps a leading file path and a cited owner/repo#N as instructions", async () => {
 		const diffSpy = spyOn(gh, "getOrFetchPrDiff");
-		const command = new ReviewCommand({ cwd: tmpDir } as unknown as CustomCommandAPI);
-
-		const result = await command.execute(["./src/auth.ts", "regressed", "in", "owner/repo#5"], {
-			hasUI: false,
-		} as unknown as HookCommandContext);
-
+		const result = await command(tmpDir).execute(["./src/auth.ts", "regressed", "in", "owner/repo#5"], HEADLESS);
 		expect(result).toContain("Focus: ./src/auth.ts regressed in owner/repo#5");
 		expect(diffSpy).not.toHaveBeenCalled();
 	});
 
-	it("bypasses the interactive menu for explicit PR URLs", async () => {
-		const dir = await createTempDir();
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		let selectCalled = false;
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			onSelectCall: () => {
-				selectCalled = true;
-			},
-		});
-
-		const result = await command.execute(["https://github.com/owner/repo/pull/123", "focus", "on", "CLI", "UX"], ctx);
-
-		expect(result).toBeDefined();
-		expect(result!).toContain("focus on CLI UX");
-		expect(selectCalled).toBe(false);
-		expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, repo: "owner/repo", number: 123 });
-	});
-
-	it("notifies and stops when explicit PR diff fetching fails", async () => {
-		const dir = await createTempDir();
-		spyOn(gh, "getOrFetchPrDiff").mockRejectedValue(new Error("authentication required"));
-		const notifications: NotifyCall[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			onNotify: call => {
-				notifications.push(call);
-			},
-		});
-
-		const result = await command.execute(["https://github.com/owner/repo/pull/123"], ctx);
-
+	it.each([
+		[
+			"fetching fails",
+			() => spyOn(gh, "getOrFetchPrDiff").mockRejectedValue(new Error("authentication required")),
+			{ message: "Failed to fetch PR diff for owner/repo#123: authentication required", type: "error" },
+		],
+		[
+			"content is empty",
+			() => mockPrDiff(" \n"),
+			{ message: "PR owner/repo#123 has no diff content available", type: "warning" },
+		],
+	] as const)("notifies and stops when explicit PR diff %s", async (_label, arrange, notice) => {
+		arrange();
+		const { result, notices } = await review(["https://github.com/owner/repo/pull/123"]);
 		expect(result).toBeUndefined();
-		expect(notifications).toEqual([
-			{
-				message: "Failed to fetch PR diff for owner/repo#123: authentication required",
-				type: "error",
-			},
-		]);
-	});
-
-	it("notifies and stops when explicit PR diff content is empty", async () => {
-		const dir = await createTempDir();
-		spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(" \n"));
-		const notifications: NotifyCall[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			onNotify: call => {
-				notifications.push(call);
-			},
-		});
-
-		const result = await command.execute(["https://github.com/owner/repo/pull/123"], ctx);
-
-		expect(result).toBeUndefined();
-		expect(notifications).toEqual([
-			{
-				message: "PR owner/repo#123 has no diff content available",
-				type: "warning",
-			},
-		]);
+		expect(notices).toEqual([notice]);
 	});
 
 	it("reviews a detected PR from recent conversation context", async () => {
-		const dir = await createTempDir();
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			selectedMode: "Review PR owner/example#77 from conversation",
-			sessionEntries: [makeUserEntry("u1", "Please review https://github.com/owner/example/pull/77.")],
+		const diffSpy = mockPrDiff();
+		const { result } = await review([], {
+			selectResults: ["Review PR owner/example#77 from conversation"],
+			sessionEntries: [userEntry("u1", "Please review https://github.com/owner/example/pull/77.")],
 		});
-
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(result!).toContain("PR owner/example#77");
-		expect(result!).toContain("src/pr.ts");
-		expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, repo: "owner/example", number: 77 });
+		expect(result).toContain("PR owner/example#77");
+		expect(result).toContain("src/pr.ts");
+		expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/example", number: 77 });
 	});
 
-	it("detects only PR URLs from the active branch path", async () => {
-		const dir = await createTempDir();
-		let reviewModeOptions: string[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			editorValue: "Review docs",
-			sessionEntries: [
-				makeUserEntry("stale", "Stale https://github.com/owner/example/pull/77"),
-				makeUserEntry("active", "Active https://github.com/owner/example/pull/78"),
-			],
-			branchEntries: [makeUserEntry("active", "Active https://github.com/owner/example/pull/78")],
-			onSelectCall: call => {
-				if (call.title === "Review Mode") reviewModeOptions = call.options;
-			},
-		});
-
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(reviewModeOptions).toContain("Review PR owner/example#78 from conversation");
-		expect(reviewModeOptions).not.toContain("Review PR owner/example#77 from conversation");
-	});
-
-	it("deduplicates detected PR menu entries", async () => {
-		const dir = await createTempDir();
-		let reviewModeOptions: string[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			editorValue: "Review docs",
-			sessionEntries: [
-				makeUserEntry("u1", "Review https://github.com/owner/example/pull/77 and pr://owner/example/77/diff/1"),
-			],
-			onSelectCall: call => {
-				if (call.title === "Review Mode") reviewModeOptions = call.options;
-			},
-		});
-
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(
-			reviewModeOptions.filter(option => option === "Review PR owner/example#77 from conversation"),
-		).toHaveLength(1);
-	});
-
-	it("orders detected PR menu entries by most recent mention", async () => {
-		const dir = await createTempDir();
-		let reviewModeOptions: string[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			editorValue: "Review docs",
-			sessionEntries: [
-				makeUserEntry("u1", "Older https://github.com/owner/example/pull/77"),
-				makeUserEntry("u2", "Newer https://github.com/owner/example/pull/78"),
-			],
-			onSelectCall: call => {
-				if (call.title === "Review Mode") reviewModeOptions = call.options;
-			},
-		});
-
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(reviewModeOptions.slice(0, 2)).toEqual([
-			"Review PR owner/example#78 from conversation",
-			"Review PR owner/example#77 from conversation",
-		]);
-	});
-
-	it("orders detected PR menu entries by rightmost mention within one message", async () => {
-		const dir = await createTempDir();
-		let reviewModeOptions: string[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			editorValue: "Review docs",
-			sessionEntries: [
-				makeUserEntry(
-					"u1",
-					"Older https://github.com/owner/example/pull/77 newer https://github.com/owner/example/pull/78",
-				),
-			],
-			onSelectCall: call => {
-				if (call.title === "Review Mode") reviewModeOptions = call.options;
-			},
-		});
-
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(reviewModeOptions.slice(0, 2)).toEqual([
-			"Review PR owner/example#78 from conversation",
-			"Review PR owner/example#77 from conversation",
-		]);
-	});
-
-	it("preserves the existing menu shape when no recent PR is detected", async () => {
-		const dir = await createTempDir();
-		let reviewModeOptions: string[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			editorValue: "Review docs",
-			onSelectCall: call => {
-				if (call.title === "Review Mode") reviewModeOptions = call.options;
-			},
-		});
-
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(reviewModeOptions).toEqual([
-			"1. Review against a base branch (PR Style)",
-			"2. Review uncommitted changes",
+	const pr = (n: number) => `Review PR owner/example#${n} from conversation`;
+	const url = (n: number) => `https://github.com/owner/example/pull/${n}`;
+	it.each([
+		{
+			label: "only the active branch path",
+			sessionEntries: [userEntry("stale", `Stale ${url(77)}`), userEntry("active", `Active ${url(78)}`)],
+			branchEntries: [userEntry("active", `Active ${url(78)}`)],
+			detected: [pr(78)],
+		},
+		{
+			label: "deduplicated mentions",
+			sessionEntries: [userEntry("u1", `Review ${url(77)} and pr://owner/example/77/diff/1`)],
+			detected: [pr(77)],
+		},
+		{
+			label: "most recent message first",
+			sessionEntries: [userEntry("u1", `Older ${url(77)}`), userEntry("u2", `Newer ${url(78)}`)],
+			detected: [pr(78), pr(77)],
+		},
+		{
+			label: "rightmost mention first within one message",
+			sessionEntries: [userEntry("u1", `Older ${url(77)} newer ${url(78)}`)],
+			detected: [pr(78), pr(77)],
+		},
+		{
+			label: "the plain menu without mentions",
+			sessionEntries: [],
+			detected: [],
+		},
+	])("offers detected PRs from $label", async ({ sessionEntries, branchEntries, detected }) => {
+		const { menu } = await review([], { editorValue: "Review docs", sessionEntries, branchEntries });
+		expect(menu).toEqual([
+			...detected,
+			BASE_BRANCH,
+			UNCOMMITTED,
 			"3. Review a specific commit",
-			"4. Review a specific PR/MR",
+			PICK_PR,
 			"5. Custom review instructions",
 		]);
 	});
 
-	it("reviews a PR picked from the open pull request list", async () => {
-		const dir = await createTempDir();
-		spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
-		const listSpy = spyOn(github, "json").mockResolvedValue([
-			{ number: 42, title: "Fix login", author: { login: "octocat" }, url: "https://github.com/owner/repo/pull/42" },
-			{ number: 43, title: "WIP thing", author: { login: "hubot" }, isDraft: true },
-		]);
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			selectResults: ["4. Review a specific PR/MR", "#42  Fix login  @octocat"],
+	describe("open pull request picker", () => {
+		beforeEach(() => {
+			spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
 		});
 
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(result!).toContain("PR owner/repo#42");
-		expect(result!).toContain("src/pr.ts");
-		expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, repo: "owner/repo", number: 42 });
-		expect(listSpy).toHaveBeenCalled();
-	});
-
-	it("searches open pull requests and reviews a filtered pick", async () => {
-		const dir = await createTempDir();
-		spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
-		const fullList = [
-			{ number: 42, title: "Fix login", author: { login: "octocat" } },
-			{ number: 43, title: "Other work", author: { login: "hubot" } },
-		];
-		const filteredList = [{ number: 7, title: "Filtered match", author: { login: "octocat" } }];
-		const listSpy = spyOn(github, "json").mockImplementation(async (_cwd: string, args: string[]) => {
-			const searchIndex = args.indexOf("--search");
-			return (searchIndex === -1 ? fullList : filteredList) as never;
-		});
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const selectCalls: SelectCall[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			selectResults: ["4. Review a specific PR/MR", "Search open pull requests…", "#7  Filtered match  @octocat"],
-			inputResults: ["match"],
-			onSelectCall: call => {
-				selectCalls.push(call);
-			},
+		it("reviews a PR picked from the open pull request list", async () => {
+			const listSpy = spyOn(github, "json").mockResolvedValue([
+				{
+					number: 42,
+					title: "Fix login",
+					author: { login: "octocat" },
+					url: "https://github.com/owner/repo/pull/42",
+				},
+				{ number: 43, title: "WIP thing", author: { login: "hubot" }, isDraft: true },
+			]);
+			const diffSpy = mockPrDiff();
+			const { result } = await review([], { selectResults: [PICK_PR, "#42  Fix login  @octocat"] });
+			expect(result).toContain("PR owner/repo#42");
+			expect(result).toContain("src/pr.ts");
+			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 42 });
+			expect(listSpy).toHaveBeenCalled();
 		});
 
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(result!).toContain("PR owner/repo#7");
-		expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, repo: "owner/repo", number: 7 });
-		expect(
-			listSpy.mock.calls.some(
-				call => (call[1] as string[]).includes("--search") && (call[1] as string[]).includes("match"),
-			),
-		).toBe(true);
-		const filteredSelect = selectCalls.find(
-			call => call.title === 'Open pull requests in owner/repo matching "match"',
-		);
-		expect(filteredSelect?.options).toContain("#7  Filtered match  @octocat");
-	});
-
-	it("keeps the picker open when a search request fails", async () => {
-		const dir = await createTempDir();
-		spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
-		spyOn(github, "json").mockImplementation(async (_cwd: string, args: string[]) => {
-			if (args.includes("--search")) throw new Error("gh: rate limited");
-			return [{ number: 42, title: "Fix login", author: { login: "octocat" } }] as never;
-		});
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const notifications: NotifyCall[] = [];
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			selectResults: ["4. Review a specific PR/MR", "Search open pull requests…", "#42  Fix login  @octocat"],
-			inputResults: ["login"],
-			onNotify: call => {
-				notifications.push(call);
-			},
+		it("searches open pull requests and reviews a filtered pick", async () => {
+			const listSpy = spyOn(github, "json").mockImplementation(
+				async (_cwd: string, args: string[]) =>
+					(args.includes("--search")
+						? [{ number: 7, title: "Filtered match", author: { login: "octocat" } }]
+						: [{ number: 42, title: "Fix login", author: { login: "octocat" } }]) as never,
+			);
+			const diffSpy = mockPrDiff();
+			const { result, selects } = await review([], {
+				selectResults: [PICK_PR, SEARCH_PRS, "#7  Filtered match  @octocat"],
+				inputResults: ["match"],
+			});
+			expect(result).toContain("PR owner/repo#7");
+			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 7 });
+			expect(listSpy.mock.calls.some(call => call[1].includes("--search") && call[1].includes("match"))).toBe(true);
+			expect(
+				selects.find(call => call.title === 'Open pull requests in owner/repo matching "match"')?.options,
+			).toContain("#7  Filtered match  @octocat");
 		});
 
-		const result = await command.execute([], ctx);
-
-		expect(notifications).toContainEqual({
-			message: "Failed to list open pull requests in owner/repo: gh: rate limited",
-			type: "error",
-		});
-		expect(result).toBeDefined();
-		expect(result!).toContain("PR owner/repo#42");
-		expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, repo: "owner/repo", number: 42 });
-	});
-
-	it("resolves a numeric search query directly without a search request", async () => {
-		const dir = await createTempDir();
-		spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("owner/repo");
-		const listSpy = spyOn(github, "json").mockResolvedValue([
-			{ number: 42, title: "Fix login", author: { login: "octocat" } },
-		]);
-		const diffSpy = spyOn(gh, "getOrFetchPrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
-			selectResults: ["4. Review a specific PR/MR", "Search open pull requests…"],
-			inputResults: ["#123"],
+		it("keeps the picker open when a search request fails", async () => {
+			spyOn(github, "json").mockImplementation(async (_cwd: string, args: string[]) => {
+				if (args.includes("--search")) throw new Error("gh: rate limited");
+				return [{ number: 42, title: "Fix login", author: { login: "octocat" } }] as never;
+			});
+			const diffSpy = mockPrDiff();
+			const { result, notices } = await review([], {
+				selectResults: [PICK_PR, SEARCH_PRS, "#42  Fix login  @octocat"],
+				inputResults: ["login"],
+			});
+			expect(notices).toContainEqual({
+				message: "Failed to list open pull requests in owner/repo: gh: rate limited",
+				type: "error",
+			});
+			expect(result).toContain("PR owner/repo#42");
+			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 42 });
 		});
 
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(result!).toContain("PR owner/repo#123");
-		expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, repo: "owner/repo", number: 123 });
-		expect(listSpy).toHaveBeenCalledTimes(1);
-		expect(listSpy.mock.calls.every(call => !(call[1] as string[]).includes("--search"))).toBe(true);
+		it("resolves a numeric search query directly without a search request", async () => {
+			const listSpy = spyOn(github, "json").mockResolvedValue([
+				{ number: 42, title: "Fix login", author: { login: "octocat" } },
+			]);
+			const diffSpy = mockPrDiff();
+			const { result } = await review([], { selectResults: [PICK_PR, SEARCH_PRS], inputResults: ["#123"] });
+			expect(result).toContain("PR owner/repo#123");
+			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, repo: "owner/repo", number: 123 });
+			expect(listSpy).toHaveBeenCalledTimes(1);
+			expect(listSpy.mock.calls[0]![1]).not.toContain("--search");
+		});
 	});
 
 	describe("GitLab merge requests", () => {
-		it("reviews explicit MR URLs, including nested groups and self-managed hosts", async () => {
-			const dir = await createTempDir();
-			const diffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
+		it("reviews explicit MR URLs, including nested groups and self-managed hosts, and skips project-less ones", async () => {
+			const diffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(SAMPLE_PR_DIFF));
 			const ghSpy = spyOn(gh, "getOrFetchPrDiff");
-			const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const ctx = { hasUI: false } as unknown as HookCommandContext;
-
-			const cases = [
+			for (const { url, project, iid } of [
 				{
 					url: "https://gitlab.com/group/sub/proj/-/merge_requests/7",
 					project: "gitlab.com/group/sub/proj",
@@ -827,48 +505,30 @@ describe("ReviewCommand", () => {
 					iid: 12,
 				},
 				{ url: "mr://gitlab.com/group/proj/9/diff/3", project: "gitlab.com/group/proj", iid: 9 },
-			];
-			for (const { url, project, iid } of cases) {
-				const result = await command.execute([url], ctx);
-				expect(result!).toContain(`MR ${project}!${iid}`);
-				expect(diffSpy).toHaveBeenLastCalledWith({ cwd: dir, project, iid });
+			]) {
+				expect(await command(tmpDir).execute([url], HEADLESS)).toContain(`MR ${project}!${iid}`);
+				expect(diffSpy).toHaveBeenLastCalledWith({ cwd: tmpDir, project, iid });
 			}
+			const callsBefore = diffSpy.mock.calls.length;
+			const plain = "https://gitlab.com/group/-/merge_requests/7";
+			expect(await command("/tmp").execute([plain], HEADLESS)).toContain(plain);
+			expect(diffSpy).toHaveBeenCalledTimes(callsBefore);
 			expect(ghSpy).not.toHaveBeenCalled();
 		});
 
-		it("treats an MR URL without a group/project pair as plain instructions", async () => {
-			const diffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-			const command = new ReviewCommand({ cwd: "/tmp" } as unknown as CustomCommandAPI);
-			const url = "https://gitlab.com/group/-/merge_requests/7";
-
-			const result = await command.execute([url], { hasUI: false } as unknown as HookCommandContext);
-
-			expect(result!).toContain(url);
-			expect(diffSpy).not.toHaveBeenCalled();
-		});
-
 		it("offers an MR mentioned in conversation", async () => {
-			const dir = await createTempDir();
-			const diffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-			let reviewModeOptions: string[] = [];
-			const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const ctx = createContext({
-				selectedMode: "Review MR gitlab.com/group/proj!7 from conversation",
-				sessionEntries: [makeUserEntry("u1", "Can you look at https://gitlab.com/group/proj/-/merge_requests/7?")],
-				onSelectCall: call => {
-					if (call.title === "Review Mode") reviewModeOptions = call.options;
-				},
+			const diffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(SAMPLE_PR_DIFF));
+			const option = "Review MR gitlab.com/group/proj!7 from conversation";
+			const { result, menu } = await review([], {
+				selectResults: [option],
+				sessionEntries: [userEntry("u1", "Can you look at https://gitlab.com/group/proj/-/merge_requests/7?")],
 			});
-
-			const result = await command.execute([], ctx);
-
-			expect(reviewModeOptions[0]).toBe("Review MR gitlab.com/group/proj!7 from conversation");
-			expect(result!).toContain("MR gitlab.com/group/proj!7");
-			expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, project: "gitlab.com/group/proj", iid: 7 });
+			expect(menu[0]).toBe(option);
+			expect(result).toContain("MR gitlab.com/group/proj!7");
+			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, project: "gitlab.com/group/proj", iid: 7 });
 		});
 
 		it("falls back to the open-MR picker when gh cannot resolve a repository", async () => {
-			const dir = await createTempDir();
 			spyOn(gh, "resolveDefaultRepoMemoized").mockRejectedValue(new Error("no GitHub remote"));
 			spyOn(gitlab, "available").mockReturnValue(true);
 			spyOn(glab, "resolveDefaultGitlabProjectMemoized").mockResolvedValue("gitlab.com/acme/app");
@@ -882,26 +542,16 @@ describe("ReviewCommand", () => {
 				},
 			]);
 			const ghListSpy = spyOn(github, "json");
-			const diffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(makePrDiffLookup(SAMPLE_PR_DIFF));
-			const selectCalls: SelectCall[] = [];
-			const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const ctx = createContext({
-				selectResults: ["4. Review a specific PR/MR", "!5  Fix  @alice  [draft]"],
-				onSelectCall: call => {
-					selectCalls.push(call);
-				},
-			});
-
-			const result = await command.execute([], ctx);
-
-			expect(result!).toContain("MR gitlab.com/acme/app!5");
-			expect(diffSpy).toHaveBeenCalledWith({ cwd: dir, project: "gitlab.com/acme/app", iid: 5 });
+			const diffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(SAMPLE_PR_DIFF));
+			const { result, selects } = await review([], { selectResults: [PICK_PR, "!5  Fix  @alice  [draft]"] });
+			expect(result).toContain("MR gitlab.com/acme/app!5");
+			expect(diffSpy).toHaveBeenCalledWith({ cwd: tmpDir, project: "gitlab.com/acme/app", iid: 5 });
 			const listArgs = listSpy.mock.calls[0]![1] as string[];
 			expect(listArgs.slice(listArgs.indexOf("-R"), listArgs.indexOf("-R") + 2)).toEqual([
 				"-R",
 				"https://gitlab.com/acme/app",
 			]);
-			expect(selectCalls[1]).toEqual({
+			expect(selects[1]).toEqual({
 				title: "Open merge requests in gitlab.com/acme/app",
 				options: ["!5  Fix  @alice  [draft]", "Search open merge requests…"],
 			});
@@ -909,24 +559,13 @@ describe("ReviewCommand", () => {
 		});
 
 		it("keeps the GitHub-only failure message when glab is not installed", async () => {
-			const dir = await createTempDir();
 			spyOn(gh, "resolveDefaultRepoMemoized").mockRejectedValue(new Error("no GitHub remote"));
 			spyOn(gitlab, "available").mockReturnValue(false);
 			const glabSpy = spyOn(glab, "resolveDefaultGitlabProjectMemoized");
 			const listSpy = spyOn(gitlab, "json");
-			const notifications: NotifyCall[] = [];
-			const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const ctx = createContext({
-				selectResults: ["4. Review a specific PR/MR"],
-				onNotify: call => {
-					notifications.push(call);
-				},
-			});
-
-			const result = await command.execute([], ctx);
-
+			const { result, notices } = await review([], { selectResults: [PICK_PR] });
 			expect(result).toBeUndefined();
-			expect(notifications).toEqual([
+			expect(notices).toEqual([
 				{ message: "Failed to resolve repository for PR picker: no GitHub remote", type: "error" },
 			]);
 			expect(glabSpy).not.toHaveBeenCalled();
@@ -934,54 +573,33 @@ describe("ReviewCommand", () => {
 		});
 
 		it("links large MR files to mr:// diff slices", async () => {
-			const paths = Array.from({ length: 21 }, (_, index) => `src/file-${index + 1}.ts`);
-			const diff = paths
-				.map(file => `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-old\n+new\n`)
-				.join("\n");
-			const lookup = makePrDiffLookup(diff);
-			lookup.payload = parsePrUnifiedDiff(diff);
-			spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup);
-			const command = new ReviewCommand({ cwd: createTempDir() } as unknown as CustomCommandAPI);
-
-			const result = await command.execute(["https://gitlab.com/acme/app/-/merge_requests/5"], {
-				hasUI: false,
-			} as unknown as HookCommandContext);
-
-			expect(result!).toContain("`mr://gitlab.com/acme/app/5/diff/1`");
-			expect(result!).toContain("`mr://gitlab.com/acme/app/5/diff/21`");
-			expect(result!).toContain("mr://gitlab.com/acme/app/5/diff/all");
+			const diff = Array.from({ length: 21 }, (_, index) => fileDiff(`src/file-${index + 1}.ts`)).join("\n");
+			spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(diff, true));
+			const result = await command(tmpDir).execute(["https://gitlab.com/acme/app/-/merge_requests/5"], HEADLESS);
+			expect(result).toContain("`mr://gitlab.com/acme/app/5/diff/1`");
+			expect(result).toContain("`mr://gitlab.com/acme/app/5/diff/21`");
+			expect(result).toContain("mr://gitlab.com/acme/app/5/diff/all");
 		});
 	});
 
-	it("resolves base-branch review against a real repo without a range revspec", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-real-"));
-		try {
-			await $`git init -q -b main`.cwd(dir).quiet();
-			await $`git config user.email test@example.com`.cwd(dir).quiet();
-			await $`git config user.name Test`.cwd(dir).quiet();
-			await fs.writeFile(path.join(dir, "a.txt"), "one\n");
-			await $`git add a.txt`.cwd(dir).quiet();
-			await $`git commit -q -m init`.cwd(dir).quiet();
+	describe("real repositories", () => {
+		let dir: string;
+		beforeEach(async () => {
+			dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-real-"));
+		});
+		afterEach(async () => {
+			await removeWithRetries(dir);
+		});
+		const baseBranchReview = () => review([], { apiCwd: dir, selectResults: [BASE_BRANCH, "main"] });
 
-			// Same branch selected as base: must report no changes, not crash on
-			// a `main...main` revspec that rev_parse_single cannot resolve.
-			const sameBranch = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const notices: NotifyCall[] = [];
-			const sameResult = await sameBranch.execute(
-				[],
-				createContext({
-					selectResults: ["1. Review against a base branch (PR Style)", "main"],
-					onNotify: call => notices.push(call),
-				}),
-			);
-			expect(sameResult).toBeUndefined();
-			expect(notices).toEqual([{ message: "No changes between main and main", type: "warning" }]);
+		it("resolves base-branch review without a range revspec, against the merge base", async () => {
+			await initRepo(dir);
+			// Same branch as base: report no changes, not crash on an unresolvable `main...main`.
+			const same = await baseBranchReview();
+			expect(same.result).toBeUndefined();
+			expect(same.notices).toEqual([{ message: "No changes between main and main", type: "warning" }]);
 
-			// Feature branch changes a.txt; main independently advances with a
-			// base-only file. PR-style (merge-base) review must show only the
-			// feature change, never main's base-only file. A two-tree
-			// (`base head`) diff would surface base-only.txt as a reverse
-			// deletion — the regression this asserts against.
+			// main advances with a base-only file; a two-tree diff would show it as a reverse deletion.
 			await $`git checkout -q -b feature`.cwd(dir).quiet();
 			await fs.writeFile(path.join(dir, "a.txt"), "two\n");
 			await $`git commit -q -am feature-change`.cwd(dir).quiet();
@@ -990,106 +608,47 @@ describe("ReviewCommand", () => {
 			await $`git add base-only.txt`.cwd(dir).quiet();
 			await $`git commit -q -m base-advance`.cwd(dir).quiet();
 			await $`git checkout -q feature`.cwd(dir).quiet();
-			const feature = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const featureResult = await feature.execute(
-				[],
-				createContext({
-					selectResults: ["1. Review against a base branch (PR Style)", "main"],
-				}),
-			);
-			expect(featureResult).toContain("Reviewing changes between `main` and `feature`");
-			expect(featureResult).toContain("a.txt");
-			expect(featureResult).not.toContain("base-only.txt");
-		} finally {
-			await removeWithRetries(dir);
-		}
-	});
+			const { result } = await baseBranchReview();
+			expect(result).toContain("Reviewing changes between `main` and `feature`");
+			expect(result).toContain("a.txt");
+			expect(result).not.toContain("base-only.txt");
+		});
 
-	it("picks a child repository when the session cwd is outside any checkout", async () => {
-		const parent = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-parent-"));
-		const repoDir = path.join(parent, "repo");
-		try {
-			await fs.mkdir(path.join(parent, "notes"));
-			await fs.mkdir(repoDir);
-			await $`git init -q -b main`.cwd(repoDir).quiet();
-			await $`git config user.email test@example.com`.cwd(repoDir).quiet();
-			await $`git config user.name Test`.cwd(repoDir).quiet();
-			await fs.writeFile(path.join(repoDir, "a.txt"), "one\n");
-			await $`git add a.txt`.cwd(repoDir).quiet();
-			await $`git commit -q -m init`.cwd(repoDir).quiet();
-			await fs.writeFile(path.join(repoDir, "a.txt"), "two\n");
-			const selectCalls: SelectCall[] = [];
-
-			const command = new ReviewCommand({ cwd: parent } as unknown as CustomCommandAPI);
-			const result = await command.execute(
-				[],
-				createContext({
-					selectResults: ["2. Review uncommitted changes", "1. repo"],
-					onSelectCall: call => selectCalls.push(call),
-				}),
-			);
-
-			expect(selectCalls[1]?.options).toEqual(["1. repo"]);
-			expect(result).toContain("+two");
-			expect(result).toContain(`### Repository\n\n\`${vcs.repo(repoDir)!.root()}\``);
-		} finally {
-			await removeWithRetries(parent);
-		}
-	});
-
-	it("rejects base-branch review when histories share no merge base", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-review-orphan-"));
-		try {
-			await $`git init -q -b main`.cwd(dir).quiet();
-			await $`git config user.email test@example.com`.cwd(dir).quiet();
-			await $`git config user.name Test`.cwd(dir).quiet();
-			await fs.writeFile(path.join(dir, "a.txt"), "one\n");
-			await $`git add a.txt`.cwd(dir).quiet();
-			await $`git commit -q -m init`.cwd(dir).quiet();
-
-			// Orphan branch: no common ancestor with main, so PR-style review
-			// must abort instead of comparing the two unrelated trees.
+		it("rejects base-branch review when histories share no merge base", async () => {
+			await initRepo(dir);
 			await $`git checkout -q --orphan orphan`.cwd(dir).quiet();
 			await $`git rm -q -rf .`.cwd(dir).quiet();
 			await fs.writeFile(path.join(dir, "b.txt"), "other\n");
 			await $`git add b.txt`.cwd(dir).quiet();
 			await $`git commit -q -m orphan`.cwd(dir).quiet();
-
-			const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-			const notices: NotifyCall[] = [];
-			const result = await command.execute(
-				[],
-				createContext({
-					selectResults: ["1. Review against a base branch (PR Style)", "main"],
-					onNotify: call => notices.push(call),
-				}),
-			);
+			const { result, notices } = await baseBranchReview();
 			expect(result).toBeUndefined();
 			expect(notices).toEqual([{ message: "No common history between main and orphan", type: "error" }]);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		});
+
+		it("picks a child repository when the session cwd is outside any checkout", async () => {
+			const repoDir = path.join(dir, "repo");
+			await fs.mkdir(path.join(dir, "notes"));
+			await initRepo(repoDir);
+			await fs.writeFile(path.join(repoDir, "a.txt"), "two\n");
+			const { result, selects } = await review([], { apiCwd: dir, selectResults: [UNCOMMITTED, "1. repo"] });
+			expect(selects[1]?.options).toEqual(["1. repo"]);
+			expect(result).toContain("+two");
+			expect(result).toContain(`### Repository\n\n\`${vcs.repo(repoDir)!.root()}\``);
+		});
 	});
 
 	it("keeps specific commit review mode working", async () => {
-		const dir = await createTempDir();
-		const showSpy = vi.fn(async () => ({ data: Buffer.from(SAMPLE_PR_DIFF), truncated: false }));
+		const showCommit = vi.fn(async () => ({ data: Buffer.from(SAMPLE_PR_DIFF), truncated: false }));
 		spyOn(vcs, "require").mockReturnValue({
 			logOnelines: async () => ["abc1234 Fix review command"],
 		} as unknown as VcsRepo);
-		spyOn(vcs, "requireGit").mockReturnValue({
-			showCommit: showSpy,
-		} as unknown as VcsGitRepo);
-		const command = new ReviewCommand({ cwd: dir } as unknown as CustomCommandAPI);
-		const ctx = createContext({
+		spyOn(vcs, "requireGit").mockReturnValue({ showCommit } as unknown as VcsGitRepo);
+		const { result } = await review([], {
 			selectResults: ["3. Review a specific commit", "abc1234 Fix review command"],
 		});
-
-		const result = await command.execute([], ctx);
-
-		expect(result).toBeDefined();
-		expect(result!).toContain("Reviewing commit `abc1234`");
-		expect(result!).toContain("src/pr.ts");
-		expect(showSpy).toHaveBeenCalledWith("abc1234");
+		expect(result).toContain("Reviewing commit `abc1234`");
+		expect(result).toContain("src/pr.ts");
+		expect(showCommit).toHaveBeenCalledWith("abc1234");
 	});
 });

@@ -4,12 +4,12 @@
  * answered in its own wake turn: the report stays the run's result, and a
  * direct sender still gets the reply.
  */
-import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import type { Context } from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -20,9 +20,12 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+
+setDefaultTimeout(20_000);
 
 const AGENT_ID = "Reporter";
 const PARENT_ID = "Main";
@@ -34,10 +37,19 @@ const PARENT_BODY = "Parent asks: anything else?";
 const WAKE_BODY = "Parent wake: recheck one thing.";
 const MOCK_API_SOURCE = "test/peer-message-after-report";
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+const AGENT: AgentDefinition = {
+	name: "task",
+	description: "test",
+	systemPrompt: "test",
+	tools: ["read"],
+	source: "bundled",
+};
 
 let savedEnv: Record<string, string | undefined> = {};
 let root: string;
 let manager: AsyncJobManager;
+/** Teardown registered by runs and gates, run before the globals reset. */
+const cleanups: Array<() => void> = [];
 
 function restoreEnvValue(key: string, value: string | undefined): void {
 	if (value === undefined) {
@@ -66,6 +78,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	for (const cleanup of cleanups.splice(0)) cleanup();
 	await AgentLifecycleManager.global().dispose();
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
@@ -83,19 +96,11 @@ afterEach(async () => {
 
 /** Text of the newest non-assistant message the model sees. */
 function latestInput(context: Context): string {
-	for (let i = context.messages.length - 1; i >= 0; i--) {
-		const message = context.messages[i];
-		if (message.role === "assistant") continue;
-		const content = message.content as unknown;
-		if (typeof content === "string") return content;
-		if (Array.isArray(content)) {
-			return content
-				.map(part => (part && typeof part === "object" && "text" in part ? String(part.text) : ""))
-				.join("");
-		}
-		return "";
-	}
-	return "";
+	const message = context.messages.findLast(candidate => candidate.role !== "assistant");
+	const content = message?.content as unknown;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.map(part => (part && typeof part === "object" && "text" in part ? String(part.text) : "")).join("");
 }
 
 /** Answers whatever the newest input asks: a peer question, a parent request, a parent wake, else the report. */
@@ -106,6 +111,9 @@ function answer(context: Context): MockResponse {
 	if (input.includes(WAKE_BODY)) return { content: ["WAKE_ANSWER"] };
 	return { content: [REPORT] };
 }
+
+const send = (from: string, body: string, broadcast?: boolean) =>
+	IrcBus.global().send({ from, to: AGENT_ID, body, ...(broadcast ? { broadcast } : {}) });
 
 /** Starts a plain (message-result) subagent run; `beforeResponse` gates request `n` so a test can deliver mid-turn. */
 async function startRun(options: {
@@ -137,13 +145,14 @@ async function startRun(options: {
 	const unregisterSink = manager.registerDeliverySink(PARENT_ID, (_jobId, text) => {
 		deliveries.push(text);
 	});
+	cleanups.push(unregisterSink, () => authStorage.close());
 	// The peer has no session: what the subagent sends it lands on this bus waiter.
 	AgentRegistry.global().register({ id: PEER_ID, displayName: "peer", kind: "sub", session: null });
 	const peerInbox = IrcBus.global().wait(PEER_ID, { from: AGENT_ID }, 10_000);
 	const run = runSubprocess({
 		cwd,
 		artifactsDir,
-		agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
+		agent: AGENT,
 		task: "report",
 		index: 0,
 		id: AGENT_ID,
@@ -167,18 +176,19 @@ async function startRun(options: {
 		enableIrc: true,
 		deferIrcWakeRelease: options.deferIrcWakeRelease,
 	});
-	const close = (): void => {
-		unregisterSink();
-		authStorage.close();
-	};
 	return {
 		run,
-		artifact: path.join(artifactsDir, `${AGENT_ID}.md`),
+		output: async () => (await run).output,
+		artifactText: () => Bun.file(path.join(artifactsDir, `${AGENT_ID}.md`)).text(),
 		artifactsDir,
+		delivered: () => deliveries.join("\n"),
 		deliveries,
-		peerInbox,
-		close,
+		peerReply: async () => (await peerInbox)?.body,
 		mock,
+		/** Whether any request showed the model the peer's message. */
+		sawPeer: () => mock.calls.some(call => latestInput(call.context).includes(PEER_BODY)),
+		followUp: (outputSchema?: object) =>
+			runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "report again", artifactsDir, outputSchema }),
 	};
 }
 
@@ -198,6 +208,7 @@ async function settle(): Promise<void> {
 function gate(n: number) {
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
+	cleanups.push(() => release.resolve());
 	return {
 		started: started.promise,
 		release: () => release.resolve(),
@@ -208,79 +219,6 @@ function gate(n: number) {
 		},
 	};
 }
-
-it("keeps the report when a peer message arrives during the final report turn, and relays the reply to the peer", async () => {
-	const report = gate(1);
-	const child = await startRun({ beforeResponse: report.beforeResponse });
-	try {
-		await report.started;
-		const receipt = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
-		expect(receipt.outcome).toBe("injected");
-		report.release();
-		const result = await child.run;
-		expect(result.output).toBe(REPORT);
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-		await settle();
-		expect(await Bun.file(child.artifact).text()).toBe(REPORT);
-		expect(child.deliveries.join("\n")).not.toContain("PEER_REPLY");
-	} finally {
-		report.release();
-		child.close();
-	}
-}, 20_000);
-
-it("returns the report without waiting for the turn that answers a peer", async () => {
-	const report = gate(1);
-	const peerTurn = gate(2);
-	const child = await startRun({
-		beforeResponse: async request => {
-			await report.beforeResponse(request);
-			await peerTurn.beforeResponse(request);
-		},
-	});
-	try {
-		await report.started;
-		await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
-		report.release();
-		// The peer's turn stays gated until the run returns: a run that waited on it never would.
-		const result = await child.run;
-		expect(result.output).toBe(REPORT);
-		peerTurn.release();
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-	} finally {
-		report.release();
-		peerTurn.release();
-		child.close();
-	}
-}, 20_000);
-
-it("keeps the report when answering the peer takes tool calls", async () => {
-	const report = gate(1);
-	const child = await startRun({
-		beforeResponse: report.beforeResponse,
-		// Report, then answer the peer after looking something up.
-		respond: request => {
-			if (request === 1) return { content: [REPORT] };
-			if (request === 2) {
-				return { content: [{ type: "toolCall", id: "call-peer", name: "read", arguments: { path: "notes.txt" } }] };
-			}
-			return { content: ["PEER_REPLY"] };
-		},
-	});
-	try {
-		await report.started;
-		await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
-		report.release();
-		const result = await child.run;
-		expect(result.output).toBe(REPORT);
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-		await settle();
-		expect(await Bun.file(child.artifact).text()).toBe(REPORT);
-	} finally {
-		report.release();
-		child.close();
-	}
-}, 20_000);
 
 /**
  * Sends `body` from `from` once the report's loop (request 1) has stopped, before the run settles:
@@ -296,59 +234,115 @@ function afterReport(from: string, body: string) {
 			const unsubscribe = session?.subscribe(event => {
 				if (event.type !== "agent_end" && event.type !== "agent_pause") return;
 				unsubscribe?.();
-				sent.resolve(IrcBus.global().send({ from, to: AGENT_ID, body }));
+				sent.resolve(send(from, body));
 			});
 		},
 	};
 }
 
+/** On request 1, start an owned background job that holds the run open until `job` resolves. */
+function holdRunOpen(request: number, job: PromiseWithResolvers<void>): void {
+	if (request !== 1) return;
+	cleanups.push(() => job.resolve());
+	manager.register(
+		"bash",
+		"background work",
+		async () => {
+			await job.promise;
+			return "done";
+		},
+		{ ownerId: AGENT_ID, agentId: AGENT_ID },
+	);
+}
+
+/** Yields `data(request, input)` on every request except `proseRequest`, which ends in prose. */
+function structuredResponder(proseRequest: number, data: (request: number, input: string) => string) {
+	return (request: number, context: Context): MockResponse => {
+		if (context.messages.at(-1)?.role === "toolResult") return { content: ["ok"] };
+		if (request === proseRequest) return { content: ["Working on it."] };
+		const args = { type: "result", data: data(request, latestInput(context)) };
+		return { content: [{ type: "toolCall", id: `yield-${request}`, name: "yield", arguments: args }] };
+	};
+}
+
+it("keeps the report when a peer message arrives during the final report turn, and relays the reply to the peer", async () => {
+	const report = gate(1);
+	const child = await startRun({ beforeResponse: report.beforeResponse });
+	await report.started;
+	expect((await send(PEER_ID, PEER_BODY)).outcome).toBe("injected");
+	report.release();
+
+	expect(await child.output()).toBe(REPORT);
+	expect(await child.peerReply()).toBe("PEER_REPLY");
+	await settle();
+	expect(await child.artifactText()).toBe(REPORT);
+	expect(child.delivered()).not.toContain("PEER_REPLY");
+});
+
+it("returns the report without waiting for the turn that answers a peer", async () => {
+	const report = gate(1);
+	const peerTurn = gate(2);
+	const child = await startRun({
+		beforeResponse: async request => {
+			await report.beforeResponse(request);
+			await peerTurn.beforeResponse(request);
+		},
+	});
+	await report.started;
+	await send(PEER_ID, PEER_BODY);
+	report.release();
+
+	// The peer's turn stays gated until the run returns: a run that waited on it never would.
+	expect(await child.output()).toBe(REPORT);
+	peerTurn.release();
+	expect(await child.peerReply()).toBe("PEER_REPLY");
+});
+
+it("keeps the report when answering the peer takes tool calls", async () => {
+	const report = gate(1);
+	const lookup = { type: "toolCall" as const, id: "call-peer", name: "read", arguments: { path: "notes.txt" } };
+	const child = await startRun({
+		beforeResponse: report.beforeResponse,
+		// Report, then answer the peer after looking something up.
+		respond: request => ({ content: [request === 1 ? REPORT : request === 2 ? lookup : "PEER_REPLY"] }),
+	});
+	await report.started;
+	await send(PEER_ID, PEER_BODY);
+	report.release();
+
+	expect(await child.output()).toBe(REPORT);
+	expect(await child.peerReply()).toBe("PEER_REPLY");
+	await settle();
+	expect(await child.artifactText()).toBe(REPORT);
+});
+
 it("keeps the report when a peer message arrives right after the final report turn", async () => {
 	const peer = afterReport(PEER_ID, PEER_BODY);
 	const child = await startRun({ beforeResponse: peer.beforeResponse });
-	try {
-		const result = await child.run;
-		expect((await peer.sent).outcome).not.toBe("failed");
-		expect(result.output).toBe(REPORT);
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-		await settle();
-		expect(await Bun.file(child.artifact).text()).toBe(REPORT);
-		expect(child.deliveries.join("\n")).not.toContain("PEER_REPLY");
-	} finally {
-		child.close();
-	}
-}, 20_000);
+
+	expect(await child.output()).toBe(REPORT);
+	expect((await peer.sent).outcome).not.toBe("failed");
+	expect(await child.peerReply()).toBe("PEER_REPLY");
+	await settle();
+	expect(await child.artifactText()).toBe(REPORT);
+	expect(child.delivered()).not.toContain("PEER_REPLY");
+});
 
 it("answers a peer message that arrives while the run waits on background work in a turn of its own", async () => {
 	const job = Promise.withResolvers<void>();
 	const peer = afterReport(PEER_ID, PEER_BODY);
 	const child = await startRun({
 		beforeResponse: request => {
-			// The report turn ends with an owned background job still running.
-			if (request === 1) {
-				manager.register(
-					"bash",
-					"background build",
-					async () => {
-						await job.promise;
-						return "build done";
-					},
-					{ ownerId: AGENT_ID, agentId: AGENT_ID },
-				);
-			}
+			holdRunOpen(request, job);
 			peer.beforeResponse(request);
 		},
 	});
-	try {
-		expect((await peer.sent).outcome).not.toBe("failed");
-		job.resolve();
-		const result = await child.run;
-		expect(result.output).toBe(REPORT);
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-	} finally {
-		job.resolve();
-		child.close();
-	}
-}, 20_000);
+
+	expect((await peer.sent).outcome).not.toBe("failed");
+	job.resolve();
+	expect(await child.output()).toBe(REPORT);
+	expect(await child.peerReply()).toBe("PEER_REPLY");
+});
 
 it("lets the agent answer its own child's question while its run waits on that child's work", async () => {
 	const job = Promise.withResolvers<void>();
@@ -363,79 +357,46 @@ it("lets the agent answer its own child's question while its run waits on that c
 	});
 	const child = await startRun({
 		beforeResponse: request => {
-			if (request === 1) {
-				manager.register(
-					"bash",
-					"child's work",
-					async () => {
-						await job.promise;
-						return "child done";
-					},
-					{ ownerId: AGENT_ID, agentId: AGENT_ID },
-				);
-			}
+			holdRunOpen(request, job);
 			// The question is answered before the work it may be blocking finishes.
 			if (request === 2) answering.resolve();
 			childAsked.beforeResponse(request);
 		},
 	});
-	try {
-		expect((await childAsked.sent).outcome).toBe("woken");
-		await answering.promise;
-		job.resolve();
-		expect((await child.run).output).toBe(REPORT);
-	} finally {
-		job.resolve();
-		child.close();
-	}
-}, 20_000);
 
-it("does not park an agent while it still holds a peer's message for a turn of its own", async () => {
-	const peer = afterReport(PEER_ID, PEER_BODY);
-	const held = Promise.withResolvers<() => void>();
-	const child = await startRun({
-		beforeResponse: peer.beforeResponse,
-		idleTtlMs: 1,
-		deferIrcWakeRelease: release => held.resolve(release),
-	});
-	try {
-		expect((await child.run).output).toBe(REPORT);
-		const release = await held.promise;
-		// Real time on purpose: the lifecycle's idle timer is what would park the agent.
-		await Bun.sleep(50);
-		expect(AgentRegistry.global().get(AGENT_ID)?.status).not.toBe("parked");
-		release();
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-	} finally {
-		child.close();
-	}
-}, 20_000);
+	expect((await childAsked.sent).outcome).toBe("woken");
+	await answering.promise;
+	job.resolve();
+	expect(await child.output()).toBe(REPORT);
+});
 
-it("does not park an agent whose released peer message still waits for a pooled yield contract to clear", async () => {
-	const peer = afterReport(PEER_ID, PEER_BODY);
-	const held = Promise.withResolvers<() => void>();
-	const child = await startRun({
-		beforeResponse: peer.beforeResponse,
-		idleTtlMs: 1,
-		deferIrcWakeRelease: release => held.resolve(release),
-	});
-	try {
-		expect((await child.run).output).toBe(REPORT);
+it.each([false, true])(
+	"does not park an agent while it holds a peer's message for its own turn (pooled yield contract: %p)",
+	async pooled => {
+		const peer = afterReport(PEER_ID, PEER_BODY);
+		const held = Promise.withResolvers<() => void>();
+		const child = await startRun({
+			beforeResponse: peer.beforeResponse,
+			idleTtlMs: 1,
+			deferIrcWakeRelease: release => held.resolve(release),
+		});
+		expect(await child.output()).toBe(REPORT);
 		const release = await held.promise;
 		const session = AgentRegistry.global().get(AGENT_ID)?.session;
 		if (!session) throw new Error("kept-alive subagent has no live session");
 		// A pooled worker's yield contract outlives the hold, so the released message stays queued.
-		await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
-		release();
+		if (pooled) {
+			await session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			release();
+		}
 		// Real time on purpose: the lifecycle's idle timer is what would park the agent.
 		await Bun.sleep(50);
 		expect(AgentRegistry.global().get(AGENT_ID)?.status).not.toBe("parked");
-		await session.setWorkPoolYieldItems([]);
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-	} finally {
-		child.close();
-	}
-}, 20_000);
+		if (pooled) await session.setWorkPoolYieldItems([]);
+		else release();
+		expect(await child.peerReply()).toBe("PEER_REPLY");
+	},
+);
 
 it("keeps a follow-up turn's report when a peer message arrives right after it", async () => {
 	const peer = afterReport(PEER_ID, PEER_BODY);
@@ -444,49 +405,30 @@ it("keeps a follow-up turn's report when a peer message arrives right after it",
 		beforeResponse: request => peer.beforeResponse(request - 1),
 		respond: (request, context) => (request === 2 ? { content: ["FOLLOW_UP_REPORT"] } : answer(context)),
 	});
-	try {
-		expect((await child.run).output).toBe(REPORT);
-		const followUp = await runSubagentFollowUpTurn({
-			id: AGENT_ID,
-			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
-			message: "report again",
-			artifactsDir: child.artifactsDir,
-		});
-		expect(followUp.output).toBe("FOLLOW_UP_REPORT");
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-		await settle();
-		expect(await Bun.file(child.artifact).text()).toBe("FOLLOW_UP_REPORT");
-	} finally {
-		child.close();
-	}
-}, 20_000);
+	expect(await child.output()).toBe(REPORT);
+
+	expect((await child.followUp()).output).toBe("FOLLOW_UP_REPORT");
+	expect(await child.peerReply()).toBe("PEER_REPLY");
+	await settle();
+	expect(await child.artifactText()).toBe("FOLLOW_UP_REPORT");
+});
 
 it("keeps a structured run's yield when a peer message arrives as a turn of it ends without yielding", async () => {
 	const child = await startRun({
 		structured: true,
 		// Request 1 ends in prose while a peer message arrives; the driver then reminds the agent to yield.
 		beforeResponse: request => {
-			if (request === 1) void IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+			if (request === 1) void send(PEER_ID, PEER_BODY);
 		},
-		respond: (request, context) => {
-			if (context.messages.at(-1)?.role === "toolResult") return { content: ["ok"] };
-			if (request === 1) return { content: ["Working on it."] };
-			const data = latestInput(context).includes(PEER_BODY) ? "PEER_PAYLOAD" : "INITIAL";
-			return {
-				content: [{ type: "toolCall", id: `yield-${request}`, name: "yield", arguments: { type: "result", data } }],
-			};
-		},
+		respond: structuredResponder(1, (_request, input) => (input.includes(PEER_BODY) ? "PEER_PAYLOAD" : "INITIAL")),
 	});
-	try {
-		const result = await child.run;
-		expect(result.output).toContain("INITIAL");
-		expect(result.output).not.toContain("PEER_PAYLOAD");
-		await settle();
-		expect(child.mock.calls.some(call => latestInput(call.context).includes(PEER_BODY))).toBe(true);
-	} finally {
-		child.close();
-	}
-}, 20_000);
+
+	const output = await child.output();
+	expect(output).toContain("INITIAL");
+	expect(output).not.toContain("PEER_PAYLOAD");
+	await settle();
+	expect(child.sawPeer()).toBe(true);
+});
 
 it("keeps a structured follow-up's yield when a peer message arrives as a turn of it ends without yielding", async () => {
 	let peerSent: Promise<{ outcome: string }> | undefined;
@@ -495,55 +437,37 @@ it("keeps a structured follow-up's yield when a peer message arrives as a turn o
 		// Request 1 yields the first run. Request 2, the follow-up's first turn, ends in prose
 		// while a peer message arrives; the driver then reminds the agent to yield.
 		beforeResponse: request => {
-			if (request === 2) peerSent = IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+			if (request === 2) peerSent = send(PEER_ID, PEER_BODY);
 		},
-		respond: (request, context) => {
-			if (context.messages.at(-1)?.role === "toolResult") return { content: ["ok"] };
-			if (request === 2) return { content: ["Working on it."] };
-			const input = latestInput(context);
-			const data = input.includes(PEER_BODY) ? "PEER_PAYLOAD" : request === 1 ? "INITIAL" : "FOLLOW_UP";
-			return {
-				content: [{ type: "toolCall", id: `yield-${request}`, name: "yield", arguments: { type: "result", data } }],
-			};
-		},
+		respond: structuredResponder(2, (request, input) =>
+			input.includes(PEER_BODY) ? "PEER_PAYLOAD" : request === 1 ? "INITIAL" : "FOLLOW_UP",
+		),
 	});
-	try {
-		expect((await child.run).output).toContain("INITIAL");
-		const followUp = await runSubagentFollowUpTurn({
-			id: AGENT_ID,
-			agent: { name: "task", description: "test", systemPrompt: "test", tools: ["read"], source: "bundled" },
-			message: "report again",
-			artifactsDir: child.artifactsDir,
-			outputSchema: {},
-		});
-		expect((await peerSent)?.outcome).not.toBe("failed");
-		expect(followUp.output).toContain("FOLLOW_UP");
-		expect(followUp.output).not.toContain("PEER_PAYLOAD");
-		await settle();
-		// The peer's message was answered in a turn of its own.
-		expect(child.mock.calls.some(call => latestInput(call.context).includes(PEER_BODY))).toBe(true);
-	} finally {
-		child.close();
-	}
-}, 20_000);
+	expect(await child.output()).toContain("INITIAL");
+
+	const followUp = await child.followUp({});
+	expect((await peerSent)?.outcome).not.toBe("failed");
+	expect(followUp.output).toContain("FOLLOW_UP");
+	expect(followUp.output).not.toContain("PEER_PAYLOAD");
+	await settle();
+	// The peer's message was answered in a turn of its own.
+	expect(child.sawPeer()).toBe(true);
+});
 
 it("still answers the parent's own message that arrives right after the final report turn as the run's result", async () => {
 	const parent = afterReport(PARENT_ID, PARENT_BODY);
 	const child = await startRun({ beforeResponse: parent.beforeResponse });
-	try {
-		const result = await child.run;
-		expect((await parent.sent).outcome).not.toBe("failed");
-		expect(result.output).toBe("PARENT_ANSWER");
-		await settle();
-		// The run's own result carries the answer; no separate wake result follows it.
-		expect(child.deliveries).toEqual([]);
-	} finally {
-		child.close();
-	}
-}, 20_000);
 
-for (const from of [PEER_ID, PARENT_ID]) {
-	it(`keeps the report when a broadcast from ${from === PARENT_ID ? "the parent" : "a peer"} arrives during the final report turn, without replying to it`, async () => {
+	expect(await child.output()).toBe("PARENT_ANSWER");
+	expect((await parent.sent).outcome).not.toBe("failed");
+	await settle();
+	// The run's own result carries the answer; no separate wake result follows it.
+	expect(child.deliveries).toEqual([]);
+});
+
+it.each([PEER_ID, PARENT_ID])(
+	"keeps the report when a broadcast from %s arrives during the final report turn, without replying to it",
+	async from => {
 		const report = gate(1);
 		const broadcastTurn = gate(2);
 		const child = await startRun({
@@ -552,89 +476,63 @@ for (const from of [PEER_ID, PARENT_ID]) {
 				await broadcastTurn.beforeResponse(request);
 			},
 		});
-		try {
-			await report.started;
-			const receipt = await IrcBus.global().send({ from, to: AGENT_ID, body: PEER_BODY, broadcast: true });
-			expect(receipt.outcome).toBe("injected");
-			report.release();
-			const result = await child.run;
-			expect(result.output).toBe(REPORT);
-			// The broadcast still gets its own turn; nothing is sent back for it.
-			broadcastTurn.release();
-			await broadcastTurn.started;
-			await settle();
-			expect(await Bun.file(child.artifact).text()).toBe(REPORT);
-			expect(IrcBus.global().sentSince(AGENT_ID, from, 0)).toBe(false);
-			expect(child.deliveries.join("\n")).not.toContain("PEER_REPLY");
-		} finally {
-			report.release();
-			broadcastTurn.release();
-			child.close();
-		}
-	}, 20_000);
-}
+		await report.started;
+		expect((await send(from, PEER_BODY, true)).outcome).toBe("injected");
+		report.release();
+		expect(await child.output()).toBe(REPORT);
+
+		// The broadcast still gets its own turn; nothing is sent back for it.
+		broadcastTurn.release();
+		await broadcastTurn.started;
+		await settle();
+		expect(await child.artifactText()).toBe(REPORT);
+		expect(IrcBus.global().sentSince(AGENT_ID, from, 0)).toBe(false);
+		expect(child.delivered()).not.toContain("PEER_REPLY");
+	},
+);
 
 it("delivers a parent wake turn's answer, not its reply to a peer message that arrived during it", async () => {
 	const wake = gate(2);
 	const child = await startRun({ beforeResponse: wake.beforeResponse });
-	try {
-		expect((await child.run).output).toBe(REPORT);
-		const woken = await IrcBus.global().send({ from: PARENT_ID, to: AGENT_ID, body: WAKE_BODY });
-		expect(woken.outcome).toBe("woken");
-		await wake.started;
-		const receipt = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
-		expect(receipt.outcome).toBe("injected");
-		wake.release();
-		expect((await child.peerInbox)?.body).toBe("PEER_REPLY");
-		await settle();
-		expect(child.deliveries.join("\n")).toContain("WAKE_ANSWER");
-		expect(child.deliveries.join("\n")).not.toContain("PEER_REPLY");
-		expect(await Bun.file(child.artifact).text()).toBe("WAKE_ANSWER");
-	} finally {
-		wake.release();
-		child.close();
-	}
-}, 20_000);
+	expect(await child.output()).toBe(REPORT);
+
+	expect((await send(PARENT_ID, WAKE_BODY)).outcome).toBe("woken");
+	await wake.started;
+	expect((await send(PEER_ID, PEER_BODY)).outcome).toBe("injected");
+	wake.release();
+
+	expect(await child.peerReply()).toBe("PEER_REPLY");
+	await settle();
+	expect(child.delivered()).toContain("WAKE_ANSWER");
+	expect(child.delivered()).not.toContain("PEER_REPLY");
+	expect(await child.artifactText()).toBe("WAKE_ANSWER");
+});
 
 it("still answers the parent's own request that arrives during the final report turn", async () => {
 	const report = gate(1);
 	const child = await startRun({ beforeResponse: report.beforeResponse });
-	try {
-		await report.started;
-		const receipt = await IrcBus.global().send({ from: PARENT_ID, to: AGENT_ID, body: PARENT_BODY });
-		expect(receipt.outcome).toBe("injected");
-		report.release();
-		const result = await child.run;
-		expect(result.output).toBe("PARENT_ANSWER");
-		await settle();
-		expect(await Bun.file(child.artifact).text()).toBe("PARENT_ANSWER");
-	} finally {
-		report.release();
-		child.close();
-	}
-}, 20_000);
+	await report.started;
+	expect((await send(PARENT_ID, PARENT_BODY)).outcome).toBe("injected");
+	report.release();
+
+	expect(await child.output()).toBe("PARENT_ANSWER");
+	await settle();
+	expect(await child.artifactText()).toBe("PARENT_ANSWER");
+});
 
 it("still shows a peer message to the agent within the run when it arrives while the agent works", async () => {
 	const work = gate(1);
+	const read = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { path: "notes.txt" } };
 	const child = await startRun({
 		beforeResponse: work.beforeResponse,
-		respond: request =>
-			request === 1
-				? { content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "notes.txt" } }] }
-				: { content: [REPORT] },
+		respond: request => ({ content: [request === 1 ? read : REPORT] }),
 	});
-	try {
-		await work.started;
-		const receipt = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
-		expect(receipt.outcome).toBe("injected");
-		work.release();
-		const result = await child.run;
-		expect(result.output).toBe(REPORT);
-		// The run's second request already carried the peer's message.
-		expect(JSON.stringify(child.mock.calls[1]?.context.messages)).toContain(PEER_BODY);
-		expect(child.mock.calls).toHaveLength(2);
-	} finally {
-		work.release();
-		child.close();
-	}
-}, 20_000);
+	await work.started;
+	expect((await send(PEER_ID, PEER_BODY)).outcome).toBe("injected");
+	work.release();
+
+	expect(await child.output()).toBe(REPORT);
+	// The run's second request already carried the peer's message.
+	expect(JSON.stringify(child.mock.calls[1]?.context.messages)).toContain(PEER_BODY);
+	expect(child.mock.calls).toHaveLength(2);
+});

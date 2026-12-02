@@ -175,8 +175,12 @@ const BEST_WIDTH = 34;
 /** Most of the width right of the label column a figures column (`a → b  move`) grows to, so a long figure
  * shows whole rather than clipped while the plot keeps the rest. */
 const FIGURE_SHARE = 0.48;
-/** Least share of a small-multiples column its bars keep; a `best` tag that would squeeze them further goes. */
+/** Least share of an even small-multiples column its bars keep before `best` tags go, then factors ({@link barColumns}). */
 const MIN_BAR_SHARE = 0.4;
+/** Least length a small-multiples column's bars keep: headings wrap or clip first, then the widest figures. */
+const MIN_BAR_ROOM = 16;
+/** Width a small-multiples column takes past its bars and figure: the bars' inset, the figure's offset from its bar, and a gap before the next column's rule. */
+const FIGURE_GAP = 18;
 /** Share of a dense grouped chart's cells at zero from which their figures drop: the stub at the baseline says it. */
 const ZERO_QUIET = 0.2;
 /** Factor within which a move reads as no change, toned neither way. */
@@ -913,10 +917,7 @@ function drawDots(spec: ChartSpec): Layer {
 	// Below 28 units a row has no room for figures over its dots: the axis reads them.
 	const labelled = rowHeight >= 28;
 	const top = references.length ? 16 : 0;
-	const tops = rowTops(spec, top, rowHeight);
-	const bottom = tops.at(-1)!;
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	parts.push(drawValueAxis(scale, series[0]!, top, bottom));
 	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
 	parts.push(referenceLines(references, scale, left, right, top, bottom));
@@ -1304,10 +1305,7 @@ function drawLadder(spec: ChartSpec): Layer {
 	const roomy = spacing.findIndex(gap => gap >= room);
 	const named = roomy >= 0 ? roomy : spacing.indexOf(Math.max(...spacing));
 	const top = 14;
-	const tops = rowTops(spec, top, rowHeight);
-	const bottom = tops.at(-1)!;
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	parts.push(drawValueAxis(scale, series[0]!, top, bottom));
 	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
 	const strong = strongCategories(spec);
@@ -1828,11 +1826,8 @@ function drawBullet(spec: ChartSpec): Layer {
 	const { bar } = metrics;
 	const estimates = estimatedPoints(entry);
 	const top = 16;
-	const tops = rowTops(spec, top, rowHeight);
-	const bottom = tops.at(-1)!;
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	const strong = strongCategories(spec);
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 	parts.push(drawValueAxis(scale, shared ? entry : { ...entry, dim: "percent", unit: "" }, top, bottom));
 	parts.push(categoryLabels(spec, tops, rowHeight, strong));
 	const rule = shared ? `${first.text} ${word}` : word;
@@ -1970,7 +1965,10 @@ function drawWaterfall(spec: ChartSpec): Layer {
 			measure(totalText, TICK_SIZE) * SEMIBOLD_WIDTH + (spareText ? measure(` · ${spareText}`, TICK_SIZE) : 0),
 		) + 8,
 	);
-	const left = PAD + labelColumnWidth(view) + 10;
+	// The total's row sets semibold.
+	const strong = strongCategories(spec);
+	strong.add(categories.length);
+	const left = PAD + labelColumnWidth(view, strong) + 10;
 	const right = WIDTH - PAD - valueWidth;
 	const scale = valueScale(
 		[0, ...starts, ...ends, total.point.value, ...references.map(mark => mark.value)],
@@ -1982,28 +1980,11 @@ function drawWaterfall(spec: ChartSpec): Layer {
 	const { row, bar: barHeight } = barMetrics(count, 1);
 	const rowHeight = labelRow(view, row);
 	const top = references.length ? 16 : 0;
-	const tops = rowTops(view, top, rowHeight);
-	const bottom = tops.at(-1)!;
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight, view);
 	const barTop = (at: number) => tops[at]! + (rowHeight - barHeight) / 2;
-	const strong = strongCategories(spec);
-	strong.add(categories.length);
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 	parts.push(drawValueAxis(scale, entry, top, bottom));
 	parts.push(categoryLabels(view, tops, rowHeight, strong));
-	for (const mark of references) {
-		const x = scale.at(mark.value);
-		parts.push(referenceRule(x, top - 2, x, bottom));
-		const label = clip(mark.label, MAX_CALLOUT_CHARS);
-		const half = measure(label, 10) / 2;
-		parts.push(
-			text(Math.min(Math.max(x, left + half), WIDTH - PAD - half), top - 9, label, {
-				size: 10,
-				fill: "fg",
-				anchor: "middle",
-			}),
-		);
-	}
+	parts.push(referenceLines(references, scale, left, WIDTH - PAD, top, bottom));
 	const emphasized = entry.points.some(point => point?.emphasis);
 	const fall = moveTone(entry.polarity, 0.5) ?? SERIES[1];
 	categories.forEach((_, at) => {
@@ -2403,24 +2384,27 @@ function clockText(seconds: number): string {
 function drawGrid(spec: ChartSpec, style: "heat" | "bars"): Layer {
 	const { series } = spec;
 	const heat = style === "heat";
-	const labelWidth = labelColumnWidth(spec);
-	const left = PAD + labelWidth + 10;
-	const cellWidth = (WIDTH - PAD - left) / series.length;
+	const left = PAD + labelColumnWidth(spec) + 10;
 	const count = spec.categories.length;
 	const rowHeight = labelRow(spec, heat ? (count <= 8 ? 26 : count <= 16 ? 22 : 20) : count <= 8 ? 24 : 20);
-	const headerChars = Math.max(4, Math.floor((cellWidth - 6) / (TICK_SIZE * ADVANCE)));
 	const perSeries = spec.shading === "series";
 	const parts: string[] = [];
-	const headers = series.map(entry => wrapHeader(entry.name, cellWidth - 6, TICK_SIZE * SEMIBOLD_WIDTH));
+	// Heat cells split the width evenly; small multiples fit each column to its figures.
+	const multiples = heat ? undefined : barColumns(spec, left);
+	const even = (WIDTH - PAD - left) / series.length;
+	const columns = multiples ?? series.map((_, at) => ({ x: left + at * even, width: even }));
+	const headers = series.map((entry, at) =>
+		wrapHeader(entry.name, columns[at]!.width - 6, TICK_SIZE * SEMIBOLD_WIDTH),
+	);
 	const headerLines = Math.max(...headers.map(lines => lines.length));
 	series.forEach((entry, index) => {
-		const x = left + index * cellWidth;
+		const { x, width } = columns[index]!;
 		headers[index]!.forEach((content, line) => {
 			// A one-line header sits on the line nearest the cells.
 			const y = 6 + (headerLines - headers[index]!.length + line) * 13;
 			parts.push(
 				heat
-					? text(x + cellWidth / 2, y, content, {
+					? text(x + width / 2, y, content, {
 							size: TICK_SIZE,
 							fill: perSeries ? "fg" : "muted",
 							anchor: "middle",
@@ -2445,38 +2429,20 @@ function drawGrid(spec: ChartSpec, style: "heat" | "bars"): Layer {
 	// Whether any column printed factors of a reference row, which the header then names.
 	let factorNoted = false;
 	series.forEach((entry, index) => {
-		const x = left + index * cellWidth;
+		const { x, width } = columns[index]!;
+		const column = multiples?.[index];
+		// Characters a cell's figure or note keeps.
+		const cellChars = Math.max(4, Math.floor((width - 6) / (TICK_SIZE * ADVANCE)));
 		const values = entry.points.flatMap(point => (point ? [point.value] : []));
 		const own = shade(values);
 		// Bars reach their stated spread (`32 ± 7`) too.
 		const reach = entry.points.flatMap(point => (point ? [point.value + (point.error ?? 0)] : []));
 		// Bars beside reference rows print their factor of their group's reference (`36.3k  2.2×`), toned by the
 		// measure's polarity: the comparison a table of arms against a baseline is about ({@link referenceText}).
-		const allFactors = heat ? [] : referenceFactors(spec, entry);
-		const ratios = allFactors.some(factor => factor !== undefined && (factor >= 2 || factor <= 0.5));
-		// Room past each bar for its row's own figure, factor and `best` tag (the widest row, not the widest of
-		// each), and a clear gap before the next column's rule. What would squeeze the bars under
-		// {@link MIN_BAR_SHARE} of the column goes: first the tag (its figure stays semibold), then the factors.
-		const need = (best: boolean, factored: boolean) =>
-			Math.max(
-				0,
-				...entry.points.map((point, row) => {
-					const factor = allFactors[row];
-					return (
-						measure(point?.text ?? "", TICK_SIZE) * SEMIBOLD_WIDTH +
-						(factored && factor !== undefined ? measure(referenceText(factor, ratios), TICK_SIZE - 1) + 6 : 0) +
-						(best && (entry.best === row || spec.leaders?.[row] === index) ? BEST_WIDTH : 0)
-					);
-				}),
-			) + 18;
-		const fits = (best: boolean, factored: boolean) => cellWidth - need(best, factored) >= MIN_BAR_SHARE * cellWidth;
-		const factored = fits(false, true);
-		const tagged = fits(true, factored);
-		const factors = factored ? allFactors : [];
-		const factorTexts = factors.map(factor => (factor === undefined ? "" : referenceText(factor, ratios)));
+		const factors = column?.factors ?? [];
+		const factorTexts = column?.factorTexts ?? [];
 		if (factorTexts.some(Boolean)) factorNoted = true;
-		const barSpace = Math.max(MIN_BAR_SHARE * cellWidth, cellWidth - need(tagged, factored));
-		const bars = panelScale(heat ? values : reach, x + 2, x + 2 + barSpace);
+		const bars = panelScale(heat ? values : reach, x + 2, x + 2 + (column?.bars ?? width));
 		const reference = heat ? undefined : referenceRules(spec, entry, tops, rowHeight, bars.at);
 		const emphasized = entry.points.some(point => point?.emphasis);
 		// Columns are told apart by their headings: one hue for all, so color stays free for emphasis.
@@ -2487,28 +2453,28 @@ function drawGrid(spec: ChartSpec, style: "heat" | "bars"): Layer {
 			const middle = y + rowHeight / 2;
 			if (!point) {
 				const note = entry.notes[row];
-				if (note) parts.push(noteText(heat ? x + cellWidth / 2 : x + 4, middle, clip(note, headerChars), heat));
+				if (note) parts.push(noteText(heat ? x + width / 2 : x + 4, middle, clip(note, cellChars), heat));
 				return;
 			}
 			const best = entry.best === row || spec.leaders?.[row] === index;
 			if (heat) {
 				const level = perSeries ? own(point.value) : perRow ? byRow[row]!(point.value) : shared(point.value);
 				parts.push(
-					rect(x + 1.5, y + 1.5, cellWidth - 3, rowHeight - 3, color, HEAT_FLOOR + (1 - HEAT_FLOOR) * level, 4),
+					rect(x + 1.5, y + 1.5, width - 3, rowHeight - 3, color, HEAT_FLOOR + (1 - HEAT_FLOOR) * level, 4),
 				);
 				// The best cell of a column is outlined in the success color.
-				if (best) parts.push(outline(x + 1.5, y + 1.5, cellWidth - 3, rowHeight - 3, "success"));
+				if (best) parts.push(outline(x + 1.5, y + 1.5, width - 3, rowHeight - 3, "success"));
 				const style = {
 					size: TICK_SIZE,
 					fill: point.value === 0 ? "muted" : "fg",
 					anchor: "middle",
 					weight: point.emphasis || best || level >= INK_LEVEL ? 600 : undefined,
 				} as const;
-				const label = clip(point.text, headerChars);
+				const label = clip(point.text, cellChars);
 				parts.push(
 					level >= INK_LEVEL
-						? ink(x + cellWidth / 2, middle, label, style)
-						: text(x + cellWidth / 2, middle, label, style),
+						? ink(x + width / 2, middle, label, style)
+						: text(x + width / 2, middle, label, style),
 				);
 				return;
 			}
@@ -2528,28 +2494,28 @@ function drawGrid(spec: ChartSpec, style: "heat" | "bars"): Layer {
 			// A figure clears its group's reference rule and the spread's whisker.
 			const figureX =
 				Math.max(end, reference?.at[row] ?? end, spread ? bars.at(point.value + point.error!) : end) + 4;
+			const bold = point.emphasis || best;
+			const face = TICK_SIZE * (bold ? SEMIBOLD_WIDTH : 1);
+			const figure = fitText(point.text, column?.figure ?? Infinity, face);
 			parts.push(
-				text(figureX, middle, point.text, {
+				text(figureX, middle, figure, {
 					size: TICK_SIZE,
-					fill: point.emphasis || best ? "fg" : "muted",
-					weight: point.emphasis || best ? 600 : undefined,
+					fill: bold ? "fg" : "muted",
+					weight: bold ? 600 : undefined,
 				}),
 			);
-			let after = figureX + measure(point.text, TICK_SIZE) * (point.emphasis || best ? SEMIBOLD_WIDTH : 1) + 5;
+			let after = figureX + measure(figure, face) + 5;
 			if (factorTexts[row]) {
 				const tone = moveTone(entry.polarity, factors[row]!) ?? "muted";
 				parts.push(text(after, middle, factorTexts[row]!, { size: TICK_SIZE - 1, fill: tone }));
 				after += measure(factorTexts[row]!, TICK_SIZE - 1) + 6;
 			}
-			if (best && tagged) parts.push(bestTag(after, middle, TICK_SIZE));
+			if (best && column?.tagged) parts.push(bestTag(after, middle, TICK_SIZE));
 		});
 		if (reference) parts.push(reference.body);
 	});
 	if (!heat) {
-		for (let index = 1; index < series.length; index++) {
-			const x = left + index * cellWidth - 3;
-			parts.push(rule(x, top, x, bottom));
-		}
+		for (const { x } of columns.slice(1)) parts.push(rule(x - 3, top, x - 3, bottom));
 		// Factors name what they are factors of, where every group compares with a row of one name (`vs bash`).
 		const bases = new Set((spec.reference ?? []).map(at => clip(memberName(spec, at), 24)));
 		const versus = factorNoted && bases.size === 1 ? [`vs ${[...bases][0]}`] : [];
@@ -2578,6 +2544,150 @@ function drawGrid(spec: ChartSpec, style: "heat" | "bars"): Layer {
 					high: formatValue(Math.max(...all), series[0]!.dim, series[0]!.unit),
 				};
 	return { height: bottom + 4, body: parts.join(""), notes, ramp };
+}
+
+/** A small-multiples column as {@link barColumns} lays it out. */
+interface BarColumn {
+	/** Left edge. */
+	readonly x: number;
+	readonly width: number;
+	/** Length its longest bar runs. */
+	readonly bars: number;
+	/** Widest a figure sets before it clips: unbounded unless the grid's figures alone overflow it. */
+	readonly figure: number;
+	/** Each row's factor of its group's reference ({@link referenceFactors}); empty where factors do not fit. */
+	readonly factors: readonly (number | undefined)[];
+	/** {@link factors} as printed. */
+	readonly factorTexts: readonly string[];
+	/** Whether its best figure carries a {@link bestTag}. */
+	readonly tagged: boolean;
+}
+
+/**
+ * Small-multiples columns from `left` to the canvas' right edge: each holds its widest row's figure (with
+ * factor and `best` tag) and an even share of the rest for its bars, so no figure runs into the next column
+ * and every column's longest bar runs equally long. Where that share would drop under {@link MIN_BAR_SHARE} of
+ * an even column, the tags go, then the factors. A column narrower than its heading set whole widens at the
+ * others' expense while their bars keep {@link MIN_BAR_ROOM}; where the figures alone leave less, the widest clip.
+ */
+function barColumns(spec: ChartSpec, left: number): BarColumn[] {
+	const { series } = spec;
+	const total = WIDTH - PAD - left;
+	const fits = series.map((entry, index) => {
+		const factors = referenceFactors(spec, entry);
+		const ratios = factors.some(factor => factor !== undefined && (factor >= 2 || factor <= 0.5));
+		const factorTexts = factors.map(factor => (factor === undefined ? "" : referenceText(factor, ratios)));
+		// The widest row's figure, set semibold where it is bold, with its factor and tag where those print.
+		const figure = (tagged: boolean, factored: boolean) =>
+			Math.max(
+				0,
+				...entry.points.map((point, row) => {
+					if (!point) return 0;
+					const best = entry.best === row || spec.leaders?.[row] === index;
+					return (
+						measure(point.text, TICK_SIZE) * (point.emphasis || best ? SEMIBOLD_WIDTH : 1) +
+						(factored && factorTexts[row] ? measure(factorTexts[row]!, TICK_SIZE - 1) + 6 : 0) +
+						(tagged && best ? BEST_WIDTH : 0)
+					);
+				}),
+			);
+		return { factors, factorTexts, figure, heading: headingWidth(entry.name, TICK_SIZE * SEMIBOLD_WIDTH) + 6 };
+	});
+	const levels = [
+		{ tagged: true, factored: true },
+		{ tagged: false, factored: true },
+		{ tagged: true, factored: false },
+		{ tagged: false, factored: false },
+	];
+	const least = Math.max(MIN_BAR_ROOM, (MIN_BAR_SHARE * total) / series.length);
+	const level =
+		levels.find(({ tagged, factored }) =>
+			spread(
+				fits.map(fit => fit.figure(tagged, factored) + FIGURE_GAP),
+				total,
+				least,
+			),
+		) ?? levels.at(-1)!;
+	const figures = fits.map(fit => fit.figure(level.tagged, level.factored));
+	const rooms = figures.map(width => width + FIGURE_GAP);
+	// Headings set whole where the bars keep their least length; else they wrap tighter, or clip.
+	let widths =
+		spread(
+			rooms,
+			total,
+			MIN_BAR_ROOM,
+			fits.map(fit => fit.heading),
+		) ?? spread(rooms, total, MIN_BAR_ROOM);
+	let limit = Infinity;
+	if (!widths) {
+		// The figures alone overflow: the widest clip to one cap, every column's bars keeping their least length.
+		limit = cap(figures, total - series.length * (MIN_BAR_ROOM + FIGURE_GAP));
+		widths = figures.map(width => Math.min(width, limit) + FIGURE_GAP + MIN_BAR_ROOM);
+	}
+	// Bars run equally long; a column widened for its heading keeps the surplus past its figures.
+	const bars = Math.min(...widths.map((width, at) => width - Math.min(figures[at]!, limit) - FIGURE_GAP));
+	let x = left;
+	return widths.map((width, at) => {
+		const column: BarColumn = {
+			x,
+			width,
+			bars,
+			figure: limit,
+			factors: level.factored ? fits[at]!.factors : [],
+			factorTexts: level.factored ? fits[at]!.factorTexts : [],
+			tagged: level.tagged,
+		};
+		x += width;
+		return column;
+	});
+}
+
+/**
+ * `total` split among columns: each its room plus an even share of what the rooms leave, widened to its floor
+ * where that is more, at the expense of the others' share; undefined where that share drops under `least`.
+ */
+function spread(
+	rooms: readonly number[],
+	total: number,
+	least: number,
+	floors: readonly number[] = [],
+): number[] | undefined {
+	const pinned = rooms.map(() => false);
+	for (;;) {
+		let rest = total;
+		let free = 0;
+		rooms.forEach((room, at) => {
+			if (pinned[at]) rest -= floors[at]!;
+			else {
+				rest -= room;
+				free++;
+			}
+		});
+		if (!free) return undefined;
+		const share = rest / free;
+		if (share < least) return undefined;
+		const tight = rooms.flatMap((room, at) => (!pinned[at] && room + share < (floors[at] ?? 0) ? [at] : []));
+		if (!tight.length) return rooms.map((room, at) => (pinned[at] ? floors[at]! : room + share));
+		for (const at of tight) pinned[at] = true;
+	}
+}
+
+/** Largest cap under which `widths`, each held to it, sum to `total`: the widest give way first. */
+function cap(widths: readonly number[], total: number): number {
+	const sorted = widths.toSorted((a, b) => a - b);
+	let rest = total;
+	for (const [at, width] of sorted.entries()) {
+		const even = rest / (sorted.length - at);
+		if (width > even) return even;
+		rest -= width;
+	}
+	return Infinity;
+}
+
+/** Least width `name` sets in whole as a column heading ({@link wrapHeader}): on one line, or two balanced. */
+function headingWidth(name: string, size: number): number {
+	const lines = wrapLabel(name, Infinity, size);
+	return Math.min(measure(name, size), Math.max(...lines.map(line => measure(line, size))));
 }
 
 /**
@@ -3053,12 +3163,9 @@ function drawButterfly(spec: ChartSpec): Layer {
 	const { row, bar: barHeight } = barMetrics(categories.length, 1);
 	const rowHeight = labelRow(spec, row);
 	const top = 18;
-	const tops = rowTops(spec, top, rowHeight);
-	const bottom = tops.at(-1)!;
+	const { tops, bottom, parts } = rowFrame(spec, top, rowHeight);
 	const estimates = sides.map(estimatedPoints);
 
-	const parts: string[] = [];
-	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
 	parts.push(categoryLabels(spec, tops, rowHeight, strongCategories(spec)));
 	parts.push(text(spine - 8, 6, clip(loss.name, 24), { size: TICK_SIZE, fill: "muted", anchor: "end" }));
 	parts.push(text(spine + 8, 6, clip(gain.name, 24), { size: TICK_SIZE, fill: "muted" }));
@@ -4016,15 +4123,18 @@ function labelLines(names: readonly string[], wrap: boolean): string[][] {
 }
 
 /**
- * `name` over two lines of at most `width` at `size`: split after the space
- * (or, in an identifier or path, the `/ . _ - , : +`, before the `(`, or
- * between camel-cased words) that balances the lines best, the second
- * clipped if still too long. A name with no such break clips on one line.
+ * `name` over two lines of at most `width` at `size`: split before a
+ * parenthetical that fits the second line whole (`Frankengine FP8`,
+ * `(main@6536cdd, Nov 30)`); else after the space (or, in an identifier or
+ * path, the `/ . _ - , : +`, before the `(`, or between camel-cased words)
+ * that balances the lines best, the second clipped if still too long. A
+ * name with no such break clips on one line.
  * Category names ({@link labelLines}) and column headings
  * ({@link wrapHeader}) wrap through it.
  */
 function wrapLabel(name: string, width: number, size: number): string[] {
 	let best: { lines: string[]; cost: number } | undefined;
+	let aside: { lines: string[]; cost: number } | undefined;
 	for (let at = 1; at < name.length; at++) {
 		const [before, after] = [name[at - 1]!, name[at]!];
 		const space = before === " ";
@@ -4036,10 +4146,13 @@ function wrapLabel(name: string, width: number, size: number): string[] {
 		if (!first || !second || firstWidth > width) continue;
 		// The longer line sets the cost (a first line filled as far as it goes where the rest overflows anyway);
 		// a break inside an identifier costs a little, so words part at spaces where they can.
-		const cost = Math.max(firstWidth, measure(second, size)) + (space ? 0 : 8);
+		const secondWidth = measure(second, size);
+		const cost = Math.max(firstWidth, secondWidth) + (space ? 0 : 8);
+		if (second.startsWith("(") && secondWidth <= width && (!aside || cost < aside.cost))
+			aside = { lines: [first, second], cost };
 		if (!best || cost < best.cost) best = { lines: [first, fitText(second, width, size)], cost };
 	}
-	return best?.lines ?? [fitText(name, width, size)];
+	return (aside ?? best)?.lines ?? [fitText(name, width, size)];
 }
 
 /** Each category's label lines ({@link labelLines}): its own name, or its member name beside a group. */
@@ -4206,6 +4319,22 @@ function groupChars(groups: readonly ChartGroup[]): number {
 	return Math.max(MAX_GROUP_CHARS, MAX_LABEL_CHARS + MAX_GROUP_CHARS - widest);
 }
 
+/**
+ * A row chart's frame from `top`: each row's top laid out over `layout`, the bottom edge, and a parts
+ * list seeded with a band behind every highlighted row of `spec`.
+ */
+function rowFrame(
+	spec: ChartSpec,
+	top: number,
+	rowHeight: number,
+	layout: ChartSpec = spec,
+): { tops: number[]; bottom: number; parts: string[] } {
+	const tops = rowTops(layout, top, rowHeight);
+	const parts: string[] = [];
+	for (const at of highlighted(spec)) parts.push(band(PAD - 4, tops[at]!, WIDTH - 2 * PAD + 8, rowHeight));
+	return { tops, bottom: tops.at(-1)!, parts };
+}
+
 /** Top of each category's row from `top`, a {@link GROUP_GAP} parting consecutive groups, then the bottom of the last row. */
 function rowTops(spec: ChartSpec, top: number, rowHeight: number): number[] {
 	const sizes = spec.groups?.map(group => group.members.length) ?? [spec.categories.length];
@@ -4219,13 +4348,18 @@ function rowTops(spec: ChartSpec, top: number, rowHeight: number): number[] {
 	return tops;
 }
 
-/** Width of the category label column: the widest name, or the widest group name beside the widest member. */
-function labelColumnWidth(spec: ChartSpec): number {
+/**
+ * Width of the category label column: the widest name, or the widest group name beside the widest member;
+ * `strong` names ({@link categoryLabels}) set semibold.
+ */
+function labelColumnWidth(spec: ChartSpec, strong: ReadonlySet<number> = strongCategories(spec)): number {
 	// One line sets at the label size, a wrapped pair a step smaller.
 	const widest = Math.max(
 		0,
-		...categoryLines(spec).flatMap(lines =>
-			lines.map(line => measure(line, lines.length > 1 ? WRAP_SIZE : LABEL_SIZE)),
+		...categoryLines(spec).flatMap((lines, at) =>
+			lines.map(
+				line => measure(line, lines.length > 1 ? WRAP_SIZE : LABEL_SIZE) * (strong.has(at) ? SEMIBOLD_WIDTH : 1),
+			),
 		),
 	);
 	const { groups } = spec;

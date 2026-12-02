@@ -60,6 +60,7 @@ fn session_with(dir: &Path, extra: &[(&str, &str)], vfs: Option<VfsFs>) -> Sessi
 		fs,
 		vfs,
 		runtime: tokio::runtime::Handle::current(),
+		extras: None,
 		output_decoding: None,
 	})
 	.unwrap()
@@ -187,6 +188,9 @@ async fn each_name_runs_its_own_dialect() {
 		("bash -c 'echo ${BASH_VERSION+bash}${ZSH_VERSION+zsh}'".to_owned(), "bash\n"),
 		("zsh -fc 'echo ${BASH_VERSION+bash}${ZSH_VERSION+zsh}'".to_owned(), "zsh\n"),
 		("zsh -fc 'x=ab; print -r -- ${(U)x}'".to_owned(), "AB\n"),
+		("bash --version | head -n1 | cut -d' ' -f1-2".to_owned(), "GNU bash,\n"),
+		("zsh --version | cut -d' ' -f1-2".to_owned(), "zsh 5.9\n"),
+		("zsh --help | head -n1".to_owned(), "Usage: zsh [<options>] [<argument> ...]\n"),
 	] {
 		assert_eq!(out(&mut s, &command).await, expected, "{command}");
 	}

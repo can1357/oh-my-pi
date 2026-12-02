@@ -24,3 +24,13 @@ checksum-freshness = true
 # git checkouts and no-op formatter rewrites stop invalidating artifacts whose
 # sources did not change (as in stencil).
 fingerprint = "content"
+
+# Remap compiler paths in objects and crate metadata; downstream units depend
+# on that metadata. `object` alone leaves local source paths in .rmeta files.
+# Keep mutable build-script outputs checkout-local; share compiler results via
+# a content-addressed rustc wrapper, not a common build-dir.
+[profile.dev]
+trim-paths = "all"
+
+[profile.release]
+trim-paths = "all"
