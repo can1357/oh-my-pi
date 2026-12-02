@@ -1,3 +1,4 @@
+import { ToolError, toWorkerErrorPayload } from "../../tools/tool-errors";
 import type { EvalDisplayOutput } from "../types";
 
 export interface EvalPreludeSource {
@@ -31,16 +32,46 @@ export interface RunErrorPayload {
 	isToolError?: boolean;
 }
 
+/** Encode a thrown value for eval IPC; primitive throws carry only their message. */
+export function evalErrorPayload(error: unknown): RunErrorPayload {
+	return error instanceof Error ? toWorkerErrorPayload(error) : { message: String(error) };
+}
+
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
+
+/** Rebuilds a {@link RunErrorPayload} as a thrown error on the receiving side: a {@link ToolError} when flagged, else an Error. */
+export function errorFromRunPayload(payload: RunErrorPayload): Error {
+	const ctor = payload.isToolError ? ToolError : Error;
+	const error = new ctor(payload.message);
+	if (payload.name) error.name = payload.name;
+	if (payload.stack) error.stack = payload.stack;
+	return error;
+}
 
 /** Request to inspect or invoke the retained JavaScript tool registry. */
 export type JsToolRequest =
 	| { op: "describe"; names: string[] }
 	| { op: "call"; name: string; args: Record<string, unknown> };
 
+/** A run's touch log (`eval/touch-log.ts`) and the staged hook directory it logs with (`eval/touch-hook`). */
+export interface RunTouchLog {
+	sock: string;
+	hook: string;
+	roots?: string[];
+	skip?: string[];
+}
+
 export type WorkerInbound =
 	| { type: "init"; snapshot: SessionSnapshot }
-	| { type: "run"; runId: string; code: string; filename: string; snapshot: SessionSnapshot }
+	| {
+			type: "run";
+			runId: string;
+			code: string;
+			filename: string;
+			snapshot: SessionSnapshot;
+			/** Where the run logs what it changes (`shared/file-tracking.ts`). */
+			touchLog?: RunTouchLog;
+	  }
 	| ({ type: "tool"; runId: string } & JsToolRequest)
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	| { type: "close" };

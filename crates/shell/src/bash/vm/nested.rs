@@ -35,7 +35,7 @@ use crate::bash::{
 	fs::{Stat, StatKind},
 	host::EnvView,
 	ids::{Dialect, ModeId},
-	invocation::{self, Input, ShellArgs},
+	invocation::{Input, ShellArgs},
 	store::{Attrs, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, Table, TrapKey},
 };
 
@@ -98,10 +98,10 @@ pub fn start(
 		Err(err) => return reply(vp, 2, err.render(&argv[0]), err.status()),
 	};
 	if args.help {
-		return reply(vp, 1, invocation::help_text(&args.shell_name), 0);
+		return reply(vp, 1, args.help_text(), 0);
 	}
 	if args.version {
-		return reply(vp, 1, invocation::version_text(), 0);
+		return reply(vp, 1, args.version_text(), 0);
 	}
 	if args.pretty_print {
 		let diag = crate::bash::diag::Diag::Unsupported {
@@ -178,7 +178,8 @@ pub fn start(
 	// Bash rewrites an inherited `$PWD` only in the POSIX mode it starts in,
 	// not in the one `sh` turns on after its startup files.
 	let posix = args.mode.dialect() != Dialect::Zsh && args.posix_at_start(&pairs);
-	let new = New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin, posix };
+	let new =
+		New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin, posix, script_file: false };
 	launch(k, vp, cx, &new, &src, stdin)
 }
 
@@ -209,7 +210,15 @@ pub fn start_script(
 	let pairs = env_pairs(env);
 	let dollar0 = args.dollar0_in(&pairs);
 	// Bash starts it over with POSIX mode off when it reads `$PWD`.
-	let new = New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin: "", posix: false };
+	let new = New {
+		args: &args,
+		env,
+		pairs: &pairs,
+		dollar0: &dollar0,
+		origin: "",
+		posix: false,
+		script_file: true,
+	};
 	launch(k, vp, cx, &new, text, false)
 }
 
@@ -222,16 +231,18 @@ fn env_pairs(env: &EnvView) -> Vec<(BString, BString)> {
 
 /// What a new shell starts from.
 struct New<'a> {
-	args:    &'a ShellArgs,
-	env:     &'a EnvView,
+	args:        &'a ShellArgs,
+	env:         &'a EnvView,
 	/// [`Self::env`] as pairs.
-	pairs:   &'a [(BString, BString)],
-	dollar0: &'a [u8],
+	pairs:       &'a [(BString, BString)],
+	dollar0:     &'a [u8],
 	/// `$-`'s `c` or `s` (`MiscKey::RunOrigin`), empty for a script.
-	origin:  &'static str,
+	origin:      &'static str,
 	/// Whether the shell starts in POSIX mode (`--posix`, `-o posix`,
 	/// `POSIXLY_CORRECT`) when it reads the inherited `$PWD` ([`new_pwd`]).
-	posix:   bool,
+	posix:       bool,
+	/// Started by [`start_script`] (see [`EventData::Subshell`]).
+	script_file: bool,
 }
 
 /// Start the new shell `new` describes, reading `src` (standard input when
@@ -249,7 +260,7 @@ fn launch(
 	src: &[u8],
 	stdin: bool,
 ) -> Option<Flow> {
-	let New { args, env, pairs, dollar0, origin, posix } = *new;
+	let New { args, env, pairs, dollar0, origin, posix, script_file } = *new;
 	// The environment the new shell starts from, with the `$PWD` it binds:
 	// bash binds it before it expands `BASH_ENV` or `ENV`.
 	let rebound;
@@ -343,7 +354,7 @@ fn launch(
 		push_script(&mut child, text, 1, ScriptKind::Source);
 	}
 	let vpid = child.vpid;
-	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid });
+	k.emit_op(cx, vp, 0, EventData::Subshell { child: vpid, script_file });
 	k.spawned.push(Box::new(child));
 	let s = st(vp);
 	s.wait_for = vec![vpid];

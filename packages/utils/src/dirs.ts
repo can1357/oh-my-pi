@@ -171,8 +171,10 @@ export interface EquivalentPathOptions {
 
 export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
 	const resolvedPath = path.resolve(inputPath);
+	// Windows 8.3 aliases survive `realpathSync`; expand them so short and long spellings agree.
+	// Only an existing path can be expanded, so a missing suffix is joined after its ancestor's expansion.
 	try {
-		return fs.realpathSync(resolvedPath);
+		return expandWindowsLongPath(fs.realpathSync(resolvedPath));
 	} catch {
 		if (!options?.throughMissing) return resolvedPath;
 	}
@@ -184,7 +186,7 @@ export function resolveEquivalentPath(inputPath: string, options?: EquivalentPat
 		missing.unshift(path.basename(current));
 		current = parent;
 		try {
-			return path.join(fs.realpathSync(current), ...missing);
+			return path.join(expandWindowsLongPath(fs.realpathSync(current)), ...missing);
 		} catch {
 			// Keep walking: a higher ancestor may exist.
 		}
@@ -332,13 +334,16 @@ export function directoryIsEnterableSync(dir: string): boolean {
 }
 
 /**
- * Project directory when it is enterable, otherwise a safe fallback.
- * Used by spawns that must preserve project-relative behavior when healthy.
+ * `dir` (default: the project directory) when it is enterable, otherwise the
+ * project directory, otherwise the home directory. Used by spawns that must
+ * preserve directory-relative behavior when healthy but still start after the
+ * directory was removed (e.g. a deleted worktree).
  */
-export function getSafeProjectCwd(): string {
+export function getSafeProjectCwd(dir?: string): string {
+	if (dir !== undefined && directoryIsEnterableSync(dir)) return dir;
 	try {
-		const dir = getProjectDir();
-		if (directoryIsEnterableSync(dir)) return dir;
+		const projectDir = getProjectDir();
+		if (directoryIsEnterableSync(projectDir)) return projectDir;
 	} catch {}
 	return os.homedir();
 }
@@ -606,6 +611,36 @@ export function __resetDirsFromEnvForTests(): void {
 	refreshDirsFromEnv();
 }
 
+/** `process.env` keys {@link setAgentDir} and {@link setProfile} write. */
+const AGENT_DIR_ENV_KEYS = ["PI_CODING_AGENT_DIR", ...PROFILE_ENV_KEYS] as const;
+
+/**
+ * Test-only: capture the profile + directory state — the active profile, the
+ * resolver, the pre-profile `PI_CODING_AGENT_DIR` snapshot, and the
+ * `PI_CODING_AGENT_DIR`/`OMP_PROFILE`/`PI_PROFILE` env values — and return a
+ * function that puts exactly that state back (an absent env value stays
+ * absent). Unlike {@link __resetDirsFromEnvForTests}, the restore derives
+ * nothing from the environment: the env cannot tell the active profile from an
+ * `OMP_PROFILE` written after module load, and it does not hold the pre-profile
+ * agent dir `setProfile(undefined)` returns to. Production code MUST NOT call
+ * this.
+ */
+export function __saveDirsForTests(): () => void {
+	const savedProfile = activeProfile;
+	const savedDirs = dirs;
+	const savedPreProfileAgentDirEnv = preProfileAgentDirEnv;
+	const savedEnv = AGENT_DIR_ENV_KEYS.map(key => [key, process.env[key]] as const);
+	return () => {
+		activeProfile = savedProfile;
+		dirs = savedDirs;
+		preProfileAgentDirEnv = savedPreProfileAgentDirEnv;
+		for (const [key, value] of savedEnv) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	};
+}
+
 /** Activate a named profile. Passing undefined or "default" returns to the default profile. */
 export function setProfile(profile: string | undefined): void {
 	const next = normalizeProfileName(profile);
@@ -666,6 +701,11 @@ export function getProjectAgentDir(cwd: string = getProjectDir()): string {
 /** Get the reports directory (~/.omp/reports). */
 export function getReportsDir(): string {
 	return dirs.rootSubdir("reports", "state");
+}
+
+/** Get the debug signal directory (~/.omp/debug): `omp debug` request and result files, keyed by pid. */
+export function getDebugSignalDir(): string {
+	return dirs.rootSubdir("debug", "state");
 }
 
 /**

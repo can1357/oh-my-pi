@@ -24,11 +24,14 @@ import {
 	type ModelBrowserItem,
 	type ModelBrowserRegistry,
 	type ModelBrowserSource,
+	measuredPerf,
 	providerMark,
 	type SessionModelScope,
 	sessionModelScopeWork,
 	thinkingDotToken,
+	tieredPerf,
 } from "../../../modes/view-model/overlays/model-browser";
+import { frontierModels, frontierPointIds, frontierPoints } from "../../../modes/view-model/overlays/model-frontier";
 import {
 	type ModelPickerCallbacks,
 	type ModelPickerOptions,
@@ -107,8 +110,8 @@ function pickerBrowser(
 	emptyText?: () => string | undefined,
 ): ModelBrowserState {
 	const browser = new ModelBrowserState(source, { currentContextTokens, markOverContext: true, emptyText });
-	// The rail's logos name each row's provider: picker rows show the model id alone.
-	browser.setPickerProvider(false);
+	// The rail's logos name each row's provider and the thinking chip the highlighted one's ID: rows show names.
+	browser.setPickerNames(true);
 	return browser;
 }
 
@@ -406,18 +409,39 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const level = (): TspPickerLevel | null => {
 		const shown = slider();
 		if (!shown) return null;
-		// The rows leave their provider out: the chip names the highlighted one's.
-		const provider = browser.selected()?.model.provider ?? "";
+		// The rows show names: the chip names the highlighted one's `provider/id`.
+		const selector = browser.selected()?.selector;
 		return {
 			label: "Thinking",
 			steps: shown.steps.map(id => ({ id, label: STEP_LABELS[id] ?? id })),
 			value: shown.value,
-			...(provider ? { detail: provider } : {}),
+			...(selector ? { detail: selector } : {}),
 			icon: "brain",
 			keys: ["left", "right"],
 			...(shown.disabled ? { disabled: shown.disabled } : {}),
 		};
 	};
+
+	// The frontier card follows the rail's scope and the catalog, never the query or the highlight.
+	const frontier = computed(() => {
+		const all = modelItems();
+		const active = scope();
+		const provider = active.slice(PROVIDER_SCOPE.length);
+		const scoped = active === ALL_SCOPE ? all : all.filter(item => item.provider === provider);
+		const perf = source.modelPerf;
+		const tiers = tieredPerf(perf);
+		return frontierModels(scoped.length > 0 ? scoped : all, {
+			providerOrder: source.modelProviderOrder,
+			speedOf: item =>
+				measuredPerf(perf, item, source.serviceTierFor?.(item.model), tiers)?.perf.tps ??
+				item.model.tps ??
+				undefined,
+		});
+	});
+	const frontierChart = computed(() => {
+		const models = frontier();
+		return { points: frontierPoints(models), pointIds: frontierPointIds(models) };
+	});
 
 	const current = (): string | undefined =>
 		mode() === "role" ? currentQuickRole : mode() === "task" ? options.taskSelector : options.currentSelector;
@@ -490,7 +514,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			search="list"
 			density="snug"
 			layout="rows"
-			preview="none"
+			preview={() => (roleMode() ? "none" : "aside")}
 			placeholder={() => (mode() === "task" ? "Search Task models…" : "Search, @ for roles…")}
 			scopes={() => (mode() === "role" ? undefined : scopes())}
 			scope={() => (mode() === "role" ? undefined : scope())}
@@ -547,6 +571,29 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 						return;
 				}
 			}}
-		/>
+		>
+			{() =>
+				roleMode()
+					? null
+					: [
+							<text key="frontier-head" text="Frontier" role="omp.picker.title" />,
+							<chart
+								key="frontier"
+								kind="scatter"
+								frontier="up-left"
+								xLog
+								xUnit="$"
+								xLabel="$/M"
+								yLabel="Int"
+								points={() => frontierChart().points}
+								selected={() => {
+									const row = rows().selected;
+									return row ? frontierChart().pointIds.get(row) : undefined;
+								}}
+								onSelect={id => void browser.routePickerItem(id, false)}
+							/>,
+						]
+			}
+		</picker>
 	);
 }

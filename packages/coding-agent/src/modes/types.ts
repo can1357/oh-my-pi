@@ -22,6 +22,7 @@ import type {
 	ExtensionUISelectItem,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
+	TranscriptEvent,
 } from "../extensibility/extensions";
 import type {
 	CompactOptions,
@@ -85,7 +86,7 @@ import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
 import type { EventBus } from "../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { BlockedKind } from "../utils/run-status";
-import type { TokenRateMeter } from "../utils/token-rate";
+import type { TokenRateReading } from "../utils/token-rate";
 import type { TranscriptReplica } from "./interactive/transcript-replica";
 import type { EventController } from "./controllers/event-controller";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
@@ -326,12 +327,15 @@ export interface PendingTool {
 	updateArgs(args: unknown, toolCallId: string, timestamp?: number): void;
 	/** The edit preview a streaming edit-like call pushes. */
 	updateStreamPreview(preview: unknown): void;
-	/** A progress frame (`partial`) or the final result. */
-	updateResult(result: ToolCallResult, partial: boolean, toolCallId: string): void;
+	/**
+	 * A progress frame (`partial`) or the final result. `at` dates a result replayed from history
+	 * (wall-clock ms): it times the call's run, and plays no live effect; a live one leaves it unset.
+	 */
+	updateResult(result: ToolCallResult, partial: boolean, toolCallId: string, at?: number): void;
 	/** The args are final (message end). */
 	setArgsComplete(toolCallId: string): void;
-	/** The call began executing. */
-	setExecutionStarted(toolCallId: string): void;
+	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
+	setExecutionStarted(toolCallId: string, at?: number): void;
 	/** The call returned but its background job keeps sending frames into the card. */
 	parkAsBackground(): void;
 	/** No more events arrive: stop animations and settle the block. */
@@ -504,6 +508,8 @@ export interface InteractiveModeContext {
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
+	/** Whether a dialog holds the composer's place. */
+	editorAreaDialogOpen(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
 	applySessionPin(sessionId: string, pinned: boolean): void;
 	syncComposerShape(): void;
@@ -540,6 +546,16 @@ export interface InteractiveModeContext {
 	};
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */
 	focusAgentSession(id: string): Promise<void>;
+	/** Whether a draft may be addressed to agent `id` (a local subagent other than the viewed one). */
+	isAddressable(id: string): boolean;
+	/**
+	 * Send `text` to agent `id` as the user's message without moving the view (a parked agent
+	 * revives; a busy one is steered), and record it as an `omp.fleet.sent` row. Throws a
+	 * user-displayable Error when the agent cannot take it.
+	 */
+	sendToAgent(id: string, text: string, images?: readonly ImageContent[]): Promise<void>;
+	/** A finished background agent or job leaves a receipt in the transcript (a native host draws the tray). */
+	drawsFleetReceipts(): boolean;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
 	focusParentSession(): Promise<void>;
 	/** Return the view to the main session (delegates to SessionFocusController.unfocus). */
@@ -696,7 +712,7 @@ export interface InteractiveModeContext {
 	 */
 	servedModelTracker: ServedModelTracker;
 	/** Live gen tok/s for the working row; fed by streamed deltas, reset per run. */
-	tokenRate: TokenRateMeter;
+	tokenRate: TokenRateReading;
 	/**
 	 * What holds the status row's working row, undefined while none does (the idle retry hint and
 	 * a background compaction, `hud.status.background.run`, are not working rows). Replaces the
@@ -778,6 +794,12 @@ export interface InteractiveModeContext {
 	 * URL (`out://`). Wired to the display flags; registers nothing in {@link pendingTools}.
 	 */
 	presentToolCall(spec: ToolCallSpec, options?: { readonly before?: TranscriptBlock }): PendingTool;
+	/**
+	 * Mount the files a settled call changed outside the edit tools (its result's `details.changes`),
+	 * each as the card of the edit or write call that would have made the change, after what the
+	 * transcript holds. `at` dates them (a replayed result's time; default now).
+	 */
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void;
 	/** Mount an empty read group (`read.toolResultPreview`, expansion and presenters wired); reads join via `updateArgs`. */
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool;
 	/**
@@ -790,6 +812,11 @@ export interface InteractiveModeContext {
 		run: ExecRun,
 		options?: { readonly deferred?: boolean; readonly recorded?: BashExecutionMessage | PythonExecutionMessage },
 	): ExecRunPresentation;
+	/**
+	 * Mount a session event's notice (a TTSR hit, a todo reminder), drawn as the extension
+	 * transcript presenters ask. `event` may change while on screen (a TTSR hit merging more rules).
+	 */
+	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock;
 	/** What `block` shows (assistant reply, tool call, exec run, message), undefined for static blocks. */
 	transcriptEntry(block: TranscriptBlock): TranscriptEntry | undefined;
 	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */
@@ -1075,6 +1102,8 @@ export interface InteractiveModeContext {
 	handleBtwEscape(): boolean;
 	/** Gives the keys to the ask waiting above the composer; false when none waits. */
 	focusAsk(): boolean;
+	/** Cancels the ask waiting above the composer, as its Cancel does; false when none waits. */
+	cancelAsk(): boolean;
 	/** Vim for a dialog's text box (start mode, clipboard registers) while `tui.vimMode` is on. */
 	dialogVim(): DialogVim | undefined;
 	/** The composer talks to a `/btw` note (Tern): plain drafts go to its topic as follow-ups. */
@@ -1112,6 +1141,10 @@ export interface InteractiveModeContext {
 	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void;
 	/** The jobs sheet (the jobs pill's), on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
+	/** On a native host with the tray: open the Tape (the fleet over time); false elsewhere. */
+	openFleetTape(): boolean;
+	/** On a native host with the tray: move the keys into its glance; false elsewhere or with nothing on it. */
+	focusFleet(): boolean;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */
 	dismissCommandReport(): boolean;
 	/**

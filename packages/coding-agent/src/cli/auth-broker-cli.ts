@@ -23,6 +23,7 @@ import {
 	AuthStorage,
 	getEnvApiKey,
 	getOAuthProviders,
+	isLoginListed,
 	isSameOAuthAccount,
 	listProvidersWithEnvKey,
 	matchesReplacementCredential,
@@ -51,7 +52,8 @@ import {
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
 import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
-import { generateToken, readTokenFile, writeTokenFile } from "./token-file";
+import { untilShutdownSignal } from "./shutdown-signal";
+import { generateToken, printTokenFile, readTokenFile, writeTokenFile } from "./token-file";
 
 export type AuthBrokerAction = "serve" | "token" | "login" | "logout" | "status" | "import" | "migrate" | "list";
 
@@ -174,36 +176,7 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 			.finally(() => storage.close())
 			.then(stopped.resolve, stopped.reject);
 	};
-	const onSigint = (): void => shutdown("SIGINT");
-	const onSigterm = (): void => shutdown("SIGTERM");
-	process.once("SIGINT", onSigint);
-	process.once("SIGTERM", onSigterm);
-
-	try {
-		await stopped.promise;
-	} finally {
-		process.off("SIGINT", onSigint);
-		process.off("SIGTERM", onSigterm);
-	}
-}
-
-async function runToken(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	if (flags.regenerate) {
-		const next = generateToken();
-		await writeTokenFile(getTokenFilePath(), next);
-		if (flags.json) {
-			process.stdout.write(`${JSON.stringify({ token: next, path: getTokenFilePath() })}\n`);
-		} else {
-			process.stdout.write(`${next}\n`);
-		}
-		return;
-	}
-	const token = await ensureToken();
-	if (flags.json) {
-		process.stdout.write(`${JSON.stringify({ token, path: getTokenFilePath() })}\n`);
-	} else {
-		process.stdout.write(`${token}\n`);
-	}
+	await untilShutdownSignal(shutdown, stopped.promise);
 }
 
 async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
@@ -217,7 +190,12 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 	let providerArg: string;
 	try {
-		providerArg = flags.provider ?? (await pickOAuthProvider(rl, providers));
+		providerArg =
+			flags.provider ??
+			(await pickOAuthProvider(
+				rl,
+				providers.filter(p => isLoginListed(p)),
+			));
 		if (!providers.some(p => p.id === providerArg)) {
 			throw new Error(
 				`Unknown OAuth provider '${providerArg}'. Known: ${providers
@@ -323,7 +301,7 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	applyUnpausedProviders(await resolveEffectiveSettings());
-	const providers = getOAuthProviders();
+	const providers = getOAuthProviders().filter(p => isLoginListed(p));
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);
 		return;
@@ -794,7 +772,7 @@ export async function runAuthBrokerCommand(cmd: AuthBrokerCommandArgs): Promise<
 			await runServe(cmd.flags);
 			return;
 		case "token":
-			await runToken(cmd.flags);
+			await printTokenFile(getTokenFilePath(), ensureToken, cmd.flags);
 			return;
 		case "login":
 			await runLogin(cmd.flags);

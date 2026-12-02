@@ -61,6 +61,7 @@ import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
+import { providerIconsRevision } from "../../../config/provider-icons";
 
 /** The rule between the Recent block and the rest. */
 export const SEPARATOR = Object.freeze({ separator: true as const });
@@ -109,9 +110,12 @@ interface PickerRowKey {
 	/** The source's preference store (role labels and visibility). */
 	readonly preferences: object;
 	readonly revision: number;
-	readonly pickerProvider: boolean;
+	/** Whether row labels are model names ({@link ModelBrowserState.setPickerNames}). */
+	readonly pickerNames: boolean;
 	/** Whether rows over the session's context are flagged (the tokens they compare against are kept per row). */
 	readonly markOverContext: boolean;
+	/** {@link providerIconsRevision}: rows hold provider marks, which a configured icon changes. */
+	readonly icons: number;
 }
 
 /** Picker rows per item for one {@link PickerRowKey}, valid until a price falls due. */
@@ -136,8 +140,9 @@ function storeServes(store: PickerRowStore, key: PickerRowKey): boolean {
 		store.roles === key.roles &&
 		store.preferences === key.preferences &&
 		store.revision === key.revision &&
-		store.pickerProvider === key.pickerProvider &&
+		store.pickerNames === key.pickerNames &&
 		store.markOverContext === key.markOverContext &&
+		store.icons === key.icons &&
 		(store.until === Number.POSITIVE_INFINITY || Date.now() < store.until)
 	);
 }
@@ -282,7 +287,7 @@ export class ModelBrowserState {
 	readonly #current = signal<string | undefined>(undefined);
 	readonly #maxVisible = signal(10);
 	readonly #showProvider: Signal<boolean>;
-	readonly #pickerProvider = signal(true);
+	readonly #pickerNames = signal(false);
 	readonly #markOverContext: Signal<boolean>;
 	readonly #preserveOrder = signal(false);
 	readonly #focused = signal(true);
@@ -366,9 +371,12 @@ export class ModelBrowserState {
 		this.#showProvider.set(show);
 	}
 
-	/** Whether picker rows' labels lead with `provider/` (off where a provider logo already says it). */
-	setPickerProvider(show: boolean): void {
-		this.#pickerProvider.set(show);
+	/**
+	 * Whether picker rows' labels are model names instead of `provider/id` selectors: the switcher's,
+	 * whose logos name the provider and whose thinking chip names the highlighted model's selector.
+	 */
+	setPickerNames(names: boolean): void {
+		this.#pickerNames.set(names);
 	}
 
 	/** Keep the host's order while searching (virtual rows such as quick roles). */
@@ -752,10 +760,12 @@ export class ModelBrowserState {
 
 	// ─── Picker (`picker` kind) ─────────────────────────────────────────────
 
-	/** A picker row's name, or its ID with an optional provider prefix. */
+	/** A picker row's label: a quick role's `@role` key, the model's name, or its selector. */
 	pickerLabel(item: ModelBrowserItem): string {
-		if (providerEntry(item.provider)?.useModelNamesInPicker) return item.model.name;
-		return item.provider === "" || !this.#pickerProvider() ? item.id : item.selector;
+		if (item.provider === "") return item.id;
+		return this.#pickerNames() || providerEntry(item.provider)?.useModelNamesInPicker
+			? item.model.name
+			: item.selector;
 	}
 
 	/** The row store for the inputs as they are now: this browser's, the shared one, or a fresh one. */
@@ -766,8 +776,9 @@ export class ModelBrowserState {
 			perf,
 			preferences: this.source.preferences ?? this.source,
 			revision: this.source.revision,
-			pickerProvider: this.#pickerProvider(),
+			pickerNames: this.#pickerNames(),
 			markOverContext: this.#markOverContext(),
+			icons: providerIconsRevision(),
 		};
 		const current = this.#pickerRows;
 		if (current && current.perf === perf && storeServes(current.store, key)) return current.store;
@@ -826,7 +837,7 @@ export class ModelBrowserState {
 		// Quick-role rows (`@role`) name the role and trail the model they apply.
 		const quickRole = item.provider === "" && item.id.startsWith("@");
 		const title = [
-			...(store.pickerProvider || item.provider === "" ? [] : [item.provider]),
+			...(store.pickerNames && item.provider !== "" ? [item.selector] : []),
 			...(model.int != null && Number.isFinite(model.int) ? [`Intelligence ${Math.round(model.int)}`] : []),
 		].join(" · ");
 		const row: TspPickerItem = {
@@ -1181,11 +1192,14 @@ export function glyph(key: string): string {
 	return UNICODE_GLYPHS[key] ?? "";
 }
 
-/** The thinking glyph of a role chip: ⦸ for off, the level's own otherwise; none for inherit. */
-export function thinkingGlyph(level: ConfiguredThinkingLevel): string {
+/**
+ * The thinking glyph of a role chip: ⦸ for off, the level's own (its first word) otherwise; none for
+ * inherit. `symbol` resolves glyph keys: the theme's symbol preset in the terminal, unicode by default.
+ */
+export function thinkingGlyph(level: ConfiguredThinkingLevel, symbol: (key: string) => string = glyph): string {
 	if (level === ThinkingLevel.Inherit) return "";
-	if (level === ThinkingLevel.Off) return glyph("status.disabled");
-	const symbol = glyph(`thinking.${level === "auto" ? "autoPending" : level}`);
-	const space = symbol.indexOf(" ");
-	return space < 0 ? symbol : symbol.slice(0, space);
+	if (level === ThinkingLevel.Off) return symbol("status.disabled");
+	const levelSymbol = symbol(`thinking.${level === "auto" ? "autoPending" : level}`);
+	const space = levelSymbol.indexOf(" ");
+	return space < 0 ? levelSymbol : levelSymbol.slice(0, space);
 }

@@ -1,9 +1,4 @@
-/**
- * `omp.standalone`: the standalone select prompt in the terminal. The list
- * rows alone (no frame, no title, no hints); a list longer than its visible
- * rows gets the scrollbar and, under the rows, the search line: muted
- * `  Type to search`, or `  Search: ` and the query with a block caret.
- */
+/** `omp.standalone`: the standalone select prompt, the bare list rows plus the search line when it scrolls. */
 import { definePickerLook, paintPickerList, pickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";

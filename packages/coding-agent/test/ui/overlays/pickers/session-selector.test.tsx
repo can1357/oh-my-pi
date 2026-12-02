@@ -13,11 +13,6 @@ import { type Driver, pickerSuite } from "./harness";
 
 /** The capture's clock: sessions are aged from it. */
 const NOW = Date.parse("2026-11-23T12:00:00Z");
-/**
- * The capture grouped by the pinned calendar day of its harness
- * (2023-11-14), so every session fell in "Today"; the day groups follow it.
- */
-const DAY_START = Date.UTC(2023, 10, 14);
 
 const mk = (
 	i: number,
@@ -115,6 +110,105 @@ test("native session selection, rename/edit, and Resume address the same session
 	expect(picked).toHaveBeenCalledWith(expect.objectContaining({ path: target.id }));
 });
 
+test("Tab keeps the highlighted search results in rank order, each naming its folder", async () => {
+	await using ui = await nativeShell();
+	const docs = mk(1, "Design notes", "an unrelated opening prompt");
+	const elsewhere = mk(2, "Apple experiments", "old prompt", "/w/b");
+	const themes = mk(3, "Apple themes", "old prompt");
+	const picked = vi.fn();
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector
+					sessions={[docs, themes]}
+					loadAllSessions={async () => ({ sessions: [docs, elsewhere, themes] })}
+					historyMatcher={() => new Map([[docs.id, "Review the Apple design guidelines."]])}
+					onSelect={picked}
+					onCancel={noop}
+				/>,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	vi.useFakeTimers();
+	try {
+		ui.type("apple");
+		vi.advanceTimersByTime(300);
+		expect(shown().order).toEqual([themes.path, docs.path]);
+		expect(shown().layout).toBe("cards");
+		const hit = shown().items?.find(row => row.id === docs.path);
+		expect(hit?.detail).toEqual([
+			{ t: "Review the " },
+			{ t: "Apple", s: "accent strong" },
+			{ t: " design guidelines." },
+		]);
+		expect(hit?.dot).toBeUndefined();
+		ui.type("\t");
+		await Promise.resolve();
+		const projects = shown();
+		expect(projects.query).toBe("apple");
+		expect(projects.order).toEqual([elsewhere.path, themes.path, docs.path]);
+		expect(projects.items?.find(row => row.id === elsewhere.path)?.detail).toEqual([
+			{ t: "/w/", s: "path dim" },
+			{ t: "b", s: "path" },
+		]);
+		expect(projects.items?.find(row => row.id === docs.path)?.detail).toEqual([
+			{ t: "/w/", s: "path dim" },
+			{ t: "a", s: "path" },
+			{ t: " · ", s: "dim" },
+			{ t: "Review the " },
+			{ t: "Apple", s: "accent strong" },
+			{ t: " design guidelines." },
+		]);
+		ui.type("\x1b[B");
+		ui.type("\r");
+		expect(picked).toHaveBeenCalledWith(docs);
+		ui.type("\t");
+		expect(shown().query).toBe("apple");
+		expect(shown().order).toEqual([themes.path, docs.path]);
+		expect(shown().selected).toBe(docs.path);
+		ui.type("\x15");
+		expect(shown().layout).toBe("cards");
+		expect(shown().items?.find(row => row.id === docs.path)?.detail).toBeUndefined();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+test("a windowed picker sends the rows around the selection and those Tern asks for", async () => {
+	await using ui = await nativeShell();
+	const many = Array.from({ length: 1000 }, (_, i) => mk(i + 1, `Session ${i}`, `prompt ${i}`));
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector sessions={many} windowed={() => true} onSelect={noop} onCancel={noop} />,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const shown = (): TspPickerProps => ui.node("picker").p;
+	const paths = (from: number, to: number): string[] => many.slice(from, to).map(session => session.path);
+	expect(shown().window).toEqual({ at: 0, size: 1000 });
+	expect(shown().order).toEqual(paths(0, 200));
+	ui.type("\x1b[F");
+	expect(shown().window).toEqual({ at: 800, size: 1000 });
+	expect(shown().order).toEqual(paths(800, 1000));
+	expect(shown().selected).toBe(many[999]!.path);
+	// Scrolled away from the selection, Tern asks for the rows in sight; the selection stays.
+	ui.send({ ev: "range", sf: ui.sf, id: ui.node("picker").id, from: 500, to: 530 });
+	expect(shown().window).toEqual({ at: 415, size: 1000 });
+	expect(shown().order).toEqual(paths(415, 615));
+	expect(shown().selected).toBe(many[999]!.path);
+	// Moving the selection brings the window back to it.
+	ui.type("\x1b[A");
+	expect(shown().window).toEqual({ at: 800, size: 1000 });
+	expect(shown().selected).toBe(many[998]!.path);
+	ui.type("\x1b[H");
+	expect(shown().window).toEqual({ at: 0, size: 1000 });
+	expect(shown().selected).toBe(many[0]!.path);
+});
+
 pickerSuite({
 	dir: "overlays/session-selector",
 	mount(caseName) {
@@ -125,16 +219,7 @@ pickerSuite({
 		};
 		const view =
 			caseName === "empty"
-				? () => (
-						<SessionSelector
-							sessions={[]}
-							onSelect={noop}
-							onCancel={noop}
-							projectName="ui"
-							now={() => NOW}
-							dayStart={() => DAY_START}
-						/>
-					)
+				? () => <SessionSelector sessions={[]} onSelect={noop} onCancel={noop} projectName="ui" now={() => NOW} />
 				: () => (
 						<SessionSelector
 							sessions={sessions()}
@@ -157,7 +242,6 @@ pickerSuite({
 							fillHeight={caseName === "fill"}
 							locked={locked}
 							now={() => NOW}
-							dayStart={() => DAY_START}
 						/>
 					);
 		const action = (act: string) => async (d: Driver) => {

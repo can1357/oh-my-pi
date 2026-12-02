@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
-import type { ArtifactAllocator, OutputArtifactError } from "../../tools/streaming-output";
+import type { ArtifactAllocator } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import {
@@ -12,6 +12,7 @@ import {
 	createCancelledKernelResult,
 	type DisposeByOwnerOptions,
 	EvalKernelNotRunningError,
+	type EvalCellResult,
 	executeWithKernelBase,
 	getExecutionDeadlineMs,
 	getRemainingTimeoutMs,
@@ -22,7 +23,7 @@ import {
 import type { JsStatusEvent } from "../js/shared/types";
 import { getEnabledEvalPreludes } from "../preludes";
 import { updateEvalState } from "../state";
-import type { EvalDisplayOutput, EvalToolDescriptor, EvalToolInvokeResult } from "../types";
+import { type EvalToolDescriptor, type EvalToolInvokeResult, parseEvalToolDescriptors } from "../types";
 import {
 	createKernelSessionRegistry,
 	formatSessionKernelTimeoutAnnotation,
@@ -39,6 +40,9 @@ import {
 	PythonKernel,
 	type PythonPreludeSource,
 } from "./kernel";
+import type { TouchScopeVars } from "../touch-hook/env";
+import { openCellTouchLog } from "../touch-log";
+import type { FileChange } from "../../tools/file-changes";
 import { resolveExplicitPythonRuntime } from "./runtime";
 import { ensurePyToolBridge, registerPyToolBridge } from "./tool-bridge";
 
@@ -128,10 +132,18 @@ export interface PythonExecutorOptions {
 	onStatus?: (event: JsStatusEvent) => void;
 	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the cell changed: its own file I/O and Python it started, `sh()` and `write()`. */
+	onFileChange?: (change: FileChange) => void;
 	/** @internal Bridge session id, set by `executePython` before delegating. */
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */
 	bridge?: { url: string; token: string };
+	/** @internal The cell's touch channel (`PI_TOUCH_SOCK`), set by `executePython`. */
+	touchSock?: string;
+	/** @internal The cell's touch log worktree scope (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`), set by `executePython`. */
+	touchScope?: TouchScopeVars | null;
+	/** @internal Journals what the cell's Python changed so far (`CellTouchLog.sync`), set by `executePython`. */
+	syncFileChanges?: () => Promise<void>;
 }
 
 export interface PythonKernelExecutor {
@@ -143,30 +155,7 @@ export interface PythonKernelExecutor {
 	) => Promise<void>;
 }
 
-export interface PythonResult {
-	/** Combined stdout + stderr output (sanitized, possibly truncated) */
-	output: string;
-	/** Execution exit code (0 ok, 1 error, undefined if cancelled) */
-	exitCode: number | undefined;
-	/** Whether the execution was cancelled via signal */
-	cancelled: boolean;
-	/** Whether the output was truncated */
-	truncated: boolean;
-	/** Artifact ID if full output was saved to artifact storage */
-	artifactId?: string;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
-	/** Total number of lines in the output stream */
-	totalLines: number;
-	/** Total number of bytes in the output stream */
-	totalBytes: number;
-	/** Number of lines included in the output text */
-	outputLines: number;
-	/** Number of bytes included in the output text */
-	outputBytes: number;
-	/** Images, views and status events the cell emitted, in order */
-	displayOutputs: EvalDisplayOutput[];
+export interface PythonResult extends EvalCellResult {
 	/** Whether stdin was requested */
 	stdinRequested: boolean;
 }
@@ -546,18 +535,7 @@ export async function describePythonTools(
 		throw new Error("Python tool describe request returned an invalid response");
 	}
 
-	const rawTools = Array.isArray(envelope.tools) ? envelope.tools : [];
-	const tools: EvalToolDescriptor[] = [];
-	for (const rawTool of rawTools) {
-		if (!isRecord(rawTool)) continue;
-		const { name, description, parameters } = rawTool;
-		if (typeof name !== "string" || typeof description !== "string" || !isRecord(parameters)) continue;
-		tools.push({ name, description, parameters, language: "python" });
-	}
-	const missing = Array.isArray(envelope.missing)
-		? envelope.missing.filter((name): name is string => typeof name === "string")
-		: [];
-	return { tools, missing };
+	return parseEvalToolDescriptors(envelope, "python");
 }
 
 /** Invoke a named tool defined in a retained Python kernel. */
@@ -573,6 +551,11 @@ export async function callPythonTool(
 		return { ok: false, error: "Python tool call returned an invalid response" };
 	}
 	return { ok: true, value: envelope.value };
+}
+
+/** Live retained kernels `ownerId` holds; the session's {@link PythonMemoryGuard} watches them. */
+export function livePythonKernelsOwnedBy(ownerId: string): PythonKernel[] {
+	return sessionRegistry.liveKernelsOwnedBy(ownerId);
 }
 
 export async function disposeAllKernelSessions(): Promise<void> {
@@ -594,10 +577,15 @@ export async function executePythonWithKernel(
 export async function executePython(code: string, options?: PythonExecutorOptions): Promise<PythonResult> {
 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
 	const deadlineMs = getExecutionDeadlineMs(options);
+	// What the cell's Python writes is recorded as the agent's edits.
+	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, cwd);
 	const executionOptions: PythonExecutorOptions = {
 		...options,
 		cwd,
 		deadlineMs,
+		touchSock: touchLog?.sock,
+		touchScope: touchLog?.scope,
+		syncFileChanges: touchLog?.sync,
 	};
 
 	try {
@@ -628,5 +616,7 @@ export async function executePython(code: string, options?: PythonExecutorOption
 			return createCancelledKernelResult(timedOut ? `[${formatTimeoutAnnotation(executionOptions.timeoutMs)}]` : "");
 		}
 		throw err;
+	} finally {
+		await touchLog?.record();
 	}
 }

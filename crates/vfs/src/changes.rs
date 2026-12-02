@@ -13,6 +13,10 @@
 //! change itself: what other processes write is seen only where it lands in a
 //! file the scope touched, between the touch and the scope's end.
 //!
+//! The sink also hears how the facade is used ([`ChangeSink::accessed`]):
+//! every read, write and program launch reported to it, path or not, before
+//! any filtering, so a caller can tell what kind of work a command did.
+//!
 //! Only regular files holding at most [`MAX_FILE_BYTES`] of text are compared.
 //! Binary files, larger files, symlinks and special files are left out, as is
 //! everything past [`MAX_SCOPE_FILES`] files or [`MAX_SCOPE_BYTES`] of earlier
@@ -36,6 +40,19 @@ const MAX_SCOPE_BYTES: usize = 32 << 20;
 /// Leading bytes searched for a NUL, which marks a file as binary.
 const BINARY_SNIFF_BYTES: usize = 8192;
 
+/// The kind of work a filesystem user did, least to most consequential: a
+/// command that wrote also counts as having read, one that ran a program as
+/// having written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileAccess {
+	/// Read a file's content or listed a directory.
+	Read,
+	/// Created, wrote, renamed or removed an entry.
+	Write,
+	/// Ran a program outside the process.
+	Execute,
+}
+
 /// Receives the host text files that units of work changed, each with its
 /// content before and after; installed with [`crate::Fs::with_change_sink`].
 ///
@@ -52,6 +69,15 @@ pub trait ChangeSink: Send + Sync {
 	/// `path` held `before` when its scope first touched it and holds `after`
 	/// now that the scope has ended; `None` where there was no file.
 	fn changed(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>);
+
+	/// The facade (or its caller, through [`crate::Fs::note_access`]) is
+	/// about to do `access` on `path` (`None`: no path, as for a program
+	/// launch). Called for every operation, host or provider path, without
+	/// [`ChangeSink::wants`] filtering, possibly many times for one path; it
+	/// must be cheap. The default ignores it.
+	fn accessed(&self, access: FileAccess, path: Option<&Path>) {
+		let _ = (access, path);
+	}
 }
 
 /// What a path names at one moment.
@@ -174,7 +200,15 @@ impl ChangeScope {
 
 impl Drop for ChangeScope {
 	fn drop(&mut self) {
-		let Touched { paths, seen, .. } = std::mem::take(self.touched.get_mut());
+		self.flush();
+	}
+}
+
+impl ChangeScope {
+	/// Reports every path touched so far that changed, and forgets them; the
+	/// lock is released before any disk I/O so concurrent touches never stall.
+	pub(crate) fn flush(&self) {
+		let Touched { paths, seen, .. } = std::mem::take(&mut *self.touched.lock());
 		for (path, before) in paths {
 			match (before, State::of(&path, MAX_FILE_BYTES)) {
 				(State::Opaque | State::Directory, _) | (_, State::Opaque) => {},
@@ -205,6 +239,29 @@ pub struct ChangeGuard {
 	_scope: Arc<ChangeScope>,
 }
 
+/// A live handle to a [`ChangeScope`] for external tracers (such as Linux
+/// `seccomp_unotify`) that record paths before a child process writes them
+/// and flush the scope when the child exits.
+#[derive(Clone)]
+pub struct ChangeCollector {
+	scope: Arc<ChangeScope>,
+}
+
+impl ChangeCollector {
+	/// Records what host `path` holds before it changes (or every regular
+	/// file below it if `path` is a directory), gated by the sink.
+	pub fn touch(&self, path: &Path) {
+		self.scope.touch(path);
+	}
+
+	/// Compares every path touched so far against disk, reports the ones
+	/// that changed to the sink, and clears the touched set so later
+	/// touches start fresh (and dropping this collector does not duplicate).
+	pub fn flush(&self) {
+		self.scope.flush();
+	}
+}
+
 /// Change reporting of a facade view: the installed sink, and the scope that
 /// remembers what the view is about to change.
 #[derive(Clone, Default)]
@@ -223,6 +280,19 @@ impl fmt::Debug for Changes {
 }
 
 impl Changes {
+	/// Whether a sink is installed.
+	pub(crate) fn has_sink(&self) -> bool {
+		self.sink.is_some()
+	}
+
+	/// A collector over a fresh scope; nothing without a sink.
+	pub(crate) fn collector(&self) -> Option<ChangeCollector> {
+		self
+			.sink
+			.as_ref()
+			.map(|sink| ChangeCollector { scope: Arc::new(ChangeScope::new(Arc::clone(sink))) })
+	}
+
 	/// Reports to `sink`, with no scope begun.
 	pub(crate) fn to(sink: Arc<dyn ChangeSink>) -> Self {
 		Self { sink: Some(sink), scope: None }
@@ -239,8 +309,18 @@ impl Changes {
 		}
 	}
 
-	/// See [`ChangeScope::touch`]; nothing without a scope.
+	/// Tells the sink about `access` ([`ChangeSink::accessed`]); nothing
+	/// without a sink.
+	pub(crate) fn accessed(&self, access: FileAccess, path: Option<&Path>) {
+		if let Some(sink) = &self.sink {
+			sink.accessed(access, path);
+		}
+	}
+
+	/// See [`ChangeScope::touch`]; nothing without a scope. The sink hears
+	/// of the write either way.
 	pub(crate) fn touch(&self, path: &Path) {
+		self.accessed(FileAccess::Write, Some(path));
 		if let Some(scope) = &self.scope {
 			scope.touch(path);
 		}
@@ -249,7 +329,9 @@ impl Changes {
 	/// A scope of its own that has touched host `path`; `None` without a sink
 	/// or when the sink refuses the path.
 	pub(crate) fn guard(&self, path: &Path) -> Option<ChangeGuard> {
-		let scope = ChangeScope::new(Arc::clone(self.sink.as_ref()?));
+		let sink = self.sink.as_ref()?;
+		sink.accessed(FileAccess::Write, Some(path));
+		let scope = ChangeScope::new(Arc::clone(sink));
 		scope.touch(path);
 		let remembered = !scope.touched.lock().paths.is_empty();
 		remembered.then(|| ChangeGuard { _scope: Arc::new(scope) })

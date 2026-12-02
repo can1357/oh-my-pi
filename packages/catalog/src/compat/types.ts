@@ -5,7 +5,7 @@
  * `behavior.ts`, `resolve.ts`) exposes to consumers.
  */
 import type { Effort } from "../effort";
-import type { Api, KindApiKind, ThinkingControlMode, TokenCost } from "../types";
+import type { Api, KindApiKind, ModelTokenizer, ThinkingControlMode, TokenCost } from "../types";
 import type { RevisionOp } from "./revision";
 
 /** Class-membership matcher kinds, most to least specific. */
@@ -339,6 +339,8 @@ export interface CompiledRetryResetTimezone {
 
 /** Compiled runtime behavior vocabulary (`runtime/behavior.kdl`). */
 export interface CompiledBehavior {
+	/** Upstream raw-text tokenizer assignments by exact, lowercased bare wire ID. */
+	modelTokenizers: Record<string, ModelTokenizer>;
 	openaiResponsesHeuristic?: CompiledResponsesHeuristic;
 	modelOperations: CompiledModelOperations[];
 	cursorEffort?: CompiledCursorEffort;
@@ -614,10 +616,25 @@ export interface CompiledAuthProvider {
 	nativeAuthApis?: string[];
 	available?: boolean;
 	showInLoginList?: boolean;
+	/**
+	 * Unix ms before which login pickers leave the provider out (a launch); it
+	 * stays reachable by id, and stored logins keep serving requests.
+	 */
+	listedFrom?: number;
 	/** Why the provider is turned off: no login, and no credential of any source reaches it. */
 	disabled?: string;
-	/** Optional menu shared by related sign-in methods. */
+	/**
+	 * The `/login` menu this provider shares with related sign-in methods
+	 * (`login-group` in `auth/_order.kdl`): `title` heads the menu, `label` is
+	 * its row in the roster, `order` (from 1) is this member's place in it.
+	 */
 	loginGroup?: { title: string; label: string; order: number };
+	/**
+	 * Provider id whose brand logo this provider shows, for a regional or
+	 * alternate deployment of another provider's product (`kimi-code` for
+	 * `kimi-code-global`).
+	 */
+	logo?: string;
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
 	/**

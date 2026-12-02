@@ -44,6 +44,8 @@ export interface UiHandlers {
 	onToggle?: (collapsed: boolean, event: Extract<UiEvent, { type: "toggle" }>) => void;
 	onSelect?: (item: string, event: Extract<UiEvent, { type: "select" }>) => void;
 	onActivate?: (item: string, event: Extract<UiEvent, { type: "activate" }>) => void;
+	/** A windowed picker asks for entries `from … to - 1` of its list (see `TspPickerProps.window`). */
+	onRange?: (from: number, to: number, event: Extract<UiEvent, { type: "range" }>) => void;
 	onAction?: (act: string, event: Extract<UiEvent, { type: "action" }>) => void;
 	onChange?: (event: Extract<UiEvent, { type: "change" }>) => void;
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
@@ -62,6 +64,7 @@ const HANDLER_NAMES: Readonly<Record<string, true>> = {
 	onToggle: true,
 	onSelect: true,
 	onActivate: true,
+	onRange: true,
 	onAction: true,
 	onChange: true,
 	onEdit: true,
@@ -195,9 +198,11 @@ export class UiNode<K extends UiKind = UiKind> {
 		for (const name in attributes) {
 			if (NODE_FIELDS[name]) continue;
 			if (HANDLER_NAMES[name]) handlers[name] = attributes[name];
-			// JSX reserves `key` (node identity) and `ref` (node callback); `propKey`/`propRef` set those wire props.
+			// JSX reserves `key` (node identity), `ref` (node callback) and `reveal` (the reveal op);
+			// `propKey`/`propRef`/`propReveal` set those wire props.
 			else if (name === "propKey") raw.key = attributes[name];
 			else if (name === "propRef") raw.ref = attributes[name];
+			else if (name === "propReveal") raw.reveal = attributes[name];
 			else raw[name] = attributes[name];
 		}
 		this.handlers = handlers;

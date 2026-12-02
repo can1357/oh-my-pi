@@ -2,13 +2,23 @@
 
 ## [Unreleased]
 
+## [19.4.0] - 2026-11-30
+
+### Fixed
+
+- Fixed Nerd Font icons in terminal output and session titles forcing snapcompact to fall back to text compaction ([#20999](https://github.com/can1357/oh-my-pi/issues/20999)).
+- Fixed snapcompact rejecting an entire transcript when no single installed font covers every character, such as a mostly CJK transcript that also has a few Arabic, Hebrew, icon or symbol glyphs. Characters missing from the chosen font now show as `?`, starting with the rarest, if they make up no more than 5% of the visible characters ([#21004](https://github.com/can1357/oh-my-pi/pull/21004) by [@Shizuku-Yume](https://github.com/Shizuku-Yume)).
+
+## [19.3.0] - 2026-11-28
+
 ### Breaking Changes
 
-- The `silver16-bw` shape has been renamed to `cjk16-bw`. Snapcompact now uses one installed font for the entire transcript and falls back to text when no single font supports all characters.
+- Snapcompact now renders the entire transcript with a single installed font. If no installed font covers all characters, it returns plain text instead of an image. The `silver16-bw` shape has been renamed to `cjk16-bw`.
 
 ### Changed
 
-- Improved CJK frame readability for vision models by increasing row spacing, and switched Claude Opus 5.5 and GPT-6.1 Terra English text to the denser `8on16-bw` layout.
+- Increased row spacing in CJK frames so vision models can better distinguish adjacent lines.
+- Claude Opus 5.5 and GPT-6.1 Terra now use the denser `8on16-bw` layout for English text.
 
 ## [19.1.1] - 2026-11-23
 
