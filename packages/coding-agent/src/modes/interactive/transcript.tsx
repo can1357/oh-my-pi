@@ -75,6 +75,7 @@ import {
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
+import { fileChangeCalls } from "../../session/transcript/file-change-calls";
 import { TodoReminder, TtsrNotice } from "../../ui/transcript/messages/notices";
 import { type MessageFaceEnv, type MessageFaceOptions, messageFace } from "./messages";
 import type {
@@ -594,6 +595,33 @@ export class TranscriptPresenter {
 			},
 			rename: newId => presentedId.set(newId),
 		};
+	}
+
+	/**
+	 * Mount the files a settled `toolName` call changed outside the edit tools (`details.changes`:
+	 * `sed -i` in a bash run, the Python an eval cell ran), each as the settled card of the edit or
+	 * write call that would have made the change, after what the transcript holds. `at` dates them
+	 * (a replayed result's time; default now).
+	 */
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
+		const { viewSession } = this.#host;
+		for (const change of fileChangeCalls(toolCallId, toolName, details)) {
+			const spec: ToolCallSpec = {
+				name: change.name,
+				args: change.args,
+				// The built-in's card (its label, edit mode) even when an extension tool took the name.
+				tool: viewSession.hasBuiltInTool(change.name) ? viewSession.getToolByName(change.name) : undefined,
+				id: change.id,
+				cwd: viewSession.sessionManager.getCwd(),
+				...(at !== undefined ? { timestamp: at } : {}),
+			};
+			// The built-in presenter: the change carries the built-in's details.
+			const pending = this.#presentCard(spec, true, undefined);
+			this.register(pending.block, { kind: "tool", tool: pending });
+			pending.setExecutionStarted(change.id, at);
+			pending.updateResult(change.result, false, change.id, at);
+			pending.seal();
+		}
 	}
 
 	/** A built-in `write` to a reply URL: its content drawn as assistant prose. */

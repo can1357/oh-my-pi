@@ -116,6 +116,10 @@ export class TranscriptReplica {
 			presentAssistant: (message, options) => drawn(presenter.presentAssistant(message, options)),
 			presentMessage: (message, options) => drawn(presenter.presentMessage(message, options)),
 			presentToolCall: (spec, options) => drawn(presenter.presentToolCall(spec, options)),
+			presentFileChanges: (toolCallId, toolName, details, at) => {
+				own = true;
+				presenter.presentFileChanges(toolCallId, toolName, details, at);
+			},
 			presentReadGroup: options => drawn(presenter.presentReadGroup(options)),
 			presentExecRun: (run, options) => drawn(presenter.presentExecRun(run, options)),
 		};

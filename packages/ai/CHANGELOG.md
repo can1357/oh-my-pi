@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed Codex WebSocket turns staying on SSE for the rest of the session after one WebSocket failure; the WebSocket is retried after `PI_CODEX_WEBSOCKET_FALLBACK_COOLDOWN_MS` (default five minutes) ([#13102](https://github.com/can1357/oh-my-pi/issues/13102), [#20416](https://github.com/can1357/oh-my-pi/pull/20416) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Kiro GPT models no longer fail with `400 ValidationException: property 'mode' is not defined in the schema`; requests now send only the reasoning effort ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
 
 ## [19.4.1] - 2026-12-01
 
