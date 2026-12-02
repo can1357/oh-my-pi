@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Added
 
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
@@ -18,6 +15,7 @@
 - ACP clients now see a background `task` agent's new run after it is messaged once its first run ended: the run reports progress and its result on the original `task` call ([#21169](https://github.com/can1357/oh-my-pi/issues/21169))
 - In ACP plan mode, `propose` now waits for the plan approval as long as the user takes instead of being backgrounded after 60 s, which made the agent propose again every minute and pile up approval dialogs ([#21296](https://github.com/can1357/oh-my-pi/issues/21296))
 - Home and End in `/resume` jump to the first and last session
+- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 - `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
 
 ### Changed
