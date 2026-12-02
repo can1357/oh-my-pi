@@ -271,9 +271,13 @@ export function applyThinkingCapability<TApi extends Api>(
 	return { ...built, thinking };
 }
 
-/** Load and apply cached controls only while capability remains unverified. */
+/**
+ * Load and apply cached controls only while capability remains unverified.
+ * Partial rows stay request-time only: projecting one would clear `unverified`
+ * on a long-lived model snapshot, so the probe could never retry after expiry.
+ */
 export function withThinkingCapability<TApi extends Api>(model: Model<TApi>, dbPath?: string): Model<TApi> {
 	if (!model.thinking?.unverified) return model;
 	const capability = readThinkingCapability(model, dbPath);
-	return capability === undefined ? model : applyThinkingCapability(model, capability);
+	return capability === undefined || capability.partial ? model : applyThinkingCapability(model, capability);
 }

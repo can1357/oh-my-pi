@@ -181,6 +181,13 @@ describe("persisted thinking controls", () => {
 		expect(applyThinkingCapability(configured, capability())).toBe(configured);
 	});
 
+	it("keeps a model with only partial evidence unverified so it is probed again after the retry window", () => {
+		const model = buildModel(spec());
+		writeThinkingCapability(model, capability({ partial: true }), dbPath);
+		expect(readThinkingCapability(model, dbPath)?.efforts).toEqual([Effort.Low, Effort.High]);
+		expect(withThinkingCapability(model, dbPath)).toBe(model);
+	});
+
 	it("learns binary toggles without inventing effort parameters and maps native modes", () => {
 		const model = buildModel(spec());
 		const binaryFormats: readonly ("zai" | "qwen")[] = ["zai", "qwen"];
