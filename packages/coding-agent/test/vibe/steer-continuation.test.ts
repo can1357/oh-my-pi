@@ -112,5 +112,4 @@ describe("vibe turn settlement around a late steer", () => {
 		expect((await followUp.promise).message).toBe("during settle");
 		expect(steer).not.toHaveBeenCalled();
 	});
-
 });

@@ -384,7 +384,6 @@ class Cascade {
 			deadlineHit = await this.#untilDeadline(naming);
 		}
 
-
 		// The two strongest lexical candidates are read regardless of the name
 		// judgment; the rest of the budget follows name score, then lexical rank.
 		const selected = singleFile

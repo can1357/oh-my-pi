@@ -447,8 +447,16 @@ describe("jfind cascade", () => {
 	});
 
 	it.each([
-		{ name: "too many passages", body: Array.from({ length: 60 }, (_, i) => `section ${i}: ${"x".repeat(4090)}`).join("\n"), error: "60 passages exceed the 40-passage budget" },
-		{ name: "a line past the passage limit", body: `short\n${"y".repeat(9000)}\n`, error: "a line exceeds the 8.0KB passage limit" },
+		{
+			name: "too many passages",
+			body: Array.from({ length: 60 }, (_, i) => `section ${i}: ${"x".repeat(4090)}`).join("\n"),
+			error: "60 passages exceed the 40-passage budget",
+		},
+		{
+			name: "a line past the passage limit",
+			body: `short\n${"y".repeat(9000)}\n`,
+			error: "a line exceeds the 8.0KB passage limit",
+		},
 		{ name: "past the read limit", body: "line of text\n".repeat(30_000), error: "read limit" },
 	])("refuses an explicitly named file with $name instead of reporting a partial miss", async ({ body, error }) => {
 		const { judge, search } = await namedFile(body);

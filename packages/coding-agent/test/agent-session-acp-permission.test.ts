@@ -385,7 +385,11 @@ it("emits approval events to extensions while an ACP permission request waits, w
 		runScoped: <T>(fn: () => T): T => fn(),
 		hasHandlers: (type: string) => type === "tool_approval_requested" || type === "tool_approval_resolved",
 		async emit(event: { type: string; approved?: boolean }) {
-			events.push(event.type === "tool_approval_resolved" ? { type: event.type, approved: event.approved } : { type: event.type });
+			events.push(
+				event.type === "tool_approval_resolved"
+					? { type: event.type, approved: event.approved }
+					: { type: event.type },
+			);
 			if (event.type === "tool_approval_requested") await requestedHeld.promise;
 		},
 	} as unknown as ExtensionRunner;

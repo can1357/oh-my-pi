@@ -2607,10 +2607,7 @@ export class WorkerCore {
 			// interception restore does not answer until it arrives. Stop it when the run was cancelled or the
 			// restore below would wait on it; Page.stopLoading also cancels every fetch in flight, so a run that
 			// left interception alone keeps an unawaited goto going.
-			if (
-				(ac.signal.aborted || runPage?.interceptionChanged) &&
-				this.#network?.hasPendingMainFrameNavigation()
-			) {
+			if ((ac.signal.aborted || runPage?.interceptionChanged) && this.#network?.hasPendingMainFrameNavigation()) {
 				await this.#stopLoading();
 			}
 			try {

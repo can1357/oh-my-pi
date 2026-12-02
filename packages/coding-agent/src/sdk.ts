@@ -150,10 +150,7 @@ import {
 	loadSessionExtensions,
 } from "./extensibility/extensions/session-discovery";
 import { recordStartupVerdicts } from "./extensibility/extensions/startup-deferral";
-import {
-	createSkillDescriptionCompressor,
-	openSessionSkillDescriptionStore,
-} from "./extensibility/skill-descriptions";
+import { createSkillDescriptionCompressor, openSessionSkillDescriptionStore } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
 	type LoadSkillsOptions,

@@ -348,7 +348,10 @@ describe("MarketplaceManager", () => {
 		writePluginWithLocalDependency(marketplace);
 		const anchor = path.join(root, "anchor");
 		const projectPlugins = path.join(anchor, ".omp", "plugins");
-		const scoped = createManager(path.join(root, "home", ".omp", "plugins"), path.join(projectPlugins, "installed_plugins.json"));
+		const scoped = createManager(
+			path.join(root, "home", ".omp", "plugins"),
+			path.join(projectPlugins, "installed_plugins.json"),
+		);
 		await scoped.addMarketplace(marketplace);
 		const installed = await scoped.installPlugin("widget", "deps-market", { scope: "project" });
 		fs.rmSync(path.join(installed.installPath, "node_modules"), { recursive: true, force: true });

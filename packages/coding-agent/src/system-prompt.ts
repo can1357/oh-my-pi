@@ -1066,9 +1066,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		crossInstanceAgents,
 		subagent,
 	};
-	const filteredSkills = renderSkillDescriptions(
-		hasSkillReader ? skills.filter(skill => skill.hide !== true) : [],
-	);
+	const filteredSkills = renderSkillDescriptions(hasSkillReader ? skills.filter(skill => skill.hide !== true) : []);
 
 	const effectiveSystemPromptCustomization = dedupePromptSource(systemPromptCustomization, [
 		resolvedCustomPrompt,
