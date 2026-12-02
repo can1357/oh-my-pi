@@ -5,9 +5,11 @@ import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/inp
 import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	isQueuedMessageList,
+	parseQueueShorthand,
 	queueShorthandMarks,
 	splitQueuedMessages,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
+import type { DequeuedMessage } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { createInputContext, pngImage } from "./helpers/tcodingagen16";
 
 const HISTORY: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 }];
@@ -31,7 +33,7 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: ob
 	t.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
 	const submit = (text: string) => t.editor.onSubmit?.(text);
 	const texts = () => onInput.mock.calls.map(call => call[0].text);
-	return { ...t, onInput, sessionManager, submit, texts };
+	return { ...t, controller, onInput, sessionManager, submit, texts };
 }
 
 describe("input controller — slash command history (#3148)", () => {
@@ -305,5 +307,58 @@ describe("yield queue list parsing", () => {
 		expect(marks?.prefix).toEqual({ from: 0, to: 2 });
 		expect(marks?.markers.map(({ from, to }) => text.slice(from, to))).toEqual(["a)", "b)"]);
 		expect(queueShorthandMarks("a) first\nb) second")).toBeUndefined();
+	});
+});
+
+// The viewed session's follow-up queue, oldest first; Alt+Up pops its tail back into the editor.
+function queueCtx() {
+	const queued: DequeuedMessage[] = [];
+	const t = makeCtx(true, [], { popLastQueuedMessage: () => queued.pop() });
+	return { ...t, queued };
+}
+
+describe("restoring a queued message to the editor (#19567)", () => {
+	it("re-queues a restored list-shaped message as one follow-up instead of steering it in", async () => {
+		const { controller, queued, editor, session, ctx } = queueCtx();
+		queued.push({ text: "1. a\n2. b", queue: "followUp" });
+
+		// Alt+Up, then Enter — the real editor clears its text before calling onSubmit.
+		controller.handleDequeue();
+		const restored = editor.text();
+		editor.setText("");
+		await editor.onSubmit?.(restored);
+
+		// The draft keeps the `=>` marker, so Enter queues it behind the turn...
+		expect(parseQueueShorthand(restored)).not.toBeUndefined();
+		// ...as the one message it was, not as the two items its own list markers spell.
+		expect(session.followUp.mock.calls.map(call => call[0])).toEqual(["1. a\n2. b"]);
+		expect(session.prompt).not.toHaveBeenCalled();
+		expect(session.steer).not.toHaveBeenCalled();
+		expect(ctx.showStatus).toHaveBeenCalledWith("Queued message for when the agent yields");
+	});
+
+	it("keeps a restored message and the queue draft it merges into separate, text intact", async () => {
+		const { controller, queued, editor, session } = queueCtx();
+		editor.setText("=> second");
+		queued.push({ text: "1. a\n2. b", queue: "followUp" });
+
+		controller.handleDequeue();
+		const restored = editor.text();
+		editor.setText("");
+		await editor.onSubmit?.(restored);
+
+		expect(session.followUp.mock.calls.map(call => call[0])).toEqual(["1. a\n2. b", "second"]);
+	});
+
+	it("parses an edited restored draft as typed", async () => {
+		const { controller, queued, editor, session } = queueCtx();
+		queued.push({ text: "1. a\n2. b", queue: "followUp" });
+
+		controller.handleDequeue();
+		editor.setText("");
+		// The user rewrote the draft into a two-item queue before pressing Enter.
+		await editor.onSubmit?.("=>\n1. a\n2. b");
+
+		expect(session.followUp.mock.calls.map(call => call[0])).toEqual(["a", "b"]);
 	});
 });
