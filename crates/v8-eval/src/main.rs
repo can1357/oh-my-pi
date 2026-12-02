@@ -1,6 +1,7 @@
 mod allocator;
 mod bridge;
 mod format;
+mod icu_data;
 mod modules;
 mod protocol;
 mod runtime;

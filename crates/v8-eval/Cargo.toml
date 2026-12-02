@@ -33,3 +33,7 @@ rustix = { workspace = true, features = ["thread"] }
 seccompiler.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[build-dependencies]
+flate2 = "1"
+object = { version = "0.37", default-features = false, features = ["read_core", "archive"] }
