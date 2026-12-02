@@ -6441,6 +6441,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#presenter.presentToolCall(spec, options);
 	}
 
+	presentFileChanges(toolCallId: string, toolName: string, details: unknown, at?: number): void {
+		this.#presenter.presentFileChanges(toolCallId, toolName, details, at);
+	}
+
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
 		return this.#presenter.presentReadGroup(options);
 	}

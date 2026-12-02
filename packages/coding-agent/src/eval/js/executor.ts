@@ -14,8 +14,11 @@ import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
 import type { JsStatusEvent } from "./shared/types";
+import type { FileChange } from "../../tools/file-changes";
 
 import { cfgEvalAutoProvision } from "../settings";
+import { openCellTouchLog } from "../touch-log";
+import { touchHookDir } from "../touch-hook/stage";
 
 export interface JsExecutorOptions {
 	cwd?: string;
@@ -31,6 +34,8 @@ export interface JsExecutorOptions {
 	onStatus?: (event: JsStatusEvent) => void;
 	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the cell's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
 	signal?: AbortSignal;
 	sessionId: string;
 	parentToolCallId?: string;
@@ -106,6 +111,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	let runtimeEntered = false;
 	const filename = options.filename ?? `js-cell-${crypto.randomUUID()}.js`;
 	const cwd = options.cwd ?? options.session.cwd;
+	// What the cell's own file I/O writes is recorded as the agent's edits.
+	const touchLog = await openCellTouchLog(options.session, options.onFileChange, cwd);
 
 	try {
 		const installOptions = {
@@ -155,9 +162,17 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			code,
 			filename,
 			timeoutMs: runtimeTimeoutMs ?? options.idleTimeoutMs,
+			touchLog: touchLog && {
+				sock: touchLog.sock,
+				hook: await touchHookDir(),
+				roots: touchLog.scope?.roots,
+				skip: touchLog.scope?.skip,
+			},
 			runState: {
 				signal,
 				onReply: options.onReply,
+				onFileChange: options.onFileChange,
+				syncFileChanges: touchLog?.sync,
 				parentToolCallId: options.parentToolCallId,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
@@ -252,6 +267,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			displayOutputs,
 		};
 	} finally {
+		await touchLog?.record();
 		await outputSink.dispose();
 	}
 }
