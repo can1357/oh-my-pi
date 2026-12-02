@@ -1,10 +1,12 @@
 /**
  * The status line in a composer's top chrome (`omp.status.top`, see
- * `createStatusLine`), one row at the cells the chrome offers:
+ * `createStatusLine`), at the cells the chrome offers:
  *
  * - `top-border` (box): the left and right groups on the status background,
  *   their segments joined by the configured separator and closed by powerline
- *   caps (none on a transparent bar), the context gauge between them.
+ *   caps (none on a transparent bar), the context gauge between them; the
+ *   segments that do not fit go to a second row, joined by dots and cut to
+ *   the same cells.
  * - `top-band` (band): the same, opened flush left by the soft band cap and
  *   without the session title (the working row carries it).
  * - `top-rule-chip` (claude, rule): the right group alone as a chip on the
@@ -20,7 +22,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { fitStatus } from "@oh-my-pi/pi-tui/term/painters/status";
-import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
@@ -253,8 +255,12 @@ function paintTop(node: UiNode, cx: PaintContext): Block {
 	let row: string;
 	if (width === 0 || (chip && (!leftRow || !rightRow))) row = leftRow + (leftRow && rightRow ? " " : "") + rightRow;
 	else row = leftRow + gauge(look, Math.max(1, width - fit.leftWidth - fit.rightWidth), embedded, cx) + rightRow;
-	if (look.faint) row = `\x1b[2m${row.replaceAll(RESET, `${RESET}\x1b[2m`)}\x1b[22m`;
-	return { rows: [row] };
+	const faint = (text: string): string =>
+		look.faint ? `\x1b[2m${text.replaceAll(RESET, `${RESET}\x1b[2m`)}\x1b[22m` : text;
+	if (look.attachment !== "top-border" || fit.dropped.length === 0) return { rows: [faint(row)] };
+	const dot = theme.style("statusLineSep", theme.symbols.symbol("sep.dot"));
+	const overflow = truncate(fit.dropped.map(seg => seg.text).join(dot), width, theme.symbols.ellipsis);
+	return { rows: [faint(row), faint(overflow)] };
 }
 
 defineRolePainter("status", "omp.status.top", paintTop);
