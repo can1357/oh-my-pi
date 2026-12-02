@@ -213,6 +213,28 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		expect(await Bun.file(out).text()).toBe(`${json}\n`);
 	});
 
+	it("keeps a tool's notices out of its stdout when the caller passes no context", async () => {
+		const emptySchema = type({});
+		const limited = wrapToolWithMetaNotice<AgentTool<typeof emptySchema>>({
+			name: "limited",
+			label: "Limited",
+			description: "Returns rows with a result-limit notice.",
+			parameters: emptySchema,
+			async execute() {
+				return {
+					content: [{ type: "text", text: "row" }],
+					details: { meta: { limits: { resultLimit: { reached: 1, suggestion: 2 } } } },
+				};
+			},
+		});
+		const out = path.join(cwd, "out.txt");
+		const tool = new BashTool(bashSession([limited], { getToolContext: agentContext }));
+
+		await run(tool, `limited > '${out}'`);
+
+		expect(await Bun.file(out).text()).toBe("row\n");
+	});
+
 	it("prints a tool's usage for --help without executing it", async () => {
 		const executed: unknown[] = [];
 		const { result, text } = await run(new BashTool(bashSession([flagTool("fake", executed)])), "fake --help");
