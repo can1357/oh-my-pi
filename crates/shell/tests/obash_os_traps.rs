@@ -6,6 +6,8 @@ mod obash_support;
 
 use std::{io, os::unix::process::CommandExt, time::Duration};
 
+use omp_shell::testkit::test_executable;
+
 use crate::obash_support::{command, finish, obash, output};
 
 #[test]
@@ -21,11 +23,13 @@ fn external_signal_runs_trap_in_a_busy_function() {
 
 #[test]
 fn trapped_signal_waits_for_foreground_command() {
-	let out = output(obash().args([
-		"-c",
-		"trap 'echo trapped' USR1; (/bin/sleep .05; /bin/kill -USR1 $$) & /bin/sh -c '/bin/sleep \
-		 .2; echo child'; echo done",
-	]));
+	let script = format!(
+		"trap 'echo trapped' USR1; ({} .05; {} -USR1 $$) & /bin/sh -c 'sleep .2; echo child'; echo \
+		 done",
+		test_executable("sleep").display(),
+		test_executable("kill").display()
+	);
+	let out = output(obash().args(["-c", script.as_str()]));
 	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 	assert_eq!(out.stdout, b"child\ntrapped\ndone\n");
 }

@@ -155,9 +155,10 @@ async fn urlmap_is_a_builtin_with_help_and_short_errors() {
 async fn an_external_gets_the_host_path_behind_a_mounted_url() {
 	let fixture = Fixture::new();
 	let command = format!(
-		"{}/bin/cat local://x.txt; /bin/sh -c 'printf \"%s\\n\" \"$@\"' sh local://x.txt skill://review \
+		"{}{} local://x.txt; /bin/sh -c 'printf \"%s\\n\" \"$@\"' sh local://x.txt skill://review \
 		 https://example.com/a",
 		fixture.mounts(),
+		test_executable("cat").display(),
 	);
 
 	let (result, output) = execute_captured(command).await;

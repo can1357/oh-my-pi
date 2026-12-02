@@ -496,7 +496,7 @@ mod tests {
 		assert!(me.start <= since, "an existing process started before now()");
 		// Linux start times have clock-tick (10 ms) resolution.
 		std::thread::sleep(std::time::Duration::from_millis(30));
-		let mut child = std::process::Command::new("/bin/sleep")
+		let mut child = std::process::Command::new("sleep")
 			.arg("5")
 			.spawn()
 			.unwrap();
@@ -509,7 +509,7 @@ mod tests {
 
 	#[test]
 	fn pinned_signal_skips_a_process_whose_start_time_changed() {
-		let mut child = std::process::Command::new("/bin/sleep")
+		let mut child = std::process::Command::new("sleep")
 			.arg("5")
 			.spawn()
 			.unwrap();

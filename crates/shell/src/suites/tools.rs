@@ -13,7 +13,10 @@ use std::{
 use bstr::BString;
 use tokio_util::sync::CancellationToken;
 
-use crate::session::{RunOptions, RunStdio, Session, SessionConfig};
+use crate::{
+	session::{RunOptions, RunStdio, Session, SessionConfig},
+	testkit::test_executable,
+};
 
 fn session() -> Session {
 	let env = std::env::vars_os()
@@ -203,16 +206,19 @@ async fn timeout_waits_for_the_signal_handler() {
 async fn timeout_kills_what_its_command_leaves_running() {
 	let mut s = session();
 	let dir = tempfile::tempdir().unwrap();
+	let sleep = test_executable("sleep").display().to_string();
 	for (i, command) in [
-		"timeout 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
-		"f(){ /bin/sleep 30 & echo $! > PIDFILE; }; timeout 5 f",
-		"timeout 5 env /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+		"timeout 5 /bin/sh -c 'SLEEP 30 & echo $! > PIDFILE'",
+		"f(){ SLEEP 30 & echo $! > PIDFILE; }; timeout 5 f",
+		"timeout 5 env /bin/sh -c 'SLEEP 30 & echo $! > PIDFILE'",
 	]
 	.into_iter()
 	.enumerate()
 	{
 		let file = dir.path().join(format!("pid{i}"));
-		let command = command.replace("PIDFILE", &file.display().to_string());
+		let command = command
+			.replace("PIDFILE", &file.display().to_string())
+			.replace("SLEEP", &sleep);
 		let r = run(&mut s, &command).await;
 		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
 		let pid = pid_in(&file).await;
@@ -227,15 +233,18 @@ async fn timeout_kills_what_its_command_leaves_running() {
 async fn timeout_spares_nohup_and_foreground_leftovers() {
 	let mut s = session();
 	let dir = tempfile::tempdir().unwrap();
+	let sleep = test_executable("sleep").display().to_string();
 	for (i, command) in [
-		"timeout 5 sh -c 'nohup /bin/sleep 30 >/dev/null 2>&1 & echo $! > PIDFILE'",
-		"timeout --foreground 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+		"timeout 5 sh -c 'nohup SLEEP 30 >/dev/null 2>&1 & echo $! > PIDFILE'",
+		"timeout --foreground 5 /bin/sh -c 'SLEEP 30 & echo $! > PIDFILE'",
 	]
 	.into_iter()
 	.enumerate()
 	{
 		let file = dir.path().join(format!("pid{i}"));
-		let command = command.replace("PIDFILE", &file.display().to_string());
+		let command = command
+			.replace("PIDFILE", &file.display().to_string())
+			.replace("SLEEP", &sleep);
 		let r = run(&mut s, &command).await;
 		assert_eq!(r.status, 0, "{command}: {}", r.stderr);
 		let pid = pid_in(&file).await;
@@ -376,7 +385,8 @@ async fn dd_rss(s: &mut Session, command: &str) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn time_reports_a_programs_peak_memory() {
 	let mut s = session();
-	let dd = "/bin/dd if=/dev/zero of=/dev/null bs=67108864 count=1";
+	let dd =
+		format!("{} if=/dev/zero of=/dev/null bs=67108864 count=1", test_executable("dd").display());
 	for command in [format!("time -l {dd}"), format!("time -l sh -c '{dd} 2>/dev/null | cat; true'")]
 	{
 		let rss = dd_rss(&mut s, &command).await;
@@ -417,7 +427,7 @@ async fn kill_refuses_pi_and_its_ancestors() {
 	assert!(r.stdout.contains("probe=0"), "{}", r.stdout);
 	assert!(r.stderr.contains("refusing to signal the shell process"), "{}", r.stderr);
 
-	let mut child = std::process::Command::new("/bin/sleep")
+	let mut child = std::process::Command::new("sleep")
 		.arg("30")
 		.spawn()
 		.unwrap();

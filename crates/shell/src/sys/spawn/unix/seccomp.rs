@@ -903,12 +903,8 @@ mod tests {
 			return;
 		};
 		// `; true`: the outer shell forks the inner one rather than exec it.
-		let status = tracked.run("/usr/bin/env", &[
-			"-i",
-			"/bin/sh",
-			"-c",
-			"/bin/sh -c \"echo deep > deep.txt\"; true",
-		]);
+		let status =
+			tracked.run("env", &["-i", "/bin/sh", "-c", "/bin/sh -c \"echo deep > deep.txt\"; true"]);
 		assert!(status.success());
 		assert_eq!(tracked.changes(), [change("deep.txt", None, Some("deep\n"))]);
 	}

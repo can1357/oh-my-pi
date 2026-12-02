@@ -3,7 +3,16 @@
 //! its parent's, not the subshell's.
 #![cfg(unix)]
 
-use omp_shell::{Shell, ShellRunOptions, cancel::CancelToken};
+use omp_shell::{Shell, ShellRunOptions, cancel::CancelToken, testkit::test_executable};
+
+/// The directory `PATH` has `name` in, for a `PATH` that holds that program.
+fn directory_of(name: &str) -> String {
+	test_executable(name)
+		.parent()
+		.expect("a program's directory")
+		.display()
+		.to_string()
+}
 
 /// Runs each script in a fresh shell and asserts the expected output and
 /// exit status 0, reporting every row that differs.
@@ -41,31 +50,31 @@ async fn assert_shell_outputs(rows: &[(&str, &str)]) {
 /// while it is running, and the usual job-control operations still work.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_background_extra_has_an_os_pid() {
-	assert_shell_outputs(&[
-		(
-			r#"PATH=/usr/bin:/bin
+	let ps = test_executable("ps").display().to_string();
+	let yes = format!(
+		r#"PATH={}
 yes >/dev/null & P=$!
-seen=$(/bin/ps -o pid= -p "$P")
+seen=$({ps} -o pid= -p "$P")
 set -- $seen
 listed=$(jobs -p)
 nested=$(printf '%s' "$!")
 pipeline=$(printf x | printf '%s' "$!")
 kill "$P"; wait "$!" 2>/dev/null; stopped=$?
-[ "${1-}" = "$P" ] && [ "$listed" = "$P" ] && [ "$nested" = "$P" ] &&
+[ "${{1-}}" = "$P" ] && [ "$listed" = "$P" ] && [ "$nested" = "$P" ] &&
 [ "$pipeline" = "$P" ] && ( [ "$!" = "$P" ] ) && [ "$stopped" = 143 ] &&
 printf 'found and reaped\n'"#,
-			"found and reaped\n",
-		),
-		(
-			r#"PATH=/usr/bin:/bin
+		directory_of("yes")
+	);
+	let sleep = format!(
+		r#"PATH={}
 sleep 30 & P=$!
-seen=$(/bin/ps -o pid= -p "$P")
+seen=$({ps} -o pid= -p "$P")
 set -- $seen
-kill %1 && wait && [ "${1-}" = "$P" ] && printf 'job stopped\n'"#,
-			"job stopped\n",
-		),
-	])
-	.await;
+kill %1 && wait && [ "${{1-}}" = "$P" ] && printf 'job stopped\n'"#,
+		directory_of("sleep")
+	);
+	assert_shell_outputs(&[(yes.as_str(), "found and reaped\n"), (sleep.as_str(), "job stopped\n")])
+		.await;
 }
 
 /// Only process-lifetime extras switch to `PATH` under `&`: a text utility
@@ -73,21 +82,21 @@ kill %1 && wait && [ "${1-}" = "$P" ] && printf 'job stopped\n'"#,
 /// its `$!` stays shell-only.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_background_text_utility_stays_in_process() {
-	assert_shell_outputs(&[(
-		r#"PATH=/usr/bin:/bin
+	let cat = format!(
+		r#"PATH={}
 cat </dev/null & p=$!
 wait "$p" && [ "$p" -ge 1073741824 ] && printf 'in-process\n'"#,
-		"in-process\n",
-	)])
-	.await;
+		directory_of("cat")
+	);
+	assert_shell_outputs(&[(cat.as_str(), "in-process\n")]).await;
 }
 
 /// Missing or non-executable PATH entries must not make an extra fail, and
 /// an executable only overrides the extra when the command is backgrounded.
 #[tokio::test(flavor = "multi_thread")]
 async fn background_path_preference_falls_back_to_the_extra() {
-	assert_shell_outputs(&[(
-		r#"dir=$(/usr/bin/mktemp -d) || exit
+	let script = format!(
+		r#"dir=$({} -d) || exit
 trap 'rm -rf "$dir"' EXIT
 PATH="$dir" yes --version >/dev/null & absent=$!
 wait "$absent"; a=$?
@@ -96,7 +105,7 @@ PATH="$dir" yes --version >/dev/null & nonexec=$!
 wait "$nonexec"; n=$?
 printf '#!/bin/sh\nexit 19\n' > "$dir/yes"
 printf '#!/bin/sh\nexit 21\n' > "$dir/timeout"
-/bin/chmod +x "$dir/yes" "$dir/timeout"
+{} +x "$dir/yes" "$dir/timeout"
 PATH="$dir" yes --version >/dev/null; fg=$?
 PATH="$dir" yes --version >/dev/null & external=$!
 wait "$external"; bg=$?
@@ -106,17 +115,22 @@ wait "$wrapped"; timeout_status=$?
 [ "$absent" -ge 1073741824 ] && [ "$nonexec" -ge 1073741824 ] &&
 [ "$external" -lt 1073741824 ] && [ "$wrapped" -lt 1073741824 ] &&
 printf 'statuses=%s,%s,%s,%s,%s\n' "$a" "$n" "$fg" "$bg" "$timeout_status""#,
-		"foreground timeout\nstatuses=0,0,0,19,21\n",
-	)])
-	.await;
+		test_executable("mktemp").display(),
+		test_executable("chmod").display()
+	);
+	assert_shell_outputs(&[(script.as_str(), "foreground timeout\nstatuses=0,0,0,19,21\n")]).await;
 }
 
 /// A command substitution, a `( )` subshell and a pipeline stage expand
 /// `$!` to the parent's: a command substitution saw none.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_subshell_sees_the_parents_bang() {
+	let sleep = format!(
+		r#"{} 0.1 & [ "$!" = "$(echo $!)" ] && echo same || echo differ; wait"#,
+		test_executable("sleep").display()
+	);
 	assert_shell_outputs(&[
-		(r#"/bin/sleep 0.1 & [ "$!" = "$(echo $!)" ] && echo same || echo differ; wait"#, "same\n"),
+		(sleep.as_str(), "same\n"),
 		(r#"f(){ :; }; f & [ "$!" = "$(echo $!)" ] && echo same || echo differ; wait"#, "same\n"),
 		(r#"f(){ :; }; f & p=$!; ( [ "$!" = "$p" ] && echo same ); wait"#, "same\n"),
 		(
@@ -149,9 +163,9 @@ async fn a_subshell_does_not_wait_for_its_parents_child() {
 /// reports `$$` itself (it was the shell's virtual pid).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_background_pipelines_bang_is_its_last_process() {
-	assert_shell_outputs(&[(
-		r#"T=$(mktemp); /bin/sleep 0.1 | /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 0.1' sh "$T" & p=$!; wait; [ "$p" = "$(cat "$T")" ] && echo last; rm -f "$T""#,
-		"last\n",
-	)])
-	.await;
+	let script = format!(
+		r#"T=$(mktemp); {} 0.1 | /bin/sh -c 'echo $$ >"$1"; exec sleep 0.1' sh "$T" & p=$!; wait; [ "$p" = "$(cat "$T")" ] && echo last; rm -f "$T""#,
+		test_executable("sleep").display()
+	);
+	assert_shell_outputs(&[(script.as_str(), "last\n")]).await;
 }

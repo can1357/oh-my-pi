@@ -8,6 +8,8 @@ use std::{fmt::Write as _, fs, path::PathBuf};
 use std::{os::unix::process::CommandExt, time::UNIX_EPOCH};
 
 use omp_shell::testkit::golden;
+#[cfg(unix)]
+use omp_shell::testkit::test_executable;
 
 use crate::obash_support::{command, obash, output};
 
@@ -29,16 +31,21 @@ fn for_loop_prints_one_two() {
 #[test]
 fn background_commands_keep_fork_environment_and_cwd() {
 	let dir = tempfile::tempdir().unwrap();
-	let out = output(obash().current_dir(dir.path()).args([
-		"-c",
+	let script = format!(
 		r#"export FORK_VALUE=before; unset FORK_LATER
-f() { echo exported:before; }; export -f f
-( /bin/sh -c 'echo "env:$FORK_VALUE:${FORK_LATER-absent}"'; /bin/pwd
+f() {{ echo exported:before; }}; export -f f
+( /bin/sh -c 'echo "env:$FORK_VALUE:${{FORK_LATER-absent}}"'; {}
   bash -c f
   [ "$(dirs -l -p)" = "$PWD" ] && echo stack:before ) &
-export FORK_VALUE=after FORK_LATER=after; f() { echo exported:after; }
+export FORK_VALUE=after FORK_LATER=after; f() {{ echo exported:after; }}
 pushd / >/dev/null; wait"#,
-	]));
+		test_executable("pwd").display()
+	);
+	let out = output(
+		obash()
+			.current_dir(dir.path())
+			.args(["-c", script.as_str()]),
+	);
 	let text = String::from_utf8_lossy(&out.stdout);
 	let mut lines: Vec<_> = text.lines().collect();
 	lines.sort_unstable();
@@ -59,12 +66,17 @@ pushd / >/dev/null; wait"#,
 #[cfg(unix)]
 #[test]
 fn externals_are_awaited_and_obash_exits_cleanly() {
-	let script = r#"/bin/echo fg; /bin/echo pipe | /bin/cat; x=$(/bin/echo sub); echo "$x"
-/bin/sleep 0.05 & i=0
+	let [echo, cat, sleep] =
+		["echo", "cat", "sleep"].map(|name| test_executable(name).display().to_string());
+	let script = format!(
+		r#"{echo} fg; {echo} pipe | {cat}; x=$({echo} sub); echo "$x"
+{sleep} 0.05 & i=0
 while kill -0 $! 2>/dev/null && [ "$i" -lt 1000000 ]; do i=$((i+1)); done
 [ "$i" -lt 1000000 ] && echo noticed
-wait; echo "status $?""#;
-	let cases = [(":", ""), (LOOP, "1\n2\n"), (script, "fg\npipe\nsub\nnoticed\nstatus 0\n")];
+wait; echo "status $?""#
+	);
+	let cases =
+		[(":", ""), (LOOP, "1\n2\n"), (script.as_str(), "fg\npipe\nsub\nnoticed\nstatus 0\n")];
 	for (src, expected) in cases {
 		let out = output(obash().args(["-c", src]));
 		assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{src}");
@@ -178,20 +190,25 @@ show "$1"
 /// descriptor afterwards (a group's stdin, `<&3`) starts right after the
 /// lines `read` consumed, and a `read` after the external goes on from where
 /// the external stopped.
+#[cfg(unix)]
 #[test]
 fn externals_start_where_read_stopped() {
 	let dir = tempfile::tempdir().unwrap();
 	let file = dir.path().join("lines");
 	let text: String = (1..=5000).map(|i| format!("line {i}\n")).collect();
 	fs::write(&file, text).unwrap();
-	let script = r#"{ read -r a; /usr/bin/true; read -r b; /usr/bin/wc -l | /usr/bin/tr -d ' '; } < "$1"
+	let [truth, wc, tr] =
+		["true", "wc", "tr"].map(|name| test_executable(name).display().to_string());
+	let script = format!(
+		r#"{{ read -r a; {truth}; read -r b; {wc} -l | {tr} -d ' '; }} < "$1"
 exec 3< "$1"
 read -r -u3 x
-/usr/bin/wc -l <&3 | /usr/bin/tr -d ' '
+{wc} -l <&3 | {tr} -d ' '
 read -r -u3 y || echo eof
 echo "$a|$b|$x"
-"#;
-	let out = output(obash().args(["-c", script, "sh"]).arg(&file));
+"#
+	);
+	let out = output(obash().args(["-c", script.as_str(), "sh"]).arg(&file));
 	assert_eq!(String::from_utf8_lossy(&out.stdout), "4998\n4999\neof\nline 1|line 2|line 1\n");
 }
 
@@ -289,15 +306,23 @@ fn extras_come_before_path_unless_no_extras() {
 	let awk = dir.path().join("awk");
 	fs::write(&awk, "#!/bin/sh\necho path-awk\n").unwrap();
 	fs::set_permissions(&awk, fs::Permissions::from_mode(0o755)).unwrap();
-	let path = format!("{}:/usr/bin:/bin", dir.path().display());
-	let script = "type -t awk; awk 'BEGIN { system(\"echo ran\") }'; yes | /usr/bin/head -n 1; \
-	              echo \"${PIPESTATUS[*]}\"";
+	let yes = test_executable("yes");
+	let path = format!(
+		"{}:{}",
+		dir.path().display(),
+		yes.parent().expect("a program's directory").display()
+	);
+	let script = format!(
+		"type -t awk; awk 'BEGIN {{ system(\"echo ran\") }}'; yes | {} -n 1; echo \
+		 \"${{PIPESTATUS[*]}}\"",
+		test_executable("head").display()
+	);
 	let run = |own: &[&str]| {
 		let out = output(
 			command(obash_support::obash_path())
 				.env("PATH", &path)
 				.args(own)
-				.args(["-c", script]),
+				.args(["-c", script.as_str()]),
 		);
 		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 		String::from_utf8(out.stdout).unwrap()

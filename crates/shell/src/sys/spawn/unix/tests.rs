@@ -3,7 +3,7 @@
 
 use std::{
 	io,
-	os::unix::process::CommandExt,
+	os::unix::{ffi::OsStrExt as _, process::CommandExt},
 	sync::Arc,
 	task::{Context, Poll, Wake, Waker},
 	thread,
@@ -23,6 +23,7 @@ use crate::{
 		proc::{self, ProcState},
 		spawn::{NativeSpawner, Sessions, SpawnConfig},
 	},
+	testkit::test_executable,
 };
 
 const LONG: Duration = Duration::from_secs(20);
@@ -80,6 +81,14 @@ fn argv(words: &[&str]) -> Vec<BString> {
 
 fn sh(script: &str) -> Vec<BString> {
 	argv(&["/bin/sh", "-c", script])
+}
+
+/// The argv of `name` as [`test_executable`] finds it on `PATH`, then
+/// `args`: the spawner runs the path it is given and searches no `PATH`.
+fn program(name: &str, args: &[&str]) -> Vec<BString> {
+	let mut words = argv(args);
+	words.insert(0, BString::from(test_executable(name).as_os_str().as_bytes()));
+	words
 }
 
 /// Spec with null stdio, cwd `/`, the process umask, nothing ignored.
@@ -250,7 +259,7 @@ fn bytes_left_in_a_feed_go_back_to_the_engine_object_when_its_external_is_done()
 	assert_eq!(src.input.lock().1, 0, "given back by the drop, before it returns");
 
 	let out = MemFile::default();
-	let cat = argv(&["/bin/cat"]);
+	let cat = program("cat", &[]);
 	let mut second = spec(&cat, &env, NEW);
 	second.stdio = [StdioSpec::Pipe(sub), out.boxed(), StdioSpec::Null];
 	let mut p = spawner.spawn(second).unwrap();
@@ -267,7 +276,7 @@ fn exit_codes_and_group_signals_are_reported() {
 		let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 		assert_eq!(wait(&mut p), ExitStatus::Exited(3));
 
-		let a = argv(&["/bin/sleep", "30"]);
+		let a = program("sleep", &["30"]);
 		let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 		p.signal(Signal::Term).unwrap();
 		assert_eq!(wait(&mut p), ExitStatus::Signaled(Signal::Term), "{sessions:?}");
@@ -280,8 +289,9 @@ fn exit_codes_and_group_signals_are_reported() {
 fn parked_waiters_report_each_external_its_own_exit() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Inherit, Duration::from_secs(2));
+	let sleep = test_executable("sleep");
 	let scripts: Vec<Vec<BString>> = (0..super::IDLE_MAX + 4)
-		.map(|i| sh(&format!("sleep 0.2; exit {i}")))
+		.map(|i| sh(&format!("{} 0.2; exit {i}", sleep.display())))
 		.collect();
 	let mut running: Vec<_> = scripts
 		.iter()
@@ -315,7 +325,7 @@ fn measured_spawns_end_as_their_program() {
 			assert_eq!(wait(&mut p), status, "{sessions:?}: {script}");
 			assert!(p.usage().is_some_and(|u| u.max_rss > 0), "{sessions:?}: {script}");
 		}
-		let a = argv(&["/bin/sleep", "30"]);
+		let a = program("sleep", &["30"]);
 		let mut p = s.spawn_measured(spec(&a, &env, NEW)).unwrap();
 		#[cfg(target_os = "linux")]
 		{
@@ -455,7 +465,7 @@ fn failures_left_to_the_process_are_its_own_message_and_status() {
 fn detached_externals_lead_their_own_sessions_without_a_terminal() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Detach, Duration::from_secs(2));
-	let a = argv(&["/bin/sleep", "30"]);
+	let a = program("sleep", &["30"]);
 	let mut lead = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let lead_pid = lead.pid();
 	assert_eq!((pgid(lead_pid), sid(lead_pid)), (lead_pid as i32, lead_pid as i32));
@@ -475,7 +485,7 @@ fn detached_externals_lead_their_own_sessions_without_a_terminal() {
 /// stage leads its own group in our session instead.
 #[test]
 fn share_join_of_a_leader_in_another_session_leads_its_own_group() {
-	let mut foreign = std::process::Command::new("/bin/sleep");
+	let mut foreign = std::process::Command::new("sleep");
 	foreign.arg("30");
 	// SAFETY: setsid is async-signal-safe.
 	unsafe {
@@ -487,7 +497,7 @@ fn share_join_of_a_leader_in_another_session_leads_its_own_group() {
 	let mut foreign = foreign.spawn().unwrap();
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(2));
-	let a = argv(&["/bin/sleep", "30"]);
+	let a = program("sleep", &["30"]);
 	let mut p = s
 		.spawn(spec(&a, &env, PgroupSpec::Join(foreign.id())))
 		.unwrap();
@@ -504,12 +514,12 @@ fn share_join_of_a_leader_in_another_session_leads_its_own_group() {
 fn share_join_of_an_exited_but_held_leader_joins_its_group() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(2));
-	let a = argv(&["/usr/bin/true"]);
+	let a = program("true", &[]);
 	let mut lead = s.spawn(spec(&a, &env, NEW)).unwrap();
 	assert_eq!(wait(&mut lead), ExitStatus::Exited(0));
 	// `true | sleep`: the leader exited first, but its ExtProc is alive, so
 	// it is an unreaped zombie and the group still exists.
-	let b = argv(&["/bin/sleep", "30"]);
+	let b = program("sleep", &["30"]);
 	let mut stage = s
 		.spawn(spec(&b, &env, PgroupSpec::Join(lead.pid())))
 		.unwrap();
@@ -523,12 +533,12 @@ fn share_join_of_an_exited_but_held_leader_joins_its_group() {
 fn share_join_after_the_leader_was_reaped_leads_its_own_group() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(2));
-	let a = argv(&["/usr/bin/true"]);
+	let a = program("true", &[]);
 	let mut lead = s.spawn(spec(&a, &env, NEW)).unwrap();
 	wait(&mut lead);
 	let gone = lead.pid();
 	drop(lead);
-	let b = argv(&["/bin/sleep", "30"]);
+	let b = program("sleep", &["30"]);
 	let mut stage = s.spawn(spec(&b, &env, PgroupSpec::Join(gone))).unwrap();
 	assert_eq!(pgid(stage.pid()), stage.pid() as i32);
 	stage.signal(Signal::Kill).unwrap();
@@ -561,12 +571,12 @@ fn child_of(parent: i32) -> proc::ProcInfo {
 fn inherit_keeps_the_hosts_group_and_signals_only_the_child() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Inherit, Duration::from_secs(2));
-	let a = sh("/bin/sleep 30 & wait");
+	let a = sh(&format!("{} 30 & wait", test_executable("sleep").display()));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid();
 	assert_eq!((pgid(pid), sid(pid)), (pgid(0), our_sid()), "host's group and session");
 	let grandchild = child_of(pid as i32);
-	let b = argv(&["/bin/sleep", "30"]);
+	let b = program("sleep", &["30"]);
 	let mut joined = s.spawn(spec(&b, &env, PgroupSpec::Join(pid))).unwrap();
 	assert_eq!(pgid(joined.pid()), pgid(0), "Join is ignored too");
 	joined.signal(Signal::Kill).unwrap();
@@ -592,13 +602,13 @@ fn inherit_abandon_escalation_spares_the_hosts_group() {
 	let grace = Duration::from_millis(300);
 	let env = EnvView::default();
 	let s = spawner(Sessions::Inherit, grace);
-	let mut bystander = std::process::Command::new("/bin/sleep")
+	let mut bystander = std::process::Command::new("sleep")
 		.arg("30")
 		.spawn()
 		.unwrap();
 	assert_eq!(pgid(bystander.id()), pgid(0));
 	// `exec` keeps the ignored TERM: one process that only KILL ends.
-	let a = sh("trap '' TERM; exec /bin/sleep 30");
+	let a = sh(&format!("trap '' TERM; exec {} 30", test_executable("sleep").display()));
 	let p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	until("exec'd", || proc::info(pid).is_some_and(|i| i.name == "sleep"));
@@ -633,7 +643,7 @@ fn reaping_retires_inherited_process_scope() {
 fn inherit_leftovers_track_the_child_itself() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Inherit, Duration::from_secs(2));
-	let a = argv(&["/bin/sleep", "30"]);
+	let a = program("sleep", &["30"]);
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid();
 	let left = s.leftovers().unwrap();
@@ -649,7 +659,8 @@ fn inherit_leftovers_track_the_child_itself() {
 fn stop_and_cont_reach_every_member_of_the_group() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(2));
-	let a = sh("/bin/sleep 30 & /bin/sleep 30 & wait");
+	let sleep = test_executable("sleep");
+	let a = sh(&format!("{0} 30 & {0} 30 & wait", sleep.display()));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
 	until("three members", || live_group(group).len() == 3);
@@ -677,7 +688,7 @@ fn abandon_escalates(grace: Duration) -> Duration {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, grace);
 	// The trap makes sh and the sleep it starts ignore TERM.
-	let a = sh("trap '' TERM; /bin/sleep 30; exit 0");
+	let a = sh(&format!("trap '' TERM; {} 30; exit 0", test_executable("sleep").display()));
 	let p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
 	let mut members = Vec::new();
@@ -712,7 +723,7 @@ fn abandon_escalates(grace: Duration) -> Duration {
 fn dropped_detached_external_runs_on_and_is_no_leftover() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Detach, Duration::from_millis(100));
-	let a = argv(&["/bin/sleep", "30"]);
+	let a = program("sleep", &["30"]);
 	let mut detached = spec(&a, &env, NEW);
 	detached.lineage = crate::bash::Lineage { label: 7, detached: true };
 	let p = s.spawn(detached).unwrap();
@@ -736,7 +747,7 @@ fn output_written_after_the_extproc_is_dropped_still_arrives() {
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let out = MemFile::default();
-	let a = sh("/bin/sleep 0.3; echo late");
+	let a = sh(&format!("{} 0.3; echo late", test_executable("sleep").display()));
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
 	sp.lineage = crate::bash::Lineage { label: 0, detached: true };
@@ -768,7 +779,8 @@ fn abandoned_external_is_killed_after_the_default_grace() {
 fn abandon_sends_term_to_the_whole_group_at_once() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(60));
-	let a = sh("/bin/sleep 30 & /bin/sleep 30 & wait");
+	let sleep = test_executable("sleep");
+	let a = sh(&format!("{0} 30 & {0} 30 & wait", sleep.display()));
 	let p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
 	until("members up", || live_group(group).len() == 3);
@@ -781,7 +793,7 @@ fn abandon_sends_term_to_the_whole_group_at_once() {
 fn abandoning_a_paused_job_still_terminates_it() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Detach, Duration::from_secs(60));
-	let a = argv(&["/bin/sleep", "30"]);
+	let a = program("sleep", &["30"]);
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	p.stop().unwrap();
@@ -806,7 +818,7 @@ impl Drop for KillOnDrop {
 /// kills its parent and leaves it to init before the KILL. The cancel
 /// (TERM, then the drop) must still kill it.
 ///
-/// Needs `/usr/bin/perl` (macOS and Debian-family Linux ship it) for `setsid`.
+/// Needs `perl` on `PATH` (macOS and Debian-family Linux ship it) for `setsid`.
 #[test]
 fn cancel_kills_a_stopped_grandchild_in_a_session_of_its_own() {
 	let env = EnvView::default();
@@ -814,8 +826,11 @@ fn cancel_kills_a_stopped_grandchild_in_a_session_of_its_own() {
 	let s = spawner(Sessions::Detach, grace);
 	// It ignores TERM and HUP and sleeps on once continued: only the KILL
 	// after the grace ends it, when its parent is long dead.
-	let a = sh("/usr/bin/perl -e '$SIG{HUP} = $SIG{TERM} = q(IGNORE); use POSIX (); \
-	            POSIX::setsid() > 0 or die; kill(q(STOP), $$); sleep 30' & wait");
+	let a = sh(&format!(
+		"{} -e '$SIG{{HUP}} = $SIG{{TERM}} = q(IGNORE); use POSIX (); POSIX::setsid() > 0 or die; \
+		 kill(q(STOP), $$); sleep 30' & wait",
+		test_executable("perl").display()
+	));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	let inferior = KillOnDrop(child_of(pid));
@@ -836,7 +851,7 @@ fn cancel_kills_a_stopped_grandchild_in_a_session_of_its_own() {
 fn a_scripts_term_does_not_escalate() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Detach, Duration::from_millis(100));
-	let a = sh("trap '' TERM; while :; do /bin/sleep 1; done");
+	let a = sh(&format!("trap '' TERM; while :; do {} 1; done", test_executable("sleep").display()));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	// The first sleep is forked after the trap is set: TERM is ignored now.
@@ -946,7 +961,7 @@ fn input_pump_feeds_stdin_until_end_of_file() {
 	let s = NativeSpawner::default();
 	let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
 	let out = MemFile::default();
-	let a = argv(&["/bin/cat"]);
+	let a = program("cat", &[]);
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [MemFile::feed(&data).boxed(), out.boxed(), StdioSpec::Null];
 	let mut p = s.spawn(sp).unwrap();
@@ -1009,7 +1024,7 @@ fn large_output_crosses_a_slow_engine_sink_intact() {
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let sink = Trickle::default();
-	let a = argv(&["/usr/bin/seq", "1", "200000"]);
+	let a = program("seq", &["1", "200000"]);
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, StdioSpec::File(Box::new(sink.clone())), StdioSpec::Null];
 	let mut p = s.spawn(sp).unwrap();
@@ -1077,7 +1092,7 @@ fn input_waiting_for_engine_bytes_is_dropped_with_the_child() {
 	assert_eq!(Arc::strong_count(&silent.0), 1, "the exit released the engine object");
 	drop(p);
 
-	let a = argv(&["/bin/sleep", "30"]);
+	let a = program("sleep", &["30"]);
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::File(Box::new(silent.clone())), StdioSpec::Null, StdioSpec::Null];
 	let mut p = s.spawn(sp).unwrap();
@@ -1093,7 +1108,7 @@ fn input_waiting_for_engine_bytes_is_dropped_with_the_child() {
 fn external_dies_of_sigpipe_when_the_engine_reader_is_gone() {
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
-	let a = argv(&["/usr/bin/yes"]);
+	let a = program("yes", &[]);
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, MemFile::broken().boxed(), StdioSpec::Null];
 	let mut p = s.spawn(sp).unwrap();
@@ -1106,7 +1121,7 @@ fn external_dies_of_sigpipe_when_the_engine_reader_is_gone() {
 fn ignored_sigpipe_turns_into_a_write_error() {
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
-	let a = argv(&["/usr/bin/yes"]);
+	let a = program("yes", &[]);
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, MemFile::broken().boxed(), StdioSpec::Null];
 	sp.sigmask_ign = SigSet::EMPTY.with(Signal::Pipe);
@@ -1299,7 +1314,7 @@ fn an_impossible_rlimit_fails_the_spawn_with_the_os_error() {
 	let soft = soft.unwrap();
 	// Soft above hard: EINVAL from setrlimit in the child.
 	let limits = [(Rlimit::Nofile, Some(soft), Some(soft - 1))];
-	let a = argv(&["/usr/bin/true"]);
+	let a = program("true", &[]);
 	let mut sp = spec(&a, &env, NEW);
 	sp.rlimits = &limits;
 	let err = s.spawn(sp).err().expect("setrlimit refuses soft > hard");
@@ -1369,7 +1384,7 @@ fn missing_spawn_chdir_uses_fork_with_the_requested_cwd() {
 	let mut s = NativeSpawner::default();
 	Arc::get_mut(&mut s.shared).unwrap().state.add_chdir = None;
 	let env = EnvView::default();
-	let a = argv(&["/bin/pwd"]);
+	let a = program("pwd", &[]);
 	let out = MemFile::default();
 	let mut sp = spec(&a, &env, NEW);
 	sp.cwd = b"/usr".as_bstr();
@@ -1413,7 +1428,7 @@ fn one_engine_reader_feeds_every_external_it_is_handed_to() {
 	// Same object on fd 0 and fd 63 of one external.
 	let sub = crate::bash::FdRef::from_file(Box::new(MemFile::reader(data)));
 	let out = MemFile::default();
-	let cat = argv(&["/bin/cat"]);
+	let cat = program("cat", &[]);
 	let mut both = spec(&cat, &env, NEW);
 	both.stdio = [StdioSpec::Pipe(sub.clone()), out.boxed(), StdioSpec::Null];
 	both.extra_fds = vec![(63, StdioSpec::Pipe(sub))];
@@ -1424,13 +1439,13 @@ fn one_engine_reader_feeds_every_external_it_is_handed_to() {
 	// A bystander inherits the object first and never reads it; the reader
 	// spawned after it still gets everything.
 	let sub = crate::bash::FdRef::from_file(Box::new(MemFile::reader(data)));
-	let sleep = argv(&["/bin/sleep", "30"]);
+	let sleep = program("sleep", &["30"]);
 	let mut idle = spec(&sleep, &env, NEW);
 	idle.extra_fds = vec![(63, StdioSpec::Pipe(sub.clone()))];
 	let mut bystander = spawner.spawn(idle).unwrap();
 	thread::sleep(Duration::from_millis(50));
 	let out = MemFile::default();
-	let by_path = sh("cat /dev/fd/63");
+	let by_path = program("cat", &["/dev/fd/63"]);
 	let mut reader = spec(&by_path, &env, NEW);
 	reader.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
 	reader.extra_fds = vec![(63, StdioSpec::Pipe(sub))];
@@ -1449,7 +1464,8 @@ fn one_way_extra_fds_can_be_opened_by_path() {
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let (sub_out, out) = (MemFile::writer(), MemFile::default());
-	let a = sh("cat /dev/fd/63; echo to-sub > /dev/fd/62");
+	let cat = test_executable("cat");
+	let a = sh(&format!("{} /dev/fd/63; echo to-sub > /dev/fd/62", cat.display()));
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
 	sp.extra_fds = vec![
@@ -1468,7 +1484,7 @@ fn leftovers_lists_and_kills_processes_that_outlive_their_command() {
 	for sessions in [Sessions::Detach, Sessions::Share] {
 		let s = spawner(sessions, Duration::from_secs(2));
 		// The background sleep outlives sh in sh's group and session.
-		let a = sh("/bin/sleep 30 & exit 0");
+		let a = sh(&format!("{} 30 & exit 0", test_executable("sleep").display()));
 		let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 		assert_eq!(wait(&mut p), ExitStatus::Exited(0));
 		drop(p);
@@ -1519,8 +1535,9 @@ fn a_parked_external_wakes_the_parker_at_its_exit() {
 	let env = EnvView::default();
 	let s = parked_spawner(Duration::from_secs(2));
 	let mut parker = crate::sys::Parker::new();
+	let sleep = format!("{} 0.2; exit 5", test_executable("sleep").display());
 	for (script, status) in [
-		("sleep 0.2; exit 5", ExitStatus::Exited(5)),
+		(sleep.as_str(), ExitStatus::Exited(5)),
 		("kill -KILL $$", ExitStatus::Signaled(Signal::Kill)),
 	] {
 		let a = sh(script);
@@ -1544,8 +1561,9 @@ fn parked_externals_deliver_output_and_their_own_exits() {
 	let s = parked_spawner(Duration::from_secs(2));
 	let mut parker = crate::sys::Parker::new();
 	let outs: Vec<MemFile> = (0..6).map(|_| MemFile::default()).collect();
+	let sleep = test_executable("sleep");
 	let scripts: Vec<Vec<BString>> = (0..6)
-		.map(|i| sh(&format!("sleep 0.{i}; printf out{i}; exit {i}")))
+		.map(|i| sh(&format!("{} 0.{i}; printf out{i}; exit {i}", sleep.display())))
 		.collect();
 	let mut running: Vec<_> = scripts
 		.iter()
@@ -1572,7 +1590,7 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 	let env = EnvView::default();
 	let s = parked_spawner(Duration::from_millis(300));
 	let parker = crate::sys::Parker::new();
-	let a = sh("trap '' TERM; exec /bin/sleep 30");
+	let a = sh(&format!("trap '' TERM; exec {} 30", test_executable("sleep").display()));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	let waker = parker.waker().clone();

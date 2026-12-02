@@ -7,7 +7,10 @@ mod pty_support;
 
 use std::{io, os::unix::process::CommandExt, path::Path, process::Command};
 
-use omp_shell::sys::proc::{self, ProcState};
+use omp_shell::{
+	sys::proc::{self, ProcState},
+	testkit::test_executable,
+};
 use pty_support::{Spawn, TIMEOUT};
 
 fn run(program: &str, args: &[&str]) -> (Vec<u8>, Vec<u8>, Option<i32>) {
@@ -134,8 +137,10 @@ fn command_strings_and_exit_statuses_match_zsh() {
 /// a background job without `nohup` gets `TERM` and is gone shortly after.
 #[test]
 fn a_standalone_exit_ends_running_background_externals() {
+	let script =
+		format!("{} 31 >/dev/null 2>&1 </dev/null & echo $!", test_executable("sleep").display());
 	let out = Command::new(pty_support::obash())
-		.args(["-c", "/bin/sleep 31 >/dev/null 2>&1 </dev/null & echo $!"])
+		.args(["-c", script.as_str()])
 		.output()
 		.expect("start obash");
 	assert_eq!(out.status.code(), Some(0));
@@ -159,10 +164,13 @@ fn a_standalone_exit_ends_running_background_externals() {
 /// the shell's virtual pid, unknown to the system.
 #[test]
 fn a_background_pipelines_bang_is_its_last_process() {
-	let script = "T=$(/usr/bin/mktemp); /bin/sleep 0.1 | /bin/sh -c 'echo $$ >\"$1\"; exec \
-	              /bin/sleep 0.1' sh $T & p=$!; wait; [[ $p == $(<$T) ]] && print last; /bin/rm -f \
-	              $T";
-	let args = ["-f", "-c", script];
+	let [mktemp, sleep, rm] =
+		["mktemp", "sleep", "rm"].map(|name| test_executable(name).display().to_string());
+	let script = format!(
+		"T=$({mktemp}); {sleep} 0.1 | /bin/sh -c 'echo $$ >\"$1\"; exec sleep 0.1' sh $T & p=$!; \
+		 wait; [[ $p == $(<$T) ]] && print last; {rm} -f $T"
+	);
+	let args = ["-f", "-c", script.as_str()];
 	let ours = obash(&args);
 	assert_eq!(ours, (b"last\n".to_vec(), Vec::new(), Some(0)));
 	if have_zsh() {

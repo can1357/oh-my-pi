@@ -2253,14 +2253,19 @@ async fn say_speaks_through_the_speech_host_of_its_run() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn external_started_after_reader_exit_gets_sigpipe() {
-	let command = "seq 1 3000 | xargs -n1 /bin/echo | head -2; echo \"PS=${PIPESTATUS[1]}\"";
-	let (_, output) = tokio::time::timeout(
-		std::time::Duration::from_secs(20),
-		execute_captured(command.to_owned()),
-	)
-	.await
-	.expect("xargs must stop once its output pipe is gone");
-	assert_eq!(output, "1\n2\nxargs: /bin/echo: terminated by signal 13\nPS=125\n");
+	let echo = test_executable("echo");
+	let command = format!(
+		"seq 1 3000 | xargs -n1 {} | head -2; echo \"PS=${{PIPESTATUS[1]}}\"",
+		echo.display()
+	);
+	let (_, output) =
+		tokio::time::timeout(std::time::Duration::from_secs(20), execute_captured(command))
+			.await
+			.expect("xargs must stop once its output pipe is gone");
+	assert_eq!(
+		output,
+		format!("1\n2\nxargs: {}: terminated by signal 13\nPS=125\n", echo.display())
+	);
 }
 /// A builtin that `xargs` ran and the emulated SIGPIPE ended reached xargs as
 /// an ordinary exit of 141, so xargs went on instead of reporting the signal.

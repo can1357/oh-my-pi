@@ -417,6 +417,7 @@ mod tests {
 	use crate::{
 		session::{RunOptions, RunStdio, Session, SessionConfig},
 		sys::StdFs,
+		testkit::test_executable,
 	};
 
 	/// Decodes each byte as Latin-1; `hold` keeps the last byte of every read
@@ -563,8 +564,9 @@ mod tests {
 	async fn program_output_is_decoded_in_order() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
+		let cat = test_executable("cat").display().to_string();
 		let out =
-			run(&mut session(false), &format!("printf 'a\\n'; /bin/cat {file}; printf 'b\\n'"), true)
+			run(&mut session(false), &format!("printf 'a\\n'; {cat} {file}; printf 'b\\n'"), true)
 				.await;
 		assert_eq!(out, "a\ncafé\nb\n".as_bytes());
 	}
@@ -574,7 +576,8 @@ mod tests {
 	async fn output_outside_a_text_capture_stays_raw() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
-		let out = run(&mut session(false), &format!("/bin/cat {file}"), false).await;
+		let cat = test_executable("cat").display().to_string();
+		let out = run(&mut session(false), &format!("{cat} {file}"), false).await;
 		assert_eq!(out, LEGACY);
 	}
 
@@ -585,12 +588,11 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
 		let copy = dir.path().join("copy.txt");
+		let [cat, wc, tr] =
+			["cat", "wc", "tr"].map(|name| test_executable(name).display().to_string());
 		let out = run(
 			&mut session(false),
-			&format!(
-				"/bin/cat {file} | /usr/bin/wc -c | /usr/bin/tr -d ' \\n'; /bin/cat {file} > {}",
-				copy.display()
-			),
+			&format!("{cat} {file} | {wc} -c | {tr} -d ' \\n'; {cat} {file} > {}", copy.display()),
 			true,
 		)
 		.await;
@@ -604,9 +606,11 @@ mod tests {
 	async fn command_substitution_takes_decoded_text() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
+		let [cat, wc, tr] =
+			["cat", "wc", "tr"].map(|name| test_executable(name).display().to_string());
 		let out = run(
 			&mut session(false),
-			&format!("printf %s \"$(/bin/cat {file})\" | /usr/bin/wc -c | /usr/bin/tr -d ' \\n'"),
+			&format!("printf %s \"$({cat} {file})\" | {wc} -c | {tr} -d ' \\n'"),
 			false,
 		)
 		.await;
@@ -638,8 +642,7 @@ mod tests {
 	#[tokio::test(flavor = "current_thread")]
 	async fn held_bytes_wait_for_the_end_of_a_stream_a_leftover_holds() {
 		let (out, took) =
-			run_timed(&mut session(true), "/bin/sh -c 'printf abc; /bin/sleep 1 &'; printf X", true)
-				.await;
+			run_timed(&mut session(true), "/bin/sh -c 'printf abc; sleep 1 &'; printf X", true).await;
 		assert_eq!(out, b"abXc");
 		assert!(took < Duration::from_millis(800), "waited for the leftover: {took:?}");
 	}
@@ -652,7 +655,7 @@ mod tests {
 	async fn late_output_of_a_leftover_reaches_the_capture() {
 		let (out, took) = run_timed(
 			&mut session(false),
-			"/bin/sh -c 'echo early; (/bin/sleep 0.5; echo late) &'; echo done",
+			"/bin/sh -c 'echo early; (sleep 0.5; echo late) &'; echo done",
 			true,
 		)
 		.await;
@@ -668,8 +671,10 @@ mod tests {
 	/// pipes on the way never blocking the one thread.
 	#[tokio::test(flavor = "current_thread")]
 	async fn relays_and_pumps_run_on_a_current_thread_runtime() {
-		let script = "big=$(/usr/bin/yes 0123456789 | /usr/bin/head -n 20000); printf '%s\\n' \
-		              \"$big\" | /bin/cat";
+		let [yes, head, cat] =
+			["yes", "head", "cat"].map(|name| test_executable(name).display().to_string());
+		let script =
+			&format!("big=$({yes} 0123456789 | {head} -n 20000); printf '%s\\n' \"$big\" | {cat}");
 		let (out, _) = tokio::time::timeout(
 			Duration::from_secs(20),
 			run_timed(&mut session(false), script, true),
@@ -687,10 +692,13 @@ mod tests {
 	/// substitution still writes.
 	#[tokio::test(flavor = "current_thread")]
 	async fn procsub_bytes_a_feed_took_go_back_once_in_order() {
-		let script = "exec 4< <(/usr/bin/yes 0123456789 | /usr/bin/head -n 30000)\n/bin/sh -c : \
-		              <&4\n/bin/sh -c 'exit 0'\nx=$(/bin/cat <&4)\ny=$(/usr/bin/yes 0123456789 | \
-		              /usr/bin/head -n 30000)\n[ \"$x\" = \"$y\" ] && echo same || echo \"differ \
-		              ${#x} ${#y}\"";
+		let [yes, head, cat] =
+			["yes", "head", "cat"].map(|name| test_executable(name).display().to_string());
+		let script = &format!(
+			"exec 4< <({yes} 0123456789 | {head} -n 30000)\n/bin/sh -c : <&4\n/bin/sh -c 'exit \
+			 0'\nx=$({cat} <&4)\ny=$({yes} 0123456789 | {head} -n 30000)\n[ \"$x\" = \"$y\" ] && \
+			 echo same || echo \"differ ${{#x}} ${{#y}}\""
+		);
 		let (out, _) = tokio::time::timeout(
 			Duration::from_secs(20),
 			run_timed(&mut session_with(None), script, false),
@@ -705,8 +713,7 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn exit_is_reported_while_a_leftover_holds_the_pipe() {
 		let (out, took) =
-			run_timed(&mut session(false), "/bin/sh -c 'echo hi; /bin/sleep 2 &'; echo done", true)
-				.await;
+			run_timed(&mut session(false), "/bin/sh -c 'echo hi; sleep 2 &'; echo done", true).await;
 		assert_eq!(out, b"hi\ndone\n");
 		assert!(took < Duration::from_secs(1), "waited for the leftover: {took:?}");
 	}

@@ -10,7 +10,7 @@ use tokio::process::Command;
 
 use super::*;
 #[cfg(unix)]
-use crate::proctree;
+use crate::{proctree, testkit::test_executable};
 
 mod builtins;
 mod direnv;
@@ -323,23 +323,6 @@ async fn wait_for_process_name(pid: i32, expected: &str) {
 	})
 	.await
 	.expect("child did not enter expected executable");
-}
-
-#[cfg(unix)]
-fn test_executable(name: &str) -> std::path::PathBuf {
-	use std::os::unix::fs::PermissionsExt as _;
-
-	std::env::var_os("PATH")
-		.and_then(|path| {
-			std::env::split_paths(&path)
-				.map(|directory| directory.join(name))
-				.find(|candidate| {
-					candidate.metadata().is_ok_and(|metadata| {
-						metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-					})
-				})
-		})
-		.unwrap_or_else(|| panic!("{name} executable on PATH"))
 }
 
 #[cfg(unix)]

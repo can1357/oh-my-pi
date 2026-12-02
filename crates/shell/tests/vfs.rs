@@ -12,6 +12,8 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+#[cfg(unix)]
+use omp_shell::testkit::test_executable;
 use omp_shell::{
 	ShellExecuteOptions, StreamSinks,
 	cancel::{AbortReason, CancelToken},
@@ -510,11 +512,13 @@ async fn external_commands_receive_host_paths_for_url_environment_values() {
 	let docs = directory.path().join("docs");
 	fs::create_dir(&docs).expect("provider directory");
 	fs::write(docs.join("a.txt"), b"alpha\n").expect("document");
-	let script = "LEAF=virtual://docs/a.txt WEB=https://example.com/x GONE=virtual://../escape \
-	              /bin/sh -c 'printf \"%s\\n\" \"$LEAF\" \"$WEB\" \"$GONE\"'; env \
-	              VIA_ENV=virtual://docs /usr/bin/printenv VIA_ENV; export \
-	              KEPT=virtual://docs/a.txt; /usr/bin/printenv KEPT; printf 'shell:%s\\n' \"$KEPT\"";
-	let run = run_virtual(directory.path(), script).await;
+	let printenv = test_executable("printenv").display().to_string();
+	let script = format!(
+		"LEAF=virtual://docs/a.txt WEB=https://example.com/x GONE=virtual://../escape /bin/sh -c \
+		 'printf \"%s\\n\" \"$LEAF\" \"$WEB\" \"$GONE\"'; env VIA_ENV=virtual://docs {printenv} \
+		 VIA_ENV; export KEPT=virtual://docs/a.txt; {printenv} KEPT; printf 'shell:%s\\n' \"$KEPT\""
+	);
+	let run = run_virtual(directory.path(), &script).await;
 	assert_eq!(run.status, Some(0), "{}", run.stderr);
 	let file = docs.join("a.txt").display().to_string();
 	let expected = [
@@ -620,10 +624,13 @@ async fn external_commands_start_in_backed_working_directories_only() {
 	// `printenv` and `cmd /c echo` report the inherited variable; a shell would
 	// re-derive `PWD` from `getcwd()` and hide a wrong value.
 	#[cfg(unix)]
-	let script = "cd virtual://docs && /bin/sh -c 'printf %s \"$PWD\"' && /usr/bin/printenv PWD";
+	let script = format!(
+		"cd virtual://docs && /bin/sh -c 'printf %s \"$PWD\"' && {} PWD",
+		test_executable("printenv").display()
+	);
 	#[cfg(windows)]
 	let script = "cd virtual://docs && cmd.exe /c cd && cmd.exe /c echo %PWD%";
-	let run = run_virtual(directory.path(), script).await;
+	let run = run_virtual(directory.path(), &script).await;
 	assert_eq!(run.status, Some(0), "{}", run.stderr);
 	let docs = directory.path().join("docs").display().to_string();
 	assert!(
@@ -1068,7 +1075,10 @@ async fn url_spawn_and_output_pumps_run_on_a_current_thread_runtime() {
 		Duration::from_secs(5),
 		run_virtual(
 			directory.path(),
-			"/bin/sh -c 'printf \"%s\\n\" \"$0\"; sleep 0.05; echo late' virtual://a.txt | /bin/cat",
+			&format!(
+				"/bin/sh -c 'printf \"%s\\n\" \"$0\"; sleep 0.05; echo late' virtual://a.txt | {}",
+				test_executable("cat").display()
+			),
 		),
 	)
 	.await

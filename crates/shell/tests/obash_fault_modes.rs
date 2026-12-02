@@ -8,7 +8,7 @@ mod obash_support;
 
 use std::{collections::HashMap, fs, path::Path, process::Output};
 
-use omp_shell::testkit::golden;
+use omp_shell::testkit::{golden, test_executable};
 
 use crate::obash_support::open_fds;
 
@@ -123,7 +123,7 @@ fn exec_mode_events_name_only_announced_units() {
 /// external (its host fds and stdio), the losses a snapshot of `script`
 /// reports, and this test process's own fds.
 fn fd_report(script: &str) -> String {
-	let (ls, _) = obash(&["-c", "/bin/ls -l /dev/fd/"], &[]);
+	let (ls, _) = obash(&["-c", &format!("{} -l /dev/fd/", test_executable("ls").display())], &[]);
 	let dir = tempfile::tempdir().unwrap();
 	let log = dir.path().join("lost.log");
 	obash(&["-c", script], &[
@@ -213,25 +213,31 @@ fn step_mode_is_the_default_and_restores_in_process() {
 
 /// A foreground external sends the shell a signal it traps, then the shell
 /// prints: bash runs the trap before the next command.
-const KILL_SELF: &str = "trap 'echo caught' USR1; i=0; while [ $i -lt 20 ]; do i=$((i + 1)); \
-                         done; /bin/kill -USR1 $$; echo after $i";
+fn kill_self() -> String {
+	format!(
+		"trap 'echo caught' USR1; i=0; while [ $i -lt 20 ]; do i=$((i + 1)); done; {} -USR1 $$; \
+		 echo after $i",
+		test_executable("kill").display()
+	)
+}
 
 /// Handlers do not survive `exec`: the restored process re-installs the
 /// disposition of every trapped signal, or USR1 would kill it.
 #[test]
 fn a_trapped_signal_still_runs_its_trap_after_exec() {
-	let (plain, _) = same_as_plain(KILL_SELF, "1:5", "exec", &[]);
+	let (plain, _) = same_as_plain(&kill_self(), "1:5", "exec", &[]);
 	assert_eq!(plain.stdout, b"caught\nafter 20\n");
 }
 
 /// obash forwards caught OS signals to the engine between steps; the step
-/// that reaps `/bin/kill` must not run `echo after` before the USR1 the
+/// that reaps the external `kill` must not run `echo after` before the USR1 the
 /// child sent is delivered (the exit hands it over first). Lost about one
 /// run in 20 on Linux, plain and under `exec` faults alike.
 #[test]
 fn a_signal_from_a_reaped_child_is_trapped_before_the_next_command() {
+	let kill_self = kill_self();
 	for i in 0..200 {
-		let (out, _) = obash(&["-c", KILL_SELF], &[]);
+		let (out, _) = obash(&["-c", &kill_self], &[]);
 		assert_eq!(
 			(out.stdout.as_slice(), out.status.code()),
 			(&b"caught\nafter 20\n"[..], Some(0)),
@@ -240,7 +246,7 @@ fn a_signal_from_a_reaped_child_is_trapped_before_the_next_command() {
 		);
 	}
 	for i in 0..50 {
-		let (out, _) = obash(&["--fault=1:5", "--fault-mode=exec", "-c", KILL_SELF], &[]);
+		let (out, _) = obash(&["--fault=1:5", "--fault-mode=exec", "-c", &kill_self], &[]);
 		assert_eq!(
 			(out.stdout.as_slice(), out.status.code()),
 			(&b"caught\nafter 20\n"[..], Some(0)),
@@ -312,9 +318,11 @@ fn a_fifo_read_in_flight_survives_snapshots() {
 	let dir = tempfile::tempdir().unwrap();
 	let fifo = dir.path().join("fifo");
 	let script = format!(
-		"f='{}'; /bin/rm -f \"$f\"; mkfifo \"$f\"; echo 'echo four - OK' > \"$f\" & /bin/sleep 0.2; \
-		 . \"$f\"; echo $?; i=0; while [ $i -lt 20 ]; do i=$((i + 1)); done; echo end $i",
-		fifo.display()
+		"f='{}'; {} -f \"$f\"; mkfifo \"$f\"; echo 'echo four - OK' > \"$f\" & {} 0.2; . \"$f\"; \
+		 echo $?; i=0; while [ $i -lt 20 ]; do i=$((i + 1)); done; echo end $i",
+		fifo.display(),
+		test_executable("rm").display(),
+		test_executable("sleep").display()
 	);
 	for (fault, mode) in [("1:1", "step"), ("2:1", "exec"), ("3:5", "exec")] {
 		let (plain, _) = same_as_plain(&script, fault, mode, &[]);
@@ -325,14 +333,18 @@ fn a_fifo_read_in_flight_survives_snapshots() {
 /// The main vproc's slice would run the whole loop before the background
 /// job starts its external; `/bin/sh -c :` blocks it first, so the job's
 /// `sleep` is in flight at every snapshot of the loop.
-const EXTERNAL_IN_FLIGHT: &str = "/bin/sleep 0.3 & /bin/sh -c :; i=0; while [ $i -lt 100 ]; do \
-                                  i=$((i + 1)); done; wait; echo done $i";
+fn external_in_flight() -> String {
+	format!(
+		"{} 0.3 & /bin/sh -c :; i=0; while [ $i -lt 100 ]; do i=$((i + 1)); done; wait; echo done $i",
+		test_executable("sleep").display()
+	)
+}
 
 /// Under the default policy a snapshot that would lose the external in
 /// flight is not restored; the run matches the plain one.
 #[test]
 fn snapshots_losing_an_external_are_skipped_by_default() {
-	let (_, line) = same_as_plain(EXTERNAL_IN_FLIGHT, "1:7", "exec", &[]);
+	let (_, line) = same_as_plain(&external_in_flight(), "1:7", "exec", &[]);
 	assert!(num(&line, "skipped_ext") > 0, "{line:?}");
 	assert_eq!(num(&line, "skipped"), num(&line, "skipped_ext"), "{line:?}");
 	assert_eq!(num(&line, "lost"), 0, "{line:?}");
@@ -343,7 +355,7 @@ fn snapshots_losing_an_external_are_skipped_by_default() {
 /// as the external is gone (here: after `wait`), and nothing is logged lost.
 #[test]
 fn the_defer_policy_restores_once_the_external_is_gone() {
-	let script = format!("{EXTERNAL_IN_FLIGHT}; echo after; echo end");
+	let script = format!("{}; echo after; echo end", external_in_flight());
 	let dir = tempfile::tempdir().unwrap();
 	let log = dir.path().join("lost.log");
 	let env = [("PI_SHELL_FAULT_LOST", "defer"), ("PI_SHELL_LOST_LOG", log.to_str().unwrap())];
@@ -365,7 +377,7 @@ fn the_restore_policy_restores_and_logs_the_loss() {
 	let dir = tempfile::tempdir().unwrap();
 	let log = dir.path().join("lost.log");
 	let stats_path = dir.path().join("stats");
-	let (out, _) = obash(&["--fault=1:7", "--fault-mode=exec", "-c", EXTERNAL_IN_FLIGHT], &[
+	let (out, _) = obash(&["--fault=1:7", "--fault-mode=exec", "-c", &external_in_flight()], &[
 		("PI_SHELL_FAULT_LOST", "restore"),
 		("PI_SHELL_LOST_LOG", log.to_str().unwrap()),
 		("PI_SHELL_FAULT_STATS", stats_path.to_str().unwrap()),

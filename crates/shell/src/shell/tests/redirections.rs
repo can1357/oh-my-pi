@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 use super::*;
 
 /// One script and what Bash leaves behind.
-struct Row {
-	script: &'static str,
+struct Row<'a> {
+	script: &'a str,
 	/// FIFOs to create before the run.
 	fifos:  &'static [&'static str],
 	/// Everything the run writes, with each `NAME: line N: ` prefix removed.
@@ -40,7 +40,7 @@ fn strip_prefixes(text: &str) -> String {
 		.collect()
 }
 
-async fn check(rows: &[Row]) {
+async fn check(rows: &[Row<'_>]) {
 	let mut failures = Vec::new();
 	for row in rows {
 		let dir = tempfile::tempdir().expect("temp dir");
@@ -97,6 +97,11 @@ async fn check(rows: &[Row]) {
 /// so, and the text never reaches the host's own stream or a file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_descriptor_stays_closed_in_an_external_command() {
+	let background = format!(
+		"/bin/sh -c 'echo LEAKED >&2; if [ $? -ne 0 ]; then echo closed; fi' 2>&- >f & {} f; wait \
+		 $!; echo s=$?",
+		test_executable("cat").display()
+	);
 	check(&[
 		Row {
 			script: "/bin/sh -c 'echo LEAKED >&2' 2>&-; if [ $? -ne 0 ]; then echo closed; fi",
@@ -121,14 +126,7 @@ async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 			files:  &[("f", Some(""))],
 		},
 		// A background command whose FIFO open its own process makes.
-		Row {
-			script: "/bin/sh -c 'echo LEAKED >&2; if [ $? -ne 0 ]; then echo closed; fi' 2>&- >f & \
-			         /bin/cat f; wait $!; echo s=$?",
-			fifos:  &["f"],
-			output: "closed\ns=0\n",
-			status: 0,
-			files:  &[],
-		},
+		Row { script: &background, fifos: &["f"], output: "closed\ns=0\n", status: 0, files: &[] },
 	])
 	.await;
 }

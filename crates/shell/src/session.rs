@@ -1105,7 +1105,7 @@ mod tests {
 	use std::{io, io::Read, os::unix::ffi::OsStrExt, time::Instant};
 
 	use super::*;
-	use crate::sys::StdFs;
+	use crate::{sys::StdFs, testkit::test_executable};
 
 	fn session() -> Session {
 		let env = std::env::vars_os()
@@ -1239,9 +1239,12 @@ mod tests {
 	async fn trace_visible_output_covers_builtin_native_external_and_loop_iterations() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
-		let script = "for i in one two three; do echo \"$i\"; done; printf 'builtin\\n'; \
-		              /usr/bin/printf 'external\\n'; seq 1 2";
-		let (captured, trace) = trace_capture(&mut session, script).await;
+		let script = format!(
+			"for i in one two three; do echo \"$i\"; done; printf 'builtin\\n'; {} 'external\\n'; \
+			 seq 1 2",
+			test_executable("printf").display()
+		);
+		let (captured, trace) = trace_capture(&mut session, &script).await;
 		assert_eq!(captured.stdout, "one\ntwo\nthree\nbuiltin\nexternal\n1\n2\n");
 		let snapshot = trace.snapshot();
 		assert_eq!(trace_output(&snapshot), captured.stdout);
@@ -1269,10 +1272,14 @@ mod tests {
 		let mut session = session();
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("hidden");
+		let (cat, printf) = (test_executable("cat"), test_executable("printf"));
 		let script = format!(
-			"echo pipeline | /bin/cat; /bin/sh -c 'printf out; printf err >&2' 2>&1; /usr/bin/printf \
-			 hidden >'{}'; value=$(/usr/bin/printf substitution); echo \"$value\"",
-			path.display()
+			"echo pipeline | {}; /bin/sh -c 'printf out; printf err >&2' 2>&1; {} hidden >'{}'; \
+			 value=$({} substitution); echo \"$value\"",
+			cat.display(),
+			printf.display(),
+			path.display(),
+			printf.display()
 		);
 		let (captured, trace) = trace_capture(&mut session, &script).await;
 		assert_eq!(captured.stdout, "pipeline\nouterrsubstitution\n");
@@ -1285,7 +1292,7 @@ mod tests {
 				assert_eq!(*fd, 1, "stderr merged to stdout names the final capture descriptor");
 				let source = producer_source(&snapshot, event);
 				assert!(
-					source == b"/bin/cat"
+					source == cat.as_os_str().as_bytes()
 						|| source.starts_with(b"/bin/sh -c")
 						|| source == b"echo \"$value\"",
 					"intermediate pipe/file/substitution bytes must not be terminal output: {:?}",
@@ -1378,9 +1385,13 @@ mod tests {
 	async fn trace_background_interleaving_preserves_output_order_and_producer() {
 		use crate::bash::trace::history::HistoryData;
 		let mut session = session();
-		let script = "{ /usr/bin/printf a1; /bin/sleep 0.03; /usr/bin/printf a2; } & { \
-		              /usr/bin/printf b1; /bin/sleep 0.01; /usr/bin/printf b2; } & wait";
-		let (captured, trace) = trace_capture(&mut session, script).await;
+		let (printf, sleep) = (test_executable("printf"), test_executable("sleep"));
+		let script = format!(
+			"{{ {0} a1; {1} 0.03; {0} a2; }} & {{ {0} b1; {1} 0.01; {0} b2; }} & wait",
+			printf.display(),
+			sleep.display()
+		);
+		let (captured, trace) = trace_capture(&mut session, &script).await;
 		let snapshot = trace.snapshot();
 		assert_eq!(trace_output(&snapshot), captured.stdout);
 		for text in ["a1", "a2", "b1", "b2"] {
@@ -1389,7 +1400,7 @@ mod tests {
 		for event in &snapshot.history {
 			if let HistoryData::Output { text, .. } = &event.data {
 				let source = String::from_utf8_lossy(producer_source(&snapshot, event));
-				assert_eq!(source, format!("/usr/bin/printf {}", String::from_utf8_lossy(text)));
+				assert_eq!(source, format!("{} {}", printf.display(), String::from_utf8_lossy(text)));
 			}
 		}
 	}
@@ -1414,9 +1425,11 @@ mod tests {
 	async fn trace_assignments_scopes_status_and_replay_order_are_retained() {
 		use crate::bash::{event::AssignScope, trace::history::HistoryData};
 		let mut session = session();
-		let script = "GLOBAL=outer; f() { local LOCAL=inner; ENV=value /usr/bin/printf '%s' \
-		              \"$LOCAL\"; }; f; false";
-		let (captured, trace) = trace_capture(&mut session, script).await;
+		let script = format!(
+			"GLOBAL=outer; f() {{ local LOCAL=inner; ENV=value {} '%s' \"$LOCAL\"; }}; f; false",
+			test_executable("printf").display()
+		);
+		let (captured, trace) = trace_capture(&mut session, &script).await;
 		assert_eq!(captured.stdout, "inner");
 		let snapshot = trace.snapshot();
 		assert_eq!(snapshot.status, Some(1));
@@ -1563,8 +1576,9 @@ mod tests {
 	async fn trace_raw_file_capture_preserves_bytes_and_finalizes_utf8_only_at_eof() {
 		use std::io::Seek;
 		let mut session = session();
+		let external = format!("{} '\\377'", test_executable("printf").display());
 		for (command, expected) in
-			[("/usr/bin/printf '\\377'", b"\xff".as_slice()), ("printf '\\303'", b"\xc3".as_slice())]
+			[(external.as_str(), b"\xff".as_slice()), ("printf '\\303'", b"\xc3".as_slice())]
 		{
 			let mut output = tempfile::tempfile().unwrap();
 			let trace = Arc::new(crate::bash::trace::RunTrace::new(command));
@@ -1697,10 +1711,11 @@ mod tests {
 		let mut session = session();
 		let gates = tempfile::tempdir().unwrap();
 		let gate = gates.path().join("finish");
+		let printf = test_executable("printf").display().to_string();
 		let script = format!(
-			"timeout 1 /usr/bin/printf hi; /bin/sh -c 'while [ ! -e \"{}\" ]; do sleep 0.01; done'; \
-			 /usr/bin/false",
-			gate.display()
+			"timeout 1 {printf} hi; /bin/sh -c 'while [ ! -e \"{}\" ]; do sleep 0.01; done'; {}",
+			gate.display(),
+			test_executable("false").display()
 		);
 		let trace = Arc::new(crate::bash::trace::RunTrace::new(script.as_str()));
 		let options = RunOptions {
@@ -1739,7 +1754,7 @@ mod tests {
 				let unit = &snapshot.units[entry.u.expect("tool output has an actual unit") as usize];
 				let producer =
 					&unit.nodes[entry.n.expect("tool output has an actual command") as usize];
-				assert_eq!(producer.argv, ["/usr/bin/printf", "hi"]);
+				assert_eq!(producer.argv, [printf.as_str(), "hi"]);
 			}
 		}
 	}
@@ -1747,10 +1762,15 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_old_background_tool_runs_cannot_claim_the_next_root() {
 		let mut session = session();
-		let (_, old) =
-			trace_capture(&mut session, "{ /bin/sleep 0.05; timeout 1 /usr/bin/printf old; } &").await;
+		let (printf, sleep) = (test_executable("printf"), test_executable("sleep"));
+		let (_, old) = trace_capture(
+			&mut session,
+			&format!("{{ {} 0.05; timeout 1 {} old; }} &", sleep.display(), printf.display()),
+		)
+		.await;
 		let old_version = old.version();
-		let (captured, next) = trace_capture(&mut session, "/bin/sleep 0.15; echo next").await;
+		let (captured, next) =
+			trace_capture(&mut session, &format!("{} 0.15; echo next", sleep.display())).await;
 		assert_eq!(captured.stdout, "next\n");
 		assert_eq!(trace_output(&next.snapshot()), captured.stdout);
 		assert_eq!(old.version(), old_version);
@@ -1790,12 +1810,12 @@ mod tests {
 			HISTORY_BYTES, HISTORY_EVENTS, HISTORY_OUTPUT_BYTES, HistoryData,
 		};
 		let mut session = session();
-		let (captured, trace) = trace_capture(
-			&mut session,
-			"for ((i=0; i<4500; i++)); do :; done; /usr/bin/head -c 2200000 /dev/zero | /usr/bin/tr \
-			 '\\000' x",
-		)
-		.await;
+		let script = format!(
+			"for ((i=0; i<4500; i++)); do :; done; {} -c 2200000 /dev/zero | {} '\\000' x",
+			test_executable("head").display(),
+			test_executable("tr").display()
+		);
+		let (captured, trace) = trace_capture(&mut session, &script).await;
 		assert_eq!(captured.outcome.status, 0);
 		assert_eq!(captured.stdout.len(), 2_200_000);
 		let snapshot = trace.snapshot();
@@ -1907,7 +1927,8 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_cancelled_run_detaches_its_observer_before_the_next_call() {
 		let mut session = session();
-		let trace = Arc::new(crate::bash::trace::RunTrace::new("/bin/sleep 30"));
+		let command = format!("{} 30", test_executable("sleep").display());
+		let trace = Arc::new(crate::bash::trace::RunTrace::new(command.as_str()));
 		let cancel = CancellationToken::new();
 		let trigger = cancel.clone();
 		let children = session.children();
@@ -1917,7 +1938,7 @@ mod tests {
 			}
 			trigger.cancel();
 		};
-		let options = RunOptions { events: Some(trace.clone()), ..RunOptions::new("/bin/sleep 30") };
+		let options = RunOptions { events: Some(trace.clone()), ..RunOptions::new(command.as_str()) };
 		let (outcome, ()) =
 			tokio::join!(session.run_with(options, RunStdio::default(), cancel), cancellation,);
 		assert!(outcome.unwrap().cancelled);
@@ -1931,9 +1952,15 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_old_background_work_never_enters_a_successive_run() {
 		let mut session = session();
-		let (_, first) = trace_capture(&mut session, "(/bin/sleep 0.1; /usr/bin/printf old) &").await;
+		let (printf, sleep) = (test_executable("printf"), test_executable("sleep"));
+		let (_, first) = trace_capture(
+			&mut session,
+			&format!("({} 0.1; {} old) &", sleep.display(), printf.display()),
+		)
+		.await;
 		let first_version = first.version();
-		let (captured, second) = trace_capture(&mut session, "/bin/sleep 0.2; echo new").await;
+		let (captured, second) =
+			trace_capture(&mut session, &format!("{} 0.2; echo new", sleep.display())).await;
 		assert_eq!(captured.stdout, "new\n");
 		assert_eq!(trace_output(&second.snapshot()), "new\n");
 		assert_eq!(first.version(), first_version, "closed run streams stop observing late output");
@@ -1988,11 +2015,10 @@ mod tests {
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn background_output_stays_with_starting_run() {
-		for command in [
-			"(sleep 0.3; echo late) &",
-			"(sleep 0.3; /bin/echo late) &",
-			"{ sleep 0.3; echo late >&2; } &",
-		] {
+		let external = format!("(sleep 0.3; {} late) &", test_executable("echo").display());
+		for command in
+			["(sleep 0.3; echo late) &", external.as_str(), "{ sleep 0.3; echo late >&2; } &"]
+		{
 			let mut s = session();
 			s.run(command, RunStdio::default(), CancellationToken::new())
 				.await
@@ -2018,9 +2044,10 @@ mod tests {
 			stdout: Some(std::fs::File::from(std::os::fd::OwnedFd::from(writer))),
 			..RunStdio::default()
 		};
+		let command = format!("{} 2 &", test_executable("sleep").display());
 		let outcome = tokio::time::timeout(
 			Duration::from_secs(1),
-			s.run("/bin/sleep 2 &", stdio, CancellationToken::new()),
+			s.run(&command, stdio, CancellationToken::new()),
 		)
 		.await
 		.expect("a background external holding stdout must not delay the run")
@@ -2079,7 +2106,10 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let dir = dir.path().canonicalize().unwrap();
 		let path = BString::from(dir.as_os_str().as_bytes());
-		let options = RunOptions { cwd: Some(path.clone()), ..RunOptions::new("/bin/pwd") };
+		let options = RunOptions {
+			cwd: Some(path.clone()),
+			..RunOptions::new(test_executable("pwd").display().to_string())
+		};
 		let c = capture(&mut s, options).await;
 		assert_eq!(c.stdout, format!("{}\n", dir.display()));
 		assert_eq!(sh(&mut s, "pwd").await.outcome.cwd, path);
@@ -2137,7 +2167,9 @@ mod tests {
 		// The sleep writes elsewhere: holding the captured pipes, as an
 		// external started in the background does, it would keep `capture`
 		// reading until it exits.
-		let started = sh(&mut s, "/bin/sleep 30 >/dev/null 2>&1 & { :; } &").await;
+		let command =
+			format!("{} 30 >/dev/null 2>&1 & {{ :; }} &", test_executable("sleep").display());
+		let started = sh(&mut s, &command).await;
 		assert_eq!(started.outcome.status, 0);
 		assert_eq!(s.live_external_jobs().await.unwrap(), 1);
 		assert_eq!(sh(&mut s, "kill %1; wait %1").await.outcome.status, 143);
@@ -2176,11 +2208,12 @@ mod tests {
 		}
 
 		let mut s = session();
+		let sort = test_executable("sort");
 		let taps = Arc::new(Taps::default());
 		let options = RunOptions {
 			pipe_tap: Some(Arc::clone(&taps) as Arc<dyn PipeTap>),
 			reported_error: Some(Arc::new(AtomicBool::new(false))),
-			..RunOptions::new("printf 'x\\ny\\n' | /usr/bin/sort -r")
+			..RunOptions::new(format!("printf 'x\\ny\\n' | {} -r", sort.display()))
 		};
 		let c = capture(&mut s, options).await;
 		assert_eq!(c.stdout, "y\nx\n");
@@ -2193,7 +2226,7 @@ mod tests {
 			assert_eq!(*mirror.0.lock(), (b"x\ny\n".to_vec(), true));
 		}
 		// The next run is untapped.
-		sh(&mut s, "printf z | /usr/bin/sort").await;
+		sh(&mut s, &format!("printf z | {}", sort.display())).await;
 		assert_eq!(taps.0.lock().len(), 1);
 	}
 
@@ -2217,7 +2250,8 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn pipeline_into_an_external() {
 		let mut s = session();
-		let c = sh(&mut s, "printf 'a\\nb\\n' | /usr/bin/sort -r").await;
+		let command = format!("printf 'a\\nb\\n' | {} -r", test_executable("sort").display());
+		let c = sh(&mut s, &command).await;
 		assert_eq!((c.outcome.status, c.stdout.as_str()), (0, "b\na\n"));
 	}
 
@@ -2242,9 +2276,10 @@ mod tests {
 				(pid, ids)
 			}
 		};
+		let command = format!("{} 30", test_executable("sleep").display());
 		let started = Instant::now();
 		let (outcome, (pid, (pgid, sid, own_group))) =
-			tokio::join!(s.run("/bin/sleep 30", RunStdio::default(), cancel.clone()), probe);
+			tokio::join!(s.run(&command, RunStdio::default(), cancel.clone()), probe);
 		let outcome = outcome.unwrap();
 		assert!(outcome.cancelled);
 		assert_eq!(outcome.status, 143);
@@ -2290,7 +2325,7 @@ mod tests {
 			let err = check_signal_target(pid).unwrap_err();
 			assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "pid {pid}");
 		}
-		let mut child = std::process::Command::new("/bin/sleep")
+		let mut child = std::process::Command::new("sleep")
 			.arg("5")
 			.spawn()
 			.unwrap();
