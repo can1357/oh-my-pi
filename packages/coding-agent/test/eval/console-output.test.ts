@@ -1,45 +1,30 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
-import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
+import { collectHooks, sharedJsRuntime } from "../helpers/codingagen-11";
 
-let runtime: JsRuntime;
 const cellGlobals = ["found", "ompEchoItems", "ompA", "ompEchoParen", "ompEchoAfter", "await"];
 const savedCellGlobals = new Map(cellGlobals.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-
-function collect(): {
-	hooks: RuntimeHooks;
-	displays: EvalDisplayOutput[];
-	texts: string[];
-} {
-	const displays: EvalDisplayOutput[] = [];
-	const texts: string[] = [];
-	const hooks: RuntimeHooks = {
-		onText: (chunk: string) => {
-			texts.push(chunk);
-		},
-		onDisplay: (output: EvalDisplayOutput) => {
-			displays.push(output);
-		},
-		callTool: async () => undefined,
-	};
-	return { hooks, displays, texts };
-}
 
 const PNG_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 const PNG_BASE64 = Buffer.from(PNG_BYTES).toString("base64");
 const PNG_IMAGE: ImageContent = { type: "image", data: PNG_BASE64, mimeType: "image/png" };
 
 describe("JS console output", () => {
-	beforeAll(() => {
-		runtime = new JsRuntime({
-			initialCwd: process.cwd(),
-			sessionId: "console-output-test",
-		});
-	});
+	const rt = sharedJsRuntime("console-output-test");
+	const run = (code: string, hooks = collectHooks().hooks) => rt().run(code, undefined, hooks);
+	/** Runs `code` (or echoes a value) and returns what it printed and displayed. */
+	async function output(code: string) {
+		const collected = collectHooks();
+		await run(code, collected.hooks);
+		return collected;
+	}
+	function echo(value: unknown) {
+		const collected = collectHooks();
+		rt().echo(value, collected.hooks);
+		return collected;
+	}
 
 	afterAll(() => {
-		runtime.dispose();
 		for (const [name, descriptor] of savedCellGlobals) {
 			if (descriptor) Object.defineProperty(globalThis, name, descriptor);
 			else Reflect.deleteProperty(globalThis, name);
@@ -47,59 +32,46 @@ describe("JS console output", () => {
 	});
 
 	it("prints a long plain object as inspect text and a JSON view of that exact text", async () => {
-		const { hooks, displays, texts } = collect();
-		await runtime.run(
+		const { displays, texts } = await output(
 			"console.log('rows:', { items: Array.from({ length: 12 }, (_, i) => ({ id: i })), total: 12n });",
-			undefined,
-			hooks,
 		);
 		const printed = texts.join("");
 		expect(printed.startsWith("rows: {")).toBe(true);
 		expect(displays).toHaveLength(1);
-		const [output] = displays;
-		if (output?.type !== "view") throw new Error("expected a JSON view");
-		expect(printed).toContain(output.text);
-		expect(output.text.startsWith("{")).toBe(true);
-		expect(output.view).toEqual({
+		const [view] = displays;
+		if (view?.type !== "view") throw new Error("expected a JSON view");
+		expect(printed).toContain(view.text);
+		expect(view.text.startsWith("{")).toBe(true);
+		expect(view.view).toEqual({
 			kind: "json",
 			value: { items: Array.from({ length: 12 }, (_, i) => ({ id: i })), total: "12" },
 		});
 	});
 
-	it("prints JSON text as text plus a JSON view, other long strings as text only", async () => {
-		const { hooks, displays, texts } = collect();
+	it("prints JSON text as text plus a JSON view, other long strings and short objects as text only", async () => {
 		const value = { items: Array.from({ length: 30 }, (_, i) => i) };
 		const text = JSON.stringify(value);
-		await runtime.run(`console.log(${JSON.stringify(text)}); console.log('{' + 'x'.repeat(100));`, undefined, hooks);
-		expect(texts.join("")).toBe(`${text}\n{${"x".repeat(100)}\n`);
-		expect(displays).toEqual([{ type: "view", text, view: { kind: "json", value } }]);
-	});
+		const json = await output(`console.log(${JSON.stringify(text)}); console.log('{' + 'x'.repeat(100));`);
+		expect(json.texts.join("")).toBe(`${text}\n{${"x".repeat(100)}\n`);
+		expect(json.displays).toEqual([{ type: "view", text, view: { kind: "json", value } }]);
 
-	it("keeps short objects and class instances as text only", async () => {
-		const { hooks, displays, texts } = collect();
-		await runtime.run(
-			"console.log({ a: 1 }); console.log(new Map(Array.from({ length: 20 }, (_, i) => [i, 'value']))); ",
-			undefined,
-			hooks,
+		const plain = await output(
+			"console.log({ a: 1 }); console.log(new Map(Array.from({ length: 20 }, (_, i) => [i, 'value'])));",
 		);
-		expect(texts[0]).toBe("{ a: 1 }\n");
-		expect(displays).toEqual([]);
+		expect(plain.texts[0]).toBe("{ a: 1 }\n");
+		expect(plain.displays).toEqual([]);
 	});
 
-	it("echoes a final expression exactly as console.log does", async () => {
+	it("echoes a final expression exactly as console.log does, and nothing for undefined", async () => {
 		const value = "({ nested: { list: Array.from({ length: 30 }, (_, i) => i) }, label: 'x' })";
-		const logged = collect();
-		await runtime.run(`console.log(${value});`, undefined, logged.hooks);
-		const echoed = collect();
-		runtime.echo(await runtime.run(value, undefined, echoed.hooks), echoed.hooks);
+		const logged = await output(`console.log(${value});`);
+		const echoed = echo(await run(value));
 		expect(echoed.texts).toEqual(logged.texts);
 		expect(echoed.displays).toEqual(logged.displays);
 		expect(echoed.displays[0]?.type).toBe("view");
 
-		const nothing = collect();
-		runtime.echo(undefined, nothing.hooks);
-		expect(nothing.texts).toEqual([]);
-		expect(nothing.displays).toEqual([]);
+		const nothing = echo(undefined);
+		expect([...nothing.texts, ...nothing.displays]).toEqual([]);
 	});
 
 	it.each([
@@ -111,49 +83,35 @@ describe("JS console output", () => {
 		["an assigned promise", "globalThis.ompEchoItems = Promise.resolve(42)"],
 		["an async-wrapped assigned promise", "await 0; globalThis.ompEchoItems = Promise.resolve(42)"],
 	])("returns nothing for %s", async (_label, code) => {
-		const { hooks } = collect();
-		expect(await runtime.run(code, undefined, hooks)).toBeUndefined();
+		expect(await run(code)).toBeUndefined();
 	});
 
-	it("still returns a parenthesized assignment, a string-only cell and a top-level return before the end", async () => {
-		const { hooks } = collect();
-		expect(await runtime.run("(globalThis.ompEchoParen = 9)", undefined, hooks)).toBe(9);
-		expect(await runtime.run('"hello"', undefined, hooks)).toBe("hello");
-		expect(await runtime.run("(globalThis.ompEchoItems = 1, globalThis.ompA = 2)", undefined, hooks)).toBe(2);
-		expect(await runtime.run("globalThis.ompEchoItems = 1, 3", undefined, hooks)).toBe(3);
-		expect(await runtime.run("await 0; if (true) return 7; const ompEchoAfter = 1;", undefined, hooks)).toBe(7);
+	it.each<[string, unknown]>([
+		["(globalThis.ompEchoParen = 9)", 9],
+		['"hello"', "hello"],
+		["(globalThis.ompEchoItems = 1, globalThis.ompA = 2)", 2],
+		["globalThis.ompEchoItems = 1, 3", 3],
+		["await 0; if (true) return 7; const ompEchoAfter = 1;", 7],
+	])("still returns the completion of %s", async (code, expected) => {
+		expect(await run(code)).toBe(expected);
 	});
 
 	it("preserves the engine completion when parsing cannot classify a valid sloppy script", async () => {
-		const { hooks } = collect();
-		await runtime.run("globalThis.await = 2", undefined, hooks);
-		expect(await runtime.run("await", undefined, hooks)).toBe(2);
+		await run("globalThis.await = 2");
+		expect(await run("await")).toBe(2);
 	});
 
 	it.each(["", "await 0; "])("reports rejected assigned promises as run errors with prefix %j", async prefix => {
-		const { hooks } = collect();
 		await expect(
-			runtime.run(
-				`${prefix}globalThis.ompEchoItems = Promise.reject(new Error('assignment failed'))`,
-				undefined,
-				hooks,
-			),
+			run(`${prefix}globalThis.ompEchoItems = Promise.reject(new Error('assignment failed'))`),
 		).rejects.toThrow("assignment failed");
 	});
 
-	it("prints an image record as a placeholder and emits the image with its metadata", async () => {
-		const { hooks, displays, texts } = collect();
-		runtime.echo({ ...PNG_IMAGE, detail: "high", url: "https://images.example/a.png" }, hooks);
+	it("prints an image record as a placeholder and emits the image with its metadata", () => {
+		const extra = { detail: "high", url: "https://images.example/a.png" } as const;
+		const { displays, texts } = echo({ ...PNG_IMAGE, ...extra });
 		expect(texts).toEqual(["<image image/png>\n"]);
-		expect(displays).toEqual([
-			{
-				type: "image",
-				data: PNG_BASE64,
-				mimeType: "image/png",
-				detail: "high",
-				url: "https://images.example/a.png",
-			},
-		]);
+		expect(displays).toEqual([{ ...PNG_IMAGE, ...extra }]);
 	});
 
 	it.each<[string, unknown]>([
@@ -163,18 +121,13 @@ describe("JS console output", () => {
 		["decimal CSV", Array.from(PNG_BYTES).toString()],
 		["JSON-serialized Buffer", JSON.parse(JSON.stringify(Buffer.from(PNG_BYTES)))],
 	])("base64-encodes %s image data", (_label, data) => {
-		const { hooks, displays } = collect();
-		runtime.echo({ type: "image", data, mimeType: "image/png" }, hooks);
-		expect(displays).toEqual([PNG_IMAGE]);
+		expect(echo({ type: "image", data, mimeType: "image/png" }).displays).toEqual([PNG_IMAGE]);
 	});
 
-	it("prints records whose image data is unusable as plain text", () => {
-		// Padding mid-string is not strict base64; the Anthropic API rejects it.
-		for (const data of [{ not: "a buffer" }, "abcd=efg"]) {
-			const { hooks, displays, texts } = collect();
-			runtime.echo({ type: "image", data, mimeType: "image/png" }, hooks);
-			expect(displays).toEqual([]);
-			expect(texts.join("")).toContain("type: 'image'");
-		}
+	// Padding mid-string is not strict base64; the Anthropic API rejects it.
+	it.each<[unknown]>([[{ not: "a buffer" }], ["abcd=efg"]])("prints unusable image data %j as plain text", data => {
+		const { displays, texts } = echo({ type: "image", data, mimeType: "image/png" });
+		expect(displays).toEqual([]);
+		expect(texts.join("")).toContain("type: 'image'");
 	});
 });

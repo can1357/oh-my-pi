@@ -10,6 +10,22 @@ export function tryParseJson<T = unknown>(content: string): T | null {
 }
 
 /**
+ * The strings of `text` when it is a JSON-encoded string array (`'["a.ts","b.ts"]'`), else undefined; lets
+ * path-list arguments arrive as one JSON string and still render as the list the tool used.
+ */
+export function parseJsonStringArray(text: string): string[] | undefined {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		if (Array.isArray(parsed) && parsed.every((item): item is string => typeof item === "string")) return parsed;
+	} catch {
+		// Not valid JSON: a literal string that happens to look like a list.
+	}
+	return undefined;
+}
+
+/**
  * Index just past the JSON object or array that opens at `text[start]`, or -1
  * when it does not close within `text`. String literals are skipped, honoring
  * escapes, so brackets inside values do not count. Malformed input yields some

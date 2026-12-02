@@ -22,10 +22,7 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-coding-agent/
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 function createRunner(asyncJobs?: ExtensionAsyncJobAccess): ExtensionRunner {
-	const runtime = {
-		flagValues: new Map(),
-		pendingProviderRegistrations: [],
-	} as unknown as ExtensionRuntime;
+	const runtime = { flagValues: new Map(), pendingProviderRegistrations: [] } as unknown as ExtensionRuntime;
 	return new ExtensionRunner(
 		[],
 		runtime,

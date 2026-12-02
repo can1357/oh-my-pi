@@ -1,10 +1,4 @@
-/**
- * Bash intent interceptor - redirects common shell patterns to proper tools.
- *
- * When an LLM calls bash with patterns like `grep`, `cat`, `find`, etc.,
- * this interceptor provides helpful error messages directing them to use
- * the specialized tools instead.
- */
+/** Bash intent interceptor: blocks shell patterns (`grep`, `cat`, …) that a dedicated tool should handle. */
 import {
 	extractFlatShellCommandSegments,
 	tokenizeShellSegments,
@@ -27,29 +21,10 @@ export interface InterceptionResult {
 	suggestedTool?: string;
 }
 
-/**
- * Compile bash interceptor rules into regexes, skipping invalid patterns.
- */
-function compileRules(rules: BashInterceptorRule[]): Array<{ rule: BashInterceptorRule; regex: RegExp }> {
-	const compiled: Array<{ rule: BashInterceptorRule; regex: RegExp }> = [];
-	for (const rule of rules) {
-		const flags = rule.flags ?? "";
-		try {
-			compiled.push({ rule, regex: new RegExp(rule.pattern, flags) });
-		} catch {
-			// Skip invalid regex patterns
-		}
-	}
-	return compiled;
-}
-
 function interceptionCandidates(command: string): string[] {
 	const candidates = [command.trim()];
 	for (const segment of extractFlatShellCommandSegments(command)) {
-		// A segment that consumes the previous stage's stdout via `|` reads piped
-		// stdin, which no path-based dedicated tool (read/grep/glob) — nor any
-		// other dedicated tool — can replace, so it is not an interception
-		// candidate. Standalone and first-stage commands still match.
+		// A stage reading piped stdin cannot be replaced by any dedicated tool.
 		if (segment.pipedStdin) continue;
 		candidates.push(segment.text);
 		const withoutAssignments = withoutLeadingEnvironmentAssignments(segment.text);
@@ -58,56 +33,40 @@ function interceptionCandidates(command: string): string[] {
 	return candidates;
 }
 
-/**
- * Check if a bash command should be intercepted.
- *
- * @param command The bash command to check
- * @param availableTools Set of tool names that are available
- * @returns InterceptionResult indicating if the command should be blocked
- */
+/** Check whether a bash command matches a rule whose suggested tool is available. */
 export function checkBashInterception(
 	command: string,
 	availableTools: string[],
 	rules: BashInterceptorRule[] = DEFAULT_BASH_INTERCEPTOR_RULES,
 	originalCommand = command,
 ): InterceptionResult {
-	const compiled = compileRules(rules);
 	const candidates = interceptionCandidates(command);
-
-	for (const { rule, regex } of compiled) {
-		// Only block if the suggested tool is actually available
-		if (!availableTools.includes(rule.tool)) {
+	for (const rule of rules) {
+		if (!availableTools.includes(rule.tool)) continue;
+		let regex: RegExp;
+		try {
+			regex = new RegExp(rule.pattern, rule.flags ?? "");
+		} catch {
 			continue;
 		}
-
 		for (const candidate of candidates) {
 			// A configured global or sticky regex carries state across calls.
 			regex.lastIndex = 0;
-			if (regex.test(candidate)) {
-				return {
-					block: true,
-					message: `Blocked: ${rule.message}\n\nOriginal command: ${originalCommand}`,
-					suggestedTool: rule.tool,
-				};
-			}
+			if (!regex.test(candidate)) continue;
+			return {
+				block: true,
+				message: `Blocked: ${rule.message}\n\nOriginal command: ${originalCommand}`,
+				suggestedTool: rule.tool,
+			};
 		}
 	}
-
 	return { block: false };
 }
 
-/** Whether the first simple command of `command` is a session tool command. */
-function startsWithToolCommand(command: string, names: ReadonlySet<string>): boolean {
-	const first = tokenizeShellSegments(command)[0]?.[0];
-	return first !== undefined && names.has(first);
-}
-
 /**
- * The configured interceptor's message for a shell command (bash tool and eval `sh()`), or
- * undefined when it may run. Checks the raw command and the one after a leading `cd … &&`
- * (`command`) so the wrapper hides neither shell-navigation rules nor the dedicated-tool command.
- * A command led by a session tool command is that tool's own call and is never intercepted.
- * `name` set (a bash service) drops rules redirecting to `bash` itself.
+ * The interceptor's message for a shell command, or undefined when it may run. Checks both the raw
+ * command and `command` (after a leading `cd … &&`); commands led by a session tool command pass,
+ * and `name` (a bash service) drops rules redirecting to `bash`.
  */
 export function bashInterception(
 	settings: Settings,
@@ -120,7 +79,8 @@ export function bashInterception(
 	if (!cfgBashInterceptorEnabled.get(settings)) return undefined;
 	const rules = cfgBashInterceptorPatterns.get(settings).filter(rule => !name || rule.tool !== "bash");
 	for (const commandToCheck of rawCommand === command ? [command] : [rawCommand, command]) {
-		if (startsWithToolCommand(commandToCheck, toolCommands)) continue;
+		const first = tokenizeShellSegments(commandToCheck)[0]?.[0];
+		if (first !== undefined && toolCommands.has(first)) continue;
 		const interception = checkBashInterception(commandToCheck, toolNames, rules, rawCommand);
 		if (interception.block) return interception.message ?? "Command blocked";
 	}

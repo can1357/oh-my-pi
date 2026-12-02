@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { AsyncJobManager, type AsyncJobType } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -29,6 +29,13 @@ describe("/jobs in the native terminal", () => {
 	let term: ModeTerminal;
 	/** Whether the shell reports a native (Tern) surface: `/jobs` opens the live sheet there. */
 	let native: boolean;
+	const gates: PromiseWithResolvers<string>[] = [];
+	/** Registers a job that runs until the test ends. */
+	function job(command: string, ownerId = "main", type: AsyncJobType = "bash", agentId?: string): string {
+		const gate = Promise.withResolvers<string>();
+		gates.push(gate);
+		return manager.register(type, command, () => gate.promise, { ownerId, agentId });
+	}
 
 	beforeEach(async () => {
 		resetSettingsForTest();
@@ -57,6 +64,7 @@ describe("/jobs in the native terminal", () => {
 	});
 
 	afterEach(async () => {
+		for (const gate of gates.splice(0)) gate.resolve("done");
 		mode?.stop();
 		await mode?.shell.stop();
 		term?.dispose();
@@ -71,89 +79,52 @@ describe("/jobs in the native terminal", () => {
 	});
 
 	it("opens the live jobs sheet listing the running job, leaves the transcript alone, and Esc closes it", async () => {
-		const gate = Promise.withResolvers<string>();
-		manager.register("bash", "cargo test --workspace", () => gate.promise, { ownerId: "main" });
+		job("cargo test --workspace");
 		const transcript = [...mode.shell.transcript.blocks()];
 
 		await mode.handleJobsCommand();
 
-		const sheet = mode.shell.overlays.top();
-		expect(sheet).toBeDefined();
-		expect(sheet && within(sheet.node, mode.shell.focused())).toBe(true);
+		expect(within(mode.shell.overlays.top()!.node, mode.shell.focused())).toBe(true);
 		await term.waitFor(screen => screen.join("\n").includes("cargo test --workspace"));
 		expect(mode.shell.transcript.blocks()).toEqual(transcript);
 
 		term.press("escape");
 		await term.waitFor(() => !mode.shell.overlays.open());
 		expect(mode.shell.transcript.blocks()).toEqual(transcript);
-		gate.resolve("done");
 	});
 
 	it("`/jobs kill <id>` cancels the running job through the TUI dispatcher", async () => {
-		const gate = Promise.withResolvers<string>();
-		const id = manager.register("bash", "sleep 999", () => gate.promise, { ownerId: "main" });
+		const id = job("sleep 999");
 		const showStatus = vi.spyOn(mode, "showStatus");
 
-		const handled = await executeBuiltinSlashCommand(`/jobs kill ${id}`, { ctx: mode });
-
-		expect(handled).toBe(true);
+		expect(await executeBuiltinSlashCommand(`/jobs kill ${id}`, { ctx: mode })).toBe(true);
 		expect(manager.getJob(id)?.status).toBe("cancelled");
 		expect(session.getAsyncJobSnapshot()?.running).toEqual([]);
 		expect(showStatus).toHaveBeenCalledWith(`Cancelled background job ${id}.`);
-		gate.resolve("done");
 	});
 
-	it("`/jobs kill all` cancels every running job", async () => {
-		const gates = [Promise.withResolvers<string>(), Promise.withResolvers<string>()];
-		const ids = gates.map((gate, index) =>
-			manager.register("bash", `job-${index}`, () => gate.promise, { ownerId: "main" }),
-		);
+	it("`/jobs kill all` cancels every job this session owns and leaves another session's running", async () => {
+		const owned = [job("job-0"), job("job-1")];
+		const foreign = job("theirs", "other");
 
-		const handled = await executeBuiltinSlashCommand("/jobs kill all", { ctx: mode });
-
-		expect(handled).toBe(true);
-		for (const id of ids) expect(manager.getJob(id)?.status).toBe("cancelled");
+		expect(await executeBuiltinSlashCommand("/jobs kill all", { ctx: mode })).toBe(true);
+		for (const id of owned) expect(manager.getJob(id)?.status).toBe("cancelled");
+		expect(manager.getJob(foreign)?.status).toBe("running");
 		expect(session.getAsyncJobSnapshot()?.running).toEqual([]);
-		for (const gate of gates) gate.resolve("done");
 	});
 
-	it("`/jobs kill <bogus>` reports the miss without cancelling", async () => {
-		const gate = Promise.withResolvers<string>();
-		const id = manager.register("bash", "sleep 999", () => gate.promise, { ownerId: "main" });
+	it.each([
+		["an unknown id", () => "nope"],
+		["a job owned by another session", () => job("theirs", "other")],
+	])("`/jobs kill` refuses %s", async (_name, target) => {
+		const mine = job("sleep 999");
+		const id = target();
 		const showStatus = vi.spyOn(mode, "showStatus");
 
-		await executeBuiltinSlashCommand("/jobs kill nope", { ctx: mode });
-
-		expect(manager.getJob(id)?.status).toBe("running");
-		expect(showStatus).toHaveBeenCalledWith('No running background job with id "nope".');
-		gate.resolve("done");
-	});
-
-	it("`/jobs kill all` leaves a job owned by another session running", async () => {
-		const ownedGate = Promise.withResolvers<string>();
-		const foreignGate = Promise.withResolvers<string>();
-		const ownedId = manager.register("bash", "mine", () => ownedGate.promise, { ownerId: "main" });
-		const foreignId = manager.register("bash", "theirs", () => foreignGate.promise, { ownerId: "other" });
-
-		const handled = await executeBuiltinSlashCommand("/jobs kill all", { ctx: mode });
-
-		expect(handled).toBe(true);
-		expect(manager.getJob(ownedId)?.status).toBe("cancelled");
-		expect(manager.getJob(foreignId)?.status).toBe("running");
-		ownedGate.resolve("done");
-		foreignGate.resolve("done");
-	});
-
-	it("`/jobs kill <id>` refuses a job owned by another session", async () => {
-		const foreignGate = Promise.withResolvers<string>();
-		const foreignId = manager.register("bash", "theirs", () => foreignGate.promise, { ownerId: "other" });
-		const showStatus = vi.spyOn(mode, "showStatus");
-
-		await executeBuiltinSlashCommand(`/jobs kill ${foreignId}`, { ctx: mode });
-
-		expect(manager.getJob(foreignId)?.status).toBe("running");
-		expect(showStatus).toHaveBeenCalledWith(`No running background job with id "${foreignId}".`);
-		foreignGate.resolve("done");
+		await executeBuiltinSlashCommand(`/jobs kill ${id}`, { ctx: mode });
+		expect(manager.getJob(mine)?.status).toBe("running");
+		expect(manager.getJob(id)?.status ?? "running").toBe("running");
+		expect(showStatus).toHaveBeenCalledWith(`No running background job with id "${id}".`);
 	});
 
 	// #14814: a subagent's jobs are owned by it, so main's owner-scoped snapshot never lists them.
@@ -166,9 +137,8 @@ describe("/jobs in the native terminal", () => {
 			asyncJobManager: manager,
 			agentId: "Worker",
 		});
-		const gates = [Promise.withResolvers<string>(), Promise.withResolvers<string>()];
-		manager.register("bash", "main-only build", () => gates[0].promise, { ownerId: "main" });
-		const workerJob = manager.register("bash", "worker cargo test", () => gates[1].promise, { ownerId: "Worker" });
+		job("main-only build");
+		const workerJob = job("worker cargo test", "Worker");
 		Object.defineProperty(mode, "viewSession", { get: () => worker, configurable: true });
 		Object.defineProperty(mode, "focusedAgentId", { get: () => "Worker", configurable: true });
 		try {
@@ -190,7 +160,6 @@ describe("/jobs in the native terminal", () => {
 			expect(report).toContain("worker cargo test");
 			expect(report).not.toContain("main-only build");
 		} finally {
-			for (const gate of gates) gate.resolve("done");
 			await worker.dispose();
 		}
 	});
@@ -201,11 +170,10 @@ describe("/jobs in the native terminal", () => {
 			registry.register({ id: "Worker", displayName: "task", kind: "sub", parentId: "main", session: null }),
 			registry.register({ id: "Deep", displayName: "task", kind: "sub", parentId: "Worker", session: null }),
 		];
-		const gates = Array.from({ length: 4 }, () => Promise.withResolvers<string>());
-		manager.register("bash", "main lint", () => gates[0].promise, { ownerId: "main" });
-		manager.register("task", "audit the worker", () => gates[1].promise, { ownerId: "main", agentId: "Worker" });
-		manager.register("bash", "worker build", () => gates[2].promise, { ownerId: "Worker" });
-		const deepId = manager.register("bash", "deep probe", () => gates[3].promise, { ownerId: "Deep" });
+		job("main lint");
+		job("audit the worker", "main", "task", "Worker");
+		job("worker build", "Worker");
+		const deepId = job("deep probe", "Deep");
 		try {
 			native = false;
 			await mode.handleJobsCommand({ full: true });
@@ -235,7 +203,6 @@ describe("/jobs in the native terminal", () => {
 			expect(session.inspectAsyncJob(deepId)).toMatchObject({ pids: [] });
 			term.press("escape");
 		} finally {
-			for (const gate of gates) gate.resolve("done");
 			for (const ref of refs) registry.unregister(ref.id, ref);
 		}
 	});

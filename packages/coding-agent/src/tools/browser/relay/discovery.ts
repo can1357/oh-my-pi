@@ -77,3 +77,48 @@ export async function discoverRelayEndpoints(): Promise<string[]> {
 	}
 	return live.sort((a, b) => b.started - a.started).map(({ port }) => `http://127.0.0.1:${port}`);
 }
+
+/** A relay URL without the whitespace and trailing slashes a setting or an `app` may carry. */
+function trimRelayUrl(cdpUrl: string): string {
+	return cdpUrl.trim().replace(/\/+$/, "");
+}
+
+/** Port of a loopback origin (`127.0.0.1`, `localhost`, `::1`), or null when `cdpUrl` is not one. */
+function loopbackRelayPort(cdpUrl: string): number | null {
+	try {
+		const url = new URL(cdpUrl);
+		const host = url.hostname;
+		if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]" && host !== "::1") return null;
+		if (url.pathname !== "/" && url.pathname !== "") return null;
+		const port = url.port !== "" ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+		return port >= 1 && port <= 65535 ? port : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * The relay `cdpUrl` names, spelled as discovery lists it: the configured `browser.relayUrl`, or a live local host
+ * (each Chrome profile running the omp extension serves one), where `localhost` and `127.0.0.1` for the same port
+ * are the same relay. Undefined for any other URL, a browser to attach to.
+ */
+export async function relayEndpointFor(cdpUrl: string, configuredUrl?: string): Promise<string | undefined> {
+	const url = trimRelayUrl(cdpUrl);
+	if (!url) return undefined;
+	const configured = configuredUrl?.trim();
+	if (configured && trimRelayUrl(configured) === url) return url;
+	const port = loopbackRelayPort(url);
+	if (port === null) return undefined;
+	return (await discoverRelayEndpoints()).find(endpoint => loopbackRelayPort(endpoint) === port);
+}
+
+/**
+ * The relays an open with `target` looks for the page in: the configured `browser.relayUrl` alone (it names one
+ * relay), otherwise every live local host, `preferred` (the relay a new tab opens in) first.
+ */
+export async function relayEndpointsToSearch(preferred: string, configuredUrl?: string): Promise<string[]> {
+	const configured = configuredUrl?.trim();
+	if (configured) return [trimRelayUrl(configured)];
+	const others = (await discoverRelayEndpoints()).filter(endpoint => endpoint !== preferred);
+	return preferred ? [preferred, ...others] : others;
+}

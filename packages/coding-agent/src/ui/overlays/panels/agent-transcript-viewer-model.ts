@@ -17,6 +17,7 @@ import { formatDuration, logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../../config/settings";
 import { formatModelString } from "../../../config/model-resolver";
 import type { AgentHubRemote, AgentHubRemoteTranscript } from "../../../modes/view-model/overlays/agent-hub";
+import type { SentPrompt } from "../../transcript/messages/user-message";
 import type {
 	AgentTranscriptEntry,
 	AgentTranscriptSource,
@@ -25,7 +26,8 @@ import { type TurnUsageSummary, TurnUsageTally } from "../../../modes/view-model
 import { imageContent, type SessionMessageEntryLike, textContent } from "../../../session/transcript/transcript-entry";
 import type { ExternalAgentControls } from "../../../registry/agent-hub-types";
 import { resolveEditToolMode } from "../../../utils/edit-mode";
-import { ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
+import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { fileChangeToolCall, ToolCall, type ToolCallOptions, type ToolCallResult } from "../../transcript/tool-block";
 import type { LineValue } from "./common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 
@@ -47,7 +49,7 @@ export interface ViewerAgentRef {
  */
 export interface ViewerTranscriptActions {
 	/** A prompt bubble's control or hold-menu entry (`copy-message`, `edit-turn`, `rewind-turn`, …). */
-	prompt(act: string, text: string, timestamp: number): void;
+	prompt(act: string, prompt: SentPrompt): void;
 	/** A reply's control or hold-menu entry (`copy-answer`, `retry-turn`, …). */
 	reply(act: string, message: AssistantMessage, copyText?: string): void;
 }
@@ -594,6 +596,12 @@ export class AgentTranscriptViewerModel {
 						false,
 					);
 					call.seal();
+					for (const change of fileChangeCalls(message.toolCallId, message.toolName, message.details)) {
+						const card = fileChangeToolCall(change, message.timestamp);
+						card.setExpanded(untrack(this.expanded));
+						this.#tools.set(change.id, card);
+						added.push({ kind: "tool", id: change.id, call: card });
+					}
 					break;
 				}
 				case "compactionSummary":

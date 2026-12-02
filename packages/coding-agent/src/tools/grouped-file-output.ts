@@ -1,23 +1,14 @@
 import { buildPathTree, type PathTreeInput, walkPathTree } from "@oh-my-pi/pi-utils";
 import { formatHashlineHeader } from "./hashline-format";
 
-// =============================================================================
-// Grouped file output (grep / ast-grep / ast-edit / lsp diagnostics)
-// =============================================================================
-
-/**
- * One file's contribution to a grouped file output. The header itself is generated
- * by `formatGroupedFiles` (one `#` per nesting level); use `headerSuffix` to tack
- * on extras like ` (1 replacement)`.
- */
+/** One file's contribution to a grouped file output; `formatGroupedFiles` writes its header. */
 export interface GroupedFileSection {
-	/** Optional suffix appended to the file header. */
+	/** Optional suffix appended to the file header, like ` (1 replacement)`. */
 	headerSuffix?: string;
-	/** Body lines emitted into the textual model output. */
 	modelLines: string[];
-	/** Body lines emitted into the display output. Defaults to `modelLines`. */
+	/** Defaults to `modelLines`. */
 	displayLines?: string[];
-	/** When true, the file (and its header) is omitted entirely. */
+	/** Omit the file and its header. */
 	skip?: boolean;
 }
 
@@ -29,21 +20,23 @@ export interface GroupedFilesOutput {
 	modelEnds: Map<string, number>;
 }
 
+const emptyOutput = (): GroupedFilesOutput => ({ model: [], display: [], modelEnds: new Map() });
+
+/** Push lines shared by both views; a blank one separates groups. */
+function pushBoth(out: GroupedFilesOutput, line: string): void {
+	out.model.push(line);
+	out.display.push(line);
+}
+
 /**
- * Render a list of files as a multi-level, prefix-folded directory tree shared by
- * grep, ast-grep, ast-edit, and the LSP diagnostic formatter.
- *
- * Layout (one `#` per level; the shared prefix folds into the top header):
+ * Render files as a prefix-folded directory tree (grep, ast-grep, ast-edit, LSP diagnostics):
  *   # packages/pkg/src/
  *   ## root.ts
  *   …body…
  *   ## nested/
  *   ### child.ts
- *   …body…
- *
- * Files in the (folded) project root become single-`#` headers with no parent
- * directory line. A blank line precedes every directory header and every
- * root-level file so the renderers can split the output into collapsible groups.
+ * One `#` per level; files in the folded root get single-`#` headers. A blank line precedes every directory
+ * header and every root-level file so the renderers can split the output into collapsible groups.
  */
 export function formatGroupedFiles(
 	files: string[],
@@ -59,34 +52,21 @@ export function formatGroupedFiles(
 		inputs.push({ path: filePath, isDir: false, key: filePath });
 	}
 
-	const tree = buildPathTree(inputs);
-	const model: string[] = [];
-	const display: string[] = [];
-	const modelEnds = new Map<string, number>();
-	let emitted = false;
-
-	for (const event of walkPathTree(tree)) {
+	const out = emptyOutput();
+	for (const event of walkPathTree(buildPathTree(inputs))) {
+		if (out.model.length > 0 && (event.depth === 0 || event.kind === "dir")) pushBoth(out, "");
 		const hashes = "#".repeat(event.depth + 1);
-		const needsSeparator = emitted && (event.depth === 0 || event.kind === "dir");
-		if (needsSeparator) {
-			model.push("");
-			display.push("");
-		}
-		emitted = true;
 		if (event.kind === "dir") {
-			const header = `${hashes} ${event.name}/`;
-			model.push(header);
-			display.push(header);
+			pushBoth(out, `${hashes} ${event.name}/`);
 			continue;
 		}
 		const section = sections.get(event.key)!;
 		const header = `${hashes} ${event.name}${section.headerSuffix ?? ""}`;
-		model.push(header, ...section.modelLines);
-		display.push(header, ...(section.displayLines ?? section.modelLines));
-		modelEnds.set(event.key, model.length);
+		out.model.push(header, ...section.modelLines);
+		out.display.push(header, ...(section.displayLines ?? section.modelLines));
+		out.modelEnds.set(event.key, out.model.length);
 	}
-
-	return { model, display, modelEnds };
+	return out;
 }
 
 /** One file's rendered search matches, plus its hashline tag when editable. */
@@ -97,10 +77,9 @@ export interface FileMatchSection {
 }
 
 /**
- * Render per-file search matches (grep / ast-grep). Grouped mode nests files
- * via {@link formatGroupedFiles}, appending `#tag` to headers; flat mode
- * blank-separates files and prefixes each with a hashline header when tagged.
- * Files with no model lines are omitted.
+ * Render per-file search matches (grep / ast-grep). Grouped mode nests files via {@link formatGroupedFiles},
+ * appending `#tag` to headers; flat mode blank-separates files and prefixes each with a hashline header when
+ * tagged. Files with no model lines are omitted.
  */
 export function formatFileMatches(
 	files: string[],
@@ -118,20 +97,15 @@ export function formatFileMatches(
 			};
 		});
 	}
-	const model: string[] = [];
-	const display: string[] = [];
-	const modelEnds = new Map<string, number>();
+	const out = emptyOutput();
 	for (const filePath of files) {
 		const rendered = renderFile(filePath);
 		if (rendered.model.length === 0) continue;
-		if (model.length > 0) {
-			model.push("");
-			display.push("");
-		}
-		if (rendered.tag) model.push(formatHashlineHeader(filePath, rendered.tag));
-		model.push(...rendered.model);
-		display.push(...rendered.display);
-		modelEnds.set(filePath, model.length);
+		if (out.model.length > 0) pushBoth(out, "");
+		if (rendered.tag) out.model.push(formatHashlineHeader(filePath, rendered.tag));
+		out.model.push(...rendered.model);
+		out.display.push(...rendered.display);
+		out.modelEnds.set(filePath, out.model.length);
 	}
-	return { model, display, modelEnds };
+	return out;
 }

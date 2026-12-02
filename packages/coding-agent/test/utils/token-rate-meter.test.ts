@@ -1,20 +1,13 @@
 /**
- * Contracts: working-row live tok/s meter.
- *
- * 1. Inertia: a short burst (a write's args at 3× the settled rate) nudges the
- *    reading in proportion to its token mass instead of replacing it, while a
- *    sustained change converges within the longest half-life.
- * 2. Only stream time counts: tool execution between messages neither decays
- *    nor dilutes the reading, and it holds across it.
- * 3. Billed-but-unstreamed tokens are additive: a fixed per-message overhead
- *    learned from small tool calls never amplifies a later fast visible burst,
- *    and hidden pre-delta reasoning is charged against its silent span.
- *    Hidden reasoning learned from thinking turns is credited only while a
- *    message is thinking, never to a fully streamed write.
- * 4. Too few tokens is no reading, not a spurious one; reset blanks it.
+ * Working-row tok/s meter: a short burst nudges the reading by its token mass while a sustained
+ * change converges within the longest half-life; only stream time counts; billed-but-unstreamed
+ * tokens are additive (overhead never amplifies a visible burst, hidden reasoning is charged to
+ * its silent span and credited only while thinking); too few tokens is no reading; a mirror fed a
+ * snapshot whenever the meter's revision moves, and the streamed text otherwise, reads exactly
+ * what the meter reads.
  */
 import { describe, expect, it } from "bun:test";
-import { type TokenRateDelta, TokenRateMeter } from "../../src/utils/token-rate";
+import { type TokenRateDelta, TokenRateMeter, TokenRateMirror } from "../../src/utils/token-rate";
 
 const words = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
@@ -26,7 +19,7 @@ function stream(
 	perDelta: number,
 	kind: TokenRateDelta = "text_delta",
 ) {
-	const delta = `${"w ".repeat(perDelta)}`;
+	const delta = "w ".repeat(perDelta);
 	for (let t = from; t < to; t += 100) meter.push(delta, kind, t);
 }
 
@@ -44,7 +37,7 @@ function settle(meter: TokenRateMeter, count: number, billed = 600): number {
 }
 
 describe("TokenRateMeter", () => {
-	it("reports null until enough tokens and stream time have accumulated", () => {
+	it("reports null until enough tokens and stream time have accumulated, and again after reset", () => {
 		const meter = new TokenRateMeter(words);
 		expect(meter.rate(0)).toBeNull();
 		meter.begin(0);
@@ -54,6 +47,8 @@ describe("TokenRateMeter", () => {
 		stream(meter, 600, 10_000, 6);
 		expect(meter.rate(10_000)).toBeGreaterThan(80);
 		expect(meter.rate(10_000)).toBeLessThan(100);
+		meter.reset();
+		expect(meter.rate(10_000)).toBeNull();
 	});
 
 	it("holds across tool execution and is only nudged by a short burst", () => {
@@ -158,24 +153,12 @@ describe("TokenRateMeter", () => {
 		});
 	});
 
-	it("blanks on reset", () => {
+	it("seed shows a completed turn's rate immediately, scaled past the evidence gate, and holds like a settled turn", () => {
 		const meter = new TokenRateMeter(words);
-		const clock = settle(meter, 2);
-		meter.reset();
-		expect(meter.rate(clock)).toBeNull();
-	});
-
-	it("seed shows a completed turn's rate immediately and it holds like a settled turn", () => {
-		const meter = new TokenRateMeter(words);
-		// 600 tokens over 10s (60 tok/s).
 		meter.seed(600, 10_000);
 		expect(meter.rate(1_000)).toBeCloseTo(60, 0);
 		expect(meter.rate(61_000)).toBeCloseTo(60, 0);
-	});
-
-	it("seed scales small turns past the evidence gate without changing the rate", () => {
-		const meter = new TokenRateMeter(words);
-		// 120 tokens over 2s (60 tok/s) is below the gate unscaled.
+		// 120 tokens over 2s is below the gate unscaled.
 		meter.seed(120, 2_000);
 		expect(meter.rate(0)).toBeCloseTo(60, 0);
 		// Invalid seeds blank the meter instead of throwing or showing garbage.
@@ -192,5 +175,38 @@ describe("TokenRateMeter", () => {
 		const blended = meter.rate(15_000) ?? 0;
 		expect(blended).toBeGreaterThan(30);
 		expect(blended).toBeLessThan(60);
+	});
+
+	it("a mirror following its revision reads exactly what the meter reads", () => {
+		const meter = new TokenRateMeter(words);
+		const mirror = new TokenRateMirror(words);
+		let revision = -1;
+		const sync = (delta?: string) => {
+			if (meter.revision !== revision) {
+				revision = meter.revision;
+				mirror.apply(meter.snapshot());
+			} else if (delta) mirror.append(delta);
+		};
+		const readings: Array<[number | null, number | null]> = [];
+		const read = (t: number) => readings.push([meter.rate(t), mirror.rate(t)]);
+		let clock = 0;
+		for (let i = 0; i < 3; i++) {
+			meter.begin(clock);
+			sync();
+			for (let t = clock; t < clock + 8_000; t += 70) {
+				// Words split across deltas exercise the carried bucket tail.
+				const delta = t % 490 === 0 ? "wo" : "rd w w w w w ";
+				meter.push(delta, t < clock + 2_000 ? "thinking_delta" : "text_delta", t);
+				sync(delta);
+				if (t % 350 === 0) read(t + 20);
+			}
+			clock += 8_000;
+			meter.end(900, clock);
+			sync();
+			read(clock + 3_000);
+			clock += 3_000;
+		}
+		expect(readings.filter(([rate]) => rate !== null).length).toBeGreaterThan(readings.length / 2);
+		for (const [rate, mirrored] of readings) expect(mirrored).toBe(rate);
 	});
 });

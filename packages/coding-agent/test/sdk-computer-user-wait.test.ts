@@ -3,152 +3,94 @@
  * tool approval through the extension runner's) end the computer turn's display hold while they wait, and the turn
  * holds again after the answer.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { trackUserWaits } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/user-wait";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const GO_ON_FORM =
 	'<form><p>Go on?</p><label><input type="radio" name="go" value="yes"> Yes</label><label><input type="radio" name="go" value="no"> No</label></form>';
+const call = (name: string, args: Record<string, unknown>): MockResponse => ({
+	content: [{ type: "toolCall", name, arguments: args }],
+	stopReason: "toolUse",
+});
+
 describe("SDK session dialogs and the computer display hold", () => {
-	let tempDir: string;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	let session: AgentSession | undefined;
+	initTheme();
+	const kit = new LeanSessionKit("@pi-computer-user-wait-", { keys: ["openai"] });
 	let unregister: (() => void) | undefined;
-
-	beforeAll(async () => {
-		initTheme();
-		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-computer-user-wait-${Snowflake.next()}-`));
-		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
-	});
-
 	afterEach(async () => {
 		unregister?.();
-		unregister = undefined;
-		await session?.dispose();
-		session = undefined;
+		await kit.disposeSessions();
 	});
+	afterAll(() => kit[Symbol.asyncDispose]());
 
-	afterAll(() => {
-		authStorage.close();
-		removeSyncWithRetries(tempDir);
-	});
-
-	/** Turns whose end, or wait for the user, released the display on the session's computer controller. */
-	const releases: number[] = [];
-	/** The open dialog: what the computer turn was while it waited, and how to answer it. */
-	let dialog = Promise.withResolvers<{ turn: number | undefined; releases: number; answer(label: string): void }>();
-
-	/** A UI whose `select` waits until the test answers it. */
-	const ui = {
-		select: (_title: string) => {
-			const answered = Promise.withResolvers<string | undefined>();
-			dialog.resolve({ turn: computerTurnInFlight(owner), releases: releases.length, answer: answered.resolve });
-			return answered.promise;
+	it.each([
+		{ lane: "`ask` waits", settings: {}, step: call("ask", { html: GO_ON_FORM }), answer: "Yes", held: false },
+		{
+			lane: "a tool approval waits",
+			settings: { "tools.approvalMode": "always-ask" },
+			step: call("bash", { command: "echo hi" }),
+			answer: "Deny",
+			held: false,
 		},
-		notify: () => {},
-	} as unknown as ExtensionUIContext;
-	let owner = "";
-
-	async function createSession(settings: Record<string, unknown>, responses: MockResponse[]): Promise<AgentSession> {
-		releases.length = 0;
-		dialog = Promise.withResolvers();
-		const created = await createAgentSession({
-			cwd: tempDir,
-			agentDir: tempDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(),
+		// The turn goes on unattended past an `ask.timeout` deadline, so it keeps the hold.
+		{
+			lane: "a timed `ask` waits",
+			settings: { "ask.timeout": 30 },
+			step: call("ask", { html: GO_ON_FORM }),
+			answer: "Yes",
+			held: true,
+		},
+	])("ends the hold only while $lane for the user (held: $held)", async ({ settings, step, answer, held }) => {
+		/** Turns whose end, or wait for the user, released the display on the session's computer controller. */
+		const releases: number[] = [];
+		const dialog = Promise.withResolvers<{
+			turn: number | undefined;
+			releases: number;
+			answer(label: string): void;
+		}>();
+		let owner = "";
+		const ui = {
+			select: () => {
+				const answered = Promise.withResolvers<string | undefined>();
+				dialog.resolve({ turn: computerTurnInFlight(owner), releases: releases.length, answer: answered.resolve });
+				return answered.promise;
+			},
+			notify: () => {},
+		} as unknown as ExtensionUIContext;
+		const created = await kit.create({
 			settings: Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false, ...settings }),
-			model: getBundledModel("openai", "gpt-4o-mini"),
 			hasUI: true,
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
 			toolNames: ["ask", "bash"],
 		});
-		session = created.session;
+		const session = created.session;
 		created.setToolUIContext(ui, true);
 		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {}, uiContext: ui });
-		session.agent.streamFn = createMockModel({ responses }).stream;
+		session.agent.streamFn = createMockModel({ responses: [step, { content: ["done"] }] }).stream;
 		owner = session.getEvalKernelOwnerId();
 		unregister = registerComputerController(owner, {
-			async run() {
+			run: async () => {
 				throw new Error("not used");
 			},
-			async capabilities() {
-				return undefined;
-			},
-			releaseDisplay(turn) {
-				releases.push(turn);
-			},
-			async reset() {},
-			async close() {},
+			capabilities: async () => undefined,
+			releaseDisplay: turn => releases.push(turn),
+			reset: async () => {},
+			close: async () => {},
 		});
-		return session;
-	}
 
-	const call = (name: string, args: Record<string, unknown>): MockResponse => ({
-		content: [{ type: "toolCall", name, arguments: args }],
-		stopReason: "toolUse",
-	});
-
-	it("ends the hold while `ask` waits for an answer", async () => {
-		const target = await createSession({}, [call("ask", { html: GO_ON_FORM }), { content: ["done"] }]);
-		const running = target.prompt("go");
+		const running = session.prompt("go");
 		const open = await dialog.promise;
-		expect(open).toMatchObject({ turn: undefined, releases: 1 });
-		open.answer("Yes");
+		expect(open).toMatchObject(held ? { turn: 1, releases: 0 } : { turn: undefined, releases: 1 });
+		open.answer(answer);
 		await running;
-		// The answer began turn 2, which ended with the prompt.
-		expect(releases).toEqual([1, 2]);
-	});
-
-	it("keeps the hold while an `ask` with an `ask.timeout` deadline waits, since the turn goes on unattended", async () => {
-		const target = await createSession({ "ask.timeout": 30 }, [
-			call("ask", { html: GO_ON_FORM }),
-			{ content: ["done"] },
-		]);
-		const running = target.prompt("go");
-		const open = await dialog.promise;
-		expect(open).toMatchObject({ turn: 1, releases: 0 });
-		open.answer("Yes");
-		await running;
-		expect(releases).toEqual([1]);
-	});
-
-	it("ends the hold while a tool approval waits for an answer", async () => {
-		const target = await createSession({ "tools.approvalMode": "always-ask" }, [
-			call("bash", { command: "echo hi" }),
-			{ content: ["done"] },
-		]);
-		const running = target.prompt("go");
-		const open = await dialog.promise;
-		expect(open).toMatchObject({ turn: undefined, releases: 1 });
-		open.answer("Deny");
-		await running;
-		expect(releases).toEqual([1, 2]);
+		// Without the hold, the answer began turn 2, which ended with the prompt.
+		expect(releases).toEqual(held ? [1] : [1, 2]);
 	});
 });
 
@@ -160,8 +102,7 @@ describe("trackUserWaits", () => {
 		const rpcLike = {
 			enabled: true,
 			get askDialog(): ExtensionUIContext["askDialog"] {
-				if (!this.enabled) return undefined;
-				return async () => undefined;
+				return this.enabled ? async () => undefined : undefined;
 			},
 		};
 		const ui = trackUserWaits(rpcLike as unknown as ExtensionUIContext, dialog => {

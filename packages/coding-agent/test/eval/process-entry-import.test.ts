@@ -3,6 +3,17 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
+/** Spawns `cmd` and collects its exit code and output. */
+async function spawnCollect(cmd: string[], options: { env?: Record<string, string>; cwd?: string } = {}) {
+	const proc = Bun.spawn(cmd, { ...options, stdout: "pipe", stderr: "pipe" });
+	const [exitCode, stdout, stderr] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+	return { exitCode, stdout, stderr };
+}
+
 it("imports the CLI entry graph without loading dotenv before profile bootstrap", async () => {
 	using tempDir = TempDir.createSync("@omp-js-process-import-");
 	await Bun.write(path.join(tempDir.path(), ".env"), "OMP_PROCESS_ENTRY_ENV_PROBE=loaded-too-early\n");
@@ -12,19 +23,7 @@ it("imports the CLI entry graph without loading dotenv before profile bootstrap"
 	delete env.OMP_PROCESS_ENTRY_ENV_PROBE;
 	env.HOME = tempDir.path();
 	const fixture = path.resolve(import.meta.dir, "../fixtures/js-process-entry-import.ts");
-	const proc = Bun.spawn([process.execPath, fixture], {
-		env,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exitCode, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
-	expect(exitCode).toBe(0);
-	expect(stdout).toBe("");
-	expect(stderr).toBe("");
+	expect(await spawnCollect([process.execPath, fixture], { env })).toEqual({ exitCode: 0, stdout: "", stderr: "" });
 });
 
 async function pingComputerWorker(
@@ -32,10 +31,7 @@ async function pingComputerWorker(
 	id: string,
 	argv: string[] = ["__omp_worker_computer"],
 ): Promise<unknown> {
-	const worker = new Worker(entry, {
-		type: "module",
-		argv,
-	});
+	const worker = new Worker(entry, { type: "module", argv });
 	const response = Promise.withResolvers<unknown>();
 	worker.addEventListener("message", event => {
 		if (event.data?.type === "pong" && event.data.id === id) response.resolve(event.data);
@@ -51,32 +47,19 @@ async function pingComputerWorker(
 
 it("starts ordinary CLI paths without loading the native computer addon", async () => {
 	const cliPath = path.resolve(import.meta.dir, "../../src/cli.ts");
-	for (const args of [
-		["--no-addons", cliPath, "--version"],
-		[cliPath, "--help"],
+	for (const { args, expectedStdout } of [
+		{ args: ["--no-addons", cliPath, "--version"] },
+		{ args: ["--no-addons", cliPath, "--help"], expectedStdout: "--thinking" },
 	]) {
-		const proc = Bun.spawn([process.execPath, ...args], {
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+		const { exitCode, stdout, stderr } = await spawnCollect([process.execPath, ...args]);
 		expect(exitCode, `${args.at(-1)}: ${stderr}`).toBe(0);
+		if (expectedStdout) expect(stdout).toContain(expectedStdout);
 	}
-	// Two cold CLI spawns (`--version`, `--help`) per run; the assertion is the exit
-	// code, not the wall time.
 }, 30_000);
 
 it("dispatches the computer worker through the CLI host selector in a child process", async () => {
 	const fixture = path.resolve(import.meta.dir, "../fixtures/computer-worker-cli-selector.ts");
-	const proc = Bun.spawn([process.execPath, "--no-addons", fixture], {
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exitCode, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
+	const { exitCode, stdout, stderr } = await spawnCollect([process.execPath, "--no-addons", fixture]);
 	expect(exitCode, stderr).toBe(0);
 	expect(stdout).toBe('{"type":"pong","id":"computer-cli-selector"}\n');
 });
@@ -111,31 +94,13 @@ it("keeps non-computer selectors isolated in a compiled single-entry worker host
 	using tempDir = TempDir.createSync("@omp-compiled-worker-selector-");
 	const packageDir = path.resolve(import.meta.dir, "../..");
 	const outfile = path.join(tempDir.path(), process.platform === "win32" ? "worker-host.exe" : "worker-host");
-	const build = Bun.spawn(
-		[
-			process.execPath,
-			"build",
-			"--compile",
-			"--target=bun",
-			`--outfile=${outfile}`,
-			path.join(packageDir, "test/fixtures/compiled-worker-selector-host.ts"),
-		],
-		{ cwd: packageDir, stdout: "pipe", stderr: "pipe" },
+	const fixture = path.join(packageDir, "test/fixtures/compiled-worker-selector-host.ts");
+	const build = await spawnCollect(
+		[process.execPath, "build", "--compile", "--target=bun", `--outfile=${outfile}`, fixture],
+		{ cwd: packageDir },
 	);
-	const [buildExitCode, buildStderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
-	expect(buildExitCode, buildStderr).toBe(0);
-	const proc = Bun.spawn([outfile], {
-		cwd: packageDir,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exitCode, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
+	expect(build.exitCode, build.stderr).toBe(0);
+	const { exitCode, stdout, stderr } = await spawnCollect([outfile], { cwd: packageDir });
 	expect(exitCode, stderr).toBe(0);
 	expect(stdout).toBe('{"ok":true,"kind":"pong"}\n');
-	// Compiles a standalone binary with `bun build --compile` before running it, so
-	// this needs the same headroom as the other compile-backed tests.
 }, 60_000);

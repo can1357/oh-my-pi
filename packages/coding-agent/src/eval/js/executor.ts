@@ -1,9 +1,4 @@
-import {
-	type ArtifactAllocator,
-	DEFAULT_MAX_BYTES,
-	type OutputArtifactError,
-	OutputSink,
-} from "../../tools/streaming-output";
+import { type ArtifactAllocator, DEFAULT_MAX_BYTES, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import { PAGE_ONLY_GLOBAL_RE } from "../../tools/browser/tab-protocol";
@@ -13,15 +8,17 @@ import {
 	resolveOutputSinkHeadBytes,
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
-import { DisplayOutputCollector } from "../executor-base";
-import type { EvalDisplayOutput } from "../types";
+import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
 import { executeInVmContext, hasLiveVmContext } from "./context-manager";
 import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
 import type { JsStatusEvent } from "./shared/types";
+import type { FileChange } from "../../tools/file-changes";
 
 import { cfgEvalAutoProvision } from "../settings";
+import { openCellTouchLog } from "../touch-log";
+import { touchHookDir } from "../touch-hook/stage";
 
 export interface JsExecutorOptions {
 	cwd?: string;
@@ -37,6 +34,8 @@ export interface JsExecutorOptions {
 	onStatus?: (event: JsStatusEvent) => void;
 	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the cell's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
 	signal?: AbortSignal;
 	sessionId: string;
 	parentToolCallId?: string;
@@ -54,22 +53,6 @@ export interface JsExecutorOptions {
 	session: ToolSession;
 	/** On-disk roots the helpers substitute for internal-URL schemes (e.g. `local://`). */
 	localRoots?: Record<string, string>;
-}
-
-export interface JsResult {
-	output: string;
-	exitCode: number | undefined;
-	cancelled: boolean;
-	truncated: boolean;
-	artifactId?: string;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	displayOutputs: EvalDisplayOutput[];
 }
 
 function getExecutionTimeoutMs(options: Pick<JsExecutorOptions, "deadlineMs" | "timeoutMs">): number | undefined {
@@ -102,7 +85,7 @@ function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean):
 	return `package install ${timing}; JS state kept`;
 }
 
-export async function executeJs(code: string, options: JsExecutorOptions): Promise<JsResult> {
+export async function executeJs(code: string, options: JsExecutorOptions): Promise<EvalCellResult> {
 	const display = new DisplayOutputCollector();
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({
@@ -128,6 +111,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	let runtimeEntered = false;
 	const filename = options.filename ?? `js-cell-${crypto.randomUUID()}.js`;
 	const cwd = options.cwd ?? options.session.cwd;
+	// What the cell's own file I/O writes is recorded as the agent's edits.
+	const touchLog = await openCellTouchLog(options.session, options.onFileChange, cwd);
 
 	try {
 		const installOptions = {
@@ -177,9 +162,17 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			code,
 			filename,
 			timeoutMs: runtimeTimeoutMs ?? options.idleTimeoutMs,
+			touchLog: touchLog && {
+				sock: touchLog.sock,
+				hook: await touchHookDir(),
+				roots: touchLog.scope?.roots,
+				skip: touchLog.scope?.skip,
+			},
 			runState: {
 				signal,
 				onReply: options.onReply,
+				onFileChange: options.onFileChange,
+				syncFileChanges: touchLog?.sync,
 				parentToolCallId: options.parentToolCallId,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
@@ -274,6 +267,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			displayOutputs,
 		};
 	} finally {
+		await touchLog?.record();
 		await outputSink.dispose();
 	}
 }

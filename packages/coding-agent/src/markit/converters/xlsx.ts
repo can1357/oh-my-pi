@@ -1,7 +1,7 @@
 // Adapted from markit-ai (MIT). See ../NOTICE.
 
-import { XMLParser } from "@oh-my-pi/pi-utils/xml";
-import type { ConversionResult, Converter, StreamInfo } from "../types";
+import { type ConversionResult, type Converter, type StreamInfo, streamMatches } from "../types";
+import { createConverterXmlParser } from "./xml";
 import { ZipPackage } from "@oh-my-pi/pi-utils/ar";
 
 const EXTENSIONS = [".xlsx"];
@@ -50,22 +50,14 @@ export class XlsxConverter implements Converter {
 	name = "xlsx";
 
 	accepts(streamInfo: StreamInfo): boolean {
-		if (streamInfo.extension && EXTENSIONS.includes(streamInfo.extension)) return true;
-		if (streamInfo.mimetype && MIMETYPES.some(m => streamInfo.mimetype?.startsWith(m))) return true;
-		return false;
+		return streamMatches(streamInfo, EXTENSIONS, MIMETYPES);
 	}
 
 	async convert(input: Buffer, _streamInfo: StreamInfo): Promise<ConversionResult> {
 		const zip = await ZipPackage.open(input);
 		// Cell text must survive verbatim: numeric coercion would round long digit
 		// strings and strip leading zeros from shared/inline strings.
-		const parser = new XMLParser({
-			ignoreAttributes: false,
-			attributeNamePrefix: "@_",
-			textNodeName: "#text",
-			parseTagValue: false,
-			processEntities: { maxTotalExpansions: 1_000_000 },
-		});
+		const parser = createConverterXmlParser({ parseTagValue: false });
 		// Parse shared strings
 		const ssXml = await zip.readText("xl/sharedStrings.xml");
 		const ss = ssXml ? (parser.parse(ssXml) as SharedStringsDoc) : null;

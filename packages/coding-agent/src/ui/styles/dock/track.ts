@@ -1,10 +1,4 @@
-/**
- * Terminal look of the role-cycle track (`row` `omp.track`): a blank row,
- * then the inset labels in their colors joined by a thin `┆`
- * (`statusLineSep`); the active one (`omp.track.active`) is a powerline chip:
- * caps in its color around ` label ` filled with it, the label bold in black
- * or white by the fill's luma. Two spaces part the chip from its neighbours.
- */
+/** Role-cycle track (`row` `omp.track`): inset labels joined by `┆`, the active one as a powerline chip. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
