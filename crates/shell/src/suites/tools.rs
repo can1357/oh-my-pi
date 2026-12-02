@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	session::{RunOptions, RunStdio, Session, SessionConfig},
-	testkit::{shell_quote, test_executable_word},
+	testkit::{quote_arg, test_executable_word},
 };
 
 fn session() -> Session {
@@ -216,7 +216,7 @@ async fn timeout_kills_what_its_command_leaves_running() {
 	.enumerate()
 	{
 		let file = dir.path().join(format!("pid{i}"));
-		let pidfile = shell_quote(file.to_str().expect("utf8 pidfile"));
+		let pidfile = quote_arg(file.to_str().expect("utf8 pidfile"));
 		let command = command
 			.replace("PIDFILE", &pidfile)
 			.replace("SLEEP", &sleep);
@@ -243,7 +243,7 @@ async fn timeout_spares_nohup_and_foreground_leftovers() {
 	.enumerate()
 	{
 		let file = dir.path().join(format!("pid{i}"));
-		let pidfile = shell_quote(file.to_str().expect("utf8 pidfile"));
+		let pidfile = quote_arg(file.to_str().expect("utf8 pidfile"));
 		let command = command
 			.replace("PIDFILE", &pidfile)
 			.replace("SLEEP", &sleep);

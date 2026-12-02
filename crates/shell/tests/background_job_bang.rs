@@ -6,7 +6,7 @@
 use omp_shell::{
 	Shell, ShellRunOptions,
 	cancel::CancelToken,
-	testkit::{shell_quote, test_executable, test_executable_word},
+	testkit::{quote_arg, test_executable, test_executable_word},
 };
 
 /// The directory `PATH` has `name` in, shell-quoted for a `PATH=` assignment.
@@ -17,7 +17,7 @@ fn directory_of(name: &str) -> String {
 		.expect("a program's directory")
 		.to_str()
 		.expect("utf8 program directory");
-	shell_quote(dir)
+	quote_arg(dir)
 }
 
 /// Runs each script in a fresh shell and asserts the expected output and

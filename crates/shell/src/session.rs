@@ -1107,7 +1107,7 @@ mod tests {
 	use super::*;
 	use crate::{
 		sys::StdFs,
-		testkit::{shell_quote, test_executable, test_executable_word},
+		testkit::{quote_arg, test_executable, test_executable_word},
 	};
 
 	fn session() -> Session {
@@ -1711,7 +1711,7 @@ mod tests {
 		let gates = tempfile::tempdir().unwrap();
 		let gate = gates.path().join("finish");
 		let printf = test_executable("printf").display().to_string();
-		let printf_word = shell_quote(&printf);
+		let printf_word = quote_arg(&printf);
 		let script = format!(
 			"timeout 1 {printf_word} hi; /bin/sh -c 'while [ ! -e \"{}\" ]; do sleep 0.01; done'; {}",
 			gate.display(),

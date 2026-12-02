@@ -9,6 +9,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use tokio::process::Command;
 
 use super::*;
+use crate::testkit::quote_arg;
 #[cfg(unix)]
 use crate::{
 	proctree,
@@ -273,25 +274,6 @@ async fn interactive_kill_test_context(terminal_stdin: &fs::File) -> (ShellSessi
 	let enabled = session.run_test("set -m", &stdio).await.expect("set -m");
 	assert_eq!(enabled.status, 0, "job control could not be enabled");
 	(session, stdio)
-}
-
-/// Shell-quotes an argument when building a command string for a test.
-///
-/// Mirrors what the `timeout`/`nohup` builtins do when they rebuild a
-/// command line; kept local because it exists only to construct these
-/// fixtures.
-fn quote_arg(arg: &str) -> String {
-	if arg.is_empty() {
-		return "''".to_string();
-	}
-	if arg
-		.chars()
-		.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '+'))
-	{
-		return arg.to_string();
-	}
-	let escaped = arg.replace('\'', "'\"'\"'");
-	format!("'{escaped}'")
 }
 
 async fn execute_captured(command: String) -> (ShellExecuteResult, String) {
