@@ -277,7 +277,8 @@ export function driverImages(
 
 const FULLSCREEN_KINDS: ReadonlySet<string> = new Set(["picker", "prefs"]);
 
-function isFullscreen(node: UiNode): boolean {
+/** Whether the terminal draws layer node `node` over the whole screen, hiding the transcript and dock. */
+export function isFullscreen(node: UiNode): boolean {
 	const props = node.props();
 	if (node.kind === "picker") return !("modal" in props && props.modal === false);
 	if (FULLSCREEN_KINDS.has(node.kind)) return true;

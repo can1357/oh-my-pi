@@ -503,8 +503,10 @@ export interface InteractiveModeContext {
 	setTerminalProgress(busy: boolean): void;
 	/**
 	 * Mount `factory` in the composer's place (an extension select/input/editor/custom view, an
-	 * approval or login prompt); focus moves into it unless `options.focus` is false. Closing the
-	 * handle puts the composer back and returns focus to it. A newer call closes the older one.
+	 * approval or login prompt); focus moves into it unless `options.focus` is false, or an overlay
+	 * holds the keys while a full-screen view hides that place in the terminal (then it gets them when
+	 * focus goes home). Closing the handle puts the composer back and returns focus to it. A newer
+	 * call closes the older one.
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;

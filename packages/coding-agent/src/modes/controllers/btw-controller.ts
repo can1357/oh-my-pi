@@ -748,7 +748,7 @@ export class BtwController {
 		if (this.#historyPanel && this.#store) this.#historyPanel.update(this.#historyRecords(this.#store));
 	}
 
-	/** The history sheet closed (Esc, Close, or the shell closing every overlay); focus went back where it was. */
+	/** The history sheet closed (Esc, Close, or the shell closing every overlay); the overlay stack moved focus. */
 	#historyClosed(handle: OverlayHandle): void {
 		if (this.#historyOverlay !== handle) return;
 		this.#historyOverlay = undefined;

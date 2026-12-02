@@ -430,6 +430,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 
 import { insideMultiplexer } from "@oh-my-pi/pi-tui/driver/mux/detect";
+import { isFullscreen } from "@oh-my-pi/pi-tui/term/backend";
 import { setLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import { setMarkdownLook } from "@oh-my-pi/pi-tui/text/markdown/look";
 import { KeybindingsManager } from "../config/keybindings/keybindings";
@@ -6516,7 +6517,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#editorAreaDialog !== undefined;
 	}
 
-	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
+	/**
+	 * Show `factory` in the composer's place, as the shell's home focus while open (#3349). While a
+	 * full-screen view hides that place in the terminal and an overlay holds the keys, the overlay keeps
+	 * them (#2789): the dialog gets them when focus goes home.
+	 */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.#editorAreaDialog?.close();
 		const view = mountNode(factory, "An editor-area dialog");
@@ -6544,9 +6549,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		};
 		this.#editorAreaDialog = handle;
 		frame.editorArea.set(view.node);
-		this.shell.setHome(view.node);
 		const focus = options?.focus ?? true;
-		if (focus) this.shell.focus(focus === true ? view.node : focus(view.node));
+		this.shell.setHome(view.node, typeof focus === "function" ? focus : undefined);
+		const hidden = !this.shell.native() && this.shell.overlays.holdsFocusOver(isFullscreen);
+		if (focus && !hidden) this.shell.focus(null);
 		return handle;
 	}
 
