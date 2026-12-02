@@ -187,6 +187,14 @@ export const openrouterDecisionsWire: JudgmentWire = {
 	},
 };
 
+function isCloudflareAiGatewayUrl(baseUrl: string): boolean {
+	try {
+		return new URL(baseUrl).hostname === "gateway.ai.cloudflare.com";
+	} catch {
+		return false;
+	}
+}
+
 /** Cloudflare Workers AI decision models (Clef) through `ai/run` or AI Gateway `workers-ai/run`. */
 export const workersAiWire: JudgmentWire = {
 	// Clef's `images` extension: https://developers.cloudflare.com/workers-ai/models/clef/
@@ -200,16 +208,25 @@ export const workersAiWire: JudgmentWire = {
 	target(baseUrl, model, key) {
 		const credential = parseCloudflareCredential(key);
 		const token = credential?.token ?? key;
-		if (!baseUrl.includes("<account>")) {
-			return { url: `${baseUrl}/${model}`, token };
+		let resolvedBase = baseUrl;
+		if (baseUrl.includes("<account>")) {
+			const accountId = credential?.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID?.trim();
+			if (!accountId) {
+				throw new AIError.ConfigurationError(
+					"Cloudflare account ID is required: log in to Cloudflare Workers AI again or set CLOUDFLARE_ACCOUNT_ID",
+				);
+			}
+			resolvedBase = baseUrl.replace("<account>", accountId);
 		}
-		const accountId = credential?.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID?.trim();
-		if (!accountId) {
-			throw new AIError.ConfigurationError(
-				"Cloudflare account ID is required: log in to Cloudflare Workers AI again or set CLOUDFLARE_ACCOUNT_ID",
-			);
+		const url = `${resolvedBase}/${model}`;
+		if (isCloudflareAiGatewayUrl(resolvedBase)) {
+			return {
+				url,
+				token: /^Bearer\s/i.test(token) ? token : `Bearer ${token}`,
+				tokenHeader: "cf-aig-authorization",
+			};
 		}
-		return { url: `${baseUrl.replace("<account>", accountId)}/${model}`, token };
+		return { url, token };
 	},
 	encode: (request, model) => ({
 		state: request.state,

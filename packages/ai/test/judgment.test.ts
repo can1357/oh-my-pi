@@ -106,6 +106,12 @@ const gatewayClef = model(
 	"opencode-cf",
 	"https://gateway.example/workers-ai/run",
 );
+const cfGatewayClef = model(
+	"@cf/cloudflare/clef",
+	"workers-ai-systemone",
+	"cloudflare-ai-gateway",
+	"https://gateway.ai.cloudflare.com/v1/acct123/gw/workers-ai/run",
+);
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
 
@@ -1176,16 +1182,30 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 		expect(sent).toHaveLength(0);
 	});
 
-	it("routes Workers AI through a gateway URL without an account id and decodes unwrapped responses", async () => {
+	it("routes Workers AI through a proxy URL without an account id and decodes unwrapped responses", async () => {
 		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
 		const judge = createNativeJudge(gatewayClef, { apiKey: "gateway-token", fetch });
 		await withEnv({ CLOUDFLARE_ACCOUNT_ID: undefined }, async () => {
 			const result = await judge.judge({ state, questions: URGENT, images: IMAGE_REFS });
 			expect(sent[0].url).toBe("https://gateway.example/workers-ai/run/@cf/cloudflare/clef");
 			expect(sent[0].headers.get("authorization")).toBe("Bearer gateway-token");
+			expect(sent[0].headers.get("cf-aig-authorization")).toBeNull();
 			expect(sent[0].body).toEqual({ state, model: "clef", questions: URGENT, images: IMAGE_URLS });
 			expect(result.answers.urgent.noul).toBe(0.98);
 			expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
+		});
+	});
+
+	it("uses cf-aig-authorization on Cloudflare native AI Gateway endpoints", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const judge = createNativeJudge(cfGatewayClef, { apiKey: "cf-gw-token", fetch });
+		await withEnv({ CLOUDFLARE_ACCOUNT_ID: undefined }, async () => {
+			const result = await judge.judge({ state, questions: URGENT, images: IMAGE_REFS });
+			expect(sent[0].url).toBe("https://gateway.ai.cloudflare.com/v1/acct123/gw/workers-ai/run/@cf/cloudflare/clef");
+			expect(sent[0].headers.get("cf-aig-authorization")).toBe("Bearer cf-gw-token");
+			expect(sent[0].headers.get("authorization")).toBeNull();
+			expect(sent[0].body).toEqual({ state, model: "clef", questions: URGENT, images: IMAGE_URLS });
+			expect(result.answers.urgent.noul).toBe(0.98);
 		});
 	});
 
