@@ -716,7 +716,9 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 		? errorType
 			? `Anthropic stream error (${errorType}): ${message}`
 			: `Anthropic stream error: ${message}`
-		: data;
+		: data.trim()
+			? data
+			: "Anthropic stream error frame without a payload";
 	const httpStatus =
 		errorType !== undefined && Object.hasOwn(ANTHROPIC_STREAM_ERROR_STATUS, errorType)
 			? ANTHROPIC_STREAM_ERROR_STATUS[errorType]
