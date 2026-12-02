@@ -182,7 +182,7 @@ const CRITICAL_RM_TEXT_PATTERNS = [
 	/\bsudo\s+rm\b/i, // any `sudo rm`.
 ];
 
-/** Bash syntax the simple-command reading does not follow: a substitution, a parameter, a backtick, a comment or a continuation. A redirect is read as a word, see isProtectedOperand. */
+/** Bash syntax the simple-command reading does not follow: a substitution, a parameter, a backtick, a comment or a continuation. A redirect is cut from its word, see tokenizeArgvWords. */
 const UNREAD_BASH_SYNTAX = /[`$#]|\\\n/;
 
 /** Commands that print, read, move or test text and never run an argument as a command line. `rg` and `git grep` are left out: `--pre` and `-O` run one. `printf` is left out: `printf -v` assigns a string that a later command can run (a zsh function, a bash hash entry). */
@@ -216,11 +216,46 @@ const TEXT_ONLY_GIT_SUBCOMMANDS = new Set(["add", "blame", "diff", "log", "show"
 const RM_PROTECTED_OPERAND = new RegExp(`^(?:${RM_PROTECTED_TARGET.source})$`, "u");
 
 /**
- * Whether an rm operand is a protected root. A redirect glued to the operand ends it, as the shell reads it: `/>/dev/null`
- * deletes `/`. The operand's text before its first `<` or `>` is the path.
+ * Index of the first `<` or `>` in a word's source text that no quote or backslash covers, or -1. The shell ends the
+ * operand there: `/>/dev/null` is the path `/`, while `'/>x'` is the path `/>x`.
  */
-function isProtectedOperand(operand: string): boolean {
-	return RM_PROTECTED_OPERAND.test(operand.split(/[<>]/, 1)[0] ?? "");
+function unquotedRedirectIndex(raw: string): number {
+	let inSingle = false;
+	let inDouble = false;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i];
+		if (inSingle) {
+			if (ch === "'") inSingle = false;
+		} else if (inDouble) {
+			if (ch === "\\") i++;
+			else if (ch === '"') inDouble = false;
+		} else if (ch === "'") inSingle = true;
+		else if (ch === '"') inDouble = true;
+		else if (ch === "\\") i++;
+		else if (ch === "<" || ch === ">") return i;
+	}
+	return -1;
+}
+
+/**
+ * The words of each simple command as the shell passes them: a word with an unquoted redirect keeps only the text
+ * before it, and a redirect alone is no argument. Otherwise the same as tokenizeShellSegments.
+ */
+function tokenizeArgvWords(command: string): string[][] {
+	const segments: string[][] = [];
+	let current: string[] = [];
+	for (const token of lexShellCommand(command)) {
+		if (token.kind === "word") {
+			const redirect = unquotedRedirectIndex(token.raw);
+			const value = redirect < 0 ? token.value : (lexShellCommand(token.raw.slice(0, redirect))[0]?.value ?? "");
+			if (value.length > 0) current.push(value);
+		} else if (/[\n;&|()]/.test(token.raw) && current.length > 0) {
+			segments.push(current);
+			current = [];
+		}
+	}
+	if (current.length > 0) segments.push(current);
+	return segments;
 }
 
 /**
@@ -235,9 +270,9 @@ function isCriticalRmCall(words: readonly string[]): boolean {
 	let recursiveOrForce = false;
 	for (const [index, word] of args.entries()) {
 		if (word === "--")
-			return recursiveOrForce && args.slice(index + 1).some(isProtectedOperand);
+			return recursiveOrForce && args.slice(index + 1).some(operand => RM_PROTECTED_OPERAND.test(operand));
 		if (word.length < 2 || !word.startsWith("-")) {
-			return recursiveOrForce && args.slice(index).some(isProtectedOperand);
+			return recursiveOrForce && args.slice(index).some(operand => RM_PROTECTED_OPERAND.test(operand));
 		}
 		if (word === "--no-preserve-root") return true;
 		if (/^(?:-[a-z]*[rf][a-z]*|--recursive|--force)$/i.test(word)) recursiveOrForce = true;
@@ -288,7 +323,7 @@ const RM_RUN_WORD = /(?:^|[/$])(?:rm|sudo)$/i;
  * quotes rm text, such as `rg 'rm -rf' /tmp/docs`, is not joined with the words after it.
  */
 function isCriticalRemoval(command: string): boolean {
-	const simple = tokenizeShellSegments(command);
+	const simple = tokenizeArgvWords(command);
 	if (!UNREAD_BASH_SYNTAX.test(command) && simple.every(isJudgedSimpleCommand)) return simple.some(isCriticalRmCall);
 	return (
 		CRITICAL_RM_TEXT_PATTERNS.some(pattern => pattern.test(command)) ||
