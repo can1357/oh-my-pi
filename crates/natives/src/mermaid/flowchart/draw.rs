@@ -710,32 +710,50 @@ impl EdgeLabel<'_> {
 		})
 	}
 
-	/// Centers at which a row of text can touch this edge at `reach` cells
-	/// from it, but not nearer, with every row above `height`.
-	fn touching(&self, reach: i32, height: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+	/// The center nearest home that passes `check`, the first in search order
+	/// on ties, among those at which a row of text can touch this edge at
+	/// `reach` cells from it, but not nearer, with every row above `height`.
+	/// Only centers nearer than the best so far are checked, and a failed
+	/// check names the last center of its row that fails with it.
+	fn touching(
+		&self,
+		reach: i32,
+		height: i32,
+		mut check: impl FnMut((i32, i32)) -> Result<(), (i32, i32)>,
+	) -> Option<(i32, i32)> {
 		let (w, h) = (self.width, self.lines.len() as i32);
 		let (dx, dy) = (w / 2, (h - 1) / 2);
-		self.path.array_windows().rev().flat_map(move |&[a, b]| {
+		let (home_x, home_y) = self.run.home;
+		let mut best: Option<(i32, (i32, i32))> = None;
+		for &[a, b] in self.path.array_windows().rev() {
 			// Centers that put the text against the segment, before `reach`.
 			let (x0, x1) = (a.x.min(b.x) - w + 1 + dx, a.x.max(b.x) + dx);
 			let (y0, y1) = (a.y.min(b.y) - h + 1 + dy, a.y.max(b.y) + dy);
 			let (left, right) = (x0 - reach, x1 + reach);
-			let ys = (y0 - reach).max(dy)..=(y1 + reach).min(height - 1 - h / 2);
-			// Nearer centers were tried at a smaller `reach`: past the first,
-			// only the outer rows and the two outer columns are new.
-			ys.flat_map(move |y| {
+			for y in (y0 - reach).max(dy)..=(y1 + reach).min(height - 1 - h / 2) {
+				// Nearer centers were tried at a smaller `reach`: past the first,
+				// only the outer rows and the two outer columns are new.
 				let whole = reach == 1 || y == y0 - reach || y == y1 + reach;
-				let (from, step) = if whole {
+				let (mut x, step) = if whole {
 					(left.max(dx), 1)
 				} else {
-					(left, (right - left) as usize)
+					(left, right - left)
 				};
-				(from..=right)
-					.step_by(step)
-					.filter(move |&x| x >= dx)
-					.map(move |x| (x, y))
-			})
-		})
+				while x <= right {
+					let distance = (x - home_x).abs() + (y - home_y).abs();
+					let mut next = x + step;
+					if x >= dx && best.is_none_or(|(least, _)| distance < least) {
+						match check((x, y)) {
+							Ok(()) => best = Some((distance, (x, y))),
+							Err((_, last)) if whole => next = last + 1,
+							Err(_) => {},
+						}
+					}
+					x = next;
+				}
+			}
+		}
+		best.map(|(_, spot)| spot)
 	}
 
 	fn overlaps_node(&self, graph: &AsciiGraph, spot: (i32, i32)) -> bool {
@@ -1270,16 +1288,101 @@ fn fill_roles_for_node_box(roles: &mut RoleCanvas, canvas: &Canvas, offset: Draw
 	}
 }
 
+/// One bit per cell over a `width × height` extent, each row in words of its
+/// own, so a span of a row is tested a word at a time.
+struct CellBits {
+	width:  i32,
+	height: i32,
+	stride: usize,
+	words:  Vec<u64>,
+}
+
+impl CellBits {
+	fn new((width, height): (i32, i32)) -> Self {
+		let (width, height) = (width.max(0), height.max(0));
+		let stride = (width as usize).div_ceil(64);
+		Self { width, height, stride, words: vec![0; stride * height as usize] }
+	}
+
+	/// Set `(x, y)`; false when it lies outside the extent.
+	fn set(&mut self, x: i32, y: i32) -> bool {
+		let inside = x >= 0 && y >= 0 && x < self.width && y < self.height;
+		if inside {
+			self.words[y as usize * self.stride + x as usize / 64] |= 1 << (x % 64);
+		}
+		inside
+	}
+
+	/// The set cells of row `y` from `left` up to `right`.
+	fn ones(&self, y: i32, left: i32, right: i32) -> Ones<'_> {
+		let row = if y >= 0 && y < self.height {
+			&self.words[y as usize * self.stride..][..self.stride]
+		} else {
+			&[]
+		};
+		Ones { row, left: left.max(0), right: right.min(self.width).min(row.len() as i32 * 64) }
+	}
+}
+
+/// The set cells of one row of [`CellBits`] left in `left..right`, from
+/// either end.
+struct Ones<'a> {
+	row:   &'a [u64],
+	left:  i32,
+	right: i32,
+}
+
+impl Iterator for Ones<'_> {
+	type Item = i32;
+
+	fn next(&mut self) -> Option<i32> {
+		while self.left < self.right {
+			let word = self.row[self.left as usize / 64] >> (self.left % 64);
+			if word == 0 {
+				self.left = (self.left / 64 + 1) * 64;
+				continue;
+			}
+			let x = self.left + word.trailing_zeros() as i32;
+			self.left = x + 1;
+			return (x < self.right).then_some(x);
+		}
+		None
+	}
+}
+
+impl DoubleEndedIterator for Ones<'_> {
+	fn next_back(&mut self) -> Option<i32> {
+		while self.left < self.right {
+			let last = self.right - 1;
+			let word = self.row[last as usize / 64] << (63 - last % 64);
+			if word == 0 {
+				self.right = last / 64 * 64;
+				continue;
+			}
+			let x = last - word.leading_zeros() as i32;
+			self.right = x;
+			return (x >= self.left).then_some(x);
+		}
+		None
+	}
+}
+
 /// Flag bits per cell over a `width × height` extent; cells outside it have
 /// none.
 struct CellFlags {
-	width: i32,
-	cells: Vec<u8>,
+	width:  i32,
+	cells:  Vec<u8>,
+	/// The cells with any flag.
+	marked: CellBits,
 }
 
 impl CellFlags {
-	fn new((width, height): (i32, i32)) -> Self {
-		Self { width, cells: vec![0; width.max(0) as usize * height.max(0) as usize] }
+	fn new(size: (i32, i32)) -> Self {
+		Self {
+			width:  size.0,
+			cells:  vec![0; size.0.max(0) as usize * size.1.max(0) as usize],
+			marked: CellBits::new(size),
+		}
 	}
 
 	fn index(&self, x: i32, y: i32) -> Option<usize> {
@@ -1299,29 +1402,43 @@ impl CellFlags {
 		};
 		let old = self.cells[i];
 		self.cells[i] |= bits;
+		self.marked.set(x, y);
 		old
+	}
+
+	/// Clear `bits` at `(x, y)`; the cell stays marked.
+	fn remove(&mut self, x: i32, y: i32, bits: u8) {
+		if let Some(i) = self.index(x, y) {
+			self.cells[i] &= !bits;
+		}
 	}
 }
 
 /// Cells label text holds: a grid over the canvas, and a set for text the far
 /// search puts past it.
 struct Occupied {
-	grid: CellFlags,
+	grid: CellBits,
 	past: HashSet<(i32, i32), Fx>,
 }
 
 impl Occupied {
-	fn contains(&self, x: i32, y: i32) -> bool {
-		self
-			.grid
-			.index(x, y)
-			.map_or_else(|| self.past.contains(&(x, y)), |i| self.grid.cells[i] != 0)
+	/// The first and last cells of row `y` from `left` up to `right` that
+	/// text holds.
+	fn ends(&self, y: i32, left: i32, right: i32) -> Option<(i32, i32)> {
+		let mut cells = self.grid.ones(y, left, right);
+		// Text never lies left of or above the grid: cells past it come
+		// after the grid's cells of a row.
+		let mut past = (left..right)
+			.filter(|_| !self.past.is_empty())
+			.filter(|&x| self.past.contains(&(x, y)));
+		let first = cells.next().or_else(|| past.next())?;
+		let last = past.next_back().or_else(|| cells.next_back());
+		Some((first, last.unwrap_or(first)))
 	}
 
 	fn insert(&mut self, x: i32, y: i32) {
-		match self.grid.index(x, y) {
-			Some(i) => self.grid.cells[i] = 1,
-			None => _ = self.past.insert((x, y)),
+		if !self.grid.set(x, y) {
+			self.past.insert((x, y));
 		}
 	}
 }
@@ -1380,6 +1497,8 @@ fn draw_labels(
 	const MARK: u8 = 0b1000;
 	// Frames and boxes: all the canvas holds yet.
 	const DRAWN: u8 = 0b1_0000;
+	// The strokes of the label being placed.
+	const OWN: u8 = 0b10_0000;
 	let titles: Vec<(i32, i32)> = graph
 		.subgraphs
 		.iter()
@@ -1428,69 +1547,110 @@ fn draw_labels(
 				.get(x, y)
 				.is_some_and(|wall| *wall == if horizontal(stroke) { down } else { across })
 	};
-	let place = |label: &EdgeLabel<'_>, occupied: &Occupied, search: Search| {
+	let place = |label: &EdgeLabel<'_>, flags: &CellFlags, occupied: &Occupied, search: Search| {
 		let own_line = &lines[label.layer];
 		let height = graph.canvas.height().max(label.lines.len() as i32);
-		let clear = |spot, cover| {
+		// Whether the label fits at `spot`. If not, neither does it between
+		// the two centers of that row returned: each still holds a cell in
+		// the way.
+		let check = |spot: (i32, i32), cover| {
 			let mut wall = search == Search::Wall;
-			label.spans(spot).all(|(left, row, width)| {
-				row < height
-					&& (left..left + width).all(|x| {
-						let axes = flags.get(x, row);
-						x >= 0 && row >= 0
-							&& (axes & DRAWN == 0
-								|| std::mem::take(&mut wall)
-									&& own_line.cell(x, row).is_some_and(|c| crosses_wall(x, row, c)))
-							&& axes & MARK == 0
-							&& (axes & CROSSING == 0
-								|| axes & CROSSING != CROSSING
-									&& match cover {
-										CoverStroke::None => false,
-										CoverStroke::Alone([(l, t), (r, b)]) => {
-											axes & SHARED == 0
-												&& (l..=r).contains(&x) && (t..=b).contains(&row)
-										}
-										CoverStroke::Run([(l, t), (r, b)]) => {
-											(l..=r).contains(&x) && (t..=b).contains(&row)
-										}
-										CoverStroke::OwnRoute => true,
-									}
-									&& own_line.cell(x, row).is_some_and(|v| !v.is_space()))
-					})
-					// Leave a separating cell on each side of the label.
-					&& (left - 1..=left + width).all(|x| !occupied.contains(x, row))
-			}) && !label.overlaps_node(graph, spot)
+			let only = Err((spot.0, spot.0));
+			for (left, row, width) in label.spans(spot) {
+				if row >= height || width > 0 && (left < 0 || row < 0) {
+					return only;
+				}
+				let shift = spot.0 - left;
+				// Cells without a flag are free: only the others are checked.
+				let mut marked = flags.marked.ones(row, left, left + width);
+				let mut taken = |&col: &i32| {
+					let axes = flags.get(col, row);
+					let free = (axes & DRAWN == 0
+						|| std::mem::take(&mut wall)
+							&& own_line
+								.cell(col, row)
+								.is_some_and(|c| crosses_wall(col, row, c)))
+						&& axes & MARK == 0
+						&& (axes & CROSSING == 0
+							|| axes & CROSSING != CROSSING
+								&& match cover {
+									CoverStroke::None => false,
+									CoverStroke::Alone([(l, t), (r, b)]) => {
+										axes & SHARED == 0 && (l..=r).contains(&col) && (t..=b).contains(&row)
+									},
+									CoverStroke::Run([(l, t), (r, b)]) => {
+										(l..=r).contains(&col) && (t..=b).contains(&row)
+									},
+									CoverStroke::OwnRoute => true,
+								}
+								&& axes & OWN != 0);
+					!free
+				};
+				if let Some(first) = marked.find(&mut taken) {
+					// A covered wall depends on the order of the cells.
+					if search == Search::Wall {
+						return only;
+					}
+					let last = marked.rfind(&mut taken).unwrap_or(first);
+					return Err((first - width + 1 + shift, last + shift));
+				}
+				// Leave a separating cell on each side of the label.
+				if let Some((first, last)) = occupied.ends(row, left - 1, left + width + 1) {
+					return Err((first - width + shift, last + 1 + shift));
+				}
+			}
+			if label.overlaps_node(graph, spot) {
+				return only;
+			}
+			Ok(())
 		};
-		let touching = |reach| {
-			label
-				.touching(reach, height)
-				.filter(|&p| clear(p, CoverStroke::OwnRoute))
-				.min_by_key(|p| (p.0 - label.run.home.0).abs() + (p.1 - label.run.home.1).abs())
+		let clear = |spot, cover| check(spot, cover).is_ok();
+		let touching =
+			|reach| label.touching(reach, height, |spot| check(spot, CoverStroke::OwnRoute));
+		// Whether the label fits at a spot of a run's candidates. Along a row
+		// they move away from home on both sides, so the centers that failed
+		// checks ruled out, `failed`, are one stretch: those are not checked.
+		let fits = |failed: &mut Option<(i32, i32)>, run: &LabelRun, (x, y), cover| {
+			if failed.is_some_and(|(first, last)| !run.vertical && (first..=last).contains(&x)) {
+				debug_assert!(check((x, y), cover).is_err(), "skipped a fitting spot");
+				return false;
+			}
+			check((x, y), cover)
+				.map_err(|(first, last)| {
+					let (low, high) = failed.unwrap_or((first, last));
+					*failed = Some((low.min(first), high.max(last)));
+				})
+				.is_ok()
 		};
 		match search {
 			// Cells past the right edge are free, so this ends.
 			Search::Far => return (1..).find_map(touching),
 			Search::Near => {
+				// The spots alternate between the two sides of the run.
+				let mut failed = [None; 2];
 				return label
 					.beside()
-					.find(|&p| clear(p, CoverStroke::None))
+					.zip([0, 1].into_iter().cycle())
+					.find(|&(p, side)| fits(&mut failed[side], &label.run, p, CoverStroke::None))
+					.map(|(p, _)| p)
 					.or_else(|| touching(1));
 			},
 			Search::Wall if label.lines.len() > 1 => return None,
 			Search::Route | Search::Wall => {},
 		}
-		let on = |run: &LabelRun, primary| {
-			run.candidates(primary)
-				.find(|&p| clear(p, CoverStroke::Run(run.line)))
+		let along = |run: &LabelRun, home: bool, cover: fn([(i32, i32); 2]) -> CoverStroke| {
+			let mut failed = None;
+			run.candidates(home)
+				.find(|&p| fits(&mut failed, run, p, cover(run.line)))
 		};
+		let on = |run: &LabelRun, primary| along(run, primary, CoverStroke::Run);
 		// A stroke other routes share reads as theirs too: try the stretch of
 		// the chosen run that only this route draws first, at its middle when
 		// only sharing moved the text off home. Obstacles drawn after sizing can
 		// split the chosen run. Then try the rest of this edge.
 		let run = &label.run;
 		let alone = |p| clear(p, CoverStroke::Alone(run.line));
-		run.candidates(true)
-			.find(|&p| alone(p))
+		along(run, true, CoverStroke::Alone)
 			.map(|first| {
 				if first == run.home || !clear(run.home, CoverStroke::Run(run.line)) {
 					return first;
@@ -1525,7 +1685,7 @@ fn draw_labels(
 			})
 	};
 	let mut occupied = Occupied {
-		grid: CellFlags::new((graph.canvas.width(), graph.canvas.height())),
+		grid: CellBits::new((graph.canvas.width(), graph.canvas.height())),
 		past: HashSet::default(),
 	};
 	let mut placed: Vec<(&EdgeLabel<'_>, _)> = Vec::with_capacity(labels.len());
@@ -1536,20 +1696,29 @@ fn draw_labels(
 			(left..left + width).for_each(|x| occupied.insert(x, row));
 		}
 	};
+	// Flag a label's own strokes while it is placed, so each check reads one
+	// cell flag instead of looking the cell up in the route's layer.
+	let strokes = |label: &EdgeLabel<'_>| {
+		lines[label.layer]
+			.cells()
+			.filter(|(.., cell)| !cell.is_space())
+	};
 	for label in &labels {
 		let id = label.id;
+		strokes(label).for_each(|(x, y, _)| _ = flags.add(x, y, OWN));
 		// Growing the drawing comes before covering a wall, and that before
 		// leaving the route.
-		let spot = match place(label, &occupied, Search::Route) {
+		let spot = match place(label, &flags, &occupied, Search::Route) {
 			Some(spot) => Some(spot),
-			None => match place(label, &occupied, Search::Wall) {
+			None => match place(label, &flags, &occupied, Search::Wall) {
 				// Below `resolved`, growing failed or ran out of budget.
 				Some(_) if id >= resolved => return Err(id),
 				Some(spot) => Some(spot),
 				None if given_up[id] => None,
-				None => place(label, &occupied, Search::Near),
+				None => place(label, &flags, &occupied, Search::Near),
 			},
 		};
+		strokes(label).for_each(|(x, y, _)| flags.remove(x, y, OWN));
 		match spot {
 			Some(spot) => draw(label, spot, &mut occupied),
 			// The drawing could not make room for it: place it farther away
@@ -1561,9 +1730,11 @@ fn draw_labels(
 	}
 	let far_ids = far.iter().map(|label| label.id).collect();
 	for label in far {
-		if let Some(spot) = place(label, &occupied, Search::Far) {
+		strokes(label).for_each(|(x, y, _)| _ = flags.add(x, y, OWN));
+		if let Some(spot) = place(label, &flags, &occupied, Search::Far) {
 			draw(label, spot, &mut occupied);
 		}
+		strokes(label).for_each(|(x, y, _)| flags.remove(x, y, OWN));
 	}
 	// Text is drawn once every label has its spot: a failed pass draws none.
 	let layers = placed
