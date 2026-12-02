@@ -431,6 +431,7 @@ type Block = (TextContent | ThinkingContent | RedactedThinkingContent | ToolCall
 	[kStreamingLastParseLen]?: number;
 	[kStreamingRedactedChunks]?: string[];
 	[kStreamingReasoningSibling]?: Block;
+	[kStreamingReasoningSiblingIndex]?: number;
 };
 
 // ---------- Bedrock wire-format types ----------
@@ -471,6 +472,8 @@ interface ReasoningBlockWire {
 const kStreamingRedactedChunks = Symbol("provider.block.redactedChunks");
 /** Sibling created when a provider puts both reasoning forms on one content index. */
 const kStreamingReasoningSibling = Symbol("provider.block.reasoningSibling");
+/** Content index of a sibling sharing its wire block index. */
+const kStreamingReasoningSiblingIndex = Symbol("provider.block.reasoningSiblingIndex");
 
 /**
  * Join the base64 blobs Bedrock streamed as one logical blob. Each delta is
@@ -520,6 +523,7 @@ function reasoningSibling(
 					[kStreamingBlockIndex]: contentBlockIndex,
 				};
 	block[kStreamingReasoningSibling] = sibling;
+	sibling[kStreamingReasoningSiblingIndex] = blocks.length;
 	blocks.push(sibling);
 	return sibling;
 }
@@ -1310,8 +1314,8 @@ function handleContentBlockDelta(
 		if (thinkingBlock?.type === "redactedThinking") {
 			const sibling = reasoningSibling(thinkingBlock, contentBlockIndex, blocks, model);
 			if (sibling.type !== "thinking") throw new Error("Bedrock reasoning sibling mismatch");
+			thinkingIndex = sibling[kStreamingReasoningSiblingIndex]!;
 			if (sibling.thinking.length === 0) {
-				thinkingIndex = blocks.indexOf(sibling);
 				stream.push({ type: "thinking_start", contentIndex: thinkingIndex, partial: output });
 			}
 			thinkingBlock = sibling;
@@ -1376,9 +1380,19 @@ function handleContentBlockStop(
 			if (block.thinkingSignature && isAnthropicNarrationSignature(block.thinkingSignature)) block.narration = true;
 			stream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: output });
 			break;
-		case "redactedThinking":
+		case "redactedThinking": {
 			flushRedactedContent(block);
+			const sibling = block[kStreamingReasoningSibling];
+			if (sibling?.type === "thinking") {
+				stream.push({
+					type: "thinking_end",
+					contentIndex: sibling[kStreamingReasoningSiblingIndex]!,
+					content: sibling.thinking,
+					partial: output,
+				});
+			}
 			break;
+		}
 		case "toolCall":
 			block.arguments = parseToolCallArguments(block[kStreamingPartialJson]);
 			clearStreamingPartialJson(block);
