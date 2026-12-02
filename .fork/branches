@@ -9,7 +9,12 @@ fix/chat-completions-claude-demoted-reasoning
 fix/session-info-current-ui
 fix/typed-text-import-declarations
 perf/startup-audit
-feat/find-quarantine-01a20e96
+feat/port-unified-find
+feat/port-force-hidden-tools
+feat/port-catalog-advisor
+feat/port-tern-launch
+feat/port-sql-resume
+feat/port-compat-hot-reload
 feat/atask-native-tasks
 relay/zys-11208-be2e668361
 relay/zys-11249-f263658b73-tests
