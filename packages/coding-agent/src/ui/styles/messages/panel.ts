@@ -1,15 +1,4 @@
-/**
- * Transcript containers.
- *
- * - `col` `omp.transcript`: the blocks, each without its blank edge rows,
- *   set off by one blank row (blocks drawing nothing take none; blocks marked
- *   `term.compact` pack against each other).
- * - `col` `omp.activity`: its blocks stacked.
- * - `col` `omp.panel`: a blank row, each section followed by a blank row,
- *   then the footer line as styled.
- *
- * Bare `text` and `md` blocks sit one cell in, like the transcript's prose.
- */
+/** Transcript containers: `omp.transcript` blocks set off by blank rows, `omp.activity` stacked, `omp.panel` sections. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";

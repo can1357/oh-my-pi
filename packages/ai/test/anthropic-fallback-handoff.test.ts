@@ -1,94 +1,53 @@
-/**
- * A server-side fallback handoff mid-response: the primary model reasons and
- * starts a tool call, declines, and the fallback model finishes the turn. The
- * declining model's reasoning and tool calls must not reach the finished turn,
- * the stream's tool-call events, a gateway client, or the next request.
- */
+// A declining model's output must never reach the final turn, gateway client, or replay.
 import { describe, expect, it } from "bun:test";
-import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { encodeStream } from "@oh-my-pi/pi-ai/providers/anthropic-messages-server";
-import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import type { AssistantMessageEvent, FetchImpl, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { AssistantMessageEvent, FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { type AnthropicEvent, textBlock, thinkingBlock, toolUseBlock, wholeBlock } from "./helpers/tai10-anthropic";
+import { toolResult } from "./helpers/tai8";
+import { testModel, userMessage } from "./helpers/uai7";
 
-const model: Model<"anthropic-messages"> = buildModel({
+const model = testModel({
 	id: "claude-fable-5",
-	name: "Claude Fable 5",
 	api: "anthropic-messages",
 	provider: "anthropic",
 	baseUrl: "https://api.anthropic.com",
 	reasoning: true,
-	input: ["text"],
 	cost: { input: 10, output: 50, cacheRead: 1, cacheWrite: 12.5 },
 	contextWindow: 1_000_000,
 	maxTokens: 128_000,
 });
-
-type WireEvent = Record<string, unknown>;
+const fallbackModel = "claude-opus-4-8";
 const usage = { input_tokens: 10, output_tokens: 8, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
-
-/** Primary output up to and including the handoff, then the fallback model's text. */
-const handoffEvents: WireEvent[] = [
-	{ type: "message_start", message: { id: "msg_turn", model: "claude-fable-5", usage } },
-	{ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
-	{ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "primary plan" } },
-	{ type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig-primary" } },
-	{ type: "content_block_stop", index: 0 },
-	{ type: "content_block_start", index: 1, content_block: { type: "redacted_thinking", data: "opaque-primary" } },
-	{ type: "content_block_stop", index: 1 },
-	{ type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
-	{ type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Let me look." } },
-	{ type: "content_block_stop", index: 2 },
-	{
-		type: "content_block_start",
-		index: 3,
-		content_block: { type: "tool_use", id: "toolu_declined", name: "read", input: {} },
-	},
-	{ type: "content_block_delta", index: 3, delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' } },
-	{ type: "content_block_stop", index: 3 },
-	{
-		type: "content_block_start",
-		index: 4,
-		content_block: {
-			type: "fallback",
-			from: { model: "claude-fable-5" },
-			to: { model: "claude-opus-4-8" },
-			trigger: { type: "refusal", category: "cyber" },
-		},
-	},
-	{ type: "content_block_stop", index: 4 },
-	{ type: "content_block_start", index: 5, content_block: { type: "thinking", thinking: "" } },
-	{ type: "content_block_delta", index: 5, delta: { type: "thinking_delta", thinking: "fallback plan" } },
-	{ type: "content_block_delta", index: 5, delta: { type: "signature_delta", signature: "sig-fallback" } },
-	{ type: "content_block_stop", index: 5 },
-	{ type: "content_block_start", index: 6, content_block: { type: "text", text: "" } },
-	{ type: "content_block_delta", index: 6, delta: { type: "text_delta", text: "Checking the notes." } },
-	{ type: "content_block_stop", index: 6 },
+const start = (id: string, serving = model.id) => ({ type: "message_start", message: { id, model: serving, usage } });
+const end = (stop_reason = "end_turn") => [
+	{ type: "message_delta", delta: { stop_reason }, usage },
+	{ type: "message_stop" },
 ];
-
-/** The fallback model also calls a tool and the turn ends normally. */
-const servedTurnEvents: WireEvent[] = [
+const handoffEvents = [
+	start("msg_turn"),
+	...thinkingBlock(0, "primary plan", "sig-primary"),
+	...wholeBlock(1, { type: "redacted_thinking", data: "opaque-primary" }),
+	...textBlock(2, "Let me look."),
+	...toolUseBlock(3, "toolu_declined", "read", '{"path":"a.txt"}'),
+	...wholeBlock(4, {
+		type: "fallback",
+		from: { model: model.id },
+		to: { model: fallbackModel },
+		trigger: { type: "refusal", category: "cyber" },
+	}),
+	...thinkingBlock(5, "fallback plan", "sig-fallback"),
+	...textBlock(6, "Checking the notes."),
+];
+const servedTurnEvents = [
 	...handoffEvents,
-	{
-		type: "content_block_start",
-		index: 7,
-		content_block: { type: "tool_use", id: "toolu_served", name: "read", input: {} },
-	},
-	{ type: "content_block_delta", index: 7, delta: { type: "input_json_delta", partial_json: '{"path":"notes.txt"}' } },
-	{ type: "content_block_stop", index: 7 },
-	{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage },
-	{ type: "message_stop" },
+	...toolUseBlock(7, "toolu_served", "read", '{"path":"notes.txt"}'),
+	...end("tool_use"),
 ];
+const plainTurnEvents = [start("msg_next"), ...end()];
 
-const plainTurnEvents: WireEvent[] = [
-	{ type: "message_start", message: { id: "msg_next", model: "claude-fable-5", usage } },
-	{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
-	{ type: "message_stop" },
-];
-
-/** Serves each request the next scripted turn and records the bodies omp sends. */
-function scriptedAnthropic(turns: WireEvent[][]) {
+function scriptedAnthropic(turns: AnthropicEvent[][]) {
 	const requests: Array<{ messages: MessageParam[] }> = [];
 	let served = 0;
 	const fetch: FetchImpl = async () => {
@@ -111,8 +70,8 @@ function scriptedAnthropic(turns: WireEvent[][]) {
 	return { options, requests };
 }
 
-const user = { role: "user", content: "Read a.txt", timestamp: 0 } as const;
-const fallbacks = [{ model: "claude-opus-4-8" }];
+const user = userMessage("Read a.txt");
+const fallbacks = [{ model: fallbackModel }];
 
 async function collect(options: AnthropicOptions) {
 	const stream = streamAnthropic(model, { messages: [user] }, options);
@@ -131,22 +90,15 @@ function toolCallIds(events: AssistantMessageEvent[]): string[] {
 }
 
 describe("server-side fallback handoff", () => {
-	it("keeps only the serving model's output in the finished turn", async () => {
+	it("keeps the serving model's output and only emits serving tool-call events once the turn ends", async () => {
 		const { options } = scriptedAnthropic([servedTurnEvents]);
-		const { message } = await collect({ ...options, fallbacks });
-
+		const { message, events } = await collect({ ...options, fallbacks });
 		expect(message.stopReason).toBe("toolUse");
 		expect(message.content.map(block => block.type)).toEqual(["text", "fallback", "thinking", "text", "toolCall"]);
 		expect(message.content[2]).toMatchObject({ thinking: "fallback plan", thinkingSignature: "sig-fallback" });
 		expect(message.content[4]).toMatchObject({ id: "toolu_served", arguments: { path: "notes.txt" } });
-	});
-
-	it("emits tool-call events only for the serving model's calls, once the turn ends", async () => {
-		const { options } = scriptedAnthropic([servedTurnEvents]);
-		const { events } = await collect({ ...options, fallbacks });
 
 		const ids = toolCallIds(events);
-		expect(ids.length).toBeGreaterThan(0);
 		expect(new Set(ids)).toEqual(new Set(["toolu_served"]));
 		const firstToolEvent = events.findIndex(event => event.type.startsWith("toolcall_"));
 		expect(events.slice(firstToolEvent).some(event => event.type.startsWith("text_"))).toBe(false);
@@ -200,14 +152,7 @@ describe("server-side fallback handoff", () => {
 		const { options, requests } = scriptedAnthropic([servedTurnEvents, plainTurnEvents]);
 		const requestOptions = withFallbacks ? { ...options, fallbacks } : options;
 		const turn = await streamAnthropic(model, { messages: [user] }, requestOptions).result();
-		const result: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: "toolu_served",
-			toolName: "read",
-			content: [{ type: "text", text: "notes" }],
-			isError: false,
-			timestamp: 0,
-		};
+		const result = toolResult("toolu_served", "notes", { toolName: "read" });
 		await streamAnthropic(model, { messages: [user, turn, result] }, requestOptions).result();
 
 		const replayed = requests[1]?.messages.find(message => message.role === "assistant")?.content;
@@ -218,24 +163,11 @@ describe("server-side fallback handoff", () => {
 	});
 
 	it("streams tool-call events at their own blocks on a fallback-credit continuation", async () => {
-		const creditTurn: WireEvent[] = [
-			{ type: "message_start", message: { id: "msg_credit", model: "claude-opus-4-8", usage } },
-			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Reading it." } },
-			{ type: "content_block_stop", index: 0 },
-			{
-				type: "content_block_start",
-				index: 1,
-				content_block: { type: "tool_use", id: "toolu_credit", name: "read", input: {} },
-			},
-			{
-				type: "content_block_delta",
-				index: 1,
-				delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' },
-			},
-			{ type: "content_block_stop", index: 1 },
-			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage },
-			{ type: "message_stop" },
+		const creditTurn = [
+			start("msg_credit", fallbackModel),
+			...textBlock(0, "Reading it."),
+			...toolUseBlock(1, "toolu_credit", "read", '{"path":"a.txt"}'),
+			...end("tool_use"),
 		];
 		const { options } = scriptedAnthropic([creditTurn]);
 		const stream = streamAnthropic(

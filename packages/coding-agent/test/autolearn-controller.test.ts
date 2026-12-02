@@ -1,6 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, mock as spyFunction } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentOptions, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
 	FetchImpl,
@@ -18,9 +18,10 @@ import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AutoLearnController, buildAutoLearnInstructions } from "@oh-my-pi/pi-coding-agent/autolearn/controller";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAutoLearnCaptureRunner } from "@oh-my-pi/pi-coding-agent/sdk";
+import { type AutoLearnCaptureRunnerOptions, createAutoLearnCaptureRunner } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 
@@ -58,29 +59,30 @@ class FakeSession {
 		for (const listener of [...this.listeners]) listener(event);
 	}
 
-	toolCalls(n: number): void {
-		for (let i = 0; i < n; i++) {
-			this.emit({ type: "tool_execution_end", toolCallId: `t${i}`, toolName: "read", result: null });
-		}
-	}
-
 	agentStart(): void {
 		this.emit({ type: "agent_start" });
 	}
 
-	agentEnd(messages: AgentMessage[] = []): void {
+	turn(n: number, messages: AgentMessage[] = []): void {
+		for (let i = 0; i < n; i++) {
+			this.emit({ type: "tool_execution_end", toolCallId: `t${i}`, toolName: "read", result: null });
+		}
 		this.emit({ type: "agent_end", messages });
 	}
 }
 
-function install(session: FakeSession, overrides: Record<string, unknown> = {}): Settings {
-	const settings = Settings.isolated({ "autolearn.enabled": true, ...overrides });
+function attach(session: FakeSession, settings: Settings): void {
 	new AutoLearnController({
 		session: session as unknown as AgentSession,
 		settings,
 		capture: content => session.capture(content),
 	});
-	return settings;
+}
+
+function makeSession(overrides: Record<string, unknown> = {}): FakeSession {
+	const session = new FakeSession();
+	attach(session, Settings.isolated({ "autolearn.enabled": true, "autolearn.autoContinue": true, ...overrides }));
+	return session;
 }
 
 async function settleCaptures(): Promise<void> {
@@ -96,6 +98,12 @@ const ZERO_USAGE: Usage = {
 	totalTokens: 0,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
+
+function sse(events: object[]): Response {
+	return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
 
 function googleInteractionsModel(): Model<"google-generative-ai"> {
 	return buildModel({
@@ -142,210 +150,144 @@ function interactionsResponse(): Response {
 			},
 		},
 	];
-	return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
-		status: 200,
-		headers: { "content-type": "text/event-stream" },
-	});
+	return sse(events);
 }
 
 describe("AutoLearnController", () => {
-	it("does not inject a passive nudge into the conversation prefix", () => {
-		const session = new FakeSession();
-		install(session);
-		session.toolCalls(5);
-		session.agentEnd();
-
-		expect(session.captures).toHaveLength(0);
+	it("needs autoContinue and resets counts per turn", () => {
+		const passive = makeSession({ "autolearn.autoContinue": false });
+		passive.turn(5);
+		expect(passive.captures).toHaveLength(0);
+		const active = makeSession();
+		active.turn(4);
+		active.turn(3);
+		expect(active.captures).toHaveLength(0);
+		active.turn(5);
+		expect(active.captures).toHaveLength(1);
 	});
 
-	it("does not nudge below the threshold", () => {
-		const session = new FakeSession();
-		install(session, { "autolearn.autoContinue": true });
-		session.toolCalls(4);
-		session.agentEnd();
-		expect(session.captures).toHaveLength(0);
-	});
-
-	it("does not combine tool calls across separate sub-threshold turns", () => {
-		const session = new FakeSession();
-		install(session, { "autolearn.autoContinue": true });
-		session.toolCalls(3);
-		session.agentEnd();
-		session.toolCalls(3);
-		session.agentEnd();
-		// Neither turn reached the threshold; the counter must not accumulate.
-		expect(session.captures).toHaveLength(0);
-	});
-
-	it("discards plan-mode tool calls instead of leaking them into the next turn", () => {
-		const session = new FakeSession();
+	it("discards plan-mode tool calls rather than leaking them into the next turn", () => {
+		const session = makeSession();
 		session.planEnabled = true;
-		install(session, { "autolearn.autoContinue": true });
-		session.toolCalls(5);
-		session.agentEnd(); // plan mode: no fire, counter reset
+		session.turn(5);
 		session.planEnabled = false;
-		session.toolCalls(1);
-		session.agentEnd(); // 1 < threshold -> no fire (no plan-mode leak)
+		session.turn(1);
 		expect(session.captures).toHaveLength(0);
 	});
 
-	it("stops auto-continuing when autolearn is disabled mid-session", () => {
+	it("stops auto-continuing when disabled mid-session and discards skipped calls", () => {
 		const session = new FakeSession();
-		// Enable via the global layer (not an isolated override) so the live flag
-		// can be flipped and the controller's fire-time re-check is exercised.
 		const settings = Settings.isolated({ "autolearn.autoContinue": true });
 		cfgAutolearnEnabled.set(settings, true);
-		new AutoLearnController({
-			session: session as unknown as AgentSession,
-			settings,
-			capture: content => session.capture(content),
-		});
-		session.toolCalls(5);
-		session.agentEnd();
-		expect(session.captures).toHaveLength(1); // fires while enabled
+		attach(session, settings);
+		session.turn(5);
+		expect(session.captures).toHaveLength(1);
 		cfgAutolearnEnabled.set(settings, false);
-		session.toolCalls(5);
-		session.agentEnd();
-		expect(session.captures).toHaveLength(1); // no new nudge after disable
-		// The disabled stop must NOT leave its tool calls queued: re-enabling and
-		// doing a sub-threshold turn must not fire from leaked counts.
+		session.turn(5);
+		expect(session.captures).toHaveLength(1);
 		cfgAutolearnEnabled.set(settings, true);
-		session.toolCalls(1);
-		session.agentEnd();
+		session.turn(1);
 		expect(session.captures).toHaveLength(1);
 	});
 
-	it("does not nudge during goal mode and leaks no suppression latch", () => {
-		const session = new FakeSession();
-		session.goalEnabled = true;
-		install(session, { "autolearn.autoContinue": true });
-		session.toolCalls(5);
-		session.agentEnd();
-		// Goal mode owns the continuation; auto-learn stays out of the loop.
-		expect(session.captures).toHaveLength(0);
-		// The skipped stop must not arm suppression for the next non-goal stop.
-		session.goalEnabled = false;
-		session.toolCalls(5);
-		session.agentEnd();
-		expect(session.captures).toHaveLength(1);
-	});
+	it.each(["active", "completed"] as const)(
+		"does not nudge a %s goal turn or suppress the next ordinary turn",
+		goal => {
+			const session = makeSession();
+			session.goalEnabled = true;
+			if (goal === "completed") {
+				session.agentStart();
+				session.goalEnabled = false;
+			}
+			session.turn(5);
+			expect(session.captures).toHaveLength(0);
+			session.goalEnabled = false;
+			session.agentStart();
+			session.turn(5);
+			expect(session.captures).toHaveLength(1);
+		},
+	);
 
-	it("never nudges a turn that started in goal mode even if the goal ended mid-turn", () => {
-		const session = new FakeSession();
-		session.goalEnabled = true;
-		install(session, { "autolearn.autoContinue": true });
-		// The turn begins as a goal continuation...
-		session.agentStart();
-		session.toolCalls(5);
-		// ...then a `goal` tool completes/drops the goal mid-turn: the live flag is
-		// off by the time the turn stops, but this turn must still never be nudged.
-		session.goalEnabled = false;
-		session.agentEnd();
-		expect(session.captures).toHaveLength(0);
-
-		// The capture is per-turn: a fresh turn that did not start in goal mode
-		// nudges normally, proving the latch resets.
-		session.agentStart();
-		session.toolCalls(5);
-		session.agentEnd();
-		expect(session.captures).toHaveLength(1);
-	});
-
-	it("coalesces newer eligible stops behind an in-flight capture", async () => {
-		const session = new FakeSession();
+	it.each([true, false])("coalesces only eligible stops during capture (eligible=%s)", async eligible => {
+		const session = makeSession();
 		const release = Promise.withResolvers<void>();
 		session.captureGate = release.promise;
-		install(session, { "autolearn.autoContinue": true });
-		session.toolCalls(5);
-		session.agentEnd();
-		session.toolCalls(5);
-		session.agentEnd();
-		session.toolCalls(5);
-		session.agentEnd();
+		session.turn(5);
+		session.turn(eligible ? 5 : 4);
+		session.turn(eligible ? 5 : 4);
 		expect(session.captures).toHaveLength(1);
 		session.captureGate = undefined;
 		release.resolve();
 		await settleCaptures();
-		expect(session.captures).toHaveLength(2);
-		session.toolCalls(5);
-		session.agentEnd();
+		expect(session.captures).toHaveLength(eligible ? 2 : 1);
+		session.turn(5);
 		await settleCaptures();
-		expect(session.captures).toHaveLength(3);
+		expect(session.captures).toHaveLength(eligible ? 3 : 2);
 	});
 
-	it("does not queue an ineligible stop behind an in-flight capture", async () => {
-		const session = new FakeSession();
-		const release = Promise.withResolvers<void>();
-		session.captureGate = release.promise;
-		install(session, { "autolearn.autoContinue": true });
-		session.toolCalls(5);
-		session.agentEnd();
-		session.toolCalls(4);
-		session.agentEnd();
-		session.captureGate = undefined;
-		release.resolve();
-		await settleCaptures();
-		expect(session.captures).toHaveLength(1);
-	});
-
-	it("clears the in-flight guard after capture failure", async () => {
-		const session = new FakeSession();
+	it("clears the in-flight guard after failure", async () => {
+		const session = makeSession();
 		session.captureError = new Error("capture failed");
-		install(session, { "autolearn.autoContinue": true });
-		session.toolCalls(5);
-		session.agentEnd();
+		session.turn(5);
 		await settleCaptures();
 		session.captureError = undefined;
-		session.toolCalls(5);
-		session.agentEnd();
+		session.turn(5);
 		await settleCaptures();
 		expect(session.captures).toHaveLength(2);
 	});
 
-	it("respects a custom minToolCalls threshold", async () => {
-		const session = new FakeSession();
-		install(session, { "autolearn.autoContinue": true, "autolearn.minToolCalls": 2 });
-		session.toolCalls(2);
-		session.agentEnd();
-		await settleCaptures();
-		expect(session.captures).toHaveLength(1);
-	});
-
-	it("does not nudge when the turn ended with stopReason aborted", () => {
-		const session = new FakeSession();
-		install(session, { "autolearn.autoContinue": true });
-		session.toolCalls(5);
-		const abortedMessage: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: "partial" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "mock",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "aborted",
-			timestamp: Date.now(),
-		};
-		session.agentEnd([abortedMessage]);
+	it("uses a configured minimum but does not capture aborted turns", () => {
+		const session = makeSession({ "autolearn.minToolCalls": 2 });
+		const aborted: AssistantMessage = { ...storedAssistant("partial"), stopReason: "aborted" };
+		session.turn(2, [aborted]);
 		expect(session.captures).toHaveLength(0);
+		session.turn(2);
+		expect(session.captures).toHaveLength(1);
 	});
 });
 
 describe("isolated auto-learn capture", () => {
-	function captureTool(name: string, description: string): AgentTool {
+	const text = (text: string) => [{ type: "text" as const, text }];
+	const manageSkillTool = tool("manage_skill", "Manage reusable skills");
+	const readTool = tool("read", "Read files");
+
+	function tool(name: string, description: string, overrides: Partial<AgentTool> = {}): AgentTool {
 		return {
 			name,
 			label: name,
 			description,
 			parameters: type({}),
-			execute: async () => ({ content: [{ type: "text", text: "captured" }] }),
+			execute: async () => ({ content: text("captured") }),
+			...overrides,
 		};
+	}
+
+	function source(model: Model, tools: AgentTool[], options?: AgentOptions, messages: AgentMessage[] = []): Agent {
+		return new Agent({
+			initialState: { model, systemPrompt: ["Primary system prompt"], tools, messages },
+			convertToLlm,
+			...options,
+		});
+	}
+
+	type CaptureOptions = Pick<AutoLearnCaptureRunnerOptions, "onSkillMutated" | "createSessionId"> & {
+		onCreate?: (options: AgentOptions) => void;
+	};
+	function captureRunner(
+		streamFn: StreamFn,
+		sourceAgent: Agent,
+		tools = [manageSkillTool],
+		{ onCreate, ...options }: CaptureOptions = {},
+	) {
+		return createAutoLearnCaptureRunner({
+			sourceAgent,
+			captureTools: () => tools,
+			createAgent: agentOptions => {
+				onCreate?.(agentOptions);
+				return new Agent({ ...agentOptions, convertToLlm, streamFn });
+			},
+			...options,
+		});
 	}
 
 	/** What a provider serializes from a request's tools: the wire fields of `Tool`, in order. */
@@ -369,26 +311,15 @@ describe("isolated auto-learn capture", () => {
 		const mock = createMockModel({
 			responses: [{ content: ["Primary answer."] }, { content: ["Nothing to keep."] }],
 		});
-		const readTool: AgentTool = { ...captureTool("read", "Read files"), concurrency: "shared", intent: "require" };
-		const learnTool = captureTool("learn", "Remember a fact");
-		const manageSkillTool = captureTool("manage_skill", "Manage reusable skills");
-		const sourceAgent = new Agent({
-			initialState: {
-				model: mock,
-				systemPrompt: ["Primary system prompt"],
-				tools: [readTool, learnTool, manageSkillTool],
-			},
-			convertToLlm,
+		const readTool: AgentTool = { ...tool("read", "Read files"), concurrency: "shared", intent: "require" };
+		const learnTool = tool("learn", "Remember a fact");
+		const sourceAgent = source(mock, [readTool, learnTool, manageSkillTool], {
 			streamFn: mock.stream,
 			sessionId: "primary-session",
 			promptCacheKey: "primary-cache",
 		});
 		await sourceAgent.prompt("Earlier task");
-		const runCapture = createAutoLearnCaptureRunner({
-			sourceAgent,
-			captureTools: () => [learnTool, manageSkillTool],
-			createAgent: options => new Agent({ ...options, convertToLlm, streamFn: mock.stream }),
-		});
+		const runCapture = captureRunner(mock.stream, sourceAgent, [learnTool, manageSkillTool]);
 
 		await runCapture("Automated capture prompt");
 
@@ -409,39 +340,66 @@ describe("isolated auto-learn capture", () => {
 				{ content: ["Stopping."] },
 			],
 		});
-		let executed = 0;
-		let argStreams = 0;
-		const readTool: AgentTool = {
-			...captureTool("read", "Read files"),
-			execute: async () => {
-				executed++;
-				return { content: [{ type: "text", text: "file contents" }] };
-			},
-			openArgStream: () => {
-				argStreams++;
-				return undefined;
-			},
-		};
-		const manageSkillTool = captureTool("manage_skill", "Manage reusable skills");
-		const sourceAgent = new Agent({
-			initialState: { model: mock, systemPrompt: ["Test"], tools: [readTool, manageSkillTool] },
-		});
-		const runCapture = createAutoLearnCaptureRunner({
-			sourceAgent,
-			captureTools: () => [manageSkillTool],
-			createAgent: options => new Agent({ ...options, convertToLlm, streamFn: mock.stream }),
-		});
+		const execute = spyFunction(async () => ({ content: text("file contents") }));
+		const openArgStream = spyFunction(() => undefined);
+		const blockedRead = { ...readTool, execute, openArgStream };
+		const sourceAgent = source(mock, [blockedRead, manageSkillTool]);
+		const runCapture = captureRunner(mock.stream, sourceAgent, [manageSkillTool]);
 
 		await runCapture("Automated capture prompt");
 
-		expect(executed).toBe(0);
-		expect(argStreams).toBe(0);
+		expect(execute).not.toHaveBeenCalled();
+		expect(openArgStream).not.toHaveBeenCalled();
 		const followUp = mock.calls[1]?.context.messages ?? [];
 		const refusal = followUp.find((m): m is ToolResultMessage => m.role === "toolResult");
 		expect(refusal?.toolName).toBe("read");
 		expect(refusal?.isError).toBe(true);
 		expect(JSON.stringify(refusal?.content)).toContain("auto-learn capture");
 		expect(JSON.stringify(refusal?.content)).not.toContain("file contents");
+	});
+
+	it("reports each completed skill mutation of the capture turn and nothing else", async () => {
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{ type: "toolCall", id: "call_create", name: "manage_skill", arguments: { name: "fresh" } },
+						{ type: "toolCall", id: "call_shadow", name: "manage_skill", arguments: { name: "authored" } },
+						{ type: "toolCall", id: "call_learn", name: "learn", arguments: { name: "kept" } },
+						{ type: "toolCall", id: "call_lesson", name: "learn", arguments: {} },
+					],
+				},
+				{ content: ["Stopping."] },
+			],
+		});
+		const manage = {
+			...manageSkillTool,
+			parameters: type({ name: "string" }),
+			execute: async (_id: string, { name }: { name: string }) => ({
+				content: text("create skill"),
+				isError: name === "authored",
+				details: { action: "create", name, shadowed: name === "authored" },
+			}),
+		} as AgentTool;
+		const learnTool = tool("learn", "Remember a fact", {
+			parameters: type({ "name?": "string" }),
+			execute: async (_id, params) => ({
+				content: text("record lesson"),
+				details: { skill: (params as { name?: string }).name ?? null, action: "update" },
+			}),
+		});
+		const sourceAgent = source(mock, [learnTool, manage]);
+		const mutations: Array<{ name: string; action: string }> = [];
+		const runCapture = captureRunner(mock.stream, sourceAgent, [learnTool, manage], {
+			onSkillMutated: mutation => mutations.push(mutation),
+		});
+
+		await runCapture("Automated capture prompt");
+
+		expect(mutations).toEqual([
+			{ name: "fresh", action: "create" },
+			{ name: "kept", action: "update" },
+		]);
 	});
 
 	const replayCases = [
@@ -493,31 +451,24 @@ describe("isolated auto-learn capture", () => {
 				stopReason: "toolUse",
 				timestamp: 2,
 			};
-			const learnTool = captureTool("learn", "Record a lesson");
+			const learnTool = tool("learn", "Record a lesson");
 			let learned = 0;
 			learnTool.execute = async () => {
 				learned++;
 				return { content: [{ type: "text", text: "Lesson recorded" }] };
 			};
-			const sourceAgent = new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["Capture test system"],
-					tools: [captureTool("read", "Read source"), learnTool],
-					messages: [
-						{ role: "user", content: "Inspect source", timestamp: 1 },
-						sourceAssistant,
-						{
-							role: "toolResult",
-							toolCallId: "call_read|fc_source",
-							toolName: "read",
-							content: [{ type: "text", text: "Source inspected" }],
-							isError: false,
-							timestamp: 3,
-						},
-					],
+			const sourceAgent = source(model, [readTool, learnTool], undefined, [
+				{ role: "user", content: "Inspect source", timestamp: 1 },
+				sourceAssistant,
+				{
+					role: "toolResult",
+					toolCallId: "call_read|fc_source",
+					toolName: "read",
+					content: text("Source inspected"),
+					isError: false,
+					timestamp: 3,
 				},
-			});
+			]);
 			const original = structuredClone(sourceAgent.state.messages);
 			const requests: Array<{
 				input: ResponseInput;
@@ -564,39 +515,27 @@ describe("isolated auto-learn capture", () => {
 						response: { id: `response_capture_${requests.length}`, status: "completed", output: items },
 					},
 				];
-				return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
-					headers: { "content-type": "text/event-stream" },
-				});
+				return sse(events);
 			};
 			Object.assign(fetchMock, { preconnect: fetch.preconnect });
-			const runCapture = createAutoLearnCaptureRunner({
-				sourceAgent,
-				captureTools: () => [learnTool, captureTool("manage_skill", "Manage skills")],
-				createAgent: options =>
-					new Agent({
+			const runCapture = captureRunner(
+				(_model, context, options) =>
+					streamOpenAIResponses(model as Model<"openai-responses">, context, {
 						...options,
-						convertToLlm,
-						streamFn: (_model, context, streamOptions) =>
-							streamOpenAIResponses(model as Model<"openai-responses">, context, {
-								...streamOptions,
-								apiKey: "test-key",
-								fetch: fetchMock,
-								statefulResponses: false,
-							}),
+						apiKey: "test-key",
+						fetch: fetchMock,
+						statefulResponses: false,
 					}),
-			});
-			const previousOpenRouterResponses = Bun.env.PI_OPENROUTER_RESPONSES;
-			if (api === "openrouter") Bun.env.PI_OPENROUTER_RESPONSES = "1";
+				sourceAgent,
+				[learnTool, manageSkillTool],
+			);
+			const env = "PI_OPENROUTER_RESPONSES";
+			const previous = Bun.env[env];
+			if (api === "openrouter") Bun.env[env] = "1";
 			try {
 				await runCapture("Record the lesson");
 			} finally {
-				if (api === "openrouter") {
-					if (previousOpenRouterResponses === undefined) {
-						delete Bun.env.PI_OPENROUTER_RESPONSES;
-					} else {
-						Bun.env.PI_OPENROUTER_RESPONSES = previousOpenRouterResponses;
-					}
-				}
+				if (api === "openrouter") restoreEnvValue(env, previous);
 			}
 			expect(requests).toHaveLength(2);
 			const [first, second] = requests;
@@ -627,19 +566,12 @@ describe("isolated auto-learn capture", () => {
 
 	it("advertises the primary tools and sends full Google context without the primary anchor", async () => {
 		const model = googleInteractionsModel();
-		const manageSkillTool = captureTool("manage_skill", "Manage reusable skills");
-		const readTool = captureTool("read", "Read files");
 		const primaryAssistant = storedAssistant("primary-interaction");
 		const sourceProviderState = new Map<string, ProviderSessionState>();
-		const sourceAgent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Primary system prompt"],
-				tools: [readTool, manageSkillTool],
-				messages: [{ role: "user", content: "Earlier task", timestamp: 1 }, primaryAssistant],
-			},
-			providerSessionState: sourceProviderState,
-		});
+		const sourceAgent = source(model, [readTool, manageSkillTool], { providerSessionState: sourceProviderState }, [
+			{ role: "user", content: "Earlier task", timestamp: 1 },
+			primaryAssistant,
+		]);
 		const queuedUserMessage: AgentMessage = {
 			role: "user",
 			content: "Concurrent user correction",
@@ -655,40 +587,26 @@ describe("isolated auto-learn capture", () => {
 			return interactionsResponse();
 		};
 		Object.assign(fetchMock, { preconnect: fetch.preconnect });
-		let captureMessages: AgentMessage[] = [];
-		let captureProviderState: Map<string, ProviderSessionState> | undefined;
-		let captureSessionId: string | undefined;
-		const runCapture = createAutoLearnCaptureRunner({
+		let captureOptions: AgentOptions | undefined;
+		const runCapture = captureRunner(
+			(_model, context, options) =>
+				streamGoogle(model, context, { ...options, apiKey: "test-key", fetch: fetchMock }),
 			sourceAgent,
-			captureTools: () => [manageSkillTool],
-			createSessionId: () => "0193c8f2-7b1a-7c4d-9e2f-123456789abc",
-			createAgent: options => {
-				captureMessages = options.initialState?.messages ?? [];
-				captureProviderState = options.providerSessionState;
-				captureSessionId = options.sessionId;
-				return new Agent({
-					...options,
-					convertToLlm,
-					streamFn: (_requestModel, context, streamOptions) =>
-						streamGoogle(model, context, {
-							...streamOptions,
-							apiKey: "test-key",
-							fetch: fetchMock,
-						}),
-				});
+			[manageSkillTool],
+			{
+				onCreate: options => {
+					captureOptions = options;
+				},
 			},
-		});
-
+		);
 		await runCapture("Automated capture prompt");
 
-		expect(captureSessionId).toBe("0193c8f2-7b1a-7c4d-9e2f-123456789abc");
-		expect(captureProviderState).not.toBe(sourceProviderState);
-		expect(captureProviderState?.size).toBe(0);
-		const detachedAssistant = captureMessages.find(
-			(message): message is AssistantMessage => message.role === "assistant",
-		);
-		expect(detachedAssistant?.responseId).toBeUndefined();
-		expect(detachedAssistant?.providerPayload).toBeUndefined();
+		expect(captureOptions?.sessionId).not.toBe(sourceAgent.sessionId);
+		expect(captureOptions?.providerSessionState).not.toBe(sourceProviderState);
+		expect(captureOptions?.providerSessionState?.size).toBe(0);
+		const detached = captureOptions?.initialState?.messages?.find(message => message.role === "assistant");
+		expect(detached?.responseId).toBeUndefined();
+		expect(detached?.providerPayload).toBeUndefined();
 		expect(requestBody).not.toContain("previous_interaction_id");
 		expect(requestBody).toContain("Earlier task");
 		expect(requestBody).toContain("Automated capture prompt");
@@ -709,7 +627,6 @@ describe("isolated auto-learn capture", () => {
 			provider: "anthropic",
 			responses: [{ content: ["Captured."] }],
 		});
-		const manageSkillTool = captureTool("manage_skill", "Manage reusable skills");
 		const credentialsBySession = new Map([
 			["primary-affinity", "primary-key"],
 			["capture-transport", "other-key"],
@@ -732,16 +649,8 @@ describe("isolated auto-learn capture", () => {
 			const account = accountsBySession.get(sourceAgent.sessionId ?? "");
 			return account ? { user_id: account } : undefined;
 		});
-		const runCapture = createAutoLearnCaptureRunner({
-			sourceAgent,
-			captureTools: () => [manageSkillTool],
+		const runCapture = captureRunner(captureMock.stream, sourceAgent, [manageSkillTool], {
 			createSessionId: () => "capture-transport",
-			createAgent: options =>
-				new Agent({
-					...options,
-					convertToLlm,
-					streamFn: captureMock.stream,
-				}),
 		});
 
 		await runCapture("Capture with source affinity");
@@ -753,10 +662,7 @@ describe("isolated auto-learn capture", () => {
 
 	it("aborts a blocked detached capture and closes its provider state", async () => {
 		const model = googleInteractionsModel();
-		const manageSkillTool = captureTool("manage_skill", "Manage reusable skills");
-		const sourceAgent = new Agent({
-			initialState: { model, systemPrompt: ["Test"], tools: [manageSkillTool] },
-		});
+		const sourceAgent = source(model, [manageSkillTool]);
 		const streamStarted = Promise.withResolvers<void>();
 		const captureMock = createMockModel({
 			responses: [
@@ -768,17 +674,10 @@ describe("isolated auto-learn capture", () => {
 		});
 		let providerState: Map<string, ProviderSessionState> | undefined;
 		let closeCalls = 0;
-		const runCapture = createAutoLearnCaptureRunner({
-			sourceAgent,
-			captureTools: () => [manageSkillTool],
-			createAgent: options => {
+		const runCapture = captureRunner(captureMock.stream, sourceAgent, [manageSkillTool], {
+			onCreate: options => {
 				providerState = options.providerSessionState;
 				providerState?.set("blocked", { close: () => closeCalls++ });
-				return new Agent({
-					...options,
-					convertToLlm,
-					streamFn: captureMock.stream,
-				});
 			},
 		});
 		const controller = new AbortController();
@@ -794,21 +693,12 @@ describe("isolated auto-learn capture", () => {
 });
 
 describe("buildAutoLearnInstructions", () => {
-	it("returns null when manage_skill is not in the active tool set", () => {
-		expect(buildAutoLearnInstructions({ manageSkill: false, learn: false })).toBeNull();
-		// learn without manage_skill still yields no guidance (manage_skill gates it).
-		expect(buildAutoLearnInstructions({ manageSkill: false, learn: true })).toBeNull();
+	it.each([true, false])("requires manage_skill (learn=%s)", learn => {
+		expect(buildAutoLearnInstructions({ manageSkill: false, learn })).toBeNull();
 	});
 
-	it("includes the learn addendum when the learn tool is present", () => {
-		const text = buildAutoLearnInstructions({ manageSkill: true, learn: true });
-		expect(text).toContain("manage_skill");
-		expect(text).toContain("long-term memory");
-	});
-
-	it("omits the learn addendum when only manage_skill is present", () => {
-		const text = buildAutoLearnInstructions({ manageSkill: true, learn: false });
-		expect(text).toContain("manage_skill");
-		expect(text).not.toContain("long-term memory");
+	it("adds the long-term memory guidance only when learn is available", () => {
+		expect(buildAutoLearnInstructions({ manageSkill: true, learn: true })).toContain("long-term memory");
+		expect(buildAutoLearnInstructions({ manageSkill: true, learn: false })).not.toContain("long-term memory");
 	});
 });

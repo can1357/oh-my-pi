@@ -1,14 +1,9 @@
 /**
- * The local text read path materializes a file once and derives every view from
- * those bytes: the binary sniff, the rendered window and its byte accounting,
- * bracket context, and the whole-file snapshot hash. These tests pin the parts
- * of that contract a plausible rewrite would silently break — the decode the
- * snapshot tag is hashed from, exact on-disk byte counts, the raw terminal
- * newline sentinel, and the absence of a second whole-file read.
+ * The local text read path materializes a file once and derives every view (binary sniff, window,
+ * byte accounting, bracket context, snapshot hash) from those bytes.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -16,16 +11,12 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { formatBytes } from "@oh-my-pi/pi-utils";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { formatBytes, TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgReadSummarizeEnabled, cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	return result.content.flatMap(c => (c.type === "text" ? [c.text] : [])).join("\n");
 }
 
 function createSession(cwd: string): ToolSession {
@@ -45,15 +36,15 @@ function createSession(cwd: string): ToolSession {
 }
 
 describe("read tool single-pass file access", () => {
+	let tmp: TempDir;
 	let tmpDir: string;
 
-	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-single-pass-"));
+	beforeEach(() => {
+		tmp = TempDir.createSync("@read-single-pass-");
+		tmpDir = tmp.path();
 	});
 
-	afterEach(async () => {
-		await removeWithRetries(tmpDir);
-	});
+	afterEach(() => tmp.remove());
 
 	it("hashes the snapshot from BOM-stripped text so a whole-file tag validates without recovery", async () => {
 		// `Bun.file().text()` strips a leading BOM and the patcher's live read goes

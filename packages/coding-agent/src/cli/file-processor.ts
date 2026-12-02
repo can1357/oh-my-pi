@@ -42,7 +42,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 
 	for (const fileArg of fileArgs) {
 		// Expand and resolve path (handles ~ expansion and macOS screenshot Unicode spaces)
-		const absolutePath = path.resolve(resolveReadPath(fileArg, getProjectDir()));
+		const absolutePath = path.resolve(await resolveReadPath(fileArg, getProjectDir()));
 
 		const stat = fs.statSync(absolutePath, { throwIfNoEntry: false });
 		if (!stat) {

@@ -4,12 +4,14 @@
  * hands it to the screens through an accessor. The screens never read
  * sessions or settings themselves.
  */
+import type { Model } from "@oh-my-pi/pi-ai";
 import type { FastServiceTier } from "../../config/service-tier";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../../modes/view-model/status-line/loop";
 import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-model/status-line/host";
 import type { AiuTotals } from "../../session/aiu-billing";
+import type { SessionSpend } from "../../session/session-entries";
 
 export type { StatusLineSettings };
 
@@ -30,6 +32,17 @@ export interface StatusModel {
 	/** The model accepts a thinking level. */
 	readonly thinking: boolean;
 	readonly contextWindow?: number;
+}
+
+/** `model` as the bar names it; shared by the live bar and the next launch's prediction. */
+export function statusModel(model: Model): StatusModel {
+	return {
+		id: model.id,
+		...(model.name ? { name: model.name } : {}),
+		...(model.provider ? { provider: model.provider } : {}),
+		thinking: model.thinking !== undefined,
+		...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+	};
 }
 
 /** Cumulative session usage. */
@@ -56,6 +69,8 @@ export interface StatusContext {
 	readonly window: number;
 	/** Null while unknown (right after compaction). */
 	readonly percent: number | null;
+	/** Times the active branch's context was compacted; absent before the first. */
+	readonly compactions?: number;
 }
 
 /** Subscription quota windows of the active account (the `usage` segment). */
@@ -107,6 +122,8 @@ export interface StatusFacts {
 	readonly usingSubscription: boolean;
 	/** Spend of the whole subagent tree (Agent Hub). */
 	readonly subagentTreeCost?: number;
+	/** Spend the session held when it was forked: the cost segment counts from zero above it. */
+	readonly forkBaseline?: SessionSpend;
 	readonly advisorCost?: { readonly cost: number; readonly usingSubscription: boolean };
 	readonly pricingPeriod?: "peak" | "off-peak";
 	readonly tokensPerSecond?: number | null;

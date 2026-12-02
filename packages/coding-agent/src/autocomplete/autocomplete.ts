@@ -285,6 +285,12 @@ function nativeCommandText(
 	return { nativeDetail: hint ? `${hint} - ${detail}` : detail, state: liveDesc.slice(colon + 2) };
 }
 
+/** Whether the text before the cursor is still a slash command name (`/cmd` with no space after it). */
+function isTypingSlashCommandName(textBeforeCursor: string): boolean {
+	const trimmed = textBeforeCursor.trim();
+	return trimmed.startsWith("/") && !trimmed.includes(" ");
+}
+
 function commandMatchesNameOrAlias(cmd: CommandEntry, commandName: string): boolean {
 	const name = getCommandName(cmd);
 	if (name === commandName) return true;
@@ -1124,9 +1130,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
 
 		// Don't trigger if we're typing a slash command at the start of the line
-		if (textBeforeCursor.trim().startsWith("/") && !textBeforeCursor.trim().includes(" ")) {
-			return null;
-		}
+		if (isTypingSlashCommandName(textBeforeCursor)) return null;
 
 		// Force extract path prefix - this will always return something
 		const pathMatch = extractPathPrefix(textBeforeCursor, true);
@@ -1149,11 +1153,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const textBeforeCursor = currentLine.slice(0, cursorCol);
 
 		// Don't trigger if we're typing a slash command at the start of the line
-		if (textBeforeCursor.trim().startsWith("/") && !textBeforeCursor.trim().includes(" ")) {
-			return false;
-		}
-
-		return true;
+		return !isTypingSlashCommandName(textBeforeCursor);
 	}
 
 	/** Get inline hint text for slash commands with subcommand hints */

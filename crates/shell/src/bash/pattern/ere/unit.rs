@@ -31,7 +31,7 @@ impl Mode {
 		xutf::valid_prefix(&rest[..rest.len().min(char::MAX_LEN_UTF8)])
 			.chars()
 			.next()
-			.map_or((INVALID | u32::from(b), 1), |c| (u32::from(c), c.len_utf8()))
+			.map_or_else(|| (INVALID | u32::from(b), 1), |c| (u32::from(c), c.len_utf8()))
 	}
 
 	/// The unit that ends at byte `end`, if any (word context before a

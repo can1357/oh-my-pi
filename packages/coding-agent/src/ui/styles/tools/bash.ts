@@ -133,6 +133,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	}
 
 	const run = node.children()[0];
+	// Tool commands the run invoked lead the output.
 	const cards: string[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;

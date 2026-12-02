@@ -6,6 +6,7 @@ import {
 	is402BillingCapBody,
 	isBillingCapUsageLimit,
 	isConcurrencyCapExclusion,
+	isModelScopedLimitText,
 	isOpaqueStatusBody,
 	isUsageLimitOutcome,
 	isUsageLimitStatus,
@@ -13,1142 +14,595 @@ import {
 	parseRateLimitReason,
 } from "@oh-my-pi/pi-ai/error/rate-limit";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
-import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
-// MiniMax CN (minimax-code-cn) Token Plan exhaustion (2067): phrased 用量上限,
-// not 使用上限 like Zhipu.
-const MINIMAX_CN_TOKEN_PLAN_429 =
+// MiniMax CN Token Plan exhaustion (2067): phrased 用量上限, not 使用上限 like Zhipu.
+const MINIMAX_CN =
 	'{"type":"error","error":{"type":"rate_limit_error","message":"当前已达到 Token Plan 用量上限。为避免调用中断，请升级 Token Plan 套餐，或购买积分补充用量并开启积分自动消耗。 (2067)"}}';
+// Zhipu Coding Plan 5h window (type=1308).
+const ZHIPU =
+	"429 已达到 5 小时的使用上限。您的限额将在 2026-08-06 20:06:00 重置。\n已达到 5 小时的使用上限。您的限额将在 2026-08-06 20:06:00 重置。 (type=1308)";
+const CN_QUOTA = [
+	ZHIPU,
+	"已达到 5 小时的使用上限",
+	"您的限额将在 2026-08-06 20:06:00 重置",
+	"今日使用量已达上限，请明天再试",
+	"额度已用完，请充值",
+	"配额已用尽",
+	"账户余额不足",
+];
+// 速率/频率/并发 caps without the 使用 token are throttles, not quota.
+const CN_THROTTLE = ["429 已达到速率限制", "请求过于频繁，请稍后重试", "API 使用频率已达上限"];
+// Bailian TPM throttle: OpenAI billing wording, but the doc's #token-limit anchor marks it transient.
+const DASHSCOPE_THROTTLE =
+	"429 You exceeded your current quota, please check your plan and billing details. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit\nYou exceeded your current quota, please check your plan and billing details. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit (type=insufficient_quota param=insufficient_quota)";
+const OPENAI_QUOTA =
+	"429 You exceeded your current quota, please check your plan and billing details. For details, see: https://platform.openai.com/account/usage (type=insufficient_quota)";
+const DASHSCOPE_FREE_QUOTA =
+	"429 Free allocated quota exceeded. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit (type=insufficient_quota)";
+// #13253: a rolling TPM throttle with quota wording must not become a 30-min block.
+const TPM_EXHAUSTED =
+	"429 tpm exhausted\ntpm exhausted (type=quota_exceeded_error param=8)\ntpm exhausted (type=quota_exceeded_error param=8) (type=quota_exceeded_error)";
+const PLAN_QUOTA_TPM = "429 Your plan quota is exhausted; the plan TPM is 1000 (type=quota_exceeded_error)";
+const anthropicRateLimit = (message: string) =>
+	`429 {"type":"error","error":{"type":"rate_limit_error","message":"${message}"}}`;
+const ACCOUNT_RATE_LIMIT = anthropicRateLimit(
+	"This request would exceed your account's rate limit. Please try again later.",
+);
+// #4787: Anthropic monthly spend cap.
+const MONTHLY_SPEND = anthropicRateLimit(
+	"This request would exceed your account's monthly spend limit. Please try again later.",
+);
+const CREDITS_REQUIRED =
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","model":"claude-fable-5"}}}';
+const OPENCODE_BALANCE = "401 Insufficient balance. Manage your billing here: https://opencode.ai/workspace/demo";
+const OPENCODE_GO_WINDOW =
+	"429 5-hour usage limit reached. Resets in 2hr 15min. To continue using this model now, enable usage from your available balance: https://opencode.ai/workspace/wrk_1/go";
+const XAI_CREDITS =
+	"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)";
+const CLAUDE_EXTRA_USAGE =
+	'400 {"type":"error","error":{"type":"invalid_request_error","message":"You\'re out of extra usage. Add more at claude.ai/settings/usage and keep going."}}';
+const SUBSCRIPTION_QUOTA_CN = "403 订阅额度不足或未配置订阅: subscription quota insufficient, need=14447";
+const CURSOR_PREPAID =
+	"Cursor USAGE_PRICING_REQUIRED: Your prepaid balance is used up: Add funds or enable auto top-up in your billing settings to keep going.";
+const SUBSCRIPTION_CAP =
+	"429 You've exceeded your subscription rate limits. Upgrade, or try again later. You can view your usage at https://api.synthetic.new/usage";
+const PLAN_PER_MINUTE = "429 Your plan has a rate limit of 60 requests per minute";
+const OPENROUTER_INFLIGHT =
+	"402 This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits. retry-after-ms=120000";
+// Devin's Connect trailers carry no HTTP status.
+const DEVIN_TRAILER =
+	"Devin stream error permission_denied: Reached overall message rate limit. Please try again later. Your limit will reset in 13 minutes.";
+const DEVIN_WEEKLY =
+	"Devin stream error failed_precondition: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.";
+const DEVIN_DAILY = "Devin stream error failed_precondition: Your daily usage quota has been exhausted.";
+const DEVIN_LIKE_PER_MINUTE = "Usage quota has been exhausted for this per minute window. Please retry in 30 seconds.";
+const MUSE_BILLING =
+	"Billing verification failed. Billing Issue. To use this API key, your team needs to resolve a billing issue first. (type=billing_error param=billing_not_configured)";
+const KIMI_TERMINATED =
+	'{"error":{"message":"You\'ve reached your monthly usage limit for this billing cycle. Your quota will be refreshed in the next cycle. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota","type":"access_terminated_error"}}';
+const KIMI_TERMINATED_BARE = '{"error":{"type":"access_terminated_error"}}';
+// Vertex concurrency cap worded as quota: CONCURRENT_LIMIT takes precedence (no rotation).
+const VERTEX_CONCURRENT = "Online prediction concurrent requests quota exceeded";
+const CONCURRENT_REACHED = "concurrent requests limit reached";
+const SUBSCRIPTION_REQUIRED = "A subscription is required for this endpoint";
+const CREDIT_BALANCE_REQUIRED = "A positive credit balance is required";
+const OPAQUE_402_BODIES = [
+	"usage_limit_reached",
+	"resource_exhausted",
+	"usage_not_included",
+	"limit_reached",
+	"personal-team-blocked",
+];
 
-function googleRpc429(
-	reason: string,
-	retryDelay?: string,
-	message = "Resource exhausted",
-	quotaResetDelay?: string,
-): string {
-	const details: Array<Record<string, unknown>> = [
-		{
+const withStatus = (message: string, status: number) => Object.assign(new Error(message), { status });
+const http = (message: string, status: number, code?: string) => new ProviderHttpError(message, status, { code });
+
+interface GoogleRpcOptions {
+	reason?: string;
+	retryDelay?: string;
+	message?: string;
+	quotaResetDelay?: string;
+	violations?: Array<{ quotaId: string; quotaMetric: string; quotaValue?: string }>;
+}
+
+/** A Google RESOURCE_EXHAUSTED body with optional ErrorInfo, QuotaFailure and RetryInfo details. */
+function googleRpc429({
+	reason,
+	retryDelay,
+	message = "Resource has been exhausted (e.g. check quota).",
+	quotaResetDelay,
+	violations,
+}: GoogleRpcOptions) {
+	const details: Array<Record<string, unknown>> = [];
+	if (reason) {
+		details.push({
 			"@type": "type.googleapis.com/google.rpc.ErrorInfo",
 			reason,
 			domain: "generativelanguage.googleapis.com",
 			...(quotaResetDelay === undefined ? {} : { metadata: { quotaResetDelay } }),
-		},
-	];
-	if (retryDelay) {
-		details.push({
-			"@type": "type.googleapis.com/google.rpc.RetryInfo",
-			retryDelay,
 		});
 	}
-	return `Google API error (429): ${JSON.stringify({
-		error: {
-			code: 429,
-			message,
-			status: "RESOURCE_EXHAUSTED",
-			details,
-		},
-	})}`;
+	if (violations) details.push({ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations });
+	if (retryDelay) details.push({ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay });
+	return { error: { code: 429, message, status: "RESOURCE_EXHAUSTED", details } };
 }
-function googleRpcQuotaFailure429(
-	violations: Array<{ quotaId?: string; quotaMetric?: string; quotaValue?: string | number; description?: string }>,
-	retryDelay?: string,
-	message = "Resource has been exhausted (e.g. check quota).",
-): string {
-	const details: Array<Record<string, unknown>> = [
-		{
-			"@type": "type.googleapis.com/google.rpc.QuotaFailure",
-			violations,
-		},
-	];
-	if (retryDelay) {
-		details.push({
-			"@type": "type.googleapis.com/google.rpc.RetryInfo",
-			retryDelay,
-		});
-	}
-	return `Google API error (429): ${JSON.stringify({
-		error: {
-			code: 429,
-			message,
-			status: "RESOURCE_EXHAUSTED",
-			details,
-		},
-	})}`;
-}
+const googleError = (options: GoogleRpcOptions) => `Google API error (429): ${JSON.stringify(googleRpc429(options))}`;
+const perMinute = {
+	quotaId: "GenerateContentRequestsPerMinutePerProjectPerModel",
+	quotaMetric: "Generate Content API requests",
+};
+const perDay = { quotaId: "GenerateContentRequestsPerDayPerProject", quotaMetric: "Generate Content API requests" };
 
-function googleRpcRetryInfo429(
-	retryDelay: string,
-	message = "Resource has been exhausted (e.g. check quota).",
-): string {
-	const details: Array<Record<string, unknown>> = [
-		{
-			"@type": "type.googleapis.com/google.rpc.RetryInfo",
-			retryDelay,
-		},
-	];
-	return `Google API error (429): ${JSON.stringify({
-		error: {
-			code: 429,
-			message,
-			status: "RESOURCE_EXHAUSTED",
-			details,
-		},
-	})}`;
+const googleModel: Model<"google-generative-ai"> = buildModel({
+	id: "gemini-3-flash",
+	name: "Gemini 3 Flash",
+	api: "google-generative-ai",
+	provider: "google",
+	baseUrl: "https://generativelanguage.example/v1beta",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 32_000,
+});
+
+function runGoogle(response: () => Response) {
+	const fetch: FetchImpl = Object.assign(async () => response(), { preconnect: globalThis.fetch.preconnect });
+	return streamGoogle(
+		googleModel,
+		{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+		{ apiKey: "test-key", fetch },
+	).result();
 }
 
 describe("parseRateLimitReason", () => {
-	it("classifies Google Quota exceeded as QUOTA_EXHAUSTED", () => {
-		expect(parseRateLimitReason("Google API error (429): Quota exceeded for aiplatform.googleapis.com")).toBe(
-			"QUOTA_EXHAUSTED",
-		);
+	it.each([
+		["Google API error (429): Quota exceeded for aiplatform.googleapis.com", "QUOTA_EXHAUSTED"],
+		// ClinePass windows and Cline free-tier caps are account-local quota.
+		["clinepass limit reached for this window. please try again later.", "QUOTA_EXHAUSTED"],
+		["free limit reached on model deepseek/deepseek-v4-flash. try again in 42 minutes", "QUOTA_EXHAUSTED"],
+		// "check quota" is a daily limit; only the literal gRPC phrase is capacity.
+		["Google API error (429): Resource has been exhausted (e.g. check quota).", "QUOTA_EXHAUSTED"],
+		["resource exhausted", "MODEL_CAPACITY_EXHAUSTED"],
+		// #7032: the Connect status name classifies like the space phrase, even when repeated.
+		["Connect error resource_exhausted: Error", "MODEL_CAPACITY_EXHAUSTED"],
+		["Connect error resource_exhausted: resource exhausted", "MODEL_CAPACITY_EXHAUSTED"],
+		["Connect error resource_exhausted: Quota exceeded for this account", "QUOTA_EXHAUSTED"],
+		["Requests per minute limit reached", "RATE_LIMIT_EXCEEDED"],
+		["Rate limit reached for gpt-4o", "RATE_LIMIT_EXCEEDED"],
+		["Your quota will reset at 07-28", "QUOTA_EXHAUSTED"],
+		["Number of concurrent requests exceeded", "CONCURRENT_LIMIT"],
+		["Maximum concurrent invocation limit reached", "CONCURRENT_LIMIT"],
+		["concurrent_limit_exceeded", "CONCURRENT_LIMIT"],
+		["concurrent_requests_limit_reached", "CONCURRENT_LIMIT"],
+		["concurrency_quota_exceeded", "CONCURRENT_LIMIT"],
+		["Too many concurrent requests", "CONCURRENT_LIMIT"],
+		["Too many concurrent invocations", "CONCURRENT_LIMIT"],
+		[VERTEX_CONCURRENT, "CONCURRENT_LIMIT"],
+		[CONCURRENT_REACHED, "CONCURRENT_LIMIT"],
+		["Service overloaded 529", "MODEL_CAPACITY_EXHAUSTED"],
+		["429 model spending capacity reached, slow down", "MODEL_CAPACITY_EXHAUSTED"],
+		["Internal Server Error (500)", "SERVER_ERROR"],
+		["Something completely unexpected happened", "UNKNOWN"],
+		...CN_QUOTA.map(message => [message, "QUOTA_EXHAUSTED"]),
+		["额度已耗尽", "QUOTA_EXHAUSTED"],
+		["配额用完", "QUOTA_EXHAUSTED"],
+		...[
+			...CN_THROTTLE,
+			"并发请求达到上限",
+			"速率达到上限，请稍后重试",
+			"每分钟请求数已达上限，请稍后重试",
+			"并发请求数已达上限，请稍后重试",
+		].map(message => [message, "UNKNOWN"]),
+		[DASHSCOPE_THROTTLE, "RATE_LIMIT_EXCEEDED"],
+		[OPENAI_QUOTA, "QUOTA_EXHAUSTED"],
+		// The doc anchor alone must not turn permanent free-quota exhaustion into a retry loop.
+		[DASHSCOPE_FREE_QUOTA, "QUOTA_EXHAUSTED"],
+		[TPM_EXHAUSTED, "RATE_LIMIT_EXCEEDED"],
+		["429 inference exceeds tpm/rpm limit", "RATE_LIMIT_EXCEEDED"],
+		["429 RPM limit reached for this endpoint", "RATE_LIMIT_EXCEEDED"],
+		["429 (code=RateLimitExceeded.EndpointTPMExceeded)", "RATE_LIMIT_EXCEEDED"],
+		// An account cap that merely quotes a TPM number keeps its quota verdict.
+		[PLAN_QUOTA_TPM, "QUOTA_EXHAUSTED"],
+		["Codex error event: The usage limit has been reached (code=usage_limit_reached)", "QUOTA_EXHAUSTED"],
+		[ACCOUNT_RATE_LIMIT, "QUOTA_EXHAUSTED"],
+		[MONTHLY_SPEND, "QUOTA_EXHAUSTED"],
+		[CREDITS_REQUIRED, "QUOTA_EXHAUSTED"],
+		[OPENCODE_BALANCE, "QUOTA_EXHAUSTED"],
+		[OPENCODE_GO_WINDOW, "QUOTA_EXHAUSTED"],
+		[XAI_CREDITS, "QUOTA_EXHAUSTED"],
+		[CURSOR_PREPAID, "QUOTA_EXHAUSTED"],
+		[SUBSCRIPTION_CAP, "QUOTA_EXHAUSTED"],
+		["429 Rate limit exceeded, too many requests", "RATE_LIMIT_EXCEEDED"],
+		[PLAN_PER_MINUTE, "RATE_LIMIT_EXCEEDED"],
+		[OPENROUTER_INFLIGHT, "QUOTA_EXHAUSTED"],
+		["Rate limit will reset in 30 seconds", "RATE_LIMIT_EXCEEDED"],
+		[KIMI_TERMINATED, "QUOTA_EXHAUSTED"],
+		[KIMI_TERMINATED_BARE, "QUOTA_EXHAUSTED"],
+		["429 Usage credits are limited per minute for this workspace", "RATE_LIMIT_EXCEEDED"],
+		["Google API error (429): Too many requests", "RATE_LIMIT_EXCEEDED"],
+	])("%s → %s", (message, reason) => {
+		expect<string>(parseRateLimitReason(message)).toBe(reason);
 	});
 
-	// ClinePass subscription windows and free-tier caps are account-local quota
-	// exhaustion (markers from Cline's own error classifier), not rate limiting.
-	it("classifies ClinePass subscription-window limits as QUOTA_EXHAUSTED", () => {
-		expect(parseRateLimitReason("clinepass limit reached for this window. please try again later.")).toBe(
-			"QUOTA_EXHAUSTED",
-		);
-	});
-
-	it("classifies Cline free-tier model caps as QUOTA_EXHAUSTED", () => {
-		expect(
-			parseRateLimitReason("free limit reached on model deepseek/deepseek-v4-flash. try again in 42 minutes"),
-		).toBe("QUOTA_EXHAUSTED");
-	});
-
-	// "Resource has been exhausted (e.g. check quota)" is a quota/daily-limit error — long wait.
-	// Only the literal phrase "resource exhausted" (gRPC status name) is MODEL_CAPACITY.
-	it("classifies 'Resource has been exhausted (e.g. check quota)' as QUOTA_EXHAUSTED", () => {
-		expect(parseRateLimitReason("Google API error (429): Resource has been exhausted (e.g. check quota).")).toBe(
-			"QUOTA_EXHAUSTED",
-		);
-	});
-
-	it("classifies 'resource exhausted' (space phrase) as MODEL_CAPACITY_EXHAUSTED", () => {
-		expect(parseRateLimitReason("resource exhausted")).toBe("MODEL_CAPACITY_EXHAUSTED");
-	});
-
-	// Connect/gRPC end-streams carry the status name `resource_exhausted` (underscore),
-	// not the space phrase. It must classify identically to the space form so the
-	// session retry path uses the 45–75s MODEL_CAPACITY backoff instead of the 30-min
-	// QUOTA_EXHAUSTED block. Regression for #7032.
-	it("classifies bare Connect resource_exhausted as MODEL_CAPACITY_EXHAUSTED", () => {
-		expect(parseRateLimitReason("Connect error resource_exhausted: Error")).toBe("MODEL_CAPACITY_EXHAUSTED");
-	});
-
-	// parseConnectEndStream repeats the default status phrase in the message body:
-	// `Connect error resource_exhausted: resource exhausted`. Both tokens must be
-	// stripped so the leftover "exhausted" doesn't trip the generic quota branch.
-	it("classifies repeated bare resource-exhausted tokens as MODEL_CAPACITY_EXHAUSTED", () => {
-		expect(parseRateLimitReason("Connect error resource_exhausted: resource exhausted")).toBe(
-			"MODEL_CAPACITY_EXHAUSTED",
-		);
-	});
-
-	it("keeps explicit quota details authoritative after resource_exhausted", () => {
-		expect(parseRateLimitReason("Connect error resource_exhausted: Quota exceeded for this account")).toBe(
-			"QUOTA_EXHAUSTED",
-		);
-	});
-
-	it("classifies per minute errors as RATE_LIMIT_EXCEEDED", () => {
-		expect(parseRateLimitReason("Requests per minute limit reached")).toBe("RATE_LIMIT_EXCEEDED");
-	});
-
-	it("classifies concurrent request caps separately from rate limits and quota exhaustion", () => {
-		expect(parseRateLimitReason("Number of concurrent requests exceeded")).toBe("CONCURRENT_LIMIT");
-		expect(parseRateLimitReason("Maximum concurrent invocation limit reached")).toBe("CONCURRENT_LIMIT");
-		expect(parseRateLimitReason("concurrent_limit_exceeded")).toBe("CONCURRENT_LIMIT");
-		expect(parseRateLimitReason("concurrent_requests_limit_reached")).toBe("CONCURRENT_LIMIT");
-		expect(parseRateLimitReason("concurrency_quota_exceeded")).toBe("CONCURRENT_LIMIT");
-		expect(parseRateLimitReason("Too many concurrent requests")).toBe("CONCURRENT_LIMIT");
-		expect(parseRateLimitReason("Too many concurrent invocations")).toBe("CONCURRENT_LIMIT");
-		expect(parseRateLimitReason("Rate limit reached for gpt-4o")).toBe("RATE_LIMIT_EXCEEDED");
-		expect(parseRateLimitReason("Your quota will reset at 07-28")).toBe("QUOTA_EXHAUSTED");
-	});
-
-	// Deterministic 4xx feature rejections worded with bare concurrency nouns
-	// ("concurrent request/invocation is not supported") must not classify as a
-	// concurrency cap — doing so would set Flag.Transient and retry the rejection
-	// instead of surfacing it. A cap needs an explicit limit/quota/exceeded/reached
-	// signal near "concurrent".
-	it("does not classify bare concurrency feature rejections as CONCURRENT_LIMIT", () => {
+	it("does not classify bare concurrency feature rejections or usage-credit diagnostics as caps", () => {
+		// A deterministic rejection must surface as a hard error, not be retried as a concurrency cap.
 		expect(parseRateLimitReason("Concurrent invocation is not supported")).not.toBe("CONCURRENT_LIMIT");
 		expect(parseRateLimitReason("Only one concurrent request is supported")).not.toBe("CONCURRENT_LIMIT");
-		// The deterministic rejection must surface as a hard error, not be retried.
 		expect(is(classify("Concurrent invocation is not supported"), Flag.Transient)).toBe(false);
-	});
-
-	it("classifies overloaded 529 as MODEL_CAPACITY_EXHAUSTED", () => {
-		expect(parseRateLimitReason("Service overloaded 529")).toBe("MODEL_CAPACITY_EXHAUSTED");
-	});
-
-	it("classifies internal server error as SERVER_ERROR", () => {
-		expect(parseRateLimitReason("Internal Server Error (500)")).toBe("SERVER_ERROR");
-	});
-
-	it("returns UNKNOWN for unrecognised messages", () => {
-		expect(parseRateLimitReason("Something completely unexpected happened")).toBe("UNKNOWN");
-	});
-
-	it("classifies Simplified Chinese quota exhaustion as QUOTA_EXHAUSTED", () => {
-		// Zhipu Coding Plan returns this exact phrasing (type=1308) when the 5h
-		// window is spent. Previously classified UNKNOWN, so the session stayed
-		// pinned to the exhausted credential instead of rotating to a sibling key.
-		const zhipu =
-			"429 已达到 5 小时的使用上限。您的限额将在 2026-08-06 20:06:00 重置。\n已达到 5 小时的使用上限。您的限额将在 2026-08-06 20:06:00 重置。 (type=1308)";
-		expect(parseRateLimitReason(zhipu)).toBe("QUOTA_EXHAUSTED");
-		expect(parseRateLimitReason("已达到 5 小时的使用上限")).toBe("QUOTA_EXHAUSTED");
-		expect(parseRateLimitReason("您的限额将在 2026-08-06 20:06:00 重置")).toBe("QUOTA_EXHAUSTED");
-		expect(parseRateLimitReason("今日使用量已达上限，请明天再试")).toBe("QUOTA_EXHAUSTED");
-		expect(parseRateLimitReason("额度已用完，请充值")).toBe("QUOTA_EXHAUSTED");
-		expect(parseRateLimitReason("配额已用尽")).toBe("QUOTA_EXHAUSTED");
-		expect(parseRateLimitReason("额度已耗尽")).toBe("QUOTA_EXHAUSTED");
-		expect(parseRateLimitReason("配额用完")).toBe("QUOTA_EXHAUSTED");
-		expect(parseRateLimitReason("账户余额不足")).toBe("QUOTA_EXHAUSTED");
-	});
-
-	it("keeps Simplified Chinese rate limiting in the transient lane", () => {
-		// "速率限制" is a plain throttle, not an account quota cap — must not
-		// rotate credentials or classify as QUOTA_EXHAUSTED.
-		expect(parseRateLimitReason("429 已达到速率限制")).toBe("UNKNOWN");
-		expect(parseRateLimitReason("请求过于频繁，请稍后重试")).toBe("UNKNOWN");
-		// "达到…使用上限" requires the 使用 token, so a concurrency/rate cap phrased
-		// as "达到…上限" (no 使用) must NOT match — it stays in the upstream-backoff
-		// lane instead of burning a credential as a quota exhaustion.
-		expect(parseRateLimitReason("并发请求达到上限")).toBe("UNKNOWN");
-		expect(parseRateLimitReason("速率达到上限，请稍后重试")).toBe("UNKNOWN");
-		// Bare 已达上限 (no 使用 token) is a transient rate/concurrency cap, not a
-		// quota — must not rotate. Without this guard it burned a sibling credential.
-		expect(parseRateLimitReason("每分钟请求数已达上限，请稍后重试")).toBe("UNKNOWN");
-		expect(parseRateLimitReason("并发请求数已达上限，请稍后重试")).toBe("UNKNOWN");
-		expect(parseRateLimitReason("API 使用频率已达上限")).toBe("UNKNOWN");
-	});
-
-	it("keeps DashScope/Bailian TPM throttle in the transient lane", () => {
-		// Bailian reports its per-minute token throttle (429
-		// Throttling.AllocationQuota) with OpenAI-compatible billing wording,
-		// but links the error-code doc's #token-limit anchor, which documents
-		// the error as a transient TPM/TPS cap (clears within the minute
-		// window). Must retry on the same credential with a short backoff —
-		// previously classified QUOTA_EXHAUSTED, blocking the credential for
-		// 30 minutes and stalling the session.
-		const throttle =
-			"429 You exceeded your current quota, please check your plan and billing details. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit\nYou exceeded your current quota, please check your plan and billing details. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit (type=insufficient_quota param=insufficient_quota)";
-		expect(parseRateLimitReason(throttle)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimit(throttle)).toBe(false);
-		expect(isUsageLimit(Object.assign(new Error(throttle), { status: 429 }))).toBe(false);
-		expect(isUsageLimit(new ProviderHttpError(throttle, 429, { code: "insufficient_quota" }))).toBe(false);
-		expect(isUsageLimitOutcome(429, throttle)).toBe(false);
-
-		// The identical wording WITHOUT the doc anchor is OpenAI's real
-		// account-quota error and stays quota-exhausted.
-		const openaiQuota =
-			"429 You exceeded your current quota, please check your plan and billing details. For details, see: https://platform.openai.com/account/usage (type=insufficient_quota)";
-		expect(parseRateLimitReason(openaiQuota)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, openaiQuota)).toBe(true);
-
-		// The same DashScope doc anchor also covers permanent free-quota
-		// exhaustion. The anchor alone must not turn that into a retry loop.
-		const freeQuota =
-			"429 Free allocated quota exceeded. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit (type=insufficient_quota)";
-		expect(parseRateLimitReason(freeQuota)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimit(new ProviderHttpError(freeQuota, 429, { code: "insufficient_quota" }))).toBe(true);
-		expect(isUsageLimitOutcome(429, freeQuota)).toBe(true);
-	});
-
-	it("keeps rolling-window TPM/RPM throttles in the transient lane", () => {
-		// A per-minute token throttle reported with quota wording ("tpm
-		// exhausted", type=quota_exceeded_error, no Retry-After) used to fall
-		// through to QUOTA_EXHAUSTED: the session layer then invented a 30-min
-		// wait, blew past retry.maxDelayMs and terminated the turn (#13253).
-		const tpmExhausted =
-			"429 tpm exhausted\ntpm exhausted (type=quota_exceeded_error param=8)\ntpm exhausted (type=quota_exceeded_error param=8) (type=quota_exceeded_error)";
-		expect(parseRateLimitReason(tpmExhausted)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(calculateRateLimitBackoffMs(parseRateLimitReason(tpmExhausted))).toBeLessThanOrEqual(60_000);
-		expect(matchesUsageLimitText(tpmExhausted)).toBe(false);
-		expect(isUsageLimit(new ProviderHttpError(tpmExhausted, 429, { code: "quota_exceeded_error" }))).toBe(false);
-		expect(isUsageLimitOutcome(429, tpmExhausted)).toBe(false);
-
-		// Other phrasings of the same rolling window.
-		expect(parseRateLimitReason("429 inference exceeds tpm/rpm limit")).toBe("RATE_LIMIT_EXCEEDED");
-		expect(parseRateLimitReason("429 RPM limit reached for this endpoint")).toBe("RATE_LIMIT_EXCEEDED");
-		expect(parseRateLimitReason("429 (code=RateLimitExceeded.EndpointTPMExceeded)")).toBe("RATE_LIMIT_EXCEEDED");
-
-		// An account-scoped cap that merely quotes a TPM number keeps its quota
-		// verdict — the downgrade must not rescue a credential-rotating error.
-		const planQuota = "429 Your plan quota is exhausted; the plan TPM is 1000 (type=quota_exceeded_error)";
-		expect(parseRateLimitReason(planQuota)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, planQuota)).toBe(true);
-	});
-
-	it("classifies Codex usage limit error as QUOTA_EXHAUSTED", () => {
-		expect(
-			parseRateLimitReason("Codex error event: The usage limit has been reached (code=usage_limit_reached)"),
-		).toBe("QUOTA_EXHAUSTED");
-	});
-
-	it("classifies account rate limits as QUOTA_EXHAUSTED", () => {
-		expect(
-			parseRateLimitReason(
-				'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}',
-			),
-		).toBe("QUOTA_EXHAUSTED");
-	});
-
-	it("classifies Anthropic monthly spend limits as QUOTA_EXHAUSTED", () => {
-		expect(
-			parseRateLimitReason(
-				'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s monthly spend limit. Please try again later."}}',
-			),
-		).toBe("QUOTA_EXHAUSTED");
-	});
-
-	it("classifies OpenCode Go insufficient balance as QUOTA_EXHAUSTED", () => {
-		expect(
-			parseRateLimitReason("401 Insufficient balance. Manage your billing here: https://opencode.ai/workspace/demo"),
-		).toBe("QUOTA_EXHAUSTED");
-	});
-
-	it("uses structured QUOTA_EXHAUSTED before capacity message heuristics", () => {
-		const body = googleRpc429(
+		expect(parseRateLimitReason("500 Failed to fetch usage credits from billing service")).not.toBe(
 			"QUOTA_EXHAUSTED",
-			"21600s",
-			"The model has no capacity available; retry another request later.",
 		);
-		expect(parseRateLimitReason(body)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, body)).toBe(true);
 	});
 
-	it("keeps structured RATE_LIMIT_EXCEEDED with a 30s delay transient", () => {
-		const body = googleRpc429("RATE_LIMIT_EXCEEDED", "30s", "Too many requests");
-		expect(parseRateLimitReason(body)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(429, body)).toBe(false);
-		expect(isUsageLimit(Object.assign(new Error(body), { status: 429 }))).toBe(false);
+	const tooMany = "Too many requests";
+	const freeTierDaily = {
+		quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+		quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+	};
+	// Usage-limit (rotatable) exactly when the reason is an account quota or credit exhaustion.
+	it.each([
+		// Structured QUOTA_EXHAUSTED beats capacity wording.
+		[
+			{ reason: "QUOTA_EXHAUSTED", retryDelay: "21600s", message: "The model has no capacity available" },
+			"QUOTA_EXHAUSTED",
+		],
+		// RATE_LIMIT_EXCEEDED is transient below the 5-minute threshold, quota at or above it.
+		[{ reason: "RATE_LIMIT_EXCEEDED", retryDelay: "30s", message: tooMany }, "RATE_LIMIT_EXCEEDED"],
+		[{ reason: "RATE_LIMIT_EXCEEDED", message: tooMany }, "RATE_LIMIT_EXCEEDED"],
+		[{ reason: "RATE_LIMIT_EXCEEDED", retryDelay: "21600s", message: tooMany }, "QUOTA_EXHAUSTED"],
+		[{ reason: "RATE_LIMIT_EXCEEDED", retryDelay: "300s", message: tooMany }, "QUOTA_EXHAUSTED"],
+		[{ reason: "RATE_LIMIT_EXCEEDED", message: "Resets in 2s.", quotaResetDelay: "30m" }, "QUOTA_EXHAUSTED"],
+		[
+			{ reason: "INSUFFICIENT_G1_CREDITS_BALANCE", message: "Credit balance is unavailable" },
+			"INSUFFICIENT_G1_CREDITS_BALANCE",
+		],
+		[{ reason: "MODEL_CAPACITY_EXHAUSTED", retryDelay: "10s" }, "MODEL_CAPACITY_EXHAUSTED"],
+		// QuotaFailure: per-minute is transient; any per-day violation or a zero quotaValue is quota.
+		[
+			{ violations: [perMinute], retryDelay: "20s", message: "Quota exceeded for quota metric" },
+			"RATE_LIMIT_EXCEEDED",
+		],
+		[{ violations: [perMinute, perDay], retryDelay: "20s" }, "QUOTA_EXHAUSTED"],
+		[{ reason: "RATE_LIMIT_EXCEEDED", violations: [freeTierDaily], retryDelay: "20s" }, "QUOTA_EXHAUSTED"],
+		[{ violations: [{ ...perMinute, quotaValue: "0" }], retryDelay: "15s" }, "QUOTA_EXHAUSTED"],
+		// Standalone RetryInfo follows the same delay threshold.
+		[{ retryDelay: "25s" }, "RATE_LIMIT_EXCEEDED"],
+		[{ retryDelay: "3600s" }, "QUOTA_EXHAUSTED"],
+	] satisfies Array<[GoogleRpcOptions, string]>)("classifies Google %j as %s", (options, reason) => {
+		const body = googleError(options);
+		const usageLimit = reason === "QUOTA_EXHAUSTED" || reason === "INSUFFICIENT_G1_CREDITS_BALANCE";
+		expect<string>(parseRateLimitReason(body)).toBe(reason);
+		expect(isUsageLimitOutcome(429, body)).toBe(usageLimit);
+		expect(isUsageLimit(withStatus(body, 429))).toBe(usageLimit);
 	});
 
-	it("keeps structured RATE_LIMIT_EXCEEDED without a retry delay transient", () => {
-		const body = googleRpc429("RATE_LIMIT_EXCEEDED", undefined, "Too many requests");
-		expect(parseRateLimitReason(body)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(429, body)).toBe(false);
-	});
-
-	it("treats structured RATE_LIMIT_EXCEEDED with a 6h delay as usage exhaustion", () => {
-		const body = googleRpc429("RATE_LIMIT_EXCEEDED", "21600s", "Too many requests");
-		expect(parseRateLimitReason(body)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, body)).toBe(true);
-	});
-
-	it("treats the five-minute structured rate-limit threshold as usage exhaustion", () => {
-		const body = googleRpc429("RATE_LIMIT_EXCEEDED", "300s", "Too many requests");
-		expect(parseRateLimitReason(body)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, body)).toBe(true);
-	});
-
-	it("classifies a headerless 30-minute quotaResetDelay as rotatable, not billing", () => {
-		const body = googleRpc429("RATE_LIMIT_EXCEEDED", undefined, "Resets in 2s.", "30m");
-		expect(parseRateLimitReason(body)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, body)).toBe(true);
-		expect(isBillingCapUsageLimit(429, body)).toBe(false);
-	});
-
-	it("treats structured INSUFFICIENT_G1_CREDITS_BALANCE as a rotatable billing cap", () => {
-		const body = googleRpc429("INSUFFICIENT_G1_CREDITS_BALANCE", undefined, "Credit balance is unavailable");
-		expect(parseRateLimitReason(body)).toBe("INSUFFICIENT_G1_CREDITS_BALANCE");
-		expect(isUsageLimitOutcome(429, body)).toBe(true);
-		expect(isBillingCapUsageLimit(429, body)).toBe(true);
-		expect(isUsageLimit(Object.assign(new Error(body), { status: 429 }))).toBe(true);
-	});
-
-	it("falls back to existing text heuristics for non-JSON 429 bodies", () => {
-		const body = "Google API error (429): Too many requests";
-		expect(parseRateLimitReason(body)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(429, body)).toBe(false);
-	});
-
-	it("classifies structured MODEL_CAPACITY_EXHAUSTED as transient even on quota-worded message", () => {
-		const body = googleRpc429("MODEL_CAPACITY_EXHAUSTED", "10s", "Resource has been exhausted (e.g. check quota).");
-		expect(parseRateLimitReason(body)).toBe("MODEL_CAPACITY_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, body)).toBe(false);
-	});
-
-	it("classifies structured QuotaFailure per-minute requests as transient RATE_LIMIT_EXCEEDED", () => {
-		const body = googleRpcQuotaFailure429(
-			[
-				{
-					quotaId: "GenerateContentRequestsPerMinutePerProjectPerModel",
-					quotaMetric: "Generate Content API requests",
-				},
-			],
-			"20s",
-			"Quota exceeded for quota metric 'Generate Content API requests'",
+	it("separates rotatable Google 30m resets from billing caps", () => {
+		expect(isBillingCapUsageLimit(429, googleError({ reason: "RATE_LIMIT_EXCEEDED", quotaResetDelay: "30m" }))).toBe(
+			false,
 		);
-		expect(parseRateLimitReason(body)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(429, body)).toBe(false);
+		expect(isBillingCapUsageLimit(429, googleError({ reason: "INSUFFICIENT_G1_CREDITS_BALANCE" }))).toBe(true);
 	});
 
-	it("classifies structured QuotaFailure per-day requests as QUOTA_EXHAUSTED even when paired with per-minute violations or generic RATE_LIMIT_EXCEEDED", () => {
-		const minuteBeforeDaily = googleRpcQuotaFailure429(
-			[
-				{
-					quotaId: "GenerateContentRequestsPerMinutePerProjectPerModel",
-					quotaMetric: "Generate Content API requests",
-				},
-				{
-					quotaId: "GenerateContentRequestsPerDayPerProject",
-					quotaMetric: "Generate Content API requests",
-				},
-			],
-			"20s",
+	it("preserves structured Google 429 details through streamGoogle error extraction", async () => {
+		const json429 = (options: GoogleRpcOptions) => () =>
+			new Response(JSON.stringify(googleRpc429(options)), {
+				status: 429,
+				headers: { "content-type": "application/json" },
+			});
+		const capacity = await runGoogle(json429({ reason: "MODEL_CAPACITY_EXHAUSTED", retryDelay: "10s" }));
+		const zeroEntitlement = await runGoogle(
+			json429({
+				reason: "RATE_LIMIT_EXCEEDED",
+				violations: [{ ...perMinute, quotaValue: "0" }],
+				message: "Quota exceeded",
+			}),
 		);
-		expect(parseRateLimitReason(minuteBeforeDaily)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, minuteBeforeDaily)).toBe(true);
-
-		const coReportedWithGenericRateLimit = JSON.stringify({
-			error: {
-				code: 429,
-				message: "Resource has been exhausted (e.g. check quota).",
-				status: "RESOURCE_EXHAUSTED",
-				details: [
-					{
-						"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-						reason: "RATE_LIMIT_EXCEEDED",
-						domain: "googleapis.com",
-					},
-					{
-						"@type": "type.googleapis.com/google.rpc.QuotaFailure",
-						violations: [
-							{
-								quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
-								quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests",
-							},
-						],
-					},
-					{
-						"@type": "type.googleapis.com/google.rpc.RetryInfo",
-						retryDelay: "20s",
-					},
-				],
-			},
-		});
-		expect(parseRateLimitReason(coReportedWithGenericRateLimit)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, coReportedWithGenericRateLimit)).toBe(true);
+		for (const [result, usageLimit] of [
+			[capacity, false],
+			[zeroEntitlement, true],
+		] as const) {
+			expect(result.stopReason).toBe("error");
+			expect(result.errorStatus).toBe(429);
+			expect(is(result.errorId ?? 0, Flag.UsageLimit)).toBe(usageLimit);
+			expect(isUsageLimitOutcome(result.errorStatus, result.errorMessage)).toBe(usageLimit);
+		}
 	});
 
-	it("classifies structured QuotaFailure with quotaValue 0 as QUOTA_EXHAUSTED even on per-minute metrics", () => {
-		const zeroQuota = googleRpcQuotaFailure429(
-			[
-				{
-					quotaId: "GenerateContentRequestsPerMinutePerProjectPerModel",
-					quotaMetric: "Generate Content API requests",
-					quotaValue: "0",
-				},
-			],
-			"15s",
-		);
-		expect(parseRateLimitReason(zeroQuota)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, zeroQuota)).toBe(true);
-	});
-
-	it("classifies standalone RetryInfo on generic resource exhaustion according to delay threshold", () => {
-		const shortBody = googleRpcRetryInfo429("25s", "Resource has been exhausted (e.g. check quota).");
-		expect(parseRateLimitReason(shortBody)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(429, shortBody)).toBe(false);
-
-		const longBody = googleRpcRetryInfo429("3600s", "Resource has been exhausted (e.g. check quota).");
-		expect(parseRateLimitReason(longBody)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, longBody)).toBe(true);
-	});
-
-	it("preserves structured Google 429 details through streamGoogle error extraction and classification", async () => {
-		const googleModel: Model<"google-generative-ai"> = buildModel({
-			id: "gemini-3-flash",
-			name: "Gemini 3 Flash",
-			api: "google-generative-ai",
-			provider: "google",
-			baseUrl: "https://generativelanguage.example/v1beta",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 32_000,
-		});
-		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
-
-		const runWith429 = async (rawBody: unknown) => {
-			const fetchImpl: FetchImpl = Object.assign(
-				async () =>
-					new Response(JSON.stringify(rawBody), {
-						status: 429,
-						headers: { "content-type": "application/json" },
-					}),
-				{ preconnect: globalThis.fetch.preconnect },
-			);
-			return streamGoogle(googleModel, context, { apiKey: "test-key", fetch: fetchImpl }).result();
-		};
-
-		const transientCapacity = await runWith429({
-			error: {
-				code: 429,
-				message: "Resource has been exhausted (e.g. check quota).",
-				status: "RESOURCE_EXHAUSTED",
-				details: [
-					{
-						"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-						reason: "MODEL_CAPACITY_EXHAUSTED",
-						domain: "googleapis.com",
-					},
-					{
-						"@type": "type.googleapis.com/google.rpc.RetryInfo",
-						retryDelay: "10s",
-					},
-				],
-			},
-		});
-		expect(transientCapacity.stopReason).toBe("error");
-		expect(transientCapacity.errorStatus).toBe(429);
-		expect(is(transientCapacity.errorId ?? 0, Flag.UsageLimit)).toBe(false);
-		expect(isUsageLimitOutcome(transientCapacity.errorStatus, transientCapacity.errorMessage)).toBe(false);
-
-		const zeroEntitlement = await runWith429({
-			error: {
-				code: 429,
-				message: "Quota exceeded for quota metric 'Generate Content API requests'",
-				status: "RESOURCE_EXHAUSTED",
-				details: [
-					{
-						"@type": "type.googleapis.com/google.rpc.ErrorInfo",
-						reason: "RATE_LIMIT_EXCEEDED",
-						domain: "googleapis.com",
-					},
-					{
-						"@type": "type.googleapis.com/google.rpc.QuotaFailure",
-						violations: [
-							{
-								quotaId: "GenerateContentRequestsPerMinutePerProjectPerModel",
-								quotaMetric: "Generate Content API requests",
-								quotaValue: "0",
-							},
-						],
-					},
-				],
-			},
-		});
-		expect(zeroEntitlement.stopReason).toBe("error");
-		expect(zeroEntitlement.errorStatus).toBe(429);
-		expect(is(zeroEntitlement.errorId ?? 0, Flag.UsageLimit)).toBe(true);
-		expect(isUsageLimitOutcome(zeroEntitlement.errorStatus, zeroEntitlement.errorMessage)).toBe(true);
-	});
 	it("preserves in-band SSE error chunk details on streamGoogle", async () => {
-		const sseErrorPayload =
-			'data: {"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED","domain":"googleapis.com"}]}}\n\n';
-
-		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
-
-		const sseFetch: FetchImpl = Object.assign(
-			async () =>
-				new Response(sseErrorPayload, {
+		const result = await runGoogle(
+			() =>
+				new Response(`data: ${JSON.stringify(googleRpc429({ reason: "MODEL_CAPACITY_EXHAUSTED" }))}\n\n`, {
 					status: 200,
 					headers: { "content-type": "text/event-stream" },
 				}),
-			{ preconnect: globalThis.fetch.preconnect },
 		);
-
-		const googleModel: Model<"google-generative-ai"> = buildModel({
-			id: "gemini-3-flash",
-			name: "Gemini 3 Flash",
-			api: "google-generative-ai",
-			provider: "google",
-			baseUrl: "https://generativelanguage.example/v1beta",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 32_000,
-		});
-		const googleStream = streamGoogle(googleModel, context, { apiKey: "test-key", fetch: sseFetch });
-		const googleResult = await googleStream.result();
-		expect(googleResult.stopReason).toBe("error");
-		expect(parseRateLimitReason(googleResult.errorMessage ?? "")).toBe("MODEL_CAPACITY_EXHAUSTED");
-		expect(isUsageLimitOutcome(googleResult.errorStatus, googleResult.errorMessage)).toBe(false);
+		expect(result.stopReason).toBe("error");
+		expect(parseRateLimitReason(result.errorMessage ?? "")).toBe("MODEL_CAPACITY_EXHAUSTED");
+		expect(isUsageLimitOutcome(result.errorStatus, result.errorMessage)).toBe(false);
 	});
 });
 
 describe("isUsageLimit", () => {
-	it("detects account rate limits as credential-rotatable usage limits", () => {
-		expect(
-			isUsageLimit(
-				'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}',
-			),
-		).toBe(true);
+	it.each([
+		["DashScope TPM throttle", DASHSCOPE_THROTTLE, false],
+		["DashScope TPM throttle on a 429", withStatus(DASHSCOPE_THROTTLE, 429), false],
+		["DashScope TPM throttle with insufficient_quota", http(DASHSCOPE_THROTTLE, 429, "insufficient_quota"), false],
+		["DashScope free quota", http(DASHSCOPE_FREE_QUOTA, 429, "insufficient_quota"), true],
+		["TPM exhausted with quota_exceeded_error", http(TPM_EXHAUSTED, 429, "quota_exceeded_error"), false],
+		["account rate limit", ACCOUNT_RATE_LIMIT, true],
+		["OpenCode Go balance", OPENCODE_BALANCE, true],
+		["OpenCode Go window", OPENCODE_GO_WINDOW, true],
+		["Anthropic monthly spend (#4787)", MONTHLY_SPEND, true],
+		// #13090: Google's "spending cap" wording.
+		["monthly spending cap", "Google API error (429): Your project has exceeded its monthly spending cap.", true],
+		["quota reached", "quota reached", true],
+		["quota_reached", "quota_reached", true],
+		["subscription quota insufficient", SUBSCRIPTION_QUOTA_CN, true],
+		["quota insufficient", "quota insufficient", true],
+		["额度耗尽", "额度耗尽", true],
+		...CN_QUOTA.map(message => [message, message, true] as const),
+		["MiniMax CN Token Plan", new Error(MINIMAX_CN), true],
+		...CN_THROTTLE.map(message => [message, message, false] as const),
+		["xAI credits", XAI_CREDITS, true],
+		["xAI credits on a 403", withStatus(XAI_CREDITS, 403), true],
+		["Claude extra usage on a 400", withStatus(CLAUDE_EXTRA_USAGE, 400), true],
+		["insufficient_quota", "insufficient_quota", true],
+		["usage_limit_exceeded", "usage_limit_exceeded", true],
+		["usage_limit_reached", "usage_limit_reached", true],
+		["structured insufficient_quota code", http("Generic provider failure", 429, "insufficient_quota"), true],
+		["structured rate_limit_error code", http("Generic provider failure", 429, "rate_limit_error"), false],
+		[
+			"insufficient account funds on server_error",
+			http("Upstream request failed: Insufficient account funds", 402, "server_error"),
+			true,
+		],
+		["insufficient_account_funds body", http('{"error":{"code":"insufficient_account_funds"}}', 402), true],
+		["insufficient-account-funds code", http("Upstream request failed", 402, "insufficient-account-funds"), true],
+		["Payment Required 402", withStatus("Payment Required", 402), true],
+		["Payment is required 402", withStatus("Payment is required", 402), true],
+		["deactivated_workspace 402", withStatus('{"detail":{"code":"deactivated_workspace"}}', 402), true],
+		["bare 402 status", { status: 402 }, true],
+		...[
+			"",
+			"HTTP 402",
+			"402 status code (no body)",
+			"Payment Required",
+			"Payment is required",
+			...OPAQUE_402_BODIES,
+		].map(body => [`402 ${body || "(empty)"}`, http(body, 402), true] as const),
+		["subscription-required 402", http(SUBSCRIPTION_REQUIRED, 402), false],
+		[
+			"subscription-required 402 with unchanged credits",
+			http(`${SUBSCRIPTION_REQUIRED}; your credits are unchanged`, 402),
+			false,
+		],
+		["credit balance required 402", http(CREDIT_BALANCE_REQUIRED, 402), true],
+		["Cursor prepaid balance", http(CURSOR_PREPAID, 429), true],
+		["subscription cap", withStatus(SUBSCRIPTION_CAP, 429), true],
+		["generic rate limit", withStatus("429 Rate limit exceeded, too many requests", 429), false],
+		["plan per-minute limit", withStatus(PLAN_PER_MINUTE, 429), false],
+		["OpenRouter in-flight credits", OPENROUTER_INFLIGHT, true],
+		["Devin trailer", DEVIN_TRAILER, true],
+		["Devin weekly", DEVIN_WEEKLY, true],
+		["Devin daily", DEVIN_DAILY, true],
+		["Devin-like per-minute throttle", DEVIN_LIKE_PER_MINUTE, false],
+		["statusless reset-window transient", "Rate limit will reset in 30 seconds", false],
+		["Grok Build balance", "402 Grok Build usage balance exhausted", true],
+		["muse billing 402", http(MUSE_BILLING, 402), true],
+		["muse billing 400", http(MUSE_BILLING, 400), false],
+		...["billing_error", "billing_not_configured"].flatMap(code => [
+			[`${code} 402`, http("Request rejected", 402, code), true] as const,
+			[`${code} 400`, http("Request rejected", 400, code), false] as const,
+		]),
+		["Kimi access_terminated_error", http(KIMI_TERMINATED, 403), true],
+		["bare Kimi access_terminated_error", http(KIMI_TERMINATED_BARE, 403), true],
+		["Vertex concurrency cap", VERTEX_CONCURRENT, false],
+		// 402 billing cap beats the concurrency exclusion; 429 does not.
+		["concurrency-worded 402", withStatus(CONCURRENT_REACHED, 402), true],
+		["concurrency-worded 429", withStatus(CONCURRENT_REACHED, 429), false],
+	] as const)("%s → %p", (_case, input, expected) => {
+		expect(isUsageLimit(input)).toBe(expected);
+	});
+});
+
+describe("isUsageLimitOutcome", () => {
+	it.each([
+		// Opaque 429 bodies rotate on status alone.
+		...[undefined, "", "429", "HTTP 429", "Error 429", "429 status code (no body)", "{}"].map(
+			body => [429, body, true] as const,
+		),
+		...["insufficient_quota", "usage_limit_exceeded", "usage_limit_reached"].map(body => [429, body, true] as const),
+		[429, "clinepass limit reached for this window. please try again later.", true],
+		[undefined, "clinepass limit reached for this window. please try again later.", true],
+		[undefined, "free limit reached on model x/y. try again in 5 minutes", true],
+		[429, CURSOR_PREPAID, true],
+		[429, "Cursor USAGE_PRICING_REQUIRED: Usage-based pricing required", true],
+		// Informative transient 429s stay in the backoff lane.
+		[429, "Google API error (429): Too many requests", false],
+		[429, "Requests per minute limit reached", false],
+		[429, "Service overloaded 529", false],
+		[429, "Please retry in 5s", false],
+		[429, DASHSCOPE_THROTTLE, false],
+		[429, OPENAI_QUOTA, true],
+		[429, DASHSCOPE_FREE_QUOTA, true],
+		[429, TPM_EXHAUSTED, false],
+		[429, PLAN_QUOTA_TPM, true],
+		[429, OPENCODE_GO_WINDOW, true],
+		[429, SUBSCRIPTION_CAP, true],
+		[429, "429 Rate limit exceeded, too many requests", false],
+		[429, PLAN_PER_MINUTE, false],
+		[429, ACCOUNT_RATE_LIMIT.slice(4), true],
+		[undefined, "usage_limit_reached", true],
+		[500, "insufficient_quota", true],
+		[403, SUBSCRIPTION_QUOTA_CN, true],
+		...[...CN_QUOTA, MINIMAX_CN].map(body => [429, body, true] as const),
+		...[
+			"已达到速率限制",
+			"请求过于频繁，请稍后重试",
+			"并发请求达到上限",
+			"每分钟使用次数已达上限",
+			"API 使用频率已达上限",
+			"用量速率已达上限，请稍后重试",
+			"用量并发已达上限",
+		].map(body => [429, body, false] as const),
+		// #7032's capacity reclassification keeps stream/session rotation for resource_exhausted.
+		[undefined, "Connect error resource_exhausted: Error", true],
+		[undefined, "Connect error resource exhausted: Error", true],
+		...[403, undefined, 429].map(status => [status, XAI_CREDITS, true] as const),
+		[402, OPENROUTER_INFLIGHT, true],
+		[402, "Insufficient credits. Add more using https://openrouter.ai/settings/credits", true],
+		[403, DEVIN_TRAILER, true],
+		[undefined, DEVIN_TRAILER, true],
+		[403, "Forbidden", false],
+		[undefined, DEVIN_WEEKLY, true],
+		[undefined, DEVIN_DAILY, true],
+		[429, DEVIN_LIKE_PER_MINUTE, false],
+		[undefined, "Rate limit will reset in 30 seconds", false],
+		[402, "402 Grok Build usage balance exhausted", true],
+		[undefined, "402 Grok Build usage balance exhausted", true],
+		// 402 is a billing cap unless the body says otherwise; the wording alone does not rotate other statuses.
+		...[
+			undefined,
+			"HTTP 402",
+			"402 status code (no body)",
+			"Payment Required",
+			"Payment is required",
+			'{"detail":{"code":"deactivated_workspace"}}',
+			...OPAQUE_402_BODIES,
+		].map(body => [402, body, true] as const),
+		[402, SUBSCRIPTION_REQUIRED, false],
+		[402, `${SUBSCRIPTION_REQUIRED}; your credits are unchanged`, false],
+		...[500, 403, 400].map(status => [status, "Payment Required", false] as const),
+		[402, `402 ${MUSE_BILLING}`, true],
+		[400, `400 ${MUSE_BILLING}`, false],
+		[402, CREDIT_BALANCE_REQUIRED, true],
+		[400, CREDIT_BALANCE_REQUIRED, false],
+		[401, "Invalid API key", false],
+		[400, "invalid_request_error: model unsupported", false],
+		[403, KIMI_TERMINATED, true],
+		[403, KIMI_TERMINATED_BARE, true],
+		[429, VERTEX_CONCURRENT, false],
+		[402, CONCURRENT_REACHED, true],
+		[429, CONCURRENT_REACHED, false],
+		[429, CREDITS_REQUIRED, true],
+		[500, "500 Failed to fetch usage credits from billing service", false],
+		[429, "429 Usage credits are limited per minute for this workspace", false],
+		...[
+			"402 Request rejected (type=billing_error param=billing_not_configured)",
+			"402 Request rejected (code=billing_not_configured)",
+			'{"error":{"message":"Request rejected","type":"billing_error"}}',
+			'{"error":{"message":"Request rejected","code":"billing_not_configured"}}',
+		].map(body => [402, body, true] as const),
+	] as const)("status %p with %p → %p", (status, body, expected) => {
+		expect(isUsageLimitOutcome(status, body)).toBe(expected);
 	});
 
-	it("detects OpenCode Go insufficient balance as a credential-rotatable usage limit", () => {
-		expect(
-			isUsageLimit("401 Insufficient balance. Manage your billing here: https://opencode.ai/workspace/demo"),
-		).toBe(true);
-	});
-	it("detects OpenCode Go window limits as credential-rotatable usage limits", () => {
-		// Upstream `GoUsageLimitError` wire shape: HTTP 429
-		// `{"type":"error","error":{"type":"GoUsageLimitError","message":"… Resets in …"},"metadata":{…}}`
-		// plus a `retry-after` header, flattened by `captureOpenAIHttpError` into
-		// "429 <message>". One window fixture pins the rotation branch; the
-		// distinct reset-duration formats are covered in `fetch-retry.test.ts`.
-		const message =
-			"429 5-hour usage limit reached. Resets in 2hr 15min. To continue using this model now, enable usage from your available balance: https://opencode.ai/workspace/wrk_1/go";
-		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, message)).toBe(true);
-		expect(isUsageLimit(message)).toBe(true);
+	it("keeps rolling throttles, the changeable pricing gate and billing diagnostics out of usage-limit text", () => {
+		expect(matchesUsageLimitText(TPM_EXHAUSTED)).toBe(false);
+		expect(matchesUsageLimitText("Cursor USAGE_PRICING_REQUIRED_CHANGEABLE: Switch to a different model")).toBe(
+			false,
+		);
+		expect(matchesUsageLimitText("500 Failed to fetch usage credits from billing service")).toBe(false);
+		expect(calculateRateLimitBackoffMs(parseRateLimitReason(TPM_EXHAUSTED))).toBeLessThanOrEqual(60_000);
 	});
 
-	// Anthropic returns a `rate_limit_error` when the account's monthly spend
-	// cap is hit ("This request would exceed your account's monthly spend
-	// limit."). Without the `spend limit` branch the message classifies as a
-	// transient rate limit, so `isProviderRetryableError` retries it until the
-	// local deadline instead of surfacing the quota error (issue #4787).
-	it("detects Anthropic monthly spend-limit as a credential-rotatable usage limit", () => {
-		expect(
-			isUsageLimit(
-				'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s monthly spend limit. Please try again later."}}',
-			),
-		).toBe(true);
-	});
-
-	// Google phrases the same ceiling as a cap ("Your project has exceeded its
-	// monthly spending cap."), which `/spend.?limit/` missed, so a transport that
-	// flattens the body to prose left the 429 transient and retryable (#13090).
-	it("detects a monthly spending-cap 429 as a credential-rotatable usage limit", () => {
-		expect(isUsageLimit("Google API error (429): Your project has exceeded its monthly spending cap.")).toBe(true);
-	});
-
-	it("keeps 'spending capacity' throttle wording out of the billing-cap branch", () => {
-		expect(parseRateLimitReason("429 model spending capacity reached, slow down")).toBe("MODEL_CAPACITY_EXHAUSTED");
-	});
-
-	it("detects bare 'quota reached' phrasing", () => {
-		expect(isUsageLimit("quota reached")).toBe(true);
-		expect(isUsageLimit("quota_reached")).toBe(true);
-	});
-
-	it("detects subscription quota insufficient phrasing as usage limit", () => {
-		expect(isUsageLimit("403 订阅额度不足或未配置订阅: subscription quota insufficient, need=14447")).toBe(true);
-		expect(isUsageLimit("quota insufficient")).toBe(true);
-		expect(isUsageLimit("额度耗尽")).toBe(true);
-	});
-
-	it("detects Simplified Chinese quota exhaustion as a credential-rotatable usage limit", () => {
-		// Zhipu Coding Plan (type=1308). Without this match the error is UNKNOWN,
-		// Flag.UsageLimit is never set, and the session sticks to the exhausted
-		// api_key credential instead of rotating to the sibling key.
-		const zhipu =
-			"429 已达到 5 小时的使用上限。您的限额将在 2026-08-06 20:06:00 重置。\n已达到 5 小时的使用上限。您的限额将在 2026-08-06 20:06:00 重置。 (type=1308)";
-		expect(isUsageLimit(zhipu)).toBe(true);
-		expect(isUsageLimit("已达到 5 小时的使用上限")).toBe(true);
-		expect(isUsageLimit("您的限额将在 2026-08-06 20:06:00 重置")).toBe(true);
-		expect(isUsageLimit("今日使用量已达上限，请明天再试")).toBe(true);
-		expect(isUsageLimit("额度已用完，请充值")).toBe(true);
-		expect(isUsageLimit("配额已用尽")).toBe(true);
-		expect(isUsageLimit("账户余额不足")).toBe(true);
-		expect(isUsageLimit(new Error(MINIMAX_CN_TOKEN_PLAN_429))).toBe(true);
-	});
-
-	it("does not treat Simplified Chinese throttling as a usage limit", () => {
-		expect(isUsageLimit("429 已达到速率限制")).toBe(false);
-		expect(isUsageLimit("请求过于频繁，请稍后重试")).toBe(false);
-		expect(isUsageLimit("API 使用频率已达上限")).toBe(false);
-	});
-
-	it("detects xAI Grok SuperGrok credit exhaustion as a credential-rotatable usage limit", () => {
-		// xAI returns HTTP 403 with (type=personal-team-blocked:spending-limit), not a
-		// 429 usage_limit_reached. Without this match, multi-account xai-oauth pools
-		// stick to the exhausted credential instead of rotating siblings.
-		const message =
-			"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok.\nYou have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)";
-		expect(isUsageLimit(message)).toBe(true);
-		expect(isUsageLimit(Object.assign(new Error(message), { status: 403 }))).toBe(true);
-		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
-	});
-
-	it("detects Claude subscription extra-usage exhaustion as a credential-rotatable usage limit", () => {
-		// Anthropic OAuth (claude.ai) accounts answer HTTP 400 invalid_request_error with
-		// this wording once the plan window and the extra-usage balance are both spent.
-		// Without the match a multi-account pool stays sticky on the exhausted account.
-		const message =
-			'400 {"type":"error","error":{"type":"invalid_request_error","message":"You\'re out of extra usage. Add more at claude.ai/settings/usage and keep going."}}';
-		expect(isUsageLimit(message)).toBe(true);
-		expect(isUsageLimit(Object.assign(new Error(message), { status: 400 }))).toBe(true);
-	});
-
-	it("detects OpenAI quota payload codes as credential-rotatable usage limits", () => {
-		for (const message of ["insufficient_quota", "usage_limit_exceeded", "usage_limit_reached"]) {
-			expect(isUsageLimit(message)).toBe(true);
+	it("model-scopes only Devin's per-model rate limit, not its free-model limit of unstated breadth", () => {
+		const perModel =
+			"Devin stream error resource_exhausted: You have reached the rate limit for this model. Please try again later or switch to a different model. Your limit will reset in 20 hours 2 minutes (at Nov 30 18:01 UTC).";
+		const freeModel =
+			"Devin stream error resource_exhausted: Reached free model rate limit. Please switch to a different model. Your limit will reset in 3 minutes (at 16:56 UTC).";
+		for (const message of [perModel, freeModel]) {
+			// Still a statusless cap that rotates and blocks; only the block's breadth differs.
+			expect(isUsageLimitOutcome(undefined, message)).toBe(true);
 		}
-		expect(isUsageLimitStatus(429)).toBe(true);
-		expect(isUsageLimitStatus(400)).toBe(false);
+		expect(isModelScopedLimitText(perModel)).toBe(true);
+		for (const accountCap of [freeModel, DEVIN_TRAILER, DEVIN_WEEKLY, DEVIN_DAILY, ACCOUNT_RATE_LIMIT]) {
+			expect(isModelScopedLimitText(accountCap)).toBe(false);
+		}
 	});
 
-	it("detects structured provider usage codes without quota wording", () => {
-		expect(
-			isUsageLimit(
-				new ProviderHttpError("Generic provider failure", 429, {
-					code: "insufficient_quota",
-				}),
-			),
-		).toBe(true);
-		expect(
-			isUsageLimit(
-				new ProviderHttpError("Generic provider failure", 429, {
-					code: "rate_limit_error",
-				}),
-			),
-		).toBe(false);
-		expect(isUsageLimit(new ProviderHttpError("Payment Required", 402))).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError("A subscription is required for this endpoint", 402))).toBe(false);
-		expect(
-			isUsageLimit(
-				new ProviderHttpError("Upstream request failed: Insufficient account funds", 402, {
-					code: "server_error",
-				}),
-			),
-		).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError('{"error":{"code":"insufficient_account_funds"}}', 402))).toBe(true);
-		expect(
-			isUsageLimit(new ProviderHttpError("Upstream request failed", 402, { code: "insufficient-account-funds" })),
-		).toBe(true);
+	it("treats usage-limit statuses 429 and 402 as rotatable but not 400", () => {
+		expect([429, 402, 400].map(isUsageLimitStatus)).toEqual([true, true, false]);
 	});
-	it("detects 402 Payment Required and Payment is required as credential-rotatable usage limit", () => {
-		expect(isUsageLimit(Object.assign(new Error("Payment Required"), { status: 402 }))).toBe(true);
-		expect(isUsageLimit(Object.assign(new Error("Payment is required"), { status: 402 }))).toBe(true);
-		expect(
-			isUsageLimit(Object.assign(new Error('{"detail":{"code":"deactivated_workspace"}}'), { status: 402 })),
-		).toBe(true);
-		expect(isUsageLimit({ status: 402 })).toBe(true);
+
+	it("treats Simplified Chinese bodies the classifier can read as informative, other Han text as opaque", () => {
+		for (const body of ["已达到速率限制", "请求过于频繁，请稍后重试", "429 已达到 5 小时的使用上限"]) {
+			expect(isOpaqueStatusBody(body)).toBe(false);
+		}
+		// Japanese quota text is out of scope and stays opaque so the 429 fallback still rotates.
+		for (const body of ["429", "", "429 利用上限に達しました"]) expect(isOpaqueStatusBody(body)).toBe(true);
+	});
+
+	it("excludes non-billing concurrency caps from rotation and keeps them transient", () => {
+		expect(isConcurrencyCapExclusion(403, CONCURRENT_REACHED)).toBe(true);
+		expect(isConcurrencyCapExclusion(undefined, CONCURRENT_REACHED)).toBe(true);
+		expect(isConcurrencyCapExclusion(402, CONCURRENT_REACHED)).toBe(false);
+		expect(isConcurrencyCapExclusion(403, "Forbidden")).toBe(false);
+		const classified = classify(http(CONCURRENT_REACHED, 403));
+		expect(is(classified, Flag.AuthFailed)).toBe(false);
+		expect(is(classified, Flag.Transient)).toBe(true);
+		// Statusless (Vertex/Bedrock paths) must stay shed-and-backoff, not terminal.
+		const statusless = classify(VERTEX_CONCURRENT);
+		expect(is(statusless, Flag.Transient)).toBe(true);
+		expect(retriable(statusless)).toBe(true);
 	});
 });
 
 describe("isBillingCapUsageLimit", () => {
 	const lithos =
 		"402 the organization is out of credit, add more to continue (type=insufficient_quota param=insufficient_quota)";
-
-	it("recognises an out-of-credit balance on any status", () => {
-		expect(isBillingCapUsageLimit(402, lithos)).toBe(true);
-		expect(isBillingCapUsageLimit(undefined, lithos)).toBe(true);
-		expect(isBillingCapUsageLimit(429, "Insufficient balance in account")).toBe(true);
-		expect(isBillingCapUsageLimit(429, "OpenRouter: Insufficient credits")).toBe(true);
-		expect(isBillingCapUsageLimit(403, "Your monthly spend limit has been reached")).toBe(true);
-	});
-
-	it("keeps a DashScope token throttle out of the billing lane", () => {
-		expect(
-			isBillingCapUsageLimit(
-				429,
-				"429 You exceeded your current quota, please check your plan and billing details. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit\nYou exceeded your current quota, please check your plan and billing details. For details, see: https://help.aliyun.com/zh/model-studio/error-code#token-limit (type=insufficient_quota param=insufficient_quota)",
-			),
-		).toBe(false);
-	});
-
-	it("keeps transient throttles and non-billing bodies out", () => {
-		expect(isBillingCapUsageLimit(429, "Rate limit exceeded, too many requests")).toBe(false);
-		expect(isBillingCapUsageLimit(402, "A subscription is required for this endpoint")).toBe(false);
-		expect(isBillingCapUsageLimit(undefined, "503 service unavailable")).toBe(false);
+	it.each([
+		[402, lithos, true],
+		[undefined, lithos, true],
+		[429, "Insufficient balance in account", true],
+		[429, "OpenRouter: Insufficient credits", true],
+		[403, "Your monthly spend limit has been reached", true],
+		[429, DASHSCOPE_THROTTLE, false],
+		[429, "Rate limit exceeded, too many requests", false],
+		[402, SUBSCRIPTION_REQUIRED, false],
+		[undefined, "503 service unavailable", false],
+	] as const)("status %p with %s → %p", (status, body, expected) => {
+		expect(isBillingCapUsageLimit(status, body)).toBe(expected);
 	});
 });
 
-describe("isUsageLimitOutcome", () => {
-	it("rotates on bare/opaque 429 bodies (status-only fallback)", () => {
-		expect(isUsageLimitOutcome(429, undefined)).toBe(true);
-		expect(isUsageLimitOutcome(429, "")).toBe(true);
-		expect(isUsageLimitOutcome(429, "429")).toBe(true);
-		expect(isUsageLimitOutcome(429, "HTTP 429")).toBe(true);
-		expect(isUsageLimitOutcome(429, "Error 429")).toBe(true);
-		expect(isUsageLimitOutcome(429, "429 status code (no body)")).toBe(true);
-		expect(isUsageLimitOutcome(429, "{}")).toBe(true);
-	});
-
-	it("rotates on 429 carrying quota payload codes", () => {
-		for (const message of ["insufficient_quota", "usage_limit_exceeded", "usage_limit_reached"]) {
-			expect(isUsageLimitOutcome(429, message)).toBe(true);
-		}
-	});
-
-	it("rotates on ClinePass limit markers regardless of status", () => {
-		expect(isUsageLimitOutcome(429, "clinepass limit reached for this window. please try again later.")).toBe(true);
-		expect(isUsageLimitOutcome(undefined, "clinepass limit reached for this window. please try again later.")).toBe(
-			true,
-		);
-		expect(isUsageLimitOutcome(undefined, "free limit reached on model x/y. try again in 5 minutes")).toBe(true);
-	});
-
-	it("rotates on Cursor prepaid-balance exhaustion but not on the changeable pricing gate", () => {
-		const prepaid =
-			"Cursor USAGE_PRICING_REQUIRED: Your prepaid balance is used up: Add funds or enable auto top-up in your billing settings to keep going.";
-		expect(parseRateLimitReason(prepaid)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, prepaid)).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError(prepaid, 429))).toBe(true);
-		expect(isUsageLimitOutcome(429, "Cursor USAGE_PRICING_REQUIRED: Usage-based pricing required")).toBe(true);
-		expect(matchesUsageLimitText("Cursor USAGE_PRICING_REQUIRED_CHANGEABLE: Switch to a different model")).toBe(
-			false,
-		);
-	});
-
-	it("keeps informative transient 429s in the upstream-backoff lane", () => {
-		// RATE_LIMIT_EXCEEDED — generic throttling.
-		expect(isUsageLimitOutcome(429, "Google API error (429): Too many requests")).toBe(false);
-		expect(isUsageLimitOutcome(429, "Requests per minute limit reached")).toBe(false);
-		// MODEL_CAPACITY_EXHAUSTED — provider overload, not account quota.
-		expect(isUsageLimitOutcome(429, "Service overloaded 529")).toBe(false);
-		// UNKNOWN but carries a transient retry hint — body is informative,
-		// so we defer to parseRateLimitReason and stay out of the quota lane.
-		expect(isUsageLimitOutcome(429, "Please retry in 5s")).toBe(false);
-	});
-
-	it("rotates on subscription caps without treating generic rate limits as usage exhaustion", () => {
-		const subscriptionCap =
-			"429 You've exceeded your subscription rate limits. Upgrade, or try again later. You can view your usage at https://api.synthetic.new/usage";
-		expect(parseRateLimitReason(subscriptionCap)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, subscriptionCap)).toBe(true);
-		expect(isUsageLimit(Object.assign(new Error(subscriptionCap), { status: 429 }))).toBe(true);
-
-		const transient = "429 Rate limit exceeded, too many requests";
-		expect(parseRateLimitReason(transient)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(429, transient)).toBe(false);
-		expect(isUsageLimit(Object.assign(new Error(transient), { status: 429 }))).toBe(false);
-
-		const planPerMinuteLimit = "429 Your plan has a rate limit of 60 requests per minute";
-		expect(parseRateLimitReason(planPerMinuteLimit)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(429, planPerMinuteLimit)).toBe(false);
-		expect(isUsageLimit(Object.assign(new Error(planPerMinuteLimit), { status: 429 }))).toBe(false);
-	});
-
-	it("still rotates on 429 with explicit account rate-limit framing", () => {
-		expect(
-			isUsageLimitOutcome(
-				429,
-				'{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}',
-			),
-		).toBe(true);
-	});
-
-	it("rotates on usage-limit message regardless of status", () => {
-		expect(isUsageLimitOutcome(undefined, "usage_limit_reached")).toBe(true);
-		expect(isUsageLimitOutcome(500, "insufficient_quota")).toBe(true);
-		expect(
-			isUsageLimitOutcome(403, "403 订阅额度不足或未配置订阅: subscription quota insufficient, need=14447"),
-		).toBe(true);
-	});
-
-	it("rotates on Simplified Chinese quota exhaustion (Zhipu, MiniMax CN 429)", () => {
-		const zhipu =
-			"429 已达到 5 小时的使用上限。您的限额将在 2026-08-06 20:06:00 重置。\n已达到 5 小时的使用上限。您的限额将在 2026-08-06 20:06:00 重置。 (type=1308)";
-		expect(isUsageLimitOutcome(429, zhipu)).toBe(true);
-		expect(isUsageLimitOutcome(429, "已达到 5 小时的使用上限")).toBe(true);
-		expect(isUsageLimitOutcome(429, "您的限额将在 2026-08-06 20:06:00 重置")).toBe(true);
-		expect(isUsageLimitOutcome(429, "今日使用量已达上限，请明天再试")).toBe(true);
-		expect(isUsageLimitOutcome(429, "额度已用完，请充值")).toBe(true);
-		expect(isUsageLimitOutcome(429, "配额已用尽")).toBe(true);
-		expect(isUsageLimitOutcome(429, "账户余额不足")).toBe(true);
-		expect(isUsageLimitOutcome(429, MINIMAX_CN_TOKEN_PLAN_429)).toBe(true);
-	});
-
-	it("keeps Simplified Chinese throttling in the upstream-backoff lane", () => {
-		expect(isUsageLimitOutcome(429, "已达到速率限制")).toBe(false);
-		expect(isUsageLimitOutcome(429, "请求过于频繁，请稍后重试")).toBe(false);
-		expect(isUsageLimitOutcome(429, "并发请求达到上限")).toBe(false);
-		expect(isUsageLimitOutcome(429, "每分钟使用次数已达上限")).toBe(false);
-		expect(isUsageLimitOutcome(429, "API 使用频率已达上限")).toBe(false);
-		expect(isUsageLimitOutcome(429, "用量速率已达上限，请稍后重试")).toBe(false);
-		expect(isUsageLimitOutcome(429, "用量并发已达上限")).toBe(false);
-	});
-
-	it("treats Simplified Chinese error bodies the classifier can read as informative", () => {
-		// A bare 429/empty body is opaque and rotates conservatively, but a body
-		// carrying CN quota or throttle phrasing the classifier recognizes defers
-		// to parseRateLimitReason instead of being treated as a status-only 429.
-		expect(isOpaqueStatusBody("已达到速率限制")).toBe(false);
-		expect(isOpaqueStatusBody("请求过于频繁，请稍后重试")).toBe(false);
-		expect(isOpaqueStatusBody("429 已达到 5 小时的使用上限")).toBe(false);
-		expect(isOpaqueStatusBody("429")).toBe(true);
-		expect(isOpaqueStatusBody("")).toBe(true);
-		// A Han body the classifier cannot interpret stays opaque so the
-		// opaque-429 fallback still rotates. Japanese quota text (e.g. 利用上限に
-		// 達しました) is out of scope and must not be treated as informative.
-		expect(isOpaqueStatusBody("429 利用上限に達しました")).toBe(true);
-	});
-
-	// The MODEL_CAPACITY reclassification of resource_exhausted (#7032) must NOT
-	// remove stream/session credential rotation: USAGE_LIMIT_PATTERN's
-	// `resource.?exhausted` still flags both forms as a usage-limit outcome so a
-	// sibling credential is tried before the short backoff.
-	it("still rotates on bare Connect resource_exhausted regardless of status", () => {
-		expect(isUsageLimitOutcome(undefined, "Connect error resource_exhausted: Error")).toBe(true);
-		expect(isUsageLimitOutcome(undefined, "Connect error resource exhausted: Error")).toBe(true);
-	});
-
-	it("rotates on xAI Grok 403 credit/spending-limit exhaustion regardless of status", () => {
-		const message =
-			"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)";
-		expect(isUsageLimitOutcome(403, message)).toBe(true);
-		expect(isUsageLimitOutcome(undefined, message)).toBe(true);
-		expect(isUsageLimitOutcome(429, message)).toBe(true);
-	});
-
-	it("rotates on OpenRouter 402 in-flight credit exhaustion instead of surfacing the retry hint", () => {
-		const message =
-			"402 This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits. retry-after-ms=120000";
-		expect(parseRateLimitReason(message)).toBe("QUOTA_EXHAUSTED");
-		expect(is402BillingCapBody(message)).toBe(true);
-		expect(isUsageLimitOutcome(402, message)).toBe(true);
-		expect(isUsageLimit(message)).toBe(true);
-		// OpenRouter's prepaid wording is the same account-local cap.
-		expect(
-			isUsageLimitOutcome(402, "Insufficient credits. Add more using https://openrouter.ai/settings/credits"),
-		).toBe(true);
-	});
-
-	it("rotates only account-scoped cap 403s and statusless trailers", () => {
-		const devinTrailer =
-			"Devin stream error permission_denied: Reached overall message rate limit. Please try again later. Your limit will reset in 13 minutes.";
-		// HTTP 403 with the account-scoped body rotates.
-		expect(isUsageLimitOutcome(403, devinTrailer)).toBe(true);
-		// Devin's Connect trailer carries no HTTP status (a permission_denied
-		// ValidationError), so it must rotate on an undefined status too —
-		// otherwise the exhausted credential is retried as a transient failure.
-		expect(isUsageLimitOutcome(undefined, devinTrailer)).toBe(true);
-		expect(isUsageLimit(devinTrailer)).toBe(true);
-		expect(isUsageLimitOutcome(403, "Forbidden")).toBe(false);
-	});
-
-	it("rotates on Devin's statusless daily and weekly allowance refusals", () => {
-		const weekly =
-			"Devin stream error failed_precondition: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.";
-		// The daily form without the "quota will reset" suffix older matchers relied on.
-		const daily = "Devin stream error failed_precondition: Your daily usage quota has been exhausted.";
-		for (const message of [weekly, daily]) {
-			expect(isUsageLimitOutcome(undefined, message)).toBe(true);
-			expect(isUsageLimit(message)).toBe(true);
-		}
-	});
-
-	it("does not rotate on a per-minute throttle worded like Devin's allowance refusal", () => {
-		const perMinute = "Usage quota has been exhausted for this per minute window. Please retry in 30 seconds.";
-		expect(isUsageLimitOutcome(429, perMinute)).toBe(false);
-		expect(isUsageLimit(perMinute)).toBe(false);
-	});
-
-	// A statusless per-minute reset-window transient ("Rate limit will reset in
-	// 30 seconds") is ordinary throttling (RATE_LIMIT_EXCEEDED), not an account
-	// usage cap. The reset-window alternative is gated on account scope so it stays
-	// in the backoff lane instead of rotating the credential.
-	it("does not rotate on a statusless per-minute reset-window transient", () => {
-		const message = "Rate limit will reset in 30 seconds";
-		expect(parseRateLimitReason(message)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(undefined, message)).toBe(false);
-		expect(isUsageLimit(message)).toBe(false);
-	});
-
-	it("rotates on xAI Grok Build 402 usage-balance exhaustion regardless of status", () => {
-		const message = "402 Grok Build usage balance exhausted";
-		expect(isUsageLimitOutcome(402, message)).toBe(true);
-		expect(isUsageLimitOutcome(undefined, message)).toBe(true);
-		expect(isUsageLimit(message)).toBe(true);
-	});
-
-	it("treats 402 quota and opaque bodies as credential-rotatable billing caps while preserving non-quota contract", () => {
-		expect(isUsageLimitStatus(402)).toBe(true);
-		expect(isUsageLimitOutcome(402, undefined)).toBe(true);
-		expect(isUsageLimitOutcome(402, "HTTP 402")).toBe(true);
-		expect(isUsageLimitOutcome(402, "402 status code (no body)")).toBe(true);
-		expect(isUsageLimitOutcome(402, "Payment Required")).toBe(true);
-		expect(isUsageLimitOutcome(402, "Payment is required")).toBe(true);
-		expect(isUsageLimitOutcome(402, '{"detail":{"code":"deactivated_workspace"}}')).toBe(true);
-		expect(isUsageLimitOutcome(402, "A subscription is required for this endpoint")).toBe(false);
-		expect(isUsageLimitOutcome(500, "Payment Required")).toBe(false);
-		expect(isUsageLimitOutcome(403, "Payment Required")).toBe(false);
-		expect(isUsageLimitOutcome(400, "Payment Required")).toBe(false);
-		for (const body of [
-			"usage_limit_reached",
-			"resource_exhausted",
-			"usage_not_included",
-			"limit_reached",
-			"personal-team-blocked",
-		]) {
-			expect(isUsageLimitOutcome(402, body)).toBe(true);
-			expect(isUsageLimit(new ProviderHttpError(body, 402))).toBe(true);
-		}
-		expect(isUsageLimit(new ProviderHttpError("HTTP 402", 402))).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError("402 status code (no body)", 402))).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError("", 402))).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError("Payment Required", 402))).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError("Payment is required", 402))).toBe(true);
-		expect(isUsageLimit({ status: 402 })).toBe(true);
-		expect(isUsageLimitOutcome(402, "A subscription is required for this endpoint")).toBe(false);
-		expect(isUsageLimit(new ProviderHttpError("A subscription is required for this endpoint", 402))).toBe(false);
-	});
-
-	it("treats a muse 402 billing-verification failure as a usage limit but the same body on 400 as a bad request", () => {
-		const body =
-			"Billing verification failed. Billing Issue. To use this API key, your team needs to resolve a billing issue first. (type=billing_error param=billing_not_configured)";
-		expect(isUsageLimitOutcome(402, `402 ${body}`)).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError(body, 402))).toBe(true);
-		expect(isUsageLimitOutcome(400, `400 ${body}`)).toBe(false);
-		expect(isUsageLimit(new ProviderHttpError(body, 400))).toBe(false);
-	});
-
-	it("does not rotate on auth/invalid-request statuses with unrelated bodies", () => {
-		expect(isUsageLimitOutcome(401, "Invalid API key")).toBe(false);
-		expect(isUsageLimitOutcome(400, "invalid_request_error: model unsupported")).toBe(false);
-	});
-
-	it("classifies Kimi access_terminated_error as QUOTA_EXHAUSTED and rotates on 403", () => {
-		const fullError =
-			'{"error":{"message":"You\'ve reached your monthly usage limit for this billing cycle. Your quota will be refreshed in the next cycle. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota","type":"access_terminated_error"}}';
-		expect(parseRateLimitReason(fullError)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(403, fullError)).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError(fullError, 403))).toBe(true);
-
-		const bareError = '{"error":{"type":"access_terminated_error"}}';
-		expect(parseRateLimitReason(bareError)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(403, bareError)).toBe(true);
-		expect(isUsageLimit(new ProviderHttpError(bareError, 403))).toBe(true);
-	});
-
-	// Vertex returns "Online prediction concurrent requests quota exceeded" for a
-	// concurrent-request cap. The generic USAGE_LIMIT_PATTERN matches
-	// `quota.?exceeded`, but this is a concurrency cap (5s backoff, no rotation),
-	// not account quota exhaustion. CONCURRENT_LIMIT must take precedence so the
-	// credential is not burned.
-	it("does not rotate on Vertex quota-worded concurrency caps", () => {
-		const message = "Online prediction concurrent requests quota exceeded";
-		expect(parseRateLimitReason(message)).toBe("CONCURRENT_LIMIT");
-		expect(isUsageLimitOutcome(429, message)).toBe(false);
-		expect(isUsageLimit(message)).toBe(false);
-	});
-
-	it("excludes non-billing concurrency caps from credential rotation", () => {
-		const message = "concurrent requests limit reached";
-		expect(isConcurrencyCapExclusion(403, message)).toBe(true);
-		expect(isConcurrencyCapExclusion(undefined, message)).toBe(true);
-		expect(isConcurrencyCapExclusion(402, message)).toBe(false);
-		expect(isConcurrencyCapExclusion(403, "Forbidden")).toBe(false);
-		const classified = classify(new ProviderHttpError(message, 403));
-		expect(is(classified, Flag.AuthFailed)).toBe(false);
-		expect(is(classified, Flag.Transient)).toBe(true);
-	});
-
-	// The same bare concurrency wording can reach turn recovery without a
-	// preserved HTTP status (Vertex/Bedrock paths that bypass API-key
-	// resolution). The body misses TRANSIENT_TRANSPORT_PATTERN, so without an
-	// explicit Flag.Transient the temporary cap classifies as terminal and is
-	// never retried. It must stay shed-and-backoff (transient/retriable).
-	it("keeps statusless concurrency caps transient and retriable", () => {
-		const message = "Online prediction concurrent requests quota exceeded";
-		const id = classify(message);
-		expect(is(id, Flag.Transient)).toBe(true);
-		expect(retriable(id)).toBe(true);
-	});
-
-	// HTTP 402 represents an account-billing cap, so a 402 whose body is
-	// worded as a concurrency cap still rotates — the billing-cap status wins
-	// over the concurrency exclusion. The identical concurrency wording on a
-	// quota-worded 429 stays non-rotatable (5s backoff). This pins the
-	// 402-billing-cap > concurrency-exclusion precedence in both the rotation
-	// decision (isUsageLimitOutcome) and the Flag.UsageLimit classification
-	// (isUsageLimit).
-	it("rotates on 402 concurrency-worded billing caps but not 429 concurrency caps", () => {
-		const message = "concurrent requests limit reached";
-		expect(parseRateLimitReason(message)).toBe("CONCURRENT_LIMIT");
-		// 402 billing cap wins: rotate.
-		expect(isUsageLimitOutcome(402, message)).toBe(true);
-		expect(isUsageLimit(Object.assign(new Error(message), { status: 402 }))).toBe(true);
-		// 429 concurrency cap: shed-and-backoff, do not rotate.
-		expect(isUsageLimitOutcome(429, message)).toBe(false);
-		expect(isUsageLimit(Object.assign(new Error(message), { status: 429 }))).toBe(false);
-	});
-
-	it("rotates Anthropic credits-required walls", () => {
-		const body =
-			'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","model":"claude-fable-5"}}}';
-		expect(parseRateLimitReason(body)).toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(429, body)).toBe(true);
-	});
-
-	// The entitlement wall rotates, but "usage credits" also appears in
-	// unrelated diagnostics. Those must stay in their own lane: rotating on a
-	// 500 from a billing service blocks a credential that never hit a cap.
-	it("leaves non-entitlement usage-credits wording alone", () => {
-		const diagnostic = "500 Failed to fetch usage credits from billing service";
-		expect(parseRateLimitReason(diagnostic)).not.toBe("QUOTA_EXHAUSTED");
-		expect(isUsageLimitOutcome(500, diagnostic)).toBe(false);
-		expect(matchesUsageLimitText(diagnostic)).toBe(false);
-
-		const perMinute = "429 Usage credits are limited per minute for this workspace";
-		expect(parseRateLimitReason(perMinute)).toBe("RATE_LIMIT_EXCEEDED");
-		expect(isUsageLimitOutcome(429, perMinute)).toBe(false);
+describe("is402BillingCapBody", () => {
+	it.each([
+		[undefined, true],
+		["", true],
+		["HTTP 402", true],
+		["402 status code (no body)", true],
+		["Payment Required", true],
+		['{"detail":{"code":"deactivated_workspace"}}', true],
+		["Insufficient balance in account", true],
+		[CREDIT_BALANCE_REQUIRED, true],
+		["quota exceeded", true],
+		["insufficient_quota", true],
+		[CONCURRENT_REACHED, true],
+		[OPENROUTER_INFLIGHT, true],
+		["402 Request rejected (type=billing_error param=billing_not_configured)", true],
+		["402 Request rejected (code=billing_not_configured)", true],
+		['{"error":{"message":"Request rejected","type":"billing_error"}}', true],
+		['{"error":{"message":"Request rejected","code":"billing_not_configured"}}', true],
+		[SUBSCRIPTION_REQUIRED, false],
+		["Rate limit exceeded, too many requests", false],
+		["A subscription is required; see the billing page", false],
+		["Request rejected (type=billing_error_other)", false],
+	] as const)("%p → %p", (body, expected) => {
+		expect(is402BillingCapBody(body)).toBe(expected);
 	});
 });
 
 describe("calculateRateLimitBackoffMs", () => {
-	it("returns 45–75s range for MODEL_CAPACITY_EXHAUSTED (jitter)", () => {
+	it("returns a jittered 45–75s for MODEL_CAPACITY_EXHAUSTED and 5s for CONCURRENT_LIMIT", () => {
 		for (let i = 0; i < 20; i++) {
 			const ms = calculateRateLimitBackoffMs("MODEL_CAPACITY_EXHAUSTED");
 			expect(ms).toBeGreaterThanOrEqual(45_000);
 			expect(ms).toBeLessThanOrEqual(75_000);
 		}
-	});
-
-	it("returns a short backoff for CONCURRENT_LIMIT", () => {
 		expect(calculateRateLimitBackoffMs("CONCURRENT_LIMIT")).toBe(5_000);
-	});
-});
-
-describe("is402BillingCapBody", () => {
-	it("returns true for undefined or opaque bodies", () => {
-		expect(is402BillingCapBody(undefined)).toBe(true);
-		expect(is402BillingCapBody("")).toBe(true);
-		expect(is402BillingCapBody("HTTP 402")).toBe(true);
-		expect(is402BillingCapBody("402 status code (no body)")).toBe(true);
-	});
-
-	it("returns true for payment, deactivation, and balance wording", () => {
-		expect(is402BillingCapBody("Payment Required")).toBe(true);
-		expect(is402BillingCapBody('{"detail":{"code":"deactivated_workspace"}}')).toBe(true);
-		expect(is402BillingCapBody("Insufficient balance in account")).toBe(true);
-	});
-
-	it("returns true for quota exhaustion and concurrent limit reasons", () => {
-		expect(is402BillingCapBody("quota exceeded")).toBe(true);
-		expect(is402BillingCapBody("insufficient_quota")).toBe(true);
-		expect(is402BillingCapBody("concurrent requests limit reached")).toBe(true);
-	});
-
-	it("recognizes structured billing fields even without billing prose", () => {
-		for (const body of [
-			"402 Request rejected (type=billing_error param=billing_not_configured)",
-			"402 Request rejected (code=billing_not_configured)",
-			'{"error":{"message":"Request rejected","type":"billing_error"}}',
-			'{"error":{"message":"Request rejected","code":"billing_not_configured"}}',
-		]) {
-			expect(is402BillingCapBody(body)).toBe(true);
-			expect(isUsageLimitOutcome(402, body)).toBe(true);
-		}
-		for (const code of ["billing_error", "billing_not_configured"]) {
-			expect(isUsageLimit(new ProviderHttpError("Request rejected", 402, { code }))).toBe(true);
-			expect(isUsageLimit(new ProviderHttpError("Request rejected", 400, { code }))).toBe(false);
-		}
-	});
-
-	it("does not rotate subscription-required responses mentioning unchanged credits", () => {
-		const body = "A subscription is required for this endpoint; your credits are unchanged";
-		expect(isUsageLimitOutcome(402, body)).toBe(false);
-		expect(isUsageLimit(new ProviderHttpError(body, 402))).toBe(false);
-	});
-
-	it("returns false for non-quota informative bodies", () => {
-		expect(is402BillingCapBody("A subscription is required for this endpoint")).toBe(false);
-		expect(is402BillingCapBody("Rate limit exceeded, too many requests")).toBe(false);
-		expect(is402BillingCapBody("A subscription is required; see the billing page")).toBe(false);
-		expect(is402BillingCapBody("Request rejected (type=billing_error_other)")).toBe(false);
 	});
 });

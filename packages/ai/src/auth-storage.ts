@@ -378,7 +378,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			},
 			sourceLabel,
 		});
-		const oauth = new OAuthAccounts({ pool, overrides, policies, selector, affinity, refresher });
+		const oauth = new OAuthAccounts({ pool, blocks, overrides, policies, selector, affinity, refresher });
 
 		return {
 			pool,

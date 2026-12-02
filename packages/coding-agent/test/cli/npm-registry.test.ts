@@ -12,7 +12,7 @@ const dirs: string[] = [];
 async function home(files: Record<string, string>): Promise<string> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-npm-registry-"));
 	dirs.push(dir);
-	for (const [name, content] of Object.entries(files)) await Bun.write(path.join(dir, name), content);
+	for (const name in files) await Bun.write(path.join(dir, name), files[name]);
 	return dir;
 }
 
@@ -28,11 +28,8 @@ describe("loadNpmRegistryResolver", () => {
 
 	it("uses the user .npmrc registry with its env-expanded token, matched by path prefix", async () => {
 		const homeDir = await home({
-			".npmrc": [
-				"; corporate feed",
-				"registry=https://npm.corp.example/api/npm/feed",
-				"//npm.corp.example/api/npm/:_authToken=${CORP_TOKEN}",
-			].join("\n"),
+			".npmrc":
+				"registry=https://npm.corp.example/api/npm/feed\n//npm.corp.example/api/npm/:_authToken=${CORP_TOKEN}",
 		});
 		const resolve = await loadNpmRegistryResolver({ env: { CORP_TOKEN: "t0k" }, homeDir });
 		expect(resolve(PKG)).toEqual({
@@ -107,10 +104,9 @@ describe("loadNpmRegistryResolver", () => {
 	});
 });
 
-describe("install args follow the checked registry", () => {
-	it("pins bun and npm installs to the registry the release was resolved from", () => {
-		const registry = "https://npm.corp.example/api/npm/feed/";
-		expect(buildBunInstallArgs("19.0.0", "linux-x64", undefined, { registry })).toContain(`--registry=${registry}`);
-		expect(buildNpmInstallArgs("19.0.0", "linux-x64", undefined, { registry })).toContain(`--registry=${registry}`);
-	});
+it("pins bun and npm installs to the registry the release was resolved from", () => {
+	const registry = "https://npm.corp.example/api/npm/feed/";
+	for (const build of [buildBunInstallArgs, buildNpmInstallArgs]) {
+		expect(build("19.0.0", "linux-x64", undefined, { registry })).toContain(`--registry=${registry}`);
+	}
 });

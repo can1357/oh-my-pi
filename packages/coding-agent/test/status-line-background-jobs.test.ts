@@ -2,63 +2,46 @@
  * The status line's background-job badge: running jobs beside the running
  * subagents, a task job counted once its subagent is not yet registered.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import type { AsyncJobType } from "@oh-my-pi/pi-coding-agent/async";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { AsyncJobSnapshotItem } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { disposeStatusLines, statusLine, statusSession } from "./helpers/session-status-line";
+import { useInMemorySettings } from "./helpers/ucodingagen13";
 
-beforeAll(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-});
-
-afterAll(() => {
-	resetSettingsForTest();
-});
+useInMemorySettings();
 
 afterEach(() => {
 	disposeStatusLines();
 });
 
-function runningJob(type: AsyncJobType, index: number): AsyncJobSnapshotItem {
-	const id = `${type}-${index}`;
-	return {
-		id,
-		type,
-		status: "running",
-		label: `${type} ${index}`,
-		startTime: index,
-		agentId: type === "task" ? id : undefined,
-	};
-}
-
-function makeLine(running: AsyncJobSnapshotItem[]) {
-	return statusLine(statusSession({ getAsyncJobSnapshot: () => ({ running }) }), {
-		preset: "custom",
-		leftSegments: [],
-		rightSegments: [],
-		separator: "none",
-		transparent: true,
-	});
-}
-
 describe("status-line background-job badge", () => {
-	it("counts non-task jobs without duplicating running task subagents", () => {
-		const line = makeLine([runningJob("task", 0), runningJob("bash", 1), runningJob("eval", 2)]);
-		line.setRunningSubagents(["task-0"]);
-		expect(line.facts().subagents).toBe(1);
-		expect(line.facts().jobs).toBe(2);
-	});
-
-	it("counts queued task jobs before their subagent is registered", () => {
-		const line = makeLine([runningJob("task", 0)]);
-		line.setRunningSubagents([]);
-		expect(line.facts().jobs).toBe(1);
-	});
-
-	it("counts every running non-task job", () => {
-		const line = makeLine([runningJob("bash", 1), runningJob("eval", 2)]);
-		expect(line.facts().jobs).toBe(2);
+	it.each<{ name: string; jobs: AsyncJobType[]; subagents: string[]; expected: { subagents: number; jobs: number } }>([
+		{
+			name: "counts non-task jobs without duplicating running task subagents",
+			jobs: ["task", "bash", "eval"],
+			subagents: ["task-0"],
+			expected: { subagents: 1, jobs: 2 },
+		},
+		{
+			name: "counts queued task jobs before their subagent is registered",
+			jobs: ["task"],
+			subagents: [],
+			expected: { subagents: 0, jobs: 1 },
+		},
+	])("$name", ({ jobs, subagents, expected }) => {
+		const running = jobs.map((type, index) => ({
+			id: `${type}-${index}`,
+			type,
+			status: "running",
+			label: `${type} ${index}`,
+			startTime: index,
+			agentId: type === "task" ? `${type}-${index}` : undefined,
+		}));
+		const line = statusLine(statusSession({ getAsyncJobSnapshot: () => ({ running }) }), {
+			preset: "custom",
+			leftSegments: [],
+			rightSegments: [],
+		});
+		line.setRunningSubagents(subagents);
+		expect(line.facts()).toMatchObject(expected);
 	});
 });

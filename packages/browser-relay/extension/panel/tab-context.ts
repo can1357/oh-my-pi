@@ -2,7 +2,7 @@
  * The tab context block every panel prompt starts with, and its inverse for rendering: the agent reads
  * `<chrome-tab target="…" url="…" title="…" viewport="WxH"/>`, the user card shows a tab chip instead.
  */
-import type { Size, TabContext } from "../messages";
+import type { PanelPastSession, Size, TabContext } from "../messages";
 
 /** The sentence after each tag; it authorizes the agent to act in a tab it would otherwise only borrow. */
 export const TAB_AUTHORIZATION = "This is my tab; navigate, click and type in it as needed.";
@@ -77,6 +77,17 @@ export function parsePrompt(raw: string): { tabs: TabRef[]; text: string } {
 	});
 	if (tabs.length === 0) return { tabs, text: raw };
 	return { tabs, text: stripped.replaceAll(TAB_AUTHORIZATION, "").trim() };
+}
+
+/** A session title from what the user typed: its first few words. */
+export function titleFrom(prompt: string): string {
+	const words = prompt.replace(/\s+/g, " ").trim().split(" ").slice(0, 6).join(" ");
+	return words.length > 40 ? `${words.slice(0, 39)}…` : words || "New chat";
+}
+
+/** What a past chat is called: its session title, else the first words of what its first prompt typed. */
+export function pastTitle(past: PanelPastSession): string {
+	return past.title ?? titleFrom(parsePrompt(past.prompt).text);
 }
 
 /**

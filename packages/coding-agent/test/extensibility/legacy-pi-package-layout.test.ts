@@ -7,173 +7,100 @@ import {
 	type LegacyPiLayout,
 } from "../../scripts/legacy-pi-virtual-module";
 
-/** The bundled packages as they ship on npm: scope directory name and published name. */
-const NPM_PACKAGES: readonly (readonly [npmDir: string, name: string])[] = [
-	["pi-agent-core", "@oh-my-pi/pi-agent-core"],
-	["pi-ai", "@oh-my-pi/pi-ai"],
-	["pi-catalog", "@oh-my-pi/pi-catalog"],
-	["pi-coding-agent", "@oh-my-pi/pi-coding-agent"],
-	["pi-natives", "@oh-my-pi/pi-natives"],
-	["pi-tui", "@oh-my-pi/pi-tui"],
-	["pi-utils", "@oh-my-pi/pi-utils"],
-	["omptype", "@oh-my-pi/omptype"],
+/** Bundled packages as published: scope directory name and package name. */
+const NPM_PACKAGES = [
+	"pi-agent-core",
+	"pi-ai",
+	"pi-catalog",
+	"pi-coding-agent",
+	"pi-natives",
+	"pi-tui",
+	"pi-utils",
+	"omptype",
 ];
 
-/** The shims the collector points at inside the installed coding-agent package. */
-const SHIM_FILES = ["legacy-pi-ai-shim.ts", "legacy-pi-coding-agent-shim.ts", "legacy-typebox.ts"];
-
-/** A stand-in for a published package: a manifest plus the sources its exports point at. */
-async function writeInstalledPackage(dir: string, name: string, marker: string = name): Promise<void> {
-	await Bun.write(
-		path.join(dir, "package.json"),
-		JSON.stringify({
-			name,
-			exports: {
-				".": "./src/index.ts",
-				"./oauth": "./src/oauth.ts",
-				"./sub/*": "./src/sub/*.ts",
-			},
-		}),
-	);
-	// The marker is a top-level assignment so tree shaking cannot drop it.
-	await Bun.write(
-		path.join(dir, "src/index.ts"),
-		`globalThis.__ompLegacyPiMarker = ${JSON.stringify(marker)};\nexport const value = 1;\n`,
-	);
-	await Bun.write(path.join(dir, "src/oauth.ts"), "export const oauth = 1;\n");
-	await Bun.write(path.join(dir, "src/sub/helper.ts"), "export const helper = 1;\n");
-}
-
-/** The installed `@oh-my-pi/pi-coding-agent` package: manifest plus the shims it ships. */
-async function writeInstalledCodingAgent(packageDir: string): Promise<void> {
-	// The published package exports its root, which is also what lets Node
-	// resolve the package by its own name from inside itself.
-	await Bun.write(
-		path.join(packageDir, "package.json"),
-		JSON.stringify({
-			name: "@oh-my-pi/pi-coding-agent",
-			version: "0.0.0",
-			exports: { ".": "./src/index.ts" },
-		}),
-	);
-	await Bun.write(path.join(packageDir, "src", "index.ts"), "export const codingAgent = 1;\n");
-	for (const shim of SHIM_FILES) {
-		await Bun.write(path.join(packageDir, "src", "extensibility", shim), "export const shim = 1;\n");
+/** Writes every bundled package under `scopeDir` with its marker; plus the installed coding-agent when `withCodingAgent`. */
+async function writeInstall(temp: TempDir, nested: boolean, withCodingAgent: boolean): Promise<LegacyPiLayout> {
+	const packageDir = temp.join("node_modules/@oh-my-pi/pi-coding-agent");
+	const scopeDir = nested ? path.join(packageDir, "node_modules/@oh-my-pi") : temp.join("node_modules/@oh-my-pi");
+	for (const npmDir of NPM_PACKAGES) {
+		const dir = path.join(scopeDir, npmDir);
+		await Bun.write(
+			path.join(dir, "package.json"),
+			JSON.stringify({
+				name: `@oh-my-pi/${npmDir}`,
+				exports: { ".": "./src/index.ts", "./oauth": "./src/oauth.ts", "./sub/*": "./src/sub/*.ts" },
+			}),
+		);
+		// A top-level assignment survives tree shaking.
+		const marker = `${nested ? "nested" : "hoisted"}:${npmDir}`;
+		await Bun.write(
+			path.join(dir, "src/index.ts"),
+			`globalThis.__ompLegacyPiMarker = ${JSON.stringify(marker)};\nexport const value = 1;\n`,
+		);
+		await Bun.write(path.join(dir, "src/oauth.ts"), "export const oauth = 1;\n");
+		await Bun.write(path.join(dir, "src/sub/helper.ts"), "export const helper = 1;\n");
 	}
-}
-
-/** Bundles a host that imports the virtual module, the way a downstream host compiles its binary. */
-async function bundleLegacyPiModules(layout: LegacyPiLayout, host: string): Promise<{ code: string; logs: string[] }> {
-	const entry = path.join(host, "entry.ts");
-	await Bun.write(
-		entry,
-		[
-			'import { BUNDLED_PI_MODULE_LOADERS } from "omp-legacy-pi-modules";',
-			'export const loadAgent = BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-agent-core"];',
-			'export const loadOauth = BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-agent-core/oauth"];',
-		].join("\n"),
-	);
-	const result = await Bun.build({
-		entrypoints: [entry],
-		target: "bun",
-		plugins: [await createLegacyPiVirtualModulePlugin(layout)],
-		throw: false,
-	});
-	return {
-		code: result.outputs[0] ? await result.outputs[0].text() : "",
-		logs: result.logs.map(log => log.message),
-	};
-}
-
-// Regression for issue #15208: the collector resolved every bundled package as
-// `<repoRoot>/packages/<dir>`, a layout that only exists inside the monorepo.
-// From an npm install it threw ENOENT on `node_modules/packages/agent/package.json`,
-// so `createLegacyPiVirtualModulePlugin()` was unusable for downstream hosts
-// compiling their own binary.
-describe("legacy pi virtual module package layout (issue #15208)", () => {
-	it("resolves the bundled packages from a hoisted npm install", async () => {
-		using temp = TempDir.createSync("@omp-legacy-pi-hoisted-");
-		const scopeDir = path.join(temp.path(), "node_modules", "@oh-my-pi");
-		for (const [npmDir, name] of NPM_PACKAGES) {
-			await writeInstalledPackage(path.join(scopeDir, npmDir), name);
+	if (withCodingAgent) {
+		// Exporting the root also lets Node resolve the package by its own name from inside itself.
+		await Bun.write(
+			path.join(packageDir, "package.json"),
+			JSON.stringify({ name: "@oh-my-pi/pi-coding-agent", version: "0.0.0", exports: { ".": "./src/index.ts" } }),
+		);
+		await Bun.write(path.join(packageDir, "src/index.ts"), "export const codingAgent = 1;\n");
+		for (const shim of ["legacy-pi-ai-shim.ts", "legacy-pi-coding-agent-shim.ts", "legacy-typebox.ts"]) {
+			await Bun.write(path.join(packageDir, "src/extensibility", shim), "export const shim = 1;\n");
 		}
-		const layout: LegacyPiLayout = {
-			packageDir: path.join(scopeDir, "pi-coding-agent"),
-			repoRoot: path.join(temp.path(), "node_modules"),
-		};
+	}
+	return { packageDir, repoRoot: temp.join("node_modules") };
+}
+
+// Issue #15208: the collector assumed the monorepo's `<repoRoot>/packages/<dir>` layout, so
+// `createLegacyPiVirtualModulePlugin()` threw ENOENT for downstream hosts compiling from an npm install.
+describe("legacy pi virtual module package layout (issue #15208)", () => {
+	it.each([false, true])("collects the bundled packages from an npm install (nested=%p)", async nested => {
+		using temp = TempDir.createSync("@omp-legacy-pi-layout-");
+		const layout = await writeInstall(temp, nested, false);
 
 		const entries = await collectBundledPiEntries(layout);
 		const keys = entries.map(entry => entry.key);
 
-		// The agent package ships as `pi-agent-core`, so its directory name in
-		// the install is not the monorepo's `packages/agent`.
-		expect(keys).toContain("@oh-my-pi/pi-agent-core");
-		expect(keys).toContain("@oh-my-pi/pi-agent-core/oauth");
-		// A wildcard export expands against the resolved package root, so the
-		// key can only exist when that root was read from the install.
-		expect(keys).toContain("@oh-my-pi/pi-agent-core/sub/helper");
+		// `pi-agent-core` is not the monorepo's `packages/agent`; the wildcard key proves the install root was read.
+		expect(keys).toEqual(
+			expect.arrayContaining([
+				"@oh-my-pi/pi-agent-core",
+				"@oh-my-pi/pi-agent-core/oauth",
+				"@oh-my-pi/pi-agent-core/sub/helper",
+			]),
+		);
 		// Shims stay inside the installed coding-agent package.
 		expect(entries.find(entry => entry.key === "@oh-my-pi/pi-ai")?.importSpecifier).toBe(
-			path.join(layout.packageDir, "src", "extensibility", "legacy-pi-ai-shim.ts"),
+			path.join(layout.packageDir, "src/extensibility/legacy-pi-ai-shim.ts"),
 		);
 	});
 
-	it("resolves the bundled packages from a nested npm install", async () => {
-		using temp = TempDir.createSync("@omp-legacy-pi-nested-");
-		const packageDir = path.join(temp.path(), "node_modules", "@oh-my-pi", "pi-coding-agent");
-		// `--install-strategy=nested` keeps the dependencies inside the package
-		// that needs them, so no sibling copy exists to fall back to.
-		for (const [npmDir, name] of NPM_PACKAGES) {
-			await writeInstalledPackage(path.join(packageDir, "node_modules", "@oh-my-pi", npmDir), name);
-		}
-		const layout: LegacyPiLayout = {
-			packageDir,
-			repoRoot: path.join(temp.path(), "node_modules"),
-		};
+	// Generated loaders import packages by bare name, so the virtual module must live inside the
+	// installed package: a nested install leaves the host no copy (`Could not resolve` before the fix).
+	it.each([false, true])("bundles the packages of an npm install (nested=%p)", async nested => {
+		using temp = TempDir.createSync("@omp-legacy-pi-layout-build-");
+		const layout = await writeInstall(temp, nested, true);
+		const entry = temp.join("entry.ts");
+		await Bun.write(
+			entry,
+			[
+				'import { BUNDLED_PI_MODULE_LOADERS } from "omp-legacy-pi-modules";',
+				'export const loadAgent = BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-agent-core"];',
+				'export const loadOauth = BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-agent-core/oauth"];',
+			].join("\n"),
+		);
+		const result = await Bun.build({
+			entrypoints: [entry],
+			target: "bun",
+			plugins: [await createLegacyPiVirtualModulePlugin(layout)],
+			throw: false,
+		});
 
-		const keys = (await collectBundledPiEntries(layout)).map(entry => entry.key);
-
-		expect(keys).toContain("@oh-my-pi/pi-agent-core");
-		expect(keys).toContain("@oh-my-pi/pi-agent-core/sub/helper");
-	});
-
-	// The generated loaders import the bundled packages by their bare names, so
-	// the bundler resolves them against the importing module's directory. The
-	// virtual module therefore has to live inside the installed package: a
-	// host project has no copy of the Pi packages when npm keeps them nested,
-	// and the build then failed with `Could not resolve: "@oh-my-pi/pi-agent-core"`.
-	it("bundles the packages of a nested npm install", async () => {
-		using temp = TempDir.createSync("@omp-legacy-pi-nested-build-");
-		const host = temp.path();
-		const packageDir = path.join(host, "node_modules", "@oh-my-pi", "pi-coding-agent");
-		for (const [npmDir, name] of NPM_PACKAGES) {
-			await writeInstalledPackage(
-				path.join(packageDir, "node_modules", "@oh-my-pi", npmDir),
-				name,
-				`nested:${npmDir}`,
-			);
-		}
-		await writeInstalledCodingAgent(packageDir);
-		const layout: LegacyPiLayout = { packageDir, repoRoot: path.join(host, "node_modules") };
-		const bundle = await bundleLegacyPiModules(layout, host);
-
-		expect(bundle.logs).toEqual([]);
-		// The nested copy is what got bundled, not a hoisted one.
-		expect(bundle.code).toContain("nested:pi-agent-core");
-	});
-
-	it("bundles the packages of a hoisted npm install", async () => {
-		using temp = TempDir.createSync("@omp-legacy-pi-hoisted-build-");
-		const host = temp.path();
-		const packageDir = path.join(host, "node_modules", "@oh-my-pi", "pi-coding-agent");
-		for (const [npmDir, name] of NPM_PACKAGES) {
-			await writeInstalledPackage(path.join(host, "node_modules", "@oh-my-pi", npmDir), name, `hoisted:${npmDir}`);
-		}
-		await writeInstalledCodingAgent(packageDir);
-		const layout: LegacyPiLayout = { packageDir, repoRoot: path.join(host, "node_modules") };
-		const bundle = await bundleLegacyPiModules(layout, host);
-
-		expect(bundle.logs).toEqual([]);
-		expect(bundle.code).toContain("hoisted:pi-agent-core");
+		expect(result.logs.map(log => log.message)).toEqual([]);
+		expect(await result.outputs[0]?.text()).toContain(`${nested ? "nested" : "hoisted"}:pi-agent-core`);
 	});
 });

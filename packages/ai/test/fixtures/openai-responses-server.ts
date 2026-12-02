@@ -74,16 +74,16 @@ export function sse(events: readonly ResponsesWireEvent[]): Response {
 	});
 }
 
+export type EndpointBehavior = (socket: ResponsesSocket, body: Record<string, unknown>, index: number) => void;
+export type EndpointSetup = {
+	port?: number;
+	rejectUpgrade?: (request: Request) => Response | undefined | Promise<Response | undefined>;
+	upgradeHeaders?: Record<string, string>;
+	httpResponse?: (body: Record<string, unknown>, index: number) => Response | undefined;
+};
+
 /** Pure loopback wire fixture: no provider state, policy overrides, or test registration. */
-export function endpoint(
-	behavior?: (socket: ResponsesSocket, body: Record<string, unknown>, index: number) => void,
-	setup?: {
-		port?: number;
-		rejectUpgrade?: (request: Request) => Response | undefined | Promise<Response | undefined>;
-		upgradeHeaders?: Record<string, string>;
-		httpResponse?: (body: Record<string, unknown>, index: number) => Response | undefined;
-	},
-) {
+export function endpoint(behavior?: EndpointBehavior, setup?: EndpointSetup) {
 	const requests: Array<{ connection: number; body: Record<string, unknown> }> = [];
 	const upgrades: Array<{ path: string; headers: Headers }> = [];
 	const httpRequests: Array<Record<string, unknown>> = [];

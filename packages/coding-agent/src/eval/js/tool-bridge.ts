@@ -37,6 +37,7 @@ import {
 } from "../handle-bridge";
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
+import { EVAL_WRITE_BRIDGE_NAME, runEvalWrite } from "../write-bridge";
 import {
 	EVAL_MCP_BRIDGE_NAME,
 	isEvalNamespaceTool,
@@ -45,6 +46,7 @@ import {
 	parseMCPNamespaceCall,
 } from "../../mcp/eval-namespaces";
 import type { JsStatusEvent } from "./shared/types";
+import type { FileChange } from "../../tools/file-changes";
 
 const NO_REPLY_SINK =
 	"out:// replies do not reach the user from here; write to out:// from a foreground eval cell or reply in your final message.";
@@ -64,6 +66,10 @@ export interface ToolBridgeOptions {
 	 * would draw them, so such calls fail instead of reporting a reply nobody sees.
 	 */
 	onReply?: (text: string) => void;
+	/** Each file the `sh()` and `write()` helpers change, for the eval card (`details.changes`). */
+	onFileChange?: (change: FileChange) => void;
+	/** Journal the cell's deferred file changes so far ({@link EvalPreludeContext.syncFileChanges}). */
+	syncFileChanges?: () => Promise<void>;
 }
 
 type ToolValue =
@@ -236,6 +242,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 					signal: options.signal,
 					cellTimeoutMs: options.cellTimeoutMs,
 					context: options.session.getToolContext?.(),
+					syncFileChanges: options.syncFileChanges,
 				}),
 			);
 			return bridgeValueFromToolResult(
@@ -270,6 +277,9 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	}
 	if (name === EVAL_SHELL_BRIDGE_NAME) {
 		return await runEvalShell(args, options);
+	}
+	if (name === EVAL_WRITE_BRIDGE_NAME) {
+		return await runEvalWrite(args, options);
 	}
 	if (name === EVAL_WAIT_BRIDGE_NAME) {
 		return await runEvalWait(args, options);

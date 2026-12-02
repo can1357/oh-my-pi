@@ -7,6 +7,7 @@
  */
 
 import type { GuestFrame, HostFrame, RelayControlMessage } from "@oh-my-pi/pi-wire";
+import { RelayRetry } from "@oh-my-pi/pi-wire/relay-retry";
 import { open, seal } from "./codec";
 import { packEnvelope, unpackEnvelope } from "./link";
 
@@ -17,8 +18,6 @@ const RELAY_CLOSE_REASONS: Record<number, string> = {
 	4029: "room is full",
 };
 
-const BACKOFF_BASE_MS = 1_000;
-const BACKOFF_MAX_MS = 30_000;
 /** Max enveloped frames buffered while a reconnect is pending; overflow is dropped. */
 const MAX_PENDING_SENDS = 256;
 
@@ -40,7 +39,7 @@ export class CollabSocket {
 
 	readonly #opts: CollabSocketOptions;
 	#ws: WebSocket | null = null;
-	#retryTimer: Timer | undefined;
+	readonly #retry = new RelayRetry();
 	#attempt = 0;
 	/** Terminal state: intentional close or fatal failure. Cleared by connect(). */
 	#closed = false;
@@ -62,7 +61,7 @@ export class CollabSocket {
 	}
 
 	connect(): void {
-		if (this.#ws || this.#retryTimer) return;
+		if (this.#ws || this.#retry.pending) return;
 		this.#closed = false;
 		this.#retryMissingRoom = false;
 		this.#attempt = 0;
@@ -90,8 +89,8 @@ export class CollabSocket {
 
 	/** Intentional close: clears any retry timer, suppresses reconnect. A later connect() starts fresh. */
 	close(): void {
-		const hadActivity = this.#ws !== null || this.#retryTimer !== undefined;
-		this.#clearRetry();
+		const hadActivity = this.#ws !== null || this.#retry.pending;
+		this.#retry.clear();
 		const wasClosed = this.#closed;
 		this.#closed = true;
 		this.#retryMissingRoom = false;
@@ -197,7 +196,7 @@ export class CollabSocket {
 	#failFatal(reason: string): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#clearRetry();
+		this.#retry.clear();
 		this.#pendingSends.length = 0;
 		const ws = this.#ws;
 		this.#ws = null;
@@ -212,20 +211,8 @@ export class CollabSocket {
 	}
 
 	#scheduleRetry(): void {
-		const base = Math.min(BACKOFF_BASE_MS * 2 ** this.#attempt, BACKOFF_MAX_MS);
-		this.#attempt++;
-		const delay = base * (0.75 + Math.random() * 0.5);
-		this.#retryTimer = setTimeout(() => {
-			this.#retryTimer = undefined;
-			if (this.#closed) return;
-			this.#openSocket();
-		}, delay);
-	}
-
-	#clearRetry(): void {
-		if (this.#retryTimer !== undefined) {
-			clearTimeout(this.#retryTimer);
-			this.#retryTimer = undefined;
-		}
+		this.#retry.schedule(this.#attempt++, () => {
+			if (!this.#closed) this.#openSocket();
+		});
 	}
 }
