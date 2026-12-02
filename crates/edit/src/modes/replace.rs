@@ -241,24 +241,17 @@ impl ModeEngine for ReplaceEngine {
 		};
 		// Introduced text only. Batch `edits[]` hold the replacements;
 		// `old_string` is removed text and must not be matched.
-		let mut digest = None::<String>;
-		for entry in Self::entries(args) {
-			let Some(new_string) = entry.new_string else {
-				continue;
-			};
-			match &mut digest {
-				Some(current) => {
-					current.push('\n');
-					current.push_str(new_string);
-				},
-				None => {
-					digest = Some(new_string.to_owned());
-				},
-			}
-		}
+		let introduced: Vec<&str> = Self::entries(args)
+			.into_iter()
+			.filter_map(|entry| entry.new_string)
+			.collect();
 		Inspection {
 			paths:    vec![path.clone()],
-			entries:  digest.map_or_default(|value| vec![(path.clone(), value)]),
+			entries:  if introduced.is_empty() {
+				Vec::new()
+			} else {
+				vec![(path.clone(), introduced.join("\n"))]
+			},
 			file_ops: Vec::new(),
 		}
 	}
