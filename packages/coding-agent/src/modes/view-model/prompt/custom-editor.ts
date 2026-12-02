@@ -44,8 +44,11 @@ const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
  */
 const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
 
-/** Drive-letter or UNC root: every `\` is a separator (`C:\Photos\#2026\shot.png`), never a shell escape. */
-const WINDOWS_ROOTED_PATH_REGEX = /^(?:[A-Za-z]:\\|\\\\)/;
+/**
+ * Drive-letter or UNC root: every `\` is a separator, even after a `/` root (`C:/Photos\#2026\shot.png`),
+ * never a shell escape.
+ */
+const WINDOWS_ROOTED_PATH_REGEX = /^(?:[A-Za-z]:[\\/]|\\\\)/;
 
 const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 
