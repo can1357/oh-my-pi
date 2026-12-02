@@ -22,6 +22,7 @@ import { renderMarkdown, renderMarkdownFrame, speculativeStreamingSource } from 
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { $which } from "@oh-my-pi/pi-utils";
 import type { TspDiffHunk } from "@oh-my-pi/pi-wire";
+import { terminalCapabilities } from "../test/helpers/Utui1";
 
 const theme = loadThemeSync("dark");
 const W = 160;
@@ -40,24 +41,7 @@ class CountingDriver implements TerminalDriver {
 	constructor(columns: number, rows: number, sync: boolean) {
 		this.columns = columns;
 		this.rows = rows;
-		this.capabilities = {
-			truecolor: true,
-			colors: 16_777_216,
-			synchronizedOutput: sync,
-			hyperlinks: true,
-			images: null,
-			kittyKeyboard: false,
-			bracketedPaste: true,
-			background: null,
-			dark: true,
-			cell: null,
-			multiplexer: null,
-			textSizing: false,
-			tsp: false,
-			emoji: { vs16Wide: false, bareFits: false },
-			styledUnderlines: false,
-			italics: true,
-		};
+		this.capabilities = terminalCapabilities({ synchronizedOutput: sync });
 		this.writer = new FrameWriter({
 			columns,
 			rows,
