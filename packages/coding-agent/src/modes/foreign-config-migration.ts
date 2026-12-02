@@ -5,8 +5,9 @@
  * and Copilot once `enabledProviders` (or a legacy `skills|commands.enable*User` toggle, or
  * `CLAUDE_CONFIG_DIR`) opted in; it reads only their project-level config now. On the first
  * interactive launch after that change, a user who had opted in sees, per tool, what they
- * were inheriting and may symlink or copy it into the agent dir. A marker file in the agent
- * dir records that the offer ran; users who never opted in never see it.
+ * were inheriting and may symlink or copy it into the agent dir. A marker file in omp's state
+ * dir (the agent dir unless XDG relocates it) records that the offer ran; users who never
+ * opted in never see it.
  *
  * @example
  * const tools = await pendingForeignConfigMigration([settings.getGlobalSettings(), settings.getProjectSettings()]);
@@ -227,7 +228,9 @@ function providerIds(value: unknown): string[] {
 /**
  * The foreign tools whose `~/` config these settings layers had omp read, limited to the
  * sources they admitted; empty once the offer ran (marker present) or when nothing was
- * opted into. Called at interactive startup with the raw global and project layers.
+ * opted into. Resolving the marker copies a pre-XDG agent-dir marker into XDG state, so
+ * a finished review survives enabling XDG. Called at interactive startup with the raw
+ * global and project layers.
  */
 export async function pendingForeignConfigMigration(
 	layers: readonly RawSettings[],

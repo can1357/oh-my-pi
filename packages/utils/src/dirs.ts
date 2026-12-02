@@ -1066,7 +1066,11 @@ export function getLastChangelogVersionPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "last-changelog-version", "state");
 }
 
-/** Get the one-time foreign config review marker, adopting it when XDG relocates it. */
+/**
+ * Get the foreign config review marker (~/.omp/agent/foreign-config-reviewed; XDG default:
+ * $XDG_STATE_HOME/omp/foreign-config-reviewed). Copies a legacy agent-dir marker to the XDG
+ * path on first resolve, so a review answered before enabling XDG is not asked again.
+ */
 export function getForeignConfigReviewedPath(agentDir?: string): string {
 	const marker = dirs.agentSubdir(agentDir, "foreign-config-reviewed", "state");
 	adoptLegacyFile(path.join(agentDir ?? dirs.agentDir, "foreign-config-reviewed"), marker);
@@ -1102,7 +1106,7 @@ export function getComposerCacheDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, path.join("cache", "composer.db"), "cache");
 }
 
-/** Get the parsed task-agent cache file. */
+/** Get the parsed task-agent cache (~/.omp/agent/cache/task-agents.bin; XDG default: $XDG_CACHE_HOME/omp/cache/task-agents.bin). */
 export function getTaskAgentsCachePath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, path.join("cache", "task-agents.bin"), "cache");
 }
