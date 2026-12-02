@@ -7,6 +7,7 @@ import type { DetectedSpeech, SpeechDetector } from "../src/stt/endpointer";
 import * as registry from "../src/stt/models";
 import * as device from "../src/tiny/device";
 import * as runtime from "../src/stt/sherpa-runtime";
+import * as workerRuntime from "../src/subprocess/worker-runtime";
 
 // A stateful native-API double: each positive sample introduces a token, -1
 // ends an utterance, and token 3 needs inputFinished before it becomes ready.
@@ -440,5 +441,113 @@ describe("accelerated device fallback", () => {
 			error: "CUDA out of memory\nstack",
 		});
 		h.cancel("gpu");
+	});
+});
+
+describe("Whisper language detection in live sessions", () => {
+	// Sample values stand for what was said: English speech, German speech, or noise.
+	const ENGLISH = 0.5;
+	const GERMAN = 0.25;
+	const NOISE = 0.125;
+	const SOT = 9;
+	const TRANSCRIBE = 7;
+	const NO_TIMESTAMPS = 8;
+	const LANG_TO_ID = { "<|en|>": 0, "<|de|>": 1 };
+	const VOCAB = 10;
+	const chunk = (value: number, seconds = 0.3) => new Float32Array(16_000 * seconds).fill(value);
+
+	type Processor = (inputIds: bigint[][], logits: { dims: number[]; data: Float32Array }) => unknown;
+
+	/**
+	 * A multilingual Whisper double. Its pipeline emulates transformers.js generation of
+	 * the decoder prompt: with `language` it takes that language; with `logits_processor`
+	 * it greedily generates the prompt from `decoder_input_ids`, scoring German first iff
+	 * the audio holds German speech. Any separate model forward is counted.
+	 */
+	function fakeWhisper() {
+		const record = { forwards: 0, decodeLanguages: [] as unknown[] };
+		const model = Object.assign(
+			async () => {
+				record.forwards++;
+				throw new Error("a separate forward pass is not expected");
+			},
+			{
+				generation_config: {
+					decoder_start_token_id: SOT,
+					lang_to_id: LANG_TO_ID,
+					task_to_id: { transcribe: TRANSCRIBE },
+					no_timestamps_token_id: NO_TIMESTAMPS,
+					eos_token_id: 3,
+					begin_suppress_tokens: [],
+				},
+				_retrieve_init_tokens: ({ language }: { language: string }) => [
+					SOT,
+					LANG_TO_ID[`<|${language}|>` as keyof typeof LANG_TO_ID],
+				],
+			},
+		);
+		const pipeline = Object.assign(
+			async (audio: Float32Array, options: Record<string, unknown>) => {
+				let language = options.language;
+				const processors = options.logits_processor as Processor[] | undefined;
+				if (processors) {
+					const ids = [(options.decoder_input_ids as number[]).map(BigInt)];
+					while (ids[0]!.length < 4) {
+						const data = new Float32Array(VOCAB);
+						data[audio.includes(GERMAN) ? 1 : 0] = 2;
+						data[5] = 3; // a text token that would win without the processor
+						for (const processor of processors) processor(ids, { dims: [1, VOCAB], data });
+						ids[0]!.push(BigInt(data.indexOf(Math.max(...data))));
+					}
+					language = ids[0]![1] === 1n ? "de" : "en";
+				}
+				record.decodeLanguages.push(language);
+				return { text: audio.includes(GERMAN) ? "hallo" : audio.includes(ENGLISH) ? "hello" : "" };
+			},
+			{ model },
+		);
+		spyOn(device, "tinyModelDeviceLoadOrder").mockReturnValue(["cpu"]);
+		const transformers = { env: {}, LogLevel: { ERROR: 0 }, pipeline: async () => pipeline };
+		spyOn(workerRuntime, "loadTransformersRuntime").mockResolvedValue(transformers);
+		return record;
+	}
+
+	const whisperSpec = registry.getSttModelSpec("whisper-base")!;
+	let whisperKey: registry.SttModelKey;
+	beforeEach(() => {
+		// A fresh key per test: the worker keeps loaded models warm.
+		whisperKey = `whisper-worker-test-${nextKey}` as registry.SttModelKey;
+		spyOn(registry, "getSttModelSpec").mockImplementation(requested =>
+			requested === whisperKey ? whisperSpec : undefined,
+		);
+	});
+
+	it("pins the session language on the first utterance with words, not on noise", async () => {
+		const whisper = fakeWhisper();
+		const h = harness();
+		h.start("lang", whisperKey);
+		for (const audio of [chunk(NOISE), chunk(0), chunk(GERMAN), chunk(0), chunk(ENGLISH)]) {
+			h.send({ type: "stream_audio", id: "lang", audio });
+		}
+		h.stop("lang");
+		expect(await h.done("lang")).toBe("hallo hello");
+		// Noise detects as English but transcribes empty; German speech then decides the session.
+		expect(whisper.decodeLanguages).toEqual(["en", "de", "de"]);
+	});
+
+	it("detects within each preview and segment decode, without a separate model pass", async () => {
+		const whisper = fakeWhisper();
+		const h = harness();
+		h.start("previews", whisperKey);
+		for (let i = 0; i < 2; i++) {
+			h.send({ type: "stream_audio", id: "previews", audio: chunk(GERMAN, 0.6) });
+			await nextTurn();
+		}
+		h.stop("previews");
+		expect(await h.done("previews")).toBe("hallo");
+		expect(h.events.filter(event => event.type === "partial")).toHaveLength(2);
+		// Two previews and the final segment, each one decode that found German itself.
+		expect(whisper.decodeLanguages).toEqual(["de", "de", "de"]);
+		expect(whisper.forwards).toBe(0);
 	});
 });

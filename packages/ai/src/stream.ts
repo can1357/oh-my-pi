@@ -727,6 +727,7 @@ function createAssistantAuthError(message: AssistantMessage): Error {
 		status === undefined
 			? new AIError.ProviderResponseError(text, { kind: "runtime" })
 			: new ProviderHttpError(text, status);
+	if (AIError.isModelScopedLimit(message)) AIError.markModelScopedLimit(error);
 	return typeof message.errorId === "number" ? AIError.attach(error, message.errorId) : error;
 }
 

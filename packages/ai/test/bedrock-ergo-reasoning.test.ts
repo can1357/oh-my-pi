@@ -1,8 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { type BedrockOptions, streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
-import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, AssistantMessageEvent, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { BEDROCK_TEST_CONTEXT, bedrockEvent, bedrockTestModel } from "./helpers/bedrock-stream";
 import { userMessage } from "./helpers/uai7";
 import { assistantTurn, capturePayload } from "./helpers/uai8";
@@ -15,7 +14,7 @@ type Payload = {
 };
 
 const MODEL_ID = "global.amazon.ergo-1.0";
-const ergoModel = () => getBundledModel<"bedrock-converse-stream">("amazon-bedrock", MODEL_ID);
+const ergoModel = () => bedrockTestModel({ id: MODEL_ID, reasoning: true });
 
 function streamResult(frames: Uint8Array[], model: Model<"bedrock-converse-stream"> = ergoModel()) {
 	return streamBedrock(model, BEDROCK_TEST_CONTEXT, {
@@ -227,6 +226,41 @@ describe("Bedrock encrypted reasoning", () => {
 							{ type: "text", text: "391" },
 						],
 			);
+			const events: AssistantMessageEvent[] = [];
+			const streamed = streamBedrock(ergoModel(), BEDROCK_TEST_CONTEXT, {
+				bearerToken: "test-token",
+				fetch: async () =>
+					new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								for (const frame of terminalFrames([
+									...(order === "summary-first" ? [summary, encrypted] : [encrypted, summary]),
+									bedrockEvent("contentBlockStop", JSON.stringify({ contentBlockIndex: 0 })),
+									bedrockEvent(
+										"contentBlockDelta",
+										JSON.stringify({ contentBlockIndex: 1, delta: { text: "391" } }),
+									),
+									bedrockEvent("contentBlockStop", JSON.stringify({ contentBlockIndex: 1 })),
+								])) {
+									controller.enqueue(frame);
+								}
+								controller.close();
+							},
+						}),
+						{ headers: { "content-type": "application/vnd.amazon.eventstream" } },
+					),
+			});
+			for await (const event of streamed) events.push(event);
+			const summaryStart = events.find(
+				event => event.type === "thinking_start" && event.contentIndex === (order === "summary-first" ? 0 : 1),
+			);
+			expect(summaryStart).toBeDefined();
+			expect(
+				events.some(event => event.type === "thinking_end" && event.contentIndex === summaryStart?.contentIndex),
+			).toBe(true);
+			expect(
+				events.every(event => event.type !== "thinking_delta" || event.contentIndex === summaryStart?.contentIndex),
+			).toBe(true);
 		},
 	);
 
