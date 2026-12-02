@@ -1473,6 +1473,8 @@ pub struct ShellCommand {
 	source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// Signal numbers to deliver to the command while it runs.
 	signals: Option<flume::Receiver<i32>>,
+	/// [`ShellCommand::refusal_as_error`].
+	refusal_as_error: bool,
 }
 
 /// One environment change a [`ShellCommand`] makes for its own command,
@@ -1502,6 +1504,7 @@ impl ShellCommand {
 			env: Vec::new(),
 			source_snapshot: None,
 			signals: None,
+			refusal_as_error: false,
 		}
 	}
 
@@ -1520,6 +1523,7 @@ impl ShellCommand {
 			env: Vec::new(),
 			source_snapshot: None,
 			signals: None,
+			refusal_as_error: false,
 		}
 	}
 
@@ -1661,6 +1665,24 @@ impl ShellCommand {
 	pub fn signals(mut self, signals: flume::Receiver<i32>) -> Self {
 		self.signals = Some(signals);
 		self
+	}
+
+	/// Asks for a program the command names whose `exec` fails, after the
+	/// lookup found it, as the error of the request instead of the shell's
+	/// diagnostic: the error the system refused it with, or `ENOENT` when
+	/// the `exec` found nothing to run (on Unix). `env` reports such a
+	/// command in its own words and status, as coreutils' `env` reports a
+	/// command `execvp` refused. A builtin's own failure stays its own.
+	#[must_use]
+	pub fn refusal_as_error(mut self) -> Self {
+		self.refusal_as_error = true;
+		self
+	}
+
+	/// Whether [`ShellCommand::refusal_as_error`] was asked for.
+	#[must_use]
+	pub fn refusal_is_error(&self) -> bool {
+		self.refusal_as_error
 	}
 }
 

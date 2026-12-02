@@ -2298,6 +2298,21 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				Ok(ProbeResult::Stat(Some(st))) => st.kind == StatKind::Dir,
 				Ok(_) => false,
 			};
+			// A host that reports what it cannot run (`timeout`, `nohup`,
+			// `env`) hears of it as `execvp` fails: `ENOENT`, or `EACCES` for a
+			// directory, with no diagnostic.
+			#[cfg(unix)]
+			if refusal_to_host(vp) {
+				let errno = if dir { libc::EACCES } else { libc::ENOENT };
+				if let Some(run) = vp.runs.front() {
+					k.exec_refusals.insert(run.id, errno);
+				}
+				let s = st(vp);
+				s.status = if dir { 126 } else { 127 };
+				s.stage = Stage::Output;
+				exec_failed(k, cx, vp);
+				return None;
+			}
 			let (msg, status) = if dir {
 				(format!("{name}: cannot execute: Is a directory"), 126)
 			} else {
@@ -2646,6 +2661,26 @@ fn spawned_external(
 			k.emit_op(cx, vp, op.node, EventData::Spawn { pid, argv });
 		},
 		Err(err)
+			if refusal_to_host(vp)
+				&& err.raw_os_error().is_some()
+				&& !is_enoexec(&err, k.engine.config().platform) =>
+		{
+			// The host reports it in its own words (`timeout: failed to run
+			// command …`): no diagnostic, and the `exec` fails as a refused one
+			// does, with `execvp`'s status.
+			if let (Some(errno), Some(run)) = (err.raw_os_error(), vp.runs.front()) {
+				k.exec_refusals.insert(run.id, errno);
+			}
+			let s = st(vp);
+			s.status = if err.kind() == std::io::ErrorKind::NotFound {
+				127
+			} else {
+				126
+			};
+			s.stage = Stage::Output;
+			exec_failed(k, cx, vp);
+		},
+		Err(err)
 			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
 				&& !interp
 				&& (is_enoexec(&err, k.engine.config().platform)
@@ -2701,6 +2736,16 @@ fn spawned_external(
 		},
 	}
 	None
+}
+
+/// Whether the host hears of the failure of the `exec` running in `vp`
+/// instead of the user: it replaces a run submitted with
+/// [`Script::refusal_to_host`](crate::bash::Script::refusal_to_host). On Unix
+/// only, where the error is an `errno` the host reports as `execvp`'s.
+fn refusal_to_host(vp: &mut Vproc) -> bool {
+	cfg!(unix)
+		&& matches!(st(vp).control, Some(Transfer::Exec))
+		&& vp.runs.front().is_some_and(|run| run.refusal_to_host)
 }
 
 /// The failure of a prefix assignment to `UID`, `EUID`, `GID` or `EGID`

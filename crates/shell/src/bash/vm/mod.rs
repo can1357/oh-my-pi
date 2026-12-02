@@ -250,6 +250,22 @@ pub struct Script {
 	/// Immutable source input for a new subshell and its children only.
 	/// Host-owned, like its stdio files; not part of a restored image.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	/// On Unix, the host hears of an `exec` replacing the run's vproc that
+	/// fails: one the system refuses for any reason but `ENOEXEC` (the file
+	/// then runs as a script), or one that finds nothing to run (`ENOENT`;
+	/// `EACCES` for a directory), as `execvp` fails. The shell prints nothing
+	/// for it, the run ends with status 127 for `ENOENT` and 126 otherwise,
+	/// and [`Shell::exec_refusal`] has the error. Set it only for a script
+	/// whose one `exec` runs the command of a host that reports a command it
+	/// cannot run in its own words: the program `timeout` or `nohup` runs,
+	/// and `env`'s.
+	pub refusal_to_host: bool,
+	/// The new subshell stands for a program the caller runs (`timeout
+	/// prog`), as bash runs one: it starts with `xtrace` off and none of the
+	/// caller's DEBUG, ERR and RETURN traps, even under `functrace` or
+	/// `errtrace`, so neither traces nor traps see the words that run the
+	/// program.
+	pub as_program:      bool,
 }
 
 impl Script {
@@ -267,6 +283,8 @@ impl Script {
 			foreign_env:     Vec::new(),
 			unexport_env:    Vec::new(),
 			source_snapshot: None,
+			refusal_to_host: false,
+			as_program:      false,
 		}
 	}
 }
@@ -534,6 +552,12 @@ pub struct Kernel {
 	pub exec_signals:       HashMap<RunId, i32>,
 	/// Signal death associated with the most recently reported run.
 	pub reported_signal:    Option<(RunId, i32)>,
+	/// Errors of `exec`s that failed, replacing a run submitted with
+	/// [`Script::refusal_to_host`], pending its completion report; not
+	/// imaged, as callouts do not survive frame restoration.
+	pub exec_refusals:      HashMap<RunId, i32>,
+	/// Refusal associated with the most recently reported run.
+	pub reported_refusal:   Option<(RunId, i32)>,
 	/// Resource usage of submitted subshell runs that ended
 	/// ([`Vproc::usage`] of their vproc), pending their completion report;
 	/// not imaged, as callouts do not survive frame restoration.
@@ -664,6 +688,8 @@ impl Kernel {
 			exited: None,
 			exec_signals: HashMap::new(),
 			reported_signal: None,
+			exec_refusals: HashMap::new(),
+			reported_refusal: None,
 			run_usage: HashMap::new(),
 			reported_usage: None,
 			bangs: Vec::new(),
@@ -1847,6 +1873,7 @@ impl Shell {
 			env: Vec::new(),
 			started: false,
 			exit_trap_started: false,
+			refusal_to_host: script.refusal_to_host,
 		};
 		let stdio = match script.vproc {
 			VprocSel::Root => {
@@ -1864,6 +1891,7 @@ impl Shell {
 			foreign_env:  script.foreign_env,
 			unexport_env: script.unexport_env,
 			args:         script.args,
+			as_program:   script.as_program,
 		};
 		let p = &self.procs[parent];
 		let mut fds = p.fds.clone();
@@ -2203,6 +2231,7 @@ impl Shell {
 	fn report(&mut self) -> Option<Step> {
 		if let Some((run, status)) = self.k.done.pop_front() {
 			self.k.reported_signal = self.k.exec_signals.remove(&run).map(|signal| (run, signal));
+			self.k.reported_refusal = self.k.exec_refusals.remove(&run).map(|errno| (run, errno));
 			self.k.reported_usage = self.k.run_usage.remove(&run).map(|usage| (run, usage));
 			return Some(Step::Done { run, status });
 		}
@@ -2411,6 +2440,7 @@ impl Shell {
 		let usage = p.usage.as_deref().copied().filter(|_| p.transient);
 		for run in &runs {
 			self.k.exec_signals.remove(&run.id);
+			self.k.exec_refusals.remove(&run.id);
 			if let Some(usage) = usage {
 				self.k.run_usage.insert(run.id, usage);
 			}
@@ -2731,6 +2761,18 @@ impl Shell {
 			.map(|(_, signal)| signal)
 	}
 
+	/// The error of the `exec` replacing `run` that failed, if `run` was
+	/// submitted with [`Script::refusal_to_host`]: the shell printed nothing
+	/// for it, and the run's status is 127 for `ENOENT`, else 126. Ask
+	/// immediately after its [`Step::Done`].
+	pub fn exec_refusal(&self, run: RunId) -> Option<i32> {
+		self
+			.k
+			.reported_refusal
+			.filter(|(id, _)| *id == run)
+			.map(|(_, errno)| errno)
+	}
+
 	/// Resource usage of the externals submitted subshell `run` waited for,
 	/// itself or through the subshells and pipeline stages it ran
 	/// ([`crate::bash::ProcUsage`]); `None` when it ran none, or for a root
@@ -3005,12 +3047,13 @@ fn pause_handles(p: &mut Vproc, on: bool) {
 
 /// What a submitted script changes in the state its new subshell forks
 /// ([`Script::env`], [`Script::foreign_env`], [`Script::unexport_env`],
-/// [`Script::args`]).
+/// [`Script::args`], [`Script::as_program`]).
 struct ForkEdits {
 	env:          Vec<(BString, BString)>,
 	foreign_env:  Vec<(Option<BString>, Option<BString>)>,
 	unexport_env: Vec<BString>,
 	args:         Option<Vec<BString>>,
+	as_program:   bool,
 }
 
 impl ForkEdits {
@@ -3062,6 +3105,14 @@ impl ForkEdits {
 					var.attrs = var.attrs.without(Attrs::EXPORT);
 				}
 			}
+		}
+		if self.as_program {
+			use crate::bash::store::TrapKey;
+			// A program has no shell traps and does not trace.
+			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
+				image.del(Key::Trap(key));
+			}
+			image.put(Key::Opt(OptId::Xtrace), Record::Opt(false));
 		}
 		if let Some(args) = self.args {
 			// A copied function scope takes precedence: install the

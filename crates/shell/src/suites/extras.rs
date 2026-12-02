@@ -329,6 +329,292 @@ async fn find_exec_runs_commands() {
 	assert_eq!(out(&mut s, "find . -name x -exec cat {} +").await, "hello\n");
 }
 
+/// A directory of commands GNU's `execvp` cannot run, each for one reason:
+/// - `noexec`, a file without an execute bit (`EACCES`);
+/// - `ia`, a script whose `#!` interpreter is `noexec` (`EACCES`);
+/// - `s`, a script whose `#!` interpreter is a symlink to a name past
+///   `NAME_MAX` (`ENAMETOOLONG`, which only the `exec` sees);
+/// - `mi`, a script whose `#!` interpreter does not exist (`ENOENT`);
+/// - `d`, a directory (`EACCES`);
+///
+/// with `words` and `findroot` for `xargs` and `find` to run them on.
+#[cfg(target_os = "linux")]
+fn cannot_run_dir() -> tempfile::TempDir {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let at = |name: &str| dir.path().join(name);
+	let write = |name: &str, text: &str, mode: u32| {
+		std::fs::write(at(name), text).unwrap();
+		std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(mode)).unwrap();
+	};
+	std::fs::write(at("words"), "1\n2\n3\n").unwrap();
+	std::fs::create_dir_all(at("findroot/a")).unwrap();
+	std::fs::write(at("findroot/f1"), "").unwrap();
+	std::fs::write(at("findroot/a/f2"), "").unwrap();
+	write("noexec", "echo ran\n", 0o644);
+	write("ia", &format!("#!{}\n", at("noexec").display()), 0o755);
+	std::os::unix::fs::symlink(at(&"0".repeat(256)), at("ll")).unwrap();
+	write("s", &format!("#!{}\n", at("ll").display()), 0o755);
+	write("mi", "#!/nonexistent/interpreter\n", 0o755);
+	std::fs::create_dir(at("d")).unwrap();
+	dir
+}
+
+/// The commands of [`cannot_run_dir`] a wrapper cannot run, with the status
+/// and error GNU's wrappers give for them after `execvp`: 127 for `ENOENT`
+/// (by name, by path, or for a `#!` interpreter), else 126.
+#[cfg(target_os = "linux")]
+const CANNOT_RUN: [(&str, i32, &str); 7] = [
+	("no-such-command-here", 127, "No such file or directory"),
+	("./nosuch", 127, "No such file or directory"),
+	("./mi", 127, "No such file or directory"),
+	("./noexec", 126, "Permission denied"),
+	("./ia", 126, "Permission denied"),
+	("./d", 126, "Permission denied"),
+	("./s", 126, "File name too long"),
+];
+
+/// Runs `WRAPPER "$P"` (`env`, `timeout 5`, `nohup`) in `dir`, `P` being
+/// `program`, with `LC_ALL` set to `locale` and the variables `env`, and
+/// asserts `expected`: the status, stdout and stderr GNU coreutils gives
+/// there. Where `/usr/bin/NAME --version` names GNU coreutils, that program
+/// runs the same command too (named `NAME`), as a check of `expected`
+/// itself; elsewhere (no `/usr/bin/NAME`, or another implementation) pi's
+/// answer alone is checked.
+#[cfg(target_os = "linux")]
+async fn assert_wrapper_as_coreutils(
+	dir: &Path,
+	wrapper: &str,
+	program: &str,
+	locale: &str,
+	env: &[(&str, &str)],
+	expected: (i32, &str, &str),
+) {
+	use std::os::unix::process::CommandExt as _;
+
+	let mut vars = vec![("LC_ALL", locale), ("P", program)];
+	vars.extend_from_slice(env);
+	let ran = run(&mut session_in(dir, &vars), &format!("{wrapper} \"$P\"")).await;
+	let case = format!("LC_ALL={locale} {env:?} {wrapper} {program:?}");
+	assert_eq!((ran.status, ran.stdout.as_str(), ran.stderr.as_str()), expected, "{case}");
+	let words: Vec<&str> = wrapper.split(' ').collect();
+	let gnu_path = format!("/usr/bin/{}", words[0]);
+	if !is_gnu_coreutils(&gnu_path) {
+		return;
+	}
+	let gnu = std::process::Command::new(&gnu_path)
+		.arg0(words[0])
+		.args(&words[1..])
+		.arg(program)
+		.current_dir(dir)
+		.env("LC_ALL", locale)
+		.envs(env.iter().copied())
+		.stdin(std::process::Stdio::null())
+		.output()
+		.unwrap();
+	let (gnu_out, gnu_err) =
+		(String::from_utf8_lossy(&gnu.stdout), String::from_utf8_lossy(&gnu.stderr));
+	let gnu = (gnu.status.code().unwrap(), &*gnu_out, &*gnu_err);
+	assert_eq!(gnu, expected, "{case}: {gnu_path} itself");
+}
+
+/// Whether the program at `path` is GNU coreutils', as the first line of
+/// its `--version` says.
+#[cfg(target_os = "linux")]
+fn is_gnu_coreutils(path: &str) -> bool {
+	std::process::Command::new(path)
+		.arg("--version")
+		.stdin(std::process::Stdio::null())
+		.output()
+		.is_ok_and(|out| {
+			String::from_utf8_lossy(&out.stdout)
+				.lines()
+				.next()
+				.is_some_and(|line| line.contains("(GNU coreutils)"))
+		})
+}
+
+/// `env PROGRAM` for each of [`CANNOT_RUN`], as GNU's `env` reports it:
+/// `env: 'NAME': ERROR`. Its lookup refuses all but `./s`, whose `#!`
+/// interpreter only the system's `exec` refuses.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_reports_a_command_it_cannot_run_as_coreutils() {
+	let dir = cannot_run_dir();
+	for (program, status, error) in CANNOT_RUN {
+		let stderr = format!("env: '{program}': {error}\n");
+		let expected = (status, "", stderr.as_str());
+		assert_wrapper_as_coreutils(dir.path(), "env", program, "C", &[], expected).await;
+	}
+}
+
+/// `timeout 5 PROGRAM` for each of [`CANNOT_RUN`], as GNU's `timeout`
+/// reports it: `timeout: failed to run command 'NAME': ERROR`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_reports_a_command_it_cannot_run_as_coreutils() {
+	let dir = cannot_run_dir();
+	for (program, status, error) in CANNOT_RUN {
+		let stderr = format!("timeout: failed to run command '{program}': {error}\n");
+		let expected = (status, "", stderr.as_str());
+		assert_wrapper_as_coreutils(dir.path(), "timeout 5", program, "C", &[], expected).await;
+	}
+}
+
+/// `nohup PROGRAM` for each of [`CANNOT_RUN`], as GNU's `nohup` reports it:
+/// `nohup: failed to run command 'NAME': ERROR`, the same in the C and the
+/// UTF-8 locale (its quotes are a shell word's, not the locale's).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nohup_reports_a_command_it_cannot_run_as_coreutils() {
+	let dir = cannot_run_dir();
+	for locale in ["C", "C.UTF-8"] {
+		for (program, status, error) in CANNOT_RUN {
+			let stderr = format!("nohup: failed to run command '{program}': {error}\n");
+			let expected = (status, "", stderr.as_str());
+			assert_wrapper_as_coreutils(dir.path(), "nohup", program, locale, &[], expected).await;
+		}
+	}
+}
+
+/// `timeout` and `nohup` find a command as the shell does: a file that
+/// cannot be run earlier on `PATH` is passed over for one that can, as by
+/// GNU's, and a name the shell's hash table holds runs from it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_find_a_command_as_the_shell_does() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	for (sub, mode) in [("a", 0o644), ("b", 0o755)] {
+		std::fs::create_dir(p.join(sub)).unwrap();
+		let file = p.join(sub).join("foo");
+		std::fs::write(&file, format!("#!/bin/sh\necho {}\n", sub.to_uppercase())).unwrap();
+		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+	}
+	let path = format!(
+		"{}:{}:{}",
+		p.join("a").display(),
+		p.join("b").display(),
+		std::env::var("PATH").unwrap()
+	);
+	for wrapper in ["timeout 5", "nohup"] {
+		let path = [("PATH", path.as_str())];
+		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path, (0, "B\n", "")).await;
+		let command = format!("hash -p /bin/echo myecho; {wrapper} myecho hi");
+		let ran = run(&mut session_in(p, &[]), &command).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+			(0, "hi\n", ""),
+			"{wrapper}"
+		);
+	}
+}
+
+/// `set -x` traces the wrapper's command line as the caller wrote it, and
+/// none of the words that run its program; a DEBUG trap under `set -T` sees
+/// only the caller's command, as for a program bash runs.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_trace_only_their_own_command_line() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut s = session_in(dir.path(), &[]);
+	for wrapper in ["timeout 5", "nohup"] {
+		let ran = run(&mut s, &format!("set -x; {wrapper} /bin/echo hi")).await;
+		assert_eq!(
+			(ran.stdout.as_str(), ran.stderr.as_str()),
+			("hi\n", &*format!("+ {wrapper} /bin/echo hi\n")),
+			"{wrapper}"
+		);
+		let trapped = "trap 'echo \"D:$BASH_COMMAND\" >&2' DEBUG";
+		let command = format!("set +x -T; {trapped}; {wrapper} /bin/true; trap - DEBUG");
+		let ran = run(&mut s, &command).await;
+		let seen: Vec<&str> = ran
+			.stderr
+			.lines()
+			.filter(|line| line.starts_with("D:"))
+			.collect();
+		assert_eq!(
+			seen,
+			[format!("D:{wrapper} /bin/true"), "D:trap - DEBUG".to_owned()],
+			"{wrapper}: {}",
+			ran.stderr
+		);
+	}
+}
+
+/// A function or a builtin still runs under `timeout` and `nohup` (pi's
+/// own), though a program they cannot run is reported as GNU's do.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_still_run_functions_and_builtins() {
+	let dir = tempfile::tempdir().unwrap();
+	let mut s = session_in(dir.path(), &[]);
+	for wrapper in ["timeout 5", "nohup"] {
+		let command = format!("f() {{ echo F \"$@\"; }}; {wrapper} f 1; {wrapper} echo b");
+		let ran = run(&mut s, &command).await;
+		assert_eq!((ran.status, ran.stdout.as_str()), (0, "F 1\nb\n"), "{wrapper}: {}", ran.stderr);
+	}
+}
+
+/// A file the lookup finds but none may run (no execute bit, a directory, a
+/// `#!` interpreter without one): `xargs` tries the first line only, stops,
+/// and exits 126 with its own `Command could not be run: permission denied`,
+/// not the shell's diagnostic.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xargs_stops_with_126_for_a_command_it_may_not_run() {
+	let dir = cannot_run_dir();
+	for program in ["./noexec", "./d", "./ia"] {
+		let command = format!("xargs -t -n1 {program} < words");
+		let ran = run(&mut session_in(dir.path(), &[]), &command).await;
+		let (tried, said): (Vec<&str>, Vec<&str>) = ran
+			.stderr
+			.lines()
+			.partition(|line| line.starts_with(&format!("{program} ")));
+		assert_eq!((ran.status, ran.stdout.as_str()), (126, ""), "{program}: {}", ran.stderr);
+		assert_eq!(tried, [format!("{program} 1")], "{program}: xargs went on after the first line");
+		assert_eq!(said, ["xargs: Command could not be run: permission denied"], "{program}");
+	}
+}
+
+/// `find -exec … +` and `-exec … ;` with a command the lookup refuses:
+/// `Failed to run NAME: ERROR`, find's own words, once per command line, in
+/// any locale; find goes on, and exits 1 for `+` (0 for `;`, whose failure
+/// is only the test's). One command line per directory with `-execdir`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_reports_a_command_it_cannot_start() {
+	let dir = cannot_run_dir();
+	let p = dir.path();
+	let abs = |name: &str| p.join(name).display().to_string();
+	for locale in ["C", "C.UTF-8"] {
+		let mut s = session_in(p, &[("LC_ALL", locale)]);
+		let mut check = async |command: String, program: &str, said: &str, times: usize, rc: i32| {
+			let ran = run(&mut s, &format!("{command}; echo rc=$?")).await;
+			assert_eq!(ran.stdout, format!("rc={rc}\n"), "{locale} {command}: {}", ran.stderr);
+			let message = format!("Failed to run {program}: {said}");
+			let said: Vec<&str> = ran.stderr.lines().collect();
+			assert_eq!(said, vec![message.as_str(); times], "{locale} {command}");
+		};
+		for (program, said) in [
+			("no-such-command-here", "entity not found"),
+			("./noexec", "permission denied"),
+			("./d", "permission denied"),
+		] {
+			check(format!("find findroot -type f -exec {program} {{}} +"), program, said, 1, 1).await;
+			check(format!("find findroot -type f -exec {program} {{}} \\;"), program, said, 2, 0)
+				.await;
+		}
+		for (name, said) in [("noexec", "permission denied"), ("nosuch", "entity not found")] {
+			let execdir = format!("find findroot -type f -execdir {} {{}} +", abs(name));
+			check(execdir, &abs(name), said, 2, 1).await;
+		}
+	}
+}
+
 /// A shell a utility starts in another directory (`find -execdir`) has that
 /// directory as `$PWD`: like bash, it does not keep an inherited `$PWD` that
 /// names another one.

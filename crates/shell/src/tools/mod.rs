@@ -596,13 +596,16 @@ impl Tool {
 	}
 
 	/// `run` (one of the tool's subshells) ended, having used `usage`;
-	/// `false` when it is not the tool's.
+	/// `false` when it is not the tool's. `refusal` is the error of its
+	/// `exec` that failed, for a subshell that asked to hear of it
+	/// ([`Shell::exec_refusal`]).
 	fn on_done(
 		&mut self,
 		run: RunId,
 		status: i32,
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
+		refusal: Option<i32>,
 	) -> bool {
 		let child = match self {
 			Self::Time(t) => return t.on_done(run, status, signal, usage),
@@ -610,9 +613,9 @@ impl Tool {
 			Self::Nohup(t) => &mut t.child,
 			Self::Git(t) => &mut t.child,
 			Self::Urlmap(t) => &mut t.child,
-			Self::Extra(t) => return t.on_done(run, status, signal),
+			Self::Extra(t) => return t.on_done(run, status, signal, refusal),
 		};
-		child.on_done(run, status)
+		child.on_done(run, status, refusal)
 	}
 
 	const fn child(&self) -> &Child {
@@ -651,12 +654,27 @@ struct Child {
 	status:   Option<i32>,
 	/// Its externals are spawned for measurement (`time`).
 	measured: bool,
+	/// A program its command names runs through the subshell's `exec`, whose
+	/// failure the tool reports itself ([`Child::cannot_run`]): `timeout`,
+	/// `nohup`.
+	reports:  bool,
+	/// The error of that `exec`, once the subshell ended.
+	refusal:  Option<i32>,
 }
 
 impl Child {
 	/// Run `argv` (`"$@"`, so functions, builtins and externals run as
 	/// anywhere) in a subshell of the caller under a fresh label;
 	/// `redirect` is appended to the command (`>&2`).
+	///
+	/// With [`Child::reports`], a name that is no function and no builtin is
+	/// a program, which the subshell `exec`s: the shell's `exec` finds it as
+	/// it finds any command (its hash table, `PATH`; a name with a separator
+	/// as written), and an `exec` that fails ends the subshell with
+	/// [`Child::refusal`] instead of the shell's diagnostic
+	/// ([`Script::refusal_to_host`]). That subshell stands for the program
+	/// ([`Script::as_program`]): neither `set -x` nor the caller's DEBUG
+	/// trap sees the `exec`.
 	fn start(
 		&mut self,
 		api: &mut ShellApi<'_, '_>,
@@ -670,7 +688,21 @@ impl Child {
 		if self.measured {
 			turn.log.measure(self.label);
 		}
-		let mut script = Script::command(format!("\"$@\"{redirect}").into_bytes());
+		// A function or a builtin runs as `"$@"`; any other name is a program.
+		let program = match argv.first() {
+			Some(name) if self.reports => {
+				!api.has_function(name.as_bstr()) && !extra::runs_in_process(name, turn.config)
+			},
+			_ => false,
+		};
+		let source = if program {
+			// Quoted, so no alias applies; `builtin`, so no function named
+			// `exec` runs.
+			format!("\\builtin exec -- \"$@\"{redirect}")
+		} else {
+			format!("\"$@\"{redirect}")
+		};
+		let mut script = Script::command(source.into_bytes());
 		script.args = Some(argv);
 		// The command's environment, per-command assignments included.
 		script.env = call
@@ -678,7 +710,10 @@ impl Child {
 			.iter()
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
+		script.refusal_to_host = program;
+		script.as_program = program;
 		self.status = None;
+		self.refusal = None;
 		let lineage = Lineage { label: self.label, detached };
 		// `nohup` (the detached tool) execs its operand: its subshell stands
 		// for the command, so `$!` of `nohup cmd &` is the program's pid.
@@ -689,17 +724,27 @@ impl Child {
 		});
 	}
 
-	fn on_done(&mut self, run: RunId, status: i32) -> bool {
+	fn on_done(&mut self, run: RunId, status: i32, refusal: Option<i32>) -> bool {
 		if self.run != Some(run) || self.status.is_some() {
 			return false;
 		}
 		self.status = Some(status);
+		self.refusal = refusal;
 		true
 	}
 
 	/// The run, while its `Done` is still to come.
 	fn pending(&self) -> Option<RunId> {
 		self.run.filter(|_| self.status.is_none())
+	}
+
+	/// Once the subshell ended: the `strerror` text of the program it could
+	/// not run, which `timeout` and `nohup` print as GNU's do (`failed to run
+	/// command`); `None` after the first call. The run's status is then
+	/// `execvp`'s: 127 for `ENOENT`, else 126.
+	fn cannot_run(&mut self) -> Option<std::borrow::Cow<'static, str>> {
+		let errno = self.refusal.take()?;
+		Some(crate::bash::diag::strerror(&std::io::Error::from_raw_os_error(errno)))
 	}
 }
 
@@ -775,18 +820,21 @@ impl ToolCalls {
 	/// A run that is not the session's own ended; `true` when it belonged
 	/// to a tool (the driver ignores it then). `signal` is the actual
 	/// signal death of a command replacing the run, not an exit code;
-	/// `usage` what its externals used ([`Shell::run_usage`]).
+	/// `usage` what its externals used ([`Shell::run_usage`]); `refusal` the
+	/// error of an `exec` that failed, for a run that asked to hear of it
+	/// ([`Shell::exec_refusal`]).
 	pub fn on_done(
 		&mut self,
 		run: RunId,
 		status: i32,
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
+		refusal: Option<i32>,
 	) -> bool {
 		if self
 			.active
 			.iter_mut()
-			.any(|(_, tool)| tool.on_done(run, status, signal, usage))
+			.any(|(_, tool)| tool.on_done(run, status, signal, usage, refusal))
 		{
 			return true;
 		}

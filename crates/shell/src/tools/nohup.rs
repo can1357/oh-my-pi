@@ -6,9 +6,12 @@
 //! end its externals at teardown. A signal aimed at the `nohup` itself
 //! (`kill $!` of `nohup cmd &`, `kill %1`) still reaches the command, as it
 //! reaches the program a real `nohup` `exec`s. Unlike coreutils, `SIGHUP` is
-//! not masked and output is not redirected to `nohup.out`.
+//! not masked and output is not redirected to `nohup.out`. A command it
+//! cannot run is reported as coreutils' `nohup` reports it: `nohup: failed
+//! to run command 'NAME': ERROR`, status 127 when nothing is found and 126
+//! otherwise.
 
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 
 use super::{Child, Out, Turn};
 use crate::bash::{CallOutcome, ShellApi, ToolCall};
@@ -59,6 +62,8 @@ pub(super) struct Nohup {
 	out:              Out,
 	/// The command, until it starts.
 	command:          Option<Vec<BString>>,
+	/// The command's name, once it started.
+	name:             BString,
 	/// The answer without running anything.
 	exit:             Option<i32>,
 }
@@ -81,7 +86,9 @@ impl Nohup {
 				(None, Some(EXIT_FAILURE))
 			},
 		};
-		Self { child: Child::default(), call, out, command, exit }
+		// A program it cannot run is reported as GNU's `nohup` reports it.
+		let child = Child { reports: true, ..Child::default() };
+		Self { child, call, out, command, name: BString::default(), exit }
 	}
 
 	pub(super) fn advance(
@@ -90,11 +97,22 @@ impl Nohup {
 		turn: &mut Turn<'_>,
 	) -> Option<CallOutcome> {
 		if let Some(command) = self.command.take() {
+			self.name = command.first().cloned().unwrap_or_default();
 			self.child.start(api, turn, &self.call, command, true, "");
 		}
 		let code = self.exit.or(self.child.status)?;
+		if let Some(text) = self.child.cannot_run() {
+			self.out.push(2, failed_to_run(&self.name, &text));
+		}
 		self.out.flush(api).then_some(CallOutcome::Exit(code))
 	}
+}
+
+/// GNU `nohup`'s message for a command it could not run, the error's
+/// `strerror` text being `text`; its status is `execvp`'s (127 for
+/// `ENOENT`, else 126).
+fn failed_to_run(command: &[u8], text: &str) -> String {
+	format!("nohup: failed to run command '{}': {text}\n", command.to_str_lossy())
 }
 
 #[cfg(test)]
