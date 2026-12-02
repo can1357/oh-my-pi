@@ -10,6 +10,7 @@
 - Added `fallbackImageCountBudget` to `models.yml`: the per-request image limit for models no catalog rule or `imageCountBudget` covers (default 5), or `off` to send every image ([#20477](https://github.com/can1357/oh-my-pi/issues/20477))
 - `/resume` folds a conversation's rewinds, edits and retries into one row that resumes its newest branch ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
 - Alt+E in `/resume` unfolds a conversation into its tree: the prompt each branch split after, and each resumable branch named by what it asked next ([#21826](https://github.com/can1357/oh-my-pi/issues/21826))
+- Added `task.maxConcurrencyPerAgent` and `task.agentConcurrencyOverrides` to cap concurrent subagents per agent type; extra spawns of a capped type queue without blocking other agent types ([#21209](https://github.com/can1357/oh-my-pi/pull/21209) by [@dev-dami](https://github.com/dev-dami))
 
 ### Fixed
 

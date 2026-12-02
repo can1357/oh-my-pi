@@ -307,6 +307,10 @@ and the bundled scout/sonic ceiling, so it can raise a budget the global setting
 disables that agent's guard, and `null` clears an entry from a lower settings layer. Agents without an
 entry keep the global setting capped by their bundled ceiling. See [task](./tools/task.md#limits--caps).
 
+Concurrency caps use the same exact-name keys: a `task.agentConcurrencyOverrides[agentName]` entry (a
+non-negative integer, `0` = unlimited) replaces `task.maxConcurrencyPerAgent` for that agent, and
+`null` clears an entry from a lower settings layer. See [task](./tools/task.md#limits--caps).
+
 Service-tier precedence is independent of model selection: an exact, case-sensitive
 `task.agentServiceTierOverrides[agentName]` entry overrides `tier.subagent`; an absent entry preserves
 the global behavior. `inherit` snapshots the parent session's live per-family tiers (including

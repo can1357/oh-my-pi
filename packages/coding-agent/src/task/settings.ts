@@ -21,6 +21,7 @@ const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSetti
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
 const EMPTY_AGENT_SOFT_REQUEST_BUDGET: Record<string, number | null> = {};
+const EMPTY_AGENT_CONCURRENCY_OVERRIDES: Record<string, number | null> = {};
 
 const DEFAULT_AGENT_MODEL_OVERRIDES: Record<string, string | string[]> = {};
 
@@ -463,6 +464,63 @@ export const cfgTaskMaxConcurrency = register({
 		],
 	},
 });
+
+export const cfgTaskMaxConcurrencyPerAgent = register({
+	id: "task.maxConcurrencyPerAgent",
+	protocolDefault: ["rpc", "acp"],
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Max Concurrent Tasks Per Agent",
+		description:
+			"Maximum number of subagents of one agent type running concurrently; extra spawns of that type queue without taking a Max Concurrent Tasks slot. A task.agentConcurrencyOverrides entry replaces this for the agent it names.",
+		options: [
+			{ value: "0", label: "Unlimited", description: "Default" },
+			{ value: "1", label: "1 task" },
+			{ value: "2", label: "2 tasks" },
+			{ value: "4", label: "4 tasks" },
+			{ value: "8", label: "8 tasks" },
+			{ value: "16", label: "16 tasks" },
+		],
+	},
+});
+
+/**
+ * Validates `task.agentConcurrencyOverrides`: exact agent name → concurrency cap, a
+ * non-negative integer (0 = unlimited for that agent). A `null` entry clears one
+ * inherited from a lower-priority settings layer.
+ */
+function validateAgentConcurrencyOverrides(value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (!isRecord(value)) {
+		const received = Array.isArray(value) ? "an array" : `a ${typeof value}`;
+		throw new Error(
+			`Invalid task.agentConcurrencyOverrides: expected a map of agent name to concurrency cap, got ${received}.`,
+		);
+	}
+	for (const [agentName, cap] of Object.entries(value)) {
+		if (cap === null || (typeof cap === "number" && Number.isSafeInteger(cap) && cap >= 0)) continue;
+		throw new Error(
+			`Invalid task.agentConcurrencyOverrides.${agentName}: expected a non-negative integer (0 = unlimited), got ${Bun.inspect(cap)}.`,
+		);
+	}
+}
+
+export const cfgTaskAgentConcurrencyOverrides = register({
+	id: "task.agentConcurrencyOverrides",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: EMPTY_AGENT_CONCURRENCY_OVERRIDES,
+	validate: validateAgentConcurrencyOverrides,
+});
+
+/** `agentName`'s concurrency cap: its `task.agentConcurrencyOverrides` entry, else `task.maxConcurrencyPerAgent`; 0 = unlimited. */
+export function agentConcurrencyLimit(agentName: string, settings: Settings): number {
+	const override = cfgTaskAgentConcurrencyOverrides.get(settings)?.[agentName];
+	return typeof override === "number" ? override : cfgTaskMaxConcurrencyPerAgent.get(settings);
+}
 
 function validateWorkerThreads(value: unknown): void {
 	if (value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)) return;

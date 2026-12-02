@@ -50,7 +50,7 @@ import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./ev
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
-import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
+import { mapWithConcurrencyLimitAllSettled } from "./parallel";
 import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
@@ -62,13 +62,15 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "./structured-subagent";
-import { type SpawnPermit, SpawnRun } from "./spawn-run";
+import { SpawnPermits } from "./spawn-permits";
+import { SpawnRun } from "./spawn-run";
 import { type TaskLauncher, TaskLaunchSession } from "./speculative-launch";
 import type { TextTap } from "../job-widgets/text-tap";
 import type { SubagentToolResult, WakeJobUpdate } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 import { cfgAsyncEnabled } from "../tools/settings";
 import {
+	agentConcurrencyLimit,
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableEffort,
@@ -796,19 +798,19 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	readonly #discoveredAgents: AgentDefinition[];
 	readonly #blockedAgent: string | undefined;
 	/**
-	 * One semaphore per TaskTool instance (i.e. per session): bounds concurrent
-	 * subagents across parallel `task` calls within the session. Resized in
-	 * place from `task.maxConcurrency` before every acquire/release so a
-	 * mid-session settings change (UI toggle, `/settings`) applies to both new
-	 * spawns and work already parked in the semaphore queue.
+	 * One permit set per TaskTool instance (i.e. per session): bounds concurrent
+	 * subagents across parallel `task` calls within the session, globally
+	 * (`task.maxConcurrency`) and per agent type (`task.maxConcurrencyPerAgent`,
+	 * `task.agentConcurrencyOverrides`). Limits are read before every
+	 * acquire/release so a mid-session settings change (UI toggle, `/settings`)
+	 * applies to both new spawns and work already queued.
 	 */
-	#spawnSemaphore: Semaphore | undefined;
+	readonly #spawnPermits = new SpawnPermits({
+		global: () => cfgTaskMaxConcurrency.get(this.session.settings),
+		perAgent: agent => agentConcurrencyLimit(agent, this.session.settings),
+	});
 	/** Whether a spawn result already carried the job-lifecycle reference. */
 	#lifecycleShown = false;
-	readonly #permit: SpawnPermit = {
-		acquire: signal => this.#getSpawnSemaphore().acquire(signal),
-		release: () => this.#releaseSpawnSemaphore(),
-	};
 	/** Streamed calls' speculative launches, keyed by tool-call id until dispatch adopts or discards them. */
 	readonly #launchSessions = new Map<string, TaskLaunchSession>();
 	/**
@@ -988,7 +990,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return manager;
 	}
 
-	/** Start one spawn's subagent run behind the session semaphore. */
+	/** Start one spawn's subagent run behind the session's global and per-agent permits. */
 	#launch(spawn: {
 		toolCallId: string;
 		params: TaskParams;
@@ -999,8 +1001,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const { agentId } = spawn;
 		const onWakeJob =
 			spawn.detached && agentId ? (update: WakeJobUpdate) => this.#wakeJobSinks.get(agentId)?.(update) : undefined;
+		// Same resolution as `runStructuredSubagent`, so the cap keys on the agent that actually runs.
+		const agent = spawn.params.agent?.trim() || this.#defaultAgent();
 		return new SpawnRun(
-			this.#permit,
+			this.#spawnPermits.for(agent),
 			run =>
 				this.#runSpawn(
 					spawn.toolCallId,
@@ -1042,20 +1046,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
 		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
-	}
-
-	#getSpawnSemaphore(): Semaphore {
-		const max = cfgTaskMaxConcurrency.get(this.session.settings);
-		if (this.#spawnSemaphore) {
-			this.#spawnSemaphore.resize(max);
-		} else {
-			this.#spawnSemaphore = new Semaphore(max);
-		}
-		return this.#spawnSemaphore;
-	}
-
-	#releaseSpawnSemaphore(): void {
-		this.#getSpawnSemaphore().release();
 	}
 
 	/**

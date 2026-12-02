@@ -15,7 +15,11 @@ import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
-import { cfgTaskAgentModelOverrides, cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskAgentModelOverrides,
+	cfgTaskMaxConcurrency,
+	cfgTaskMaxConcurrencyPerAgent,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -532,5 +536,123 @@ describe("task spawn routing", () => {
 		await pollUntil(() => runs.started.length === 5);
 		runs.release("Fifth");
 		await Promise.all(jobs.map(job => job.promise));
+	});
+
+	describe("per-agent concurrency", () => {
+		beforeEach(() => {
+			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+				agents: [taskAgent, { ...taskAgent, name: "scout", description: "Scout agent" }],
+				projectAgentsDir: null,
+			});
+		});
+
+		it("queues spawns past an agent's override while another agent type still starts", async () => {
+			const runs = mockGatedRuns();
+			const { spawn } = await setup({ "task.maxConcurrency": 4, "task.agentConcurrencyOverrides": { task: 1 } });
+			const first = await spawn("First");
+			await pollUntil(() => runs.started.length === 1);
+			const second = await spawn("Second");
+			const scout = await spawn("Scouty", { agent: "scout" });
+			await pollUntil(() => runs.started.length === 2);
+			await Bun.sleep(20);
+			expect(runs.started.toSorted()).toEqual(["First", "Scouty"]);
+			expect(second.queued).toBe(true);
+
+			runs.release("First");
+			await first.promise;
+			await pollUntil(() => runs.started.length === 3);
+			expect(runs.started[2]).toBe("Second");
+			runs.release("Second");
+			runs.release("Scouty");
+			await Promise.all([second.promise, scout.promise]);
+		});
+
+		it("caps every agent at task.maxConcurrencyPerAgent unless an override says otherwise", async () => {
+			const runs = mockGatedRuns();
+			const { spawn } = await setup({
+				"task.maxConcurrencyPerAgent": 1,
+				"task.agentConcurrencyOverrides": { scout: 0, task: null },
+			});
+			const jobs = [
+				await spawn("First"),
+				await spawn("Second"),
+				await spawn("ScoutA", { agent: "scout" }),
+				await spawn("ScoutB", { agent: "scout" }),
+			];
+			await pollUntil(() => runs.started.length === 3);
+			await Bun.sleep(20);
+			// `scout: 0` lifts the default cap for scouts; `task: null` falls back to it.
+			expect(runs.started.sort()).toEqual(["First", "ScoutA", "ScoutB"]);
+			expect(jobs[1]!.queued).toBe(true);
+			for (const name of ["First", "Second", "ScoutA", "ScoutB"]) runs.release(name);
+			await Promise.all(jobs.map(job => job.promise));
+		});
+
+		it("admits queued spawns when the per-agent cap is raised mid-session", async () => {
+			const runs = mockGatedRuns();
+			const { session, spawn } = await setup({ "task.maxConcurrencyPerAgent": 1 });
+			const jobs = [await spawn("First"), await spawn("Second"), await spawn("Third")];
+			await pollUntil(() => runs.started.length === 1);
+
+			cfgTaskMaxConcurrencyPerAgent.override(session.settings, 0);
+			// Any spawn re-reads the limits, so the queued task spawns start alongside the scout.
+			const scout = await spawn("Scouty", { agent: "scout" });
+			await pollUntil(() => runs.started.length === 4);
+			for (const name of ["First", "Second", "Third", "Scouty"]) runs.release(name);
+			await Promise.all([...jobs, scout].map(job => job.promise));
+		});
+
+		it("does not hold a global slot while a capped spawn is queued", async () => {
+			const runs = mockGatedRuns();
+			const { spawn } = await setup({ "task.maxConcurrency": 2, "task.agentConcurrencyOverrides": { task: 1 } });
+			const jobs = [await spawn("First"), await spawn("Second"), await spawn("Third")];
+			// Second and Third wait on the task cap; if they held global slots Scouty could not start.
+			const scout = await spawn("Scouty", { agent: "scout" });
+			await pollUntil(() => runs.started.length === 2);
+			await Bun.sleep(20);
+			expect(runs.started.toSorted()).toEqual(["First", "Scouty"]);
+			for (const name of ["First", "Second", "Third", "Scouty"]) runs.release(name);
+			await Promise.all([...jobs, scout].map(job => job.promise));
+		});
+
+		it("gives back the agent slot of a spawn cancelled while queued for it or for the global cap", async () => {
+			const runs = mockGatedRuns();
+			const { manager, spawn } = await setup({
+				"task.maxConcurrency": 2,
+				"task.agentConcurrencyOverrides": { task: 1 },
+			});
+			const scouts = [await spawn("ScoutA", { agent: "scout" }), await spawn("ScoutB", { agent: "scout" })];
+			await pollUntil(() => runs.started.length === 2);
+			// First takes the only task slot and waits on the global cap; cancelling it must return the task slot.
+			const first = await spawn("First");
+			expect(manager.cancel(first.id)).toBe(true);
+			await first.promise;
+			expect(first.status).toBe("cancelled");
+			const second = await spawn("Second");
+			// Third waits on the task cap; cancelling it must not free Second's task slot.
+			const third = await spawn("Third");
+			expect(manager.cancel(third.id)).toBe(true);
+			await third.promise;
+			expect(third.status).toBe("cancelled");
+			const fourth = await spawn("Fourth");
+			await Bun.sleep(20);
+			expect(runs.started.toSorted()).toEqual(["ScoutA", "ScoutB"]);
+
+			runs.release("ScoutA");
+			await pollUntil(() => runs.started.length === 3);
+			expect(runs.started).toContain("Second");
+			// Global room opens again, but Fourth still waits on the task cap Second holds.
+			runs.release("ScoutB");
+			await Promise.all(scouts.map(job => job.promise));
+			await Bun.sleep(20);
+			expect(runs.started).not.toContain("Fourth");
+			expect(fourth.queued).toBe(true);
+
+			runs.release("Second");
+			await second.promise;
+			await pollUntil(() => runs.started.includes("Fourth"));
+			runs.release("Fourth");
+			await fourth.promise;
+		});
 	});
 });
