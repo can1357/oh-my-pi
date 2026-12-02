@@ -894,11 +894,8 @@ mod tests {
 	fn resolve_logs_dir_honors_drive_qualified_pi_config_dir() {
 		// Windows counterpart: only drive-qualified absolutes (and UNC)
 		// pass the `is_qualified_root` gate, so the fixture needs a drive.
-		let dir = resolve_logs_dir(
-			Path::new(r"C:\Users\tester"),
-			Some(OsStr::new(r"D:\omp-state")),
-			None,
-		);
+		let dir =
+			resolve_logs_dir(Path::new(r"C:\Users\tester"), Some(OsStr::new(r"D:\omp-state")), None);
 		assert_eq!(dir, PathBuf::from(r"D:\omp-state\logs"));
 	}
 
