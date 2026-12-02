@@ -39,10 +39,19 @@ export interface ThinkingCapability {
 	efforts: readonly Effort[];
 	observed: boolean;
 	attempts: readonly ThinkingProbeAttempt[];
+	/** Some probes ahead of or within this format did not finish; cached only for {@link PARTIAL_RETRY_MS}. */
+	partial?: boolean;
 }
 
 type ProbeModel = Pick<Model, "provider" | "api" | "baseUrl" | "id" | "requestModelId">;
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Retry window for partial results: long enough to stop per-turn reprobing, short enough to catch recovered tiers. */
+const PARTIAL_RETRY_MS = 30 * 60 * 1000;
+
+function maxAge(capability: ThinkingCapability): number {
+	if (capability.partial) return PARTIAL_RETRY_MS;
+	return capability.format === "none" ? DAY_MS : 30 * DAY_MS;
+}
 
 function isFormat(value: unknown): value is ThinkingProbeFormat {
 	switch (value) {
@@ -93,6 +102,7 @@ function isCapability(value: unknown): value is ThinkingCapability {
 		return false;
 	if (!("format" in value) || !isFormat(value.format)) return false;
 	if (!("observed" in value) || typeof value.observed !== "boolean") return false;
+	if ("partial" in value && value.partial !== undefined && typeof value.partial !== "boolean") return false;
 	if (!("efforts" in value) || !Array.isArray(value.efforts) || !value.efforts.every(isEffort)) return false;
 	let previous = -1;
 	for (const effort of value.efforts) {
@@ -135,14 +145,14 @@ export function readThinkingCapability(model: ProbeModel, dbPath?: string): Thin
 		const value: unknown = JSON.parse(serialized);
 		if (!isCapability(value)) return undefined;
 		const age = Date.now() - value.checkedAt;
-		if (age < 0 || age >= (value.format === "none" ? DAY_MS : 30 * DAY_MS)) return undefined;
+		if (age < 0 || age >= maxAge(value)) return undefined;
 		return value;
 	} catch {
 		return undefined;
 	}
 }
 
-/** Save completed probe evidence; transient failures must not be written as capabilities. */
+/** Save probe evidence; `partial` evidence expires after a short retry window instead of the full TTL. */
 export function writeThinkingCapability(model: ProbeModel, capability: ThinkingCapability, dbPath?: string): void {
 	const key = cacheKey(model);
 	if (!key || !isCapability(capability)) return;
