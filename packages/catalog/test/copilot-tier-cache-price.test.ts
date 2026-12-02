@@ -9,6 +9,7 @@ import { AmbiguousOverlapError } from "@oh-my-pi/pi-catalog/compat/cascade";
 import * as resolve from "@oh-my-pi/pi-catalog/compat/resolve";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { dueEffectiveRate } from "@oh-my-pi/pi-catalog/pricing";
 import { githubCopilotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 
@@ -181,8 +182,22 @@ describe("Copilot tier cache pricing", () => {
 		expect(byId.get("gpt-9-scaled-1m")).toEqual({ input: 2, output: 7.5, cacheRead: 0.2, cacheWrite: 2.5 });
 	});
 
-	it("ignores batch_size: 0 unpriced sentinels so bundled reference pricing survives", async () => {
+	it("keeps only Copilot's own bundled price on batch_size: 0 unpriced sentinels", async () => {
+		const unpriced = {
+			batch_size: 0,
+			default: { input_price: 0, output_price: 0, cache_read_price: 0, cache_write_price: 0 },
+		};
 		const cost = await resolveCosts([
+			{
+				id: "gpt-4o-2024-08-06",
+				name: "GPT-4o",
+				capabilities: {
+					type: "chat",
+					limits: { max_context_window_tokens: 128_000, max_prompt_tokens: 64_000, max_output_tokens: 16_384 },
+					supports: { streaming: true, tool_calls: true },
+				},
+				billing: { token_prices: unpriced },
+			},
 			{
 				id: "gpt-5.4-nano",
 				name: "GPT-5.4 nano",
@@ -191,15 +206,13 @@ describe("Copilot tier cache pricing", () => {
 					limits: { max_context_window_tokens: 400_000, max_prompt_tokens: 272_000, max_output_tokens: 128_000 },
 					supports: { vision: true, streaming: true, tool_calls: true, reasoning_effort: ["none", "low", "high"] },
 				},
-				billing: {
-					token_prices: {
-						batch_size: 0,
-						default: { input_price: 0, output_price: 0, cache_read_price: 0, cache_write_price: 0 },
-					},
-				},
+				billing: { token_prices: unpriced },
 			},
 		]);
-		expect(cost("gpt-5.4-nano")).toEqual({ input: 0.2, output: 1.25, cacheRead: 0.02, cacheWrite: 0 });
+		expect(cost("gpt-5.4-nano")).toEqual(getBundledModel("github-copilot", "gpt-5.4-nano").cost);
+		expect(cost("gpt-5.4-nano")?.input).toBeGreaterThan(0);
+		// Not bundled for Copilot: the cross-provider reference's list price must not leak in.
+		expect(cost("gpt-4o-2024-08-06")).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 	});
 
 	it("schedules billing.promo discounts with expiry on base and -1m tiers without double-discounting", async () => {

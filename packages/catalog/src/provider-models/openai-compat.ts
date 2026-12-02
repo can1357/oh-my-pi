@@ -4766,7 +4766,12 @@ function mapCopilotModel(
 	}
 	// Price both tiers from undiscounted list prices first so inherited cache legs are never discounted twice.
 	const defaultCost = copilotTierCost(defaultTier, base.cost, false, batchSize);
-	if (defaultCost) base.cost = defaultCost;
+	if (defaultCost) {
+		base.cost = defaultCost;
+	} else if (batchSize !== undefined && batchSize <= 0 && reference?.provider !== "github-copilot") {
+		// An unpriced sentinel keeps only Copilot's own bundled price; another host's list price is not a Copilot charge.
+		base.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	}
 	const variant = createCopilotLongContextVariant(base, contextWindow, maxTokens, longContext, batchSize);
 	const promo = billing?.promo;
 	if (defaultCost && promo) {
