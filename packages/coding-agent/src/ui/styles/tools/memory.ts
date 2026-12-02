@@ -1,10 +1,4 @@
-/**
- * The `memory` look (retain, recall, reflect): `🧠 Recall: query 3 found`
- * (`⏳` while pending, `⚠` without matches), then indented lines: retained
- * memories as bullets (eight while collapsed), recalled and reflected lines
- * muted, clamped while collapsed under `… N more` and an expand hint.
- * Failures are one `✘ Error: message` line.
- */
+/** The `memory` look (retain, recall, reflect): a status head, then the memories or matched lines. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";

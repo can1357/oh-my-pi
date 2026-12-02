@@ -89,11 +89,34 @@ function restrictBase<Out>(source: Decoratable<Out>, ir: IR): Decoratable<Out> {
 	return next;
 }
 
-function lengthBound(kind: "min" | "max", schema: Decoratable<unknown>, bound: number): void {
-	if (schema.ir.k !== "string" && schema.ir.k !== "array") return;
+/**
+ * Apply a `min`/`max` length bound: tightens a string/array schema or a step-free morph's
+ * string/array output, else checks length at runtime after the morph's steps. Undefined when the
+ * schema has no length to bound.
+ */
+function lengthLimit<Out>(schema: Decoratable<Out>, kind: "min" | "max", bound: number): Decoratable<Out> | undefined {
+	const ir = schema.ir;
+	const out = ir.k === "morph" && !schema.hasSteps ? ir.out : undefined;
+	const morphOut = out?.k === "string" || out?.k === "array" ? out : undefined;
+	const checkAfterSteps = ir.k === "morph" && (schema.hasSteps || ir.out === undefined);
+	if (ir.k !== "string" && ir.k !== "array" && !morphOut && !checkAfterSteps) return undefined;
 	if (!Number.isSafeInteger(bound) || bound < 0) {
 		throw new OmpTypeError(`${kind} length must be a nonnegative safe integer`);
 	}
+	const tighten = <T extends { min?: number; max?: number }>(target: T): T => {
+		if (kind === "min") return { ...target, min: target.min === undefined ? bound : Math.max(target.min, bound) };
+		return { ...target, max: target.max === undefined ? bound : Math.min(target.max, bound) };
+	};
+	if (ir.k === "string" || ir.k === "array") return restrictBase(schema, tighten(ir));
+	if (ir.k === "morph" && morphOut) return restrictBase(schema, { ...ir, out: tighten(morphOut) });
+	return schema.narrow((value, ctx) => {
+		if (typeof value === "string" || Array.isArray(value)) {
+			return kind === "min"
+				? value.length >= bound || ctx.mustBe(`at least ${bound} characters`)
+				: value.length <= bound || ctx.mustBe(`at most ${bound} characters`);
+		}
+		return ctx.mustBe("a string or array");
+	});
 }
 
 function refinementMessage(messageOrOptions: string | RefineOptions | undefined): string {
@@ -143,76 +166,24 @@ function decorate<Out>(schema: Decoratable<Out>, optional = false): ZodLikeSchem
 		},
 		min(bound: number): ZodLikeSchema<Out> {
 			const ir = schema.ir;
-			if (ir.k === "string" || ir.k === "array") {
-				lengthBound("min", schema, bound);
-				const min = ir.min === undefined ? bound : Math.max(ir.min, bound);
-				return next(restrictBase(schema, { ...ir, min }));
-			}
 			if (ir.k === "number") {
 				if (Number.isNaN(bound)) throw new OmpTypeError("number min must not be NaN");
 				if (ir.min !== undefined && ir.min >= bound) return next(restrictBase(schema, ir));
 				return next(restrictBase(schema, { ...ir, min: bound, xmin: false }));
 			}
-			if (
-				ir.k === "morph" &&
-				!schema.hasSteps &&
-				ir.out !== undefined &&
-				(ir.out.k === "string" || ir.out.k === "array")
-			) {
-				if (!Number.isSafeInteger(bound) || bound < 0)
-					throw new OmpTypeError("min length must be a nonnegative safe integer");
-				const out = { ...ir.out, min: ir.out.min === undefined ? bound : Math.max(ir.out.min, bound) };
-				return next(restrictBase(schema, { ...ir, out }));
-			}
-			if (ir.k === "morph" && (schema.hasSteps || ir.out === undefined)) {
-				if (!Number.isSafeInteger(bound) || bound < 0)
-					throw new OmpTypeError("min length must be a nonnegative safe integer");
-				return next(
-					schema.narrow((value, ctx) => {
-						if (typeof value === "string" || Array.isArray(value)) {
-							return value.length >= bound || ctx.mustBe(`at least ${bound} characters`);
-						}
-						return ctx.mustBe("a string or array");
-					}),
-				);
-			}
+			const limited = lengthLimit(schema, "min", bound);
+			if (limited) return next(limited);
 			throw new OmpTypeError(`cannot apply min to ${ir.k}`);
 		},
 		max(bound: number): ZodLikeSchema<Out> {
 			const ir = schema.ir;
-			if (ir.k === "string" || ir.k === "array") {
-				lengthBound("max", schema, bound);
-				const max = ir.max === undefined ? bound : Math.min(ir.max, bound);
-				return next(restrictBase(schema, { ...ir, max }));
-			}
 			if (ir.k === "number") {
 				if (Number.isNaN(bound)) throw new OmpTypeError("number max must not be NaN");
 				if (ir.max !== undefined && ir.max <= bound) return next(restrictBase(schema, ir));
 				return next(restrictBase(schema, { ...ir, max: bound, xmax: false }));
 			}
-			if (
-				ir.k === "morph" &&
-				!schema.hasSteps &&
-				ir.out !== undefined &&
-				(ir.out.k === "string" || ir.out.k === "array")
-			) {
-				if (!Number.isSafeInteger(bound) || bound < 0)
-					throw new OmpTypeError("max length must be a nonnegative safe integer");
-				const out = { ...ir.out, max: ir.out.max === undefined ? bound : Math.min(ir.out.max, bound) };
-				return next(restrictBase(schema, { ...ir, out }));
-			}
-			if (ir.k === "morph" && (schema.hasSteps || ir.out === undefined)) {
-				if (!Number.isSafeInteger(bound) || bound < 0)
-					throw new OmpTypeError("max length must be a nonnegative safe integer");
-				return next(
-					schema.narrow((value, ctx) => {
-						if (typeof value === "string" || Array.isArray(value)) {
-							return value.length <= bound || ctx.mustBe(`at most ${bound} characters`);
-						}
-						return ctx.mustBe("a string or array");
-					}),
-				);
-			}
+			const limited = lengthLimit(schema, "max", bound);
+			if (limited) return next(limited);
 			throw new OmpTypeError(`cannot apply max to ${ir.k}`);
 		},
 		int(): ZodLikeSchema<Out> {

@@ -101,6 +101,20 @@ export function highlightSpans(code: string, lang: string | undefined): Highligh
 	if (lang === undefined || lang === "" || !nativeSupports(lang)) {
 		return code.split("\n").map(line => (line === "" ? [] : [{ t: line }]));
 	}
+	const firstBreak = code.indexOf("\n");
+	if (firstBreak < 0 && code.length < HIGHLIGHT_CACHE_SIZE) {
+		const key = `${lang}\0${code}`;
+		let line = sourceLines.get(key);
+		if (!line) {
+			line = uncachedSpans(code, lang)[0]!;
+			sourceLines.set(key, line);
+		}
+		return [copySourceLine(line)];
+	}
+	return mapCachedBlock(code, lang, firstBreak, copySourceLine) ?? uncachedSpans(code, lang);
+}
+
+function uncachedSpans(code: string, lang: string): HighlightedLine[] {
 	const reader = new SpanReader();
 	reader.read(nativeHighlight(code, lang, SENTINELS));
 	return reader.takeAll();
@@ -117,11 +131,15 @@ export function renderSpans(spans: readonly TspSpan[], theme: Theme): string {
  * Highlighted rows by theme, keyed by `lang\0code`: the native highlighter is
  * the most expensive step of drawing a document, and the same code is drawn
  * again and again (every repaint of a streaming answer, every width). Bounded
- * by entry count and by total size (UTF-16 units of key and rows).
+ * by total size (UTF-16 units of key and rows, plus a per-entry overhead so
+ * many one-line snippets still count); the entry cap is only a backstop. Diffs
+ * and grep cache each run of adjacent lines on its own, so one tool block takes
+ * several entries: a busy session's working set measured ~430 entries, ~140K units.
  */
 const kHighlighted = Symbol("pi-tui.text.highlighted");
-const HIGHLIGHT_CACHE_ENTRIES = 256;
+const HIGHLIGHT_CACHE_ENTRIES = 4096;
 const HIGHLIGHT_CACHE_SIZE = 8 * 1024 * 1024;
+const HIGHLIGHT_ENTRY_OVERHEAD = 64;
 
 interface HighlightingTheme extends Theme {
 	[kHighlighted]?: LRUCache<string, readonly string[]>;
@@ -134,7 +152,7 @@ function highlightCache(theme: HighlightingTheme): LRUCache<string, readonly str
 			max: HIGHLIGHT_CACHE_ENTRIES,
 			maxSize: HIGHLIGHT_CACHE_SIZE,
 			sizeCalculation: (rows, key) => {
-				let size = key.length + 1;
+				let size = HIGHLIGHT_ENTRY_OVERHEAD + key.length;
 				for (const row of rows) size += row.length;
 				return size;
 			},
@@ -144,6 +162,107 @@ function highlightCache(theme: HighlightingTheme): LRUCache<string, readonly str
 	return cache;
 }
 
+type SourceLine = readonly Readonly<TspSpan>[];
+
+/** Callers of highlightSpans own the rows and their individual spans. */
+function copySourceLine(line: SourceLine): HighlightedLine {
+	return line.map(span => ({ ...span }));
+}
+
+function rowSize(line: SourceLine): number {
+	return 8 + 24 * line.length;
+}
+
+const sourceLines = new LRUCache<string, SourceLine>({
+	max: HIGHLIGHT_CACHE_ENTRIES,
+	maxSize: HIGHLIGHT_CACHE_SIZE,
+	sizeCalculation: (line, key) => HIGHLIGHT_ENTRY_OVERHEAD + key.length + rowSize(line),
+});
+
+interface SourceBlock {
+	lastUsed: number;
+	text: string;
+	/** Offset after the last newline consumed by the stream. */
+	end: number;
+	stream: HighlightStream;
+	complete: SourceLine[];
+	completeSize: number;
+	tail: SourceLine;
+}
+
+const sourceBlocks = new LRUCache<string, SourceBlock>({
+	max: 64,
+	maxSize: HIGHLIGHT_CACHE_SIZE,
+	sizeCalculation: (block, key) =>
+		HIGHLIGHT_ENTRY_OVERHEAD + key.length + block.text.length + block.completeSize + rowSize(block.tail),
+});
+
+// Competing streams get separate entries in the same size-bounded LRU.
+const SLOTS_PER_HEADER = 4;
+let blockAccess = 0;
+
+function sourceSlot(header: string, code: string): { key: string; block: SourceBlock | undefined } {
+	let key = "";
+	let block: SourceBlock | undefined;
+	let oldest = Infinity;
+	for (let slot = 0; slot < SLOTS_PER_HEADER; slot++) {
+		const slotKey = `${slot}${header}`;
+		const candidate = sourceBlocks.peek(slotKey);
+		if (candidate?.text === code) return { key: slotKey, block: candidate };
+		if (candidate && candidate.end > (block?.end ?? 0) && code.startsWith(candidate.text.slice(0, candidate.end))) {
+			key = slotKey;
+			block = candidate;
+		} else if (!block && (candidate?.lastUsed ?? 0) < oldest) {
+			// No reusable prefix yet: prefer an empty slot, then the least recently used one.
+			key = slotKey;
+			oldest = candidate?.lastUsed ?? 0;
+		}
+	}
+	return { key, block };
+}
+
+/** Map shared multiline spans. Single lines and uncacheable sources use the caller's own path. */
+function mapCachedBlock<T>(
+	code: string,
+	lang: string,
+	firstBreak: number,
+	map: (line: SourceLine) => T,
+): T[] | undefined {
+	if (firstBreak < 0 || code.length >= HIGHLIGHT_CACHE_SIZE) return undefined;
+	const { key, block: previous } = sourceSlot(`${lang}\0${code.slice(0, firstBreak)}`, code);
+	let block = previous;
+	if (block?.text === code) {
+		block.lastUsed = ++blockAccess;
+		sourceBlocks.get(key);
+	} else {
+		const start = block?.end ?? 0;
+		// Literal terminal escapes can cross a newline or carry style onto the next row.
+		if (code.includes("\x1b", start)) return undefined;
+		const end = code.lastIndexOf("\n") + 1;
+		const stream = block?.stream ?? new HighlightStream(lang, SENTINELS);
+		const reader = new SpanReader();
+		if (end > start) reader.read(stream.push(code.slice(start, end)));
+		if (end < code.length) reader.read(stream.preview(code.slice(end)));
+		const delta = reader.takeAll();
+		const tail = delta.pop()!;
+		const complete = block?.complete ?? delta;
+		let completeSize = block?.completeSize ?? 0;
+		for (const row of delta) {
+			if (block) complete.push(row);
+			completeSize += rowSize(row);
+		}
+		block = { text: code, end, stream, complete, completeSize, tail, lastUsed: ++blockAccess };
+		sourceBlocks.set(key, block);
+	}
+	// Completed rows are append-only; the tail belongs to this snapshot, even if a theme re-enters.
+	const count = block.complete.length;
+	const rows: T[] = [];
+	rows.length = count + 1;
+	for (let i = 0; i < count; i++) rows[i] = map(block.complete[i]!);
+	rows[count] = map(block.tail);
+	return rows;
+}
+
 /** `code` highlighted for a terminal: one styled string per line (plain lines for unknown languages). */
 export function highlightCode(code: string, lang: string | undefined, theme: Theme): string[] {
 	if (lang === undefined || lang === "" || !nativeSupports(lang)) return code.split("\n");
@@ -151,7 +270,8 @@ export function highlightCode(code: string, lang: string | undefined, theme: The
 	const key = `${lang}\0${code}`;
 	let rows = cache.get(key);
 	if (!rows) {
-		rows = highlightSpans(code, lang).map(line => renderSpans(line, theme));
+		const render = (line: SourceLine) => renderSpans(line, theme);
+		rows = mapCachedBlock(code, lang, code.indexOf("\n"), render) ?? uncachedSpans(code, lang).map(render);
 		cache.set(key, rows);
 	}
 	// A fresh array: callers append to it.

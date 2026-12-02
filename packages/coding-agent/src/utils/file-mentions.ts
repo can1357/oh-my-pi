@@ -61,7 +61,7 @@ async function resolveMentionPath(
 	// Resolution itself can throw (an internal-scheme URL such as `@local://x` is not a
 	// filesystem path), so it stays inside the try: an unresolvable mention is prose too.
 	try {
-		const absolutePath = resolveReadPath(filePath, cwd);
+		const absolutePath = await resolveReadPath(filePath, cwd);
 		await Bun.file(absolutePath).stat();
 		return { resolvedPath: filePath, absolutePath };
 	} catch {

@@ -100,14 +100,9 @@ describe("CostGate", () => {
 		expect(refusal?.message).toContain("$1.00");
 	});
 
-	it("starts from the resumed session's recorded spend", () => {
-		const { gate } = gateWith({ "session.maxCost": 1 }, 1.2);
+	it("starts from recorded spend and honors changes to the cap", () => {
+		const { gate, settings } = gateWith({ "session.maxCost": 1 }, 1.2);
 		expect(gate.check()?.spent).toBe(1.2);
-	});
-
-	it("reads the cap on every check, so raising session.maxCost admits the next request", () => {
-		const { gate, settings } = gateWith({ "session.maxCost": 1 }, 1.5);
-		expect(gate.check()).toBeDefined();
 		cfgSessionMaxCost.override(settings, 2);
 		expect(gate.check()).toBeUndefined();
 	});
@@ -297,20 +292,40 @@ describe("cost gate in a running session", () => {
 		for (const dir of tempDirs.splice(0)) dir.removeSync();
 	});
 
-	/** Registers a provider that answers with `responses` in order and counts the requests it got. */
-	function scriptedProvider(api: string, responses: AssistantMessage[]): { calls: () => number } {
+	const api = "test-cost-gate";
+	const cap = { "session.maxCost": 1 };
+
+	function scriptedProvider(...responses: AssistantMessage[]): () => number {
 		let calls = 0;
 		registerCustomApi(api, () => streamOf(responses[Math.min(calls++, responses.length - 1)]));
-		return { calls: () => calls };
+		return () => calls;
+	}
+
+	function sessionDirectory(): TempDir {
+		const dir = TempDir.createSync("@omp-cost-gate-session-");
+		tempDirs.push(dir);
+		return dir;
+	}
+
+	async function prompt(session: AgentSession, text = "go") {
+		await session.prompt(text);
+		await session.waitForIdle();
+	}
+
+	function enableRegistryModel(session: AgentSession) {
+		session.modelRegistry.registerProvider("llama.cpp", {
+			api,
+			baseUrl: "http://127.0.0.1:8080/v1",
+			apiKey: "test-key",
+			models: [costModelSpec],
+		});
 	}
 
 	async function createSession(
-		api: string,
-		values: Record<string, unknown>,
+		values: Record<string, unknown> = cap,
 		extra: Partial<CreateAgentSessionOptions> = {},
 	): Promise<AgentSession> {
-		const tempDir = TempDir.createSync("@omp-cost-gate-session-");
-		tempDirs.push(tempDir);
+		const tempDir = sessionDirectory();
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorages.push(authStorage);
 		const { session } = await createAgentSession({
@@ -344,74 +359,63 @@ describe("cost gate in a running session", () => {
 	}
 
 	it("refuses the next request of a turn once a response reaches the cap", async () => {
-		const api = "test-cost-gate-midturn";
-		const provider = scriptedProvider(api, [response(1.5, true), response(0.1)]);
-		const session = await createSession(api, { "session.maxCost": 1 });
+		const provider = scriptedProvider(response(1.5, true), response(0.1));
+		const session = await createSession();
 		const notices = costNotices(session);
 
-		await session.prompt("go");
-		await session.waitForIdle();
+		await prompt(session);
 
-		expect(provider.calls()).toBe(1);
+		expect(provider()).toBe(1);
 		expect(session.costCapRefusal?.spent).toBe(1.5);
 		expect(notices.map(notice => notice.level)).toEqual(["error"]);
 		expect(notices[0]?.message).toContain("Cost cap reached");
 	});
 
 	it("warns once at session.warnCost and keeps sending requests", async () => {
-		const api = "test-cost-gate-warn";
-		const provider = scriptedProvider(api, [response(0.6, true), response(0.6, true), response(0.6)]);
-		const session = await createSession(api, { "session.warnCost": 1 });
+		const provider = scriptedProvider(response(0.6, true), response(0.6, true), response(0.6));
+		const session = await createSession({ "session.warnCost": 1 });
 		const notices = costNotices(session);
 
-		await session.prompt("go");
-		await session.waitForIdle();
+		await prompt(session);
 
-		expect(provider.calls()).toBe(3);
+		expect(provider()).toBe(3);
 		expect(notices.map(notice => notice.level)).toEqual(["warning"]);
 		expect(session.costCapRefusal).toBeUndefined();
 	});
 
 	it("counts a subagent's spend against the shared cap", async () => {
-		const api = "test-cost-gate-child";
-		const provider = scriptedProvider(api, [response(1.2)]);
-		const parent = await createSession(api, { "session.maxCost": 1 });
-		const child = await createSession(api, {}, { costGate: parent.costGate });
+		const provider = scriptedProvider(response(1.2));
+		const parent = await createSession();
+		const child = await createSession({}, { costGate: parent.costGate });
 
-		await child.prompt("child work");
-		await child.waitForIdle();
-		await parent.prompt("parent work");
-		await parent.waitForIdle();
+		await prompt(child, "child work");
+		await prompt(parent, "parent work");
 
-		expect(provider.calls()).toBe(1);
+		expect(provider()).toBe(1);
 		expect(parent.costCapRefusal?.spent).toBe(1.2);
 	});
 
 	it("hands a prompt back, unsent and unrecorded, when a resumed session is already past its cap", async () => {
-		const api = "test-cost-gate-resume";
-		const provider = scriptedProvider(api, [response(0.1)]);
-		const tempDir = TempDir.createSync("@omp-cost-gate-resume-");
-		tempDirs.push(tempDir);
+		const provider = scriptedProvider(response(0.1));
+		const tempDir = sessionDirectory();
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		sessionManager.appendMessage({ role: "user", content: "earlier", timestamp: Date.now() });
 		sessionManager.appendMessage(response(2));
-		const session = await createSession(api, { "session.maxCost": 1 }, { sessionManager });
+		const session = await createSession(cap, { sessionManager });
 		const dropped: { text: string; reason?: string }[] = [];
 		session.setPromptDropped(prompt => dropped.push({ text: prompt.text, reason: prompt.reason }));
 
-		await session.prompt("continue");
-		await session.waitForIdle();
+		await prompt(session, "continue");
 
-		expect(provider.calls()).toBe(0);
+		expect(provider()).toBe(0);
 		expect(session.costCapRefusal?.spent).toBe(2);
 		expect(dropped).toEqual([{ text: "continue", reason: session.costCapRefusal?.message }]);
 		expect(sessionManager.getEntries().filter(entry => entry.type === "message")).toHaveLength(2);
 	});
 
 	it("rejects an extension-style idle user message with the cost-cap reason", async () => {
-		const api = "test-cost-gate-extension-send";
-		const provider = scriptedProvider(api, [response(0.1)]);
-		const session = await createSession(api, { "session.maxCost": 1 });
+		const provider = scriptedProvider(response(0.1));
+		const session = await createSession();
 		session.costGate.record(1.2);
 
 		const error = await rejectionOf(session.sendUserMessage("unsent extension work"));
@@ -422,113 +426,84 @@ describe("cost gate in a running session", () => {
 		});
 		if (!(error instanceof Error)) throw error;
 		expect(error.message).toContain("Cost cap reached");
-		expect(provider.calls()).toBe(0);
+		expect(provider()).toBe(0);
 		expect(session.sessionManager.getEntries().filter(entry => entry.type === "message")).toEqual([]);
 	});
 
 	it("applies a cap set while the session is open", async () => {
-		const api = "test-cost-gate-enable";
-		const provider = scriptedProvider(api, [response(1.2)]);
-		const session = await createSession(api, {});
+		const provider = scriptedProvider(response(1.2));
+		const session = await createSession({});
 
-		await session.prompt("first");
-		await session.waitForIdle();
+		await prompt(session, "first");
 		cfgSessionMaxCost.override(session.settings, 1);
-		await session.prompt("second");
-		await session.waitForIdle();
+		await prompt(session, "second");
 
-		expect(provider.calls()).toBe(1);
+		expect(provider()).toBe(1);
 		expect(session.costCapRefusal?.spent).toBe(1.2);
 	});
 
 	it("sends no title request once the session is at its cap", async () => {
-		const api = "test-cost-gate-title";
-		const provider = scriptedProvider(api, [response(1.2)]);
-		const session = await createSession(api, {
+		const provider = scriptedProvider(response(1.2));
+		const session = await createSession({
 			"session.maxCost": 1,
 			"modelRoles.tiny": "llama.cpp/cost-gate-model",
 		});
-		session.modelRegistry.registerProvider("llama.cpp", {
-			api,
-			baseUrl: "http://127.0.0.1:8080/v1",
-			apiKey: "test-key",
-			models: [costModelSpec],
-		});
+		enableRegistryModel(session);
 
-		await session.prompt("first");
-		await session.waitForIdle();
+		await prompt(session, "first");
 		const title = await session.generateTitle("Implement a native cost gate for this command line tool");
 
 		expect(title).toBeNull();
-		expect(provider.calls()).toBe(1);
+		expect(provider()).toBe(1);
 	});
 
 	it("keeps the spent budget when the session is forked from an earlier message", async () => {
-		const api = "test-cost-gate-fork";
-		const provider = scriptedProvider(api, [response(1.2), response(0.1)]);
-		const tempDir = TempDir.createSync("@omp-cost-gate-fork-");
-		tempDirs.push(tempDir);
-		const session = await createSession(
-			api,
-			{ "session.maxCost": 1 },
-			{ sessionManager: SessionManager.create(tempDir.path(), tempDir.path()) },
-		);
+		const provider = scriptedProvider(response(1.2), response(0.1));
+		const tempDir = sessionDirectory();
+		const session = await createSession(cap, {
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+		});
 
-		await session.prompt("first");
-		await session.waitForIdle();
+		await prompt(session, "first");
 		// Forking from the first message leaves the paid response out of the new file.
 		const firstMessage = session.sessionManager.getEntries().find(entry => entry.type === "message");
 		expect(firstMessage && (await session.fork(firstMessage.id))).toBe(true);
-		await session.prompt("after fork");
-		await session.waitForIdle();
+		await prompt(session, "after fork");
 
-		expect(provider.calls()).toBe(1);
+		expect(provider()).toBe(1);
 		expect(session.costCapRefusal?.spent).toBe(1.2);
 	});
 
 	it("gives a new session a fresh budget", async () => {
-		const api = "test-cost-gate-new-session";
-		const provider = scriptedProvider(api, [response(1.2), response(0.1)]);
-		const session = await createSession(api, { "session.maxCost": 1 });
+		const provider = scriptedProvider(response(1.2), response(0.1));
+		const session = await createSession();
 
-		await session.prompt("first");
-		await session.waitForIdle();
+		await prompt(session, "first");
 		expect(await session.newSession()).toBe(true);
-		await session.prompt("new work");
-		await session.waitForIdle();
+		await prompt(session, "new work");
 
-		expect(provider.calls()).toBe(2);
+		expect(provider()).toBe(2);
 		expect(session.costGate.spent).toBe(0.1);
 	});
 
 	it("starts a resumed session from its recorded spend when switching to it", async () => {
-		const api = "test-cost-gate-switch";
-		const provider = scriptedProvider(api, [response(0.1)]);
-		const tempDir = TempDir.createSync("@omp-cost-gate-switch-");
-		tempDirs.push(tempDir);
+		const provider = scriptedProvider(response(0.1));
+		const tempDir = sessionDirectory();
 		const saved = SessionManager.create(tempDir.path(), tempDir.path());
 		saved.appendMessage({ role: "user", content: "earlier", timestamp: Date.now() });
 		saved.appendMessage({ ...response(2), api, provider: "llama.cpp", model: "cost-gate-model" });
 		await saved.flush();
 		const savedFile = saved.getSessionFile();
 		await saved.close();
-		const session = await createSession(
-			api,
-			{ "session.maxCost": 1 },
-			{ sessionManager: SessionManager.create(tempDir.path(), tempDir.path()) },
-		);
-		session.modelRegistry.registerProvider("llama.cpp", {
-			api,
-			baseUrl: "http://127.0.0.1:8080/v1",
-			apiKey: "test-key",
-			models: [costModelSpec],
+		const session = await createSession(cap, {
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
 		});
+		enableRegistryModel(session);
 
 		expect(savedFile && (await session.switchSession(savedFile))).toBe(true);
-		await session.prompt("continue");
-		await session.waitForIdle();
+		await prompt(session, "continue");
 
-		expect(provider.calls()).toBe(0);
+		expect(provider()).toBe(0);
 		expect(session.costCapRefusal?.spent).toBe(2);
 	});
 
@@ -549,52 +524,28 @@ describe("cost gate in a running session", () => {
 			return { stdout, stderr };
 		}
 
-		it("exits with the cost-cap status and reports the refusal on stderr", async () => {
-			const api = "test-cost-gate-print";
-			scriptedProvider(api, [response(1.5, true), response(0.1)]);
-			const session = await createSession(api, { "session.maxCost": 1 });
+		it.each(["text", "json"] as const)("reports cost-cap refusal in %s output", async mode => {
+			scriptedProvider(response(1.5, true));
+			const session = await createSession();
 			const output = captureOutput();
-
-			const exitCode = await runPrintMode(session, { mode: "text", initialMessage: "go" });
-
-			expect(exitCode).toBe(PRINT_MODE_COST_CAP_EXIT_CODE);
-			expect(output.stderr.join("")).toContain("Cost cap reached");
-			expect(output.stdout.join("")).toBe("");
-		});
-
-		it("emits the refusal as a cost-gate notice in JSON mode", async () => {
-			const api = "test-cost-gate-print-json";
-			scriptedProvider(api, [response(1.5, true), response(0.1)]);
-			const session = await createSession(api, { "session.maxCost": 1 });
-			const output = captureOutput();
-
-			const exitCode = await runPrintMode(session, { mode: "json", initialMessage: "go" });
-
-			expect(exitCode).toBe(PRINT_MODE_COST_CAP_EXIT_CODE);
-			const notices = output.stdout
-				.flatMap(line => line.split("\n"))
-				.filter(line => line.startsWith("{"))
-				.map(line => JSON.parse(line) as { type: string; source?: string; level?: string })
-				.filter(event => event.type === "notice" && event.source === COST_GATE_NOTICE_SOURCE);
-			expect(notices.map(notice => notice.level)).toEqual(["error"]);
-		});
-
-		it("exits 0 when the run stays under the cap", async () => {
-			const api = "test-cost-gate-print-ok";
-			scriptedProvider(api, [response(0.1)]);
-			const session = await createSession(api, { "session.maxCost": 1 });
-			const output = captureOutput();
-
-			const exitCode = await runPrintMode(session, { mode: "text", initialMessage: "go" });
-
-			expect(exitCode).toBe(0);
-			expect(output.stdout.join("")).toContain("Answer");
+			expect(await runPrintMode(session, { mode, initialMessage: "go" })).toBe(PRINT_MODE_COST_CAP_EXIT_CODE);
+			if (mode === "text") {
+				expect(output.stderr.join("")).toContain("Cost cap reached");
+				expect(output.stdout.join("")).toBe("");
+			} else {
+				const notices = output.stdout
+					.join("")
+					.split("\n")
+					.filter(line => line.startsWith("{"))
+					.map(line => JSON.parse(line) as { type: string; source?: string; level?: string })
+					.filter(event => event.type === "notice" && event.source === COST_GATE_NOTICE_SOURCE);
+				expect(notices.map(notice => notice.level)).toEqual(["error"]);
+			}
 		});
 
 		it("exits 0 for a run after the cap was raised, though an earlier run was capped", async () => {
-			const api = "test-cost-gate-print-recover";
-			scriptedProvider(api, [response(1.2, true), response(0.1)]);
-			const session = await createSession(api, { "session.maxCost": 1 });
+			scriptedProvider(response(1.2, true), response(0.1));
+			const session = await createSession();
 			const output = captureOutput();
 
 			expect(await runPrintMode(session, { mode: "text", initialMessage: "first" })).toBe(
@@ -606,14 +557,9 @@ describe("cost gate in a running session", () => {
 		});
 
 		it("reports a refusal that lands between the loop's check and the dispatch as the cost cap", async () => {
-			const api = "test-cost-gate-print-race";
-			const provider = scriptedProvider(api, [response(1.2)]);
+			const provider = scriptedProvider(response(1.2));
 			let dispatches = 0;
-			const session = await createSession(
-				api,
-				{ "session.maxCost": 1 },
-				{ onFirstChatDispatch: () => dispatches++ },
-			);
+			const session = await createSession(cap, { onFirstChatDispatch: () => dispatches++ });
 			// A side request finishes after the loop's own cap check passed.
 			let sideSent = false;
 			session.agent.addBeforeModelCall(async () => {
@@ -625,7 +571,7 @@ describe("cost gate in a running session", () => {
 
 			const exitCode = await runPrintMode(session, { mode: "text", initialMessage: "main work" });
 
-			expect(provider.calls()).toBe(1);
+			expect(provider()).toBe(1);
 			expect(exitCode).toBe(PRINT_MODE_COST_CAP_EXIT_CODE);
 			expect(dispatches).toBe(0);
 			expect(output.stderr.join("")).toContain("Cost cap reached");

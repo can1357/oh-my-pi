@@ -207,3 +207,48 @@ export function nonNull(type: WireType): WireType | undefined {
 	const rest = type.members.filter(member => member.kind !== "null");
 	return rest.length === 1 ? rest[0] : { kind: "union", members: rest };
 }
+
+/**
+ * Definitions transitively reachable from the roots an emitter visits, so each language emits
+ * counterparts only for the definitions its frames, commands, and results actually reference.
+ */
+export class WireReach {
+	readonly reached = new Set<string>();
+	readonly #lookup: (name: string) => WireDef;
+
+	constructor(lookup: (name: string) => WireDef) {
+		this.#lookup = lookup;
+	}
+
+	/** Mark `name` reachable along with everything its fields or aliased type reference. */
+	def(name: string): void {
+		if (this.reached.has(name)) return;
+		this.reached.add(name);
+		this.fields(name);
+	}
+
+	/** Visit what `name`'s fields (or aliased type) reference without marking `name` itself. */
+	fields(name: string): void {
+		const def = this.#lookup(name);
+		if (def.kind === "object") for (const field of def.fields) this.type(field.type);
+		else this.type(def.type);
+	}
+
+	/** Visit every definition `type` references. */
+	type(type: WireType): void {
+		switch (type.kind) {
+			case "ref":
+				this.def(type.name);
+				break;
+			case "array":
+				this.type(type.items);
+				break;
+			case "record":
+				this.type(type.values);
+				break;
+			case "union":
+				for (const member of type.members) this.type(member);
+				break;
+		}
+	}
+}

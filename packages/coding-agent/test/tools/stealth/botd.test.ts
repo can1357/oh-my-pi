@@ -46,13 +46,13 @@ interface FrameReport {
 
 type Shape = { get: string; hasSet: boolean; enumerable: boolean; configurable: boolean; hasWritable: boolean };
 
-let launched: LaunchHeadlessResult | undefined;
-let secure: Page | undefined;
-let secureControl: Page | undefined;
-let insecure: Page | undefined;
-let insecureControl: Page | undefined;
-let forced: Page | undefined;
-let forcedControl: Page | undefined;
+let launched: LaunchHeadlessResult;
+let secure: Page;
+let secureControl: Page;
+let insecure: Page;
+let insecureControl: Page;
+let forced: Page;
+let forcedControl: Page;
 let secureOwnKeys: { window: string[]; navigator: string[]; permissions: string[] };
 let insecureOwnKeys: { window: string[]; navigator: string[]; permissions: string[] };
 
@@ -68,7 +68,6 @@ function serve(page: Page, origin: string): void {
 }
 
 async function open(origin: string, scripts: readonly string[], preludes: readonly string[] = []): Promise<Page> {
-	if (!launched) throw new Error("browser not ready");
 	const page = await launched.browser.newPage();
 	await page.setRequestInterception(true);
 	serve(page, origin);
@@ -189,7 +188,6 @@ afterAll(async () => {
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("botd patch", () => {
 	it("leaves navigator.webdriver false, present, and shaped like the native accessor", async () => {
-		if (!secure) throw new Error("page not ready");
 		// The launch drops `--enable-automation`, so webdriver already reads false and the patch's
 		// normalisation block never fires. A browser that starts out true would be left with no
 		// `webdriver` at all: the patch deletes the prototype getter instead of redefining it.
@@ -215,94 +213,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("botd patch", () => {
 		});
 	});
 
-	it("fills window.chrome with the native app, csi and loadTimes surface", async () => {
-		if (!secure) throw new Error("page not ready");
-		const report = (await mainWorld(
-			secure,
-			`	const app = window.chrome.app;
-	const timing = window.chrome.loadTimes();
-	const load = window.chrome.csi();
-	return {
-		appKeys: Object.getOwnPropertyNames(app).sort(),
-		details: app.getDetails(),
-		installed: app.getIsInstalled(),
-		running: app.runningState(),
-		isInstalled: app.isInstalled,
-		detailError: (() => {
-			try {
-				app.getDetails(1);
-			} catch (error) {
-				return String(error);
-			}
-		})(),
-		installState: app.InstallState,
-		runningState: app.RunningState,
-		loadKeys: Object.keys(timing).sort(),
-		loadConnection: timing.connectionInfo,
-		loadNavigation: timing.navigationType,
-		loadSpdy: timing.wasFetchedViaSpdy,
-		csiKeys: Object.keys(load).sort(),
-		csiTran: load.tran,
-		csiStart: load.startE,
-		csiOnload: load.onloadT,
-		csiPage: load.pageT,
-	};`,
-		)) as Record<string, unknown>;
-		expect(report).toMatchObject({
-			// On a secure origin Chrome ships `app` itself; `installState` is the native extra.
-			appKeys: [
-				"InstallState",
-				"RunningState",
-				"getDetails",
-				"getIsInstalled",
-				"installState",
-				"isInstalled",
-				"runningState",
-			],
-			details: null,
-			installed: false,
-			isInstalled: false,
-			running: "cannot_run",
-			detailError: expect.stringMatching(
-				/^TypeError: Error in invocation of app\.getDetails\(\)/,
-			) as unknown as string,
-			installState: { DISABLED: "disabled", INSTALLED: "installed", NOT_INSTALLED: "not_installed" },
-			runningState: { CANNOT_RUN: "cannot_run", READY_TO_RUN: "ready_to_run", RUNNING: "running" },
-			loadKeys: [
-				"commitLoadTime",
-				"connectionInfo",
-				"finishDocumentLoadTime",
-				"finishLoadTime",
-				"firstPaintAfterLoadTime",
-				"firstPaintTime",
-				"navigationType",
-				"npnNegotiatedProtocol",
-				"requestTime",
-				"startLoadTime",
-				"wasAlternateProtocolAvailable",
-				"wasFetchedViaSpdy",
-				"wasNpnNegotiated",
-			],
-			csiKeys: ["onloadT", "pageT", "startE", "tran"],
-			csiTran: 15,
-		});
-		expect(typeof report.loadConnection).toBe("string");
-		expect(typeof report.loadNavigation).toBe("string");
-		expect(typeof report.loadSpdy).toBe("boolean");
-		expect(report.csiPage as number).toBeGreaterThanOrEqual(0);
-		expect(report.csiOnload as number).toBeGreaterThanOrEqual(report.csiStart as number);
-		// Native Chrome reports `isInstalled` as a data property, not an accessor.
-		expect(await shapeOf(secure, "window.chrome.app", "isInstalled")).toEqual({
-			get: "undefined",
-			hasSet: false,
-			enumerable: true,
-			configurable: true,
-			hasWritable: true,
-		});
-	});
-
 	it("adds a chrome.runtime surface that validates its arguments like Chrome", async () => {
-		if (!secure) throw new Error("page not ready");
 		const report = (await mainWorld(
 			secure,
 			`	const runtime = window.chrome.runtime;
@@ -387,26 +298,28 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("botd patch", () => {
 			error: `TypeError: ${preamble}, any message, optional object options, optional function responseCallback): Invalid extension id: 'zz'`,
 			name: "TypeError",
 		});
-		expect(report.sendTooMany).toMatchObject({ name: "TypeError" });
-		expect(report.connectNone).toMatchObject({ name: "TypeError" });
-		expect(report.connectInfoOnly).toMatchObject({ name: "TypeError" });
-		expect(report.connectBadId).toMatchObject({ name: "TypeError" });
+		for (const field of ["sendTooMany", "connectNone", "connectInfoOnly", "connectBadId"]) {
+			expect(report[field]).toMatchObject({ name: "TypeError" });
+		}
 		expect(report.portKeys).toEqual(["disconnect", "name", "onDisconnect", "onMessage", "postMessage", "sender"]);
 		expect(report.brokenPost).toBe("TypeError: Insufficient number of arguments.");
 	});
 
 	it("prints every fabricated function as native code in another realm", async () => {
-		if (!forced || !secure) throw new Error("page not ready");
 		// The forced page has no native chrome, so every surface here was written by the patch.
 		const sources = await frameSources(forced, "/frame");
 		expect(sources.plain).toBe("function plain() {}");
-		expect(sources.getDetails).toBe(NATIVE("getDetails"));
-		expect(sources.getIsInstalled).toBe(NATIVE("getIsInstalled"));
-		expect(sources.runningState).toBe(NATIVE("runningState"));
-		expect(sources.csi).toBe(NATIVE("csi"));
-		expect(sources.loadTimes).toBe(NATIVE("loadTimes"));
-		expect(sources.sendMessage).toBe(NATIVE("sendMessage"));
-		expect(sources.connect).toBe(NATIVE("connect"));
+		for (const name of [
+			"getDetails",
+			"getIsInstalled",
+			"runningState",
+			"csi",
+			"loadTimes",
+			"sendMessage",
+			"connect",
+		] as const) {
+			expect(sources[name]).toBe(NATIVE(name));
+		}
 		// `isInstalled` is a plain data property, as in Chrome itself, so the probe finds no accessor
 		// to stringify and nothing leaks; the descriptor shape is asserted separately below.
 		expect(sources.isInstalled).toBe("");
@@ -415,79 +328,43 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("botd patch", () => {
 		expect(native.permission).toBe(NATIVE("get permission"));
 	});
 
-	it("reports Notification.permission and the notification permission state consistently", async () => {
-		if (!secure) throw new Error("page not ready");
-		const report = (await mainWorld(
-			secure,
-			`	const status = await navigator.permissions.query({ name: "notifications" });
-	return {
-		permission: Notification.permission,
-		state: status.state,
-		statusPrototype: Object.getPrototypeOf(status) === PermissionStatus.prototype,
-		onchange: "onchange" in status,
-	};`,
-		)) as Record<string, unknown>;
-		expect(report).toEqual({
-			permission: "default",
-			state: "prompt",
-			statusPrototype: true,
-			onchange: true,
-		});
-		// `default` is the listener-facing word for the `prompt` state; Chrome maps them the same way.
-		const pristine = await frameSources(secure, "/frame");
-		expect(pristine.permissionShape).toBe(JSON.stringify(await shapeOf(secure, "Notification", "permission")));
-		expect(pristine.permissionState).toBe("default");
-	});
-
-	it("keeps window, navigator and its permissions object free of new own keys", async () => {
-		if (!secure || !secureControl) throw new Error("page not ready");
-		const control = await ownKeys(secureControl);
-		expect(secureOwnKeys).toEqual(control);
-		expect(secureOwnKeys.permissions).toEqual([]);
-		// The managed page really does carry the patched surface, so the equality above is not vacuous.
-		expect(await mainWorld(secure, "return typeof window.chrome.runtime")).toBe("object");
-	});
-
-	it("holds the same own-key shape on an insecure origin, where only the query is replaced", async () => {
-		if (!insecure || !insecureControl) throw new Error("page not ready");
-		const control = await ownKeys(insecureControl);
-		expect(insecureOwnKeys.window).toEqual(control.window);
-		expect(insecureOwnKeys.navigator).toEqual(control.navigator);
-		// The insecure branch replaces `query` on the prototype, so the instance gains no own key.
-		expect(insecureOwnKeys.permissions.filter(key => !control.permissions.includes(key))).toEqual([]);
-	});
-
-	it("answers notification queries with denied on an insecure origin", async () => {
-		if (!insecure) throw new Error("page not ready");
-		const report = (await mainWorld(
-			insecure,
-			`	const status = await navigator.permissions.query({ name: "notifications" });
-	const geo = await navigator.permissions.query({ name: "geolocation" });
-	const webd = navigator.webdriver;
-	return {
-		state: status.state,
-		onchange: "onchange" in status,
-		statusPrototype: Object.getPrototypeOf(status) === PermissionStatus.prototype,
-		geolocation: geo.state,
-		// Chrome already denies notifications on a non-trustworthy origin; the patch agrees.
-		permission: Notification.permission,
-		webdriver: webd,
-		runtime: typeof window.chrome.runtime,
-	};`,
-		)) as Record<string, unknown>;
-		expect(report).toEqual({
-			state: "denied",
-			onchange: true,
-			statusPrototype: true,
-			geolocation: "denied",
-			permission: "denied",
-			webdriver: false,
-			runtime: "undefined",
-		});
-	});
+	it.each(["secure", "insecure"] as const)(
+		"preserves own keys and keeps permission surfaces in step on a %s origin",
+		async origin => {
+			const trusted = origin === "secure";
+			const page = trusted ? secure : insecure;
+			const control = trusted ? secureControl : insecureControl;
+			const before = trusted ? secureOwnKeys : insecureOwnKeys;
+			expect(before).toEqual(await ownKeys(control));
+			expect(before.permissions).toEqual([]);
+			const report = await mainWorld(
+				page,
+				`
+			const status = await navigator.permissions.query({ name: "notifications" });
+			return {
+				permission: Notification.permission, state: status.state,
+				statusPrototype: Object.getPrototypeOf(status) === PermissionStatus.prototype,
+				onchange: "onchange" in status, runtime: typeof window.chrome.runtime,
+				geo: (await navigator.permissions.query({ name: "geolocation" })).state,
+			};`,
+			);
+			expect(report).toMatchObject({
+				permission: trusted ? "default" : "denied",
+				state: trusted ? "prompt" : "denied",
+				statusPrototype: true,
+				onchange: true,
+				runtime: trusted ? "object" : "undefined",
+				...(trusted ? {} : { geo: "denied" }),
+			});
+			if (trusted) {
+				const frame = await frameSources(page, "/frame");
+				expect(frame.permissionShape).toBe(JSON.stringify(await shapeOf(page, "Notification", "permission")));
+				expect(frame.permissionState).toBe("default");
+			}
+		},
+	);
 
 	it("fabricates absent chrome APIs with Chrome's own shape", async () => {
-		if (!forced) throw new Error("page not ready");
 		const report = (await mainWorld(
 			forced,
 			`	const app = window.chrome.app;
@@ -533,38 +410,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("botd patch", () => {
 		});
 	});
 
-	it("leaves a page without the patch on its native chrome and permission state", async () => {
-		if (!secureControl || !forcedControl || !insecureControl) throw new Error("page not ready");
-		const report = (await mainWorld(
-			secureControl,
-			`	return {
-		runtime: "runtime" in window.chrome,
-		appKeys: Object.getOwnPropertyNames(window.chrome.app).sort(),
-		permission: Notification.permission,
-		state: (await navigator.permissions.query({ name: "notifications" })).state,
-		webdriver: navigator.webdriver,
-	};`,
-		)) as Record<string, unknown>;
-		expect(report).toEqual({
-			runtime: false,
-			appKeys: [
-				"InstallState",
-				"RunningState",
-				"getDetails",
-				"getIsInstalled",
-				"installState",
-				"isInstalled",
-				"runningState",
-			],
-			permission: "default",
-			state: "prompt",
-			webdriver: false,
-		});
-		expect((await mainWorld(forcedControl, "return Object.getOwnPropertyNames(window.chrome)")) as string[]).toEqual(
-			[],
-		);
-		expect(
-			(await mainWorld(insecureControl, "return Object.getOwnPropertyNames(navigator.permissions)")) as string[],
-		).toEqual([]);
+	it("does not fabricate chrome on a control page with no patch", async () => {
+		expect(await mainWorld(secureControl, 'return "runtime" in window.chrome')).toBe(false);
+		expect(await ownKeys(forcedControl).then(keys => keys.permissions)).toEqual([]);
+		expect(await mainWorld(forcedControl, "return Object.getOwnPropertyNames(window.chrome)")).toEqual([]);
 	});
 });

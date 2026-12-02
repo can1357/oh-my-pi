@@ -1,12 +1,5 @@
-/**
- * The `/copy` picker lists the transcript on screen: a focused subagent's branch,
- * not the main session's.
- *
- * Failure mode if this regresses: picking a turn from a focused view copies text
- * from the main conversation the user is not looking at.
- */
+/** The `/copy` picker lists the transcript on screen: a focused subagent's branch, not the main session's. */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -14,37 +7,25 @@ import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/sess
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import * as copySelectorModule from "../../../src/ui/overlays/pickers/copy-selector";
+import { assistantMessage } from "../../helpers/ucodingagen14";
 
 function sessionWithReply(reply: string) {
-	const entries: SessionMessageEntry[] = [
+	const entries = [
 		{
 			type: "message",
 			id: "u1",
 			parentId: null,
-			timestamp: "2024-01-01T00:00:00Z",
-			message: { role: "user", content: "go", timestamp: 1 } as AgentMessage,
+			timestamp: "",
+			message: { role: "user", content: "go", timestamp: 1 },
 		},
 		{
 			type: "message",
 			id: "a1",
 			parentId: "u1",
-			timestamp: "2024-01-01T00:00:01Z",
-			message: {
-				role: "assistant",
-				content: [{ type: "text", text: reply }],
-				stopReason: "stop",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: 2,
-			} as unknown as AgentMessage,
+			timestamp: "",
+			message: assistantMessage([{ type: "text", text: reply }]),
 		},
-	];
+	] as SessionMessageEntry[];
 	return {
 		sessionManager: { getBranch: () => entries, getCwd: () => "/tmp" },
 		getToolByName: () => undefined,

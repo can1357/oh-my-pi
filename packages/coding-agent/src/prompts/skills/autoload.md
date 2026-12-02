@@ -3,6 +3,6 @@
 ---
 
 Skill: {{filePath}}
-{{#if userArgs}}
+{% if userArgs %}
 User: {{userArgs}}
-{{/if}}
+{% endif %}

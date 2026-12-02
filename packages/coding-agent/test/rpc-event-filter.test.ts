@@ -9,24 +9,12 @@ describe("set_event_filter over RPC", () => {
 		const sse = [
 			{
 				type: "message_start",
-				message: {
-					id: "msg_mock",
-					type: "message",
-					role: "assistant",
-					model,
-					content: [],
-					stop_reason: null,
-					usage: { input_tokens: 8, output_tokens: 0 },
-				},
+				message: { id: "m", type: "message", role: "assistant", model, content: [], usage: { input_tokens: 8 } },
 			},
 			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
 			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } },
 			{ type: "content_block_stop", index: 0 },
-			{
-				type: "message_delta",
-				delta: { stop_reason: "end_turn", stop_sequence: null },
-				usage: { output_tokens: 1 },
-			},
+			{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
 			{ type: "message_stop" },
 		]
 			.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
@@ -48,38 +36,23 @@ describe("set_event_filter over RPC", () => {
 			join(home, ".omp/agent/models.yml"),
 			`providers:\n  anthropic:\n    baseUrl: http://127.0.0.1:${server.port}\n    apiKey: test-dummy-key\n`,
 		);
-		const child = Bun.spawn(
-			[
-				process.execPath,
-				join(import.meta.dir, "../src/cli.ts"),
-				"--mode",
-				"rpc",
-				"--no-ui",
-				"--no-extensions",
-				"--no-skills",
-				"--no-rules",
-				"--provider",
-				"anthropic",
-				"--model",
-				model,
-			],
-			{
-				cwd: home,
-				env: {
-					HOME: home,
-					PATH: process.env.PATH,
-					XDG_CONFIG_HOME: home,
-					XDG_DATA_HOME: home,
-					PI_CODING_AGENT_DIR: join(home, ".omp/agent"),
-					NO_COLOR: "1",
-					// Test runtime: keeps the child off the OS keychain.
-					PI_TEST_RUNTIME: "1",
-				},
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
+		const flags = "--mode rpc --no-ui --no-extensions --no-skills --no-rules --provider anthropic --model";
+		const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), ...flags.split(" "), model], {
+			cwd: home,
+			env: {
+				HOME: home,
+				PATH: process.env.PATH,
+				XDG_CONFIG_HOME: home,
+				XDG_DATA_HOME: home,
+				PI_CODING_AGENT_DIR: join(home, ".omp/agent"),
+				NO_COLOR: "1",
+				// Test runtime: keeps the child off the OS keychain.
+				PI_TEST_RUNTIME: "1",
 			},
-		);
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
 		const stderr = new Response(child.stderr).text();
 		const lines = readLines(child.stdout, AbortSignal.timeout(30000));
 		const decoder = new TextDecoder();
@@ -132,7 +105,6 @@ describe("set_event_filter over RPC", () => {
 					frame => (frame.assistantMessageEvent as { type: string }).type === "text_delta",
 				);
 				expect(delta).toMatchObject({
-					message: { role: "assistant" },
 					assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "hello" },
 				});
 				expect(delta?.message).toEqual({ role: "assistant" });

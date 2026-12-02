@@ -23,30 +23,25 @@ export interface ResolvedArchiveReadPath {
 	format?: ArchiveFormat;
 }
 
-/**
- * ZIP-container documents. A bare read converts them to text; `doc.docx:word/document.xml` reads a member.
- * The lookahead requires the `:member` part.
- */
+/** ZIP-container documents followed by a `:member` part (`doc.docx:word/document.xml`); bare reads convert to text. */
 const ZIP_DOCUMENT_MEMBER_RE = /\.(?:docx|docm|dotx|xlsx|xlsm|pptx|pptm|odt|ods|odp|epub)(?=:)/gi;
 
-const isZipHeader = (bytes: Uint8Array): boolean => sniffArchiveFormat(bytes) === "zip";
-const isUnixArHeader = (bytes: Uint8Array): boolean => sniffArchiveFormat(bytes) === "ar";
-
-/** Whether the file's first `length` bytes pass `sniff`; an unreadable file does not. */
-async function hasMagic(absolutePath: string, sniff: (bytes: Uint8Array) => boolean, length: number): Promise<boolean> {
+/** Whether the file's first `length` bytes sniff as `format`; an unreadable file does not. */
+async function hasMagic(absolutePath: string, format: ArchiveFormat, length: number): Promise<boolean> {
 	try {
-		return sniff(await Bun.file(absolutePath).slice(0, length).bytes());
+		return sniffArchiveFormat(await Bun.file(absolutePath).slice(0, length).bytes()) === format;
 	} catch {
 		return false;
 	}
 }
 
 /**
- * Whether the file is the archive its extension names. `.lib` also names text (SPICE models), so an `ar`
- * extension needs the `!<arch>` header; other extensions are trusted, and a mismatch fails when opened.
+ * Whether the non-directory at `absolutePath` is the archive its extension names; stat errors throw. `.lib` also
+ * names text (SPICE models), so `ar` needs the `!<arch>` header; other extensions are trusted until opened.
  */
-async function claimsArchiveFormat(archivePath: string, absolutePath: string): Promise<boolean> {
-	return archiveFormatFromPath(archivePath) !== "ar" || hasMagic(absolutePath, isUnixArHeader, 8);
+async function isClaimedArchive(archivePath: string, absolutePath: string): Promise<boolean> {
+	if ((await Bun.file(absolutePath).stat()).isDirectory()) return false;
+	return archiveFormatFromPath(archivePath) !== "ar" || hasMagic(absolutePath, "ar", 8);
 }
 
 /** `doc.docx:<member>` candidates: an existing ZIP file whose member part is no line selector. */
@@ -59,12 +54,13 @@ async function resolveZipDocumentMember(
 		const end = (match.index ?? 0) + match[0].length;
 		const subPath = normalized.slice(end + 1);
 		if (subPath.length === 0 || parseSel(subPath).kind !== "none") continue;
-		const absolutePath = resolveReadPath(readPath.slice(0, end), session.cwd);
+		const absolutePath = await resolveReadPath(readPath.slice(0, end), session.cwd);
 		const stat = await Bun.file(absolutePath)
 			.stat()
 			.catch(() => null);
-		if (!stat?.isFile() || !(await hasMagic(absolutePath, isZipHeader, 4))) continue;
-		return { absolutePath, archiveSubPath: subPath, format: "zip" };
+		if (stat?.isFile() && (await hasMagic(absolutePath, "zip", 4))) {
+			return { absolutePath, archiveSubPath: subPath, format: "zip" };
+		}
 	}
 	return null;
 }
@@ -76,45 +72,28 @@ export async function resolveArchiveReadPath(
 	suffixCache: SuffixMatchCache,
 	signal?: AbortSignal,
 ): Promise<ResolvedArchiveReadPath | null> {
-	const candidates = parseArchivePathCandidates(readPath);
-	for (const candidate of candidates) {
-		let absolutePath = resolveReadPath(candidate.archivePath, session.cwd);
-		let suffixResolution: { from: string; to: string } | undefined;
-
+	for (const { archivePath, subPath } of parseArchivePathCandidates(readPath)) {
+		const archiveSubPath = archivePath === readPath ? "" : subPath;
+		const absolutePath = await resolveReadPath(archivePath, session.cwd);
 		try {
-			const stat = await Bun.file(absolutePath).stat();
-			if (stat.isDirectory()) continue;
-			if (!(await claimsArchiveFormat(candidate.archivePath, absolutePath))) continue;
-			return {
-				absolutePath,
-				archiveSubPath: candidate.archivePath === readPath ? "" : candidate.subPath,
-				suffixResolution,
-			};
+			if (await isClaimedArchive(archivePath, absolutePath)) return { absolutePath, archiveSubPath };
+			continue;
 		} catch (error) {
 			if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) continue;
-
-			const suffixMatch = await findSuffixMatchCached(session, suffixCache, candidate.archivePath, signal);
-			if (!suffixMatch) continue;
-
-			try {
-				const retryStat = await Bun.file(suffixMatch.absolutePath).stat();
-				if (retryStat.isDirectory()) continue;
-				if (!(await claimsArchiveFormat(candidate.archivePath, suffixMatch.absolutePath))) continue;
-
-				absolutePath = suffixMatch.absolutePath;
-				suffixResolution = { from: candidate.archivePath, to: suffixMatch.displayPath };
+		}
+		const suffixMatch = await findSuffixMatchCached(session, suffixCache, archivePath, signal);
+		if (!suffixMatch) continue;
+		try {
+			if (await isClaimedArchive(archivePath, suffixMatch.absolutePath)) {
 				return {
-					absolutePath,
-					archiveSubPath: candidate.archivePath === readPath ? "" : candidate.subPath,
-					suffixResolution,
+					absolutePath: suffixMatch.absolutePath,
+					archiveSubPath,
+					suffixResolution: { from: archivePath, to: suffixMatch.displayPath },
 				};
-			} catch (retryError) {
-				if (!isNotFoundError(retryError)) {
-					throw retryError;
-				}
 			}
+		} catch (error) {
+			if (!isNotFoundError(error)) throw error;
 		}
 	}
-
 	return resolveZipDocumentMember(session, readPath);
 }

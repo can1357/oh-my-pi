@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,542 +11,285 @@ import {
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getProjectAgentDir, getProjectDir, removeSyncWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
 
-let testTmpDir: string;
+const testTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ttsr-tests-"));
+afterAll(() => removeSyncWithRetries(testTmpDir));
 
-beforeAll(() => {
-	testTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ttsr-tests-"));
-});
+class ExitSignal extends Error {}
 
-afterAll(() => {
-	if (testTmpDir && fs.existsSync(testTmpDir)) {
-		removeSyncWithRetries(testTmpDir);
-	}
-});
-
-// Capture stdout writes so assertions don't leak to the test runner.
-let stdout = "";
-
-const originalStdoutWrite = process.stdout.write.bind(process.stdout);
-const originalExit = process.exit;
-const originalExitCode = process.exitCode;
-
-class ExitSignal extends Error {
-	constructor(readonly code?: number) {
-		super("exit");
-		this.name = "ExitSignal";
-	}
-}
-
-function captureStreams(): void {
-	stdout = "";
+/** Runs the command with stdout captured (ANSI stripped) and process.exit turned into a throw. */
+async function run(args: TtsrCommandArgs): Promise<string> {
+	let stdout = "";
+	const originalWrite = process.stdout.write;
+	const originalExit = process.exit;
 	process.exitCode = 0;
 	process.stdout.write = ((chunk: string | Uint8Array) => {
-		// Strip ANSI so assertions match the rendered text rather than chalk's
-		// color escapes; JSON output paths emit no color codes, so this is a
-		// no-op for those tests.
 		stdout += Bun.stripANSI(chunk.toString());
 		return true;
 	}) as typeof process.stdout.write;
-	process.exit = ((code?: number) => {
-		throw new ExitSignal(code);
+	process.exit = (() => {
+		throw new ExitSignal();
 	}) as typeof process.exit;
-}
-
-function restoreStreams(): void {
-	process.stdout.write = originalStdoutWrite;
-	process.exit = originalExit;
-	process.exitCode = originalExitCode;
-}
-
-async function run(args: TtsrCommandArgs): Promise<void> {
 	try {
 		await runTtsrCommand(args);
 	} catch (err) {
 		if (!(err instanceof ExitSignal)) throw err;
+	} finally {
+		process.stdout.write = originalWrite;
+		process.exit = originalExit;
 	}
+	return stdout;
 }
 
-async function writeTempRule(
-	condition: string,
-	scope: string[],
-	options: { astCondition?: string; agents?: string[] } = {},
-): Promise<string> {
-	// Stable basename "test-rule.md" so buildRuleFromMarkdown derives name
-	// "test-rule" — assertions rely on it. Each call uses a unique parent dir
-	// to avoid collisions across tests.
-	const dir = path.join(testTmpDir, `rule-${Math.random().toString(36).slice(2)}`);
-	fs.mkdirSync(dir, { recursive: true });
-	const tmp = path.join(dir, "test-rule.md");
-	const fm: string[] = [`description: test rule`, `condition: "${condition.replace(/"/g, '\\"')}"`];
-	if (options.astCondition) fm.push(`astCondition: "${options.astCondition.replace(/"/g, '\\"')}"`);
-	fm.push(`scope: [${scope.map(s => `"${s}"`).join(", ")}]`);
-	if (options.agents) fm.push(`agents: [${options.agents.map(a => `"${a}"`).join(", ")}]`);
-	await Bun.write(tmp, `---\n${fm.join("\n")}\n---\nbody\n`);
-	return tmp;
+const runJson = async (args: TtsrCommandArgs) => JSON.parse(await run({ ...args, json: true }));
+const uniqueDir = (prefix: string) => path.join(testTmpDir, `${prefix}-${Math.random().toString(36).slice(2)}`);
+
+type RuleSpec = [condition: string, scope: string, options?: { astCondition?: string; agents?: string[] }];
+
+/** Writes `test-rule.md` (name "test-rule") in a fresh dir. */
+async function writeRule(...[condition, scope, options = {}]: RuleSpec) {
+	const quote = (value: string) => `"${value.replace(/"/g, '\\"')}"`;
+	const fm = ["description: test rule", `condition: ${quote(condition)}`];
+	if (options.astCondition) fm.push(`astCondition: ${quote(options.astCondition)}`);
+	fm.push(`scope: [${quote(scope)}]`);
+	if (options.agents) fm.push(`agents: [${options.agents.map(quote).join(", ")}]`);
+	const file = path.join(uniqueDir("rule"), "test-rule.md");
+	await Bun.write(file, `---\n${fm.join("\n")}\n---\nbody\n`);
+	return file;
 }
 
-async function writeTempSnippet(content: string, ext: string): Promise<string> {
-	const dir = path.join(testTmpDir, `snippet-${Math.random().toString(36).slice(2)}`);
-	fs.mkdirSync(dir, { recursive: true });
-	const tmp = path.join(dir, `snippet.${ext}`);
-	await Bun.write(tmp, content);
-	return tmp;
+async function writeSnippet(content: string, ext: string): Promise<string> {
+	const file = path.join(uniqueDir("snippet"), `snippet.${ext}`);
+	await Bun.write(file, content);
+	return file;
 }
 
-function cleanupTmp(): void {
-	if (!testTmpDir || !fs.existsSync(testTmpDir)) return;
-	for (const entry of fs.readdirSync(testTmpDir)) {
-		removeSyncWithRetries(path.join(testTmpDir, entry));
-	}
-}
+const AST_ASSERTION = "($X as { $$$BODY }).$PROP";
 
-describe("omp ttsr", () => {
+describe("omp ttsr test", () => {
+	it("infers tool/edit context from a .ts file positional and defaults to text for inline snippets", async () => {
+		const rule = await writeRule(": any", "tool:edit(*.ts)");
+		const fromFile = await run({
+			action: "test",
+			test: { rule, file: await writeSnippet("const x: any = 1", "ts") },
+		});
+		expect(fromFile).toContain("source=tool:edit");
+		expect(fromFile).toContain("Triggered");
+		expect(fromFile).toContain("test-rule");
+
+		const inline = await run({ action: "test", test: { rule, snippet: "const x: any = 1" } });
+		expect(inline).toContain("source=text");
+		// A tool-scoped rule does not fire under text source.
+		expect(inline).toContain("No rules triggered");
+	});
+
+	it("reports JSON with matched/defined condition arrays", async () => {
+		const rule = await writeRule(": any", "tool:edit(*.ts)");
+		const test: TtsrTestArgs = { rule, source: "tool", filePath: "src/foo.ts", snippet: "const x: any = 1" };
+		const report = await runJson({ action: "test", test });
+		expect(report).toMatchObject({ source: "tool", tool: "edit" });
+		expect(report.triggered).toHaveLength(1);
+		expect(report.triggered[0].matched.regex).toContain(": any");
+		expect(report.triggered[0].defined.regex).toContain(": any");
+	});
+
+	it("matches astCondition with a tool + .ts path", async () => {
+		const rule = await writeRule("never-matches-regex-zzz", "tool:edit(*.ts)", { astCondition: AST_ASSERTION });
+		const out = await run({
+			action: "test",
+			test: { rule, source: "tool", filePath: "src/foo.ts", snippet: "const y = (x as { z }).z;" },
+		});
+		expect(out).toContain("Triggered");
+		expect(out).toContain("astCondition");
+	});
+
+	it("notes when a supplied file falls through to text source, unless the extension is known or --source is explicit", async () => {
+		const rule = await writeRule("class", "tool:edit(*.cs)");
+		const known = await runJson({ action: "test", test: { rule, file: await writeSnippet("class A {}", "cs") } });
+		expect(known).toMatchObject({ source: "tool", tool: "edit" });
+		expect(known.inferenceNote).toBeUndefined();
+		expect(known.triggered).toHaveLength(1);
+
+		const file = await writeSnippet("class A {}", "unknownext");
+		const unknown = await runJson({ action: "test", test: { rule, file } });
+		expect(unknown.source).toBe("text");
+		expect(unknown.inferenceNote).toContain(".unknownext");
+		expect(unknown.inferenceNote).toContain("--source tool --tool edit");
+		// The tool-scoped rule is a false negative here — the note explains why.
+		expect(unknown.triggered).toHaveLength(0);
+
+		const human = await run({ action: "test", test: { rule, file } });
+		expect(human).toContain("note: inferred --source text from '.unknownext'");
+		expect(human).toContain("--source tool --tool edit");
+
+		expect((await runJson({ action: "test", test: { rule, file, source: "text" } })).inferenceNote).toBeUndefined();
+	});
+
+	it("triggers for a matching --agent and rejects for a non-matching one", async () => {
+		const rule = await writeRule(": any", "tool:edit(*.ts)", { agents: ["scout"] });
+		const test: TtsrTestArgs = {
+			rule,
+			source: "tool",
+			filePath: "src/foo.ts",
+			snippet: "const x: any = 1",
+			agent: "scout",
+		};
+		const out = await run({ action: "test", test });
+		expect(out).toContain("Triggered");
+		expect(out).toContain("agents: scout");
+		expect((await runJson({ action: "test", test: { ...test, agent: "main" } })).error).toMatch(/scoped to agents/);
+	});
+});
+
+it("omp ttsr list emits a JSON array of rule objects", async () => {
+	const rules = await runJson({ action: "list" });
+	expect(Array.isArray(rules)).toBe(true);
+	// The rule set depends on user settings; only the shape is pinned.
+	for (const rule of rules.slice(0, 1))
+		expect(Object.keys(rule)).toEqual(expect.arrayContaining(["name", "path", "condition", "astCondition", "scope"]));
+});
+
+describe("omp ttsr scan", () => {
+	let originalCwd: string;
+	beforeEach(() => {
+		originalCwd = getProjectDir();
+	});
 	afterEach(() => {
-		restoreStreams();
-		cleanupTmp();
+		setProjectDir(originalCwd);
+		resetSettingsForTest();
 	});
 
-	describe("test — context inference and matching", () => {
-		it("infers tool/edit context when a positional resolves to a .ts file and --source is omitted", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule(": any", ["tool:edit(*.ts)"]);
-			// Simulate `omp ttsr test --rule <rule> src/foo.ts`: the command layer
-			// resolves a file positional into `file`, but the CLI handler's own
-			// inference (source from file extension) is exercised when source is
-			// unset. Pass file + filePath so the handler infers tool context.
-			const snippetPath = await writeTempSnippet("const x: any = 1", "ts");
-			const test: TtsrTestArgs = {
-				rule: rulePath,
-				file: snippetPath,
-				source: undefined,
-			};
-			await run({ action: "test", test });
-			expect(stdout).toContain("source=tool:edit");
-			expect(stdout).toContain("Triggered");
-			expect(stdout).toContain("test-rule");
-		});
+	/** Creates a project with `files`, makes it the project dir, and runs `scan` with an isolated rule. */
+	async function scan(
+		files: Record<string, string | Uint8Array>,
+		rule: RuleSpec | undefined,
+		args: TtsrScanArgs,
+		json = true,
+	) {
+		const projectDir = uniqueDir(".tmp-ttsr-project");
+		fs.mkdirSync(projectDir, { recursive: true });
+		for (const rel in files) await Bun.write(path.join(projectDir, rel), files[rel]);
+		setProjectDir(projectDir);
+		const command: TtsrCommandArgs = { action: "scan", scan: { ...args, rule: rule && (await writeRule(...rule)) } };
+		return json ? runJson(command) : run(command);
+	}
 
-		it("defaults to source=text for inline snippet with no file", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule(": any", ["tool:edit(*.ts)"]);
-			const test: TtsrTestArgs = {
-				rule: rulePath,
-				snippet: "const x: any = 1",
-				source: undefined,
-			};
-			await run({ action: "test", test });
-			expect(stdout).toContain("source=text");
-			// tool-scoped rule does not fire under text source
-			expect(stdout).toContain("No rules triggered");
-		});
+	const ANY_IN_SRC: RuleSpec = [": any", "tool:edit(src/**/*.ts)"];
 
-		it("reports JSON with matched/defined condition arrays", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule(": any", ["tool:edit(*.ts)"]);
-			const test: TtsrTestArgs = {
-				rule: rulePath,
-				source: "tool",
-				filePath: "src/foo.ts",
-				snippet: "const x: any = 1",
-			};
-			await run({ action: "test", test, json: true });
-			const report = JSON.parse(stdout);
-			expect(report.triggered).toHaveLength(1);
-			expect(report.triggered[0].matched.regex).toContain(": any");
-			expect(report.triggered[0].defined.regex).toContain(": any");
-			expect(report.source).toBe("tool");
-			expect(report.tool).toBe("edit");
-		});
+	it("lists matches with --verbose and keeps the default output summary-only", async () => {
+		const verbose = await scan(
+			{ "src/foo.ts": "const x: any = 1;" },
+			ANY_IN_SRC,
+			{ directory: "src", verbose: true },
+			false,
+		);
+		for (const text of ["TTSR scan", "Found violations/matches", "src/foo.ts", "test-rule"])
+			expect(verbose).toContain(text);
+		expect(process.exitCode).toBeFalsy();
 
-		it("astCondition matches via checkAstSnapshot with a tool + .ts path", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule("never-matches-regex-zzz", ["tool:edit(*.ts)"], {
-				astCondition: "($X as { $$$BODY }).$PROP",
-			});
-			const test: TtsrTestArgs = {
-				rule: rulePath,
-				source: "tool",
-				filePath: "src/foo.ts",
-				snippet: "const y = (x as { z }).z;",
-			};
-			await run({ action: "test", test });
-			expect(stdout).toContain("Triggered");
-			expect(stdout).toContain("astCondition");
-		});
-
-		it("infers tool/edit context for a newly-allowlisted .cs file", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule("class", ["tool:edit(*.cs)"]);
-			const snippetPath = await writeTempSnippet("class A {}", "cs");
-			await run({ action: "test", test: { rule: rulePath, file: snippetPath, source: undefined }, json: true });
-			const report = JSON.parse(stdout);
-			expect(report.source).toBe("tool");
-			expect(report.tool).toBe("edit");
-			expect(report.triggered).toHaveLength(1);
-			// A recognized source file needs no context-mismatch note.
-			expect(report.inferenceNote).toBeUndefined();
-		});
-
-		it("emits an inference note when a supplied file path falls through to text source", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule("class", ["tool:edit(*.cs)"]);
-			const snippetPath = await writeTempSnippet("class A {}", "unknownext");
-			await run({ action: "test", test: { rule: rulePath, file: snippetPath, source: undefined }, json: true });
-			const report = JSON.parse(stdout);
-			expect(report.source).toBe("text");
-			expect(report.inferenceNote).toContain(".unknownext");
-			expect(report.inferenceNote).toContain("--source tool --tool edit");
-			// The tool-scoped rule is a false negative here — the note explains why.
-			expect(report.triggered).toHaveLength(0);
-		});
-
-		it("renders the inferred text-source note in human-readable output", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule("class", ["tool:edit(*.cs)"]);
-			const snippetPath = await writeTempSnippet("class A {}", "unknownext");
-			await run({ action: "test", test: { rule: rulePath, file: snippetPath, source: undefined } });
-			expect(stdout).toContain("note: inferred --source text from '.unknownext'");
-			expect(stdout).toContain("--source tool --tool edit");
-		});
-
-		it("omits the inference note when --source is explicit", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule("class", ["tool:edit(*.cs)"]);
-			const snippetPath = await writeTempSnippet("class A {}", "unknownext");
-			await run({ action: "test", test: { rule: rulePath, file: snippetPath, source: "text" }, json: true });
-			const report = JSON.parse(stdout);
-			expect(report.inferenceNote).toBeUndefined();
-		});
-
-		it("triggers for a matching --agent and rejects for a non-matching one", async () => {
-			captureStreams();
-			const rulePath = await writeTempRule(": any", ["tool:edit(*.ts)"], { agents: ["scout"] });
-			const test: TtsrTestArgs = {
-				rule: rulePath,
-				source: "tool",
-				filePath: "src/foo.ts",
-				snippet: "const x: any = 1",
-				agent: "scout",
-			};
-			await run({ action: "test", test });
-			expect(stdout).toContain("Triggered");
-			expect(stdout).toContain("agents: scout");
-
-			captureStreams();
-			await run({ action: "test", test: { ...test, agent: "main" }, json: true });
-			const report = JSON.parse(stdout);
-			expect(report.error).toMatch(/scoped to agents/);
-		});
+		const summary = await scan({ "src/foo.ts": "const x: any = 1;" }, ANY_IN_SRC, { directory: "src" }, false);
+		expect(summary).toContain("Found violations/matches");
+		expect(summary).toContain("rerun with --verbose");
+		expect(summary).not.toContain("src/foo.ts");
+		expect(summary).not.toContain("test-rule");
 	});
 
-	describe("list", () => {
-		it("emits a JSON array of rule objects with expected shape", async () => {
-			captureStreams();
-			await run({ action: "list", json: true });
-			const arr = JSON.parse(stdout);
-			expect(Array.isArray(arr)).toBe(true);
-			// Assert structural shape only — the exact rule set depends on
-			// user/project settings, which we don't isolate here.
-			if (arr.length > 0) {
-				const first = arr[0] as Record<string, unknown>;
-				expect(first).toHaveProperty("name");
-				expect(first).toHaveProperty("path");
-				expect(first).toHaveProperty("condition");
-				expect(first).toHaveProperty("astCondition");
-				expect(first).toHaveProperty("scope");
-			}
-		});
+	it("reports no matches when files do not match rule conditions", async () => {
+		expect(await scan({ "src/foo.ts": "const x: unknown = 1;" }, ANY_IN_SRC, { directory: "src" }, false)).toContain(
+			"No rule matches found",
+		);
+		expect(process.exitCode).toBeFalsy();
 	});
 
-	describe("scan — directory scanning", () => {
-		let originalCwd: string;
-
-		beforeEach(() => {
-			originalCwd = getProjectDir();
-		});
-
-		afterEach(() => {
-			setProjectDir(originalCwd);
-			resetSettingsForTest();
-		});
-
-		it("finds matching rules for files in directory matching rules globs/scopes", async () => {
-			captureStreams();
-
-			// 1. Create a temporary project root directory
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
-
-			// 2. Set project root
-			setProjectDir(projectDir);
-
-			// 3. Create a test file in projectDir/src/foo.ts
-			const testFile = path.join(projectDir, "src/foo.ts");
-			await Bun.write(testFile, "const x: any = 1;");
-
-			// 4. Create isolated rule with glob/scope
-			const rulePath = await writeTempRule(": any", ["tool:edit(src/**/*.ts)"]);
-
-			const scan: TtsrScanArgs = {
-				directory: "src",
-				rule: rulePath,
-				verbose: true,
-			};
-
-			await run({ action: "scan", scan });
-
-			expect(stdout).toContain("TTSR scan");
-			expect(stdout).toContain("Found violations/matches");
-			expect(stdout).toContain("src/foo.ts");
-			expect(stdout).toContain("test-rule");
-			expect(process.exitCode).toBeFalsy();
-		});
-
-		it("keeps default scan output summary-only", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
-			setProjectDir(projectDir);
-
-			await Bun.write(path.join(projectDir, "src/foo.ts"), "const x: any = 1;");
-
-			const rulePath = await writeTempRule(": any", ["tool:edit(src/**/*.ts)"]);
-			const scan: TtsrScanArgs = {
-				directory: "src",
-				rule: rulePath,
-			};
-
-			await run({ action: "scan", scan });
-
-			expect(stdout).toContain("Found violations/matches");
-			expect(stdout).toContain("rerun with --verbose");
-			expect(stdout).not.toContain("src/foo.ts");
-			expect(stdout).not.toContain("test-rule");
-		});
-
-		it("outputs json format correctly when json flag is set", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
-			setProjectDir(projectDir);
-
-			const testFile = path.join(projectDir, "src/foo.ts");
-			await Bun.write(testFile, "const x: any = 1;");
-
-			const rulePath = await writeTempRule(": any", ["tool:edit(src/**/*.ts)"]);
-
-			const scan: TtsrScanArgs = {
-				directory: "src",
-				rule: rulePath,
-			};
-
-			await run({ action: "scan", scan, json: true });
-
-			const result = JSON.parse(stdout);
-			expect(result.files).toHaveLength(1);
-			expect(result.files[0].filePath).toBe("src/foo.ts");
-			expect(result.files[0].matches).toHaveLength(1);
-			expect(result.files[0].matches[0].name).toBe("test-rule");
-			expect(result.summary.totalMatches).toBe(1);
-			expect(process.exitCode).toBeFalsy();
-		});
-
-		it("reports no matches when files do not match rule conditions", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
-			setProjectDir(projectDir);
-
-			const testFile = path.join(projectDir, "src/foo.ts");
-			await Bun.write(testFile, "const x: unknown = 1;");
-
-			const rulePath = await writeTempRule(": any", ["tool:edit(src/**/*.ts)"]);
-
-			const scan: TtsrScanArgs = {
-				directory: "src",
-				rule: rulePath,
-			};
-
-			await run({ action: "scan", scan });
-
-			expect(stdout).toContain("No rule matches found");
-			expect(process.exitCode).toBeFalsy();
-		});
-
-		it("respects project gitignore when scanning a subdirectory", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, ".git"), { recursive: true });
-			fs.mkdirSync(path.join(projectDir, "packages/generated"), { recursive: true });
-			fs.mkdirSync(path.join(projectDir, "packages/src"), { recursive: true });
-			setProjectDir(projectDir);
-
-			await Bun.write(path.join(projectDir, ".gitignore"), "packages/generated/\n");
-			await Bun.write(path.join(projectDir, "packages/generated/ignored.ts"), "const x: any = 1;");
-			await Bun.write(path.join(projectDir, "packages/src/kept.ts"), "const x: unknown = 1;");
-
-			const rulePath = await writeTempRule(": any", ["tool:edit(packages/**/*.ts)"]);
-			const scan: TtsrScanArgs = {
-				directory: "packages",
-				rule: rulePath,
-			};
-
-			await run({ action: "scan", scan, json: true });
-
-			const result = JSON.parse(stdout);
-			expect(result.files).toHaveLength(0);
-			expect(result.summary.totalFiles).toBe(1);
-			expect(result.summary.scannedFiles).toBe(1);
-			expect(result.summary.totalMatches).toBe(0);
-			expect(result.summary.gitignore).toBe(true);
-		});
-
-		it("honors ttsr.enabled=false for project scans", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
-			fs.mkdirSync(getProjectAgentDir(projectDir), { recursive: true });
-			setProjectDir(projectDir);
-
-			await Bun.write(
-				path.join(getProjectAgentDir(projectDir), "settings.json"),
-				JSON.stringify({ ttsr: { enabled: false } }),
-			);
-			await Bun.write(path.join(projectDir, "src/foo.ts"), "const x: any = 1;");
-
-			await run({ action: "scan", scan: { directory: "src" }, json: true });
-
-			const result = JSON.parse(stdout);
-			expect(result.error).toBe("No TTSR rules registered for this project.");
-		});
-
-		it("includes ignored files when gitignore filtering is disabled", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, ".git"), { recursive: true });
-			fs.mkdirSync(path.join(projectDir, "packages/generated"), { recursive: true });
-			setProjectDir(projectDir);
-
-			await Bun.write(path.join(projectDir, ".gitignore"), "packages/generated/\n");
-			await Bun.write(path.join(projectDir, "packages/generated/ignored.ts"), "const x: any = 1;");
-
-			const rulePath = await writeTempRule(": any", ["tool:edit(packages/**/*.ts)"]);
-			const scan: TtsrScanArgs = {
-				directory: "packages",
-				rule: rulePath,
-				gitignore: false,
-			};
-
-			await run({ action: "scan", scan, json: true });
-
-			const result = JSON.parse(stdout);
-			expect(result.files).toHaveLength(1);
-			expect(result.files[0].filePath).toBe("packages/generated/ignored.ts");
-			expect(result.summary.gitignore).toBe(false);
-		});
-
-		it("includes hidden source files like GitHub workflows", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, ".github/workflows"), { recursive: true });
-			setProjectDir(projectDir);
-
-			await Bun.write(path.join(projectDir, ".github/workflows/ci.yml"), "needs-ttsr: true\n");
-
-			const rulePath = await writeTempRule("needs-ttsr", ["tool:edit(.github/**/*.yml)"]);
-			const scan: TtsrScanArgs = {
-				rule: rulePath,
-			};
-
-			await run({ action: "scan", scan, json: true });
-
-			const result = JSON.parse(stdout);
-			expect(result.files).toHaveLength(1);
-			expect(result.files[0].filePath).toBe(".github/workflows/ci.yml");
-			expect(result.summary.scannedFiles).toBe(1);
-			expect(result.summary.totalMatches).toBe(1);
-		});
-
-		it("keeps AST-only matches in default summary when type assertion spans whitespace", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
-			setProjectDir(projectDir);
-
-			await Bun.write(path.join(projectDir, "src/foo.ts"), "const y = (x as\n{ z }).z;");
-			const rulePath = await writeTempRule("never-matches-regex-zzz", ["tool:edit(src/**/*.ts)"], {
-				astCondition: "($X as { $$$BODY }).$PROP",
-			});
-			const scan: TtsrScanArgs = {
-				directory: "src",
-				rule: rulePath,
-			};
-
-			await run({ action: "scan", scan });
-
-			expect(stdout).toContain("Found violations/matches");
-			expect(stdout).toContain("1 matches across 1 files");
-			expect(stdout).not.toContain("src/foo.ts");
-		});
-
-		it("skips files larger than the scan byte limit", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
-			setProjectDir(projectDir);
-
-			await Bun.write(path.join(projectDir, "src/large.ts"), "const x: any = 1;");
-
-			const rulePath = await writeTempRule(": any", ["tool:edit(src/**/*.ts)"]);
-			const scan: TtsrScanArgs = {
-				directory: "src",
-				rule: rulePath,
-				maxBytes: 4,
-			};
-
-			await run({ action: "scan", scan, json: true });
-
-			const result = JSON.parse(stdout);
-			expect(result.files).toHaveLength(0);
-			expect(result.summary.totalFiles).toBe(1);
-			expect(result.summary.scannedFiles).toBe(0);
-			expect(result.summary.skipped.large).toBe(1);
-			expect(result.summary.totalMatches).toBe(0);
-			expect(result.summary.maxBytes).toBe(4);
-		});
-
-		it("skips binary-looking files before text matching", async () => {
-			captureStreams();
-
-			const projectDir = path.join(testTmpDir, `.tmp-ttsr-project-${Math.random().toString(36).slice(2)}`);
-			fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
-			setProjectDir(projectDir);
-
-			await Bun.write(path.join(projectDir, "src/blob.ts"), new Uint8Array([0x63, 0x6f, 0x6e, 0x73, 0x74, 0x00]));
-
-			const rulePath = await writeTempRule("const", ["tool:edit(src/**/*.ts)"]);
-			const scan: TtsrScanArgs = {
-				directory: "src",
-				rule: rulePath,
-			};
-
-			await run({ action: "scan", scan, json: true });
-
-			const result = JSON.parse(stdout);
-			expect(result.files).toHaveLength(0);
-			expect(result.summary.totalFiles).toBe(1);
-			expect(result.summary.scannedFiles).toBe(0);
-			expect(result.summary.skipped.binary).toBe(1);
-			expect(result.summary.totalMatches).toBe(0);
-		});
+	it("keeps AST-only matches in the default summary when the type assertion spans whitespace", async () => {
+		const out = await scan(
+			{ "src/foo.ts": "const y = (x as\n{ z }).z;" },
+			["never-matches-regex-zzz", "tool:edit(src/**/*.ts)", { astCondition: AST_ASSERTION }],
+			{ directory: "src" },
+			false,
+		);
+		expect(out).toContain("1 matches across 1 files");
+		expect(out).not.toContain("src/foo.ts");
+	});
+
+	const GITIGNORED = {
+		".git/HEAD": "",
+		".gitignore": "packages/generated/\n",
+		"packages/generated/ignored.ts": "const x: any = 1;",
+	};
+	const ANY_IN_PACKAGES: RuleSpec = [": any", "tool:edit(packages/**/*.ts)"];
+
+	interface ScanCase {
+		name: string;
+		files: Record<string, string | Uint8Array>;
+		rule: RuleSpec;
+		args: TtsrScanArgs;
+		expected: object;
+	}
+
+	it.each<ScanCase>([
+		{
+			name: "outputs matches as JSON",
+			files: { "src/foo.ts": "const x: any = 1;" },
+			rule: ANY_IN_SRC,
+			args: { directory: "src" },
+			expected: {
+				files: [{ filePath: "src/foo.ts", matches: [{ name: "test-rule" }] }],
+				summary: { totalMatches: 1 },
+			},
+		},
+		{
+			name: "respects project gitignore when scanning a subdirectory",
+			files: { ...GITIGNORED, "packages/src/kept.ts": "const x: unknown = 1;" },
+			rule: ANY_IN_PACKAGES,
+			args: { directory: "packages" },
+			expected: { files: [], summary: { totalFiles: 1, scannedFiles: 1, totalMatches: 0, gitignore: true } },
+		},
+		{
+			name: "includes ignored files when gitignore filtering is disabled",
+			files: GITIGNORED,
+			rule: ANY_IN_PACKAGES,
+			args: { directory: "packages", gitignore: false },
+			expected: { files: [{ filePath: "packages/generated/ignored.ts" }], summary: { gitignore: false } },
+		},
+		{
+			name: "includes hidden source files like GitHub workflows",
+			files: { ".github/workflows/ci.yml": "needs-ttsr: true\n" },
+			rule: ["needs-ttsr", "tool:edit(.github/**/*.yml)"],
+			args: {},
+			expected: { files: [{ filePath: ".github/workflows/ci.yml" }], summary: { scannedFiles: 1, totalMatches: 1 } },
+		},
+		{
+			name: "skips files larger than the scan byte limit",
+			files: { "src/large.ts": "const x: any = 1;" },
+			rule: ANY_IN_SRC,
+			args: { directory: "src", maxBytes: 4 },
+			expected: {
+				files: [],
+				summary: { totalFiles: 1, scannedFiles: 0, skipped: { large: 1 }, totalMatches: 0, maxBytes: 4 },
+			},
+		},
+		{
+			name: "skips binary-looking files before text matching",
+			files: { "src/blob.ts": new Uint8Array([0x63, 0x6f, 0x6e, 0x73, 0x74, 0x00]) },
+			rule: ["const", "tool:edit(src/**/*.ts)"],
+			args: { directory: "src" },
+			expected: { files: [], summary: { totalFiles: 1, scannedFiles: 0, skipped: { binary: 1 }, totalMatches: 0 } },
+		},
+	])("$name", async ({ files, rule, args, expected }) => {
+		expect(await scan(files, rule, args)).toMatchObject(expected);
+	});
+
+	it("honors ttsr.enabled=false for project scans", async () => {
+		const result = await scan(
+			{
+				[path.join(path.relative(testTmpDir, getProjectAgentDir(testTmpDir)), "settings.json")]: JSON.stringify({
+					ttsr: { enabled: false },
+				}),
+				"src/foo.ts": "const x: any = 1;",
+			},
+			undefined,
+			{ directory: "src" },
+		);
+		expect(result.error).toBe("No TTSR rules registered for this project.");
 	});
 });
