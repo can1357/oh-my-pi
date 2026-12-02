@@ -158,6 +158,18 @@ pub(crate) fn not_permitted() -> io::Error {
 	}
 }
 
+/// `EBADF`: a read or write the open does not allow (Windows: access denied).
+pub(crate) fn bad_descriptor() -> io::Error {
+	#[cfg(unix)]
+	{
+		os(libc::EBADF)
+	}
+	#[cfg(not(unix))]
+	{
+		permission_denied()
+	}
+}
+
 /// `EEXIST`.
 pub(crate) fn already_exists() -> io::Error {
 	#[cfg(unix)]

@@ -141,6 +141,10 @@ export type GithubTerm = {
 	/** Failed jobs' log tails, in a `failed logs` section under the runs. */
 	readonly failedLogs?: readonly GithubTermFailedLog[];
 	readonly error?: string;
+	/** Optional symbol key override (defaults to `tool.gh`). */
+	readonly icon?: string;
+	/** Optional watch placeholder text (defaults to `waiting for workflow data...`). */
+	readonly waitText?: string;
 };
 
 /** Body rows shown while collapsed. */
@@ -165,17 +169,30 @@ const STATE_TONE: Readonly<Record<GithubState, TspTone>> = {
 	pending: "muted",
 };
 
-/** `GitHub`, `GitHub Search Issues`. */
-export function githubTitle(op: string | undefined): string {
+/**
+ * `brand`, or `brand` and the op's title: a known title, else its `_` words
+ * capitalized (known acronyms kept); shared by the GitHub and GitLab tools.
+ */
+export function forgeOpTitle(
+	brand: string,
+	op: string | undefined,
+	opTitles: Readonly<Record<string, string>>,
+	wordTitles: Readonly<Record<string, string>>,
+): string {
 	const name = op?.trim();
-	if (!name) return "GitHub";
+	if (!name) return brand;
 	const title =
-		OP_TITLES[name] ??
+		opTitles[name] ??
 		name
 			.split("_")
-			.map(word => WORD_TITLES[word] ?? `${word[0]?.toUpperCase() ?? ""}${word.slice(1)}`)
+			.map(word => wordTitles[word] ?? `${word[0]?.toUpperCase() ?? ""}${word.slice(1)}`)
 			.join(" ");
-	return title ? `GitHub ${title}` : "GitHub";
+	return title ? `${brand} ${title}` : brand;
+}
+
+/** `GitHub`, `GitHub Search Issues`. */
+export function githubTitle(op: string | undefined): string {
+	return forgeOpTitle("GitHub", op, OP_TITLES, WORD_TITLES);
 }
 
 /** What a call is about: a watch's run/branch, else its query and repo. */
@@ -190,14 +207,14 @@ function callSubject(args: GithubArgs | undefined): string[] {
 	return parts;
 }
 
-function label(title: string, subject: readonly string[] = []): TspSpan[] {
+export function label(title: string, subject: readonly string[] = []): TspSpan[] {
 	const spans: TspSpan[] = [{ s: "toolTitle strong", t: title }];
 	for (const part of subject) spans.push({ t: " " }, { s: "muted", t: part });
 	return spans;
 }
 
 /** Output lines without leading and trailing blank ones. */
-function outputLines(text: string): string[] {
+export function outputLines(text: string): string[] {
 	const lines = text.split("\n");
 	while (lines.length > 0 && lines[0]!.trim() === "") lines.shift();
 	while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
@@ -215,7 +232,7 @@ function statusText(status: string | undefined, conclusion: string | null | unde
 	return (status ?? "queued").replace(/_/g, " ");
 }
 
-function seconds(value: number | undefined): string | undefined {
+export function seconds(value: number | undefined): string | undefined {
 	if (value === undefined) return undefined;
 	if (value < 60) return `${Math.round(value)}s`;
 	return `${Math.floor(value / 60)}m${Math.round(value % 60)}s`;

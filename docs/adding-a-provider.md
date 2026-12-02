@@ -7,8 +7,8 @@ A built-in provider is described in two halves:
   variables, catalog-discovery policy, seed models, and provider compat rules.
   Runtime discovery factories live in
   `src/provider-models/descriptors.ts`'s `MODEL_MANAGER_FACTORIES` table.
-  `KnownProvider`, `PROVIDER_DESCRIPTORS`, and `DEFAULT_MODEL_PER_PROVIDER`
-  derive from the compiled catalog entries and that factory table.
+  `PROVIDER_DESCRIPTORS` and `DEFAULT_MODEL_PER_PROVIDER` derive from the
+  compiled catalog entries and that factory table.
 - **Auth half** (`packages/catalog` + `packages/ai`): an
   `auth "<id>"` entry in `packages/catalog/src/compat/rules/auth/<id>.kdl`.
   `packages/ai/src/registry/build.ts` interprets the compiled policy into a
@@ -43,6 +43,9 @@ factory only if the provider supports model listing.
    `env hook="…"` computed resolver.
 3. **If login is visible, add its ID to `auth/_order.kdl`.**
    The compiler requires every visible loginable provider in `login-order`.
+   Another region, plan or sign-in method of a vendor already listed joins
+   that vendor's `login-group` there, and declares `logo "<id>"` in its auth
+   node when its own ID has no logo.
    There is no hand-maintained `ALL` array or per-provider definition file in
    `packages/ai/src/registry/`.
 4. **If models are discoverable, add a factory to `MODEL_MANAGER_FACTORIES`**
@@ -54,8 +57,8 @@ factory only if the provider supports model listing.
    constructed by the coding-agent runtime instead.
 5. **Regenerate compiled rules and the bundled catalog.** From the repo root,
    run `bun run gen:compat`, then `bun run gen:models` with the discovery
-   credentials needed by the provider. `gen:compat` writes `rules.json`,
-   `auth-ids.ts`, and `provider-ids.ts` under `packages/catalog/src/compat/`.
+   credentials needed by the provider. `gen:compat` writes
+   `packages/catalog/src/compat/rules.json`.
    For a provider-only catalog update, use `bun run gen:models --provider <id>`
    to regenerate that provider while preserving every other provider's committed
    snapshot. Cross-provider reference data remains available to the generator.
@@ -126,7 +129,11 @@ authorization-code flow, and `github-copilot.kdl` for a custom flow.
 | `available #false`                                        | Marks the login entry unavailable.                                                                                 |
 | `show-in-login-list #false`                               | Hides a login flow from the interactive list.                                                                      |
 | `store-as "id"`                                           | Stores credentials under another provider ID.                                                                      |
+| `logo "id"`                                               | Shows another provider's brand logo (a regional or alternate deployment of its product).                           |
 | `callback-port N`, `paste-code #true`                     | Coding-agent/broker callback metadata; OAuth-code flows derive these from their callback policy unless overridden. |
+| `device-bound #true`                                      | Logins depend on a key only this machine holds; they stay in the local `agent.db` and never reach the auth broker. |
+| `sign-out hook="…" label="…"`                             | Revokes the grant upstream. The optional label separates local sign-out and disconnect in the account picker.     |
+| `manage-url "https://…" label="…"`                       | Host page where the user manages the app's access, with an optional public link label.                             |
 | `oauth-token-env "VAR" …`                                 | Dedicated OAuth environment tokens; borrowed API-key aliases do not make this provider automatically available.    |
 | `org-scoped-identity #true`                               | Distinguishes stored accounts by organization as well as identity.                                                 |
 | `api-key-format "structured"`                             | Declares a transport-specific credential encoding rather than a plain bearer.                                      |

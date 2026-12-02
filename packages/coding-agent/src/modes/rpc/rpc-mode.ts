@@ -15,7 +15,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
-import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
@@ -43,7 +43,6 @@ import {
 import {
 	choiceValue,
 	defaultFormData,
-	fieldError,
 	type HtmlFormData,
 	type HtmlFormValue,
 	isArrayChoice,
@@ -60,6 +59,7 @@ import {
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
+import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
@@ -80,6 +80,7 @@ import {
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
 	formatPersistenceNotice,
+	writeStderrLineFlushed,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
 import { cfgSpellingAutocomplete } from "../settings";
@@ -342,7 +343,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 	images?: ImageContent[];
-	isCurrent?: () => boolean;
+	isCurrent?: () => boolean | Promise<boolean>;
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
 	if (!invocation) return null;
@@ -351,7 +352,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	// replacement first). Rendering (and authorizing model tags) happens
 	// only after the in-flight submission survives the currentness check.
 	const loaded = await loadSkillPrompt(invocation.skill, input.session);
-	if (input.isCurrent && !input.isCurrent()) return "cancelled";
+	if (input.isCurrent && !(await input.isCurrent())) return "cancelled";
 	const built = input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
 	// A failure before admission still resolves this wait (without rejecting this
 	// call) — reportPromptResult already routed it to onError and a failed prompt_result.
@@ -538,6 +539,7 @@ const USER_INPUT_TYPES: Record<string, true> = {
 };
 
 const SESSION_CHANGE_TYPES: Record<string, true> = {
+	clear_context: true,
 	new_session: true,
 	switch_session: true,
 	branch: true,
@@ -936,8 +938,8 @@ export async function handleRpcSessionChange(
 
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
-	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "setModel"
->;
+	"newSession" | "switchSession" | "sessionFile" | "messages" | "model" | "setModel"
+> & { sessionManager: Pick<AgentSession["sessionManager"], "getSessionId"> };
 
 /**
  * Continue the newest non-empty session in `sessionDir`, or start a fresh one
@@ -980,7 +982,7 @@ export async function openRpcSession(
 	return {
 		cancelled,
 		resumed: !cancelled && latest !== null,
-		sessionId: session.sessionId,
+		sessionId: session.sessionManager.getSessionId(),
 		sessionFile: session.sessionFile,
 	};
 }
@@ -1303,7 +1305,11 @@ function parseFormDialogResponse(
 
 	// Reject names the form does not have; hidden inputs may be echoed but keep the form's own values.
 	const named = form.fields.filter(field => field.name);
-	const names = new Set([...named.map(field => field.name), ...form.hidden.map(([name]) => name)]);
+	const names = new Set([
+		...named.map(field => field.name),
+		...form.hidden.map(([name]) => name),
+		...form.cards.map(card => card.name),
+	]);
 	for (const name of Object.keys(submitted)) {
 		if (!names.has(name)) throw new Error(`Form dialog data carries unknown field ${JSON.stringify(name)}`);
 	}
@@ -1311,7 +1317,7 @@ function parseFormDialogResponse(
 	// One entry answers every field of its name, as in HTML form data. Each field that can carry the entry takes it;
 	// a same-name field of another shape (a radio group beside a checkbox group, a group without "Other" beside a
 	// text input) counts as unanswered, as it would in the TUI where the last field wins. At least one field must
-	// carry the entry, and every field must pass the rules the form dialogs apply on submit.
+	// carry the entry. Rules such as `required` or `pattern` are not checked: the form dialogs only flag them.
 	// A null prototype keeps a control named `__proto__` an ordinary key instead of hitting the inherited setter.
 	const data: HtmlFormData = Object.assign(Object.create(null), Object.fromEntries(form.hidden));
 	const hidden = new Map(form.hidden);
@@ -1336,11 +1342,16 @@ function parseFormDialogResponse(
 			}
 		});
 		if (!values.some(({ carried }) => carried)) throw mismatch;
-		for (const { field, value, carried } of values) {
-			const problem = fieldError(field, value);
-			if (problem) throw new Error(`Form field ${JSON.stringify(name)}: ${problem}`);
+		for (const { value, carried } of values) {
 			if (carried && value !== undefined) data[name] = value;
 		}
+	}
+	// A card answers `true` (swiped right) or `false` (left); a skipped card is left out.
+	for (const { name } of form.cards) {
+		if (!name || !Object.hasOwn(submitted, name)) continue;
+		const value = submitted[name];
+		if (typeof value !== "boolean") throw new Error(`Form card ${JSON.stringify(name)} must carry true or false`);
+		data[name] = value;
 	}
 	return { data };
 }
@@ -2045,21 +2056,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// process ends (review 3983906393).
 			await outputWriter.close();
 			try {
-				if (!process.stderr.write(`${formatPersistenceDurabilityFailure(persistenceFailure.message)}\n`)) {
-					const { promise, resolve } = Promise.withResolvers<void>();
-					// A closed stream never emits `drain`; resolve on error/close too
-					// so an undeliverable mirror cannot strand the exit.
-					const settle = (): void => {
-						process.stderr.off("drain", settle);
-						process.stderr.off("error", settle);
-						process.stderr.off("close", settle);
-						resolve();
-					};
-					process.stderr.on("drain", settle);
-					process.stderr.on("error", settle);
-					process.stderr.on("close", settle);
-					await promise;
-				}
+				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
 			} catch {
 				// A mirror that cannot be written must not cost the exit code.
 			}
@@ -2088,6 +2085,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await emitAvailableCommandsUpdate();
 
 	const inputGate = new RpcUserInputGate();
+	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
+	// extensions run). Wait for its outcome before admitting that frame or discarding it.
+	let clearingContext: Promise<void> | undefined;
+	const isCurrentInput = async (command: RpcCommand): Promise<boolean> => {
+		if (clearingContext) await clearingContext;
+		return inputGate.isCurrent(command);
+	};
 	type OrderedUserInput = Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" | "abort_and_prompt" }>;
 	type OrderedInputOutcome = "local" | "cancelled" | "admitted" | "builtin-agent";
 	const dispatchOrderedUserInput = (
@@ -2096,20 +2100,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	): Promise<OrderedInputOutcome> =>
 		inputGate.enqueue(async () => {
 			const sessionId = session.sessionId;
-			const isCurrent = () =>
-				inputGate.isCurrent(command) && !shutdownState.requested && session.sessionId === sessionId;
-			if (!isCurrent()) return "cancelled";
+			const isCurrent = async () =>
+				(await isCurrentInput(command)) && !shutdownState.requested && session.sessionId === sessionId;
+			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
+			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
+			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
 			if (runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
-				if (!isCurrent()) return "cancelled";
+				if (!(await isCurrent())) return "cancelled";
 				if (result.handled) return "local";
 				if (result.text !== undefined) text = result.text;
 				if (result.images !== undefined) images = result.images;
 			}
-			if (!isCurrent()) return "cancelled";
+			if (!(await isCurrent())) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
 			if (command.type === "steer") {
 				await session.steer(text, images);
@@ -2134,6 +2140,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				});
 				if (skillResult === "cancelled") return "cancelled";
 				if (skillResult) return "admitted";
+				if (!(await isCurrent())) return "cancelled";
 				const builtinAbort = new AbortController();
 				builtinCommandAborts.add(builtinAbort);
 				let backgroundedBuiltin = false;
@@ -2164,14 +2171,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
 					},
 					notifyTitleChanged: async () => {
-						output({ type: "session_info_update", title: session.sessionName, sessionId: session.sessionId });
+						output({
+							type: "session_info_update",
+							title: session.sessionName,
+							sessionId: session.sessionManager.getSessionId(),
+						});
 					},
 					notifyConfigChanged: async () => {
 						output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
 					},
 				});
 				if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
-				if (!isCurrent()) return "cancelled";
+				if (!(await isCurrent())) return "cancelled";
 				if (builtinResult !== false) {
 					if (!("prompt" in builtinResult)) {
 						if (builtinResult.agentInvoked === true && ticket) {
@@ -2190,7 +2201,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					text = builtinResult.prompt;
 				}
 			}
-			if (!isCurrent() || !ticket) return "cancelled";
+			if (!(await isCurrent()) || !ticket) return "cancelled";
 			await watchAndReportPromptResult({
 				ticket,
 				startPrompt: onPromptAdmitted =>
@@ -2296,7 +2307,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const restored = session.clearQueue({ forInterrupt: true });
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
-				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await session.abort({
+					reason: USER_INTERRUPT_LABEL,
+					detachTools: restored.steering.length + restored.followUp.length > 0,
+				});
 				return fitAbortAndRestoreQueueResponse(id, restored, frameEncoder.maxIntactFrameBytes);
 			}
 
@@ -2304,10 +2318,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// The TUI's empty Enter. Ordered behind earlier input, so a message sent just
 				// before is queued by the time this runs and is the one the continuation takes.
 				const aborted = await inputGate.enqueue(async () => {
-					if (!inputGate.isCurrent(command) || !session.isStreaming || !session.hasInterruptibleInput) {
+					if (!(await isCurrentInput(command)) || !session.isStreaming || !session.hasInterruptibleInput) {
 						return false;
 					}
-					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
+					await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
 					return true;
 				});
 				return success(id, "abort_and_deliver_queue", { aborted });
@@ -2317,7 +2331,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// The TUI's `.`/`c`, ordered behind earlier input like abort_and_deliver_queue.
 				// Answer once the continuation is under way; a failure after that is a late error.
 				await inputGate.enqueue(async () => {
-					if (!inputGate.isCurrent(command) || shutdownState.requested) return;
+					if (!(await isCurrentInput(command)) || shutdownState.requested) return;
 					const admitted = Promise.withResolvers<void>();
 					const resuming = session.resume({ onAdmitted: admitted.resolve });
 					await Promise.race([resuming, admitted.promise]);
@@ -2344,6 +2358,29 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					},
 				);
 				return success(id, "abort_and_prompt");
+			}
+
+			case "clear_context": {
+				if (session.isCompacting) {
+					session.abortCompaction();
+					while (session.isCompacting) await Bun.sleep(10);
+				}
+				const clear = Promise.withResolvers<void>();
+				clearingContext = clear.promise;
+				try {
+					const result = await session.resetSessionContext();
+					if (!result) {
+						return error(id, "clear_context", new SessionBusyError("clear the context").message, "session_busy");
+					}
+					inputGate.commitSessionChange(command);
+					// Clearing can close a paused run without an agent_end for its prompts or settle subscribers.
+					promptResults.abortOpen();
+					void settleWatcher.check();
+					return success(id, "clear_context", { droppedCount: result.droppedCount });
+				} finally {
+					clearingContext = undefined;
+					clear.resolve();
+				}
 			}
 
 			case "new_session":
@@ -2495,7 +2532,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					followUpMode: session.followUpMode,
 					interruptMode: session.interruptMode,
 					sessionFile: session.sessionFile,
-					sessionId: session.sessionId,
+					sessionId: session.sessionManager.getSessionId(),
 					sessionName: session.sessionName,
 					autoCompactionEnabled: session.autoCompactionEnabled,
 					queuedMessageCount: session.queuedMessageCount,
@@ -2893,6 +2930,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_session_stats": {
+				// A resumed session's persisted subagents count toward its credits from the first call.
+				await session.hydratePersistedSubagents();
 				const stats = session.getSessionStats();
 				return success(id, "get_session_stats", stats);
 			}
@@ -2956,7 +2995,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						pageRpcMessages(
 							messages,
 							{
-								sessionId: session.sessionId,
+								sessionId: session.sessionManager.getSessionId(),
 								leafId: session.sessionManager.getLeafId(),
 								messageCount: messages.length,
 							},
@@ -2978,14 +3017,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_login_providers": {
-				const providers = getOAuthProviders().map(provider => ({
-					id: provider.id,
-					name: provider.name,
-					available: provider.available,
-					authenticated:
-						session.modelRegistry.authStorage.keys.source(provider.storeCredentialsAs ?? provider.id) !==
-						undefined,
-				}));
+				const providers = getOAuthProviders()
+					.filter(provider => isLoginListed(provider, session.modelRegistry.authStorage.credentials))
+					.map(provider => ({
+						id: provider.id,
+						name: provider.name,
+						available: provider.available,
+						authenticated:
+							session.modelRegistry.authStorage.keys.source(provider.storeCredentialsAs ?? provider.id) !==
+							undefined,
+					}));
 				return success(id, "get_login_providers", { providers });
 			}
 
@@ -3036,14 +3077,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							return (await uiCtx.input(prompt.message, prompt.placeholder, { timeout: 600_000 })) ?? "";
 						},
 					});
-					// Provider-scoped online refresh so the just-persisted credential
-					// re-runs discovery instead of reusing a fresh authoritative cache
-					// row (#5780).
-					await session.modelRegistry.refreshProvider(
-						knownProvider.storeCredentialsAs ?? knownProvider.id,
-						"online",
-					);
-					await session.refreshScopedModels();
+					await session.refreshAfterLogin(command.providerId);
 					return success(id, "login", { providerId: command.providerId });
 				} catch (err: unknown) {
 					return error(id, "login", err instanceof Error ? err.message : String(err));
@@ -3067,7 +3101,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.providerId !== "string" || !Number.isInteger(command.credentialId)) {
 					return error(id, "logout", "providerId must be a string and credentialId an integer");
 				}
-				const { removed, remainingSource } = await logoutCredential(
+				const { removed, remainingSource, signOutError } = await logoutCredential(
 					session,
 					command.providerId,
 					command.credentialId,
@@ -3075,7 +3109,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!removed) {
 					return error(id, "logout", `Credential ${command.credentialId} is not stored for ${command.providerId}`);
 				}
-				return success(id, "logout", { remainingSource });
+				return success(id, "logout", { remainingSource, ...(signOutError === undefined ? {} : { signOutError }) });
 			}
 
 			// =================================================================

@@ -15,6 +15,8 @@ import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-c
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+
 describe("custom message excludeFromContext", () => {
 	it("restores an excluded row for display but never sends it to the model", () => {
 		const session = SessionManager.inMemory();
@@ -59,10 +61,6 @@ describe("custom message excludeFromContext", () => {
 
 		const row = { customType: "plugin-stats", content: "[stats]", display: true, excludeFromContext: true };
 
-		/**
-		 * A session whose model replies "ok", each reply held until `beforeReply` settles; fields it
-		 * resolves to override that reply (an `error` stop fails the call).
-		 */
 		function start(
 			beforeReply: (call: number) => Promise<Partial<AssistantMessage> | void> = async () => {},
 			sessionManager = SessionManager.inMemory(tempDir.path()),
@@ -75,22 +73,11 @@ describe("custom message excludeFromContext", () => {
 				convertToLlm,
 				streamFn: (_model, context) => {
 					const call = contexts.push(context);
-					const message: AssistantMessage = {
-						role: "assistant",
-						content: [{ type: "text", text: "ok" }],
+					const message = {
+						...createAssistantMessage("ok"),
 						api: model.api,
 						provider: model.provider,
 						model: model.id,
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "stop",
-						timestamp: Date.now(),
 					};
 					const stream = new AssistantMessageEventStream();
 					void beforeReply(call).then(override => {
@@ -159,18 +146,23 @@ describe("custom message excludeFromContext", () => {
 			expect(rows()).toEqual([true, true]);
 		});
 
-		it("draws and saves a row sent mid-run when the run ends, without another model call", async () => {
+		function holdReply(manager?: SessionManager) {
 			const replying = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const { session, contexts, drawn, rows } = start(async () => {
+			const fixture = start(() => {
 				replying.resolve();
-				await release.promise;
-			});
+				return release.promise;
+			}, manager);
+			return { ...fixture, replying: replying.promise, release: release.resolve };
+		}
+
+		it("draws and saves a row sent mid-run when the run ends, without another model call", async () => {
+			const { session, contexts, drawn, rows, replying, release } = holdReply();
 			const run = session.prompt("hi");
-			await replying.promise;
+			await replying;
 			expect(await session.sendCustomMessage(row, { deliverAs: "nextTurn" })).toBe(false);
 			expect(rows()).toEqual([]);
-			release.resolve();
+			release();
 			await run;
 			await session.waitForIdle();
 
@@ -219,24 +211,16 @@ describe("custom message excludeFromContext", () => {
 
 		it("saves a row sent during a run to the session /new leaves", async () => {
 			const sessionDir = path.join(tempDir.path(), "sessions");
-			const replying = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const { session } = start(
-				async () => {
-					replying.resolve();
-					await release.promise;
-				},
-				SessionManager.create(tempDir.path(), sessionDir),
-			);
+			const { session, replying, release } = holdReply(SessionManager.create(tempDir.path(), sessionDir));
 			const run = session.prompt("hi").catch(() => {});
-			await replying.promise;
+			await replying;
 			await session.sessionManager.ensureOnDisk();
 			const leftFile = session.sessionFile;
 			if (!leftFile) throw new Error("Expected the session to be on disk");
 			expect(await session.sendCustomMessage(row)).toBe(false);
 			// The mock reply ignores the abort signal: release it once /new is under way.
 			const leaving = session.newSession();
-			release.resolve();
+			release();
 			await leaving;
 			await run;
 

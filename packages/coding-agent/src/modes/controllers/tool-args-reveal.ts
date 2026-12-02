@@ -19,46 +19,23 @@ const STREAMING_STRING_KEYS_BY_TOOL: Record<string, readonly string[]> = {
 
 /** String fields the streamed-args decode reads incrementally for `toolName`. */
 export function streamingStringKeysForTool(toolName: string, rawInput: boolean): readonly string[] | undefined {
-	if (rawInput) return undefined;
-	return STREAMING_STRING_KEYS_BY_TOOL[toolName];
+	return !rawInput && Object.hasOwn(STREAMING_STRING_KEYS_BY_TOOL, toolName)
+		? STREAMING_STRING_KEYS_BY_TOOL[toolName]
+		: undefined;
 }
 
-type ToolArgsRevealControllerOptions = {
-	getSmoothStreaming(): boolean;
-};
-
-type StreamingJsonStringExtractorResult = {
-	values: Record<string, string>;
-	changed: boolean;
-};
-
-function decodeJsonStringEscape(ch: string): string {
-	switch (ch) {
-		case '"':
-		case "\\":
-		case "/":
-			return ch;
-		case "b":
-			return "\b";
-		case "f":
-			return "\f";
-		case "n":
-			return "\n";
-		case "r":
-			return "\r";
-		case "t":
-			return "\t";
-		default:
-			return ch;
-	}
-}
+/** Single-character JSON escapes that decode to something other than the character itself. */
+const JSON_ESCAPES: Record<string, string> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
 
 function isHexDigit(ch: string): boolean {
 	return (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F");
 }
 
-type StreamingJsonStringExtractorState = "scan" | "candidate" | "afterCandidate" | "beforeValue" | "target";
+function isStreamedTextChar(ch: string): boolean {
+	return ch !== "\\" && ch !== '"' && ch >= " ";
+}
 
+/** Incrementally decodes the top-level string fields `keys` out of a growing JSON prefix. */
 class StreamingJsonStringExtractor {
 	readonly #keys: Set<string>;
 	#source = "";
@@ -67,14 +44,14 @@ class StreamingJsonStringExtractor {
 	 *  the top level of the args object — so a nested object's key (e.g.
 	 *  `{"meta":{"content":…}}`) is never captured as a streamed top-level arg. */
 	#depth = 0;
-	#state: StreamingJsonStringExtractorState = "scan";
+	/** `candidate`: inside a string that may be a key; `target`: inside a matched key's string value. */
+	#state: "scan" | "candidate" | "afterCandidate" | "beforeValue" | "target" = "scan";
 	#candidate = "";
-	#candidateEscaped = false;
-	#candidateUnicode = "";
+	/** Escape state of the string being read (candidate or target; never both at once). */
+	#escaped = false;
+	#unicode = "";
 	#matchedKey: string | undefined;
 	#targetKey: string | undefined;
-	#targetEscaped = false;
-	#targetUnicode = "";
 	#values: Record<string, string> = {};
 	// Chunked accumulation: text runs append into per-key chunk lists joined
 	// once per update() instead of one concat + record store per character
@@ -92,12 +69,10 @@ class StreamingJsonStringExtractor {
 		this.#depth = 0;
 		this.#state = "scan";
 		this.#candidate = "";
-		this.#candidateEscaped = false;
-		this.#candidateUnicode = "";
+		this.#escaped = false;
+		this.#unicode = "";
 		this.#matchedKey = undefined;
 		this.#targetKey = undefined;
-		this.#targetEscaped = false;
-		this.#targetUnicode = "";
 		this.#values = {};
 		this.#chunks = {};
 		this.#changed = false;
@@ -109,46 +84,35 @@ class StreamingJsonStringExtractor {
 	 * already guarantees the extension skip the O(prefix) re-verification
 	 * (only the length is checked).
 	 */
-	update(prefix: string, knownAppend = false): StreamingJsonStringExtractorResult {
+	update(prefix: string, knownAppend = false): { values: Record<string, string>; changed: boolean } {
 		if (knownAppend ? prefix.length < this.#source.length : !prefix.startsWith(this.#source)) {
 			this.reset();
 		}
 		this.#source = prefix;
 		this.#changed = false;
 		while (this.#offset < prefix.length) {
-			if (this.#state === "target" && !this.#targetEscaped && !this.#targetUnicode) {
+			const ch = prefix[this.#offset]!;
+			if (this.#state === "target" && !this.#escaped && !this.#unicode && isStreamedTextChar(ch)) {
 				// Fast run: copy straight text until the next JSON escape,
 				// closing quote, or control byte in one slice instead of one
 				// state-machine step + concat per character.
-				const ch = prefix[this.#offset]!;
-				if (ch !== "\\" && ch !== '"' && ch >= " ") {
-					let end = this.#offset + 1;
-					while (end < prefix.length) {
-						const c = prefix[end]!;
-						if (c === "\\" || c === '"' || c < " ") break;
-						end++;
-					}
-					this.#appendTarget(prefix.slice(this.#offset, end));
-					this.#offset = end;
-					continue;
-				}
+				let end = this.#offset + 1;
+				while (end < prefix.length && isStreamedTextChar(prefix[end]!)) end++;
+				this.#appendTarget(prefix.slice(this.#offset, end));
+				this.#offset = end;
+				continue;
 			}
-			const ch = prefix[this.#offset]!;
 			switch (this.#state) {
 				case "scan":
 					this.#scan(ch);
 					break;
 				case "candidate":
-					this.#readCandidate(ch);
+				case "target":
+					this.#readString(ch);
 					break;
 				case "afterCandidate":
-					this.#afterCandidate(ch);
-					break;
 				case "beforeValue":
-					this.#beforeValue(ch);
-					break;
-				case "target":
-					this.#readTarget(ch);
+					this.#afterKeyToken(ch);
 					break;
 			}
 		}
@@ -157,153 +121,90 @@ class StreamingJsonStringExtractor {
 	}
 
 	#scan(ch: string): void {
-		if (ch === '"') {
-			this.#candidate = "";
-			this.#candidateEscaped = false;
-			this.#candidateUnicode = "";
-			this.#state = "candidate";
-		} else if (ch === "{" || ch === "[") {
-			this.#depth++;
-		} else if (ch === "}" || ch === "]") {
-			this.#depth--;
-		}
+		if (ch === '"') this.#openString("candidate");
+		else if (ch === "{" || ch === "[") this.#depth++;
+		else if (ch === "}" || ch === "]") this.#depth--;
 		this.#offset++;
 	}
 
-	#readCandidate(ch: string): void {
-		if (this.#candidateUnicode) {
-			this.#readCandidateUnicode(ch);
-			return;
-		}
-		if (this.#candidateEscaped) {
-			if (ch === "u") {
-				this.#candidateUnicode = "u";
+	#openString(state: "candidate" | "target"): void {
+		if (state === "candidate") this.#candidate = "";
+		this.#escaped = false;
+		this.#unicode = "";
+		this.#state = state;
+	}
+
+	/** One character of the candidate key or target value string. */
+	#readString(ch: string): void {
+		this.#offset++;
+		if (this.#unicode) {
+			if (isHexDigit(ch)) {
+				this.#unicode += ch;
+				if (this.#unicode.length < 5) return;
+				this.#emit(String.fromCharCode(Number.parseInt(this.#unicode.slice(1), 16)));
 			} else {
-				this.#candidate += decodeJsonStringEscape(ch);
-				this.#candidateEscaped = false;
+				this.#emit(this.#unicode + ch);
 			}
-			this.#offset++;
-			return;
-		}
-		if (ch === "\\") {
-			this.#candidateEscaped = true;
-			this.#offset++;
-			return;
-		}
-		if (ch === '"') {
+			this.#unicode = "";
+			this.#escaped = false;
+		} else if (this.#escaped) {
+			if (ch === "u") {
+				this.#unicode = "u";
+			} else {
+				this.#emit(JSON_ESCAPES[ch] ?? ch);
+				this.#escaped = false;
+			}
+		} else if (ch === "\\") {
+			this.#escaped = true;
+		} else if (ch !== '"') {
+			this.#emit(ch);
+		} else if (this.#state === "candidate") {
 			this.#matchedKey = this.#depth === 1 && this.#keys.has(this.#candidate) ? this.#candidate : undefined;
 			this.#state = "afterCandidate";
-			this.#offset++;
-			return;
-		}
-		this.#candidate += ch;
-		this.#offset++;
-	}
-
-	#readCandidateUnicode(ch: string): void {
-		if (isHexDigit(ch)) {
-			this.#candidateUnicode += ch;
-			if (this.#candidateUnicode.length === 5) {
-				this.#candidate += String.fromCharCode(Number.parseInt(this.#candidateUnicode.slice(1), 16));
-				this.#candidateUnicode = "";
-				this.#candidateEscaped = false;
-			}
 		} else {
-			this.#candidate += this.#candidateUnicode + ch;
-			this.#candidateUnicode = "";
-			this.#candidateEscaped = false;
+			this.#targetKey = undefined;
+			this.#state = "scan";
 		}
-		this.#offset++;
 	}
 
-	#afterCandidate(ch: string): void {
+	#emit(text: string): void {
+		if (this.#state === "candidate") this.#candidate += text;
+		else this.#appendTarget(text);
+	}
+
+	/** After a candidate key expect `:` (only for a matched key); after that `:` expect the value's opening quote. */
+	#afterKeyToken(ch: string): void {
 		if (/\s/.test(ch)) {
 			this.#offset++;
 			return;
 		}
-		const matchedKey = this.#matchedKey;
-		this.#matchedKey = undefined;
-		if (ch === ":" && matchedKey) {
-			this.#targetKey = matchedKey;
-			this.#state = "beforeValue";
-			this.#offset++;
-			return;
-		}
-		this.#state = "scan";
-	}
-
-	#beforeValue(ch: string): void {
-		if (/\s/.test(ch)) {
-			this.#offset++;
-			return;
-		}
-		if (ch === '"' && this.#targetKey) {
+		if (this.#state === "afterCandidate") {
+			const matchedKey = this.#matchedKey;
+			this.#matchedKey = undefined;
+			if (ch === ":" && matchedKey) {
+				this.#targetKey = matchedKey;
+				this.#state = "beforeValue";
+				this.#offset++;
+				return;
+			}
+		} else if (ch === '"' && this.#targetKey) {
 			if (this.#values[this.#targetKey]) {
 				this.#values[this.#targetKey] = "";
 				this.#changed = true;
 			}
-			this.#targetEscaped = false;
-			this.#targetUnicode = "";
-			this.#state = "target";
+			this.#openString("target");
 			this.#offset++;
 			return;
+		} else {
+			this.#targetKey = undefined;
 		}
-		this.#targetKey = undefined;
 		this.#state = "scan";
 	}
 
-	#readTarget(ch: string): void {
-		if (this.#targetUnicode) {
-			this.#readTargetUnicode(ch);
-			return;
-		}
-		if (this.#targetEscaped) {
-			if (ch === "u") {
-				this.#targetUnicode = "u";
-			} else {
-				this.#appendTarget(decodeJsonStringEscape(ch));
-				this.#targetEscaped = false;
-			}
-			this.#offset++;
-			return;
-		}
-		if (ch === "\\") {
-			this.#targetEscaped = true;
-			this.#offset++;
-			return;
-		}
-		if (ch === '"') {
-			this.#targetKey = undefined;
-			this.#state = "scan";
-			this.#offset++;
-			return;
-		}
-		this.#appendTarget(ch);
-		this.#offset++;
-	}
-
-	#readTargetUnicode(ch: string): void {
-		if (isHexDigit(ch)) {
-			this.#targetUnicode += ch;
-			if (this.#targetUnicode.length === 5) {
-				this.#appendTarget(String.fromCharCode(Number.parseInt(this.#targetUnicode.slice(1), 16)));
-				this.#targetUnicode = "";
-				this.#targetEscaped = false;
-			}
-		} else {
-			this.#appendTarget(this.#targetUnicode + ch);
-			this.#targetUnicode = "";
-			this.#targetEscaped = false;
-		}
-		this.#offset++;
-	}
-
 	#appendTarget(text: string): void {
-		if (!this.#targetKey || text.length === 0) return;
 		const key = this.#targetKey;
-		const list = this.#chunks[key];
-		if (list) list.push(text);
-		else this.#chunks[key] = [text];
+		if (!key || text.length === 0) return;
+		(this.#chunks[key] ??= []).push(text);
 		this.#changed = true;
 	}
 
@@ -322,15 +223,18 @@ function createStringExtractor(keys: readonly string[] | undefined): StreamingJs
 	return keys && keys.length > 0 ? new StreamingJsonStringExtractor(keys) : undefined;
 }
 
-function sameStringKeys(a: readonly string[], b: readonly string[] | undefined): boolean {
-	if (a.length !== (b?.length ?? 0)) return false;
-	for (let i = 0; i < a.length; i++) {
-		if (a[i] !== b?.[i]) return false;
-	}
-	return true;
-}
+type DisplayState = {
+	/** Last parsed JSON args from the revealed prefix. */
+	parsedArgs: Record<string, unknown>;
+	/** Prefix length covered by `parsedArgs`. */
+	parsedLen: number;
+	/** Last object handed to a component; reused when visible args have not changed. */
+	displayArgs: Record<string, unknown>;
+	/** Raw prefix carried by `displayArgs.__partialJson`. */
+	displayPrefix: string;
+};
 
-type RevealEntry = {
+type RevealEntry = DisplayState & {
 	component: ToolArgsRevealComponent | undefined;
 	/** Latest raw streamed argument text (JSON for function tools, raw text for custom tools). */
 	target: string;
@@ -340,18 +244,14 @@ type RevealEntry = {
 	rawInput: boolean;
 	/** Whether the renderer observes fresh raw JSON prefixes directly. */
 	exposeRawPartialJson: boolean;
-	/** Last parsed JSON args from the revealed prefix. */
-	parsedArgs: Record<string, unknown>;
-	/** Prefix length covered by `parsedArgs`. */
-	parsedLen: number;
-	/** Last object handed to a component; reused when visible args have not changed. */
-	displayArgs: Record<string, unknown>;
-	/** Raw prefix carried by `displayArgs.__partialJson`. */
-	displayPrefix: string;
 	/** JSON string fields decoded incrementally between full JSON parses. */
 	streamingStringKeys: readonly string[];
 	stringExtractor: StreamingJsonStringExtractor | undefined;
 };
+
+function freshDisplayState(): DisplayState {
+	return { parsedArgs: {}, parsedLen: 0, displayArgs: { __partialJson: "" }, displayPrefix: "" };
+}
 
 /** Clamp a slice end into `text`, never splitting a surrogate pair: a prefix
  *  ending on a high surrogate would feed a lone surrogate into the parsed
@@ -370,35 +270,21 @@ type ToolArgsRevealTarget = {
 	streamingStringKeys?: readonly string[];
 };
 
-type DisplayArgsStep = {
-	args: Record<string, unknown>;
-	changed: boolean;
-};
-
-function initialDisplayArgs(): Record<string, unknown> {
-	return { __partialJson: "" };
-}
-
-function resetDisplayState(entry: RevealEntry): void {
-	entry.parsedArgs = {};
-	entry.parsedLen = 0;
-	entry.displayArgs = initialDisplayArgs();
-	entry.displayPrefix = "";
-	entry.stringExtractor?.reset();
-}
-
 /** Display args for a revealed prefix. Function-tool JSON is parsed at the same
  * growth-throttled cadence providers use, so a long `write` payload cannot make
  * the reveal loop re-parse the whole growing buffer every frame. Renderers that
  * read raw JSON directly still receive fresh `__partialJson` prefixes; other
  * renderers get a stable object reference while parsed fields are unchanged. */
-function displayArgsForPrefix(entry: RevealEntry, prefix: string, forceParse = false): DisplayArgsStep {
+function displayArgsForPrefix(
+	entry: RevealEntry,
+	prefix: string,
+	forceParse = false,
+): { args: Record<string, unknown>; changed: boolean } {
 	if (entry.rawInput) {
 		if (prefix === entry.displayPrefix) return { args: entry.displayArgs, changed: false };
-		const args = { input: prefix, __partialJson: prefix };
-		entry.displayArgs = args;
+		entry.displayArgs = { input: prefix, __partialJson: prefix };
 		entry.displayPrefix = prefix;
-		return { args, changed: true };
+		return { args: entry.displayArgs, changed: true };
 	}
 
 	let parsedChanged = false;
@@ -427,11 +313,9 @@ function displayArgsForPrefix(entry: RevealEntry, prefix: string, forceParse = f
 	const rawPrefixChanged = entry.exposeRawPartialJson && prefix !== entry.displayPrefix;
 	if (!parsedChanged && !rawPrefixChanged) return { args: entry.displayArgs, changed: false };
 
-	const displayPrefix = entry.exposeRawPartialJson || parsedChanged ? prefix : entry.displayPrefix;
-	const args = { ...entry.parsedArgs, __partialJson: displayPrefix };
-	entry.displayArgs = args;
-	entry.displayPrefix = displayPrefix;
-	return { args, changed: true };
+	if (entry.exposeRawPartialJson || parsedChanged) entry.displayPrefix = prefix;
+	entry.displayArgs = { ...entry.parsedArgs, __partialJson: entry.displayPrefix };
+	return { args: entry.displayArgs, changed: true };
 }
 
 type StreamedToolArgsSource = {
@@ -447,20 +331,16 @@ type StreamedToolArgsSource = {
 };
 
 /**
- * One-shot decode of a streamed tool-call argument buffer into display args —
- * the same decode the live reveal applies frame-by-frame, for paths that see
- * the buffer once (transcript rebuilds on theme change, settings, focus
- * replay). Keeps a rebuilt preview identical to the live preview: parsed
- * fields come from a fresh parse of the full buffer, `streamingStringKeys`
- * fields from the incremental string decoder (which also wins ties in the
- * live path), never from the provider's throttled `arguments`.
+ * One-shot decode of a streamed tool-call argument buffer into display args, for paths that
+ * see the buffer once (transcript rebuilds). Matches the live reveal's decode so a rebuilt
+ * preview equals the live one, never the provider's throttled `arguments`.
  */
 export function decodeStreamedToolArgs(partialJson: string, source: StreamedToolArgsSource): Record<string, unknown> {
-	if (source.rawInput) {
-		return { input: partialJson, __partialJson: partialJson };
-	}
-	const parsed = parseStreamingJson<Record<string, unknown>>(partialJson);
-	const args: Record<string, unknown> = source.fullArgs ? { ...source.fullArgs, ...parsed } : { ...parsed };
+	if (source.rawInput) return { input: partialJson, __partialJson: partialJson };
+	const args: Record<string, unknown> = {
+		...source.fullArgs,
+		...parseStreamingJson<Record<string, unknown>>(partialJson),
+	};
 	const extracted = createStringExtractor(source.streamingStringKeys)?.update(partialJson);
 	if (extracted) Object.assign(args, extracted.values);
 	args.__partialJson = partialJson;
@@ -468,74 +348,55 @@ export function decodeStreamedToolArgs(partialJson: string, source: StreamedTool
 }
 
 /**
- * Paces streamed tool-call arguments the same way StreamingRevealController
- * paces assistant text: providers that deliver `partialJson` in large batches
- * (or throttle their partial parses) would otherwise make write/edit/bash
- * streaming previews jump in chunks. Each pending tool call reveals its raw
- * argument stream at the shared 30fps cadence with the same adaptive
- * catch-up step. JSON prefixes are parsed only when enough new bytes arrive to
- * change renderer-visible fields, while raw-prefix consumers still receive
- * fresh `__partialJson` on every reveal frame.
- *
- * Reveal units are UTF-16 code units of the raw stream, not graphemes —
- * the prefix goes through a JSON parser rather than straight to the screen,
- * so only surrogate-pair integrity matters (see {@link clampSliceEnd}).
+ * Paces streamed tool-call arguments like StreamingRevealController paces assistant text, so
+ * providers that batch `partialJson` don't make previews jump in chunks: each pending call
+ * reveals its raw stream at the shared cadence and catch-up step. Reveal units are UTF-16 code
+ * units (the prefix feeds a JSON parser, so only surrogate pairs matter; see {@link clampSliceEnd}).
  */
 export class ToolArgsRevealController {
 	readonly #getSmoothStreaming: () => boolean;
 	readonly #entries = new Map<string, RevealEntry>();
 	#timer: NodeJS.Timeout | undefined;
 
-	constructor(options: ToolArgsRevealControllerOptions) {
+	constructor(options: { getSmoothStreaming(): boolean }) {
 		this.#getSmoothStreaming = options.getSmoothStreaming;
 	}
 
 	/**
-	 * Record the latest streamed argument text for a tool call and return the
-	 * args to render right now. With smoothing disabled nothing is paced — the
-	 * full received buffer decodes in one step — but the entry still runs the
-	 * incremental string decoder + parse throttle, so streamed text fields
-	 * (write `content`, edit bodies, eval `code`) stay fresh between the
-	 * provider's own throttled full-JSON parses instead of lagging up to
-	 * STREAMING_JSON_PARSE_MIN_GROWTH bytes behind.
+	 * Record the latest streamed argument text for a tool call and return the args to render
+	 * now. Without smoothing the whole buffer decodes at once, still through the incremental
+	 * string decoder so streamed text fields stay fresh between throttled full-JSON parses.
 	 */
 	setTarget(id: string, partialJson: string, target: ToolArgsRevealTarget): Record<string, unknown> {
-		const { rawInput, exposeRawPartialJson, streamingStringKeys } = target;
+		const { rawInput, exposeRawPartialJson, streamingStringKeys = [] } = target;
 		let entry = this.#entries.get(id);
-		if (!entry) {
+		if (
+			!entry ||
+			entry.rawInput !== rawInput ||
+			entry.exposeRawPartialJson !== exposeRawPartialJson ||
+			entry.streamingStringKeys.length !== streamingStringKeys.length ||
+			entry.streamingStringKeys.some((key, i) => key !== streamingStringKeys[i])
+		) {
+			// New call, or the decode mode changed: keep the reveal position, restart the decode.
 			entry = {
-				component: undefined,
-				target: partialJson,
-				revealed: clampSliceEnd(partialJson, partialJson.length),
+				component: entry?.component,
+				target: entry?.target ?? partialJson,
+				revealed: entry?.revealed ?? partialJson.length,
 				rawInput,
 				exposeRawPartialJson,
-				parsedArgs: {},
-				parsedLen: 0,
-				displayArgs: initialDisplayArgs(),
-				displayPrefix: "",
-				streamingStringKeys: streamingStringKeys ?? [],
+				streamingStringKeys,
 				stringExtractor: createStringExtractor(streamingStringKeys),
+				...freshDisplayState(),
 			};
 			this.#entries.set(id, entry);
-		} else {
-			if (
-				entry.rawInput !== rawInput ||
-				entry.exposeRawPartialJson !== exposeRawPartialJson ||
-				!sameStringKeys(entry.streamingStringKeys, streamingStringKeys)
-			) {
-				entry.rawInput = rawInput;
-				entry.exposeRawPartialJson = exposeRawPartialJson;
-				resetDisplayState(entry);
-				entry.streamingStringKeys = streamingStringKeys ?? [];
-				entry.stringExtractor = createStringExtractor(streamingStringKeys);
-			}
-			// Streams only append; a non-prefix target means a rewind — snap into range.
-			if (!partialJson.startsWith(entry.target)) {
-				entry.revealed = Math.min(entry.revealed, partialJson.length);
-				resetDisplayState(entry);
-			}
-			entry.target = partialJson;
 		}
+		// Streams only append; a non-prefix target means a rewind — snap into range.
+		if (!partialJson.startsWith(entry.target)) {
+			entry.revealed = Math.min(entry.revealed, partialJson.length);
+			Object.assign(entry, freshDisplayState());
+			entry.stringExtractor?.reset();
+		}
+		entry.target = partialJson;
 		// Toggle may flip mid-call: snap the reveal to everything received so
 		// pacing stops (and never restarts while the toggle stays off).
 		if (!this.#getSmoothStreaming()) entry.revealed = entry.target.length;
@@ -567,8 +428,7 @@ export class ToolArgsRevealController {
 				entry.component.updateArgs(displayArgsForPrefix(entry, entry.target, true).args, id);
 			}
 		}
-		this.#entries.clear();
-		this.#stopTimer();
+		this.stop();
 	}
 
 	/** Clear without pushing (teardown). */
@@ -580,23 +440,15 @@ export class ToolArgsRevealController {
 	#syncTimer(): void {
 		for (const entry of this.#entries.values()) {
 			if (entry.revealed < entry.target.length) {
-				this.#startTimer();
+				this.#timer ??= setInterval(() => this.#tick(), STREAMING_REVEAL_FRAME_MS);
+				this.#timer.unref?.();
 				return;
 			}
 		}
 		this.#stopTimer();
 	}
 
-	#startTimer(): void {
-		if (this.#timer) return;
-		this.#timer = setInterval(() => {
-			this.#tick();
-		}, STREAMING_REVEAL_FRAME_MS);
-		this.#timer.unref?.();
-	}
-
 	#stopTimer(): void {
-		if (!this.#timer) return;
 		clearInterval(this.#timer);
 		this.#timer = undefined;
 	}

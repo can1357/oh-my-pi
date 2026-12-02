@@ -13,6 +13,7 @@ const DIALOGS: Record<string, true> = {
 	custom: true,
 	askDialog: true,
 	formDialog: true,
+	declinableFormDialog: true,
 	approve: true,
 };
 

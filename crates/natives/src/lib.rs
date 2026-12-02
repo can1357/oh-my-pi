@@ -34,6 +34,8 @@ pub mod clipboard;
 pub mod console_input;
 pub mod console_threads;
 pub mod crash_handler;
+#[cfg(target_os = "linux")]
+mod dbus_rt;
 pub mod desktop;
 pub mod devicecheck;
 pub mod diff;
@@ -49,7 +51,6 @@ pub mod held_files;
 pub mod highlight;
 /// HDiffPatch single-stream binary patch application.
 pub mod hpatch;
-pub mod html;
 /// Local IPC over Unix domain sockets / Windows named pipes.
 pub mod ipc;
 pub mod js;
@@ -68,6 +69,7 @@ pub mod spelling;
 pub mod svg;
 pub mod utok;
 pub mod vcs;
+pub mod web;
 pub use omp_ast::language;
 
 pub mod power;

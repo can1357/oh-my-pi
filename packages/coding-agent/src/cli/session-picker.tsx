@@ -12,7 +12,7 @@ import type {
 	SessionSelectorEntry,
 } from "../modes/view-model/overlays/session-selector";
 import { runStandalone } from "../ui/apps/fullscreen";
-import { SessionSelector } from "../ui/overlays/pickers/session-selector";
+import { SessionSelector, sessionSelectorFocus } from "../ui/overlays/pickers/session-selector";
 
 /** What the picker can do to sessions; foreign import pickers leave most out. */
 export interface SessionPickerHost<T extends SessionSelectorEntry = SessionSelectorEntry> {
@@ -71,6 +71,7 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					terminalRows={screen.rows}
 					fillHeight
 					standalone
+					windowed={() => screen.shell.native() && screen.shell.host?.feature("window") === true}
 					projectName={options.scopeLabel === false ? undefined : path.basename(getProjectDir())}
 					onSelect={session => done.resolve(session as T)}
 					onCancel={() => done.resolve(null)}
@@ -88,6 +89,7 @@ export async function selectSession<T extends SessionSelectorEntry>(
 					loadAllSessions={loadAll}
 				/>
 			),
+			focus: sessionSelectorFocus,
 			done: done.promise,
 		};
 	});

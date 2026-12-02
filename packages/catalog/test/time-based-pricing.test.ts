@@ -1,6 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
+import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
 import * as path from "node:path";
 import { applyCatalogCorrections, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
@@ -10,27 +9,27 @@ import {
 	calculateUsageCost,
 	getBundledModel,
 	getEffectiveTokenCost,
-	getBundledModels,
 	getNextTimeBasedPricingTransition,
 	getTimeBasedPricingPeriod,
 } from "@oh-my-pi/pi-catalog/models";
-import type { ModelCost, ModelSpec, Usage } from "@oh-my-pi/pi-catalog/types";
+import type { ModelCost, ModelSpec, TokenCost, Usage } from "@oh-my-pi/pi-catalog/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isTimeBasedCost, materializeTimeBasedCost } from "../src/pricing";
 
+const card = (input: number, output: number, cacheRead: number, cacheWrite = 0): TokenCost => ({
+	input,
+	output,
+	cacheRead,
+	cacheWrite,
+});
+
 function spec(id = "deepseek-v4-flash", provider = "deepseek"): ModelSpec<"openai-completions"> {
-	return {
-		id,
-		provider,
-		name: id,
-		api: "openai-completions",
+	return fixtureModel(id, "openai-completions", provider, {
 		baseUrl: "https://api.deepseek.com",
-		reasoning: true,
-		input: ["text"],
 		contextWindow: 1_000_000,
 		maxTokens: 384_000,
-		cost: { input: 9, output: 8, cacheRead: 7, cacheWrite: 6 },
-	};
+		cost: card(9, 8, 7, 6),
+	});
 }
 
 function usage(input = 1_000_000, output = 1_000_000, cacheRead = 1_000_000, cacheWrite = 1_000_000): Usage {
@@ -84,15 +83,10 @@ describe("time-based token pricing", () => {
 		const second = usage();
 		calculateCost(model, first, peak);
 		calculateCost(model, second, offPeak);
-		for (const [field, expected] of Object.entries({
-			input: 0.3,
-			output: 1.2,
-			cacheRead: 0.006,
-			cacheWrite: 0,
-			total: 1.506,
-		})) {
-			expect(first.cost[field as keyof Usage["cost"]]).toBeCloseTo(expected, 12);
-			expect(second.cost[field as keyof Usage["cost"]]).toBeCloseTo(expected * 0.5, 12);
+		const rates = { ...card(0.3, 1.2, 0.006), total: 1.506 };
+		for (const field of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
+			expect(first.cost[field]).toBeCloseTo(rates[field], 12);
+			expect(second.cost[field]).toBeCloseTo(rates[field] * 0.5, 12);
 		}
 		expect(first.cost.total + second.cost.total).toBeCloseTo(2.259, 12);
 	});
@@ -133,30 +127,17 @@ describe("time-based token pricing", () => {
 
 	it("selects effective rates before context tiers and discounts all billable token dimensions", () => {
 		const cost: ModelCost = {
-			input: 1,
-			output: 2,
-			cacheRead: 0.1,
-			cacheWrite: 1.25,
-			longContext: { inputThreshold: 100, input: 2, output: 4, cacheRead: 0.2, cacheWrite: 2.5 },
+			...card(1, 2, 0.1, 1.25),
+			longContext: { ...card(2, 4, 0.2, 2.5), inputThreshold: 100 },
 			timeBased: {
 				offPeakMultiplier: 0.5,
 				peakWindows: [],
 				effectiveRates: [
-					{ effectiveFrom: 2000, input: 5, output: 6, cacheRead: 0.5, cacheWrite: 6.25 },
+					{ ...card(5, 6, 0.5, 6.25), effectiveFrom: 2000 },
 					{
+						...card(3, 4, 0.3, 3.75),
 						effectiveFrom: 1000,
-						input: 3,
-						output: 4,
-						cacheRead: 0.3,
-						cacheWrite: 3.75,
-						longContext: {
-							inputThreshold: 100,
-							inputThresholdInclusive: true,
-							input: 4,
-							output: 8,
-							cacheRead: 0.4,
-							cacheWrite: 5,
-						},
+						longContext: { ...card(4, 8, 0.4, 5), inputThreshold: 100, inputThresholdInclusive: true },
 					},
 				],
 			},
@@ -191,108 +172,89 @@ describe("time-based token pricing", () => {
 	});
 });
 
-describe("recurring tariff period and transitions", () => {
-	const weekdayCost: ModelCost = {
+const minute = 60_000;
+const day = 86_400_000;
+const week = 7 * day;
+const weekdays = [1, 2, 3, 4, 5];
+
+function scheduled(windows: [number[], number, number][], offPeakMultiplier = 0.5): ModelCost {
+	return {
 		...spec().cost,
 		timeBased: {
-			offPeakMultiplier: 0.5,
-			peakWindows: [
-				{ weekdays: [1, 2, 3, 4, 5], startMinute: 60, endMinute: 240 },
-				{ weekdays: [1, 2, 3, 4, 5], startMinute: 360, endMinute: 600 },
-			],
+			offPeakMultiplier,
+			peakWindows: windows.map(([weekdays, startMinute, endMinute]) => ({ weekdays, startMinute, endMinute })),
 		},
 	};
+}
 
-	it("classifies window boundaries even when both periods have the same price", () => {
-		const cost: ModelCost = {
-			...spec().cost,
-			timeBased: {
-				offPeakMultiplier: 1,
-				peakWindows: [{ weekdays: [1], startMinute: 60, endMinute: 120 }],
-			},
-		};
-		const start = monday + 60 * 60_000;
-		const end = monday + 120 * 60_000;
-		expect(getTimeBasedPricingPeriod(cost, start - 1)).toBe("off-peak");
-		expect(getTimeBasedPricingPeriod(cost, start)).toBe("peak");
-		expect(getTimeBasedPricingPeriod(cost, end - 1)).toBe("peak");
-		expect(getTimeBasedPricingPeriod(cost, end)).toBe("off-peak");
-		expect(getNextTimeBasedPricingTransition(cost, start - 1)).toBe(start);
-		expect(getNextTimeBasedPricingTransition(cost, start)).toBe(end);
-		expect(getNextTimeBasedPricingTransition(cost, end)).toBe(start + 7 * 86_400_000);
+describe("recurring tariff period and transitions", () => {
+	it("uses half-open recurring boundaries even when both periods charge the same rate", () => {
+		const cost = scheduled([[[1], 60, 120]], 1);
+		const start = monday + 60 * minute;
+		const end = monday + 120 * minute;
+		for (const [at, period, next] of [
+			[start - 1, "off-peak", start],
+			[start, "peak", end],
+			[end - 1, "peak", end],
+			[end, "off-peak", start + week],
+		] as const) {
+			expect(getTimeBasedPricingPeriod(cost, at)).toBe(period);
+			expect(getNextTimeBasedPricingTransition(cost, at)).toBe(next);
+		}
 	});
 
-	it("skips overlapping and touching edges rather than waking before the period changes", () => {
-		const cost: ModelCost = {
-			...spec().cost,
-			timeBased: {
-				offPeakMultiplier: 0.5,
-				peakWindows: [
-					{ weekdays: [1], startMinute: 180, endMinute: 240 },
-					{ weekdays: [1], startMinute: 60, endMinute: 120 },
-					{ weekdays: [1], startMinute: 90, endMinute: 180 },
-				],
-			},
-		};
-		const start = monday + 60 * 60_000;
-		const end = monday + 240 * 60_000;
+	it("does not wake at an overlapping or touching edge when the period cannot change", () => {
+		const cost = scheduled([
+			[[1], 180, 240],
+			[[1], 60, 120],
+			[[1], 90, 180],
+		]);
+		const start = monday + 60 * minute;
+		const end = monday + 240 * minute;
 		expect(getNextTimeBasedPricingTransition(cost, monday)).toBe(start);
-		expect(getNextTimeBasedPricingTransition(cost, start)).toBe(end);
-		expect(getNextTimeBasedPricingTransition(cost, monday + 120 * 60_000)).toBe(end);
-		expect(getNextTimeBasedPricingTransition(cost, monday + 180 * 60_000)).toBe(end);
+		for (const at of [start, monday + 120 * minute, monday + 180 * minute]) {
+			expect(getNextTimeBasedPricingTransition(cost, at)).toBe(end);
+		}
 	});
 
-	it("crosses the weekend to the next Monday window", () => {
-		const cost = weekdayCost;
-		const fridayEnd = monday + 4 * 86_400_000 + 600 * 60_000;
-		const nextMondayStart = monday + 7 * 86_400_000 + 60 * 60_000;
-		expect(getTimeBasedPricingPeriod(cost, fridayEnd)).toBe("off-peak");
-		expect(getNextTimeBasedPricingTransition(cost, fridayEnd)).toBe(nextMondayStart);
-		expect(getNextTimeBasedPricingTransition(cost, monday + 6 * 86_400_000)).toBe(nextMondayStart);
+	it("crosses the weekend and merges midnight windows across UTC week rollover", () => {
+		const business = scheduled([
+			[weekdays, 60, 240],
+			[weekdays, 360, 600],
+		]);
+		const fridayEnd = monday + 4 * day + 600 * minute;
+		const sunday = monday + 6 * day;
+		expect(getTimeBasedPricingPeriod(business, fridayEnd)).toBe("off-peak");
+		for (const at of [fridayEnd, sunday])
+			expect(getNextTimeBasedPricingTransition(business, at)).toBe(monday + week + 60 * minute);
+		const midnight = scheduled([
+			[[6], 1380, 1440],
+			[[0], 0, 60],
+		]);
+		expect(getTimeBasedPricingPeriod(midnight, sunday)).toBe("peak");
+		for (const at of [sunday - minute, sunday])
+			expect(getNextTimeBasedPricingTransition(midnight, at)).toBe(sunday + 60 * minute);
 	});
 
-	it("merges touching midnight windows across the UTC week rollover", () => {
-		const cost: ModelCost = {
-			...spec().cost,
-			timeBased: {
-				offPeakMultiplier: 0.5,
-				peakWindows: [
-					{ weekdays: [6], startMinute: 1380, endMinute: 1440 },
-					{ weekdays: [0], startMinute: 0, endMinute: 60 },
-				],
-			},
-		};
-		const sunday = monday + 6 * 86_400_000;
-		expect(getTimeBasedPricingPeriod(cost, sunday)).toBe("peak");
-		expect(getNextTimeBasedPricingTransition(cost, sunday - 60_000)).toBe(sunday + 60 * 60_000);
-		expect(getNextTimeBasedPricingTransition(cost, sunday)).toBe(sunday + 60 * 60_000);
+	it("does not set a timer if the period never changes", () => {
+		const allWeek = scheduled([[[0, 1, 2, 3, 4, 5, 6], 0, 1440]]);
+		const noWindows = scheduled([]);
+		expect(getTimeBasedPricingPeriod(allWeek, monday)).toBe("peak");
+		expect(getTimeBasedPricingPeriod(noWindows, monday)).toBe("off-peak");
+		for (const cost of [allWeek, noWindows])
+			expect(getNextTimeBasedPricingTransition(cost, monday + 1)).toBeUndefined();
 	});
 
-	it("does not schedule a timer when the weekly period never changes", () => {
-		const cost: ModelCost = {
-			...spec().cost,
-			timeBased: {
-				offPeakMultiplier: 0.5,
-				peakWindows: [{ weekdays: [0, 1, 2, 3, 4, 5, 6], startMinute: 0, endMinute: 1440 }],
-			},
-		};
-		expect(getTimeBasedPricingPeriod(cost, monday)).toBe("peak");
-		expect(getNextTimeBasedPricingTransition(cost, monday + 1)).toBeUndefined();
-		const alwaysOffPeak: ModelCost = {
-			...cost,
-			timeBased: { offPeakMultiplier: 0.5, peakWindows: [] },
-		};
-		expect(getTimeBasedPricingPeriod(alwaysOffPeak, monday)).toBe("off-peak");
-		expect(getNextTimeBasedPricingTransition(alwaysOffPeak, monday)).toBeUndefined();
-	});
-
-	it("consults the current clock only for scheduled cards with no supplied timestamp", () => {
+	it("consults the clock only for scheduled cards with no supplied timestamp", () => {
 		const clock = spyOn(Date, "now").mockReturnValue(peak);
 		try {
 			const flat = spec().cost;
+			const cost = scheduled([
+				[weekdays, 60, 240],
+				[weekdays, 360, 600],
+			]);
 			expect(getTimeBasedPricingPeriod(flat)).toBeUndefined();
 			expect(getNextTimeBasedPricingTransition(flat)).toBeUndefined();
-			const cost = weekdayCost;
 			expect(getTimeBasedPricingPeriod(cost, offPeak)).toBe("off-peak");
 			expect(getNextTimeBasedPricingTransition(cost, offPeak)).toBe(Date.parse("2026-09-10T06:00:00Z"));
 			expect(clock).not.toHaveBeenCalled();
@@ -326,22 +288,26 @@ describe("financial schedule validation", () => {
 
 	it("rejects malformed financial payloads instead of silently changing billing", () => {
 		const valid = schedulePayload();
+		const { morning } = valid.peakWindows;
+		const { next } = valid.effectiveRates;
 		const invalid = [
 			{ ...valid, offPeakMultiplier: -0.5 },
 			{ ...valid, offPeakMultiplier: Number.NaN },
 			{ ...valid, peakWindows: [] },
-			{ ...valid, peakWindows: { morning: { ...valid.peakWindows.morning, weekdays: "1,7" } } },
-			{ ...valid, peakWindows: { morning: { ...valid.peakWindows.morning, weekdays: "1,1" } } },
-			{ ...valid, peakWindows: { morning: { ...valid.peakWindows.morning, startMinute: 240 } } },
-			{ ...valid, peakWindows: { morning: { ...valid.peakWindows.morning, endMinute: 1441 } } },
-			{
-				...valid,
-				effectiveRates: { next: { ...valid.effectiveRates.next, effectiveFrom: "2026-02-30T04:00:00Z" } },
-			},
-			{ ...valid, effectiveRates: { next: { ...valid.effectiveRates.next, input: Infinity } } },
-			{ ...valid, effectiveRates: { next: { ...valid.effectiveRates.next, longContext: { inputThreshold: 10 } } } },
-			{ ...valid, effectiveRates: { first: valid.effectiveRates.next, second: valid.effectiveRates.next } },
 			{ ...valid, peakWindow: valid.peakWindows },
+			{ ...valid, effectiveRates: { first: next, second: next } },
+			...[{ weekdays: "1,7" }, { weekdays: "1,1" }, { startMinute: 240 }, { endMinute: 1441 }].map(outside => ({
+				...valid,
+				peakWindows: { morning: { ...morning, ...outside } },
+			})),
+			...[
+				{ effectiveFrom: "2026-02-30T04:00:00Z" },
+				{ input: Infinity },
+				{ longContext: { inputThreshold: 10 } },
+			].map(outside => ({
+				...valid,
+				effectiveRates: { next: { ...next, ...outside } },
+			})),
 		];
 		for (const payload of invalid) expect(() => materializeTimeBasedCost(payload)).toThrow("Invalid time-based-cost");
 		const serialized = materializeTimeBasedCost(valid);
@@ -375,12 +341,15 @@ describe("financial schedule validation", () => {
 
 describe("pricing discovery and cache", () => {
 	it("retains custom static schedules when merging discovery ratecards and restoring cache", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-scheduled-merge-"));
-		const base = spec("scheduled-model", "custom-scheduled");
-		base.cost.timeBased = { offPeakMultiplier: 0.5, peakWindows: [] };
-		const dynamic = { ...base, cost: { input: 4, output: 3, cacheRead: 2, cacheWrite: 1 } };
-		const options = { providerId: base.provider, staticModels: [base], cacheDbPath: path.join(tempDir, "models.db") };
-		try {
+		await withTempDir(async tempDir => {
+			const base = spec("scheduled-model", "custom-scheduled");
+			base.cost.timeBased = { offPeakMultiplier: 0.5, peakWindows: [] };
+			const dynamic = { ...base, cost: { input: 4, output: 3, cacheRead: 2, cacheWrite: 1 } };
+			const options = {
+				providerId: base.provider,
+				staticModels: [base],
+				cacheDbPath: path.join(tempDir, "models.db"),
+			};
 			const online = await resolveProviderModels<"openai-completions">(
 				{ ...options, fetchDynamicModels: async () => [dynamic] },
 				"online",
@@ -388,56 +357,43 @@ describe("pricing discovery and cache", () => {
 			expect(calculateCost(online.models[0]!, usage(), offPeak).total).toBeCloseTo(5, 12);
 			const offline = await resolveProviderModels<"openai-completions">(options, "offline");
 			expect(calculateCost(offline.models[0]!, usage(), offPeak).total).toBeCloseTo(5, 12);
-		} finally {
-			await fs.rm(tempDir, { recursive: true, force: true });
-		}
+		});
 	});
 });
 
-describe("deepseek provider metadata corrections", () => {
-	// The bundled bare alias predates the discovery metadata that carries its
-	// limits, and the agent sizes its context budget from the resolved model:
-	// with a null window it skips over-context compaction entirely. The manager
-	// takes spec-shaped rows and re-builds them, so the bundled row is cast here
-	// exactly as the other catalog tests do.
-	it("gives the bare Flash alias its documented limits through provider resolution", async () => {
-		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-catalog-bare-alias-limits-"));
-		const bundled = getBundledModels("deepseek").find(model => model.id === "deepseek-flash");
-		if (!bundled) throw new Error("Expected a bundled deepseek-flash row");
-		const staticSpec = bundled as ModelSpec<"openai-completions">;
-		try {
-			const { models } = await resolveProviderModels<"openai-completions">(
-				{ providerId: "deepseek", staticModels: [staticSpec], cacheDbPath: path.join(tempDir, "models.db") },
-				"offline",
-			);
-			const resolved = models.find(model => model.id === "deepseek-flash");
-			expect(resolved?.contextWindow).toBe(1_000_000);
-			expect(resolved?.maxTokens).toBe(384_000);
-		} finally {
-			await fs.rm(tempDir, { recursive: true, force: true });
-		}
+describe("DeepSeek provider metadata corrections", () => {
+	const id = "deepseek-flash";
+	const efforts = [Effort.Low, Effort.High, Effort.Max];
+
+	it("keeps the bare alias's V4.1 limits, effort ladder, and tool replay through provider resolution", async () => {
+		const bundled = getBundledModel<"openai-completions">("deepseek", id);
+		const { models } = await resolveProviderModels<"openai-completions">(
+			{
+				providerId: "deepseek",
+				staticModels: [bundled as ModelSpec<"openai-completions">],
+				cacheDbPath: ":memory:",
+			},
+			"offline",
+		);
+		const model = models.find(model => model.id === id);
+		expect(model).toMatchObject({
+			contextWindow: 1_000_000,
+			maxTokens: 384_000,
+			reasoning: true,
+			thinking: { mode: "effort", efforts },
+			compat: {
+				supportsToolChoice: false,
+				maxTokensField: "max_tokens",
+				reasoningContentField: "reasoning_content",
+				requiresReasoningContentForToolCalls: true,
+				requiresAssistantContentForToolCalls: true,
+				allowsSyntheticReasoningContentForToolCalls: false,
+			},
+		});
 	});
-	it("resolves the V4.1 thinking ladder for the bare Flash alias", () => {
-		const bundled = getBundledModels("deepseek").find(model => model.id === "deepseek-flash");
-		if (!bundled) throw new Error("Expected a bundled deepseek-flash row");
-		const resolved = buildModel(bundled as ModelSpec<"openai-completions">);
-		expect(resolved.reasoning).toBe(true);
-		expect(resolved.thinking).toEqual({ mode: "effort", efforts: [Effort.Low, Effort.High, Effort.Max] });
-	});
-	it("upgrades a stale non-reasoning Flash alias spec to the V4.1 ladder", () => {
-		const resolved = buildModel({ ...spec("deepseek-flash"), reasoning: false });
-		expect(resolved.reasoning).toBe(true);
-		expect(resolved.thinking?.efforts).toEqual([Effort.Low, Effort.High, Effort.Max]);
-	});
-	it("resolves the V4.1 tool-call replay contract for the bare Flash alias", () => {
-		const bundled = getBundledModels("deepseek").find(model => model.id === "deepseek-flash");
-		if (!bundled) throw new Error("Expected a bundled deepseek-flash row");
-		const resolved = buildModel(bundled as ModelSpec<"openai-completions">);
-		expect(resolved.compat.supportsToolChoice).toBe(false);
-		expect(resolved.compat.maxTokensField).toBe("max_tokens");
-		expect(resolved.compat.reasoningContentField).toBe("reasoning_content");
-		expect(resolved.compat.requiresReasoningContentForToolCalls).toBe(true);
-		expect(resolved.compat.requiresAssistantContentForToolCalls).toBe(true);
-		expect(resolved.compat.allowsSyntheticReasoningContentForToolCalls).toBe(false);
+
+	it("upgrades stale non-reasoning alias specs to V4.1", () => {
+		const model = buildModel({ ...spec(id), reasoning: false });
+		expect(model).toMatchObject({ reasoning: true, thinking: { efforts } });
 	});
 });

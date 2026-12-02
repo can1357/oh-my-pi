@@ -12,6 +12,23 @@ describe("/move directory completion", () => {
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-move-completion-"));
 		vi.spyOn(piUtils, "getProjectDir").mockReturnValue(tempDir);
+		const homeDir = path.join(tempDir, "fake-home");
+		vi.spyOn(os, "homedir").mockReturnValue(homeDir);
+		for (const dir of [
+			"src",
+			"scripts",
+			"tests",
+			"packages/coding-agent",
+			"packages/tui",
+			"My Project/src",
+			"My Project/tests",
+			"absolute-target",
+			"fake-home/project-a",
+			"fake-home/project-b",
+		]) {
+			await fs.mkdir(path.join(tempDir, dir), { recursive: true });
+		}
+		await fs.writeFile(path.join(tempDir, "README.md"), "");
 	});
 
 	afterEach(async () => {
@@ -19,93 +36,25 @@ describe("/move directory completion", () => {
 		await fs.rm(tempDir, { recursive: true, force: true });
 	});
 
-	it("lists directories in the current project dir when no prefix is given", async () => {
-		await fs.mkdir(path.join(tempDir, "src"));
-		await fs.mkdir(path.join(tempDir, "tests"));
-		await fs.writeFile(path.join(tempDir, "README.md"), "");
-
-		const result = await move!.getArgumentCompletions!("");
-		expect(result).not.toBeNull();
-		const values = result!.map(i => i.value);
-		expect(values).toContain("src/");
-		expect(values).toContain("tests/");
-		expect(values).not.toContain("README.md");
-	});
-
-	it("filters directories by prefix", async () => {
-		await fs.mkdir(path.join(tempDir, "src"));
-		await fs.mkdir(path.join(tempDir, "scripts"));
-		await fs.mkdir(path.join(tempDir, "tests"));
-
-		const result = await move!.getArgumentCompletions!("sr");
-		expect(result).not.toBeNull();
-		const values = result!.map(i => i.value);
-		expect(values).toContain("src/");
-		expect(values).not.toContain("scripts/");
-		expect(values).not.toContain("tests/");
-	});
-
-	it("completes inside a subdirectory", async () => {
-		const subDir = path.join(tempDir, "packages");
-		await fs.mkdir(subDir);
-		await fs.mkdir(path.join(subDir, "coding-agent"));
-		await fs.mkdir(path.join(subDir, "tui"));
-
-		const result = await move!.getArgumentCompletions!("packages/");
-		expect(result).not.toBeNull();
-		const values = result!.map(i => i.value);
-		expect(values).toContain("packages/coding-agent/");
-		expect(values).toContain("packages/tui/");
-	});
-
-	it("completes relative paths", async () => {
-		await fs.mkdir(path.join(tempDir, "src"));
-
-		const result = await move!.getArgumentCompletions!("./sr");
-		expect(result).not.toBeNull();
-		expect(result!.map(i => i.value)).toContain("./src/");
-	});
-
-	it("filters inside a space-containing directory", async () => {
-		const spacedDir = path.join(tempDir, "My Project");
-		await fs.mkdir(spacedDir);
-		await fs.mkdir(path.join(spacedDir, "src"));
-		await fs.mkdir(path.join(spacedDir, "tests"));
-
-		const result = await move!.getArgumentCompletions!("My Project/sr");
-		expect(result).not.toBeNull();
-		const values = result!.map(i => i.value);
-		expect(values).toContain("My Project/src/");
-		expect(values).not.toContain("My Project/tests/");
-	});
-
-	it("returns null for non-matching prefixes", async () => {
-		await fs.mkdir(path.join(tempDir, "src"));
-
-		const result = await move!.getArgumentCompletions!("xyz");
-		expect(result).toBeNull();
-	});
-
-	it("completes home-relative paths", async () => {
-		const homeDir = path.join(tempDir, "fake-home");
-		await fs.mkdir(homeDir);
-		await fs.mkdir(path.join(homeDir, "project-a"));
-		await fs.mkdir(path.join(homeDir, "project-b"));
-		vi.spyOn(os, "homedir").mockReturnValue(homeDir);
-
-		const result = await move!.getArgumentCompletions!("~/");
-		expect(result).not.toBeNull();
-		const values = result!.map(i => i.value);
-		expect(values).toContain("~/project-a/");
-		expect(values).toContain("~/project-b/");
+	it.each([
+		["", ["src/", "tests/"], ["README.md"]],
+		["sr", ["src/"], ["scripts/", "tests/"]],
+		["packages/", ["packages/coding-agent/", "packages/tui/"], []],
+		["./sr", ["./src/"], []],
+		["My Project/sr", ["My Project/src/"], ["My Project/tests/"]],
+		["~/", ["~/project-a/", "~/project-b/"], []],
+	])("completes directories for %j", async (prefix, included, excluded) => {
+		const values = (await move!.getArgumentCompletions!(prefix))?.map(item => item.value);
+		for (const value of included) expect(values).toContain(value);
+		for (const value of excluded) expect(values).not.toContain(value);
 	});
 
 	it("completes absolute paths", async () => {
-		const targetDir = path.join(tempDir, "absolute-target");
-		await fs.mkdir(targetDir);
+		const labels = (await move!.getArgumentCompletions!(path.join(tempDir, "absolute-")))?.map(item => item.label);
+		expect(labels).toContain("absolute-target/");
+	});
 
-		const result = await move!.getArgumentCompletions!(path.join(tempDir, "absolute-"));
-		expect(result).not.toBeNull();
-		expect(result!.map(i => i.label)).toContain("absolute-target/");
+	it("returns null for non-matching prefixes", async () => {
+		expect(await move!.getArgumentCompletions!("xyz")).toBeNull();
 	});
 });

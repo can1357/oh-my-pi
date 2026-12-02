@@ -1,6 +1,6 @@
 /**
  * The shimmer as a text terminal draws it: a soft band of light travelling
- * 30 cells a second along the text (`classic`), entering and leaving through
+ * 20 cells a second along the text (`classic`), entering and leaving through
  * a margin, or a scanner head bouncing between its ends with a fading trail
  * (`kitt`). Each grapheme falls in one of three tiers (low, mid, high) by the
  * band's intensity over it; the caller styles the tiers.
@@ -20,7 +20,7 @@ export interface ShimmerTiers {
 export type ShimmerMode = "classic" | "kitt";
 
 /** Band travel in cells per second, whatever the text's length. */
-const SPEED = 30;
+const SPEED = 20;
 /** Cells the classic band travels beyond each end of the text. */
 const PADDING = 10;
 /** Half-width of the classic band's cosine profile, in cells. */
@@ -32,9 +32,26 @@ const TRAIL = 7;
 const HIGH = 0.65;
 const MID = 0.22;
 
+/** Graphemes of recently shimmered texts: a shimmer repaints the same text every frame. */
+const graphemeCache = new Map<string, readonly string[]>();
+const GRAPHEME_CACHE_MAX = 64;
+
+/** `text`'s graphemes, escape sequences dropped. */
+function graphemesOf(text: string): readonly string[] {
+	let graphemes = graphemeCache.get(text);
+	if (graphemes === undefined) {
+		if (graphemeCache.size >= GRAPHEME_CACHE_MAX) graphemeCache.clear();
+		graphemes = pieces(text)
+			.filter(piece => !piece.escape)
+			.map(piece => piece.text);
+		graphemeCache.set(text, graphemes);
+	}
+	return graphemes;
+}
+
 /** Plain `text` lit by the shimmer at terminal time `now` (ms), one styled run per tier change. */
 export function shimmerText(text: string, now: number, mode: ShimmerMode, tiers: ShimmerTiers): string {
-	const graphemes = pieces(text).filter(piece => !piece.escape);
+	const graphemes = graphemesOf(text);
 	const total = graphemes.length;
 	if (total === 0) return "";
 	const travel = (now / 1000) * SPEED;
@@ -51,7 +68,7 @@ export function shimmerText(text: string, now: number, mode: ShimmerMode, tiers:
 			run = "";
 		}
 		runTier = tier;
-		run += graphemes[i]!.text;
+		run += graphemes[i]!;
 	}
 	if (run !== "" && runTier) out += tiers[runTier](run);
 	return out;

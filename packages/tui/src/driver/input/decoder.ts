@@ -24,8 +24,6 @@ export interface InputDecoderOptions extends TokenizerOptions {
 export class InputDecoder {
 	/** A cursor position request is outstanding: `CSI r ; c R` is its answer, not Ctrl/Shift+F3. */
 	cprPending = false;
-	/** win32-input-mode is on: key records are decoded and their bytes re-tokenized. */
-	win32 = false;
 
 	readonly #sink: DecoderSink;
 	readonly #main: InputTokenizer;
@@ -44,12 +42,15 @@ export class InputDecoder {
 		this.#sink = sink;
 		this.#backspaceIsCtrl = options.backspaceIsCtrl ?? false;
 		const paste = (text: string): void => {
-			this.#sink.input({ type: "paste", paste: { text } });
+			this.#sink.input({ type: "paste", paste: { text: decodePasteControls(text) } });
 			this.#afterPaste = this.#reading;
 		};
 		const tokens: TokenSink = {
 			sequence: seq => this.#classify(seq, true),
-			paste,
+			paste: text => {
+				this.#flushRecords();
+				paste(text);
+			},
 		};
 		const relayed: TokenSink = {
 			sequence: seq => this.#classify(seq, false),
@@ -67,6 +68,15 @@ export class InputDecoder {
 		this.#kitty = active;
 		this.#main.kitty = active;
 		this.#relay.kitty = active;
+	}
+
+	/** win32-input-mode is on: key records are decoded and their bytes re-tokenized. */
+	get win32(): boolean {
+		return this.#main.win32;
+	}
+
+	set win32(active: boolean) {
+		this.#main.win32 = active;
 	}
 
 	set isStalled(probe: (() => boolean) | undefined) {
@@ -114,7 +124,7 @@ export class InputDecoder {
 	#flushRecords(): void {
 		const bytes = this.#recordBytes;
 		this.#recordBytes = "";
-		// One read's records go to the relay together, so a record-encoded paste burst stays one read.
+		// Keep consecutive records together until the read ends or direct input must follow them.
 		if (bytes) this.#relay.process(bytes);
 	}
 
@@ -124,6 +134,7 @@ export class InputDecoder {
 			if (!this.#processing) this.#flushRecords();
 			return;
 		}
+		if (direct) this.#flushRecords();
 		const tsp = parseTspMessage(seq);
 		if (tsp) {
 			this.#sink.input({
@@ -165,6 +176,25 @@ export class InputDecoder {
 			seq: JSON.stringify(seq),
 		});
 	}
+}
+
+/**
+ * tmux with `extended-keys` re-encodes the control bytes inside a bracketed paste as
+ * Ctrl+<letter> key sequences, in its `csi-u` (`ESC [ 106 ; 5 u`) or `xterm`
+ * (`ESC [ 27 ; 5 ; 106 ~`) format. Only letters are re-encoded (TAB, LF, CR, …), so only
+ * they decode back to their byte (Ctrl+J → LF); any other sequence stays as pasted.
+ */
+const REENCODED_CONTROL = /\x1b\[(?:(\d+);5u|27;5;(\d+)~)/g;
+
+/** Paste text with tmux's re-encoded control bytes ({@link REENCODED_CONTROL}) decoded. */
+function decodePasteControls(text: string): string {
+	if (!text.includes("\x1b[")) return text;
+	return text.replace(REENCODED_CONTROL, (match, csiU: string | undefined, xterm: string | undefined) => {
+		const code = Number(csiU ?? xterm);
+		if (code >= 97 && code <= 122) return String.fromCharCode(code - 96);
+		if (code >= 65 && code <= 90) return String.fromCharCode(code - 64);
+		return match;
+	});
 }
 
 /**

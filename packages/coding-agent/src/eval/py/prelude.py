@@ -4,7 +4,7 @@ from __future__ import annotations
 if "__omp_prelude_loaded__" not in globals():
     __omp_prelude_loaded__ = True
     from pathlib import Path
-    import asyncio, collections.abc, contextvars, inspect, os, json, math, re, time, types, typing
+    import asyncio, collections.abc, inspect, os, json, math, re, time, types, typing
     # Private aliases: cell code may rebind `asyncio`/`inspect` in the shared namespace.
     import asyncio as _omp_asyncio, inspect as _omp_inspect
     from urllib.parse import unquote
@@ -131,8 +131,19 @@ if "__omp_prelude_loaded__" not in globals():
             _emit_status("write", path=str(path), chars=len(content))
             return path
         p = _resolve_omp_path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8", newline="")
+        if _tool_bridge_available():
+            # The host writes it (`eval/write-bridge.ts`) so the session's change journal records it.
+            try:
+                _bridge_call("__write__", {"path": os.path.abspath(p), "content": content})
+            except RuntimeError as exc:
+                # An interrupted cell's bridge rejects new calls; cleanup code (`finally:`) still writes.
+                if "eval cell was interrupted" not in str(exc):
+                    raise
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8", newline="")
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8", newline="")
         _emit_status("write", path=str(p), chars=len(content))
         return p
 
@@ -144,7 +155,7 @@ if "__omp_prelude_loaded__" not in globals():
             self.output = output
             self.exit_code = exit_code
 
-    def sh(command: str, cwd: str | Path | None = None, timeout: float | None = None) -> str:
+    def sh(command: str, timeout: float | None = None) -> str:
         """Run ``command`` on the embedded bash engine and return its output.
 
         The host side lives in ``eval/shell-bridge.ts``. Raises ShellError on a
@@ -153,8 +164,6 @@ if "__omp_prelude_loaded__" not in globals():
         if not isinstance(command, str):
             raise TypeError(f"sh() expects a command string (got {type(command).__name__})")
         args = {"command": command}
-        if cwd is not None:
-            args["cwd"] = str(cwd)
         if timeout is not None:
             args["timeout"] = timeout
         result = _bridge_call("__shell__", args)
@@ -399,38 +408,20 @@ if "__omp_prelude_loaded__" not in globals():
             raise RuntimeError("tool bridge is unavailable in this kernel")
         return (base.rstrip("/"), token, session)
 
+    def _tool_bridge_available() -> bool:
+        """Whether this kernel runs under a host session with an executing cell (`_bridge_call` can reach it)."""
+        try:
+            _tool_proxy_from_env()
+        except RuntimeError:
+            return False
+        getter = globals().get("__omp_current_run_id__")
+        return not callable(getter) or bool(getter())
+
     import urllib.error, urllib.request
 
     # urllib discovers environment and macOS SystemConfiguration proxies. This
     # host-owned loopback endpoint must always connect directly.
     _BRIDGE_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-    _OMP_CALL_IDENTITY = contextvars.ContextVar("omp_call_identity", default=None)
-    _OMP_CALL_OCCURRENCES = contextvars.ContextVar("omp_call_occurrences", default=None)
-
-    def __omp_reset_call_occurrences__():
-        _OMP_CALL_OCCURRENCES.set(None)
-
-    async def __omp_with_call_site__(site_id: str, action, args):
-        occurrences = dict(_OMP_CALL_OCCURRENCES.get() or {})
-        occurrence = occurrences.get(site_id, 0)
-        occurrences[site_id] = occurrence + 1
-        _OMP_CALL_OCCURRENCES.set(occurrences)
-        token = _OMP_CALL_IDENTITY.set(
-            {"siteId": site_id, "occurrence": occurrence}
-        )
-        try:
-            # `action` is the async `_ToolCallable.__call__`: calling it only
-            # builds the coroutine, so the identity must stay set until the
-            # coroutine body reaches `_bridge_call`. Awaiting here keeps the
-            # ContextVar alive across the await (and into `_omp_asyncio.to_thread`,
-            # which propagates the current context).
-            result = action(args)
-            if _omp_inspect.isawaitable(result):
-                return await result
-            return result
-        finally:
-            _OMP_CALL_IDENTITY.reset(token)
 
     def _bridge_call(name: str, args: dict):
         """POST one request to the host tool bridge and return its `value`."""
@@ -453,9 +444,6 @@ if "__omp_prelude_loaded__" not in globals():
             "name": name,
             "args": args,
         }
-        identity = _OMP_CALL_IDENTITY.get()
-        if identity is not None:
-            payload["identity"] = identity
         payload = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             f"{base}/v1/tool",
@@ -509,6 +497,19 @@ if "__omp_prelude_loaded__" not in globals():
         )
         return _surface_bridged_tool_images(value)
 
+    class _ToolResult(dict):
+        """A bridged tool's result: a dict whose keys also read as attributes (`r.text`, `r["text"]`)."""
+
+        __slots__ = ()
+
+        def __getattr__(self, name: str):
+            try:
+                return self[name]
+            except KeyError:
+                raise AttributeError(
+                    f"tool result has no {name!r}; it has: {', '.join(self)}"
+                ) from None
+
     class _ToolCallable:
         """Invokes one host-side tool via the loopback HTTP bridge."""
 
@@ -532,8 +533,10 @@ if "__omp_prelude_loaded__" not in globals():
                 raise TypeError(
                     f"tool.{self._name}(...) expects a dict of arguments or a FREEFORM tool's raw text (got {type(args).__name__})"
                 )
-            value = await _omp_asyncio.to_thread(_bridge_call, self._name, merged)
-            return _surface_bridged_tool_images(value)
+            value = _surface_bridged_tool_images(
+                await _omp_asyncio.to_thread(_bridge_call, self._name, merged)
+            )
+            return _ToolResult(value) if isinstance(value, dict) else value
 
     def _annotation_schema(annotation) -> dict:
         """Map supported Python annotations to JSON Schema."""
@@ -653,15 +656,6 @@ if "__omp_prelude_loaded__" not in globals():
 
     class _ToolProxy:
         """Define kernel tools or invoke host-side tools by attribute."""
-
-        # Marker identifying the genuine prelude bridge to the Python shadow
-        # planner (runner.py): a retained user `tool` binding that is not
-        # JSON-safe is omitted from the shadow snapshot exactly like this
-        # proxy, so the planner consults the namespace directly and admits
-        # speculative reads only when the binding carries this marker.
-        # (`__slots__` is empty, so this lives on the class, not the
-        # instance; accidental user collision is out of threat model.)
-        __omp_tool_bridge__ = True
 
         __slots__ = ()
 
@@ -872,6 +866,9 @@ if "__omp_prelude_loaded__" not in globals():
                     raise result
         return results
 
+    # Async in the JS prelude; the runner drops a stray `await` on direct calls.
+    __omp_register_sync_helpers(read, write, output, wait, sh)  # type: ignore[name-defined]
+
     def completion(prompt, *, model="default", system=None, schema=None):
         """Start a stateless completion and return its handle."""
         args = {"prompt": prompt, "model": model}
@@ -889,7 +886,7 @@ if "__omp_prelude_loaded__" not in globals():
             raise TypeError("judge(state, questions) expects questions as a dict keyed by id")
 
     async def judge(state, questions, *, images=None):
-        """Answer typed questions over one ``state``; returns ``{id: answer}`` (choice/bool/score).
+        """Answer typed questions over one ``state``; returns ``{id: answer}`` (choice/bool/score/box).
 
         ``images`` is a list of local-path strings or embedded
         ``{"type": "image", "data": ..., "mimeType": ...}`` attachments.

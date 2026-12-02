@@ -1,8 +1,4 @@
-/**
- * `yield`: a status box (see `tintBox`): `⢿ Submit Result: target ⟦badge⟧
- * meta`, then the error in full, the data (a JSON tree, or the Markdown
- * source as muted lines, four while collapsed) and a note.
- */
+/** `yield`: a status box with the error, the data (JSON tree or Markdown source) and a note. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";

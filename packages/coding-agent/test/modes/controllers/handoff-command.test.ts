@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
@@ -10,7 +10,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../../src/ui/theme/service";
-import { createModeTerminal, type ModeTerminal } from "../../helpers/mode-terminal";
+import { createModeTerminal } from "../../helpers/mode-terminal";
 
 beforeAll(() => initTheme());
 afterEach(() => resetSettingsForTest());
@@ -20,31 +20,14 @@ const IDLE_ROW = "Compacting context in the background…";
 /** The background run's HUD row beside a turn that holds the status row. */
 const HUD_ROW = "Compacting context in the background (";
 
-/**
- * An interactive session after one answered prompt: its next turn waits on
- * `liveResponse`, a handoff summary on `handoffResponse`.
- */
-interface Harness extends AsyncDisposable {
-	readonly session: AgentSession;
-	readonly manager: SessionManager;
-	readonly terminal: ModeTerminal;
-	readonly side: MockModel;
-	readonly liveStarted: PromiseWithResolvers<void>;
-	readonly liveResponse: PromiseWithResolvers<MockResponse>;
-	readonly handoffStarted: PromiseWithResolvers<void>;
-	readonly handoffResponse: PromiseWithResolvers<MockResponse>;
-	/** The viewport as plain text. */
-	screen(): string;
-}
-
-async function startHarness(): Promise<Harness> {
+/** An interactive session after one answered prompt: its next turn waits on `liveResponse`, a handoff summary on `handoffResponse`. */
+async function startHarness() {
 	const dir = TempDir.createSync("@pi-background-handoff-");
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true, cwd: dir.path() });
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	const modelRegistry = new ModelRegistry(auth);
-	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected the bundled test model");
+	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
 	auth.keys.setRuntime(model.provider, "test-key");
 	const liveStarted = Promise.withResolvers<void>();
 	const liveResponse = Promise.withResolvers<MockResponse>();
@@ -82,6 +65,7 @@ async function startHarness(): Promise<Harness> {
 	await session.prompt("Earlier request");
 	await mode.init({ suppressWelcomeIntro: true });
 	void mode.getUserInput();
+	const screen = () => terminal.screen().join("\n");
 	return {
 		session,
 		manager,
@@ -91,7 +75,9 @@ async function startHarness(): Promise<Harness> {
 		liveResponse,
 		handoffStarted,
 		handoffResponse,
-		screen: () => terminal.screen().join("\n"),
+		screen,
+		/** Waits until the viewport shows every `text`. */
+		shows: (...text: string[]) => terminal.waitFor(() => text.every(part => screen().includes(part))),
 		async [Symbol.asyncDispose]() {
 			liveResponse.resolve({ content: ["Stopped test"] });
 			handoffResponse.resolve({ content: ["## Goal\nStopped test"] });
@@ -109,21 +95,18 @@ it("runs /handoff from the live composer and keeps the reply on the compacted tr
 	await using h = await startHarness();
 	const livePrompt = h.session.prompt("Keep working on the report");
 	await h.liveStarted.promise;
-	await h.terminal.waitFor(() => h.screen().includes("Working"));
+	await h.shows("Working");
 
 	h.terminal.type("/handoff keep report constraints");
 	h.terminal.press("enter");
 	await h.handoffStarted.promise;
-	await h.terminal.waitFor(() => h.screen().includes(HUD_ROW));
-	expect(h.screen()).toContain(HUD_ROW);
-	expect(h.screen()).toContain("Working");
+	await h.shows(HUD_ROW, "Working");
 	expect(JSON.stringify(h.side.calls[0]?.context.messages)).toContain("keep report constraints");
 
 	h.handoffResponse.resolve({ content: ["## Goal\nPreserve the report constraints"] });
 	h.liveResponse.resolve({ content: ["The report finished without interruption"] });
 	await livePrompt;
-	await h.terminal.waitFor(() => h.screen().includes("Compaction complete"));
-	expect(h.screen()).toContain("The report finished without interruption");
+	await h.shows("Compaction complete", "The report finished without interruption");
 	expect(h.manager.getBranch().findLast(entry => entry.type === "compaction")).toMatchObject({ method: "handoff" });
 });
 
@@ -132,24 +115,19 @@ it("shows an idle /handoff in the status row and steps beside a turn that starts
 	h.terminal.type("/handoff");
 	h.terminal.press("enter");
 	await h.handoffStarted.promise;
-	await h.terminal.waitFor(() => h.screen().includes(IDLE_ROW));
-	expect(h.screen()).toContain(IDLE_ROW);
+	await h.shows(IDLE_ROW);
 
 	const livePrompt = h.session.prompt("Keep working on the report");
 	await h.liveStarted.promise;
-	await h.terminal.waitFor(() => h.screen().includes("Working") && h.screen().includes(HUD_ROW));
-	expect(h.screen()).toContain("Working");
-	expect(h.screen()).toContain(HUD_ROW);
+	await h.shows("Working", HUD_ROW);
 	expect(h.screen()).not.toContain(IDLE_ROW);
 
 	h.liveResponse.resolve({ content: ["The report finished"] });
 	await livePrompt;
-	await h.terminal.waitFor(() => h.screen().includes(IDLE_ROW));
-	expect(h.screen()).toContain(IDLE_ROW);
+	await h.shows(IDLE_ROW);
 	expect(h.screen()).not.toContain(HUD_ROW);
 
 	h.handoffResponse.resolve({ content: ["## Goal\nFinish the report"] });
-	await h.terminal.waitFor(() => h.screen().includes("Compaction complete"));
-	expect(h.screen()).toContain("Compaction complete");
+	await h.shows("Compaction complete");
 	expect(h.screen()).not.toContain("Compacting context in the background");
 });

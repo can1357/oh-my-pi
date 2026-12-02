@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -38,126 +39,82 @@ function fakeClient(openFiles: Map<string, { version: number; languageId: string
 	return { client, frames };
 }
 
+type OpenFile = { version: number; languageId: string; lastUsedAt?: number };
+
+/** A temp dir holding `name` (written with `text` unless undefined), open in a fake client; dispose with `using`. */
+async function openFile(name: string, text: string | undefined, info: Partial<OpenFile> = {}) {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reconcile-open-"));
+	const file = path.join(dir, name);
+	if (text !== undefined) await fs.writeFile(file, text);
+	const uri = fileToUri(file);
+	const languageId = name.endsWith(".py") ? "python" : "typescript";
+	const { client, frames } = fakeClient(new Map([[uri, { version: 1, languageId, ...info }]]));
+	return {
+		file,
+		uri,
+		client,
+		frames,
+		count: (method: string) => frames.filter(frame => frame.includes(method) && frame.includes(uri)).length,
+		[Symbol.dispose]: () => fsSync.rmSync(dir, { recursive: true, force: true }),
+	};
+}
+
 describe("reconcileOpenFilesFromDisk", () => {
 	test("re-syncs an open document whose disk text changed, then stays quiet once in sync", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reconcile-open-"));
-		try {
-			// The consumer was edited outside OMP: the server still holds the
-			// pre-edit overlay, so a project-wide rename would compute ranges
-			// against the old text (#15772).
-			const consumer = path.join(dir, "b.ts");
-			await fs.writeFile(consumer, "const respond = 1;\n");
-			const uri = fileToUri(consumer);
-			const { client, frames } = fakeClient(
-				new Map([[uri, { version: 1, languageId: "typescript", lastUsedAt: 0 }]]),
-			);
-
-			expect(await reconcileOpenFilesFromDisk(client)).toBe(1);
-			const didChange = frames.filter(frame => frame.includes("didChange"));
-			expect(didChange.length).toBe(1);
-			expect(didChange[0]).toContain("const respond = 1;");
-			// A sweep is not a use: the document still closes once idle.
-			expect(client.openFiles.get(uri)?.lastUsedAt).toBe(0);
-
-			// In sync now: a second pass sends nothing.
-			expect(await reconcileOpenFilesFromDisk(client)).toBe(0);
-			expect(frames.filter(frame => frame.includes("didChange")).length).toBe(1);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		// Edited outside OMP: a project-wide rename would compute ranges against the server's stale overlay (#15772).
+		using f = await openFile("b.ts", "const respond = 1;\n", { lastUsedAt: 0 });
+		expect(await reconcileOpenFilesFromDisk(f.client)).toBe(1);
+		const didChange = f.frames.filter(frame => frame.includes("didChange"));
+		expect(didChange).toHaveLength(1);
+		expect(didChange[0]).toContain("const respond = 1;");
+		// A sweep is not a use: the document still closes once idle.
+		expect(f.client.openFiles.get(f.uri)?.lastUsedAt).toBe(0);
+		const sent = f.frames.length;
+		expect(await reconcileOpenFilesFromDisk(f.client)).toBe(0);
+		expect(f.frames).toHaveLength(sent);
 	});
 
 	test("re-syncs an unchanged file when the server's text diverged from it since the last sync", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reconcile-open-"));
-		try {
-			const file = path.join(dir, "c.ts");
-			await fs.writeFile(file, "export const y = 2;\n");
-			const uri = fileToUri(file);
-			const { client, frames } = fakeClient(new Map([[uri, { version: 1, languageId: "typescript" }]]));
-			expect(await reconcileOpenFilesFromDisk(client)).toBe(1);
-
-			// An OMP change synced other text to the server; the file on disk did not change.
-			const info = client.openFiles.get(uri);
-			if (!info) throw new Error("Expected the document to stay open");
-			info.syncedHash = 0;
-			expect(await reconcileOpenFilesFromDisk(client)).toBe(1);
-			expect(frames.filter(frame => frame.includes("didChange")).length).toBe(2);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
-
-	test("leaves documents that match disk untouched", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reconcile-open-"));
-		try {
-			const file = path.join(dir, "a.ts");
-			await fs.writeFile(file, "export const x = 1;\n");
-			const uri = fileToUri(file);
-			const { client, frames } = fakeClient(new Map([[uri, { version: 1, languageId: "typescript" }]]));
-
-			// First pass syncs it (the overlay's hash was unknown), the second
-			// pass must be a no-op.
-			await reconcileOpenFilesFromDisk(client);
-			const before = frames.length;
-			expect(await reconcileOpenFilesFromDisk(client)).toBe(0);
-			expect(frames.length).toBe(before);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		using f = await openFile("c.ts", "export const y = 2;\n");
+		expect(await reconcileOpenFilesFromDisk(f.client)).toBe(1);
+		// An OMP change synced other text to the server; the file on disk did not change.
+		const info = f.client.openFiles.get(f.uri);
+		if (!info) throw new Error("Expected the document to stay open");
+		info.syncedHash = 0;
+		expect(await reconcileOpenFilesFromDisk(f.client)).toBe(1);
+		expect(f.count("didChange")).toBe(2);
 	});
 
 	test("closes an open document deleted outside OMP", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reconcile-open-"));
-		try {
-			const file = path.join(dir, "consumer.py");
-			const uri = fileToUri(file);
-			const { client, frames } = fakeClient(new Map([[uri, { version: 1, languageId: "python" }]]));
-
-			expect(await reconcileOpenFilesFromDisk(client)).toBe(0);
-			expect(frames.filter(frame => frame.includes("textDocument/didClose") && frame.includes(uri)).length).toBe(1);
-			expect(client.openFiles.has(uri)).toBe(false);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		using f = await openFile("consumer.py", undefined);
+		expect(await reconcileOpenFilesFromDisk(f.client)).toBe(0);
+		expect(f.count("textDocument/didClose")).toBe(1);
+		expect(f.client.openFiles.has(f.uri)).toBe(false);
 	});
 
 	test("throws on an open document that is no longer readable unless told to close it", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-reconcile-open-"));
-		try {
-			// A `git checkout` replaced the open file with a directory.
-			const file = path.join(dir, "consumer.py");
-			await fs.mkdir(file);
-			const uri = fileToUri(file);
-			const { client, frames } = fakeClient(new Map([[uri, { version: 1, languageId: "python" }]]));
-
-			expect(await rejectionOf(reconcileOpenFilesFromDisk(client))).toBeInstanceOf(Error);
-			expect(client.openFiles.has(uri)).toBe(true);
-
-			expect(await reconcileOpenFilesFromDisk(client, undefined, undefined, "close")).toBe(0);
-			expect(frames.filter(frame => frame.includes("textDocument/didClose") && frame.includes(uri)).length).toBe(1);
-			expect(client.openFiles.has(uri)).toBe(false);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		// A branch switch replaced the open file with a directory.
+		using f = await openFile("consumer.py", undefined);
+		await fs.mkdir(f.file);
+		expect(await rejectionOf(reconcileOpenFilesFromDisk(f.client))).toBeInstanceOf(Error);
+		expect(f.client.openFiles.has(f.uri)).toBe(true);
+		expect(await reconcileOpenFilesFromDisk(f.client, undefined, undefined, "close")).toBe(0);
+		expect(f.count("textDocument/didClose")).toBe(1);
+		expect(f.client.openFiles.has(f.uri)).toBe(false);
 	});
 });
 
 describe("refreshFile", () => {
 	test("keeps a missing document open while an OMP write to it is pending", async () => {
-		// A new file's overlay is synced before the write commits it to disk, so
-		// ENOENT here means "not written yet", not "deleted".
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-refresh-missing-"));
-		const file = path.join(dir, "new.ts");
-		const uri = fileToUri(file);
-		const { client, frames } = fakeClient(new Map([[uri, { version: 1, languageId: "typescript" }]]));
-		beginPendingDiskWrite(file);
+		// A new file's overlay is synced before the write commits it, so ENOENT means "not written yet".
+		using f = await openFile("new.ts", undefined);
+		beginPendingDiskWrite(f.file);
 		try {
-			await refreshFile(client, file);
-			expect(frames).toEqual([]);
-			expect(client.openFiles.has(uri)).toBe(true);
+			await refreshFile(f.client, f.file);
+			expect(f.frames).toEqual([]);
+			expect(f.client.openFiles.has(f.uri)).toBe(true);
 		} finally {
-			endPendingDiskWrite(file);
-			await fs.rm(dir, { recursive: true, force: true });
+			endPendingDiskWrite(f.file);
 		}
 	});
 });

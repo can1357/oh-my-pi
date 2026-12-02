@@ -73,7 +73,7 @@ them on Linux only; the Windows-specific cases run only on a local Windows host.
 
 - **Signals** (`packages/tui/src/reactive.ts`): `signal`, `computed`, `effect`, `batch`, `untrack`, `onCleanup`, contexts. Synchronous and glitch-free.
 - **JSX without a compiler** (`jsx-runtime.ts`, `element.ts`): start a `.tsx` file with `/** @jsxImportSource @oh-my-pi/pi-tui */`. Function components run once; a function passed as a prop or child is reactive. Control flow: `Show`, `For`, `Index`, `Switch`/`Match`, `Dynamic` (`flow.ts`).
-- **Nodes** (`node.ts`): lowercase tags create retained `UiNode`s. Their kinds are the TSP wire kinds (`col`, `row`, `text`, `md`, `code`, `card`, `spinner`, `list`, `picker`, `editor`, …) plus the terminal-only `canvas`. A node has reactive props, children, a `key`, and handlers (`onSelect`, `onActivate`, `onAction`, `onChange`, `onEdit`, `onSend`, `onKey`, `onPaste`, …).
+- **Nodes** (`node.ts`): lowercase tags create retained `UiNode`s. Their kinds are the TSP wire kinds (`col`, `row`, `text`, `md`, `code`, `card`, `spinner`, `list`, `picker`, `editor`, …) plus the terminal-only `canvas`. A node has reactive props, children, a `key`, and handlers (`onSelect`, `onActivate`, `onRange`, `onAction`, `onChange`, `onEdit`, `onSend`, `onKey`, `onPaste`, …).
 - **Surface** (`surface.ts`): `createSurface(template)` builds three regions: `main` (the transcript flow; `settle(node)` marks a block final so the terminal backend writes it to scrollback once), `dock` (live chrome such as the composer), and `layer` (overlays; fullscreen layers use the alternate screen). The surface owns keyboard focus.
 - **Host** (`host.ts`): `startHost({ surface, theme, onKey, intercept, … })` renders the surface natively when the terminal speaks TSP (Tern), and with the terminal backend everywhere else.
 
@@ -106,7 +106,7 @@ const rows = { render: (width: number) => lines.map(line => truncate(replaceTabs
 
 ### Keys
 
-In the terminal backend a key is offered to `onKey(key)` handlers from the focused node up the focus path (return `true` to stop it), then to the focused kind's widget (an `editor` turns it into `edit` events), then to the host's global `onKey`. `KeyEvent.id` is canonical (`ctrl+c`, `shift+enter`, `up`, `a`); `kind` is `press`, `repeat` or `release`. A rows object in `ctx.ui.custom` receives raw input in `handleInput(data)` instead.
+In the terminal backend a key is offered to `onKey(key)` handlers from the focused node up the focus path (return `true` to stop it), then to the focused kind's widget (an `editor` turns it into `edit` events), then to the host's global `onKey`. `KeyEvent.id` is canonical (`ctrl+c`, `shift+enter`, `up`, `a`); `kind` is `press`, `repeat` or `release`. A rows object in `ctx.ui.custom` receives raw key and paste input in `handleInput(data)` instead.
 
 ### Match app keybinding actions
 
@@ -120,10 +120,16 @@ Extension UI factories receive a `KeybindingsManager` (interactive mode; an in-m
 
 pi-tui's terminal widgets (`picker`, `prefs`, `menu`, `button`/`buttons`, `editor`/`input`) read their keys from a widget keymap instead of fixed key ids: `select.up`/`down`/`pageUp`/`pageDown`/`confirm`/`cancel` and the `editor.*` motions and edits (`@oh-my-pi/pi-tui/term/keymap`). omp fills it from the user's `tui.select.*`, `tui.editor.*` and `tui.input.newLine` bindings when the keymap loads or reloads (`setWidgetKeymap`), so a list or text field in your UI honours remaps without matching keys itself. A picker action keyed `esc` (or `enter`) also runs on the other `select.cancel` (`select.confirm`) keys.
 
+### Mouse
+
+For wheel input in a terminal overlay, open it with `ctx.ui.custom(factory, { overlay: true, mouse: "click" })`. Use `"drag"` to also get button drags or `"any"` for all motion. `"off"` disables reporting; omission inherits the underlying mode. Closing the overlay restores that mode.
+
+A `<canvas>` receives reports over its painted rows through `onMouse(event)`. `row` and `col` are zero-based canvas coordinates. Wheel ticks use `button: "wheel-up"` or `"wheel-down"` (also `"wheel-left"` and `"wheel-right"`) with `action: "press"`. Return `true` to consume the report. Canvas `onMouse` is terminal-only; it does not run in Tern.
+
 ## Focus, overlays, and cursor
 
 - The surface tracks one focused node; both backends draw the caret/focus ring there and route keys to it.
-- `ctx.ui.custom(factory)` without options shows the view in place of the composer; `{ overlay: true }` draws it over the transcript, `fullscreen: true` on the alternate screen. `onHandle` receives `{ closed, close() }`.
+- `ctx.ui.custom(factory)` without options shows the view in place of the composer; `{ overlay: true }` draws it over the transcript, `fullscreen: true` on the alternate screen. `onHandle` receives `{ closed, close(), isFocused() }`; `isFocused()` reports whether keyboard focus is on the overlay or a node inside it.
 - An `editor`/`input` node places the terminal cursor itself; rows objects have no cursor.
 
 ### Built-in full-screen surfaces

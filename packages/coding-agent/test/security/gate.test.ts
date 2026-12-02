@@ -37,17 +37,14 @@ async function promptWithSecurity(securityEnabled: boolean): Promise<string> {
 }
 
 describe("security feature gate", () => {
-	test("security_scan is absent while disabled and present only when explicitly enabled", async () => {
-		const disabled = Settings.isolated({ "security.enabled": false });
-		const enabled = Settings.isolated({ "security.enabled": true });
+	test.each([false, true])("advertises the security tool and URL only when enabled (%s)", async enabled => {
+		const settings = Settings.isolated({ "security.enabled": enabled });
 		try {
-			expect((await createTools(toolSession(disabled), ["security_scan"])).map(tool => tool.name)).toEqual([]);
-			expect((await createTools(toolSession(enabled), ["security_scan"])).map(tool => tool.name)).toEqual([
-				"security_scan",
-			]);
+			const tools = await createTools(toolSession(settings), ["security_scan"]);
+			expect(tools.map(tool => tool.name)).toEqual(enabled ? ["security_scan"] : []);
+			expect((await promptWithSecurity(enabled)).includes("security://")).toBe(enabled);
 		} finally {
-			disabled.cancelPendingSaves();
-			enabled.cancelPendingSaves();
+			settings.cancelPendingSaves();
 		}
 	});
 
@@ -74,10 +71,5 @@ describe("security feature gate", () => {
 		} finally {
 			restricted.cancelPendingSaves();
 		}
-	});
-
-	test("security:// is omitted from the system prompt while disabled", async () => {
-		expect(await promptWithSecurity(false)).not.toContain("security://");
-		expect(await promptWithSecurity(true)).toContain("security://");
 	});
 });

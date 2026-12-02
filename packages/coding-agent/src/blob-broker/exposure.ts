@@ -19,19 +19,7 @@ import {
 	optionString,
 } from "./uploader-runtime";
 
-/** User-selectable exposure strategy. */
-export type ExposureKind =
-	| "cloudflared"
-	| "ngrok"
-	| "tailscale"
-	| "ssh"
-	| "direct"
-	| "localhost-run"
-	| "pinggy"
-	| "devtunnel"
-	| "zrok"
-	| "bore"
-	| "named-cloudflared";
+import type { ExposureKind } from "./destinations";
 
 export interface ExposureConfig {
 	kind: ExposureKind;
@@ -112,23 +100,38 @@ export function parseTailscaleUrl(line: string): string | null {
 	return match ? match[0].replace(/\/+$/, "") : null;
 }
 
+const LOCALHOST_RUN_HOST = String.raw`(?:[a-z0-9-]+\.)+(?:lhr\.life|lhr\.rocks|localhost\.run)`;
+const LOCALHOST_RUN_HOST_PATTERN = new RegExp(`^${LOCALHOST_RUN_HOST}$`, "i");
+const LOCALHOST_RUN_URL_PATTERN = new RegExp(String.raw`https://(${LOCALHOST_RUN_HOST})(?![a-z0-9-]|\.[a-z0-9])`, "gi");
+
+/** Tunnel host on a localhost.run domain; excludes the service's own admin console. */
+function isLocalhostRunTunnelHost(host: string): boolean {
+	return LOCALHOST_RUN_HOST_PATTERN.test(host) && host.toLowerCase() !== "admin.localhost.run";
+}
+
 /** Registered localhost.run TLS origin from its JSON or text output. */
 export function parseLocalhostRunUrl(line: string): string | null {
-	if (line.includes('"domain"')) {
+	const trimmed = line.trim();
+	if (trimmed.startsWith("{")) {
 		try {
-			const parsed = JSON.parse(line) as { type?: string; domain?: string };
-			if (
-				parsed.type === "registered" &&
-				typeof parsed.domain === "string" &&
-				/^[a-z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run)$/i.test(parsed.domain)
-			) {
-				return `https://${parsed.domain.toLowerCase()}`;
-			}
+			const parsed = JSON.parse(trimmed) as { type?: unknown; domain?: unknown; data?: { address?: unknown } };
+			// Current CloudEvents shape: `run.localhost.tunnel.registered` with `data.address`;
+			// legacy shape: `registered` with a top-level `domain`.
+			const host =
+				typeof parsed.type === "string" && parsed.type.endsWith(".tunnel.registered")
+					? parsed.data?.address
+					: parsed.type === "registered"
+						? parsed.domain
+						: undefined;
+			return typeof host === "string" && isLocalhostRunTunnelHost(host) ? `https://${host.toLowerCase()}` : null;
 		} catch {
 			// localhost.run may interleave its JSON events with SSH diagnostics.
 		}
 	}
-	return /https:\/\/[a-z0-9-]+\.(?:lhr\.life|lhr\.rocks|localhost\.run)/i.exec(line)?.[0] ?? null;
+	for (const match of line.matchAll(LOCALHOST_RUN_URL_PATTERN)) {
+		if (isLocalhostRunTunnelHost(match[1])) return `https://${match[1].toLowerCase()}`;
+	}
+	return null;
 }
 
 /** Public HTTPS origin printed by Pinggy's SSH endpoint. */
@@ -253,7 +256,14 @@ async function spawnUrlTunnel(
 	const fd = fs.openSync(logPath, "w");
 	let proc: Bun.Subprocess;
 	try {
-		proc = Bun.spawn(argv, { env: { ...spawn.env }, stdin: "ignore", stdout: fd, stderr: fd, cwd: spawn.cwd });
+		proc = Bun.spawn(argv, {
+			env: { ...spawn.env },
+			stdin: "ignore",
+			stdout: fd,
+			stderr: fd,
+			cwd: spawn.cwd,
+			windowsHide: true,
+		});
 	} finally {
 		fs.closeSync(fd);
 	}
@@ -535,6 +545,7 @@ export async function startExposure(config: ExposureConfig, port: number): Promi
 					stdout: "ignore",
 					stderr: "ignore",
 					cwd: spawn.env.HOME ?? os.homedir(),
+					windowsHide: true,
 				},
 			);
 			const early = await Promise.race([
