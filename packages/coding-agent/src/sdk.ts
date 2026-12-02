@@ -150,7 +150,12 @@ import {
 	loadSessionExtensions,
 } from "./extensibility/extensions/session-discovery";
 import { recordStartupVerdicts } from "./extensibility/extensions/startup-deferral";
-import { createSkillDescriptionCompressor, openSessionSkillDescriptionStore } from "./extensibility/skill-descriptions";
+import {
+	createSkillDescriptionCompressor,
+	openSessionSkillDescriptionStore,
+	type SkillDescriptionStore,
+	sharedSkillDescriptionStore,
+} from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
 	type LoadSkillsOptions,
@@ -4455,10 +4460,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let advisorMemoryPrompt: string | undefined;
 		// The process agent dir uses the process-wide store; a session rooted in
 		// another agent dir keeps its own, closed when the session is disposed.
-		const ownedSkillDescriptionStore =
+		// Either opens only when a hint is first looked up, so a session that
+		// renders no MCP namespace never creates the database.
+		let ownedSkillDescriptionStore: SkillDescriptionStore | undefined;
+		// Set by the disposer: a rebuild still running must not open a store nothing would close.
+		let skillDescriptionStoreReleased = false;
+		const hintStore =
 			path.resolve(agentDir) === path.resolve(getAgentDir())
 				? undefined
-				: openSessionSkillDescriptionStore(agentDir);
+				: (): SkillDescriptionStore | undefined => {
+						if (skillDescriptionStoreReleased) return undefined;
+						ownedSkillDescriptionStore = openSessionSkillDescriptionStore(agentDir);
+						return ownedSkillDescriptionStore ?? sharedSkillDescriptionStore();
+					};
 		const hintCompressorOptions = {
 			getCostGate: currentCostGate,
 			getSessionProvider: () => (agent?.state.model ?? model)?.provider,
@@ -4471,7 +4485,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// One omp process asks the model for a hint; the others wait on the daemon and read its answer.
 		const hintLock = (job: string) => daemonMutex("routing-hints").lock(job);
 		mcpNamespaces = new MCPEvalNamespaceCatalog({
-			store: ownedSkillDescriptionStore,
+			store: hintStore,
 			deferCompression: true,
 			resources: () => toolSession.mcpManager,
 			compress: createSkillDescriptionCompressor(modelRegistry, settings, {
@@ -5763,14 +5777,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// closed and a late call records nothing. Each advisor's store closes when
 		// dispose tears the advisor down.
 		session.addRetainedMemoryRelease(() => getEditStore(toolSession).close());
-		if (ownedSkillDescriptionStore) {
-			// Let in-flight compressions land before releasing the file.
-			session.addDisposer(
-				() =>
-					void (mcpNamespaces?.waitForPending() ?? Promise.resolve()).finally(() =>
-						ownedSkillDescriptionStore.close(),
-					),
-			);
+		if (hintStore) {
+			// Let in-flight compressions land before releasing the file, if a hint opened it.
+			session.addDisposer(() => {
+				skillDescriptionStoreReleased = true;
+				const owned = ownedSkillDescriptionStore;
+				if (!owned) return;
+				void (mcpNamespaces?.waitForPending() ?? Promise.resolve()).finally(() => owned.close());
+			});
 		}
 		// A caller-supplied store belongs to the caller (the CLI keeps it in sync itself).
 		if (ownsAuthStorage) createAuthStorageSettingsSync(session, authStorage, modelRegistry);
