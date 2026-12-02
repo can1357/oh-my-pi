@@ -8,6 +8,7 @@ import {
 import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
 import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
+import type { FastServiceTier } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
 import {
@@ -25,13 +26,17 @@ import type { ModelHubSource } from "./view-model/overlays/model-hub";
  * @param sessionServiceTier - The live session's effective tier for a model
  *   (`/fast`, `/ultrafast`, `/slow`, resumed tiers). Omit only where no session
  *   exists; the configured `tier.*` settings stand in then.
- * @param sessionServiceTiers - The live session's per-family tiers, for the /models
- *   hub's fast marks and its `F` tier toggle. Omit where no session exists.
+ * @param sessionFastTiers - The live session's fast tiers for the /models hub: the per-family
+ *   map its `F` toggle steps and the tier each model realizes (its fast marks). Omit where no
+ *   session exists.
  */
 export function createModelBrowserSource(
 	settings: Settings,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
-	sessionServiceTiers?: () => ServiceTierByFamily,
+	sessionFastTiers?: {
+		readonly byFamily: () => ServiceTierByFamily;
+		readonly realized: (model: Model) => FastServiceTier | undefined;
+	},
 ): ModelHubSource {
 	return {
 		get revision() {
@@ -62,8 +67,9 @@ export function createModelBrowserSource(
 			return shouldSendServiceTier(tier, model) ? tier : undefined;
 		},
 		get serviceTiers() {
-			return sessionServiceTiers?.();
+			return sessionFastTiers?.byFamily();
 		},
+		...(sessionFastTiers ? { fastTierFor: sessionFastTiers.realized } : {}),
 		// The layer `F` on a /models role row edits, as role assignments do.
 		getModelRoleFast: role =>
 			cfgModelRoleStorage.get(settings) === "project"

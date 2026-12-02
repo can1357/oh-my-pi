@@ -1188,6 +1188,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#fallbackChainValidationDeferred = false;
 
 	readonly #models: ModelControls;
+	/** Whether `/new` re-applies the session role's `modelRoleFast` preference ({@link AgentSessionConfig.seedRoleFast}). */
+	readonly #seedRoleFast: boolean;
 	readonly #tools: SessionTools;
 	readonly #prewalk: PrewalkCoordinator;
 
@@ -2725,6 +2727,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevelCeiling: config.thinkingLevelCeiling,
 			serviceTierByFamily: config.serviceTierByFamily,
 		});
+		this.#seedRoleFast = config.seedRoleFast === true;
 
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
@@ -13530,6 +13533,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
 		const previousSessionFile = this.sessionFile;
+		// The model carries into the fresh transcript, and with it the role it was switched to.
+		const newSessionRole = this.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default";
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -13618,7 +13623,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#usagePreflightReadyForNextModelCall = false;
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
-			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			// A fresh main-session transcript starts on its role's fast preference, as launch does.
+			if (!this.#seedRoleFast || !this.#models.applyRoleFastMode(newSessionRole)) {
+				this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			}
 
 			this.#todo.resetCycle();
 			this.#scheduledPrompts.reload();
@@ -13952,6 +13960,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#models.configuredFastTier(model);
 	}
 
+	/** The fast tier a request to `model` realizes now, as the statusline marks it. */
+	realizedFastTier(model: Model): FastServiceTier | undefined {
+		return this.#models.realizedFastTier(model);
+	}
+
 	/** Effective wire service tier for a request to `model` under the live per-family tiers. */
 	effectiveServiceTier(model: Model): ServiceTier | undefined {
 		return this.#models.effectiveServiceTier(model);
@@ -14037,6 +14050,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Applies `role`'s `modelRoleFast` preference to the active model family, as a role switch does. */
 	applyRoleFastMode(role: string): void {
 		this.#models.applyRoleFastMode(role);
+	}
+
+	/** Sets (or clears) the fast tier of `model`'s family, re-arming the tier for `model` as `/fast` does. */
+	setFamilyFastTier(model: Model, tier: FastServiceTier | undefined): void {
+		this.#models.setFamilyFastTier(model, tier);
 	}
 
 	/**

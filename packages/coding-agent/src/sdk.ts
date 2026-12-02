@@ -2411,6 +2411,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let modelFallbackMessage: string | undefined;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
+	// The role a deferred `--model <role>` alias landed on (main.ts records only an alias it resolves itself).
+	let deferredModelRole: string | undefined;
 	let restoredSessionModelIndex = -1;
 	let restoredSessionThinkingLevel: ConfiguredThinkingLevel | undefined;
 	if (!hasExplicitModel && !model && sessionModelStrings.length > 0) {
@@ -3540,8 +3542,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
 					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+			type DeferredModelPattern = {
+				pattern: string;
+				retryFallback: InitialRetryFallbackState | undefined;
+				/** The role a `--model <role>` alias expanded into this pattern. */
+				role?: string;
+			};
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
-				pattern.split(",").flatMap(selector => {
+				pattern.split(",").flatMap((selector): DeferredModelPattern[] => {
 					const trimmedSelector = selector.trim();
 					if (!trimmedSelector) return [];
 					const resolved = resolveCliModel({
@@ -3551,12 +3559,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						preferences: matchPreferences,
 					});
 					if (resolved.configuredPatterns && resolved.configuredPatterns.length > 0) {
-						const primaryPatterns: Array<{
-							pattern: string;
-							retryFallback: InitialRetryFallbackState | undefined;
-						}> = resolved.configuredPatterns.map(pattern => ({
+						const role = resolved.configuredRole;
+						const primaryPatterns: DeferredModelPattern[] = resolved.configuredPatterns.map(pattern => ({
 							pattern,
 							retryFallback: undefined,
+							role,
 						}));
 						if (!resolved.configuredRole || !cfgRetryModelFallback.get(settings)) {
 							return primaryPatterns;
@@ -3595,7 +3602,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							...primaryPatterns,
 							...findRetryFallbackCandidates(fallbackContext, chainKey, originalSelector, originalModel, {
 								allowMissingPrimary: true,
-							}).map(candidate => ({ pattern: candidate.raw, retryFallback })),
+							}).map(candidate => ({ pattern: candidate.raw, retryFallback, role })),
 						];
 					}
 					if (resolved.model) {
@@ -3623,7 +3630,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
+				const { pattern, retryFallback, role } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
 				let hasUsageFallbackCandidate = false;
@@ -3767,6 +3774,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				model = selectedModel;
+				deferredModelRole = role;
 				initialRetryFallback =
 					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
 				modelFallbackMessage = undefined;
@@ -5125,8 +5133,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const configuredServiceTierByFamily =
 			resolvedServiceTierByFamily ??
 			(hasServiceTierEntry ? (existingSession.serviceTier ?? {}) : cfgTiers.get(settings));
-		let persistInitialServiceTier =
-			options.openAIServiceTier !== undefined || resolvedServiceTierByFamily !== undefined;
+		const explicitServiceTier = options.openAIServiceTier !== undefined || resolvedServiceTierByFamily !== undefined;
+		let persistInitialServiceTier = explicitServiceTier;
 		let initialServiceTierByFamily = { ...configuredServiceTierByFamily };
 		if (options.openAIServiceTier === null) {
 			delete initialServiceTierByFamily.openai;
@@ -5138,7 +5146,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the tier.* settings) gives it, and explicit tier options win.
 		const startupRoleFast =
 			model && options.seedRoleFast && !hasExistingSession && !persistInitialServiceTier
-				? settings.getRoleSwitchFast(options.modelRole ?? "default")
+				? settings.getRoleSwitchFast(options.modelRole ?? deferredModelRole ?? "default")
 				: undefined;
 		if (model && startupRoleFast !== undefined) {
 			const seeded = withRoleFastTier(initialServiceTierByFamily, model, startupRoleFast);
@@ -5674,6 +5682,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			awaitingAssignment: options.awaitingAssignment,
 			planYolo: options.planYolo,
 			serviceTierByFamily: initialServiceTierByFamily,
+			// Explicit tier options stay explicit for each `/new` transcript too.
+			seedRoleFast: options.seedRoleFast === true && !explicitServiceTier,
 			sessionManager,
 			settings,
 			additionalExtensionPaths: options.additionalExtensionPaths,

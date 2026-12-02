@@ -1,7 +1,7 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Model, ServiceTier, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import {
 	applyModelPreset,
@@ -9,6 +9,7 @@ import {
 	saveModelPreset,
 } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { withRoleFastTier } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -190,7 +191,7 @@ describe("role model fast mode", () => {
 
 	async function startSession(
 		extra: Partial<CreateAgentSessionOptions>,
-		check: (started: AgentSession) => void,
+		check: (started: AgentSession) => void | Promise<void>,
 	): Promise<void> {
 		const dir = TempDir.createSync("@pi-startup-fast-");
 		try {
@@ -208,7 +209,7 @@ describe("role model fast mode", () => {
 			});
 			try {
 				expect(started.model?.id).toBe(sonnet().id);
-				check(started);
+				await check(started);
 			} finally {
 				await started.dispose();
 			}
@@ -252,5 +253,69 @@ describe("role model fast mode", () => {
 		await startSession({ settings }, started => {
 			expect(started.serviceTierByFamily.anthropic).toBe(tier);
 		});
+	});
+
+	it("seeds a deferred `--model <role>` alias from that role's preference, not default's", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "openai/gpt-5.5", smol: "anthropic/claude-missing-x,anthropic/claude-sonnet-4-5" },
+			modelRoleFast: { default: false, smol: true },
+		});
+		await startSession({ settings, seedRoleFast: true, modelPattern: "@smol" }, started => {
+			expect(started.serviceTierByFamily.anthropic).toBe("priority");
+		});
+	});
+
+	it("starts a /new transcript of a main session on its role's preference, dropping a manual /fast", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
+			modelRoleFast: { default: false },
+		});
+		await startSession({ settings, seedRoleFast: true }, async started => {
+			started.setFastMode(true);
+			expect(started.serviceTierByFamily.anthropic).toBe("priority");
+			expect(await started.newSession()).toBe(true);
+			expect(started.serviceTierByFamily.anthropic).toBeUndefined();
+			const recorded = started.sessionManager.getEntries().filter(entry => entry.type === "service_tier_change");
+			expect(recorded).toHaveLength(1);
+		});
+	});
+
+	it("keeps an explicit tier option across /new", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
+			modelRoleFast: { default: false },
+		});
+		await startSession(
+			{ settings, seedRoleFast: true, resolveServiceTierByFamily: () => ({ anthropic: "priority" }) },
+			async started => {
+				expect(started.serviceTierByFamily.anthropic).toBe("priority");
+				await started.newSession();
+				expect(started.serviceTierByFamily.anthropic).toBe("priority");
+			},
+		);
+	});
+
+	it("re-arms a tier enabled for a model that is not the active one", () => {
+		const current = createSession({ modelRoles: { default: "openai/gpt-5.5" } });
+		const rearm = vi.spyOn(modelRegistry.authStorage.limits, "rearmServiceTier");
+		try {
+			current.setFamilyFastTier(sonnet(), "priority");
+			expect(rearm).toHaveBeenCalledWith("anthropic", "priority", sonnet().id);
+			expect(current.serviceTierByFamily.anthropic).toBe("priority");
+		} finally {
+			rearm.mockRestore();
+		}
+	});
+
+	it("gives a fast role Priority when the destination model does not offer the family's Ultrafast", () => {
+		const codex = (serviceTiers: ServiceTier[]): Model => ({
+			...gpt(),
+			provider: "openai-codex",
+			api: "openai-codex-responses",
+			serviceTiers,
+		});
+		expect(withRoleFastTier({ openai: "ultrafast" }, codex(["priority"]), true)).toEqual({ openai: "priority" });
+		const kept: ServiceTierByFamily = { openai: "ultrafast" };
+		expect(withRoleFastTier(kept, codex(["priority", "ultrafast"]), true)).toBe(kept);
 	});
 });

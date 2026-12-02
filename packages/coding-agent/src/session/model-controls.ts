@@ -900,6 +900,17 @@ export class ModelControls {
 		return this.#realizedFastTier(model, cfgTiers.get(this.#host.settings));
 	}
 
+	/**
+	 * The fast tier a request to `model` realizes now, as the statusline marks it: the effective tier
+	 * (a provider tier setting such as Fireworks' included) where `model` realizes it, and none on the
+	 * active model while its tier is withheld or Anthropic fast mode fell back.
+	 */
+	realizedFastTier(model: Model): FastServiceTier | undefined {
+		const tier = this.#realizedFastTier(model, this.#serviceTierByFamily);
+		if (!tier || !modelsAreEqual(model, this.#model)) return tier;
+		return this.isFastModeActive() ? tier : undefined;
+	}
+
 	#realizedFastTier(model: Model, tiers: ServiceTierByFamily): FastServiceTier | undefined {
 		const tier = serviceTierForModel(this.#host.settings, model, tiers);
 		if (tier === "ultrafast") return shouldSendServiceTier(tier, model) ? tier : undefined;
@@ -945,6 +956,18 @@ export class ModelControls {
 		void this.#host.modelRegistry.authStorage.limits.rearmServiceTier(model.provider, tier, model.id).catch(error => {
 			logger.debug("Service tier re-arm failed", { provider: model.provider, tier, error: String(error) });
 		});
+	}
+
+	/**
+	 * Set the fast tier of `model`'s family (`undefined` clears it), re-arming `model`'s recorded
+	 * credential refusal of the tier first as `/fast` and `/ultrafast` do. `model` need not be the
+	 * active model (the /models hub steps any row's family).
+	 */
+	setFamilyFastTier(model: Model, tier: FastServiceTier | undefined): void {
+		const family = serviceTierFamily(model);
+		if (!family) return;
+		if (tier) this.#rearmServiceTier(model, tier);
+		this.setServiceTierFamily(family, tier);
 	}
 
 	/** Set one family's tier (or clear it with `undefined`); persists the change. */
@@ -1037,15 +1060,15 @@ export class ModelControls {
 	/**
 	 * Apply `role`'s `modelRoleFast` preference to the active model's service-tier family, as a
 	 * role-driven switch does (see {@link Settings.getRoleSwitchFast}). A later `/fast` still wins
-	 * until the next role switch.
+	 * until the next role switch. Returns whether the tier changed (and was recorded).
 	 */
-	applyRoleFastMode(role: string): void {
+	applyRoleFastMode(role: string): boolean {
 		const model = this.#model;
-		if (!model) return;
+		if (!model) return false;
 		const fast = this.#host.settings.getRoleSwitchFast(role);
-		if (fast === undefined) return;
-		if (withRoleFastTier(this.#serviceTierByFamily, model, fast) !== this.#serviceTierByFamily)
-			this.setFastMode(fast);
+		if (fast === undefined) return false;
+		if (withRoleFastTier(this.#serviceTierByFamily, model, fast) === this.#serviceTierByFamily) return false;
+		return this.setFastMode(fast);
 	}
 
 	/**

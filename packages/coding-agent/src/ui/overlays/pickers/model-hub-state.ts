@@ -49,12 +49,7 @@ import type {
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
-import {
-	type FastServiceTier,
-	type FastTierStep,
-	familyFastTier,
-	nextFastServiceTier,
-} from "../../../config/service-tier";
+import { type FastServiceTier, type FastTierStep, nextFastServiceTier } from "../../../config/service-tier";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
 import { editLine, type LineState } from "../settings/line-edit";
 import { glyph, ModelBrowserState, thinkingGlyph } from "./model-browser-state";
@@ -572,9 +567,9 @@ export class ModelHubState {
 		return undefined;
 	}
 
-	/** The fast tier the session runs `model` at: its family's live tier, as the statusline marks it. */
+	/** The fast tier a request to `model` realizes now, as the statusline marks it (the host's effective tier). */
 	fastTier(model: Model): FastServiceTier | undefined {
-		return familyFastTier(model, this.source.serviceTiers);
+		return this.source.fastTierFor?.(model);
 	}
 
 	/** Whether `F` on a model row steps its family's session tier (the host supplies and sets live tiers). */
@@ -620,8 +615,9 @@ export class ModelHubState {
 
 	/** `F` on a model row: step its family's session tier (none → fast → ultrafast where offered → none). */
 	#cycleServiceTier(): void {
+		const model = this.browser.selected()?.model;
 		const step = this.serviceTierStep();
-		if (step) this.callbacks.onServiceTierChange?.(step.family, step.tier);
+		if (model && step) this.callbacks.onServiceTierChange?.(model, step.tier);
 	}
 
 	/** `F` on a role row: its `modelRoleFast` preference in the storage layer, none → fast → standard → none. */
@@ -1711,8 +1707,9 @@ export class ModelHubState {
 			this.#focus = "list";
 			return;
 		}
-		// `F` (`f`'s shifted twin in the Roles view) steps the selected model's family tier; a live query takes it as text.
-		if (typed === "F" && this.#focus === "list" && this.browser.query.length === 0 && this.takesTierToggle()) {
+		// `F` (`f`'s shifted twin in the Roles view) steps the selected model's family tier; a live query,
+		// or a row without a tier step, takes it as text.
+		if (typed === "F" && this.#focus === "list" && this.browser.query.length === 0 && this.serviceTierStep()) {
 			this.#cycleServiceTier();
 			return;
 		}

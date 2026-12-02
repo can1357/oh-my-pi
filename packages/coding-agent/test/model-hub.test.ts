@@ -2,6 +2,8 @@ import { afterEach, describe, expect, type Mock, test, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
+import { type FastServiceTier, familyFastTier } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
@@ -154,6 +156,8 @@ interface HubOptions {
 	terminalRows?: number;
 	/** The session's live per-family tiers the hub shows and `F` on a model row steps. */
 	serviceTiers?: ServiceTierByFamily;
+	/** The tier each model realizes (the statusline's mark); defaults to the family map's tier. */
+	realizedFastTier?: (model: Model) => FastServiceTier | undefined;
 }
 
 const openHubs: LayerTerminal[] = [];
@@ -183,7 +187,8 @@ function createHub(models: Model[] | (() => Model[]), options: HubOptions = {}) 
 		// Mirror the controller: set the session tier the hub re-reads.
 		...(tiers
 			? {
-					onServiceTierChange: (family, tier) => {
+					onServiceTierChange: (model, tier) => {
+						const family = serviceTierFamily(model)!;
 						if (tier) tiers[family] = tier;
 						else delete tiers[family];
 					},
@@ -194,7 +199,16 @@ function createHub(models: Model[] | (() => Model[]), options: HubOptions = {}) 
 	const hub = mountLayer(
 		() =>
 			ModelHub({
-				source: createModelBrowserSource(settings, undefined, tiers ? () => tiers : undefined),
+				source: createModelBrowserSource(
+					settings,
+					undefined,
+					tiers
+						? {
+								byFamily: () => tiers,
+								realized: options.realizedFastTier ?? (model => familyFastTier(model, tiers)),
+							}
+						: undefined,
+				),
 				registry: makeRegistry(modelsFn, options.registry),
 				scopedModels: options.scoped ? modelsFn().map(model => ({ model })) : [],
 				callbacks,
@@ -263,6 +277,7 @@ describe("ModelHub", () => {
 				modelRegistry: makeRegistry(() => [model]),
 				scopedModels: [{ model }],
 				effectiveServiceTier: () => undefined,
+				realizedFastTier: () => undefined,
 				refreshScopedModels: async () => {},
 			},
 			settings,
@@ -1185,6 +1200,57 @@ describe("ModelHub fast mode", () => {
 		expect(footer(hub)).not.toContain("F fast tier");
 		press(hub, "F");
 		expect(screen(hub)).toContain("No matching models");
+	});
+
+	test("F on a row without a tier step types into the search", () => {
+		const { hub, onCancel } = createHub([CHAT], { serviceTiers: {} });
+		press(hub, RIGHT);
+		expect(footer(hub)).not.toContain("F fast tier");
+		// The query takes F, so Escape clears it instead of closing the hub.
+		press(hub, "F", ESC);
+		expect(onCancel).not.toHaveBeenCalled();
+	});
+
+	test("row marks follow the tier a request realizes, not the raw family map", () => {
+		const fast = currentTheme().symbols.icon("fast");
+		const fireworks = makeModel("fireworks", "glm-test");
+		// Fireworks runs Priority through its provider setting; the active GPT model's tier is withheld.
+		const { hub } = createHub([GPT_55, fireworks], {
+			serviceTiers: { openai: "priority" },
+			realizedFastTier: model => (model.provider === "fireworks" ? "priority" : undefined),
+		});
+		expect(rowWith(hub, "glm-test")).toContain(fast);
+		expectText(rowWith(hub, "gpt-5.5"), [], [fast]);
+	});
+
+	test("F enables a tier through the session's re-arm path for the selected row's model", async () => {
+		await using ui = await nativeShell();
+		const active = makeModel("ollama", "local");
+		const setFamilyFastTier = vi.fn();
+		const ctx = {
+			shell: ui.shell,
+			session: {
+				model: active,
+				modelRegistry: makeRegistry(() => [active, GPT_55]),
+				scopedModels: [],
+				serviceTierByFamily: {},
+				effectiveServiceTier: () => undefined,
+				realizedFastTier: () => undefined,
+				setFamilyFastTier,
+				refreshScopedModels: async () => {},
+			},
+			settings: Settings.isolated(),
+			statusLine: { refresh: () => {} },
+			showStatus: () => {},
+			showError: (message: string) => {
+				throw new Error(message);
+			},
+		} as unknown as InteractiveModeContext;
+		new SelectorController(ctx).showModelSelector();
+		const picker = ui.node("picker");
+		ui.send({ ev: "select", sf: ui.sf, id: picker.id, item: "openai/gpt-5.5" });
+		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "tier" });
+		expect(setFamilyFastTier).toHaveBeenCalledWith(GPT_55, "priority");
 	});
 
 	test("role rows mark the session tier of their model's family", () => {

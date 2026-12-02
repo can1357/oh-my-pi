@@ -2,6 +2,7 @@ import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-p
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
+import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
@@ -1226,11 +1227,12 @@ export class SelectorController {
 					hub?.refreshAfterExternalMutation();
 				}
 			},
-			onServiceTierChange: (family, tier) => {
-				this.ctx.session.setServiceTierFamily(family, tier);
+			onServiceTierChange: (model, tier) => {
+				// The row's model, not the active one: enabling re-arms the tier for it as `/fast` does.
+				this.ctx.session.setFamilyFastTier(model, tier);
 				this.ctx.statusLine.refresh();
 				const label = tier === "ultrafast" ? "Ultrafast" : tier === "priority" ? "Fast" : "standard";
-				this.ctx.showStatus(`Session ${family} tier: ${label}`);
+				this.ctx.showStatus(`Session ${serviceTierFamily(model)} tier: ${label}`);
 			},
 			onRoleFastChange: (role, fast, scope) => {
 				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
@@ -1358,7 +1360,10 @@ export class SelectorController {
 					source: createModelBrowserSource(
 						this.ctx.settings,
 						model => this.ctx.session.effectiveServiceTier(model),
-						() => this.ctx.session.serviceTierByFamily,
+						{
+							byFamily: () => this.ctx.session.serviceTierByFamily,
+							realized: model => this.ctx.session.realizedFastTier(model),
+						},
 					),
 					registry: this.ctx.session.modelRegistry,
 					scopedModels: this.ctx.session.scopedModels,

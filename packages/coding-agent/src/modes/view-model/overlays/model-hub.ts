@@ -1,11 +1,5 @@
-import type {
-	CredentialsApi,
-	KeysApi,
-	Model,
-	ServiceTier,
-	ServiceTierByFamily,
-	ServiceTierFamily,
-} from "@oh-my-pi/pi-ai";
+import type { CredentialsApi, KeysApi, Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { FastServiceTier } from "../../../config/service-tier";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import type { ModelBrowserRegistry, ModelBrowserSource } from "./model-browser";
 
@@ -20,8 +14,10 @@ export interface ModelHubSource extends ModelBrowserSource {
 	getModelRoleSource(role: string): "global" | "project" | "default";
 	/** Saved model presets (in switch order) and the one the current role setup matches; absent hosts have none. */
 	getModelPresets?(): { names: readonly string[]; active: string | undefined };
-	/** The session's live per-family service tiers (`/fast`, `/ultrafast`); absent hosts show no fast marks. */
+	/** The session's live per-family service tiers (`/fast`, `/ultrafast`) that `F` steps; absent hosts take no `F`. */
 	readonly serviceTiers?: ServiceTierByFamily;
+	/** The fast tier a request to `model` realizes now (the statusline's mark); absent hosts show no fast marks. */
+	fastTierFor?(model: Model): FastServiceTier | undefined;
 	/** `role`'s `modelRoleFast` preference in the `modelRoleStorage` layer; undefined when that layer sets none. */
 	getModelRoleFast?(role: string): boolean | undefined;
 }
@@ -66,8 +62,11 @@ export interface ModelHubCallbacks {
 	) => void | boolean | Promise<void | boolean>;
 	/** Clear a configured role back to auto-selection. */
 	onUnassign: (role: string, scope?: ModelRoleSelectionScope) => void;
-	/** Set (or clear, `undefined`) one family's live session service tier: `F` on a model row. */
-	onServiceTierChange?: (family: ServiceTierFamily, tier: ServiceTier | undefined) => void;
+	/**
+	 * Set (or clear, `undefined`) the live session fast tier of `model`'s family: `F` on a model row.
+	 * `model` is the row's model, which may not be the active one; enabling re-arms the tier for it.
+	 */
+	onServiceTierChange?: (model: Model, tier: FastServiceTier | undefined) => void;
 	/** Persist `role`'s `modelRoleFast` preference in `scope`'s layer (`undefined` clears it): `F` on a role row. */
 	onRoleFastChange?: (role: string, fast: boolean | undefined, scope: ModelRoleSelectionScope) => void;
 	/** Persist a `retry.fallbackChains` entry — keyed by a role, `provider/model-id`, or `provider/*`; an empty chain clears the key. */

@@ -303,8 +303,14 @@ function assertKnownSettingPaths(layer: RawSettings, prefix = ""): void {
 }
 
 /**
+ * A project `modelRoleFast` entry that masks the global preference: the role reads unset. A preset
+ * switch in project storage writes it for each role the preset omits.
+ */
+const MODEL_ROLE_FAST_UNSET = "unset";
+
+/**
  * `project` as it merges over the global layer: `null` (cleared) model roles and fast-mode
- * preferences fall back to global.
+ * preferences fall back to global; a {@link MODEL_ROLE_FAST_UNSET} fast-mode entry masks it.
  */
 function projectLayerForMerge(project: RawSettings): RawSettings {
 	let result = project;
@@ -323,7 +329,9 @@ function projectLayerForMerge(project: RawSettings): RawSettings {
 	if (isRecord(projectFast)) {
 		let filteredFast: Record<string, unknown> | undefined;
 		for (const role in projectFast) {
-			if (!Object.hasOwn(projectFast, role) || typeof projectFast[role] === "boolean") continue;
+			if (!Object.hasOwn(projectFast, role)) continue;
+			const value = projectFast[role];
+			if (typeof value === "boolean" || value === MODEL_ROLE_FAST_UNSET) continue;
 			filteredFast ??= { ...projectFast };
 			delete filteredFast[role];
 		}
@@ -2500,7 +2508,7 @@ export class Settings {
 		this.#savedRuntimeModelRoleFastOverrides.set(role, this.#runtimeModelRoleFastOverridesForEdit()[role]);
 	}
 
-	#setProjectModelRoleFastValue(role: string, fast: boolean | null): void {
+	#setProjectModelRoleFastValue(role: string, fast: boolean | null | typeof MODEL_ROLE_FAST_UNSET): void {
 		const prev = cfgModelRoleFast.get(this);
 		const projectFast = getByPath(this.#project, ["modelRoleFast"]);
 		const current: Record<string, unknown> = isRecord(projectFast) ? { ...projectFast } : {};
@@ -2570,7 +2578,11 @@ export class Settings {
 		this.#setRuntimeModelRoleFastOverrides(next);
 	}
 
-	/** {@link replaceModelRoles} for fast-mode preferences: the preset's map wins whole. */
+	/**
+	 * {@link replaceModelRoles} for fast-mode preferences: the preset's map wins whole. In project
+	 * storage a role the preset omits but the global layer still sets is written as
+	 * {@link MODEL_ROLE_FAST_UNSET}, so it reads unset instead of inheriting the global preference.
+	 */
 	replaceModelRolesFast(fast: ReadOnlyDict<boolean>): void {
 		const project = cfgModelRoleStorage.get(this) === "project";
 		const roles = new Set([...Object.keys(this.getModelRolesFast()), ...Object.keys(fast)]);
@@ -2578,7 +2590,11 @@ export class Settings {
 			const value = Object.hasOwn(fast, role) ? fast[role] : undefined;
 			if (project) {
 				if (value !== undefined) this.setProjectModelRoleFast(role, value);
-				else if (this.getProjectModelRoleFast(role) !== undefined || this.#runtimeOwnsModelRoleFast(role)) {
+				else if (this.getGlobalModelRoleFast(role) !== undefined) {
+					this.#setProjectModelRoleFastValue(role, MODEL_ROLE_FAST_UNSET);
+					this.#captureRuntimeModelRoleFastOverride(role);
+					this.#updateRuntimeModelRoleFastOverride(role, undefined);
+				} else if (this.getProjectModelRoleFast(role) !== undefined || this.#runtimeOwnsModelRoleFast(role)) {
 					this.clearProjectModelRoleFast(role);
 				}
 			} else if (
