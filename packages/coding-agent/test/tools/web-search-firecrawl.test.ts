@@ -283,6 +283,27 @@ describe("Firecrawl Developer Index provider", () => {
 		expect(`${requests[0].url.origin}${requests[0].url.pathname}`).toBe(DEV_URL);
 	});
 
+	it("never sends a self-hosted server's credential to the hosted index", async () => {
+		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
+		const response = await withEnv({ FIRECRAWL_BASE_URL: "http://localhost:3002" }, () =>
+			searchFirecrawlDeveloper({ ...devParams("self hosted with credential", providerAuthStorage), fetch }),
+		);
+		expect(requests[0].headers.get("Authorization")).toBeNull();
+		expect(response.authMode).toBe("keyless");
+	});
+
+	it("runs keyless instead of erroring when an unresolvable credential belongs to a self-hosted server", async () => {
+		const authStorage = createInMemoryAuthStorage();
+		storages.push(authStorage);
+		vi.spyOn(authStorage.keys, "source").mockReturnValue({ kind: "config", concrete: true });
+		const { fetch, requests } = recordingFetch(() => ({ results: [] }));
+		const response = await withEnv({ FIRECRAWL_BASE_URL: "http://localhost:3002" }, () =>
+			searchFirecrawlDeveloper({ ...devParams("unresolvable self hosted", authStorage), fetch }),
+		);
+		expect(requests[0].headers.get("Authorization")).toBeNull();
+		expect(response.authMode).toBe("keyless");
+	});
+
 	it.each([
 		{
 			name: "maps a rate limit to a SearchProviderError",
@@ -337,7 +358,7 @@ describe("Firecrawl Developer Index provider", () => {
 		expect(requests).toHaveLength(0);
 	});
 
-	it("is keyless unless a Firecrawl credential is configured, even with a self-hosted endpoint", async () => {
+	it("is keyless when no hosted-usable credential exists, so a self-hosted endpoint alone never disqualifies it", async () => {
 		await withEnv(NO_FIRECRAWL_ENV, () => {
 			const provider = new FirecrawlDeveloperProvider();
 			expect(provider.isAvailable(keylessAuthStorage)).toBe(true);
@@ -345,6 +366,7 @@ describe("Firecrawl Developer Index provider", () => {
 			expect(provider.isKeyless(providerAuthStorage)).toBe(false);
 			process.env.FIRECRAWL_BASE_URL = "http://localhost:3002";
 			expect(provider.isKeyless(keylessAuthStorage)).toBe(true);
+			expect(provider.isKeyless(providerAuthStorage)).toBe(true);
 		});
 	});
 });
