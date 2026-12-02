@@ -1,12 +1,4 @@
-/**
- * `ask`: answered questions in a muted frame headed `? Ask` (`⚠ Ask` when
- * the deadline answered), tinted by outcome. Each question in text color,
- * its answer after a check (3 rows collapsed, 10 expanded), option notes in
- * muted italics. Without answers: a plain `⚠ Ask` head over the dim
- * fallback text. Nothing while the call waits (the ask panel owns it).
- *
- * Reads {@link AskTerm}.
- */
+/** `ask`: answered questions in an outcome-tinted frame, or the fallback text; nothing while the call waits. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -34,8 +26,7 @@ function answerRows(theme: Theme, answer: AskTermAnswer, width: number, expanded
 		rows.push(...capMoreLines(theme, lines, limit, indent));
 	}
 	const notes: string[] = [];
-	for (const note of answer.notes)
-		notes.push(...hangingWrap("   ", "   ", `\x1b[3m${theme.fg("muted", note)}\x1b[23m`, width));
+	for (const note of answer.notes) notes.push(...hangingWrap("   ", "   ", theme.style("muted em", note), width));
 	rows.push(...capMoreLines(theme, notes, limit, "   "));
 	return rows;
 }

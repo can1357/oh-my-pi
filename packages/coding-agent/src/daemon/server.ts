@@ -362,6 +362,8 @@ class Daemon {
 				return units.release(state, request.lease);
 			case "stop":
 				return units.stop(request);
+			case "detach":
+				return units.detach(request);
 			case "restart":
 				return units.restart(request);
 			case "mode":

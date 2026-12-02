@@ -70,15 +70,17 @@ describe("live routing config files", () => {
 		await tempDir.remove();
 	});
 
-	async function start(file: string, agentDir = tempDir.join("agent")) {
-		settings = await Settings.init({ cwd: tempDir.path(), agentDir, configFiles: [file] });
-		settings.startWatching();
-		return settings;
+	const writeRouting = (file: string, model: string) => Bun.write(file, YAML.stringify(routing(model)));
+	const waitForRole = (role: string) => waitFor(() => settings.getModelRole("smol") === `anthropic/${role}`);
+
+	async function start(file: string, watch = true) {
+		settings = await Settings.init({ cwd: tempDir.path(), agentDir: tempDir.join("agent"), configFiles: [file] });
+		if (watch) settings.startWatching();
 	}
 
 	it("applies atomic overlay edits to subsequent model selection, fallbacks and account health", async () => {
 		const file = tempDir.join("routing.yml");
-		await Bun.write(file, YAML.stringify(routing("first")));
+		await writeRouting(file, "first");
 		await start(file);
 		const storage = new AuthStorage(await SqliteAuthCredentialStore.open(tempDir.join("auth.db")), {
 			defaultReservePct: cfgRetryUsageReservePct.get(settings),
@@ -119,7 +121,7 @@ describe("live routing config files", () => {
 		next.task.agentModelOverrides.worker = "@slow";
 		await Bun.write(`${file}.next`, YAML.stringify(next));
 		await fs.rename(`${file}.next`, file);
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/second");
+		await waitForRole("second");
 		await sync.settled();
 
 		expect(selection(settings).patterns).toEqual(["anthropic/strong"]);
@@ -130,39 +132,39 @@ describe("live routing config files", () => {
 
 	it("applies an edit that landed before the watch was armed", async () => {
 		const file = tempDir.join("routing.yml");
-		await Bun.write(file, YAML.stringify(routing("first")));
-		settings = await Settings.init({ cwd: tempDir.path(), agentDir: tempDir.join("agent"), configFiles: [file] });
-		await Bun.write(file, YAML.stringify(routing("second")));
+		await writeRouting(file, "first");
+		await start(file, false);
+		await writeRouting(file, "second");
 		// Real-time wait, not fake timers: macOS FSEvents can still hand a just-journaled
 		// write to a stream created right after it. Once journaled, only a re-read on
 		// arming can apply the edit. A slow journal makes this pass vacuously, never flake.
 		await Bun.sleep(100);
 		settings.startWatching();
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/second");
+		await waitForRole("second");
 		expect(getRetryFallbackChains(settings).smol).toEqual(["anthropic/second-fallback"]);
 	});
 
 	it("follows replacement of a profile ancestor symlink and watches the new target", async () => {
 		const first = tempDir.join("profile-a");
 		const second = tempDir.join("profile-b");
-		await Bun.write(path.join(first, "config", "routing.yml"), YAML.stringify(routing("first")));
-		await Bun.write(path.join(second, "config", "routing.yml"), YAML.stringify(routing("second")));
+		await writeRouting(path.join(first, "config", "routing.yml"), "first");
+		await writeRouting(path.join(second, "config", "routing.yml"), "second");
 		const profile = tempDir.join("profile");
 		await fs.symlink(first, profile, "dir");
 		await start(path.join(profile, "config", "routing.yml"));
 		await retargetDirLink(profile, second);
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/second");
+		await waitForRole("second");
 		expect(selection(settings).patterns).toEqual(["anthropic/second"]);
-		await Bun.write(path.join(second, "config", "routing.yml"), YAML.stringify(routing("third")));
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/third");
+		await writeRouting(path.join(second, "config", "routing.yml"), "third");
+		await waitForRole("third");
 		expect(getRetryFallbackChains(settings).smol).toEqual(["anthropic/third-fallback"]);
 	});
 
 	it("follows an intermediate file symlink replaced without touching the logical overlay", async () => {
 		const first = tempDir.join("first.yml");
 		const second = tempDir.join("second.yml");
-		await Bun.write(first, YAML.stringify(routing("first")));
-		await Bun.write(second, YAML.stringify(routing("second")));
+		await writeRouting(first, "first");
+		await writeRouting(second, "second");
 		const managed = tempDir.join("managed", "current.yml");
 		await fs.mkdir(path.dirname(managed));
 		await fs.symlink(first, managed, "file");
@@ -171,10 +173,10 @@ describe("live routing config files", () => {
 		await start(file);
 		await fs.symlink(second, `${managed}.next`, "file");
 		await fs.rename(`${managed}.next`, managed);
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/second");
+		await waitForRole("second");
 		expect(selection(settings).patterns).toEqual(["anthropic/second"]);
-		await Bun.write(second, YAML.stringify(routing("third")));
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/third");
+		await writeRouting(second, "third");
+		await waitForRole("third");
 	});
 
 	it("keeps a value this build cannot read at its last good value while the rest of the edit applies", async () => {
@@ -187,18 +189,18 @@ describe("live routing config files", () => {
 		expect(cfgEditMode.get(settings)).toBe("replace");
 
 		await Bun.write(file, YAML.stringify({ ...routing("second"), edit: { mode: "from-a-newer-omp" } }));
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/second");
+		await waitForRole("second");
 		expect(cfgEditMode.get(settings)).toBe("replace");
 
 		await Bun.write(file, YAML.stringify({ ...routing("third"), edit: { mode: "patch" } }));
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/third");
+		await waitForRole("third");
 		expect(cfgEditMode.get(settings)).toBe("patch");
 	});
 
 	it("keeps last good routing on malformed target replacement and preserves runtime overrides on recovery", async () => {
 		const first = tempDir.join("profile-a");
 		const second = tempDir.join("profile-b");
-		await Bun.write(path.join(first, "routing.yml"), YAML.stringify(routing("first")));
+		await writeRouting(path.join(first, "routing.yml"), "first");
 		await Bun.write(path.join(second, "routing.yml"), "modelRoles: [\n");
 		const profile = tempDir.join("profile");
 		await fs.symlink(first, profile, "dir");
@@ -209,8 +211,8 @@ describe("live routing config files", () => {
 		await waitFor(() => warnings.mock.calls.some(([message]) => message.includes("keeping last good config")));
 		expect(settings.getModelRole("smol")).toBe("anthropic/first");
 		expect(await Bun.file(path.join(second, "routing.yml")).text()).toBe("modelRoles: [\n");
-		await Bun.write(path.join(second, "routing.yml"), YAML.stringify(routing("recovered")));
-		await waitFor(() => settings.getModelRole("smol") === "anthropic/recovered");
+		await writeRouting(path.join(second, "routing.yml"), "recovered");
+		await waitForRole("recovered");
 		expect(selection(settings).patterns).toEqual(["anthropic/runtime"]);
 		expect(getRetryFallbackChains(settings).smol).toEqual(["anthropic/recovered-fallback"]);
 	});

@@ -25,7 +25,6 @@ export function buildLaunchCompletionBatchMessage(entries: LaunchCompletionEntry
 					name: unit.key,
 					state: unit.state,
 					exitCode: unit.exitCode,
-					hasExitCode: unit.exitCode !== undefined,
 				}),
 			)
 			.join("\n"),

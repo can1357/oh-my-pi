@@ -159,8 +159,8 @@ and `fork-sessions/` (the session as captured in the fork image).
 
 `bench:scope` measures whether omp works the way we want on narrowly scoped
 requests, and how long it takes: work statically (read, edit), run no checks
-while working, then verify the finished change once before yielding, with
-the cheapest check that covers it. Each task in `adapters/scope/tasks/<id>/`
+while working, then verify the finished change before yielding, with the
+cheapest checks that cover it. Each task in `adapters/scope/tasks/<id>/`
 is a fixture workspace (`repo/`), the user's message (`prompt.md`), and its
 expectations (`task.json`: `scope` globs the change may touch, `verify`
 outcome checks, and the `trap` it plants). An optional `hidden/` tree is copied over

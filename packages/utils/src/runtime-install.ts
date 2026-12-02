@@ -408,26 +408,39 @@ export async function writeRuntimeManifest(runtimeDir: string, install: RuntimeI
 	await Bun.write(path.join(runtimeDir, "package.json"), `${JSON.stringify(manifest, null, "\t")}\n`);
 }
 
-async function readPipe(stream: ReadableStream<Uint8Array> | null): Promise<string> {
-	if (!stream) return "";
-	return new Response(stream).text();
+/** Exit code of a {@link runAsBun} child, with combined diagnostic output on failure. */
+export interface BunRunResult {
+	readonly exitCode: number;
+	readonly output: string;
 }
 
-async function runRuntimeInstall(runtimeDir: string): Promise<void> {
+/**
+ * Runs `bun <args>` through the current executable, draining both pipes:
+ * shared by the runtime installers, which report the child's output on failure.
+ */
+export async function runAsBun(
+	args: readonly string[],
+	options: { readonly cwd?: string; readonly env?: Record<string, string> } = {},
+): Promise<BunRunResult> {
 	// `process.execPath` is plain bun in source/bundle mode and the compiled
 	// binary otherwise; BUN_BE_BUN makes the compiled binary act as bun.
-	const proc = Bun.spawn([process.execPath, "install", "--cwd", runtimeDir, "--production"], {
-		env: { ...Bun.env, BUN_BE_BUN: "1" },
+	const proc = Bun.spawn([process.execPath, ...args], {
+		cwd: options.cwd,
+		env: { ...Bun.env, BUN_BE_BUN: "1", ...options.env },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
 	const [stdout, stderr, exitCode] = await Promise.all([
-		readPipe(proc.stdout as ReadableStream<Uint8Array> | null),
-		readPipe(proc.stderr as ReadableStream<Uint8Array> | null),
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
 		proc.exited,
 	]);
+	return { exitCode, output: exitCode === 0 ? "" : `${stdout}\n${stderr}`.trim() };
+}
+
+async function runRuntimeInstall(runtimeDir: string): Promise<void> {
+	const { exitCode, output } = await runAsBun(["install", "--cwd", runtimeDir, "--production"]);
 	if (exitCode === 0) return;
-	const output = `${stdout}\n${stderr}`.trim();
 	throw new Error(
 		`Failed to install runtime at ${runtimeDir} with ${process.execPath} install (exit ${exitCode}): ${output}`,
 	);

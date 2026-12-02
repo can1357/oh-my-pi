@@ -1,5 +1,6 @@
 auth "ollama-cloud" {
 	name "Ollama Cloud"
+	logo "ollama"
 	login "api-key" {
 		auth-url "https://ollama.com/settings/keys"
 		instructions "Create an Ollama Cloud API key, then paste it here."

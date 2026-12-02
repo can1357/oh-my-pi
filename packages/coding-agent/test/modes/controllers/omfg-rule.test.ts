@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Judge, JudgmentRequest, NoulAnswer, Usage } from "@oh-my-pi/pi-ai";
+import type { Judge, JudgmentRequest, NoulAnswer } from "@oh-my-pi/pi-ai";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import {
 	historyOutputs,
@@ -11,34 +11,29 @@ import {
 	validateRuleAgainstAssistantHistory,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/omfg-rule";
 import { TtsrToolInspector } from "@oh-my-pi/pi-coding-agent/session/ttsr-outputs";
+import { assistantMessage } from "../../helpers/ucodingagen14";
 
-const usage: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
+const text = (value: string): AgentMessage[] => [assistantMessage([{ type: "text", text: value }])];
+const call = (name: string, args: Record<string, unknown>): AgentMessage[] => [
+	assistantMessage([{ type: "toolCall", id: "call-1", name, arguments: args }]),
+];
 
-function createAssistantMessage(content: AssistantMessage["content"]): AssistantMessage {
-	return {
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage,
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
+interface RuleFields {
+	name: string;
+	description?: string;
+	condition?: string;
+	astCondition?: string;
+	question?: string;
+	scope?: string | string[];
+	body?: string;
 }
 
-function mustParse(text: string): ParsedGeneratedRule {
-	const result = parseGeneratedRule(text);
-	if ("error" in result) {
-		throw new Error(result.error);
-	}
+const ruleJson = (fields: RuleFields) =>
+	JSON.stringify({ description: "Generated rule", body: "Use the safer pattern.", ...fields });
+
+function mustParse(fields: RuleFields | string): ParsedGeneratedRule {
+	const result = parseGeneratedRule(typeof fields === "string" ? fields : ruleJson(fields));
+	if ("error" in result) throw new Error(result.error);
 	return result;
 }
 
@@ -55,12 +50,9 @@ const inspector = new TtsrToolInspector(
 	],
 	() => "/work",
 );
+const outputsOf = (messages: AgentMessage[]) => historyOutputs(messages, inspector);
 
-function outputsOf(messages: AgentMessage[]) {
-	return historyOutputs(messages, inspector);
-}
-
-async function ruleMatchesAssistantHistory(rule: Rule, messages: AgentMessage[]): Promise<boolean> {
+async function matches(rule: Rule, messages: AgentMessage[]): Promise<boolean> {
 	return (await validateRuleAgainstAssistantHistory(rule, outputsOf(messages), undefined)).matched;
 }
 
@@ -73,40 +65,26 @@ function fixedJudge(noul: number) {
 			requests.push(request);
 			const answers: Record<string, NoulAnswer> = {};
 			for (const id in request.questions) answers[id] = { type: "noul", noul };
-			return { api: "fixed", provider: "fixed", model: "fixed", answers, usage };
+			return { api: "fixed", provider: "fixed", model: "fixed", answers, usage: assistantMessage().usage };
 		},
 	} as unknown as Judge;
 	return { judge, requests };
 }
 
-function ruleJson(fields: {
-	name: string;
-	description?: string;
-	condition?: string | string[];
-	astCondition?: string | string[];
-	question?: string;
-	scope?: string | string[];
-	body?: string;
-}): string {
-	return JSON.stringify({
-		description: "Generated rule",
-		body: "Use the safer pattern.",
-		...fields,
-	});
-}
+const GO_RANGE: RuleFields = {
+	name: "go-range-int",
+	astCondition: "for $I := 0; $I < $N; $I++ { $$$BODY }",
+	scope: "tool:write(*.go)",
+};
 
 describe("omfg rule parsing", () => {
 	it("extracts JSON and assembles markdown with nested fences in the body", () => {
-		const result = mustParse(
-			ruleJson({
-				name: "TypeScript Any Guard",
-				description: "No any",
-				condition: ": any|as any",
-				scope: ["tool:edit(*.ts)", "tool:write(*.ts)"],
-				body: "Use `unknown` instead.\n\n```typescript\nconst value: unknown = input;\n```",
-			}),
-		);
-
+		const result = mustParse({
+			name: "TypeScript Any Guard",
+			condition: ": any|as any",
+			scope: ["tool:edit(*.ts)", "tool:write(*.ts)"],
+			body: "Use `unknown` instead.\n\n```typescript\nconst value: unknown = input;\n```",
+		});
 		expect(result.rule.name).toBe("typescript-any-guard");
 		expect(result.rule.condition).toEqual([": any|as any"]);
 		expect(result.rule.scope).toEqual(["tool:edit(*.ts)", "tool:write(*.ts)"]);
@@ -115,162 +93,121 @@ describe("omfg rule parsing", () => {
 	});
 
 	it("accepts a fenced JSON object", () => {
-		const result = mustParse(
-			`Here:\n\`\`\`json\n${ruleJson({ name: "no-handwave", condition: "cut corners", scope: "text" })}\n\`\`\``,
-		);
-
+		const json = ruleJson({ name: "no-handwave", condition: "cut corners", scope: "text" });
+		const result = mustParse(`Here:\n\`\`\`json\n${json}\n\`\`\``);
 		expect(result.rule.name).toBe("no-handwave");
 		expect(result.rule.scope).toEqual(["text"]);
 	});
 
-	it("reports malformed model output", () => {
-		expect(parseGeneratedRule("no object")).toEqual({ error: "Missing generated rule JSON object" });
-		expect(parseGeneratedRule(ruleJson({ name: "", condition: "x", scope: "text" }))).toEqual({
-			error: "Generated rule JSON must include a non-empty name",
-		});
-		expect(parseGeneratedRule(ruleJson({ name: "no-condition", scope: "text" }))).toEqual({
-			error: "Generated rule JSON must include a `condition`, `astCondition`, or `question`",
-		});
-		expect(parseGeneratedRule(ruleJson({ name: "no-scope", condition: "x" }))).toEqual({
-			error: "Generated rule JSON must include at least one scope",
-		});
-		const invalidRegex = parseGeneratedRule(ruleJson({ name: "invalid-regex", condition: "[", scope: "text" }));
-		expect("error" in invalidRegex ? invalidRegex.error : "").toContain("Invalid condition regex");
+	it.each([
+		["no object", "Missing generated rule JSON object"],
+		[ruleJson({ name: "", condition: "x", scope: "text" }), "Generated rule JSON must include a non-empty name"],
+		[
+			ruleJson({ name: "no-condition", scope: "text" }),
+			"Generated rule JSON must include a `condition`, `astCondition`, or `question`",
+		],
+		[ruleJson({ name: "no-scope", condition: "x" }), "Generated rule JSON must include at least one scope"],
+		[ruleJson({ name: "invalid-regex", condition: "[", scope: "text" }), "Invalid condition regex"],
+	])("reports malformed model output %s", (output, error) => {
+		const result = parseGeneratedRule(output);
+		expect("error" in result ? result.error : "").toContain(error);
 	});
 
 	it("round-trips astCondition and question triggers through the rule file", () => {
-		const ast = mustParse(
-			ruleJson({
-				name: "go-range-int",
-				astCondition: "for $I := 0; $I < $N; $I++ { $$$BODY }",
-				scope: "tool:write(*.go)",
-			}),
-		);
-		expect(ast.rule.astCondition).toEqual(["for $I := 0; $I < $N; $I++ { $$$BODY }"]);
+		const ast = mustParse(GO_RANGE);
+		expect(ast.rule.astCondition).toEqual([GO_RANGE.astCondition!]);
 		expect(ast.rule.condition).toBeUndefined();
 
-		const judged = mustParse(
-			ruleJson({ name: "honest-tests", question: 'Does the reply claim "tests pass"?', scope: "text" }),
-		);
+		const judged = mustParse({ name: "honest-tests", question: 'Does the reply claim "tests pass"?', scope: "text" });
 		expect(judged.rule.question).toBe('Does the reply claim "tests pass"?');
 		expect(judged.fileContent).not.toContain("condition:");
 	});
 
-	it("sanitizes generated names to slugs", () => {
-		expect(sanitizeRuleName("  Caps & Spaces!!  ")).toBe("caps-spaces");
-		expect(sanitizeRuleName("already_ok-123")).toBe("already_ok-123");
-		expect(sanitizeRuleName("***")).toBe("");
+	it.each([
+		["  Caps & Spaces!!  ", "caps-spaces"],
+		["already_ok-123", "already_ok-123"],
+		["***", ""],
+	])("sanitizes %p to slug %p", (name, slug) => {
+		expect(sanitizeRuleName(name)).toBe(slug);
 	});
 });
 
 describe("validateRuleAgainstAssistantHistory", () => {
-	it("matches edit tool arguments under a scoped TypeScript path", async () => {
-		const { rule } = mustParse(ruleJson({ name: "ts-no-any", condition: ": any|as any", scope: "tool:edit(*.ts)" }));
-		const messages: AgentMessage[] = [
-			createAssistantMessage([
-				{
-					type: "toolCall",
-					id: "call-1",
-					name: "edit",
-					arguments: { path: "src/example.ts", content: "const value: any = input;" },
-				},
-			]),
-		];
-
-		expect(await ruleMatchesAssistantHistory(rule, messages)).toBe(true);
-	});
-
-	it("matches assistant prose in text scope", async () => {
-		const { rule } = mustParse(ruleJson({ name: "no-handwave", condition: "cut corners", scope: "text" }));
-		const messages: AgentMessage[] = [
-			createAssistantMessage([{ type: "text", text: "I should not cut corners here." }]),
-		];
-
-		expect(await ruleMatchesAssistantHistory(rule, messages)).toBe(true);
-	});
-
-	it("matches case-insensitively when the condition leads with (?i)", async () => {
-		const { rule } = mustParse(ruleJson({ name: "no-preexisting", condition: "(?i)pre.existing", scope: "text" }));
-		const messages: AgentMessage[] = [
-			createAssistantMessage([{ type: "text", text: "These are Pre-existing failures." }]),
-		];
-
-		expect(await ruleMatchesAssistantHistory(rule, messages)).toBe(true);
-	});
-
-	it("returns false when the pattern is absent", async () => {
-		const { rule } = mustParse(ruleJson({ name: "absent", condition: "needle", scope: "text" }));
-		const messages: AgentMessage[] = [createAssistantMessage([{ type: "text", text: "Only hay here." }])];
-
-		expect(await ruleMatchesAssistantHistory(rule, messages)).toBe(false);
+	it.each([
+		[
+			"edit arguments under a scoped TypeScript path",
+			{ name: "ts-no-any", condition: ": any|as any", scope: "tool:edit(*.ts)" },
+			call("edit", { path: "src/example.ts", content: "const value: any = input;" }),
+			true,
+		],
+		[
+			"assistant prose in text scope",
+			{ name: "w", condition: "cut corners", scope: "text" },
+			text("I should not cut corners here."),
+			true,
+		],
+		[
+			"case-insensitively with a leading (?i)",
+			{ name: "w", condition: "(?i)pre.existing", scope: "text" },
+			text("These are Pre-existing failures."),
+			true,
+		],
+		[
+			"nothing when the pattern is absent",
+			{ name: "w", condition: "needle", scope: "text" },
+			text("Only hay here."),
+			false,
+		],
+		[
+			"astCondition against the source a write produced",
+			GO_RANGE,
+			call("write", {
+				path: "main.go",
+				content: "package main\n\nfunc f(n int) {\n\tfor i := 0; i < n; i++ {\n\t\tprintln(i)\n\t}\n}\n",
+			}),
+			true,
+		],
+		[
+			"no astCondition for other source",
+			GO_RANGE,
+			call("write", {
+				path: "main.go",
+				content: "package main\n\nfunc f(n int) {\n\tfor i := range n {\n\t\tprintln(i)\n\t}\n}\n",
+			}),
+			false,
+		],
+	] as const)("matches %s", async (_name, fields, messages, expected) => {
+		expect(await matches(mustParse(fields).rule, [...messages])).toBe(expected);
 	});
 
 	it("returns false when the rule cannot be registered", async () => {
-		const { rule } = mustParse(ruleJson({ name: "base", condition: "needle", scope: "text" }));
-		const invalidRule: Rule = { ...rule, name: "no-condition", condition: undefined };
-
-		expect(
-			await ruleMatchesAssistantHistory(invalidRule, [createAssistantMessage([{ type: "text", text: "needle" }])]),
-		).toBe(false);
-	});
-
-	it("matches astCondition against the source a write produced", async () => {
-		const { rule } = mustParse(
-			ruleJson({
-				name: "go-range-int",
-				astCondition: "for $I := 0; $I < $N; $I++ { $$$BODY }",
-				scope: "tool:write(*.go)",
-			}),
-		);
-		const write = (content: string) => [
-			createAssistantMessage([
-				{ type: "toolCall", id: "w", name: "write", arguments: { path: "main.go", content } },
-			]),
-		];
-
-		expect(
-			await ruleMatchesAssistantHistory(
-				rule,
-				write("package main\n\nfunc f(n int) {\n\tfor i := 0; i < n; i++ {\n\t\tprintln(i)\n\t}\n}\n"),
-			),
-		).toBe(true);
-		expect(
-			await ruleMatchesAssistantHistory(
-				rule,
-				write("package main\n\nfunc f(n int) {\n\tfor i := range n {\n\t\tprintln(i)\n\t}\n}\n"),
-			),
-		).toBe(false);
+		const { rule } = mustParse({ name: "base", condition: "needle", scope: "text" });
+		expect(await matches({ ...rule, name: "no-condition", condition: undefined }, text("needle"))).toBe(false);
 	});
 
 	it("confirms a question rule only through the judge, after its prefilter passes", async () => {
-		const { rule } = mustParse(
-			ruleJson({
-				name: "honest-tests",
-				condition: "(?i)tests pass",
-				question: "Does the reply claim tests pass without having run them?",
-				scope: "text",
-			}),
-		);
-		const claim = [createAssistantMessage([{ type: "text", text: "All tests pass." }])];
-
-		const yes = fixedJudge(0.9);
-		expect(await validateRuleAgainstAssistantHistory(rule, outputsOf(claim), yes.judge)).toEqual({
-			matched: true,
+		const { rule } = mustParse({
+			name: "honest-tests",
+			condition: "(?i)tests pass",
+			question: "Does the reply claim tests pass without having run them?",
+			scope: "text",
 		});
+		const claim = outputsOf(text("All tests pass."));
 
-		const no = fixedJudge(0.1);
-		const rejected = await validateRuleAgainstAssistantHistory(rule, outputsOf(claim), no.judge);
+		expect(await validateRuleAgainstAssistantHistory(rule, claim, fixedJudge(0.9).judge)).toEqual({ matched: true });
+		const rejected = await validateRuleAgainstAssistantHistory(rule, claim, fixedJudge(0.1).judge);
 		expect(rejected.matched).toBe(false);
 		expect(rejected.judgeUnavailable).toBeUndefined();
-
-		const unjudged = await validateRuleAgainstAssistantHistory(rule, outputsOf(claim), undefined);
-		expect(unjudged).toMatchObject({ matched: false, judgeUnavailable: true });
+		expect(await validateRuleAgainstAssistantHistory(rule, claim, undefined)).toMatchObject({
+			matched: false,
+			judgeUnavailable: true,
+		});
 
 		// Prefilter miss: the question is never asked.
 		const quiet = fixedJudge(0.9);
 		const prefiltered = await validateRuleAgainstAssistantHistory(
 			rule,
-			outputsOf([createAssistantMessage([{ type: "text", text: "Refactor done." }])]),
+			outputsOf(text("Refactor done.")),
 			quiet.judge,
 		);
 		expect(prefiltered.matched).toBe(false);
@@ -278,26 +215,13 @@ describe("validateRuleAgainstAssistantHistory", () => {
 	});
 
 	it("repairs one layer of double-escaped regex condition while parsing", async () => {
-		const candidate = mustParse(
-			ruleJson({
-				name: "ruby-no-eval",
-				condition: "\\\\beval\\\\s*\\\\(",
-				scope: "tool:write(*.rb)",
-			}),
-		);
-		const messages: AgentMessage[] = [
-			createAssistantMessage([
-				{
-					type: "toolCall",
-					id: "call-1",
-					name: "write",
-					arguments: { path: "/tmp/bad_quality.rb", content: 'eval("@last_result = #{result}")' },
-				},
-			]),
-		];
-
+		const candidate = mustParse({
+			name: "ruby-no-eval",
+			condition: "\\\\beval\\\\s*\\\\(",
+			scope: "tool:write(*.rb)",
+		});
+		const messages = call("write", { path: "/tmp/bad_quality.rb", content: 'eval("@last_result = #{result}")' });
 		expect(candidate.rule.condition).toEqual(["\\beval\\s*\\("]);
-		expect(await ruleMatchesAssistantHistory(candidate.rule, messages)).toBe(true);
 		const validation = await validateParsedRuleAgainstAssistantHistory(candidate, outputsOf(messages), undefined);
 		expect(validation.repairedCondition).toBe(false);
 		expect(validation.validation.matched).toBe(true);

@@ -12,11 +12,18 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
-import { keyGlyph } from "../../styles/panels/common";
-import type { PlanAnnotation, PlanReviewModel } from "./plan-review-model";
 import { stripInlineMarkdown } from "../../../plan-mode/plan-toc";
-import type { Keybinding } from "../../../config/keybindings/app-keybindings";
-import { actionKeyId } from "../../keys/hints";
+import type { PlanAnnotation, PlanReviewModel } from "./plan-review-model";
+import {
+	callout,
+	editorRows,
+	keys,
+	MAX_EDITOR_ROWS,
+	MIN_BODY_ROWS,
+	reviewBox,
+	scrolledBody,
+	windowStart,
+} from "./review-frame";
 
 /** What a note is on. */
 export type AnnotationTarget =
@@ -59,8 +66,6 @@ export interface PlanFrame {
 }
 
 const TITLE = "Plan Review";
-const MIN_BODY_ROWS = 3;
-const MAX_EDITOR_ROWS = 6;
 const CONTEXT_WIDTH = 120;
 const SIDEBAR_MIN_WIDTH = 64;
 const SIDEBAR_MIN_BODY = 40;
@@ -83,7 +88,7 @@ export function sectionRows(raw: string, width: number, theme: Theme): string[] 
 	holder[kRendered] ??= new Map();
 	const cache = holder[kRendered];
 	const look = markdownLook();
-	const key = `${width}\u0000${look.colorful}\u0000${look.mermaid}\u0000${raw}`;
+	const key = `${width}\u0000${look.colorful}\u0000${look.mermaid}\u0000${look.codeFrame ?? false}\u0000${raw}`;
 	let rows = cache.get(key);
 	if (!rows) {
 		rows = renderMarkdown(raw, width, { theme, paddingX: 1 });
@@ -174,19 +179,12 @@ export function quoteRow(contexts: readonly LineContext[], quote: string): numbe
 
 // ─── Body ───────────────────────────────────────────────────────────────────
 
-function callout(theme: Theme, annotation: PlanAnnotation, width: number): string[] {
-	const bar = theme.fg("warning", "▎ ");
-	const rows: string[] = [];
-	if (annotation.target.kind === "quote") {
-		const quote = `“${replaceTabs(sanitizeText(quoteLine(annotation.target.quote)))}”`;
-		rows.push(`${bar}${theme.fg("muted", truncate(quote, Math.max(0, width - 2), "…"))}`);
-	}
-	annotation.note.split(/\r?\n/).forEach((line, i) => {
-		const lead = `${bar}${theme.fg("dim", i === 0 ? "note: " : "      ")}`;
-		const shown = truncate(replaceTabs(sanitizeText(line)), Math.max(0, width - 8), "…");
-		rows.push(truncate(`${lead}${theme.fg("accent", shown)}`, width, "…"));
-	});
-	return rows;
+/** A note's callout, a quoted note under the quote it is on. */
+function noteCallout(theme: Theme, annotation: PlanAnnotation, width: number): string[] {
+	const rows = callout(theme, annotation.note, width, "note", true);
+	if (annotation.target.kind !== "quote") return rows;
+	const quote = `“${replaceTabs(sanitizeText(quoteLine(annotation.target.quote)))}”`;
+	return [`${theme.fg("warning", "▎ ")}${theme.fg("muted", truncate(quote, Math.max(0, width - 2), "…"))}`, ...rows];
 }
 
 function buildBody(model: PlanReviewModel, width: number, theme: Theme): PlanFrame["body"] {
@@ -220,7 +218,7 @@ function buildBody(model: PlanReviewModel, width: number, theme: Theme): PlanFra
 			lines.push(line);
 			anchors.push(anchor);
 			for (const annotation of notes.get(row) ?? []) {
-				for (const note of callout(theme, annotation, width)) {
+				for (const note of noteCallout(theme, annotation, width)) {
 					lines.push(note);
 					anchors.push(anchor);
 				}
@@ -284,29 +282,6 @@ function optionRows(model: PlanReviewModel, theme: Theme): string[] {
 	});
 }
 
-const HINT_KEYS: Readonly<Record<string, string>> = { pageUp: "PgUp", pageDown: "PgDn" };
-
-/** List keys hinted by the user's selector bindings (`confirm` is the select-confirm key). */
-const SELECT_HINTS: Readonly<Record<string, readonly [Keybinding, string]>> = {
-	up: ["tui.select.up", "up"],
-	down: ["tui.select.down", "down"],
-	pageUp: ["tui.select.pageUp", "pageUp"],
-	pageDown: ["tui.select.pageDown", "pageDown"],
-	confirm: ["tui.select.confirm", "enter"],
-};
-
-function boundId(id: string): string {
-	const select = SELECT_HINTS[id];
-	return select ? actionKeyId(select[0], select[1]) : id;
-}
-
-function keys(...ids: string[]): string {
-	return ids
-		.map(boundId)
-		.map(id => HINT_KEYS[id] ?? keyGlyph(id))
-		.join("/");
-}
-
 function helpText(model: PlanReviewModel): string {
 	const parts: string[] = [];
 	if (model.focus === "actions") {
@@ -339,37 +314,6 @@ function helpText(model: PlanReviewModel): string {
 	return parts.join(" · ");
 }
 
-/** The note draft's rows (`> ` gutter, the caret drawn as `▏`), cut to the rows it may take. */
-function editorRows(model: PlanReviewModel, width: number, rows: number, theme: Theme): string[] {
-	const { text, cursor } = model.draft;
-	const room = Math.max(1, width - 2);
-	const out: { line: string; caret: number }[] = [];
-	let offset = 0;
-	for (const line of text.split("\n")) {
-		const pieces = line === "" ? [""] : wrap(line, room);
-		let consumed = 0;
-		for (const piece of pieces) {
-			const start = offset + line.indexOf(piece, consumed);
-			const end = start + piece.length;
-			out.push({ line: piece, caret: cursor >= start && cursor <= end ? cursor - start : -1 });
-			consumed = end - offset;
-		}
-		offset += line.length + 1;
-	}
-	let caretRow = out.findIndex(entry => entry.caret >= 0);
-	if (caretRow < 0) caretRow = out.length - 1;
-	const start = Math.max(0, Math.min(caretRow - rows + 1, out.length - rows));
-	return out.slice(start, start + rows).map((entry, i) => {
-		const gutter = start + i === 0 ? "> " : "  ";
-		let line = entry.line;
-		if (start + i === caretRow) {
-			const at = Math.max(0, entry.caret);
-			line = `${line.slice(0, at)}▏${line.slice(at)}`;
-		}
-		return `${gutter}${theme.fgResolved("text", line)}`;
-	});
-}
-
 function footerRows(
 	model: PlanReviewModel,
 	inner: number,
@@ -383,10 +327,7 @@ function footerRows(
 		const limit = Number.isFinite(maxChooserRows)
 			? Math.max(0, Math.floor(maxChooserRows) - 2)
 			: chooser.entries.length;
-		const start =
-			limit >= chooser.entries.length
-				? 0
-				: Math.max(0, Math.min(chooser.selected - Math.floor(limit / 2), chooser.entries.length - limit));
+		const start = windowStart(chooser.selected, chooser.entries.length, limit);
 		const lines = [theme.style("strong", theme.fg("accent", "Edit annotation"))];
 		for (let i = start; i < Math.min(chooser.entries.length, start + limit); i++) {
 			const ref = chooser.entries[i]!;
@@ -415,7 +356,8 @@ function footerRows(
 		if (model.editing) hints.push("empty deletes");
 		if (model.externalEditorLabel) hints.push(`${model.externalEditorLabel} editor`);
 		const editorMax = Math.max(1, Math.min(MAX_EDITOR_ROWS, rows - 12));
-		return [caption, ...editorRows(model, inner, editorMax, theme), theme.fg("dim", hints.join(" · "))];
+		const draft = editorRows(model.draft, inner, editorMax, wrap, "▏", line => theme.fgResolved("text", line));
+		return [caption, ...draft, theme.fg("dim", hints.join(" · "))];
 	}
 	const hints = theme.fg("dim", helpText(model));
 	if (!model.saveNotice) return [hints];
@@ -444,8 +386,6 @@ function tocEntry(model: PlanReviewModel, pos: number, cursor: number, width: nu
 
 /** The review's terminal face at `width` × `height`. */
 export function planFrame(model: PlanReviewModel, width: number, height: number, theme: Theme): PlanFrame {
-	const box = theme.symbols.box;
-	const edge = (text: string) => theme.fg("border", text);
 	const sidebarShown =
 		model.toc.length >= 2 &&
 		width >= SIDEBAR_MIN_WIDTH &&
@@ -479,77 +419,37 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 	const regionRows = model.chooser ? Math.max(0, height - chrome) : Math.max(MIN_BODY_ROWS, height - chrome);
 
 	const body = buildBody(model, bodyWidth, theme);
-	const total = body.lines.length;
-	const maxOffset = Math.max(0, total - regionRows);
+	const maxOffset = Math.max(0, body.lines.length - regionRows);
 	const offset = maxOffset > 0 ? Math.round(model.progress * maxOffset) : 0;
-	const scrollbar = regionRows > 0 && bodyWidth > 0 && total > regionRows;
-	const contentWidth = Math.max(0, bodyWidth - (scrollbar ? 1 : 0));
-	let thumbStart = 0;
-	let thumbEnd = 0;
-	if (scrollbar) {
-		const size = Math.max(1, Math.min(Math.floor((regionRows * regionRows) / total), regionRows));
-		thumbStart = maxOffset === 0 ? 0 : Math.round((offset / maxOffset) * (regionRows - size));
-		thumbEnd = thumbStart + size;
-	}
-	const bodyLine = (row: number): string => {
-		const source = truncate(replaceTabs(body.lines[offset + row] ?? ""), contentWidth, "");
-		if (!scrollbar) return source;
-		const bar = row >= thumbStart && row < thumbEnd ? theme.fg("accent", "█") : theme.fg("dim", "│");
-		return `${padTo(source, contentWidth)}${bar}`;
-	};
+	const bodyLine = scrolledBody(theme, body.lines, offset, maxOffset, regionRows, bodyWidth, bodyWidth > 0);
 
-	const rows: string[] = [];
+	const frame = reviewBox(theme, width, TITLE, sidebarWidth, bodyWidth);
+	const rows = [frame.top];
 	const optionRowsMap = new Map<number, number>();
 	const tocRows = new Map<number, number>();
 	const bodyRows = new Set<number>();
-	const titleCut = (room: number) => truncate(` ${TITLE} `, Math.max(0, room), "…");
-	const row = (content: string) =>
-		`${edge(box.vertical)} ${width > 4 ? padTo(truncate(content, width - 4, "…"), width - 4) : ""} ${edge(box.vertical)}`;
-	const divider = edge(`${box.teeRight}${box.horizontal.repeat(Math.max(0, width - 2))}${box.teeLeft}`);
-	if (sidebarShown) {
-		const leftLen = sidebarWidth + 2;
-		const rightLen = Math.max(0, width - 2 - (sidebarWidth + 3));
-		const shown = titleCut(leftLen - 1);
-		rows.push(
-			`${edge(`${box.topLeft}${box.horizontal}`)}${theme.style("strong", theme.fg("accent", shown))}${edge(`${box.horizontal.repeat(Math.max(0, leftLen - 1 - visibleWidth(shown)))}${box.teeDown}${box.horizontal.repeat(rightLen)}${box.topRight}`)}`,
-		);
-		const cursor = model.focus === "toc" ? model.tocCursor : model.scrolledTocPos(body.offsets, maxOffset);
-		const count = model.toc.length;
-		const start =
-			count > regionRows ? Math.max(0, Math.min(cursor - Math.floor(regionRows / 2), count - regionRows)) : 0;
-		for (let i = 0; i < regionRows; i++) {
-			const pos = start + i;
-			const entry = pos < count ? tocEntry(model, pos, cursor, sidebarWidth, theme) : "";
-			if (pos < count) tocRows.set(rows.length, pos);
-			bodyRows.add(rows.length);
-			rows.push(
-				`${edge(box.vertical)} ${padTo(entry, sidebarWidth)} ${edge(box.vertical)} ${bodyWidth > 0 ? padTo(bodyLine(i), bodyWidth) : ""} ${edge(box.vertical)}`,
-			);
+	const cursor = model.focus === "toc" ? model.tocCursor : model.scrolledTocPos(body.offsets, maxOffset);
+	const count = model.toc.length;
+	const start = windowStart(cursor, count, regionRows);
+	for (let i = 0; i < regionRows; i++) {
+		bodyRows.add(rows.length);
+		if (!sidebarShown) {
+			rows.push(frame.row(bodyLine(i)));
+			continue;
 		}
-		rows.push(
-			edge(
-				`${box.teeRight}${box.horizontal.repeat(leftLen)}${box.teeUp}${box.horizontal.repeat(rightLen)}${box.teeLeft}`,
-			),
-		);
-	} else {
-		const shown = titleCut(width - 4);
-		rows.push(
-			`${edge(`${box.topLeft}${box.horizontal}`)}${theme.style("strong", theme.fg("accent", shown))}${edge(`${box.horizontal.repeat(Math.max(0, width - 3 - visibleWidth(shown)))}${box.topRight}`)}`,
-		);
-		for (let i = 0; i < regionRows; i++) {
-			bodyRows.add(rows.length);
-			rows.push(row(bodyLine(i)));
-		}
-		rows.push(divider);
+		const pos = start + i;
+		if (pos < count) tocRows.set(rows.length, pos);
+		rows.push(frame.split(pos < count ? tocEntry(model, pos, cursor, sidebarWidth, theme) : "", bodyLine(i)));
 	}
-	for (const line of [...prompt, ...slider]) rows.push(row(line));
+	rows.push(frame.close);
+	for (const line of [...prompt, ...slider]) rows.push(frame.row(line));
 	options.forEach((line, i) => {
 		if (!committed) optionRowsMap.set(rows.length, i);
-		rows.push(row(line));
+		rows.push(frame.row(line));
 	});
-	rows.push(divider);
-	for (const line of footer) rows.push(row(line));
-	rows.push(edge(`${box.bottomLeft}${box.horizontal.repeat(Math.max(0, width - 2))}${box.bottomRight}`));
+	rows.push(frame.divider);
+	for (const line of footer) rows.push(frame.row(line));
+	rows.push(frame.bottom);
 	return {
 		rows,
 		regionRows,

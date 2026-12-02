@@ -104,11 +104,11 @@ impl Stop {
 	/// flag. Walks only read it: one walk ending does not set it for the
 	/// others.
 	///
-	/// For a runtime that hosts walks it may need to cancel: the walkers keep
-	/// its workers in syscalls that rarely yield, so with enough walks running
-	/// no worker is left to poll an aborted task and drop it, and the walks
-	/// run to completion after their caller gave up. Setting this flag from
-	/// outside that runtime ends them at their next directory or file.
+	/// For a runtime that hosts walks it may need to cancel: walkers yield
+	/// only once per coop budget of directories and block their worker for
+	/// as long as a slow device takes to list one, so an aborted task can
+	/// wait long for a worker to poll and drop it. Setting this flag from
+	/// outside that runtime ends the walks at their next directory or file.
 	pub async fn scope<F: Future>(self, fut: F) -> F::Output {
 		SCOPE_STOP.scope(self, fut).await
 	}

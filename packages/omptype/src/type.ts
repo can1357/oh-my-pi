@@ -28,6 +28,8 @@ import {
 	isSimpleIR,
 	keyOf,
 	markThisOnlyResolver,
+	mergeObjects,
+	type ObjectIR,
 	type PropIR,
 	parseDef,
 	type TupleIR,
@@ -543,6 +545,27 @@ class Ctx implements NarrowContext {
 		this.error(input);
 		return false;
 	}
+}
+
+/** Errors a filter/narrow predicate step reported, configured for the schema; undefined when it passed. */
+function predicateStepErrors(
+	result: unknown,
+	ctx: Ctx,
+	predicate: { readonly name: string },
+	value: unknown,
+	fallbackExpectation: string,
+	errorConfig: ErrorConfig | undefined,
+): OmpErrors | undefined {
+	if (result instanceof OmpErrors) return errorConfig === undefined ? result : result.configure(errorConfig);
+	if (ctx.errors) return errorConfig === undefined ? ctx.errors : ctx.errors.configure(errorConfig);
+	if (result) return undefined;
+	const fnName = ctx.expectation === undefined ? predicate.name : undefined;
+	return OmpErrors.single(
+		[],
+		ctx.expectation ?? (fnName ? `valid according to ${fnName}` : fallbackExpectation),
+		value,
+		errorConfig,
+	);
 }
 
 type Validator = (data: unknown, path?: readonly PropertyKey[]) => unknown;
@@ -1179,19 +1202,15 @@ function makeType(ir: IR, steps: Step[], meta: TypeMeta): unknown {
 					for (const step of steps) {
 						if (step.kind !== "filter") continue;
 						const ctx = new Ctx(data, contextPath);
-						const result = step.fn(data, ctx);
-						if (result instanceof OmpErrors)
-							return errorConfig === undefined ? result : result.configure(errorConfig);
-						if (ctx.errors) return errorConfig === undefined ? ctx.errors : ctx.errors.configure(errorConfig);
-						if (!result) {
-							return OmpErrors.single(
-								[],
-								ctx.expectation ??
-									(step.fn.name ? `valid according to ${step.fn.name}` : "valid (input predicate failed)"),
-								data,
-								errorConfig,
-							);
-						}
+						const errors = predicateStepErrors(
+							step.fn(data, ctx),
+							ctx,
+							step.fn,
+							data,
+							"valid (input predicate failed)",
+							errorConfig,
+						);
+						if (errors) return errors;
 					}
 					let out = base(data);
 					if (out instanceof OmpErrors) return out;
@@ -1199,20 +1218,15 @@ function makeType(ir: IR, steps: Step[], meta: TypeMeta): unknown {
 						if (step.kind === "filter") continue;
 						const ctx = new Ctx(out, contextPath);
 						if (step.kind === "narrow") {
-							const result = step.fn(out, ctx);
-							if (result instanceof OmpErrors) {
-								return errorConfig === undefined ? result : result.configure(errorConfig);
-							}
-							if (ctx.errors) return errorConfig === undefined ? ctx.errors : ctx.errors.configure(errorConfig);
-							if (!result) {
-								return OmpErrors.single(
-									[],
-									ctx.expectation ??
-										(step.fn.name ? `valid according to ${step.fn.name}` : "valid (narrow predicate failed)"),
-									out,
-									errorConfig,
-								);
-							}
+							const errors = predicateStepErrors(
+								step.fn(out, ctx),
+								ctx,
+								step.fn,
+								out,
+								"valid (narrow predicate failed)",
+								errorConfig,
+							);
+							if (errors) return errors;
 						} else {
 							try {
 								out = step.fn(out, ctx);
@@ -1715,8 +1729,6 @@ function arkJsonOf(ir: IR, ancestors = new Set<IR>()): unknown {
 	}
 }
 
-type ObjectIR = Extract<IR, { k: "object" }>;
-
 function requireObject(ir: IR, operation: string): ObjectIR {
 	if (ir.k !== "object") throw new OmpTypeError(`${operation} requires an object schema`);
 	return ir;
@@ -1845,26 +1857,6 @@ function selectNodes(root: IR, kind: string): readonly SelectedNode[] {
 	};
 	visit(root);
 	return selected;
-}
-
-function mergeObjects(left: ObjectIR, right: ObjectIR): ObjectIR {
-	const props = [...left.props];
-	for (const prop of right.props) {
-		const index = props.findIndex(candidate => candidate.key === prop.key);
-		if (index < 0) props.push(prop);
-		else props[index] = prop;
-	}
-	return {
-		k: "object",
-		props,
-		index: right.index ?? left.index,
-		symbolIndex: right.symbolIndex ?? left.symbolIndex,
-		patternIndexes:
-			left.patternIndexes === undefined && right.patternIndexes === undefined
-				? undefined
-				: [...(left.patternIndexes ?? []), ...(right.patternIndexes ?? [])],
-		extras: right.extras === "keep" ? left.extras : right.extras,
-	};
 }
 
 function withShallowExtras(ir: IR, extras: ObjectIR["extras"]): IR {
@@ -2078,11 +2070,7 @@ function intersectResolved(a: IR, b: IR): IR {
 		return { k: "object", props, index, extras };
 	}
 	if (a.k === "string" && b.k === "string") {
-		const min = maxOf(a.min, b.min);
-		const max = minOf(a.max, b.max);
-		if (min !== undefined && max !== undefined && min > max) {
-			throw new OmpTypeError("string length intersection is unsatisfiable");
-		}
+		const { min, max } = intersectLengthBounds(a, b, "string");
 		return { k: "string", min, max, url: a.url || b.url };
 	}
 	if (a.k === "number" && b.k === "number") {
@@ -2107,11 +2095,7 @@ function intersectResolved(a: IR, b: IR): IR {
 		};
 	}
 	if (a.k === "array" && b.k === "array") {
-		const min = maxOf(a.min, b.min);
-		const max = minOf(a.max, b.max);
-		if (min !== undefined && max !== undefined && min > max) {
-			throw new OmpTypeError("array length intersection is unsatisfiable");
-		}
+		const { min, max } = intersectLengthBounds(a, b, "array");
 		return { k: "array", el: intersect(a.el, b.el), min, max };
 	}
 	if (a.k === "tuple" && b.k === "tuple") return intersectTuples(a, b);
@@ -2476,6 +2460,20 @@ function expectedTuple(tuple: Extract<IR, { k: "tuple" }>): string {
 
 function irEquals(left: IR, right: IR): boolean {
 	return isSubtype(left, right) && isSubtype(right, left);
+}
+
+/** Tightest common length bounds of two string/array schemas; throws when they cannot overlap. */
+function intersectLengthBounds(
+	a: { min?: number; max?: number },
+	b: { min?: number; max?: number },
+	kind: "string" | "array",
+): { min: number | undefined; max: number | undefined } {
+	const min = maxOf(a.min, b.min);
+	const max = minOf(a.max, b.max);
+	if (min !== undefined && max !== undefined && min > max) {
+		throw new OmpTypeError(`${kind} length intersection is unsatisfiable`);
+	}
+	return { min, max };
 }
 
 function maxOf(a: number | undefined, b: number | undefined): number | undefined {

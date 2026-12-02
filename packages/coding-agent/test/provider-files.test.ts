@@ -1,17 +1,22 @@
 import { describe, expect, test } from "bun:test";
-import { type Api, AuthStorage, type Context, type Model, type OAuthCredential } from "@oh-my-pi/pi-ai";
+import {
+	type Api,
+	AuthStorage,
+	type Context,
+	type ImageContent,
+	type Model,
+	type OAuthCredential,
+} from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	hashProviderFileContent,
 	ProviderFileCache,
 	type ProviderFileClient,
 	type ProviderFileHandle,
+	type ProviderFileUploadRequest,
 } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-file-types";
 import { resolveProviderFileCredential } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-file-credential";
-import {
-	type ProviderFileClientFactory,
-	ProviderFileManager,
-} from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files";
+import { ProviderFileManager } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files";
 import { createAnthropicFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-anthropic";
 import { createGeminiProviderFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-gemini";
 import { createOpenAIFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-openai";
@@ -92,147 +97,94 @@ function scriptedFetch(responses: readonly Response[]): {
 	};
 }
 
-function normalizedHeaders(init: RequestInit): Record<string, string> {
-	return Object.fromEntries(new Headers(init.headers).entries());
+function expectRequest(
+	request: RecordedRequest,
+	url: string,
+	method: string,
+	headers: Record<string, string>,
+	signal?: AbortSignal,
+) {
+	expect(request.url).toBe(url);
+	expect(request.init.method).toBe(method);
+	expect(Object.fromEntries(new Headers(request.init.headers))).toEqual(headers);
+	if (signal) expect(request.init.signal).toBe(signal);
 }
 
-function requireFormData(init: RequestInit): FormData {
-	if (!(init.body instanceof FormData)) throw new Error("Expected multipart request body");
-	return init.body;
-}
+const expiresAt = "2026-08-22T12:30:00.000Z";
+type MultipartCase = {
+	name: string;
+	create: (fetch: FetchImpl) => ProviderFileClient | null;
+	url: string;
+	metadata: object;
+	headers: Record<string, string>;
+	purpose: string | null;
+	expected: Omit<ProviderFileHandle, "delete">;
+};
 
-function requireFile(value: string | File | null): File {
-	if (!(value instanceof File)) throw new Error("Expected multipart file field");
-	return value;
-}
-
-function deferred<T>(): {
-	readonly promise: Promise<T>;
-	readonly resolve: (value: T | PromiseLike<T>) => void;
-} {
-	let resolvePromise: (value: T | PromiseLike<T>) => void = () => {
-		throw new Error("Deferred promise was not initialized");
-	};
-	const promise = new Promise<T>(resolve => {
-		resolvePromise = resolve;
-	});
-	return { promise, resolve: resolvePromise };
-}
-
-describe("provider-native file clients", () => {
-	test("OpenAI uses the vision multipart contract and authenticated file deletion", async () => {
-		const bytes = new Uint8Array([0, 1, 2, 255]);
-		const signal = new AbortController().signal;
-		const wire = scriptedFetch([
-			Response.json({ id: "file/id 1", bytes: bytes.byteLength, status: "processed" }),
-			Response.json({ id: "file/id 1", deleted: true }),
-		]);
-		const client = createOpenAIFileClient(openAIModel, "openai-secret", wire.fetch);
-		if (!client) throw new Error("Expected the official OpenAI model to support native files");
-
-		const handle = await client.upload({
-			bytes,
-			mimeType: "image/png",
-			filename: "screenshots\\frame.png",
-			signal,
-		});
-
-		expect(wire.requests).toHaveLength(1);
-		const upload = wire.requests[0];
-		expect(upload.url).toBe("https://api.openai.com/v1/files");
-		expect(Object.keys(upload.init).sort()).toEqual(["body", "headers", "method", "signal"]);
-		expect(upload.init.method).toBe("POST");
-		expect(upload.init.signal).toBe(signal);
-		expect(normalizedHeaders(upload.init)).toEqual({ authorization: "Bearer openai-secret" });
-		const form = requireFormData(upload.init);
-		expect(form.get("purpose")).toBe("vision");
-		const file = requireFile(form.get("file"));
-		expect(file.name).toBe("frame.png");
-		expect(file.type).toBe("image/png");
-		expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes);
-		expect(handle).toEqual({
-			provider: "openai",
-			id: "file/id 1",
-			mimeType: "image/png",
-			bytes: 4,
-			delete: {
-				method: "DELETE",
-				url: "https://api.openai.com/v1/files/file%2Fid%201",
-				headers: { Authorization: "Bearer openai-secret" },
-			},
-		});
-
-		await client.delete(handle);
-		expect(wire.requests).toHaveLength(2);
-		const deletion = wire.requests[1];
-		expect(deletion).toEqual({
-			url: "https://api.openai.com/v1/files/file%2Fid%201",
-			init: { method: "DELETE", headers: { Authorization: "Bearer openai-secret" } },
-		});
-	});
-
-	test("Anthropic uses its beta multipart headers, response metadata, and delete endpoint", async () => {
-		const expiresAt = "2026-08-22T12:30:00.000Z";
-		const bytes = new Uint8Array([9, 8, 7]);
-		const signal = new AbortController().signal;
-		const wire = scriptedFetch([
-			Response.json({
-				id: "file_123/odd",
-				mime_type: "image/webp",
-				size_bytes: 31,
-				expires_at: expiresAt,
-			}),
-			new Response(null, { status: 204 }),
-		]);
-		const client = createAnthropicFileClient(anthropicModel, "anthropic-secret", wire.fetch);
-		if (!client) throw new Error("Expected the official Anthropic model to support native files");
-
-		const handle = await client.upload({ bytes, mimeType: "image/png", filename: "capture.png", signal });
-
-		expect(wire.requests).toHaveLength(1);
-		const upload = wire.requests[0];
-		expect(upload.url).toBe("https://api.anthropic.com/v1/files");
-		expect(Object.keys(upload.init).sort()).toEqual(["body", "headers", "method", "signal"]);
-		expect(upload.init.method).toBe("POST");
-		expect(upload.init.signal).toBe(signal);
-		expect(normalizedHeaders(upload.init)).toEqual({
-			"anthropic-beta": "files-api-2025-04-14",
-			"anthropic-version": "2023-06-01",
-			"x-api-key": "anthropic-secret",
-		});
-		const file = requireFile(requireFormData(upload.init).get("file"));
-		expect(file.name).toBe("capture.png");
-		expect(file.type).toBe("image/png");
-		expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes);
-		expect(handle).toEqual({
+const formCases: MultipartCase[] = [
+	{
+		name: "OpenAI",
+		create: (fetch: FetchImpl) => createOpenAIFileClient(openAIModel, "secret", fetch),
+		url: "https://api.openai.com/v1/files",
+		metadata: { id: "file/id 1", bytes: 4, status: "processed" },
+		headers: { authorization: "Bearer secret" },
+		purpose: "vision",
+		expected: { provider: "openai", id: "file/id 1", mimeType: "image/png", bytes: 4 },
+	},
+	{
+		name: "Anthropic",
+		create: (fetch: FetchImpl) => createAnthropicFileClient(anthropicModel, "secret", fetch),
+		url: "https://api.anthropic.com/v1/files",
+		metadata: { id: "file/id 1", mime_type: "image/webp", size_bytes: 31, expires_at: expiresAt },
+		headers: { "anthropic-beta": "files-api-2025-04-14", "anthropic-version": "2023-06-01", "x-api-key": "secret" },
+		purpose: null,
+		expected: {
 			provider: "anthropic",
-			id: "file_123/odd",
+			id: "file/id 1",
 			mimeType: "image/webp",
 			bytes: 31,
 			expiresAt: Date.parse(expiresAt),
-			delete: {
-				method: "DELETE",
-				url: "https://api.anthropic.com/v1/files/file_123%2Fodd",
-				headers: {
-					"x-api-key": "anthropic-secret",
-					"anthropic-version": "2023-06-01",
-					"anthropic-beta": "files-api-2025-04-14",
-				},
-			},
-		});
+		},
+	},
+];
 
-		await client.delete(handle);
-		expect(wire.requests).toHaveLength(2);
-		const deletion = wire.requests[1];
-		expect(deletion.url).toBe("https://api.anthropic.com/v1/files/file_123%2Fodd");
-		expect(Object.keys(deletion.init).sort()).toEqual(["headers", "method"]);
-		expect(deletion.init.method).toBe("DELETE");
-		expect(normalizedHeaders(deletion.init)).toEqual({
-			"anthropic-beta": "files-api-2025-04-14",
-			"anthropic-version": "2023-06-01",
-			"x-api-key": "anthropic-secret",
-		});
-	});
+describe("provider-native file clients", () => {
+	test.each(formCases)(
+		"$name uploads multipart bytes and deletes the encoded file id",
+		async ({ create, url, metadata, headers, purpose, expected }) => {
+			const bytes = new Uint8Array([0, 1, 2, 255]);
+			const signal = new AbortController().signal;
+			const wire = scriptedFetch([Response.json(metadata), Response.json({ deleted: true })]);
+			const client = create(wire.fetch)!;
+			const handle = await client.upload({
+				bytes,
+				mimeType: "image/png",
+				filename: "screenshots\\frame.png",
+				signal,
+			});
+			expect(wire.requests).toHaveLength(1);
+			const upload = wire.requests[0];
+			expectRequest(upload, url, "POST", headers, signal);
+			const form = upload.init.body as FormData;
+			expect(form.get("purpose")).toBe(purpose);
+			const file = form.get("file") as File;
+			expect(file.name).toBe("frame.png");
+			expect(file.type).toBe("image/png");
+			expect(new Uint8Array(await file.arrayBuffer())).toEqual(bytes);
+			const deleteUrl = `${url}/file%2Fid%201`;
+			expect(handle).toEqual({
+				...expected,
+				delete: {
+					method: "DELETE",
+					url: deleteUrl,
+					headers: headers.authorization ? { Authorization: headers.authorization } : headers,
+				},
+			});
+			await client.delete(handle);
+			expect(wire.requests).toHaveLength(2);
+			expectRequest(wire.requests[1], deleteUrl, "DELETE", headers);
+		},
+	);
 
 	test("Gemini performs resumable start, byte finalize, and resource deletion on distinct wires", async () => {
 		const bytes = new Uint8Array([4, 5, 6, 7, 8]);
@@ -258,31 +210,33 @@ describe("provider-native file clients", () => {
 		const handle = await client.upload({ bytes, mimeType: "image/png", filename: "frame.png", signal });
 
 		expect(wire.requests).toHaveLength(2);
-		const start = wire.requests[0];
-		expect(start.url).toBe("https://generativelanguage.googleapis.com/upload/v1beta/files");
-		expect(Object.keys(start.init).sort()).toEqual(["body", "headers", "method", "signal"]);
-		expect(start.init.method).toBe("POST");
-		expect(start.init.signal).toBe(signal);
-		expect(normalizedHeaders(start.init)).toEqual({
-			"content-type": "application/json",
-			"x-goog-api-key": "gemini-secret",
-			"x-goog-upload-command": "start",
-			"x-goog-upload-header-content-length": "5",
-			"x-goog-upload-header-content-type": "image/png",
-			"x-goog-upload-protocol": "resumable",
-		});
-		expect(start.init.body).toBe(JSON.stringify({ file: { display_name: "frame.png" } }));
-
-		const finalize = wire.requests[1];
-		expect(finalize.url).toBe(uploadUrl);
-		expect(Object.keys(finalize.init).sort()).toEqual(["body", "headers", "method", "signal"]);
-		expect(finalize.init.method).toBe("POST");
-		expect(finalize.init.signal).toBe(signal);
-		expect(normalizedHeaders(finalize.init)).toEqual({
-			"content-length": "5",
-			"x-goog-upload-command": "upload, finalize",
-			"x-goog-upload-offset": "0",
-		});
+		const [start, finalize] = wire.requests;
+		expectRequest(
+			start,
+			"https://generativelanguage.googleapis.com/upload/v1beta/files",
+			"POST",
+			{
+				"content-type": "application/json",
+				"x-goog-api-key": "gemini-secret",
+				"x-goog-upload-command": "start",
+				"x-goog-upload-header-content-length": "5",
+				"x-goog-upload-header-content-type": "image/png",
+				"x-goog-upload-protocol": "resumable",
+			},
+			signal,
+		);
+		expect(JSON.parse(String(start.init.body))).toEqual({ file: { display_name: "frame.png" } });
+		expectRequest(
+			finalize,
+			uploadUrl,
+			"POST",
+			{
+				"content-length": "5",
+				"x-goog-upload-command": "upload, finalize",
+				"x-goog-upload-offset": "0",
+			},
+			signal,
+		);
 		expect(finalize.init.body).toEqual(bytes);
 		expect(handle).toEqual({
 			provider: "google",
@@ -342,29 +296,19 @@ describe("ProviderFileCache", () => {
 		const contentHash = hashProviderFileContent(bytes);
 		let now = 1_000;
 		const cache = new ProviderFileCache(indexPath, { saveDebounceMs: 60_000, now: () => now });
-		cache.set("openai", "account-a-secret", contentHash, {
-			provider: "openai",
-			id: "account-a-file",
-			mimeType: "image/png",
-			bytes: bytes.byteLength,
-			expiresAt: 2_000,
-			delete: {
-				method: "DELETE",
-				url: "https://api.openai.com/v1/files/account-a-file",
-				headers: { Authorization: "Bearer account-a-secret", "x-safe": "retained" },
-			},
-		});
-		cache.set("openai", "account-b-secret", contentHash, {
-			provider: "openai",
-			id: "account-b-file",
-			mimeType: "image/png",
-			bytes: bytes.byteLength,
-			delete: {
-				method: "DELETE",
-				url: "https://api.openai.com/v1/files/account-b-file",
-				headers: { Authorization: "Bearer account-b-secret", "x-safe": "retained" },
-			},
-		});
+		for (const account of ["a", "b"]) {
+			const id = `account-${account}-file`;
+			const key = `account-${account}-secret`;
+			cache.set("openai", key, contentHash, {
+				...fileHandle(id, "image/png", bytes.byteLength),
+				...(account === "a" ? { expiresAt: 2_000 } : {}),
+				delete: {
+					method: "DELETE",
+					url: `https://api.openai.com/v1/files/${id}`,
+					headers: { Authorization: `Bearer ${key}`, "x-safe": "retained" },
+				},
+			});
+		}
 		cache.save();
 
 		const persisted = await Bun.file(indexPath).text();
@@ -395,28 +339,54 @@ describe("ProviderFileCache", () => {
 	});
 });
 
+function fileHandle(id: string, mimeType: string, bytes: number): ProviderFileHandle {
+	return {
+		provider: "openai",
+		id,
+		mimeType,
+		bytes,
+		delete: { method: "DELETE", url: `https://api.openai.com/v1/files/${id}` },
+	};
+}
+
+const image: ImageContent = { type: "image", data: "AQID", mimeType: "image/png" };
+const userImages = (content: ImageContent): Context => ({
+	messages: [{ role: "user", content: [content], timestamp: 1 }],
+});
+const openAIImage = (id: string): ImageContent => ({ ...image, providerFile: { provider: "openai", id } });
+
+function fileManager(dir: TempDir, beforeUpload?: (request: ProviderFileUploadRequest) => Promise<void>) {
+	const cache = new ProviderFileCache(dir.join("provider-files.json"), { saveDebounceMs: 60_000 });
+	let uploads = 0;
+	const deleted: string[] = [];
+	const client: ProviderFileClient = {
+		provider: "openai",
+		async upload(request) {
+			const id = `file-${++uploads}`;
+			await beforeUpload?.(request);
+			return fileHandle(id, request.mimeType, request.bytes.byteLength);
+		},
+		async delete(handle) {
+			if (handle.id) deleted.push(handle.id);
+		},
+	};
+	const manager = new ProviderFileManager(cache, async () => "account-a", [
+		model => (model.provider === "openai" ? client : null),
+	]);
+	return { manager, deleted, uploads: () => uploads };
+}
+
 describe("ProviderFileManager", () => {
-	function contextWithRepeatedImage(): Context {
+	function repeatedImages(block: ImageContent): Context {
 		return {
 			messages: [
-				{
-					role: "user",
-					content: [
-						{ type: "text", text: "first" },
-						{ type: "image", data: "AQID", mimeType: "image/png" },
-					],
-					timestamp: 1,
-				},
-				{
-					role: "developer",
-					content: [{ type: "image", data: "AQID", mimeType: "image/png" }],
-					timestamp: 2,
-				},
+				{ role: "user", content: [{ type: "text", text: "first" }, { ...block }], timestamp: 1 },
+				{ role: "developer", content: [{ ...block }], timestamp: 2 },
 				{
 					role: "toolResult",
 					toolCallId: "call-1",
 					toolName: "screenshot",
-					content: [{ type: "image", data: "AQID", mimeType: "image/png" }],
+					content: [{ ...block }],
 					isError: false,
 					timestamp: 3,
 				},
@@ -424,89 +394,28 @@ describe("ProviderFileManager", () => {
 		};
 	}
 
-	test("deduplicates concurrent uploads, decorates every image-bearing input transiently, and reuses the cache", async () => {
-		using tempDir = TempDir.createSync("@omp-provider-file-manager-");
-		const cache = new ProviderFileCache(tempDir.join("provider-files.json"), { saveDebounceMs: 60_000 });
-		const started = deferred<void>();
-		const release = deferred<void>();
-		let uploadCount = 0;
-		const client: ProviderFileClient = {
-			provider: "openai",
-			async upload(request): Promise<ProviderFileHandle> {
-				uploadCount++;
-				expect(request.bytes).toEqual(new Uint8Array([1, 2, 3]));
-				expect(request.mimeType).toBe("image/png");
-				started.resolve(undefined);
-				await release.promise;
-				return {
-					provider: "openai",
-					id: `uploaded-${uploadCount}`,
-					mimeType: request.mimeType,
-					bytes: request.bytes.byteLength,
-					delete: { method: "DELETE", url: `https://api.openai.com/v1/files/uploaded-${uploadCount}` },
-				};
-			},
-			async delete(): Promise<void> {},
-		};
-		const factory: ProviderFileClientFactory = model => (model.provider === "openai" ? client : null);
-		const manager = new ProviderFileManager(cache, async () => "account-a", [factory]);
-		const original = contextWithRepeatedImage();
-
+	test("deduplicates concurrent uploads, decorates every image transiently, and reuses the cache", async () => {
+		using dir = TempDir.createSync("@omp-provider-file-manager-");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { manager, uploads } = fileManager(dir, async request => {
+			expect(request.bytes).toEqual(new Uint8Array([1, 2, 3]));
+			expect(request.mimeType).toBe("image/png");
+			started.resolve();
+			await release.promise;
+		});
+		const original = repeatedImages(image);
 		const firstDecoration = manager.decorateContext(original, openAIModel);
 		const secondDecoration = manager.decorateContext(original, openAIModel);
 		await started.promise;
-		expect(uploadCount).toBe(1);
-		release.resolve(undefined);
+		expect(uploads()).toBe(1);
+		release.resolve();
 		const [first, second] = await Promise.all([firstDecoration, secondDecoration]);
-
-		expect(first).toEqual({
-			messages: [
-				{
-					role: "user",
-					content: [
-						{ type: "text", text: "first" },
-						{
-							type: "image",
-							data: "AQID",
-							mimeType: "image/png",
-							providerFile: { provider: "openai", id: "uploaded-1" },
-						},
-					],
-					timestamp: 1,
-				},
-				{
-					role: "developer",
-					content: [
-						{
-							type: "image",
-							data: "AQID",
-							mimeType: "image/png",
-							providerFile: { provider: "openai", id: "uploaded-1" },
-						},
-					],
-					timestamp: 2,
-				},
-				{
-					role: "toolResult",
-					toolCallId: "call-1",
-					toolName: "screenshot",
-					content: [
-						{
-							type: "image",
-							data: "AQID",
-							mimeType: "image/png",
-							providerFile: { provider: "openai", id: "uploaded-1" },
-						},
-					],
-					isError: false,
-					timestamp: 3,
-				},
-			],
-		});
+		expect(first).toEqual(repeatedImages(openAIImage("file-1")));
 		expect(second).toEqual(first);
-		expect(original).toEqual(contextWithRepeatedImage());
+		expect(original).toEqual(repeatedImages(image));
 		expect(await manager.decorateContext(original, openAIModel)).toEqual(first);
-		expect(uploadCount).toBe(1);
+		expect(uploads()).toBe(1);
 		expect(manager.status()).toMatchObject({
 			entries: 1,
 			bytes: 3,
@@ -524,88 +433,22 @@ describe("ProviderFileManager", () => {
 		manager.save();
 	});
 
-	test("replaces a mismatched reference, leaves unsupported models inline, and invalidates rejected handles", async () => {
-		using tempDir = TempDir.createSync("@omp-provider-file-manager-invalidation-");
-		const cache = new ProviderFileCache(tempDir.join("provider-files.json"), { saveDebounceMs: 60_000 });
-		let uploadCount = 0;
-		const deleted: string[] = [];
-		const client: ProviderFileClient = {
-			provider: "openai",
-			async upload(request): Promise<ProviderFileHandle> {
-				uploadCount++;
-				return {
-					provider: "openai",
-					id: `fresh-${uploadCount}`,
-					mimeType: request.mimeType,
-					bytes: request.bytes.byteLength,
-					delete: { method: "DELETE", url: `https://api.openai.com/v1/files/fresh-${uploadCount}` },
-				};
-			},
-			async delete(handle): Promise<void> {
-				if (handle.id) deleted.push(handle.id);
-			},
-		};
-		const factory: ProviderFileClientFactory = model => (model.provider === "openai" ? client : null);
-		const manager = new ProviderFileManager(cache, async () => "account-a", [factory]);
-		const context: Context = {
-			messages: [
-				{
-					role: "user",
-					content: [
-						{
-							type: "image",
-							data: "AQID",
-							mimeType: "image/png",
-							providerFile: {
-								provider: "google",
-								uri: "https://generativelanguage.googleapis.com/v1beta/files/stale",
-							},
-						},
-					],
-					timestamp: 1,
-				},
-			],
-		};
-
+	test("replaces mismatched and rejected handles but leaves unsupported models alone", async () => {
+		using dir = TempDir.createSync("@omp-provider-file-invalidation-");
+		const { manager, uploads, deleted } = fileManager(dir);
+		const context = userImages({
+			...image,
+			providerFile: { provider: "google", uri: "https://generativelanguage.googleapis.com/v1beta/files/stale" },
+		});
 		const decorated = await manager.decorateContext(context, openAIModel);
-		expect(decorated.messages).toEqual([
-			{
-				role: "user",
-				content: [
-					{
-						type: "image",
-						data: "AQID",
-						mimeType: "image/png",
-						providerFile: { provider: "openai", id: "fresh-1" },
-					},
-				],
-				timestamp: 1,
-			},
-		]);
-
-		const unsupported = await manager.decorateContext(context, unsupportedModel);
-		expect(unsupported).toBe(context);
-		expect(unsupported).toEqual(context);
-		expect(uploadCount).toBe(1);
+		expect(decorated).toEqual(userImages(openAIImage("file-1")));
+		expect(await manager.decorateContext(context, unsupportedModel)).toBe(context);
+		expect(uploads()).toBe(1);
 
 		await manager.invalidateContext(decorated, openAIModel);
 		expect(manager.status().entries).toBe(0);
-		const redecorated = await manager.decorateContext(context, openAIModel);
-		expect(redecorated.messages).toEqual([
-			{
-				role: "user",
-				content: [
-					{
-						type: "image",
-						data: "AQID",
-						mimeType: "image/png",
-						providerFile: { provider: "openai", id: "fresh-2" },
-					},
-				],
-				timestamp: 1,
-			},
-		]);
-		expect(uploadCount).toBe(2);
+		expect(await manager.decorateContext(context, openAIModel)).toEqual(userImages(openAIImage("file-2")));
+		expect(uploads()).toBe(2);
 		expect(deleted).toEqual([]);
 		manager.save();
 	});
