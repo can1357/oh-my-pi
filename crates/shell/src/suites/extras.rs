@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	session::{RunStdio, Session, SessionConfig},
-	testkit::test_executable,
+	testkit::{test_executable, test_executable_word},
 	vfs::VfsFs,
 };
 
@@ -237,7 +237,7 @@ async fn env_clear_and_unset_remove_inherited_non_shell_entries() {
 		("PI_PROBE-DASH", "1"),
 		("PI_PROBE_PLAIN", "1"),
 	]);
-	let env = test_executable("env").display().to_string();
+	let env = test_executable_word("env");
 	let plain = out(&mut s, &env).await;
 	assert!(plain.lines().any(|line| line == "PI_PROBE-DASH=1"));
 	assert!(plain.lines().any(|line| line == "PI_PROBE_PLAIN=1"));
@@ -270,7 +270,7 @@ async fn xargs_runs_builtins_and_programs() {
 	let mut s = session();
 	assert_eq!(out(&mut s, "printf '1\\n2\\n' | xargs -n1 echo").await, "1\n2\n");
 	assert_eq!(out(&mut s, "echo hi | xargs sh -c 'echo \"[$1]\"' sh").await, "[hi]\n");
-	let program = format!("echo hi | xargs {}", test_executable("echo").display());
+	let program = format!("echo hi | xargs {}", test_executable_word("echo"));
 	assert_eq!(out(&mut s, &program).await, "hi\n");
 	assert_eq!(out(&mut s, "printf 'b\\na\\n' | xargs -n1 echo | sort").await, "a\nb\n");
 }
@@ -442,7 +442,7 @@ async fn suspend_is_withheld_and_exec_spares_pi() {
 	let ran = run(&mut s, "suspend -f; echo \"status $?\"").await;
 	assert_eq!(ran.stdout, "status 1\n");
 	assert_eq!(ran.stderr, "suspend: not available in this shell\n");
-	let echo = test_executable("echo").display().to_string();
+	let echo = test_executable_word("echo");
 	assert_eq!(out(&mut s, &format!("(exec {echo} hi); echo after")).await, "hi\nafter\n");
 	// `exec` of a program ends the run, not pi; the session goes on.
 	assert_eq!(out(&mut s, &format!("exec {echo} bye; echo unreachable")).await, "bye\n");

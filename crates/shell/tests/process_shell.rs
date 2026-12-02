@@ -9,7 +9,7 @@ use std::{io, os::unix::process::CommandExt, path::Path, process::Command};
 
 use omp_shell::{
 	sys::proc::{self, ProcState},
-	testkit::test_executable,
+	testkit::test_executable_word,
 };
 use pty_support::{Spawn, TIMEOUT};
 
@@ -138,7 +138,7 @@ fn command_strings_and_exit_statuses_match_zsh() {
 #[test]
 fn a_standalone_exit_ends_running_background_externals() {
 	let script =
-		format!("{} 31 >/dev/null 2>&1 </dev/null & echo $!", test_executable("sleep").display());
+		format!("{} 31 >/dev/null 2>&1 </dev/null & echo $!", test_executable_word("sleep"));
 	let out = Command::new(pty_support::obash())
 		.args(["-c", script.as_str()])
 		.output()
@@ -164,8 +164,7 @@ fn a_standalone_exit_ends_running_background_externals() {
 /// the shell's virtual pid, unknown to the system.
 #[test]
 fn a_background_pipelines_bang_is_its_last_process() {
-	let [mktemp, sleep, rm] =
-		["mktemp", "sleep", "rm"].map(|name| test_executable(name).display().to_string());
+	let [mktemp, sleep, rm] = ["mktemp", "sleep", "rm"].map(test_executable_word);
 	let script = format!(
 		"T=$({mktemp}); {sleep} 0.1 | /bin/sh -c 'echo $$ >\"$1\"; exec sleep 0.1' sh $T & p=$!; \
 		 wait; [[ $p == $(<$T) ]] && print last; {rm} -f $T"

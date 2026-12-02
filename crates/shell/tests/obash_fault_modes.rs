@@ -8,7 +8,7 @@ mod obash_support;
 
 use std::{collections::HashMap, fs, path::Path, process::Output};
 
-use omp_shell::testkit::{golden, test_executable};
+use omp_shell::testkit::{golden, test_executable_word};
 
 use crate::obash_support::open_fds;
 
@@ -123,7 +123,7 @@ fn exec_mode_events_name_only_announced_units() {
 /// external (its host fds and stdio), the losses a snapshot of `script`
 /// reports, and this test process's own fds.
 fn fd_report(script: &str) -> String {
-	let (ls, _) = obash(&["-c", &format!("{} -l /dev/fd/", test_executable("ls").display())], &[]);
+	let (ls, _) = obash(&["-c", &format!("{} -l /dev/fd/", test_executable_word("ls"))], &[]);
 	let dir = tempfile::tempdir().unwrap();
 	let log = dir.path().join("lost.log");
 	obash(&["-c", script], &[
@@ -217,7 +217,7 @@ fn kill_self() -> String {
 	format!(
 		"trap 'echo caught' USR1; i=0; while [ $i -lt 20 ]; do i=$((i + 1)); done; {} -USR1 $$; \
 		 echo after $i",
-		test_executable("kill").display()
+		test_executable_word("kill")
 	)
 }
 
@@ -321,8 +321,8 @@ fn a_fifo_read_in_flight_survives_snapshots() {
 		"f='{}'; {} -f \"$f\"; mkfifo \"$f\"; echo 'echo four - OK' > \"$f\" & {} 0.2; . \"$f\"; \
 		 echo $?; i=0; while [ $i -lt 20 ]; do i=$((i + 1)); done; echo end $i",
 		fifo.display(),
-		test_executable("rm").display(),
-		test_executable("sleep").display()
+		test_executable_word("rm"),
+		test_executable_word("sleep")
 	);
 	for (fault, mode) in [("1:1", "step"), ("2:1", "exec"), ("3:5", "exec")] {
 		let (plain, _) = same_as_plain(&script, fault, mode, &[]);
@@ -336,7 +336,7 @@ fn a_fifo_read_in_flight_survives_snapshots() {
 fn external_in_flight() -> String {
 	format!(
 		"{} 0.3 & /bin/sh -c :; i=0; while [ $i -lt 100 ]; do i=$((i + 1)); done; wait; echo done $i",
-		test_executable("sleep").display()
+		test_executable_word("sleep")
 	)
 }
 

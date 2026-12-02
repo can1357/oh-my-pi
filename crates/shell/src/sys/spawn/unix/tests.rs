@@ -23,7 +23,7 @@ use crate::{
 		proc::{self, ProcState},
 		spawn::{NativeSpawner, Sessions, SpawnConfig},
 	},
-	testkit::test_executable,
+	testkit::{test_executable, test_executable_word},
 };
 
 const LONG: Duration = Duration::from_secs(20);
@@ -289,9 +289,9 @@ fn exit_codes_and_group_signals_are_reported() {
 fn parked_waiters_report_each_external_its_own_exit() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Inherit, Duration::from_secs(2));
-	let sleep = test_executable("sleep");
+	let sleep = test_executable_word("sleep");
 	let scripts: Vec<Vec<BString>> = (0..super::IDLE_MAX + 4)
-		.map(|i| sh(&format!("{} 0.2; exit {i}", sleep.display())))
+		.map(|i| sh(&format!("{sleep} 0.2 || exit 99; exit {i}")))
 		.collect();
 	let mut running: Vec<_> = scripts
 		.iter()
@@ -571,7 +571,7 @@ fn child_of(parent: i32) -> proc::ProcInfo {
 fn inherit_keeps_the_hosts_group_and_signals_only_the_child() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Inherit, Duration::from_secs(2));
-	let a = sh(&format!("{} 30 & wait", test_executable("sleep").display()));
+	let a = sh(&format!("{} 30 & wait", test_executable_word("sleep")));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid();
 	assert_eq!((pgid(pid), sid(pid)), (pgid(0), our_sid()), "host's group and session");
@@ -608,7 +608,7 @@ fn inherit_abandon_escalation_spares_the_hosts_group() {
 		.unwrap();
 	assert_eq!(pgid(bystander.id()), pgid(0));
 	// `exec` keeps the ignored TERM: one process that only KILL ends.
-	let a = sh(&format!("trap '' TERM; exec {} 30", test_executable("sleep").display()));
+	let a = sh(&format!("trap '' TERM; exec {} 30", test_executable_word("sleep")));
 	let p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	until("exec'd", || proc::info(pid).is_some_and(|i| i.name == "sleep"));
@@ -659,8 +659,8 @@ fn inherit_leftovers_track_the_child_itself() {
 fn stop_and_cont_reach_every_member_of_the_group() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(2));
-	let sleep = test_executable("sleep");
-	let a = sh(&format!("{0} 30 & {0} 30 & wait", sleep.display()));
+	let sleep = test_executable_word("sleep");
+	let a = sh(&format!("{sleep} 30 & {sleep} 30 & wait"));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
 	until("three members", || live_group(group).len() == 3);
@@ -688,7 +688,7 @@ fn abandon_escalates(grace: Duration) -> Duration {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, grace);
 	// The trap makes sh and the sleep it starts ignore TERM.
-	let a = sh(&format!("trap '' TERM; {} 30; exit 0", test_executable("sleep").display()));
+	let a = sh(&format!("trap '' TERM; {} 30; exit 0", test_executable_word("sleep")));
 	let p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
 	let mut members = Vec::new();
@@ -747,7 +747,7 @@ fn output_written_after_the_extproc_is_dropped_still_arrives() {
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let out = MemFile::default();
-	let a = sh(&format!("{} 0.3; echo late", test_executable("sleep").display()));
+	let a = sh(&format!("{} 0.3; echo late", test_executable_word("sleep")));
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
 	sp.lineage = crate::bash::Lineage { label: 0, detached: true };
@@ -779,8 +779,8 @@ fn abandoned_external_is_killed_after_the_default_grace() {
 fn abandon_sends_term_to_the_whole_group_at_once() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(60));
-	let sleep = test_executable("sleep");
-	let a = sh(&format!("{0} 30 & {0} 30 & wait", sleep.display()));
+	let sleep = test_executable_word("sleep");
+	let a = sh(&format!("{sleep} 30 & {sleep} 30 & wait"));
 	let p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
 	until("members up", || live_group(group).len() == 3);
@@ -829,7 +829,7 @@ fn cancel_kills_a_stopped_grandchild_in_a_session_of_its_own() {
 	let a = sh(&format!(
 		"{} -e '$SIG{{HUP}} = $SIG{{TERM}} = q(IGNORE); use POSIX (); POSIX::setsid() > 0 or die; \
 		 kill(q(STOP), $$); sleep 30' & wait",
-		test_executable("perl").display()
+		test_executable_word("perl")
 	));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
@@ -851,7 +851,7 @@ fn cancel_kills_a_stopped_grandchild_in_a_session_of_its_own() {
 fn a_scripts_term_does_not_escalate() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Detach, Duration::from_millis(100));
-	let a = sh(&format!("trap '' TERM; while :; do {} 1; done", test_executable("sleep").display()));
+	let a = sh(&format!("trap '' TERM; while :; do {} 1; done", test_executable_word("sleep")));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	// The first sleep is forked after the trap is set: TERM is ignored now.
@@ -1464,8 +1464,8 @@ fn one_way_extra_fds_can_be_opened_by_path() {
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let (sub_out, out) = (MemFile::writer(), MemFile::default());
-	let cat = test_executable("cat");
-	let a = sh(&format!("{} /dev/fd/63; echo to-sub > /dev/fd/62", cat.display()));
+	let cat = test_executable_word("cat");
+	let a = sh(&format!("{cat} /dev/fd/63; echo to-sub > /dev/fd/62"));
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
 	sp.extra_fds = vec![
@@ -1484,7 +1484,7 @@ fn leftovers_lists_and_kills_processes_that_outlive_their_command() {
 	for sessions in [Sessions::Detach, Sessions::Share] {
 		let s = spawner(sessions, Duration::from_secs(2));
 		// The background sleep outlives sh in sh's group and session.
-		let a = sh(&format!("{} 30 & exit 0", test_executable("sleep").display()));
+		let a = sh(&format!("{} 30 & exit 0", test_executable_word("sleep")));
 		let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 		assert_eq!(wait(&mut p), ExitStatus::Exited(0));
 		drop(p);
@@ -1535,7 +1535,7 @@ fn a_parked_external_wakes_the_parker_at_its_exit() {
 	let env = EnvView::default();
 	let s = parked_spawner(Duration::from_secs(2));
 	let mut parker = crate::sys::Parker::new();
-	let sleep = format!("{} 0.2; exit 5", test_executable("sleep").display());
+	let sleep = format!("{} 0.2 || exit 99; exit 5", test_executable_word("sleep"));
 	for (script, status) in [
 		(sleep.as_str(), ExitStatus::Exited(5)),
 		("kill -KILL $$", ExitStatus::Signaled(Signal::Kill)),
@@ -1561,9 +1561,9 @@ fn parked_externals_deliver_output_and_their_own_exits() {
 	let s = parked_spawner(Duration::from_secs(2));
 	let mut parker = crate::sys::Parker::new();
 	let outs: Vec<MemFile> = (0..6).map(|_| MemFile::default()).collect();
-	let sleep = test_executable("sleep");
+	let sleep = test_executable_word("sleep");
 	let scripts: Vec<Vec<BString>> = (0..6)
-		.map(|i| sh(&format!("{} 0.{i}; printf out{i}; exit {i}", sleep.display())))
+		.map(|i| sh(&format!("{sleep} 0.{i} || exit 99; printf out{i}; exit {i}")))
 		.collect();
 	let mut running: Vec<_> = scripts
 		.iter()
@@ -1590,7 +1590,7 @@ fn parked_externals_are_reaped_after_abandon_and_work_without_a_parker() {
 	let env = EnvView::default();
 	let s = parked_spawner(Duration::from_millis(300));
 	let parker = crate::sys::Parker::new();
-	let a = sh(&format!("trap '' TERM; exec {} 30", test_executable("sleep").display()));
+	let a = sh(&format!("trap '' TERM; exec {} 30", test_executable_word("sleep")));
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	let waker = parker.waker().clone();

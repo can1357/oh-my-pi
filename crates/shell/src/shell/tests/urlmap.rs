@@ -158,7 +158,7 @@ async fn an_external_gets_the_host_path_behind_a_mounted_url() {
 		"{}{} local://x.txt; /bin/sh -c 'printf \"%s\\n\" \"$@\"' sh local://x.txt skill://review \
 		 https://example.com/a",
 		fixture.mounts(),
-		test_executable("cat").display(),
+		test_executable_word("cat"),
 	);
 
 	let (result, output) = execute_captured(command).await;

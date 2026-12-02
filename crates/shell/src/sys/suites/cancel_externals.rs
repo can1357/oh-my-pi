@@ -42,7 +42,7 @@ use crate::{
 		FakeHost,
 		fault::skeleton_init,
 		run::{Stop, advance, advance_or_blocked},
-		test_executable,
+		test_executable_word,
 	},
 };
 
@@ -186,8 +186,8 @@ fn assert_killed_after_the_grace(case: &Case, sid: i32, procs: usize, t0: Instan
 fn cancel_term_reaches_the_externals_whole_group_at_once() {
 	// `sh` does not forward TERM to its children: they die only if the
 	// signal goes to the group.
-	let sleep = test_executable("sleep");
-	let script = format!("/bin/sh -c '{0} 30 & {0} 30; wait'", sleep.display());
+	let sleep = test_executable_word("sleep");
+	let script = format!("/bin/sh -c '\"$1\" 30 & \"$1\" 30; wait' _ {sleep}");
 	let mut case = Case::start(Sessions::Detach, &script, 3, 2);
 	let sid = case.leader();
 	let (status, done, t0) = case.cancel();
@@ -201,8 +201,8 @@ fn cancel_term_reaches_the_externals_whole_group_at_once() {
 
 #[test]
 fn cancel_term_kills_a_group_ignoring_term_after_the_default_grace() {
-	let sleep = test_executable("sleep");
-	let script = format!("/bin/sh -c 'trap \"\" TERM; {0} 30 & {0} 30; wait'", sleep.display());
+	let sleep = test_executable_word("sleep");
+	let script = format!("/bin/sh -c 'trap \"\" TERM; \"$1\" 30 & \"$1\" 30; wait' _ {sleep}");
 	let mut case = Case::start(Sessions::Detach, &script, 3, 2);
 	let sid = case.leader();
 	let (status, done, t0) = case.cancel();
@@ -215,10 +215,10 @@ fn cancel_term_kills_a_group_ignoring_term_after_the_default_grace() {
 /// once (it ignores it) and KILL after the grace.
 #[test]
 fn cancel_term_with_a_shell_trap_runs_it_and_still_kills_the_external_group() {
-	let sleep = test_executable("sleep");
+	let sleep = test_executable_word("sleep");
 	let script = format!(
-		"trap 'echo trapped' TERM\n/bin/sh -c 'trap \"\" TERM; {0} 30 & {0} 30; wait'",
-		sleep.display()
+		"trap 'echo trapped' TERM\n/bin/sh -c 'trap \"\" TERM; \"$1\" 30 & \"$1\" 30; wait' _ \
+		 {sleep}"
 	);
 	let mut case = Case::start(Sessions::Detach, &script, 3, 2);
 	let sid = case.leader();
@@ -233,8 +233,8 @@ fn cancel_term_with_a_shell_trap_runs_it_and_still_kills_the_external_group() {
 /// it, and is swept from the session when the grace is over.
 #[test]
 fn cancel_term_sweeps_a_grandchild_that_outlives_its_leader() {
-	let sleep = test_executable("sleep");
-	let script = format!("/bin/sh -c '(trap \"\" TERM; exec {} 30) & wait'", sleep.display());
+	let sleep = test_executable_word("sleep");
+	let script = format!("/bin/sh -c '(trap \"\" TERM; exec \"$1\" 30) & wait' _ {sleep}");
 	let mut case = Case::start(Sessions::Detach, &script, 2, 1);
 	let sid = case.leader();
 	let (status, done, t0) = case.cancel();
@@ -253,8 +253,8 @@ fn cancel_term_sweeps_a_grandchild_that_outlives_its_leader() {
 /// survive it.
 #[test]
 fn inherit_cancel_reaches_only_the_external_itself() {
-	let sleep = test_executable("sleep");
-	let script = format!("/bin/sh -c 'trap \"\" TERM; {0} 30 & {0} 30; wait'", sleep.display());
+	let sleep = test_executable_word("sleep");
+	let script = format!("/bin/sh -c 'trap \"\" TERM; \"$1\" 30 & \"$1\" 30; wait' _ {sleep}");
 	let mut case = Case::start(Sessions::Inherit, &script, 1, 0);
 	let pid = case.leader();
 	let mut children = Vec::new();

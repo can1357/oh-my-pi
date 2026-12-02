@@ -950,7 +950,7 @@ async fn stopped_later_pipeline_stage_finishes_once_continued() {
 	let _cleanup = PidfileProcessCleanup(vec![pidfile.clone()]);
 	let command = format!(
 		"{} | /bin/sh -c {} sh {}",
-		test_executable("yes").display(),
+		test_executable_word("yes"),
 		quote_arg("echo $$ > \"$1\"; kill -STOP $$"),
 		quote_arg(pidfile.to_str().expect("utf8 pidfile")),
 	);
@@ -1235,7 +1235,7 @@ async fn stopped_background_job_does_not_stop_foreground_process() {
 	wait_until_stopped(&pinned_process(background_pid)).await;
 
 	let foreground = session
-		.run_test(format!("{} 1", test_executable("sleep").display()), &stdio)
+		.run_test(format!("{} 1", test_executable_word("sleep")), &stdio)
 		.await
 		.expect("foreground sleep");
 	assert_eq!(

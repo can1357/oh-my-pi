@@ -13,7 +13,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 #[cfg(unix)]
-use omp_shell::testkit::test_executable;
+use omp_shell::testkit::test_executable_word;
 use omp_shell::{
 	ShellExecuteOptions, StreamSinks,
 	cancel::{AbortReason, CancelToken},
@@ -512,7 +512,7 @@ async fn external_commands_receive_host_paths_for_url_environment_values() {
 	let docs = directory.path().join("docs");
 	fs::create_dir(&docs).expect("provider directory");
 	fs::write(docs.join("a.txt"), b"alpha\n").expect("document");
-	let printenv = test_executable("printenv").display().to_string();
+	let printenv = test_executable_word("printenv");
 	let script = format!(
 		"LEAF=virtual://docs/a.txt WEB=https://example.com/x GONE=virtual://../escape /bin/sh -c \
 		 'printf \"%s\\n\" \"$LEAF\" \"$WEB\" \"$GONE\"'; env VIA_ENV=virtual://docs {printenv} \
@@ -626,7 +626,7 @@ async fn external_commands_start_in_backed_working_directories_only() {
 	#[cfg(unix)]
 	let script = format!(
 		"cd virtual://docs && /bin/sh -c 'printf %s \"$PWD\"' && {} PWD",
-		test_executable("printenv").display()
+		test_executable_word("printenv")
 	);
 	#[cfg(windows)]
 	let script = "cd virtual://docs && cmd.exe /c cd && cmd.exe /c echo %PWD%";
@@ -1077,7 +1077,7 @@ async fn url_spawn_and_output_pumps_run_on_a_current_thread_runtime() {
 			directory.path(),
 			&format!(
 				"/bin/sh -c 'printf \"%s\\n\" \"$0\"; sleep 0.05; echo late' virtual://a.txt | {}",
-				test_executable("cat").display()
+				test_executable_word("cat")
 			),
 		),
 	)

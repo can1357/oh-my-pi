@@ -10,7 +10,10 @@ use tokio::process::Command;
 
 use super::*;
 #[cfg(unix)]
-use crate::{proctree, testkit::test_executable};
+use crate::{
+	proctree,
+	testkit::{test_executable, test_executable_word},
+};
 
 mod builtins;
 mod direnv;

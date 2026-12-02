@@ -100,7 +100,7 @@ async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 	let background = format!(
 		"/bin/sh -c 'echo LEAKED >&2; if [ $? -ne 0 ]; then echo closed; fi' 2>&- >f & {} f; wait \
 		 $!; echo s=$?",
-		test_executable("cat").display()
+		test_executable_word("cat")
 	);
 	check(&[
 		Row {

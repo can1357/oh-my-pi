@@ -3,15 +3,21 @@
 //! its parent's, not the subshell's.
 #![cfg(unix)]
 
-use omp_shell::{Shell, ShellRunOptions, cancel::CancelToken, testkit::test_executable};
+use omp_shell::{
+	Shell, ShellRunOptions,
+	cancel::CancelToken,
+	testkit::{shell_quote, test_executable, test_executable_word},
+};
 
-/// The directory `PATH` has `name` in, for a `PATH` that holds that program.
+/// The directory `PATH` has `name` in, shell-quoted for a `PATH=` assignment.
 fn directory_of(name: &str) -> String {
-	test_executable(name)
+	let path = test_executable(name);
+	let dir = path
 		.parent()
 		.expect("a program's directory")
-		.display()
-		.to_string()
+		.to_str()
+		.expect("utf8 program directory");
+	shell_quote(dir)
 }
 
 /// Runs each script in a fresh shell and asserts the expected output and
@@ -50,7 +56,7 @@ async fn assert_shell_outputs(rows: &[(&str, &str)]) {
 /// while it is running, and the usual job-control operations still work.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_background_extra_has_an_os_pid() {
-	let ps = test_executable("ps").display().to_string();
+	let ps = test_executable_word("ps");
 	let yes = format!(
 		r#"PATH={}
 yes >/dev/null & P=$!
@@ -115,8 +121,8 @@ wait "$wrapped"; timeout_status=$?
 [ "$absent" -ge 1073741824 ] && [ "$nonexec" -ge 1073741824 ] &&
 [ "$external" -lt 1073741824 ] && [ "$wrapped" -lt 1073741824 ] &&
 printf 'statuses=%s,%s,%s,%s,%s\n' "$a" "$n" "$fg" "$bg" "$timeout_status""#,
-		test_executable("mktemp").display(),
-		test_executable("chmod").display()
+		test_executable_word("mktemp"),
+		test_executable_word("chmod")
 	);
 	assert_shell_outputs(&[(script.as_str(), "foreground timeout\nstatuses=0,0,0,19,21\n")]).await;
 }
@@ -127,7 +133,7 @@ printf 'statuses=%s,%s,%s,%s,%s\n' "$a" "$n" "$fg" "$bg" "$timeout_status""#,
 async fn every_subshell_sees_the_parents_bang() {
 	let sleep = format!(
 		r#"{} 0.1 & [ "$!" = "$(echo $!)" ] && echo same || echo differ; wait"#,
-		test_executable("sleep").display()
+		test_executable_word("sleep")
 	);
 	assert_shell_outputs(&[
 		(sleep.as_str(), "same\n"),
@@ -165,7 +171,7 @@ async fn a_subshell_does_not_wait_for_its_parents_child() {
 async fn a_background_pipelines_bang_is_its_last_process() {
 	let script = format!(
 		r#"T=$(mktemp); {} 0.1 | /bin/sh -c 'echo $$ >"$1"; exec sleep 0.1' sh "$T" & p=$!; wait; [ "$p" = "$(cat "$T")" ] && echo last; rm -f "$T""#,
-		test_executable("sleep").display()
+		test_executable_word("sleep")
 	);
 	assert_shell_outputs(&[(script.as_str(), "last\n")]).await;
 }

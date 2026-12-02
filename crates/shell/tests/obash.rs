@@ -9,7 +9,7 @@ use std::{os::unix::process::CommandExt, time::UNIX_EPOCH};
 
 use omp_shell::testkit::golden;
 #[cfg(unix)]
-use omp_shell::testkit::test_executable;
+use omp_shell::testkit::{test_executable, test_executable_word};
 
 use crate::obash_support::{command, obash, output};
 
@@ -39,7 +39,7 @@ f() {{ echo exported:before; }}; export -f f
   [ "$(dirs -l -p)" = "$PWD" ] && echo stack:before ) &
 export FORK_VALUE=after FORK_LATER=after; f() {{ echo exported:after; }}
 pushd / >/dev/null; wait"#,
-		test_executable("pwd").display()
+		test_executable_word("pwd")
 	);
 	let out = output(
 		obash()
@@ -66,8 +66,7 @@ pushd / >/dev/null; wait"#,
 #[cfg(unix)]
 #[test]
 fn externals_are_awaited_and_obash_exits_cleanly() {
-	let [echo, cat, sleep] =
-		["echo", "cat", "sleep"].map(|name| test_executable(name).display().to_string());
+	let [echo, cat, sleep] = ["echo", "cat", "sleep"].map(test_executable_word);
 	let script = format!(
 		r#"{echo} fg; {echo} pipe | {cat}; x=$({echo} sub); echo "$x"
 {sleep} 0.05 & i=0
@@ -197,8 +196,7 @@ fn externals_start_where_read_stopped() {
 	let file = dir.path().join("lines");
 	let text: String = (1..=5000).map(|i| format!("line {i}\n")).collect();
 	fs::write(&file, text).unwrap();
-	let [truth, wc, tr] =
-		["true", "wc", "tr"].map(|name| test_executable(name).display().to_string());
+	let [truth, wc, tr] = ["true", "wc", "tr"].map(test_executable_word);
 	let script = format!(
 		r#"{{ read -r a; {truth}; read -r b; {wc} -l | {tr} -d ' '; }} < "$1"
 exec 3< "$1"
@@ -315,7 +313,7 @@ fn extras_come_before_path_unless_no_extras() {
 	let script = format!(
 		"type -t awk; awk 'BEGIN {{ system(\"echo ran\") }}'; yes | {} -n 1; echo \
 		 \"${{PIPESTATUS[*]}}\"",
-		test_executable("head").display()
+		test_executable_word("head")
 	);
 	let run = |own: &[&str]| {
 		let out = output(

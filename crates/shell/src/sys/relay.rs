@@ -417,7 +417,7 @@ mod tests {
 	use crate::{
 		session::{RunOptions, RunStdio, Session, SessionConfig},
 		sys::StdFs,
-		testkit::test_executable,
+		testkit::test_executable_word,
 	};
 
 	/// Decodes each byte as Latin-1; `hold` keeps the last byte of every read
@@ -564,7 +564,7 @@ mod tests {
 	async fn program_output_is_decoded_in_order() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
-		let cat = test_executable("cat").display().to_string();
+		let cat = test_executable_word("cat");
 		let out =
 			run(&mut session(false), &format!("printf 'a\\n'; {cat} {file}; printf 'b\\n'"), true)
 				.await;
@@ -576,7 +576,7 @@ mod tests {
 	async fn output_outside_a_text_capture_stays_raw() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
-		let cat = test_executable("cat").display().to_string();
+		let cat = test_executable_word("cat");
 		let out = run(&mut session(false), &format!("{cat} {file}"), false).await;
 		assert_eq!(out, LEGACY);
 	}
@@ -588,8 +588,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
 		let copy = dir.path().join("copy.txt");
-		let [cat, wc, tr] =
-			["cat", "wc", "tr"].map(|name| test_executable(name).display().to_string());
+		let [cat, wc, tr] = ["cat", "wc", "tr"].map(test_executable_word);
 		let out = run(
 			&mut session(false),
 			&format!("{cat} {file} | {wc} -c | {tr} -d ' \\n'; {cat} {file} > {}", copy.display()),
@@ -606,8 +605,7 @@ mod tests {
 	async fn command_substitution_takes_decoded_text() {
 		let dir = tempfile::tempdir().unwrap();
 		let file = legacy_file(dir.path());
-		let [cat, wc, tr] =
-			["cat", "wc", "tr"].map(|name| test_executable(name).display().to_string());
+		let [cat, wc, tr] = ["cat", "wc", "tr"].map(test_executable_word);
 		let out = run(
 			&mut session(false),
 			&format!("printf %s \"$({cat} {file})\" | {wc} -c | {tr} -d ' \\n'"),
@@ -671,8 +669,7 @@ mod tests {
 	/// pipes on the way never blocking the one thread.
 	#[tokio::test(flavor = "current_thread")]
 	async fn relays_and_pumps_run_on_a_current_thread_runtime() {
-		let [yes, head, cat] =
-			["yes", "head", "cat"].map(|name| test_executable(name).display().to_string());
+		let [yes, head, cat] = ["yes", "head", "cat"].map(test_executable_word);
 		let script =
 			&format!("big=$({yes} 0123456789 | {head} -n 20000); printf '%s\\n' \"$big\" | {cat}");
 		let (out, _) = tokio::time::timeout(
@@ -692,8 +689,7 @@ mod tests {
 	/// substitution still writes.
 	#[tokio::test(flavor = "current_thread")]
 	async fn procsub_bytes_a_feed_took_go_back_once_in_order() {
-		let [yes, head, cat] =
-			["yes", "head", "cat"].map(|name| test_executable(name).display().to_string());
+		let [yes, head, cat] = ["yes", "head", "cat"].map(test_executable_word);
 		let script = &format!(
 			"exec 4< <({yes} 0123456789 | {head} -n 30000)\n/bin/sh -c : <&4\n/bin/sh -c 'exit \
 			 0'\nx=$({cat} <&4)\ny=$({yes} 0123456789 | {head} -n 30000)\n[ \"$x\" = \"$y\" ] && \

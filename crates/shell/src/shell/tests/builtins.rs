@@ -2256,7 +2256,7 @@ async fn external_started_after_reader_exit_gets_sigpipe() {
 	let echo = test_executable("echo");
 	let command = format!(
 		"seq 1 3000 | xargs -n1 {} | head -2; echo \"PS=${{PIPESTATUS[1]}}\"",
-		echo.display()
+		test_executable_word("echo")
 	);
 	let (_, output) =
 		tokio::time::timeout(std::time::Duration::from_secs(20), execute_captured(command))
