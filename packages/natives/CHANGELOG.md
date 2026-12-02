@@ -14,6 +14,7 @@
 ### Changed
 
 - `highlightCode` now supports bat's set of about 220 grammars plus Stencil's. This adds languages such as Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly.
+- The built-in `rsync --iconv` with no local charset (`--iconv=` or `--iconv=.`) now takes the locale's charset, as rsync does: where the locale is not installed that is ASCII, so a non-ASCII file name fails with `cannot convert filename` instead of passing through unconverted ([#21326](https://github.com/can1357/oh-my-pi/pull/21326) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 
