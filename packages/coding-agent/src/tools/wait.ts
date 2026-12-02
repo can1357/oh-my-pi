@@ -380,8 +380,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		// Refreshes owned-service tracking only; jobs are in-process, so a hung
 		// daemon must not turn every wait into an error.
 		if (cfgLaunchEnabled.get(this.session.settings)) {
+			const refresh = listServicesTolerant(this.session, signal);
+			void refresh.catch(() => {});
+			// A job that settles while the daemon is still being reached ends the wait without it (#16303).
+			const settled = (manager?.getRunningJobs({ ownerId: senderId }) ?? []).map(job =>
+				job.promise.then(
+					() => {},
+					() => {},
+				),
+			);
 			try {
-				await listServicesTolerant(this.session, signal);
+				await Promise.race([refresh, ...settled]);
 			} catch (error) {
 				// An interrupt landing during the refresh (most often the notice
 				// of the job this wait is for) ends the wait as one landing just
