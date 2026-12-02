@@ -135,7 +135,7 @@ describe("ProcessWatch", () => {
 	});
 
 	it("tells the agent once, at the next turn boundary, about a job judged stalled above the threshold", async () => {
-		jobs = [job("bg1", "npm install", "fetching metadata"), job("bg2", "bun test", "12 pass")];
+		jobs = [job("bg1", "npm install", "fetching metadata\nretrying registry"), job("bg2", "bun test", "12 pass")];
 		judge.answer = id => (id === "bg1" ? { stalled: 0.7, progressing: 0.3 } : { progressing: 0.9, stalled: 0.1 });
 		start();
 
@@ -147,7 +147,7 @@ describe("ProcessWatch", () => {
 		const text = message.role === "custom" && typeof message.content === "string" ? message.content : "";
 		expect(text).toContain("bg1");
 		expect(text).toContain("looks stalled");
-		expect(text).toContain("fetching metadata");
+		expect(text).toContain("\n  Last output:\n  fetching metadata\n  retrying registry\n");
 		expect(text).not.toContain("bg2");
 		expect(drain(queue)).toHaveLength(0);
 	});

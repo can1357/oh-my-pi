@@ -390,8 +390,7 @@ function buildMessage(
 			command: escapeHarnessTags(job.command),
 			age: formatDuration(job.ageMs),
 			quiet: job.quietMs === undefined ? undefined : formatDuration(job.quietMs),
-			lastOutput:
-				job.lastOutput === undefined ? undefined : escapeHarnessTags(job.lastOutput).replace(/\n/g, "\n  "),
+			lastOutput: job.lastOutput === undefined ? undefined : escapeHarnessTags(job.lastOutput),
 			[job.verdict]: true,
 		})),
 	});
