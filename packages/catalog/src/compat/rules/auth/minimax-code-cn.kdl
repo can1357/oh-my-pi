@@ -1,5 +1,6 @@
 auth "minimax-code-cn" {
 	name "MiniMax Token Plan (China)"
+	logo "minimax-code"
 	login "api-key" {
 		auth-url "https://platform.minimaxi.com/subscribe/token-plan"
 		instructions "Subscribe to Token Plan and copy your API key"
