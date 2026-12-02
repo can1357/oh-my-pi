@@ -22,11 +22,11 @@ async function settle(): Promise<void> {
 }
 
 describe("session selector scope toggle", () => {
-	it("groups Tab results by project and navigates the grouped order", async () => {
+	it("lists Tab results newest first across projects, each naming its folder", async () => {
 		const local = createSession("local", "First local", "/work/amber");
 		const remote = createSession("remote", "Second project", "/work/cobalt");
 		const older = createSession("older", "Older local", "/work/amber");
-		// Interleave projects by recency: walking the flat order would select Remote second.
+		// Interleave projects by recency: another project's session sits between this folder's two.
 		local.modified = new Date("2024-01-04T00:00:00Z");
 		remote.modified = new Date("2024-01-03T00:00:00Z");
 		const folder = [local, older];
@@ -48,16 +48,17 @@ describe("session selector scope toggle", () => {
 			const rendered = picker.screen();
 			expect(rendered).toContain("(all projects)");
 			expect(rendered.match(/amber|First local|Older local|cobalt|Second project/g)).toEqual([
-				"amber",
 				"First local",
-				"Older local",
-				"cobalt",
+				"amber",
 				"Second project",
+				"cobalt",
+				"Older local",
+				"amber",
 			]);
 			picker.press("down");
-			expect(picker.enter()?.id).toBe(older.id);
-			picker.press("down");
 			expect(picker.enter()?.id).toBe(remote.id);
+			picker.press("down");
+			expect(picker.enter()?.id).toBe(older.id);
 			expect(loads).toBe(1);
 
 			// Toggling back returns to folder scope without reloading.
