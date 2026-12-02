@@ -41,6 +41,12 @@ const INACTIVE_SHARED_GATES_KEY = "inactiveSharedGates";
 const FAST_MODE_KEY = "fastMode";
 /** Usage-credit ("extra usage") spend row; fast mode bills against nothing else. */
 const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
+/**
+ * Report metadata key: the profile's rate-limit tier includes no subscription
+ * usage (`*_zero`, as usage-billed Enterprise seats report), so Extra Usage is
+ * the account's quota rather than an overage wallet.
+ */
+const SPEND_ONLY_KEY = "spendOnly";
 
 /**
  * Shared gates the payload positively declares inactive: the bucket field is
@@ -815,6 +821,12 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 		fetchFastModeEnabled(baseUrl, accessToken, ctx, params.signal),
 	]);
 	const plan = claudeProfilePlan(profile) ?? usageSubscriptionPlan(ctx.previousReport);
+	const rateLimitTier =
+		isRecord(profile) && isRecord(profile.organization) ? profile.organization.rate_limit_tier : undefined;
+	const spendOnly =
+		typeof rateLimitTier === "string"
+			? /_zero$/i.test(rateLimitTier)
+			: ctx.previousReport?.metadata?.[SPEND_ONLY_KEY];
 	const fastMode = fastModeEnabled ?? ctx.previousReport?.metadata?.[FAST_MODE_KEY];
 	if (!accountId || !email) {
 		const profileIdentity = extractProfileIdentity(profile);
@@ -838,6 +850,7 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 		...(credential.orgId ? { orgId: credential.orgId } : {}),
 		...(plan ? { subscriptionPlan: plan } : {}),
 		...(typeof fastMode === "boolean" ? { [FAST_MODE_KEY]: fastMode } : {}),
+		...(typeof spendOnly === "boolean" ? { [SPEND_ONLY_KEY]: spendOnly } : {}),
 	};
 	return result;
 }
@@ -966,15 +979,11 @@ function scopeClaudeLimitsForModel(
 		const gateRows = scopedWeeklyGates(report, kind);
 		for (const limit of trustGate ? gateRows.filter(trustGate) : gateRows) gates.add(limit);
 	}
-	// Usage-billed seats (Enterprise/Team) have no 5h/7d windows: the live
-	// payload declares both inactive, and Extra Usage is the account's wall.
-	// A missing window proves nothing (Max/Pro buckets without utilization are
-	// dropped), so the overage wallet stays out unless both are declared.
-	const inactive = report.metadata?.[INACTIVE_SHARED_GATES_KEY];
+	// Usage-billed seats have a zero rate-limit tier: no included usage, so
+	// Extra Usage is the account's wall. Elsewhere it is an overage wallet
+	// behind the 5h/7d windows, even while those are dormant, and stays out.
 	const spendIsQuota =
-		Array.isArray(inactive) &&
-		CLAUDE_SHARED_GATE_WINDOW_IDS.every(windowId => inactive.includes(windowId)) &&
-		!report.limits.some(limit => limit.scope.shared === true);
+		report.metadata?.[SPEND_ONLY_KEY] === true && !report.limits.some(limit => limit.scope.shared === true);
 	return report.limits.filter(
 		limit =>
 			limit.scope.shared === true ||
