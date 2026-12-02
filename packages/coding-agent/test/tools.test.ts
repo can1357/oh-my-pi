@@ -25,6 +25,7 @@ import { DEFAULT_FILE_LIMIT, GrepTool, MULTI_FILE_PER_FILE_MATCHES } from "../sr
 
 import { cfgEditFuzzyMatch, cfgEditFuzzyThreshold } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgReadDefaultLimit } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { toolWireSchema } from "@oh-my-pi/pi-ai";
 
 function getTextOutput(result: { content: ReadonlyArray<{ type: string; text?: string }> }): string {
 	return result.content
@@ -1479,10 +1480,17 @@ describe("Coding Agent Tools", () => {
 		});
 
 		// #21328: the schema names the configured ceiling so the model can request an attainable timeout.
-		it("advertises the tools.maxTimeout ceiling in the timeout schema", () => {
+		// Assert on the wire schema the model actually receives, not the builder object.
+		it("advertises the tools.maxTimeout ceiling in the wire schema", () => {
 			const capped = toolWith(BashTool, { "tools.maxTimeout": 7 });
-			expect(JSON.stringify(capped.parameters)).toContain("effective ceiling 7s");
-			expect(JSON.stringify(bashTool.parameters)).not.toContain("effective ceiling");
+			const cappedProps = (toolWireSchema(capped).properties ?? {}) as {
+				timeout?: { description?: string };
+			};
+			expect(cappedProps.timeout?.description).toContain("effective ceiling 7s");
+			const uncappedProps = (toolWireSchema(bashTool).properties ?? {}) as {
+				timeout?: { description?: string };
+			};
+			expect(uncappedProps.timeout?.description).not.toContain("effective ceiling");
 		});
 
 		it("should respect timeout", async () => {
