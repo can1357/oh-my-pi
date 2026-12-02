@@ -765,6 +765,76 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	// An explicit retry-after parks the chain consult while same-model budget remains; a capacity error's
+	// retry-after is a guess at when the route returns, so it walks the chain at once.
+	it("consults the chain on a capacity 503 even when it carries an explicit retry-after", async () => {
+		const error = "503 Hosted inference is temporarily unavailable. retry-after-ms=38895";
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			settings: { "retry.maxRetries": 5 },
+			respond: { [SONNET]: { throw: error } },
+		});
+		const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		await turn(session, "Fail over instead of waiting out an outage");
+
+		expect(requested).toEqual([SONNET, MINI]);
+		expect(events("retry_fallback_applied")).toEqual([applied(SONNET, MINI, "default", error)]);
+		expect(events("auto_retry_start")).toMatchObject([{ delayMs: 0 }]);
+		expect(wait).not.toHaveBeenCalledWith(38895, expect.anything());
+		expect(sel(session.model!)).toBe(MINI);
+	});
+
+	it("parks the fallback consult on an explicit retry-after while budget remains", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 1_000 },
+			respond: { [SONNET]: [RATE_LIMITED] },
+		});
+
+		await turn(session, "Retry on the primary despite a configured chain");
+
+		expect(requested).toEqual([SONNET, SONNET]);
+		expect(events("auto_retry_start")).toMatchObject([
+			{ attempt: 1, maxAttempts: 1, delayMs: 200, errorMessage: RATE_LIMITED.throw },
+		]);
+		expect(events("auto_retry_end")).toMatchObject([{ success: true, attempt: 1 }]);
+		expect(events("retry_fallback_applied")).toEqual([]);
+		expect(events("retry_fallback_succeeded")).toEqual([]);
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: `ok:${SONNET}` }],
+		});
+	});
+
+	it("engages the fallback chain once the retry budget exhausts despite an explicit retry-after", async () => {
+		mockSchedulerWaitWithClock();
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			settings: { "retry.maxRetries": 1, "retry.maxDelayMs": 1_000 },
+			respond: { [SONNET]: [RATE_LIMITED, RATE_LIMITED] },
+		});
+
+		await turn(session, "Exhaust the retry budget, then fail over");
+
+		expect(requested).toEqual([SONNET, SONNET, MINI]);
+		expect(events("auto_retry_start")).toMatchObject([
+			{ maxAttempts: 1, delayMs: 200 },
+			{ maxAttempts: 1, delayMs: 0 },
+		]);
+		expect(events("retry_fallback_applied")).toEqual([applied(SONNET, MINI, "default", RATE_LIMITED.throw)]);
+		expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+		expect(session.servingModel).toEqual({
+			selector: MINI,
+			modelIdentity: MINI,
+			thinkingLevel: undefined,
+			isFallback: true,
+			contextWindow: bundled(MINI).contextWindow,
+		});
+	});
+
 	it("walks the default chain when the live model matches no role primary (#12421)", async () => {
 		// A live model no role names resolved no chain, so a wait past `retry.maxDelayMs` aborted at once.
 		const RETRY_AFTER_3H = "429 rate_limit_error retry-after-ms=11180001";
@@ -2600,7 +2670,7 @@ describe("AgentSession retry fallback", () => {
 			error: "rate limit exceeded retry-after-ms=200",
 			delayMs: 200,
 			chains: [MINI],
-			settings: { "retry.modelFallback": false },
+			settings: { "retry.modelFallback": false, "retry.maxDelayMs": 1_000 },
 		},
 		{
 			name: "a preserved OpenAI first-event timeout",
