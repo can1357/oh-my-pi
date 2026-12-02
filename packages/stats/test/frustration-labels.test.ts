@@ -24,6 +24,11 @@ describe("judge panel model grouping", () => {
 		expect(merged.map(stats => stats.label).sort()).toEqual(["gpt luna 5.6", "gpt sol 5.6"]);
 	});
 
+	it("keeps GPT 5.6 Cyber apart from plain GPT 5.6", () => {
+		const merged = mergeFrustrationRows([row("gpt-5.6"), row("gpt-5.6-cyber")]);
+		expect(merged.map(stats => stats.label).sort()).toEqual(["gpt 5.6", "gpt cyber 5.6"]);
+	});
+
 	it("keeps GPT 6 Astra, Luna and Sol separate", () => {
 		const merged = mergeFrustrationRows([row("gpt-6-astra"), row("gpt-6-luna"), row("gpt-6-sol")]);
 		expect(merged).toHaveLength(3);
