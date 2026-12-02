@@ -13,6 +13,7 @@
 - Thinking blocks in streamed replies now include a `duration` field giving the model's thinking time in milliseconds. Saved replies keep this value.
 
 ### Fixed
+- Fixed tool-call arguments on OpenAI-compatible chat completions hosts staying hidden until the call finished, so tool cards fill in as they stream and speculative subagent launch can start early ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 - The auth-gateway now passes structured `response_format` (`json_schema`/`json_object`) through to Chat Completions upstreams. If an upstream can't honor it, the gateway returns a 400 error instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815)).
 - `omp usage` now reports quota for the key that requests actually use. Before, it checked the stored login key even when a `models.yml` key or `--api-key` overrode it ([#16084](https://github.com/can1357/oh-my-pi/pull/16084)).
