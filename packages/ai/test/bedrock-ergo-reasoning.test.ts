@@ -191,32 +191,44 @@ describe("Bedrock encrypted reasoning", () => {
 		]);
 	});
 
-	it("keeps summary and encrypted reasoning from the same content index in order", async () => {
-		const first = Buffer.from("encrypted-sibling");
-		const result = await streamResult(
-			terminalFrames([
-				bedrockEvent(
-					"contentBlockDelta",
-					JSON.stringify({ contentBlockIndex: 0, delta: { reasoningContent: { text: "summary" } } }),
-				),
-				bedrockEvent(
-					"contentBlockDelta",
-					JSON.stringify({
-						contentBlockIndex: 0,
-						delta: { reasoningContent: { redactedContent: first.toString("base64") } },
-					}),
-				),
-				bedrockEvent("contentBlockStop", JSON.stringify({ contentBlockIndex: 0 })),
-				bedrockEvent("contentBlockDelta", JSON.stringify({ contentBlockIndex: 1, delta: { text: "391" } })),
-				bedrockEvent("contentBlockStop", JSON.stringify({ contentBlockIndex: 1 })),
-			]),
-		);
-		expect(result.content).toMatchObject([
-			{ type: "thinking", thinking: "summary", summary: true },
-			{ type: "redactedThinking", data: first.toString("base64") },
-			{ type: "text", text: "391" },
-		]);
-	});
+	it.each(["summary-first", "encrypted-first"] as const)(
+		"keeps both reasoning forms from one content index (%s) in order",
+		async order => {
+			const first = Buffer.from("encrypted-sibling");
+			const summary = bedrockEvent(
+				"contentBlockDelta",
+				JSON.stringify({ contentBlockIndex: 0, delta: { reasoningContent: { text: "summary" } } }),
+			);
+			const encrypted = bedrockEvent(
+				"contentBlockDelta",
+				JSON.stringify({
+					contentBlockIndex: 0,
+					delta: { reasoningContent: { redactedContent: first.toString("base64") } },
+				}),
+			);
+			const result = await streamResult(
+				terminalFrames([
+					...(order === "summary-first" ? [summary, encrypted] : [encrypted, summary]),
+					bedrockEvent("contentBlockStop", JSON.stringify({ contentBlockIndex: 0 })),
+					bedrockEvent("contentBlockDelta", JSON.stringify({ contentBlockIndex: 1, delta: { text: "391" } })),
+					bedrockEvent("contentBlockStop", JSON.stringify({ contentBlockIndex: 1 })),
+				]),
+			);
+			expect(result.content).toMatchObject(
+				order === "summary-first"
+					? [
+							{ type: "thinking", thinking: "summary", summary: true },
+							{ type: "redactedThinking", data: first.toString("base64") },
+							{ type: "text", text: "391" },
+						]
+					: [
+							{ type: "redactedThinking", data: first.toString("base64") },
+							{ type: "thinking", thinking: "summary", summary: true },
+							{ type: "text", text: "391" },
+						],
+			);
+		},
+	);
 
 	it("replays only the encrypted form when the summary is signed too", async () => {
 		const context: Context = {
