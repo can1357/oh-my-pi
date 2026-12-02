@@ -51,10 +51,14 @@ export interface SelectSheetProps {
 	readonly confirmLabel?: string;
 	/** The action bar (default: confirm and close); acts besides confirm/close/cancel go to `onAction`. */
 	readonly actions?: Reactive<readonly TspPickerAction[]>;
-	/** The search text (omp's filter); absent: no search field. */
-	readonly query?: Reactive<string>;
+	/** The search text (omp's filter); absent or null: no search field. */
+	readonly query?: Reactive<string | null>;
+	/** The search field's placeholder. */
+	readonly placeholder?: string;
 	/** The search caret (UTF-16 offset). */
 	readonly cursor?: Reactive<number>;
+	/** Key events on the picker (returning true consumes them); used to own the search field. */
+	readonly onKey?: TspPickerProps["onKey"];
 	readonly term?: Reactive<PickerTerm>;
 	onPick(id: string): void;
 	/** Treat the legacy `cancel` action as `close` (default: true). */
@@ -87,6 +91,8 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 				preview="none"
 				query={() => (props.query === undefined ? null : read(props.query))}
 				cursor={() => (props.query === undefined ? undefined : (read(props.cursor) ?? 0))}
+				placeholder={props.placeholder}
+				onKey={props.onKey}
 				items={items}
 				selected={selected}
 				current={props.current}

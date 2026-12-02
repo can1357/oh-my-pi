@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- Typing in `/marketplace` now filters the plugin list live instead of being ignored ([#21395](https://github.com/can1357/oh-my-pi/issues/21395), [#21454](https://github.com/can1357/oh-my-pi/pull/21454) by [@koeria](https://github.com/koeria))
 - `/slow` now toggles slow mode without arguments and accepts `on` or `off`. Use `/session info` to check slow mode and the fast tier; `/slow status` was removed.
 - Replace `images.autoResize: false` with `images.noAutoResize: true` to keep attachments at their original size. Images resize by default, and the old setting is not migrated ([#18196](https://github.com/can1357/oh-my-pi/issues/18196), [#20432](https://github.com/can1357/oh-my-pi/pull/20432) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Browser `select()` now returns the selected option as `{value, label, index}`, `null` when none is selected, or an array of option objects for a multi-select, instead of an array of values.
