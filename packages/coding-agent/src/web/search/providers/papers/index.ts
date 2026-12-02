@@ -11,8 +11,8 @@
  * provenance, citation count, venue, open-access PDF link, and abstract.
  *
  * Configuration: `papers.sources` (`PAPERS_SOURCES`) selects and orders the
- * indexes; `papers.email` (`PAPERS_EMAIL`) identifies the caller to the
- * indexes' polite pools.
+ * indexes; `papers.email` (`PAPERS_EMAIL`) identifies the caller in every
+ * request's User-Agent, to Crossref's polite pool, and to Europe PMC.
  */
 import { isSettingsInitialized, settings } from "../../../../config/settings";
 import { cfgPapersEmail, cfgPapersSources } from "../../../settings";

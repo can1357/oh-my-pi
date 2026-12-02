@@ -2,8 +2,9 @@
  * Europe PMC adapter: PubMed, PubMed Central and life-science preprints
  * (bioRxiv, medRxiv) with abstracts in one call.
  *
- * Keyless; the service limits requests per IP address and accepts an `email`
- * parameter identifying the caller. Latency varies widely (sub-second to tens
+ * Keyless; the service limits requests per IP address. Its optional `email`
+ * parameter registers the caller's address with EBI, which may then contact
+ * the caller about web-service news. Latency varies widely (sub-second to tens
  * of seconds), so it is bonus coverage under the fan-out deadline.
  * Docs: https://europepmc.org/RestfulWebService
  */

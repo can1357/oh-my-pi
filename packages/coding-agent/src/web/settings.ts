@@ -116,6 +116,6 @@ export const cfgPapersEmail = register({
 		group: "Services",
 		label: "Paper Search Contact Email",
 		description:
-			"Contact address sent with every paper search request in the User-Agent; Crossref and Europe PMC also route identified callers to their polite pools",
+			"Contact address sent in the User-Agent of every paper search request, as Crossref's mailto (its polite pool), and as Europe PMC's email parameter, which registers the address with EBI for web-service news",
 	},
 });

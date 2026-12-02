@@ -43,7 +43,7 @@ export interface PaperQuery {
 export interface SourceContext {
 	fetch: FetchImpl;
 	signal: AbortSignal;
-	/** Contact address for the indexes' polite pools (`papers.email`). */
+	/** Caller's contact address (`papers.email`): User-Agent, Crossref `mailto`, Europe PMC `email`. */
 	email?: string;
 }
 
