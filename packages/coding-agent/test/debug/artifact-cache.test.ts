@@ -34,7 +34,7 @@ const exists = (target: string) =>
 	);
 
 describe("artifact cache", () => {
-	it("removes stale artifact dirs but keeps transcripts and project folders", async () => {
+	it("removes a stale session's spills and the folders they leave empty, but keeps transcripts and project folders", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		const stale = await session(root, "-old-project", "stale", 60);
 		const fresh = await session(root, "-old-project", "fresh", 1);
@@ -56,7 +56,7 @@ describe("artifact cache", () => {
 		expect(await exists(path.join(resumed, "local", "1.log"))).toBe(true);
 	});
 
-	it("reports artifact dirs, not transcripts, in the stats", async () => {
+	it("reports spills, not transcripts, in the stats", async () => {
 		const root = await tempDir("omp-artifact-cache-");
 		await session(root, "-a", "one", 40);
 		await session(root, "-b", "two", 2);
@@ -184,5 +184,45 @@ describe("artifact cache", () => {
 				expect(await Bun.file(path.join(project, name, file)).text(), `${name}/${file}`).toBe(content);
 			}
 		}
+	});
+
+	/** Clearing a stale session removes spill backups without touching files in symlinked folders. */
+	it("removes a spill's replacement backup and does not follow a symlinked folder", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const outside = await tempDir("omp-artifact-cache-outside-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const local = path.join(stale, "local");
+		const backup = path.join(local, "1.log.4242.0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c.bak");
+		const draft = path.join(stale, "draft.txt");
+		const linked = path.join(stale, "Linked");
+		const linkedTranscript = `${linked}.jsonl`;
+		const outsideLocal = path.join(outside, "local");
+		const outsideSpill = path.join(outsideLocal, "5.log");
+		const outsideContent = "Tool output outside the sessions root";
+
+		await Bun.write(transcript, '{"id":"stale"}\n');
+		await Bun.write(backup, "Spill replacement backup");
+		await Bun.write(draft, "Unsent prompt");
+		await Bun.write(linkedTranscript, '{"id":"Linked"}\n');
+		await Bun.write(outsideSpill, outsideContent);
+		await fs.symlink(outside, linked, "dir");
+
+		for (const target of [backup, draft, linkedTranscript, local, transcript, stale, project, root]) {
+			await age(target, 60);
+		}
+		for (const target of [outsideSpill, outsideLocal, outside]) {
+			await age(target, 60);
+		}
+
+		const result = await clearArtifactCache(root, 30);
+
+		expect(await exists(backup), path.basename(backup)).toBe(false);
+		expect(result).toEqual({ removed: 1 });
+		expect(await Bun.file(outsideSpill).text()).toBe(outsideContent);
+		expect((await fs.lstat(linked)).isSymbolicLink()).toBe(true);
+		expect(await exists(draft)).toBe(true);
+		expect(await exists(linkedTranscript)).toBe(true);
 	});
 });
