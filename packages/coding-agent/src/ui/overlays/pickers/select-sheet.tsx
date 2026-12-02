@@ -4,7 +4,7 @@
  * {@link PICKER_KEY} in a column. It owns the selection: `select` moves it (previewed through `onHighlight`),
  * `activate` or the `confirm` action picks, `close`/`cancel` cancels; other keypaths' events are not its own.
  */
-import { type JSXNode, read, type Reactive, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, read, type Reactive, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { PickerTerm } from "@oh-my-pi/pi-tui/term/painters/picker";
 import type { TspPickerAction, TspPickerColumn, TspPickerItem, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { cancelKbd, confirmKbd } from "../../keys/hints";
@@ -56,6 +56,8 @@ export interface SelectSheetProps {
 	/** The search caret (UTF-16 offset). */
 	readonly cursor?: Reactive<number>;
 	readonly term?: Reactive<PickerTerm>;
+	/** Keys the picker's widget did not consume (typing, edits); return true to stop them here. */
+	readonly onKey?: (key: KeyEvent) => boolean;
 	onPick(id: string): void;
 	/** Treat the legacy `cancel` action as `close` (default: true). */
 	readonly acceptCancelAction?: boolean;
@@ -95,6 +97,7 @@ export function SelectSheet(props: SelectSheetProps): JSXNode {
 				actions={() => read(actions)}
 				confirm={null}
 				term={() => read(props.term)}
+				onKey={props.onKey}
 				onSelect={id => {
 					if (!has(id)) return;
 					selected.set(id);

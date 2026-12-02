@@ -52,6 +52,9 @@ function paint(node: UiNode, cx: PaintContext): Block {
 		rows.push(`${border(box.vertical)} ${cut}${spaces(body - visibleWidth(cut))} ${border(box.vertical)}`);
 	});
 	rows.push(border(box.bottomLeft + box.horizontal.repeat(inner) + box.bottomRight));
+	if (typeof props.query === "string") {
+		rows.push(theme.fg("dim", truncate(props.query ? `  Search: ${props.query}` : "  Type to search", width, "")));
+	}
 	const hits = items
 		.slice(list.first, list.first + Math.min(items.length, PLUGIN_SELECTOR_ROWS))
 		.map((item, index) => ({
