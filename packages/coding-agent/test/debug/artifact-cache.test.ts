@@ -65,4 +65,82 @@ describe("artifact cache", () => {
 		expect(stats.totalSize).toBe(10);
 		expect(Date.now() - (stats.oldestDate?.getTime() ?? 0)).toBeGreaterThan(39 * DAY_MS);
 	});
+
+	/**
+	 * Clearing a stale session removes current and legacy tool-output spills, a staging file,
+	 * and a clone's spill. It prunes the emptied clone directories and keeps transcripts,
+	 * non-spill files, spill names outside spill roots, and symlinks.
+	 */
+	it("removes only current and legacy tool-output spills from a stale session", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcriptName = "stale.jsonl";
+		const transcript = path.join(project, transcriptName);
+		const transcriptContent = '{"id":"stale"}\n';
+		const local = path.join(stale, "local");
+		const clone = path.join(stale, "Clone");
+		const cloneLocal = path.join(clone, "local");
+		const symlink = path.join(local, "4.log");
+		const spills = Object.entries({
+			"local/1.log": "Current tool output",
+			"2.bash.log": "Legacy tool output",
+			"local/1.log.tmp-0b9e5f3c-6a7d-4e2b-9c1f-2d3e4f5a6b7c": "Staged tool output",
+			"Clone/local/3.log": "Cloned session tool output",
+		});
+		const keptFiles = Object.entries({
+			"Explore.jsonl": '{"id":"Explore"}\n',
+			"Explore/Explore.Helper.jsonl": '{"id":"Explore.Helper"}\n',
+			"Explore/Explore.Helper.md": "Nested subagent output\n",
+			"draft.txt": "Unsent prompt",
+			"btw-history/entry-1.json": '{"question":"Side question"}',
+			"local/PLAN.md": "Session plan\n",
+			"local/paste-1.md": "Pasted text\n",
+			"handoff-2026-10-01T10-00-00-000Z.md": "Saved handoff\n",
+			"local/notes.log": "Session notes\n",
+			"Clone.jsonl": '{"id":"Clone"}\n',
+			"notes/local/3.log": "Notes outside a spill root\n",
+		});
+		const files = [...keptFiles, ...spills];
+		await Bun.write(transcript, transcriptContent);
+		for (const [name, content] of files) {
+			await Bun.write(path.join(stale, name), content);
+		}
+		await fs.symlink("../draft.txt", symlink);
+
+		for (const [name] of files) {
+			await age(path.join(stale, name), 60);
+		}
+		await age(cloneLocal, 60);
+		await age(path.join(stale, "notes/local"), 60);
+		await age(path.join(stale, "btw-history"), 60);
+		await age(path.join(stale, "Explore"), 60);
+		await age(clone, 60);
+		await age(local, 60);
+		await age(path.join(stale, "notes"), 60);
+		await age(project, 60);
+		await age(root, 60);
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		const result = await clearArtifactCache(root, 30);
+
+		for (const [name, content] of keptFiles) {
+			const file = path.join(stale, name);
+			expect(await exists(file), name).toBe(true);
+			expect(await Bun.file(file).text(), name).toBe(content);
+		}
+		expect(await exists(transcript), transcriptName).toBe(true);
+		expect(await Bun.file(transcript).text(), transcriptName).toBe(transcriptContent);
+		expect((await fs.lstat(symlink)).isSymbolicLink()).toBe(true);
+		for (const [name] of spills) {
+			expect(await exists(path.join(stale, name)), name).toBe(false);
+		}
+		expect(await exists(cloneLocal)).toBe(false);
+		expect(await exists(clone)).toBe(false);
+		expect(await exists(local)).toBe(true);
+		expect(await exists(stale)).toBe(true);
+		expect(result).toEqual({ removed: 4 });
+	});
+
 });
