@@ -956,6 +956,16 @@ export interface CreateAgentSessionOptions {
 	 * and ambient custom tools remain disabled. Default: false.
 	 */
 	allowRestrictedCustomTools?: boolean;
+	/**
+	 * Admit tools registered by this restricted session's bound extensions
+	 * ({@link preloadedPreparedExtensions}), including same-name overrides of
+	 * built-ins. Extension sources stay restricted (no discovery, inline
+	 * `extensions`, or extension paths). An admitted tool starts active only
+	 * when named in {@link toolNames}; the extension may enable it later via
+	 * `pi.setActiveTools`. Restricted subagents spawned from this session
+	 * (task tool, revival) inherit the opt-in. Default: false.
+	 */
+	allowRestrictedExtensionTools?: boolean;
 
 	/** Output schema for structured completion (subagents). */
 	outputSchema?: unknown;
@@ -2622,6 +2632,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let hasSession = false;
 	let hasRegistered = false;
 	const restrictToolNames = options.restrictToolNames === true;
+	// Unrestricted sessions always admit extension tools; restricted ones only on opt-in.
+	const allowRestrictedExtensionTools = restrictToolNames && options.allowRestrictedExtensionTools === true;
+	const admitsExtensionTools = !restrictToolNames || allowRestrictedExtensionTools;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
@@ -2771,6 +2784,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session?.getFindHintVisible();
 			},
 			restrictToolNames,
+			allowRestrictedExtensionTools,
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
@@ -3262,7 +3276,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionPaths = extensionsResult.extensions.map(ext => ext.resolvedPath).filter(isFilesystemSourcePath);
 		} else if (restrictToolNames || options.preloadedPreparedExtensions) {
 			// Restricted children retain parent hooks, not ambient discovery, new
-			// extension inputs, or parent-bound instances. Tool admission stays clamped.
+			// extension inputs, or parent-bound instances. Their tools are admitted only
+			// with `allowRestrictedExtensionTools`.
 			const preparedExtensions = options.preloadedPreparedExtensions ?? [];
 			// As above, `<inline-N>` source ids are not source paths: a child falling back to
 			// this list would try to import them as modules.
@@ -4100,7 +4115,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// stay unwrapped. The extension runner exposes it to re-registered tools via createContext.
 		const nativeToolsByName = new Map<string, Tool>(toolSession.toolCommands?.tools ?? undefined);
 
-		const registeredTools = restrictToolNames ? [] : extensionRunner.getAllRegisteredTools();
+		const registeredTools = admitsExtensionTools ? extensionRunner.getAllRegisteredTools() : [];
 		const initialRegisteredTools = new WeakSet(registeredTools);
 		// Manager-owned proxies register like SDK custom tools but are classified
 		// as manager tools via their origins. An explicitly supplied custom tool
@@ -5677,6 +5692,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				: undefined,
 			restrictToolNames,
+			allowRestrictedExtensionTools,
 			memoryEnabled: !restrictToolNames,
 			memoryAgentDir: agentDir,
 			memoryTaskDepth: taskDepth,
@@ -5895,6 +5911,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const explicitlyRequested = explicitlyRequestedToolNameSet?.has(name) === true;
 				const mounted = session.getMountedToolCommandNames();
 				const wasBuiltIn = builtInRegistryToolNames.has(name);
+				// Restricted callers own the active list: an admitted late tool joins the
+				// registry but activates only when named or already enabled.
+				const activates = !restrictToolNames || explicitlyRequested || alreadyEnabled;
 				toolRegistry.set(name, liveTool);
 				builtInRegistryToolNames.delete(name);
 				session.setToolBuiltIn(name, false);
@@ -5912,7 +5931,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					// Re-registration refreshes the implementation, but it must not reverse an
 					// explicit setActiveTools() decision that disabled the previous definition.
-					if (existingTool && !alreadyEnabled) return;
+					if ((existingTool && !alreadyEnabled) || !activates) return;
 					const shouldMount =
 						!explicitlyRequested &&
 						toolSession.toolCommands !== undefined &&
@@ -5946,7 +5965,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			scheduledToolRegistrations.set(registered, activation);
 			return activation;
 		};
-		if (!restrictToolNames) {
+		if (admitsExtensionTools) {
 			const unsubscribeToolRegistrations = extensionRunner.onToolRegistered(scheduleToolRegistration);
 			disposeCallbacks.add(unsubscribeToolRegistrations);
 
