@@ -885,16 +885,18 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.session.getPrewalkState()).toBeUndefined();
 		});
 
-		it("still plans on prewalk.from when the judge answers inside a raised prewalk.escalateTimeoutMs", async () => {
+		it.each([
+			["plans on prewalk.from when only the default budget expires", cfgPrewalkEscalateTimeoutMs.default, true],
+			["stays on the starting model when the raised budget expires", 2_500, false],
+		] as const)("with prewalk.escalateTimeoutMs raised, %s", async (_case, expired, moves) => {
 			stubJudge([PREWALK]);
-			const f = escalating(cycle());
+			const f = escalating(moves ? cycle() : [done("one")]);
 			cfgPrewalkEscalateTimeoutMs.set(f.settings, 2_500);
-			// An answer slower than the default budget, which alone would leave the task on the starting model.
-			expireTimeout(cfgPrewalkEscalateTimeoutMs.default);
+			expireTimeout(expired);
 
 			await f.session.prompt(TASK);
 
-			expect(f.requested).toEqual([planner.id, planner.id, f.target.id]);
+			expect(f.requested).toEqual(moves ? [planner.id, planner.id, f.target.id] : [f.primary.id]);
 		});
 
 		it("stays on the planner after an Esc, and starts the next task where the aborted one started", async () => {
