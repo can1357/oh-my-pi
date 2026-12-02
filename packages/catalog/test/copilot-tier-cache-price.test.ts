@@ -291,4 +291,84 @@ describe("Copilot tier cache pricing", () => {
 		// Malformed ends_at refuses to apply an unbounded perpetual discount.
 		expect(badDate.cost).toEqual({ input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0 });
 	});
+
+	it("honors live billing.promo expiry on mai-code-2 and skips -1m promo when default prices are absent", async () => {
+		const liveEndsAt = "2027-01-01T00:00:00Z";
+		const liveEndsAtMs = Date.parse(liveEndsAt);
+		const { models } = await resolveProviderModels(
+			{
+				...copilotOptions([
+					{
+						id: "mai-code-2",
+						name: "MAI Code 2",
+						supported_endpoints: ["/responses"],
+						capabilities: {
+							type: "chat",
+							limits: {
+								max_context_window_tokens: 1_050_000,
+								max_prompt_tokens: 922_000,
+								max_output_tokens: 128_000,
+							},
+							supports: {
+								vision: true,
+								streaming: true,
+								tool_calls: true,
+								reasoning_effort: ["low", "medium", "high", "xhigh", "max"],
+							},
+						},
+						billing: {
+							promo: { discount_percent: 50, ends_at: liveEndsAt },
+							token_prices: {
+								batch_size: 1_000_000,
+								default: { input_price: 100, output_price: 500, cache_read_price: 5, cache_write_price: 0 },
+							},
+						},
+					},
+					{
+						id: "gpt-6-sol",
+						name: "GPT-6 Sol",
+						supported_endpoints: ["/responses"],
+						capabilities: {
+							type: "chat",
+							limits: {
+								max_context_window_tokens: 1_000_000,
+								max_prompt_tokens: 872_000,
+								max_output_tokens: 128_000,
+							},
+							supports: { vision: true, streaming: true, tool_calls: true },
+						},
+						billing: {
+							promo: { discount_percent: 50, ends_at: liveEndsAt },
+							token_prices: {
+								batch_size: 0,
+								default: { max_prompt_tokens: 272_000, input_price: 0, output_price: 0 },
+								long_context: { max_prompt_tokens: 872_000, input_price: 0, output_price: 0 },
+							},
+						},
+					},
+				]),
+				cacheDbPath: ":memory:",
+			},
+			"online",
+		);
+		const mai = models.find(model => model.id === "mai-code-2")!;
+		expect(dueEffectiveRate(mai.cost.timeBased, liveEndsAtMs - 1)).toMatchObject({
+			input: 0.5,
+			output: 2.5,
+			cacheRead: 0.025,
+			cacheWrite: 0,
+		});
+		expect(dueEffectiveRate(mai.cost.timeBased, liveEndsAtMs)).toMatchObject({
+			input: 1,
+			output: 5,
+			cacheRead: 0.05,
+			cacheWrite: 0,
+		});
+		expect(mai.cost.timeBased?.effectiveRates?.map(rate => rate.effectiveFrom)).toContain(liveEndsAtMs);
+		expect(mai.cost.timeBased?.effectiveRates?.map(rate => rate.effectiveFrom)).not.toContain(
+			Date.parse("2027-05-18T00:00:00Z"),
+		);
+		const unpricedLong = models.find(model => model.id === "gpt-6-sol-1m")!;
+		expect(unpricedLong.cost.timeBased).toBeUndefined();
+	});
 });
