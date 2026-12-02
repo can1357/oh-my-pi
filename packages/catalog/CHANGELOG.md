@@ -5,6 +5,10 @@
 - `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
 - Regional and alternate deployments show their vendor's logo: Kimi Code (Global), SiliconFlow (China), xAI Grok OAuth, GitLab Duo Agent, QwenCloud Token Plan, MiniMax Token Plan (China), Xiaomi Token Plans, Fire Pass, Muse Code, Cloudflare Workers AI, OpenCode Go, Ollama Cloud, Antigravity CLI, Amazon Bedrock Mantle and Apple Foundation Models
 
+### Added
+
+- Models carry `videoInput` and `agenticVideoInput` (KDL `video-input`, `agentic-video-input`), which mark Gemini models that accept video and the SKUs that take agentic video processing on the Interactions API. ([#21314](https://github.com/can1357/oh-my-pi/pull/21314) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - Changed the default model for the google and google-vertex providers to gemini-4-neon
