@@ -2010,6 +2010,49 @@
    }
   },
   {
+   "name": "a Replace Block quoting old statements before *** Replace rewrites them as a Find",
+   "files": {
+    "a.ts": "const PROVIDER = \"x\";\n// Client id.\nconst CLIENT_ID = atob(\n  \"abc\",\n);\nconst AUTHORIZE_URL = \"https://a\";\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Replace Block: const PROVIDER = \"x\";\n// Client id.\nconst CLIENT_ID = atob(\n  \"abc\",\n);\n*** Replace\nconst PROVIDER = \"x\";\n// Client id, split.\nconst CLIENT_ID = [\"a\", \"bc\"].join(\"\");\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "const PROVIDER = \"x\";\n// Client id, split.\nconst CLIENT_ID = [\"a\", \"bc\"].join(\"\");\nconst AUTHORIZE_URL = \"https://a\";\n"
+    },
+    "textContains": ["between *** Replace Block and *** Replace as a *** Find"]
+   }
+  },
+  {
+   "name": "a Replace Block quoting an indented block without its opener's indentation rewrites only that block",
+   "files": {
+    "a.ts": "class A {\n  run() {\n    old();\n  }\n  stop() {}\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Replace Block: run() {\n    old();\n  }\n*** Replace\n  run() {\n    fresh();\n  }\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "class A {\n  run() {\n    fresh();\n  }\n  stop() {}\n}\n"
+    }
+   }
+  },
+  {
+   "name": "a *** Replace restating a body-less Replace Block's action takes the replacement",
+   "files": {
+    "a.ts": "function unused() {\n  old();\n}\nfunction main() {\n  run();\n}\n"
+   },
+   "args": {
+    "input": "*** Edit File: a.ts\n*** Replace Block: function unused(\n*** Replace\nfunction used() {\n  fresh();\n}\n"
+   },
+   "expect": {
+    "files": {
+     "a.ts": "function used() {\n  fresh();\n}\nfunction main() {\n  run();\n}\n"
+    }
+   }
+  },
+  {
    "name": "rejects only a Replace that restates its Find; the other operations apply",
    "files": {
     "a.ts": "function get(name) {\n  if (Object.hasOwn(scope.vars, name)) return scope.vars[name];\n  return parent;\n}\n"
