@@ -342,11 +342,18 @@ describe("/mcp auth commands", () => {
 				resource: EXPANDED_SERVER_URL,
 			} as oauthFlow.MCPStoredOAuthCredential);
 		const pinnedMetadata = { issuer: PIN, ...ENDPOINTS, client_id: "b-client" };
+		const FOREIGN_ISSUER = "https://foreign.example.com";
 
 		test("does not reuse credentials or scopes bound to a foreign token endpoint", async () => {
 			await writeEnvServer({
 				oauth: { authorizationServer: PIN, clientId: "a-client" },
-				auth: { type: "oauth", tokenUrl: A_TOKEN_URL, clientId: "a-client", clientSecret: "a-secret" },
+				auth: {
+					type: "oauth",
+					tokenUrl: A_TOKEN_URL,
+					issuer: FOREIGN_ISSUER,
+					clientId: "a-client",
+					clientSecret: "a-secret",
+				},
 			});
 			await seedCredential(A_TOKEN_URL);
 			acceptConnect();
@@ -371,6 +378,28 @@ describe("/mcp auth commands", () => {
 			expect(scope).not.toContain("foreign.scope");
 		});
 
+		test("keeps a configured public client id when the auth block records no issuer", async () => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN, clientId: "public-client" },
+				auth: { type: "oauth", tokenUrl: A_TOKEN_URL, clientId: "public-client" },
+			});
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { issuer: PIN, ...ENDPOINTS },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("public-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("public-client");
+			expect(tokenRequests[0]?.has("client_secret")).toBe(false);
+			const saved = await savedServer();
+			expect(saved.auth).toMatchObject({ issuer: PIN, clientId: "public-client" });
+		});
+
 		test("reuses a stored credential bound to the pinned issuer", async () => {
 			await writeEnvServer({ oauth: { authorizationServer: PIN } });
 			await seedCredential(TOKEN_URL, PIN);
@@ -386,7 +415,6 @@ describe("/mcp auth commands", () => {
 			expect(tokenRequests[0]?.get("client_secret")).toBe("a-secret");
 		});
 
-		const FOREIGN_ISSUER = "https://foreign.example.com";
 		test.each([
 			["standard metadata", pinnedMetadata],
 			[
