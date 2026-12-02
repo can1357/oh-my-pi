@@ -957,8 +957,8 @@ export class UsageService implements UsageApi {
 		// less-throttled IP, and falling back to the local per-credential fetch
 		// would defeat the point of routing through it. API-key credentials do
 		// not have a broker per-credential hook, so they use the normal cached
-		// provider fetch path.
-		if (credential.type === "oauth") {
+		// provider fetch path, as do providers the store keeps on this machine.
+		if (credential.type === "oauth" && !this.#deps.store.localUsageProviders?.().has(provider)) {
 			const storeHook = this.#deps.store.getUsageReport?.bind(this.#deps.store);
 			if (storeHook) {
 				const report = await storeHook(provider, credential, options?.signal);
@@ -1094,11 +1094,16 @@ export class UsageService implements UsageApi {
 					? fetched.filter(report => report.provider === options.provider)
 					: fetched;
 			if (reports) this.#deps.blocks.reconcileReports(reports);
-			const ownLocal = [...this.#runtimeUsageProviderOverrides.keys(), ...this.#configuredUsageProviders.keys()];
+			const ownLocal = [
+				...this.#runtimeUsageProviderOverrides.keys(),
+				...this.#configuredUsageProviders.keys(),
+				...(this.#deps.store.localUsageProviders?.() ?? []),
+			];
 			if (!reports || ownLocal.length === 0) return reports;
 
 			// The broker owns the providers it probed; extension and configured providers
-			// it only knows from retry-after blocks still get a local probe, whose report wins.
+			// it only knows from retry-after blocks, and providers the store keeps on this
+			// machine, still get a local probe, whose report wins.
 			const brokerProviders = new Set(
 				reports.filter(report => !isBlockDerivedReport(report)).map(report => report.provider),
 			);

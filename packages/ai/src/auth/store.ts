@@ -225,6 +225,12 @@ export interface CredentialUpstream {
 	 */
 	getUsageReport(provider: Provider, credential: OAuthCredential, signal?: AbortSignal): Promise<UsageReport | null>;
 	/**
+	 * Providers whose usage {@link fetchUsageReports} and {@link getUsageReport}
+	 * do not cover, because the store keeps their logins on this machine.
+	 * `AuthStorage` probes them locally, as it would without those hooks.
+	 */
+	localUsageProviders(): ReadonlySet<Provider>;
+	/**
 	 * Optional store hook to ingest a parsed provider usage report for one OAuth
 	 * credential. Remote broker stores use this to overlay header-derived limits
 	 * onto their cached aggregate `/v1/usage` response without mutating broker
