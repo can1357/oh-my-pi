@@ -10,54 +10,31 @@ export interface TranscriptEntry {
 	readonly size: number;
 }
 
-interface DocumentState {
-	readonly entries: TranscriptEntry[];
-	readonly byNode: Map<UiNode, TranscriptEntry>;
-	rows: number;
-}
-
+/** One immutable layout of the transcript; {@link transcriptIndex} builds them incrementally. */
 export class TranscriptDocument {
-	readonly #state: DocumentState;
+	readonly #entries: readonly TranscriptEntry[];
+	#byNode: Map<UiNode, TranscriptEntry> | undefined;
 
+	/** `entries` in transcript order (ascending `top`) spanning `rows` rows; `lines` paints a node's rows. */
 	constructor(
-		nodes: readonly { node: UiNode; height: Accessor<number> }[],
 		readonly lines: (node: UiNode) => readonly string[],
-		separator: (above: UiNode, below: UiNode) => number,
-		state?: DocumentState,
+		entries: readonly TranscriptEntry[],
+		readonly rows: number,
 	) {
-		if (state) {
-			this.#state = state;
-			return;
-		}
-		const entries: TranscriptEntry[] = [];
-		const byNode = new Map<UiNode, TranscriptEntry>();
-		let top = 0;
-		let above: UiNode | undefined;
-		for (let index = 0; index < nodes.length; index++) {
-			const { node, height } = nodes[index]!;
-			const count = height();
-			if (!count) continue;
-			const lead = above ? separator(above, node) : 0;
-			const entry = { node, top, lead, index, size: count + lead };
-			entries.push(entry);
-			byNode.set(node, entry);
-			top += lead + count;
-			above = node;
-		}
-		this.#state = { entries, byNode, rows: top };
-	}
-
-	get rows(): number {
-		return this.#state.rows;
+		this.#entries = entries;
 	}
 
 	entry(node: UiNode): TranscriptEntry | undefined {
-		return this.#state.byNode.get(node);
+		if (!this.#byNode) {
+			this.#byNode = new Map();
+			for (const entry of this.#entries) this.#byNode.set(entry.node, entry);
+		}
+		return this.#byNode.get(node);
 	}
 
 	at(row: number): TranscriptEntry | undefined {
-		const entries = this.#state.entries;
-		if (row < 0 || row >= this.#state.rows || entries.length === 0) return undefined;
+		const entries = this.#entries;
+		if (row < 0 || row >= this.rows) return undefined;
 		let lo = 0;
 		let hi = entries.length;
 		while (lo + 1 < hi) {
@@ -110,7 +87,9 @@ export function transcriptIndex(
 	separator: (above: UiNode, below: UiNode) => number,
 ): TranscriptIndex {
 	return createRoot(dispose => {
-		const state: DocumentState = { entries: [], byNode: new Map(), rows: 0 };
+		// The live layout; every `read` that changed it hands out a copy, so a painted snapshot never moves.
+		const entries: TranscriptEntry[] = [];
+		let rows = 0;
 
 		const slots = new Map<UiNode, NodeSlot>();
 		const chunks: ChunkNode[] = [];
@@ -251,11 +230,7 @@ export function transcriptIndex(
 					for (let c = firstAffectedChunk; c < chunks.length; c++) {
 						chunks[c]!.dirtyAt = Number.POSITIVE_INFINITY;
 					}
-					const entries = state.entries;
-					while (entries.length > 0 && entries[entries.length - 1]!.index >= from) {
-						const removed = entries.pop()!;
-						state.byNode.delete(removed.node);
-					}
+					while (entries.length > 0 && entries[entries.length - 1]!.index >= from) entries.pop();
 					const lastEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
 					let top = lastEntry ? lastEntry.top + lastEntry.size : 0;
 					let above = lastEntry?.node;
@@ -279,13 +254,11 @@ export function transcriptIndex(
 						}
 						const lead = untrack(slot.lead);
 						slot.lastLead = lead;
-						const entry: TranscriptEntry = { node, top, lead, index: i, size: count + lead };
-						entries.push(entry);
-						state.byNode.set(node, entry);
+						entries.push({ node, top, lead, index: i, size: count + lead });
 						top += lead + count;
 						above = node;
 					}
-					state.rows = top;
+					rows = top;
 					if (leadResetFrom < Number.POSITIVE_INFINITY) {
 						const firstResetChunk = Math.floor(leadResetFrom / CHUNK_SIZE);
 						for (let c = firstResetChunk; c < chunks.length; c++) {
@@ -296,11 +269,7 @@ export function transcriptIndex(
 						}
 					}
 				}
-				return new TranscriptDocument([], lines, separator, {
-					entries: state.entries.slice(),
-					byNode: new Map(state.byNode),
-					rows: state.rows,
-				});
+				return new TranscriptDocument(lines, entries.slice(), rows);
 			},
 			{ equals: false },
 		);
