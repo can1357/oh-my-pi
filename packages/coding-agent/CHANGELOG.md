@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- `omp models` / `omp models find` no longer run `!command` API keys or headers from models.yml while listing; only `omp models refresh` runs them ([#21217](https://github.com/can1357/oh-my-pi/pull/21217) by [@dev-dami](https://github.com/dev-dami))
 - A subagent revived from its stored session no longer keeps sending prompt-cache warming requests after it finishes; like a fresh task subagent, it warms only while running ([#21385](https://github.com/can1357/oh-my-pi/issues/21385))
 - The foreign config migration marker and task-agent cache now use their XDG state and cache directories when enabled, preserving completed migration reviews ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
