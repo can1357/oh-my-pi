@@ -2,7 +2,9 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { CONPTY_CHUNK_BYTES, chunkForConPTY, streamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
+import { KittyTerminal } from "kitty-vt-wasm";
 
 function fakeStream() {
 	const writes: string[] = [];
@@ -57,7 +59,7 @@ describe("streamSink", () => {
 	});
 
 	it.skipIf(process.platform === "win32")(
-		"coalesces async fd writes in FIFO order, propagates fatal fd errors, and discards queued frames on setSyncMode(true)",
+		"coalesces async fd writes in FIFO order, propagates fatal fd errors, and drops a stale backlog for sync writes",
 		async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-fd-"));
 			try {
@@ -82,34 +84,32 @@ describe("streamSink", () => {
 					expect(fs.readFileSync(outPath, "utf8")).toBe("first-second-third");
 					expect(errors).toEqual([]);
 
-					// Switching to sync mode discards unstarted async chunks and writes synchronously.
+					// Switching to sync writes drops unstarted async chunks and writes synchronously.
 					sink.write("A".repeat(80 * 1024));
-					sink.setSyncMode?.(true);
+					sink.syncWrites?.("drop");
 					expect(sink.pending()).toBe(0);
 					await sink.flush();
 					sink.write("!RESTORE!");
 					const content = fs.readFileSync(outPath, "utf8");
-					expect(content).toContain("\x1b[?2026l\x1b\\\x1b[0m\x1b]8;;\x1b\\\x1b[r!RESTORE!");
+					expect(content).toContain(`${STREAM_RESET}!RESTORE!`);
 					// At most the single 64KB chunk already in-flight + reset prefix was written; the trailing 16KB was discarded.
-					expect(content.length).toBeLessThan(
-						"first-second-third\x1b[?2026l\x1b\\\x1b[0m\x1b]8;;\x1b\\\x1b[r!RESTORE!".length + 64 * 1024 + 1,
-					);
+					expect(content.length).toBeLessThan(`first-second-third${STREAM_RESET}!RESTORE!`.length + 64 * 1024 + 1);
 					sink.write("!SYNC_TAIL!");
 					expect(fs.readFileSync(outPath, "utf8")).toEndWith("!SYNC_TAIL!");
 
 					// Even when a sync write runs immediately while an async write is still in-flight,
 					// reset prefix and payload are emitted in one writeSync call without interleaving.
-					sink.setSyncMode?.(false);
+					sink.asyncWrites?.();
 					sink.write("B".repeat(70 * 1024));
-					sink.setSyncMode?.(true);
+					sink.syncWrites?.("drop");
 					sink.write("!AFTER_DISCARD!");
 					await sink.flush();
 					const after = fs.readFileSync(outPath, "utf8");
-					expect(after).toContain("\x1b[?2026l\x1b\\\x1b[0m\x1b]8;;\x1b\\\x1b[r!AFTER_DISCARD!");
+					expect(after).toContain(`${STREAM_RESET}!AFTER_DISCARD!`);
 					expect(after).toEndWith("!AFTER_DISCARD!");
 
 					// A flush() registered inside an onDrain callback for a second write must not resolve on the first drain.
-					sink.setSyncMode?.(false);
+					sink.asyncWrites?.();
 					let secondFlushed = false;
 					let secondFlushPromise: Promise<void> | undefined;
 					sink.write("batch-one-");
@@ -126,6 +126,25 @@ describe("streamSink", () => {
 					expect(fs.readFileSync(outPath, "utf8")).toEndWith("batch-one-batch-two");
 				} finally {
 					fs.closeSync(fd);
+				}
+
+				// "flush" delivers a teardown queued behind a backlog instead of dropping it. Appending keeps the
+				// in-flight async write and the sync remainder from overwriting each other, whichever lands first.
+				const flushPath = path.join(dir, "flush.bin");
+				const appendFd = fs.openSync(flushPath, "a");
+				try {
+					const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: appendFd });
+					sink.write("F".repeat(100 * 1024));
+					sink.write("!TEARDOWN!");
+					sink.syncWrites?.("flush");
+					expect(sink.pending()).toBe(0);
+					await sink.flush();
+					const flushed = fs.readFileSync(flushPath, "utf8");
+					expect(flushed.length).toBe(100 * 1024 + "!TEARDOWN!".length);
+					expect(flushed).toContain("!TEARDOWN!");
+					expect(flushed).not.toContain(STREAM_RESET);
+				} finally {
+					fs.closeSync(appendFd);
 				}
 
 				// Read-only fd triggers fatal EBADF via onError without racing on closed fd reuse.
@@ -150,4 +169,15 @@ describe("streamSink", () => {
 			}
 		},
 	);
+
+	it("closes a hyperlink a dropped backlog cut off without moving the cursor", () => {
+		const term = KittyTerminal.createSync({ columns: 20, rows: 6, scrollback: 0 });
+		term.write("\x1b[4;6H");
+		// A dropped backlog can end inside a hyperlink: its OSC never terminated.
+		term.write("\x1b]8;;https://example.com/a");
+		term.write(`${STREAM_RESET}X`);
+		expect({ x: term.cursor.x, y: term.cursor.y }).toEqual({ x: 6, y: 3 });
+		expect(term.line(3).trimEnd()).toBe("     X");
+		expect(term.cell(5, 3)?.hyperlinkId).toBe(0);
+	});
 });

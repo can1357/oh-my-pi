@@ -45,8 +45,14 @@ export const deleteLines = (n: number): string => (n > 0 ? `${CSI}${n === 1 ? ""
 export const insertLines = (n: number): string => (n > 0 ? `${CSI}${n === 1 ? "" : n}L` : "");
 /** Set DECSTBM scroll margins (0-based inclusive `top` and `bottom` rows). */
 export const scrollRegion = (top: number, bottom: number): string => `${CSI}${top + 1};${bottom + 1}r`;
-/** Reset DECSTBM scroll margins to the full screen. */
+/** Reset DECSTBM scroll margins to the full screen (DECSTBM also homes the cursor). */
 export const SCROLL_REGION_RESET = "\x1b[r";
+/**
+ * Closes whatever a write cut short left open (a string sequence, a synchronized update, SGR
+ * attributes, a hyperlink, scroll margins) without moving the cursor: the margin reset sits inside
+ * DECSC/DECRC because inline teardown moves relative to where the cursor is.
+ */
+export const STREAM_RESET = `\x1b\\${SYNC_END}${SGR_RESET}${HYPERLINK_CLOSE}\x1b7${SCROLL_REGION_RESET}\x1b8`;
 
 /** Sequences that draw graphics or sized text: rows carrying them are rewritten in place, never shifted. */
 const GRAPHICS = /\x1b_G|\x1bP|\x1b\]1337;|\x1b\]66;/;
