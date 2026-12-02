@@ -55,6 +55,7 @@ export interface AsyncJobWire {
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
+	readonly deliver?: "now" | "idle";
 	/** The job's process: command line, start directory, and its live pids at projection time. */
 	readonly process?: { readonly command: string; readonly cwd: string; readonly pids: readonly number[] };
 	/** Whether the job offers widget inputs on the root's thread. */
@@ -97,6 +98,7 @@ export interface WireRegisterOptions {
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	readonly deliveryGroup?: string;
+	readonly deliver?: "now" | "idle";
 	readonly intent?: string;
 	readonly feed?: WireJobFeed;
 }

@@ -15,6 +15,7 @@
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - Batch `task` calls take `wake: "all"` (call-wide or per item) to deliver their background results together in one follow-up once the last finishes ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
+- `task` calls and `bash` background jobs take `deliver: "idle"` so their results never wake the agent: they arrive with the next prompt or turn, or `wait` returns them
 
 ### Fixed
 

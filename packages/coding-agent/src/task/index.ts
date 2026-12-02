@@ -155,6 +155,8 @@ interface TaskDescriptionOptions {
 	steps: boolean;
 	asyncEnabled: boolean;
 	ircEnabled: boolean;
+	/** Advertise `deliver: "idle"`: root sessions with background jobs only (see validateDeliver). */
+	idleDelivery: boolean;
 	asyncGuidance: string;
 	parentSpawns: string;
 }
@@ -203,6 +205,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
 		hasModelMentions: options.sessionAgents.length > 0,
 		ircEnabled: options.ircEnabled,
+		idleDelivery: options.idleDelivery,
 		asyncGuidance: options.asyncGuidance,
 	});
 }
@@ -280,6 +283,14 @@ function validateEffort(effort: TaskEffort | undefined, label: string): string |
 function validateWake(wake: TaskParams["wake"], label: string): string | undefined {
 	if (wake === undefined || wake === "each" || wake === "all") return undefined;
 	return `${label} has an invalid \`wake\` value ${JSON.stringify(wake)}. Use "each" or "all".`;
+}
+
+/** Reject an unknown `deliver` policy on internal/stale-transcript calls that bypass the wire schema. */
+function validateDeliver(deliver: TaskParams["deliver"]): string | undefined {
+	if (deliver !== undefined && deliver !== "now" && deliver !== "idle") {
+		return `The call has an invalid \`deliver\` value ${JSON.stringify(deliver)}. Use "now" or "idle".`;
+	}
+	return undefined;
 }
 
 /**
@@ -479,7 +490,9 @@ function planSpawns(
 ): SpawnPlan | string {
 	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
 	const error =
-		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
+		validateShapeParams(batchEnabled, params) ??
+		validateSpawnParams(params, batchEnabled, stepsEnabled, settings) ??
+		validateDeliver(params.deliver);
 	if (error) return error;
 	const items = resolveSpawnItems(params);
 	return { params, items, spawns: items.map(item => spawnParamsFor(params, item, defaultAgent)) };
@@ -922,6 +935,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
+			idleDelivery: cfgAsyncEnabled.get(this.session.settings) && (this.session.taskDepth ?? 0) === 0,
 			ircEnabled: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
@@ -1345,6 +1359,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
+		// A subagent has no user to come back: its run ends once nothing can wake it, so "idle" delivers now there.
+		const deliver = params.deliver === "idle" && (this.session.taskDepth ?? 0) === 0 ? "idle" : undefined;
 		// Items whose `wake` (else the call's) is "all" form one wave per call: their
 		// results deliver together once the last settles (see AsyncJob.deliveryGroup).
 		// The key is fresh per call: a provider may reuse a tool-call id while an earlier wave is still open.
@@ -1364,6 +1380,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					buildDetails: buildAsyncDetails,
 					onUpdate,
 					deliveryGroup,
+					deliver,
 				});
 				if (deliveryGroup) waveCount += 1;
 				if (started.length === 0) primaryJobId = jobId;
@@ -1417,6 +1434,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					started,
 					scheduleFailureSummary,
 					waveCount: waveCount > 1 ? waveCount : 0,
+					held: deliver === "idle",
 				})
 				.trim();
 		};
@@ -1580,6 +1598,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 		/** See {@link AsyncJob.deliveryGroup}. */
 		deliveryGroup?: string;
+		/** See {@link AsyncJob.deliver}. */
+		deliver?: "now" | "idle";
 	}): string {
 		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
 		// A queued job launches (or adopts) its run when it starts; until then
@@ -1763,6 +1783,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				deliveryGroup: options.deliveryGroup,
+				deliver: options.deliver,
 				widgetInputs: createTaskWidgetInputs({
 					manager,
 					agentId,

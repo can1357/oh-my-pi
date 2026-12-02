@@ -179,14 +179,15 @@ export class YieldQueue {
 
 	/**
 	 * Removes and builds every entry an idle flush would deliver, for a turn about to start:
-	 * the idle flush's own, or another path's (an IRC wake) that takes them along. Leaves the
-	 * idle-flush latch to the scheduled flush.
+	 * the idle flush's own, or another path's (an IRC wake) that takes them along. `alsoKinds`
+	 * names `skipIdleFlush` kinds the caller's turn takes too. Leaves the idle-flush latch to
+	 * the scheduled flush.
 	 */
-	takeIdle(): IdleDelivery {
+	takeIdle(alsoKinds: readonly string[] = []): IdleDelivery {
 		const messages: AgentMessage[] = [];
 		const settlements: Settlement[] = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {
-			if (dispatcher.skipIdleFlush) continue;
+			if (dispatcher.skipIdleFlush && !alsoKinds.includes(kind)) continue;
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
 			const built = this.#build(kind, dispatcher, entries);

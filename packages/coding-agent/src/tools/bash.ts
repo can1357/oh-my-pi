@@ -555,6 +555,7 @@ const bashSchemaWithAsync = type({
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
 	"async?": "boolean",
+	"deliver?": '"now" | "idle"',
 	"notify?": "string",
 });
 
@@ -572,6 +573,7 @@ const bashSchemaWithAsyncAndService = type({
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
 	"async?": "boolean",
+	"deliver?": '"now" | "idle"',
 	"notify?": "string",
 	"name?": SERVICE_NAME,
 	"ready?": SERVICE_READY,
@@ -596,6 +598,8 @@ export interface BashToolInput {
 	name?: string;
 	ready?: ServiceReady;
 	async?: boolean;
+	/** Background job result: `"now"` (default) wakes the session, `"idle"` waits for its next turn or `wait`. */
+	deliver?: "now" | "idle";
 	/**
 	 * Regex; each output line it matches is reported while the command runs. Without `name` the command
 	 * runs as a background job, as `async` does; with `name` the service reports.
@@ -1683,6 +1687,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		sessionEnv: Record<string, string>;
 		/** The model's `i` intent on the call, for the job's widget author. */
 		intent?: string;
+		/** See {@link AsyncJob.deliver}. */
+		deliver?: "now" | "idle";
 		/** The call that started the job. */
 		toolCallId: string;
 		/** Output lines to report while the job runs; see {@link BashToolInput.notify}. */
@@ -1927,6 +1933,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					trace: () => liveTrace ?? latestProgressDetails?.trace,
 				},
 				intent: options.intent,
+				deliver: options.deliver,
 				widgetInputs: {
 					sources: () => [outputTap, ...pipeSources.list()],
 					brief: () => ({
@@ -1987,6 +1994,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			name: rawName,
 			ready: rawReady,
 			async: rawAsync,
+			deliver,
 			notify: rawNotify,
 			pty,
 		}: BashToolInput,
@@ -2056,6 +2064,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (name === undefined && asyncRequested && !cfgAsyncEnabled.get(this.session.settings)) {
 			throw new ToolError("Async bash execution is disabled. Enable async.enabled to use async mode.");
+		}
+		if (deliver === "idle" && (name !== undefined || !asyncRequested)) {
+			throw new ToolError('`deliver: "idle"` holds a background job\'s result: pass `async: true` with it.');
 		}
 		if (
 			notifySource !== undefined &&
@@ -2254,6 +2265,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
 				toolCallId,
+				// A subagent has no user to come back: its run ends once nothing can wake it, so "idle" delivers now there.
+				deliver: deliver === "idle" && (this.session.taskDepth ?? 0) === 0 ? "idle" : undefined,
 				notify,
 				toolCommands: toolCommandNameList,
 				context: ctx,

@@ -37,6 +37,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { formatOutputNotice, type OutputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
@@ -1056,5 +1057,109 @@ describe("async result batch messages", () => {
 		}
 		const oldConsumerDetails: { jobs: Array<{ jobId: string; label?: string }> } = completed!.details!;
 		expect(oldConsumerDetails.jobs.map(job => `${job.jobId}:${job.label ?? ""}`)).toEqual(["render-job:render task"]);
+	});
+});
+
+describe('AgentSession deliver: "idle" results', () => {
+	/** Resolves once `count` held results are queued; fails the test if a waking one is. */
+	function observeHeldEnqueue(count: number): Promise<void> {
+		const queued = Promise.withResolvers<void>();
+		let held = 0;
+		const enqueue = session.yieldQueue.enqueueWithReceipt.bind(session.yieldQueue);
+		vi.spyOn(session.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			const receipt = enqueue(kind, entry);
+			if (kind === "async-result") queued.reject(new Error("a held result was queued to wake the session"));
+			if (kind === "async-result-held" && ++held === count) queued.resolve();
+			return receipt;
+		});
+		return queued.promise;
+	}
+
+	it("starts no turn for a held result and folds it into the next prompt", async () => {
+		const { mock, manager } = await startSession({ agentId: "Lead" });
+		const queued = observeHeldEnqueue(1);
+		manager.register("bash", "held job", async () => "HELD-RESULT", { id: "held", ownerId: "Lead", deliver: "idle" });
+		await queued;
+		await session.yieldQueue.flush("idle");
+
+		expect(mock.calls).toHaveLength(0);
+		expect(session.wakeSources).toBeUndefined();
+		expect(manager.hasPendingDeliveries({ ownerId: "Lead" })).toBe(false);
+		expect(manager.isJobResultConsumed("held")).toBe(false);
+
+		await session.prompt("what changed?");
+		expect(mock.calls).toHaveLength(1);
+		expect(contextText(mock)).toContain("HELD-RESULT");
+		expect(manager.isJobResultConsumed("held")).toBe(true);
+	});
+
+	it('holds a released wake: "all" wave of held members, then delivers it as one message', async () => {
+		const { mock, manager } = await startSession({ agentId: "Lead" });
+		const queued = observeHeldEnqueue(2);
+		const last = Promise.withResolvers<string>();
+		const wave = { ownerId: "Lead", deliveryGroup: "wave:1", deliver: "idle" as const };
+		manager.register("task", "first", async () => "FIRST-RESULT", { ...wave, id: "First" });
+		manager.register("task", "second", async () => last.promise, { ...wave, id: "Second" });
+		await manager.getJob("First")?.promise;
+		expect(session.wakeSources).toBeUndefined();
+
+		last.resolve("SECOND-RESULT");
+		await queued;
+		await session.yieldQueue.flush("idle");
+		expect(mock.calls).toHaveLength(0);
+
+		await session.prompt("status?");
+		const messages = asyncResultMessages();
+		expect(messages).toHaveLength(1);
+		expect(textOf(messages[0]!.content)).toContain("FIRST-RESULT");
+		expect(textOf(messages[0]!.content)).toContain("SECOND-RESULT");
+	});
+
+	it("lets wait return a held result, which the next prompt then leaves out", async () => {
+		const { mock, manager } = await startSession({ agentId: "Lead" });
+		const queued = observeHeldEnqueue(1);
+		manager.register("bash", "held job", async () => "HELD-RESULT", { id: "held", ownerId: "Lead", deliver: "idle" });
+		await queued;
+
+		const waitSession = {
+			cwd: process.cwd(),
+			settings: Settings.isolated(),
+			asyncJobManager: manager,
+			getAgentId: () => "Lead",
+		} as unknown as ToolSession;
+		const result = await new WaitTool(waitSession).execute("wait", {});
+		expect(textOf(result.content)).toContain("HELD-RESULT");
+
+		await session.prompt("next");
+		expect(contextText(mock)).not.toContain("HELD-RESULT");
+		expect(asyncResultMessages()).toHaveLength(0);
+	});
+
+	it("delivers a subagent's idle job now, and its run waits on it as on any wake", async () => {
+		await using temp = await TempDir.create("@deliver-idle-sub-");
+		const { mock, manager, settings } = await startSession({
+			agentId: "SubAgent",
+			settings: Settings.isolated({
+				"async.enabled": true,
+				"bashInterceptor.enabled": false,
+				"bash.autoBackground.enabled": false,
+			}),
+		});
+		const bash = new BashTool(
+			toolSession(temp, settings, { getAgentId: () => "SubAgent", asyncJobManager: manager, taskDepth: 1 }),
+		);
+		const started = await bash.execute("sub-idle", {
+			command: "sleep 0.5; echo SUB-RESULT",
+			async: true,
+			deliver: "idle",
+		});
+		const jobId = started.details?.async?.jobId;
+		if (!jobId) throw new Error("Expected background job");
+		// A subagent has no next prompt: its running job stays a wake source, so its run cannot end before the result.
+		expect(session.hasWakeAfterTurn()).toBe(true);
+
+		await settleOwnedJobs(manager);
+		expect(mock.calls.length).toBeGreaterThan(0);
+		expect(contextText(mock)).toContain("SUB-RESULT");
 	});
 });

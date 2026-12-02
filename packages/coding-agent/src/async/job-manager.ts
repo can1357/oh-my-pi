@@ -221,6 +221,11 @@ export interface AsyncJob {
 	 */
 	deliveryGroup?: string;
 	/**
+	 * `"idle"`: the completion push never wakes the owner. Its session holds the result until a turn runs anyway
+	 * (the next prompt, another wake) or a `wait` takes it, and keeps the row until then. Default: wake now.
+	 */
+	deliver?: "now" | "idle";
+	/**
 	 * Disposal closure for a detached spawn's temporary artifacts directory
 	 * that `runStructuredSubagent()` retained past completion (so a
 	 * delayed `agent://<id>` handle in an `async-result` delivery still
@@ -363,6 +368,8 @@ export interface AsyncJobRegisterOptions {
 	widgetInputs?: JobWidgetInputs;
 	/** See {@link AsyncJob.deliveryGroup}. */
 	deliveryGroup?: string;
+	/** See {@link AsyncJob.deliver}. */
+	deliver?: "now" | "idle";
 }
 
 /**
@@ -656,6 +663,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
+			...(options?.deliver === "idle" ? { deliver: "idle" as const } : {}),
 			...(options?.deliveryGroup ? { deliveryGroup: options.deliveryGroup } : {}),
 		};
 
@@ -883,8 +891,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState {
-		const deliveries = this.#filterDeliveries(filter);
-		const inFlightDeliveries = this.#filterInFlightDeliveries(filter);
+		// A held push (see AsyncJob.deliver) waits for the owner's next turn: no drain or wake waits on it.
+		const waking = (delivery: AsyncJobDelivery) => this.#jobs.get(delivery.jobId)?.deliver !== "idle";
+		const deliveries = this.#filterDeliveries(filter).filter(waking);
+		const inFlightDeliveries = this.#filterInFlightDeliveries(filter).filter(waking);
 		const nextRetryAt = deliveries.reduce<number | undefined>((next, delivery) => {
 			if (next === undefined) return delivery.nextAttemptAt;
 			return Math.min(next, delivery.nextAttemptAt);
@@ -1732,21 +1742,23 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Whether a wave member's row must stay: the owner's session batches a released wave from these rows, and a
-	 * watching `wait` reports from them. A row outlives its open wave, then its result until something takes it:
-	 * its delivery settles, a snapshot consumes it, or the `wait` watching it ends.
+	 * Whether a wave member's or held job's row must stay: the owner's session batches a released wave from these
+	 * rows, and a watching `wait` reports from them. A row outlives its open wave, then its result until something
+	 * takes it: its delivery settles, a snapshot consumes it, or the `wait` watching it ends.
 	 */
 	#waveRowOwed(row: AsyncJob): boolean {
-		if (row.deliveryGroup === undefined) return false;
+		if (row.deliveryGroup === undefined && row.deliver !== "idle") return false;
 		if (this.#waveOpen(row)) return true;
 		if (this.#consumedJobResults.has(row.id)) return false;
 		return this.isDeliveryPending(row.id) || this.#watchedJobs.has(row.id);
 	}
 
-	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's row was owed. */
+	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's or held job's row was owed. */
 	#armWaveEviction(jobId: string): void {
 		const row = this.#jobs.get(jobId);
-		if (row?.deliveryGroup === undefined || this.#evictionTimers.has(jobId)) return;
+		if (!row || (row.deliveryGroup === undefined && row.deliver !== "idle") || this.#evictionTimers.has(jobId)) {
+			return;
+		}
 		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);
 	}
 

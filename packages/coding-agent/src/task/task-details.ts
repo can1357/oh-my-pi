@@ -139,6 +139,11 @@ export interface TaskParams {
 	 * until the call's last one settles, then delivers them together. Per-item `wake` overrides it.
 	 */
 	wake?: "each" | "all";
+	/**
+	 * `"now"` (default) wakes this agent for each background result (or wave); `"idle"` never wakes it: results
+	 * wait for the next turn that runs anyway, or for `wait`. Subagents deliver now.
+	 */
+	deliver?: "now" | "idle";
 }
 
 /**

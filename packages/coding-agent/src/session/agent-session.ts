@@ -694,6 +694,11 @@ const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 const IDLE_DELIVERY_WINDOW_MS = 1_000;
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /**
+ * Yield-queue kind of a `deliver: "idle"` job's result (see {@link AsyncJob.deliver}): built like an async-result,
+ * but it never schedules an idle flush. The next turn that runs anyway takes it along, at a prompt or a step boundary.
+ */
+const HELD_ASYNC_RESULT_KIND = "async-result-held";
+/**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
  * uses it too): covers the 250ms startup window, config load, and servers that connect soon
  * after, while a hung server costs at most 1.5s.
@@ -2062,7 +2067,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
 		else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
 		this.#irc.flushPending();
-		const delivery = this.yieldQueue.takeIdle();
+		const delivery = this.yieldQueue.takeIdle([HELD_ASYNC_RESULT_KIND]);
 		if (delivery.messages.length === 0) return;
 		this.#recordWithoutTurn(this.#withPreludeGuide(delivery.messages));
 		delivery.commit();
@@ -2997,7 +3002,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.hasBackgroundCompletions = () =>
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
 			this.yieldQueue.hasDeliverable(ASYNC_NOTIFY_MESSAGE_TYPE) ||
-			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE);
+			this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE) ||
+			this.yieldQueue.hasDeliverable(HELD_ASYNC_RESULT_KIND);
 		// Passive asides (`deliverAs: "aside"`) also end an interruptible `wait`
 		// instead of sitting behind it. Deferred wakes are not peeked: no
 		// boundary injection would drain them. Foreground tools are unaffected.
@@ -3202,9 +3208,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#scheduleRunCheck(),
 				),
 			);
-			this.yieldQueue.register<AsyncResultEntry>("async-result", {
-				isStale: entry => entry.epoch !== this.#asyncDeliveryEpoch || manager.isDeliverySuppressed(entry.jobId),
+			const isStale = (entry: AsyncResultEntry) =>
+				entry.epoch !== this.#asyncDeliveryEpoch || manager.isDeliverySuppressed(entry.jobId);
+			this.yieldQueue.register<AsyncResultEntry>("async-result", { isStale, build: buildAsyncResultBatchMessage });
+			this.yieldQueue.register<AsyncResultEntry>(HELD_ASYNC_RESULT_KIND, {
+				isStale,
 				build: buildAsyncResultBatchMessage,
+				skipIdleFlush: true,
 			});
 		}
 		// Wake sources that change without a session event: a job settling (cancelled ones
@@ -4116,6 +4126,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#asyncDeliveryEpoch += 1;
 		this.#waveClaims.clear();
 		this.yieldQueue.clear("async-result");
+		this.yieldQueue.clear(HELD_ASYNC_RESULT_KIND);
 		this.yieldQueue.clear(ASYNC_NOTIFY_MESSAGE_TYPE);
 	}
 
@@ -4148,7 +4159,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (manager) {
 			const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
 			for (const job of manager.getRunningJobs(ownerFilter)) {
-				if (!manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
+				if (job.deliver !== "idle" && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
 			}
 			for (const jobId of manager.getDeliveryState(ownerFilter).pendingJobIds) jobs.add(jobId);
 		}
@@ -4372,7 +4383,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const epoch = this.#asyncDeliveryEpoch;
 		if (job?.deliveryGroup !== undefined) return this.#deliverWave(manager, job, text, epoch);
 		const entry = await this.#asyncResultEntry(manager, jobId, text, job, epoch);
-		if (entry) await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", entry);
+		const kind = job?.deliver === "idle" ? HELD_ASYNC_RESULT_KIND : "async-result";
+		if (entry) await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>(kind, entry);
 	}
 
 	/** One formatted async-result entry; undefined once the session, its generation, or the delivery moved on. */
@@ -4438,8 +4450,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				continue;
 			}
 			this.#waveQueued.add(entry.jobId);
+			// A held member waits for the next turn even once its wave is released.
+			const kind = entry.job?.deliver === "idle" ? HELD_ASYNC_RESULT_KIND : "async-result";
 			this.yieldQueue
-				.enqueueWithReceipt<AsyncResultEntry>("async-result", entry)
+				.enqueueWithReceipt<AsyncResultEntry>(kind, entry)
 				.finally(() => this.#waveQueued.delete(entry.jobId))
 				.then(resolve, reject);
 		}
