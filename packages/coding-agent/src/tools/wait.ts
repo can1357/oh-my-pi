@@ -14,7 +14,14 @@ import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text"
 import waitIdleForkTemplate from "../prompts/tools/wait-idle-fork.md" with { type: "text" };
 import type { ToolSession } from ".";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
-import { buildJobResult, describeEvictedJob, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
+import {
+	buildJobResult,
+	describeEvictedJob,
+	openWaves,
+	settledJobIds,
+	snapshotJobs,
+	undeliveredJobs,
+} from "../async/job-control";
 import { hasLiveOwnedService, listServicesTolerant, waitForOwnedServiceCompletion } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -598,7 +605,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				...(span ? [timeout.then(() => "timeout" as const)] : []),
 				abort.promise.then(() => "abort" as const),
 			];
-			wake = await Promise.race([...jobs.map(job => job.promise.then(() => "job" as const)), ...otherLegs]);
+			// A wave's members deliver together: one leg per wave, since its first member to settle has nothing to report yet.
+			const waveLegs = Array.from(Map.groupBy(jobs, job => job.deliveryGroup ?? job).values(), members =>
+				Promise.all(members.map(job => job.promise)).then(() => "job" as const),
+			);
+			wake = await Promise.race([...waveLegs, ...otherLegs]);
 			if (wake === "job" && jobs.some(job => job.status === "running")) {
 				const settle = Promise.withResolvers<void>();
 				const settleTimer = setTimeout(settle.resolve, WAIT_SETTLE_WINDOW_MS);
@@ -641,7 +652,20 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				throwIfAborted(signal);
 			}
 			if (manager && jobs.length > 0) {
-				const result = buildJobResult(this.session, manager, "wait", jobs, [], [], {
+				// A wave delivers together: leave out members of a wave that still runs, and add
+				// members of a released wave that settled before this wait.
+				const open = openWaves(jobs);
+				const waves = new Set(jobs.flatMap(job => job.deliveryGroup ?? []));
+				const released =
+					waves.size === 0
+						? []
+						: undeliveredJobs(manager, this.session.getAgentId?.() ?? undefined).filter(
+								job => job.deliveryGroup !== undefined && waves.has(job.deliveryGroup),
+							);
+				const reported = jobs.filter(
+					job => job.status === "running" || job.deliveryGroup === undefined || !open.has(job.deliveryGroup),
+				);
+				const result = buildJobResult(this.session, manager, "wait", [...released, ...reported], [], [], {
 					startedAtMs,
 					settledAtEntry,
 				});

@@ -256,6 +256,42 @@ describe("wait", () => {
 		expect(report(result)).not.toContain("not auto-delivered");
 	});
 
+	test("a wait on a wave ends only once its last job settles, reporting the result held before the wait", async () => {
+		vi.useFakeTimers();
+		const manager = quietManager();
+		const wave = (name: string) => {
+			const run = Promise.withResolvers<string>();
+			const id = manager.register("task", name, async () => run.promise, {
+				ownerId: "Main",
+				deliveryGroup: "wave:1",
+			});
+			return { id, resolve: run.resolve };
+		};
+		const [early, mid, last] = [wave("early"), wave("mid"), wave("last")];
+		early.resolve("early done");
+		await manager.getJob(early.id)?.promise;
+
+		let returned = false;
+		const waiting = new WaitTool(session(manager)).execute("wait", {}).finally(() => {
+			returned = true;
+		});
+		mid.resolve("mid done");
+		await flushMicrotasks();
+		// Past the settle window that would otherwise end a wait one job after another settled.
+		vi.advanceTimersByTime(2_000);
+		await flushMicrotasks();
+		expect(returned).toBe(false);
+
+		last.resolve("last done");
+		const result = await waiting;
+		expect(result.details?.jobs?.map(job => [job.id, job.status])).toEqual([
+			[early.id, "completed"],
+			[mid.id, "completed"],
+			[last.id, "completed"],
+		]);
+		expect(manager.isJobResultConsumed(early.id)).toBe(true);
+	});
+
 	test("live wait updates only on changes to watched jobs, coalescing progress and preserving elapsed clocks", async () => {
 		vi.useFakeTimers();
 		const manager = quietManager();

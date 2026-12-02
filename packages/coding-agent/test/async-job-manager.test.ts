@@ -827,4 +827,56 @@ describe("AsyncJobManager", () => {
 		expect(manager.getJob("bg_1")?.status).toBe("failed");
 		expect(manager.getEvictedJobs().map(record => record.id)).not.toContain("bg_1");
 	});
+
+	test("holds a wave's results until its last job settles, then delivers them in registration order", async () => {
+		const manager = new AsyncJobManager({});
+		const delivered: string[] = [];
+		manager.registerDeliverySink("Main", jobId => {
+			delivered.push(jobId);
+		});
+		const runs = new Map<string, PromiseWithResolvers<string>>();
+		const waves = { a: "wave:1", b: "wave:1", solo: undefined };
+		for (const [id, deliveryGroup] of Object.entries(waves)) {
+			const run = Promise.withResolvers<string>();
+			runs.set(id, run);
+			manager.register("task", id, () => run.promise, { id, ownerId: "Main", deliveryGroup });
+		}
+		const finish = async (id: string, outcome: (run: PromiseWithResolvers<string>) => void) => {
+			outcome(runs.get(id)!);
+			await manager.getJob(id)?.promise;
+			await manager.drainDeliveries({ timeoutMs: 2_000 });
+		};
+
+		await finish("a", run => run.resolve("a done"));
+		await finish("solo", run => run.resolve("solo done"));
+		expect(delivered).toEqual(["solo"]);
+
+		// A failed last job releases the wave like a completed one.
+		await finish("b", run => run.reject(new Error("b broke")));
+		expect(delivered).toEqual(["solo", "a", "b"]);
+	});
+
+	test("cancelling a wave's last running job releases a held result that outlived retention", () =>
+		withFakeTimers(async () => {
+			const manager = new AsyncJobManager({ retentionMs: 25 });
+			const delivered: Array<{ jobId: string; text: string }> = [];
+			manager.registerDeliverySink("Main", (jobId, text) => {
+				delivered.push({ jobId, text });
+			});
+			const options = { ownerId: "Main", deliveryGroup: "wave:1" };
+			const done = manager.register("task", "done", async () => "done output", { ...options, id: "done" });
+			const hung = manager.register("task", "hung", ({ signal }) => holdUntilAbort(signal).then(() => "stopped"), {
+				...options,
+				id: "hung",
+			});
+			await manager.getJob(done)?.promise;
+			vi.advanceTimersByTime(1_000);
+			expect(manager.getJob(done)?.status).toBe("completed");
+			expect(delivered).toEqual([]);
+
+			manager.cancel(hung);
+			await manager.getJob(hung)?.promise;
+			await manager.drainDeliveries({ timeoutMs: 2_000 });
+			expect(delivered).toEqual([{ jobId: done, text: "done output" }]);
+		}));
 });

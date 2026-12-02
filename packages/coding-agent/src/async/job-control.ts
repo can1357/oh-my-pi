@@ -43,21 +43,28 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 	return out;
 }
 
+/** Wave keys (see {@link AsyncJob.deliveryGroup}) with a running job in `jobs`: their settled members are still held. */
+export function openWaves(jobs: readonly AsyncJob[]): Set<string> {
+	return new Set(jobs.flatMap(job => (job.status === "running" && job.deliveryGroup ? [job.deliveryGroup] : [])));
+}
+
 /**
  * Settled jobs owned by `ownerId` whose completion was accepted but has not
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
- * and currently watched results are excluded.
+ * and currently watched results are excluded, as are wave members held while
+ * a job of their wave still runs (see {@link AsyncJob.deliveryGroup}).
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
-	return manager
-		.getAllJobs({ ownerId })
-		.filter(
-			job =>
-				(job.status === "completed" || job.status === "failed") &&
-				!manager.isJobResultConsumed(job.id) &&
-				!manager.isDeliverySuppressed(job.id),
-		);
+	const jobs = manager.getAllJobs({ ownerId });
+	const open = openWaves(jobs);
+	return jobs.filter(
+		job =>
+			(job.status === "completed" || job.status === "failed") &&
+			!manager.isJobResultConsumed(job.id) &&
+			!manager.isDeliverySuppressed(job.id) &&
+			(job.deliveryGroup === undefined || !open.has(job.deliveryGroup)),
+	);
 }
 
 /**
