@@ -59,6 +59,32 @@ export function remainingTokens(goal: Goal | null | undefined): number | null {
 	return Math.max(0, goal.tokenBudget - goal.tokensUsed);
 }
 
+export type GoalAdmissionReason = "no-goal" | "disabled" | "paused" | "complete" | "dropped" | "budget-exhausted";
+
+export interface GoalAdmission {
+	admit: boolean;
+	reason?: GoalAdmissionReason;
+}
+
+/**
+ * The single goal-runtime decision on whether the session may admit another model
+ * attempt for the active goal. A goal whose recorded usage has reached its token
+ * budget refuses admission until the budget is raised, so exhaustion revokes
+ * admission instead of only steering (ZYS-11736 / ZYS-11434).
+ */
+export function resolveGoalAdmission(state: GoalModeState | undefined): GoalAdmission {
+	if (!state?.goal) return { admit: false, reason: "no-goal" };
+	if (!state.enabled) return { admit: false, reason: "disabled" };
+	const goal = state.goal;
+	if (goal.status === "complete") return { admit: false, reason: "complete" };
+	if (goal.status === "dropped") return { admit: false, reason: "dropped" };
+	if (goal.status === "paused") return { admit: false, reason: "paused" };
+	if (goal.tokenBudget !== undefined && goal.tokensUsed >= goal.tokenBudget) {
+		return { admit: false, reason: "budget-exhausted" };
+	}
+	return { admit: true };
+}
+
 export function renderTrustedObjective(objective: string): string {
 	return `<objective>\n${escapeXmlText(objective)}\n</objective>`;
 }
@@ -523,6 +549,10 @@ export class GoalRuntime {
 		return state?.enabled && state.goal.status === "active"
 			? renderGoalPrompt("continuation", state.goal)
 			: undefined;
+	}
+
+	resolveAdmission(): GoalAdmission {
+		return resolveGoalAdmission(this.#host.getState());
 	}
 
 	async #sendBudgetLimitSteer(goal: Goal): Promise<void> {

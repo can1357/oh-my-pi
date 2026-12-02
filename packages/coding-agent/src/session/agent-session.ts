@@ -5972,6 +5972,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			async signal => {
 				await Promise.resolve();
 				if (signal.aborted) return;
+				// Auto-continuation is a model attempt: a goal that is out of budget
+				// revokes admission (ZYS-11736).
+				if (this.#goalRefusesAdmission()) {
+					logger.warn("auto-continue refused: goal out of budget", { providerSessionId: this.sessionId });
+					return;
+				}
 				if (this.agent.hasQueuedMessages()) {
 					this.#scheduleAgentContinue({
 						source: "auto-continue-queued-message",
@@ -6340,6 +6346,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const additionalContext = this.#sessionStopContinuationContext(result);
 		if (!additionalContext) {
+			this.#resetSessionStopContinuationState();
+			return false;
+		}
+		// A goal that is out of budget revokes admission: no Stop continuation may
+		// start another model attempt for it until the budget is raised (ZYS-11736).
+		if (this.#goalRefusesAdmission()) {
+			logger.warn("session_stop continuation refused: goal out of budget", {
+				providerSessionId: this.sessionId,
+			});
 			this.#resetSessionStopContinuationState();
 			return false;
 		}
@@ -8620,6 +8635,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#assertIdleForSnapshot(action: string): void {
 		if (this.isBusyForSnapshot) throw new SessionBusyError(action);
+	}
+
+	/**
+	 * Whether the active goal refuses another model attempt. The goal runtime owns
+	 * the single admission decision; the session consults it before any automatic
+	 * continuation starts a new model attempt (ZYS-11736 / ZYS-11434).
+	 */
+	#goalRefusesAdmission(): boolean {
+		if (this.#goalModeState?.enabled !== true) return false;
+		return !this.#goalRuntime.resolveAdmission().admit;
 	}
 
 	get goalRuntime(): GoalRuntime {
