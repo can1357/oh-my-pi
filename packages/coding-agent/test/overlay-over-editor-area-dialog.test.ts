@@ -121,4 +121,35 @@ describe("an extension dialog opened under an overlay", () => {
 		expect(sheet.closed).toBe(false);
 		sheet.close();
 	});
+
+	it("shows a confirm that a full-screen custom view waits on above it, then gives the keys back", async () => {
+		let asked: Promise<boolean | undefined> | undefined;
+		let answer: boolean | undefined;
+		const result = mode!.showHookCustom<boolean | undefined>(
+			(_ui, _theme, _keybindings, done) => ({
+				render: () => ["An extension's full-screen view"],
+				handleInput: () => {
+					// The first key asks; the next one, after the answer, closes the view with it.
+					if (!asked) {
+						asked = mode!.showHookConfirm("Apply the plan?", "The view waits for this answer");
+						void asked.then(ok => {
+							answer = ok;
+						});
+					} else if (answer !== undefined) {
+						done(answer);
+					}
+				},
+			}),
+			{ overlay: true, fullscreen: true },
+		);
+		await term!.waitFor(screen => screen.join("\n").includes("An extension's full-screen view"));
+
+		term!.press("a");
+		await term!.waitFor(screen => screen.join("\n").includes("Apply the plan?"));
+		term!.press("enter");
+		expect(await asked).toBe(true);
+		term!.press("q");
+		expect(await result).toBe(true);
+		expect(mode!.shell.overlays.open()).toBe(false);
+	});
 });

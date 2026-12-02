@@ -505,12 +505,13 @@ export interface InteractiveModeContext {
 	 * Mount `factory` in the composer's place (an extension select/input/editor/custom view, an
 	 * approval or login prompt); focus moves into it unless `options.focus` is false, or an overlay
 	 * holds the keys while a full-screen view hides that place in the terminal (then it gets them when
-	 * focus goes home). Closing the handle puts the composer back and returns focus to it. A newer
-	 * call closes the older one.
+	 * focus goes home, or it shows above an overlay that asked for `raisePrompts`, with the keys).
+	 * Closing the handle puts the composer back and returns focus to it (a raised dialog gives it back
+	 * to the overlay). A newer call closes the older one.
 	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
 	 */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
-	/** Whether a dialog holds the composer's place. */
+	/** Whether a {@link showEditorAreaDialog} dialog is open, in the composer's place or raised above an overlay. */
 	editorAreaDialogOpen(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
 	applySessionPin(sessionId: string, pinned: boolean): void;

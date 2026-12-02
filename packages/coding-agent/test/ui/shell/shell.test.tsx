@@ -175,6 +175,19 @@ describe("Overlays", () => {
 		expect(closed).toBe(1);
 	});
 
+	// An extension's view node is built outside its overlay's scope, so closing the overlay leaves it undisposed.
+	it("falls back to home when the overlay around the previous holder closed first", () => {
+		const { focused, home, overlays } = setup();
+		const view = (<input />) as UiNode;
+		const custom = overlays.show(() => <overlay>{view}</overlay>, { focus: () => view });
+		expect(focused()).toBe(view);
+		const prompt = overlays.show(() => <picker />);
+		custom.close();
+		prompt.close();
+		expect(view.disposed).toBe(false);
+		expect(focused()).toBe(home);
+	});
+
 	// A prompt in the composer's place leaves the keys to an overlay only while the screen is hidden.
 	it("reports the keys held in an overlay while a full-screen one is open", () => {
 		const { focused, home, overlays } = setup();

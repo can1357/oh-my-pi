@@ -25,6 +25,12 @@ export interface OverlayOptions {
 	 * alternate-scroll wheel arrives as arrow keys.
 	 */
 	readonly mouse?: MouseTracking;
+	/**
+	 * A prompt for the composer's place that opens while this overlay holds the keys under a
+	 * full-screen view shows above it and takes them, instead of waiting out of sight: the overlay's
+	 * own code may be waiting on that prompt (an extension's `ctx.ui.custom` view).
+	 */
+	readonly raisePrompts?: boolean;
 	/** Runs once when the overlay closes, however it closes. */
 	readonly onClose?: () => void;
 }
@@ -47,6 +53,7 @@ export interface FocusHost {
 
 interface OverlayEntry extends ViewEntry {
 	readonly mouse: MouseTracking | undefined;
+	readonly raisePrompts: boolean;
 	readonly handle: OverlayHandle;
 }
 
@@ -74,6 +81,8 @@ export class Overlays {
 		const view = mountNode(factory, "An overlay");
 		const previous = this.#focus.focused();
 		const fromHome = previous === this.#focus.fallback();
+		// The overlay `previous` sits in: a node it did not build (an extension's view) outlives it.
+		const owner = previous && this.#list.peek().findLast(({ node }) => previous === node || within(previous, node));
 		let closed = false;
 		let stopFocus: (() => void) | undefined;
 		const handle: OverlayHandle = {
@@ -88,12 +97,17 @@ export class Overlays {
 				const held = holder !== null && (holder === view.node || within(holder, view.node));
 				stopFocus?.();
 				this.#list.remove(entry);
-				if (held)
-					this.#focus.focus(!fromHome && previous && !previous.disposed ? previous : this.#focus.fallback());
+				const back = !fromHome && previous && !previous.disposed && (!owner || this.#list.peek().includes(owner));
+				if (held) this.#focus.focus(back ? previous : this.#focus.fallback());
 				options?.onClose?.();
 			},
 		};
-		const entry: OverlayEntry = { ...view, handle, mouse: options?.mouse };
+		const entry: OverlayEntry = {
+			...view,
+			handle,
+			mouse: options?.mouse,
+			raisePrompts: options?.raisePrompts === true,
+		};
 		this.#list.push(entry);
 		const focus = options?.focus ?? true;
 		if (focus === true) this.#focus.focus(view.node);
@@ -124,6 +138,17 @@ export class Overlays {
 				holder !== null &&
 				entries.some(({ node }) => holder === node || within(holder, node)) &&
 				entries.some(({ node }) => hides(node))
+			);
+		});
+	}
+
+	/** Whether the overlay holding keyboard focus asked for {@link OverlayOptions.raisePrompts}. Not reactive. */
+	raisesPrompts(): boolean {
+		return untrack(() => {
+			const holder = this.#focus.focused();
+			if (holder === null) return false;
+			return (
+				this.#list.peek().findLast(({ node }) => holder === node || within(holder, node))?.raisePrompts === true
 			);
 		});
 	}

@@ -6524,7 +6524,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.shell.host?.driver.setProgress(busy);
 	}
 
-	/** Whether a dialog holds the composer's place ({@link showEditorAreaDialog}). */
+	/** Whether a {@link showEditorAreaDialog} dialog is open, in the composer's place or raised above an overlay. */
 	editorAreaDialogOpen(): boolean {
 		return this.#editorAreaDialog !== undefined;
 	}
@@ -6532,10 +6532,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	/**
 	 * Show `factory` in the composer's place, as the shell's home focus while open (#3349). While a
 	 * full-screen view hides that place in the terminal and an overlay holds the keys, the overlay keeps
-	 * them (#2789): the dialog gets them when focus goes home.
+	 * them (#2789): the dialog gets them when focus goes home. An overlay that asked for
+	 * `raisePrompts` gets the dialog above it instead, with the keys.
 	 */
 	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.#editorAreaDialog?.close();
+		const hidden = !this.shell.native() && this.shell.overlays.holdsFocusOver(isFullscreen);
+		if (hidden && this.shell.overlays.raisesPrompts()) return this.#raiseEditorAreaDialog(factory, options);
 		const view = mountNode(factory, "An editor-area dialog");
 		const frame = this.#frame;
 		let closed = false;
@@ -6563,8 +6566,28 @@ export class InteractiveMode implements InteractiveModeContext {
 		frame.editorArea.set(view.node);
 		const focus = options?.focus ?? true;
 		this.shell.setHome(view.node, typeof focus === "function" ? focus : undefined);
-		const hidden = !this.shell.native() && this.shell.overlays.holdsFocusOver(isFullscreen);
 		if (focus && !hidden) this.shell.focus(null);
+		return handle;
+	}
+
+	/**
+	 * {@link showEditorAreaDialog} as a sheet above the overlay holding the keys, whose own code may
+	 * wait on the answer; closing it gives the keys back to that overlay.
+	 */
+	#raiseEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
+		const focus = options?.focus ?? true;
+		const handle = this.shell.overlays.show(
+			() =>
+				jsx("overlay", { anchor: "bottom", role: "omp.sheet.bare", term: { width: "full" }, children: factory() }),
+			{
+				focus: focus === true ? root => root.children()[0] ?? root : focus,
+				onClose: () => {
+					if (this.#editorAreaDialog === handle) this.#editorAreaDialog = undefined;
+					options?.onClose?.();
+				},
+			},
+		);
+		this.#editorAreaDialog = handle;
 		return handle;
 	}
 
