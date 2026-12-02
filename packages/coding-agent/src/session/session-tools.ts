@@ -1129,7 +1129,24 @@ export class SessionTools {
 				scope: "temporary",
 				origin: "top-level",
 			};
-			const info: ToolInfo = { name, description: tool.description, parameters: tool.parameters, sourceInfo };
+			const info: ToolInfo = {
+				name,
+				// Lazy: some descriptions are rendered on read (eval); listing tools must not pay for that.
+				get description() {
+					return tool.description;
+				},
+				// `ToolInfo` is public and mutable: an assignment replaces the getter with a plain value.
+				set description(value) {
+					Object.defineProperty(this, "description", {
+						value,
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					});
+				},
+				parameters: tool.parameters,
+				sourceInfo,
+			};
 			// MCP-backed tools (MCPTool and its adapters) carry the
 			// server, original name and read-only annotation; expose them so
 			// extensions can act on the hint the runtime already keeps.
@@ -2218,7 +2235,7 @@ export class SessionTools {
 		if (!this.#stepNoticesDue) return [];
 		this.#stepNoticesDue = false;
 		const baseDelivered = this.#turnSystemPromptOverride === undefined;
-		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered);
+		const mount = this.#projectPendingToolCommandMountNotice(baseDelivered, baseDelivered);
 		if (mount) this.#consumeToolCommandMountProjection(mount);
 		const notices: Array<CustomMessage | undefined> = [
 			mount?.notice,
@@ -2396,8 +2413,12 @@ export class SessionTools {
 	/** Previews the hidden tool command mount notice and its rendered-content fingerprint. */
 	peekPendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
+		baseRoutesDelivered: boolean;
 	}): PendingNoticePreview<ToolCommandMountNoticeDetails> | undefined {
-		const projection = this.#projectPendingToolCommandMountNotice(options.baseCatalogDelivered);
+		const projection = this.#projectPendingToolCommandMountNotice(
+			options.baseCatalogDelivered,
+			options.baseRoutesDelivered,
+		);
 		if (!projection) return undefined;
 		return {
 			notice: projection.notice,
@@ -2411,9 +2432,13 @@ export class SessionTools {
 	 */
 	takePendingToolCommandMountNotice(options: {
 		baseCatalogDelivered: boolean;
+		baseRoutesDelivered: boolean;
 		expectedContentKey: string;
 	}): CustomMessage<ToolCommandMountNoticeDetails> | undefined {
-		const projection = this.#projectPendingToolCommandMountNotice(options.baseCatalogDelivered);
+		const projection = this.#projectPendingToolCommandMountNotice(
+			options.baseCatalogDelivered,
+			options.baseRoutesDelivered,
+		);
 		if (!projection) return undefined;
 		const contentMatches = this.#toolCommandNoticeContentKey(projection.notice) === options.expectedContentKey;
 		if (!contentMatches) {
@@ -2461,20 +2486,29 @@ export class SessionTools {
 		this.#pendingToolCommandMountDelta = pending.added.size > 0 || pending.removed.size > 0 ? pending : undefined;
 	}
 
-	#projectPendingToolCommandMountNotice(baseCatalogDelivered: boolean): ToolCommandMountNoticeProjection | undefined {
+	/**
+	 * `baseCatalogDelivered`: the request carries the base prompt's tool-command catalog;
+	 * `baseRoutesDelivered`: it carries the base's route lines too, which ride a later block (the
+	 * append prompt), so an override can keep one and drop the other.
+	 */
+	#projectPendingToolCommandMountNotice(
+		baseCatalogDelivered: boolean,
+		baseRoutesDelivered: boolean,
+	): ToolCommandMountNoticeProjection | undefined {
 		const pending = this.#pendingToolCommandMountDelta;
 		if (!pending) return undefined;
 		this.#ensureAnnouncedMountsSeeded();
 		const announcedMounts = new Set(this.#announcedMounts);
 		// A pending add for a command the outgoing base prompt already lists in its
 		// catalog needs no notice line — but only when the final provider prompt
-		// still carries that base catalog. A `before_agent_start` replacement drops
-		// it, so its additions must remain in the notice. Record prompt-carried
-		// commands announced here, after the final prompt is known and immediately
-		// before delivery. The pending delta remains untouched by rebuilds, letting
+		// still carries that base catalog. A `before_agent_start` replacement that
+		// drops the base's first block drops it, so its additions must remain in
+		// the notice. Record prompt-carried commands announced here, after the
+		// final prompt is known and immediately before delivery. The pending
+		// delta remains untouched by rebuilds, letting
 		// {@link #notifyToolCommandMountDelta} cancel a mount followed by an unmount before
 		// any request is sent (issue #7139 reviews).
-		if (baseCatalogDelivered) {
+		if (baseCatalogDelivered || baseRoutesDelivered) {
 			// Route guidance ships in the same request's append prompt: a pending
 			// add whose route line the committed base prompt already carries with
 			// its catalog summary needs no notice line — the route renders the
@@ -2488,7 +2522,10 @@ export class SessionTools {
 			// the notice is what delivers their docs), and ones mounted after the
 			// base prompt was committed (a frozen prompt never shipped their route).
 			for (const name of pending.added) {
-				if (this.#basePromptToolCommandNames.has(name) || this.#basePromptRoutedToolCommandNames.has(name)) {
+				if (
+					(baseCatalogDelivered && this.#basePromptToolCommandNames.has(name)) ||
+					(baseRoutesDelivered && this.#basePromptRoutedToolCommandNames.has(name))
+				) {
 					announcedMounts.add(name);
 				}
 			}

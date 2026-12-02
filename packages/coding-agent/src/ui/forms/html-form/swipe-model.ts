@@ -292,7 +292,7 @@ export class SwipeDeckModel {
 		}
 		// An open note takes the keys: Enter saves it, Esc closes it, the rest type.
 		if (!untrack(this.hidden) && untrack(this.note)) return this.#noteKey(key);
-		// Esc hands the keys to the composer, where Esc interrupts the turn and so cancels the ask.
+		// Esc hands the keys to the composer, where Esc cancels the ask (by interrupting the turn, when one runs).
 		if (matchesSelectCancel(key)) {
 			this.#callbacks.releaseKeys?.();
 			return true;
