@@ -1184,7 +1184,7 @@ describe("ModelHub", () => {
 			hub.handleInput(DOWN); // typesafe → openrouter-decisions
 			hub.handleInput("\n");
 			type(hub, "https://openrouter.ai/api/alpha/");
-			expect(normalize(hub.render(220))).toContain("POST https://openrouter.ai/api/alpha/decisions");
+			expect(screen(hub)).toContain("POST https://openrouter.ai/api/alpha/decisions");
 			hub.handleInput("\n");
 			await settle(save.mock.results[0]?.value);
 
@@ -1205,7 +1205,7 @@ describe("ModelHub", () => {
 			hub.handleInput("\n");
 			type(hub, "https://native.example/v1/systemone");
 			hub.handleInput("\n");
-			expect(normalize(hub.render(220))).toContain("typesafe appends /v1/systemone itself");
+			expect(screen(hub)).toContain("typesafe appends /v1/systemone itself");
 			expect(save).not.toHaveBeenCalled();
 			hub.handleInput(ESC);
 			expect(formOpen(hub)).toBe(false);
@@ -1224,7 +1224,7 @@ describe("ModelHub", () => {
 			type(hub, "https://native.example/v1/systemone");
 			hub.handleInput(CTRL_T);
 			expect(probe).not.toHaveBeenCalled();
-			expect(normalize(hub.render(220))).toContain("typesafe appends /v1/systemone itself");
+			expect(screen(hub)).toContain("typesafe appends /v1/systemone itself");
 
 			for (let i = 0; i < "/v1/systemone".length; i++) hub.handleInput(BACKSPACE);
 			hub.handleInput(CTRL_T);
@@ -1234,13 +1234,11 @@ describe("ModelHub", () => {
 				route: { provider: "fixture", id: "chat-judge", api: "typesafe", baseUrl: "https://native.example" },
 			});
 			expect(probe.mock.calls[0]?.[1]).toBeInstanceOf(AbortSignal);
-			expect(normalize(hub.render(220))).toContain("Testing native route…");
+			expect(screen(hub)).toContain("Testing native route…");
 
 			resolve({ ok: false, message: "Test of fixture/chat-judge failed · HTTP 401:\tthe API key was refused" });
 			await settle(promise);
-			expect(normalize(hub.render(220))).toContain(
-				"Test of fixture/chat-judge failed · HTTP 401: the API key was refused",
-			);
+			expect(screen(hub)).toContain("Test of fixture/chat-judge failed · HTTP 401: the API key was refused");
 			expect(subtitle(hub)).toContain("the API key was refused");
 			expect(save).not.toHaveBeenCalled();
 			expect(formOpen(hub)).toBe(true);
@@ -1255,7 +1253,9 @@ describe("ModelHub", () => {
 				message: "passed",
 			}));
 			const create = vi.fn<NonNullable<ModelHubCallbacks["onCreateNativeJudgeRoute"]>>();
-			const { hub } = createHub([makeModel("fixture", "chat")], { callbacks: { onCreateNativeJudgeRoute: create, onTestNativeRoute: probe } });
+			const { hub } = createHub([makeModel("fixture", "chat")], {
+				callbacks: { onCreateNativeJudgeRoute: create, onTestNativeRoute: probe },
+			});
 			pickJudge(hub);
 			hub.handleInput(CTRL_N);
 			for (const value of ["new-judge", "judge"]) {
@@ -1266,7 +1266,7 @@ describe("ModelHub", () => {
 			type(hub, "https://native.example");
 			hub.handleInput("\n");
 			type(hub, "secret-key");
-			expect(normalize(hub.render(220))).not.toContain("secret-key");
+			expect(screen(hub)).not.toContain("secret-key");
 			hub.handleInput(CTRL_T);
 			expect(probe.mock.calls[0]?.[0]).toEqual({
 				route: { provider: "new-judge", id: "judge", api: "typesafe", baseUrl: "https://native.example" },
@@ -1286,7 +1286,7 @@ describe("ModelHub", () => {
 			);
 			hub.handleInput("\n");
 			expect(onAssign).not.toHaveBeenCalled();
-			expect(normalize(hub.render(220))).toContain("fixture/broken has an invalid native route");
+			expect(screen(hub)).toContain("fixture/broken has an invalid native route");
 
 			select(hub, "fixture/good");
 			expect(subtitle(hub)).toContain("judges natively · POST https://native.example/v1/systemone");
@@ -1324,7 +1324,9 @@ describe("ModelHub", () => {
 					return saved;
 				});
 				const credentials = vi.fn<NonNullable<ModelHubCallbacks["onSaveNativeJudgeCredential"]>>(async () => {});
-				const { hub, onAssign } = createHub(() => models, { callbacks: { onCreateNativeJudgeRoute: create, onSaveNativeJudgeCredential: credentials } });
+				const { hub, onAssign } = createHub(() => models, {
+					callbacks: { onCreateNativeJudgeRoute: create, onSaveNativeJudgeCredential: credentials },
+				});
 				pickJudge(hub);
 				hub.handleInput(CTRL_N);
 				type(hub, "new-judge");
@@ -1335,12 +1337,12 @@ describe("ModelHub", () => {
 				hub.handleInput(DOWN); // workers-ai-systemone
 				hub.handleInput("\n");
 				type(hub, "https://api.cloudflare.com/client/v4/accounts/<account>/ai/run");
-				expect(normalize(hub.render(220))).toContain("ai/run/@cf/nested/judge");
+				expect(screen(hub)).toContain("ai/run/@cf/nested/judge");
 				hub.handleInput("\n");
 				if (withKey) {
 					type(hub, "cf-token");
 					hub.handleInput("\n");
-					expect(normalize(hub.render(220))).toContain("Cloudflare account ID");
+					expect(screen(hub)).toContain("Cloudflare account ID");
 					type(hub, "cf-account");
 				}
 				hub.handleInput("\n");
@@ -1380,7 +1382,9 @@ describe("ModelHub", () => {
 				.fn<NonNullable<ModelHubCallbacks["onSaveNativeJudgeCredential"]>>()
 				.mockRejectedValueOnce(new Error("Storing the API key for new-judge failed."))
 				.mockResolvedValueOnce(undefined);
-			const { hub } = createHub(() => models, { callbacks: { onCreateNativeJudgeRoute: create, onSaveNativeJudgeCredential: credentials } });
+			const { hub } = createHub(() => models, {
+				callbacks: { onCreateNativeJudgeRoute: create, onSaveNativeJudgeCredential: credentials },
+			});
 			pickJudge(hub);
 			hub.handleInput(CTRL_N);
 			for (const value of ["new-judge", "judge"]) {
@@ -1395,7 +1399,7 @@ describe("ModelHub", () => {
 			await settle(create.mock.results[0]?.value);
 			await Bun.sleep(0);
 			expect(formOpen(hub)).toBe(true);
-			expect(normalize(hub.render(220))).toContain("Storing the API key for new-judge failed.");
+			expect(screen(hub)).toContain("Storing the API key for new-judge failed.");
 
 			hub.handleInput("\n");
 			await Bun.sleep(0);
@@ -1420,11 +1424,13 @@ describe("ModelHub", () => {
 			const keySource = vi.fn((provider: string) =>
 				provider === "gateway" ? "the GATEWAY_API_KEY environment variable" : undefined,
 			);
-			const { hub, onAssign } = createHub(() => models, { callbacks: {
+			const { hub, onAssign } = createHub(() => models, {
+				callbacks: {
 					onCreateNativeJudgeRoute: create,
 					onSaveNativeJudgeCredential: credentials,
 					nativeJudgeKeySource: keySource,
-				} });
+				},
+			});
 			pickJudge(hub);
 			hub.handleInput(CTRL_N);
 			for (const value of ["gateway", "judge"]) {
@@ -1434,7 +1440,7 @@ describe("ModelHub", () => {
 			hub.handleInput("\n"); // typesafe
 			type(hub, "https://native.example");
 			hub.handleInput("\n");
-			const form = normalize(hub.render(220));
+			const form = screen(hub);
 			expect(form).toContain("Requests to gateway authenticate with the GATEWAY_API_KEY environment variable");
 			expect(form).not.toContain("Provider API key (optional)");
 			hub.handleInput("\n");
@@ -1449,10 +1455,12 @@ describe("ModelHub", () => {
 		});
 
 		test("Ctrl+N still asks for the optional key when a stored key would be used", () => {
-			const { hub } = createHub([makeModel("fixture", "chat")], { callbacks: {
+			const { hub } = createHub([makeModel("fixture", "chat")], {
+				callbacks: {
 					onCreateNativeJudgeRoute: vi.fn<NonNullable<ModelHubCallbacks["onCreateNativeJudgeRoute"]>>(),
 					nativeJudgeKeySource: () => undefined,
-				} });
+				},
+			});
 			pickJudge(hub);
 			hub.handleInput(CTRL_N);
 			for (const value of ["new-judge", "judge"]) {
@@ -1462,13 +1470,15 @@ describe("ModelHub", () => {
 			hub.handleInput("\n"); // typesafe
 			type(hub, "https://native.example");
 			hub.handleInput("\n");
-			expect(normalize(hub.render(220))).toContain("Provider API key (optional)");
+			expect(screen(hub)).toContain("Provider API key (optional)");
 		});
 
 		test("judge status rows and the route editor title sanitize tabs and control characters in ids", () => {
 			const hostile = nativeJudge("bad\tid\x1b[31mred");
 			const broken = nativeJudge("broken\tid\x1b[31mred", "https://native.example/v1/systemone");
-			const { hub } = createHub([hostile, broken], { callbacks: { onSaveNativeRoute: vi.fn<NonNullable<ModelHubCallbacks["onSaveNativeRoute"]>>() } });
+			const { hub } = createHub([hostile, broken], {
+				callbacks: { onSaveNativeRoute: vi.fn<NonNullable<ModelHubCallbacks["onSaveNativeRoute"]>>() },
+			});
 			pickJudge(hub);
 			select(hub, `${hostile.provider}/${hostile.id}`);
 			const status = subtitle(hub);
@@ -1498,7 +1508,7 @@ describe("ModelHub", () => {
 			select(hub, "openrouter/some-chat");
 			hub.handleInput(CTRL_R);
 			hub.handleInput("\n"); // the preselected openrouter-decisions
-			const form = normalize(hub.render(220));
+			const form = screen(hub);
 			expect(form).toContain("POST https://openrouter.ai/api/alpha/decisions");
 			expect(form).toContain("Prefilled from the catalog's OpenRouter Decisions root for openrouter");
 			hub.handleInput("\n");
@@ -1512,14 +1522,16 @@ describe("ModelHub", () => {
 				api: "openai-completions",
 				baseUrl: "https://gateway.example/v1",
 			});
-			const { hub } = createHub([chat], { callbacks: { onSaveNativeRoute: vi.fn<NonNullable<ModelHubCallbacks["onSaveNativeRoute"]>>() } });
+			const { hub } = createHub([chat], {
+				callbacks: { onSaveNativeRoute: vi.fn<NonNullable<ModelHubCallbacks["onSaveNativeRoute"]>>() },
+			});
 			pickJudge(hub);
 			select(hub, "gateway/chat");
 			hub.handleInput(CTRL_R);
 			// No catalog protocol for this provider, so nothing is preselected: move to openai-decisions.
 			for (let step = 0; step < 3; step++) hub.handleInput(DOWN);
 			hub.handleInput("\n");
-			const form = normalize(hub.render(220));
+			const form = screen(hub);
 			expect(form).toContain("POST https://gateway.example/v1/decisions");
 			expect(form).toContain("Prefilled from gateway's chat endpoint (gateway/chat)");
 		});
@@ -1544,7 +1556,7 @@ describe("ModelHub", () => {
 				hub.handleInput("\n");
 			}
 			hub.handleInput("\n"); // the preselected liquid-systemone
-			expect(normalize(hub.render(220))).toContain("POST https://api.liquid.ai/decisions/v1/systemone");
+			expect(screen(hub)).toContain("POST https://api.liquid.ai/decisions/v1/systemone");
 			hub.handleInput("\n"); // accept the root
 			hub.handleInput("\n"); // no key
 			await settle(create.mock.results[0]?.value);
@@ -1557,9 +1569,11 @@ describe("ModelHub", () => {
 		});
 
 		test("Ctrl+N under a new namespace preselects nothing and asks for the root", () => {
-			const { hub } = createHub([makeModel("fixture", "chat")], { callbacks: {
+			const { hub } = createHub([makeModel("fixture", "chat")], {
+				callbacks: {
 					onCreateNativeJudgeRoute: vi.fn<NonNullable<ModelHubCallbacks["onCreateNativeJudgeRoute"]>>(),
-				} });
+				},
+			});
 			pickJudge(hub);
 			hub.handleInput(CTRL_N);
 			for (const value of ["brand-new", "judge"]) {
@@ -1567,14 +1581,16 @@ describe("ModelHub", () => {
 				hub.handleInput("\n");
 			}
 			hub.handleInput("\n"); // the first protocol, typesafe
-			const form = normalize(hub.render(220));
+			const form = screen(hub);
 			expect(form).toContain("POST <base URL>/v1/systemone");
 			expect(form).not.toContain("Prefilled from");
 		});
 
 		test("Ctrl+N is offered only for the Judge role, and Esc leaves everything untouched", () => {
 			const create = vi.fn<NonNullable<ModelHubCallbacks["onCreateNativeJudgeRoute"]>>();
-			const { hub, onAssign } = createHub([makeModel("fixture", "chat")], { callbacks: { onCreateNativeJudgeRoute: create } });
+			const { hub, onAssign } = createHub([makeModel("fixture", "chat")], {
+				callbacks: { onCreateNativeJudgeRoute: create },
+			});
 			hub.handleInput(UP);
 			select(hub, "role:default");
 			expect(pickerProps(hub).actions?.some(action => action.id === "nativeJudgeCreate")).toBe(false);
