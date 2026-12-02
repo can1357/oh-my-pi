@@ -62,16 +62,55 @@ describe("createProductionChildEnv", () => {
 		expect(fs.existsSync(env.LOCALAPPDATA)).toBe(true);
 	});
 
-	let home: string | undefined;
-	it("makes the home inside a test", () => {
-		home = createProductionChildEnv({ PATH: "" }).HOME;
-		expect(fs.existsSync(home)).toBe(true);
-	});
-
-	it("removes that home when the test ends", () => {
-		expect(home).toBeDefined();
-		expect(fs.existsSync(home!)).toBe(false);
-	});
+	// The hook that removes the directories runs when the test that made them ends, so the check runs in a
+	// `bun test` child of its own: one test makes them, the next looks for them.
+	it(
+		"removes the directories made inside a test when that test ends, before the next test",
+		async () => {
+			const helper = path.join(import.meta.dir, "..", "..", "..", "scripts", "test-env.ts");
+			const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-test-scope-"));
+			try {
+				const file = path.join(root, "scope.ts");
+				fs.writeFileSync(
+					file,
+					`import { expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { createProductionChildEnv } from ${JSON.stringify(helper)};
+let dirs: string[] = [];
+test("makes a production child's environment", () => {
+	const env = createProductionChildEnv({ PATH: "" });
+	dirs = [env.HOME, env.PATH.split(path.delimiter)[0]];
+	for (const dir of dirs) expect(fs.existsSync(dir)).toBe(true);
+});
+test("runs after it", () => {
+	console.log("LEFT " + JSON.stringify({ dirs, left: dirs.filter(dir => fs.existsSync(dir)) }));
+});
+`,
+				);
+				const proc = Bun.spawn([process.execPath, "test", file], {
+					cwd: path.join(import.meta.dir, ".."),
+					env: process.env,
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				const [stdout, stderr, exitCode] = await Promise.all([
+					new Response(proc.stdout).text(),
+					new Response(proc.stderr).text(),
+					proc.exited,
+				]);
+				expect(exitCode, stderr).toBe(0);
+				const line = `${stdout}${stderr}`.split("\n").find(each => each.startsWith("LEFT "));
+				expect(line, `${stdout}${stderr}`).toBeDefined();
+				const { dirs, left } = JSON.parse(line!.slice("LEFT ".length)) as { dirs: string[]; left: string[] };
+				expect(dirs).toHaveLength(2);
+				expect(left).toEqual([]);
+			} finally {
+				fs.rmSync(root, { recursive: true, force: true });
+			}
+		},
+		CHILD_TIMEOUT_MS,
+	);
 
 	it("removes the home of a process outside the test runner when it exits", async () => {
 		const helper = path.join(import.meta.dir, "..", "..", "..", "scripts", "test-env.ts");
