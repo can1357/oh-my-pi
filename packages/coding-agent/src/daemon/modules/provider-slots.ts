@@ -214,7 +214,7 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 	#link: SlotsLink | undefined;
 	/** The attempt to attach one, shared by the requests that started it. */
 	#attaching: Promise<SlotsLink | undefined> | undefined;
-	/** No attach attempt before this time: the last one failed. */
+	/** No attach attempt before this `performance.now()` time: the last one failed. */
 	#retryAt = 0;
 	/** Subscribed to the daemon connection's reconnects. */
 	#watchingReconnects = false;
@@ -273,7 +273,7 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 	#attach(): Promise<SlotsLink | undefined> {
 		if (this.#link) return Promise.resolve(this.#link);
 		if (this.#attaching) return this.#attaching;
-		if (Date.now() < this.#retryAt) return Promise.resolve(undefined);
+		if (performance.now() < this.#retryAt) return Promise.resolve(undefined);
 		const attaching = this.#open()
 			.catch((error: unknown) => {
 				logger.debug("Daemon provider slots unavailable; limiting requests per process", {
@@ -283,7 +283,7 @@ export class DaemonProviderSlots implements ProviderSlotBroker {
 			})
 			.then(link => {
 				this.#attaching = undefined;
-				if (!link) this.#retryAt = Date.now() + RETRY_MS;
+				if (!link) this.#retryAt = performance.now() + RETRY_MS;
 				// Every request that asked for it was aborted meanwhile.
 				else if (this.#requests.size === 0) this.#drop(link);
 				return link;

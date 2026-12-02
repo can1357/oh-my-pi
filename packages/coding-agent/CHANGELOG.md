@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A jump of the system clock (an NTP correction, a resumed VM) no longer stretches or cuts short the daemon's waits: a service's ready timeout, the reconnect grace before an idle stop, the restart backoff after a crash, the waits for the daemon to start and to exit, a language server's startup timeout, and the retry and save delays of shared locks, provider slots and text prediction
+
 ## [19.4.1] - 2026-12-01
 
 ### Added

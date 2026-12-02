@@ -281,10 +281,13 @@ class LspServerUnit implements ModuleUnit {
 				return { reason: String(error) };
 			},
 		);
-		if (!this.#initializedSent) this.#armStartupDeadline(this.#child.state().startedAt);
+		// A server this image spawned starts its window now, on the timer's monotonic clock. One an earlier
+		// image spawned has only its recorded start time, the one clock both images share.
+		if (!this.#initializedSent) this.#armStartupDeadline(restored ? Date.now() - this.#child.state().startedAt : 0);
 	}
 
-	#armStartupDeadline(startedAt: number): void {
+	/** Fail the initialize once the server has run `LSP_STARTUP_MAX_MS` without one; `elapsedMs` of it has passed. */
+	#armStartupDeadline(elapsedMs: number): void {
 		this.#startupTimer = setTimeout(
 			() => {
 				const reason = `initialize timed out after ${LSP_STARTUP_MAX_MS}ms`;
@@ -293,7 +296,7 @@ class LspServerUnit implements ModuleUnit {
 				this.#stopReason ??= reason;
 				this.#killServer();
 			},
-			Math.max(0, LSP_STARTUP_MAX_MS - (Date.now() - startedAt)),
+			Math.max(0, LSP_STARTUP_MAX_MS - elapsedMs),
 		).unref();
 	}
 

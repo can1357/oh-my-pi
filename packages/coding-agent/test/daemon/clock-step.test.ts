@@ -1,0 +1,543 @@
+/**
+ * The daemon's waits and deadlines run on the monotonic clock: a step of the
+ * wall clock (an NTP correction, a VM resumed from a snapshot) neither holds
+ * them past their length nor ends them early. Each case moves `Date.now` of
+ * this process alone; `performance.now` and timers keep real time. The unit
+ * table, the lock wait and the modules' own waits run in this process; the
+ * client's start wait and a service's ready wait run here against a real
+ * daemon, whose clock is not moved, and the smoke test's exit wait against an
+ * endpoint standing in for one. The waits are real: fake timers would move the
+ * monotonic clock with the wall clock, and the daemon process runs on its own
+ * timers.
+ */
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
+import { Database } from "bun:sqlite";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { FileLock, IpcServer } from "@oh-my-pi/pi-natives";
+import { Settings } from "../../src/config/settings";
+import { daemonClient, isolateDaemonForSmokeTest } from "../../src/daemon/client";
+import type { DaemonModule, ModuleClient, ModuleContext, ModuleUnit } from "../../src/daemon/module";
+import { lspModule } from "../../src/daemon/modules/lsp";
+import { DaemonMutex } from "../../src/daemon/modules/mutex";
+import { PersistCadence, predictModule } from "../../src/daemon/modules/predict";
+import { DaemonProviderSlots } from "../../src/daemon/modules/provider-slots";
+import { daemonEndpoint, daemonLockPath, daemonTokenPath } from "../../src/daemon/paths";
+import {
+	DAEMON_PROTOCOL_VERSION,
+	DAEMON_RESUME_ENV,
+	type DaemonOp,
+	GLOBAL_SCOPE,
+	type UnitSnapshot,
+} from "../../src/daemon/protocol";
+import { startDaemonFromEnvironment } from "../../src/daemon/server";
+import { DaemonStore } from "../../src/daemon/store";
+import { type UnitConnection, UnitTable } from "../../src/daemon/units";
+import { startService } from "../../src/launch/services";
+import { LSP_MODULE_KIND, LSP_STARTUP_MAX_MS } from "../../src/lsp/mux/protocol";
+import * as foreignHistory from "../../src/predict/foreign-history";
+import { textPredictKey } from "../../src/predict/protocol";
+import * as smolLmWeights from "../../src/predict/smollm-weights";
+import type { ToolSession } from "../../src/tools";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
+import { until } from "../fixtures/daemon-proc-harness";
+
+setDefaultTimeout(60_000);
+
+/** How far the wall clock steps: longer than every wait here but the LSP startup window, so a wait it moved is plain. */
+const STEP_MS = 60_000;
+const STEPS = [
+	["back", -STEP_MS],
+	["forward", STEP_MS],
+] as const;
+/** A timer may fire a fraction of a millisecond before the monotonic deadline it was armed for. */
+const TIMER_SLACK_MS = 25;
+/** How long past its length a wait may end on a loaded machine before it counts as held by the step. */
+const LOAD_SLACK_MS = 10_000;
+const LEASE_GRACE_MS = 1_000;
+/**
+ * `server.ts`'s wait for the lock a re-exec'ing daemon hands over, `client.ts`'s for a daemon it
+ * starts, and its smoke test's for the daemon to exit.
+ */
+const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
+const START_TIMEOUT_MS = 10_000;
+const SMOKE_DAEMON_EXIT_MS = 10_000;
+/** When those waits see the step: after they began, long before they end (a real delay, as the waits are real). */
+const STEP_AFTER_MS = 500;
+const READY_TIMEOUT_MS = 1_000;
+/** `predict.ts`'s recheck of missing SmolLM weights. */
+const WEIGHTS_RECHECK_MS = 5_000;
+
+const realNow = Date.now.bind(Date);
+let clockOffsetMs = 0;
+let harness: IsolatedDaemon;
+const cleanups: (() => Promise<void> | void)[] = [];
+
+beforeEach(async () => {
+	harness = await IsolatedDaemon.create();
+	clockOffsetMs = 0;
+	vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
+});
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	await harness.dispose();
+});
+
+/** `promise`'s value; fails naming `what` once `limitMs` pass without one. */
+async function within<T>(promise: Promise<T>, limitMs: number, what: string): Promise<T> {
+	const late = Promise.withResolvers<never>();
+	const timer = setTimeout(() => late.reject(new Error(`${what} still pending after ${limitMs}ms`)), limitMs);
+	try {
+		return await Promise.race([promise, late.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function connection(): UnitConnection & { closed: boolean } {
+	return { client: { connectionId: crypto.randomUUID(), pid: 0, build: "" }, closed: false, send() {} };
+}
+
+/** A unit table in this process, so the stepped `Date.now` is its wall clock. */
+async function startTable(
+	options: { resumed?: boolean; modules?: DaemonModule[]; onLivenessChange?: () => void } = {},
+): Promise<UnitTable> {
+	const store = DaemonStore.open(path.join(harness.dir, "daemon.db"));
+	const table = new UnitTable({
+		store,
+		modules: options.modules ?? [],
+		resumed: options.resumed ?? false,
+		leaseGraceMs: LEASE_GRACE_MS,
+		onLivenessChange: options.onLivenessChange ?? (() => {}),
+	});
+	cleanups.push(
+		() => store.close(),
+		() => table.shutdown(),
+	);
+	await table.start();
+	return table;
+}
+
+/** A module whose unit has no idle delay of its own; `stopped` resolves to `performance.now()` at its stop. */
+function heldModule(): { module: DaemonModule; stopped: Promise<number> } {
+	const stopped = Promise.withResolvers<number>();
+	const module: DaemonModule = {
+		kind: "held",
+		version: 1,
+		policy: () => ({ hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" }),
+		async open(): Promise<ModuleUnit> {
+			const exited = Promise.withResolvers<{ reason?: string }>();
+			return {
+				label: "held",
+				pids: () => [],
+				ready: Promise.resolve(),
+				busy: () => false,
+				attach() {},
+				async stop(reason: string) {
+					stopped.resolve(performance.now());
+					exited.resolve({ reason });
+				},
+				exited: exited.promise,
+			};
+		},
+	};
+	return { module, stopped: stopped.promise };
+}
+
+/**
+ * An endpoint answering like a daemon whose process `pid` acknowledged `shutdown` but has not exited:
+ * the welcome, then `ok` to each request. `shutdownAnswered` resolves once it answered a `shutdown`.
+ */
+async function lingeringDaemon(pid: number): Promise<{ server: IpcServer; shutdownAnswered: Promise<void> }> {
+	await Bun.write(daemonTokenPath(), "token\n");
+	const answered = Promise.withResolvers<void>();
+	const server = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, connection => {
+		let welcomed = false;
+		connection.start(
+			line => {
+				if (!welcomed) {
+					welcomed = true;
+					const daemon = { pid, build: "lingering", startedAt: 0 };
+					connection.send(JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, daemon, caps: {} }));
+					return;
+				}
+				const request = JSON.parse(line) as { id: string; op: string };
+				connection.send(JSON.stringify({ id: request.id, ok: true, result: {} }));
+				if (request.op === "shutdown") answered.resolve();
+			},
+			() => {},
+		);
+	});
+	return { server, shutdownAnswered: answered.promise };
+}
+
+const PREDICT_CLIENT: ModuleClient = { connectionId: "clock-step", pid: process.pid, build: "test" };
+// The predict module uses no core services.
+const PREDICT_CONTEXT = {} as ModuleContext;
+
+/** A predict unit over a fresh agent dir with an empty prompt history; its engines keep state under `<agentDir>/predict`. */
+async function openPredict(): Promise<{ unit: ModuleUnit; agentDir: string }> {
+	// Empty-state engines would otherwise learn this machine's Claude Code / Codex prompts.
+	vi.spyOn(foreignHistory, "readForeignPrompts").mockResolvedValue([]);
+	const agentDir = await fs.mkdtemp(path.join(harness.dir, "predict-"));
+	const history = new Database(path.join(agentDir, "history.db"));
+	history.run(
+		"CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, prompt TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL DEFAULT 0)",
+	);
+	history.close();
+	const unit = await predictModule.open(PREDICT_CONTEXT, {
+		unitId: "clock-step-predict",
+		scope: GLOBAL_SCOPE,
+		key: textPredictKey(agentDir),
+		params: {
+			agentDir,
+			historyDbPath: path.join(agentDir, "history.db"),
+			modelDir: path.join(agentDir, "models", "smollm"),
+			stateDirs: {
+				ngram: path.join(agentDir, "predict", "ngram"),
+				smollm: path.join(agentDir, "predict", "smollm"),
+				apple: path.join(agentDir, "predict", "apple"),
+			},
+		},
+		client: PREDICT_CLIENT,
+	});
+	cleanups.push(() => unit.stop("test done"));
+	return { unit, agentDir };
+}
+
+/** One `complete` call on `unit` with `method`'s engine; the reply, `{ ok: false }` when the engine is unavailable. */
+function complete(unit: ModuleUnit, method: "ngram" | "smollm"): Promise<unknown> {
+	return predictModule.call!(
+		PREDICT_CONTEXT,
+		"complete",
+		{ method, before: "please check the ", prefix: "zq" },
+		PREDICT_CLIENT,
+		{ snapshot: { id: "clock-step-predict" } as UnitSnapshot, unit },
+	);
+}
+
+describe("daemon unit table on a stepped wall clock", () => {
+	it.each(STEPS)(
+		"keeps a dropped lease's unit for the reconnect grace when the wall clock steps %s",
+		async (_, stepMs) => {
+			const { module, stopped } = heldModule();
+			const table = await startTable({ modules: [module] });
+			const ref = { kind: module.kind, scope: GLOBAL_SCOPE, key: "k" };
+			const [dropped, holder] = [connection(), connection()];
+			await table.open(dropped, ref);
+			const { lease } = await table.open(holder, ref);
+
+			const droppedAt = performance.now();
+			dropped.closed = true;
+			table.disconnected(dropped);
+			clockOffsetMs += stepMs;
+			// The last lease goes while the dropped one's grace runs: the idle timer waits out the rest of it.
+			table.release(holder, lease!);
+
+			const waitedMs = (await within(stopped, LEASE_GRACE_MS + LOAD_SLACK_MS, "the idle stop")) - droppedAt;
+			expect(waitedMs).toBeGreaterThanOrEqual(LEASE_GRACE_MS - TIMER_SLACK_MS);
+		},
+	);
+
+	it.each(STEPS)(
+		"holds a resumed daemon's idle exit for the lease grace, then lets it go, when the wall clock steps %s",
+		async (_, stepMs) => {
+			const graceEnded = Promise.withResolvers<boolean>();
+			// Once the grace ends the table asks the server to look at its idle exit again.
+			const table = await startTable({
+				resumed: true,
+				onLivenessChange: () => graceEnded.resolve(table.keepsDaemonAlive()),
+			});
+			clockOffsetMs += stepMs;
+
+			expect(table.keepsDaemonAlive()).toBe(true);
+			expect(await within(graceEnded.promise, LEASE_GRACE_MS + LOAD_SLACK_MS, "the end of the grace")).toBe(false);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"counts a crash after a short run toward the restart backoff when the wall clock stepped forward over the run",
+		async () => {
+			const table = await startTable();
+			const { unit } = await table.open(connection(), {
+				kind: "proc",
+				scope: GLOBAL_SCOPE,
+				key: "crasher",
+				proc: {
+					application: "/bin/sh",
+					args: ["-c", "read line; exit 3"],
+					env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+					cwd: harness.dir,
+					pty: false,
+				},
+				policy: { hold: "persist", restart: "on-failure", survive: "none" },
+				lease: false,
+			});
+			// The wall clock says a minute passed, past the uptime that counts as stable; the process ran for milliseconds.
+			clockOffsetMs += STEP_MS;
+			await table.send({ op: "send", unit: unit.id, data: "go\n" });
+			await until(
+				() => (table.list({ op: "list", kind: "proc" }).units[0]?.restartCount ? true : undefined),
+				"the crash",
+			);
+
+			const { text } = await table.logs({
+				op: "logs",
+				unit: unit.id,
+				lines: 100,
+				head: false,
+				follow: false,
+				timeoutMs: 0,
+			});
+			const delays = [...text.matchAll(/restarting in (\d+)ms/g)].map(match => Number(match[1]));
+			// The base delay (1 s) doubled: the crash counts. A run taken as stable would reset the delay to the base.
+			expect(delays).toEqual([2_000]);
+		},
+	);
+});
+
+describe("daemon start waits on a stepped wall clock", () => {
+	it.each(STEPS)("a re-exec'd daemon waits out the lock handover when the wall clock steps %s", async (_, stepMs) => {
+		const held = FileLock.tryAcquire(daemonLockPath());
+		expect(held.acquired).toBe(true);
+		process.env[DAEMON_RESUME_ENV] = "1";
+		const startedAt = performance.now();
+		// A re-exec'd image finds the lock taken: it retries for the handover, then returns without serving.
+		const starting = startDaemonFromEnvironment();
+		try {
+			await Bun.sleep(STEP_AFTER_MS);
+			clockOffsetMs += stepMs;
+			await within(starting, LOCK_HANDOVER_TIMEOUT_MS + LOAD_SLACK_MS, "the lock wait");
+			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(LOCK_HANDOVER_TIMEOUT_MS - TIMER_SLACK_MS);
+		} finally {
+			// A wait the step still holds ends at its next try on the real clock, before the lock is free to take.
+			vi.restoreAllMocks();
+			await starting;
+			held.release();
+		}
+	});
+
+	it.each(STEPS)(
+		"a client gives up on a daemon that never answers after its start wait when the wall clock steps %s",
+		async (_, stepMs) => {
+			// Each daemon the client spawns finds the lock taken and exits, so none ever answers.
+			const held = FileLock.tryAcquire(daemonLockPath());
+			expect(held.acquired).toBe(true);
+			const startedAt = performance.now();
+			const connecting = daemonClient().then(
+				() => "connected",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+			try {
+				await Bun.sleep(STEP_AFTER_MS);
+				clockOffsetMs += stepMs;
+				expect(await within(connecting, START_TIMEOUT_MS + LOAD_SLACK_MS, "the start wait")).toContain(
+					"did not answer",
+				);
+				expect(performance.now() - startedAt).toBeGreaterThanOrEqual(START_TIMEOUT_MS - TIMER_SLACK_MS);
+			} finally {
+				vi.restoreAllMocks();
+				await connecting;
+				held.release();
+			}
+		},
+	);
+
+	it.each(STEPS)(
+		"a smoke test's cleanup waits its whole bound for a daemon that answered the shutdown but lingers, when the wall clock steps %s",
+		async (_, stepMs) => {
+			const cleanup = await isolateDaemonForSmokeTest();
+			// Stands for the daemon process: it answered the shutdown but has not exited.
+			const lingering = Bun.spawn([process.execPath, "-e", "await Bun.sleep(60_000)"], {
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "ignore",
+			});
+			const daemon = await lingeringDaemon(lingering.pid);
+			const cleaning = cleanup();
+			try {
+				await within(daemon.shutdownAnswered, LOAD_SLACK_MS, "the shutdown request");
+				const answeredAt = performance.now();
+				await Bun.sleep(STEP_AFTER_MS);
+				clockOffsetMs += stepMs;
+				await within(cleaning, SMOKE_DAEMON_EXIT_MS + LOAD_SLACK_MS, "the wait for the daemon's exit");
+				expect(performance.now() - answeredAt).toBeGreaterThanOrEqual(SMOKE_DAEMON_EXIT_MS - TIMER_SLACK_MS);
+			} finally {
+				vi.restoreAllMocks();
+				await cleaning;
+				lingering.kill("SIGKILL");
+				await lingering.exited;
+				await daemon.server.close();
+			}
+		},
+	);
+});
+
+describe.skipIf(process.platform === "win32")("a service's ready wait across clocks", () => {
+	it.each([
+		["behind", -STEP_MS],
+		["ahead of", STEP_MS],
+	] as const)(
+		"counts the wait from the launch when this process's wall clock is %s the daemon's",
+		async (_, offsetMs) => {
+			const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-clock-step-"));
+			cleanups.push(() => fs.rm(cwd, { recursive: true, force: true }));
+			const session: ToolSession = {
+				cwd,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				getSessionId: () => "clock-step",
+				settings: Settings.isolated({ "launch.enabled": true }),
+			};
+			// The daemon this client starts keeps the real wall clock; only this process's is moved.
+			const client = await daemonClient();
+			harness.track(client.welcome.daemon.pid);
+			const requests = vi.spyOn(client, "request");
+			clockOffsetMs += offsetMs;
+			const abort = new AbortController();
+			cleanups.push(() => abort.abort());
+
+			const startedAt = performance.now();
+			const started = await within(
+				startService(
+					session,
+					{
+						name: "never-ready",
+						command: "exec sleep 30",
+						pty: false,
+						ready: { log: "^ready$", timeout: READY_TIMEOUT_MS / 1_000 },
+					},
+					abort.signal,
+					// Never fires: it only has the client wait for readiness itself, after the launch.
+					new AbortController().signal,
+				),
+				READY_TIMEOUT_MS + LOAD_SLACK_MS,
+				"the ready wait",
+			);
+			harness.track(...started.daemon.pids);
+			expect(started.readyTimedOut).toBe(true);
+			// What the client asked the daemon to wait after the launch: the rest of the timeout, never the
+			// timeout plus the clocks' difference, nor nothing.
+			const wait = requests.mock.calls
+				.map(([operation]) => operation)
+				.find((operation): operation is Extract<DaemonOp, { op: "wait" }> => operation.op === "wait");
+			expect(wait?.timeoutMs).toBeGreaterThan(0);
+			expect(wait?.timeoutMs).toBeLessThanOrEqual(READY_TIMEOUT_MS);
+			expect(performance.now() - startedAt).toBeGreaterThanOrEqual(READY_TIMEOUT_MS - TIMER_SLACK_MS);
+		},
+	);
+});
+
+describe("daemon modules on a stepped wall clock", () => {
+	it.skipIf(process.platform === "win32")(
+		"a language server keeps its startup window when the wall clock stepped forward past it at the spawn",
+		async () => {
+			const table = await startTable({ modules: [lspModule] });
+			// The server's start time comes from the kernel; the wall clock this process reads is past the window.
+			clockOffsetMs += LSP_STARTUP_MAX_MS + STEP_MS;
+			const { unit } = await table.open(connection(), {
+				kind: LSP_MODULE_KIND,
+				scope: GLOBAL_SCOPE,
+				key: "clock-step",
+				params: {
+					command: "/bin/sh",
+					args: ["-c", "exec sleep 30"],
+					cwd: harness.dir,
+					spawnEnv: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+				},
+			});
+			harness.track(...unit.pids);
+			// A negative contract: nothing may end the server yet, so a real wait is the only probe.
+			const waited = await table.wait({ op: "wait", unit: unit.id, for: "exit", timeoutMs: 1_000 });
+			expect(waited.matched).toBe(false);
+			expect(waited.unit.exitReason).toBeUndefined();
+		},
+	);
+
+	it("a mutex that could not reach the daemon waits out its retry hold when the wall clock steps forward", async () => {
+		let connects = 0;
+		const mutex = new DaemonMutex("clock-step", {
+			connect: async () => {
+				connects++;
+				throw new Error("no daemon");
+			},
+		});
+		// Without a daemon each lock goes ahead without the key.
+		(await mutex.lock("k"))();
+		// The wall clock says the retry hold (a minute) is over; it really began a moment ago.
+		clockOffsetMs += STEP_MS;
+		(await mutex.lock("k"))();
+		expect(connects).toBe(1);
+	});
+
+	it("provider slots that could not reach the daemon wait out their retry hold when the wall clock steps forward", async () => {
+		let connects = 0;
+		const slots = new DaemonProviderSlots({
+			connect: async () => {
+				connects++;
+				return undefined;
+			},
+		});
+		// Without a daemon each request goes ahead at once.
+		(await slots.acquire("provider", 1))();
+		clockOffsetMs += STEP_MS;
+		(await slots.acquire("provider", 1))();
+		expect(connects).toBe(1);
+	});
+
+	it.each(STEPS)(
+		"predict state changing faster than its debounce is flushed at its max dirty age when the wall clock steps %s",
+		async (_, stepMs) => {
+			const debounceMs = 500;
+			const maxDirtyMs = 1_000;
+			const flushed = Promise.withResolvers<number>();
+			const cadence = new PersistCadence(debounceMs, maxDirtyMs, () => flushed.resolve(performance.now()));
+			const touchedAt = performance.now();
+			cadence.touch();
+			clockOffsetMs += stepMs;
+			// Real timers, as the cadence's own timer is the subject: changes every 50 ms never let the debounce end it.
+			const stream = setInterval(() => cadence.touch(), 50);
+			cleanups.push(
+				() => cadence.cancel(),
+				() => clearInterval(stream),
+			);
+			const flushedAt = await within(flushed.promise, maxDirtyMs + LOAD_SLACK_MS, "the flush");
+			expect(flushedAt - touchedAt).toBeGreaterThanOrEqual(maxDirtyMs - TIMER_SLACK_MS);
+		},
+	);
+
+	it("a predict engine whose open failed is not opened again before its retry hold, when the wall clock steps forward", async () => {
+		const { unit, agentDir } = await openPredict();
+		// The engine's state dir cannot be made while a file holds its parent's name.
+		const blocker = path.join(agentDir, "predict");
+		await Bun.write(blocker, "");
+		expect(await complete(unit, "ngram")).toMatchObject({ ok: false });
+		await fs.rm(blocker);
+
+		// The wall clock says the retry hold (a minute) is over; it really began a moment ago.
+		clockOffsetMs += STEP_MS;
+		expect(await complete(unit, "ngram")).toMatchObject({ ok: false });
+	});
+
+	it.each(STEPS)(
+		"missing SmolLM weights are looked for again after the recheck delay, not a step early or late, when the wall clock steps %s",
+		async (_, stepMs) => {
+			const looks = vi.spyOn(smolLmWeights, "smolLmWeightsReady");
+			const { unit } = await openPredict();
+			await complete(unit, "smollm");
+			expect(looks).toHaveBeenCalledTimes(1);
+
+			clockOffsetMs += stepMs;
+			await complete(unit, "smollm");
+			expect(looks).toHaveBeenCalledTimes(1);
+			// A real delay: the recheck delay is the subject. The slack keeps a timer that fires early from passing it.
+			await Bun.sleep(WEIGHTS_RECHECK_MS + TIMER_SLACK_MS);
+			await complete(unit, "smollm");
+			expect(looks).toHaveBeenCalledTimes(2);
+		},
+	);
+});

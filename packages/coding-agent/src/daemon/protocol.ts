@@ -98,6 +98,12 @@ export interface OpenResult {
 	lease?: string;
 	/** The request created the unit rather than adopting a live one. */
 	created: boolean;
+	/**
+	 * `proc` units this daemon image launched: milliseconds since the latest launch, on the
+	 * daemon's monotonic clock. A client counts a readiness wait from it, not from `startedAt`,
+	 * since its wall clock may differ from the daemon's or step meanwhile.
+	 */
+	launchedMsAgo?: number;
 }
 
 /** Control-mode operations. */

@@ -511,7 +511,8 @@ async function readHandover(): Promise<Handover | undefined> {
  * (its handover record names another pid): its successor takes it back.
  */
 async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined> {
-	const deadline = Date.now() + retryMs;
+	// On the monotonic clock: a step of the wall clock neither holds the retry past `retryMs` nor ends it early.
+	const deadline = performance.now() + retryMs;
 	for (;;) {
 		const lock = FileLock.tryAcquire(daemonLockPath());
 		if (lock.acquired) {
@@ -529,7 +530,7 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 			logger.debug("Another omp daemon is re-executing; stepping aside", { pid: handover.pid });
 			return undefined;
 		}
-		if (Date.now() >= deadline) return undefined;
+		if (performance.now() >= deadline) return undefined;
 		await Bun.sleep(25);
 	}
 }

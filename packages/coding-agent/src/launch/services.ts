@@ -423,7 +423,10 @@ export async function startService(
 		proc.ready !== undefined && unit.readyAt === undefined && !TERMINAL_STATES[unit.state];
 	if (!readyInterrupt || !readyPending(launched))
 		return { daemon: launched, readyTimedOut: readyPending(launched), readyInterrupted: false, notifyArmed };
-	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - (Date.now() - launched.startedAt));
+	// The daemon counts from the launch on its monotonic clock; `startedAt` is its wall clock, which this
+	// process's may not match. An older daemon does not say: count from `startedAt`.
+	const sinceLaunchMs = opened.launchedMsAgo ?? Date.now() - launched.startedAt;
+	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - sinceLaunchMs);
 	try {
 		const waited = await request(
 			session,

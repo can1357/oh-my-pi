@@ -109,6 +109,11 @@ type Op<O extends DaemonOp["op"]> = Extract<DaemonOp, { op: O }>;
 interface ProcRuntime {
 	/** Bumped on every launch; callbacks of an older launch are ignored. */
 	launch: number;
+	/**
+	 * `performance.now()` at this image's latest launch; absent for a process an earlier image
+	 * launched. Uptime counts from it, so a step of the wall clock does not move it.
+	 */
+	launchedAt?: number;
 	log?: UnitLog;
 	child?: ManagedChild;
 	pty?: PtySession;
@@ -154,7 +159,10 @@ interface UnitEntry {
 	leases: Set<string>;
 	lastUsed: number;
 	idleTimer?: NodeJS.Timeout;
-	/** The idle timer fires no earlier than this: a lease holder's connection dropped and it may reconnect. */
+	/**
+	 * The idle timer fires no earlier than this `performance.now()` time: a lease holder's
+	 * connection dropped and it may reconnect.
+	 */
 	idleNotBefore?: number;
 	pidStartedAt?: number;
 	outputOffset: number;
@@ -514,6 +522,7 @@ export class UnitTable {
 	readonly #moduleChildren = new Set<ManagedChild>();
 	/** Fds the previous image kept across the re-exec that no unit has claimed yet. */
 	readonly #inheritedFds = new Set<number>();
+	/** `performance.now()` time until which restored units wait for their clients: idle timers and the daemon's idle exit hold. */
 	#holdIdleUntil = 0;
 	#shuttingDown = false;
 
@@ -547,7 +556,7 @@ export class UnitTable {
 	async start(): Promise<void> {
 		await this.#initModules();
 		if (this.#resumed) {
-			this.#holdIdleUntil = Date.now() + this.#leaseGraceMs;
+			this.#holdIdleUntil = performance.now() + this.#leaseGraceMs;
 			// The daemon's own idle exit is held too; look again once the grace ends.
 			setTimeout(() => this.#onLivenessChange(), this.#leaseGraceMs + 50);
 			for (const fd of this.#readInheritedFds()) this.#inheritedFds.add(fd);
@@ -588,7 +597,7 @@ export class UnitTable {
 
 	/** Whether a unit other than a `hold: "detached"` one is live, or restored units still wait for their clients. */
 	keepsDaemonAlive(): boolean {
-		if (Date.now() < this.#holdIdleUntil) return true;
+		if (performance.now() < this.#holdIdleUntil) return true;
 		for (const entry of this.#units.values()) {
 			if (entry.externalConnection !== undefined) continue;
 			if (!isTerminal(entry.snapshot.state) && entry.snapshot.policy.hold !== "detached") return true;
@@ -675,7 +684,13 @@ export class UnitTable {
 			}
 		}
 		this.#assertNotDetached(entry);
-		return { unit: copySnapshot(entry.snapshot), lease, created };
+		const launchedAt = entry.procRuntime?.launchedAt;
+		return {
+			unit: copySnapshot(entry.snapshot),
+			lease,
+			created,
+			launchedMsAgo: launchedAt === undefined ? undefined : performance.now() - launchedAt,
+		};
 	}
 
 	release(connection: UnitConnection, leaseId: string): DaemonResults["release"] {
@@ -1711,7 +1726,7 @@ export class UnitTable {
 
 	/** Drop a lost connection's leases. Not a release: each unit waits out the reconnect grace before idling. */
 	#dropConnectionLeases(connectionId: string): void {
-		const graceUntil = Date.now() + this.#leaseGraceMs;
+		const graceUntil = performance.now() + this.#leaseGraceMs;
 		for (const leaseId of this.#connectionLeases.get(connectionId) ?? []) {
 			const entry = this.#leases.get(leaseId)?.entry;
 			if (entry) entry.idleNotBefore = Math.max(entry.idleNotBefore ?? 0, graceUntil);
@@ -1790,10 +1805,12 @@ export class UnitTable {
 		}
 		if (entry.snapshot.idleAt !== undefined && entry.idleTimer) return;
 		clearTimeout(entry.idleTimer);
-		const now = Date.now();
+		// The timer counts on the monotonic clock. The board shows its wall-clock time, rounded up to a
+		// whole millisecond so it is no earlier than the deadline.
+		const now = performance.now();
 		const at = Math.max(now + Math.max(0, policy.idleMs), this.#holdIdleUntil, entry.idleNotBefore ?? 0);
 		entry.idleNotBefore = undefined;
-		entry.snapshot.idleAt = at;
+		entry.snapshot.idleAt = Math.ceil(Date.now() + at - now);
 		entry.idleTimer = setTimeout(() => {
 			entry.idleTimer = undefined;
 			entry.snapshot.idleAt = undefined;
@@ -1822,6 +1839,7 @@ export class UnitTable {
 		snapshot.generation = crypto.randomUUID();
 		snapshot.state = proc.ready ? "starting" : "running";
 		snapshot.startedAt = Date.now();
+		runtime.launchedAt = performance.now();
 		snapshot.readyAt = undefined;
 		snapshot.exitedAt = undefined;
 		snapshot.exitCode = undefined;
@@ -2235,7 +2253,9 @@ export class UnitTable {
 		const restart = snapshot.policy.restart;
 		const shouldRestart = !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
 		if (shouldRestart && !this.#shuttingDown) {
-			const uptime = Date.now() - snapshot.startedAt;
+			// A launch of an earlier image has only the recorded wall-clock start, the one clock both images share.
+			const uptime =
+				runtime.launchedAt === undefined ? Date.now() - snapshot.startedAt : performance.now() - runtime.launchedAt;
 			runtime.consecutiveFailures = uptime >= RESTART_STABLE_MS ? 0 : runtime.consecutiveFailures + 1;
 			snapshot.restartCount++;
 			snapshot.readyAt = undefined;
@@ -2498,7 +2518,7 @@ export class UnitTable {
 			}
 			entry.snapshot.supervised = false;
 			// Its clients' leases died with the last daemon: give them time to reconnect and retake them.
-			entry.idleNotBefore = Date.now() + this.#leaseGraceMs;
+			entry.idleNotBefore = performance.now() + this.#leaseGraceMs;
 			runtime.notify = this.#armNotify(entry);
 			if (proc?.ready?.port !== undefined && entry.snapshot.state !== "ready") {
 				void this.#pollPort(entry, runtime.launch, proc.ready);

@@ -695,7 +695,8 @@ class DaemonConnection implements DaemonClient {
 	 * waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
-		const deadline = Date.now() + START_TIMEOUT_MS;
+		// On the monotonic clock: a step of the wall clock neither holds this wait past START_TIMEOUT_MS nor ends it early.
+		const deadline = performance.now() + START_TIMEOUT_MS;
 		let spawnedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
@@ -705,9 +706,9 @@ class DaemonConnection implements DaemonClient {
 			} catch (error) {
 				lastError = toError(error);
 				if (mode === "probe") throw lastError;
-				if (mode === "start" && (spawnedAt === undefined || Date.now() - spawnedAt >= RESPAWN_MS)) {
+				if (mode === "start" && (spawnedAt === undefined || performance.now() - spawnedAt >= RESPAWN_MS)) {
 					spawnDaemon();
-					spawnedAt = Date.now();
+					spawnedAt = performance.now();
 				}
 			}
 			if (conn) {
@@ -720,7 +721,7 @@ class DaemonConnection implements DaemonClient {
 					spawnedAt = undefined;
 				}
 			}
-			if (Date.now() >= deadline) throw unreachableError(lastError);
+			if (performance.now() >= deadline) throw unreachableError(lastError);
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}
@@ -1215,9 +1216,9 @@ export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> 
 					probe.close();
 				}
 				// The daemon acknowledges before it exits; on Windows its open files
-				// keep the dir busy until it is gone.
-				const deadline = Date.now() + SMOKE_DAEMON_EXIT_MS;
-				while (isPidAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
+				// keep the dir busy until it is gone. Monotonic, like the start wait.
+				const deadline = performance.now() + SMOKE_DAEMON_EXIT_MS;
+				while (isPidAlive(pid) && performance.now() < deadline) await Bun.sleep(25);
 			}
 			if (previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
 			else process.env[DAEMON_DIR_ENV] = previousDir;
