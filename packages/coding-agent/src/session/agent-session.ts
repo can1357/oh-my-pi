@@ -11547,92 +11547,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#steeringArrivalController = new AbortController();
 
-	/**
-	 * User-message groups admitted by steering arrivals, in admission order,
-	 * each tagged with its arrival's sequence number, not yet consumed by a
-	 * permission gate. A single latest-slot would let a second concurrent
-	 * admission (both landing while one dialog is open, before the gate's
-	 * abort wake runs) shadow the first group: the gate would promote only
-	 * the second and reorder the two steers. The sequence tags let the gate
-	 * drain exactly the arrivals fired after it parked (its park snapshot
-	 * from `#steeringArrivalSeq`), first post-dialog admission first, while
-	 * a steer that fired before the dialog opened keeps its natural queue
-	 * position instead of riding the promotion.
-	 */
+	/** User steering groups retained until every permission waiter parked before them has left. */
 	#steeringArrivalPendingGroups: { seq: number; group: readonly AgentMessage[] }[] = [];
-	/** Monotonic count of steering arrivals fired so far; see the field above. */
 	#steeringArrivalFireCount = 0;
-	/**
-	 * Park snapshots taken by live permission gates (via `#steeringArrivalSeq`)
-	 * that have not read yet. Only a gate whose snapshot precedes an arrival
-	 * can promote it, so an entry is inert once every live snapshot is at or
-	 * above it — `#fireSteeringArrival` prunes those instead of retaining one
-	 * group per steer for sessions that steer often but rarely supersede a
-	 * dialog. Released by the gate's read (`#steeringArrivalAdmitted`) or its
-	 * dialog-end release hook.
-	 */
-	#steeringArrivalParkSnapshots = new Set<number>();
+	/** Several concurrent permission requests can park at the same sequence. */
+	#steeringArrivalParkSnapshots = new Map<number, number>();
 
-	/** Current {@link #steeringArrivalController} signal; see that field. */
 	#steeringArrivalSignal(): AbortSignal {
 		return this.#steeringArrivalController.signal;
 	}
 
-	/** Snapshot of {@link #steeringArrivalFireCount} for a parking listener's window. */
 	#steeringArrivalSeq(): number {
 		const seq = this.#steeringArrivalFireCount;
-		this.#steeringArrivalParkSnapshots.add(seq);
+		this.#steeringArrivalParkSnapshots.set(seq, (this.#steeringArrivalParkSnapshots.get(seq) ?? 0) + 1);
 		return seq;
 	}
 
-	/** Release a gate's park snapshot: its dialog ended without a read. */
-	#steeringArrivalRelease(seq: number): void {
-		this.#steeringArrivalParkSnapshots.delete(seq);
-	}
-
-	/**
-	 * Drain the steering-arrival groups fired after `since` (a park
-	 * snapshot; `undefined` drains everything pending), flattened in
-	 * admission order — first post-park arrival first — or `undefined` when
-	 * none are in the window. Everything at or before `since` is dropped:
-	 * consumed by this read, or stale (fired before any parked listener's
-	 * window — a future gate snapshots a count at least this high). The ACP
-	 * permission gate promotes exactly these messages; entries whose
-	 * messages the queue no longer holds are filtered out by the gate's
-	 * intersection, so drained-but-stale groups are inert.
-	 */
-	#steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined {
-		const boundary = since ?? 0;
-		if (since !== undefined) {
-			this.#steeringArrivalParkSnapshots.delete(since);
-		}
-		const pending = this.#steeringArrivalPendingGroups;
-		this.#steeringArrivalPendingGroups = [];
-		// Entries at or below the boundary are consumed-or-stale for every
-		// future reader (a later gate snapshots a count at least this
-		// high); entries above it are this window's, in admission order.
-		const inWindow = pending.filter(entry => entry.seq > boundary).map(entry => entry.group);
-		return inWindow.length > 0 ? inWindow.flat() : undefined;
-	}
-
-	/** Record an admitted steering group and arm the next arrival signal. */
-	#fireSteeringArrival(admitted: readonly AgentMessage[]): void {
-		const previous = this.#steeringArrivalController;
-		// Prune inert history before recording: only a gate whose snapshot
-		// precedes an arrival can promote it, so with no live gate every
-		// prior entry is inert, and with live gates everything at or below
-		// the oldest live snapshot is inert for all of them. Without this,
-		// a session that steers often but rarely opens a dialog retains one
-		// group per steer for its lifetime.
+	#pruneSteeringArrivals(): void {
 		if (this.#steeringArrivalParkSnapshots.size === 0) {
 			this.#steeringArrivalPendingGroups.length = 0;
-		} else {
-			let oldest = Infinity;
-			for (const snapshot of this.#steeringArrivalParkSnapshots) {
-				if (snapshot < oldest) oldest = snapshot;
-			}
-			this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry => entry.seq > oldest);
+			return;
 		}
+		let oldest = Infinity;
+		for (const snapshot of this.#steeringArrivalParkSnapshots.keys()) oldest = Math.min(oldest, snapshot);
+		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry => entry.seq > oldest);
+	}
+
+	#steeringArrivalRelease(seq: number): void {
+		const count = this.#steeringArrivalParkSnapshots.get(seq);
+		if (count === undefined) return;
+		if (count === 1) this.#steeringArrivalParkSnapshots.delete(seq);
+		else this.#steeringArrivalParkSnapshots.set(seq, count - 1);
+		this.#pruneSteeringArrivals();
+	}
+
+	/** Each live waiter sees all user arrivals in its own window, in admission order. */
+	#steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined {
+		const inWindow = this.#steeringArrivalPendingGroups.filter(entry => entry.seq > (since ?? 0));
+		return inWindow.length > 0 ? inWindow.flatMap(entry => entry.group) : undefined;
+	}
+
+	#fireSteeringArrival(admitted: readonly AgentMessage[]): void {
+		const previous = this.#steeringArrivalController;
+		this.#pruneSteeringArrivals();
 		this.#steeringArrivalPendingGroups.push({ seq: ++this.#steeringArrivalFireCount, group: admitted });
 		this.#steeringArrivalController = new AbortController();
 		previous.abort();

@@ -658,7 +658,8 @@ function readLocationBasePath(
 	return existingFileLocationPath(candidate, cwd);
 }
 
-function extractToolLocations(args: unknown, cwd?: string, toolName?: string): ToolCallLocation[] {
+/** Resolve ACP navigation locations from tool arguments, including read selectors. */
+export function extractToolLocations(args: unknown, cwd?: string, toolName?: string): ToolCallLocation[] {
 	const locations: ToolCallLocation[] = [];
 	const seen = new Set<string>();
 	const pushPath = (raw: string | undefined) => {

@@ -157,11 +157,8 @@ export interface SessionToolsHost {
 	 */
 	steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined;
 	/**
-	 * Release a park snapshot taken by {@link steeringArrivalSeq} once its
-	 * dialog ends without superseding (the read in
-	 * {@link steeringArrivalAdmitted} releases it on the supersede path).
-	 * Without this, sessions that steer often but rarely supersede a dialog
-	 * would pin every arrival group since that stale snapshot forever.
+	 * Release one parked waiter when its dialog ends, including after a supersede.
+	 * Arrivals remain available until every eligible waiter releases its snapshot.
 	 */
 	steeringArrivalRelease(seq: number): void;
 	queuedMessageCount(): number;

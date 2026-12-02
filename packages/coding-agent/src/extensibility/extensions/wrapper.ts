@@ -34,7 +34,7 @@ import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
-import { buildToolTitle, mapToolKind } from "../../modes/acp/acp-event-mapper";
+import { buildToolTitle, extractToolLocations, mapToolKind } from "../../modes/acp/acp-event-mapper";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
@@ -569,11 +569,16 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									kind: mapToolKind(this.tool.name, effectiveParams),
 									status: "pending",
 									rawInput: effectiveParams,
-									locations: extractPermissionLocations(
-										effectiveParams,
-										this.runner.cwd,
-										editTargets ? [...editTargets] : undefined,
-									),
+									locations:
+										this.tool.name === "read"
+											? extractToolLocations(effectiveParams, this.runner.cwd, this.tool.name).map(
+													({ path, line }) => ({ path, ...(line != null ? { line } : {}) }),
+												)
+											: extractPermissionLocations(
+													effectiveParams,
+													this.runner.cwd,
+													editTargets ? [...editTargets] : undefined,
+												),
 								},
 								options,
 								signal,
