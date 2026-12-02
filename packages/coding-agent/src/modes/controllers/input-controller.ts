@@ -89,7 +89,11 @@ import {
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
 import { compactImageMarkers, formatVisionMarker, shiftImageMarkers } from "../view-model/prompt/composer-attachments";
-import { extractImagePastePathsFromText, extractImagePathFromText } from "../view-model/prompt/custom-editor";
+import {
+	extractImagePastePathsFromText,
+	extractImagePathFromText,
+	extractPastePathsFromText,
+} from "../view-model/prompt/custom-editor";
 import { formatQueueShorthand, parseQueueShorthand, splitQueuedMessages } from "../view-model/prompt/queue-input";
 
 /** Bare words that quit (as `/<word>`) when typed alone into a session with no messages. */
@@ -757,6 +761,19 @@ export class InputController {
 		return false;
 	}
 
+	/** Recover text copied on another Apple device when the terminal supplied only its staged RTFD path. */
+	async #recoverStagedRtfdText(pastedPath: string): Promise<string | undefined> {
+		if (!this.#clipboardIsTerminalLocal()) return undefined;
+		try {
+			const fileUrls = (await this.clipboard.readMacFileUrls?.()) ?? [];
+			if (fileUrls.length !== 1 || fileUrls[0] !== pastedPath) return undefined;
+			const text = await this.clipboard.readText();
+			return text.length > 0 ? text : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
 	/**
 	 * A paste into the composer, however it got there (the terminal's bracketed paste, an
 	 * enhanced paste's text, a dialog or an extension handing one over): an empty one is the
@@ -768,6 +785,15 @@ export class InputController {
 		const content = paste.text;
 		if (content.length === 0) {
 			void this.handleImagePaste();
+			return true;
+		}
+		const pastedPaths = /\.rtfd["']?\s*$/i.test(content) ? extractPastePathsFromText(content) : undefined;
+		if (pastedPaths?.length === 1 && /\.rtfd$/i.test(pastedPaths[0])) {
+			const pastedPath = pastedPaths[0];
+			void this.#trackImagePaste(async () => {
+				const text = await this.#recoverStagedRtfdText(pastedPath);
+				this.#pasteIntoComposer(text ?? content);
+			});
 			return true;
 		}
 		const paths = extractImagePastePathsFromText(content);
