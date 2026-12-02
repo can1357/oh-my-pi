@@ -416,6 +416,7 @@ type ManagedSessionRecord = {
 	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
+	promptTerminalHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
 
@@ -1393,12 +1394,20 @@ export class AcpAgent implements Agent {
 	}
 
 	#trackPromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
-		const handling = this.#handlePromptEvent(record, event).catch((error: unknown) => {
+		// Capture only earlier non-terminal handlers: a terminal handler cannot await itself,
+		// and overlapping agent_end handlers must not wait on one another.
+		const earlierHandlers =
+			event.type === "agent_end"
+				? [...record.promptEventHandlers].filter(handler => !record.promptTerminalHandlers.has(handler))
+				: [];
+		const handling = this.#handlePromptEvent(record, event, earlierHandlers).catch((error: unknown) => {
 			logger.warn("ACP prompt event handler failed", { error });
 		});
 		record.promptEventHandlers.add(handling);
+		if (event.type === "agent_end") record.promptTerminalHandlers.add(handling);
 		void handling.finally(() => {
 			record.promptEventHandlers.delete(handling);
+			record.promptTerminalHandlers.delete(handling);
 		});
 	}
 
@@ -2020,6 +2029,7 @@ export class AcpAgent implements Agent {
 			extensionsConfigured: false,
 			closedError: undefined,
 			promptEventHandlers: new Set(),
+			promptTerminalHandlers: new Set(),
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
@@ -2135,7 +2145,11 @@ export class AcpAgent implements Agent {
 		return storedSession.path;
 	}
 
-	async #handlePromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): Promise<void> {
+	async #handlePromptEvent(
+		record: ManagedSessionRecord,
+		event: AgentSessionEvent,
+		earlierHandlers: readonly Promise<void>[],
+	): Promise<void> {
 		const promptTurn = record.promptTurn;
 		if (!promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
 			return;
@@ -2189,6 +2203,7 @@ export class AcpAgent implements Agent {
 			await this.#flushUnreportedTurnError(record, event);
 			await this.#emitEndOfTurnUpdates(record);
 			await this.#waitForAcpPromptIdle(record, promptTurn);
+			await Promise.allSettled(earlierHandlers);
 			// A follow-up turn's `agent_end` handler can settle the prompt first; this
 			// handler must not then reset or settle the next prompt's state.
 			if (promptTurn.settled) return;

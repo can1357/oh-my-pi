@@ -2155,6 +2155,52 @@ describe("ACP agent", () => {
 		}
 	});
 
+	it("waits for a delayed tool result before the prompt response even with overlapping agent ends", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async notification => {
+				const update = notification.update;
+				if (update.sessionUpdate !== "tool_call_update" || update.toolCallId !== "mcp-slow") return;
+				blocked.resolve();
+				await release.promise;
+			},
+		});
+		scriptPrompt(session, () =>
+			session.emit(
+				{
+					type: "tool_execution_end",
+					toolCallId: "mcp-slow",
+					toolName: "mcp_example",
+					isError: false,
+					result: { content: [{ type: "text", text: "result delivered" }], details: {} },
+				},
+				{ type: "agent_end", messages: [] },
+				{ type: "agent_end", messages: [] },
+			),
+		);
+		const prompt = promptText(harness, sessionId, "run MCP tool");
+		await blocked.promise;
+		try {
+			expect(await settlesThisTick(prompt)).toBe(false);
+			release.resolve();
+			const result = await Promise.race([prompt, Bun.sleep(2000).then(() => "timeout" as const)]);
+			expect(result).toMatchObject({ stopReason: "end_turn" });
+			const updates = harness.updates.map(notification => notification.update);
+			expect(toolUpdates(updates, "mcp-slow")).toEqual([
+				expect.objectContaining({
+					sessionUpdate: "tool_call_update",
+					status: "completed",
+					content: expect.arrayContaining([
+						{ type: "content", content: { type: "text", text: "result delivered" } },
+					]),
+				}),
+			]);
+		} finally {
+			release.resolve();
+		}
+	});
+
 	it("drains async job deliveries before completing the ACP prompt", async () => {
 		const { harness, sessionId, session } = await openSession();
 		let drainCalls = 0;
