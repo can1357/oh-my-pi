@@ -503,12 +503,19 @@ function Remove-OmpState {
     $isDriveQualified = $dirName.Length -ge 3 -and $dirName[1] -eq ':' -and ($dirName[2] -eq '\' -or $dirName[2] -eq '/')
     if ($isUnc -or $isDriveQualified) {
         $stateRoot = [System.IO.Path]::GetFullPath($dirName)
+    } elseif ($dirName -eq "~") {
+        # A lone ~ is the profile directory itself (CLI expandTilde rule):
+        # resolve it so the guard below refuses instead of deleting a
+        # profile/~ directory the install does not use.
+        $stateRoot = [System.IO.Path]::GetFullPath($env:USERPROFILE)
+    } elseif ($dirName.StartsWith("~\")) {
+        # Backslash home prefix, mirroring the CLI: profile + rest as-is.
+        $stateRoot = [System.IO.Path]::GetFullPath($env:USERPROFILE + $dirName.Substring(1))
     } elseif ($dirName.StartsWith("~/")) {
         $stateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:USERPROFILE $dirName.Substring(2)))
     } elseif ($dirName.StartsWith("~") -and $dirName.Contains("/")) {
         # ~user/... is a sibling of the profile directory (CLI expandTilde
-        # rule). A lone ~ keeps the old profile-joined resolution: the true
-        # root would be the profile itself, which the guard below must refuse.
+        # rule); a lone ~ is handled by the branch above.
         $rel = $dirName.Substring(1)
         $slash = $rel.IndexOf('/')
         $stateRoot = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $env:USERPROFILE) (Join-Path $rel.Substring(0, $slash) $rel.Substring($slash + 1))))

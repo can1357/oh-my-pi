@@ -251,6 +251,15 @@ describe("absolute PI_CONFIG_DIR", () => {
 		expect(getConfigRootDir()).toBe(path.join(os.homedir(), ".omp-custom-name"));
 	});
 
+	it("joins a relative PI_CONFIG_DIR onto home", () => {
+		// Consumer anchor for tilde expansion's relative passthrough:
+		// a relative value must survive expansion untouched so the
+		// home-join below receives it verbatim (no home injection).
+		process.env.PI_CONFIG_DIR = "rel/omp-custom-name";
+		refreshDirsFromEnv();
+		expect(getBaseConfigRoot()).toBe(path.join(os.homedir(), "rel", "omp-custom-name"));
+	});
+
 	it("expands a leading ~ against home", () => {
 		process.env.PI_CONFIG_DIR = "~/omp-custom-name";
 		expect(getBaseConfigRoot()).toBe(path.join(os.homedir(), "omp-custom-name"));
