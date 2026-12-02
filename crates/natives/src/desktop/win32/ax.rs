@@ -893,9 +893,15 @@ impl AxBackend for Win32Ax {
 
 #[cfg(test)]
 mod tests {
-	use windows_sys::Win32::UI::{
-		Input::KeyboardAndMouse::EnableWindow,
-		WindowsAndMessaging::{BS_PUSHBUTTON, DestroyWindow},
+	use windows_sys::Win32::{
+		System::LibraryLoader::GetModuleHandleW,
+		UI::{
+			Input::KeyboardAndMouse::EnableWindow,
+			WindowsAndMessaging::{
+				BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
+				WNDCLASSW, WS_CHILD, WS_POPUP,
+			},
+		},
 	};
 
 	use super::{
@@ -941,6 +947,59 @@ mod tests {
 		assert_eq!(fixture.run(|| (clicks(), click_messages())), (2, 2));
 		// SAFETY: the fixture thread owns the window.
 		fixture.run(move || unsafe { DestroyWindow(parent_id as HWND) });
+	}
+
+	#[test]
+	fn legacy_presses_qualify_only_a_wpf_window_without_a_chromium_child() {
+		let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+		let (wpf, chromium) = (wide("HwndWrapper[omp-test;;legacy]"), wide("Chrome_WidgetWin_8"));
+		for class in [&wpf, &chromium] {
+			// SAFETY: the class name outlives every window created from it here.
+			let atom = unsafe {
+				RegisterClassW(&WNDCLASSW {
+					lpfnWndProc: Some(DefWindowProcW),
+					hInstance: GetModuleHandleW(std::ptr::null()),
+					lpszClassName: class.as_ptr(),
+					..Default::default()
+				})
+			};
+			assert_ne!(atom, 0);
+		}
+		let create = |class: &[u16], style: u32, parent: HWND| {
+			// SAFETY: the class name outlives the synchronous call.
+			let hwnd = unsafe {
+				CreateWindowExW(
+					0,
+					class.as_ptr(),
+					std::ptr::null(),
+					style,
+					0,
+					0,
+					100,
+					100,
+					parent,
+					std::ptr::null_mut(),
+					GetModuleHandleW(std::ptr::null()),
+					std::ptr::null(),
+				)
+			};
+			assert!(!hwnd.is_null());
+			hwnd
+		};
+		let wpf_window = create(&wpf, WS_POPUP, std::ptr::null_mut());
+		let hosting = create(&wpf, WS_POPUP, std::ptr::null_mut());
+		create(&chromium, WS_CHILD, hosting);
+		let other = create(&wide("STATIC"), WS_POPUP, std::ptr::null_mut());
+		assert!(legacy_window(wpf_window));
+		assert!(!legacy_window(hosting), "a WebView2 or CEF child");
+		assert!(!legacy_window(other));
+		// SAFETY: this thread owns the windows; destroying `hosting` destroys
+		// its child.
+		unsafe {
+			DestroyWindow(wpf_window);
+			DestroyWindow(hosting);
+			DestroyWindow(other);
+		}
 	}
 
 	/// A WPF window with buttons, check boxes, a disabled button and a list
