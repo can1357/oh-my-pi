@@ -150,12 +150,12 @@ export interface SessionToolsHost {
 	 * The user-message groups admitted by the steering arrivals after `since`
 	 * (a snapshot from {@link steeringArrivalSeq}), flattened in admission
 	 * order — first post-park arrival first — or `undefined` when none. The
-	 * permission gate promotes exactly these messages: an agent-authored
-	 * steer enqueued in the same window never fired the signal and must not
-	 * ride the promotion ahead of the user's superseding message, and an
-	 * earlier pre-dialog steer must not be re-promoted by a later dialog.
+	 * permission gate uses these messages to decide whether this waiter can
+	 * be superseded. Shared promotion preserves order across parked waiters.
 	 */
 	steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined;
+	/** Promote user arrivals as one shared, admission-ordered prefix for the open permission batch. */
+	steeringArrivalPromote(): void;
 	/**
 	 * Release one parked waiter when its dialog ends, including after a supersede.
 	 * Arrivals remain available until every eligible waiter releases its snapshot.

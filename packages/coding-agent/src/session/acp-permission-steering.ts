@@ -1,14 +1,14 @@
-import type { AgentMessage, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { ToolAbortError } from "../tools/tool-errors";
 import type { ClientBridgePermissionOutcome } from "./client-bridge";
 import type { SessionToolsHost } from "./session-tools";
 
 type PermissionHost = Pick<
 	SessionToolsHost,
-	| "agent"
 	| "steeringArrivalSignal"
 	| "steeringArrivalSeq"
 	| "steeringArrivalAdmitted"
+	| "steeringArrivalPromote"
 	| "steeringArrivalRelease"
 	| "waitForUser"
 >;
@@ -38,24 +38,12 @@ export async function requestPermissionWithSteering(
 	// executors without a loop context (e.g. the Cursor bridge)
 	// fall back to the session's steering-arrival signal.
 	const steeringSignal = context?.toolCall?.steeringSignal ?? host.steeringArrivalSignal();
-	// Park marker: only arrivals fired after this snapshot
-	// belong to this dialog's supersede window — a steer
-	// that fired before the dialog opened must keep its
-	// natural queue position, not ride this promotion.
+	// Only a user arrival after this snapshot can supersede this dialog.
+	// Promotion is shared across open waiters to keep their user steers in order.
 	const arrivalParkSeq = host.steeringArrivalSeq();
-	// The message that supersedes this dialog delivers at the
-	// next batch boundary ahead of older queued steers, so the
-	// agent reads the question that stopped the call first —
-	// the same "denying steer first" semantics as the TUI
-	// approval dialog (agent.prioritizeSteering, #15642).
-	// Promote exactly the group whose admission fired the
-	// session arrival signal — never whatever else appeared on
-	// the queue in the same window: an agent-authored steer
-	// enqueued after the dialog opened does not fire it, and
-	// promoting it along would deliver it first under the
-	// one-at-a-time boundary, making the user's superseding
-	// message wait another boundary. Identity-based promotion:
-	// text matching could hit an older equal-looking steer.
+	// The shared promotion includes user-arrival groups only; agent-authored
+	// steering stays in its original queue position. Identity avoids matching
+	// an older, equal-looking message.
 	const { promise: steerPromise, resolve: resolveSteer } = Promise.withResolvers<PermissionRaceResult>();
 	// Only user steering may supersede the dialog. The
 	// loop-owned signal aborts — once per run — for ANY queued
@@ -69,12 +57,8 @@ export async function requestPermissionWithSteering(
 	// guards finishes normally.
 	const userSteering = new AbortController();
 	let superseded = false;
-	const finishSteer = (arrived: readonly AgentMessage[]): void => {
-		const queued = new Set(host.agent.peekSteeringQueue());
-		const promotable = arrived.filter(message => queued.has(message));
-		if (promotable.length > 0) {
-			host.agent.prioritizeSteering(promotable);
-		}
+	const finishSteer = (): void => {
+		host.steeringArrivalPromote();
 		userSteering.abort();
 		resolveSteer({ kind: "steered" });
 		superseded = true;
@@ -88,7 +72,7 @@ export async function requestPermissionWithSteering(
 		if (arrived.length === 0) {
 			return;
 		}
-		finishSteer(arrived);
+		finishSteer();
 	};
 	// The arrival channel re-arms on every user-steering
 	// admission, so it also covers the case where an
@@ -105,7 +89,7 @@ export async function requestPermissionWithSteering(
 		if (!steeringSignal.aborted) return;
 		const arrived = host.steeringArrivalAdmitted(arrivalParkSeq) ?? [];
 		if (arrived.length === 0) return;
-		finishSteer(arrived);
+		finishSteer();
 	};
 	if (steeringSignal.aborted) {
 		onLoopSteer();

@@ -4,7 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolContext, type ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -161,7 +161,10 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	const agent = new Agent({
 		getApiKey,
 		...(steeringSignal
-			? { getToolContext: (() => ({ toolCall: { steeringSignal, toolCalls: [], index: 0 } }) as never) as never }
+			? {
+					getToolContext: ((toolCall: ToolCallContext) =>
+						({ toolCall: { ...toolCall, steeringSignal } }) as never) as never,
+				}
 			: {}),
 		initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 		convertToLlm,
@@ -993,6 +996,85 @@ const userSteer = (text: string) => async () => {
 function agentSteer(text: string): void {
 	session!.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
 }
+
+it("keeps user steers in admission order for permission cards opened at different times", async () => {
+	const firstOpened = Promise.withResolvers<void>();
+	const secondOpened = Promise.withResolvers<void>();
+	const releaseSecond = Promise.withResolvers<void>();
+	const frames: AnyMessage[] = [];
+	const inbound = new TransformStream<AnyMessage, AnyMessage>();
+	const outbound = new WritableStream<AnyMessage>({
+		write(frame) {
+			frames.push(frame);
+			const count = frames.filter(item => "method" in item && item.method === "session/request_permission").length;
+			if (count === 1) firstOpened.resolve();
+			if (count === 2) secondOpened.resolve();
+		},
+	});
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: ({ protocolVersion }) => ({ protocolVersion }),
+			newSession: async () => ({ sessionId: "unused" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ readable: inbound.readable, writable: outbound },
+	);
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const preview = spyOn(runner, "waitForToolApprovalPreview").mockImplementation(id =>
+		id === "read-two" ? releaseSecond.promise : Promise.resolve(),
+	);
+	const tool = makeFakeTool("read");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	const calls: MockResponse = {
+		content: [
+			{ type: "toolCall", id: "read-one", name: "read", arguments: { path: "one.txt" } },
+			{ type: "toolCall", id: "read-two", name: "read", arguments: { path: "two.txt" } },
+		],
+	};
+	const loopSteering = new AbortController();
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "yolo", "tools.approval": { read: "prompt" } },
+		loopSteeringSignal: loopSteering.signal,
+		responses: [calls, { content: ["reply one"] }, { content: ["reply two"] }],
+	});
+	await session!.setActiveToolsByName(["read"]);
+	const prompt = session!.prompt("read both files");
+	try {
+		await withTimeout(firstOpened.promise, 3000, "first permission was not requested");
+		await userSteer("first user steer")();
+		releaseSecond.resolve();
+		await withTimeout(secondOpened.promise, 3000, "second permission was not requested");
+		await userSteer("second user steer")();
+		loopSteering.abort();
+		await withTimeout(prompt, 3000, "steered prompt did not finish");
+		expect(tool.executeCalls).toBe(0);
+		const first = messageIndex("user", "first user steer");
+		const second = messageIndex("user", "second user steer");
+		expect(first).toBeGreaterThanOrEqual(0);
+		expect(second).toBeGreaterThan(first);
+		expect(frames.filter(frame => "method" in frame && frame.method === "$/cancel_request")).toHaveLength(2);
+	} finally {
+		releaseSecond.resolve();
+		preview.mockRestore();
+		await inbound.writable.close();
+	}
+});
 
 it("cancels every concurrent read permission on a single user steer", async () => {
 	const opened = Promise.withResolvers<void>();

@@ -3055,6 +3055,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			steeringArrivalSignal: () => this.#steeringArrivalSignal(),
 			steeringArrivalSeq: () => this.#steeringArrivalSeq(),
 			steeringArrivalAdmitted: since => this.#steeringArrivalAdmitted(since),
+			steeringArrivalPromote: () => this.#steeringArrivalPromote(),
 			steeringArrivalRelease: seq => this.#steeringArrivalRelease(seq),
 			queuedMessageCount: () => this.queuedMessageCount,
 			planModeEnabled: () => this.#planModeState?.enabled === true,
@@ -11550,6 +11551,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** User steering groups retained until every permission waiter parked before them has left. */
 	#steeringArrivalPendingGroups: { seq: number; group: readonly AgentMessage[] }[] = [];
 	#steeringArrivalFireCount = 0;
+	/** Already promoted groups remain part of the shared prefix until all waiters leave. */
+	#steeringArrivalPromoted = new Set<number>();
 	/** Several concurrent permission requests can park at the same sequence. */
 	#steeringArrivalParkSnapshots = new Map<number, number>();
 
@@ -11566,11 +11569,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pruneSteeringArrivals(): void {
 		if (this.#steeringArrivalParkSnapshots.size === 0) {
 			this.#steeringArrivalPendingGroups.length = 0;
+			this.#steeringArrivalPromoted.clear();
 			return;
 		}
 		let oldest = Infinity;
 		for (const snapshot of this.#steeringArrivalParkSnapshots.keys()) oldest = Math.min(oldest, snapshot);
-		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(entry => entry.seq > oldest);
+		this.#steeringArrivalPendingGroups = this.#steeringArrivalPendingGroups.filter(
+			entry => entry.seq > oldest || this.#steeringArrivalPromoted.has(entry.seq),
+		);
 	}
 
 	#steeringArrivalRelease(seq: number): void {
@@ -11585,6 +11591,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#steeringArrivalAdmitted(since?: number): readonly AgentMessage[] | undefined {
 		const inWindow = this.#steeringArrivalPendingGroups.filter(entry => entry.seq > (since ?? 0));
 		return inWindow.length > 0 ? inWindow.flatMap(entry => entry.group) : undefined;
+	}
+
+	/** Promote one shared admission-ordered prefix for all permission waiters in the batch. */
+	#steeringArrivalPromote(): void {
+		const queued = new Set(this.agent.peekSteeringQueue());
+		const promotable: AgentMessage[] = [];
+		for (const entry of this.#steeringArrivalPendingGroups) {
+			const pending = entry.group.filter(message => queued.has(message));
+			if (pending.length === 0) continue;
+			this.#steeringArrivalPromoted.add(entry.seq);
+			promotable.push(...pending);
+		}
+		if (promotable.length > 0) this.agent.prioritizeSteering(promotable);
 	}
 
 	#fireSteeringArrival(admitted: readonly AgentMessage[]): void {
