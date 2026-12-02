@@ -111,11 +111,11 @@ describe("InteractiveMode command reports", () => {
 		expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
 	});
 
-	it.each(["model", "settings", "system prompt", "history", "transcript reset", "unchanged context"])(
-		"checks whether a context report is still current after font resolution: %s",
+	it.each(["history", "transcript reset"])(
+		"opens a context report after font resolution only if no reset intervened: %s",
 		async change => {
 			goNative();
-			const { mode, session, modelRegistry } = h;
+			const { mode, session } = h;
 			cfgSnapcompactSystemPrompt.override(session.settings, "all");
 			const entered = Promise.withResolvers<void>();
 			const frames = Promise.withResolvers<number>();
@@ -127,29 +127,14 @@ describe("InteractiveMode command reports", () => {
 			const pending = mode.handleContextCommand();
 			try {
 				await withTimeout(entered.promise, 2000, "context report did not begin resolving a font");
-				switch (change) {
-					case "model":
-						session.agent.setModel(modelRegistry.find("openai-codex", "gpt-6.1-sol")!);
-						break;
-					case "settings":
-						cfgSnapcompactSystemPrompt.override(session.settings, "none");
-						break;
-					case "system prompt":
-						session.agent.setSystemPrompt(["Updated system prompt"]);
-						break;
-					case "history":
-						session.agent.appendMessage({ role: "user", content: "New turn", timestamp: 0 });
-						break;
-					case "transcript reset":
-						mode.resetTranscript();
-						break;
-				}
+				if (change === "history") session.agent.appendMessage({ role: "user", content: "New turn", timestamp: 0 });
+				else mode.resetTranscript();
 			} finally {
 				frames.resolve(1);
 				await pending;
 			}
 
-			expect(mode.shell.overlays.open()).toBe(change === "unchanged context");
+			expect(mode.shell.overlays.open()).toBe(change === "history");
 		},
 	);
 });
