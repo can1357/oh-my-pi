@@ -346,7 +346,9 @@ class GoogleAiUltraFlow extends OAuthCallbackFlow {
 		}
 		return {
 			url: `${AUTHORIZE_URL}?${params.toString()}`,
-			instructions: "Sign in with Google in your browser to use your Google AI Ultra plan.",
+			// Before consent, so a user on confidential code can stop here.
+			instructions:
+				"Sign in with Google in your browser to use your Google AI Ultra plan. Requests follow the Gemini API Unpaid Services Terms, which let Google use and review what you send; don't use it for confidential code.",
 		};
 	}
 

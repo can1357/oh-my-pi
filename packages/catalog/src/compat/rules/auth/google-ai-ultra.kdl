@@ -15,9 +15,10 @@ auth "google-ai-ultra" {
 	connected-name "Google AI Ultra plan"
 	// Google asks for an indicator while the plan serves the session.
 	active-notice "Using your Google AI Ultra plan"
-	// Partner terms: a one-time notice after sign-in, and a setting that links out to
-	// Google's permissions page, where the user turns the plan off for omp.
-	login-notice "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services"
+	// Partner terms: the sign-in instructions (the hook's) and a one-time notice after
+	// sign-in say what the Unpaid Services Terms let Google do with requests, and a
+	// setting links out to Google's permissions page, where the user turns the plan off for omp.
+	login-notice "Google AI Ultra requests follow the Gemini API Unpaid Services Terms: Google may use your prompts, code, and responses to improve its products, and human reviewers may read them. Don't use it for confidential code: https://ai.google.dev/gemini-api/terms#unpaid-services"
 	manage-url "https://myaccount.google.com/connections" label="Google Account Connections"
 	// A grant without the plan scope (declined, or turned off at Google) stays signed in, shown as off.
 	required-scope "https://www.googleapis.com/auth/generative-language.peruserquota"
