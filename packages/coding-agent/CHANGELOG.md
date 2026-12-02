@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Chromium browser helpers report when a field or checkable control does not keep the requested input instead of silently succeeding ([#16356](https://github.com/can1357/oh-my-pi/issues/16356), [#21141](https://github.com/can1357/oh-my-pi/pull/21141) by [@J4ck1e2000](https://github.com/J4ck1e2000))
 - Browser `tab.run` keeps a failed run's own error when request interception cannot be reset afterwards, and stops a navigation it left pending so the reset no longer stalls ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
 - A browser run's own `page.on("dialog")` listener settles a dialog before the tab's default handling, so its accept no longer fails as already handled ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
 - Browser runs that throw or leave unawaited a non-`Error` value fail with its message (a CDP error reads `message (code N)`) instead of `[object Object]` or ending the tab worker ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
