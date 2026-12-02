@@ -9,13 +9,14 @@
  * - `openrouter-decisions`: `POST {baseUrl}/decisions` under OpenRouter's
  *   `/api/alpha`; usage adds the billed `cost` in USD.
  * - `workers-ai-systemone`: Cloudflare Workers AI's `POST {baseUrl}/{model}`
- *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`, or an AI
- *   Gateway `/workers-ai/run/@cf/cloudflare/clef` route). The body names the
- *   model by its last path segment (`clef`), adds a top-level array of base64
- *   data URLs when images are supplied, and returns either Cloudflare's
- *   `{ result, success, errors }` envelope or the unwrapped System One body
- *   (as AI Gateway returns). An account id is required only when `baseUrl`
- *   carries the `<account>` placeholder.
+ *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`, or a proxy
+ *   base URL without the placeholder). The body names the model by its last
+ *   path segment (`clef`), adds a top-level array of base64 data URLs when
+ *   images are supplied, and returns Cloudflare's `{ result, success, errors }`
+ *   envelope or, from proxies, the bare System One body. The token travels as
+ *   `Authorization: Bearer`; an account id is required only when `baseUrl`
+ *   carries `<account>`. Gateway headers (`cf-aig-gateway-id`,
+ *   `cf-aig-authorization`) come from the model's configured `headers`.
  * - `liquid-systemone`: Liquid AI's `POST {baseUrl}/decisions/v1/systemone`.
  *   Same body, verbatim model, plus a top-level array of base64 data URLs
  *   when images are supplied.
@@ -187,7 +188,7 @@ export const openrouterDecisionsWire: JudgmentWire = {
 	},
 };
 
-/** Cloudflare Workers AI decision models (Clef) through `ai/run` or AI Gateway `workers-ai/run`. */
+/** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route or a proxy. */
 export const workersAiWire: JudgmentWire = {
 	// Clef's `images` extension: https://developers.cloudflare.com/workers-ai/models/clef/
 	images: {
