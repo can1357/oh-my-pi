@@ -77,17 +77,7 @@ function paintAstGrep(node: UiNode, cx: PaintContext): Block {
 	const header = head(cx, term, term.limitReached ? "warning" : "search", meta);
 	const lines = (term.output ?? "").split("\n");
 	const rows = classifyGroupedLines(lines);
-	const codeFrame = codeFrameStyler(lines, rows, "toolOutput", theme, term.lang);
 	const owners = groupedRowOwners(rows, term.links?.scope);
-	const style = (index: number): string => {
-		const row = rows[index]!;
-		if (row.kind === "file")
-			return fileRowText(theme, row, label => groupedLink(cx, term.links, owners[index], label));
-		const line = lines[index]!;
-		const styled = replaceTabs(codeFrame(index) ?? theme.fg(line.startsWith("  meta:") ? "dim" : "toolOutput", line));
-		const number = numberedRowLine(line);
-		return number === undefined ? styled : groupedLink(cx, term.links, owners[index], styled, number);
-	};
 	const groups = groupsByFile(groupLineIndicesByBlank(lines), rows).filter(indices => {
 		const first = lines[indices[0]!]!;
 		return !first.startsWith("Result limit reached") && !first.startsWith("Parse issues:");
@@ -102,6 +92,16 @@ function paintAstGrep(node: UiNode, cx: PaintContext): Block {
 			total: matchCount,
 		},
 	);
+	const codeFrame = codeFrameStyler(lines, rows, fitted.shown, "toolOutput", theme, term.lang);
+	const style = (index: number): string => {
+		const row = rows[index]!;
+		if (row.kind === "file")
+			return fileRowText(theme, row, label => groupedLink(cx, term.links, owners[index], label));
+		const line = lines[index]!;
+		const styled = replaceTabs(codeFrame(index) ?? theme.fg(line.startsWith("  meta:") ? "dim" : "toolOutput", line));
+		const number = numberedRowLine(line);
+		return number === undefined ? styled : groupedLink(cx, term.links, owners[index], styled, number);
+	};
 	const items = fitted.shown.map(group => group.map(style));
 	if (fitted.summary) items.push([theme.fg("muted", fitted.summary)]);
 	const extra: string[] = [];

@@ -1,9 +1,4 @@
-/**
- * Truecolor surfaces of the git app's terminal look, all derived from the
- * active theme: tints mix theme colors toward the theme's canvas (its status
- * line background), filled pills pick their label contrast from the fill's
- * luminance.
- */
+/** Truecolor surfaces of the git app's look, derived from the active theme's canvas and colors. */
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { colorLuma, hexToRgb, mixHex } from "@oh-my-pi/pi-utils/color";
 

@@ -578,6 +578,33 @@ def _make_browser():
                 raise TypeError("tab.frame() expects a non-empty selector, name, or URL")
             return _Frame(self._name, selector_or_name_or_url)
 
+        async def act(self, intent, *, fill=None, select=None, threshold=None, dryRun=None):
+            """Pick the element `intent` describes with the judge, then click, fill or select it."""
+            if not isinstance(intent, str) or not intent.strip():
+                raise TypeError("tab.act() expects a non-empty intent string")
+            details = await _invoke(
+                "act",
+                {
+                    "name": self._name,
+                    "intent": intent,
+                    "fill": fill,
+                    "select": select,
+                    "threshold": threshold,
+                    "dry_run": dryRun,
+                },
+            )
+            return details.get("value")
+
+        async def expect(self, condition, *, threshold=None):
+            """Judge whether the page shows `condition`; returns True or False."""
+            if not isinstance(condition, str) or not condition.strip():
+                raise TypeError("tab.expect() expects a non-empty condition string")
+            details = await _invoke(
+                "expect",
+                {"name": self._name, "condition": condition, "threshold": threshold},
+            )
+            return details.get("value")
+
         async def run(self, code, *, timeout=None):
             """Run a JavaScript code string in this tab and return its value."""
             if not isinstance(code, str) or not code.strip():

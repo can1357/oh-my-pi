@@ -8,7 +8,7 @@ import { truncate, visibleWidth } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit } from "../paint";
 import "../widgets/buttons";
 import { buttonLabel, clickAction } from "./button";
-import { nodeState } from "./state";
+import { nodeState } from "../widgets";
 
 /** Widget state: index of the keyboard-focused child. */
 export const BUTTONS_FOCUS = "focus";

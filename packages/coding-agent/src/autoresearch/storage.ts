@@ -571,6 +571,20 @@ export async function openAutoresearchStorageIfExists(cwd: string): Promise<Auto
 	return storage;
 }
 
+/** What the experiment tools report when the current branch has no active session. */
+export const NO_ACTIVE_SESSION_ERROR =
+	"Error: no active autoresearch session for the current branch. Call init_experiment first.";
+
+/** The storage and the current branch's active session for `cwd`; null when either does not exist. */
+export async function openActiveSession(
+	cwd: string,
+): Promise<{ storage: AutoresearchStorage; session: SessionRow } | null> {
+	const storage = await openAutoresearchStorageIfExists(cwd);
+	const currentBranch = (await vcs.git(cwd)?.currentBranch()) ?? null;
+	const session = storage?.getActiveSessionForBranch(currentBranch) ?? null;
+	return storage && session ? { storage, session } : null;
+}
+
 async function resolveAutoresearchPaths(cwd: string): Promise<{ dbPath: string; projectDir: string }> {
 	const override = process.env.OMP_AUTORESEARCH_DB_DIR;
 	const repoRoot = vcs.repo(cwd)?.root() ?? cwd;
