@@ -26,6 +26,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { visitEntriesFromFileStream } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
+import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type HubProps, type MountedHub, mountAgentHub } from "./helpers/agent-hub";
 
@@ -393,8 +394,8 @@ describe("Agent hub data refresh coalescing", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	function mounted(agents: AgentRegistry): MountedHub {
-		const hub = mount(agents);
+	function mounted(agents: AgentRegistry, props: Partial<HubProps<AgentRecordLike>> = {}): MountedHub {
+		const hub = mount(agents, props);
 		cleanups.push(() => hub.dispose());
 		return hub;
 	}
@@ -402,22 +403,24 @@ describe("Agent hub data refresh coalescing", () => {
 	it("coalesces a synchronous registry burst into one refresh of the rows", async () => {
 		vi.useFakeTimers();
 		const agents = new AgentRegistry();
-		const hub = mounted(agents);
+		const observers = new SessionObserverRegistry();
+		const hub = mounted(agents, { observers });
 		await hub.handle.persistedReady;
-		// A refresh re-reads the registry; painting does not.
-		const refreshes = vi.spyOn(agents, "list");
+		// Each refresh reads the observers' sessions once, and nothing else does. Registry reads do not count
+		// refreshes: the first paint after registrations also reads the records once, to hand out name colours.
+		const refreshes = vi.spyOn(observers, "getSessions");
 
 		for (const id of ["BurstA", "BurstB", "BurstC"]) agents.register(subAgent(id));
 		expect(hub.text()).not.toContain("BurstA");
 		vi.advanceTimersByTime(99);
 		expect(refreshes).not.toHaveBeenCalled();
 		vi.advanceTimersByTime(1);
-		const burstReads = refreshes.mock.calls.length;
-		expect(burstReads).toBeGreaterThan(0);
+		const burstRefreshes = refreshes.mock.calls.length;
+		expect(burstRefreshes).toBeGreaterThan(0);
 		// Three registrations cost what one does: a single refresh.
 		agents.register(subAgent("Single"));
 		vi.advanceTimersByTime(100);
-		expect(refreshes.mock.calls.length).toBe(burstReads * 2);
+		expect(refreshes.mock.calls.length).toBe(burstRefreshes * 2);
 		for (const id of ["BurstA", "BurstB", "BurstC"]) expect(hub.text()).toContain(id);
 	});
 
