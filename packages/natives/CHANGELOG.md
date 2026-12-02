@@ -5,6 +5,7 @@
 ### Added
 
 - `ShellDeadline`, a shell run deadline the host can pause and resume, passed to `Shell.run` as `deadline`; paused time does not count against the run.
+- `ShellFilesystem.onFileChange` now also reports what programs a shell run launches changed: on Linux every program in the process tree (seccomp), elsewhere any Python, Node or Bun, which report over the touch channel named by `PI_TOUCH_SOCK` (a Unix socket, or a named pipe on Windows). Added `TouchSession`, `resolveTouchScope()` and `hasSeccompTracking()`.
 
 ### Changed
 

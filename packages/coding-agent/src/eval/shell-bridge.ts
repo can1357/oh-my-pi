@@ -25,6 +25,7 @@ import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { sessionShellSpeech } from "../tts/shell-speech";
 import type { JsStatusEvent } from "./js/shared/types";
+import type { FileChange } from "../tools/file-changes";
 
 /** Synthetic bridge name reserved for the `sh` helper across both runtimes. */
 export const EVAL_SHELL_BRIDGE_NAME = "__shell__";
@@ -38,6 +39,8 @@ export interface EvalShellBridgeOptions {
 	/** Enclosing eval call, for the tool commands the command runs. */
 	parentToolCallId?: string;
 	emitStatus?: (event: JsStatusEvent) => void;
+	/** Each file the command changed, for the eval card; the session's journal records it either way. */
+	onFileChange?: (change: FileChange) => void;
 }
 
 /** A finished `sh` command; the kernel helper raises `ShellError` unless `exitCode` is 0. */
@@ -122,8 +125,13 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			context: sessionResolveContext(session, { signal }),
 			tier: "read",
 			onFileChange:
-				session.recordFileChange &&
-				(change => session.recordFileChange?.({ tool: "eval", ...shellChangeSnapshots(change) })),
+				session.recordFileChange || options.onFileChange
+					? change => {
+							const snapshots = shellChangeSnapshots(change);
+							options.onFileChange?.(snapshots);
+							session.recordFileChange?.({ tool: "eval", ...snapshots });
+						}
+					: undefined,
 		}).shellFilesystem(),
 		speech: sessionShellSpeech(session),
 		commands,

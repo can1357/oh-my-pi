@@ -21,7 +21,8 @@ import "../../tools";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
-import { ToolBlock, ToolCall } from "../../transcript/tool-block";
+import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
+import { fileChangeToolCall, ToolBlock, ToolCall } from "../../transcript/tool-block";
 
 /** What ^O expands. */
 interface Expandable {
@@ -75,6 +76,12 @@ function TurnBlocks(props: {
 		}
 		props.onExpandable(call);
 		blocks.push(<ToolBlock call={call} />);
+		for (const change of result ? fileChangeCalls(part.id, part.name, result.details) : []) {
+			const card = fileChangeToolCall(change);
+			card.setExpanded(expanded);
+			props.onExpandable(card);
+			blocks.push(<ToolBlock call={card} />);
+		}
 	}
 	reads?.seal();
 	return blocks;
