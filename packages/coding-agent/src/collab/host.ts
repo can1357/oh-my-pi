@@ -1542,12 +1542,10 @@ export class CollabHost {
 					ino: stat.ino > 0n ? String(stat.ino) : undefined,
 					birthtimeNs: stat.birthtimeNs > 0n ? String(stat.birthtimeNs) : undefined,
 				};
-				// A guest at a record start gets the byte before `fromByte` read too, to check a record still ends there.
-				const lead = atRecordStart && fromByte > 0 && fromByte <= size ? 1 : 0;
-				// A full rewrite renames another file over the transcript: the guest starts over, also where the new
-				// file has a record ending at `fromByte`. A value the guest lacks matches only a value the host lacks.
+				// A full rewrite renames another file over the transcript: a guest that names the file its cursor came
+				// from starts over, also where the new file has a record ending at `fromByte`. A value the guest lacks
+				// matches only a value the host lacks.
 				if (
-					lead > 0 &&
 					lastFile &&
 					(lastFile.dev !== identity.dev ||
 						lastFile.ino !== identity.ino ||
@@ -1556,6 +1554,8 @@ export class CollabHost {
 					reply("", 0);
 					return;
 				}
+				// A guest at a record start gets the byte before `fromByte` read too, to check a record still ends there.
+				const lead = atRecordStart && fromByte > 0 && fromByte <= size ? 1 : 0;
 				if (lead === 0 && size <= fromByte) {
 					reply("", size, undefined, identity);
 					return;

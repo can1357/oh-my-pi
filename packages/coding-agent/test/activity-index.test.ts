@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
+import { TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AgentActivityIndex, activityRowsFromProgress } from "../src/activity";
 
@@ -17,10 +18,12 @@ function answer(id: string, at: number, content: string) {
 }
 
 /**
- * A host-backed transcript: like the collab host, a flagged read that no longer starts a record, or
- * that names another file than the current one, answers `newSize: 0`.
+ * A host-backed transcript: like the collab host, a read that names another file than the current one,
+ * or a flagged read that no longer starts a record, answers `newSize: 0` and names no file, and a reply
+ * holds at most the host's cap of whole records. With `namesFile: false` it answers as a host that knows
+ * neither field: it ignores both and names no file.
  */
-function remoteTranscript(initial: string) {
+function remoteTranscript(initial: string, { namesFile = true } = {}) {
 	let bytes = Buffer.from(initial);
 	let file = 0;
 	const offsets: number[] = [];
@@ -33,18 +36,24 @@ function remoteTranscript(initial: string) {
 				onRead?.(fromByte);
 				offsets.push(fromByte);
 				atRecordStart.push(options?.atRecordStart === true);
-				const stale =
+				const moved = namesFile && options?.file !== undefined && options.file.ino !== String(file);
+				const unaligned =
+					namesFile &&
 					options?.atRecordStart &&
 					fromByte > 0 &&
 					fromByte <= bytes.byteLength &&
-					((options.file && options.file.ino !== String(file)) || bytes[fromByte - 1] !== 0x0a);
-				const reply = stale
-					? { text: "", newSize: 0 }
-					: {
-							text: bytes.subarray(fromByte).toString("utf-8"),
-							newSize: bytes.byteLength,
-							file: { ino: String(file) },
-						};
+					bytes[fromByte - 1] !== 0x0a;
+				let slice = bytes.subarray(fromByte, fromByte + TRANSCRIPT_READ_CAP);
+				const capped = fromByte + slice.byteLength < bytes.byteLength;
+				if (capped) slice = slice.subarray(0, slice.lastIndexOf(0x0a) + 1);
+				const reply =
+					moved || unaligned
+						? { text: "", newSize: 0 }
+						: {
+								text: slice.toString("utf-8"),
+								newSize: capped ? fromByte + slice.byteLength : bytes.byteLength,
+								file: namesFile ? { ino: String(file) } : undefined,
+							};
 				await delay?.(fromByte);
 				return reply;
 			},
@@ -352,6 +361,118 @@ describe("AgentActivityIndex", () => {
 		replace(shorter + appended);
 		await activity.sync("Guest");
 		expect(activity.query().map(row => row.summary)).toEqual(["After the second rewrite", "Appended later"]);
+	});
+
+	it("reads the tail again when another file replaces the one whose size picked it", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrite")}\n`;
+		const rewritten = `${"y".repeat(600_000)}\n${answer("new", 3_000, "After the rewrite")}\n`;
+		// Ends past the first rewrite's tail start, with an answer before that start inside its own last 256 KiB.
+		const early = answer("c1", 4_000, "Early in the replacement");
+		const late = answer("c2", 5_000, "Late in the replacement");
+		const replaced = `${"z".repeat(100_000)}\n${early}\n${"z".repeat(250_000)}\n${late}\n`;
+		const tail = Buffer.byteLength(rewritten) - 256 * 1024;
+		const { activity, offsets, rewrite, beforeRead } = remoteTranscript(initial);
+		await activity.sync("Guest");
+
+		// The size probe finds the first rewrite; another file replaces it before the tail is read.
+		rewrite(rewritten);
+		let replacing = true;
+		beforeRead(fromByte => {
+			if (!replacing || fromByte !== tail) return;
+			replacing = false;
+			rewrite(replaced);
+		});
+		offsets.length = 0;
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["Early in the replacement", "Late in the replacement"]);
+		// The tail read names the probed file, so it starts over and the tail is picked from the new file's end.
+		expect(offsets).toEqual([
+			Buffer.byteLength(initial),
+			Number.MAX_SAFE_INTEGER,
+			tail,
+			Number.MAX_SAFE_INTEGER,
+			Buffer.byteLength(replaced) - 256 * 1024,
+		]);
+	});
+
+	it("ends a sync while every read finds another file, and reads the latest one on the next", async () => {
+		const { activity, rewrite, beforeRead } = remoteTranscript(
+			`${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrites")}\n`,
+		);
+		await activity.sync("Guest");
+		let rewrites = 0;
+		let rewriting = true;
+		beforeRead(() => {
+			if (!rewriting) return;
+			rewrites++;
+			rewrite(`${"y".repeat(400_000)}\n${answer(`r${rewrites}`, 3_000 + rewrites, `Rewrite ${rewrites}`)}\n`);
+		});
+		await activity.sync("Guest");
+		// No file held still from its size probe to its tail read, so none of its rows were taken.
+		expect(activity.query()).toEqual([]);
+
+		rewriting = false;
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual([`Rewrite ${rewrites}`]);
+	});
+
+	it("reads a tail left unread on the next sync, when a host that names no file ends the transcript at it", async () => {
+		const KiB = 1024;
+		/** A transcript of exactly `kib` KiB that ends with one answer. */
+		const ofSize = (kib: number) => {
+			const last = answer(`e${kib}`, 3_000 + kib, `Ends at ${kib} KiB`);
+			return `${"y".repeat(kib * KiB - last.length - 2)}\n${last}\n`;
+		};
+		const { activity, offsets, replace, beforeRead } = remoteTranscript(ofSize(2048), { namesFile: false });
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["Ends at 2048 KiB"]);
+
+		// Each read of the recovery finds the transcript ending at the tail the index picked, lower each time.
+		const ends = [1536, 1280, 1024, 768];
+		beforeRead(() => {
+			const kib = ends.shift();
+			if (kib !== undefined) replace(ofSize(kib));
+		});
+		await activity.sync("Guest");
+		// The start-overs ran out before a read reached past the tail picked last.
+		expect(activity.query()).toEqual([]);
+
+		// Stable at 768 KiB: an end at the unread tail is not taken as read, so the tail is picked from that end.
+		offsets.length = 0;
+		await activity.sync("Guest");
+		expect(offsets).toEqual([768 * KiB, 512 * KiB]);
+		expect(activity.query().map(row => row.summary)).toEqual(["Ends at 768 KiB"]);
+	});
+
+	it("probes again when a file over the reply cap replaces a small one before its read from byte 0", async () => {
+		const initial = `${"x".repeat(300_000)}\n${answer("old", 2_000, "Before the rewrites")}\n`;
+		const { activity, offsets, rewrite, beforeRead } = remoteTranscript(initial);
+		await activity.sync("Guest");
+		// A rewrite that leaves less than the tail, so the size probe picks byte 0.
+		rewrite(`${answer("small", 3_000, "Small rewrite")}\n`);
+		// A valid transcript longer than one reply replaces it before that read.
+		const filler = `${JSON.stringify({ type: "custom", data: "z".repeat(1024 * 1024) })}\n`;
+		const early = answer("early", 4_000, "Early in the replacement");
+		const late = answer("late", 5_000, "Late in the replacement");
+		const large = `${early}\n${filler.repeat(5)}${late}\n`;
+		expect(Buffer.byteLength(large)).toBeGreaterThan(TRANSCRIPT_READ_CAP);
+		let replacing = true;
+		beforeRead(fromByte => {
+			if (!replacing || fromByte !== 0) return;
+			replacing = false;
+			rewrite(large);
+		});
+		offsets.length = 0;
+		await activity.sync("Guest");
+		expect(activity.query().map(row => row.summary)).toEqual(["Late in the replacement"]);
+		// The read from byte 0 names the small file, so it starts over and the tail is picked from the large one's end.
+		expect(offsets).toEqual([
+			Buffer.byteLength(initial),
+			Number.MAX_SAFE_INTEGER,
+			0,
+			Number.MAX_SAFE_INTEGER,
+			Buffer.byteLength(large) - 256 * 1024,
+		]);
 	});
 
 	it("starts over when another file of the same size is renamed over the transcript", async () => {

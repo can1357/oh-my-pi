@@ -15,7 +15,7 @@ export interface AgentActivityTranscript {
 	text: string;
 	newSize: number;
 	error?: string;
-	/** The host file read; sent back with the next `atRecordStart` read. */
+	/** The host file read; sent back with each read that continues from this one. */
 	file?: TranscriptFileIdentity;
 }
 
@@ -32,7 +32,9 @@ interface TranscriptState {
 	offset: number;
 	/** `offset` may fall inside a line: the next read drops the text before its first newline. */
 	midLine?: boolean;
-	/** The host file of the last remote read consumed. */
+	/** `offset` is a tail picked from an end and not read yet, in this sync or an earlier one. */
+	unreadTail?: boolean;
+	/** The host file `offset` came from: the last remote read consumed, or the probe or reply that picked the tail. */
 	file?: TranscriptFileIdentity;
 	mtimeMs: number;
 	pending: string;
@@ -52,6 +54,8 @@ interface ActivityMessage {
 }
 
 const INITIAL_TAIL_BYTES = 256 * 1024;
+/** A sync starts a rewritten remote transcript over at most this often; the next sync goes on from there. */
+const MAX_START_OVERS = 3;
 const MAX_ROWS_PER_AGENT = 256;
 const DEFAULT_QUERY_LIMIT = 200;
 const MAX_QUERY_LIMIT = 2_000;
@@ -167,6 +171,15 @@ function rowIndex(rows: readonly AgentActivityRow[]): Map<string, number> {
 	const index = new Map<string, number>();
 	for (let position = 0; position < rows.length; position++) index.set(rows[position]!.id, position);
 	return index;
+}
+
+/** Point `state` at the unread bounded tail of the transcript that `end` (a probe or a reply) found the end of. */
+function seekTail(state: TranscriptState, end: AgentActivityTranscript): void {
+	state.offset = Math.max(0, end.newSize - INITIAL_TAIL_BYTES);
+	state.midLine = state.offset > 0;
+	state.unreadTail = true;
+	state.pending = "";
+	state.file = end.file;
 }
 
 interface QueryCacheEntry {
@@ -383,67 +396,63 @@ export class AgentActivityIndex {
 			state = { offset: 0, mtimeMs: 0, pending: "", rows: [], toolRows: new Map() };
 			this.#states.set(agentId, state);
 			// Probe once so historical sessions start at the same bounded tail as local files.
-			const size = await this.#remoteSize(agentId);
-			if (size === undefined) return;
-			state.offset = Math.max(0, size - INITIAL_TAIL_BYTES);
-			state.midLine = state.offset > 0;
+			const end = await this.#remoteEnd(agentId);
+			if (!end) return;
+			seekTail(state, end);
 		}
-		// Only an offset that ends a whole record read asks the host to check a record still ends
-		// there, in the file read last; the first tail read starts inside a record on purpose.
-		// Each reply is compared with `from`, the offset its own request sent.
-		let from = state.offset;
-		const atRecordStart = from > 0 && !state.midLine && state.pending === "";
-		let result: AgentActivityTranscript | null | undefined;
-		try {
-			result = await this.#remote?.readTranscript(agentId, from, { atRecordStart, file: state.file });
-		} catch {
-			return;
-		}
-		if (!result || result.error) return;
-		if (result.newSize < from) {
-			// A flagged read answered with 0 found the transcript rewritten, not emptied: probe its size
-			// so the rewritten transcript is read from the same bounded tail, not from its first byte.
-			const size = atRecordStart && result.newSize === 0 ? await this.#remoteSize(agentId) : result.newSize;
-			if (size === undefined) return;
-			from = Math.max(0, size - INITIAL_TAIL_BYTES);
-			state.offset = from;
-			state.midLine = from > 0;
-			state.pending = "";
+		for (let startOvers = 0; ; startOvers++) {
+			// Each read names the file its offset came from, also at byte 0, so the host starts it over when the
+			// transcript is now another file. Only an offset that ends a whole record read also asks the host to check
+			// a record still ends there; a tail read starts inside a record on purpose. Each reply is compared with
+			// `from`, the offset its own request sent.
+			const from = state.offset;
+			const file = state.file;
+			const atRecordStart = from > 0 && !state.midLine && state.pending === "";
+			let result: AgentActivityTranscript | null | undefined;
+			try {
+				result = await this.#remote?.readTranscript(agentId, from, { atRecordStart, file });
+			} catch {
+				return;
+			}
+			if (!result || result.error) return;
+			// The host's start-over answer names no file; its answer for an empty transcript, at byte 0 too, names one.
+			const startedOver = (file !== undefined || atRecordStart) && result.newSize === 0 && !result.file;
+			// An unread tail is read once the transcript ends past it (from byte 0, any end will do): a transcript that
+			// ends at or before it had none of it read. Any other offset is read up to an end that is not below it.
+			const taken =
+				!startedOver && (state.unreadTail ? from === 0 || result.newSize > from : result.newSize >= from);
+			if (taken) {
+				if (result.newSize === from && !result.text) return;
+				this.#consume(agentId, state, result.text);
+				state.offset = result.newSize;
+				state.unreadTail = false;
+				state.file = result.file;
+				return;
+			}
+			if (startOvers === MAX_START_OVERS) return;
+			// A start-over found the transcript rewritten, not emptied: probe its end, so the rewritten transcript is
+			// read from the same bounded tail as a first read, not from its first byte. Any other reply found the end
+			// itself, lower each time.
+			const end = startedOver ? await this.#remoteEnd(agentId) : result;
+			if (!end) return;
 			const hadRows = state.rows.length > 0;
 			state.rows = [];
 			state.toolRows.clear();
-			// The truncated transcript's rows are gone even if the new tail yields none.
+			seekTail(state, end);
+			// The replaced transcript's rows are gone even if the new tail yields none.
 			if (hadRows) this.#notify();
-			for (;;) {
-				try {
-					result = await this.#remote?.readTranscript(agentId, from);
-				} catch {
-					return;
-				}
-				if (!result || result.error) return;
-				if (from === 0 || result.newSize > from) break;
-				// A further rewrite ended the transcript at or before the tail start, so nothing of it was
-				// read: pick the tail again from the end this read found (lower each time, down to 0).
-				from = Math.max(0, result.newSize - INITIAL_TAIL_BYTES);
-				state.offset = from;
-				state.midLine = from > 0;
-			}
 		}
-		if (result.newSize === from && !result.text) return;
-		this.#consume(agentId, state, result.text);
-		state.offset = result.newSize;
-		state.file = result.file;
 	}
 
-	/** The size of `agentId`'s host transcript: the host answers a read past the end with the end. */
-	async #remoteSize(agentId: string): Promise<number | undefined> {
+	/** The end and file of `agentId`'s host transcript: the host answers a read past the end with the end. */
+	async #remoteEnd(agentId: string): Promise<AgentActivityTranscript | undefined> {
 		let probe: AgentActivityTranscript | null | undefined;
 		try {
 			probe = await this.#remote?.readTranscript(agentId, Number.MAX_SAFE_INTEGER);
 		} catch {
 			return undefined;
 		}
-		return probe && !probe.error ? probe.newSize : undefined;
+		return probe && !probe.error ? probe : undefined;
 	}
 
 	#consume(agentId: string, state: TranscriptState, chunk: string): void {

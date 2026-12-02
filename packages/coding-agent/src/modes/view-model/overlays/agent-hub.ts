@@ -6,7 +6,7 @@ export interface AgentHubRemoteTranscript {
 	newSize: number;
 	/** Terminal read failure reported by the host; guests should surface it instead of retrying hot. */
 	error?: string;
-	/** The host file read; a caller sends it back with its next `atRecordStart` read. */
+	/** The host file read; a caller sends it back with each read that continues from this one. */
 	file?: TranscriptFileIdentity;
 }
 
@@ -17,8 +17,8 @@ export interface AgentHubRemote {
 	revive(id: string): void;
 	/**
 	 * Mirrors readFileIncremental: text from fromByte (complete JSONL lines), newSize = next fromByte base; null = temporarily unavailable.
-	 * `atRecordStart`: a whole record the caller read ends at fromByte; the host answers newSize 0 when none ends there now,
-	 * or when `file` (from the caller's last read) no longer names the transcript.
+	 * `file`: from the reply this read continues; the host answers newSize 0 when it no longer names the transcript.
+	 * `atRecordStart`: a whole record the caller read ends at fromByte; the host answers newSize 0 when none ends there now.
 	 */
 	readTranscript(
 		id: string,
