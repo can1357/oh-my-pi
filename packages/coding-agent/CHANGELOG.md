@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added `ctx.asyncJobs.register()` so extensions can run their own work as background jobs that show up in `wait` and the job list, can be cancelled, and deliver their results to the agent like native background jobs. ([#20785](https://github.com/can1357/oh-my-pi/pull/20785) by [@Xytronix](https://github.com/Xytronix))
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
 - Each file a bash run or eval cell changes outside the edit tools (`sed -i`, redirections, the programs it runs, a JS cell's `node:fs`/`Bun.write` writes, eval's `sh()`/`write()`) now follows the call in the transcript as its own Edit or Write card
 - What the programs the agent runs write is now recorded as the agent's edits, so `/commit` and `commit.draft()` preselect it instead of listing it as Unrecorded: on Linux any program (`sed`, `rustfmt`, `cargo fix`, …), elsewhere Python, Node and Bun, under bash, `sh()` and in eval cells
