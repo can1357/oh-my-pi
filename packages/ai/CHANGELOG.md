@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The thinking-loop guard now also ends a stream whose reasoning collapses into a run of single-word thoughts ("Go.", "Emit.", "Writing.", "OK."), the `deepseek-v4.1-flash` runaway first seen on 2026-12-02; it trips at five consecutive one-word thoughts, well before the ~30-repeat verbatim-cycle floor.
+
 ## [19.0.0] - 2026-11-18
 
 ### Added
