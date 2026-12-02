@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Collab clients can restart an incremental transcript read when a rewrite invalidates their cursor
+- Collab clients can restart an incremental transcript read when a rewrite invalidates their cursor ([#21460](https://github.com/can1357/oh-my-pi/pull/21460) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 
