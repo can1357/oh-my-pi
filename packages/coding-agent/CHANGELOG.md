@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Releasing a session drops the compaction-count memo so it no longer retains the discarded transcript and tool results.
+- Releasing a session drops the compaction-count memo so it no longer retains the discarded transcript and tool results ([#21369](https://github.com/can1357/oh-my-pi/pull/21369) by [@milkyway0308](https://github.com/milkyway0308)).
 
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
 - Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
