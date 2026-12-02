@@ -17,6 +17,7 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { createAcpClientBridge } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-client-bridge";
+import { buildToolTitle } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import { AgentSideConnection, type AnyMessage } from "@oh-my-pi/pi-utils/acp";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -160,6 +161,7 @@ async function createSession(tools: AgentTool[], options: SessionOptions = {}): 
 	const steeringSignal = options.loopSteeringSignal;
 	const agent = new Agent({
 		getApiKey,
+		intentTracing: options.settings?.["tools.intentTracing"] === true,
 		...(steeringSignal
 			? {
 					getToolContext: ((toolCall: ToolCallContext) =>
@@ -310,6 +312,51 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 		"Always allow in this session",
 	);
 	expect(waitForUser).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the published traced intent as the ACP permission title", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask", "tools.intentTracing": true });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask", "tools.intentTracing": true },
+		loopSteeringSignal: new AbortController().signal,
+		responses: [
+			toolCallResponse("traced-write", "write", { path: "test.txt", i: "Create the file: explain why" }),
+			{ content: ["done"] },
+		],
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const titles: string[] = [];
+	const unsubscribe = session!.subscribe(event => {
+		if (event.type === "tool_execution_start" && event.toolCallId === "traced-write") {
+			titles.push(buildToolTitle(event.toolName, event.args, event.intent));
+		}
+	});
+	try {
+		await session!.prompt("write a file");
+		expect(titles).toEqual(["Create the file"]);
+		expect(bridge.requests).toHaveLength(1);
+		expect(bridge.requests[0]!.title).toBe(titles[0]);
+		expect(bridge.requests[0]!.rawInput).not.toHaveProperty("i");
+	} finally {
+		unsubscribe();
+	}
 });
 
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
@@ -1158,7 +1205,7 @@ it("cancels every concurrent read permission on a single user steer", async () =
 	}
 });
 
-it("cancels the unanswered write permission wire request when the user steers", async () => {
+it.each(["steer", "hard abort"] as const)("cancels the unanswered write permission wire request on %s", async mode => {
 	const opened = Promise.withResolvers<void>();
 	const frames: AnyMessage[] = [];
 	const inbound = new TransformStream<AnyMessage, AnyMessage>();
@@ -1206,15 +1253,16 @@ it("cancels the unanswered write permission wire request when the user steers", 
 		const permission = frames.find(frame => "method" in frame && frame.method === "session/request_permission");
 		expect(permission).toMatchObject({ params: { toolCall: { toolCallId: "write-steer" } } });
 		if (!permission || !("id" in permission)) throw new Error("Missing permission request id");
-		await userSteer("stop writing")();
-		await withTimeout(prompt, 5000, "steered prompt did not finish");
+		if (mode === "steer") await userSteer("stop writing")();
+		else await session!.abort();
+		await withTimeout(prompt, 5000, "cancelled prompt did not finish");
 		expect(frames).toContainEqual({
 			jsonrpc: "2.0",
 			method: "$/cancel_request",
 			params: { requestId: permission.id },
 		});
 		expect(tool.executeCalls).toBe(0);
-		expect(messageIndex("user", "stop writing")).toBeGreaterThanOrEqual(0);
+		if (mode === "steer") expect(messageIndex("user", "stop writing")).toBeGreaterThanOrEqual(0);
 	} finally {
 		await inbound.writable.close();
 	}

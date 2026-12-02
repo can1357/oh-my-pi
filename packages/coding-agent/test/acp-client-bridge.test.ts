@@ -49,6 +49,16 @@ it("cancels an ACP permission request on steer and preserves the pending tool-ca
 	await expect(ask(steer.signal)).resolves.toEqual({ outcome: "cancelled" });
 	expect(cancellations).toBe(2);
 
+	const hardAbort = new AbortController();
+	const hardPending = requestPermission(
+		{ ...toolCall, toolName: "bash", content: [...toolCall.content] },
+		options,
+		hardAbort.signal,
+	);
+	hardAbort.abort();
+	await expect(hardPending).resolves.toEqual({ outcome: "cancelled" });
+	expect(cancellations).toBe(3);
+
 	answer = { outcome: { outcome: "selected", optionId: "allow_once" } };
 	await expect(ask()).resolves.toEqual({ outcome: "selected", optionId: "allow_once", kind: "allow_once" });
 });
