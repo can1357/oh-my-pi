@@ -463,6 +463,36 @@ describe("/mcp auth commands", () => {
 			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource });
 		});
 
+		test.each([
+			["connection rejection, metadata is absent", "connect", undefined],
+			["connection rejection, metadata omits resource", "connect", {}],
+			["tool authChallenge after an anonymous handshake", "challenge", undefined],
+		] as const)("pins audience to a bare challenged resource for a %s", async (_, via, metadata) => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			const wwwAuthenticate = `Bearer resource="${CHALLENGED_RESOURCE}"`;
+			if (via === "connect") rejectConnect(new Error(`HTTP 401: WWW-Authenticate: ${wwwAuthenticate}`));
+			else acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+				...(metadata && { "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": metadata }),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			if (via === "connect") await reauth();
+			else {
+				const { controller, showError } = createController();
+				await controller.handleMCPAuthChallenge("envserver", { wwwAuthenticate: [wwwAuthenticate] });
+				expect(showError).not.toHaveBeenCalled();
+			}
+
+			expect(authUrls[0]?.origin).toBe(PIN);
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(tokenRequests[0]?.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
+		});
+
 		test("explicit oauth client credentials win under a pin", async () => {
 			await writeEnvServer({
 				oauth: { authorizationServer: PIN, clientId: "cfg-client", clientSecret: "cfg-secret" },

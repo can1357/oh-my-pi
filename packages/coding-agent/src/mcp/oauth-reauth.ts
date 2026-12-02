@@ -450,7 +450,7 @@ export async function resolveMcpOAuthEndpointsFromServer(
 
 	// Tool calls can carry richer RFC 6750/RFC 9728 hints than the original
 	// connection error. Feed those hints through the same analyzer so
-	// resource_metadata and scope reach protected-resource discovery.
+	// resource_metadata, resource, and scope reach discovery.
 	const authError = opts.authChallenge
 		? new Error(`${connectionError?.message ?? "HTTP 401"}\n${opts.authChallenge.wwwAuthenticate.join("\n")}`)
 		: connectionError!;
@@ -463,7 +463,7 @@ export async function resolveMcpOAuthEndpointsFromServer(
 			signal: opts.signal,
 			authorizationServer,
 			// A pin replaces the inline endpoints, not the resource's audience hint.
-			challengedResource: authorizationServer === undefined ? undefined : authResult.oauth?.resource,
+			challengedResource: authorizationServer === undefined ? undefined : authResult.resource,
 		});
 	}
 	if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {

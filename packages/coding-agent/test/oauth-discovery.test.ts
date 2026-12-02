@@ -215,6 +215,30 @@ describe("resource_metadata chain", () => {
 		});
 	});
 
+	it.each([
+		[
+			"resource_metadata together with resource",
+			`HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}", resource="https://api.example.com/mcp"`,
+			"https://api.example.com/mcp",
+		],
+		[
+			"resource_metadata alone",
+			`HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}"`,
+			undefined,
+		],
+		[
+			"a whitespace-only resource",
+			`HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}", resource="   "`,
+			undefined,
+		],
+	])("analyzeAuthError resource challenge: %s", (_, message, resource) => {
+		const auth = analyzeAuthError(new Error(message));
+
+		expect(auth.requiresAuth).toBe(true);
+		expect(auth.resourceMetadataUrl).toBe(`https://gateway.example.com/my-service${PR}`);
+		expect(auth.resource).toBe(resource);
+	});
+
 	it("fetches scopes from resource_metadata, and returns undefined when the fetch fails or lacks scopes", async () => {
 		const url = `https://gateway.example.com/jit${PR}`;
 		const scopes = (table: Record<string, unknown>) =>

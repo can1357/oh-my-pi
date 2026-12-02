@@ -48,6 +48,8 @@ export interface AuthDetectionResult {
 	oauth?: OAuthEndpoints;
 	authServerUrl?: string;
 	resourceMetadataUrl?: string;
+	/** RFC 8707 resource named by the challenge (inline endpoints' resource, else WWW-Authenticate resource=). */
+	resource?: string;
 	/**
 	 * OAuth scopes advertised by the challenge (RFC 6750 `scope=` on
 	 * `WWW-Authenticate`) or by protected-resource metadata. Passed through
@@ -87,6 +89,11 @@ export function extractOAuthChallengeScopes(error: Error): string | undefined {
 		}
 	}
 	return undefined;
+}
+
+/** Pull the resource parameter out of a WWW-Authenticate challenge. */
+export function extractOAuthChallengeResource(error: Error): string | undefined {
+	return error.message.match(/\bresource\s*=\s*"([^"]+)"/i)?.[1]?.trim() || undefined;
 }
 
 /**
@@ -273,6 +280,8 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 	// Try to extract OAuth endpoints
 	const oauth = extractOAuthEndpoints(error);
 	const challengeScopes = extractOAuthChallengeScopes(error);
+	const challengeResource = extractOAuthChallengeResource(error);
+	const resource = oauth?.resource ?? challengeResource;
 
 	if (oauth) {
 		const mergedScopes = oauth.scopes ?? challengeScopes;
@@ -287,6 +296,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 			oauth: mergedOAuth,
 			authServerUrl,
 			resourceMetadataUrl,
+			resource,
 			scopes: mergedScopes,
 			message: "Server requires OAuth authentication. Launching authorization flow...",
 		};
@@ -303,6 +313,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 			authType: "oauth",
 			authServerUrl,
 			resourceMetadataUrl,
+			resource,
 			scopes: challengeScopes,
 			message: "Server requires OAuth authentication. Launching authorization flow...",
 		};
@@ -318,6 +329,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 			authType: "apikey",
 			authServerUrl,
 			resourceMetadataUrl,
+			resource,
 			scopes: challengeScopes,
 			message: "Server requires API key authentication.",
 		};
@@ -329,6 +341,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 		authType: "unknown",
 		authServerUrl,
 		resourceMetadataUrl,
+		resource,
 		scopes: challengeScopes,
 		message: "Server requires authentication but type could not be determined.",
 	};
