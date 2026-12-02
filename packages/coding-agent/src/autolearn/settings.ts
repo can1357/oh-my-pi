@@ -34,5 +34,15 @@ export const cfgAutolearnAutoContinue = register({
 	},
 });
 
+const DEFAULT_CAPTURE_TOOLS: string[] = ["manage_skill", "learn"];
+
+// Config-file-only knob (arrays are hidden from the UI). Names the tools the detached capture turn may run.
+// Beyond `manage_skill` and `learn`, only read-only built-ins are honored (see `resolveAutoLearnCaptureTools`).
+export const cfgAutolearnCaptureTools = register({
+	id: "autolearn.captureTools",
+	type: "array",
+	default: DEFAULT_CAPTURE_TOOLS,
+});
+
 // Config-file-only knob (numbers without `options` are hidden from the UI).
 export const cfgAutolearnMinToolCalls = register({ id: "autolearn.minToolCalls", type: "number", default: 5 });

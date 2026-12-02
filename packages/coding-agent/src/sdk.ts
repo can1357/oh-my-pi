@@ -418,7 +418,7 @@ import {
 	cfgSessionToolGates,
 } from "./tools/settings";
 import { cfgToolsFormat } from "./session/context-settings";
-import { cfgAutolearnEnabled } from "./autolearn/settings";
+import { cfgAutolearnCaptureTools, cfgAutolearnEnabled } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
 	cfgDefaultThinkingLevel,
@@ -1721,6 +1721,34 @@ export function captureToolList(primary: readonly AgentTool[], capture: readonly
 	const tools = primary.map(tool => allowed.get(tool.name) ?? refusedCaptureTool(tool));
 	const advertised = new Set(primary.map(tool => tool.name));
 	for (const tool of capture) if (!advertised.has(tool.name)) tools.push(tool);
+	return tools;
+}
+
+/** Built-in tools besides the autolearn pair a capture turn may be given: read-only, so a hidden turn cannot change the workspace. */
+const CAPTURE_READ_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "grep", "find", "glob", "ast_grep"]);
+const CAPTURE_AUTOLEARN_TOOLS: ReadonlySet<string> = new Set(["manage_skill", "learn"]);
+
+/**
+ * Resolve `autolearn.captureTools` to the tools the capture turn may run. Only `manage_skill`, `learn` and
+ * read-only built-ins count; a write-capable, MCP, extension or unknown name is dropped with a warning, and a
+ * listed tool the session lacks is skipped (e.g. `learn` without a memory backend).
+ */
+export function resolveAutoLearnCaptureTools(
+	configured: readonly string[],
+	getToolByName: (name: string) => AgentTool | undefined,
+): AgentTool[] {
+	const tools: AgentTool[] = [];
+	const seen = new Set<string>();
+	for (const name of configured) {
+		if (seen.has(name)) continue;
+		seen.add(name);
+		if (!CAPTURE_AUTOLEARN_TOOLS.has(name) && !CAPTURE_READ_ONLY_TOOLS.has(name)) {
+			logger.warn("Ignoring unsupported autolearn.captureTools entry", { tool: name });
+			continue;
+		}
+		const tool = getToolByName(name);
+		if (tool) tools.push(tool);
+	}
 	return tools;
 }
 
@@ -6434,9 +6462,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sourceAgent: agent,
 			primaryPromptCacheKey: model => session.getPromptCacheKeyForModel(model),
 			captureTools: () =>
-				(["manage_skill", "learn"] as const)
-					.map(name => session.getToolByName(name))
-					.filter((tool): tool is AgentTool => tool !== undefined),
+				resolveAutoLearnCaptureTools(cfgAutolearnCaptureTools.get(settings), name => session.getToolByName(name)),
 			onPayload,
 			onResponse,
 			// Auto-learn mints run on the detached capture agent, so their tool cards never reach the
