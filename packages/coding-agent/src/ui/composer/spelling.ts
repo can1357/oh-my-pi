@@ -61,9 +61,9 @@ export function attachSpelling(
 	const revision = signal(0);
 	service.onUpdate = () => revision.set(revision.peek() + 1);
 
-	/** Whether `from`..`to` overlaps a chip. */
-	const inChip = (from: number, to: number): boolean =>
-		composer.chipRanges().some(chip => chip.from < to && chip.to > from);
+	/** Whether `from`..`to` overlaps one of `chips`. */
+	const inChip = (chips: readonly { readonly from: number; readonly to: number }[], from: number, to: number) =>
+		chips.some(chip => chip.from < to && chip.to > from);
 
 	const decorate = (text: string): ComposerDecoration[] => {
 		service.setFeatures(options.features());
@@ -72,6 +72,7 @@ export function attachSpelling(
 		const { lines, line, col } = position(text, composer.cursor());
 		const typing = typingWord(lines, line, col);
 		const out: ComposerDecoration[] = [];
+		const chips = composer.chipRanges();
 		lines.forEach((content, index) => {
 			if (content === "") return;
 			const offset = offsetOf(lines, index, 0);
@@ -84,7 +85,7 @@ export function attachSpelling(
 			})) {
 				const from = offset + range.start;
 				const to = from + range.length;
-				if (!inChip(from, to)) out.push({ from, to, s: "typo" });
+				if (!inChip(chips, from, to)) out.push({ from, to, s: "typo" });
 			}
 		});
 		return out;
@@ -95,7 +96,7 @@ export function attachSpelling(
 		const text = composer.text();
 		const cursor = composer.cursor();
 		// The completed word ends just before the character typed.
-		if (inChip(cursor - 2, cursor - 1)) return;
+		if (inChip(composer.chipRanges(), cursor - 2, cursor - 1)) return;
 		const { lines, line, col } = position(text, cursor);
 		void service.tryAutocorrect(lines, line, col).then(
 			replacement => {
@@ -111,7 +112,7 @@ export function attachSpelling(
 		if (key.kind === "release" || !options.isSuggestionsKey(key) || !options.features().typoDetection) return false;
 		const text = composer.text();
 		const cursor = composer.cursor();
-		if (inChip(cursor - 1, cursor + 1)) return true;
+		if (inChip(composer.chipRanges(), cursor - 1, cursor + 1)) return true;
 		const { lines, line, col } = position(text, cursor);
 		void service.getWordReplacements(lines, line, col).then(
 			found => {

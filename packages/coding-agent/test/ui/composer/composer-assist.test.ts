@@ -65,6 +65,16 @@ describe("macOS spelling", () => {
 		});
 		return composer;
 	};
+	/** `composer` with a skill named `teh`, the word the backend flags. */
+	const withTehSkill = (composer: Composer) => {
+		composer.setAtomizer(
+			skillAtomizer(
+				name => (name === "teh" ? "/tmp/skills/teh/SKILL.md" : undefined),
+				() => "✦",
+			),
+		);
+		return composer;
+	};
 
 	test("underlines a misspelled word once the caret has left it", () =>
 		inTerminal(async mount => {
@@ -78,13 +88,7 @@ describe("macOS spelling", () => {
 
 	test("marks no typo inside a skill chip while the same word as prose keeps its mark", () =>
 		inTerminal(async () => {
-			const composer = spelled(true, false);
-			composer.setAtomizer(
-				skillAtomizer(
-					name => (name === "teh" ? "/tmp/skills/teh/SKILL.md" : undefined),
-					() => "✦",
-				),
-			);
+			const composer = withTehSkill(spelled(true, false));
 			// The first read asks the backend; its answer lands after the next settle.
 			const typos = async () => {
 				const decor = () => {
@@ -111,6 +115,16 @@ describe("macOS spelling", () => {
 			expect(composer.cursor()).toBe(4);
 		}));
 
+	test("leaves a skill chip a space completes as it is", () =>
+		inTerminal(async mount => {
+			const composer = withTehSkill(spelled(false, true));
+			mount(composer).type("/skill:teh ");
+			await settle();
+			const [chip] = composer.chipRanges();
+			expect(composer.text().slice(chip!.from, chip!.to)).toEndWith("teh");
+			expect(composer.text()).toHaveLength(chip!.to + 1);
+		}));
+
 	test("lists replacements for the word at the caret; accepting one replaces it", () =>
 		inTerminal(async mount => {
 			const composer = spelled(true, false);
@@ -123,6 +137,18 @@ describe("macOS spelling", () => {
 			term.press("down");
 			term.press("enter");
 			expect(composer.text()).toBe("say tea");
+		}));
+
+	test("the suggestions key lists nothing for a skill chip", () =>
+		inTerminal(async mount => {
+			const composer = withTehSkill(spelled(true, false));
+			const term = mount(composer);
+			composer.setCollapsedText("/skill:teh now");
+			composer.setCursor(composer.chipRanges()[0]!.to);
+			await settle();
+			term.press("ctrl+.");
+			await settle();
+			expect(composer.completing()).toBe(false);
 		}));
 
 	test("autocorrect judges a candidate on the whole logical line the typo pass checks", async () => {
