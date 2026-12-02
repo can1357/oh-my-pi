@@ -51,6 +51,7 @@ export interface AdvisorConfigCallbacks {
 /** What the overlay reads from the session. */
 export interface AdvisorConfigDeps {
 	getAvailableModels(): Model[];
+	resolveModel(selector: string): Model | undefined;
 	/** Recently used model selectors (`provider/id`), newest first: the picker's "Recent" group. */
 	readonly mruOrder: readonly string[];
 	readonly defaultToolNames: ReadonlySet<string>;
