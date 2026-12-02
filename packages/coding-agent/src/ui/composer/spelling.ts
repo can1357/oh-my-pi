@@ -3,7 +3,7 @@
  * misspelled prose words are underlined (`typo`) once the caret has left them,
  * a confident correction replaces a word when a space or punctuation completes
  * it, and the suggestions key lists replacement guesses for the word at the
- * caret in the completion popup.
+ * caret in the completion popup. Chips are not prose: none of the three touches one.
  */
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
 import { signal } from "@oh-my-pi/pi-tui";
@@ -61,6 +61,10 @@ export function attachSpelling(
 	const revision = signal(0);
 	service.onUpdate = () => revision.set(revision.peek() + 1);
 
+	/** Whether `from`..`to` overlaps a chip. */
+	const inChip = (from: number, to: number): boolean =>
+		composer.chipRanges().some(chip => chip.from < to && chip.to > from);
+
 	const decorate = (text: string): ComposerDecoration[] => {
 		service.setFeatures(options.features());
 		revision();
@@ -71,8 +75,17 @@ export function attachSpelling(
 		lines.forEach((content, index) => {
 			if (content === "") return;
 			const offset = offsetOf(lines, index, 0);
-			for (const range of service.typoRanges(content, { editorText: text, lines, line: index, startCol: 0, typing }))
-				out.push({ from: offset + range.start, to: offset + range.start + range.length, s: "typo" });
+			for (const range of service.typoRanges(content, {
+				editorText: text,
+				lines,
+				line: index,
+				startCol: 0,
+				typing,
+			})) {
+				const from = offset + range.start;
+				const to = from + range.length;
+				if (!inChip(from, to)) out.push({ from, to, s: "typo" });
+			}
 		});
 		return out;
 	};
@@ -81,6 +94,8 @@ export function attachSpelling(
 		if (!edit.typed || !WORD_END.test(edit.insert)) return;
 		const text = composer.text();
 		const cursor = composer.cursor();
+		// The completed word ends just before the character typed.
+		if (inChip(cursor - 2, cursor - 1)) return;
 		const { lines, line, col } = position(text, cursor);
 		void service.tryAutocorrect(lines, line, col).then(
 			replacement => {
@@ -96,6 +111,7 @@ export function attachSpelling(
 		if (key.kind === "release" || !options.isSuggestionsKey(key) || !options.features().typoDetection) return false;
 		const text = composer.text();
 		const cursor = composer.cursor();
+		if (inChip(cursor - 1, cursor + 1)) return true;
 		const { lines, line, col } = position(text, cursor);
 		void service.getWordReplacements(lines, line, col).then(
 			found => {
