@@ -9,11 +9,13 @@
  * - `openrouter-decisions`: `POST {baseUrl}/decisions` under OpenRouter's
  *   `/api/alpha`; usage adds the billed `cost` in USD.
  * - `workers-ai-systemone`: Cloudflare Workers AI's `POST {baseUrl}/{model}`
- *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`). The body
- *   names the model by its last path segment (`clef`), adds a top-level array
- *   of base64 data URLs when images are supplied, and returns Cloudflare's
- *   `{ result, success, errors }` envelope. The credential is a Cloudflare
- *   API token plus the account id the URL needs.
+ *   (`/client/v4/accounts/<account>/ai/run/@cf/cloudflare/clef`, or an AI
+ *   Gateway `/workers-ai/run/@cf/cloudflare/clef` route). The body names the
+ *   model by its last path segment (`clef`), adds a top-level array of base64
+ *   data URLs when images are supplied, and returns either Cloudflare's
+ *   `{ result, success, errors }` envelope or the unwrapped System One body
+ *   (as AI Gateway returns). An account id is required only when `baseUrl`
+ *   carries the `<account>` placeholder.
  * - `liquid-systemone`: Liquid AI's `POST {baseUrl}/decisions/v1/systemone`.
  *   Same body, verbatim model, plus a top-level array of base64 data URLs
  *   when images are supplied.
@@ -185,7 +187,7 @@ export const openrouterDecisionsWire: JudgmentWire = {
 	},
 };
 
-/** Cloudflare Workers AI decision models (Clef) through the account-scoped `ai/run` route. */
+/** Cloudflare Workers AI decision models (Clef) through `ai/run` or AI Gateway `workers-ai/run`. */
 export const workersAiWire: JudgmentWire = {
 	// Clef's `images` extension: https://developers.cloudflare.com/workers-ai/models/clef/
 	images: {
@@ -197,13 +199,17 @@ export const workersAiWire: JudgmentWire = {
 	},
 	target(baseUrl, model, key) {
 		const credential = parseCloudflareCredential(key);
+		const token = credential?.token ?? key;
+		if (!baseUrl.includes("<account>")) {
+			return { url: `${baseUrl}/${model}`, token };
+		}
 		const accountId = credential?.accountId ?? $env.CLOUDFLARE_ACCOUNT_ID?.trim();
 		if (!accountId) {
 			throw new AIError.ConfigurationError(
 				"Cloudflare account ID is required: log in to Cloudflare Workers AI again or set CLOUDFLARE_ACCOUNT_ID",
 			);
 		}
-		return { url: `${baseUrl.replace("<account>", accountId)}/${model}`, token: credential?.token ?? key };
+		return { url: `${baseUrl.replace("<account>", accountId)}/${model}`, token };
 	},
 	encode: (request, model) => ({
 		state: request.state,
@@ -211,7 +217,7 @@ export const workersAiWire: JudgmentWire = {
 		questions: request.questions,
 		...(request.images?.length ? { images: request.images.map(embeddedImageDataUrl) } : {}),
 	}),
-	decode: payload => (isRecord(payload) ? decodeSystemOne(payload.result) : undefined),
+	decode: payload => (isRecord(payload) ? (decodeSystemOne(payload.result) ?? decodeSystemOne(payload)) : undefined),
 };
 
 /** The verbatim body plus, when images are supplied, a top-level array of their base64 data URLs. */
