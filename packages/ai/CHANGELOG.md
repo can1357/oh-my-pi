@@ -5,6 +5,7 @@
 ### Fixed
 
 - Cursor tool-call markup (`<|open|>toolscall`) that cursor-agent returns as text now ends the turn with an error saying the call did not run, instead of being stored as assistant text ([#8495](https://github.com/can1357/oh-my-pi/issues/8495), [#20421](https://github.com/can1357/oh-my-pi/pull/20421) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Kiro GPT models no longer fail with `400 ValidationException: property 'mode' is not defined in the schema`; requests now send only the reasoning effort ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
 
 ## [19.4.1] - 2026-12-01
 

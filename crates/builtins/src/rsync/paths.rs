@@ -1075,6 +1075,63 @@ pub(crate) fn open_operator_dir(
 	owner_walk_open(bytes, sys::TRAVERSE, 0, &walk)
 }
 
+/// Fixtures shared by the tests of the real ownership rule.
+#[cfg(all(test, unix))]
+pub(crate) mod test_support {
+	use std::{
+		fs,
+		io::{self, Write as _},
+		os::unix::fs::{MetadataExt as _, lchown, symlink},
+		path::Path,
+	};
+
+	use crate::rsync::ids::effective_uid;
+
+	/// The uid and gid the ownership tests give their planted symlinks.
+	pub(crate) const ANOTHER_USER: u32 = 65534;
+
+	/// Whether this process can give a file to another user
+	/// ([`ANOTHER_USER`]), which the tests of the real ownership rule need to
+	/// plant a symlink [`super::trusted_owner`] refuses. Root can, unless
+	/// `lchown` to that uid fails with `EPERM` (no `CAP_CHOWN`, or a file
+	/// system that refuses the chown, such as NFS with `root_squash`) or with
+	/// `EINVAL` (a user namespace that maps no other uid: Bazel's
+	/// linux-sandbox, `unshare -r`); any other error panics. A test that
+	/// cannot plant one says so and why: a "not run" line written to the
+	/// process's stderr itself, past libtest's capture, so it shows in the log
+	/// of a passing run too.
+	pub(crate) fn can_give_files_away(test: &str) -> bool {
+		let why = if effective_uid() == Some(0) {
+			let dir = tempfile::tempdir().unwrap();
+			let probe = dir.path().join("probe");
+			symlink("probe", &probe).unwrap();
+			match lchown(&probe, Some(ANOTHER_USER), Some(ANOTHER_USER)) {
+				Ok(()) => return true,
+				Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) => {
+					format!("root, but lchown fails: {error}")
+				},
+				Err(error) => panic!("lchown {}: {error}", probe.display()),
+			}
+		} else {
+			"not root".to_owned()
+		};
+		// One write(2), so no other output lands inside the line: `writeln!` on
+		// unbuffered stderr writes each formatted piece apart, and libtest's own
+		// lines on stdout can land between them.
+		let line = format!("{test}: not run: this process cannot give a file to uid {ANOTHER_USER} ({why})\n");
+		let _ = io::stderr().write_all(line.as_bytes());
+		false
+	}
+
+	/// A trust rule that refuses whoever owns `link`, the test's own symlink.
+	/// A rule that trusts only root would trust that symlink when the tests
+	/// run as root, so the rule names the owner the symlink really has.
+	pub(crate) fn distrusting_the_owner_of(link: &Path) -> impl Fn(u32) -> bool + use<> {
+		let owner = fs::symlink_metadata(link).unwrap().uid();
+		move |uid| uid != owner
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1256,6 +1313,7 @@ mod tests {
 	use std::{fs, os::unix::fs::symlink};
 
 	use super::*;
+	use crate::rsync::paths::test_support::distrusting_the_owner_of;
 
 	fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
 		let dir = tempfile::tempdir().unwrap();
@@ -1281,16 +1339,17 @@ mod tests {
 		let text = std::io::read_to_string(std::fs::File::from(fd)).unwrap();
 		assert_eq!(text, "- *.o\n");
 
-		// A walk that trusts only root rejects our symlinks: parent component…
-		let only_root = |uid: u32| uid == 0;
-		let err = walk_bytes(&base.join("link/rules"), &only_root, libc::O_RDONLY).unwrap_err();
+		// A walk that does not trust our symlinks' owner rejects them: parent
+		// component…
+		let strict = distrusting_the_owner_of(&base.join("link"));
+		let err = walk_bytes(&base.join("link/rules"), &strict, libc::O_RDONLY).unwrap_err();
 		assert!(is_untrusted_symlink(&err));
 		assert_eq!(os_errno(&err), Some(libc::ELOOP));
 		// …and leaf.
-		let err = walk_bytes(&base.join("real/leaf"), &only_root, libc::O_RDONLY).unwrap_err();
+		let err = walk_bytes(&base.join("real/leaf"), &strict, libc::O_RDONLY).unwrap_err();
 		assert!(is_untrusted_symlink(&err));
 		// Real directories still work under the strict rule.
-		assert!(walk_bytes(&base.join("real/rules"), &only_root, libc::O_RDONLY).is_ok());
+		assert!(walk_bytes(&base.join("real/rules"), &strict, libc::O_RDONLY).is_ok());
 	}
 
 	#[test]
@@ -1299,11 +1358,11 @@ mod tests {
 		fs::create_dir(base.join("logs")).unwrap();
 		fs::create_dir(base.join("victim")).unwrap();
 		symlink("victim", base.join("planted")).unwrap();
-		let only_root = |uid: u32| uid == 0;
+		let strict = distrusting_the_owner_of(&base.join("planted"));
 		let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND;
-		walk_bytes(&base.join("logs/new.log"), &only_root, flags).unwrap();
+		walk_bytes(&base.join("logs/new.log"), &strict, flags).unwrap();
 		assert!(base.join("logs/new.log").exists());
-		let err = walk_bytes(&base.join("planted/evil.log"), &only_root, flags).unwrap_err();
+		let err = walk_bytes(&base.join("planted/evil.log"), &strict, flags).unwrap_err();
 		assert!(is_untrusted_symlink(&err));
 		assert!(!base.join("victim/evil.log").exists());
 	}

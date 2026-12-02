@@ -8,6 +8,7 @@
 // `anthropic`: either login replaces the other's row.
 auth "anthropic-long-lived" {
 	name "Anthropic (Claude Pro/Max, 1-year token)"
+	logo "anthropic"
 	login "oauth-code" {
 		// Public OAuth client id, stored base64 so secret scanners stay quiet.
 		client-id "OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl" encoding="base64"
