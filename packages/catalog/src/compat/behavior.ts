@@ -138,6 +138,8 @@ export interface ApiRouteMatch {
 	api: string;
 	/** Wire id after prefix stripping, when the route declares `strip-prefix`. */
 	requestModelId?: string;
+	/** True when no explicit `route` matched and the table's `default` API was returned. */
+	isDefault?: true;
 }
 
 /**
@@ -158,7 +160,7 @@ export function apiRouteFor(provider: string, model: string): ApiRouteMatch | un
 		}
 		return out;
 	}
-	return table.default !== undefined ? { api: table.default } : undefined;
+	return table.default !== undefined ? { api: table.default, isDefault: true } : undefined;
 }
 
 /** Exact model ids named by a provider's api-routes rules (cache-migration drop lists). */

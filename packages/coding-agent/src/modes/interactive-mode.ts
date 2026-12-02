@@ -2010,7 +2010,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// session only (the setting travels to terminals where it would show tofu).
 		const upgradeGlyphs = (): void => {
 			if (
-				!host.driver.identity.glyphs ||
+				!host.driver.capabilities.glyphs ||
 				cfgSymbolPreset.provenance(settings) !== "default" ||
 				currentTheme().symbols.preset !== "unicode"
 			)
