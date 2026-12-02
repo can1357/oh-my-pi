@@ -33,6 +33,8 @@ import { checkToolInterception, formatInterceptionDenyReason } from "../../tools
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
+import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
+import { mapToolKind } from "../../modes/acp/acp-event-mapper";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
@@ -503,7 +505,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 			// Provider safety checks fail closed without an interactive prompt. Unlike
 			// ordinary tier approval, no setting or yolo mode may bypass this gate.
-			if (!this.runner.hasUI()) {
+			const bridge = this.runner.clientBridge;
+			const usePermission =
+				bridge?.capabilities.requestPermission &&
+				bridge.requestPermission &&
+				approvalMode !== "always-ask-cached" &&
+				resolved.source !== "restriction" &&
+				pendingSafetyChecks.length === 0;
+			if (!this.runner.hasUI() && !usePermission) {
 				const reason = "no interactive UI available";
 				await emitApprovalResolved(false, reason);
 				cancelPreflight();
@@ -536,15 +545,41 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				context?.onApprovalPrompt?.();
 				// The call's signal closes the prompt: aborting the turn (Esc, a session switch) must not
 				// wait on an approval the user can no longer see or answer.
-				const answer = await untilAborted(signal, () =>
-					requestApproval(uiContext, this.tool, resolvedArgs, {
+				const answer = await untilAborted(signal, async () => {
+					if (usePermission) {
+						const options = PERMISSION_OPTIONS.filter(
+							option =>
+								option.kind === "allow_once" ||
+								option.kind === "reject_once" ||
+								(option.kind === "allow_always" && sessionScope !== undefined),
+						);
+						const outcome = await bridge.requestPermission!(
+							{
+								toolCallId,
+								toolName: this.tool.name,
+								title: this.tool.label || this.tool.name,
+								kind: mapToolKind(this.tool.name, effectiveParams),
+								status: "pending",
+								rawInput: effectiveParams,
+								locations: extractPermissionLocations(effectiveParams, this.runner.cwd),
+							},
+							options,
+							signal,
+						);
+						if (outcome.outcome !== "selected") return "deny";
+						const option = options.find(candidate => candidate.optionId === outcome.optionId);
+						if (option?.kind === "allow_once") return "once";
+						if (option?.kind === "allow_always") return "session";
+						return "deny";
+					}
+					return requestApproval(uiContext, this.tool, resolvedArgs, {
 						reason: approvalCheck.reason,
 						appendix: safetyAppendix,
 						sessionSubject: sessionScope?.subject,
 						grants: cacheTargets,
 						signal,
-					}),
-				);
+					});
+				});
 				approved = answer !== "deny";
 				if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 				if (typeof answer === "object" && approvalGrants) {

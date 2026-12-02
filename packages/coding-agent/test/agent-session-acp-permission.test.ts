@@ -12,13 +12,15 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type {
 	ClientBridge,
+	ClientBridgePermissionOption,
 	ClientBridgePermissionOutcome,
 	ClientBridgePermissionToolCall,
 } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
@@ -254,6 +256,107 @@ afterAll(async () => {
 });
 
 // Eval bridge resolution
+
+it("routes always-ask write approval to ACP and remembers allow_always for the session", async () => {
+	const requests: Array<{ call: ClientBridgePermissionToolCall; options: ClientBridgePermissionOption[] }> = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(call, options) {
+			requests.push({ call, options });
+			return selected("allow_always");
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], { bridge, extensionRunner: runner });
+	const context = { settings, sessionManager: manager } as unknown as AgentToolContext;
+	await wrapped.execute("write-1", { path: "test.txt", content: "hello" }, undefined, undefined, context);
+	await wrapped.execute("write-2", { path: "next.txt", content: "world" }, undefined, undefined, context);
+	expect(tool.executeCalls).toBe(2);
+	expect(requests).toHaveLength(1);
+	expect(requests[0]!.call).toMatchObject({
+		toolCallId: "write-1",
+		kind: "edit",
+		rawInput: { path: "test.txt", content: "hello" },
+	});
+	expect(requests[0]!.options.map(option => option.kind)).toEqual(["allow_once", "allow_always", "reject_once"]);
+});
+
+it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
+	const optionsSeen: ClientBridgePermissionOption[][] = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(_call, options) {
+			optionsSeen.push(options);
+			return selected("allow_always");
+		},
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], { bridge, extensionRunner: runner });
+	const context = { settings, sessionManager: manager } as unknown as AgentToolContext;
+	await expect(wrapped.execute("write-denied", {}, undefined, undefined, context)).rejects.toThrow("denied by user");
+	expect(tool.executeCalls).toBe(0);
+	expect(optionsSeen[0]!.map(option => option.kind)).toEqual(["allow_once", "reject_once"]);
+});
+
+it("keeps always-ask-cached on the existing UI path with an ACP bridge", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask-cached" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const tool = makeFakeTool("write");
+	const wrapped = new ExtensionToolWrapper(tool, runner);
+	await createSession([wrapped], { bridge, extensionRunner: runner });
+	const hasUi = spyOn(runner, "hasUI").mockReturnValue(true);
+	const select = spyOn(runner, "getUIContext").mockReturnValue({ select: async () => "Approve" } as never);
+	try {
+		const context = { settings, sessionManager: manager } as unknown as AgentToolContext;
+		await wrapped.execute("cached-write", {}, undefined, undefined, context);
+		expect(tool.executeCalls).toBe(1);
+		expect(select).toHaveBeenCalled();
+		expect(bridge.requests).toHaveLength(0);
+	} finally {
+		hasUi.mockRestore();
+		select.mockRestore();
+	}
+});
 
 it("eval applies a custom-wire patch exactly once through the canonical tool's ACP gate", async () => {
 	const bridge = makeBridge();

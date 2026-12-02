@@ -9235,6 +9235,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	setClientBridge(bridge: ClientBridge | undefined): void {
 		this.#clientBridge = bridge;
+		if (this.#extensionRunner) this.#extensionRunner.clientBridge = bridge;
 		this.#tools.refreshAcpPermissionGates();
 	}
 
