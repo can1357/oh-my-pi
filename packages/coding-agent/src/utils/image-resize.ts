@@ -1,4 +1,14 @@
 import type { BoxEdges, ImageContent } from "@oh-my-pi/pi-ai";
+
+const MAX_RGBA_DECODE_PIXELS = 33_554_432;
+const MAX_VERIFIED_GUEST_IMAGE_DIM = 8192;
+const MAX_VERIFIED_GUEST_IMAGE_PIXELS = 16_777_216;
+
+let zlibCache: typeof Zlib | undefined;
+function inflateSync(buf: Zlib.InputType, maxOutputLength?: number): Buffer {
+	if (!zlibCache) zlibCache = require("node:zlib") as typeof Zlib;
+	return maxOutputLength !== undefined ? zlibCache.inflateSync(buf, { maxOutputLength }) : zlibCache.inflateSync(buf);
+}
 import { JUDGMENT_IMAGE_PATCH_SIDE, judgmentImagePatches } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { parseImageMetadata } from "@oh-my-pi/pi-utils/mime";
 import { encodeRawPng } from "./png-encode";
@@ -14,6 +24,7 @@ export interface ImageResizeOptions {
 	maxBytes?: number;
 	jpegQuality?: number;
 	excludeWebP?: boolean;
+	verifyDecode?: boolean;
 }
 
 export interface ResizedImage {
@@ -54,7 +65,7 @@ const DEFAULT_MAX_BYTES = 500 * 1024;
  */
 export const DEFAULT_MIN_DIMENSION = 200;
 
-const DEFAULT_OPTIONS: Required<Omit<ImageResizeOptions, "excludeWebP">> = {
+const DEFAULT_OPTIONS: Required<Omit<ImageResizeOptions, "excludeWebP" | "verifyDecode">> = {
 	// Anthropic's "internal recommended size" — Claude internally caps images at
 	// 1568px on the longest edge before vision processing.
 	maxWidth: 1568,
@@ -147,16 +158,19 @@ export async function readRgba(image: Bun.Image): Promise<RgbaPixels | undefined
 		}
 		offset += 12 + size;
 	}
+	if (channels === 0 || width === 0 || height === 0 || width * height > MAX_RGBA_DECODE_PIXELS) return undefined;
 	const stride = width * channels;
-	// This is our native encoder's zlib stream, not untrusted input. Skip its
-	// two-byte header and four-byte Adler-32 footer for one-shot raw inflate.
-	const raw = Bun.inflateSync(png.subarray(2, length - 4), { library: "libdeflate" });
-	if (raw.length !== (stride + 1) * height) return undefined;
-	if (channels === 4) {
-		for (let y = 0; y < height; y++) {
-			const row = y * (stride + 1);
-			if (raw[row] !== 0) return undefined;
-			raw.copyWithin(y * stride, row + 1, row + 1 + stride);
+	const expectedLen = (stride + 1) * height;
+	const raw = inflateSync(Buffer.concat(idat), expectedLen);
+	if (raw.length !== expectedLen) return undefined;
+	const pixels = new Uint8Array(width * 4 * height);
+	for (let y = 0; y < height; y++) {
+		const row = y * (stride + 1);
+		if (raw[row] !== 0) return undefined;
+		const line = raw.subarray(row + 1, row + 1 + stride);
+		if (channels === 4) {
+			pixels.set(line, y * stride);
+			continue;
 		}
 		return { width, height, pixels: raw.subarray(0, height * stride) };
 	}
@@ -397,6 +411,14 @@ export async function resizeImage(
 
 	try {
 		const { width: originalWidth, height: originalHeight, format } = await new Bun.Image(inputBuffer).metadata();
+		if (
+			options?.verifyDecode &&
+			(originalWidth > MAX_VERIFIED_GUEST_IMAGE_DIM ||
+				originalHeight > MAX_VERIFIED_GUEST_IMAGE_DIM ||
+				originalWidth * originalHeight > MAX_VERIFIED_GUEST_IMAGE_PIXELS)
+		) {
+			throw new Error("Guest image dimensions exceed V8 sandbox pixel limit");
+		}
 		// Trust decoded bytes over caller metadata. A mislabeled WebP must not take
 		// the fast path when the target decoder explicitly excludes WebP.
 		const sourceMime = format ? `image/${format}` : (callerMime ?? "application/octet-stream");
@@ -418,6 +440,10 @@ export async function resizeImage(
 			originalSize <= comfortableSize &&
 			!(opts.excludeWebP && sourceMime === "image/webp")
 		) {
+			if (options?.verifyDecode) {
+				const rgba = await readRgba(new Bun.Image(inputBuffer));
+				if (!rgba) throw new Error("Failed to decode guest image");
+			}
 			return {
 				buffer: inputBuffer,
 				mimeType: sourceMime,
@@ -606,7 +632,11 @@ export async function resizeImage(
 		// When the caller demanded WebP exclusion AND the source might be WebP,
 		// returning the original buffer would silently violate that contract,
 		// so surface an explicit error instead.
-		if (excludeWebP && (fallbackMimeType === "image/webp" || (!callerMime && !headerDimensions))) {
+		if (
+			!options?.verifyDecode &&
+			excludeWebP &&
+			(fallbackMimeType === "image/webp" || (!callerMime && !headerDimensions))
+		) {
 			throw new Error("resizeImage: failed to decode image and cannot honor excludeWebP for a WebP source");
 		}
 		return {

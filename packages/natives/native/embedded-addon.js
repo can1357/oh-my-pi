@@ -14,7 +14,7 @@
  * @property {string} platformTag
  * @property {string} version
  * @property {EmbeddedAddonFile} file
+ * @property {EmbeddedAddonFile} [v8EvalBinary]
  */
-
 /** @type {EmbeddedAddon|null} */
 export const embeddedAddon = null;

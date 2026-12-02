@@ -96,6 +96,7 @@
 
 - Queued peer IRC messages now raise `ToolCallContext.steeringSignal` for running tools even with `interruptMode: "wait"`. The mode still controls when steering takes effect.
 - Context estimates now include replayed GitHub Copilot reasoning summaries but exclude encrypted reasoning state ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore)).
+- Added `AgentTool.approvalTouchesFilesystem` so sandboxed tools that cannot directly access host paths skip the implicit `cwd` restricted-folder fallback while inner delegated tool calls remain gated ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
 
 ## [19.4.1] - 2026-12-01
 

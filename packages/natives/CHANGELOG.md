@@ -57,6 +57,8 @@
 
 - Embedded shell callers can now track and cancel background jobs individually, read their output by absolute line number, and subscribe to output and exit events without keeping the host process alive.
 - The embedded shell now provides `setsid`, including on macOS, where there is no system binary. Detached commands survive shell cancellation and teardown, and `setsid -f` returns immediately while the command continues running. Set `PI_DISABLE_SETSID_BUILTIN` to use the system binary where available.
+- `ShellDeadline`, a shell run deadline the host can pause and resume, passed to `Shell.run` as `deadline`; paused time does not count against the run.
+- Added the `omp-v8-eval` companion binary and `resolveV8EvalBinary()` export for running sandboxed V8 eval isolates ([#20942](https://github.com/can1357/oh-my-pi/pull/20942) by [@asuffield](https://github.com/asuffield)).
 
 ### Changed
 

@@ -114,9 +114,9 @@ import { resolveProviderFileCredential } from "./blob-broker/provider-file-crede
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
 import { initializeWithSettings } from "./discovery";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
-import { disposeVmContextsByOwner } from "./eval/js/context-manager";
+import { disposeEvalKernelsByOwner } from "./eval";
 import { getEnabledEvalPreludes, type EvalPreludeDefinition } from "./eval/preludes";
-import { disposeAllKernelSessions, disposeKernelSessionsByOwner } from "./eval/py/executor";
+import { disposeAllKernelSessions } from "./eval/py/executor";
 import { defaultEvalSessionId } from "./eval/session-id";
 import type { EditMode } from "./tools/details/edit";
 import {
@@ -1772,6 +1772,7 @@ const CAPTURE_DROPPED_KEYS = [
 	"approvalCacheTargets",
 	"bindApprovalTargets",
 	"approvalRestrictionPaths",
+	"approvalTouchesFilesystem",
 	"renderCall",
 	"renderResult",
 ] as const satisfies readonly (keyof AgentTool)[];
@@ -3003,6 +3004,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
 			getToolByName: name => session?.getToolByName(name),
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
+			getExtensionRunner: () => session?.extensionRunner,
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it
@@ -7109,8 +7111,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					await asyncJobManager.dispose({ timeoutMs: 3_000 });
 				}
 				await releaseComputerSessionsForOwner(evalKernelOwnerId);
-				await disposeKernelSessionsByOwner(evalKernelOwnerId);
-				await disposeVmContextsByOwner(evalKernelOwnerId);
+				await disposeEvalKernelsByOwner(evalKernelOwnerId);
 				if (ownsAuthStorage) authStorage.close();
 			}
 		} catch (cleanupError) {

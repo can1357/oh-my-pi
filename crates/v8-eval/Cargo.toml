@@ -1,0 +1,35 @@
+[package]
+name = "omp-v8-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "omp-v8-eval"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde-saphyr.workspace = true
+v8.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+rustix = { workspace = true, features = ["thread"] }
+seccompiler.workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

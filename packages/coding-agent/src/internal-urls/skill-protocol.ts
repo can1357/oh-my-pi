@@ -324,7 +324,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		let target: LocatedSkillTarget;
 		try {
-			target = await locateSkillTarget(url, context, false);
+			target = await locateSkillTarget(url, context, false, false, context?.containSkillPaths === true);
 		} catch (error) {
 			if (!(error instanceof UnknownSkillError)) throw error;
 			// An agent limited to no MCP server has no resource to fall back to: never wait on MCP startup.
@@ -367,7 +367,10 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			// The target was removed after it was located: an upgrade published the plugin's new
 			// version and deleted the old directory between the check and the read. Locate it again,
 			// which now finds the old skill gone and rediscovers it.
-			return readSkillTarget(url, await locateSkillTarget(url, context, false));
+			return readSkillTarget(
+				url,
+				await locateSkillTarget(url, context, false, false, context?.containSkillPaths === true),
+			);
 		}
 	}
 

@@ -178,6 +178,7 @@ async function runSmokeTest(): Promise<void> {
 	const { smokeTestJudgmentCacheWorker } = await import("./judgment/cache-worker-client");
 	const { smokeTestTranscriptIndexWorker } = await import("./session/transcript-index-client");
 	const { smokeTestJsEvalWorker } = await import("./eval/js/context-manager");
+	const { smokeTestV8EvalProcess } = await import("./eval/v8/context-manager");
 	// Other smoke dependencies stay lazy so normal CLI startup does not load their worker clients.
 	const { isolateDaemonForSmokeTest, probeDaemon, smokeTestDaemon } = await import("./daemon/client");
 	const { smokeTestSessionLeaseWorker }: typeof SessionLeaseClient = require("./session/lease-client");
@@ -206,6 +207,7 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestTinyTitleWorker();
 		await smokeTestSttWorker();
 		await smokeTestJsEvalWorker();
+		await smokeTestV8EvalProcess();
 		const { smokeTestComputerWorker } = await import("./tools/computer/supervisor");
 		await smokeTestComputerWorker();
 		await smokeTestTtsWorker();

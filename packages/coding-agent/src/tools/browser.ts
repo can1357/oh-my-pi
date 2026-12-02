@@ -1,3 +1,4 @@
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AriaSnapshotOptions } from "./browser/aria/aria-snapshot";
 import { dropHeadlessTabs, setWebKitTabsShown } from "./browser/tab-supervisor";
 
@@ -34,4 +35,29 @@ export async function applyBrowserModeChange(headless: boolean): Promise<void> {
 	} finally {
 		await dropHeadlessTabs();
 	}
+}
+
+/**
+ * `parameters` with an object `app` (`{tern: false}`, `{relay: true, target}`, `{cdp_url}`, `{path, args}`), the
+ * shape `app` had before it became one string, read as the string call that means the same: its `target` and
+ * `args` go top-level unless given there too.
+ */
+export function withStringApp(parameters: unknown): unknown {
+	if (!isRecord(parameters) || !isRecord(parameters.app)) return parameters;
+	const legacy = parameters.app;
+	const { app: _, ...rest } = parameters;
+	const cdpUrl = legacy.cdp_url ?? legacy.cdpUrl;
+	let app: string | undefined;
+	if (typeof cdpUrl === "string") app = cdpUrl;
+	else if (typeof legacy.path === "string") app = legacy.path;
+	else if (legacy.relay === true) app = "relay";
+	else if (legacy.tern === true) app = "tern";
+	else if (legacy.tern === false) app = "own";
+	else if (legacy.relay === false) app = "auto";
+	const normalized: Record<string, unknown> = { ...rest };
+	if (app !== undefined) normalized.app = app;
+	const argv = legacy.args ?? legacy.argv;
+	if (normalized.argv === undefined && Array.isArray(argv)) normalized.argv = argv;
+	if (normalized.target === undefined && typeof legacy.target === "string") normalized.target = legacy.target;
+	return normalized;
 }

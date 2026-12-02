@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
@@ -8,6 +9,7 @@ import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/prel
 import { cfgRatchetEnabled } from "../tools/settings";
 import ratchetDocumentation from "../prompts/tools/ratchet.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { approvalDirectoryKey } from "../tools/approval-cache";
 // @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import ratchetJavascript from "./prelude.js" with { type: "text" };
 import ratchetPython from "./prelude.py" with { type: "text" };
@@ -285,6 +287,7 @@ export function createRatchetPrelude(session: ToolSession): HostEvalPreludeDefin
 		python: ratchetPython,
 		exports: ["ratchet"],
 		approval: ratchetApproval,
+		approvalCacheTargets: () => [approvalDirectoryKey(path.resolve(session.cwd, ".omp", "ratchet"))],
 		enabled: () => cfgRatchetEnabled.get(session.settings) === true,
 		invoke: async (parameters, context) => {
 			const parsed = paramsSchema(parameters);
