@@ -1129,33 +1129,21 @@ describe("openai-codex streaming", () => {
 	])(
 		"attributes Codex cache-write TTL buckets from a terminal response.completed event ($name)",
 		async ({ usage }) => {
-			const payload = Buffer.from(
-				JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-				"utf8",
-			).toBase64();
-			const token = `aaa.${payload}.bbb`;
-
-			const sse = `${[
-				`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-				`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage } })}`,
-			].join("\n\n")}\n\n`;
-			const fetchMock: FetchImpl = async () =>
-				new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-
-			const model = createCodexTestModel(CHATGPT_BACKEND, {
-				id: "gpt-5.1-codex",
-				preferWebsockets: false,
-				cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 1 },
-			});
-			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-				fetch: fetchMock,
-				apiKey: token,
-			}).result();
+			const { result } = await runCodexSseEvents([
+				{
+					type: "response.output_item.added",
+					item: {
+						type: "message",
+						id: "msg_1",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "Hello" }],
+					},
+				},
+				{ type: "response.completed", response: { status: "completed", usage } },
+			]);
 			expect(result.stopReason).toBe("stop");
-			expect(result.usage.cacheWrite).toBe(100);
-			expect(result.usage.cacheRead).toBe(100);
-			expect(result.usage.input).toBe(0);
-			expect(result.usage.output).toBe(50);
+			expect(result.usage).toMatchObject({ cacheWrite: 100, cacheRead: 100, input: 0, output: 50 });
 		},
 	);
 

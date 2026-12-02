@@ -230,16 +230,7 @@ describe("openai-responses usage attribution", () => {
 			expected: 40,
 		},
 	])("prefers $name for cacheWrite", ({ details, expected }) => {
-		const output: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			model: "gpt-6-sol",
-			usage: emptyUsage(),
-			stopReason: "stop",
-			timestamp: 0,
-		};
+		const output = assistant([], { api: "openai-codex-responses", provider: "openai-codex", model: "gpt-6-sol" });
 
 		populateResponsesUsageFromResponse(output, {
 			input_tokens: 200,
