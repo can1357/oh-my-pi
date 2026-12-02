@@ -9,7 +9,6 @@ fix/chat-completions-claude-demoted-reasoning
 fix/session-info-current-ui
 fix/typed-text-import-declarations
 perf/startup-audit
-feat/stash-on-esc-restore
 feat/find-quarantine-01a20e96
 feat/atask-native-tasks
 relay/zys-11208-be2e668361
