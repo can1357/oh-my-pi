@@ -9,6 +9,7 @@
 
 - Changed the default model for the google and google-vertex providers to gemini-4-neon
 - Renamed the Google auth label to "Gemini API key" and added a matching connected-state name
+- Gemini 4 Argon now reports the `argon` family from `classifyModel()` instead of no family ([#16849](https://github.com/can1357/oh-my-pi/issues/16849), [#21391](https://github.com/can1357/oh-my-pi/pull/21391) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ### Fixed
 
