@@ -1808,10 +1808,8 @@ def test_ensure_workspace_populates_from_natives_cache(tmp_path: Path, upstream_
     assert cache.capture("octo/widget", key, native_dir1) is not None
 
     # Second workspace on the same source HEAD: ensure_workspace auto-populates.
-    # We force the same key by pinning TARGET_VARIANT (only relevant on x64;
-    # harmless on arm64) — actually compute_key uses target_triple() at call
-    # time. To make the test platform-independent, override populate to use
-    # the same key explicitly.
+    # compute_key uses target_triple() at call time. To make the test
+    # platform-independent, override populate to use the same key explicitly.
     ws2 = mgr.ensure_workspace(
         repo="octo/widget",
         number=12,

@@ -2,17 +2,16 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MessageChannel } from "node:worker_threads";
 import { initializeWithSettings, resetCapabilityForTests } from "../../src/capability";
 import { type Rule, resetActiveRulesForTests, setActiveRules } from "../../src/capability/rule";
 import { cfgDisabledProviders } from "../../src/config/model-settings";
 import { Settings } from "../../src/config/settings";
-import type { MainThreadLink, SubagentMainApi, SubagentWorkerApi } from "../../src/thread/protocol";
-import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import type { MainThreadLink } from "../../src/thread/protocol";
 import type { WorkerPeer } from "../../src/thread/services";
 import { settingsThreadService } from "../../src/thread/services/settings";
 import { cfgCompactionThresholdPercent } from "../../src/session/context-settings";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
 
 const THRESHOLD = cfgCompactionThresholdPercent.id;
 
@@ -69,33 +68,12 @@ function rule(name: string): Rule {
 }
 
 async function startWorker(): Promise<Probe> {
-	const spawned = new Worker(new URL("../fixtures/settings-mirror-worker.ts", import.meta.url).href, {
-		type: "module",
-	});
-	worker = spawned;
-	const channel = new MessageChannel();
-	const counter = new SharedArrayBuffer(4);
-	const { promise: ready, resolve } = Promise.withResolvers<void>();
-	const onReady = (event: MessageEvent): void => {
-		if (event.data?.ready) {
-			spawned.removeEventListener("message", onReady);
-			resolve();
-		}
-	};
-	spawned.addEventListener("message", onReady);
-	spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
-	await ready;
-	const link: MainThreadLink = new RpcLink<SubagentMainApi, SubagentWorkerApi>(
-		{
-			send: frame => spawned.postMessage(frame),
-			listen: handler => {
-				const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
-				spawned.addEventListener("message", listener);
-				return () => spawned.removeEventListener("message", listener);
-			},
-		},
-		{ name: "main↔w1", syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
+	const spawned = await spawnLinkedWorker(
+		new URL("../fixtures/settings-mirror-worker.ts", import.meta.url),
+		"main↔w1",
 	);
+	worker = spawned.worker;
+	const link: MainThreadLink = spawned.link;
 	link.handle("ping", nonce => nonce);
 	peer = { threadId: "w1", link };
 	settingsThreadService.installMain?.(peer);

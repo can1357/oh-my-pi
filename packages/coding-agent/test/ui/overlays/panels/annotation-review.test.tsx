@@ -103,9 +103,7 @@ function mountReview(input: AnnotationReviewInput, initialColumns: number) {
 	};
 }
 
-function foreground(rows: readonly string[], text: string): string | undefined {
-	return cellFor(rows, text)?.cell.fg;
-}
+const foreground = (rows: readonly string[], text: string) => cellFor(rows, text)?.cell.fg;
 
 function cellFor(rows: readonly string[], text: string) {
 	const grid = cellGrid(rows);
@@ -222,34 +220,21 @@ const SETUPS: Record<string, { text?: boolean; rows: number; files?: ReviewDiffF
 };
 
 it("requires a second Enter press, not a key release, to discard notes", () => {
-	const env = corpusEnvironment("dark");
-	const model = new AnnotationReviewModel(
-		{ kind: "text", source: TEXT },
-		{ onComplete() {} },
-		{ theme: env.theme, size: () => ({ columns: 100, rows: 24 }) },
-	);
-	const term = createTestTerminal(() => ({ layer: <AnnotationReview model={model} /> }), {
-		columns: 100,
-		rows: 24,
-		theme: env.theme(),
-	});
+	const { model, terminal, addNote } = mountReview({ kind: "text", source: TEXT }, 100);
 	try {
-		term.focus(term.surface.layer()[0]!);
-		term.press("a");
-		term.paste("keep this note");
-		term.press("enter");
-		term.press("tab");
-		term.press("down");
-		term.press("enter");
+		addNote("keep this note");
+		terminal.press("tab");
+		terminal.press("down");
+		terminal.press("enter");
 		expect(model.discardArmed).toBe(true);
-		term.press("enter", { kind: "release" });
+		terminal.press("enter", { kind: "release" });
 		expect(model.getTextAnnotations().map(note => note.note)).toEqual(["keep this note"]);
 		expect(model.finished).toBe(false);
-		term.press("enter");
+		terminal.press("enter");
 		expect(model.finished).toBe(true);
 		expect(model.getTextAnnotations()).toEqual([]);
 	} finally {
-		term.dispose();
+		terminal.dispose();
 	}
 });
 

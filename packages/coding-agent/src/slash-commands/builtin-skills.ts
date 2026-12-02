@@ -5,6 +5,7 @@ import {
 	listManagedSkills,
 	type ManagedSkillEntry,
 } from "../autolearn/managed-skills";
+import { subcommands } from "./helpers/spec-handlers";
 import type { InteractiveModeContext } from "../modes/types";
 import { SkillshareClient } from "../skillshare/client";
 import {
@@ -36,7 +37,7 @@ const USAGE = [
 ].join("\n");
 
 /** Render the `/skills learned` review listing: each managed skill with its provenance. */
-export function formatManagedSkills(entries: readonly ManagedSkillEntry[]): string {
+function formatManagedSkills(entries: readonly ManagedSkillEntry[]): string {
 	const root = shortenPath(getManagedSkillsDir());
 	if (entries.length === 0) return `No learned skills in ${root}.`;
 	const lines = [`Learned skills (${root}):`];
@@ -103,18 +104,14 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "skills",
 		icon: "skill",
 		description: "Search, install, and update registry skills; review learned skills",
-		subcommands: [
-			{ name: "search", description: "Search the skill registry", usage: "<query>" },
-			{ name: "install", description: "Install registry skills", usage: "<@scope/name[@range]>… [--global]" },
-			{ name: "installed", description: "List installed registry skills" },
-			{
-				name: "update",
-				description: "Update registry skills within their ranges",
-				usage: "[@scope/name…] [--global]",
-			},
-			{ name: "learned", description: "Review learned (auto-learn) skills and their provenance" },
-			{ name: "forget", description: "Delete a learned skill", usage: "<name>" },
-		],
+		subcommands: subcommands({
+			search: ["Search the skill registry", "<query>"],
+			install: ["Install registry skills", "<@scope/name[@range]>… [--global]"],
+			installed: "List installed registry skills",
+			update: ["Update registry skills within their ranges", "[@scope/name…] [--global]"],
+			learned: "Review learned (auto-learn) skills and their provenance",
+			forget: ["Delete a learned skill", "<name>"],
+		}),
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
 			const { ctx } = runtime;

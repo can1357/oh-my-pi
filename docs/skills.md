@@ -170,6 +170,8 @@ Task tool subagents receive the session's discovered/provided skills list via no
 
 If `skills.enableSkillCommands` is true, interactive mode registers one slash command per discovered skill.
 
+A CLI prompt that starts with one (`omp "/skill:implement fix the bug"`, also with `-p`) runs the skill the same way. Only the positional prompt selects a skill: piped stdin and `@file` text are passed to the skill as context, and a `/skill:` token inside them is never invoked.
+
 `/skill:<name> [args]` behavior:
 
 - recognizes the traditional leading form and a whitespace-delimited `/skill:<name>` token embedded in ordinary prose

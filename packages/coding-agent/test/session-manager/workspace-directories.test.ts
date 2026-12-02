@@ -10,176 +10,85 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./helpers";
 
-describe("normalizeSessionWorkspace", () => {
-	it("places cwd first and dedupes additional directories", () => {
+async function makeDurable(session: SessionManager): Promise<string> {
+	session.appendMessage(makeAssistantMessage());
+	await session.flush();
+	return session.getSessionFile()!;
+}
+
+function readHeader(file: string): { additionalDirectories?: string[] } {
+	return JSON.parse(fs.readFileSync(file, "utf8").split("\n")[1]!);
+}
+
+describe("normalizeSessionWorkspace / additionalWorkspaceDirectories", () => {
+	it("places cwd first, dedupes, resolves relative against cwd, and expands ~", () => {
 		const cwd = "/home/user/proj";
-		const workspace = normalizeSessionWorkspace({ cwd, directories: ["/home/user/other", cwd, "/home/user/other"] });
+		const workspace = normalizeSessionWorkspace({
+			cwd,
+			directories: ["/home/user/other", cwd, "/home/user/other", "../sibling", "~/docs"],
+		});
 		expect(workspace.cwd).toBe(path.resolve(cwd));
-		expect(workspace.directories).toEqual([path.resolve(cwd), path.resolve("/home/user/other")]);
-	});
-
-	it("resolves relative additional directories against the normalized cwd", () => {
-		const workspace = normalizeSessionWorkspace({ cwd: "/home/user/proj", directories: ["../sibling"] });
-		expect(workspace.directories).toEqual([path.resolve("/home/user/proj"), path.resolve("/home/user/sibling")]);
-	});
-
-	it("expands ~ to home", () => {
-		const workspace = normalizeSessionWorkspace({ cwd: "/tmp", directories: ["~/docs"] });
-		expect(workspace.directories[1]).toBe(path.join(process.env.HOME ?? os.homedir(), "docs"));
-	});
-});
-
-describe("additionalWorkspaceDirectories", () => {
-	it("returns every directory except cwd", () => {
-		const workspace = normalizeSessionWorkspace({ cwd: "/a", directories: ["/b", "/c"] });
-		expect(additionalWorkspaceDirectories(workspace)).toEqual([path.resolve("/b"), path.resolve("/c")]);
-	});
-
-	it("is empty for a single-root workspace", () => {
-		const workspace = normalizeSessionWorkspace({ cwd: "/a" });
-		expect(additionalWorkspaceDirectories(workspace)).toEqual([]);
+		const extra = [
+			path.resolve("/home/user/other"),
+			path.resolve("/home/user/sibling"),
+			path.join(process.env.HOME ?? os.homedir(), "docs"),
+		];
+		expect(workspace.directories).toEqual([path.resolve(cwd), ...extra]);
+		expect(additionalWorkspaceDirectories(workspace)).toEqual(extra);
+		expect(additionalWorkspaceDirectories(normalizeSessionWorkspace({ cwd: "/a" }))).toEqual([]);
 	});
 });
 
 describe("SessionManager workspace directories", () => {
-	it("seeds from setAdditionalDirectories and excludes cwd", async () => {
+	it("setAdditionalDirectories excludes cwd and clears stale roots on an empty list", async () => {
 		const session = SessionManager.inMemory();
 		await session.setAdditionalDirectories(["/some/other", session.getCwd()]);
-		// cwd is filtered out of the additional set.
 		expect(session.getAdditionalDirectories()).toEqual([path.resolve("/some/other")]);
-		expect([session.getCwd(), ...session.getAdditionalDirectories()]).toEqual([
-			session.getCwd(),
-			path.resolve("/some/other"),
-		]);
-	});
-
-	it("addWorkspaceDirectory rejects the cwd itself", async () => {
-		const session = SessionManager.inMemory();
-		await expect(session.addWorkspaceDirectory(session.getCwd())).rejects.toThrow(/primary workspace root/);
-	});
-
-	it("addWorkspaceDirectory returns the resolved path and dedupes on repeat", async () => {
-		const session = SessionManager.inMemory();
-		const added = await session.addWorkspaceDirectory("/another/repo");
-		expect(added).toBe(path.resolve("/another/repo"));
-		expect(session.getAdditionalDirectories()).toEqual([path.resolve("/another/repo")]);
-
-		// Second add of the same path is a no-op.
-		const second = await session.addWorkspaceDirectory("/another/repo");
-		expect(second).toBeNull();
-		expect(session.getAdditionalDirectories()).toEqual([path.resolve("/another/repo")]);
-	});
-
-	it("removeWorkspaceDirectory removes a known root and returns null when absent", async () => {
-		const session = SessionManager.inMemory();
-		await session.addWorkspaceDirectory("/x");
-		const removed = await session.removeWorkspaceDirectory("/x");
-		expect(removed).toBe(path.resolve("/x"));
-		expect(session.getAdditionalDirectories()).toEqual([]);
-
-		const again = await session.removeWorkspaceDirectory("/x");
-		expect(again).toBeNull();
-	});
-
-	it("removeWorkspaceDirectory matches ~-expanded paths", async () => {
-		const session = SessionManager.inMemory();
-		const home = os.homedir();
-		await session.addWorkspaceDirectory("~/projects");
-		// Removing with the ~ form should match the expanded stored path.
-		const removed = await session.removeWorkspaceDirectory("~/projects");
-		expect(removed).toBe(path.join(home, "projects"));
-		expect(session.getAdditionalDirectories()).toEqual([]);
-	});
-
-	it("persists additionalDirectories in the session header across reopen", async () => {
-		using tempDir = TempDir.createSync("@pi-session-workspace-persist-");
-		const session = SessionManager.create(tempDir.path(), tempDir.path());
-		await session.addWorkspaceDirectory(path.join(tempDir.path(), "sibling"));
-		// Materialize on disk so reopen reads the header (lazy gate needs assistant output).
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-
-		const file = session.getSessionFile();
-		expect(file).toBeDefined();
-		const reopened = await SessionManager.open(file!);
-		expect(reopened.getAdditionalDirectories()).toEqual([path.join(tempDir.path(), "sibling")]);
-		expect([reopened.getCwd(), ...reopened.getAdditionalDirectories()]).toEqual([
-			tempDir.path(),
-			path.join(tempDir.path(), "sibling"),
-		]);
-	});
-
-	it("clears the header field when the last additional directory is removed", async () => {
-		using tempDir = TempDir.createSync("@pi-session-workspace-clear-");
-		const session = SessionManager.create(tempDir.path(), tempDir.path());
-		await session.addWorkspaceDirectory(path.join(tempDir.path(), "extra"));
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-
-		await session.removeWorkspaceDirectory(path.join(tempDir.path(), "extra"));
-		const file = session.getSessionFile()!;
-		const header = JSON.parse(
-			fs
-				.readFileSync(file, "utf8")
-				.split("\n")
-				.filter(l => l.trim())[1]!,
-		);
-		expect(header.additionalDirectories).toBeUndefined();
-	});
-
-	it("setAdditionalDirectories clears stale roots when called with an empty list", async () => {
-		const session = SessionManager.inMemory();
-		await session.addWorkspaceDirectory("/stale");
-		expect(session.getAdditionalDirectories()).toEqual([path.resolve("/stale")]);
-
 		await session.setAdditionalDirectories([]);
 		expect(session.getAdditionalDirectories()).toEqual([]);
 	});
 
-	it("setAdditionalDirectories persists the updated header on a resumed session", async () => {
-		using tempDir = TempDir.createSync("@pi-session-workspace-resume-");
-		const session = SessionManager.create(tempDir.path(), tempDir.path());
-		// Simulate a resumed session: append an assistant message so the file exists, then setAdditionalDirectories.
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
+	it("add rejects cwd, resolves and dedupes; remove matches ~ paths and returns null when absent", async () => {
+		const session = SessionManager.inMemory();
+		await expect(session.addWorkspaceDirectory(session.getCwd())).rejects.toThrow(/primary workspace root/);
+		expect(await session.addWorkspaceDirectory("/another/repo")).toBe(path.resolve("/another/repo"));
+		expect(await session.addWorkspaceDirectory("/another/repo")).toBeNull();
+		expect(session.getAdditionalDirectories()).toEqual([path.resolve("/another/repo")]);
 
-		await session.setAdditionalDirectories([path.join(tempDir.path(), "added")]);
-		const file = session.getSessionFile()!;
-		const header = JSON.parse(
-			fs
-				.readFileSync(file, "utf8")
-				.split("\n")
-				.filter(l => l.trim())[1]!,
-		);
-		expect(header.additionalDirectories).toEqual([path.join(tempDir.path(), "added")]);
+		await session.addWorkspaceDirectory("~/projects");
+		expect(await session.removeWorkspaceDirectory("~/projects")).toBe(path.join(os.homedir(), "projects"));
+		expect(await session.removeWorkspaceDirectory("/another/repo")).toBe(path.resolve("/another/repo"));
+		expect(session.getAdditionalDirectories()).toEqual([]);
+		expect(await session.removeWorkspaceDirectory("/another/repo")).toBeNull();
 	});
 
-	it("keeps seeded roots in memory until the session is durable (no empty session file)", async () => {
+	it("keeps seeded roots in memory until durable, then persists them across reopen and fork", async () => {
 		using tempDir = TempDir.createSync("@pi-session-workspace-lazy-");
-		const session = SessionManager.create(tempDir.path(), tempDir.path());
-		await session.setAdditionalDirectories([path.join(tempDir.path(), "extra")]);
-		await session.addWorkspaceDirectory(path.join(tempDir.path(), "extra2"));
+		const root = tempDir.path();
+		const session = SessionManager.create(root, root);
+		await session.setAdditionalDirectories([path.join(root, "extra")]);
+		await session.addWorkspaceDirectory(path.join(root, "extra2"));
 		// Seeding roots must not materialize an empty resumable session file.
-		expect(fs.readdirSync(tempDir.path()).filter(f => f.endsWith(".jsonl"))).toEqual([]);
+		expect(fs.readdirSync(root).filter(f => f.endsWith(".jsonl"))).toEqual([]);
 
-		// Once the session produces durable output, the header carries the roots.
-		session.appendMessage(makeAssistantMessage());
-		await session.flush();
-		const reopened = await SessionManager.open(session.getSessionFile()!);
-		expect(reopened.getAdditionalDirectories()).toEqual([
-			path.join(tempDir.path(), "extra"),
-			path.join(tempDir.path(), "extra2"),
-		]);
+		const file = await makeDurable(session);
+		const expected = [path.join(root, "extra"), path.join(root, "extra2")];
+		const reopened = await SessionManager.open(file);
+		expect(reopened.getCwd()).toBe(root);
+		expect(reopened.getAdditionalDirectories()).toEqual(expected);
+		const forked = await SessionManager.forkFrom(file, root, root);
+		expect(forked.getAdditionalDirectories()).toEqual(expected);
 	});
 
-	it("forkFrom preserves additionalDirectories from the source session", async () => {
-		using tempDir = TempDir.createSync("@pi-session-workspace-fork-");
-		const source = SessionManager.create(tempDir.path(), tempDir.path());
-		await source.addWorkspaceDirectory(path.join(tempDir.path(), "extra"));
-		source.appendMessage(makeAssistantMessage());
-		await source.flush();
+	it("rewrites the header on a durable session, clearing the field when the last root is removed", async () => {
+		using tempDir = TempDir.createSync("@pi-session-workspace-resume-");
+		const root = tempDir.path();
+		const session = SessionManager.create(root, root);
+		const file = await makeDurable(session);
 
-		const forked = await SessionManager.forkFrom(source.getSessionFile()!, tempDir.path(), tempDir.path());
-		expect(forked.getAdditionalDirectories()).toEqual([path.join(tempDir.path(), "extra")]);
+		await session.setAdditionalDirectories([path.join(root, "added")]);
+		expect(readHeader(file).additionalDirectories).toEqual([path.join(root, "added")]);
+		await session.removeWorkspaceDirectory(path.join(root, "added"));
+		expect(readHeader(file).additionalDirectories).toBeUndefined();
 	});
 });

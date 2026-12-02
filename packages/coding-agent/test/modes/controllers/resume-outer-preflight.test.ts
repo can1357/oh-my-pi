@@ -13,19 +13,10 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../../src/ui/theme/service";
 import { createModeTerminal } from "../../helpers/mode-terminal";
 
-beforeAll(async () => {
-	initTheme();
-});
+beforeAll(() => initTheme());
+afterEach(() => vi.restoreAllMocks());
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
-
-async function createMode(opts: { flushFails?: boolean } = {}): Promise<{
-	mode: InteractiveMode;
-	session: AgentSession;
-	cleanup: () => Promise<void>;
-}> {
+async function createMode(opts: { flushFails?: boolean } = {}) {
 	resetSettingsForTest();
 	const tempDir = TempDir.createSync("@pi-resume-outer-");
 	await Settings.init({ inMemory: true, cwd: tempDir.path() });
@@ -33,8 +24,7 @@ async function createMode(opts: { flushFails?: boolean } = {}): Promise<{
 
 	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
 
 	const initialTools = await createTools(
 		{ cwd: tempDir.path(), hasUI: false, getSessionFile: () => null, getSessionSpawns: () => "*", settings },
@@ -63,7 +53,6 @@ async function createMode(opts: { flushFails?: boolean } = {}): Promise<{
 	vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
 	vi.spyOn(mode, "ensureWorkingRow").mockImplementation(() => {});
 
-	// Make settings.flush fail or succeed as configured.
 	vi.spyOn(mode.settings, "flush").mockImplementation(async () => {
 		if (opts.flushFails) throw new Error("disk full");
 	});
@@ -71,7 +60,7 @@ async function createMode(opts: { flushFails?: boolean } = {}): Promise<{
 	return {
 		mode,
 		session,
-		cleanup: async () => {
+		async [Symbol.asyncDispose]() {
 			mode.stop();
 			resetSettingsForTest();
 			authStorage.close();
@@ -82,62 +71,55 @@ async function createMode(opts: { flushFails?: boolean } = {}): Promise<{
 
 describe("InteractiveMode.handleResumeSession outer preflight flush", () => {
 	it("aborts before disposing controllers or resetting observers when flush fails", async () => {
-		const { mode, cleanup } = await createMode({ flushFails: true });
-		try {
-			const resetSpy = vi.spyOn(mode, "resetObserverRegistry");
-			const switchSpy = vi.spyOn(mode.session, "switchSession").mockResolvedValue(true);
-			const showErrorSpy = vi.spyOn(mode, "showError");
+		await using harness = await createMode({ flushFails: true });
+		const { mode } = harness;
+		const resetSpy = vi.spyOn(mode, "resetObserverRegistry");
+		const switchSpy = vi.spyOn(mode.session, "switchSession").mockResolvedValue(true);
+		const showErrorSpy = vi.spyOn(mode, "showError");
 
-			await mode.handleResumeSession("/tmp/some-session.jsonl");
+		await mode.handleResumeSession("/tmp/some-session.jsonl");
 
-			expect(mode.settings.flush).toHaveBeenCalled();
-			expect(showErrorSpy).toHaveBeenCalledWith(expect.stringContaining("disk full"));
-			expect(resetSpy).not.toHaveBeenCalled();
-			expect(switchSpy).not.toHaveBeenCalled();
-		} finally {
-			await cleanup();
-		}
+		expect(mode.settings.flush).toHaveBeenCalled();
+		expect(showErrorSpy).toHaveBeenCalledWith(expect.stringContaining("disk full"));
+		expect(resetSpy).not.toHaveBeenCalled();
+		expect(switchSpy).not.toHaveBeenCalled();
 	});
 });
 
 describe("/resume <id> switch failures", () => {
 	it("reports a session whose saved model cannot be restored and keeps the current one", async () => {
-		const { mode, session, cleanup } = await createMode();
-		try {
-			const previousFile = session.sessionFile;
-			const cwd = session.sessionManager.getCwd();
-			const timestamp = "2026-06-01T00:00:00.000Z";
-			await Bun.write(
-				path.join(session.sessionManager.getSessionDir(), "unrestorable.jsonl"),
-				`${[
-					{ type: "session", version: 3, id: "unrestorable", timestamp, cwd },
-					{
-						type: "model_change",
-						id: "model",
-						parentId: null,
-						timestamp,
-						model: "missing-provider/missing-model",
-						role: "default",
-					},
-					{
-						type: "message",
-						id: "user",
-						parentId: "model",
-						timestamp,
-						message: { role: "user", content: "Hello", timestamp: Date.parse(timestamp) },
-					},
-				]
-					.map(entry => JSON.stringify(entry))
-					.join("\n")}\n`,
-			);
-			const showErrorSpy = vi.spyOn(mode, "showError");
+		await using harness = await createMode();
+		const { mode, session } = harness;
+		const previousFile = session.sessionFile;
+		const cwd = session.sessionManager.getCwd();
+		const timestamp = "2026-06-01T00:00:00.000Z";
+		const entries = [
+			{ type: "session", version: 3, id: "unrestorable", timestamp, cwd },
+			{
+				type: "model_change",
+				id: "model",
+				parentId: null,
+				timestamp,
+				model: "missing-provider/missing-model",
+				role: "default",
+			},
+			{
+				type: "message",
+				id: "user",
+				parentId: "model",
+				timestamp,
+				message: { role: "user", content: "Hello", timestamp: 0 },
+			},
+		];
+		await Bun.write(
+			path.join(session.sessionManager.getSessionDir(), "unrestorable.jsonl"),
+			`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`,
+		);
+		const showErrorSpy = vi.spyOn(mode, "showError");
 
-			expect(await executeBuiltinSlashCommand("/resume unrestorable", { ctx: mode })).toBe(true);
+		expect(await executeBuiltinSlashCommand("/resume unrestorable", { ctx: mode })).toBe(true);
 
-			expect(showErrorSpy).toHaveBeenCalledWith("Could not restore model missing-provider/missing-model");
-			expect(session.sessionFile).toBe(previousFile);
-		} finally {
-			await cleanup();
-		}
+		expect(showErrorSpy).toHaveBeenCalledWith("Could not restore model missing-provider/missing-model");
+		expect(session.sessionFile).toBe(previousFile);
 	});
 });

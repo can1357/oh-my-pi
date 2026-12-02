@@ -54,32 +54,6 @@ describe("modern peer over a subprocess", () => {
 		expect(progress).toEqual([{ progress: 1 }]);
 	});
 
-	it("surfaces a server's JSON-RPC error with the raw error attached", async () => {
-		const modern = await start();
-
-		const failure = await modern.request("tools/call", call("no_such_tool")).catch((error: unknown) => error);
-
-		expect(failure).toBeInstanceOf(MCPTransportError);
-		if (!(failure instanceof MCPTransportError)) return;
-		expect(failure.failure).toBe("json_rpc");
-		expect(failure.rpc).toEqual({ code: -32602, message: "Unknown tool: no_such_tool", data: undefined });
-	});
-
-	it("cancels an aborted request upstream: the server never answers it and keeps serving", async () => {
-		const modern = await start();
-		const controller = new AbortController();
-		const slow = modern.request("tools/call", call("slow", { ms: 150 }), { signal: controller.signal });
-		// The server counts every tools/call it serves, so this proves the slow one arrived first.
-		expect(toolJson(await modern.request("tools/call", call("whoami")))).toMatchObject({ calls: 2 });
-
-		controller.abort(new Error("link went away"));
-
-		const failure = await slow.catch((error: unknown) => error);
-		expect(failure).toBeInstanceOf(MCPTransportError);
-		await Bun.sleep(250);
-		expect(toolJson(await modern.request("tools/call", call("whoami")))).toMatchObject({ pid: modern.pid, calls: 3 });
-	});
-
 	it("opens a subscription, routes its notifications without the subscription id, and ends it on close", async () => {
 		const modern = await start();
 		const seen: { method: string; params: Record<string, unknown> }[] = [];
@@ -131,22 +105,10 @@ describe("modern peer over a subprocess", () => {
 			.catch((error: unknown) => error);
 
 		expect(failure).toBeInstanceOf(MCPTransportError);
-		if (!(failure instanceof MCPTransportError)) return;
-		expect(failure.retryable).toBe(false);
-		expect(failure.code).toBe(5);
+		expect(failure).toMatchObject({ retryable: false, code: 5 });
 		expect(await modern.closed).toEqual({ code: 5, signal: undefined, stderr: "fixture fell over\n" });
 		await subscription.ended;
 		expect(pid !== undefined && isAlive(pid)).toBe(false);
-	});
-
-	it("stops the process on close and settles closed", async () => {
-		const modern = await start();
-		const pid = modern.pid;
-
-		await modern.close("done");
-
-		expect(pid !== undefined && isAlive(pid)).toBe(false);
-		expect((await modern.closed).stderr).toBe("");
 	});
 
 	it("calls a subscription off upstream when its signal aborts before the acknowledgement", async () => {

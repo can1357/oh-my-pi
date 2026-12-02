@@ -1,15 +1,12 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The marketplace plugin selector: every plugin the configured marketplaces
- * offer (version, install state and scope as badges), picking one installs
- * it. A Tern terminal draws the picker sheet; the terminal draws the
- * `plugins` look.
+ * The marketplace plugin selector: every plugin the configured marketplaces offer (version, install state and
+ * scope as badges); picking one installs it. The terminal draws the `plugins` look.
  */
-import { type JSXNode, signal, type UiEvent } from "@oh-my-pi/pi-tui";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
 import "../../styles/settings/plugin-selector";
-import { closeAction, pickerAction } from "../pickers/select-sheet";
-import { confirmKbd } from "../../keys/hints";
+import { SelectSheet } from "../pickers/select-sheet";
 
 /** A plugin a marketplace offers. */
 export interface PluginItem {
@@ -24,39 +21,29 @@ export interface PluginSelectorCallbacks {
 	onCancel(): void;
 }
 
-const EMPTY = "__empty__";
-
-/** `name@marketplace[#scope]` → its parts. */
-function splitPluginId(id: string): [string, string, "user" | "project" | undefined] | undefined {
-	const hash = id.indexOf("#");
-	const base = hash >= 0 ? id.slice(0, hash) : id;
-	const scope = hash >= 0 ? (id.slice(hash + 1) as "user" | "project") : undefined;
-	const at = base.lastIndexOf("@");
-	if (at <= 0) return undefined;
-	return [base.slice(0, at), base.slice(at + 1), scope];
-}
-
 export function PluginSelector(props: {
 	marketplaceCount: number;
 	plugins: readonly PluginItem[];
 	installedIds: ReadonlySet<string>;
 	callbacks: PluginSelectorCallbacks;
 }): JSXNode {
+	const byId = new Map<string, PluginItem>();
 	const items: TspPickerItem[] = [];
 	const labels: Record<string, { label: string; detail?: string }> = {};
-	for (const { plugin, marketplace, scope } of props.plugins) {
+	for (const entry of props.plugins) {
+		const { plugin, marketplace, scope } = entry;
 		const id = scope ? `${plugin.name}@${marketplace}#${scope}` : `${plugin.name}@${marketplace}`;
 		const installed = props.installedIds.has(`${plugin.name}@${marketplace}`);
-		const badges: NonNullable<TspPickerItem["badges"]> = [
-			...(plugin.version ? [{ text: plugin.version }] : []),
-			...(installed ? [{ text: "installed", tone: "success" as const }] : []),
-			...(scope ? [{ text: scope, tone: "accent" as const }] : []),
-		];
+		byId.set(id, entry);
 		items.push({
 			id,
 			label: plugin.name,
 			...(plugin.description ? { detail: plugin.description } : {}),
-			badges,
+			badges: [
+				...(plugin.version ? [{ text: plugin.version }] : []),
+				...(installed ? [{ text: "installed", tone: "success" as const }] : []),
+				...(scope ? [{ text: scope, tone: "accent" as const }] : []),
+			],
 			facts: { marketplace },
 		});
 		labels[id] = {
@@ -69,41 +56,24 @@ export function PluginSelector(props: {
 			props.marketplaceCount === 0
 				? "Add a marketplace first: /marketplace add <source>"
 				: "Configured marketplaces have no plugins";
-		items.push({ id: EMPTY, label: "No plugins available", detail, disabled: true });
-		labels[EMPTY] = { label: "No plugins available", detail };
+		items.push({ id: "__empty__", label: "No plugins available", detail, disabled: true });
+		labels.__empty__ = { label: "No plugins available", detail };
 	}
-	const selected = signal(items[0]!.id);
-	const pick = (id: string): void => {
-		const parts = splitPluginId(id);
-		if (parts) props.callbacks.onSelect(parts[0], parts[1], parts[2]);
-	};
-	const onEvent = (event: UiEvent): void => {
-		if (event.type === "select" && items.some(item => item.id === event.item)) selected.set(event.item);
-		else if (event.type === "activate" && items.some(item => item.id === event.item)) {
-			selected.set(event.item);
-			if (event.item !== EMPTY) pick(event.item);
-		} else if (event.type === "action" && event.act === "close") props.callbacks.onCancel();
-		else if (event.type === "action" && event.act === "confirm" && selected() !== EMPTY) pick(selected());
-	};
 	return (
-		<col>
-			<picker
-				key="picker"
-				title="Plugins"
-				icon="plus"
-				noun="plugins"
-				size="md"
-				layout="rows"
-				preview="none"
-				query={null}
-				selected={selected}
-				confirm={null}
-				items={items}
-				columns={[{ id: "marketplace", format: "dim" }]}
-				actions={[pickerAction("confirm", "Install", confirmKbd(), { primary: true }), closeAction()]}
-				term={{ look: "plugins", labels }}
-				onEvent={onEvent}
-			/>
-		</col>
+		<SelectSheet
+			title="Plugins"
+			icon="plus"
+			noun="plugins"
+			items={items}
+			columns={[{ id: "marketplace", format: "dim" }]}
+			confirmLabel="Install"
+			term={{ look: "plugins", labels }}
+			onPick={id => {
+				const entry = byId.get(id);
+				if (entry) props.callbacks.onSelect(entry.plugin.name, entry.marketplace, entry.scope);
+			}}
+			acceptCancelAction={false}
+			onCancel={props.callbacks.onCancel}
+		/>
 	);
 }

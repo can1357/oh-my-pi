@@ -15,7 +15,7 @@ import type {
 	UsageWindow,
 } from "../usage";
 import { isRecord } from "../utils";
-import { DAY_MS, HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
+import { DAY_MS, HOUR_MS, parseIsoTimestamp, throwOnUsageAuthFailure, usageStatus, WEEK_MS } from "./shared";
 
 const WINDOW_DEFS = [
 	{ key: "fiveHour", id: "5h", label: "5 Hour", durationMs: 5 * HOUR_MS },
@@ -139,12 +139,7 @@ async function fetchFactoryDroidUsageReport(
 			signal,
 		});
 		if (!response.ok) {
-			if (response.status === 401 || response.status === 403) {
-				throw new ProviderHttpError(
-					`Factory Droid usage endpoint returned ${response.status} ${response.statusText}`.trim(),
-					response.status,
-				);
-			}
+			throwOnUsageAuthFailure(response, "Factory Droid");
 			return null;
 		}
 		const payload: unknown = await response.json();

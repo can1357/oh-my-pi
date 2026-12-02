@@ -1,162 +1,76 @@
 /**
- * MySQL no-op-update repro: `replaceIfSize` with a byte-identical body matches
- * the row but changes nothing, so MySQL reports `affectedRows: 0`. That must
- * not surface as a `SessionWriteConflictError`.
- *
- * There is no live MySQL in this environment (and none in CI), so the fake
- * below drives the REAL `mysql` adapter branch of `SqlSessionStorageBackend`
- * with documented MySQL `affectedRows` semantics: 0 when a matched row is
- * unchanged, 1 when it changes, 0 when nothing matches. Repo convention for
- * dialect coverage without a server: see sql-session-storage.test.ts ("We
- * can't run a real Postgres/MySQL instance from the test process").
- *
- * Boundary: actual MySQL driver/flag behavior (e.g. CLIENT_FOUND_ROWS) is
- * unverified here; the guard under test is dialect-neutral (a size match
- * means no size-precondition conflict by definition) and mirrors the
- * verify-on-failure pattern in IndexedSessionStorage.writeTextAtomic.
+ * MySQL reports `affectedRows: 0` for a matched-but-unchanged UPDATE, so a byte-identical `replaceIfSize`
+ * must not surface as a `SessionWriteConflictError`. No live MySQL: the fake drives the REAL `mysql` adapter
+ * branch with documented `affectedRows` semantics; driver flags (e.g. CLIENT_FOUND_ROWS) are unverified.
  */
-
 import { describe, expect, it } from "bun:test";
+import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
-interface FakeRow {
-	content: string;
-	mtimeMs: number;
-}
+const result = (affectedRows: number, rows: unknown[] = []): SqlSessionStorageResult =>
+	Object.assign(rows, { affectedRows });
 
-function mysqlResult(affectedRows: number, rows: unknown[] = []): SqlSessionStorageResult {
-	return Object.assign(rows, { affectedRows });
-}
-
-/** In-memory row store speaking just enough MySQL wire behavior for the test. */
-function mysqlFake(): { client: SqlSessionStorageClient; rows: Map<string, FakeRow> } {
-	const rows = new Map<string, FakeRow>();
+async function mysqlStorage() {
+	const rows = new Map<string, string>();
 	const client: SqlSessionStorageClient = {
 		options: { adapter: "mysql" },
-		async unsafe(sql: string, values: unknown[] = []): Promise<SqlSessionStorageResult> {
-			if (sql.startsWith("CREATE TABLE") || sql.startsWith("ALTER TABLE")) return mysqlResult(0);
-			if (sql.startsWith("SELECT path")) {
-				return mysqlResult(
-					0,
-					[...rows].map(([path, row]) => ({
-						path,
-						mtime_ms: row.mtimeMs,
-						byte_len: Buffer.byteLength(row.content, "utf8"),
-						title: null,
-						title_source: null,
-						title_updated_at: null,
-					})),
-				);
-			}
+		async unsafe(sql: string, values: unknown[] = []) {
 			if (sql.startsWith("SELECT content")) {
-				const row = rows.get(values[0] as string);
-				return mysqlResult(0, row ? [{ content: row.content }] : []);
+				const content = rows.get(values[0] as string);
+				return result(0, content === undefined ? [] : [{ content }]);
 			}
 			if (sql.startsWith("INSERT INTO")) {
-				const [path, content, mtimeMs] = values as [string, string, number];
-				if (sql.includes("DO NOTHING")) {
-					if (rows.has(path)) return mysqlResult(0);
-					rows.set(path, { content, mtimeMs });
-					return mysqlResult(1, [{ path }]);
-				}
-				if (sql.includes("CONCAT(content, ?)")) {
-					const existing = rows.get(path);
-					rows.set(path, {
-						content: (existing?.content ?? "") + (values[3] as string),
-						mtimeMs: values[4] as number,
-					});
-					return mysqlResult(existing ? 2 : 1);
-				}
-				rows.set(path, { content: values[6] as string, mtimeMs: values[7] as number });
-				return mysqlResult(1);
+				rows.set(values[0] as string, values[1] as string);
+				return result(1);
 			}
 			if (sql.startsWith("UPDATE")) {
-				const [content, mtimeMs, , , , path, expectedSize] = values as [
-					string,
-					number,
-					unknown,
-					unknown,
-					unknown,
-					string,
-					number,
-				];
-				const row = rows.get(path);
-				if (!row || Buffer.byteLength(row.content, "utf8") !== expectedSize) {
-					return mysqlResult(0);
-				}
-				if (row.content === content) {
-					// Matched but unchanged: a real MySQL UPDATE reports
-					// affectedRows 0 here (unless CLIENT_FOUND_ROWS is set).
-					return mysqlResult(0);
-				}
-				rows.set(path, { content, mtimeMs });
-				return mysqlResult(1);
+				const [content, , , , , path, expectedSize] = values as [string, ...unknown[]];
+				const row = rows.get(path as string);
+				// Missing, size-mismatched, or matched-but-unchanged rows all report affectedRows 0.
+				if (row === undefined || Buffer.byteLength(row, "utf8") !== expectedSize || row === content)
+					return result(0);
+				rows.set(path as string, content);
+				return result(1);
 			}
+			// Schema setup; the index load starts empty.
+			if (/^(CREATE|ALTER) TABLE|^SELECT path/.test(sql)) return result(0);
 			throw new Error(`mysqlFake: unhandled statement: ${sql.slice(0, 60)}`);
 		},
-		async transaction(callback) {
-			return callback(client);
-		},
+		transaction: async callback => callback(client),
 	};
-	return { client, rows };
+	const storage = await SqlSessionStorage.create({ client });
+	return { storage, rows };
 }
 
 const BODY = "title-slot-line\nheader-line\nentry-one\n";
+const SIZE = Buffer.byteLength(BODY, "utf8");
 
 describe("SqlSessionStorage (MySQL no-op replace)", () => {
-	it("does not latch a false conflict when affectedRows is 0 for a byte-identical body", async () => {
-		// The sync publish path (`writeTextSync`, used by manager rewrites) has
-		// no content readback: a backend `SessionWriteConflictError` lands in
-		// the drain error latch. Identical bodies must not produce one.
-		const { client, rows } = mysqlFake();
-		const storage = await SqlSessionStorage.create({ client });
+	it("accepts a byte-identical replace on both the sync publish and atomic paths", async () => {
+		const { storage, rows } = await mysqlStorage();
 		expect(storage.adapter).toBe("mysql");
-
 		await storage.writeText("/s/n.jsonl", BODY);
-		const size = Buffer.byteLength(BODY, "utf8");
 
-		storage.writeTextSync("/s/n.jsonl", BODY, { expectedSize: size });
+		// `writeTextSync` has no content readback: a backend conflict would land in the drain error latch.
+		storage.writeTextSync("/s/n.jsonl", BODY, { expectedSize: SIZE });
 		await storage.drain();
-		expect(rows.get("/s/n.jsonl")?.content).toBe(BODY);
+		// `writeTextAtomic` re-reads on backend failure and accepts the size match.
+		await storage.writeTextAtomic("/s/n.jsonl", BODY, { expectedSize: SIZE });
+		expect(rows.get("/s/n.jsonl")).toBe(BODY);
 	});
 
-	it("writeTextAtomic already absorbs the identical-body case via readback", async () => {
-		// Characterization: IndexedSessionStorage.writeTextAtomic re-reads on
-		// backend failure and accepts content equality, so the async path never
-		// surfaced the false positive. This pins that behavior.
-		const { client, rows } = mysqlFake();
-		const storage = await SqlSessionStorage.create({ client });
+	it.each([
+		["another writer changed the body", `${BODY}peer-line\n`, SIZE],
+		["the row is missing", undefined, 42],
+	])("still throws a genuine conflict when %s", async (_, existing, expectedSize) => {
+		const { storage } = await mysqlStorage();
+		if (existing !== undefined) await storage.writeText("/s/c.jsonl", existing);
 
-		await storage.writeText("/s/a.jsonl", BODY);
-		const size = Buffer.byteLength(BODY, "utf8");
-
-		await storage.writeTextAtomic("/s/a.jsonl", BODY, { expectedSize: size });
-		expect(rows.get("/s/a.jsonl")?.content).toBe(BODY);
-	});
-
-	it("still throws a genuine conflict when another writer changed the body", async () => {
-		const { client } = mysqlFake();
-		const storage = await SqlSessionStorage.create({ client });
-
-		await storage.writeText("/s/c.jsonl", BODY);
-		const staleSize = Buffer.byteLength(BODY, "utf8");
-		await storage.writeText("/s/c.jsonl", `${BODY}peer-line\n`);
-
-		await expect(storage.writeTextAtomic("/s/c.jsonl", BODY, { expectedSize: staleSize })).rejects.toBeInstanceOf(
-			SessionWriteConflictError,
-		);
-	});
-
-	it("still throws when the row is missing", async () => {
-		const { client } = mysqlFake();
-		const storage = await SqlSessionStorage.create({ client });
-
-		await expect(storage.writeTextAtomic("/s/gone.jsonl", BODY, { expectedSize: 42 })).rejects.toBeInstanceOf(
+		await expect(storage.writeTextAtomic("/s/c.jsonl", BODY, { expectedSize })).rejects.toBeInstanceOf(
 			SessionWriteConflictError,
 		);
 	});

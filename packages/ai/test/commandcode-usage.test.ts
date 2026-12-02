@@ -12,10 +12,6 @@ import {
 } from "@oh-my-pi/pi-ai/usage";
 import { commandCodeRankingStrategy, commandCodeUsageProvider } from "@oh-my-pi/pi-ai/usage/commandcode";
 
-function makeCredential(): UsageFetchParams["credential"] {
-	return { type: "api_key", apiKey: "user_test" };
-}
-
 type Route = { status?: number; body: unknown };
 type SeenRequest = { url: string; headers?: Record<string, string> };
 
@@ -29,10 +25,6 @@ function makeCtx(routes: Record<string, Route>, seen: SeenRequest[] = []): Usage
 		return new Response(body, { status: route.status ?? 200, headers: { "content-type": "application/json" } });
 	};
 	return { fetch };
-}
-
-function makeParams(overrides: Partial<UsageFetchParams> = {}): UsageFetchParams {
-	return { provider: "commandcode", credential: makeCredential(), ...overrides };
 }
 
 const FIVE_HOUR_RESET = 1_800_000_000_000;
@@ -59,10 +51,33 @@ const WINDOWED_ROUTES: Record<string, Route> = {
 	},
 };
 
+function fetchUsage(
+	routes = WINDOWED_ROUTES,
+	{ seen, ...overrides }: Partial<UsageFetchParams> & { seen?: SeenRequest[] } = {},
+) {
+	return commandCodeUsageProvider.fetchUsage(
+		{
+			provider: "commandcode",
+			credential: { type: "api_key", apiKey: "user_test" },
+			...overrides,
+		},
+		makeCtx(routes, seen),
+	);
+}
+
+function fetchFiveHour(fiveHour: { used: number; cap?: number; resetAt?: number }) {
+	return fetchUsage({
+		...WINDOWED_ROUTES,
+		"/alpha/billing/credits": {
+			body: { credits: { monthlyCredits: 1 }, windowLimits: { fiveHour } },
+		},
+	});
+}
+
 describe("command code usage provider", () => {
 	it("maps a windowed plan to 5-hour, weekly, and balance limits", async () => {
 		const seen: SeenRequest[] = [];
-		const report = await commandCodeUsageProvider.fetchUsage(makeParams(), makeCtx(WINDOWED_ROUTES, seen));
+		const report = await fetchUsage(WINDOWED_ROUTES, { seen });
 
 		expect(seen.map(request => request.url)).toEqual([
 			"https://api.commandcode.ai/alpha/whoami",
@@ -110,55 +125,22 @@ describe("command code usage provider", () => {
 		});
 	});
 
-	it("grades a window by used fraction when the API does not flag it exceeded", async () => {
-		const cases: [used: number, expected: UsageStatus][] = [
-			[8.9, "ok"],
-			[9, "warning"],
-			[10, "exhausted"],
-		];
-		for (const [used, expected] of cases) {
-			const report = await commandCodeUsageProvider.fetchUsage(
-				makeParams(),
-				makeCtx({
-					...WINDOWED_ROUTES,
-					"/alpha/billing/credits": {
-						body: {
-							credits: { monthlyCredits: 1 },
-							windowLimits: { fiveHour: { used, cap: 10 } },
-						},
-					},
-				}),
-			);
-			expect(report!.limits[0]!.status, String(used)).toBe(expected);
-		}
+	it.each<[number, UsageStatus]>([
+		[8.9, "ok"],
+		[9, "warning"],
+		[10, "exhausted"],
+	])("grades %d credits out of 10 as %s when the API does not flag exceedance", async (used, expected) => {
+		const report = await fetchFiveHour({ used, cap: 10 });
+		expect(report!.limits[0]!.status).toBe(expected);
 	});
 
 	it("normalizes a seconds-precision reset timestamp to milliseconds", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": {
-					body: {
-						credits: { monthlyCredits: 1 },
-						windowLimits: { fiveHour: { used: 1, cap: 10, resetAt: 1_790_000_000 } },
-					},
-				},
-			}),
-		);
+		const report = await fetchFiveHour({ used: 1, cap: 10, resetAt: 1_790_000_000 });
 		expect(report!.limits[0]!.window?.resetsAt).toBe(1_790_000_000_000);
 	});
 
 	it("emits a report the usage wire schema accepts when a window has no cap or reset time", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": {
-					body: { credits: { monthlyCredits: 1 }, windowLimits: { fiveHour: { used: 1 } } },
-				},
-			}),
-		);
+		const report = await fetchFiveHour({ used: 1 });
 		expect(report!.limits.map(limit => limit.id)).toEqual(["commandcode:5h", "commandcode:balance"]);
 		const validated = usageReportSchema(report);
 		expect(validated instanceof type.errors ? validated.summary : "valid").toBe("valid");
@@ -166,15 +148,12 @@ describe("command code usage provider", () => {
 
 	it("reports only the balance for a pay-as-you-go account", async () => {
 		const seen: SeenRequest[] = [];
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx(
-				{
-					"/alpha/whoami": { body: { user: { id: "user_2" } } },
-					"/alpha/billing/credits": { body: { credits: { purchasedCredits: 5 } } },
-				},
-				seen,
-			),
+		const report = await fetchUsage(
+			{
+				"/alpha/whoami": { body: { user: { id: "user_2" } } },
+				"/alpha/billing/credits": { body: { credits: { purchasedCredits: 5 } } },
+			},
+			{ seen },
 		);
 
 		expect(seen[1]!.url).toBe("https://api.commandcode.ai/alpha/billing/credits");
@@ -189,66 +168,38 @@ describe("command code usage provider", () => {
 
 	it("throws on a revoked key so the cached report is purged", async () => {
 		await expect(
-			commandCodeUsageProvider.fetchUsage(
-				makeParams(),
-				makeCtx({ "/alpha/whoami": { status: 401, body: { success: false, error: { code: "UNAUTHORIZED" } } } }),
-			),
+			fetchUsage({
+				"/alpha/whoami": { status: 401, body: { success: false, error: { code: "UNAUTHORIZED" } } },
+			}),
 		).rejects.toMatchObject({ status: 401 });
 	});
 
-	it("keeps a key usable when a usage route answers 403", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({ ...WINDOWED_ROUTES, "/alpha/billing/credits": { status: 403, body: { success: false } } }),
-		);
-		expect(report).toBeNull();
-	});
-
-	it("returns null when the credits endpoint fails transiently", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({ ...WINDOWED_ROUTES, "/alpha/billing/credits": { status: 500, body: "{}" } }),
-		);
-		expect(report).toBeNull();
-	});
-
-	it("returns null when the identity or credit balance is missing", async () => {
-		const cases: [name: string, routes: Record<string, Route>][] = [
-			["no user id", { ...WINDOWED_ROUTES, "/alpha/whoami": { body: { user: {} } } }],
-			["no balance fields", { ...WINDOWED_ROUTES, "/alpha/billing/credits": { body: { credits: {} } } }],
-		];
-		for (const [name, routes] of cases) {
-			const report = await commandCodeUsageProvider.fetchUsage(makeParams(), makeCtx(routes));
-			expect(report, name).toBeNull();
-		}
+	it.each<[string, Record<string, Route>]>([
+		["unauthorized usage access", { "/alpha/billing/credits": { status: 403, body: { success: false } } }],
+		["a transient upstream error", { "/alpha/billing/credits": { status: 500, body: "{}" } }],
+		["missing user identity", { "/alpha/whoami": { body: { user: {} } } }],
+		["missing credit balance", { "/alpha/billing/credits": { body: { credits: {} } } }],
+	])("returns null after %s", async (_name, routes) => {
+		expect(await fetchUsage({ ...WINDOWED_ROUTES, ...routes })).toBeNull();
 	});
 
 	it("sends both probes to the configured origin instead of the canonical host", async () => {
 		const seen: SeenRequest[] = [];
-		await commandCodeUsageProvider.fetchUsage(
-			makeParams({ baseUrl: "https://proxy.example/provider/v1" }),
-			makeCtx(WINDOWED_ROUTES, seen),
-		);
+		await fetchUsage(WINDOWED_ROUTES, { baseUrl: "https://proxy.example/provider/v1", seen });
 		expect(seen.map(request => request.url)).toEqual([
 			"https://proxy.example/alpha/whoami",
 			"https://proxy.example/alpha/billing/credits?orgId=org_1",
 		]);
 	});
 
-	it("returns null for credentials it has no bearer key for", async () => {
-		const seen: SeenRequest[] = [];
-		const oauth = await commandCodeUsageProvider.fetchUsage(
-			makeParams({ credential: { type: "oauth" } as UsageFetchParams["credential"] }),
-			makeCtx(WINDOWED_ROUTES, seen),
-		);
-		const keyless = await commandCodeUsageProvider.fetchUsage(
-			makeParams({ credential: { type: "api_key" } }),
-			makeCtx(WINDOWED_ROUTES, seen),
-		);
-		expect(oauth).toBeNull();
-		expect(keyless).toBeNull();
-		expect(seen).toHaveLength(0);
-	});
+	it.each<UsageFetchParams["credential"]>([{ type: "oauth" } as UsageFetchParams["credential"], { type: "api_key" }])(
+		"skips both HTTP probes for a %j credential with no bearer key",
+		async credential => {
+			const seen: SeenRequest[] = [];
+			expect(await fetchUsage(WINDOWED_ROUTES, { credential, seen })).toBeNull();
+			expect(seen).toHaveLength(0);
+		},
+	);
 });
 
 describe("command code credential ranking", () => {
