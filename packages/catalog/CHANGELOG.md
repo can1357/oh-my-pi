@@ -7,6 +7,7 @@
 
 ### Added
 
+- Added Cloud.ru Foundation Models provider (`cloud-ru`): `/login cloud-ru` with `CLOUD_RU_API_KEY` (`CLOUDRU_API_KEY` alias) and live model discovery from `https://foundation-models.api.cloud.ru/v1/models` ([#20855](https://github.com/can1357/oh-my-pi/pull/20855) by [@AndreyTheWeb](https://github.com/AndreyTheWeb))
 - Bundled GitHub Copilot's tiered long-context (`-1m`) models with their published per-token pricing and capped their base models to Copilot's default-tier prompt thresholds ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 
 ### Changed
