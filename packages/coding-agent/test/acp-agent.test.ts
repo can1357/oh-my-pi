@@ -2406,6 +2406,90 @@ describe("ACP agent", () => {
 		}
 	});
 
+	it.each(["local command", "/force bash /local-command"])(
+		"keeps cancellation while %s drains a slow update",
+		async input => {
+			const blocked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { harness, sessionId, session } = await openSession({
+				sessionUpdateHook: async ({ update }) => {
+					if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "local-before-cancel") {
+						blocked.resolve();
+						await release.promise;
+					}
+				},
+			});
+			scriptPrompt(
+				session,
+				() =>
+					session.emit({
+						type: "tool_execution_end",
+						toolCallId: "local-before-cancel",
+						toolName: "mcp_example",
+						isError: false,
+						result: { content: [{ type: "text", text: "pending" }], details: {} },
+					}),
+				false,
+			);
+			const prompt = promptText(harness, sessionId, input);
+			await blocked.promise;
+			await Bun.sleep(0);
+			const cancel = harness.agent.cancel({ sessionId });
+			try {
+				expect(await settlesThisTick(prompt)).toBe(false);
+				release.resolve();
+				await cancel;
+				expect((await prompt).stopReason).toBe("cancelled");
+			} finally {
+				release.resolve();
+			}
+		},
+	);
+
+	it("drops later frames after a cancel deadline and does not block the next prompt", async () => {
+		const blocked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async ({ update }) => {
+				if (update.sessionUpdate === "tool_call_update" && update.toolCallId === "expired-todo") {
+					blocked.resolve();
+					await release.promise;
+				}
+			},
+		});
+		harness.agent.setCancelCleanupTimeoutForTesting(20);
+		const originalPrompt = session.prompt.bind(session);
+		scriptPrompt(session, () =>
+			session.emit({
+				type: "tool_execution_end",
+				toolCallId: "expired-todo",
+				toolName: "todo",
+				isError: false,
+				result: {
+					content: [{ type: "text", text: "updated" }],
+					details: { phases: [{ name: "Work", tasks: [{ content: "late plan", status: "pending" }] }] },
+				},
+			}),
+		);
+		const first = promptText(harness, sessionId, "first");
+		await blocked.promise;
+		const cancel = harness.agent.cancel({ sessionId });
+		try {
+			await cancel;
+			expect((await first).stopReason).toBe("cancelled");
+			session.prompt = originalPrompt;
+			const next = promptText(harness, sessionId, "next");
+			const outcome = await Promise.race([next, Bun.sleep(250).then(() => "timeout" as const)]);
+			release.resolve();
+			await next;
+			expect(outcome).toMatchObject({ stopReason: "end_turn" });
+			await Bun.sleep(0);
+			expect(updatesOf(harness, "plan")).toEqual([]);
+		} finally {
+			release.resolve();
+		}
+	});
+
 	it("drains async job deliveries before completing the ACP prompt", async () => {
 		const { harness, sessionId, session } = await openSession();
 		let drainCalls = 0;
