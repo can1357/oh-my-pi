@@ -38,6 +38,7 @@
 - `edit` applies a `*** Replace Block` that quotes the old text before a `*** Replace` as a Find/Replace of that text, and reads a `*** Replace` right under a body-less `*** Replace Block` as restating its action, instead of rejecting both
 - `/advisor configure` warns when a configured model is unavailable and leaves it unchanged until you select a replacement. `/advisor status` names the affected advisor and model selector ([#21144](https://github.com/can1357/oh-my-pi/pull/21144) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
 - Fixed your latest instruction going missing after switching from an image-capable model to a text-only one in a session compacted with snapcompact; the text that replaces the archive's images now keeps your recent prompts ([#8792](https://github.com/can1357/oh-my-pi/issues/8792), [#21146](https://github.com/can1357/oh-my-pi/pull/21146) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Subagents no longer each keep a name-colour entry in memory for the rest of the session in modes that never draw agent colours, such as RPC ([#21154](https://github.com/can1357/oh-my-pi/pull/21154) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Changed
 
