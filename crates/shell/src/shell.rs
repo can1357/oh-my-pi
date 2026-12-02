@@ -11,7 +11,7 @@ use std::{
 	path::Path,
 	sync::{
 		Arc,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::Duration,
 };
@@ -58,22 +58,52 @@ struct ShellSessionCore {
 	filesystem: Fs,
 	/// The shell's working directory after the last command.
 	cwd:        BString,
+	/// `errexit` was on when the last run ended.
+	errexit:    bool,
 }
 
+impl ShellSessionCore {
+	/// Record where a finished run left the shell.
+	fn track(&mut self, outcome: &RunOutcome) {
+		self.cwd.clone_from(&outcome.cwd);
+		self.errexit = outcome.errexit;
+	}
+}
+
+/// The abort token of the run that holds the session, tagged with that run's
+/// id: a run's cleanup runs after it released the session, so by then a
+/// queued run may have published its own token, which the cleanup must keep.
 #[derive(Clone, Default)]
-struct ShellAbortState(Arc<TokioMutex<Option<AbortToken>>>);
+struct ShellAbortState {
+	next_run: Arc<AtomicU64>,
+	current:  Arc<TokioMutex<Option<(u64, AbortToken)>>>,
+}
 
 impl ShellAbortState {
-	async fn set(&self, abort_token: AbortToken) {
-		*self.0.lock().await = Some(abort_token);
+	/// A fresh id to publish and clear a run's token under.
+	fn next_run(&self) -> u64 {
+		self.next_run.fetch_add(1, Ordering::Relaxed)
 	}
 
-	async fn clear(&self) {
-		*self.0.lock().await = None;
+	async fn set(&self, run: u64, abort_token: AbortToken) {
+		*self.current.lock().await = Some((run, abort_token));
+	}
+
+	/// Drop `run`'s token, unless another run's has replaced it.
+	async fn clear(&self, run: u64) {
+		let mut current = self.current.lock().await;
+		if current.as_ref().is_some_and(|(owner, _)| *owner == run) {
+			*current = None;
+		}
 	}
 
 	async fn abort(&self) {
-		let abort_token = self.0.lock().await.clone();
+		let abort_token = self
+			.current
+			.lock()
+			.await
+			.as_ref()
+			.map(|(_, token)| token.clone());
 		if let Some(abort_token) = abort_token {
 			abort_token.abort(AbortReason::Signal);
 		}
@@ -149,6 +179,8 @@ struct ShellConfig {
 	/// The state a forked shell's session starts from ([`Shell::fork`]);
 	/// it replaces the env fallback and snapshot sourcing of a new session.
 	seed:          Option<Image>,
+	/// Runtime pi's in-process utilities run on ([`ShellOptions::extras`]).
+	extras:        Option<tokio::runtime::Handle>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -158,6 +190,11 @@ pub struct ShellOptions {
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing every run of the session (native by default).
 	pub filesystem:    Fs,
+	/// Runtime pi's in-process utilities (`fd`, `grep`, `cat`, …) run on,
+	/// with every task they spawn; `None` runs them on the runtime polling
+	/// the run. A host that shares its runtime with other work gives them
+	/// one of their own, so a long walk cannot hold every worker it has.
+	pub extras:        Option<tokio::runtime::Handle>,
 }
 
 struct ShellRunConfig {
@@ -217,8 +254,17 @@ pub struct ShellRunResult {
 	pub exit_code:   Option<i32>,
 	pub cancelled:   bool,
 	pub timed_out:   bool,
+	/// The command ended through `exit` or `set -e`: the termination path,
+	/// not a claim about what was left; a trailing `exit` sets it too.
+	pub exited:      bool,
 	pub minimized:   Option<MinimizerResult>,
 	pub working_dir: Option<String>,
+	/// The command ended in another directory than it started in (a `cd` in
+	/// it); a later command that passes `cwd` starts there instead.
+	pub moved_cwd:   bool,
+	/// The command ended with `errexit` on; the next command starts with it
+	/// off.
+	pub errexit:     bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -232,6 +278,8 @@ pub struct ShellExecuteOptions {
 	pub minimizer:     Option<minimizer::MinimizerOptions>,
 	/// Filesystem backing the command (native by default).
 	pub filesystem:    Fs,
+	/// As for [`ShellOptions::extras`].
+	pub extras:        Option<tokio::runtime::Handle>,
 }
 
 pub type ShellExecuteResult = ShellRunResult;
@@ -275,6 +323,7 @@ impl Shell {
 				minimizer:     None,
 				filesystem:    Fs::native(),
 				seed:          None,
+				extras:        None,
 			},
 			Some(opt) => {
 				let minimizer = opt
@@ -287,6 +336,7 @@ impl Shell {
 					minimizer,
 					filesystem: opt.filesystem,
 					seed: None,
+					extras: opt.extras,
 				}
 			},
 		};
@@ -310,6 +360,7 @@ impl Shell {
 			minimizer:     None,
 			filesystem:    options.filesystem,
 			seed:          None,
+			extras:        options.extras,
 		});
 		shell.process = true;
 		shell
@@ -427,6 +478,20 @@ impl Shell {
 			.map_or_else(Vec::new, |active| active.children.pids())
 	}
 
+	/// Every live external the session holds, in or between runs, with
+	/// whether it runs in a detached (`nohup`) tree
+	/// ([`crate::session::Children::held`]): the background jobs earlier runs
+	/// left running included. Empty once the session is gone. Never blocks on
+	/// the session lock held by a running command.
+	#[must_use]
+	pub fn held_processes(&self) -> Vec<(i32, bool)> {
+		self
+			.active
+			.lock()
+			.as_ref()
+			.map_or_else(Vec::new, |active| active.children.held())
+	}
+
 	/// Number of live external background jobs tracked by the persistent
 	/// session. The host retains a per-call shell while this is nonzero, since
 	/// dropping it would kill its children. Exited children are reaped
@@ -460,6 +525,7 @@ pub async fn execute_shell(
 		minimizer:     minimizer.clone(),
 		filesystem:    options.filesystem,
 		seed:          None,
+		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
 		command: options.command,
@@ -503,6 +569,7 @@ pub async fn execute_shell_streams(
 		minimizer:     None,
 		filesystem:    options.filesystem,
 		seed:          None,
+		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
 		command:    options.command,
@@ -547,18 +614,43 @@ const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
 /// What a run reports when it ends normally.
 struct CommandResult {
 	status:      i32,
+	exited:      bool,
 	minimized:   Option<MinimizerResult>,
 	working_dir: String,
+	moved_cwd:   bool,
+	errexit:     bool,
 }
 
 impl CommandResult {
+	/// How a command that started in `started_in` ended, as `session` now
+	/// stands.
+	fn ended(
+		session: &ShellSessionCore,
+		started_in: &[u8],
+		status: i32,
+		exited: bool,
+		minimized: Option<MinimizerResult>,
+	) -> Self {
+		Self {
+			status,
+			exited,
+			minimized,
+			working_dir: session.cwd.to_str_lossy().into_owned(),
+			moved_cwd: session.cwd != started_in,
+			errexit: session.errexit,
+		}
+	}
+
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
 			exit_code:   Some(self.status),
 			cancelled:   false,
 			timed_out:   false,
+			exited:      self.exited,
 			minimized:   self.minimized,
 			working_dir: Some(self.working_dir),
+			moved_cwd:   self.moved_cwd,
+			errexit:     self.errexit,
 		}
 	}
 }
@@ -569,8 +661,11 @@ const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 		exit_code:   None,
 		cancelled:   matches!(reason, AbortReason::Signal),
 		timed_out:   matches!(reason, AbortReason::Timeout),
+		exited:      false,
 		minimized:   None,
 		working_dir: None,
+		moved_cwd:   false,
+		errexit:     false,
 	}
 }
 
@@ -586,6 +681,7 @@ async fn run_shell_session(
 	ct: &mut CancelToken,
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
+	let run = abort_state.next_run();
 	let mut run_task = tokio::spawn({
 		let session = session.clone();
 		let abort_state = abort_state.clone();
@@ -601,7 +697,7 @@ async fn run_shell_session(
 				*active.lock() = Some(SessionHandles::of(&core.session));
 				session_guard.insert(core)
 			};
-			abort_state.set(at).await;
+			abort_state.set(run, at).await;
 			if process {
 				run_process_command(core, &run_config, tokio_cancel).await
 			} else {
@@ -625,7 +721,7 @@ async fn run_shell_session(
 				run_task.abort();
 				let _ = run_task.await;
 			}
-			abort_state.clear().await;
+			abort_state.clear(run).await;
 			// Use try_lock to avoid deadlocking if another task holds the session.
 			// If we can't acquire the lock, the session will be cleaned up when the
 			// holding task finishes.
@@ -638,7 +734,7 @@ async fn run_shell_session(
 	};
 	let res =
 		res.unwrap_or_else(|err| Err(Error::msg(format!("Shell execution task failed: {err}"))));
-	abort_state.clear().await;
+	abort_state.clear(run).await;
 
 	// `exit`, errexit, or a stray top-level `return`/`break` ends this command,
 	// not the session: the next run keeps the variables, functions, and options
@@ -986,6 +1082,7 @@ async fn create_session_as(
 		fs: Box::new(slot.clone()),
 		vfs: Some(slot.clone()),
 		runtime,
+		extras: config.extras.clone(),
 		output_decoding: None,
 	};
 	let session = match &config.seed {
@@ -994,7 +1091,13 @@ async fn create_session_as(
 		None => Session::new(session_config),
 	}
 	.map_err(|err| Error::msg(format!("Failed to initialize shell: {err}")))?;
-	let mut core = ShellSessionCore { session, slot, filesystem: config.filesystem.clone(), cwd };
+	let mut core = ShellSessionCore {
+		session,
+		slot,
+		filesystem: config.filesystem.clone(),
+		cwd,
+		errexit: false,
+	};
 
 	// A seed already holds both.
 	if config.seed.is_none() {
@@ -1065,11 +1168,8 @@ async fn run_process_command(
 	install_run_filesystem(session, options, &cancel_token);
 	let result: Result<CommandResult> = async {
 		let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
-		let scope = CommandScope {
-			options,
-			env: command_env(options.env.as_ref()),
-			cancel: cancel_token.clone(),
-		};
+		let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
+		let scope = CommandScope::new(options, cancel_token.clone());
 		let mut command = options.command.clone();
 		ensure_trailing_newline_for_heredoc(&mut command);
 		let run = scope.run_options(command, cwd, None);
@@ -1078,7 +1178,7 @@ async fn run_process_command(
 			.run_with(run, process_stdio(), cancel_token.clone())
 			.await;
 		if let Ok(outcome) = &result {
-			session.cwd.clone_from(&outcome.cwd);
+			session.track(outcome);
 		}
 		if let Err(err) = drain_dropped_files(&session.slot, &cancel_token).await
 			&& let Some(mut stderr) = process_stdio().stderr
@@ -1086,11 +1186,7 @@ async fn run_process_command(
 			report_close_failure(&mut stderr, &err, &mut result);
 		}
 		let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-		Ok(CommandResult {
-			status:      outcome.status,
-			minimized:   None,
-			working_dir: session.cwd.to_str_lossy().into_owned(),
-		})
+		Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
 	}
 	.await;
 	restore_session_filesystem(session);
@@ -1107,7 +1203,7 @@ async fn run_setup(
 		.session
 		.run_with(RunOptions::new(command), null_stdio()?, cancel.clone())
 		.await?;
-	core.cwd = outcome.cwd;
+	core.track(&outcome);
 	Ok(())
 }
 
@@ -1215,12 +1311,24 @@ struct CommandRunOutput {
 
 /// What every session run of one command shares.
 struct CommandScope<'a> {
-	options: &'a ShellRunConfig,
-	env:     Vec<(BString, BString)>,
-	cancel:  CancellationToken,
+	options:   &'a ShellRunConfig,
+	env:       Vec<(BString, BString)>,
+	cancel:    CancellationToken,
+	/// No run of the command has started yet: the first turns `errexit`
+	/// off, so an earlier command's `set -e` never stops this one.
+	first_run: AtomicBool,
 }
 
-impl CommandScope<'_> {
+impl<'a> CommandScope<'a> {
+	fn new(options: &'a ShellRunConfig, cancel: CancellationToken) -> Self {
+		Self {
+			options,
+			env: command_env(options.env.as_ref()),
+			cancel,
+			first_run: AtomicBool::new(true),
+		}
+	}
+
 	/// The session run of `command`; `cwd` moves the shell first.
 	fn run_options(
 		&self,
@@ -1250,6 +1358,7 @@ impl CommandScope<'_> {
 				.trace
 				.as_ref()
 				.map(|trace| Arc::clone(trace) as Arc<dyn crate::bash::EventSink>),
+			reset_errexit: self.first_run.swap(false, Ordering::Relaxed),
 		}
 	}
 }
@@ -1374,8 +1483,8 @@ async fn run_shell_command_in_filesystem(
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
 	let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
-	let scope =
-		CommandScope { options, env: command_env(options.env.as_ref()), cancel: cancel_token };
+	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
+	let scope = CommandScope::new(options, cancel_token);
 
 	let minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
 		minimizer::engine::mode_for(&options.command, config)
@@ -1383,7 +1492,7 @@ async fn run_shell_command_in_filesystem(
 		minimizer::engine::MinimizerMode::None
 	};
 
-	let (status, minimized) = match minimizer_mode {
+	let (status, exited, minimized) = match minimizer_mode {
 		minimizer::engine::MinimizerMode::SegmentedChain => {
 			run_shell_command_segmented_chain(session, &scope, cwd, on_chunk).await?
 		},
@@ -1392,7 +1501,7 @@ async fn run_shell_command_in_filesystem(
 		},
 	};
 
-	Ok(CommandResult { status, minimized, working_dir: session.cwd.to_str_lossy().into_owned() })
+	Ok(CommandResult::ended(session, &started_in, status, exited, minimized))
 }
 
 async fn run_shell_command_single(
@@ -1401,7 +1510,7 @@ async fn run_shell_command_single(
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
 	minimizer_mode: minimizer::engine::MinimizerMode,
-) -> Result<(i32, Option<MinimizerResult>)> {
+) -> Result<(i32, bool, Option<MinimizerResult>)> {
 	debug_assert!(!matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain));
 	let options = scope.options;
 
@@ -1427,6 +1536,7 @@ async fn run_shell_command_single(
 	)
 	.await?;
 	let status = command_run.outcome.status;
+	let exited = command_run.outcome.exited;
 
 	let mut minimized_out = None;
 	if let Some(buffered) = command_run.buffered
@@ -1470,7 +1580,7 @@ async fn run_shell_command_single(
 		}
 	}
 
-	Ok((status, minimized_out))
+	Ok((status, exited, minimized_out))
 }
 
 /// The source of a chain segment whose failure must not trip `set -e`: the
@@ -1486,7 +1596,7 @@ async fn run_shell_command_segmented_chain(
 	scope: &CommandScope<'_>,
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
-) -> Result<(i32, Option<MinimizerResult>)> {
+) -> Result<(i32, bool, Option<MinimizerResult>)> {
 	let options = scope.options;
 	let unsegmented = minimizer::engine::MinimizerMode::None;
 	let Some(config) = options.minimizer.as_ref() else {
@@ -1509,6 +1619,7 @@ async fn run_shell_command_segmented_chain(
 	let mut aggregate = Some(ChainCapture::new());
 	let mut previous_succeeded = true;
 	let mut last_status = None;
+	let mut ended_early = false;
 	let max_capture_bytes = config.max_capture_bytes as usize;
 	for segment in segments {
 		if segment.run_if_previous_succeeded && !previous_succeeded {
@@ -1547,6 +1658,7 @@ async fn run_shell_command_segmented_chain(
 		.await?;
 
 		let exit = command_run.outcome.status;
+		let exited = command_run.outcome.exited;
 		previous_succeeded = exit == 0;
 
 		if let Some(buffered) = command_run.buffered {
@@ -1578,8 +1690,11 @@ async fn run_shell_command_segmented_chain(
 		}
 
 		// `exit` and errexit end the command (the session itself stays usable).
-		let keep_running = !command_run.outcome.exited && !scope.cancel.is_cancelled();
+		let keep_running = !exited && !scope.cancel.is_cancelled();
 		last_status = Some(exit);
+		if exited {
+			ended_early = true;
+		}
 		if !keep_running {
 			break;
 		}
@@ -1617,7 +1732,7 @@ async fn run_shell_command_segmented_chain(
 	// not minimized — `minimized_out` stays `None`, matching the whole-command
 	// path and `apply_shell_minimizer`.
 
-	Ok((status, minimized_out))
+	Ok((status, ended_early, minimized_out))
 }
 
 /// Run `command` once on the session, its stdout and stderr merged into one
@@ -1693,7 +1808,7 @@ async fn run_shell_command_once(
 		.run_with(run, stdio, cancel_token.clone())
 		.await;
 	if let Ok(outcome) = &result {
-		session.cwd.clone_from(&outcome.cwd);
+		session.track(outcome);
 	}
 
 	if let Err(err) = drain_dropped_files(&session.slot, &cancel_token).await {
@@ -1703,14 +1818,22 @@ async fn run_shell_command_once(
 	drop(diagnostics);
 
 	// The foreground command can complete while background jobs keep the
-	// stdout/stderr pipe open. Don't hang forever waiting for EOF; drain output
-	// for a short period, then cancel. A cancelled run is the exception: the
-	// processes its cancel signalled may still be running their TERM traps, so
-	// the reader stays open until they close the pipe or the cancel bridge
-	// releases it (`CANCEL_READER_GRACE`).
+	// stdout/stderr pipe open. Don't hang forever waiting for EOF: once the
+	// pipe has been quiet for a short period, stop waiting for more. That
+	// cancel ends the wait, not the read of what the command wrote: on Unix the
+	// reader then takes what the pipe holds and ends (`next_read`), so output
+	// written before the end is kept even when the reader runs late. A reader
+	// parked on a consumer that stopped taking chunks never sees the cancel, so
+	// it is aborted once `READER_SHUTDOWN_TIMEOUT` has passed. A cancelled run
+	// is the exception: the processes its cancel signalled may still be running
+	// their TERM traps, so the reader stays open until they close the pipe or
+	// the cancel bridge releases it (`CANCEL_READER_GRACE`).
 	const POST_EXIT_IDLE: Duration = Duration::from_millis(250);
 	const POST_EXIT_MAX: Duration = Duration::from_secs(2);
-	const READER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+	// Sized for a stuck consumer, not for the read, which the cancel already
+	// caps. Shorter than `CANCEL_RUN_GRACE`, so a run cancelled while it waits
+	// here still ends within that grace and keeps its session.
+	const READER_SHUTDOWN_TIMEOUT: Duration = CANCEL_READER_GRACE;
 
 	let cancelled = cancel_token.is_cancelled();
 	let mut reader_finished = false;
@@ -1781,11 +1904,8 @@ async fn run_shell_command_streams_in_filesystem(
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
 	let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
-	let scope = CommandScope {
-		options,
-		env: command_env(options.env.as_ref()),
-		cancel: cancel_token.clone(),
-	};
+	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
+	let scope = CommandScope::new(options, cancel_token.clone());
 
 	let (stdout_reader, stdout_writer) = pipe_to_files("stdout")?;
 	let (stderr_reader, stderr_writer) = pipe_to_files("stderr")?;
@@ -1832,7 +1952,7 @@ async fn run_shell_command_streams_in_filesystem(
 		.run_with(run, stdio, cancel_token.clone())
 		.await;
 	if let Ok(outcome) = &result {
-		session.cwd.clone_from(&outcome.cwd);
+		session.track(outcome);
 	}
 
 	if let Err(err) = drain_dropped_files(&session.slot, &cancel_token).await {
@@ -1841,12 +1961,15 @@ async fn run_shell_command_streams_in_filesystem(
 	// Release the extra writer so the stderr reader can reach EOF.
 	drop(diagnostics);
 
-	// As in `run_shell_command_once`: a short drain after the run, except
-	// that a cancelled run's readers stay open for its TERM traps until the
-	// cancel bridge releases them.
+	// As in `run_shell_command_once`: a short wait for more after the run
+	// (250 ms of quiet, and at most 2 s), which a cancel ends. On Unix it ends
+	// it without losing what the pipes hold; elsewhere the readers stop at the
+	// cancel. A reader still running `READER_SHUTDOWN_TIMEOUT` after the cancel
+	// is aborted. A cancelled run's readers stay open for its TERM traps until
+	// the cancel bridge releases them.
 	const POST_EXIT_IDLE: Duration = Duration::from_millis(250);
 	const POST_EXIT_MAX: Duration = Duration::from_secs(2);
-	const READER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+	const READER_SHUTDOWN_TIMEOUT: Duration = CANCEL_READER_GRACE;
 
 	let cancelled = cancel_token.is_cancelled();
 	let mut stdout_finished = false;
@@ -1881,8 +2004,11 @@ async fn run_shell_command_streams_in_filesystem(
 	if !stdout_finished || !stderr_finished {
 		reader_cancel.cancel();
 	}
+	// One deadline for both readers, so the two waits together stay under
+	// `CANCEL_RUN_GRACE`.
+	let deadline = time::Instant::now() + READER_SHUTDOWN_TIMEOUT;
 	if !stdout_finished
-		&& time::timeout(READER_SHUTDOWN_TIMEOUT, &mut stdout_handle)
+		&& time::timeout_at(deadline, &mut stdout_handle)
 			.await
 			.is_err()
 	{
@@ -1890,7 +2016,7 @@ async fn run_shell_command_streams_in_filesystem(
 		let _ = stdout_handle.await;
 	}
 	if !stderr_finished
-		&& time::timeout(READER_SHUTDOWN_TIMEOUT, &mut stderr_handle)
+		&& time::timeout_at(deadline, &mut stderr_handle)
 			.await
 			.is_err()
 	{
@@ -1901,11 +2027,7 @@ async fn run_shell_command_streams_in_filesystem(
 	let _ = cancel_bridge.await;
 
 	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-	Ok(CommandResult {
-		status:      outcome.status,
-		minimized:   None,
-		working_dir: session.cwd.to_str_lossy().into_owned(),
-	})
+	Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
 }
 
 async fn read_output_bytes(
@@ -1923,23 +2045,13 @@ async fn read_output_bytes(
 	#[cfg(not(unix))]
 	let mut reader = tokio::fs::File::from_std(reader);
 
+	#[cfg(unix)]
+	let mut drain = None;
 	loop {
 		let mut buf = vec![0u8; BUF];
 		#[cfg(unix)]
-		let n = {
-			let Ok(mut readiness) = (tokio::select! {
-				ready = reader.readable() => ready,
-				() = cancel_token.cancelled() => break,
-			}) else {
-				break;
-			};
-			match readiness.try_io(|inner| read_nonblocking(inner.get_ref(), &mut buf)) {
-				Ok(Ok(0)) => break,
-				Ok(Ok(n)) => n,
-				Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Ok(Err(_)) => break,
-				Err(_would_block) => continue,
-			}
+		let Some(n) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
+			break;
 		};
 		#[cfg(not(unix))]
 		let n = {
@@ -1957,8 +2069,10 @@ async fn read_output_bytes(
 		};
 		let _ = activity.try_send(());
 		buf.truncate(n);
+		// Awaited, as in `emit_chunk`: a full bounded sink parks this task, which
+		// the post-exit wait can abort, not the runtime thread under it.
 		if let Some(sink) = sink.as_ref()
-			&& sink.send(Bytes::from(buf)).is_err()
+			&& sink.send_async(Bytes::from(buf)).await.is_err()
 		{
 			// Receiver dropped — stop forwarding and let the pipe close.
 			break;
@@ -2023,22 +2137,12 @@ async fn read_output(
 	#[cfg(not(unix))]
 	tokio::pin!(reader);
 
+	#[cfg(unix)]
+	let mut drain = None;
 	loop {
 		#[cfg(unix)]
-		let n = {
-			let Ok(mut readiness) = (tokio::select! {
-				ready = reader.readable() => ready,
-				() = cancel_token.cancelled() => break,
-			}) else {
-				break;
-			};
-			match readiness.try_io(|inner| read_nonblocking(inner.get_ref(), &mut buf)) {
-				Ok(Ok(0)) => break,
-				Ok(Ok(n)) => n,
-				Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Ok(Err(_)) => break,
-				Err(_would_block) => continue,
-			}
+		let Some(n) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
+			break;
 		};
 		#[cfg(not(unix))]
 		let n = {
@@ -2104,22 +2208,12 @@ async fn read_output_buffered(
 	#[cfg(not(unix))]
 	tokio::pin!(reader);
 
+	#[cfg(unix)]
+	let mut drain = None;
 	loop {
 		#[cfg(unix)]
-		let n = {
-			let Ok(mut readiness) = (tokio::select! {
-				ready = reader.readable() => ready,
-				() = cancel_token.cancelled() => break,
-			}) else {
-				break;
-			};
-			match readiness.try_io(|inner| read_nonblocking(inner.get_ref(), &mut buf)) {
-				Ok(Ok(0)) => break,
-				Ok(Ok(n)) => n,
-				Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Ok(Err(_)) => break,
-				Err(_would_block) => continue,
-			}
+		let Some(n) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
+			break;
 		};
 		#[cfg(not(unix))]
 		let n = {
@@ -2186,7 +2280,9 @@ async fn read_output_buffered(
 #[cfg(unix)]
 fn register_nonblocking_pipe(reader: fs::File) -> io::Result<tokio::io::unix::AsyncFd<fs::File>> {
 	set_nonblocking(&reader)?;
-	tokio::io::unix::AsyncFd::new(reader)
+	// SAFETY: the `File` keeps its descriptor open and unchanged for the
+	// `AsyncFd`'s lifetime.
+	Ok(unsafe { tokio::io::unix::AsyncFd::register(reader) }?)
 }
 
 #[cfg(unix)]
@@ -2216,6 +2312,74 @@ fn read_nonblocking<T: std::os::fd::AsRawFd>(file: &T, buf: &mut [u8]) -> io::Re
 		Err(io::Error::last_os_error())
 	} else {
 		Ok(read as usize)
+	}
+}
+
+/// The next read of an output pipe: `Some(n)` bytes read, or `None` at end of
+/// file, on an error, or once a cancelled reader has read what the pipe held.
+///
+/// A cancel (the run's post-exit wait, or the cancel bridge) ends the wait for
+/// more output, never the read of output already written: on it the reader
+/// takes the bytes the pipe holds at that moment (`FIONREAD`) without waiting,
+/// then stops. So output the command wrote before it ended is kept when the
+/// reader runs late (on a loaded machine, after the post-exit wait's 250 ms),
+/// and a background job that keeps writing does not keep the reader reading.
+#[cfg(unix)]
+async fn next_read(
+	reader: &tokio::io::unix::AsyncFd<fs::File>,
+	buf: &mut [u8],
+	cancel_token: &CancellationToken,
+	drain: &mut Option<usize>,
+) -> Option<usize> {
+	loop {
+		if let Some(left) = drain {
+			let want = (*left).min(buf.len());
+			if want == 0 {
+				return None;
+			}
+			return match read_nonblocking(reader.get_ref(), &mut buf[..want]) {
+				Ok(0) => None,
+				Ok(n) => {
+					*left -= n;
+					Some(n)
+				},
+				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+				// `WouldBlock` included: nothing more was queued.
+				Err(_) => None,
+			};
+		}
+		// The cancel first, so the snapshot is taken on it and no normal read
+		// comes between.
+		let mut readiness = tokio::select! {
+			biased;
+			() = cancel_token.cancelled() => {
+				*drain = Some(queued_bytes(reader.get_ref()));
+				continue;
+			}
+			ready = reader.readable() => ready.ok()?,
+		};
+		match readiness.try_io(|inner| read_nonblocking(inner.get_ref(), buf)) {
+			Ok(Ok(0)) => return None,
+			Ok(Ok(n)) => return Some(n),
+			Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {},
+			Ok(Err(_)) => return None,
+			Err(_would_block) => {},
+		}
+	}
+}
+
+/// How many bytes `file`, a pipe's read end, holds (`FIONREAD`); 0 if that
+/// cannot be read.
+#[cfg(unix)]
+fn queued_bytes<T: std::os::fd::AsRawFd>(file: &T) -> usize {
+	let mut queued: libc::c_int = 0;
+	// SAFETY: `FIONREAD` writes one `c_int` through the pointer, which is valid
+	// for that write; the fd stays open for the call.
+	let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &raw mut queued) };
+	if rc < 0 {
+		0
+	} else {
+		usize::try_from(queued).unwrap_or(0)
 	}
 }
 

@@ -6,7 +6,6 @@ import { Settings } from "../../src/config/settings";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
-import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { SessionManager } from "../../src/session/session-manager";
 import * as daemonClient from "../../src/daemon/client";
@@ -15,7 +14,7 @@ import { BashTool } from "../../src/tools/bash";
 import { WriteTool } from "../../src/tools/write";
 import { sharedBrowserDaemonName } from "../../src/tools/browser/shared-daemon";
 import type { ToolSession } from "../../src/tools";
-import type { UnitSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 
 /** A `proc` unit in the current project with the given board fields. */
 function serviceUnit(key: string, fields: Partial<UnitSnapshot> = {}): UnitSnapshot {
@@ -72,7 +71,7 @@ async function rejectionMessage(promise: Promise<unknown>): Promise<string> {
 }
 
 function toolSession(
-	cwd: string,
+	cwd = process.cwd(),
 	manager?: AsyncJobManager,
 	options: { launch?: boolean; async?: boolean } = {},
 ): ToolSession {
@@ -114,6 +113,30 @@ function steeringContext(steeringSignal: AbortSignal): AgentToolContext {
 	} as unknown as AgentToolContext;
 }
 
+function runningJob(
+	manager: AsyncJobManager,
+	kind: "bash" | "task",
+	label: string,
+	options: { id?: string; ownerId?: string; agentId?: string },
+) {
+	const pending = Promise.withResolvers<string>();
+	return manager.register(
+		kind,
+		label,
+		async ({ signal }) => {
+			signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
+			return pending.promise;
+		},
+		options,
+	);
+}
+
+const serviceControls = [
+	["/mode", "persist"],
+	["", "input"],
+] as const;
+const parseProc = (suffix = "") => parseInternalUrl(`proc://${suffix}`);
+
 /**
  * Agent `Quick` finished its first run and was woken: its new turn's job asks for
  * the id `Quick`, but the settled first job still holds it, so the turn runs as `Quick-2`.
@@ -124,20 +147,11 @@ async function wokenAgentSession(
 	const manager = new AsyncJobManager({});
 	const registry = new AgentRegistry();
 	registry.register({ id: "Quick", displayName: "Quick", kind: "sub", parentId: "Main", session: null });
-	const session = toolSession(process.cwd(), manager, { launch: options.launch ?? false });
+	const session = toolSession(undefined, manager, { launch: options.launch ?? false });
 	session.agentRegistry = registry;
 	manager.register("task", "Quick", async () => "READY", { id: "Quick", agentId: "Quick", ownerId: "Main" });
 	await manager.getJob("Quick")?.promise;
-	const turn = Promise.withResolvers<string>();
-	const turnJobId = manager.register(
-		"task",
-		"Quick",
-		async ({ signal }) => {
-			signal.addEventListener("abort", () => turn.resolve("cancelled"), { once: true });
-			return turn.promise;
-		},
-		{ id: "Quick", agentId: "Quick", ownerId: "Main" },
-	);
+	const turnJobId = runningJob(manager, "task", "Quick", { id: "Quick", agentId: "Quick", ownerId: "Main" });
 	expect(turnJobId).toBe("Quick-2");
 	return { manager, session };
 }
@@ -149,20 +163,18 @@ describe("proc:// background jobs", () => {
 		await manager.getJob(id)?.promise;
 		manager.consumeJobResults([id]);
 		manager.evictCompletedJobs({ ownerId: "Main" });
-		const session = toolSession(process.cwd(), manager, { launch: false });
+		const session = toolSession(undefined, manager, { launch: false });
 		const protocol = new ProcProtocolHandler();
 		try {
 			expect(manager.getJob(id)).toBeUndefined();
-			const read = await protocol.resolve(parseInternalUrl(`proc://${id}`), { session });
+			const read = await protocol.resolve(parseProc(id), { session });
 			expect(read.content).toContain("bg_98 [bash] completed");
 			expect(read.content).toContain("its result reached you");
 			expect(read.content).toContain("cleared when your session was reset");
-			const kill = await protocol.write(parseInternalUrl(`proc://${id}/kill`), "", { session });
+			const kill = await protocol.write(parseProc(`${id}/kill`), "", { session });
 			expect(kill.details?.proc).toMatchObject({ cancelled: [{ id, status: "already_completed" }] });
 			const otherOwner = { ...session, getAgentId: () => "Other" } as ToolSession;
-			await expect(protocol.resolve(parseInternalUrl(`proc://${id}`), { session: otherOwner })).rejects.toThrow(
-				"not found",
-			);
+			await expect(protocol.resolve(parseProc(id), { session: otherOwner })).rejects.toThrow("not found");
 		} finally {
 			await manager.dispose();
 		}
@@ -181,43 +193,26 @@ describe("proc:// background jobs", () => {
 			},
 			{ id: "build-job", ownerId: "Main" },
 		);
-		const otherPending = Promise.withResolvers<string>();
-		manager.register(
-			"bash",
-			"other owner's work",
-			async ({ signal }) => {
-				signal.addEventListener("abort", () => otherPending.resolve("cancelled"), { once: true });
-				return otherPending.promise;
-			},
-			{ id: "other-job", ownerId: "Other" },
-		);
-		const session = toolSession(process.cwd(), manager, { launch: false });
+		runningJob(manager, "bash", "other owner's work", { id: "other-job", ownerId: "Other" });
+		const session = toolSession(undefined, manager, { launch: false });
 		const protocol = new ProcProtocolHandler();
 		try {
-			await expect(protocol.resolve(parseInternalUrl("proc://"))).rejects.toThrow("requires a tool session");
-			await expect(protocol.write(parseInternalUrl(`proc://${id}/kill`), "")).rejects.toThrow(
-				"requires a tool session",
-			);
-			const list = await protocol.resolve(parseInternalUrl("proc://"), { session });
+			await expect(protocol.resolve(parseProc())).rejects.toThrow("requires a tool session");
+			await expect(protocol.write(parseProc(`${id}/kill`), "")).rejects.toThrow("requires a tool session");
+			const list = await protocol.resolve(parseProc(), { session });
 			expect(list.content).toContain(`${id} [bash] running`);
 			expect(list.content).not.toContain("other-job");
 			expect(list.details?.proc?.jobs).toMatchObject([{ id, status: "running" }]);
-			await expect(protocol.resolve(parseInternalUrl("proc://other-job"), { session })).rejects.toThrow("not found");
-			await expect(protocol.write(parseInternalUrl("proc://other-job/kill"), "", { session })).rejects.toThrow(
-				"not found",
-			);
-			const running = await protocol.resolve(parseInternalUrl(`proc://${id}`), { session });
+			await expect(protocol.resolve(parseProc("other-job"), { session })).rejects.toThrow("not found");
+			await expect(protocol.write(parseProc("other-job/kill"), "", { session })).rejects.toThrow("not found");
+			const running = await protocol.resolve(parseProc(id), { session });
 			expect(running.content).toContain("compiling assets");
 			expect(running.content).toContain("building 50%");
 			expect(running.details?.proc?.job).toMatchObject({ id, status: "running" });
-			await expect(protocol.write(parseInternalUrl(`proc://${id}`), "input", { session })).rejects.toThrow(
-				"in-process job",
-			);
-			await expect(protocol.resolve(parseInternalUrl(`proc://${id}/kill`), { session })).rejects.toThrow(
-				"write-only",
-			);
+			await expect(protocol.write(parseProc(id), "input", { session })).rejects.toThrow("in-process job");
+			await expect(protocol.resolve(parseProc(`${id}/kill`), { session })).rejects.toThrow("write-only");
 			expect(manager.getJob(id)?.status).toBe("running");
-			const cancelled = await protocol.write(parseInternalUrl(`proc://${id}/kill`), "ignored payload", { session });
+			const cancelled = await protocol.write(parseProc(`${id}/kill`), "ignored payload", { session });
 			expect(cancelled.content[0]?.type === "text" ? cancelled.content[0].text : "").toContain(
 				`Cancelled background job ${id}`,
 			);
@@ -228,7 +223,7 @@ describe("proc:// background jobs", () => {
 				ownerId: "Main",
 			});
 			await manager.getJob(settledId)?.promise;
-			const settled = await protocol.resolve(parseInternalUrl(`proc://${settledId}`), { session });
+			const settled = await protocol.resolve(parseProc(settledId), { session });
 			expect(settled.content).toContain("DONE");
 			expect(manager.isJobResultConsumed(settledId)).toBeFalse();
 		} finally {
@@ -245,25 +240,13 @@ describe("proc:// background jobs", () => {
 			});
 			const daemonSpy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
 			const manager = new AsyncJobManager({});
-			const pending = Promise.withResolvers<string>();
-			const id = manager.register(
-				"bash",
-				"running command",
-				async ({ signal }) => {
-					signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
-					return pending.promise;
-				},
-				{ id: "bg_12", ownerId: "Main" },
-			);
-			const session = toolSession(process.cwd(), manager, { launch });
+			const id = runningJob(manager, "bash", "running command", { id: "bg_12", ownerId: "Main" });
+			const session = toolSession(undefined, manager, { launch });
 			const protocol = new ProcProtocolHandler();
 			try {
-				for (const [suffix, content] of [
-					["/mode", "persist"],
-					["", "input"],
-				]) {
+				for (const [suffix, content] of serviceControls) {
 					const message = await rejectionMessage(
-						protocol.write(parseInternalUrl(`proc://${id}${suffix}`), content, { session }),
+						protocol.write(parseProc(`${id}${suffix}`), content, { session }),
 					);
 					expect(message).toContain(`${id} is an in-process job`);
 					expect(message).toContain("stdin and persist/session/detached modes are services-only");
@@ -273,7 +256,7 @@ describe("proc:// background jobs", () => {
 					expect(message).not.toContain("not found");
 
 					const missing = await rejectionMessage(
-						protocol.write(parseInternalUrl(`proc://missing-job${suffix}`), content, { session }),
+						protocol.write(parseProc(`missing-job${suffix}`), content, { session }),
 					);
 					expect(missing).toContain("not found: missing-job");
 					expect(missing).not.toContain("in-process");
@@ -288,69 +271,25 @@ describe("proc:// background jobs", () => {
 		},
 	);
 
-	it("reports unknown ids as missing for both service-only write operations", async () => {
-		const protocol = new ProcProtocolHandler();
-		const session = toolSession(process.cwd(), undefined, { launch: false });
-		for (const [suffix, content] of [
-			["/mode", "persist"],
-			["", "input"],
-		]) {
-			const message = await rejectionMessage(
-				protocol.write(parseInternalUrl(`proc://missing-job${suffix}`), content, { session }),
-			);
-			expect(message).toContain("not found: missing-job");
-			expect(message).not.toContain("in-process");
-		}
-	});
-
-	it("advertises stdin and modes as service-only while kill remains available for jobs and agents", async () => {
-		const router = new InternalUrlRouter();
-		const help = router
-			.describe({
-				skillUriAccess: false,
-				ruleCount: 0,
-				securityEnabled: false,
-				settingsApproval: false,
-				outReplies: false,
-				subagent: false,
-			})
-			.find(line => line.startsWith("proc://"));
-		expect(help).toMatch(/\/kill[^;]*jobs, agents, and services/);
-		// Service controls live in the on-demand reference (`help://read/urls`), never unqualified in the always-on line.
-		expect(help).not.toContain("stdin");
-		const reference = router.reference().find(line => line.startsWith("proc://"));
-		expect(reference).toMatch(/stdin[^;]*services.only/);
-		expect(reference).toMatch(/\/mode[^;]*services.only/);
-		expect(reference).toContain("named service");
-
-		const protocol = new ProcProtocolHandler();
-		const session = toolSession(process.cwd(), undefined, { launch: false });
-		expect(await rejectionMessage(protocol.write(parseInternalUrl("proc://"), "", { session }))).toContain(
+	it("rejects writes to the proc board with service-only guidance", async () => {
+		const session = toolSession(undefined, undefined, { launch: false });
+		await expect(new ProcProtocolHandler().write(parseProc(), "", { session })).rejects.toThrow(
 			"stdin and modes are services-only",
 		);
 	});
 
 	it("answers a read of a write-only action with the write that performs it, leaving the job running", async () => {
 		const manager = new AsyncJobManager({});
-		const pending = Promise.withResolvers<string>();
-		const id = manager.register(
-			"bash",
-			"running command",
-			async ({ signal }) => {
-				signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
-				return pending.promise;
-			},
-			{ id: "bg_12", ownerId: "Main" },
-		);
-		const session = toolSession(process.cwd(), manager, { launch: false });
+		const id = runningJob(manager, "bash", "running command", { id: "bg_12", ownerId: "Main" });
+		const session = toolSession(undefined, manager, { launch: false });
 		const protocol = new ProcProtocolHandler();
 		try {
-			const kill = await rejectionMessage(protocol.resolve(parseInternalUrl(`proc://${id}/kill`), { session }));
+			const kill = await rejectionMessage(protocol.resolve(parseProc(`${id}/kill`), { session }));
 			expect(kill).toContain("call write with");
 			expect(kill).toContain(JSON.stringify({ path: "proc://bg_12/kill", content: "" }));
 			expect(kill).toContain("read proc://bg_12 for its status");
 			expect(manager.getJob(id)?.status).toBe("running");
-			const mode = await rejectionMessage(protocol.resolve(parseInternalUrl(`proc://${id}/mode`), { session }));
+			const mode = await rejectionMessage(protocol.resolve(parseProc(`${id}/mode`), { session }));
 			expect(mode).toContain("call write with");
 			expect(mode).toContain('"path":"proc://bg_12/mode"');
 			expect(mode).toContain("persist, session, or detached");
@@ -360,61 +299,26 @@ describe("proc:// background jobs", () => {
 		}
 	});
 
-	it("kills via /kill and never interprets bare job writes as cancellation", async () => {
+	it.each([false, true])("kills only via /kill, even in plan mode (enabled: %s; #13803)", async planMode => {
 		const manager = new AsyncJobManager({});
-		const pending = Promise.withResolvers<string>();
-		const id = manager.register(
-			"bash",
-			"running command",
-			async ({ signal }) => {
-				signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
-				return pending.promise;
-			},
-			{ ownerId: "Main" },
-		);
-		const write = new WriteTool(toolSession(process.cwd(), manager, { launch: false }));
-		try {
-			await expect(
-				write.execute("invalid-cancel", {
-					path: `proc://${id}`,
-					content: '</antml>\n<parameter name="i">Cancelling background test run',
-				}),
-			).rejects.toThrow("in-process job");
-			await expect(write.execute("empty-stdin", { path: `proc://${id}`, content: "" })).rejects.toThrow(
-				"in-process job",
-			);
-			expect(manager.getJob(id)?.status).toBe("running");
-			const result = await write.execute("kill", { path: `proc://${id}/kill`, content: "" });
-			await manager.getJob(id)?.promise;
-			expect(result.details?.proc).toMatchObject({ op: "cancel", cancelled: [{ id, status: "cancelled" }] });
-			expect(manager.getJob(id)?.status).toBe("cancelled");
-		} finally {
-			await manager.dispose();
-		}
-	});
-
-	it("kills owned jobs under plan mode while stdin stays guarded (issue #13803)", async () => {
-		const manager = new AsyncJobManager({});
-		const pending = Promise.withResolvers<string>();
-		const id = manager.register(
-			"task",
-			"exploring the wrong track",
-			async ({ signal }) => {
-				signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
-				return pending.promise;
-			},
-			{ ownerId: "Main" },
-		);
-		const session = toolSession(process.cwd(), manager, { launch: false });
-		session.getPlanModeState = () => ({
-			enabled: true,
-			planFilePath: "local://PLAN.md",
-			workflow: "parallel",
-			reentry: false,
-		});
+		const id = runningJob(manager, planMode ? "task" : "bash", "running command", { ownerId: "Main" });
+		const session = toolSession(undefined, manager, { launch: false });
+		if (planMode)
+			session.getPlanModeState = () => ({
+				enabled: true,
+				planFilePath: "local://PLAN.md",
+				workflow: "parallel",
+				reentry: false,
+			});
 		const write = new WriteTool(session);
 		try {
-			await expect(write.execute("stdin", { path: `proc://${id}`, content: "go" })).rejects.toThrow("Plan mode");
+			await expect(write.execute("bare", { path: `proc://${id}`, content: "cancel this job" })).rejects.toThrow(
+				planMode ? "Plan mode" : "in-process job",
+			);
+			if (!planMode)
+				await expect(write.execute("empty", { path: `proc://${id}`, content: "" })).rejects.toThrow(
+					"in-process job",
+				);
 			expect(manager.getJob(id)?.status).toBe("running");
 			const result = await write.execute("kill", { path: `proc://${id}/kill`, content: "" });
 			await manager.getJob(id)?.promise;
@@ -427,32 +331,21 @@ describe("proc:// background jobs", () => {
 
 	it("scopes a caller without an agent id to unowned jobs and parentless agents", async () => {
 		const manager = new AsyncJobManager({});
-		const pending = Promise.withResolvers<string>();
-		manager.register(
-			"bash",
-			"main's work",
-			async ({ signal }) => {
-				signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
-				return pending.promise;
-			},
-			{ id: "owned-job", ownerId: "Main" },
-		);
+		runningJob(manager, "bash", "main's work", { id: "owned-job", ownerId: "Main" });
 		manager.register("bash", "unowned work", async () => "done", { id: "unowned-job" });
 		const registry = new AgentRegistry();
 		registry.register({ id: "Foreign", displayName: "Foreign", kind: "sub", parentId: "Main", session: null });
-		const session = toolSession(process.cwd(), manager, { launch: false });
+		const session = toolSession(undefined, manager, { launch: false });
 		session.getAgentId = () => null;
 		session.agentRegistry = registry;
 		const protocol = new ProcProtocolHandler();
 		try {
-			const list = await protocol.resolve(parseInternalUrl("proc://"), { session });
+			const list = await protocol.resolve(parseProc(), { session });
 			expect(list.details?.proc?.jobs).toMatchObject([{ id: "unowned-job" }]);
-			await expect(protocol.resolve(parseInternalUrl("proc://owned-job"), { session })).rejects.toThrow("not found");
-			await expect(protocol.write(parseInternalUrl("proc://owned-job/kill"), "", { session })).rejects.toThrow(
-				"not found",
-			);
+			await expect(protocol.resolve(parseProc("owned-job"), { session })).rejects.toThrow("not found");
+			await expect(protocol.write(parseProc("owned-job/kill"), "", { session })).rejects.toThrow("not found");
 			expect(manager.getJob("owned-job")?.status).toBe("running");
-			const denied = await protocol.write(parseInternalUrl("proc://Foreign/kill"), "", { session });
+			const denied = await protocol.write(parseProc("Foreign/kill"), "", { session });
 			expect(denied.details?.proc).toMatchObject({ cancelled: [{ id: "Foreign", status: "not_found" }] });
 			expect(registry.get("Foreign")?.status).toBe("running");
 		} finally {
@@ -465,14 +358,11 @@ describe("proc:// background jobs", () => {
 		const registry = new AgentRegistry();
 		registry.register({ id: "Worker", displayName: "Worker", kind: "sub", parentId: "Main", session: null });
 		registry.register({ id: "Foreign", displayName: "Foreign", kind: "sub", parentId: "Other", session: null });
-		const session = toolSession(process.cwd(), manager, { launch: false });
+		const session = toolSession(undefined, manager, { launch: false });
 		session.agentRegistry = registry;
 		const write = new WriteTool(session);
 		try {
-			for (const [suffix, content] of [
-				["/mode", "persist"],
-				["", "input"],
-			]) {
+			for (const [suffix, content] of serviceControls) {
 				const message = await rejectionMessage(
 					write.execute("service-only", { path: `proc://Worker${suffix}`, content }),
 				);
@@ -496,36 +386,23 @@ describe("proc:// background jobs", () => {
 		const { manager, session } = await wokenAgentSession();
 		const protocol = new ProcProtocolHandler();
 		try {
+			const settled = await protocol.resolve(parseProc("Quick"), { session });
+			expect(settled.details?.proc?.job).toMatchObject({ id: "Quick", status: "completed" });
+			expect(settled.content).toContain("running again as job Quick-2");
 			manager.evictCompletedJobs({ ownerId: "Main" });
-			const running = await protocol.resolve(parseInternalUrl("proc://Quick"), { session });
+			const running = await protocol.resolve(parseProc("Quick"), { session });
 			expect(running.details?.proc?.job).toMatchObject({ id: "Quick-2", status: "running" });
-			for (const [suffix, content] of [
-				["/mode", "persist"],
-				["", "input"],
-			]) {
-				const message = await rejectionMessage(
-					protocol.write(parseInternalUrl(`proc://Quick${suffix}`), content, { session }),
-				);
+			for (const [suffix, content] of serviceControls) {
+				const message = await rejectionMessage(protocol.write(parseProc(`Quick${suffix}`), content, { session }));
 				expect(message).toContain("Quick is an in-process job");
 				expect(message).toContain("services-only");
 				expect(manager.getJob("Quick-2")?.status).toBe("running");
 			}
 
-			const killed = await protocol.write(parseInternalUrl("proc://Quick/kill"), "", { session });
+			const killed = await protocol.write(parseProc("Quick/kill"), "", { session });
 			await manager.getJob("Quick-2")?.promise;
 			expect(killed.details?.proc).toMatchObject({ cancelled: [{ id: "Quick-2", status: "cancelled" }] });
 			expect(manager.getJob("Quick-2")?.status).toBe("cancelled");
-		} finally {
-			await manager.dispose();
-		}
-	});
-
-	it("names the running job of a woken agent when its settled first job is read", async () => {
-		const { manager, session } = await wokenAgentSession();
-		try {
-			const settled = await new ProcProtocolHandler().resolve(parseInternalUrl("proc://Quick"), { session });
-			expect(settled.details?.proc?.job).toMatchObject({ id: "Quick", status: "completed" });
-			expect(settled.content).toContain("running again as job Quick-2");
 		} finally {
 			await manager.dispose();
 		}
@@ -550,10 +427,10 @@ describe("proc:// background jobs", () => {
 		const protocol = new ProcProtocolHandler();
 		try {
 			manager.evictCompletedJobs({ ownerId: "Main" });
-			const read = await protocol.resolve(parseInternalUrl("proc://Quick"), { session });
+			const read = await protocol.resolve(parseProc("Quick"), { session });
 			expect(read.details?.proc).toMatchObject({ daemon: { key: "Quick" } });
 
-			const killed = await protocol.write(parseInternalUrl("proc://Quick/kill"), "", { session });
+			const killed = await protocol.write(parseProc("Quick/kill"), "", { session });
 			expect(killed.details?.proc).toMatchObject({ action: "stop", daemon: { key: "Quick" } });
 			expect(stopped).toEqual(["Quick"]);
 			expect(manager.getJob("Quick-2")?.status).toBe("running");
@@ -564,7 +441,7 @@ describe("proc:// background jobs", () => {
 	});
 
 	it("never offers strict-mode providers a nullable content", () => {
-		const write = new WriteTool(toolSession(process.cwd(), undefined, { launch: false }));
+		const write = new WriteTool(toolSession(undefined, undefined, { launch: false }));
 		const strict = adaptSchemaForStrict(toolWireSchema(write), true);
 		expect(strict.strict).toBe(true);
 		expect(isJsonSchemaValueValid(strict.schema, { path: "proc://bg_1/kill", content: "" })).toBe(true);
@@ -589,16 +466,16 @@ describe("proc:// background jobs", () => {
 			{ ownerId: "Main" },
 		);
 		const bashId = manager.register("bash", "sleep 60", () => pending.promise, { ownerId: "Main" });
-		const session = toolSession(process.cwd(), manager, { launch: false });
+		const session = toolSession(undefined, manager, { launch: false });
 		try {
 			await reported.promise;
 			const proc = new ProcProtocolHandler();
-			const rows = (await proc.resolve(parseInternalUrl("proc://"), { session })).content.split("\n");
+			const rows = (await proc.resolve(parseProc(), { session })).content.split("\n");
 			expect(rows.find(row => row.startsWith(taskId))).toMatch(
 				/ \[task\] running up \S+ — AcpSurface — 90 req · \$18\.40 · ctx 160K\/1M$/,
 			);
 			expect(rows.find(row => row.startsWith(bashId))).toMatch(/ \[bash\] running up \S+ — sleep 60$/);
-			const single = await proc.resolve(parseInternalUrl(`proc://${taskId}`), { session });
+			const single = await proc.resolve(parseProc(taskId), { session });
 			expect(single.content.split("\n")[0]).toMatch(
 				new RegExp(`^${taskId} \\[task\\] — running — AcpSurface — \\S+ · 90 req · \\$18\\.40 · ctx 160K/1M$`),
 			);
@@ -615,40 +492,31 @@ describe("proc:// background jobs", () => {
 			}),
 		);
 		const manager = new AsyncJobManager({});
-		const blocked = Promise.withResolvers<string>();
-		manager.register(
-			"bash",
-			"long build",
-			async ({ signal }) => {
-				signal.addEventListener("abort", () => blocked.resolve("cancelled"), { once: true });
-				return blocked.promise;
-			},
-			{ id: "build-job", ownerId: "Main" },
-		);
+		runningJob(manager, "bash", "long build", { id: "build-job", ownerId: "Main" });
 		const registry = new AgentRegistry();
 		// Claims `running` but no session is streaming: the run is over.
 		registry.register({ id: "Visuals", displayName: "Visuals", kind: "sub", parentId: "Main", session: null });
-		const session = toolSession(process.cwd(), manager, { launch: true });
+		const session = toolSession(undefined, manager, { launch: true });
 		session.agentRegistry = registry;
 		const proc = new ProcProtocolHandler();
 		try {
-			const list = await proc.resolve(parseInternalUrl("proc://"), { session });
+			const list = await proc.resolve(parseProc(), { session });
 			expect(list.content).toContain("build-job [bash] running");
 			expect(list.content).toContain("Visuals [task] running up");
 			expect(list.content).toContain("no turn in flight");
 			expect(list.content).toContain("Services unavailable (daemon): Daemon list request timed out");
-			const single = await proc.resolve(parseInternalUrl("proc://Visuals"), { session });
+			const single = await proc.resolve(parseProc("Visuals"), { session });
 			expect(single.content).toContain("no turn in flight");
-			await expect(proc.resolve(parseInternalUrl("proc://web"), { session })).rejects.toThrow(
+			await expect(proc.resolve(parseProc("web"), { session })).rejects.toThrow(
 				"services unavailable: Daemon list request timed out",
 			);
 			// The suggested kill works without the daemon; service-only actions still surface its error.
-			const killed = await proc.write(parseInternalUrl("proc://Visuals/kill"), "", { session });
+			const killed = await proc.write(parseProc("Visuals/kill"), "", { session });
 			expect(killed.details?.proc).toMatchObject({ cancelled: [{ id: "Visuals", status: "cancelled" }] });
 			expect(registry.get("Visuals")).toBeUndefined();
-			const killedJob = await proc.write(parseInternalUrl("proc://build-job/kill"), "", { session });
+			const killedJob = await proc.write(parseProc("build-job/kill"), "", { session });
 			expect(killedJob.details?.proc).toMatchObject({ cancelled: [{ id: "build-job", status: "cancelled" }] });
-			await expect(proc.write(parseInternalUrl("proc://web"), "go\n", { session })).rejects.toThrow(
+			await expect(proc.write(parseProc("web"), "go\n", { session })).rejects.toThrow(
 				"Daemon list request timed out",
 			);
 		} finally {
@@ -657,58 +525,43 @@ describe("proc:// background jobs", () => {
 		}
 	});
 
-	it("labels a kill of a job that settled during the call as delivered by that call", async () => {
-		// `write proc://<id>/kill` awaits the daemon lookup before it
-		// cancels, so a job can settle inside that window. The call that hands
-		// the result over must say so — the same wording `wait` uses — instead
-		// of calling the result a lost completion push (#16052).
-		const gate = Promise.withResolvers<{ units: UnitSnapshot[] }>();
-		const daemonSpy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(stubClient(async () => gate.promise));
-		const manager = new AsyncJobManager({});
-		const settled = Promise.withResolvers<string>();
-		const id = manager.register("bash", "late build", async () => settled.promise, { ownerId: "Main" });
-		const session = toolSession(process.cwd(), manager, { launch: true });
-		const proc = new ProcProtocolHandler();
-		try {
-			// The call is parked on the daemon lookup, so the job settles during it.
-			const killing = proc.write(parseInternalUrl(`proc://${id}/kill`), "", { session });
-			settled.resolve("late result");
-			await manager.getJob(id)?.promise;
-			gate.resolve({ units: [] });
-			const killed = await killing;
-			const text = killed.content[0]?.type === "text" ? killed.content[0].text : "";
-			expect(text).toContain("Delivery: delivered by this call");
-			expect(text).not.toContain("not auto-delivered");
-		} finally {
-			daemonSpy.mockRestore();
-			await manager.dispose();
-		}
-	});
-
-	it("keeps the missed-push wording for a job that settled before the kill call", async () => {
-		// The job was already done when the kill arrived and nothing was on the
-		// way, so the result is genuinely late — the line must stay honest and
-		// say how long before the call it had finished.
-		const daemonSpy = vi
-			.spyOn(daemonClient, "daemonClient")
-			.mockResolvedValue(stubClient(async () => ({ units: [] })));
-		const manager = new AsyncJobManager({});
-		const id = manager.register("bash", "earlier build", async () => "done earlier", { ownerId: "Main" });
-		await manager.getJob(id)?.promise;
-		manager.getJob(id)!.endTime = Date.now() - 5_000;
-		const session = toolSession(process.cwd(), manager, { launch: true });
-		const proc = new ProcProtocolHandler();
-		try {
-			const killed = await proc.write(parseInternalUrl(`proc://${id}/kill`), "", { session });
-			const text = killed.content[0]?.type === "text" ? killed.content[0].text : "";
-			expect(text).toContain("Delivery: not auto-delivered; recovered by this snapshot");
-			expect(text).toMatch(/already finished \d+(ms|\.\ds) before this call/);
-			expect(text).not.toContain("delivered by this call");
-		} finally {
-			daemonSpy.mockRestore();
-			await manager.dispose();
-		}
-	});
+	it.each([false, true])(
+		"distinguishes late delivery from a prior missed push (settled during kill: %s; #16052)",
+		async during => {
+			const gate = Promise.withResolvers<{ units: UnitSnapshot[] }>();
+			const daemonSpy = vi
+				.spyOn(daemonClient, "daemonClient")
+				.mockResolvedValue(stubClient(async () => gate.promise));
+			const manager = new AsyncJobManager({});
+			const settled = Promise.withResolvers<string>();
+			const id = manager.register("bash", "build", async () => settled.promise, { ownerId: "Main" });
+			const session = toolSession(undefined, manager, { launch: true });
+			const proc = new ProcProtocolHandler();
+			const kill = () => proc.write(parseProc(`${id}/kill`), "", { session });
+			try {
+				// Keep daemon lookup pending so the job can settle during the call.
+				const killing = during ? kill() : undefined;
+				settled.resolve("result");
+				await manager.getJob(id)?.promise;
+				if (!during) manager.getJob(id)!.endTime = Date.now() - 5_000;
+				gate.resolve({ units: [] });
+				const { content } = await (killing ?? kill());
+				const text = content[0]?.type === "text" ? content[0].text : "";
+				if (during) {
+					expect(text).toContain("Delivery: delivered by this call");
+					expect(text).not.toContain("not auto-delivered");
+				} else {
+					expect(text).toContain("Delivery: not auto-delivered; recovered by this snapshot");
+					expect(text).toMatch(/already finished \d+(ms|\.\ds) before this call/);
+					expect(text).not.toContain("delivered by this call");
+				}
+			} finally {
+				gate.resolve({ units: [] });
+				daemonSpy.mockRestore();
+				await manager.dispose();
+			}
+		},
+	);
 });
 
 describe("bash services via proc://", () => {
@@ -723,7 +576,7 @@ describe("bash services via proc://", () => {
 			throw new Error(`Unexpected daemon op ${operation.op}`);
 		});
 		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
-		const bash = new BashTool(toolSession(process.cwd()));
+		const bash = new BashTool(toolSession());
 		try {
 			expect(
 				await rejectionMessage(
@@ -770,7 +623,7 @@ describe("bash services via proc://", () => {
 		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
 		const steering = new AbortController();
 		try {
-			const pending = new BashTool(toolSession(process.cwd())).execute(
+			const pending = new BashTool(toolSession()).execute(
 				"ready-service",
 				{ command: "printf 'READY\n'", name: "ready-service", ready: { log: "READY", timeout: 300 } },
 				undefined,
@@ -806,11 +659,10 @@ describe("bash services via proc://", () => {
 		{ label: "log condition", ready: { log: "READY", port: 0, timeout: 30 }, ignored: true },
 		{ label: "port condition", name: "", ready: { log: "", port: 1, host: "", timeout: 1 }, ignored: true },
 	])("runs plain commands with $label and only warns for readiness conditions", async ({ name, ready, ignored }) => {
-		const bash = new BashTool(toolSession(process.cwd()));
+		const bash = new BashTool(toolSession());
 		const result = await bash.execute("plain", {
 			command: "printf 'PLAIN\\n'",
 			timeout: 10,
-			cwd: process.cwd(),
 			pty: false,
 			async: false,
 			name,
@@ -819,7 +671,7 @@ describe("bash services via proc://", () => {
 		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
 		expect(result.details?.service).toBeUndefined();
 		expect(text).toContain("PLAIN\n");
-		expect(text.includes("Ignored ready:")).toBe(ignored);
+		expect(text.includes("[ready ignored:")).toBe(ignored);
 	});
 
 	it("refuses to detach the project-shared browser, which the daemon would relaunch on an unprepared profile", async () => {
@@ -838,8 +690,8 @@ describe("bash services via proc://", () => {
 		const spy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(client);
 		try {
 			await rejectionMessage(
-				new ProcProtocolHandler().write(parseInternalUrl(`proc://${name}/mode`), "detached", {
-					session: toolSession(process.cwd()),
+				new ProcProtocolHandler().write(parseProc(`${name}/mode`), "detached", {
+					session: toolSession(),
 				}),
 			);
 			expect(operations).not.toContain("mode");

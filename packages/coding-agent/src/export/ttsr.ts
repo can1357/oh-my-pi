@@ -11,11 +11,18 @@
  */
 import * as path from "node:path";
 import type { Judge, JudgeOptions, NoulQuestion } from "@oh-my-pi/pi-ai";
-import { AstMatchStrictness, astMatch, countTokens, Encoding } from "@oh-my-pi/pi-natives";
+import { AstMatchStrictness, astMatch, truncateToTokens } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { countCapturingGroups, type LinearRegExp, type RegexStream } from "@oh-my-pi/pi-utils/regex";
 import { compileRuleCondition, type Rule } from "../capability/rule";
 import { ensureGrammar } from "../utils/grammars";
+import {
+	compileRulePathGlobs,
+	matchesRulePathGlob,
+	normalizeRulePath,
+	parseToolScopeToken,
+	type TtsrToolScope,
+} from "./ttsr-scope";
 import type { TtsrSettings } from "./ttsr-settings";
 
 export type TtsrMatchSource = "text" | "thinking" | "tool";
@@ -73,18 +80,9 @@ export const JUDGED_RULE_THRESHOLD = 0.7;
 export const JUDGED_CONTENT_MAX_TOKENS = 32_000;
 
 /** Longest prefix of `text` within `maxTokens` Jev tokens, never ending on half a surrogate pair. */
-function jevPrefix(text: string, maxTokens: number): string {
-	if (countTokens(text, Encoding.Jev) <= maxTokens) return text;
-	// Counts grow with length up to whole-word jitter, so bisect; `lo` always fits, `hi` never does.
-	let lo = 0;
-	let hi = text.length;
-	while (hi - lo > 1) {
-		const mid = (lo + hi) >>> 1;
-		if (countTokens(text.slice(0, mid), Encoding.Jev) <= maxTokens) lo = mid;
-		else hi = mid;
-	}
-	const last = text.charCodeAt(lo - 1);
-	return text.slice(0, last >= 0xd800 && last <= 0xdbff ? lo - 1 : lo);
+export function jevPrefix(text: string, maxTokens: number): string {
+	const end = truncateToTokens(text, maxTokens);
+	return end === text.length ? text : text.slice(0, end);
 }
 
 /**
@@ -111,17 +109,11 @@ export async function judgeRules(
 		.map(candidate => candidate.rule);
 }
 
-interface ToolScope {
-	toolName?: string;
-	pathGlob?: Bun.Glob;
-	pathPattern?: string;
-}
-
 interface TtsrScope {
 	allowText: boolean;
 	allowThinking: boolean;
 	allowAnyTool: boolean;
-	toolScopes: ToolScope[];
+	toolScopes: TtsrToolScope[];
 }
 
 interface TtsrEntry {
@@ -637,42 +629,6 @@ export class TtsrManager {
 		return compiled;
 	}
 
-	#compileGlobalPathGlobs(globs: Rule["globs"]): Bun.Glob[] | undefined {
-		if (!globs || globs.length === 0) {
-			return undefined;
-		}
-
-		const compiled = globs
-			.map(glob => glob.trim())
-			.filter(glob => glob.length > 0)
-			.map(glob => new Bun.Glob(glob));
-		return compiled.length > 0 ? compiled : undefined;
-	}
-
-	#parseToolScopeToken(token: string): ToolScope | undefined {
-		const match = /^(?:(?<prefix>tool)(?::(?<tool>[a-z0-9_-]+))?|(?<bare>[a-z0-9_-]+))(?:\((?<path>[^)]+)\))?$/i.exec(
-			token,
-		);
-		if (!match) {
-			return undefined;
-		}
-
-		const groups = match.groups;
-		const hasToolPrefix = groups?.prefix !== undefined;
-		const toolName = (groups?.tool ?? (hasToolPrefix ? undefined : groups?.bare))?.trim().toLowerCase();
-		const pathPattern = groups?.path?.trim();
-
-		if (!pathPattern) {
-			return { toolName };
-		}
-
-		return {
-			toolName,
-			pathPattern,
-			pathGlob: new Bun.Glob(pathPattern),
-		};
-	}
-
 	#buildScope(rule: Rule): TtsrScope {
 		if (!rule.scope || rule.scope.length === 0) {
 			return {
@@ -712,7 +668,7 @@ export class TtsrManager {
 				continue;
 			}
 
-			const toolScope = this.#parseToolScopeToken(token);
+			const toolScope = parseToolScopeToken(token);
 			if (!toolScope) {
 				logger.warn("TTSR scope token is invalid, skipping token", {
 					ruleName: rule.name,
@@ -747,36 +703,13 @@ export class TtsrManager {
 		return toolName ? `tool:${toolName}` : "tool";
 	}
 
-	#normalizePath(pathValue: string): string {
-		return pathValue.replaceAll("\\", "/");
-	}
-
-	#matchesGlob(glob: Bun.Glob, filePaths: string[] | undefined): boolean {
-		if (!filePaths || filePaths.length === 0) {
-			return false;
-		}
-		for (const filePath of filePaths) {
-			const normalized = this.#normalizePath(filePath);
-			if (glob.match(normalized)) {
-				return true;
-			}
-			const slashIndex = normalized.lastIndexOf("/");
-			const basename = slashIndex === -1 ? normalized : normalized.slice(slashIndex + 1);
-			if (basename !== normalized && glob.match(basename)) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
 	#matchesGlobalPaths(entry: TtsrEntry, context: TtsrMatchContext): boolean {
 		if (!entry.globalPathGlobs || entry.globalPathGlobs.length === 0) {
 			return true;
 		}
 
 		for (const glob of entry.globalPathGlobs) {
-			if (this.#matchesGlob(glob, context.filePaths)) {
+			if (matchesRulePathGlob(glob, context.filePaths)) {
 				return true;
 			}
 		}
@@ -802,7 +735,7 @@ export class TtsrManager {
 			if (toolScope.toolName && toolScope.toolName !== toolName) {
 				continue;
 			}
-			if (toolScope.pathGlob && !this.#matchesGlob(toolScope.pathGlob, context.filePaths)) {
+			if (toolScope.pathGlob && !matchesRulePathGlob(toolScope.pathGlob, context.filePaths)) {
 				continue;
 			}
 			return true;
@@ -835,7 +768,7 @@ export class TtsrManager {
 			});
 			return false;
 		}
-		const globalPathGlobs = this.#compileGlobalPathGlobs(rule.globs);
+		const globalPathGlobs = compileRulePathGlobs(rule.globs);
 		this.#rules.set(rule.name, {
 			rule,
 			conditions,
@@ -954,7 +887,7 @@ export class TtsrManager {
 	/** Derive an ast-grep language alias from candidate paths (bare extension, e.g. "ts"), if any. */
 	#deriveLang(filePaths: string[] | undefined): string | undefined {
 		for (const filePath of filePaths ?? []) {
-			const ext = path.extname(this.#normalizePath(filePath));
+			const ext = path.extname(normalizeRulePath(filePath));
 			if (ext.length > 1) {
 				return ext.slice(1).toLowerCase();
 			}
@@ -1216,6 +1149,13 @@ export class TtsrManager {
 		if (ruleNames.length > 0) {
 			logger.debug("TTSR injected state restored", { ruleNames });
 		}
+	}
+
+	/** Start a new transcript with no repeat history while keeping the registered rules. */
+	resetSession(): void {
+		this.#injectionRecords.clear();
+		this.#messageCount = 0;
+		this.resetBuffer();
 	}
 
 	/**

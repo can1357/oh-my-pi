@@ -1,179 +1,373 @@
 /**
- * Smart paste (#1628): `app.clipboard.pasteImage` must fall back to pasting
- * clipboard text when no image is available, instead of dead-ending with
- * "No image in clipboard". Hosts that deliver only this one chord (VS Code's
- * integrated terminal forwarding Ctrl+V, Windows clipboard history via Win+V)
- * rely on the fallback to cover both payload kinds.
+ * Clipboard paste into the composer.
+ *
+ * Smart paste (#1628): `app.clipboard.pasteImage` falls back to pasting
+ * clipboard text when no image is available. Hosts that deliver only this one
+ * chord (VS Code forwarding Ctrl+V, Windows clipboard history) rely on it.
+ *
+ * Image files: when the clipboard names an image file (a path or `file://` URL
+ * in its text, or macOS `public.file-url` entries), the file's bytes attach —
+ * never the path as text, never Finder's co-advertised icon bitmap. An
+ * image-only clipboard arrives as an empty bracketed paste, which must run the
+ * same smart reader.
  */
-
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { $which } from "@oh-my-pi/pi-utils";
+import { chipLabel } from "../src/ui/composer/attachments";
+import { createInputContext } from "./helpers/tcodingagen16";
 
-function createContext(options?: { focused?: { pasteText(text: string): void } }) {
-	const pasteText = vi.fn();
-	const insertText = vi.fn();
-	const insertAtom = vi.fn();
-	const requestRender = vi.fn();
-	const showStatus = vi.fn();
-	const ctx = {
-		editor: { pasteText, insertText, insertAtom } as unknown as InteractiveModeContext["editor"],
-		ui: { requestRender, getFocused: () => options?.focused ?? null } as unknown as InteractiveModeContext["ui"],
-		showStatus,
-	} as unknown as InteractiveModeContext;
-	return { ctx, spies: { pasteText, insertText, insertAtom, requestRender, showStatus } };
+type Clipboard = ConstructorParameters<typeof InputController>[1];
+
+const ONE_PX_PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+	"base64",
+);
+// Stands in for Finder's generated file-icon bitmap; byte-different from ONE_PX_PNG.
+const ICON_PNG_BASE64 =
+	"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8Dwn4EIwDiqEAAmvwPxaR3sQwAAAABJRU5ErkJggg==";
+const ICON = { data: Buffer.from(ICON_PNG_BASE64, "base64"), mimeType: "image/png" };
+// No image on it, so a real screenshot on the dev's clipboard cannot flip the clipboard-image fallback.
+const EMPTY_CLIPBOARD = { readImage: async () => null, readText: async () => "" };
+const PNG_CLIPBOARD = {
+	readImage: async () => ({ data: ONE_PX_PNG, mimeType: "image/png" }),
+	readText: async () => "",
+};
+const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
+
+function createContext(clipboard?: Clipboard) {
+	const t = createInputContext();
+	const controller = new InputController(t.ctx, clipboard);
+	return {
+		...t,
+		controller,
+		insertText: vi.spyOn(t.editor, "insertText"),
+		insertAtom: vi.spyOn(t.editor, "insertAtom"),
+		status: () => String(t.fn.showStatus.mock.calls[0]?.[0] ?? ""),
+	};
 }
 
+async function withImageSettings() {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true, overrides: { "images.autoResize": false } });
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	resetSettingsForTest();
+});
+
 describe("InputController.handleImagePaste smart-paste fallback", () => {
-	it("prefers the clipboard image and discards text when an image is present", async () => {
-		const { ctx, spies } = createContext();
-		const readText = vi.fn(async () => "text that must not be pasted");
-		const controller = new InputController(ctx, {
-			// Unsupported/undecodable payload keeps the test off the full image
-			// pipeline; the contract under test is image precedence, and that an
-			// image failure must NOT silently degrade into a text paste. The
-			// text bridge now starts alongside the image bridge (empty-clipboard
-			// stall fix), so readText may be consulted — its payload must
-			// never reach the editor when an image wins.
-			readImage: async () => ({ data: Buffer.from("not an image"), mimeType: "image/tiff" }),
-			readText,
-		});
-
-		const result = await controller.handleImagePaste();
-
-		expect(result).toBe(false);
-		expect(spies.pasteText).not.toHaveBeenCalled();
-		expect(spies.showStatus).toHaveBeenCalledWith("Unsupported clipboard image format: image/tiff");
-	});
-
-	it("starts the text read without waiting for the image read", async () => {
-		const { ctx, spies } = createContext();
-		const { promise: imageGate, resolve: resolveImage } = Promise.withResolvers<null>();
-		const { promise: textStarted, resolve: markTextStarted } = Promise.withResolvers<void>();
-		const readText = vi.fn(async () => {
-			markTextStarted();
-			return "copied text";
-		});
-		const controller = new InputController(ctx, {
-			readImage: () => imageGate,
-			readText,
-		});
-
-		const pending = controller.handleImagePaste();
-		// Let the image read stay pending: the text bridge must already be
-		// in flight rather than queued behind it (serial awaits stalled an
-		// empty clipboard by the sum of both bridges).
-		await textStarted;
-		expect(readText).toHaveBeenCalled();
-		resolveImage(null);
-
-		expect(await pending).toBe(true);
-		expect(spies.pasteText).toHaveBeenCalledWith("copied text");
-	});
-
-	it("attaches nothing and pastes clipboard text when no image is present", async () => {
-		const { ctx, spies } = createContext();
-		const controller = new InputController(ctx, {
-			readImage: async () => null,
-			readText: async () => "copied text\nsecond line",
-		});
-
-		const result = await controller.handleImagePaste();
-
-		expect(result).toBe(true);
-		expect(spies.pasteText).toHaveBeenCalledWith("copied text\nsecond line");
-		expect(spies.requestRender).toHaveBeenCalled();
-		expect(spies.showStatus).not.toHaveBeenCalled();
-	});
-
-	it("routes the text fallback to a focused paste-capable component (#2127 contract)", async () => {
-		const focusedPasteText = vi.fn();
-		const { ctx, spies } = createContext({ focused: { pasteText: focusedPasteText } });
-		const controller = new InputController(ctx, {
-			readImage: async () => null,
-			readText: async () => "api-key-123",
-		});
-
-		const result = await controller.handleImagePaste();
-
-		expect(result).toBe(true);
-		expect(focusedPasteText).toHaveBeenCalledWith("api-key-123");
-		expect(spies.pasteText).not.toHaveBeenCalled();
-	});
-
-	it("reports an empty clipboard when neither image nor text is available", async () => {
-		const { ctx, spies } = createContext();
-		const controller = new InputController(ctx, {
-			readImage: async () => null,
-			readText: async () => "",
-		});
-
-		const result = await controller.handleImagePaste();
-
-		expect(result).toBe(false);
-		expect(spies.pasteText).not.toHaveBeenCalled();
-		expect(spies.showStatus).toHaveBeenCalledWith("Clipboard is empty");
+	it.each([
+		// An image failure must NOT silently degrade into a text paste.
+		[
+			"prefers the clipboard image over text",
+			{ data: Buffer.from("not an image"), mimeType: "image/tiff" },
+			"dropped",
+			false,
+			"Unsupported clipboard image format: image/tiff",
+		],
+		["reports an empty clipboard", null, "", false, "Clipboard is empty"],
+	] as const)("%s", async (_name, image, text, result, status) => {
+		const t = createContext({ readImage: async () => image, readText: async () => text });
+		expect(await t.controller.handleImagePaste()).toBe(result);
+		expect(t.insertText).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).toHaveBeenCalledWith(status);
 	});
 
 	it("surfaces a read failure without pasting", async () => {
-		const { ctx, spies } = createContext();
-		const controller = new InputController(ctx, {
+		const t = createContext({
 			readImage: async () => {
 				throw new Error("clipboard unavailable");
 			},
 			readText: async () => "should never be used",
 		});
+		expect(await t.controller.handleImagePaste()).toBe(false);
+		expect(t.insertText).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).toHaveBeenCalledWith("Failed to read clipboard");
+	});
 
-		const result = await controller.handleImagePaste();
+	it("starts the text read without waiting for the image read, and pastes the text when no image is present", async () => {
+		const image = Promise.withResolvers<null>();
+		const textStarted = Promise.withResolvers<void>();
+		const t = createContext({
+			readImage: () => image.promise,
+			readText: async () => {
+				textStarted.resolve();
+				return "copied text\nsecond line";
+			},
+		});
+		const pending = t.controller.handleImagePaste();
+		// Serial awaits stalled an empty clipboard by the sum of both bridges.
+		await textStarted.promise;
+		image.resolve(null);
 
-		expect(result).toBe(false);
-		expect(spies.pasteText).not.toHaveBeenCalled();
-		expect(spies.showStatus).toHaveBeenCalledWith("Failed to read clipboard");
+		expect(await pending).toBe(true);
+		expect(t.editor.text()).toBe("copied text\nsecond line");
+		expect(t.insertAtom).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+	});
+});
+
+describe("InputController.handleImagePaste after a sent draft", () => {
+	beforeEach(withImageSettings);
+
+	// #21267: the follow-up key cleared the draft but left its chips registered, so the next paste's
+	// `📷 #1` showed beside the sent one's and expanded to the sent image's marker.
+	it("gives the next paste its own chip once a mid-turn follow-up took the draft", async () => {
+		let image = ICON;
+		const t = createContext({ readImage: async () => image, readText: async () => "" });
+		t.session.isStreaming = true;
+		await t.controller.handleImagePaste();
+		t.editor.insertText("sent");
+		await t.controller.handleFollowUp();
+		expect(t.session.prompt).toHaveBeenCalledWith("[Image #1, 2x2] sent", expect.anything());
+
+		image = { data: ONE_PX_PNG, mimeType: "image/png" };
+		await t.controller.handleImagePaste();
+		expect(t.editor.chips().map(chip => [chip.label, chip.expansion])).toEqual([
+			[chipLabel("image", 1), "[Image #1, 1x1]"],
+		]);
+		expect(t.editor.expandedText()).toBe("[Image #1, 1x1] ");
 	});
 });
 
 describe("InputController.handleClipboardTextRawPaste", () => {
-	it("inserts clipboard text verbatim", async () => {
-		const { ctx, spies } = createContext();
-		const controller = new InputController(ctx, {
-			readImage: async () => null,
-			readText: async () => "raw $TEXT",
-		});
+	it("inserts clipboard text verbatim, and reports an empty clipboard", async () => {
+		const full = createContext({ readImage: async () => null, readText: async () => "raw $TEXT" });
+		await full.controller.handleClipboardTextRawPaste();
+		expect(full.insertText).toHaveBeenCalledWith("raw $TEXT");
+		expect(full.ctx.showStatus).not.toHaveBeenCalled();
 
-		await controller.handleClipboardTextRawPaste();
-
-		expect(spies.insertText).toHaveBeenCalledWith("raw $TEXT");
-		expect(spies.showStatus).not.toHaveBeenCalled();
+		const empty = createContext(EMPTY_CLIPBOARD);
+		await empty.controller.handleClipboardTextRawPaste();
+		expect(empty.insertText).not.toHaveBeenCalled();
+		expect(empty.ctx.showStatus).toHaveBeenCalledWith("No text in clipboard to paste raw");
 	});
 
-	it("shows the empty-clipboard status only when there is no text", async () => {
-		const { ctx, spies } = createContext();
-		const controller = new InputController(ctx, {
-			readImage: async () => null,
-			readText: async () => "",
-		});
-
-		await controller.handleClipboardTextRawPaste();
-
-		expect(spies.insertText).not.toHaveBeenCalled();
-		expect(spies.showStatus).toHaveBeenCalledWith("No text in clipboard to paste raw");
+	it("never pastes the SSH host's clipboard when the terminal forwards the paste key", async () => {
+		const readImage = vi.fn(async () => null);
+		const readText = vi.fn(async () => "server clipboard");
+		const t = createContext({ readImage, readText, isTerminalLocal: () => false });
+		expect(await t.controller.handleImagePaste()).toBe(false);
+		await t.controller.handleClipboardTextRawPaste();
+		expect(readImage).not.toHaveBeenCalled();
+		expect(readText).not.toHaveBeenCalled();
+		expect(t.insertText).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).toHaveBeenCalledTimes(2);
 	});
 });
 
-describe("InputController paste over SSH", () => {
-	it("never pastes the SSH host's clipboard when the terminal forwards the paste key", async () => {
-		const { ctx, spies } = createContext();
-		const readImage = vi.fn(async () => null);
-		const readText = vi.fn(async () => "server clipboard");
-		const controller = new InputController(ctx, { readImage, readText, isTerminalLocal: () => false });
+describe("InputController.handleImagePaste image files on the clipboard", () => {
+	let tmpDir: string;
+	const file = (name: string) => path.join(tmpDir, name);
 
-		expect(await controller.handleImagePaste()).toBe(false);
-		await controller.handleClipboardTextRawPaste();
+	beforeEach(async () => {
+		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-clipboard-image-"));
+		// macOS screenshots carry unescaped spaces; the keybind fallback must try the trimmed text whole.
+		for (const name of ["screenshot.png", "second.jpg", "third.png", "Screenshot 2026-06-25 at 1.23.45 PM.png"])
+			await fs.writeFile(file(name), ONE_PX_PNG);
+		await withImageSettings();
+	});
 
-		expect(readImage).not.toHaveBeenCalled();
-		expect(readText).not.toHaveBeenCalled();
-		expect(spies.pasteText).not.toHaveBeenCalled();
-		expect(spies.insertText).not.toHaveBeenCalled();
-		expect(spies.showStatus).toHaveBeenCalledTimes(2);
+	afterEach(async () => {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	});
+
+	const PDF = "/Users/me/Documents/report.pdf";
+	// `readText` stands for pbpaste, which returns nothing for a Finder `public.file-url`; `readMacFileUrls` reaches it.
+	it.each([
+		["a bare file path (Finder Cmd+C)", { text: "screenshot.png" }, 1],
+		["a `file://` URL", { text: "file://screenshot.png" }, 1],
+		["a single anchored path containing spaces", { text: "Screenshot 2026-06-25 at 1.23.45 PM.png" }, 1],
+		["the macOS file-URL pasteboard when readText is empty", { urls: ["screenshot.png"] }, 1],
+		["every image of a multi-file Finder selection", { urls: ["screenshot.png", "second.jpg", "third.png"] }, 3],
+		[
+			"the image siblings of a mixed Finder selection",
+			{ text: "should-not-be-pasted", urls: [PDF, "screenshot.png", "/Users/me/notes.txt"] },
+			1,
+		],
+	] as const)("attaches the image named by %s", async (_name, clip, images) => {
+		const resolve = (name: string) => (name.startsWith("/") ? name : file(name));
+		const text =
+			"text" in clip
+				? clip.text.startsWith("file://")
+					? new URL(`file://${file("screenshot.png")}`).href
+					: resolve(clip.text)
+				: "";
+		const readMacFileUrls = vi.fn(async () => ("urls" in clip ? clip.urls.map(resolve) : []));
+		const t = createContext({ readImage: async () => null, readText: async () => text, readMacFileUrls });
+
+		expect(await t.controller.handleImagePaste()).toBe(true);
+		// The path MUST NOT land in the editor as literal text.
+		expect(t.insertText).not.toHaveBeenCalled();
+		expect(t.editor.pendingImages).toHaveLength(images);
+		expect(t.editor.pendingImages[0]?.type).toBe("image");
+		expect(t.ctx.showStatus).not.toHaveBeenCalledWith("Clipboard is empty");
+	});
+
+	it("attaches the file bytes, not the co-advertised Finder icon bitmap, but falls to the bitmap for a non-image file URL", async () => {
+		for (const [url, data] of [
+			[file("screenshot.png"), ONE_PX_PNG.toString("base64")],
+			[PDF, ICON_PNG_BASE64],
+		]) {
+			const t = createContext({
+				readImage: async () => ICON,
+				readText: async () => "",
+				readMacFileUrls: async () => [url],
+			});
+			expect(await t.controller.handleImagePaste()).toBe(true);
+			expect(t.editor.pendingImages.map(image => image.data)).toEqual([data]);
+		}
+	});
+
+	it("pastes text for non-image file URLs and path-shaped non-image text (e.g. /tmp/report.csv)", async () => {
+		for (const [text, urls] of [
+			["fallback text", [PDF]],
+			["/tmp/report.csv", []],
+		] as const) {
+			const t = createContext({
+				readImage: async () => null,
+				readText: async () => text,
+				readMacFileUrls: async () => [...urls],
+			});
+			expect(await t.controller.handleImagePaste()).toBe(true);
+			expect(t.insertText).toHaveBeenCalledWith(text);
+			expect(t.editor.pendingImages).toHaveLength(0);
+		}
+	});
+});
+
+describe("InputController.handleImagePathPaste unreachable and non-image paths", () => {
+	const SSH_VARS = ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"] as const;
+	const saved = SSH_VARS.map(name => process.env[name]);
+
+	beforeEach(async () => {
+		for (const name of SSH_VARS) delete process.env[name];
+		await withImageSettings();
+	});
+
+	afterEach(() => {
+		SSH_VARS.forEach((name, i) => {
+			if (saved[i] === undefined) delete process.env[name];
+			else process.env[name] = saved[i];
+		});
+	});
+
+	it("over SSH: never pastes the unreachable path as text and surfaces an SSH-aware status", async () => {
+		process.env.SSH_CONNECTION = "10.0.0.2 50000 10.0.0.1 22";
+		const t = createContext();
+		await t.controller.handleImagePathPaste("/Users/someone/Pictures/local-only.png");
+		expect(t.insertText).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
+		expect(t.status()).toMatch(/SSH/i);
+		// The diagnostic must point at the actual remediation: paste the bytes.
+		expect(t.status().toLowerCase()).toContain("paste");
+	});
+
+	it("locally: reports an unreachable path instead of pasting it, sanitized and bounded", async () => {
+		const t = createContext(EMPTY_CLIPBOARD);
+		// ANSI, control chars, CR/LF and a tab would corrupt the status line; the length exceeds its
+		// truncation budget without tripping ENAMETOOLONG, so the ENOENT branch keeps firing.
+		const hostile = `/tmp/\x1b[31mevil\x1b[0m\r\nname\twith-${"x".repeat(100)}.png`;
+		await t.controller.handleImagePathPaste(hostile);
+
+		expect(t.insertText).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
+		expect(t.status()).toMatch(/not found|could not|unreadable/i);
+		expect(t.status()).not.toMatch(/[\x00-\x1F\x7F]/);
+		expect(t.status().length).toBeLessThan(hostile.length);
+	});
+
+	it("locally: attaches the clipboard image for a stale transient path (Win+Shift+S) or an undecodable file", async () => {
+		const nonImage = path.join(os.tmpdir(), `omp-not-png-${Math.random().toString(36).slice(2)}.png`);
+		await Bun.write(nonImage, "not really a png");
+		const stale =
+			"C:\\Users\\u\\AppData\\Local\\Packages\\MicrosoftWindows.Client.Core_cw5n1h2txyewy\\TempState\\gone.png";
+		try {
+			for (const pasted of [stale, nonImage]) {
+				const t = createContext(PNG_CLIPBOARD);
+				await t.controller.handleImagePathPaste(pasted);
+				expect(t.insertText).not.toHaveBeenCalled();
+				expect(t.ctx.showStatus).not.toHaveBeenCalled();
+				expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
+			}
+		} finally {
+			await Bun.file(nonImage).delete();
+		}
+	});
+
+	it.skipIf(!hasFfmpeg)("locally: attaches a pasted video as a preview image", async () => {
+		const t = createContext(EMPTY_CLIPBOARD);
+		const video = path.join(os.tmpdir(), `omp-pasted-video-${Math.random().toString(36).slice(2)}.mp4`);
+		const args = [
+			"-hide_banner",
+			"-loglevel",
+			"error",
+			"-y",
+			"-f",
+			"lavfi",
+			"-i",
+			"testsrc=duration=1:size=320x240:rate=30",
+		];
+		const ffmpeg = Bun.spawn(["ffmpeg", ...args, "-pix_fmt", "yuv420p", "-c:v", "libx264", video]);
+		try {
+			expect(await ffmpeg.exited).toBe(0);
+			await t.controller.handleImagePathPaste(video);
+		} finally {
+			await Bun.file(video)
+				.delete()
+				.catch(() => {});
+		}
+		expect(t.insertText).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
+		expect(t.editor.text()).toBe(`${chipLabel("video", 1)} `);
+		expect(t.editor.expandedText()).toBe("[Video #1, 960x480] ");
+	});
+});
+
+describe("bracketed paste into the composer", () => {
+	beforeEach(withImageSettings);
+
+	/** A composer-focused context with the controller's input hooks installed, so pastes route as in the app. */
+	function wired(clipboard: Clipboard = EMPTY_CLIPBOARD) {
+		const t = createContext(clipboard);
+		const handleImagePaste = vi.spyOn(t.controller, "handleImagePaste");
+		const handleImagePathPaste = vi.spyOn(t.controller, "handleImagePathPaste");
+		t.controller.setupKeyHandlers();
+		return { ...t, handleImagePaste, handleImagePathPaste };
+	}
+
+	it("runs the smart reader for an empty bracketed paste and attaches an image-only clipboard's bytes", async () => {
+		const t = wired(PNG_CLIPBOARD); // pbpaste returns empty for image-only pasteboards
+		t.paste("");
+		// The empty payload must not also reach the editor.
+		expect(t.editor.text()).toBe("");
+		await t.handleImagePaste.mock.results[0]?.value;
+		expect(t.handleImagePaste).toHaveBeenCalledTimes(1);
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
+	});
+
+	it("keeps whitespace-only and text pastes as delivered (must NOT hijack indentation copies)", () => {
+		for (const text of ["   ", "hello world"]) {
+			const t = wired();
+			t.paste(text);
+			expect(t.handleImagePaste).not.toHaveBeenCalled();
+			expect(t.editor.text()).toBe(text);
+		}
+	});
+
+	it("routes an explicit image-file path to the image-path paste", () => {
+		const t = wired();
+		t.handleImagePathPaste.mockResolvedValue();
+		t.paste("/tmp/screenshot.png");
+		expect(t.handleImagePathPaste).toHaveBeenCalledWith("/tmp/screenshot.png");
+		expect(t.handleImagePaste).not.toHaveBeenCalled();
 	});
 });

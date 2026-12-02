@@ -2,8 +2,9 @@
  * The tray: on a native host whose `hello` advertises `tray`, a row of live
  * cards over the composer, one per running subagent and background job, in
  * place of the HUD pill. The status row above it is its header (its caption
- * while the main agent is idle). Tern owns selection, order, paging and motion; this module owns the
- * data, the words, and which card is looked at closer.
+ * while the main agent is idle). Tern owns selection, paging and motion; this module owns the
+ * data, the words, the cards' order (which Tern's cards, scrubber and dots all follow), and which
+ * card is looked at closer.
  *
  * {@link buildTrayItems} turns plain inputs into flat item faces; the
  * describers turn faces into nodes; {@link Tray} keeps what the faces need to
@@ -11,39 +12,52 @@
  * counter) and memoises each card's node by its face, so an unchanged card is
  * the same node reference and the reconciler skips it.
  */
-import { type TspProps, type TspTrayMain, type TspTrayStatus, toolIntentLabel } from "@oh-my-pi/pi-wire";
-import type { Component } from "@oh-my-pi/pi-tui";
-import { compact, keyed, keyNames, node, span, stableKey } from "@oh-my-pi/pi-tui/native/describe";
-import { sameItems, sameProps } from "@oh-my-pi/pi-tui/native/memo";
-import type { NativeChild, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui/native/node";
-import { formatCost, liveModelChip, modelChip } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
-import { type AgentRecordLike, MAIN_AGENT_ID } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { stripInlineMarkdown } from "@oh-my-pi/pi-tui/overlays/plan-toc";
-import type { ObservableSession } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import * as path from "node:path";
 import {
+	type TspFleetTarget,
+	type TspTapeState,
+	type TspTrayMain,
+	type TspTrayStatus,
+	toolIntentLabel,
+} from "@oh-my-pi/pi-wire";
+import { hubModel } from "../ui/overlays/pickers/agent-hub-model";
+import {
+	isActive,
+	type TapeLane,
+	type TapeSpan,
+	type TapeView,
+	type TrayAgentDetail,
+	type TrayAgentItem,
+	type TrayDoing,
+	type TrayDoneEntry,
+	type TrayDoneItem,
+	type TrayEvent,
+	type TrayItem,
+	type TrayJobItem,
+	type TrayModel,
+	trayDoingText,
+} from "../ui/dock";
+import { formatCost } from "./view-model/overlays/agent-hub-renderer";
+import { type AgentRecordLike, MAIN_AGENT_ID } from "../registry/agent-hub-types";
+import { stripInlineMarkdown } from "../plan-mode/plan-toc";
+import type { ObservableSession } from "../task/session-observer-registry";
+import {
+	HomeTextMemo,
 	previewLine,
-	replaceTabs,
 	shortenEmbeddedPaths,
 	shortenToolArgumentPaths,
 	TRUNCATE_LENGTHS,
-} from "@oh-my-pi/pi-tui/render/render-utils";
-import {
-	describeJobWidget,
-	describeJobWidgetMiniSpark,
-	type JobWidgetView,
-	jobWidgetGlance,
-	jobWidgetGlanceSpans,
-} from "@oh-my-pi/pi-tui/tools/job-widget";
-import { jobDisplayLabel } from "@oh-my-pi/pi-tui/tools/job-label";
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
+} from "../utils/render-utils";
+import { replaceTabs } from "../utils/text-width";
+import { jobWidgetGlance } from "../ui/tools/jobs/widget";
+import { type JobWidgetView } from "../tools/details/job-widget";
+import { jobDisplayLabel } from "../async/job-label";
+import { type AgentProgress, isWaitingOnOwnWork } from "../task/task-details";
 import { formatCount, formatDuration, formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
 import { agentRunOf } from "../async/job-control";
 import type { IrcBusApi } from "../irc/bus";
 import type { AsyncJobSnapshot } from "../session/agent-session-types";
-
-/** Card tone per state: accent running, success done, error failed, muted queued and stopped. */
-type TrayTone = "accent" | "success" | "error" | "muted";
 
 /** A running call earns an elapsed marker in the closer look once it outlasts this (as the ANSI live preview's). */
 const TRAY_CALL_ELAPSED_MIN_MS = 5000;
@@ -62,86 +76,13 @@ const TRAY_QUIET_CARD_LIMIT = 48;
 
 /** Output lines a job card shows, and its closer look with and without a widget. */
 const TRAY_OUT_LINES = 2;
-const TRAY_PEEK_OUT_LINES = 3;
 const TRAY_PEEK_OUT_LINES_BARE = 4;
 
-/** Fields every card face has. Faces are flat, so {@link sameProps} decides whether a card re-describes. */
-interface TrayCardFace {
-	/** `agent:<id>`, `job:<id>` or `done`: the card's identity, hashed into its node key. */
-	readonly key: string;
-	readonly ref: string;
-	readonly name: string;
-	readonly status: TspTrayStatus;
-	readonly aria: string;
-	/** Whether its closer look adds anything to its face; `tray.peek` on one that does not is ignored. */
-	readonly look: boolean;
-}
+/** Spans the Tape keeps per item; the oldest go first. */
+const TAPE_SPAN_LIMIT = 400;
 
-/** A subagent's card. */
-export interface TrayAgentItem extends TrayCardFace {
-	readonly item: "agent";
-	/** Epoch ms of its latest tool call start, or of the moment it settled. */
-	readonly acted: number;
-	readonly unread: number;
-	/** The call's tool name; empty when the line is plain text. */
-	readonly tool: string;
-	readonly text: string;
-	/** Its agent type (`m2`, `task`), when it says more than the name; on the closer look and the aria only. */
-	readonly type: string;
-	readonly model: string;
-	/** Tool calls so far; undefined before its first progress frame. */
-	readonly tools: number | undefined;
-	/** `22%` (context fill), else `12K tok`; empty when neither is known. */
-	readonly stats: string;
-	/** Epoch ms its run clock counts from. */
-	readonly start: number;
-	/** Its run's length, once settled; a settled agent whose length nobody knows shows no clock. */
-	readonly duration: number | undefined;
-	/** Whether opening it can show its transcript. */
-	readonly openable: boolean;
-}
-
-/** A background job's card. */
-export interface TrayJobItem extends TrayCardFace {
-	readonly item: "job";
-	readonly start: number;
-	readonly duration: number | undefined;
-	/** Its live widget, when it draws one (compared by reference: a refresh swaps the view). */
-	readonly view: JobWidgetView | undefined;
-	/** Its last output lines, newline-joined, at most {@link TRAY_PEEK_OUT_LINES_BARE}. */
-	readonly output: string;
-	/** Its command, when it says more than the name. */
-	readonly command: string;
-}
-
-/** One finished agent in the done card's closer look. */
-export interface TrayDoneEntry {
-	readonly id: string;
-	readonly name: string;
-	readonly status: "done" | "failed" | "stopped";
-	/** `opus-4.5 · high · 4m 12s · 38 tools · $0.12`: the model it ran on, then its run, of what is known; empty when nothing is. */
-	readonly meta: string;
-	/** Its last output or result line; empty when nothing has one. */
-	readonly line: string;
-	/** Whether opening it can show its transcript. */
-	readonly openable: boolean;
-}
-
-/** The card standing for finished agents that have no card of their own. */
-export interface TrayDoneItem extends TrayCardFace {
-	readonly item: "done";
-	readonly count: number;
-	/** Up to {@link TRAY_DONE_NAMES} names, then `+N`. */
-	readonly names: string;
-	/**
-	 * The newest {@link TRAY_DONE_LIST_LIMIT} finished agents, most recently
-	 * active first; the same array while none of them changed, so the face
-	 * compares by reference.
-	 */
-	readonly entries: readonly TrayDoneEntry[];
-}
-
-export type TrayItem = TrayAgentItem | TrayJobItem | TrayDoneItem;
+/** How often the open Tape's live edge moves. */
+const TAPE_TICK_MS = 1000;
 
 /** What the tray is built from; plain data and lookups, so it builds without a live session. */
 export interface TrayInput {
@@ -233,12 +174,13 @@ export class TrayMemory {
 	/** Card keys the user dismissed. */
 	readonly dismissed = new Set<string>();
 	readonly agents = new Map<string, AgentMemory>();
-	/** The done card's last entries and their signature, so an unchanged list keeps its array. */
-	doneEntries: { key: string; entries: readonly TrayDoneEntry[] } | undefined;
+	/** The done card's last entries, so an unchanged list keeps its array. */
+	doneEntries: readonly TrayDoneEntry[] | undefined;
 	/**
 	 * Each agent's place, pinned the first time the tray sees it: its creation
 	 * time (spawn order; an agent restored from disk by when it was made), then
-	 * the order it was seen in. Nothing that happens to an agent later moves it.
+	 * the order it was seen in. Nothing that happens to an agent later moves it
+	 * within its group (live or settled, see {@link buildTrayItems}).
 	 */
 	readonly places = new Map<string, { at: number; seq: number }>();
 	#seq = 0;
@@ -248,6 +190,11 @@ export class TrayMemory {
 	 * dot into a done one. Forgotten when it runs again.
 	 */
 	readonly settled = new Map<string, "done" | "failed" | "stopped">();
+	/** What each item did over time, by card key, for the Tape. */
+	readonly tape = new Map<string, TapeLog>();
+	/** Card text derived from an agent's inputs, by derivation and agent (see {@link derive}). */
+	readonly #derived = new Map<string, { deps: readonly unknown[]; value: unknown; build: number }>();
+	#build = 0;
 
 	/** Agent `id`'s pinned place (see {@link places}), pinning it at `at` on first sight. */
 	place(id: string, at: number): { at: number; seq: number } {
@@ -258,6 +205,57 @@ export class TrayMemory {
 		}
 		return place;
 	}
+
+	/**
+	 * `derive()`, remembered under `key` while each of `deps` (every input it reads) stays the same
+	 * value or object: an agent's observer snapshot and registry facts are replaced, never edited, so
+	 * an agent nothing happened to since the last build keeps its text without deriving it again.
+	 */
+	derive<T>(key: string, deps: readonly unknown[], derive: () => T): T {
+		const known = this.#derived.get(key);
+		if (known && known.deps.length === deps.length && known.deps.every((dep, i) => Object.is(dep, deps[i]))) {
+			known.build = this.#build;
+			return known.value as T;
+		}
+		const value = derive();
+		this.#derived.set(key, { deps, value, build: this.#build });
+		return value;
+	}
+
+	/** End a build: forget what it did not derive (agents gone, or no longer shown that way). */
+	sweep(): void {
+		for (const [key, entry] of this.#derived) if (entry.build !== this.#build) this.#derived.delete(key);
+		this.#build++;
+	}
+
+	/**
+	 * The tray is no longer shown, so no build sweeps what the last one derived: forget it now. Each
+	 * derivation (`outcome:`, `model:`, `task:`, `done:`) keeps the agent's progress frame among its
+	 * dependencies, which would keep a run that ends meanwhile, with its run data, reachable from here;
+	 * the next build derives the text again from the rows it reads then.
+	 */
+	release(): void {
+		this.#derived.clear();
+	}
+}
+
+/** What an agent did over time, as the Tape shows it; see {@link recordAgent}. */
+interface TapeLog {
+	/** Closed spans, in the order they closed. */
+	readonly spans: TapeSpan[];
+	/** The call it runs now, open. */
+	call:
+		| { readonly tool: string; readonly t0: number; readonly label: string; readonly target?: TspFleetTarget }
+		| undefined;
+	/** When the newest recorded call ended (a call seen only once it ended began no earlier). */
+	lastEnd: number;
+	/**
+	 * The progress frame last read, so an unchanged one is not read again. Weak: the observer's row holds
+	 * the frame while it is current, and an ended run's frame (with its run data) must not outlive it here.
+	 */
+	progress: WeakRef<AgentProgress> | undefined;
+	/** How it ended, once recorded; cleared when it runs again. */
+	settled: TspTrayStatus | undefined;
 }
 
 /** Whether the registry says `ref` is a subagent at work (not merely being revived to be viewed). */
@@ -284,22 +282,29 @@ function agentStatus(session: ObservableSession | undefined, running: boolean): 
 	}
 }
 
-function toneOf(status: TspTrayStatus): TrayTone {
-	switch (status) {
-		case "running":
-			return "accent";
-		case "done":
-			return "success";
-		case "failed":
-			return "error";
-		default:
-			return "muted";
+/**
+ * The memo in `memos` for `key`, made on first use: card text is rebuilt for every agent on every
+ * refresh, so each derivation runs once per distinct source instead.
+ */
+function memoFor<K>(memos: Map<K, HomeTextMemo>, key: K, derive: (source: string, key: K) => string): HomeTextMemo {
+	let memo = memos.get(key);
+	if (!memo) {
+		memo = new HomeTextMemo(source => derive(source, key));
+		memos.set(key, memo);
 	}
+	return memo;
+}
+
+/** {@link line}'s memos, by width. */
+const lineMemos = new Map<number, HomeTextMemo>();
+
+function deriveLine(value: string, width: number): string {
+	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
 }
 
 /** One line of model-written or tool text, sanitised for a card. */
 function line(value: string, width: number = TRUNCATE_LENGTHS.CONTENT): string {
-	return previewLine(shortenEmbeddedPaths(replaceTabs(sanitizeText(value))), width);
+	return memoFor(lineMemos, width, deriveLine).get(value);
 }
 
 /** The first non-blank line of `value`. */
@@ -315,9 +320,10 @@ const RULE_LINE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
 /**
  * The first line of model-written markdown that says something, as plain
  * text: fences and rules skipped, quote, heading and list markers dropped,
- * inline markup stripped. Empty when no line has text.
+ * inline markup stripped. Empty when no line has text. The tray's outcome
+ * lines and the fleet's receipts ({@link FleetThreads}) read through it.
  */
-function plainLine(lines: readonly string[]): string {
+export function plainLine(lines: readonly string[]): string {
 	for (const raw of lines) {
 		if (FENCE_LINE.test(raw) || RULE_LINE.test(raw)) continue;
 		const text = raw
@@ -332,6 +338,9 @@ function plainLine(lines: readonly string[]): string {
 	return "";
 }
 
+/** {@link plainLine} of multi-line `text`, memoised by it. */
+const plainTexts = new HomeTextMemo(text => plainLine(text.split("\n")));
+
 /**
  * What a finished agent last said: its newest output line (the observer keeps
  * them newest first), else, for one restored from disk, its saved summary
@@ -342,79 +351,135 @@ function outcomeLine(session: ObservableSession | undefined, ref: AgentRecordLik
 	const progress = session?.progress;
 	const said = progress?.recentOutput.length
 		? plainLine(progress.recentOutput)
-		: session
+		: session || !ref?.activity
 			? ""
-			: plainLine(ref?.activity?.split("\n") ?? []);
+			: plainTexts.get(ref.activity);
 	if (said) return said;
 	const asked = session?.description ?? progress?.description ?? progress?.assignment;
-	return asked ? plainLine(asked.split("\n")) : "";
+	return asked ? plainTexts.get(asked) : "";
+}
+
+/** Agent `id`'s {@link outcomeLine}, derived again only once what it reads changed. */
+function agentOutcome(
+	memory: TrayMemory,
+	id: string,
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+): string {
+	return memory.derive(
+		`outcome:${id}`,
+		[session !== undefined, session?.progress, session?.description, ref?.activity],
+		() => outcomeLine(session, ref),
+	);
+}
+
+/** {@link callDetail} of a call's intent. */
+const intentDetails = new HomeTextMemo(intent =>
+	previewLine(shortenEmbeddedPaths(replaceTabs(toolIntentLabel(intent))), TRUNCATE_LENGTHS.CONTENT),
+);
+/** {@link callDetail} of a call's arguments, by argument key. */
+const argsDetails = new Map<string | undefined, HomeTextMemo>();
+
+function deriveArgsDetail(args: string, argsKey: string | undefined): string {
+	return previewLine(shortenToolArgumentPaths(replaceTabs(args), argsKey), TRUNCATE_LENGTHS.CONTENT);
 }
 
 /** A call's detail as the ANSI live preview words it: its own intent, else its arguments, paths shortened. */
 function callDetail(intent: string | undefined, args: string | undefined, argsKey: string | undefined): string {
-	if (intent) return previewLine(shortenEmbeddedPaths(replaceTabs(toolIntentLabel(intent))), TRUNCATE_LENGTHS.CONTENT);
-	if (args) return previewLine(shortenToolArgumentPaths(replaceTabs(args), argsKey), TRUNCATE_LENGTHS.CONTENT);
+	if (intent) return intentDetails.get(intent);
+	if (args) return memoFor(argsDetails, argsKey, deriveArgsDetail).get(args);
 	return "";
 }
 
+/** A card line that names no call. */
+function plainDoing(text: string): TrayDoing {
+	return { tool: "", text, added: 0, removed: 0, callFailed: false };
+}
+
+/** A tool's name as a card's verb: `edit` → `Edit`, `ast_grep` → `Ast grep`. */
+const callVerbs = new HomeTextMemo(tool => {
+	const words = line(tool.replace(/_+/g, " "), TRUNCATE_LENGTHS.SHORT);
+	return words.charAt(0).toUpperCase() + words.slice(1);
+});
+
+/** {@link callSubject}'s memos, by argument key. */
+const callSubjects = new Map<string | undefined, HomeTextMemo>();
+
+function deriveCallSubject(args: string, argsKey: string | undefined): string {
+	const text = replaceTabs(args);
+	const shown =
+		argsKey === "path" || argsKey === "file_path"
+			? text
+					.split(", ")
+					.map(file => path.basename(file) || file)
+					.join(", ")
+			: shortenToolArgumentPaths(text, argsKey);
+	return previewLine(shown, TRUNCATE_LENGTHS.CONTENT);
+}
+
+/** What a call acts on, for a card: the file names a path argument lists, else the argument. */
+function callSubject(args: string | undefined, argsKey: string | undefined): string {
+	return args ? memoFor(callSubjects, argsKey, deriveCallSubject).get(args) : "";
+}
+
+/** A call as a card's line; a finished one carries the lines it changed, or its failure. */
+function callDoing(
+	tool: string,
+	args: string | undefined,
+	argsKey: string | undefined,
+	outcome?: { readonly added?: number; readonly removed?: number; readonly isError?: boolean },
+): TrayDoing {
+	return {
+		tool: callVerbs.get(tool),
+		text: callSubject(args, argsKey),
+		added: outcome?.added ?? 0,
+		removed: outcome?.removed ?? 0,
+		callFailed: outcome?.isError === true,
+	};
+}
+
 /**
- * What a running agent is doing: the call it runs, else what its model is producing (a call it is
- * writing, the newest line of its prose, its reasoning), else its last call, else a word.
+ * What a running agent is doing: the call it runs, else the call it is writing, else its last
+ * call (reasoning and prose between calls leave it shown); before its first call, a word.
  */
-function runningDoing(
-	progress: AgentProgress | undefined,
-	activity: string | undefined,
-): { tool: string; text: string } {
+function runningDoing(progress: AgentProgress | undefined, activity: string | undefined): TrayDoing {
 	const current = progress?.currentTool;
-	if (current) {
-		return {
-			tool: line(current, TRUNCATE_LENGTHS.SHORT),
-			text: callDetail(progress.currentToolIntent, progress.currentToolArgs, progress.currentToolArgsKey),
-		};
-	}
+	if (current) return callDoing(current, progress.currentToolArgs, progress.currentToolArgsKey);
 	const streaming = progress?.streaming;
-	if (streaming?.kind === "call") {
-		return {
-			tool: line(streaming.tool, TRUNCATE_LENGTHS.SHORT),
-			text: callDetail(streaming.intent, streaming.args, streaming.argsKey),
-		};
-	}
-	if (streaming?.kind === "thinking") return { tool: "", text: "Thinking" };
-	if (streaming?.kind === "text") {
-		const said = plainLine(progress?.recentOutput ?? []);
-		if (said) return { tool: "", text: said };
-	}
+	if (streaming?.kind === "call") return callDoing(streaming.tool, streaming.args, streaming.argsKey);
 	const recent = progress?.recentTools[0];
-	if (recent)
-		return {
-			tool: line(recent.tool, TRUNCATE_LENGTHS.SHORT),
-			text: callDetail(recent.intent, recent.args, recent.argsKey),
-		};
-	return { tool: "", text: activity ? line(activity) : "Thinking" };
+	if (recent) return callDoing(recent.tool, recent.args, recent.argsKey, recent);
+	return plainDoing(activity ? line(activity) : "Thinking");
 }
 
 function agentDoing(
+	memory: TrayMemory,
+	id: string,
 	status: TspTrayStatus,
 	session: ObservableSession | undefined,
 	ref: AgentRecordLike | undefined,
 	job: AsyncJob | undefined,
-): { tool: string; text: string } {
+): TrayDoing {
 	const progress = session?.progress;
 	switch (status) {
 		case "queued":
-			return { tool: "", text: "Queued" };
+			return plainDoing("Queued");
 		case "running":
 			// A revived agent's observer snapshot is its previous run's; the registry's gist is current.
 			return runningDoing(session?.status === "active" ? progress : undefined, ref?.activity);
 		case "done":
-			return { tool: "", text: outcomeLine(session, ref) || "Done" };
-		case "failed": {
-			const error = job?.errorText ?? progress?.retryFailure?.errorMessage ?? "Failed";
-			return { tool: "", text: line(firstLine(error)) };
-		}
+			return plainDoing(agentOutcome(memory, id, session, ref) || "Done");
+		case "failed":
+			return plainDoing(agentFailure(session, job) || "Failed");
 		default:
-			return { tool: "", text: "Stopped" };
+			return plainDoing("Stopped");
 	}
+}
+
+/** Why an agent's run failed, as one line (`error[E0425] cpu.rs:652`); empty when nothing says. */
+function agentFailure(session: ObservableSession | undefined, job: AsyncJob | undefined): string {
+	const error = job?.errorText ?? session?.progress?.retryFailure?.errorMessage;
+	return error ? line(firstLine(error)) : "";
 }
 
 /**
@@ -423,8 +488,13 @@ function agentDoing(
  * cards name {@link servedModel}.
  */
 function agentModel(session: ObservableSession | undefined, ref: AgentRecordLike | undefined): string {
-	const live = ref?.session && liveModelChip(ref.session);
-	if (live) return line(live.level ? `${live.text} · ${live.level}` : live.text, TRUNCATE_LENGTHS.TITLE);
+	const model = ref?.session?.model;
+	if (model) {
+		const level = model.thinking ? ref?.session?.thinkingLevel : undefined;
+		const shown = level !== undefined && level !== "off" && level !== "inherit" ? level : undefined;
+		const text = sanitizeText(model.id);
+		return line(shown ? `${text} · ${shown}` : text, TRUNCATE_LENGTHS.TITLE);
+	}
 	return servedModel(session, ref);
 }
 
@@ -443,12 +513,31 @@ function servedModel(session: ObservableSession | undefined, ref: AgentRecordLik
 			createdAt: session.lastUpdate,
 			lastActivity: session.lastUpdate,
 		});
-	const chip = record && modelChip(record, session);
+	const chip = record && hubModel(record, session);
 	if (!chip) return "";
 	// The level it ran at, not the one its session holds now (the chip's fallback for a selector without one).
 	const served = session?.progress?.resolvedThinkingLevel;
 	const level = served ? (served !== "off" && served !== "inherit" ? served : undefined) : chip.level;
 	return line(level ? `${chip.text} · ${level}` : chip.text, TRUNCATE_LENGTHS.TITLE);
+}
+
+/**
+ * Agent `id`'s model badge: {@link agentModel} while it is `live`, else {@link servedModel};
+ * derived again only once what those read changed.
+ */
+function cardModel(
+	memory: TrayMemory,
+	id: string,
+	live: boolean,
+	session: ObservableSession | undefined,
+	ref: AgentRecordLike | undefined,
+): string {
+	const handle = ref?.session;
+	return memory.derive(
+		`model:${id}`,
+		[live, session?.progress, ref?.history, handle?.model, handle?.thinkingLevel, handle?.servingModel],
+		() => (live ? agentModel(session, ref) : servedModel(session, ref)),
+	);
 }
 
 /** `22%` (context fill) when known, else `12K tok`; empty when neither is. */
@@ -500,7 +589,7 @@ function rememberAgent(
 	session: ObservableSession | undefined,
 	now: number,
 ): AgentMemory {
-	const live = status === "queued" || status === "running";
+	const live = isActive(status);
 	const progress = session?.progress;
 	let entry = memory.agents.get(id);
 	if (!entry) {
@@ -528,6 +617,119 @@ function rememberAgent(
 	return entry;
 }
 
+/** A call as a Tape span's label: `Edit dialog.css`. */
+function callLabel(tool: string, args: string | undefined, argsKey: string | undefined): string {
+	const subject = callSubject(args, argsKey);
+	const verb = callVerbs.get(tool);
+	return subject ? `${verb} ${subject}` : verb;
+}
+
+/** What a call acts on, as the Tape's door: the first file a path argument names, or a URL. */
+function callTarget(args: string | undefined, argsKey: string | undefined): TspFleetTarget | undefined {
+	if (!args) return undefined;
+	if (argsKey === "path" || argsKey === "file_path" || argsKey === "paths") {
+		const file = args.split(", ")[0]?.trim();
+		return file ? { kind: "file", value: file } : undefined;
+	}
+	if (argsKey === "url" && /^https?:\/\//.test(args)) return { kind: "url", value: args };
+	return undefined;
+}
+
+/** An open call closed at `t1`. */
+function callSpan(call: NonNullable<TapeLog["call"]>, t1: number, state: TspTapeState): TapeSpan {
+	return { t0: call.t0, t1, state, label: call.label, target: call.target, tool: call.tool };
+}
+
+/** Close a span into `log`, keeping the newest {@link TAPE_SPAN_LIMIT}. */
+function closeSpan(log: TapeLog, span: TapeSpan): void {
+	log.spans.push(span);
+	if (log.spans.length > TAPE_SPAN_LIMIT) log.spans.splice(0, log.spans.length - TAPE_SPAN_LIMIT);
+}
+
+/**
+ * Record what agent card `key` did since the last build, for the Tape: each call from when it
+ * started (or, seen only once it ended, from when the one before it ended) to when it ended, and
+ * its result once it settles. Reads a progress frame once.
+ */
+function recordAgent(
+	memory: TrayMemory,
+	key: string,
+	status: TspTrayStatus,
+	session: ObservableSession | undefined,
+	run: { readonly start: number; readonly duration: number | undefined },
+	now: number,
+	why: string,
+): void {
+	let log = memory.tape.get(key);
+	if (!log) {
+		// Calls it made before the tray first saw it are recorded too.
+		log = { spans: [], call: undefined, lastEnd: 0, progress: undefined, settled: undefined };
+		memory.tape.set(key, log);
+	}
+	const progress = session?.progress;
+	if (progress && progress !== log.progress?.deref()) {
+		log.progress = new WeakRef(progress);
+		// The observer keeps finished calls newest first.
+		for (let i = progress.recentTools.length - 1; i >= 0; i--) {
+			const call = progress.recentTools[i]!;
+			if (call.endMs <= log.lastEnd) continue;
+			const open = log.call?.tool === call.tool && log.call.t0 <= call.endMs ? log.call : undefined;
+			if (open) log.call = undefined;
+			closeSpan(log, {
+				t0: open?.t0 ?? Math.min(call.endMs, Math.max(log.lastEnd, run.start)),
+				t1: call.endMs,
+				state: call.isError ? "err" : "ok",
+				label: open?.label ?? callLabel(call.tool, call.args, call.argsKey),
+				target: open?.target ?? callTarget(call.args, call.argsKey),
+				tool: call.tool,
+			});
+			log.lastEnd = call.endMs;
+		}
+		const current = session?.status === "active" ? progress.currentTool : undefined;
+		const startMs = progress.currentToolStartMs;
+		if (current && startMs !== undefined && (log.call?.t0 !== startMs || log.call.tool !== current)) {
+			// A call it left without the observer seeing it end ended when the next began.
+			if (log.call) {
+				closeSpan(log, callSpan(log.call, startMs, "ok"));
+				log.lastEnd = Math.max(log.lastEnd, startMs);
+			}
+			const target = callTarget(progress.currentToolArgs, progress.currentToolArgsKey);
+			log.call = {
+				tool: current,
+				t0: startMs,
+				label: callLabel(current, progress.currentToolArgs, progress.currentToolArgsKey),
+				...(target ? { target } : {}),
+			};
+		}
+	}
+	if (isActive(status)) {
+		log.settled = undefined;
+		return;
+	}
+	if (log.settled !== undefined) return;
+	log.settled = status;
+	const end = run.duration !== undefined ? run.start + run.duration : now;
+	if (log.call) {
+		closeSpan(log, callSpan(log.call, end, status === "failed" ? "err" : "ok"));
+		log.call = undefined;
+	}
+	let label = "Stopped";
+	if (status === "failed") label = why ? `Failed: ${why}` : "Failed";
+	else if (status === "done") {
+		const said = outcomeLine(session, undefined);
+		label = said ? `Done: ${said}` : "Done";
+	}
+	closeSpan(log, {
+		t0: Math.min(end, Math.max(log.lastEnd, run.start)),
+		t1: end,
+		state: status === "failed" ? "err" : "ok",
+		label,
+		target: undefined,
+		tool: undefined,
+	});
+	log.lastEnd = end;
+}
+
 /** Whether a settled agent's outcome reached its parent: its job's result was consumed, or no background job ran it. */
 function agentResultReached(job: AsyncJob | undefined, consumed: (jobId: string) => boolean): boolean {
 	if (!job) return true;
@@ -548,7 +750,9 @@ function agentItem(
 	const key = `agent:${id}`;
 	const remembered = rememberAgent(memory, id, status, session, input.now);
 	const job = input.agentJob(id);
-	if (status === "queued" || status === "running") {
+	const why = status === "failed" ? agentFailure(session, job) : "";
+	recordAgent(memory, key, status, session, remembered, input.now, why);
+	if (isActive(status)) {
 		memory.dismissed.delete(key);
 		memory.settled.delete(id);
 	} else if (memory.dismissed.has(key) || agentResultReached(job, input.consumed)) {
@@ -556,13 +760,15 @@ function agentItem(
 	}
 	const name = agentTitle(id);
 	const type = agentType(id, session, ref, name);
-	const doing = agentDoing(status, session, ref, job);
+	const doing = agentDoing(memory, id, status, session, ref, job);
 	const tools = session?.progress?.toolCount;
+	// A revived agent's observer snapshot is its previous run's: only a live session says what it is in now.
+	const waiting = status === "running" && session?.status === "active" && isWaitingOnOwnWork(session.progress);
 	const aria = [
 		name,
 		type,
-		status,
-		`${doing.tool ? `${doing.tool} · ` : ""}${doing.text}`,
+		waiting ? "waiting" : status,
+		trayDoingText(doing),
 		tools !== undefined ? formatCount("tool", tools) : "",
 	];
 	return {
@@ -571,29 +777,37 @@ function agentItem(
 		ref: id,
 		name,
 		status,
+		why,
 		aria: aria.filter(Boolean).join(", "),
 		acted: remembered.acted,
+		waiting,
 		unread: input.unread(id),
-		tool: doing.tool,
-		text: doing.text,
+		...doing,
 		type,
-		model: isLive(status) ? agentModel(session, ref) : servedModel(session, ref),
+		model: cardModel(memory, id, isActive(status), session, ref),
 		tools,
 		stats: agentStats(session?.progress),
 		start: remembered.start,
 		duration: remembered.duration,
 		openable: ref !== undefined && input.canOpen(ref),
-		look: agentHasLook(session, doing.text),
+		look: agentHasLook(memory, id, session, doing.text),
 	};
 }
 
 /**
- * Whether an agent's closer look adds to its card: a task line other than
- * what the card says, or operations to list.
+ * Whether an agent's closer look ({@link trayAgentDetail}) adds to its card: operations to
+ * list, or a task line other than what the card says.
  */
-function agentHasLook(session: ObservableSession | undefined, text: string): boolean {
-	const detail = trayAgentDetail(session, 0);
-	return detail.tail.length > 0 || (detail.task !== "" && detail.task !== text);
+function agentHasLook(memory: TrayMemory, id: string, session: ObservableSession | undefined, text: string): boolean {
+	const progress = session?.progress;
+	if (
+		progress &&
+		(progress.recentTools.length > 0 ||
+			(session.status === "active" && (progress.currentTool || progress.streaming?.kind === "call")))
+	)
+		return true;
+	const task = memory.derive(`task:${id}`, [session?.description, progress], () => agentTask(session));
+	return task !== "" && task !== text;
 }
 
 /** How a finished agent ended, by its observer session and its registry ref, as first seen (see {@link TrayMemory.settled}). */
@@ -633,7 +847,8 @@ function finishedAgentItem(
 	const status = finishedStatus(memory, id, session, ref, job);
 	const name = agentTitle(id);
 	const type = agentType(id, session, ref, name);
-	const text = status === "failed" ? agentDoing(status, session, ref, job).text : outcomeLine(session, ref);
+	const why = status === "failed" ? agentFailure(session, job) : "";
+	const text = status === "failed" ? why || "Failed" : agentOutcome(memory, id, session, ref);
 	const progress = session?.progress;
 	const metrics = ref?.history?.metrics;
 	const duration = progress?.durationMs || metrics?.durationMs || undefined;
@@ -654,25 +869,28 @@ function finishedAgentItem(
 		.join(" · ");
 	const aria = [name, type, status, text, tools !== undefined ? formatCount("tool", tools) : ""];
 	const acted = ref?.lastActivity ?? session?.lastUpdate ?? 0;
+	const start = acted - (duration ?? 0);
+	recordAgent(memory, `agent:${id}`, status, session, { start, duration: duration ?? 0 }, input.now, why);
 	return {
 		item: "agent",
 		key: `agent:${id}`,
 		ref: id,
 		name,
 		status,
+		why,
 		aria: aria.filter(Boolean).join(", "),
 		acted,
+		waiting: false,
 		unread: input.unread(id),
-		tool: "",
-		text,
+		...plainDoing(text),
 		type,
-		model: servedModel(session, ref),
+		model: cardModel(memory, id, false, session, ref),
 		tools,
 		stats,
-		start: acted - (duration ?? 0),
+		start,
 		duration,
 		openable: ref !== undefined && input.canOpen(ref),
-		look: agentHasLook(session, text),
+		look: agentHasLook(memory, id, session, text),
 	};
 }
 
@@ -712,12 +930,14 @@ function jobItem(input: TrayInput, memory: TrayMemory, job: AsyncJob): TrayJobIt
 	const glance = view && jobWidgetGlance(view);
 	const lastLine = output.slice(output.lastIndexOf("\n") + 1);
 	const summary = glance?.text ?? (view?.stage ? line(view.stage) : lastLine);
+	const why = status === "failed" ? line(firstLine(job.errorText ?? "")) || lastLine : "";
 	return {
 		item: "job",
 		key,
 		ref: job.id,
 		name,
 		status,
+		why,
 		aria: summary ? `${name}, ${status}, ${summary}` : `${name}, ${status}`,
 		start: job.startTime,
 		duration: job.endTime !== undefined ? Math.max(0, job.endTime - job.startTime) : undefined,
@@ -737,27 +957,36 @@ function doneEntry(
 	session: ObservableSession | undefined,
 ): TrayDoneEntry {
 	const status = finishedStatus(memory, ref.id, session, ref, input.agentJob(ref.id));
+	const openable = input.canOpen(ref);
 	const progress = session?.progress;
-	const metrics = ref.history?.metrics;
-	const duration = progress?.durationMs || metrics?.durationMs || 0;
-	const tools = progress?.toolCount || metrics?.tools || 0;
-	const cost = progress?.cost || metrics?.cost || 0;
-	const meta = [
-		servedModel(session, ref),
-		duration > 0 ? formatDuration(duration) : "",
-		tools > 0 ? formatCount("tool", tools) : "",
-		cost > 0 ? formatCost(cost) : "",
-	]
-		.filter(Boolean)
-		.join(" · ");
-	return {
-		id: ref.id,
-		name: agentTitle(ref.id),
+	const handle = ref.session;
+	const deps = [
 		status,
-		meta,
-		line: outcomeLine(session, ref),
-		openable: input.canOpen(ref),
-	};
+		openable,
+		session !== undefined,
+		progress,
+		session?.description,
+		ref.history,
+		ref.activity,
+		handle?.model,
+		handle?.thinkingLevel,
+		handle?.servingModel,
+	];
+	return memory.derive(`done:${ref.id}`, deps, () => {
+		const metrics = ref.history?.metrics;
+		const duration = progress?.durationMs || metrics?.durationMs || 0;
+		const tools = progress?.toolCount || metrics?.tools || 0;
+		const cost = progress?.cost || metrics?.cost || 0;
+		const meta = [
+			servedModel(session, ref),
+			duration > 0 ? formatDuration(duration) : "",
+			tools > 0 ? formatCount("tool", tools) : "",
+			cost > 0 ? formatCost(cost) : "",
+		]
+			.filter(Boolean)
+			.join(" · ");
+		return { id: ref.id, name: agentTitle(ref.id), status, meta, line: outcomeLine(session, ref), openable };
+	});
 }
 
 /** Finished agents (not Main, not at work) that have no card of their own, in their pinned places. */
@@ -766,7 +995,9 @@ function finishedRefs(input: TrayInput, memory: TrayMemory, carded: ReadonlySet<
 		.filter(
 			ref => ref.id !== MAIN_AGENT_ID && ref.kind !== "main" && !registryRunning(input, ref) && !carded.has(ref.id),
 		)
-		.sort((a, b) => byPlace(memory.place(a.id, a.createdAt), memory.place(b.id, b.createdAt)));
+		.map(ref => ({ ref, place: memory.place(ref.id, ref.createdAt) }))
+		.sort((a, b) => byPlace(a.place, b.place))
+		.map(placed => placed.ref);
 }
 
 /** Pinned places in order: creation time, then first sight. */
@@ -794,8 +1025,9 @@ function doneItem(
 	const entries = newest
 		.slice(0, TRAY_DONE_LIST_LIMIT)
 		.map(ref => doneEntry(input, memory, ref, sessions.get(ref.id)));
-	const key = JSON.stringify(entries);
-	if (memory.doneEntries?.key !== key) memory.doneEntries = { key, entries };
+	const previous = memory.doneEntries;
+	if (previous?.length !== entries.length || previous.some((entry, i) => !sameFace(entry, entries[i]!)))
+		memory.doneEntries = entries;
 	const names = newest.map(ref => agentTitle(ref.id));
 	const shown = names.slice(0, TRAY_DONE_NAMES).join(", ");
 	const summary = names.length > TRAY_DONE_NAMES ? `${shown} +${names.length - TRAY_DONE_NAMES}` : shown;
@@ -809,7 +1041,7 @@ function doneItem(
 		aria: `${name}, finished and delivered, ${summary}`,
 		count: done.length,
 		names: summary,
-		entries: memory.doneEntries.entries,
+		entries: memory.doneEntries!,
 		look: true,
 	};
 }
@@ -826,17 +1058,26 @@ export interface TrayBuild {
 }
 
 /**
- * The tray's cards in wire order: agents, then the session's background jobs
- * by start time, then the done card. Every card keeps its place for its life:
- * agents stand in their pinned places (see {@link TrayMemory.places}), never
- * by activity, so a new card only appends after the last of its kind. While
- * anything is live the done card stands for every finished agent without a
- * card. While nothing is (quiet) finished agents are not grouped: the newest
+ * The tray's cards in wire order, most urgent first: what failed, what is
+ * under way (queued, running), what is done, what was stopped — settled cards only while still waiting to be delivered
+ * or dismissed — then the done card. Within each state agents come first, in
+ * their pinned places (see {@link TrayMemory.places}), never by activity, then
+ * the session's background jobs by start time; so a new card only appends
+ * after the last of its kind, and a change of state moves a card once, into
+ * its place in its new group. While anything is live the done card stands for every finished
+ * agent without a card. While nothing is (quiet) finished agents are not grouped: the newest
  * {@link TRAY_QUIET_CARD_LIMIT} each get a settled card, and the done card
  * stands only for the earlier ones and dismissed ones. A card keeps its key
  * across the switch.
  */
 export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild {
+	const build = buildCards(input, memory);
+	memory.sweep();
+	return build;
+}
+
+/** {@link buildTrayItems} before it ends the build. */
+function buildCards(input: TrayInput, memory: TrayMemory): TrayBuild {
 	const agents: TrayAgentItem[] = [];
 	const jobs: TrayItem[] = [];
 	const seen = new Set<string>();
@@ -844,7 +1085,7 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 	const refs = new Map<string, AgentRecordLike>();
 	const sessions = new Map<string, ObservableSession>();
 	const place = (id: string): { at: number; seq: number } =>
-		memory.place(id, refs.get(id)?.createdAt ?? sessions.get(id)?.lastUpdate ?? input.now);
+		memory.places.get(id) ?? memory.place(id, refs.get(id)?.createdAt ?? sessions.get(id)?.lastUpdate ?? input.now);
 	if (input.showAgents) {
 		for (const ref of input.refs) refs.set(ref.id, ref);
 		for (const session of input.sessions) if (session.kind === "subagent") sessions.set(session.id, session);
@@ -860,7 +1101,8 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 		};
 		for (const session of sessions.values()) add(session.id, session);
 		for (const ref of input.refs) if (!seen.has(ref.id) && registryRunning(input, ref)) add(ref.id, undefined);
-		agents.sort((a, b) => byPlace(place(a.ref), place(b.ref)));
+		const placed = agents.map(item => ({ item, place: place(item.ref) })).sort((a, b) => byPlace(a.place, b.place));
+		for (let i = 0; i < placed.length; i++) agents[i] = placed[i]!.item;
 	} else {
 		memory.doneEntries = undefined;
 	}
@@ -871,11 +1113,13 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 		const item = jobItem(input, memory, job);
 		if (item) jobs.push(item);
 	}
-	const quiet = ![...agents, ...jobs].some(item => isLive(item.status) || item.status === "failed");
-	if (!input.showAgents) return { items: jobs, quiet };
+	const cards: TrayItem[] = [...agents, ...jobs];
+	const quiet = !cards.some(item => isActive(item.status) || item.status === "failed");
+	const grouped = byUrgency(cards);
+	if (!input.showAgents) return { items: grouped, quiet };
 	if (!quiet) {
 		const done = doneItem(input, memory, finishedRefs(input, memory, carded), sessions, false);
-		return { items: [...agents, ...jobs, ...(done ? [done] : [])], quiet };
+		return { items: done ? [...grouped, done] : grouped, quiet };
 	}
 	// Quiet: every finished agent, carded or not, in its place; the newest get cards of their own,
 	// the earlier and the dismissed ones go to the done card.
@@ -885,252 +1129,71 @@ export function buildTrayItems(input: TrayInput, memory: TrayMemory): TrayBuild 
 	].sort((a, b) => byPlace(place(a.id), place(b.id)));
 	const shown = finished.filter(agent => !memory.dismissed.has(`agent:${agent.id}`));
 	const own = new Set(shown.slice(-TRAY_QUIET_CARD_LIMIT).map(agent => agent.id));
-	const cards: TrayItem[] = [];
+	const settled: TrayItem[] = [];
 	const rest: AgentRecordLike[] = [];
 	for (const agent of finished) {
-		if (own.has(agent.id)) cards.push(finishedAgentItem(input, memory, agent.id, sessions.get(agent.id), agent.ref));
+		if (own.has(agent.id))
+			settled.push(finishedAgentItem(input, memory, agent.id, sessions.get(agent.id), agent.ref));
 		else if (agent.ref) rest.push(agent.ref);
 	}
 	const done = doneItem(input, memory, rest, sessions, true);
-	return { items: [...cards, ...jobs, ...(done ? [done] : [])], quiet };
+	return { items: [...byUrgency([...settled, ...jobs]), ...(done ? [done] : [])], quiet };
 }
 
-/** Whether two builds show the same cards, in the same order, with the same faces. */
-function sameFaces(a: readonly TrayItem[], b: readonly TrayItem[]): boolean {
-	if (a.length !== b.length) return false;
-	for (let i = 0; i < a.length; i++) if (!sameProps<TrayItem>(a[i], b[i]!)) return false;
-	return true;
+/** Each state's place in the urgency order: what failed, what is under way, what ended. */
+const URGENCY: Readonly<Record<TspTrayStatus, number>> = {
+	failed: 0,
+	running: 1,
+	queued: 1,
+	done: 2,
+	stopped: 3,
+};
+
+/** `cards` in urgency order; within a state they keep their order (agents in their places, then jobs by start). */
+function byUrgency(cards: readonly TrayItem[]): TrayItem[] {
+	return cards.toSorted((a, b) => URGENCY[a.status] - URGENCY[b.status]);
 }
 
-// =============================================================================
-// Describers
-// =============================================================================
-
-function isLive(status: TspTrayStatus): boolean {
-	return status === "queued" || status === "running";
-}
-
-function describeDot(status: TspTrayStatus): NativeNode {
-	const tone = toneOf(status);
-	return node(
-		"text",
-		{
-			role: "omp.tray.dot",
-			spans: [span("●", tone, status === "running" ? { fx: "pulse" } : undefined)],
-			wrap: "none",
-		},
-		undefined,
-		"dot",
-	);
-}
-
-function describeName(name: string): NativeNode {
-	return node(
-		"text",
-		{ role: "omp.tray.name", text: name, wrap: "none", truncate: "end", grow: 1 },
-		undefined,
-		"name",
-	);
-}
-
-/** The item's clock: running from `start`, or frozen at `duration` once settled. */
-function describeTime(start: number, duration: number | undefined, now: number): NativeNode {
-	const age = Math.max(0, Math.round(duration ?? now - start));
-	return node(
-		"elapsed",
-		duration === undefined
-			? { role: "omp.tray.time", age, format: "short" }
-			: { role: "omp.tray.time", age, stopped: age, format: "short" },
-		undefined,
-		"time",
-	);
-}
-
-function cardProps(item: TrayItem): TspProps<"col"> {
-	return {
-		role: "omp.tray.card",
-		item: item.item,
-		ref: item.ref,
-		status: item.status,
-		tone: toneOf(item.status),
-		...(item.item === "agent" ? { acted: item.acted } : {}),
-		...(item.look ? {} : { look: false }),
-		aria: item.aria,
-	};
-}
-
-/** An agent's card: name and clock, what it is doing, its model and progress. */
-export function describeTrayAgentCard(item: TrayAgentItem, now: number): NativeNode {
-	const head = node(
-		"row",
-		{ role: "omp.tray.head", gap: "xs", align: "center" },
-		compact([
-			describeDot(item.status),
-			describeName(item.name),
-			item.unread > 0 &&
-				node("badge", { role: "omp.tray.unread", text: String(item.unread), tone: "warning" }, undefined, "unread"),
-			describeTime(item.start, item.duration, now),
-			// `/6⚙` beside the clock: its tool calls so far.
-			item.tools !== undefined &&
-				node(
-					"row",
-					{ role: "omp.tray.tools", align: "center" },
-					[
-						node(
-							"text",
-							{ spans: [span("/", "dim"), span(String(item.tools))], wrap: "none" },
-							undefined,
-							"count",
-						),
-						node("icon", { name: "gear", tone: "muted" }, undefined, "icon"),
-					],
-					"tools",
-				),
-		]),
-		"head",
-	);
-	const doing = node(
-		"text",
-		{
-			role: "omp.tray.doing",
-			spans: item.tool ? [span(item.tool, "dim"), span(" · ", "dim"), span(item.text)] : [span(item.text)],
-			wrap: "none",
-			truncate: "end",
-			...(item.status === "failed" ? { tone: "error" as const } : {}),
-		},
-		undefined,
-		"doing",
-	);
-	const meta = node(
-		"row",
-		{ role: "omp.tray.meta", gap: "sm", align: "center" },
-		compact([
-			item.model !== "" &&
-				node(
-					"text",
-					{ role: "omp.tray.model", text: item.model, wrap: "none", truncate: "end", grow: 1, shrink: 1 },
-					undefined,
-					"model",
-				),
-			item.stats !== "" &&
-				node("text", { role: "omp.tray.stats", text: item.stats, wrap: "none" }, undefined, "stats"),
-		]),
-		"meta",
-	);
-	return node("col", cardProps(item), [head, doing, meta], stableKey(item.key));
-}
-
-/** A job's glance row: its widget's glance, mini spark and stage; undefined when the widget shows none. */
-function describeJobGlance(view: JobWidgetView): NativeNode | undefined {
-	const glance = jobWidgetGlance(view);
-	const spark = describeJobWidgetMiniSpark(view);
-	const stage = view.stage ? line(view.stage) : "";
-	if (!glance && !spark && !stage) return undefined;
-	return node(
-		"row",
-		{ role: "omp.tray.glance", gap: "xs", align: "center" },
-		compact([
-			glance &&
-				node(
-					"text",
-					{
-						role: "omp.hud.glance",
-						spans: jobWidgetGlanceSpans({ text: glance.text, ...(glance.trend ? { trend: glance.trend } : {}) }),
-						wrap: "none",
-					},
-					undefined,
-					"glance",
-				),
-			spark && keyed(spark, "spark"),
-			stage !== "" &&
-				node("text", { role: "omp.tray.stage", text: stage, wrap: "none", truncate: "end" }, undefined, "stage"),
-		]),
-		"glance",
-	);
-}
-
-function describeOut(item: TrayJobItem, lines: number): NativeNode {
-	const parts = item.output ? item.output.split("\n") : [];
-	return node(
-		"text",
-		{
-			role: "omp.tray.out",
-			text: parts.slice(-lines).join("\n"),
-			wrap: "none",
-			...(item.status === "failed" ? { tone: "error" as const } : {}),
-		},
-		undefined,
-		"out",
-	);
-}
-
-/** A job's card: its name, id and clock over its widget's glance, else its last output lines. */
-export function describeTrayJobCard(item: TrayJobItem, now: number): NativeNode {
-	const head = node(
-		"row",
-		{ role: "omp.tray.head", gap: "xs", align: "center" },
-		[
-			describeDot(item.status),
-			describeName(item.name),
-			node("text", { role: "omp.tray.id", text: item.ref, wrap: "none" }, undefined, "id"),
-			describeTime(item.start, item.duration, now),
-		],
-		"head",
-	);
-	const body = (item.view && describeJobGlance(item.view)) ?? describeOut(item, TRAY_OUT_LINES);
-	return node("col", cardProps(item), [head, body], stableKey(item.key));
-}
-
-/** The done card: how many finished agents, and a few of their names. */
-export function describeTrayDoneCard(item: TrayDoneItem): NativeNode {
-	const head = node(
-		"row",
-		{ role: "omp.tray.head", gap: "xs", align: "center" },
-		[describeDot("done"), describeName(item.name)],
-		"head",
-	);
-	const doing = node(
-		"text",
-		{ role: "omp.tray.doing", spans: [span(item.names)], wrap: "none", truncate: "end" },
-		undefined,
-		"doing",
-	);
-	return node("col", cardProps(item), [head, doing], stableKey(item.key));
-}
-
-export function describeTrayCard(item: TrayItem, now: number): NativeNode {
-	switch (item.item) {
-		case "agent":
-			return describeTrayAgentCard(item, now);
-		case "job":
-			return describeTrayJobCard(item, now);
-		default:
-			return describeTrayDoneCard(item);
+/** Whether two flat faces (cards, done entries) show the same, compared field by field. */
+function sameFace(a: object, b: object): boolean {
+	if (a === b) return true;
+	const x = a as Record<string, unknown>;
+	const y = b as Record<string, unknown>;
+	let count = 0;
+	for (const key in x) {
+		if (x[key] !== y[key]) return false;
+		count++;
 	}
+	for (const _ in y) count--;
+	return count === 0;
 }
 
-/** One operation in an agent's closer look. */
-export interface TrayEvent {
-	readonly tool: string;
-	readonly text: string;
-	readonly state: "ok" | "err" | "run";
-	/** A running call's age, once it outlasts {@link TRAY_CALL_ELAPSED_MIN_MS}. */
-	readonly age: number | undefined;
+/**
+ * `next` with every card whose face is unchanged since `previous` kept as the previous object, so
+ * the dock keeps that card's node; `previous` itself when nothing changed.
+ */
+function keepFaces(previous: readonly TrayItem[], next: TrayItem[]): readonly TrayItem[] {
+	const byKey = new Map<string, TrayItem>();
+	for (const item of previous) byKey.set(item.key, item);
+	let same = previous.length === next.length;
+	for (let i = 0; i < next.length; i++) {
+		const old = byKey.get(next[i]!.key);
+		if (old && sameFace(old, next[i]!)) next[i] = old;
+		same &&= next[i] === previous[i];
+	}
+	return same ? previous : next;
 }
 
-/** What an agent's closer look adds to its card. */
-export interface TrayAgentDetail {
-	readonly task: string;
-	/** Oldest first, ending with the call the agent is inside. */
-	readonly tail: readonly TrayEvent[];
+/** The task line of an agent's closer look: what it was asked, as plain text. */
+function agentTask(session: ObservableSession | undefined): string {
+	const progress = session?.progress;
+	return plainTexts.get(session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "");
 }
 
 /** An agent's task and last operations, from its observer session. */
 export function trayAgentDetail(session: ObservableSession | undefined, now: number): TrayAgentDetail {
 	const progress = session?.progress;
-	const task = plainLine(
-		(session?.description ?? progress?.description ?? progress?.assignment ?? progress?.task ?? "").split("\n"),
-	);
+	const task = agentTask(session);
 	if (!progress) return { task, tail: [] };
 	const active = session?.status === "active";
 	const current = active ? progress.currentTool : undefined;
@@ -1163,6 +1226,69 @@ export function trayAgentDetail(session: ObservableSession | undefined, now: num
 	return { task, tail };
 }
 
+/**
+ * The Tape for `items` (glance order; the done card's agents in its place): each agent's recorded
+ * spans with its open call and wait closed at the live edge, each job's lifetime.
+ */
+export function buildTape(input: TrayInput, memory: TrayMemory, items: readonly TrayItem[]): TapeView {
+	const now = input.now;
+	let start = now;
+	const lanes: TapeLane[] = [];
+	const agentLane = (ref: string, name: string, status: TspTrayStatus, meta: string): void => {
+		const log = memory.tape.get(`agent:${ref}`);
+		const spans: TapeSpan[] = log ? [...log.spans] : [];
+		if (log?.call)
+			spans.push({
+				t0: log.call.t0,
+				t1: undefined,
+				state: "run",
+				label: log.call.label,
+				target: log.call.target,
+				tool: log.call.tool,
+			});
+		spans.sort((a, b) => a.t0 - b.t0);
+		if (spans[0]) start = Math.min(start, spans[0].t0);
+		lanes.push({ ref, name, kind: "agent", status, meta, spans });
+	};
+	for (const item of items) {
+		if (item.item === "agent") {
+			start = Math.min(start, item.start);
+			const progress = input.sessions.find(session => session.id === item.ref)?.progress;
+			const took = item.duration ?? now - item.start;
+			const meta = [took > 0 ? formatDuration(took) : "", progress?.cost ? formatCost(progress.cost) : ""];
+			agentLane(item.ref, item.name, item.status, meta.filter(Boolean).join(" · "));
+		} else if (item.item === "job") {
+			start = Math.min(start, item.start);
+			const job = input.jobs.find(candidate => candidate.id === item.ref);
+			const state: TspTapeState = item.status === "failed" ? "err" : isActive(item.status) ? "run" : "ok";
+			const end = item.duration !== undefined ? item.start + item.duration : undefined;
+			lanes.push({
+				ref: item.ref,
+				name: item.name,
+				kind: "job",
+				status: item.status,
+				meta: `${item.ref} · ${job?.type ?? "job"}`,
+				spans: [
+					{
+						t0: item.start,
+						t1: state === "run" ? undefined : (end ?? now),
+						state,
+						label:
+							item.status === "failed" && item.why
+								? `${item.command || item.name}: ${item.why}`
+								: item.command || item.name,
+						target: undefined,
+						tool: undefined,
+					},
+				],
+			});
+		} else {
+			for (const entry of item.entries) agentLane(entry.id, entry.name, entry.status, entry.meta);
+		}
+	}
+	return { start, now, lanes };
+}
+
 /** Whether two agent details read the same (a running call's age counts only as present or not). */
 function sameDetail(a: TrayAgentDetail | undefined, b: TrayAgentDetail | undefined): boolean {
 	if (a === b) return true;
@@ -1181,163 +1307,6 @@ function sameDetail(a: TrayAgentDetail | undefined, b: TrayAgentDetail | undefin
 	return true;
 }
 
-function button(key: string, text: string, act: string, extra: Record<string, unknown> = {}): NativeNode {
-	return node("button", { text, size: "sm", actions: { click: act }, ...extra }, undefined, key);
-}
-
-/**
- * The closer look's actions: Open, Stop or Cancel while live, Dismiss once
- * settled, and close. The done card's has only close: its rows open agents.
- */
-function peekButtons(item: TrayItem): NativeNode[] {
-	const close = button("close", "", "tray.peek=", { icon: "x", aria: "Close", title: "Close" });
-	if (item.item === "done") return [close];
-	const buttons: NativeNode[] = [];
-	if (item.item === "job" || item.openable) {
-		buttons.push(button("open", "Open", `tray.open=${item.ref}`, { keys: keyNames("enter") }));
-	}
-	if (isLive(item.status)) {
-		buttons.push(
-			button("stop", item.item === "agent" ? "Stop" : "Cancel", `tray.stop=${item.ref}`, { tone: "error" }),
-		);
-	} else {
-		buttons.push(button("dismiss", "Dismiss", `tray.dismiss=${item.ref}`));
-	}
-	buttons.push(close);
-	return buttons;
-}
-
-/** One finished agent in the done card's closer look; a click opens its transcript when it can be opened. */
-function describeDoneEntry(entry: TrayDoneEntry): NativeNode {
-	const aria = [entry.name, entry.status, entry.meta, entry.line].filter(Boolean).join(", ");
-	return node(
-		"row",
-		{
-			role: "omp.tray.done.item",
-			ref: entry.id,
-			status: entry.status,
-			gap: "xs",
-			align: "center",
-			aria,
-			...(entry.openable ? { actions: { click: `tray.open=${entry.id}` } } : {}),
-		},
-		compact([
-			describeDot(entry.status),
-			node(
-				"text",
-				{ role: "omp.tray.name", text: entry.name, wrap: "none", truncate: "end", shrink: 1 },
-				undefined,
-				"name",
-			),
-			entry.meta !== "" &&
-				node("text", { role: "omp.tray.meta", spans: [span(entry.meta, "dim")], wrap: "none" }, undefined, "meta"),
-			entry.line !== "" &&
-				node(
-					"text",
-					{ role: "omp.tray.line", text: entry.line, wrap: "none", truncate: "end", grow: 1, shrink: 1 },
-					undefined,
-					"line",
-				),
-		]),
-		stableKey(entry.id),
-	);
-}
-
-/** The done card's closer look: every finished agent it stands for, newest first, capped. */
-function describeDoneList(item: TrayDoneItem): NativeNode {
-	const rows = item.entries.map(describeDoneEntry);
-	const earlier = item.count - item.entries.length;
-	if (earlier > 0) {
-		rows.push(
-			node("text", { role: "omp.tray.done.more", text: `+${earlier} earlier`, wrap: "none" }, undefined, "more"),
-		);
-	}
-	return node("col", { role: "omp.tray.done" }, rows, "done");
-}
-
-function peekMeta(item: TrayItem): string {
-	switch (item.item) {
-		case "agent":
-			return [item.type, item.model, item.tools !== undefined ? formatCount("tool", item.tools) : "", item.stats]
-				.filter(Boolean)
-				.join(" · ");
-		case "job":
-			return item.command;
-		default:
-			return "";
-	}
-}
-
-function describeEvent(event: TrayEvent, index: number): NativeNode {
-	return node(
-		"row",
-		{ role: "omp.tray.ev", state: event.state, gap: "xs", align: "center" },
-		compact([
-			node("text", { role: "omp.tray.ev.tool", text: event.tool, wrap: "none" }, undefined, "tool"),
-			node(
-				"text",
-				{ role: "omp.tray.ev.text", text: event.text, wrap: "none", truncate: "end", grow: 1 },
-				undefined,
-				"text",
-			),
-			event.age !== undefined &&
-				node("elapsed", { role: "omp.tray.time", age: Math.round(event.age), format: "short" }, undefined, "time"),
-		]),
-		String(index),
-	);
-}
-
-/** The closer look at one card (read-only): its head and actions, then what it is doing in more depth. */
-export function describeTrayPeek(item: TrayItem, detail: TrayAgentDetail | undefined, now: number): NativeNode {
-	const meta = peekMeta(item);
-	const head = node(
-		"row",
-		{ role: "omp.tray.peek.head", gap: "xs", align: "center" },
-		compact<NativeNode>([
-			describeDot(item.status),
-			// The meta takes the free space, so the clock and the buttons sit at the end.
-			node(
-				"text",
-				{ role: "omp.tray.name", text: item.name, wrap: "none", truncate: "end", shrink: 1 },
-				undefined,
-				"name",
-			),
-			meta !== "" &&
-				node(
-					"text",
-					{ role: "omp.tray.peek.meta", text: meta, wrap: "none", truncate: "end", grow: 1, shrink: 1 },
-					undefined,
-					"meta",
-				),
-			item.item !== "done" && describeTime(item.start, item.duration, now),
-			...peekButtons(item),
-		]),
-		"head",
-	);
-	const body: NativeNode[] = [];
-	if (item.item === "agent") {
-		if (detail?.task) {
-			body.push(
-				node(
-					"text",
-					{ role: "omp.tray.peek.task", text: detail.task, wrap: "none", truncate: "end" },
-					undefined,
-					"task",
-				),
-			);
-		}
-		if (detail && detail.tail.length > 0) {
-			body.push(node("col", { role: "omp.tray.tail" }, detail.tail.map(describeEvent), "tail"));
-		}
-	} else if (item.item === "job") {
-		if (item.view) body.push(keyed(describeJobWidget(item.view), "widget"));
-		if (item.output) body.push(describeOut(item, item.view ? TRAY_PEEK_OUT_LINES : TRAY_PEEK_OUT_LINES_BARE));
-	} else {
-		body.push(describeDoneList(item));
-	}
-	return node("col", { role: "omp.tray.peek", ref: item.ref }, [head, ...body], "peek");
-}
-
 /** `3 agents, 1 job in the background`: what the idle status row says while the tray has cards. */
 export function trayCaption(items: readonly TrayItem[]): string {
 	let liveAgents = 0;
@@ -1345,8 +1314,8 @@ export function trayCaption(items: readonly TrayItem[]): string {
 	let settledAgents = 0;
 	let settledJobs = 0;
 	for (const item of items) {
-		if (item.item === "agent") isLive(item.status) ? liveAgents++ : settledAgents++;
-		else if (item.item === "job") isLive(item.status) ? liveJobs++ : settledJobs++;
+		if (item.item === "agent") isActive(item.status) ? liveAgents++ : settledAgents++;
+		else if (item.item === "job") isActive(item.status) ? liveJobs++ : settledJobs++;
 	}
 	const parts = (agents: number, jobs: number): string =>
 		[agents > 0 && formatCount("agent", agents), jobs > 0 && formatCount("job", jobs)].filter(Boolean).join(", ");
@@ -1471,7 +1440,7 @@ export function runsInlineAgent(sessions: readonly ObservableSession[], callId: 
 }
 
 // =============================================================================
-// The tray
+// The tray feed
 // =============================================================================
 
 /** What the tray needs from the session it shows. */
@@ -1482,78 +1451,77 @@ export interface TrayHost {
 	main(): TrayMain;
 	/** Focus agent `id`'s session, as the hub's Open transcript does. */
 	focusAgent(id: string): void;
+	/** Open the agent hub, as the HUD pill's agents segment does (`agents.open` on the tray). */
+	showAgentHub(): void;
 	/** The jobs sheet, on job `selected` when it lists it. */
 	showJobsSheet(selected?: string): void;
-	/** Stop agent `id` for good, as cancelling its task job does. */
-	stopAgent(id: string): void;
+	/** Address the composer's draft to agent `id` and focus it (Steer). */
+	steer(id: string): void;
+	/** Stop agent `id`'s current turn; it stays, to be messaged or retried. */
+	stopTurn(id: string): void;
+	/** Kill agent `id`: end its turn and its session, as cancelling its task job does. */
+	killAgent(id: string): void;
+	/** Run failed agent `id` again: a new run of its assignment, told why the last one failed. */
+	retryAgent(id: string, why: string): void;
+	/** Run failed job `id`'s command again. */
+	retryJob(id: string): void;
 	cancelJob(id: string): void;
-	requestRender(): void;
+	/**
+	 * Unfold item `ref` (an agent id or a job id) inline in the conversation as its thread; false when
+	 * this transcript holds nothing to unfold it at.
+	 */
+	openThread(ref: string): boolean;
+	/** Mount (or take down) the Tape's sheet, which draws {@link TrayModel.tape}. */
+	showTape(open: boolean): void;
 }
 
 /**
- * The tray's state and its dock component (native-only: it renders no rows,
- * and the composer docks it only on a host advertising `tray`).
+ * Feeds the dock's {@link TrayModel} (native, on a host advertising `tray`):
+ * rebuilds the cards from the registries, keeps the closer look's detail, the
+ * main agent's state and the status row's caption, and handles the cards'
+ * actions.
  */
-export class Tray implements Component {
+export class TrayFeed {
 	readonly #host: TrayHost;
+	readonly #model: TrayModel;
 	readonly #memory = new TrayMemory();
-	#items: readonly TrayItem[] = [];
-	/** The last build's {@link TrayBuild.quiet}. */
-	#quiet = true;
-	/** Whether {@link #items} were built since the tray last described itself. */
-	#fresh = false;
-	/** True while the terminal advertises `tray`; everything else here idles until then. */
-	#onHost = false;
-	#focus = 0;
-	#peekRef: string | undefined;
-	#peekDetail: TrayAgentDetail | undefined;
 	#peekTimer: NodeJS.Timeout | undefined;
-	readonly #cards = new Map<string, { face: TrayItem; node: NativeNode }>();
-	#peekNode: { face: TrayItem; detail: TrayAgentDetail | undefined; node: NativeNode } | undefined;
-	#root:
-		| {
-				children: readonly NativeChild[];
-				focus: number;
-				peek: string | undefined;
-				main: TrayMain | undefined;
-				quiet: boolean;
-				node: NativeNode;
-		  }
-		| undefined;
-	#caption: { text: string; node: NativeNode } | undefined;
+	#tapeTimer: NodeJS.Timeout | undefined;
+	/** The last build's input, for a Tape opened between builds; dropped when the tray is released. */
+	#input: TrayInput | undefined;
 
-	constructor(host: TrayHost) {
+	constructor(host: TrayHost, model: TrayModel) {
 		this.#host = host;
-	}
-
-	/** Whether the last native frame came from a terminal advertising `tray`. */
-	get onHost(): boolean {
-		return this.#onHost;
-	}
-
-	/** Follow the terminal: called with `cx.feature("tray")` on every native frame. */
-	setOnHost(onHost: boolean): void {
-		if (this.#onHost === onHost) return;
-		this.#onHost = onHost;
-		if (!onHost) this.#clearPeekTimer();
+		this.#model = model;
+		model.onAction = (act, ref) => this.act(act, ref);
 	}
 
 	get items(): readonly TrayItem[] {
-		return this.#items;
+		return this.#model.items.peek();
 	}
 
-	/** Rebuild the cards; true when a card, their order or the closer look changed since the last build. */
+	/** Rebuild the cards and the closer look's detail; true when anything shown changed. */
 	refresh(): boolean {
 		const input = this.#host.input();
-		const { items, quiet } = buildTrayItems(input, this.#memory);
-		let changed = !sameFaces(this.#items, items) || quiet !== this.#quiet;
-		this.#items = items;
-		this.#quiet = quiet;
-		this.#fresh = true;
+		this.#input = input;
+		const build = buildTrayItems(input, this.#memory);
+		const model = this.#model;
+		const quiet = build.quiet;
+		const previous = model.items.peek();
+		const items = keepFaces(previous, build.items);
+		let changed = false;
+		if (items !== previous) {
+			model.items.set(items);
+			changed = true;
+		}
+		if (model.quiet.peek() !== quiet) {
+			model.quiet.set(quiet);
+			changed = true;
+		}
 		// The closer look goes with its card, and once that card has nothing more to show.
-		const found = this.#peekRef === undefined ? undefined : items.find(item => item.ref === this.#peekRef);
-		const peeked = found?.look ? found : undefined;
-		if (!peeked) this.#peekRef = undefined;
+		const ref = model.peek.peek();
+		const peeked = ref === undefined ? undefined : items.find(item => item.ref === ref && item.look);
+		if (!peeked && ref !== undefined) model.peek.set(undefined);
 		const detail =
 			peeked?.item === "agent"
 				? trayAgentDetail(
@@ -1561,121 +1529,109 @@ export class Tray implements Component {
 						input.now,
 					)
 				: undefined;
-		if (!sameDetail(this.#peekDetail, detail)) changed = true;
-		this.#peekDetail = detail;
-		this.#armPeekTick(detail, input);
-		return changed || this.mainChanged();
-	}
-
-	/**
-	 * Whether the main agent's state differs from what the tray last described;
-	 * never while it shows no cards (its node is not sent then).
-	 */
-	mainChanged(): boolean {
-		if (!this.#onHost || this.#items.length === 0) return false;
-		return this.#root?.main !== this.#host.main();
-	}
-
-	/**
-	 * The status row's caption, in place of its status rows while the main
-	 * agent shows none (`idle`) and the tray has cards, so the row the tray
-	 * hangs from stays; undefined otherwise.
-	 */
-	caption(idle: boolean): NativeNode | undefined {
-		if (!this.#onHost) return undefined;
-		this.refresh();
-		// A quiet tray is out of sight: a caption over it would announce nothing.
-		if (!idle || this.#items.length === 0 || this.#quiet) return undefined;
-		const text = trayCaption(this.#items);
-		if (this.#caption?.text !== text) {
-			this.#caption = {
-				text,
-				node: node("text", { role: "omp.tray.caption", text, wrap: "none", truncate: "end" }, undefined, "caption"),
-			};
+		if (!sameDetail(model.peekDetail.peek(), detail)) {
+			model.peekDetail.set(detail);
+			changed = true;
 		}
-		return this.#caption.node;
+		this.#armPeekTick(detail, input);
+		if (model.tape.peek()) model.tape.set(buildTape(input, this.#memory, items));
+		return this.syncMain() || changed;
 	}
 
-	/** Ask the terminal to move keyboard focus into the tray; false when it shows no cards. */
-	focus(): boolean {
-		if (!this.#onHost || this.#items.length === 0) return false;
-		this.#focus++;
-		this.#host.requestRender();
+	/** Follow the main agent's state (sent while the tray has cards); true when it changed. */
+	syncMain(): boolean {
+		const main = this.#model.items.peek().length > 0 ? this.#host.main() : undefined;
+		if (this.#model.main.peek() === main) return false;
+		this.#model.main.set(main);
 		return true;
 	}
 
-	render(): readonly string[] {
-		return [];
+	/** `3 agents, 1 job in the background`, while the tray has cards and is not quiet. */
+	caption(): string | undefined {
+		const items = this.#model.items.peek();
+		if (items.length === 0 || this.#model.quiet.peek()) return undefined;
+		return trayCaption(items);
 	}
 
-	describe(): NativeNode {
-		if (!this.#fresh) this.refresh();
-		this.#fresh = false;
-		const now = Date.now();
-		const children: NativeChild[] = [];
-		const live = new Set<string>();
-		for (const item of this.#items) {
-			live.add(item.key);
-			const cached = this.#cards.get(item.key);
-			if (cached && sameProps<TrayItem>(cached.face, item)) {
-				children.push(cached.node);
-				continue;
-			}
-			const described = describeTrayCard(item, now);
-			this.#cards.set(item.key, { face: item, node: described });
-			children.push(described);
-		}
-		for (const key of this.#cards.keys()) if (!live.has(key)) this.#cards.delete(key);
-		const peeked = this.#peekRef === undefined ? undefined : this.#items.find(item => item.ref === this.#peekRef);
-		if (peeked) {
-			let memo = this.#peekNode;
-			if (!memo || !sameProps<TrayItem>(memo.face, peeked) || !sameDetail(memo.detail, this.#peekDetail)) {
-				memo = { face: peeked, detail: this.#peekDetail, node: describeTrayPeek(peeked, this.#peekDetail, now) };
-				this.#peekNode = memo;
-			}
-			children.push(memo.node);
-		} else {
-			this.#peekNode = undefined;
-		}
-		const root = this.#root;
-		const peek = peeked?.ref;
-		// No cards, no node to send: the hidden tray does not follow the main agent.
-		const main = children.length > 0 ? this.#host.main() : undefined;
-		const quiet = children.length > 0 && this.#quiet;
-		if (
-			root &&
-			root.focus === this.#focus &&
-			root.peek === peek &&
-			root.main === main &&
-			root.quiet === quiet &&
-			sameItems(root.children, children)
-		)
-			return root.node;
-		const described = node(
-			"col",
-			{
-				role: "omp.tray",
-				...(children.length === 0 ? { hidden: true } : {}),
-				...(quiet ? { quiet: true } : {}),
-				...(main !== undefined ? { main } : {}),
-				...(this.#focus > 0 ? { focus: this.#focus } : {}),
-				...(peek !== undefined ? { peek } : {}),
-			},
-			children,
-		);
-		this.#root = { children, focus: this.#focus, peek, main, quiet, node: described };
-		return described;
+	dispose(): void {
+		this.#clearPeekTimer();
+		clearInterval(this.#tapeTimer);
+		this.#tapeTimer = undefined;
+		this.#model.onAction = undefined;
 	}
 
-	handleNativeEvent(event: NativeUiEvent): void {
-		if (event.type !== "action") return;
-		const ref = event.value ?? "";
-		const item = ref ? this.#items.find(candidate => candidate.ref === ref) : undefined;
-		switch (event.act) {
+	/**
+	 * The host stopped drawing the tray. Close the Tape and stop the closer look's timer, the feed's own
+	 * rebuilds, so nothing builds the tray until it shows again; then let go of what the last build
+	 * derived from the agents' progress frames (see {@link TrayMemory.release}) and of its input, whose
+	 * rows a session switch can leave holding a frame the registry no longer has. A Tape opened before
+	 * the next build reads the host's input then.
+	 */
+	release(): void {
+		this.#setTape(false);
+		this.#clearPeekTimer();
+		this.#memory.release();
+		this.#input = undefined;
+	}
+
+	/** Whether the Tape is open. */
+	get tapeOpen(): boolean {
+		return this.#model.tape.peek() !== undefined;
+	}
+
+	/**
+	 * Handle one act from the tray, the Tape, a thread, a receipt, a mention chip or a wait card's
+	 * agent (`fleet.open`): `act` with its value (a card's ref; `on`/`off` for `fleet.tape`).
+	 */
+	act(act: string, ref: string): void {
+		const item = ref ? this.items.find(candidate => candidate.ref === ref) : undefined;
+		switch (act) {
+			case "tray.retry": {
+				const status = item ? item.status : this.#doneEntry(ref)?.status;
+				if (status !== "failed") return;
+				if (item?.item === "job") this.#host.retryJob(ref);
+				else this.#host.retryAgent(ref, item?.item === "agent" ? item.why : "");
+				return;
+			}
+			case "tray.kill":
+				if (item?.item === "job") {
+					if (isActive(item.status)) this.#host.cancelJob(ref);
+				} else if (ref && ref !== "done" && (item || this.#doneEntry(ref))) {
+					this.#host.killAgent(ref);
+				}
+				return;
+			case "fleet.open": {
+				// A mention opens its agent's chat, as the card's Open does, so the MAIN bar and the viewed
+				// card say where the user is and lead back; an item with no chat unfolds as `tray.thread`.
+				const openable = item ? item.item === "agent" && item.openable : this.#doneEntry(ref)?.openable;
+				if (!openable) return this.act("tray.thread", ref);
+				this.#model.peek.set(undefined);
+				this.#host.focusAgent(ref);
+				return;
+			}
+			case "tray.thread":
+				if (!ref || ref === "done") return;
+				this.#model.peek.set(undefined);
+				if (this.#host.openThread(ref)) return;
+				// Nothing to unfold it at here: its closer look, else its transcript or the jobs sheet.
+				if (item?.look) {
+					this.#model.peek.set(item.ref);
+					this.refresh();
+				} else if (item?.item === "agent" ? item.openable : this.#doneEntry(ref)?.openable) {
+					this.#host.focusAgent(ref);
+				} else if (item?.item !== "agent") {
+					this.#host.showJobsSheet(ref);
+				}
+				return;
+			case "fleet.tape":
+				this.#setTape(ref !== "off");
+				return;
+			case "agent.steer":
+				if (item?.item === "agent" && isActive(item.status)) this.#host.steer(ref);
+				return;
 			case "tray.peek":
-				// Nothing more to show: the open closer look, if any, stays as it is.
 				if (item && !item.look) return;
-				this.#peekRef = item?.ref;
+				this.#model.peek.set(item?.ref);
 				this.refresh();
 				return;
 			case "tray.open": {
@@ -1683,60 +1639,77 @@ export class Tray implements Component {
 				if (item?.item === "done") return;
 				if (item?.item === "agent") {
 					if (!item.openable) return;
-					this.#peekRef = undefined;
+					this.#model.peek.set(undefined);
 					this.#host.focusAgent(item.ref);
 				} else if (item?.item === "job") {
-					this.#peekRef = undefined;
+					this.#model.peek.set(undefined);
 					this.#host.showJobsSheet(item.ref);
 				} else if (ref && this.#doneEntry(ref)?.openable) {
-					this.#peekRef = undefined;
+					this.#model.peek.set(undefined);
 					this.#host.focusAgent(ref);
 				}
 				return;
 			}
 			case "tray.stop":
-				if (!item || !isLive(item.status)) return;
-				if (item.item === "agent") this.#host.stopAgent(item.ref);
+				if (!item || !isActive(item.status)) return;
+				if (item.item === "agent") this.#host.stopTurn(item.ref);
 				else if (item.item === "job") this.#host.cancelJob(item.ref);
 				return;
 			case "tray.dismiss":
-				if (!item || item.item === "done" || isLive(item.status)) return;
+				if (!item || item.item === "done" || isActive(item.status)) return;
 				this.#memory.dismissed.add(item.key);
 				this.refresh();
 				return;
 			case "jobs.open":
 				this.#host.showJobsSheet();
 				return;
+			case "agents.open":
+				this.#host.showAgentHub();
+				return;
 		}
 	}
 
-	dispose(): void {
-		this.#clearPeekTimer();
+	/** Open or close the Tape; while open its live edge moves every {@link TAPE_TICK_MS}. */
+	#setTape(open: boolean): void {
+		if (open === this.tapeOpen) return;
+		clearInterval(this.#tapeTimer);
+		this.#tapeTimer = undefined;
+		if (!open) {
+			this.#model.tape.set(undefined);
+			this.#host.showTape(false);
+			return;
+		}
+		const input = this.#input ?? this.#host.input();
+		this.#model.tape.set(buildTape(input, this.#memory, this.items));
+		this.#host.showTape(true);
+		this.#tapeTimer = setInterval(() => this.refresh(), TAPE_TICK_MS);
+		this.#tapeTimer.unref?.();
 	}
 
-	/** Finished agent `id` as the done card's closer look lists it. */
 	#doneEntry(id: string): TrayDoneEntry | undefined {
-		for (const item of this.#items) if (item.item === "done") return item.entries.find(entry => entry.id === id);
+		for (const item of this.items) if (item.item === "done") return item.entries.find(entry => entry.id === id);
 		return undefined;
 	}
 
-	/** Repaint when the peeked agent's running call crosses the elapsed-marker threshold. */
+	/** Refresh when the peeked agent's running call crosses the elapsed-marker threshold. */
 	#armPeekTick(detail: TrayAgentDetail | undefined, input: TrayInput): void {
 		this.#clearPeekTimer();
+		const ref = this.#model.peek.peek();
 		const running = detail?.tail.at(-1);
-		if (running?.state !== "run" || running.age !== undefined || !this.#peekRef) return;
-		const startMs = input.sessions.find(session => session.id === this.#peekRef)?.progress?.currentToolStartMs;
+		if (running?.state !== "run" || running.age !== undefined || !ref) return;
+		const startMs = input.sessions.find(session => session.id === ref)?.progress?.currentToolStartMs;
 		if (startMs === undefined) return;
-		const delay = Math.max(0, startMs + TRAY_CALL_ELAPSED_MIN_MS + 1 - input.now);
-		this.#peekTimer = setTimeout(() => {
-			this.#peekTimer = undefined;
-			if (this.#onHost) this.#host.requestRender();
-		}, delay);
+		this.#peekTimer = setTimeout(
+			() => {
+				this.#peekTimer = undefined;
+				this.refresh();
+			},
+			Math.max(0, startMs + TRAY_CALL_ELAPSED_MIN_MS + 1 - input.now),
+		);
 		this.#peekTimer.unref?.();
 	}
 
 	#clearPeekTimer(): void {
-		if (!this.#peekTimer) return;
 		clearTimeout(this.#peekTimer);
 		this.#peekTimer = undefined;
 	}

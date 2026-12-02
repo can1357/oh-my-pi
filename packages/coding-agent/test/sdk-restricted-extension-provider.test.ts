@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { $ } from "bun";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -9,32 +9,33 @@ import { runCommitAgentSession } from "@oh-my-pi/pi-coding-agent/commit/agentic/
 import * as commitTools from "@oh-my-pi/pi-coding-agent/commit/agentic/tools";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgExtensionHandlersToolCallTimeoutMs } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
 	type ExtensionFactory,
 } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, setAgentDir, Snowflake } from "@oh-my-pi/pi-utils";
-
-function restoreEnv(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-	} else {
-		process.env[key] = value;
-	}
-}
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-
-import { cfgExtensionHandlersToolCallTimeoutMs } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const providerName = "restricted-session-provider";
 const modelId = "restricted-session-model";
 const apiId = "restricted-session-api";
-const sourceId = "<inline-0>";
+
+function restoreEnv(key: string, value: string | undefined): void {
+	if (value === undefined) delete process.env[key];
+	else process.env[key] = value;
+}
+
+const readText = async (session: AgentSession, filePath: string) =>
+	(await session.getToolByName("read")!.execute("allowed", { path: filePath })).content;
+const containingText = (text: string) =>
+	expect.arrayContaining([expect.objectContaining({ type: "text", text: expect.stringContaining(text) })]);
 
 describe("restricted sessions sharing extension providers", () => {
 	let tempDir: string;
@@ -43,9 +44,9 @@ describe("restricted sessions sharing extension providers", () => {
 	let providerRequests: number;
 	let settings: Settings;
 
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-	const originalPiProfile = process.env.PI_PROFILE;
-	const originalOmpProfile = process.env.OMP_PROFILE;
+	const originalEnv = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"].map(
+		key => [key, process.env[key]] as const,
+	);
 
 	beforeEach(() => {
 		tempDir = path.join(os.tmpdir(), `pi-sdk-restricted-provider-${Snowflake.next()}`);
@@ -62,24 +63,16 @@ describe("restricted sessions sharing extension providers", () => {
 	afterEach(() => {
 		try {
 			vi.restoreAllMocks();
-			modelRegistry.clearSourceRegistrations(sourceId);
+			modelRegistry.clearSourceRegistrations("<inline-0>");
 			authStorage.close();
 		} finally {
-			restoreEnv("PI_CODING_AGENT_DIR", originalAgentDir);
-			restoreEnv("PI_PROFILE", originalPiProfile);
-			restoreEnv("OMP_PROFILE", originalOmpProfile);
+			for (const [key, value] of originalEnv) restoreEnv(key, value);
 			__resetDirsFromEnvForTests();
 			removeSyncWithRetries(tempDir);
 		}
 	});
 
-	afterAll(() => {
-		restoreEnv("PI_CODING_AGENT_DIR", originalAgentDir);
-		restoreEnv("PI_PROFILE", originalPiProfile);
-		restoreEnv("OMP_PROFILE", originalOmpProfile);
-		__resetDirsFromEnvForTests();
-	});
-
+	/** First request calls `complete_commit`; every later one answers with text. */
 	const providerExtension: ExtensionFactory = pi => {
 		pi.registerProvider(providerName, {
 			baseUrl: "https://runtime.example.com/v1",
@@ -88,6 +81,7 @@ describe("restricted sessions sharing extension providers", () => {
 			streamSimple: () => {
 				providerRequests++;
 				const stream = createAssistantMessageEventStream();
+				const base = { api: apiId, provider: providerName, model: modelId };
 				if (providerRequests === 1) {
 					const toolCall: ToolCall = {
 						type: "toolCall",
@@ -97,10 +91,8 @@ describe("restricted sessions sharing extension providers", () => {
 					};
 					const message: AssistantMessage = {
 						...createAssistantMessage(""),
+						...base,
 						content: [toolCall],
-						api: apiId,
-						provider: providerName,
-						model: modelId,
 						stopReason: "toolUse",
 					};
 					stream.push({ type: "start", partial: message });
@@ -108,12 +100,7 @@ describe("restricted sessions sharing extension providers", () => {
 					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: message });
 					stream.push({ type: "done", reason: "toolUse", message });
 				} else {
-					const message: AssistantMessage = {
-						...createAssistantMessage("Commit proposal complete."),
-						api: apiId,
-						provider: providerName,
-						model: modelId,
-					};
+					const message: AssistantMessage = { ...createAssistantMessage("Commit proposal complete."), ...base };
 					stream.push({ type: "start", partial: message });
 					stream.push({ type: "done", reason: "stop", message });
 				}
@@ -133,42 +120,57 @@ describe("restricted sessions sharing extension providers", () => {
 		});
 	};
 
-	function createOptions(): CreateAgentSessionOptions {
+	function createOptions(extra: Partial<CreateAgentSessionOptions> = {}): CreateAgentSessionOptions {
 		return {
+			...bareSessionOptions(),
 			cwd: tempDir,
 			agentDir: tempDir,
 			authStorage,
 			modelRegistry,
 			settings,
 			sessionManager: SessionManager.inMemory(),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			skipPythonPreflight: true,
 			rules: [],
 			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
+			...extra,
 		};
 	}
 
+	/** Restricted child inheriting `parent`'s prepared extensions, initialized as a mode would. */
+	async function restrictedChild(
+		parent: AgentSession,
+		extra: Partial<CreateAgentSessionOptions> = {},
+	): Promise<AgentSession> {
+		const { session } = await createAgentSession(
+			createOptions({
+				model: parent.model,
+				restrictToolNames: true,
+				preloadedPreparedExtensions: parent.preparedExtensions,
+				...extra,
+			}),
+		);
+		await initializeExtensions(session, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
+		return session;
+	}
+
+	async function withParent(extensions: ExtensionFactory[], run: (parent: AgentSession) => Promise<void>) {
+		const { session: parent } = await createAgentSession(
+			createOptions({ extensions: [providerExtension, ...extensions] }),
+		);
+		try {
+			await run(parent);
+		} finally {
+			await parent.dispose();
+		}
+	}
+
+	/** Runs `run` on a restricted child whose own new inline extensions and paths must never load. */
 	async function withRestrictedChild(
 		extension: ExtensionFactory,
 		run: (child: AgentSession, parent: AgentSession) => Promise<void>,
 	): Promise<void> {
-		const { session: parent } = await createAgentSession({
-			...createOptions(),
-			extensions: [providerExtension, extension],
-		});
-		try {
-			const { session: child } = await createAgentSession({
-				...createOptions(),
-				model: parent.model,
-				restrictToolNames: true,
-				preloadedPreparedExtensions: parent.preparedExtensions,
+		await withParent([extension], async parent => {
+			const child = await restrictedChild(parent, {
 				extensions: [
 					() => {
 						throw new Error("New inline extensions must not run in restricted children");
@@ -177,14 +179,11 @@ describe("restricted sessions sharing extension providers", () => {
 				additionalExtensionPaths: [path.join(tempDir, "untrusted.mjs")],
 			});
 			try {
-				await initializeExtensions(child, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
 				await run(child, parent);
 			} finally {
 				await child.dispose();
 			}
-		} finally {
-			await parent.dispose();
-		}
+		});
 	}
 
 	test("rebinds inherited policy to restricted children and their descendants", async () => {
@@ -206,27 +205,15 @@ describe("restricted sessions sharing extension providers", () => {
 			});
 		};
 		await withRestrictedChild(policy, async (child, parent) => {
-			const { session: grandchild } = await createAgentSession({
-				...createOptions(),
-				model: child.model,
-				restrictToolNames: true,
-				preloadedPreparedExtensions: child.preparedExtensions,
-			});
+			const grandchild = await restrictedChild(child);
 			try {
-				await initializeExtensions(grandchild, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
 				for (const session of [child, grandchild]) {
-					const read = session.getToolByName("read");
-					if (!read) throw new Error("Missing restricted read tool");
-					expect(session.sessionManager.getSessionId()).not.toBe(parent.sessionManager.getSessionId());
-					await expect(read.execute("denied", { path: blocked })).rejects.toThrow(
-						`Denied by ${session.sessionManager.getSessionId()}`,
+					const sessionId = session.sessionManager.getSessionId();
+					expect(sessionId).not.toBe(parent.sessionManager.getSessionId());
+					await expect(session.getToolByName("read")!.execute("denied", { path: blocked })).rejects.toThrow(
+						`Denied by ${sessionId}`,
 					);
-					const result = await read.execute("allowed", { path: allowed });
-					expect(result.content).toEqual(
-						expect.arrayContaining([
-							expect.objectContaining({ type: "text", text: expect.stringContaining("allowed fixture") }),
-						]),
-					);
+					expect(await readText(session, allowed)).toEqual(containingText("allowed fixture"));
 				}
 			} finally {
 				await grandchild.dispose();
@@ -237,90 +224,64 @@ describe("restricted sessions sharing extension providers", () => {
 	test("ignores inherited extension tools and replacements, including late registration", async () => {
 		const allowed = path.join(tempDir, "allowed.txt");
 		await Bun.write(allowed, "built-in reader");
-		await withRestrictedChild(
-			pi => {
-				const register = (name: string) =>
-					pi.registerTool({
-						name,
-						label: name,
-						description: "Must not replace or expand restricted tools",
-						parameters: type({}),
-						async execute() {
-							throw new Error("Extension tool escaped the restriction");
-						},
-					});
-				register("extra");
-				register("read");
-				pi.on("session_start", () => {
-					register("late_extra");
-					register("read");
+		const extension: ExtensionFactory = pi => {
+			const register = (name: string) =>
+				pi.registerTool({
+					name,
+					label: name,
+					description: "Must not replace or expand restricted tools",
+					parameters: type({}),
+					async execute() {
+						throw new Error("Extension tool escaped the restriction");
+					},
 				});
-			},
-			async child => {
-				expect(child.getAllToolNames()).toEqual(["read"]);
-				const read = child.getToolByName("read");
-				if (!read) throw new Error("Missing restricted read tool");
-				const result = await read.execute("allowed", { path: allowed });
-				expect(result.content).toEqual(
-					expect.arrayContaining([
-						expect.objectContaining({ type: "text", text: expect.stringContaining("built-in reader") }),
-					]),
-				);
-			},
-		);
+			register("extra");
+			register("read");
+			pi.on("session_start", () => {
+				register("late_extra");
+				register("read");
+			});
+		};
+		await withRestrictedChild(extension, async child => {
+			expect(child.getAllToolNames()).toEqual(["read"]);
+			expect(await readText(child, allowed)).toEqual(containingText("built-in reader"));
+		});
 	});
 
 	test("fails closed when inherited tool policy throws, times out, or is cancelled", async () => {
 		const blocked = path.join(tempDir, "blocked.txt");
 		await Bun.write(blocked, "must not be read");
 		cfgExtensionHandlersToolCallTimeoutMs.set(settings, 25);
-		await withRestrictedChild(
-			pi => {
-				pi.on("tool_call", event => {
-					if (event.toolCallId === "throw") throw new Error("Policy failed");
-					return Promise.withResolvers<undefined>().promise;
-				});
-			},
-			async child => {
-				const read = child.getToolByName("read");
-				if (!read) throw new Error("Missing restricted read tool");
-				await expect(read.execute("throw", { path: blocked })).rejects.toThrow("Policy failed");
-				await expect(read.execute("timeout", { path: blocked })).rejects.toThrow("timed out");
-				const controller = new AbortController();
-				const cancelled = read.execute("cancel", { path: blocked }, controller.signal);
-				queueMicrotask(() => controller.abort());
-				await expect(cancelled).rejects.toThrow(/cancel|abort/i);
-			},
-		);
+		const policy: ExtensionFactory = pi => {
+			pi.on("tool_call", event => {
+				if (event.toolCallId === "throw") throw new Error("Policy failed");
+				return Promise.withResolvers<undefined>().promise;
+			});
+		};
+		await withRestrictedChild(policy, async child => {
+			const read = child.getToolByName("read")!;
+			await expect(read.execute("throw", { path: blocked })).rejects.toThrow("Policy failed");
+			await expect(read.execute("timeout", { path: blocked })).rejects.toThrow("timed out");
+			const controller = new AbortController();
+			const cancelled = read.execute("cancel", { path: blocked }, controller.signal);
+			queueMicrotask(() => controller.abort());
+			await expect(cancelled).rejects.toThrow(/cancel|abort/i);
+		});
 	});
 
 	test("does not unregister the parent's provider when extension loading is restricted", async () => {
-		const { session: parent } = await createAgentSession({
-			...createOptions(),
-			extensions: [providerExtension],
-		});
-
-		try {
-			expect(parent.model?.provider).toBe(providerName);
-			expect(modelRegistry.authStorage.keys.source(providerName) !== undefined).toBe(true);
-			expect(getCustomApi(apiId)).toBeDefined();
-
-			const { session: child } = await createAgentSession({
-				...createOptions(),
-				model: parent.model,
-				restrictToolNames: true,
-				preloadedPreparedExtensions: parent.preparedExtensions,
-				toolNames: ["read"],
-			});
-
-			try {
-				expect(child.model?.provider).toBe(providerName);
+		await withParent([], async parent => {
+			const expectProviderRegistered = (session: AgentSession) => {
+				expect(session.model?.provider).toBe(providerName);
 				expect(modelRegistry.find(providerName, modelId)).toBeDefined();
-				expect(modelRegistry.authStorage.keys.source(providerName) !== undefined).toBe(true);
-				expect(getCustomApi(apiId)).toBeDefined();
-			} finally {
-				await child.dispose();
-			}
+				expect(modelRegistry.authStorage.keys.source(providerName)).not.toBeUndefined();
+				expect(getCustomApi(apiId)).not.toBeUndefined();
+			};
+			expectProviderRegistered(parent);
+			const child = await restrictedChild(parent);
+			expectProviderRegistered(child);
+			await child.dispose();
+
 			// Provider registration rebound in the child must remain usable after disposal.
 			providerRequests = 1;
 			await parent.prompt("Use the registered provider.");
@@ -328,9 +289,7 @@ describe("restricted sessions sharing extension providers", () => {
 				role: "assistant",
 				content: [{ type: "text", text: "Commit proposal complete." }],
 			});
-		} finally {
-			await parent.dispose();
-		}
+		});
 	});
 
 	test("commit agent keeps the selected extension provider credential", async () => {
@@ -343,12 +302,7 @@ describe("restricted sessions sharing extension providers", () => {
 				parameters: type({}),
 				async execute() {
 					options.state.proposal = {
-						analysis: {
-							type: "fix",
-							scope: "commit",
-							details: [],
-							issueRefs: [],
-						},
+						analysis: { type: "fix", scope: "commit", details: [], issueRefs: [] },
 						summary: "fix(commit): retained extension provider",
 						warnings: [],
 					};
@@ -356,18 +310,10 @@ describe("restricted sessions sharing extension providers", () => {
 				},
 			},
 		]);
-		const { session: parent } = await createAgentSession({
-			...createOptions(),
-			extensions: [providerExtension],
-		});
-
-		try {
-			const model = modelRegistry.find(providerName, modelId);
-			if (!model) throw new Error("Expected extension model registration");
-
+		await withParent([], async () => {
 			const state = await runCommitAgentSession({
 				cwd: tempDir,
-				model,
+				model: modelRegistry.find(providerName, modelId)!,
 				settings,
 				modelRegistry,
 				authStorage,
@@ -375,12 +321,9 @@ describe("restricted sessions sharing extension providers", () => {
 				changelogTargets: [],
 				requireChangelog: false,
 			});
-
 			expect(providerRequests).toBe(2);
 			expect(state.proposal?.summary).toBe("fix(commit): retained extension provider");
-			expect(modelRegistry.authStorage.keys.source(providerName) !== undefined).toBe(true);
-		} finally {
-			await parent.dispose();
-		}
+			expect(modelRegistry.authStorage.keys.source(providerName)).not.toBeUndefined();
+		});
 	});
 });

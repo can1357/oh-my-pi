@@ -3,24 +3,18 @@ import { resolveMemoryCompletionInput } from "../src/mnemopi/backend";
 import memoryExtractionPrompt from "../src/prompts/system/memory-extraction-system.md" with { type: "text" };
 
 describe("resolveMemoryCompletionInput", () => {
-	it("splits an extraction call into instruction and input turns", () => {
-		const rendered = "whatever Mnemopi rendered for the prompt slot";
-		const request = resolveMemoryCompletionInput(rendered, {
+	it("splits an extraction call into instruction and input turns, discarding the rendered prompt", () => {
+		const request = resolveMemoryCompletionInput("whatever Mnemopi rendered", {
 			task: { kind: "memory-extraction", input: "Sam works at Globex." },
 		});
-		expect(request.systemPrompt).toBe(memoryExtractionPrompt);
-		expect(request.prompt).toBe("Sam works at Globex.");
-		// The rendered prompt is deliberately discarded: instructions belong in the
-		// system turn and the user turn must carry only the text to extract from.
-		expect(request.prompt).not.toContain("rendered");
+		expect(request).toEqual({ systemPrompt: memoryExtractionPrompt, prompt: "Sam works at Globex." });
 	});
 
 	it("keeps the rendered prompt and adds no system turn without an extraction task", () => {
-		// Consolidation reaches the same completion fn with no task, so it must keep
-		// the prompt Mnemopi rendered from consolidationPrompt.
+		// Consolidation reaches the same completion fn with no task.
 		const rendered = "Summarize these memories faithfully.";
-		expect(resolveMemoryCompletionInput(rendered)).toEqual({ prompt: rendered });
-		expect(resolveMemoryCompletionInput(rendered, {})).toEqual({ prompt: rendered });
-		expect(resolveMemoryCompletionInput(rendered, { maxTokens: 256 })).toEqual({ prompt: rendered });
+		for (const options of [undefined, {}, { maxTokens: 256 }]) {
+			expect(resolveMemoryCompletionInput(rendered, options)).toEqual({ prompt: rendered });
+		}
 	});
 });

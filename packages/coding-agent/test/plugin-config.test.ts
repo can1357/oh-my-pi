@@ -1,276 +1,117 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { runPluginCommand } from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import type { PluginManifest } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/types";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { initTheme } from "../src/ui/theme/service";
 
-beforeAll(async () => {
-	await initTheme(false);
-});
+beforeAll(() => initTheme());
 
 describe("plugin config", () => {
-	let tmpRoot: string;
-	let pluginsDir: string;
+	let temp: piUtils.TempDir;
+	let root: string;
+	let userDir: string;
 	let lockfile: string;
+	let manager: PluginManager;
+	const name = "omp-commit";
 
-	beforeEach(async () => {
-		tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-plugin-config-"));
-		pluginsDir = path.join(tmpRoot, "plugins");
-		lockfile = path.join(pluginsDir, "omp-plugins.lock.json");
-
-		spyOn(piUtils, "getPluginsDir").mockReturnValue(pluginsDir);
+	beforeEach(() => {
+		temp = piUtils.TempDir.createSync("@omp-plugin-config-");
+		root = temp.path();
+		userDir = temp.join("plugins");
+		lockfile = path.join(userDir, "omp-plugins.lock.json");
+		spyOn(piUtils, "getPluginsDir").mockReturnValue(userDir);
 		spyOn(piUtils, "getPluginsLockfile").mockReturnValue(lockfile);
-		spyOn(piUtils, "getProjectDir").mockReturnValue(tmpRoot);
-		spyOn(piUtils, "getProjectPluginOverridesPath").mockReturnValue(path.join(tmpRoot, "plugin-overrides.json"));
+		spyOn(piUtils, "getProjectDir").mockReturnValue(root);
+		spyOn(piUtils, "getProjectPluginOverridesPath").mockReturnValue(temp.join("plugin-overrides.json"));
+		manager = new PluginManager(root);
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		mock.restore();
-		await removeWithRetries(tmpRoot);
+		temp.removeSync();
 	});
 
-	async function writeLegacyLockfile(pluginName: string): Promise<void> {
-		await Bun.write(
-			lockfile,
-			JSON.stringify({
-				plugins: {
-					[pluginName]: { version: "0.2.2", enabledFeatures: null, enabled: true },
-				},
-			}),
-		);
+	function entry(version: string, enabled = true) {
+		return { version, enabledFeatures: null, enabled };
 	}
 
-	test("set initializes missing settings in legacy runtime config", async () => {
-		const pluginName = "@gaodes/pi-graphify";
-		await writeLegacyLockfile(pluginName);
-
-		await new PluginManager(tmpRoot).setPluginSetting(pluginName, "autoContext.enabled", true);
-
-		const lock = await Bun.file(lockfile).json();
-		expect(lock.settings[pluginName]).toEqual({ "autoContext.enabled": true });
-		expect(lock.plugins[pluginName]).toEqual({ version: "0.2.2", enabledFeatures: null, enabled: true });
-	});
-
-	test("list treats missing settings in legacy runtime config as empty", async () => {
-		const pluginName = "@gaodes/pi-graphify";
-		await writeLegacyLockfile(pluginName);
-
-		await expect(new PluginManager(tmpRoot).getPluginSettings(pluginName)).resolves.toEqual({});
-	});
-
-	test("resolves marketplace settings without restoring duplicate list entries", async () => {
-		const pluginName = "omp-commit";
-		const installPath = path.join(pluginsDir, "cache", pluginName);
-		const pluginPath = path.join(pluginsDir, "node_modules", pluginName);
+	async function install(
+		scope: "user" | "project",
+		manifest: Omit<PluginManifest, "version">,
+		{ marketplace = false, enabled = true }: { marketplace?: boolean; enabled?: boolean } = {},
+	): Promise<void> {
+		const dir = scope === "user" ? userDir : temp.join(".omp", "plugins");
+		const version = scope === "user" ? "1.0.0" : "2.0.0";
+		const pkg = path.join(dir, "node_modules", name);
+		const installPath = marketplace || scope === "project" ? temp.join("cache", scope, name) : pkg;
 		await Bun.write(
 			path.join(installPath, "package.json"),
-			JSON.stringify({
-				name: pluginName,
-				version: "1.0.0",
-				omp: {
-					version: "1.0.0",
-					settings: {
-						mainBranchProtection: {
-							type: "boolean",
-							default: true,
-						},
-					},
-				},
-			}),
+			JSON.stringify({ name, version, omp: { version, ...manifest } }),
 		);
-		await fs.mkdir(path.dirname(pluginPath), { recursive: true });
-		await fs.symlink(installPath, pluginPath, "dir");
+		if (pkg !== installPath) {
+			await fs.mkdir(path.dirname(pkg), { recursive: true });
+			await fs.symlink(installPath, pkg, "dir");
+		}
 		await Bun.write(
-			path.join(pluginsDir, "installed_plugins.json"),
-			JSON.stringify({
-				version: 2,
-				plugins: {
-					"omp-commit@market": [
-						{
-							scope: "user",
-							installPath,
-							version: "1.0.0",
-							installedAt: "2026-08-20T00:00:00.000Z",
-							lastUpdated: "2026-08-20T00:00:00.000Z",
-						},
-					],
-				},
-			}),
+			path.join(dir, "omp-plugins.lock.json"),
+			JSON.stringify({ plugins: { [name]: entry(version, enabled) }, settings: {} }),
 		);
-		await Bun.write(
-			lockfile,
-			JSON.stringify({
-				plugins: {
-					[pluginName]: { version: "1.0.0", enabledFeatures: null, enabled: true },
-				},
-				settings: {},
-			}),
-		);
+		if (marketplace) {
+			const now = "2026-08-20T00:00:00.000Z";
+			const release = { scope, installPath, version, installedAt: now, lastUpdated: now };
+			await Bun.write(
+				path.join(dir, "installed_plugins.json"),
+				JSON.stringify({ version: 2, plugins: { [`${name}@market`]: [release] } }),
+			);
+		}
+	}
 
-		const manager = new PluginManager(tmpRoot);
-		expect(await manager.list()).toEqual([]);
-		expect((await manager.getPlugin(pluginName))?.manifest.settings?.mainBranchProtection?.default).toBe(true);
-
-		await manager.setPluginSetting(pluginName, "mainBranchProtection", false);
-		expect(await manager.getPluginSettings(pluginName)).toEqual({ mainBranchProtection: false });
+	test("reads and initializes settings missing from legacy runtime configs", async () => {
+		const legacy = entry("0.2.2");
+		await Bun.write(lockfile, JSON.stringify({ plugins: { [name]: legacy } }));
+		await expect(manager.getPluginSettings(name)).resolves.toEqual({});
+		await manager.setPluginSetting(name, "autoContext.enabled", true);
+		const saved = await Bun.file(lockfile).json();
+		expect(saved.settings[name]).toEqual({ "autoContext.enabled": true });
+		expect(saved.plugins[name]).toEqual(legacy);
 	});
 
-	test("updates user marketplace runtime features despite a project shadow while list stays duplicate-free", async () => {
-		const pluginName = "omp-featureful";
-		const installPath = path.join(pluginsDir, "cache", pluginName);
-		const pluginPath = path.join(pluginsDir, "node_modules", pluginName);
-		await Bun.write(
-			path.join(installPath, "package.json"),
-			JSON.stringify({
-				name: pluginName,
-				version: "1.0.0",
-				omp: { version: "1.0.0", features: { review: { description: "Review changes" } } },
-			}),
-		);
-		await fs.mkdir(path.dirname(pluginPath), { recursive: true });
-		await fs.symlink(installPath, pluginPath, "dir");
-		await Bun.write(
-			path.join(pluginsDir, "installed_plugins.json"),
-			JSON.stringify({
-				version: 2,
-				plugins: {
-					"omp-featureful@market": [
-						{
-							scope: "user",
-							installPath,
-							version: "1.0.0",
-							installedAt: "2026-08-20T00:00:00.000Z",
-							lastUpdated: "2026-08-20T00:00:00.000Z",
-						},
-					],
-				},
-			}),
-		);
-		await Bun.write(
-			lockfile,
-			JSON.stringify({
-				plugins: { [pluginName]: { version: "1.0.0", enabledFeatures: null, enabled: true } },
-				settings: {},
-			}),
-		);
-		const projectPluginsDir = path.join(tmpRoot, ".omp", "plugins");
-		const projectInstallPath = path.join(tmpRoot, "project-cache", pluginName);
-		const projectPluginPath = path.join(projectPluginsDir, "node_modules", pluginName);
-		await Bun.write(
-			path.join(projectInstallPath, "package.json"),
-			JSON.stringify({
-				name: pluginName,
-				version: "2.0.0",
-				omp: { version: "2.0.0", features: { projectOnly: { description: "Project-only feature" } } },
-			}),
-		);
-		await fs.mkdir(path.dirname(projectPluginPath), { recursive: true });
-		await fs.symlink(projectInstallPath, projectPluginPath, "dir");
-		await Bun.write(
-			path.join(projectPluginsDir, "omp-plugins.lock.json"),
-			JSON.stringify({
-				plugins: { [pluginName]: { version: "2.0.0", enabledFeatures: null, enabled: true } },
-				settings: {},
-			}),
-		);
-
-		const manager = new PluginManager(tmpRoot);
+	test("resolves marketplace settings without duplicate runtime list entries", async () => {
+		await install("user", { settings: { protected: { type: "boolean", default: true } } }, { marketplace: true });
 		expect(await manager.list()).toEqual([]);
-		expect((await manager.getPlugin(pluginName))?.manifest.features).toHaveProperty("projectOnly");
+		expect((await manager.getPlugin(name))?.manifest.settings?.protected?.default).toBe(true);
+		await manager.setPluginSetting(name, "protected", false);
+		expect(await manager.getPluginSettings(name)).toEqual({ protected: false });
+	});
 
+	test("updates only the user marketplace runtime features despite a project shadow", async () => {
+		await install("user", { features: { review: { description: "Review" } } }, { marketplace: true });
+		await install("project", { features: { projectOnly: { description: "Project only" } } });
+		expect(await manager.list()).toEqual([]);
+		expect((await manager.getPlugin(name))?.manifest.features).toHaveProperty("projectOnly");
 		spyOn(console, "log").mockImplementation(() => {});
-		await runPluginCommand({ action: "features", args: [pluginName], flags: { enable: "review", json: true } });
-		let lock = await Bun.file(lockfile).json();
-		expect(lock.plugins[pluginName].enabledFeatures).toEqual(["review"]);
-
-		await expect(
-			runPluginCommand({ action: "features", args: [pluginName], flags: { enable: "projectOnly", json: true } }),
-		).rejects.toThrow(/Unknown feature "projectOnly" in omp-featureful/);
-		lock = await Bun.file(lockfile).json();
-		expect(lock.plugins[pluginName].enabledFeatures).toEqual(["review"]);
+		const enable = (feature: string) =>
+			runPluginCommand({ action: "features", args: [name], flags: { enable: feature, json: true } });
+		await enable("review");
+		expect((await Bun.file(lockfile).json()).plugins[name].enabledFeatures).toEqual(["review"]);
+		await expect(enable("projectOnly")).rejects.toThrow(/Unknown feature "projectOnly"/);
+		expect((await Bun.file(lockfile).json()).plugins[name].enabledFeatures).toEqual(["review"]);
 	});
 
-	async function writeManifest(dir: string, manifest: Record<string, unknown>): Promise<void> {
-		await Bun.write(
-			path.join(dir, "package.json"),
-			JSON.stringify({ name: "omp-commit", version: "2.0.0", ...manifest }),
-		);
-	}
-
-	async function installProjectMarketplacePlugin(schemaDefault: string, enabled = true): Promise<string> {
-		const installPath = path.join(tmpRoot, "cache", `omp-commit-project-${schemaDefault}`);
-		await writeManifest(installPath, {
-			omp: {
-				version: "2.0.0",
-				settings: { splitMode: { type: "enum", values: ["auto", "manual"], default: schemaDefault } },
-			},
+	test.each([
+		[false, true, "auto"],
+		[true, true, "auto"],
+		[true, false, "manual"],
+	] as const)("resolves the active schema (user present=%s, project enabled=%s)", async (user, enabled, expected) => {
+		const schema = (value: string): Omit<PluginManifest, "version"> => ({
+			settings: { splitMode: { type: "enum", values: ["auto", "manual"], default: value } },
 		});
-		const projectRoot = path.join(tmpRoot, ".omp", "plugins");
-		await fs.mkdir(path.join(projectRoot, "node_modules"), { recursive: true });
-		await fs.symlink(installPath, path.join(projectRoot, "node_modules", "omp-commit"), "dir");
-		await Bun.write(
-			path.join(projectRoot, "omp-plugins.lock.json"),
-			JSON.stringify({
-				plugins: { "omp-commit": { version: "2.0.0", enabledFeatures: null, enabled } },
-				settings: {},
-			}),
-		);
-		return installPath;
-	}
-
-	test("resolves a project-scoped marketplace plugin absent from the user root", async () => {
-		await installProjectMarketplacePlugin("auto");
-
-		const manager = new PluginManager(tmpRoot);
-		expect(await manager.list()).toEqual([]);
-		expect((await manager.getPlugin("omp-commit"))?.manifest.settings?.splitMode?.default).toBe("auto");
-	});
-
-	test("prefers the active project plugin over a same-named user install", async () => {
-		// User install: same package name, different schema default.
-		const userPkg = path.join(pluginsDir, "node_modules", "omp-commit");
-		await writeManifest(userPkg, {
-			omp: {
-				version: "1.0.0",
-				settings: { splitMode: { type: "enum", values: ["auto", "manual"], default: "manual" } },
-			},
-		});
-		await Bun.write(
-			lockfile,
-			JSON.stringify({
-				plugins: { "omp-commit": { version: "1.0.0", enabledFeatures: null, enabled: true } },
-				settings: {},
-			}),
-		);
-		// Project install shadows it with default "auto".
-		await installProjectMarketplacePlugin("auto");
-
-		const manager = new PluginManager(tmpRoot);
-		expect((await manager.getPlugin("omp-commit"))?.manifest.settings?.splitMode?.default).toBe("auto");
-	});
-
-	test("falls back to an enabled user plugin when the project copy is disabled", async () => {
-		const userPkg = path.join(pluginsDir, "node_modules", "omp-commit");
-		await writeManifest(userPkg, {
-			omp: {
-				version: "1.0.0",
-				settings: { splitMode: { type: "enum", values: ["auto", "manual"], default: "manual" } },
-			},
-		});
-		await Bun.write(
-			lockfile,
-			JSON.stringify({
-				plugins: { "omp-commit": { version: "1.0.0", enabledFeatures: null, enabled: true } },
-				settings: {},
-			}),
-		);
-		await installProjectMarketplacePlugin("auto", false);
-
-		const manager = new PluginManager(tmpRoot);
-		expect((await manager.getPlugin("omp-commit"))?.manifest.settings?.splitMode?.default).toBe("manual");
+		if (user) await install("user", schema("manual"));
+		await install("project", schema("auto"), { enabled });
+		if (!user) expect(await manager.list()).toEqual([]);
+		expect((await manager.getPlugin(name))?.manifest.settings?.splitMode?.default).toBe(expected);
 	});
 });

@@ -16,7 +16,7 @@
  * {@link fromWireReason} maps it back on the receiving thread.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
+import type { JobWidgetView } from "../../tools/details/job-widget";
 import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
@@ -89,6 +89,7 @@ export interface WireJobFeed {
 /** Registration options as they cross: live inputs replaced by {@link WireJobFeed}. */
 export interface WireRegisterOptions {
 	readonly id?: string;
+	readonly slug?: string;
 	readonly ownerId?: string;
 	readonly agentId?: string;
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
@@ -120,7 +121,7 @@ export type AsyncJobManagerProtocol = {
 	hasWidgets: RpcMethod<[], boolean>;
 	atCapacity: RpcMethod<[], boolean>;
 	onJobSettled: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
-	onJobsChanged: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
+	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
 		string
@@ -130,6 +131,15 @@ export type AsyncJobManagerProtocol = {
 			type: AsyncJobType,
 			label: string,
 			result: AsyncJobRunResult,
+			options: { id?: string; ownerId?: string; agentId?: string },
+		],
+		string
+	>;
+	publishFailed: RpcMethod<
+		[
+			type: AsyncJobType,
+			label: string,
+			errorText: string,
 			options: { id?: string; ownerId?: string; agentId?: string },
 		],
 		string

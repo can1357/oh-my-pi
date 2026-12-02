@@ -1,12 +1,8 @@
-/**
- * MCP Command Controller
- *
- * Handles /mcp subcommands for managing MCP servers.
- */
-import { type Component, replaceTabs, Spacer, Text } from "@oh-my-pi/pi-tui";
-import { getMCPConfigPath, getProjectDir } from "@oh-my-pi/pi-utils";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
-import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
+/** Handles /mcp subcommands for managing MCP servers. */
+import { signal } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { errorMessage, getMCPConfigPath, getProjectDir } from "@oh-my-pi/pi-utils";
+import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import type { SourceMeta } from "../../capability/types";
 import {
 	analyzeAuthError,
@@ -29,6 +25,7 @@ import {
 	stripMcpOAuthAuth,
 	withTimeout,
 	type McpOAuthFlowPresentation,
+	type McpOAuthFlowRunOptions,
 	type OAuthFlowResult,
 } from "../../mcp/oauth-reauth";
 import { connectToServer, disconnectServer, listTools } from "../../mcp/client";
@@ -48,77 +45,80 @@ import {
 	removeManagedMcpOAuthCredential,
 	removeManagedMcpOAuthCredentials,
 } from "../../mcp/oauth-credentials";
-import type { MCPAuthChallenge, MCPConfigFile, MCPServerConfig, MCPServerConnection } from "../../mcp/types";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { urlHyperlinkAlways } from "@oh-my-pi/pi-tui/render";
+import type {
+	MCPAuthChallenge,
+	MCPConfigFile,
+	MCPHttpServerConfig,
+	MCPServerConfig,
+	MCPServerConnection,
+	MCPSseServerConfig,
+} from "../../mcp/types";
+import { shortenPath } from "../../utils/render-utils";
 import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
-import { ChatBlock } from "@oh-my-pi/pi-tui/chrome/chat-block";
-import { DynamicBorder } from "@oh-my-pi/pi-tui/chrome/dynamic-border";
-import { MCPAddWizard } from "@oh-my-pi/pi-tui/overlays/mcp-add-wizard";
-import { TranscriptBlock } from "@oh-my-pi/pi-tui/chrome/transcript-container";
+import { MCPAddWizard } from "../../ui/overlays/panels/mcp-add-wizard";
+import { MCPAddWizardModel } from "../../ui/overlays/panels/mcp-add-wizard-model";
+import { findNode } from "../../ui/node-tree";
+import { reportTextView } from "./command-views";
+import { parseNamedScopeArgs } from "../../slash-commands/helpers/parse";
 import { parseCommandArgs } from "../../utils/command-args";
-import { theme } from "@oh-my-pi/pi-tui/theme";
-import { col, span, text } from "@oh-my-pi/pi-tui/native/describe";
-import type { NativeNode } from "@oh-my-pi/pi-tui/native/node";
 import type { InteractiveModeContext } from "../types";
-import { groupBySource, parseRemoveArgs, readScopeFlag, showCommandMessage } from "./command-controller-shared";
-
+import { groupBySource, readScopeFlag, type ScopeValue, showCommandMessage } from "./command-controller-shared";
+import { mcpConnectingBlock, mcpNoteBlock, mcpOAuthBlock, mcpTestHintBlock } from "./mcp-blocks";
 import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
 
 const MCP_MANUAL_INPUT_PROVIDER_ID = "mcp";
-const MCP_MANUAL_LOGIN_TIP = "Headless? Paste the redirect URL or code with /login <value>.";
 const MCP_TEST_ESCAPE_GRACE_MS = 5_000;
-/** MCP OAuth Esc handlers mapped to the handler each one restores when its flow unwinds. */
-const mcpOAuthEscapeOriginals = new WeakMap<() => void, (() => void) | undefined>();
+/** Reason recorded on the OAuth flow's AbortController when the user hits Esc. */
+const MCP_OAUTH_USER_CANCEL_REASON = "MCP OAuth flow cancelled by user";
 
-/**
- * Hint block for an in-flight `/mcp test`. It remains active until settlement
- * seals its final text, after which TranscriptContainer can retire it as an
- * immutable history batch.
- */
-class MutableHintBlock extends TranscriptBlock {
-	#sealed = false;
+type ConnectionState = "connected" | "connecting" | "disconnected";
+type RemoteServerConfig = MCPHttpServerConfig | MCPSseServerConfig;
 
-	isTranscriptBlockFinalized(): boolean {
-		return this.#sealed;
-	}
+type MCPAddParsed = { scope: ScopeValue; initialName?: string; quickConfig?: MCPServerConfig; hasAuthToken?: boolean };
 
-	seal(): void {
-		this.#sealed = true;
-	}
+/** Host-side options every MCP OAuth flow shares (presentation, single-flight owner, Esc signal). */
+type OAuthHostOptions = McpOAuthFlowPresentation &
+	Pick<McpOAuthFlowRunOptions, "authStorage" | "flowOwner" | "pendingInput" | "onClaimed"> & { signal: AbortSignal };
+
+/** One browser flow request; `abortSignal` is an extra cancellation source (wizards absorb Esc themselves). */
+type OAuthFlowRequest = Omit<McpOAuthFlowRunOptions, keyof OAuthHostOptions> & { abortSignal?: AbortSignal };
+
+type ErrorTips = ReadonlyArray<readonly [needles: string[], tip: string]>;
+
+const TEST_ERROR_TIPS: ErrorTips = [
+	[["ENOENT", "not found"], "Tip: Check that the command or URL is correct."],
+	[["EACCES"], "Tip: Check file/command permissions."],
+	[["ECONNREFUSED"], "Tip: Check that the server is running and the URL/port is correct."],
+	[["timeout"], "Tip: The server may be slow or unresponsive. Try increasing the timeout."],
+	[["401", "403"], "Tip: Check your authentication credentials."],
+];
+
+const LIST_STATUS: Record<ConnectionState, string> = {
+	connected: " ● connected",
+	connecting: " ◌ connecting",
+	disconnected: " ○ not connected",
+};
+
+const fg = (color: string, text: string): string => currentTheme().fg(color, text);
+const sym = (key: string): string => currentTheme().symbols.symbol(key);
+const dimSuffix = (text: string | undefined): string => (text ? ` ${fg("dim", text)}` : "");
+
+function appendReportSection(lines: string[], header: string, rows: string[]): void {
+	lines.push(header);
+	for (const row of rows) lines.push(row);
+	lines.push("");
 }
 
-/**
- * Minimum column budget for URL wrapping. Below this the terminal is
- * effectively unusable, but we still emit chunks so no character is silently
- * dropped and the user can widen and reflow.
- */
-const MCP_AUTH_MIN_WRAP_WIDTH = 16;
+/** Connection state label colored success / muted / `disconnectedTone`. */
+function stateLabel(state: ConnectionState, labels: Record<ConnectionState, string>, disconnectedTone = "warning") {
+	return fg(state === "connected" ? "success" : state === "connecting" ? "muted" : disconnectedTone, labels[state]);
+}
 
-/**
- * Wrap `url` into rows that each fit inside `width`. When the label + URL fit
- * on one line, returns a single indented row; otherwise puts the label on its
- * own indented row and slices the URL into fixed-width chunks that start at
- * column 0. Continuation chunks carry ZERO leading bytes on purpose: a
- * multi-row terminal selection includes the newline plus any leading indent,
- * and while address bars strip newlines they preserve or percent-encode
- * embedded spaces — an indent would corrupt the URL at every chunk boundary
- * (silently, when the damage lands inside a query value).
- */
-function wrapUrlRows(label: string, url: string, width: number): string[] {
-	const indent = " ";
-	const sanitized = replaceTabs(url);
-	const effective = Math.max(MCP_AUTH_MIN_WRAP_WIDTH, Math.trunc(width));
-	const inlineWidth = indent.length + label.length + 1 + sanitized.length;
-	if (inlineWidth <= effective) {
-		return [`${indent}${theme.fg("muted", `${label} ${sanitized}`)}`];
-	}
-	const rows: string[] = [`${indent}${theme.fg("muted", label)}`];
-	for (let i = 0; i < sanitized.length; i += effective) {
-		rows.push(theme.fg("muted", sanitized.slice(i, i + effective)));
-	}
-	return rows;
+/** `\n\nTip: ...` for the first tip whose needle occurs in `message`, else "". */
+function errorTip(message: string, tips: ErrorTips): string {
+	const tip = tips.find(([needles]) => needles.some(needle => message.includes(needle)))?.[1];
+	return tip ? `\n\n${tip}` : "";
 }
 
 /** Host-side state of a server for the `/mcp` list: upstream state, pid, and how many sessions share it. */
@@ -132,147 +132,9 @@ function describeServerRuntime(runtime: McpUpstreamStatus | undefined): string {
 }
 
 /**
- * Renders the MCP OAuth fallback URL. Always shows the full authorization URL
- * as the primary `Copy URL:` target — that works from any machine, including
- * SSH/WSL/headless sessions where the OMP-hosted `/launch` loopback URL would
- * resolve against the user's local browser and fail.
- *
- * The render is `width`-aware: on any viewport narrower than the composed row
- * ({@link TUI#prepareLine} truncates anything wider with `Ellipsis.Omit`, no
- * marker), the URL is hard-wrapped into width-fitted rows so the primary copy
- * target can never silently lose trailing OAuth parameters — the failure mode
- * that motivated #4418 in the first place. Browsers strip whitespace when a
- * multi-row selection is pasted into the address bar, so the reassembled URL
- * is byte-identical to what we rendered.
- *
- * When the flow's callback server hosts a short `launchUrl`, it is offered
- * as an additional local shortcut for wide-terminal local users. The OSC 8
- * hyperlink continues to carry the full URL for terminals that support it.
- */
-export class MCPAuthorizationLinkPrompt implements Component {
-	readonly #fullUrl: string;
-	readonly #launchUrl: string | undefined;
-	#node: NativeNode | undefined;
-
-	constructor(url: string, launchUrl?: string) {
-		this.#fullUrl = url;
-		this.#launchUrl = launchUrl && launchUrl !== url ? launchUrl : undefined;
-	}
-
-	invalidate(): void {}
-
-	/** Prompt, clickable full URL (open + copy), and optional local shortcut; immutable, so built once. */
-	describe(): NativeNode {
-		this.#node ??= col(
-			[
-				text([span("Open authorization URL:", "success")]),
-				text([span("Click here to authorize", "link", { href: this.#fullUrl })], {
-					href: this.#fullUrl,
-					actions: { click: "open", menu: ["open", "copy"] },
-				}),
-				urlCopyRow("Copy URL:", this.#fullUrl),
-				...(this.#launchUrl ? [urlCopyRow("Local shortcut (this machine only):", this.#launchUrl)] : []),
-			],
-			{ gap: "xs" },
-		);
-		return this.#node;
-	}
-
-	render(width: number): readonly string[] {
-		const link = urlHyperlinkAlways(this.#fullUrl, "Click here to authorize");
-		const lines: string[] = [
-			` ${theme.fg("success", "Open authorization URL:")}`,
-			` ${theme.fg("accent", link)}`,
-			...wrapUrlRows("Copy URL:", this.#fullUrl, width),
-		];
-		if (this.#launchUrl) {
-			lines.push(...wrapUrlRows("Local shortcut (this machine only):", this.#launchUrl, width));
-		}
-		return lines;
-	}
-}
-
-/** Labelled URL that copies on click and wraps anywhere so no parameter is hidden. */
-function urlCopyRow(label: string, url: string): NativeNode {
-	return text([span(`${label} `, "muted"), span(url, "mono", { href: url })], {
-		wrap: "char",
-		href: url,
-		actions: { click: "copy", menu: ["copy", "open"] },
-		title: "Copy URL",
-	});
-}
-
-/**
- * Animated "Connecting to …" transcript block. Owns its spinner interval: it
- * starts on mount and is cleared on {@link ChatBlock.finish}/dispose, so callers
- * never juggle `setInterval`/`clearInterval` or `requestRender` by hand.
- */
-class McpConnectingBlock extends ChatBlock {
-	readonly #text: Text;
-
-	constructor(private readonly serverName: string) {
-		super();
-		this.addChild(new Spacer(1));
-		const frame = theme.spinnerFrames[0] ?? "|";
-		this.#text = new Text(theme.fg("muted", `${frame} Connecting to "${serverName}"...`), 1, 0);
-		this.addChild(this.#text);
-	}
-
-	protected override onMount(): void {
-		const frames = theme.spinnerFrames;
-		let frame = 0;
-		const interval = setInterval(() => {
-			frame++;
-			this.#text.setText(
-				theme.fg("muted", `${frames[frame % frames.length] ?? "|"} Connecting to "${this.serverName}"...`),
-			);
-			this.requestRender();
-		}, 80);
-		this.onCleanup(() => clearInterval(interval));
-	}
-
-	/** Replace the spinner line with a terminal status; pair with {@link finish}. */
-	setStatus(text: string): void {
-		this.#text.setText(text);
-		this.requestRender();
-	}
-}
-
-/** Reason recorded on the OAuth flow's AbortController when the user hits Esc. */
-const MCP_OAUTH_USER_CANCEL_REASON = "MCP OAuth flow cancelled by user";
-
-type MCPAddScope = "user" | "project";
-type MCPAddTransport = "http" | "sse";
-
-type MCPAddParsed = {
-	initialName?: string;
-	scope: MCPAddScope;
-	quickConfig?: MCPServerConfig;
-	isCommandQuickAdd?: boolean;
-	hasAuthToken?: boolean;
-	error?: string;
-};
-
-/**
- * Collect the de-duplicated union of every MCP server name we know about:
- * user config, project config, and any runtime-discovered servers not
- * already present in either config (`ctx.mcpManager.getAllServerNames()`
- * covers connections, pending connections, and discovered-but-not-yet-
- * connected sources).
- *
- * `includeDisabledOnly` controls names found only in
- * `userConfig.disabledServers`, while `includeDisabledConfigured` controls
- * config entries whose `enabled` flag is false. Both default to true because
- * callers such as `/mcp list` need the complete union. Autocomplete callers
- * must disable the categories their target operation cannot accept.
- *
- * This is the single source of truth for "every known server name": both
- * `MCPCommandController#handleList()` and the `/mcp` slash-command argument
- * completer (server-name autocomplete for `enable`/`disable`/`test`/etc.)
- * call this instead of re-deriving the union themselves.
- *
- * `preloaded` lets a caller that already read both config files (e.g.
- * `#handleList()`) pass them in and skip the redundant re-read.
+ * Sorted union of every known MCP server name: user and project config plus runtime-discovered servers.
+ * `includeDisabledOnly` covers names only in `userConfig.disabledServers` (and built-in drops);
+ * `includeDisabledConfigured` covers config entries with `enabled: false`. `preloaded` skips the config re-read.
  */
 export async function collectMcpServerNames(
 	ctx: InteractiveModeContext,
@@ -293,22 +155,16 @@ export async function collectMcpServerNames(
 	}
 
 	const names = new Set<string>(includeDisabledOnly ? (userConfig.disabledServers ?? []) : []);
-	const addConfiguredNames = (config: MCPConfigFile): void => {
-		const servers = config.mcpServers;
-		if (!servers) return;
+	for (const config of [userConfig, projectConfig]) {
+		const servers = config.mcpServers ?? {};
 		for (const name in servers) {
 			const server = servers[name];
 			if (server && (includeDisabledConfigured || server.enabled !== false)) names.add(name);
 		}
-	};
-	addConfiguredNames(userConfig);
-	addConfiguredNames(projectConfig);
+	}
 	if (ctx.mcpManager) {
-		for (const name of ctx.mcpManager.getAllServerNames()) {
-			names.add(name);
-		}
-		// Dropped by a built-in transform: not running, so only what accepts a
-		// disabled server can act on them.
+		for (const name of ctx.mcpManager.getAllServerNames()) names.add(name);
+		// Dropped by a built-in transform: not running, so only what accepts a disabled server can act on them.
 		if (includeDisabledOnly) {
 			for (const name of ctx.mcpManager.getBuiltinDrops().keys()) names.add(name);
 		}
@@ -317,75 +173,61 @@ export async function collectMcpServerNames(
 }
 
 export class MCPCommandController {
-	constructor(private ctx: InteractiveModeContext) {}
+	readonly #ctx: InteractiveModeContext;
 
-	/**
-	 * Handle /mcp command and route to subcommands
-	 */
+	constructor(ctx: InteractiveModeContext) {
+		this.#ctx = ctx;
+	}
+
+	/** Handle /mcp command and route to subcommands. */
 	async handle(text: string): Promise<void> {
 		const parts = parseCommandArgs(text.trim());
 		const subcommand = parts[1]?.toLowerCase();
 		const serverName = parts.slice(2).join(" ") || undefined;
+		if (!subcommand || subcommand === "help") return this.#showHelp();
 
-		if (!subcommand || subcommand === "help") {
-			this.#showHelp();
+		const named: Record<string, (name: string) => Promise<unknown>> = {
+			test: name => this.#handleTest(name),
+			reauth: name => this.#handleReauth(name),
+			unauth: name => this.#reportFailure("Failed to clear auth", this.#handleUnauth(name)),
+			enable: name => this.#reportFailure("Failed to enable server", this.#handleSetEnabled(name, true)),
+			disable: name => this.#reportFailure("Failed to disable server", this.#handleSetEnabled(name, false)),
+			reconnect: name => this.#reportFailure(`Failed to reconnect to "${name}"`, this.#handleReconnect(name)),
+		};
+		// Own-property checks: the subcommand is user input and must not hit Object.prototype members.
+		if (Object.hasOwn(named, subcommand)) {
+			if (serverName) await named[subcommand](serverName);
+			else this.#ctx.showError(`Server name required. Usage: /mcp ${subcommand} <name>`);
 			return;
 		}
 
-		switch (subcommand) {
-			case "add":
-				await this.#handleAdd(text);
-				break;
-			case "list":
-				await this.#handleList();
-				break;
-			case "remove":
-			case "rm":
-				await this.#handleRemove(text);
-				break;
-			case "test":
-				await this.#handleTest(serverName);
-				break;
-			case "reauth":
-				await this.#handleReauth(serverName);
-				break;
-			case "unauth":
-				await this.#handleUnauth(serverName);
-				break;
-			case "enable":
-				await this.#handleSetEnabled(serverName, true);
-				break;
-			case "disable":
-				await this.#handleSetEnabled(serverName, false);
-				break;
-			case "resources":
-				await this.#handleResources();
-				break;
-			case "prompts":
-				await this.#handlePrompts();
-				break;
-			case "notifications":
-				await this.#handleNotifications();
-				break;
-			case "reconnect":
-				await this.#handleReconnect(serverName);
-				break;
-			case "reload":
-				await this.#handleReload();
-				break;
-			default:
-				this.ctx.showError(`Unknown subcommand: ${subcommand}. Type /mcp help for usage.`);
+		const plain: Record<string, () => unknown> = {
+			add: () => this.#handleAdd(text),
+			list: () => this.#reportFailure("Failed to list servers", this.#handleList()),
+			remove: () => this.#reportFailure("Failed to remove server", this.#handleRemove(text)),
+			rm: () => this.#reportFailure("Failed to remove server", this.#handleRemove(text)),
+			resources: () => this.#handleResources(),
+			prompts: () => this.#handlePrompts(),
+			notifications: () => this.#handleNotifications(),
+			reload: () => this.#reportFailure("Failed to reload MCP", this.#handleReload()),
+		};
+		if (Object.hasOwn(plain, subcommand)) await plain[subcommand]();
+		else this.#ctx.showError(`Unknown subcommand: ${subcommand}. Type /mcp help for usage.`);
+	}
+
+	async #reportFailure(failure: string, work: Promise<void>): Promise<void> {
+		try {
+			await work;
+		} catch (error) {
+			this.#ctx.showError(`${failure}: ${errorMessage(error)}`);
 		}
 	}
 
-	/**
-	 * Show help text
-	 */
 	#showHelp(): void {
 		const helpText = [
 			"Manage Model Context Protocol (MCP) servers for external tool integrations.",
 			"",
-			theme.fg("accent", "Commands:"),
+			fg("accent", "Commands:"),
 			"  /mcp add              Add a new MCP server (interactive wizard)",
 			"  /mcp add <name> [--scope project|user] [--url <url> --transport http|sse] [--token <token>] [-- <command...>]",
 			"  /mcp list             List all configured MCP servers",
@@ -403,400 +245,263 @@ export class MCPCommandController {
 			"  /mcp help             Show this help message",
 			"",
 		].join("\n");
-
 		this.#showReport("MCP Server Management", helpText);
 	}
 
-	#parseAddCommand(text: string): MCPAddParsed {
-		const prefixMatch = text.match(/^\/mcp\s+add\b\s*(.*)$/i);
-		const rest = prefixMatch?.[1]?.trim() ?? "";
-		if (!rest) {
-			return { scope: "project" };
-		}
-
-		const tokens = parseCommandArgs(rest);
-		if (tokens.length === 0) {
-			return { scope: "project" };
-		}
-
-		let name: string | undefined;
-		let scope: MCPAddScope = "project";
+	#parseAddCommand(text: string): MCPAddParsed | string {
+		const tokens = parseCommandArgs(text.match(/^\/mcp\s+add\b\s*(.*)$/i)?.[1]?.trim() ?? "");
+		let scope: ScopeValue = "project";
 		let url: string | undefined;
-		let transport: MCPAddTransport = "http";
+		let transport: "http" | "sse" = "http";
 		let authToken: string | undefined;
-		let commandTokens: string[] | undefined;
+		let command: string[] = [];
 
-		let i = 0;
-		if (!tokens[0].startsWith("-")) {
-			name = tokens[0];
-			i = 1;
-		}
-
-		while (i < tokens.length) {
-			const argToken = tokens[i];
-			if (argToken === "--") {
-				commandTokens = tokens.slice(i + 1);
+		const first = tokens[0];
+		const name = first !== undefined && !first.startsWith("-") ? first : undefined;
+		for (let i = name === undefined ? 0 : 1; i < tokens.length; i += 2) {
+			const flag = tokens[i];
+			const value = tokens[i + 1];
+			if (flag === "--") {
+				command = tokens.slice(i + 1);
 				break;
 			}
-			if (argToken === "--scope") {
-				const r = readScopeFlag(tokens[i + 1]);
-				if (!r.ok) {
-					return { scope, error: r.error };
+			switch (flag) {
+				case "--scope": {
+					const r = readScopeFlag(value);
+					if (!r.ok) return r.error;
+					scope = r.scope;
+					break;
 				}
-				scope = r.scope;
-				i += 2;
-				continue;
+				case "--url":
+					if (!value) return "Missing value for --url.";
+					url = value;
+					break;
+				case "--transport":
+					if (value !== "http" && value !== "sse") return "Invalid --transport value. Use http or sse.";
+					transport = value;
+					break;
+				case "--token":
+					if (!value) return "Missing value for --token.";
+					authToken = value;
+					break;
+				default:
+					return `Unknown option: ${flag}`;
 			}
-			if (argToken === "--url") {
-				const value = tokens[i + 1];
-				if (!value) {
-					return { scope, error: "Missing value for --url." };
-				}
-				url = value;
-				i += 2;
-				continue;
-			}
-			if (argToken === "--transport") {
-				const value = tokens[i + 1];
-				if (!value || (value !== "http" && value !== "sse")) {
-					return { scope, error: "Invalid --transport value. Use http or sse." };
-				}
-				transport = value;
-				i += 2;
-				continue;
-			}
-			if (argToken === "--token") {
-				const value = tokens[i + 1];
-				if (!value) {
-					return { scope, error: "Missing value for --token." };
-				}
-				authToken = value;
-				i += 2;
-				continue;
-			}
-			return { scope, error: `Unknown option: ${argToken}` };
 		}
 
-		const hasQuick = Boolean(url) || Boolean(commandTokens && commandTokens.length > 0);
-		if (!hasQuick) {
-			return { scope, initialName: name };
-		}
-		if (!name) {
-			return { scope, error: "Server name required for quick add. Usage: /mcp add <name> ..." };
-		}
-		if (url && commandTokens && commandTokens.length > 0) {
-			return { scope, error: "Use either --url or -- <command...>, not both." };
-		}
-		if (authToken && !url) {
-			return { scope, error: "--token requires --url (HTTP/SSE transport)." };
-		}
-
-		if (commandTokens && commandTokens.length > 0) {
-			const [command, ...args] = commandTokens;
-			const config: MCPServerConfig = {
-				type: "stdio",
-				command,
-				args: args.length > 0 ? args : undefined,
+		if (!url && command.length === 0) return { scope, initialName: name };
+		if (!name) return "Server name required for quick add. Usage: /mcp add <name> ...";
+		if (url && command.length > 0) return "Use either --url or -- <command...>, not both.";
+		if (authToken && !url) return "--token requires --url (HTTP/SSE transport).";
+		if (!url) {
+			const [cmd, ...args] = command;
+			return {
+				scope,
+				initialName: name,
+				quickConfig: { type: "stdio", command: cmd, args: args.length > 0 ? args : undefined },
 			};
-			return { scope, initialName: name, quickConfig: config, isCommandQuickAdd: true };
 		}
-
-		const useHttpTransport = transport === "http";
-		let normalizedUrl = url!;
-		if (!/^https?:\/\//i.test(normalizedUrl)) {
-			normalizedUrl = `https://${normalizedUrl}`;
-		}
-		const config: MCPServerConfig = {
-			type: useHttpTransport ? "http" : "sse",
-			url: normalizedUrl,
-			headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
-		};
 		return {
 			scope,
 			initialName: name,
-			quickConfig: config,
-			isCommandQuickAdd: false,
+			quickConfig: {
+				type: transport,
+				url: /^https?:\/\//i.test(url) ? url : `https://${url}`,
+				headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+			},
 			hasAuthToken: Boolean(authToken),
 		};
 	}
 
-	/**
-	 * Handle /mcp add - Launch interactive wizard or quick-add from args
-	 */
+	/** /mcp add: quick-add from args, otherwise the interactive wizard. */
 	async #handleAdd(text: string): Promise<void> {
 		const parsed = this.#parseAddCommand(text);
-		if (parsed.error) {
-			this.ctx.showError(parsed.error);
+		if (typeof parsed === "string") {
+			this.#ctx.showError(parsed);
 			return;
 		}
-		if (parsed.quickConfig && parsed.initialName) {
-			let finalConfig = parsed.quickConfig;
+		const { initialName, quickConfig, scope } = parsed;
+		if (quickConfig && initialName) {
+			// URL quick-add performs auth detection and OAuth like the wizard; command quick-add skips it.
+			const config =
+				quickConfig.type === "http" || quickConfig.type === "sse"
+					? await this.#authorizeQuickAdd(initialName, quickConfig, parsed.hasAuthToken)
+					: quickConfig;
+			if (config) await this.#handleWizardComplete(initialName, config, scope);
+			return;
+		}
 
-			// Quick-add with URL should still perform auth detection and OAuth flow,
-			// matching wizard behavior. Command quick-add intentionally skips this.
-			if (!parsed.isCommandQuickAdd && (finalConfig.type === "http" || finalConfig.type === "sse")) {
+		const model = new MCPAddWizardModel(
+			{ validateServerName, analyzeAuthError, discoverOAuthEndpoints, fetchResourceMetadataScopes },
+			{
+				onComplete: (name, config, scope) => {
+					wizard.close();
+					void this.#handleWizardComplete(name, config, scope);
+				},
+				onCancel: () => {
+					wizard.close();
+					this.#handleWizardCancel();
+				},
+				onOAuth: (authUrl, tokenUrl, clientId, clientSecret, scopes, options) =>
+					this.#handleOAuthFlow({ authUrl, tokenUrl, clientId, clientSecret, scopes, ...options }),
+				onTestConnection: config => this.#handleTestConnection(config),
+			},
+			{ theme: currentTheme },
+			{ initialName },
+		);
+		// The wizard takes the composer's place until it completes or is cancelled.
+		this.#ctx.closeLinkBrowser();
+		const wizard = this.#ctx.showEditorAreaDialog(() => MCPAddWizard({ model }), {
+			focus: root => findNode(root, node => node.kind === "picker" || node.kind === "list") ?? root,
+		});
+	}
+
+	/** Probe a quick-added remote server and run OAuth when it demands auth; undefined when the add must stop. */
+	async #authorizeQuickAdd(
+		name: string,
+		config: RemoteServerConfig,
+		hasAuthToken: boolean | undefined,
+	): Promise<MCPServerConfig | undefined> {
+		try {
+			await this.#handleTestConnection(config);
+			return config;
+		} catch (error) {
+			if (hasAuthToken) {
+				this.#ctx.showError(`Authentication failed for "${name}": ${errorMessage(error)}`);
+				return;
+			}
+			const authResult = analyzeAuthError(error as Error, config.url);
+			if (!authResult.requiresAuth) return config;
+
+			let oauth = authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
+			if (!oauth && config.url) {
 				try {
-					await this.#handleTestConnection(finalConfig);
-				} catch (error) {
-					if (parsed.hasAuthToken) {
-						this.ctx.showError(
-							`Authentication failed for "${parsed.initialName}": ${error instanceof Error ? error.message : String(error)}`,
-						);
+					oauth = await discoverOAuthEndpoints(
+						config.url,
+						authResult.authServerUrl,
+						authResult.resourceMetadataUrl,
+						{
+							protectedScopes: authResult.scopes,
+						},
+					);
+				} catch (discoveryError) {
+					// Name a misconfigured advertised server; other failures fall through below.
+					if (discoveryError instanceof OAuthIssuerMismatchError) {
+						this.#ctx.showError(`Authentication required for "${name}": ${discoveryError.message}`);
 						return;
-					}
-					const authResult = analyzeAuthError(error as Error, finalConfig.url);
-					if (authResult.requiresAuth) {
-						let oauth = authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
-						if (!oauth && finalConfig.url) {
-							try {
-								oauth = await discoverOAuthEndpoints(
-									finalConfig.url,
-									authResult.authServerUrl,
-									authResult.resourceMetadataUrl,
-									{ protectedScopes: authResult.scopes },
-								);
-							} catch (discoveryError) {
-								// Name a misconfigured advertised server; other failures fall through below.
-								if (discoveryError instanceof OAuthIssuerMismatchError) {
-									this.ctx.showError(
-										`Authentication required for "${parsed.initialName}": ${discoveryError.message}`,
-									);
-									return;
-								}
-							}
-						}
-						if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {
-							// JSON-error-body path skips `discoverOAuthEndpoints`; fetch the
-							// advertised protected-resource metadata for the required scopes.
-							const scopes = await fetchResourceMetadataScopes(authResult.resourceMetadataUrl);
-							if (scopes) oauth = { ...oauth, scopes };
-						}
-
-						if (!oauth) {
-							this.ctx.showError(
-								`Authentication required for "${parsed.initialName}", but OAuth endpoints could not be discovered. ` +
-									`Use /mcp add ${parsed.initialName} (wizard) or configure auth manually.`,
-							);
-							return;
-						}
-
-						try {
-							const oauthResource = oauth.resource ?? finalConfig.url;
-							const oauthResourceIsFallback = !oauth.resource;
-							const oauthResult = await this.#handleOAuthFlow(
-								oauth.authorizationUrl,
-								oauth.tokenUrl,
-								oauth.clientId ?? finalConfig.oauth?.clientId ?? "",
-								finalConfig.oauth?.clientSecret ?? "",
-								oauth.scopes ?? "",
-								{
-									callbackPort: finalConfig.oauth?.callbackPort,
-									callbackPath: finalConfig.oauth?.callbackPath,
-									redirectUri: finalConfig.oauth?.redirectUri,
-									prompt: finalConfig.oauth?.prompt,
-									registrationUrl: oauth.registrationUrl,
-									issuerUrl: oauth.issuerUrl,
-									serverUrl: finalConfig.url,
-									resource: oauthResource,
-									stripSameOriginResource: oauthResourceIsFallback,
-								},
-							);
-							finalConfig = persistMcpOAuthResult(finalConfig, oauthResult, {
-								tokenUrl: oauth.tokenUrl,
-								resource: oauthResource,
-								stripSameOriginResource: oauthResourceIsFallback,
-								clientId: oauth.clientId,
-								userClientSecret: finalConfig.oauth?.clientSecret,
-							});
-						} catch (oauthError) {
-							if (oauthError instanceof MCPOAuthCancelledError) {
-								this.ctx.showStatus(`Add cancelled for "${parsed.initialName}"`);
-								return;
-							}
-							this.ctx.showError(
-								`OAuth flow failed for "${parsed.initialName}": ${oauthError instanceof Error ? oauthError.message : String(oauthError)}`,
-							);
-							return;
-						}
 					}
 				}
 			}
+			if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {
+				// JSON-error-body path skips `discoverOAuthEndpoints`; fetch the advertised scopes.
+				const scopes = await fetchResourceMetadataScopes(authResult.resourceMetadataUrl);
+				if (scopes) oauth = { ...oauth, scopes };
+			}
+			if (!oauth) {
+				this.#ctx.showError(
+					`Authentication required for "${name}", but OAuth endpoints could not be discovered. ` +
+						`Use /mcp add ${name} (wizard) or configure auth manually.`,
+				);
+				return;
+			}
 
-			await this.#handleWizardComplete(parsed.initialName, finalConfig, parsed.scope);
-			return;
+			try {
+				const resource = oauth.resource ?? config.url;
+				const stripSameOriginResource = !oauth.resource;
+				const result = await this.#handleOAuthFlow({
+					authUrl: oauth.authorizationUrl,
+					tokenUrl: oauth.tokenUrl,
+					clientId: oauth.clientId ?? config.oauth?.clientId ?? "",
+					clientSecret: config.oauth?.clientSecret ?? "",
+					scopes: config.oauth?.scope?.trim() || oauth.scopes || "",
+					callbackPort: config.oauth?.callbackPort,
+					callbackPath: config.oauth?.callbackPath,
+					redirectUri: config.oauth?.redirectUri,
+					prompt: config.oauth?.prompt,
+					registrationUrl: oauth.registrationUrl,
+					issuerUrl: oauth.issuerUrl,
+					serverUrl: config.url,
+					resource,
+					stripSameOriginResource,
+				});
+				return persistMcpOAuthResult(config, result, {
+					tokenUrl: oauth.tokenUrl,
+					resource,
+					stripSameOriginResource,
+					clientId: oauth.clientId,
+					userClientSecret: config.oauth?.clientSecret,
+				});
+			} catch (oauthError) {
+				if (oauthError instanceof MCPOAuthCancelledError) {
+					this.#ctx.showStatus(`Add cancelled for "${name}"`);
+				} else {
+					this.#ctx.showError(`OAuth flow failed for "${name}": ${errorMessage(oauthError)}`);
+				}
+			}
 		}
+	}
 
-		// Save current editor state
-		const done = () => {
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.editor);
-			this.ctx.ui.setFocus(this.ctx.editor);
-		};
-
-		// Create wizard with OAuth handler and connection test
-		const wizard = new MCPAddWizard(
-			{ validateServerName, analyzeAuthError, discoverOAuthEndpoints, fetchResourceMetadataScopes },
-			async (name: string, config: MCPServerConfig, scope: "user" | "project") => {
-				done();
-				await this.#handleWizardComplete(name, config, scope);
-			},
-			() => {
-				done();
-				this.#handleWizardCancel();
-			},
-			async (authUrl: string, tokenUrl: string, clientId: string, clientSecret: string, scopes: string, options) => {
-				return await this.#handleOAuthFlow(authUrl, tokenUrl, clientId, clientSecret, scopes, options);
-			},
-			async (config: MCPServerConfig) => {
-				return await this.#handleTestConnection(config);
-			},
-			() => {
-				this.ctx.ui.requestRender();
-			},
-			parsed.initialName,
+	/** OAuth browser flow for the add wizard and quick add (shared engine `runMcpOAuthFlow`). */
+	#handleOAuthFlow({ abortSignal, ...request }: OAuthFlowRequest): Promise<OAuthFlowResult> {
+		return this.#runOAuth(host =>
+			runMcpOAuthFlow({
+				...request,
+				...host,
+				signal: abortSignal ? AbortSignal.any([host.signal, abortSignal]) : host.signal,
+			}),
 		);
-
-		// Replace editor with wizard
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(wizard);
-		this.ctx.ui.setFocus(wizard);
-		this.ctx.ui.requestRender();
 	}
 
 	/**
-	 * Handle OAuth authentication flow for MCP server. Thin TUI wrapper over
-	 * the shared engine (`runMcpOAuthFlow` in `mcp/oauth-reauth.ts`): supplies
-	 * the transcript-block presentation, clipboard staging, manual code input
-	 * claim, and the editor Esc hook, then leaves flow semantics to the engine.
+	 * Run an MCP OAuth flow with the TUI presentation, the session single-flight owner, and the composer Esc hook.
+	 *
+	 * Esc is claimed when the flow's single-flight claim resolves (`onClaimed`), not when it starts: a flow
+	 * superseded while queued holds nothing. Claims stack newest first, so overlapping flows unwind in any order
+	 * and the key returns to its default once the last settles. A wizard holding the keys absorbs Esc itself.
 	 */
-	async #handleOAuthFlow(
-		authUrl: string,
-		tokenUrl: string,
-		clientId: string,
-		clientSecret: string,
-		scopes: string,
-		opts?: {
-			callbackPort?: number;
-			callbackPath?: string;
-			redirectUri?: string;
-			prompt?: string;
-			serverUrl?: string;
-			registrationUrl?: string;
-			issuerUrl?: string;
-			resource?: string;
-			stripSameOriginResource?: boolean;
-			/**
-			 * External cancellation source: when this signal aborts, the in-flight
-			 * OAuth flow is torn down and {@link MCPOAuthCancelledError} is thrown.
-			 * Wizards (which own focus and absorb Esc themselves) pass their own
-			 * controller here; editor-focused callers rely on the Esc hook
-			 * installed below instead.
-			 */
-			abortSignal?: AbortSignal;
-		},
-	): Promise<OAuthFlowResult> {
-		const { callbacks, release } = this.#oauthFlowCallbacks();
-		try {
-			return await this.#withOAuthEscape((escapeSignal, onClaimed) =>
-				runMcpOAuthFlow({
-					authUrl,
-					tokenUrl,
-					clientId,
-					clientSecret,
-					scopes,
-					serverUrl: opts?.serverUrl,
-					registrationUrl: opts?.registrationUrl,
-					issuerUrl: opts?.issuerUrl,
-					resource: opts?.resource,
-					stripSameOriginResource: opts?.stripSameOriginResource,
-					callbackPort: opts?.callbackPort,
-					callbackPath: opts?.callbackPath,
-					redirectUri: opts?.redirectUri,
-					prompt: opts?.prompt,
-					authStorage: this.ctx.session.modelRegistry.authStorage,
-					signal: opts?.abortSignal ? AbortSignal.any([escapeSignal, opts.abortSignal]) : escapeSignal,
-					flowOwner: this.ctx.oauthManualInput,
-					pendingInput: () =>
-						this.ctx.oauthManualInput.hasPending()
-							? (this.ctx.oauthManualInput.pendingProviderId ?? "another provider")
-							: undefined,
-					onClaimed,
-					...callbacks,
-				}),
-			);
-		} finally {
-			release();
-		}
-	}
-
-	/**
-	 * TUI presentation for the shared MCP OAuth engine. The manual-input claim
-	 * taken for fallback code input is released by the returned `release` when
-	 * the flow settles, mirroring the engine's own single-flight release.
-	 */
-	#oauthFlowCallbacks(): { callbacks: McpOAuthFlowPresentation; release: () => void } {
-		const manualInput = this.ctx.oauthManualInput;
+	async #runOAuth<T>(run: (host: OAuthHostOptions) => Promise<T>): Promise<T> {
+		const ctx = this.#ctx;
+		const manualInput = ctx.oauthManualInput;
+		const escape = new AbortController();
+		let releaseEscape: (() => void) | undefined;
 		let manualInputClaim: { promise: Promise<string>; clear: (reason?: string) => void } | undefined;
 		let manualInputReleased = false;
-		// Idempotent: the engine releases the manual claim in its `finally`
-		// (before the single-flight release, so a superseding flow observes no
-		// pending manual input), and the controller `finally` calls it again.
+		// Idempotent: the engine releases the manual claim in its `finally` (before the single-flight release, so a
+		// superseding flow observes no pending manual input), and this method's `finally` calls it again.
 		const releaseManualInput = (): void => {
 			if (manualInputReleased) return;
 			manualInputReleased = true;
 			manualInputClaim?.clear("Manual MCP OAuth input cleared");
 		};
-		return {
-			callbacks: {
+		try {
+			return await run({
+				authStorage: ctx.session.modelRegistry.authStorage,
+				signal: escape.signal,
+				// Session-scoped owner: MCP flows supersede (and are superseded by) the add wizard and provider logins.
+				flowOwner: manualInput,
+				pendingInput: () =>
+					manualInput.hasPending() ? (manualInput.pendingProviderId ?? "another provider") : undefined,
+				onClaimed: () => {
+					releaseEscape ??= ctx.interceptInput(event => {
+						if (event.type !== "key" || ctx.shell.focused() !== ctx.composer.field) return false;
+						if (!ctx.keybindings.matches(event.key, "app.interrupt")) return false;
+						escape.abort(MCP_OAUTH_USER_CANCEL_REASON);
+						return true;
+					});
+				},
 				onAuth: info => {
-					// Show auth URL prominently in chat as one block
-					const block = new TranscriptBlock();
-					this.ctx.present(block);
-					block.addChild(new Text(theme.fg("accent", "━━━ OAuth Authorization Required ━━━"), 1, 0));
-					block.addChild(new Spacer(1));
-					block.addChild(new Text(theme.fg("muted", "Preparing browser authorization..."), 1, 0));
-					block.addChild(new Spacer(1));
-					block.addChild(
-						new Text(
-							theme.fg(
-								"muted",
-								`Waiting for authorization... (Press ${appKey(this.ctx.keybindings, "app.interrupt")} to cancel, 5 minute timeout)`,
-							),
-							1,
-							0,
-						),
-					);
-					block.addChild(new Text(theme.fg("muted", MCP_MANUAL_LOGIN_TIP), 1, 0));
-					block.addChild(new Spacer(1));
-					block.addChild(new Text(theme.fg("accent", "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"), 1, 0));
-					// `openPath` is best-effort — it logs spawn failures but never
-					// throws, so we always render the copy-URL fallback beneath the
-					// "attempting to open browser" line and no earlier try/catch is
-					// worth keeping.
+					// `openPath` is best-effort and never throws, so the copy-URL fallback always shows.
 					openPath(info.url);
-					// Stage the FULL authorization URL on the clipboard via OSC 52.
-					// The full URL works from any machine (unlike `launchUrl`, which
-					// only resolves against the OMP host), and OSC 52 is a
-					// wire-level protocol — the terminal writes it to the user's
-					// LOCAL clipboard even when OMP is on a remote SSH box.
-					// Best-effort: falls back to the visible copy-URL rows below
-					// whether or not the terminal honors OSC 52.
+					// Stage the full URL via OSC 52: it reaches the user's local clipboard even over SSH.
 					void copyToClipboard(info.url).catch(() => {});
-					block.addChild(new Spacer(1));
-					block.addChild(new Text(theme.fg("success", "→ Attempting to open browser..."), 1, 0));
-					block.addChild(new Spacer(1));
-					block.addChild(new Text(theme.fg("muted", "Alternative if browser did not open:"), 1, 0));
-					block.addChild(new MCPAuthorizationLinkPrompt(info.url, info.launchUrl));
-					this.ctx.ui.requestRender();
+					const interruptKey = actionKey("app.interrupt", ctx.keybindings);
+					ctx.present(() => mcpOAuthBlock({ url: info.url, launchUrl: info.launchUrl, interruptKey }));
 				},
 				onProgress: message => {
-					this.ctx.present([new Spacer(1), new Text(theme.fg("muted", message), 1, 0)]);
+					ctx.present(() => mcpNoteBlock("muted", message));
 				},
 				onFlowComplete: () => {
-					this.ctx.present([
-						new Spacer(1),
-						new Text(theme.fg("success", "✓ Authorization completed in browser."), 1, 0),
-					]);
+					ctx.present(() => mcpNoteBlock("success", "✓ Authorization completed in browser."));
 				},
 				onManualCodeInput: signal => {
 					if (manualInputClaim) return manualInputClaim.promise;
@@ -821,758 +526,438 @@ export class MCPCommandController {
 					return claim.promise;
 				},
 				releaseManualInput,
-			},
-			release: releaseManualInput,
-		};
+			});
+		} finally {
+			releaseEscape?.();
+			releaseManualInput();
+		}
 	}
 
-	/**
-	 * Install the editor Esc hook for the duration of an MCP OAuth flow: Esc
-	 * aborts the supplied signal, which the shared engine races and reclassifies
-	 * as a neutral {@link MCPOAuthCancelledError}.
-	 *
-	 * The hook installs when the flow's single-flight claim resolves (via the
-	 * engine's `onClaimed`), not when the flow starts: a flow superseded while
-	 * queued never claims, so it installs — and later restores — nothing.
-	 * Restoration resolves through any OAuth handler chain to the live default:
-	 * when a replacement flow installs while this one unwinds, the replacement
-	 * captures the session default underneath the chain rather than this flow's
-	 * already-dead handler, so unwinding either order leaves the default
-	 * (interrupt, cancel compaction) installed for the session.
-	 */
-	#withOAuthEscape<T>(run: (escapeSignal: AbortSignal, onClaimed: () => void) => Promise<T>): Promise<T> {
-		const escape = new AbortController();
-		const installed = (): void => {
-			escape.abort(MCP_OAUTH_USER_CANCEL_REASON);
-		};
-		// Chain through any OAuth handler already installed to the session
-		// default underneath it, so unwinding in either order restores the default.
-		const current = this.ctx.editor.onEscape;
-		const original =
-			current !== undefined && mcpOAuthEscapeOriginals.has(current) ? mcpOAuthEscapeOriginals.get(current) : current;
-		mcpOAuthEscapeOriginals.set(installed, original);
-		const onClaimed = (): void => {
-			this.ctx.editor.onEscape = installed;
-		};
-		return run(escape.signal, onClaimed).finally(() => {
-			// Restore only while still owning the hook: a replacement flow
-			// installs its own handler after this one unwinds, and that
-			// handler (and the default it would restore) must survive here.
-			if (this.ctx.editor.onEscape === installed) {
-				this.ctx.editor.onEscape = original;
-			}
+	/** Test connection to an MCP server; throws when it fails (used for auth detection). */
+	async #handleTestConnection(config: MCPServerConfig): Promise<void> {
+		await probeMcpConnection(config, {
+			authStorage: this.#ctx.session.modelRegistry.authStorage,
+			mcpManager: this.#ctx.mcpManager,
 		});
 	}
 
-	/**
-	 * Test connection to an MCP server.
-	 * Throws an error if connection fails (used for auto-detection).
-	 */
-	async #handleTestConnection(config: MCPServerConfig, options?: { oauth?: boolean }): Promise<void> {
-		await probeMcpConnection(config, {
-			oauth: options?.oauth,
-			authStorage: this.ctx.session.modelRegistry.authStorage,
-			mcpManager: this.ctx.mcpManager,
+	#findServer(name: string) {
+		return findMcpServerForAuth(name, getProjectDir(), this.#ctx.mcpManager, {
+			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 		});
 	}
 
 	async #waitForServerConnectionWithAnimation(
 		name: string,
-		options?: { suppressDisconnectedWarning?: boolean },
-	): Promise<"connected" | "connecting" | "disconnected"> {
-		if (!this.ctx.mcpManager) return "disconnected";
+		suppressDisconnectedWarning = false,
+	): Promise<ConnectionState> {
+		const manager = this.#ctx.mcpManager;
+		if (!manager) return "disconnected";
 
-		const block = new McpConnectingBlock(name);
-		this.ctx.present(block);
-
+		const status = signal<string | undefined>(undefined);
+		const block = this.#ctx.present(() => mcpConnectingBlock(name, status), { live: true });
 		try {
 			try {
-				await withTimeout(this.ctx.mcpManager.waitForConnection(name), 10_000, "Connection still pending");
+				await withTimeout(manager.waitForConnection(name), 10_000, "Connection still pending");
 			} catch {
-				// Ignore timeout/errors here and use status check below.
+				// Timeouts and errors fall through to the status check.
 			}
-			const state = this.ctx.mcpManager.getConnectionStatus(name);
+			const state = manager.getConnectionStatus(name);
 			if (state === "connected") {
 				// Connection may complete after initial reload; rebind runtime MCP tools now.
-				await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
-			}
-			if (state === "connected") {
-				block.setStatus(theme.fg("success", `${theme.status.enabled} Connected to "${name}"`));
+				await this.#ctx.session.refreshMCPTools(manager.getTools());
+				status.set(fg("success", `${sym("status.enabled")} Connected to "${name}"`));
 			} else if (state === "connecting") {
-				block.setStatus(theme.fg("muted", `◌ "${name}" is still connecting...`));
+				status.set(fg("muted", `◌ "${name}" is still connecting...`));
+			} else if (suppressDisconnectedWarning) {
+				status.set(fg("muted", `◌ Connection check complete for "${name}"`));
 			} else {
-				block.setStatus(
-					options?.suppressDisconnectedWarning
-						? theme.fg("muted", `◌ Connection check complete for "${name}"`)
-						: theme.fg("warning", `⚠ Could not connect to "${name}" yet`),
-				);
+				status.set(fg("warning", `${sym("status.warning")} Could not connect to "${name}" yet`));
 			}
 			return state;
 		} finally {
-			block.finish();
+			this.#ctx.shell.transcript.settle(block);
 		}
 	}
 
 	async #syncManagerConnection(name: string, config: MCPServerConfig): Promise<void> {
-		if (!this.ctx.mcpManager) return;
-		if (this.ctx.mcpManager.getConnectionStatus(name) !== "disconnected") return;
-		await this.ctx.mcpManager.connectServers({ [name]: config }, {});
-		if (this.ctx.mcpManager.getConnectionStatus(name) === "connected") {
-			await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
+		const manager = this.#ctx.mcpManager;
+		if (!manager || manager.getConnectionStatus(name) !== "disconnected") return;
+		await manager.connectServers({ [name]: config }, {});
+		if (manager.getConnectionStatus(name) === "connected") {
+			await this.#ctx.session.refreshMCPTools(manager.getTools());
 		}
 	}
 
-	async #handleWizardComplete(name: string, config: MCPServerConfig, scope: "user" | "project"): Promise<void> {
+	async #handleWizardComplete(name: string, config: MCPServerConfig, scope: ScopeValue): Promise<void> {
 		try {
-			// Determine file path
-			const cwd = getProjectDir();
-			const filePath = getMCPConfigPath(scope, cwd);
-
-			// Add server to config
-			await addMCPServer(filePath, name, config);
-
-			// Reload MCP manager
+			await addMCPServer(getMCPConfigPath(scope, getProjectDir()), name, config);
 			await this.reloadServers();
-			const state =
-				config.enabled === false
-					? "disconnected"
-					: await this.#waitForServerConnectionWithAnimation(name, { suppressDisconnectedWarning: true });
-			let isConnected = state === "connected";
-			const isConnecting = state === "connecting";
+			const enabled = config.enabled !== false;
+			let state: ConnectionState = enabled
+				? await this.#waitForServerConnectionWithAnimation(name, true)
+				: "disconnected";
 
-			// Fallback: if manager state is still disconnected but direct test works,
-			// report as connected to avoid false-negative messaging.
-			if (!isConnected && !isConnecting && config.enabled !== false) {
+			// Manager still disconnected but a direct test works: report connected to avoid a false negative.
+			if (state === "disconnected" && enabled) {
 				try {
 					await this.#handleTestConnection(config);
-					isConnected = true;
+					state = "connected";
 					await this.#syncManagerConnection(name, config);
 				} catch {
-					// Keep disconnected status
+					// Keep the current status.
 				}
 			}
 
-			// A new server's tools are enabled by refresh; explicitly selecting this
-			// server also enables tools that were registered before the wizard ran.
-			if (isConnected && this.ctx.mcpManager) {
-				const serverTools = this.ctx.mcpManager.getTools().filter(t => t.mcpServerName === name);
-				if (serverTools.length > 0) {
-					const currentActive = this.ctx.session.getEnabledToolNames();
-					const toActivate = serverTools.map(t => t.name).filter(n => this.ctx.session.getToolByName(n));
-					if (toActivate.length > 0) {
-						await this.ctx.session.setActiveToolsByName([...new Set([...currentActive, ...toActivate])]);
-					}
+			// Refresh enables a new server's tools; explicitly selecting it also enables tools registered earlier.
+			const manager = this.#ctx.mcpManager;
+			if (state === "connected" && manager) {
+				const session = this.#ctx.session;
+				const toActivate = manager
+					.getTools()
+					.filter(t => t.mcpServerName === name && session.getToolByName(t.name))
+					.map(t => t.name);
+				if (toActivate.length > 0) {
+					await session.setActiveToolsByName([...new Set([...session.getEnabledToolNames(), ...toActivate])]);
 				}
 			}
 
-			// Show success message
-			const scopeLabel = scope === "user" ? "user" : "project";
-			const lines = ["", theme.fg("success", `+ Added server "${name}" to ${scopeLabel} config`), ""];
-
-			if (isConnected) {
-				lines.push(theme.fg("success", `${theme.status.enabled} Successfully connected to server`));
-				lines.push("");
-			} else if (isConnecting) {
-				lines.push(theme.fg("muted", `◌ Server is connecting in background...`));
-				lines.push(theme.fg("muted", `  Run ${theme.fg("accent", `/mcp test ${name}`)} in a few seconds.`));
-				lines.push("");
-			} else {
-				lines.push(theme.fg("warning", `⚠ Server added but not yet connected`));
-				lines.push(theme.fg("muted", `  Run ${theme.fg("accent", `/mcp test ${name}`)} to test the connection.`));
-				lines.push("");
-			}
-
-			lines.push(theme.fg("muted", `Run ${theme.fg("accent", "/mcp list")} to see all configured servers.`));
-			lines.push("");
-
-			this.#showMessage(lines.join("\n"));
+			const runTest = (suffix: string) => fg("muted", `  Run ${fg("accent", `/mcp test ${name}`)} ${suffix}`);
+			const statusLines: Record<ConnectionState, string[]> = {
+				connected: [fg("success", `${sym("status.enabled")} Successfully connected to server`)],
+				connecting: [fg("muted", "◌ Server is connecting in background..."), runTest("in a few seconds.")],
+				disconnected: [
+					fg("warning", `${sym("status.warning")} Server added but not yet connected`),
+					runTest("to test the connection."),
+				],
+			};
+			this.#showLines([
+				"",
+				fg("success", `+ Added server "${name}" to ${scope} config`),
+				"",
+				...statusLines[state],
+				"",
+				fg("muted", `Run ${fg("accent", "/mcp list")} to see all configured servers.`),
+				"",
+			]);
 		} catch (error) {
-			const errorMsg = error instanceof Error ? error.message : String(error);
-
-			// Provide helpful error messages
-			let helpText = "";
-			if (errorMsg.includes("EACCES") || errorMsg.includes("permission denied")) {
-				helpText = "\n\nTip: Check file permissions for the config directory.";
-			} else if (errorMsg.includes("ENOSPC")) {
-				helpText = "\n\nTip: Insufficient disk space.";
-			} else if (errorMsg.includes("already exists")) {
-				helpText = `\n\nTip: Use ${theme.fg("accent", "/mcp list")} to see existing servers.`;
-			}
-
-			this.ctx.showError(`Failed to add server: ${errorMsg}${helpText}`);
+			const message = errorMessage(error);
+			const tip = errorTip(message, [
+				[["EACCES", "permission denied"], "Tip: Check file permissions for the config directory."],
+				[["ENOSPC"], "Tip: Insufficient disk space."],
+				[["already exists"], `Tip: Use ${fg("accent", "/mcp list")} to see existing servers.`],
+			]);
+			this.#ctx.showError(`Failed to add server: ${message}${tip}`);
 		}
 	}
 
 	#handleWizardCancel(): void {
-		this.#showMessage(
-			[
-				"",
-				theme.fg("muted", "Server creation cancelled."),
-				"",
-				theme.fg(
-					"dim",
-					`Tip: Press ${formatKeyHint("ctrl+c")} or ${appKey(this.ctx.keybindings, "app.interrupt")} anytime to cancel`,
-				),
-				"",
-			].join("\n"),
-		);
+		const interruptKey = actionKey("app.interrupt", this.#ctx.keybindings);
+		this.#showLines([
+			"",
+			fg("muted", "Server creation cancelled."),
+			"",
+			fg("dim", `Tip: Press ${formatKeyHint("ctrl+c")} or ${interruptKey} anytime to cancel`),
+			"",
+		]);
 	}
 
-	/**
-	 * Handle /mcp list - Show all configured servers
-	 */
+	/** /mcp list: configured, discovered, mounted, disabled, and built-in-replaced servers. */
 	async #handleList(): Promise<void> {
-		try {
-			const cwd = getProjectDir();
+		const cwd = getProjectDir();
+		const userPath = getMCPConfigPath("user", cwd);
+		const projectPath = getMCPConfigPath("project", cwd);
+		const [userConfig, projectConfig] = await Promise.all([
+			readMCPConfigFile(userPath),
+			readMCPConfigFile(projectPath),
+		]);
+		const configured = [
+			{ label: "User level", path: userPath, servers: userConfig.mcpServers ?? {} },
+			{ label: "Project level", path: projectPath, servers: projectConfig.mcpServers ?? {} },
+		];
+		const configServerNames = new Set(configured.flatMap(c => Object.keys(c.servers)));
+		const disabledServerNames = new Set(userConfig.disabledServers ?? []);
 
-			// Load from both user and project configs
-			const userPath = getMCPConfigPath("user", cwd);
-			const projectPath = getMCPConfigPath("project", cwd);
-
-			const userPathLabel = shortenPath(userPath);
-			const projectPathLabel = shortenPath(projectPath);
-			const [userConfig, projectConfig] = await Promise.all([
-				readMCPConfigFile(userPath),
-				readMCPConfigFile(projectPath),
-			]);
-
-			const userServers = Object.keys(userConfig.mcpServers ?? {});
-			const projectServers = Object.keys(projectConfig.mcpServers ?? {});
-
-			// Collect runtime-discovered servers not in config files
-			const configServerNames = new Set([...userServers, ...projectServers]);
-			const disabledServerNames = new Set(userConfig.disabledServers ?? []);
-			const discoveredServers: { name: string; source: SourceMeta }[] = [];
-			if (this.ctx.mcpManager) {
-				const allServerNames = await collectMcpServerNames(this.ctx, { userConfig, projectConfig });
-				for (const name of allServerNames) {
-					if (configServerNames.has(name)) continue;
-					if (disabledServerNames.has(name)) continue;
-					const source = this.ctx.mcpManager.getSource(name);
-					if (source) {
-						discoveredServers.push({ name, source });
-					}
-				}
+		const manager = this.#ctx.mcpManager;
+		// Servers `o2ctl mcp mount` connected for this process
+		const mountedServers = manager?.listServers().filter(server => server.origin === "mounted") ?? [];
+		const mountedNames = new Set(mountedServers.map(server => server.name));
+		// Runtime-discovered servers not in config files
+		const discoveredServers: { name: string; source: SourceMeta }[] = [];
+		if (manager) {
+			for (const name of await collectMcpServerNames(this.#ctx, { userConfig, projectConfig })) {
+				if (configServerNames.has(name) || disabledServerNames.has(name) || mountedNames.has(name)) continue;
+				const source = manager.getSource(name);
+				if (source) discoveredServers.push({ name, source });
 			}
+		}
 
-			const builtinDrops = this.ctx.mcpManager?.getBuiltinDrops();
-			if (
-				userServers.length === 0 &&
-				projectServers.length === 0 &&
-				discoveredServers.length === 0 &&
-				disabledServerNames.size === 0 &&
-				!builtinDrops?.size
-			) {
-				this.#showReport(
-					"MCP Servers",
-					[
-						theme.fg("muted", "No MCP servers configured."),
-						"",
-						`Use ${theme.fg("accent", "/mcp add")} to add a server.`,
-					].join("\n"),
-				);
-				return;
-			}
+		const builtinDrops = manager?.getBuiltinDrops();
+		if (
+			configServerNames.size === 0 &&
+			discoveredServers.length === 0 &&
+			mountedServers.length === 0 &&
+			disabledServerNames.size === 0 &&
+			!builtinDrops?.size
+		) {
+			this.#showReport(
+				"MCP Servers",
+				[fg("muted", "No MCP servers configured."), "", `Use ${fg("accent", "/mcp add")} to add a server.`].join(
+					"\n",
+				),
+			);
+			return;
+		}
 
-			const lines: string[] = [];
-			const runtimeOf = (name: string): string => {
-				const text = describeServerRuntime(this.ctx.mcpManager?.getServerRuntime(name));
-				return text ? theme.fg("dim", ` (${text})`) : "";
-			};
+		const lines: string[] = [];
+		const section = (title: string, detail: string, rows: string[]): void => {
+			if (rows.length > 0) appendReportSection(lines, fg("accent", title) + fg("muted", detail), rows);
+		};
+		const runtimeOf = (name: string): string => {
+			const text = describeServerRuntime(manager?.getServerRuntime(name));
+			return text ? fg("dim", ` (${text})`) : "";
+		};
+		const statusOf = (name: string): string =>
+			stateLabel(manager?.getConnectionStatus(name) ?? "disconnected", LIST_STATUS, "muted") + runtimeOf(name);
 
-			// Show user-level servers
-			if (userServers.length > 0) {
-				lines.push(theme.fg("accent", "User level") + theme.fg("muted", ` (${userPathLabel}):`));
-				for (const name of userServers) {
-					const config = userConfig.mcpServers![name];
-					const type = config.type ?? "stdio";
-					const state =
-						config.enabled === false
-							? "inactive"
-							: (this.ctx.mcpManager?.getConnectionStatus(name) ?? "disconnected");
-					const status =
-						state === "inactive"
-							? theme.fg("warning", " ◌ inactive")
-							: state === "connected"
-								? theme.fg("success", " ● connected")
-								: state === "connecting"
-									? theme.fg("muted", " ◌ connecting")
-									: theme.fg("muted", " ○ not connected");
-					const runtime = state === "inactive" ? "" : runtimeOf(name);
-					lines.push(`  ${theme.fg("accent", name)}${status}${runtime} ${theme.fg("dim", `[${type}]`)}`);
-				}
-				lines.push("");
-			}
-
-			// Show project-level servers
-			if (projectServers.length > 0) {
-				lines.push(theme.fg("accent", "Project level") + theme.fg("muted", ` (${projectPathLabel}):`));
-				for (const name of projectServers) {
-					const config = projectConfig.mcpServers![name];
-					const type = config.type ?? "stdio";
-					const state =
-						config.enabled === false
-							? "inactive"
-							: (this.ctx.mcpManager?.getConnectionStatus(name) ?? "disconnected");
-					const status =
-						state === "inactive"
-							? theme.fg("warning", " ◌ inactive")
-							: state === "connected"
-								? theme.fg("success", " ● connected")
-								: state === "connecting"
-									? theme.fg("muted", " ◌ connecting")
-									: theme.fg("muted", " ○ not connected");
-					const runtime = state === "inactive" ? "" : runtimeOf(name);
-					lines.push(`  ${theme.fg("accent", name)}${status}${runtime} ${theme.fg("dim", `[${type}]`)}`);
-				}
-				lines.push("");
-			}
-
-			// Show discovered servers (from .claude.json, .cursor/mcp.json, .vscode/mcp.json, etc.)
-			if (discoveredServers.length > 0) {
-				for (const { providerName, shortPath, items: entries } of groupBySource(discoveredServers, e => e.source)) {
-					lines.push(theme.fg("accent", providerName) + theme.fg("muted", ` (${shortPath}):`));
-					for (const { name } of entries) {
-						const state = this.ctx.mcpManager!.getConnectionStatus(name);
-						const status =
-							state === "connected"
-								? theme.fg("success", " ● connected")
-								: state === "connecting"
-									? theme.fg("muted", " ◌ connecting")
-									: theme.fg("muted", " ○ not connected");
-						lines.push(`  ${theme.fg("accent", name)}${status}${runtimeOf(name)}`);
-					}
-					lines.push("");
-				}
-			}
-
-			// Show servers disabled via /mcp disable (from third-party configs)
-			const relevantDisabled = [...disabledServerNames].filter(n => !configServerNames.has(n));
-			if (relevantDisabled.length > 0) {
-				lines.push(theme.fg("accent", "Disabled") + theme.fg("muted", " (discovered servers):"));
-				for (const name of relevantDisabled) {
-					lines.push(`  ${theme.fg("accent", name)}${theme.fg("warning", " ◌ disabled")}`);
-				}
-				lines.push("");
-			}
-
-			// Show servers a built-in transform left unconnected, with the way back
-			if (builtinDrops?.size) {
-				lines.push(
-					theme.fg("accent", "Replaced by built-ins") +
-						theme.fg("muted", " (/mcp enable <name> connects one anyway):"),
-				);
-				for (const [name, drop] of builtinDrops) {
+		for (const { label, path, servers } of configured) {
+			const rows = Object.entries(servers).map(([name, config]) => {
+				const status = config.enabled === false ? fg("warning", " ◌ inactive") : statusOf(name);
+				return `  ${fg("accent", name)}${status} ${fg("dim", `[${config.type ?? "stdio"}]`)}`;
+			});
+			section(label, ` (${shortenPath(path)}):`, rows);
+		}
+		// From .claude/.mcp.json, .codex/config.toml, opencode.json, etc.
+		for (const { providerName, shortPath, items } of groupBySource(discoveredServers, e => e.source)) {
+			section(
+				providerName,
+				` (${shortPath}):`,
+				items.map(({ name }) => `  ${fg("accent", name)}${statusOf(name)}`),
+			);
+		}
+		section(
+			"Mounted",
+			" (o2ctl mcp mount, not saved):",
+			mountedServers.map(
+				server => `  ${fg("accent", server.name)}${statusOf(server.name)} ${fg("dim", `[${server.transport}]`)}`,
+			),
+		);
+		// Third-party servers disabled via /mcp disable
+		const disabledRows = [...disabledServerNames]
+			.filter(name => !configServerNames.has(name))
+			.map(name => `  ${fg("accent", name)}${fg("warning", " ◌ disabled")}`);
+		section("Disabled", " (discovered servers):", disabledRows);
+		// Servers a built-in transform left unconnected, with the way back
+		const replacedRows = builtinDrops
+			? [...builtinDrops].map(([name, drop]) => {
 					const detail = `${drop.reason} (${shortenPath(drop.source.path)})`;
-					lines.push(
-						`  ${theme.fg("accent", name)}${theme.fg("warning", " ◌ replaced:")} ${theme.fg("dim", detail)}`,
-					);
-				}
-				lines.push("");
-			}
-			this.#showReport("Configured MCP Servers", lines.join("\n"));
-		} catch (error) {
-			this.ctx.showError(`Failed to list servers: ${error instanceof Error ? error.message : String(error)}`);
-		}
+					return `  ${fg("accent", name)}${fg("warning", " ◌ replaced:")} ${fg("dim", detail)}`;
+				})
+			: [];
+		section("Replaced by built-ins", " (/mcp enable <name> connects one anyway):", replacedRows);
+		this.#showReport("Configured MCP Servers", lines.join("\n"));
 	}
 
-	/**
-	 * Handle /mcp remove <name> - Remove a server
-	 */
 	async #handleRemove(text: string): Promise<void> {
-		const match = text.match(/^\/mcp\s+(?:remove|rm)\b\s*(.*)$/i);
-		const rest = match?.[1]?.trim() ?? "";
-		const parsed = parseRemoveArgs(rest);
-		if (!parsed.ok) {
-			this.ctx.showError(parsed.error);
+		const { name, scope, error } = parseNamedScopeArgs(
+			parseCommandArgs(text.match(/^\/mcp\s+(?:remove|rm)\b\s*(.*)$/i)?.[1]?.trim() ?? ""),
+		);
+		if (error) {
+			this.#ctx.showError(error);
 			return;
 		}
-		const { name, scope } = parsed.value;
-
 		if (!name) {
-			this.ctx.showError("Server name required. Usage: /mcp remove <name> [--scope project|user]");
+			this.#ctx.showError("Server name required. Usage: /mcp remove <name> [--scope project|user]");
 			return;
 		}
 
-		try {
-			const cwd = getProjectDir();
-			const userPath = getMCPConfigPath("user", cwd);
-			const projectPath = getMCPConfigPath("project", cwd);
-			const filePath = scope === "user" ? userPath : projectPath;
-			const config = await readMCPConfigFile(filePath);
-			if (!config.mcpServers?.[name]) {
-				this.ctx.showError(`Server "${name}" not found in ${scope} config.`);
-				return;
-			}
-
-			// Disconnect if connected
-			if (this.ctx.mcpManager?.getConnection(name)) {
-				await this.ctx.mcpManager.disconnectServer(name);
-			}
-
-			// Remove from config
-			await removeMCPServer(filePath, name);
-
-			// Reload MCP manager
-			await this.reloadServers();
-
-			this.#showMessage(["", theme.fg("success", `- Removed server "${name}" from ${scope} config`), ""].join("\n"));
-		} catch (error) {
-			this.ctx.showError(`Failed to remove server: ${error instanceof Error ? error.message : String(error)}`);
+		const filePath = getMCPConfigPath(scope, getProjectDir());
+		if (!(await readMCPConfigFile(filePath)).mcpServers?.[name]) {
+			this.#ctx.showError(`Server "${name}" not found in ${scope} config.`);
+			return;
 		}
+		if (this.#ctx.mcpManager?.getConnection(name)) await this.#ctx.mcpManager.disconnectServer(name);
+		await removeMCPServer(filePath, name);
+		await this.reloadServers();
+		this.#note("success", `- Removed server "${name}" from ${scope} config`);
 	}
 
-	/**
-	 * Handle /mcp test <name> - Test connection to a server
-	 */
-	async #handleTest(name: string | undefined): Promise<void> {
-		if (!name) {
-			this.ctx.showError("Server name required. Usage: /mcp test <name>");
-			return;
-		}
-
+	/** /mcp test: live connection test, cancellable with Esc while the hint is shown. */
+	async #handleTest(name: string): Promise<void> {
+		const escapeHandlers = this.#ctx.mcpTestEscapeHandlers;
 		const abortController = new AbortController();
 		let settled = false;
 		const handleEscape = (): void => {
-			if (settled) {
-				this.ctx.showStatus(`MCP test for "${name}" already finished`);
-				return;
-			}
-			abortController.abort();
+			if (settled) this.#ctx.showStatus(`MCP test for "${name}" already finished`);
+			else abortController.abort();
 		};
-
-		// Claim Esc before the first await: a slow `#resolveServerForAuth()` (e.g.
-		// config on a network filesystem) must not let Esc fall through to the
-		// agent-turn abort while the command is already running.
-		this.ctx.mcpTestEscapeHandlers.add(handleEscape);
+		// Claim Esc before the first await: a slow config read must not let Esc fall through to the agent-turn abort.
+		escapeHandlers.add(handleEscape);
 
 		let connection: MCPServerConnection | undefined;
-		// The grace window only applies once the "(esc to cancel)" hint is on
-		// screen; a pre-hint failure must release Esc immediately so it is not
-		// swallowed for a prompt the user never saw.
+		// The grace window only applies once the "(esc to cancel)" hint is on screen; a pre-hint failure releases
+		// Esc immediately so it is not swallowed for a prompt the user never saw.
 		let hintShown = false;
-		let hintText: Text | undefined;
-		let hintBlock: MutableHintBlock | undefined;
-		// Outcome-branched settled text: a cancelled or failed test must not
-		// read as if it completed.
+		const hint = signal("");
 		let settleNote = `Tested connection to "${name}".`;
-		// Cancellation can land while later awaits (auth prepareConfig, connect)
-		// are still unwinding. Drop the esc affordance the moment it happens —
-		// the dispatcher already consumed the ownership — but claim no outcome:
-		// whether this abort actually stops the test is only known once the
-		// signal-observing awaits settle (e.g. an abort landing during
-		// #syncManagerConnection does not stop it).
+		// Drop the Esc affordance once consumed, but claim no outcome: whether the abort stops the test is only
+		// known once the signal-observing awaits settle.
 		abortController.signal.addEventListener("abort", () => {
-			if (settled || !hintShown) return;
-			hintText?.setText(theme.fg("muted", `Testing connection to "${name}"...`));
-			this.ctx.ui.requestRender();
+			if (!settled && hintShown) hint.set(fg("muted", `Testing connection to "${name}"...`));
 		});
 		try {
-			// Race the config read against Esc: a slow/stuck `#resolveServerForAuth()`
-			// (e.g. config on a network FS) must surface cancellation immediately
-			// via the catch branch below, not stay suspended until the read settles.
+			// Race the lookup against Esc so a stuck config read surfaces cancellation immediately.
 			const found = await raceAbortSignal(
-				findMcpServerForAuth(name, getProjectDir(), this.ctx.mcpManager, {
-					enableProjectConfig: cfgMcpEnableProjectConfig.get(this.ctx.settings),
-				}),
+				this.#findServer(name),
 				abortController.signal,
 				() => new DOMException("Aborted", "AbortError"),
 			);
-
 			if (!found) {
-				this.ctx.mcpTestEscapeHandlers.delete(handleEscape);
-				this.ctx.showError(
-					`Server "${name}" not found.\n\nTip: Run ${theme.fg("accent", "/mcp list")} to see available servers.`,
+				this.#ctx.showError(
+					`Server "${name}" not found.\n\nTip: Run ${fg("accent", "/mcp list")} to see available servers.`,
 				);
 				return;
 			}
-
 			const { config } = found;
 			if (config.enabled === false) {
-				this.ctx.mcpTestEscapeHandlers.delete(handleEscape);
-				this.ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
+				this.#ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
 				return;
 			}
-
-			// Esc may have been consumed during the awaited lookup, before any
-			// hint existed. Bail out instead of advertising a cancellation that
-			// is already gone.
+			// Esc consumed during the lookup, before any hint existed.
 			if (abortController.signal.aborted) {
-				this.ctx.mcpTestEscapeHandlers.delete(handleEscape);
-				this.ctx.showStatus(`Cancelled MCP test for "${name}"`);
+				this.#ctx.showStatus(`Cancelled MCP test for "${name}"`);
 				return;
 			}
 
-			hintBlock = new MutableHintBlock();
-			hintBlock.addChild(new DynamicBorder());
-			const text = new Text(
-				theme.fg(
-					"muted",
-					`Testing connection to "${name}"... (${appKey(this.ctx.keybindings, "app.interrupt")} to cancel)`,
-				),
-				1,
-				1,
-			);
-			hintBlock.addChild(text);
-			hintBlock.addChild(new DynamicBorder());
-			this.ctx.presentCommandOutput(hintBlock);
-			hintText = text;
+			const interruptKey = actionKey("app.interrupt", this.#ctx.keybindings);
+			hint.set(fg("muted", `Testing connection to "${name}"... (${interruptKey} to cancel)`));
+			this.#ctx.presentCommandOutput(() => mcpTestHintBlock(hint));
 			hintShown = true;
 
-			// Resolve auth config if needed
-			let resolvedConfig: MCPServerConfig;
-			if (this.ctx.mcpManager) {
-				resolvedConfig = await this.ctx.mcpManager.prepareConfig(config);
-			} else {
-				const tempManager = new MCPManager(getProjectDir());
-				tempManager.setAuthStorage(this.ctx.session.modelRegistry.authStorage);
-				resolvedConfig = await tempManager.prepareConfig(config);
+			let manager = this.#ctx.mcpManager;
+			if (!manager) {
+				manager = new MCPManager(getProjectDir());
+				manager.setAuthStorage(this.#ctx.session.modelRegistry.authStorage);
 			}
-
-			// Create temporary connection
+			const resolvedConfig = await manager.prepareConfig(config);
 			// Live: a test answered from the host's store would pass for a server that is down.
 			connection = await connectToServer(name, resolvedConfig, { signal: abortController.signal, live: true });
-
-			// List tools to verify connection
 			const tools = await listTools(connection, { signal: abortController.signal });
 
 			const lines = [
 				"",
-				theme.fg("success", `${theme.status.enabled} Successfully connected to "${name}"`),
+				fg("success", `${sym("status.enabled")} Successfully connected to "${name}"`),
 				"",
 				`  Server: ${connection.serverInfo.name} v${connection.serverInfo.version}`,
 				`  Tools: ${tools.length}`,
 			];
-
-			// Show tool names if there are any
 			if (tools.length > 0 && tools.length <= 10) {
-				lines.push("");
-				lines.push("  Available tools:");
-				for (const tool of tools) {
-					lines.push(`    • ${tool.name}`);
-				}
+				lines.push("", "  Available tools:", ...tools.map(tool => `    • ${tool.name}`));
 			}
-
 			lines.push("");
 			await this.#syncManagerConnection(name, config);
-			this.#showMessage(lines.join("\n"));
+			this.#showLines(lines);
 		} catch (error) {
 			if (abortController.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
 				settleNote = `Cancelled connection test for "${name}".`;
-				this.ctx.showStatus(`Cancelled MCP test for "${name}"`);
+				this.#ctx.showStatus(`Cancelled MCP test for "${name}"`);
 				return;
 			}
-
-			const errorMsg = error instanceof Error ? error.message : String(error);
-
-			// Provide helpful error messages
-			let helpText = "";
-			if (errorMsg.includes("ENOENT") || errorMsg.includes("not found")) {
-				helpText = "\n\nTip: Check that the command or URL is correct.";
-			} else if (errorMsg.includes("EACCES")) {
-				helpText = "\n\nTip: Check file/command permissions.";
-			} else if (errorMsg.includes("ECONNREFUSED")) {
-				helpText = "\n\nTip: Check that the server is running and the URL/port is correct.";
-			} else if (errorMsg.includes("timeout")) {
-				helpText = "\n\nTip: The server may be slow or unresponsive. Try increasing the timeout.";
-			} else if (errorMsg.includes("401") || errorMsg.includes("403")) {
-				helpText = "\n\nTip: Check your authentication credentials.";
-			}
-
+			const message = errorMessage(error);
 			settleNote = `Connection test for "${name}" failed.`;
-			this.ctx.showError(`Failed to connect to "${name}": ${errorMsg}${helpText}`);
+			this.#ctx.showError(`Failed to connect to "${name}": ${message}${errorTip(message, TEST_ERROR_TIPS)}`);
 		} finally {
 			settled = true;
 			if (hintShown) {
-				// The test can no longer be cancelled: stop advertising Esc so a
-				// later press cannot be mistaken for test cancellation and abort
-				// the running agent turn after the grace expires. Sealing the
-				// block after the final text lets TranscriptContainer treat it
-				// as immutable history from here on.
-				hintText?.setText(theme.fg("muted", settleNote));
-				this.ctx.ui.requestRender();
-				hintBlock?.seal();
-			}
-			if (this.ctx.mcpTestEscapeHandlers.has(handleEscape)) {
-				if (hintShown) {
-					const timer = setTimeout(() => {
-						this.ctx.mcpTestEscapeHandlers.delete(handleEscape);
-					}, MCP_TEST_ESCAPE_GRACE_MS);
-					timer.unref();
-				} else {
-					this.ctx.mcpTestEscapeHandlers.delete(handleEscape);
+				// No longer cancellable: stop advertising Esc so a later press is not mistaken for test cancellation.
+				hint.set(fg("muted", settleNote));
+				if (escapeHandlers.has(handleEscape)) {
+					setTimeout(() => escapeHandlers.delete(handleEscape), MCP_TEST_ESCAPE_GRACE_MS).unref();
 				}
-			}
-			if (connection) {
-				// Best-effort: don't block UI on cleanup.
-				void disconnectServer(connection);
-			}
-		}
-	}
-
-	async #handleSetEnabled(name: string | undefined, enabled: boolean): Promise<void> {
-		if (!name) {
-			this.ctx.showError(`Server name required. Usage: /mcp ${enabled ? "enable" : "disable"} <name>`);
-			return;
-		}
-
-		try {
-			// A server a built-in transform dropped counts as disabled: enabling it
-			// records an explicit enable, which outranks the transform.
-			const dropped = this.ctx.mcpManager?.getBuiltinDrops().get(name);
-			const found = await findMcpServerForAuth(name, getProjectDir(), this.ctx.mcpManager, {
-				enableProjectConfig: cfgMcpEnableProjectConfig.get(this.ctx.settings),
-			});
-			if (!found) {
-				// Check if this is a discovered server from a third-party config
-				const userConfigPath = getMCPConfigPath("user", getProjectDir());
-				const disabledServers = new Set(await readDisabledServers(userConfigPath));
-				const isDiscovered = this.ctx.mcpManager?.getSource(name) ?? dropped?.source;
-				const isCurrentlyDisabled = disabledServers.has(name) || dropped !== undefined;
-				if (!isDiscovered && !isCurrentlyDisabled) {
-					this.ctx.showError(`Server "${name}" not found.`);
-					return;
-				}
-				if (isCurrentlyDisabled === !enabled) {
-					this.#showMessage(
-						["", theme.fg("muted", `Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`), ""].join(
-							"\n",
-						),
-					);
-					return;
-				}
-				await setServerDisabled(userConfigPath, name, !enabled);
-				if (dropped) await setServerForceEnabled(userConfigPath, name, true);
-				if (enabled) {
-					await this.#connectEnabledMCPServer(name);
-					const state = await this.#waitForServerConnectionWithAnimation(name);
-					const status =
-						state === "connected"
-							? theme.fg("success", "Connected")
-							: state === "connecting"
-								? theme.fg("muted", "Connecting")
-								: theme.fg("warning", "Not connected yet");
-					this.#showMessage(
-						[
-							"",
-							theme.fg("success", `${theme.status.enabled} Enabled "${name}"`),
-							"",
-							`  Status: ${status}`,
-							"",
-						].join("\n"),
-					);
-				} else {
-					await this.ctx.mcpManager?.disconnectServer(name);
-					await this.ctx.session.refreshMCPTools(this.ctx.mcpManager?.getTools() ?? []);
-					this.#showMessage(["", theme.fg("muted", `${theme.status.disabled} Disabled "${name}"`), ""].join("\n"));
-				}
-				return;
-			}
-
-			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped)) {
-				this.#showMessage(
-					["", theme.fg("muted", `Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`), ""].join(
-						"\n",
-					),
-				);
-				return;
-			}
-
-			const updated: MCPServerConfig = { ...found.config, enabled };
-			await updateMCPServer(found.filePath, name, updated);
-			if (enabled) {
-				await this.#connectEnabledMCPServer(name);
 			} else {
-				await this.ctx.mcpManager?.disconnectServer(name);
-				await this.ctx.session.refreshMCPTools(this.ctx.mcpManager?.getTools() ?? []);
+				escapeHandlers.delete(handleEscape);
 			}
-
-			let status = "";
-			if (enabled) {
-				const state = await this.#waitForServerConnectionWithAnimation(name);
-				status =
-					state === "connected"
-						? theme.fg("success", "Connected")
-						: state === "connecting"
-							? theme.fg("muted", "Connecting")
-							: theme.fg("warning", "Not connected yet");
-			}
-
-			const lines = [
-				"",
-				enabled
-					? theme.fg("success", `${theme.status.enabled} Enabled "${name}" (${found.scope} config)`)
-					: theme.fg("muted", `${theme.status.disabled} Disabled "${name}" (${found.scope} config)`),
-			];
-			if (status) {
-				lines.push("");
-				lines.push(`  Status: ${status}`);
-			}
-			lines.push("");
-			this.#showMessage(lines.join("\n"));
-		} catch (error) {
-			this.ctx.showError(
-				`Failed to ${enabled ? "enable" : "disable"} server: ${error instanceof Error ? error.message : String(error)}`,
-			);
+			// Best-effort: don't block UI on cleanup.
+			if (connection) void disconnectServer(connection);
 		}
 	}
 
-	async #handleUnauth(name: string | undefined): Promise<void> {
-		if (!name) {
-			this.ctx.showError("Server name required. Usage: /mcp unauth <name>");
+	async #handleSetEnabled(name: string, enabled: boolean): Promise<void> {
+		const showAlready = () => this.#note("muted", `Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`);
+		// A server a built-in transform dropped counts as disabled: enabling it records an explicit enable,
+		// which outranks the transform.
+		const dropped = this.#ctx.mcpManager?.getBuiltinDrops().get(name);
+		const found = await this.#findServer(name);
+		let scopeSuffix = "";
+		if (found) {
+			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped)) return showAlready();
+			await updateMCPServer(found.filePath, name, { ...found.config, enabled });
+			scopeSuffix = ` (${found.scope} config)`;
+		} else {
+			// A discovered server from a third-party config toggles via the user config's disabled list.
+			const userConfigPath = getMCPConfigPath("user", getProjectDir());
+			const disabledServers = new Set(await readDisabledServers(userConfigPath));
+			const isDiscovered = this.#ctx.mcpManager?.getSource(name) ?? dropped?.source;
+			const isCurrentlyDisabled = disabledServers.has(name) || dropped !== undefined;
+			if (!isDiscovered && !isCurrentlyDisabled) {
+				this.#ctx.showError(`Server "${name}" not found.`);
+				return;
+			}
+			if (isCurrentlyDisabled === !enabled) return showAlready();
+			await setServerDisabled(userConfigPath, name, !enabled);
+			if (dropped) await setServerForceEnabled(userConfigPath, name, true);
+		}
+
+		if (enabled) {
+			await this.#connectEnabledMCPServer(name);
+			const state = await this.#waitForServerConnectionWithAnimation(name);
+			const status = stateLabel(state, {
+				connected: "Connected",
+				connecting: "Connecting",
+				disconnected: "Not connected yet",
+			});
+			this.#showLines([
+				"",
+				fg("success", `${sym("status.enabled")} Enabled "${name}"${scopeSuffix}`),
+				"",
+				`  Status: ${status}`,
+				"",
+			]);
+		} else {
+			await this.#ctx.mcpManager?.disconnectServer(name);
+			await this.#ctx.session.refreshMCPTools(this.#ctx.mcpManager?.getTools() ?? []);
+			this.#note("muted", `${sym("status.disabled")} Disabled "${name}"${scopeSuffix}`);
+		}
+	}
+
+	async #handleUnauth(name: string): Promise<void> {
+		const found = await this.#findServer(name);
+		if (!found) {
+			this.#ctx.showError(`Server "${name}" not found.`);
 			return;
 		}
+		const { config } = found;
+		const auth = config.auth;
+		const authStorage = this.#ctx.session.modelRegistry.authStorage;
+		if (auth?.type === "oauth") await removeManagedMcpOAuthCredential(authStorage, auth.credentialId);
+		// Also drop this profile's url-keyed binding so the server is signed out even without an auth block.
+		// Runtime discovery expands `${...}` URL values before MCPManager looks up the deterministic credential
+		// row, so unauth must clear that same key.
+		const removedUrlKeyedCredential =
+			(config.type === "http" || config.type === "sse") && config.url
+				? await removeManagedMcpOAuthCredentials(authStorage, mcpOAuthCredentialIdsForServerUrl(config.url))
+				: false;
 
-		try {
-			const found = await findMcpServerForAuth(name, getProjectDir(), this.ctx.mcpManager, {
-				enableProjectConfig: cfgMcpEnableProjectConfig.get(this.ctx.settings),
-			});
-			if (!found) {
-				this.ctx.showError(`Server "${name}" not found.`);
+		if (found.discovered && auth?.type !== "oauth") {
+			if (!removedUrlKeyedCredential) {
+				this.#note("muted", `No stored OAuth auth to remove for "${name}".`);
 				return;
 			}
-
-			const currentAuth = found.config.auth;
-			const authStorage = this.ctx.session.modelRegistry.authStorage;
-			if (currentAuth?.type === "oauth") {
-				await removeManagedMcpOAuthCredential(authStorage, currentAuth.credentialId);
-			}
-			// Also drop this profile's url-keyed binding so the server is truly
-			// signed out even when the config carries no auth block. Runtime
-			// discovery expands `${...}` URL values before MCPManager looks up the
-			// deterministic credential row, so unauth must clear that same key.
-			let removedUrlKeyedCredential = false;
-			if ((found.config.type === "http" || found.config.type === "sse") && found.config.url) {
-				removedUrlKeyedCredential = await removeManagedMcpOAuthCredentials(
-					authStorage,
-					mcpOAuthCredentialIdsForServerUrl(found.config.url),
-				);
-			}
-
-			if (found.discovered && currentAuth?.type !== "oauth") {
-				if (!removedUrlKeyedCredential) {
-					this.#showMessage(
-						["", theme.fg("muted", `No stored OAuth auth to remove for "${name}".`), ""].join("\n"),
-					);
-					return;
-				}
-				await this.reloadServers();
-				this.#showMessage(
-					["", theme.fg("success", `- Cleared auth for "${name}" (${found.scope} config)`), ""].join("\n"),
-				);
-				return;
-			}
-
-			const updated = stripMcpOAuthAuth(found.config);
-			await updateMCPServer(found.filePath, name, updated);
-			await this.reloadServers();
-
-			this.#showMessage(
-				["", theme.fg("success", `- Cleared auth for "${name}" (${found.scope} config)`), ""].join("\n"),
-			);
-		} catch (error) {
-			this.ctx.showError(`Failed to clear auth: ${error instanceof Error ? error.message : String(error)}`);
+		} else {
+			await updateMCPServer(found.filePath, name, stripMcpOAuthAuth(config));
 		}
+		await this.reloadServers();
+		this.#note("success", `- Cleared auth for "${name}" (${found.scope} config)`);
 	}
 
 	/** Reauthorize a server after a tool-level OAuth challenge. */
@@ -1581,376 +966,245 @@ export class MCPCommandController {
 	}
 
 	async #handleReauth(
-		name: string | undefined,
+		name: string,
 		options: { silent?: boolean; reload?: boolean; authChallenge?: MCPAuthChallenge } = {},
 	): Promise<MCPServerConfig | undefined> {
-		if (!name) {
-			if (!options.silent) this.ctx.showError("Server name required. Usage: /mcp reauth <name>");
-			return;
-		}
-
 		try {
-			const found = await findMcpServerForAuth(name, getProjectDir(), this.ctx.mcpManager, {
-				enableProjectConfig: cfgMcpEnableProjectConfig.get(this.ctx.settings),
-			});
+			const found = await this.#findServer(name);
 			if (!found) {
-				if (!options.silent) this.ctx.showError(`Server "${name}" not found.`);
+				if (!options.silent) this.#ctx.showError(`Server "${name}" not found.`);
 				return;
 			}
 			if (found.config.enabled === false) {
-				if (!options.silent) this.ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
+				if (!options.silent) this.#ctx.showError(`Server "${name}" is disabled. Run /mcp enable ${name} first.`);
 				return;
 			}
 
-			const { callbacks, release } = this.#oauthFlowCallbacks();
-			try {
-				const outcome = await this.#withOAuthEscape((signal, onClaimed) =>
-					reauthorizeMcpServer(name, found, {
-						authStorage: this.ctx.session.modelRegistry.authStorage,
-						authChallenge: options.authChallenge,
-						mcpManager: this.ctx.mcpManager,
-						silent: options.silent,
-						signal,
-						// Same session-scoped single-flight owner `#handleOAuthFlow`
-						// uses: a reauth must supersede (and be superseded by) the
-						// add wizard and provider logins, and fail fast while one
-						// of them owns manual input, not join the module-global
-						// coordinator and contend for the callback port.
-						flowOwner: this.ctx.oauthManualInput,
-						pendingInput: () =>
-							this.ctx.oauthManualInput.hasPending()
-								? (this.ctx.oauthManualInput.pendingProviderId ?? "another provider")
-								: undefined,
-						onReauthorizing: () => {
-							this.#showMessage(["", theme.fg("muted", `Reauthorizing "${name}"...`), ""].join("\n"));
-						},
-						// Install the Esc hook once the flow's claim resolves, so a
-						// superseded flow restores nothing (see #withOAuthEscape).
-						onClaimed,
-						...callbacks,
-					}),
-				);
+			const outcome = await this.#runOAuth(host =>
+				reauthorizeMcpServer(name, found, {
+					...host,
+					authChallenge: options.authChallenge,
+					mcpManager: this.#ctx.mcpManager,
+					silent: options.silent,
+					onReauthorizing: () => this.#note("muted", `Reauthorizing "${name}"...`),
+				}),
+			);
 
-				if (options.reload !== false) {
-					await this.reloadServers();
-					const state = await this.#waitForServerConnectionWithAnimation(name);
-
-					const lines = [
-						"",
-						theme.fg("success", `✓ Reauthorized "${name}" (${found.scope} config)`),
-						"",
-						`  Status: ${
-							state === "connected"
-								? theme.fg("success", "connected")
-								: state === "connecting"
-									? theme.fg("muted", "connecting")
-									: theme.fg("warning", "not connected")
-						}`,
-						"",
-					];
-					this.#showMessage(lines.join("\n"));
-				}
-				return outcome.config;
-			} finally {
-				release();
+			if (options.reload !== false) {
+				await this.reloadServers();
+				const state = await this.#waitForServerConnectionWithAnimation(name);
+				const status = stateLabel(state, {
+					connected: "connected",
+					connecting: "connecting",
+					disconnected: "not connected",
+				});
+				this.#showLines([
+					"",
+					fg("success", `✓ Reauthorized "${name}" (${found.scope} config)`),
+					"",
+					`  Status: ${status}`,
+					"",
+				]);
 			}
+			return outcome.config;
 		} catch (error) {
+			if (options.silent) return;
 			if (error instanceof MCPOAuthCancelledError) {
-				if (!options.silent) this.ctx.showStatus(`Reauthorization cancelled for "${name}"`);
-				return;
-			}
-			if (!options.silent) {
-				this.ctx.showError(
-					`Failed to reauthorize server: ${error instanceof Error ? error.message : String(error)}`,
-				);
+				this.#ctx.showStatus(`Reauthorization cancelled for "${name}"`);
+			} else {
+				this.#ctx.showError(`Failed to reauthorize server: ${errorMessage(error)}`);
 			}
 		}
 	}
 
 	async #handleReload(): Promise<void> {
-		try {
-			this.#showMessage(["", theme.fg("muted", "Reloading MCP servers and runtime tools..."), ""].join("\n"));
-			await this.reloadServers();
-			const manager = this.ctx.mcpManager;
-			const connectedCount = manager?.getConnectedServers().length ?? 0;
-			const connectingCount =
-				manager?.getAllServerNames().filter(name => manager.getConnectionStatus(name) === "connecting").length ?? 0;
-			this.#showMessage(
-				[
-					"",
-					theme.fg("success", `${theme.icon.loop} MCP reload complete`),
-					`  Connected servers: ${connectedCount}`,
-					`  Connecting servers: ${connectingCount}`,
-					"",
-				].join("\n"),
-			);
-		} catch (error) {
-			this.ctx.showError(`Failed to reload MCP: ${error instanceof Error ? error.message : String(error)}`);
-		}
+		this.#note("muted", "Reloading MCP servers and runtime tools...");
+		await this.reloadServers();
+		const manager = this.#ctx.mcpManager;
+		const connectingCount =
+			manager?.getAllServerNames().filter(name => manager.getConnectionStatus(name) === "connecting").length ?? 0;
+		this.#showLines([
+			"",
+			fg("success", `${sym("icon.loop")} MCP reload complete`),
+			`  Connected servers: ${manager?.getConnectedServers().length ?? 0}`,
+			`  Connecting servers: ${connectingCount}`,
+			"",
+		]);
 	}
 
-	/**
-	 * Handle /mcp reconnect <name> - Reconnect to a specific server.
-	 */
-	async #handleReconnect(name: string | undefined): Promise<void> {
-		if (!name) {
-			this.ctx.showError("Server name required. Usage: /mcp reconnect <name>");
+	async #handleReconnect(name: string): Promise<void> {
+		const manager = this.#ctx.mcpManager;
+		if (!manager) {
+			this.#ctx.showError("MCP manager not available.");
 			return;
 		}
-		if (!this.ctx.mcpManager) {
-			this.ctx.showError("MCP manager not available.");
+		this.#note("muted", `Reconnecting to "${name}"...`);
+		if (!(await manager.reconnectServer(name, { manual: true }))) {
+			this.#ctx.showError(`Failed to reconnect to "${name}". Check server status and logs.`);
 			return;
 		}
-
-		this.#showMessage(["", theme.fg("muted", `Reconnecting to "${name}"...`), ""].join("\n"));
-
-		try {
-			const connection = await this.ctx.mcpManager.reconnectServer(name, { manual: true });
-			if (connection) {
-				// refreshMCPTools re-registers tools and preserves the user's prior
-				// MCP tool selection. No need to call activateDiscoveredMCPTools —
-				// that would broaden the selection to all server tools.
-				await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
-				const serverTools = this.ctx.mcpManager.getTools().filter(t => t.mcpServerName === name);
-				this.#showMessage(
-					[
-						"\n",
-						theme.fg("success", `${theme.status.enabled} Reconnected to "${name}"`),
-						`  Tools: ${serverTools.length}`,
-						"\n",
-					].join("\n"),
-				);
-			} else {
-				this.ctx.showError(`Failed to reconnect to "${name}". Check server status and logs.`);
-			}
-		} catch (error) {
-			this.ctx.showError(
-				`Failed to reconnect to "${name}": ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+		// Re-registers tools and preserves the user's prior MCP tool selection (activating all discovered
+		// tools would broaden it).
+		await this.#ctx.session.refreshMCPTools(manager.getTools());
+		const toolCount = manager.getTools().filter(t => t.mcpServerName === name).length;
+		this.#showLines([
+			"\n",
+			fg("success", `${sym("status.enabled")} Reconnected to "${name}"`),
+			`  Tools: ${toolCount}`,
+			"\n",
+		]);
 	}
 
 	async #connectEnabledMCPServer(name: string): Promise<void> {
-		if (!this.ctx.mcpManager) {
-			return;
-		}
-
+		const manager = this.#ctx.mcpManager;
+		if (!manager) return;
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
-			extensionRoots: this.ctx.session.effectiveExtensionRoots,
+			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
 		});
 		const config = configs[name];
 		if (!config) {
-			await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
+			await this.#ctx.session.refreshMCPTools(manager.getTools());
 			return;
 		}
-
 		const source = sources[name];
-		const result = await this.ctx.mcpManager.connectServers({ [name]: config }, source ? { [name]: source } : {});
-		await this.ctx.session.refreshMCPTools(this.ctx.mcpManager.getTools());
+		const result = await manager.connectServers({ [name]: config }, source ? { [name]: source } : {});
+		await this.#ctx.session.refreshMCPTools(manager.getTools());
 		this.#showMCPConnectionErrors(result.errors);
 	}
 
 	#showMCPConnectionErrors(errors: Map<string, string>): void {
-		if (errors.size === 0) {
-			return;
-		}
-
-		const errorLines = ["", theme.fg("warning", "Some servers failed to connect:"), ""];
-		for (const [serverName, error] of errors.entries()) {
-			errorLines.push(`  ${serverName}: ${error}`);
-		}
-		errorLines.push("");
-		this.#showMessage(errorLines.join("\n"));
+		if (errors.size === 0) return;
+		this.#showLines([
+			"",
+			fg("warning", "Some servers failed to connect:"),
+			"",
+			...[...errors].map(([serverName, error]) => `  ${serverName}: ${error}`),
+			"",
+		]);
 	}
 
 	/**
-	 * Reconnect every configured MCP server and rebind the session's MCP tools.
-	 *
-	 * Disconnects all live connections, rediscovers `.mcp.json` configs, and
-	 * calls `session.refreshMCPTools(...)` so config edits take effect without a
-	 * restart. Public because `/reload-plugins` reuses it alongside `/mcp reload`
-	 * and the config-mutation flows in this controller.
-	 *
-	 * Discovery options are derived from settings so the reload honors the same
-	 * opt-outs as startup — notably `mcp.enableProjectConfig: false`, which must
-	 * keep project `.mcp.json` servers from being started on reload.
+	 * Reconnect every configured MCP server and rebind the session's MCP tools (also used by `/reload-plugins`).
+	 * Discovery options come from settings so reload honors startup's opt-outs, notably `mcp.enableProjectConfig`.
 	 */
 	async reloadServers(): Promise<void> {
-		if (!this.ctx.mcpManager) {
-			return;
-		}
-
-		// Rediscover and connect, mirroring startup's discovery filters.
-		const result = await reconnectMCPServers(this.ctx.mcpManager, this.ctx.session, {
-			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.ctx.settings),
+		if (!this.#ctx.mcpManager) return;
+		const session = this.#ctx.session;
+		const result = await reconnectMCPServers(this.#ctx.mcpManager, session, {
+			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 			filterExa: true,
-			filterBrowser: this.ctx.session.getEvalPreludes().some(definition => definition.name === "browser"),
-			builtinTransforms: resolveMCPTransformContext(this.ctx.settings, {
-				evalActive: this.ctx.session.getActiveToolNames().includes("eval"),
+			filterBrowser: session.getEvalPreludes().some(definition => definition.name === "browser"),
+			builtinTransforms: resolveMCPTransformContext(this.#ctx.settings, {
+				evalActive: session.getActiveToolNames().includes("eval"),
 			}),
-			extensionRoots: this.ctx.session.effectiveExtensionRoots,
+			extensionRoots: session.effectiveExtensionRoots,
 		});
-
 		this.#showMCPConnectionErrors(result.errors);
 	}
 
-	/**
-	 * Handle /mcp resources - Show available resources from connected servers
-	 */
-	async #handleResources(): Promise<void> {
-		if (!this.ctx.mcpManager) {
-			this.ctx.showError("No MCP manager available.");
-			return;
-		}
-
-		const servers = this.ctx.mcpManager.getConnectedServers();
-		const lines: string[] = [];
-		let hasAny = false;
-
-		for (const name of servers) {
-			const data = this.ctx.mcpManager.getServerResources(name);
-			if (!data) continue;
-			const { resources, templates } = data;
-			if (resources.length === 0 && templates.length === 0) continue;
-			hasAny = true;
-
-			lines.push(`${theme.fg("accent", name)}:`);
-			for (const r of resources) {
-				const desc = r.description ? ` ${theme.fg("dim", r.description)}` : "";
-				const mime = r.mimeType ? ` ${theme.fg("dim", `[${r.mimeType}]`)}` : "";
-				lines.push(`  ${theme.fg("success", r.uri)}${mime}${desc}`);
-			}
-			if (templates.length > 0) {
-				lines.push(`  ${theme.fg("muted", "Templates:")}`);
-				for (const t of templates) {
-					const desc = t.description ? ` ${theme.fg("dim", t.description)}` : "";
-					lines.push(`    ${theme.fg("accent", t.uriTemplate)}${desc}`);
-				}
-			}
-			lines.push("");
-		}
-
-		if (!hasAny) {
-			lines.push(theme.fg("muted", "No resources available on connected servers."));
-		}
-		this.#showReport("MCP Resources", lines.join("\n"));
+	#reportManager(): MCPManager | undefined {
+		if (!this.#ctx.mcpManager) this.#ctx.showError("No MCP manager available.");
+		return this.#ctx.mcpManager;
 	}
 
-	/**
-	 * Handle /mcp prompts - Show available prompts from connected servers
-	 */
-	async #handlePrompts(): Promise<void> {
-		if (!this.ctx.mcpManager) {
-			this.ctx.showError("No MCP manager available.");
-			return;
-		}
-
-		const servers = this.ctx.mcpManager.getConnectedServers();
-		const lines: string[] = [];
+	/** Report one section per connected server `render` returns rows for, or `empty` when none does. */
+	#showServerReport(
+		title: string,
+		manager: MCPManager,
+		lines: string[],
+		empty: string,
+		render: (name: string) => string[] | undefined,
+	): void {
 		let hasAny = false;
-
-		for (const name of servers) {
-			const prompts = this.ctx.mcpManager.getServerPrompts(name);
-			if (!prompts?.length) continue;
+		for (const name of manager.getConnectedServers()) {
+			const rows = render(name);
+			if (!rows) continue;
 			hasAny = true;
-
-			lines.push(`${theme.fg("accent", name)}:`);
-			for (const p of prompts) {
-				const commandName = `${name}:${p.name}`;
-				const desc = p.description ? ` ${theme.fg("dim", p.description)}` : "";
-				lines.push(`  ${theme.fg("success", `/${commandName}`)}${desc}`);
-				if (p.arguments?.length) {
-					for (const arg of p.arguments) {
-						const required = arg.required ? theme.fg("warning", " *") : "";
-						const argDesc = arg.description ? ` - ${arg.description}` : "";
-						lines.push(`    ${arg.name}=${required}${theme.fg("dim", argDesc)}`);
-					}
-				}
-			}
-			lines.push("");
+			appendReportSection(lines, `${fg("accent", name)}:`, rows);
 		}
-
-		if (!hasAny) {
-			lines.push(theme.fg("muted", "No prompts available on connected servers."));
-		}
-		this.#showReport("MCP Prompts", lines.join("\n"));
+		if (!hasAny) lines.push(fg("muted", empty));
+		this.#showReport(title, lines.join("\n"));
 	}
 
-	/**
-	 * Handle /mcp notifications - Show notification and subscription state
-	 */
-	async #handleNotifications(): Promise<void> {
-		if (!this.ctx.mcpManager) {
-			this.ctx.showError("No MCP manager available.");
-			return;
-		}
-
-		const { enabled, subscriptions } = this.ctx.mcpManager.getNotificationState();
-		const servers = this.ctx.mcpManager.getConnectedServers();
-		const statusIcon = enabled ? theme.fg("success", "enabled") : theme.fg("warning", "disabled");
-		const lines: string[] = [];
-		lines.push(`  Status: ${statusIcon}  ${theme.fg("dim", "(mcp.notifications setting)")}`);
-		lines.push("");
-
-		let hasAny = false;
-		for (const name of servers) {
-			const connection = this.ctx.mcpManager.getConnection(name);
-			if (!connection) continue;
-			const caps = connection.capabilities;
-			const supportsResources = caps.resources !== undefined;
-			const supportsSubscribe = caps.resources?.subscribe === true;
-			const supportsToolsChanged = caps.tools?.listChanged === true;
-			const supportsPromptsChanged = caps.prompts?.listChanged === true;
-			const supportsResourcesChanged = caps.resources?.listChanged === true;
-
-			const hasNotifications =
-				supportsToolsChanged || supportsPromptsChanged || supportsResourcesChanged || supportsSubscribe;
-			if (!hasNotifications) continue;
-			hasAny = true;
-
-			lines.push(`${theme.fg("accent", name)}:`);
-			const check = theme.fg("success", "✓");
-			const cross = theme.fg("dim", "✗");
-			if (supportsToolsChanged) lines.push(`  ${check} tools/list_changed`);
-			if (supportsResourcesChanged) lines.push(`  ${check} resources/list_changed`);
-			if (supportsPromptsChanged) lines.push(`  ${check} prompts/list_changed`);
-
-			if (supportsSubscribe) {
-				const subscribedUris = subscriptions.get(name);
-				const subCount = subscribedUris?.size ?? 0;
-				const subStatus =
-					enabled && subCount > 0
-						? theme.fg("success", `subscribed (${subCount} URI${subCount !== 1 ? "s" : ""})`)
-						: enabled
-							? theme.fg("muted", "no active subscriptions")
-							: theme.fg("dim", "inactive (notifications disabled)");
-				lines.push(`  ${check} resources/subscribe  ${subStatus}`);
-				if (enabled && subscribedUris && subscribedUris.size > 0) {
-					for (const uri of subscribedUris) {
-						lines.push(`    ${theme.fg("success", "✓")} ${theme.fg("dim", uri)}`);
-					}
-				}
-			} else if (supportsResources) {
-				lines.push(`  ${cross} resources/subscribe  ${theme.fg("dim", "not supported")}`);
+	#handleResources(): void {
+		const manager = this.#reportManager();
+		if (!manager) return;
+		this.#showServerReport("MCP Resources", manager, [], "No resources available on connected servers.", name => {
+			const data = manager.getServerResources(name);
+			if (!data || (data.resources.length === 0 && data.templates.length === 0)) return;
+			const rows = data.resources.map(
+				r => `  ${fg("success", r.uri)}${dimSuffix(r.mimeType && `[${r.mimeType}]`)}${dimSuffix(r.description)}`,
+			);
+			if (data.templates.length > 0) {
+				rows.push(`  ${fg("muted", "Templates:")}`);
+				for (const t of data.templates) rows.push(`    ${fg("accent", t.uriTemplate)}${dimSuffix(t.description)}`);
 			}
-			lines.push("");
-		}
-
-		if (!hasAny) {
-			lines.push(theme.fg("muted", "No servers support notifications."));
-		}
-		this.#showReport("MCP Notifications", lines.join("\n"));
+			return rows;
+		});
 	}
 
-	/**
-	 * Show a message in the chat
-	 */
-	#showMessage(text: string): void {
-		showCommandMessage(this.ctx, text);
+	#handlePrompts(): void {
+		const manager = this.#reportManager();
+		if (!manager) return;
+		this.#showServerReport("MCP Prompts", manager, [], "No prompts available on connected servers.", name => {
+			const prompts = manager.getServerPrompts(name);
+			if (!prompts?.length) return;
+			return prompts.flatMap(p => [
+				`  ${fg("success", `/${name}:${p.name}`)}${dimSuffix(p.description)}`,
+				...(p.arguments ?? []).map(arg => {
+					const required = arg.required ? fg("warning", " *") : "";
+					return `    ${arg.name}=${required}${fg("dim", arg.description ? ` - ${arg.description}` : "")}`;
+				}),
+			]);
+		});
+	}
+
+	#handleNotifications(): void {
+		const manager = this.#reportManager();
+		if (!manager) return;
+		const { enabled, subscriptions } = manager.getNotificationState();
+		const statusIcon = enabled ? fg("success", "enabled") : fg("warning", "disabled");
+		const header = [`  Status: ${statusIcon}  ${fg("dim", "(mcp.notifications setting)")}`, ""];
+		this.#showServerReport("MCP Notifications", manager, header, "No servers support notifications.", name => {
+			const caps = manager.getConnection(name)?.capabilities;
+			if (!caps) return;
+			const subscribe = caps.resources?.subscribe === true;
+			const listChanged: [string, boolean | undefined][] = [
+				["tools/list_changed", caps.tools?.listChanged],
+				["resources/list_changed", caps.resources?.listChanged],
+				["prompts/list_changed", caps.prompts?.listChanged],
+			];
+			const check = fg("success", "✓");
+			const rows = listChanged.filter(([, on]) => on === true).map(([event]) => `  ${check} ${event}`);
+			if (rows.length === 0 && !subscribe) return;
+
+			if (subscribe) {
+				const uris = subscriptions.get(name);
+				const count = uris?.size ?? 0;
+				const subStatus = !enabled
+					? fg("dim", "inactive (notifications disabled)")
+					: count > 0
+						? fg("success", `subscribed (${count} URI${count !== 1 ? "s" : ""})`)
+						: fg("muted", "no active subscriptions");
+				rows.push(`  ${check} resources/subscribe  ${subStatus}`);
+				if (enabled && uris) for (const uri of uris) rows.push(`    ${check} ${fg("dim", uri)}`);
+			} else if (caps.resources !== undefined) {
+				rows.push(`  ${fg("dim", "✗")} resources/subscribe  ${fg("dim", "not supported")}`);
+			}
+			return rows;
+		});
+	}
+
+	#note(color: string, text: string): void {
+		this.#showLines(["", fg(color, text), ""]);
+	}
+
+	#showLines(lines: string[]): void {
+		showCommandMessage(this.#ctx, lines.join("\n"));
 	}
 
 	/** A read-only listing shown outside the transcript (see `InteractiveModeContext.showCommandReport`). */
 	#showReport(title: string, text: string): void {
-		this.ctx.showCommandReport({ title, body: new Text(text.trim(), 0, 0) });
+		this.#ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) });
 	}
 }

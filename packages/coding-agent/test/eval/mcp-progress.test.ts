@@ -8,8 +8,8 @@ import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import type { EvalStatusEvent, EvalToolDetails } from "@oh-my-pi/pi-tui/tools/eval";
-import type { MCPProgress } from "@oh-my-pi/pi-tui/tools/mcp";
+import type { EvalStatusEvent, EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
+import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { setAgentDir, TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
@@ -92,24 +92,23 @@ async function warm(tool: EvalTool): Promise<void> {
 	await tool.execute("warm", { language: "js", code: "print('ready')", timeout: 0 });
 }
 
+/** Runs one JS cell, cloning every streamed details frame. */
+function runCell(tool: EvalTool, id: string, code: string, timeout = 0) {
+	const frames: EvalToolDetails[] = [];
+	const result = tool.execute(id, { language: "js", code, timeout }, undefined, partial => {
+		if (partial.details) frames.push(structuredClone(partial.details));
+	});
+	return { frames, result };
+}
+
+const CALL = "print(await tool.mcp__fixture_progress({}))";
+
 describe("MCP progress through the shared Eval tool bridge", () => {
 	it("streams progress into a real JS Eval card before the cell completes", async () => {
 		const mcp = gatedMcpTool();
 		const evalTool = new EvalTool(makeSession(mcp.tool));
 		await warm(evalTool);
-		const frames: EvalToolDetails[] = [];
-		const pending = evalTool.execute(
-			"foreground",
-			{
-				language: "js",
-				code: "print(await tool.mcp__fixture_progress({}))",
-				timeout: 0,
-			},
-			undefined,
-			partial => {
-				if (partial.details) frames.push(structuredClone(partial.details));
-			},
-		);
+		const { frames, result: pending } = runCell(evalTool, "foreground", CALL);
 		try {
 			expect(await poll(() => frames.some(frame => progressEvents(frame).length > 0))).toBe(true);
 			const frame = frames.find(frame => progressEvents(frame).length > 0);
@@ -150,20 +149,10 @@ describe("MCP progress through the shared Eval tool bridge", () => {
 				"eval.autoBackground.thresholdMs": 10,
 			}),
 		});
-		const frames: EvalToolDetails[] = [];
 		try {
-			const result = await evalTool.execute(
-				"background",
-				{
-					language: "js",
-					code: "print(await tool.mcp__fixture_progress({}))",
-					timeout: 0,
-				},
-				undefined,
-				partial => {
-					if (partial.details) frames.push(structuredClone(partial.details));
-				},
-			);
+			const run = runCell(evalTool, "background", CALL);
+			const { frames } = run;
+			const result = await run.result;
 			expect(result.details?.async?.state).toBe("running");
 			const start = frames.length;
 			expect(
@@ -188,20 +177,10 @@ describe("MCP progress through the shared Eval tool bridge", () => {
 		const mcp = gatedMcpTool(true);
 		const evalTool = new EvalTool(makeSession(mcp.tool));
 		await warm(evalTool);
-		const frames: EvalToolDetails[] = [];
 		try {
-			const result = await evalTool.execute(
-				"timeout",
-				{
-					language: "js",
-					code: "await tool.mcp__fixture_progress({})",
-					timeout: 1,
-				},
-				undefined,
-				partial => {
-					if (partial.details) frames.push(structuredClone(partial.details));
-				},
-			);
+			const run = runCell(evalTool, "timeout", "await tool.mcp__fixture_progress({})", 1);
+			const { frames } = run;
+			const result = await run.result;
 			expect(result.details?.cells?.[0]?.output).toContain("timed out");
 			expect(result.details?.cells?.[0]?.status).toBe("error");
 			expect(frames.filter(frame => progressEvents(frame).length > 0).length).toBeGreaterThan(3);
