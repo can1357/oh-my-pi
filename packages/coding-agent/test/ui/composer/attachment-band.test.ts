@@ -104,6 +104,7 @@ describe("attachment band", () => {
 				emoji: CONSERVATIVE_EMOJI,
 				styledUnderlines: false,
 				italics: true,
+				glyphs: false,
 			});
 			const placeholders = signal(false);
 			const images = new TerminalImages({ capabilities: caps, placeholders });
