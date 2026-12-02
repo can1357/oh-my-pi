@@ -11602,6 +11602,18 @@ mod tests {
 				(&["s/[i]/x/I"], dotless, (0, dotless), Some((0, &b"x\n"[..]))),
 				(&["s/[^i]/x/I"], dotless, (0, b"x\n"), Some((0, dotless))),
 				(&["s/[^I]/x/I"], dotless, (0, dotless), Some((0, dotless))),
+				// `ı` and `İ` as the pattern, and the other cases of `I` and `i`.
+				(&["s/\u{131}/x/I"], b"i\n", (0, b"i\n"), Some((0, b"x\n"))),
+				(&["-n", "/\u{131}/Ip"], b"i\n", (0, &b""[..]), Some((0, b"i\n"))),
+				(&["-E", "s/\u{131}|x/y/I"], b"i\n", (0, b"i\n"), Some((0, b"y\n"))),
+				(&["s/[\u{131}]/x/I"], b"i\n", (0, b"i\n"), Some((0, b"x\n"))),
+				(&["s/[^\u{131}]/x/I"], b"i\n", (0, b"x\n"), Some((0, b"i\n"))),
+				(&["s/I/x/I"], b"i\n", (0, b"i\n"), Some((0, b"x\n"))),
+				(&["s/i/x/I"], b"I\n", (0, b"I\n"), Some((0, b"x\n"))),
+				(&["s/i/x/I"], "\u{130}\n".as_bytes(), (0, b"x\n"), Some((0, "\u{130}\n".as_bytes()))),
+				(&["s/\u{130}/x/I"], b"i\n", (0, b"x\n"), Some((0, b"i\n"))),
+				(&["s/[iI]/x/I"], "\u{130}\n".as_bytes(), (0, b"x\n"), Some((0, "\u{130}\n".as_bytes()))),
+				(&["s/[^iI]/x/I"], "\u{130}\n".as_bytes(), (0, "\u{130}\n".as_bytes()), Some((0, b"x\n"))),
 				// Outside Turkish case rules, C.UTF-8's row pins this.
 				(&["s/I/x/I"], dotless, (0, b"x\n"), None),
 			] {

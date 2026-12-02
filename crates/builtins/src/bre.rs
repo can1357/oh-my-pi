@@ -1574,4 +1574,65 @@ mod tests {
 			assert_eq!(fold_dotless_i(Cow::Borrowed(pattern), DotlessI::CaseOfI), folded, "{pattern}");
 		}
 	}
+
+	/// Whether `pattern`, folded for `dotless_i` and compiled with case ignored
+	/// as the callers compile it, takes the whole of `text`.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	fn folded_takes(pattern: &str, dotless_i: DotlessI, text: &str) -> bool {
+		let folded = fold_dotless_i(Cow::Borrowed(pattern), dotless_i);
+		regex::RegexBuilder::new(&format!("^(?:{folded})$"))
+			.case_insensitive(true)
+			.build()
+			.unwrap_or_else(|error| panic!("{pattern} → {folded}: {error}"))
+			.is_match(text)
+	}
+
+	/// In a locale with Turkish case rules `I` and `ı` are cases of each other,
+	/// `i` and `İ` are, and no case crosses from one pair to the other, as GNU
+	/// grep 3.11 and GNU sed 4.9 read them: a letter, a list that holds it, a
+	/// negated list and a class take each letter of its pair and no other.
+	/// Regressed: the fold left `i` to the engine's case-insensitive flag,
+	/// which took it for `I`, and wrote `ı` beside `I` under that flag, which
+	/// took it for `i`.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn the_turkish_fold_keeps_the_two_pairs_apart() {
+		let texts = ["i", "I", "ı", "İ", "a", "A", "x"];
+		for (pattern, taken) in [
+			("i", "iİ"),
+			("I", "Iı"),
+			("ı", "Iı"),
+			("İ", "iİ"),
+			("[i]", "iİ"),
+			("[I]", "Iı"),
+			("[ı]", "Iı"),
+			("[İ]", "iİ"),
+			("[iI]", "iIıİ"),
+			("[iİ]", "iİ"),
+			("[Iı]", "Iı"),
+			("[ia]", "iİaA"),
+			("[ıa]", "IıaA"),
+			("[^i]", "IıaAx"),
+			("[^I]", "iİaAx"),
+			("[^ı]", "iİaAx"),
+			("[^İ]", "IıaAx"),
+			("[^iI]", "aAx"),
+			("[^iIıİ]", "aAx"),
+			("[^ia]", "Iıx"),
+			("[^ıa]", "iİx"),
+			("[[:upper:]]", "iIıİaAx"),
+			("[^[:upper:]]", ""),
+			// A range reads as it did: it holds `ı` where it holds `I`, and
+			// what it holds of `i` stays out of a negated list.
+			("[^a-zI]", "İ"),
+		] {
+			for text in texts {
+				assert_eq!(
+					folded_takes(pattern, DotlessI::CaseOfI, text),
+					taken.contains(text),
+					"{pattern} against {text}"
+				);
+			}
+		}
+	}
 }
