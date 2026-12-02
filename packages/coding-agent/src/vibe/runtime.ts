@@ -1485,6 +1485,10 @@ export class VibeSessionRegistry {
 			const unsubscribe = live.subscribeRunState(state => {
 				if (state === "idle") idle.resolve();
 			});
+			// A disposed session can drop its listeners without reporting idle; its ref detaching ends the wait too.
+			const unwatch = AgentRegistry.global().onChange(() => {
+				if (this.#registeredAgent(record)?.session !== live) idle.resolve();
+			});
 			try {
 				if (live.isStreaming) {
 					if (record.turn) record.turn.settling = true;
@@ -1493,6 +1497,7 @@ export class VibeSessionRegistry {
 				}
 			} finally {
 				unsubscribe();
+				unwatch();
 			}
 		}
 		record.lastJobId = settledJobId;
