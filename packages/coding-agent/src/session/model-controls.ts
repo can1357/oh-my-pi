@@ -1034,17 +1034,13 @@ export class ModelControls {
 
 	/**
 	 * Apply `role`'s `modelRoleFast` preference to the active model's service-tier family, as a
-	 * role-driven switch does: `true` turns fast mode on, `false` off. A role without a preference
-	 * turns it off once any role has one, so leaving a fast role slows down again; with no
-	 * preference configured anywhere the tier is left alone. A later `/fast` still wins until the
-	 * next role switch.
+	 * role-driven switch does (see {@link Settings.getRoleSwitchFast}). A later `/fast` still wins
+	 * until the next role switch.
 	 */
 	applyRoleFastMode(role: string): void {
 		const model = this.#model;
 		if (!model) return;
-		const settings = this.#host.settings;
-		const fast =
-			settings.getModelRoleFast(role) ?? (Object.keys(settings.getModelRolesFast()).length > 0 ? false : undefined);
+		const fast = this.#host.settings.getRoleSwitchFast(role);
 		if (fast === undefined) return;
 		if (withRoleFastTier(this.#serviceTierByFamily, model, fast) !== this.#serviceTierByFamily)
 			this.setFastMode(fast);

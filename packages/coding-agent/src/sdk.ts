@@ -5127,12 +5127,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		} else if (options.openAIServiceTier !== undefined) {
 			initialServiceTierByFamily.openai = options.openAIServiceTier;
 		}
-		// A new main session starts on its role's `modelRoleFast` preference, recorded so a resume
-		// restores it; a resumed session keeps the tier its transcript (or the tier.* settings) gives
-		// it, and explicit tier options win.
+		// A new main session starts on its role's `modelRoleFast` preference, as a switch to that role
+		// would, recorded so a resume restores it; a resumed session keeps the tier its transcript (or
+		// the tier.* settings) gives it, and explicit tier options win.
 		const startupRoleFast =
 			model && !hasExistingSession && !isSubagentSession && !persistInitialServiceTier
-				? settings.getModelRoleFast(options.modelRole ?? "default")
+				? settings.getRoleSwitchFast(options.modelRole ?? "default")
 				: undefined;
 		if (model && startupRoleFast !== undefined) {
 			const seeded = withRoleFastTier(initialServiceTierByFamily, model, startupRoleFast);

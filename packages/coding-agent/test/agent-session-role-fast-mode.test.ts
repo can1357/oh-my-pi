@@ -210,6 +210,18 @@ describe("role model fast mode", () => {
 		});
 	});
 
+	it("starts a role without a preference on standard once another role has one, as a switch back to it does", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
+			modelRoleFast: { smol: true },
+			"tier.anthropic": "priority",
+		});
+		await startSession({ settings }, started => {
+			expect(started.serviceTierByFamily.anthropic).toBeUndefined();
+			expect(started.isFastModeEnabled()).toBe(false);
+		});
+	});
+
 	it.each([
 		["an explicit tier option", { openAIServiceTier: null }],
 		["a subagent", { taskDepth: 1 }],

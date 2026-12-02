@@ -2599,6 +2599,22 @@ export class Settings {
 		return typeof enabled === "boolean" ? enabled : undefined;
 	}
 
+	/**
+	 * The fast mode a role-driven switch to `role` applies: its own preference, else `false` once any role
+	 * has one (leaving a fast role slows down again); undefined when no role has a preference, so the
+	 * tier is left alone.
+	 */
+	getRoleSwitchFast(role: string): boolean | undefined {
+		const own = this.getModelRoleFast(role);
+		if (own !== undefined) return own;
+		const fast: unknown = cfgModelRoleFast.get(this);
+		if (!isRecord(fast)) return undefined;
+		for (const other in fast) {
+			if (Object.hasOwn(fast, other) && typeof fast[other] === "boolean") return false;
+		}
+		return undefined;
+	}
+
 	/** `role`'s fast-mode preference from only the global layer (an {@link overlay}'s own, else its parent's). */
 	getGlobalModelRoleFast(role: string): boolean | undefined {
 		return this.#layerModelRoleFast(this.#global, role) ?? this.#parent?.getGlobalModelRoleFast(role);
