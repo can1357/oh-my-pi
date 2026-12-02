@@ -547,7 +547,9 @@ impl Lookup {
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
-		let builtin = in_process(&os_bytes(name), &self.config);
+		let args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
+		let defers = super::defers_to_path(args[0].as_bstr(), &args);
+		let builtin = (!defers).then(|| self.builtin(name)).flatten();
 		// What pi adds to the shell's builtins has no program of its name to
 		// match, so `PATH` never refuses it: it runs in-process.
 		if builtin == Some(Builtin::Added) {
@@ -589,27 +591,23 @@ impl Lookup {
 		};
 		Err(kind.into())
 	}
-}
 
-/// What runs `name` in-process: an engine intrinsic or a shell the engine
-/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to them,
-/// a tool, an extra this shell offers, or a session command of the run in
-/// flight ([`PiHost::resolve`](crate::host::PiHost)).
-fn in_process(name: &[u8], config: &ToolConfig) -> Option<Builtin> {
-	if IntrinsicId::lookup(name, ModeId::Bash).is_some() || crate::sys::shebang::is_self_shell(name)
-	{
-		return Some(Builtin::Shell);
+	/// What runs `name` in-process: an engine intrinsic or a shell the engine
+	/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
+	/// them, a tool, an extra this shell offers, or a session command of the
+	/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
+	fn builtin(&self, name: &OsStr) -> Option<Builtin> {
+		let name = os_bytes(name);
+		if IntrinsicId::lookup(&name, ModeId::Bash).is_some()
+			|| crate::sys::shebang::is_self_shell(&name)
+		{
+			return Some(Builtin::Shell);
+		}
+		(self.config.lookup(name.as_bstr()).is_some()
+			|| self.config.native_extra(name.as_bstr()).is_some()
+			|| self.config.commands.lookup(name.as_bstr()).is_some())
+		.then_some(Builtin::Added)
 	}
-	(config.lookup(name.as_bstr()).is_some()
-		|| config.native_extra(name.as_bstr()).is_some()
-		|| config.commands.lookup(name.as_bstr()).is_some())
-	.then_some(Builtin::Added)
-}
-
-/// Whether `name` runs in-process ([`in_process`]): `timeout` and `nohup`
-/// run it as `"$@"`, and any other name as a program.
-pub(super) fn runs_in_process(name: &[u8], config: &ToolConfig) -> bool {
-	in_process(name, config).is_some()
 }
 
 /// What a name that runs in-process is.

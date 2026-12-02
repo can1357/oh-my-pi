@@ -343,8 +343,8 @@ impl Timeout {
 			Phase::Running { opts, deadline } => match self.child.status {
 				Some(status) => {
 					finish(turn, &opts);
-					if let Some(text) = self.child.cannot_run() {
-						self.out.push(2, failed_to_run(&opts.command[0], &text));
+					if let Some(msg) = self.child.cannot_run("timeout", &opts.command[0]) {
+						self.out.push(2, msg);
 					}
 					Phase::Exit(status)
 				},
@@ -415,13 +415,6 @@ fn finish(turn: &Turn<'_>, opts: &Options) {
 	if !opts.foreground {
 		turn.log.sweep(turn.group);
 	}
-}
-
-/// GNU `timeout`'s message for a command it could not run, the error's
-/// `strerror` text being `text`; its status is `execvp`'s (127 for
-/// `ENOENT`, else 126).
-fn failed_to_run(command: &[u8], text: &str) -> String {
-	format!("timeout: failed to run command '{}': {text}\n", command.to_str_lossy())
 }
 
 #[cfg(test)]

@@ -234,6 +234,7 @@ pub fn perform(
 					idx:           0,
 					checking_exec: false,
 					nonexec:       None,
+					denied:        false,
 				});
 			}
 			match path_search(&mut tcx, cx, sc, false) {
@@ -252,7 +253,7 @@ pub fn perform(
 						.map_or(0, |s| s.idx);
 					ProbeResult::Path(shown_candidate(path, name, idx))
 				},
-				Search::NotFound => ProbeResult::Path(None),
+				Search::NotFound { .. } => ProbeResult::Path(None),
 				Search::Pending(key) => return Err(key),
 			}
 		},
@@ -743,6 +744,9 @@ pub fn candidates(
 	platform: Platform,
 	extensions: &[String],
 ) -> Vec<BString> {
+	if name.is_empty() {
+		return Vec::new();
+	}
 	let has_extension = extensions.iter().any(|ext| {
 		name.len() >= ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
 	});
@@ -848,7 +852,7 @@ pub const fn is_windows_absolute(name: &[u8]) -> bool {
 
 pub enum Search {
 	Found(BString),
-	NotFound,
+	NotFound { denied: bool },
 	Pending(WaitKey),
 }
 
@@ -864,7 +868,7 @@ pub fn path_search(
 ) -> Search {
 	// The search, beside `sc.live` (its fs operation).
 	let Some(search) = sc.io.as_mut().and_then(|io| io.search.as_mut()) else {
-		return Search::NotFound;
+		return Search::NotFound { denied: false };
 	};
 	loop {
 		let Some(path) = search.cands.get(search.idx) else {
@@ -872,7 +876,7 @@ pub fn path_search(
 				search.idx = i;
 				return Search::Found(search.cands[i].clone());
 			}
-			return Search::NotFound;
+			return Search::NotFound { denied: search.denied };
 		};
 		if search.checking_exec {
 			let res = match &mut sc.live {
@@ -923,10 +927,20 @@ pub fn path_search(
 				},
 				Poll::Ready(r) => {
 					sc.live = Live::None;
-					if r.is_ok_and(|st| st.kind == StatKind::File) {
-						search.checking_exec = true;
-					} else {
-						search.idx += 1;
+					match r {
+						Ok(st) if st.kind == StatKind::File => {
+							search.checking_exec = true;
+						},
+						Ok(_) => {
+							search.denied = true;
+							search.idx += 1;
+						},
+						Err(err) => {
+							if err.kind() == std::io::ErrorKind::PermissionDenied {
+								search.denied = true;
+							}
+							search.idx += 1;
+						},
 					}
 				},
 			}

@@ -1840,6 +1840,46 @@ fn resolve(
 	})
 }
 
+/// Whether `argv` resolves to an external program (a `PATH` search or path)
+/// rather than a shell function, builtin, or in-process host command that
+/// does not defer to `PATH` ([`Host::defers_to_path`]).
+pub(super) fn runs_as_program(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	argv: &[BString],
+) -> Result<bool, StoreError> {
+	let Some(name) = argv.first() else {
+		return Ok(false);
+	};
+	let mode = exec::mode_of(vp);
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let has_slash = names_path(k, name);
+	let posix =
+		state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Posix).unwrap_or(false);
+	let rctx = ResolveCtx { has_slash, via: Via::Plain };
+	let resolved = resolve(k, cx, vp, name, mode, rctx)?;
+	if !has_slash && posix && matches!(resolved, Resolved::Intrinsic(id) if is_special(id)) {
+		return Ok(false);
+	}
+	if (!has_slash || !posix) && (has_slash || !cx.host.preempts_functions(BStr::new(name))) {
+		let found = matches!(
+			state::record(cx.store, vp, Key::Func(BStr::new(name)))?,
+			Some(Record::Func { .. })
+		);
+		if found && (!zsh || !zsh_disabled(cx.store, vp, name)) {
+			return Ok(false);
+		}
+	}
+	Ok(match resolved {
+		Resolved::NotFound | Resolved::External(_) => true,
+		Resolved::Tool(_) | Resolved::Native(_) | Resolved::SelfShell => {
+			cx.host.defers_to_path(BStr::new(name), argv)
+		},
+		Resolved::Intrinsic(_) | Resolved::Device(_) => false,
+	})
+}
+
 /// Resolve the command name: `command`/`builtin` prefixes, functions,
 /// the host's table, then a PATH search through the pollable `Fs`.
 fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool) -> Option<Flow> {
@@ -2094,8 +2134,13 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						k.engine.config().platform,
 						&extensions,
 					));
-					sc.io().search =
-						Some(PathSearch { cands, idx: 0, checking_exec: false, nonexec: None });
+					sc.io().search = Some(PathSearch {
+						cands,
+						idx: 0,
+						checking_exec: false,
+						nonexec: None,
+						denied: false,
+					});
 				},
 			}
 		}
@@ -2131,7 +2176,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
 				None
 			},
-			Some(Search::NotFound) => {
+			Some(Search::NotFound { denied }) => {
 				sc.io().search = None;
 				// The host's stand-in for a missing tool, unless a not-found
 				// hook handles it; `exec` keeps its not-found handling (a
@@ -2159,6 +2204,15 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				{
 					Target::Native(native)
 				} else {
+					#[cfg(unix)]
+					if denied
+						&& matches!(exec.control, Some(Transfer::Exec))
+						&& let Some(run) = vp.runs.front().filter(|run| run.refusal_to_host)
+					{
+						k.exec_refusals.insert(run.id, libc::EACCES);
+					}
+					#[cfg(not(unix))]
+					let _ = denied;
 					Target::NotFound
 				};
 				exec.target = Some(target);
@@ -2289,6 +2343,27 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			run_builtin(k, vp, cx, line, IntrinsicId::Fg)
 		},
 		Target::NotFound | Target::Search if st(vp).exec_as.is_some() => {
+			// A host that reports what it cannot run (`timeout`, `nohup`,
+			// `env`) hears of it as `execvp` fails: `EACCES` (126) when the
+			// PATH search met a candidate it could not execute (a directory,
+			// an unsearchable entry), else `ENOENT` (127), with no diagnostic
+			// and without probing `cwd/name`.
+			#[cfg(unix)]
+			if refusal_to_host(vp) {
+				let errno = vp
+					.runs
+					.front()
+					.and_then(|run| k.exec_refusals.get(&run.id).copied())
+					.unwrap_or(libc::ENOENT);
+				if let Some(run) = vp.runs.front() {
+					k.exec_refusals.entry(run.id).or_insert(errno);
+				}
+				let s = st(vp);
+				s.status = if errno == libc::ENOENT { 127 } else { 126 };
+				s.stage = Stage::Output;
+				exec_failed(k, cx, vp);
+				return None;
+			}
 			// bash's `exec`: a name not found that is a directory "cannot
 			// execute" (126).
 			let name = argv0(vp);
@@ -2298,21 +2373,6 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 				Ok(ProbeResult::Stat(Some(st))) => st.kind == StatKind::Dir,
 				Ok(_) => false,
 			};
-			// A host that reports what it cannot run (`timeout`, `nohup`,
-			// `env`) hears of it as `execvp` fails: `ENOENT`, or `EACCES` for a
-			// directory, with no diagnostic.
-			#[cfg(unix)]
-			if refusal_to_host(vp) {
-				let errno = if dir { libc::EACCES } else { libc::ENOENT };
-				if let Some(run) = vp.runs.front() {
-					k.exec_refusals.insert(run.id, errno);
-				}
-				let s = st(vp);
-				s.status = if dir { 126 } else { 127 };
-				s.stage = Stage::Output;
-				exec_failed(k, cx, vp);
-				return None;
-			}
 			let (msg, status) = if dir {
 				(format!("{name}: cannot execute: Is a directory"), 126)
 			} else {

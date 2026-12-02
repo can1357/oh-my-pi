@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the embedded shell's `timeout` and `nohup` printing the shell's own error for a command they cannot run, such as `bash: line 1: nosuch: command not found`, with status 126 for a script whose `#!` interpreter is missing. They now print GNU's `timeout: failed to run command 'NAME': ERROR` and `nohup: failed to run command 'NAME': ERROR`, with status 127 when nothing is found and 126 otherwise, and `set -x` no longer traces the command they run a second time. `env` now also reports a program that fails only when it starts, such as a script whose `#!` interpreter path is too long, as `env: 'NAME': ERROR` instead of the shell's error.
+- Fixed the embedded shell's `timeout` and `nohup` printing the shell's own error on Unix for an external program they cannot run, such as `bash: line 1: nosuch: command not found`, with status 126 for a script whose `#!` interpreter is missing. On Unix they now print GNU's `timeout: failed to run command 'NAME': ERROR` and `nohup: failed to run command 'NAME': ERROR`, with status 127 when nothing is found and 126 otherwise; `set -x` no longer traces an external program they run a second time. On Unix `env` now also reports a program that fails only when it starts, such as a script whose `#!` interpreter path is too long, as `env: 'NAME': ERROR` instead of the shell's error ([#21429](https://github.com/can1357/oh-my-pi/pull/21429) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.1] - 2026-12-01
 

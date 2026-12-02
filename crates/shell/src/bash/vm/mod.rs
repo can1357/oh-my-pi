@@ -77,7 +77,9 @@ use crate::bash::{
 	image::Records,
 	ir::{self, Unit},
 	signal::{DefaultAction, SigTarget, Signal},
-	store::{Attrs, Change, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, VarValue},
+	store::{
+		Attrs, Change, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, TrapKey, VarValue,
+	},
 };
 
 /// Ops a vproc runs per scheduler turn.
@@ -3107,7 +3109,6 @@ impl ForkEdits {
 			}
 		}
 		if self.as_program {
-			use crate::bash::store::TrapKey;
 			// A program has no shell traps and does not trace.
 			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
 				image.del(Key::Trap(key));

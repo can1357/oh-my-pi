@@ -11,7 +11,7 @@
 //! to run command 'NAME': ERROR`, status 127 when nothing is found and 126
 //! otherwise.
 
-use bstr::{BString, ByteSlice};
+use bstr::BString;
 
 use super::{Child, Out, Turn};
 use crate::bash::{CallOutcome, ShellApi, ToolCall};
@@ -101,18 +101,11 @@ impl Nohup {
 			self.child.start(api, turn, &self.call, command, true, "");
 		}
 		let code = self.exit.or(self.child.status)?;
-		if let Some(text) = self.child.cannot_run() {
-			self.out.push(2, failed_to_run(&self.name, &text));
+		if let Some(msg) = self.child.cannot_run("nohup", &self.name) {
+			self.out.push(2, msg);
 		}
 		self.out.flush(api).then_some(CallOutcome::Exit(code))
 	}
-}
-
-/// GNU `nohup`'s message for a command it could not run, the error's
-/// `strerror` text being `text`; its status is `execvp`'s (127 for
-/// `ENOENT`, else 126).
-fn failed_to_run(command: &[u8], text: &str) -> String {
-	format!("nohup: failed to run command '{}': {text}\n", command.to_str_lossy())
 }
 
 #[cfg(test)]

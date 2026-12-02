@@ -1730,6 +1730,10 @@ pub struct PathSearch {
 	/// The first regular file that is not executable: bash's
 	/// `FS_EXEC_PREFERRED` finds it when no candidate is executable.
 	pub nonexec:       Option<usize>,
+	/// A candidate existed but could not be executed (a directory or other
+	/// non-regular file, or an entry whose search failed with `EACCES`):
+	/// `execvp` reports `EACCES` (126) when nothing else matches.
+	pub denied:        bool,
 }
 
 /// What an `Exec` waits for in `Stage::Await`.

@@ -559,6 +559,110 @@ async fn timeout_and_nohup_still_run_functions_and_builtins() {
 	}
 }
 
+/// `timeout` and `nohup` derive a not-found refusal from the searched
+/// `PATH`, not from `cwd/NAME`: a directory in `cwd` does not turn into
+/// `EACCES`/126 when `PATH` excludes `.`, a directory in a `PATH` entry
+/// yields `EACCES`/126 when nothing runnable follows it (and is passed over
+/// when a runnable file follows), and an empty command name yields
+/// `ENOENT`/127.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_derive_refusal_from_searched_path() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	// Directory in cwd only, while PATH=/bin does not search cwd.
+	std::fs::create_dir(p.join("cwdonly")).unwrap();
+	// Directory in a PATH entry only, absent from cwd.
+	std::fs::create_dir_all(p.join("inpath/pathdir")).unwrap();
+	// Directory in an earlier PATH entry, runnable file in a later one.
+	std::fs::create_dir_all(p.join("early/both")).unwrap();
+	std::fs::create_dir_all(p.join("late")).unwrap();
+	let both = p.join("late/both");
+	std::fs::write(&both, "#!/bin/sh\necho LATER\n").unwrap();
+	std::fs::set_permissions(&both, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+	let path_only_bin = [("PATH", "/bin")];
+	let inpath = format!("{}:/bin", p.join("inpath").display());
+	let path_with_dir = [("PATH", inpath.as_str())];
+	let both_path = format!("{}:{}:/bin", p.join("early").display(), p.join("late").display());
+	let path_dir_then_file = [("PATH", both_path.as_str())];
+
+	for (wrapper, prefix) in [
+		("timeout 5", "timeout: failed to run command "),
+		("nohup", "nohup: failed to run command "),
+		("env", "env: "),
+	] {
+		let enoent = format!("{prefix}'cwdonly': No such file or directory\n");
+		assert_wrapper_as_coreutils(p, wrapper, "cwdonly", "C", &path_only_bin, (127, "", &enoent))
+			.await;
+
+		let eacces = format!("{prefix}'pathdir': Permission denied\n");
+		assert_wrapper_as_coreutils(p, wrapper, "pathdir", "C", &path_with_dir, (126, "", &eacces))
+			.await;
+
+		assert_wrapper_as_coreutils(p, wrapper, "both", "C", &path_dir_then_file, (0, "LATER\n", ""))
+			.await;
+
+		let empty = format!("{prefix}'': No such file or directory\n");
+		assert_wrapper_as_coreutils(p, wrapper, "", "C", &path_only_bin, (127, "", &empty)).await;
+	}
+}
+
+/// A configured pi command whose arguments defer to `PATH` (such as
+/// `ps -eo pid,args --forest`) is treated as a program under `timeout`,
+/// `nohup` and `env`: `set -x` does not trace it a second time, and a
+/// refused start reports GNU's message instead of the shell's diagnostic.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_treat_deferred_builtins_as_programs() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	std::fs::create_dir(p.join("ok")).unwrap();
+	let ok_ps = p.join("ok/ps");
+	std::fs::write(&ok_ps, "#!/bin/sh\necho ext-ps\n").unwrap();
+	std::fs::set_permissions(&ok_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+	std::fs::create_dir(p.join("bad")).unwrap();
+	let bad_ps = p.join("bad/ps");
+	std::fs::write(&bad_ps, "echo nope\n").unwrap();
+	std::fs::set_permissions(&bad_ps, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+	let ok_path = format!("{}:/bin:/usr/bin", p.join("ok").display());
+	let bad_path = p.join("bad").display().to_string();
+
+	for wrapper in ["timeout 5", "nohup"] {
+		let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", &ok_path)]);
+		let ran = run(&mut s, &format!("set -x; {wrapper} ps -eo pid,args --forest")).await;
+		assert_eq!(
+			(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+			(0, "ext-ps\n", &*format!("+ {wrapper} ps -eo pid,args --forest\n")),
+			"{wrapper} trace"
+		);
+
+		let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", &bad_path)]);
+		let ran = run(&mut s, &format!("{wrapper} ps -eo pid,args --forest")).await;
+		let tool = wrapper.split(' ').next().unwrap();
+		let expected = format!("{tool}: failed to run command 'ps': Permission denied\n");
+		assert_eq!(
+			(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+			(126, "", expected.as_str()),
+			"{wrapper} refusal"
+		);
+	}
+
+	let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", &bad_path)]);
+	let ran = run(&mut s, "env ps -eo pid,args --forest").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(126, "", "env: 'ps': Permission denied\n"),
+		"env refusal"
+	);
+}
+
 /// A file the lookup finds but none may run (no execute bit, a directory, a
 /// `#!` interpreter without one): `xargs` tries the first line only, stops,
 /// and exits 126 with its own `Command could not be run: permission denied`,
