@@ -747,6 +747,10 @@ export class UnitTable {
 			} else if (!proc) {
 				throw new Error(`Unit ${entry.snapshot.key} has no launch command to relaunch detached`);
 			} else {
+				// Refuse before the policy changes: under a detached policy the stop would first read the unit's own
+				// log as a detached unit's output and replay it to its tunnels and watchers.
+				const found = verifyProcess(entry.snapshot.pids[0], pidPin(entry));
+				if (found.state === "unverified" && !entry.procRuntime.pty) throw unverifiedError(entry, found.reason);
 				entry.proc = { ...proc, pty: false };
 				entry.snapshot.policy = { ...policy, hold: "detached", survive: "detached" };
 				try {

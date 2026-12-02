@@ -191,8 +191,13 @@ async function startTable(store: DaemonStore): Promise<UnitTable> {
 	return table;
 }
 
-/** Open `key` on `table` as a client does, a process that sleeps past the test; returns its pid. */
-async function openSleeper(table: UnitTable, key: string, dir: string, policy?: typeof DETACHED): Promise<number> {
+/** Open `key` on `table` as a client does, a process that writes `output` and sleeps past the test; returns its pid. */
+async function openSleeper(
+	table: UnitTable,
+	key: string,
+	dir: string,
+	{ policy, output }: { policy?: typeof DETACHED; output?: string } = {},
+): Promise<number> {
 	const client: UnitConnection = {
 		client: { connectionId: crypto.randomUUID(), pid: 0, build: "" },
 		closed: false,
@@ -202,7 +207,7 @@ async function openSleeper(table: UnitTable, key: string, dir: string, policy?: 
 		kind: "proc",
 		scope: GLOBAL_SCOPE,
 		key,
-		proc: shProc("exec sleep 60", dir),
+		proc: shProc(output === undefined ? "exec sleep 60" : `echo '${output}'; exec sleep 60`, dir),
 		policy,
 	});
 	const pid = opened.unit.pids[0];
@@ -230,7 +235,7 @@ describe.skipIf(process.platform === "win32")("a restored detached unit whose pr
 		it(`stays running and is never signalled while ${fault}; once it can be verified, a stop stops it`, async () => {
 			const { dir, store } = freshStore();
 			const first = await startTable(store);
-			const pid = await openSleeper(first, "unverified", dir, DETACHED);
+			const pid = await openSleeper(first, "unverified", dir, { policy: DETACHED });
 			await first.shutdown();
 
 			const faulty = { on: true };
@@ -260,12 +265,31 @@ describe.skipIf(process.platform === "win32")("a restored detached unit whose pr
 });
 
 describe.skipIf(process.platform === "win32")("a unit whose process cannot be verified", () => {
-	it("keeps the policy it runs with when a switch to detached cannot stop its process", async () => {
+	it("keeps the policy it runs with, and replays none of its output, when a switch to detached cannot stop its process", async () => {
 		const { dir, store } = freshStore();
 		const table = await startTable(store);
 		cleanups.push(() => table.shutdown());
-		const pid = await openSleeper(table, "switching", dir);
-		const { policy } = unitOf(table);
+		const line = "written before the switch";
+		const pid = await openSleeper(table, "switching", dir, { output: line });
+		const { id, policy } = unitOf(table);
+		// The line is in the unit's own log, the file a detached unit's output is read from.
+		const log = path.join(dir, "units", id, "output.log");
+		await until(
+			() => (fs.existsSync(log) && fs.readFileSync(log, "utf8").includes(line) ? true : undefined),
+			"the unit's output in its log",
+		);
+		const { outputBytes } = unitOf(table);
+		const tunnelled: string[] = [];
+		await table.attach("switching", undefined, {
+			client: { connectionId: crypto.randomUUID(), pid: 0, build: "" },
+			send(data) {
+				tunnelled.push(typeof data === "string" ? data : new TextDecoder().decode(data));
+				return true;
+			},
+			drained: () => Promise.resolve(),
+			start() {},
+			close() {},
+		});
 		spyOn(Process, "fromPid").mockImplementation(candidate => {
 			const pinned = realFromPid(candidate);
 			return candidate === pid && pinned ? withoutMark(pinned) : pinned;
@@ -273,7 +297,8 @@ describe.skipIf(process.platform === "win32")("a unit whose process cannot be ve
 
 		const switching = table.mode({ op: "mode", unit: "switching", mode: "detached" });
 		expect(await rejection(switching)).toContain(`process ${pid} cannot be verified`);
-		expect(unitOf(table)).toMatchObject({ state: "running", pids: [pid], policy });
+		expect(unitOf(table)).toMatchObject({ state: "running", pids: [pid], policy, outputBytes });
+		expect(tunnelled).toEqual([]);
 		expect(policy.survive).not.toBe("detached");
 	}, 30_000);
 });
