@@ -2,15 +2,12 @@
 /**
  * Report what a Node or Bun process's own file I/O is about to change, for the omp host.
  *
- * `install(sockPath, getScope)` wraps, once per realm, the functions that change files: `node:fs`'s
+ * `install(getRoute, getScope)` wraps, once per realm, the functions that change files: `node:fs`'s
  * (sync, callback and `fs.promises`), `Bun.write`, and a `Bun.file()`'s `write`, `writer`, `delete`
- * and `unlink`. Before the process changes a host path, the wrapper sends it to the host's touch
- * channel `sockPath()` names (none: nothing is reported) and waits for the host's ACK; the host
- * snapshots the path (every file below a directory) and later compares it with what the path holds
- * once the work is done: the difference is recorded as the agent's edit. The channel is a Unix
- * socket on POSIX and a named pipe (`\\.\pipe\…`) on Windows; `net.connect(path)` opens either,
- * from the worker thread `_omp_touch_worker.cjs`. The protocol (`<abs_path>\0`, 1-byte ACK) is the
- * one `crates/vfs/src/touch_server.rs` serves and `_omp_pyhook.py` speaks; keep the three in step.
+ * and `unlink`. Before the process changes a host path, the wrapper sends a JSON line (`{id, path}`)
+ * to the daemon's touch channel and waits for a one-byte ACK, sent after the host snapshots the path.
+ * The channel is a Unix socket on POSIX and a named pipe (`\\.\pipe\…`) on Windows; `net.connect(path)`
+ * opens either, from the worker thread `_omp_touch_worker.cjs`. `_omp_pyhook.py` speaks the same wire.
  *
  * The scope (`getScope()`, else `PI_TOUCH_ROOTS`, `PI_TOUCH_SKIP` and `PI_TOUCH_SYNC`) bounds the
  * work: paths outside every root, or below a skipped directory name, are dropped before any I/O.
@@ -18,8 +15,8 @@
  * first.
  *
  * Two loaders: `_omp_preload.cjs` (every Node or Bun process the host launches, through
- * `NODE_OPTIONS`/`BUN_OPTIONS`; the channel is `PI_TOUCH_SOCK`) and the JS eval worker (the channel
- * is the running cell's). Plain CommonJS for both.
+ * `NODE_OPTIONS`/`BUN_OPTIONS`; the route comes from `PI_TOUCH_SOCK` and `PI_TOUCH_ID`) and the JS
+ * eval worker (the route comes from the running cell). Plain CommonJS for both.
  *
  * Node updates `node:fs`'s ESM exports to the wrappers. Bun's builtin ESM namespace is a snapshot
  * taken when it is first imported: one created before `install` (the eval worker's) keeps the
@@ -59,17 +56,17 @@ const FS_TARGETS = {
 	open: args => (writes(args[1]) ? first(args) : []),
 };
 
-let activeSock = () => undefined;
+let activeRoute;
 let activeScope;
 let installed = false;
 
 /**
- * Report to the touch channel `sockPath()` names from now on, within the scope `getScope()` returns
- * (`{ roots, skip, sync }`; omitted: the `PI_TOUCH_*` environment); wraps the write functions on the
- * first call.
+ * Report to the `{ sock, id }` route `getRoute()` returns, within the `{ roots, skip, sync }`
+ * scope `getScope()` returns. Omitted providers use `PI_TOUCH_*` in the environment. Wraps the
+ * write functions on the first call.
  */
-function install(sockPath, getScope) {
-	activeSock = sockPath;
+function install(getRoute, getScope) {
+	activeRoute = getRoute;
 	activeScope = getScope;
 	if (installed) return;
 	installed = true;
@@ -105,8 +102,12 @@ function wrap(owner, name, targets) {
 	const original = owner[name];
 	if (typeof original !== "function") return;
 	const logged = function (...args) {
-		const sock = activeSock();
-		if (sock) logTargetsUds(sock, targets(args, this));
+		if (!logging) {
+			const route = activeRoute ? activeRoute() : process.env;
+			const sock = activeRoute ? route?.sock : route.PI_TOUCH_SOCK;
+			const id = activeRoute ? route?.id : route.PI_TOUCH_ID;
+			if (sock && id) logTargets(sock, id, targets(args, this));
+		}
 		return Reflect.apply(original, this, args);
 	};
 	Object.defineProperties(logged, { name: { value: original.name }, length: { value: original.length } });
@@ -199,39 +200,43 @@ function inScope(file, { roots, skip }) {
 // Set while reporting, so nothing the client does reaches a wrapper again.
 let logging = false;
 
-// Per socket path: `{ seen, closed }`. `seen` dedupes only without `sync` (the host dedupes otherwise,
-// and its `flush` must see later writes to the same path again).
-const sockStates = new Map();
-// The lazily started channel client worker and its shared request buffer.
-let udsWorker;
-let udsCtrl;
-let udsData;
-const UDS_TIMEOUT_MS = 2000;
+// Keep only the latest route's paths. With sync, a host flush must see later writes again.
+let routeSock;
+let routeId;
+let routePrefix;
+let routeFailed = false;
+const seen = new Set();
+// The worker owns a reusable connection while the writing thread waits on the shared ACK state.
+let relay;
+const ACK_TIMEOUT_MS = 2000;
+const MAX_FRAME_BYTES = 6 * 1024 * 1024;
 
 /**
  * Send each in-scope target to the host's touch channel and wait for its ACK: the host snapshots the
  * file (or every file below a directory) before the write goes ahead. Never throws.
  */
-function logTargetsUds(sock, targets) {
-	if (targets.length === 0 || logging) return;
+function logTargets(sock, id, targets) {
+	if (targets.length === 0) return;
 	logging = true;
 	try {
-		let state = sockStates.get(sock);
-		if (!state) {
-			state = { seen: new Set(), closed: false };
-			sockStates.set(sock, state);
+		if (sock !== routeSock || id !== routeId) {
+			routeSock = sock;
+			routeId = id;
+			routePrefix = `{"id":${JSON.stringify(id)},"path":`;
+			routeFailed = false;
+			seen.clear();
 		}
-		if (state.closed) return;
+		if (routeFailed) return;
 		const scope = currentScope();
 		for (const target of targets) {
 			const file = hostPath(target.path);
 			if (file === undefined || !inScope(file, scope)) continue;
 			if (!scope.sync) {
-				if (state.seen.has(file)) continue;
-				state.seen.add(file);
+				if (seen.has(file)) continue;
+				seen.add(file);
 			}
-			if (!sendUds(sock, file)) {
-				state.closed = true;
+			if (!report(sock, routePrefix, file)) {
+				routeFailed = true;
 				break;
 			}
 		}
@@ -242,35 +247,45 @@ function logTargetsUds(sock, targets) {
 	}
 }
 
-function ensureUdsWorker() {
-	if (udsWorker) return true;
+function getRelay(sock) {
+	if (relay?.sock === sock) return relay;
+	if (relay) stopRelay(relay);
 	// Callers hold `logging`, so the worker's own module loading never reaches a wrapper.
 	const { Worker } = require("node:worker_threads");
-	const sab = new SharedArrayBuffer(65536);
-	udsCtrl = new Int32Array(sab, 0, 4);
-	udsData = new Uint8Array(sab, 16);
-	udsWorker = new Worker(path.join(__dirname, "_omp_touch_worker.cjs"), { workerData: { sab } });
-	udsWorker.unref();
-	return true;
+	const sab = new SharedArrayBuffer(4);
+	const ack = new Int32Array(sab);
+	const worker = new Worker(path.join(__dirname, "_omp_touch_worker.cjs"), { workerData: { sock, sab } });
+	const client = { sock, worker, ack };
+	const forget = () => {
+		if (relay === client) relay = undefined;
+	};
+	worker.on("error", forget);
+	worker.on("exit", forget);
+	worker.unref();
+	relay = client;
+	return client;
 }
 
-/** One request/ACK round trip; false when the server is gone, refused, or did not answer in time. */
-function sendUds(sock, file) {
-	ensureUdsWorker();
-	const sockBuf = Buffer.from(sock);
-	const fileBuf = Buffer.from(file);
-	if (sockBuf.length + fileBuf.length + 1 > udsData.length) return true; // too long to send; skip it
-	udsData.set(sockBuf, 0);
-	udsData.set(fileBuf, sockBuf.length);
-	udsData[sockBuf.length + fileBuf.length] = 0;
-	udsCtrl[1] = sockBuf.length;
-	udsCtrl[2] = fileBuf.length + 1;
-	Atomics.store(udsCtrl, 0, 1);
-	udsWorker.postMessage(0);
-	Atomics.wait(udsCtrl, 0, 1, UDS_TIMEOUT_MS);
-	const ok = Atomics.load(udsCtrl, 0) === 2;
-	Atomics.store(udsCtrl, 0, 0);
-	return ok;
+function stopRelay(client) {
+	relay = undefined;
+	void client.worker.terminate().catch(() => {});
+}
+
+/** One request/ACK round trip; false only when the connection failed or timed out. */
+function report(sock, prefix, file) {
+	const frame = `${prefix}${JSON.stringify(file)}}\n`;
+	if (frame.length > MAX_FRAME_BYTES / 3 && Buffer.byteLength(frame) > MAX_FRAME_BYTES) return true;
+	const client = getRelay(sock);
+	const { worker, ack } = client;
+	Atomics.store(ack, 0, -1);
+	worker.postMessage(frame);
+	if (Atomics.wait(ack, 0, -1, ACK_TIMEOUT_MS) === "timed-out") {
+		// A late ACK must not satisfy the next route's request.
+		stopRelay(client);
+		return false;
+	}
+	// A refusal only rejects this request, not the shared connection.
+	return Atomics.load(ack, 0) !== 2;
 }
 
 /** The absolute host path `value` names; undefined for a descriptor or anything that is not a path. */

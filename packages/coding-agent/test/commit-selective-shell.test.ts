@@ -13,6 +13,7 @@ import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
 
 /** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
@@ -131,15 +132,17 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 			port: 0,
 			hostname: "127.0.0.1",
 			async fetch(request) {
-				const socket = await request.text();
-				if (!socket) return new Response(null, { status: 400 });
-				const conn = createConnection(socket);
+				const route: unknown = await request.json();
+				if (!isRecord(route) || typeof route.sock !== "string" || typeof route.id !== "string") {
+					return new Response(null, { status: 400 });
+				}
+				const conn = createConnection(route.sock);
 				try {
 					const ack = Promise.withResolvers<Buffer>();
 					conn.once("data", ack.resolve);
 					conn.once("error", ack.reject);
 					conn.once("close", () => ack.reject(new Error("touch channel closed before acknowledging")));
-					conn.write(`${file}\0`);
+					conn.write(`${JSON.stringify({ id: route.id, path: file })}\n`);
 					expect(await ack.promise).toEqual(Buffer.from([1]));
 					await Bun.write(file, "user\nlocal\ndaemon\n");
 					return new Response(null, { status: 204 });
@@ -151,7 +154,8 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		try {
 			const code = [
 				'await Bun.write("notes.txt", "user\\nlocal\\nlast\\n");',
-				`const reply = await fetch(${JSON.stringify(daemon.url.href)}, { method: "POST", body: process.env.PI_TOUCH_SOCK });`,
+				"const body = JSON.stringify({ sock: process.env.PI_TOUCH_SOCK, id: process.env.PI_TOUCH_ID });",
+				`const reply = await fetch(${JSON.stringify(daemon.url.href)}, { method: "POST", body });`,
 				"if (!reply.ok) process.exit(1);",
 			].join("\n");
 			await runJournaled(

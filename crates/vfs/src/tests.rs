@@ -1103,53 +1103,8 @@ fn views_without_a_begun_scope_report_nothing() {
 	assert!(log.0.lock().is_empty());
 }
 
-/// Connects to a touch server's channel at `path`.
-#[cfg(unix)]
-fn touch_client(path: &Path) -> std::os::unix::net::UnixStream {
-	let stream = std::os::unix::net::UnixStream::connect(path).unwrap();
-	stream
-		.set_read_timeout(Some(Duration::from_secs(5)))
-		.unwrap();
-	stream
-}
-
-/// Connects to a touch server's channel at `path`.
-#[cfg(windows)]
-fn touch_client(path: &Path) -> std::fs::File {
-	std::fs::OpenOptions::new()
-		.read(true)
-		.write(true)
-		.open(path)
-		.unwrap()
-}
-
-/// Sends `path\0` and waits for the server's ACK.
-fn touch_over(stream: &mut (impl Read + Write), path: &Path) {
-	stream
-		.write_all(&[path.as_os_str().as_encoded_bytes(), b"\0"].concat())
-		.unwrap();
-	expect_touch_ack(stream, 1);
-}
-
-fn expect_touch_ack(stream: &mut impl Read, expected: u8) {
-	let mut ack = [0u8; 1];
-	stream.read_exact(&mut ack).unwrap();
-	assert_eq!(ack, [expected]);
-}
-
-fn preimage_frame(path: &[u8], content: Option<&[u8]>) -> Vec<u8> {
-	let content_len = content.map_or(u32::MAX, |bytes| bytes.len() as u32);
-	[
-		&(path.len() as u32).to_le_bytes()[..],
-		&content_len.to_le_bytes(),
-		path,
-		content.unwrap_or_default(),
-	]
-	.concat()
-}
-
 #[test]
-fn touch_server_preimages_capture_first_touch_and_defer_filtering() {
+fn touch_route_preimages_capture_first_touch_and_defer_filtering() {
 	#[derive(Default)]
 	struct FilterLog {
 		filter_calls: AtomicUsize,
@@ -1174,19 +1129,14 @@ fn touch_server_preimages_capture_first_touch_and_defer_filtering() {
 		.with_change_sink(log.clone())
 		.change_collector()
 		.unwrap();
-	let server = TouchServer::start(collector).unwrap();
-	let mut stream = touch_client(server.socket_path());
-	stream.write_all(b"\0").unwrap();
-	expect_touch_ack(&mut stream, 2);
+	let id = "vfs-test-preimages";
+	let route = TouchRoute::register(id.into(), collector.clone()).unwrap();
 
-	// The body is larger than one server read, and the mounted file is not
-	// present yet. The ACK must not consult even the sink's ignore filter.
-	let prior = "line\r\n".repeat(1024);
-	let mut send = |name: &str, content| {
-		let file = dir.0.join(name);
-		let frame = preimage_frame(file.as_os_str().as_encoded_bytes(), content);
-		stream.write_all(&frame).unwrap();
-		expect_touch_ack(&mut stream, 1);
+	// The mounted file is not present yet. Recording a supplied preimage
+	// must not consult even the sink's ignore filter.
+	let prior = "one\r\ntwo\r\n";
+	let send = |name: &str, content| {
+		assert!(report_touch(id, &dir.0.join(name), TouchBefore::Preimage(content)));
 	};
 	send("edited", Some(prior.as_bytes()));
 	send("edited", Some(b"intermediate"));
@@ -1199,151 +1149,78 @@ fn touch_server_preimages_capture_first_touch_and_defer_filtering() {
 	send("became-binary", Some(b"old"));
 	assert_eq!(log.filter_calls.load(Ordering::Relaxed), 0);
 
-	// A later legacy hook on a different connection must not overwrite the
-	// supplied first touch (the disk would say this path was still absent).
-	let mut legacy = touch_client(server.socket_path());
-	touch_over(&mut legacy, &dir.0.join("edited"));
+	// A later disk snapshot must not overwrite the supplied first touch
+	// (the disk would say this path was still absent).
+	assert!(report_touch(id, &dir.0.join("edited"), TouchBefore::Disk));
 	std::fs::write(dir.0.join("edited"), b"new\r\n").unwrap();
 	std::fs::write(dir.0.join("created"), b"new").unwrap();
 	std::fs::write(dir.0.join("ignored"), b"new").unwrap();
 	std::fs::write(dir.0.join("binary"), b"new").unwrap();
 	std::fs::write(dir.0.join("became-binary"), b"\0new").unwrap();
-	server.flush();
+	collector.flush();
 	assert_eq!(drain(), [
 		format!("edited: {prior} -> new\r\n"),
 		"empty:  -> -".to_owned(),
 		"created: - -> new".to_owned(),
 	]);
 
-	// The first-touch set is scoped to a flush, not to the connection.
+	// The first-touch set is scoped to a flush, not to the route.
 	send("edited", Some(b"new\r\n"));
 	std::fs::write(dir.0.join("edited"), b"final").unwrap();
-	server.close();
+	drop(route);
 	assert_eq!(drain(), ["edited: new\r\n -> final"]);
 }
 
 #[test]
-fn touch_server_preimages_drop_invalid_or_incomplete_frames() {
-	let dir = TempDir::new("touch-bad-preimages");
-	let file = dir.0.join("file");
-	let log = Arc::new(ChangeLog::default());
-	let collector = Fs::native()
-		.with_change_sink(log.clone())
-		.change_collector()
-		.unwrap();
-	let server = TouchServer::start(collector).unwrap();
-	let connect = || {
-		let mut stream = touch_client(server.socket_path());
-		stream.write_all(b"\0").unwrap();
-		expect_touch_ack(&mut stream, 2);
-		stream
-	};
-	let header = |path_len: u32, content_len: u32| {
-		[path_len.to_le_bytes(), content_len.to_le_bytes()].concat()
-	};
-	for malformed in [
-		header(0, 0),
-		header(64 * 1024 + 1, 0),
-		header(1, 4 * 1024 * 1024 + 1),
-		preimage_frame(b"relative", None),
-		preimage_frame(&[file.as_os_str().as_encoded_bytes(), b"\0suffix"].concat(), None),
-	] {
-		let mut stream = connect();
-		stream.write_all(&malformed).unwrap();
-		match stream.read(&mut [0]) {
-			Ok(0) => {},
-			Err(err)
-				if matches!(err.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) =>
-			{},
-			result => panic!("expected disconnection without an ACK, got {result:?}"),
-		}
-	}
-
-	// EOF partway through a body must not register the path as touched.
-	let mut stream = connect();
-	let valid = dir.0.join("valid");
-	let frame = preimage_frame(valid.as_os_str().as_encoded_bytes(), Some(b"before"));
-	stream.write_all(&frame).unwrap();
-	expect_touch_ack(&mut stream, 1);
-	let partial = preimage_frame(file.as_os_str().as_encoded_bytes(), Some(b"before"));
-	stream.write_all(&partial[..partial.len() - 1]).unwrap();
-	drop(stream);
-	std::fs::write(&file, b"after").unwrap();
-	std::fs::write(&valid, b"after").unwrap();
-	server.close();
-	assert_eq!(*log.0.lock(), ["valid: before -> after"]);
-}
-
-#[test]
-fn touch_server_snapshots_before_write_and_acks() {
-	let dir = TempDir::new("touch-server");
-	let file = dir.0.join("file");
-	std::fs::write(&file, "old").unwrap();
-	let log = Arc::new(ChangeLog::default());
-	let collector = Fs::native()
-		.with_change_sink(log.clone())
-		.change_collector()
-		.unwrap();
-	let drain = || std::mem::take(&mut *log.0.lock());
-
-	let server = TouchServer::start(collector).unwrap();
-	let sock = server.socket_path().to_path_buf();
-	#[cfg(unix)]
-	assert!(sock.exists());
-	let mut stream = touch_client(&sock);
-
-	touch_over(&mut stream, &file);
-	std::fs::write(&file, "new").unwrap();
-	server.flush();
-	assert_eq!(drain(), ["file: old -> new"]);
-
-	touch_over(&mut stream, &file);
-	std::fs::write(&file, "newer").unwrap();
-	server.close();
-	assert_eq!(drain(), ["file: new -> newer"]);
-	#[cfg(unix)]
-	assert!(!sock.exists());
-	// The server hung up: the client sees end of stream.
-	let mut rest = Vec::new();
-	assert_eq!(stream.read_to_end(&mut rest).map_or(0, |_| rest.len()), 0);
-}
-
-#[test]
-fn touch_server_handles_multiple_clients_and_directories() {
-	let dir = TempDir::new("touch-server-multi");
-	std::fs::create_dir_all(dir.0.join("tree/sub")).unwrap();
-	std::fs::write(dir.0.join("tree/a"), "a").unwrap();
-	std::fs::write(dir.0.join("tree/sub/b"), "b").unwrap();
-	std::fs::write(dir.0.join("lone"), "x").unwrap();
-	let log = Arc::new(ChangeLog::default());
-	let collector = Fs::native()
-		.with_change_sink(log.clone())
-		.change_collector()
-		.unwrap();
-
-	let server = TouchServer::start(collector).unwrap();
-	let mut one = touch_client(server.socket_path());
-	let mut two = touch_client(server.socket_path());
+fn touch_routes_isolate_concurrent_collectors() {
+	let dir = TempDir::new("touch-routes");
 	let tree = dir.0.join("tree");
 	let lone = dir.0.join("lone");
-	let threads = [
-		std::thread::spawn(move || {
-			touch_over(&mut one, &tree);
-			std::fs::remove_dir_all(&tree).unwrap();
-		}),
-		std::thread::spawn(move || {
-			touch_over(&mut two, &lone);
-			std::fs::write(&lone, "y").unwrap();
-		}),
-	];
-	for thread in threads {
-		thread.join().unwrap();
-	}
-	drop(server);
+	std::fs::create_dir_all(tree.join("sub")).unwrap();
+	std::fs::write(tree.join("a"), "a").unwrap();
+	std::fs::write(tree.join("sub/b"), "b").unwrap();
+	std::fs::write(&lone, "x").unwrap();
 
-	let mut lines = std::mem::take(&mut *log.0.lock());
+	let one = Arc::new(ChangeLog::default());
+	let two = Arc::new(ChangeLog::default());
+	let collector = |log: Arc<ChangeLog>| {
+		Fs::native()
+			.with_change_sink(log)
+			.change_collector()
+			.unwrap()
+	};
+	let tree_id = "vfs-test-touch-tree";
+	let lone_id = "vfs-test-touch-lone";
+	let tree_route = TouchRoute::register(tree_id.into(), collector(one.clone())).unwrap();
+	let lone_route = TouchRoute::register(lone_id.into(), collector(two.clone())).unwrap();
+	assert!(matches!(
+		TouchRoute::register(tree_id.into(), collector(two.clone())),
+		Err(err) if err.kind() == io::ErrorKind::AlreadyExists
+	));
+	assert!(!report_touch(tree_id, Path::new("relative"), TouchBefore::Disk));
+	assert!(!report_touch(tree_id, &tree.join("a\0suffix"), TouchBefore::Disk));
+
+	std::thread::scope(|threads| {
+		threads.spawn(|| {
+			assert!(report_touch(tree_id, &tree, TouchBefore::Disk));
+			std::fs::remove_dir_all(&tree).unwrap();
+		});
+		threads.spawn(|| {
+			assert!(report_touch(lone_id, &lone, TouchBefore::Disk));
+			std::fs::write(&lone, "y").unwrap();
+		});
+	});
+	drop(tree_route);
+	assert!(!report_touch(tree_id, &lone, TouchBefore::Disk));
+	let mut lines = std::mem::take(&mut *one.0.lock());
 	lines.sort();
-	assert_eq!(lines, ["a: a -> -", "b: b -> -", "lone: x -> y"]);
+	assert_eq!(lines, ["a: a -> -", "b: b -> -"]);
+
+	// Closing one route must not remove or flush another.
+	assert!(two.0.lock().is_empty());
+	assert!(report_touch(lone_id, &lone, TouchBefore::Preimage(Some(b"wrong baseline"))));
+	drop(lone_route);
+	assert_eq!(*two.0.lock(), ["lone: x -> y"]);
 }
 
 #[test]

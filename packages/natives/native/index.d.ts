@@ -990,29 +990,19 @@ export declare class TextPredictor {
 }
 
 /**
- * The touch channel of an eval cell (a Unix socket, or a named pipe on
- * Windows): the hooks in the cell's processes send each path before
- * changing it, the host snapshots the ones git would track, and `flush()`
- * (a mid-cell sync) or `close()` (the cell's end) returns what they became,
+ * Tracks pre-write touch reports for an eval cell. `flush()` (a mid-cell
+ * sync) or `close()` (the cell's end) returns the changes git would track,
  * as `ShellFilesystem.onFileChange` reports a command's changes.
  */
 export declare class TouchSession {
+  /** Registers the eval collector for a daemon-assigned touch route. */
+  static open(id: string): TouchSession
   /**
-   * Binds a fresh touch channel: a socket in the temp directory, or a
-   * named pipe on Windows.
-   */
-  static open(): TouchSession
-  /** The channel path, for `PI_TOUCH_SOCK`. */
-  get socketPath(): string
-  /**
-   * What the paths heard so far became, in files git would track; the
-   * channel stays open, and a path heard again is snapshotted afresh.
+   * Returns tracked changes so far without closing the route. A path
+   * reported again is snapshotted afresh.
    */
   flush(): Promise<Array<ShellFileChange>>
-  /**
-   * Unbinds the channel, then returns what the paths heard since the last
-   * flush became, in files git would track.
-   */
+  /** Unregisters the route and returns tracked changes since the last flush. */
   close(): Promise<Array<ShellFileChange>>
 }
 
@@ -4275,6 +4265,14 @@ export declare function renderSnapcompactPng(text: string, options: SnapcompactR
  * through it.
  */
 export declare function repairHeredocContinuations(script: string): string | null
+
+/**
+ * Records a daemon-forwarded absolute path before acknowledging the writer.
+ * Omit `preimage` to read disk; `{}` means absent and `content` holds the
+ * supplied bytes, including an empty buffer for an existing empty file.
+ * Returns `false` if the route or path is invalid.
+ */
+export declare function reportTouch(id: string, path: string, preimage?: { content?: Buffer }): Promise<boolean>
 
 /** How one assistant turn reaches the reader, decided by pi-ai's replay rules. */
 export interface ReplayPlan {

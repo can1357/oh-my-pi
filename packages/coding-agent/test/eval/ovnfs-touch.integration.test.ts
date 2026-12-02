@@ -37,7 +37,8 @@ describe.skipIf(!binary)("ovnfs daemon change tracking", () => {
 					journal.recordChange({ agent: "Main", tool, path, before, after }),
 			},
 		);
-		session.getEvalPreludes = () => [createCommitPrelude(session)];
+		const commit = createCommitPrelude(session);
+		session.getEvalPreludes = () => [commit];
 		const tool = new EvalTool(session);
 
 		try {
@@ -62,7 +63,9 @@ describe.skipIf(!binary)("ovnfs daemon change tracking", () => {
 					'await draft.commit("chore: pulled folder edit", { silent: true });',
 				].join("\n"),
 			});
-			expect(pull.isError).not.toBe(true);
+			if (pull.isError) {
+				throw new Error(pull.content.flatMap(item => (item.type === "text" ? [item.text] : [])).join("\n"));
+			}
 			expect(pull.details?.changes?.map(change => change.args?.path)).toEqual([path.join(checkout, "pull.txt")]);
 			expect(await git(checkout, ["show", "--format=", "--name-only", "HEAD"])).toBe("pull.txt\n");
 			expect(await git(checkout, ["show", "HEAD:apply.txt"])).toBe("before apply\n");
