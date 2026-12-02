@@ -38,6 +38,7 @@ import {
 	type SherpaRuntime,
 	type SherpaVadConfig,
 } from "./sherpa-runtime";
+import { resolveWhisperPrompt, WhisperLanguageDetector, type WhisperLanguageIdModel } from "./whisper-language";
 
 const ASR_TASK = "automatic-speech-recognition";
 // Whisper long-form decoding: split into 30s windows with 5s overlap so audio of
@@ -85,6 +86,9 @@ interface AsrCallOptions {
 	[key: string]: unknown;
 }
 
+/** The Whisper ASR pipeline plus the model it exposes, whose config drives language detection. */
+type WhisperPipeline = AutomaticSpeechRecognitionPipeline & { model: WhisperLanguageIdModel };
+
 interface TransformersRuntime {
 	env: {
 		cacheDir?: string;
@@ -102,12 +106,17 @@ interface TransformersRuntime {
 			dtype: TinyModelDtype;
 			progress_callback: (info: ProgressInfo) => void;
 		},
-	) => Promise<AutomaticSpeechRecognitionPipeline>;
+	) => Promise<WhisperPipeline>;
 }
 
 /** A warm model plus the engine that loaded it; cached per tier key. */
 type LoadedModel =
-	| { engine: "transformers"; pipeline: AutomaticSpeechRecognitionPipeline }
+	| {
+			engine: "transformers";
+			pipeline: AutomaticSpeechRecognitionPipeline;
+			/** Present for multilingual checkpoints; English-only ones take no language. */
+			languageDetector: WhisperLanguageDetector | undefined;
+	  }
 	| { engine: "sherpa"; mode: "offline"; recognizer: SherpaOfflineRecognizer }
 	| { engine: "sherpa"; mode: "online"; recognizer: SherpaOnlineRecognizer };
 
@@ -139,7 +148,7 @@ async function loadPipelineOnDevice(
 	transport: SttTransport,
 	requestId: string,
 	device: TinyModelDevice,
-): Promise<AutomaticSpeechRecognitionPipeline> {
+): Promise<WhisperPipeline> {
 	return transformers.pipeline(ASR_TASK, spec.repo, {
 		device,
 		dtype: sttModelDtypeOverride ?? spec.dtype,
@@ -153,7 +162,7 @@ async function loadPipelineWithDeviceFallback(
 	modelKey: SttModelKey,
 	transport: SttTransport,
 	requestId: string,
-): Promise<{ pipeline: AutomaticSpeechRecognitionPipeline; device: TinyModelDevice }> {
+): Promise<{ pipeline: WhisperPipeline; device: TinyModelDevice }> {
 	const devices = tinyModelDeviceLoadOrder(sttModelDevicePreference);
 	if (devices[0] !== sttModelDevicePreference.device) {
 		sendLog(transport, "warn", "stt: requested device is unsafe in the worker; using CPU", {
@@ -223,7 +232,8 @@ async function loadTransformersModel(
 		dtype: sttModelDtypeOverride ?? spec.dtype,
 		elapsedMs: Math.round(performance.now() - startedAt),
 	});
-	return { engine: "transformers", pipeline };
+	const languageDetector = spec.englishOnly ? undefined : new WhisperLanguageDetector(pipeline.model);
+	return { engine: "transformers", pipeline, languageDetector };
 }
 
 /**
@@ -450,12 +460,17 @@ async function loadModel(modelKey: SttModelKey, transport: SttTransport, request
 	return loaded;
 }
 
+/** A decoded utterance and the source language it was decoded as (detected when none was configured). */
+interface DecodedSegment {
+	text: string;
+	language: string | undefined;
+}
+
 async function decodeSegment(
 	model: LoadedModel,
-	spec: SttModel,
 	audio: Float32Array,
 	language: string | undefined,
-): Promise<string> {
+): Promise<DecodedSegment> {
 	if (model.engine === "sherpa") {
 		if (model.mode === "online") {
 			const stream = model.recognizer.createStream();
@@ -463,26 +478,24 @@ async function decodeSegment(
 			stream.acceptWaveform({ samples: ONLINE_TERMINAL_PADDING, sampleRate: ASR_SAMPLE_RATE });
 			stream.inputFinished();
 			while (model.recognizer.isReady(stream)) model.recognizer.decode(stream);
-			return model.recognizer.getResult(stream).text.trim();
+			return { text: model.recognizer.getResult(stream).text.trim(), language };
 		}
 		const stream = model.recognizer.createStream();
 		stream.acceptWaveform({ samples: audio, sampleRate: ASR_SAMPLE_RATE });
 		const result = await model.recognizer.decodeAsync(stream);
-		return (result.text ?? "").trim();
+		return { text: (result.text ?? "").trim(), language };
 	}
+	// English-only Whisper checkpoints reject `language`/`task`; multilingual ones
+	// take the configured source language, or detect it within this same decode.
+	const prompt = resolveWhisperPrompt(model.languageDetector, language);
 	const options: AsrCallOptions = {
 		chunk_length_s: CHUNK_LENGTH_S,
 		stride_length_s: STRIDE_LENGTH_S,
 		return_timestamps: false,
+		...prompt?.options,
 	};
-	// English-only Whisper checkpoints reject `language`/`task`; multilingual ones
-	// take the configured source language (auto-detected when omitted).
-	if (!spec.englishOnly) {
-		options.task = "transcribe";
-		if (language) options.language = language;
-	}
 	const output = (await model.pipeline(audio, options)) as AutomaticSpeechRecognitionOutput;
-	return (output.text ?? "").trim();
+	return { text: (output.text ?? "").trim(), language: prompt ? prompt.language() : language };
 }
 
 async function transcribeAudio(
@@ -492,10 +505,9 @@ async function transcribeAudio(
 	audio: Float32Array,
 	language: string | undefined,
 ): Promise<string> {
-	const spec = getSttModelSpec(modelKey);
-	if (!spec) throw new Error(`Unknown stt model: ${modelKey}`);
 	const model = await loadModel(modelKey, transport, requestId);
-	return runOnModel(() => decodeSegment(model, spec, audio, language));
+	const { text } = await runOnModel(() => decodeSegment(model, audio, language));
+	return text;
 }
 
 async function handleBatchRequest(
@@ -521,6 +533,7 @@ async function handleBatchRequest(
 interface StreamingSession {
 	id: string;
 	spec: SttModel;
+	/** Configured language, or the one detected from the session's first non-empty segment. */
 	language: string | undefined;
 	model: Promise<LoadedModel>;
 	/** VAD endpointer for utterance models; native-online models endpoint themselves. */
@@ -681,9 +694,12 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 				const audio = session.segmentQueue.shift()!;
 				// A fresh segment supersedes any queued preview for the prior one.
 				session.pendingPartial = null;
-				const text = await runOnModel(() => decodeSegment(model, session.spec, audio, session.language));
+				const { text, language } = await runOnModel(() => decodeSegment(model, audio, session.language));
 				if (session.cancelled) return;
 				if (text.length > 0) {
+					// Detect once per session: the first utterance with words pins the language
+					// (a breath or noise segment transcribes empty and must not decide it).
+					session.language = language;
 					session.committed.push(text);
 					transport.send({ type: "segment", id: session.id, index: session.segmentIndex++, text });
 				}
@@ -693,7 +709,9 @@ async function pumpSession(session: StreamingSession, transport: SttTransport): 
 				const audio = session.pendingPartial;
 				session.pendingPartial = null;
 				const startedAt = performance.now();
-				const text = await runOnModel(() => decodeSegment(model, session.spec, audio, session.language));
+				// Until a segment pins the language, each preview detects it within its own
+				// decode (no extra pass); a fragment never pins it.
+				const { text } = await runOnModel(() => decodeSegment(model, audio, session.language));
 				if (session.cancelled) return;
 				endpointer.notePartialDecode(performance.now() - startedAt);
 				if (!endpointer.partialsEnabled) session.pendingPartial = null;
