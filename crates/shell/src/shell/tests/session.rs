@@ -2768,6 +2768,81 @@ async fn nohup_background_captures_operand_pid() {
 	assert!(pid.parse::<i32>().is_ok_and(|pid| pid > 0), "invalid PID output: {out:?}");
 }
 
+/// `env` runs its operand through `exec` in a subshell it hands a background
+/// job to, so `env VAR=… cmd &` is known by the program's OS pid, like
+/// `nohup cmd &` — a virtual pid (from 2^30, [`crate::bash::ids::Vpid`])
+/// means the handoff did not happen and `o2ctl services add "$!"` fails.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn env_wrapped_background_program_is_known_by_its_os_pid() {
+	let (tx, rx) = flume::unbounded::<String>();
+	let options = ShellExecuteOptions {
+		command: "env /bin/sh -c 'exit 0' >/dev/null 2>&1 & p=$!; echo p=$p; [ \"$p\" -lt \
+		          1073741824 ]"
+			.to_string(),
+		..Default::default()
+	};
+	let result = execute_shell(options, Some(tx), CancelToken::default())
+		.await
+		.expect("execute should succeed");
+	let mut out = String::new();
+	while let Ok(chunk) = rx.recv_async().await {
+		out.push_str(&chunk);
+	}
+	assert_eq!(
+		result.exit_code,
+		Some(0),
+		"$! of `env sh -c … &` must be the program's OS pid: {out:?}"
+	);
+}
+
+/// Only `env` hands its job over: `xargs` runs many commands, so its job
+/// keeps the virtual pid that `kill` and `wait` can still reach once its
+/// first child exits.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn xargs_background_job_keeps_its_virtual_pid() {
+	let (tx, rx) = flume::unbounded::<String>();
+	let options = ShellExecuteOptions {
+		command: "xargs -n1 /bin/sh -c 'exit 0' <<< 'a b' >/dev/null 2>&1 & p=$!; echo p=$p; [ \
+		          \"$p\" -ge 1073741824 ]"
+			.to_string(),
+		..Default::default()
+	};
+	let result = execute_shell(options, Some(tx), CancelToken::default())
+		.await
+		.expect("execute should succeed");
+	let mut out = String::new();
+	while let Ok(chunk) = rx.recv_async().await {
+		out.push_str(&chunk);
+	}
+	assert_eq!(result.exit_code, Some(0), "$! of `xargs … &` must stay virtual: {out:?}");
+}
+
+/// `env`'s variable changes reach the program it runs, whether they are
+/// applied to the subshell's state (`VAR=… external`) or by leading commands
+/// (a builtin or a command line).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn env_changes_reach_the_program_it_runs() {
+	for (command, expected) in [
+		("env PI_TEST_MARKER=passed /bin/sh -c 'printf %s \"$PI_TEST_MARKER\"'", "passed"),
+		("env FOO=old FOO=new /bin/sh -c 'printf %s \"$FOO\"'", "new"),
+	] {
+		let (tx, rx) = flume::unbounded::<String>();
+		let options = ShellExecuteOptions { command: command.to_string(), ..Default::default() };
+		let result = execute_shell(options, Some(tx), CancelToken::default())
+			.await
+			.expect("execute should succeed");
+		let mut out = String::new();
+		while let Ok(chunk) = rx.recv_async().await {
+			out.push_str(&chunk);
+		}
+		assert_eq!(result.exit_code, Some(0), "command failed: {command}: {out:?}");
+		assert_eq!(out.trim(), expected, "env did not apply: {command}: {out:?}");
+	}
+}
+
 /// `nohup` with no operand mirrors coreutils: a `missing operand` diagnostic
 /// and exit code 125 (a nohup-level error, distinct from any command code).
 #[tokio::test(flavor = "multi_thread")]

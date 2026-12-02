@@ -12,6 +12,12 @@ declare module "@oh-my-pi/pi-agent-core" {
 		toolCall?: ToolCallContext;
 		/** Called right before a tool asks the user for approval. */
 		onApprovalPrompt?(): void;
+		/**
+		 * Called when a tool waits on a user's verdict that the calling run must return in its own
+		 * result (`propose` in plan mode): a call waiting on the run keeps it in the foreground until
+		 * the returned release runs. Absent when nothing would background the run.
+		 */
+		awaitingVerdict?(): () => void;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
@@ -20,7 +26,7 @@ declare module "@oh-my-pi/pi-agent-core" {
 		providerSafetyApproved?: boolean;
 		/** Cursor exec bridge: `:raw` reads still return images as images, not decoded bytes Cursor rejects (#15630). */
 		rawImages?: boolean;
-		/** Eval's tool bridge: a program consumes the result, so no artifact spill or display notices; `:raw` reads whole. */
+		/** A program consumes the result (eval's tool bridge, tool commands): no artifact spill or display notices; `:raw` reads whole. */
 		programmatic?: boolean;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;
