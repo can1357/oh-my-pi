@@ -7,6 +7,7 @@ import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { jsx } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import { settings } from "../../config/settings";
+import { logoIcon } from "../../config/provider-icons";
 import { InternalUrlRouter } from "../../internal-urls";
 import { toolExecutionStartTimes } from "../../session/exit-diagnostics";
 import type { CustomMessage } from "../../session/messages";
@@ -1101,7 +1102,7 @@ export class UiHelpers {
 				rows: [
 					{
 						parts: [{ text, color: "dim" }],
-						native: { tone: "info", icon: `provider:${model.provider}`, message: [{ t: text, s: "dim" }] },
+						native: { tone: "info", icon: logoIcon(model.provider), message: [{ t: text, s: "dim" }] },
 					},
 				],
 			}),

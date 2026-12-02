@@ -7,6 +7,7 @@ use omp_diff::HunkLine;
 
 use crate::{
 	error::EditError,
+	modes::hashline::syntax::exceeds_parse_budget,
 	scan::{digits, keyword, space},
 };
 
@@ -459,7 +460,7 @@ fn native_block_context(
 	visible: &BTreeSet<u32>,
 	source: &BlockContextSource<'_>,
 ) -> Option<Vec<(u32, String)>> {
-	if source.path.is_none() && source.lang.is_none() {
+	if (source.path.is_none() && source.lang.is_none()) || exceeds_parse_budget(full_lines) {
 		return None;
 	}
 	let ranges = visible_set_to_spans(visible);
@@ -1268,6 +1269,7 @@ fn parse_hunks(diff: &str, recover_line_numbers: bool) -> Result<Vec<DiffHunk>, 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::modes::hashline::syntax::MAX_PARSED_SOURCE_BYTES;
 
 	fn source(path: &str) -> BlockContextSource<'_> {
 		BlockContextSource { path: Some(path), lang: None, streaming: false }
@@ -1447,6 +1449,31 @@ mod tests {
 				.collect::<Vec<_>>(),
 			[" 3|  const keep = 2;"]
 		);
+	}
+
+	#[test]
+	fn oversized_source_keeps_bracket_context_without_parsing() {
+		let filler = format!("    \"{}\",", "x".repeat(500));
+		let mut old = vec![
+			"{",
+			"  \"head\": {",
+			"    \"a\": 1,",
+			"    \"b\": 2,",
+			"    \"c\": 3,",
+			"    \"d\": 4",
+			"  },",
+		];
+		old.push("  \"filler\": [");
+		old.extend(std::iter::repeat_n(filler.as_str(), 10_000));
+		old.extend(["    \"end\"", "  ]", "}"]);
+		let mut new = old.clone();
+		new[2] = "    \"a\": 10,";
+		let (old, new) = (old.join("\n"), new.join("\n"));
+		assert!(old.len() > MAX_PARSED_SOURCE_BYTES);
+		let result = generate_diff_string(&old, &new, Some(1), &source("data.json"));
+		let lines = result.diff.split('\n').collect::<Vec<_>>();
+		assert!(lines.contains(&"+3|    \"a\": 10,"));
+		assert!(lines.contains(&" 7|  },"));
 	}
 
 	#[test]
