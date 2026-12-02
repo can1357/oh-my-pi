@@ -67,7 +67,8 @@ interface UnitRow {
 	snapshot: string;
 	pid: number | null;
 	pid_started_at: number | null;
-	pid_start_mark: string | null;
+	/** Absent in a schema 1 store, which the offline reader opens without migrating it. */
+	pid_start_mark?: string | null;
 	child_fds: string | null;
 	module_state: string | null;
 	output_offset: number;
@@ -133,8 +134,8 @@ function serializeEnv(env: Record<string, string>): string {
  * leaves the column as it was when it relaunches a unit under a new pid: such a row is matched by
  * its start time, as that daemon wrote it.
  */
-function decodeStartMark(text: string | null, generation: string): string | undefined {
-	if (text === null) return undefined;
+function decodeStartMark(text: string | null | undefined, generation: string): string | undefined {
+	if (text == null) return undefined;
 	const stored = JSON.parse(text) as StoredStartMark;
 	return stored.generation === generation ? stored.mark : undefined;
 }

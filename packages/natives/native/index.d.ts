@@ -728,14 +728,16 @@ export declare class Process {
    */
   startTime(): number | null
   /**
-   * The kernel's mark of this process's start: with the pid it names this
-   * process alone for the life of the boot, and no clock moves it. On Linux
-   * the boot's id (`/proc/sys/kernel/random/boot_id`, read once per
-   * process) and the start in clock ticks since that boot (`/proc/<pid>/stat`
-   * field 22); on macOS the boot session's UUID (`kern.bootsessionuuid`,
-   * read once) and the kernel's unique id of the process, which no other
-   * process of that boot has; on Windows the creation time the kernel
-   * recorded. Null once the process has exited, or when the mark cannot be
+   * The kernel's mark of this process's start, which no later clock step
+   * moves. On Linux the boot's id (`/proc/sys/kernel/random/boot_id`, read
+   * once per process) and the start in clock ticks since that boot
+   * (`/proc/<pid>/stat` field 22); on macOS the boot session's UUID
+   * (`kern.bootsessionuuid`, read once) and the kernel's unique id of the
+   * process, which no other process of that boot has. On either, with the
+   * pid it names this process alone for the life of the boot. On Windows
+   * the creation time the kernel recorded (100 ns ticks): a wall-clock time
+   * taken once, which a pid reused after the clock stepped back could
+   * repeat. Null once the process has exited, or when the mark cannot be
    * read (no descriptor left, a sandbox that hides the boot id), which
    * proves nothing about the process.
    */

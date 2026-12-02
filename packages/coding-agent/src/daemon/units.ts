@@ -749,7 +749,15 @@ export class UnitTable {
 			} else {
 				entry.proc = { ...proc, pty: false };
 				entry.snapshot.policy = { ...policy, hold: "detached", survive: "detached" };
-				await this.#restartEntry(entry);
+				try {
+					await this.#restartEntry(entry);
+				} catch (error) {
+					// The unit keeps the command and policy it runs with: a refused stop leaves its process as it was.
+					entry.proc = proc;
+					entry.snapshot.policy = policy;
+					this.#transition(entry);
+					throw error;
+				}
 			}
 		} else {
 			if (policy.hold === "detached" && operation.mode === "session") {

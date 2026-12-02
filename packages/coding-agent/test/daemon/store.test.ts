@@ -87,6 +87,24 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 		expect(fs.existsSync(missing)).toBe(false);
 	});
 
+	it("readStoredUnits lists the units of a schema 1 store, as a daemon from before start marks left it, without migrating it", async () => {
+		const { daemon: d, conn, root } = await startDaemon();
+		const opened = await conn.openProc("older", shProc("exec sleep 60", root), { policy: { hold: "detached" } });
+		await d.kill();
+		const db = new Database(d.dbPath);
+		try {
+			db.run("ALTER TABLE units DROP COLUMN pid_start_mark");
+			db.run("PRAGMA user_version = 1");
+		} finally {
+			db.close();
+		}
+
+		const stored = readStoredUnits(d.dbPath);
+		expect(stored.map(unit => [unit.key, unit.pid, unit.snapshot.state])).toEqual([
+			["older", opened.unit.pids[0], "running"],
+		]);
+	}, 30_000);
+
 	it("after a daemon crash and restart, a live pipe unit is reported exited and its orphan killed, while a hold: detached unit is re-adopted with its log kept", async () => {
 		const { daemon: d, conn, root } = await startDaemon();
 		const session = await conn.openProc("session-svc", shProc("exec sleep 60", root));

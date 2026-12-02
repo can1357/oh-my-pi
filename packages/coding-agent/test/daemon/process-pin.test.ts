@@ -51,6 +51,18 @@ function spawnStranger(): Bun.Subprocess {
 	return stranger;
 }
 
+/**
+ * A stranger whose start mark is not `mark`, as one at the unit's own pid would have. On Linux a mark counts 10 ms
+ * clock ticks and names a process only with its pid: a stranger at another pid forked within the tick the unit started
+ * in would have the unit's mark, while a pid comes back only after the kernel has handed out the others up to pid_max.
+ */
+function strangerUnlike(mark: string | null | undefined): Promise<Bun.Subprocess> {
+	return until(() => {
+		const stranger = spawnStranger();
+		return Process.fromPid(stranger.pid)?.startMark() === mark ? undefined : stranger;
+	}, "a stranger that started a clock tick after the unit");
+}
+
 function exitOf(pid: number): Promise<true> {
 	return until(() => (pidAlive(pid) ? undefined : true), `pid ${pid} to exit`);
 }
@@ -77,9 +89,10 @@ describe.skipIf(process.platform === "win32")("daemon units pinned by their star
 		await d.kill();
 		const strangers: Bun.Subprocess[] = [];
 		for (const { unit } of [detached, pipe]) {
+			const mark = Process.fromPid(unit.pids[0])?.startMark();
 			process.kill(unit.pids[0], "SIGKILL");
 			await exitOf(unit.pids[0]);
-			const stranger = spawnStranger();
+			const stranger = await strangerUnlike(mark);
 			strangers.push(stranger);
 			// The record names the stranger with its own start time: the second it started in. Only the mark differs.
 			editUnits(
@@ -96,6 +109,47 @@ describe.skipIf(process.platform === "win32")("daemon units pinned by their star
 			expect(await next.describe(key)).toMatchObject({ state: "exited", exitReason: "daemon exited", pids: [] });
 		}
 		expect(strangers.map(stranger => pidAlive(stranger.pid))).toEqual([true, true]);
+	}, 30_000);
+
+	it("a record with neither a start mark nor a start time pins nothing: the stranger at its pid is never signalled", async () => {
+		const { daemon: d, conn, root } = await startDaemon();
+		const detached = await conn.openProc("unpinned-detached", shProc("exec sleep 60", root), { policy: DETACHED });
+		const pipe = await conn.openProc("unpinned-pipe", shProc("exec sleep 60", root));
+		await d.kill();
+		const strangers: number[] = [];
+		for (const { unit } of [detached, pipe]) {
+			process.kill(unit.pids[0], "SIGKILL");
+			await exitOf(unit.pids[0]);
+			const stranger = spawnStranger().pid;
+			strangers.push(stranger);
+			// The row a daemon writes when it could not pin the unit's process at launch (no descriptor left).
+			editUnits(
+				d.dbPath,
+				"UPDATE units SET pid = ?1, pid_started_at = NULL, pid_start_mark = NULL, snapshot = json_set(snapshot, '$.pids[0]', ?1) WHERE key = ?2",
+				stranger,
+				unit.key,
+			);
+		}
+		const [detachedStranger, pipeStranger] = strangers;
+		const unverified = (pid: number) =>
+			`process ${pid} cannot be verified (its record has neither a start mark nor a start time)`;
+
+		const next = await d.spawn();
+		expect(await next.describe("unpinned-pipe")).toMatchObject({
+			state: "exited",
+			exitReason: `daemon exited; ${unverified(pipeStranger)} and was left running`,
+			pids: [],
+		});
+		// The detached unit stays on the board, but its pid is never signalled.
+		expect(await next.describe("unpinned-detached")).toMatchObject({ state: "running", pids: [detachedStranger] });
+		const refused = `${unverified(detachedStranger)}; it was not signalled`;
+		expect(await rejection(next.request({ op: "send", unit: "unpinned-detached", signal: "SIGTERM" }))).toContain(
+			refused,
+		);
+		expect(await rejection(next.request({ op: "stop", unit: "unpinned-detached", timeoutMs: 200 }))).toContain(
+			refused,
+		);
+		expect(strangers.map(pidAlive)).toEqual([true, true]);
 	}, 30_000);
 
 	it("a unit whose record a daemon from before marks wrote is matched by its start time, then pinned by its mark", async () => {
@@ -117,11 +171,47 @@ describe.skipIf(process.platform === "win32")("daemon units pinned by their star
 	}, 30_000);
 });
 
+/** `Process.fromPid` as the natives give it, whatever a test spies on. */
+const realFromPid = Process.fromPid.bind(Process);
+
+/** A daemon store in a fresh directory, which the unit logs of a unit table run in this process go under too. */
+function freshStore(): { dir: string; store: DaemonStore } {
+	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-daemon-pin-")));
+	cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+	spyOn(paths, "unitLogDir").mockImplementation(id => path.join(dir, "units", id));
+	const store = DaemonStore.open(path.join(dir, "daemon.db"));
+	cleanups.push(() => store.close());
+	return { dir, store };
+}
+
 /** A unit table over `store`, run in this process as a daemon runs it. */
 async function startTable(store: DaemonStore): Promise<UnitTable> {
 	const table = new UnitTable({ store, modules: [], resumed: false, leaseGraceMs: 60_000, onLivenessChange() {} });
 	await table.start();
 	return table;
+}
+
+/** Open `key` on `table` as a client does, a process that sleeps past the test; returns its pid. */
+async function openSleeper(table: UnitTable, key: string, dir: string, policy?: typeof DETACHED): Promise<number> {
+	const client: UnitConnection = {
+		client: { connectionId: crypto.randomUUID(), pid: 0, build: "" },
+		closed: false,
+		send() {},
+	};
+	const opened = await table.open(client, {
+		kind: "proc",
+		scope: GLOBAL_SCOPE,
+		key,
+		proc: shProc("exec sleep 60", dir),
+		policy,
+	});
+	const pid = opened.unit.pids[0];
+	cleanups.push(() => void realFromPid(pid)?.signal(os.constants.signals.SIGKILL));
+	return pid;
+}
+
+function unitOf(table: UnitTable) {
+	return table.list({ op: "list", kind: "proc" }).units[0];
 }
 
 /** `pinned` with a start mark that cannot be read, as when the boot id is hidden or no descriptor is left. */
@@ -138,52 +228,52 @@ function withoutMark(pinned: Process): Process {
 describe.skipIf(process.platform === "win32")("a restored detached unit whose process cannot be verified", () => {
 	for (const fault of ["it cannot be pinned", "its start mark cannot be read"] as const) {
 		it(`stays running and is never signalled while ${fault}; once it can be verified, a stop stops it`, async () => {
-			const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-daemon-pin-")));
-			cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-			spyOn(paths, "unitLogDir").mockImplementation(id => path.join(dir, "units", id));
-			const store = DaemonStore.open(path.join(dir, "daemon.db"));
-			cleanups.push(() => store.close());
+			const { dir, store } = freshStore();
 			const first = await startTable(store);
-			const client: UnitConnection = {
-				client: { connectionId: crypto.randomUUID(), pid: 0, build: "" },
-				closed: false,
-				send() {},
-			};
-			const opened = await first.open(client, {
-				kind: "proc",
-				scope: GLOBAL_SCOPE,
-				key: "unverified",
-				proc: shProc("exec sleep 60", dir),
-				policy: DETACHED,
-			});
-			const pid = opened.unit.pids[0];
-			const pin = Process.fromPid.bind(Process);
-			cleanups.push(() => void pin(pid)?.signal(os.constants.signals.SIGKILL));
+			const pid = await openSleeper(first, "unverified", dir, DETACHED);
 			await first.shutdown();
 
 			const faulty = { on: true };
 			spyOn(Process, "fromPid").mockImplementation(candidate => {
-				const pinned = pin(candidate);
+				const pinned = realFromPid(candidate);
 				if (candidate !== pid || !faulty.on || !pinned) return pinned;
 				return fault === "it cannot be pinned" ? null : withoutMark(pinned);
 			});
 			const second = await startTable(store);
 			cleanups.push(() => second.shutdown());
-			const unit = () => second.list({ op: "list", kind: "proc" }).units[0];
-			expect(unit()).toMatchObject({ state: "running", pids: [pid] });
+			expect(unitOf(second)).toMatchObject({ state: "running", pids: [pid] });
 			const refused = `process ${pid} cannot be verified (${fault}); it was not signalled`;
 			expect(await rejection(second.send({ op: "send", unit: "unverified", signal: "SIGTERM" }))).toContain(refused);
 			expect(await rejection(second.stop({ op: "stop", unit: "unverified", timeoutMs: 200 }))).toContain(refused);
-			expect(unit().state).toBe("running");
-			expect(pin(pid)?.status()).toBe(ProcessStatus.Running);
+			expect(unitOf(second).state).toBe("running");
+			expect(realFromPid(pid)?.status()).toBe(ProcessStatus.Running);
 
 			faulty.on = false;
 			await second.stop({ op: "stop", unit: "unverified", timeoutMs: 1_000 });
-			expect(unit().state).toBe("exited");
+			expect(unitOf(second).state).toBe("exited");
 			await until(
-				() => (pin(pid)?.status() === ProcessStatus.Running ? undefined : true),
+				() => (realFromPid(pid)?.status() === ProcessStatus.Running ? undefined : true),
 				"the unit's process to exit",
 			);
 		}, 30_000);
 	}
+});
+
+describe.skipIf(process.platform === "win32")("a unit whose process cannot be verified", () => {
+	it("keeps the policy it runs with when a switch to detached cannot stop its process", async () => {
+		const { dir, store } = freshStore();
+		const table = await startTable(store);
+		cleanups.push(() => table.shutdown());
+		const pid = await openSleeper(table, "switching", dir);
+		const { policy } = unitOf(table);
+		spyOn(Process, "fromPid").mockImplementation(candidate => {
+			const pinned = realFromPid(candidate);
+			return candidate === pid && pinned ? withoutMark(pinned) : pinned;
+		});
+
+		const switching = table.mode({ op: "mode", unit: "switching", mode: "detached" });
+		expect(await rejection(switching)).toContain(`process ${pid} cannot be verified`);
+		expect(unitOf(table)).toMatchObject({ state: "running", pids: [pid], policy });
+		expect(policy.survive).not.toBe("detached");
+	}, 30_000);
 });

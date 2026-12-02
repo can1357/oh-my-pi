@@ -47,10 +47,10 @@ export type PinnedProcess =
 	| { state: "unverified"; reason: string };
 
 /**
- * The process `pin` recorded at `pid`, if it still runs. A pin with a mark is compared exactly: the
- * mark names one process for the life of the boot, so neither a wall-clock step nor a pid reused
- * within the same second passes for it. A pin without one keeps the start-time comparison. A live
- * pid that cannot be pinned (no descriptor left), or whose mark cannot be read, is `unverified`:
+ * The process `pin` recorded at `pid`, if it still runs. A pin with a mark is compared exactly: no
+ * wall-clock step moves a mark, and a process that reused the pid within the same second has another.
+ * A pin with only a start time keeps the start-time comparison. A live pid that cannot be pinned (no
+ * descriptor left), whose mark cannot be read, or whose pin holds neither value is `unverified`:
  * neither gone nor safe to signal.
  */
 export function verifyProcess(pid: number | undefined, pin: ProcessPin): PinnedProcess {
@@ -59,6 +59,10 @@ export function verifyProcess(pid: number | undefined, pin: ProcessPin): PinnedP
 	if (!target) return pidInUse(pid) ? { state: "unverified", reason: "it cannot be pinned" } : { state: "gone" };
 	if (target.status() !== "running") return { state: "gone" };
 	if (pin.startMark === undefined) {
+		// Nothing was recorded to compare: the process at the pid now may be anyone's.
+		if (pin.startedAt === undefined) {
+			return { state: "unverified", reason: "its record has neither a start mark nor a start time" };
+		}
 		return startedAround(target, pin.startedAt) ? { state: "same", process: target } : { state: "gone" };
 	}
 	const mark = target.startMark();
