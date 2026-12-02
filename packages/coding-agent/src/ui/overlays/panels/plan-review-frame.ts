@@ -419,7 +419,9 @@ export function planFrame(model: PlanReviewModel, width: number, height: number,
 	const regionRows = model.chooser ? Math.max(0, height - chrome) : Math.max(MIN_BODY_ROWS, height - chrome);
 
 	const body = buildBody(model, bodyWidth, theme);
-	const maxOffset = Math.max(0, body.lines.length - regionRows);
+	// Overscroll so the last line can become the top visible line (and be annotated): the view
+	// trails with blank rows at full scroll instead of pinning the viewport to the document end.
+	const maxOffset = body.lines.length > regionRows ? body.lines.length - 1 : 0;
 	const offset = maxOffset > 0 ? Math.round(model.progress * maxOffset) : 0;
 	const bodyLine = scrolledBody(theme, body.lines, offset, maxOffset, regionRows, bodyWidth, bodyWidth > 0);
 
