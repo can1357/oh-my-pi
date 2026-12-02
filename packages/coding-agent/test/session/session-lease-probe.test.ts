@@ -8,12 +8,18 @@ const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 
 const uniqueId = (label: string) => `lease-probe-${label}-${process.pid}-${Bun.nanoseconds()}`;
 
-/** Runs `body` in another process with this test's env (so it meets the same session-owner directory); argv: id, session path. */
-async function spawnScript(tempDir: TempDir, name: string, sessionId: string, body: string) {
+/** Runs `body` in another process with `env` (the test's env by default, so it meets the same session-owner directory); argv: id, session path. */
+async function spawnScript(
+	tempDir: TempDir,
+	name: string,
+	sessionId: string,
+	body: string,
+	env: Record<string, string | undefined> = process.env,
+) {
 	const script = tempDir.join(`${name}.ts`);
 	await Bun.write(script, `import { FileSessionStorage } from ${JSON.stringify(SESSION_STORAGE_MODULE)};\n${body}`);
 	const io = { stdin: "pipe", stdout: "pipe", stderr: "pipe" } as const;
-	return Bun.spawn([process.execPath, script, sessionId, tempDir.join(`${name}.jsonl`)], { ...io, env: process.env });
+	return Bun.spawn([process.execPath, script, sessionId, tempDir.join(`${name}.jsonl`)], { ...io, env });
 }
 
 /** Another process that claims `sessionId` like a writing omp and holds it until stdin closes. */
@@ -39,6 +45,42 @@ describe("session lease probe", () => {
 		expect(isSessionLeaseHeld(sessionId)).toBe(true);
 		release?.();
 		expect(isSessionLeaseHeld(sessionId)).toBe(false);
+	});
+
+	it("ignores a draft marker left by a dead owner but still finds an active draft", async () => {
+		using tempDir = TempDir.createSync("@omp-lease-drafts-");
+		const sessionId = uniqueId("draft");
+		const child = await spawnScript(
+			tempDir,
+			"drafts",
+			sessionId,
+			`import * as path from "node:path";
+import { findActiveSessionDraft, tryAcquireSessionLease } from ${JSON.stringify(SESSION_STORAGE_MODULE)};
+const owners = process.env.PI_TEST_SESSION_OWNERS_DIR;
+const id = process.argv[2];
+const find = () => findActiveSessionDraft(cwd => cwd === owners) ?? null;
+await Bun.write(path.join(owners, "interrupted.draft.json"), "{");
+const inactive = find();
+const lease = tryAcquireSessionLease(id);
+if (!lease) throw new Error("Could not acquire the test draft lease");
+let active;
+try {
+	await Bun.write(path.join(owners, id + ".draft.json"), JSON.stringify({ id, cwd: owners }));
+	active = find();
+} finally {
+	lease.release();
+}
+process.stdout.write(JSON.stringify([inactive, active, find()]));`,
+			{ ...process.env, PI_TEST_SESSION_OWNERS_DIR: tempDir.path() },
+		);
+		child.stdin.end();
+		const [code, stdout, stderr] = await Promise.all([
+			child.exited,
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		expect(code, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual([null, sessionId, null]);
 	});
 
 	it("never makes a concurrent claim fail", async () => {
