@@ -420,12 +420,17 @@ function resolveBedrockRegion(model: Model<"bedrock-converse-stream">, options: 
 	return ambient || guardrailRegion || baseUrlRegion || "us-east-1";
 }
 
+type RedactedBlock = RedactedThinkingContent & {
+	[kStreamingBlockIndex]?: number;
+	[kStreamingRedactedChunks]?: string[];
+};
+
 type Block = (TextContent | ThinkingContent | RedactedThinkingContent | ToolCall) & {
 	[kStreamingBlockIndex]?: number;
 	[kStreamingPartialJson]?: string;
 	[kStreamingLastParseLen]?: number;
 	[kStreamingRedactedChunks]?: string[];
-	[kStreamingRedactedSibling]?: RedactedThinkingContent;
+	[kStreamingReasoningSibling]?: Block;
 };
 
 // ---------- Bedrock wire-format types ----------
@@ -464,15 +469,15 @@ interface ReasoningBlockWire {
 
 /** Base64 `redactedContent` chunks accumulated until the block is finalized. */
 const kStreamingRedactedChunks = Symbol("provider.block.redactedChunks");
-/** Redacted sibling created when a provider puts summary and encrypted reasoning on one content index. */
-const kStreamingRedactedSibling = Symbol("provider.block.redactedSibling");
+/** Sibling created when a provider puts both reasoning forms on one content index. */
+const kStreamingReasoningSibling = Symbol("provider.block.reasoningSibling");
 
 /**
  * Join the base64 blobs Bedrock streamed as one logical blob. Each delta is
  * independently padded, so decode before joining and re-encode once; the
  * original bytes must survive verbatim for a later same-model replay.
  */
-function flushRedactedContent(block: RedactedThinkingContent & { [kStreamingRedactedChunks]?: string[] }): void {
+function flushRedactedContent(block: RedactedBlock): void {
 	const chunks = block[kStreamingRedactedChunks];
 	if (!chunks?.length) return;
 	block[kStreamingRedactedChunks] = undefined;
@@ -480,21 +485,43 @@ function flushRedactedContent(block: RedactedThinkingContent & { [kStreamingReda
 	block.data = Buffer.concat(decoded).toString("base64");
 }
 
-/** Materialize encrypted siblings next to their summary, then flush payloads. */
+/** Flushes every encrypted reasoning block's accumulated payload. */
 function finalizeRedactedReasoning(blocks: Block[]): void {
-	for (let i = 0; i < blocks.length; i++) {
-		const block = blocks[i]!;
-		if (block.type === "redactedThinking") {
-			flushRedactedContent(block);
-			continue;
-		}
-		const sibling = block[kStreamingRedactedSibling];
-		if (sibling) {
-			blocks.splice(i + 1, 0, sibling);
-			flushRedactedContent(sibling);
-			i++;
-		}
+	for (const block of blocks) {
+		if (block.type === "redactedThinking") flushRedactedContent(block);
 	}
+}
+
+/**
+ * Returns the sibling block for a content index that carries both a readable
+ * summary and encrypted reasoning, appending it at the next content index the
+ * first time it is needed. The caller keeps the original block at its index.
+ */
+function reasoningSibling(
+	block: Block,
+	contentBlockIndex: number,
+	blocks: Block[],
+	model: Model<"bedrock-converse-stream">,
+): Block {
+	const existing = block[kStreamingReasoningSibling];
+	if (existing) return existing;
+	const sibling: Block =
+		block.type === "thinking"
+			? {
+					type: "redactedThinking",
+					data: "",
+					[kStreamingBlockIndex]: contentBlockIndex,
+				}
+			: {
+					type: "thinking",
+					thinking: "",
+					thinkingSignature: "",
+					...(model.compat.supportsReasoningSummary ? { summary: true } : {}),
+					[kStreamingBlockIndex]: contentBlockIndex,
+				};
+	block[kStreamingReasoningSibling] = sibling;
+	blocks.push(sibling);
+	return sibling;
 }
 
 type UserContent = TextBlockWire | ImageBlockWire | ToolResultBlockWire | CachePoint;
@@ -1258,34 +1285,37 @@ function handleContentBlockDelta(
 			// Bedrock emits the reasoning of models such as Amazon Ergo as opaque
 			// `redactedContent` unless a readable summary was requested. Preserve
 			// it verbatim for same-model replay; there is no text to render.
+			let encrypted: RedactedBlock;
 			if (!block) {
-				block = {
+				encrypted = {
 					type: "redactedThinking",
 					data: "",
 					[kStreamingBlockIndex]: contentBlockIndex,
 				};
-				index = pushStreamBlock(blocks, contentIndexByBlockIndex, block, contentBlockIndex);
-			}
-			if (block.type === "redactedThinking") {
-				(block[kStreamingRedactedChunks] ??= []).push(reasoning.redactedContent);
+				pushStreamBlock(blocks, contentIndexByBlockIndex, encrypted, contentBlockIndex);
+			} else if (block.type === "redactedThinking") {
+				encrypted = block;
 			} else {
-				// Some models put summary and encrypted reasoning on one content
-				// index. Keep the summary at its content index and stash the
-				// encrypted sibling for end-of-stream finalization.
-				const sibling = (block[kStreamingRedactedSibling] ??= {
-					type: "redactedThinking",
-					data: "",
-					[kStreamingBlockIndex]: contentBlockIndex,
-				});
-				(sibling[kStreamingRedactedChunks] ??= []).push(reasoning.redactedContent);
+				const sibling = reasoningSibling(block, contentBlockIndex, blocks, model);
+				if (sibling.type !== "redactedThinking") throw new Error("Bedrock reasoning sibling mismatch");
+				encrypted = sibling;
 			}
+			(encrypted[kStreamingRedactedChunks] ??= []).push(reasoning.redactedContent);
 			return;
 		}
 
 		let thinkingBlock = block;
 		let thinkingIndex = index;
 
-		if (!thinkingBlock) {
+		if (thinkingBlock?.type === "redactedThinking") {
+			const sibling = reasoningSibling(thinkingBlock, contentBlockIndex, blocks, model);
+			if (sibling.type !== "thinking") throw new Error("Bedrock reasoning sibling mismatch");
+			if (sibling.thinking.length === 0) {
+				thinkingIndex = blocks.indexOf(sibling);
+				stream.push({ type: "thinking_start", contentIndex: thinkingIndex, partial: output });
+			}
+			thinkingBlock = sibling;
+		} else if (!thinkingBlock) {
 			const newBlock: Block = {
 				type: "thinking",
 				thinking: "",
@@ -1522,8 +1552,9 @@ function convertMessages(
 							break;
 						case "thinking":
 							// The encrypted sibling is the canonical replay form; do not also
-							// send the summary as text or signed reasoningText.
-							if (replayRedacted && c.summary === true) continue;
+							// send the summary as text or signed reasoningText. Unsigned
+							// thinking cannot replay natively either, so it goes too.
+							if (replayRedacted && (c.summary === true || !c.thinkingSignature)) continue;
 							// Hidden thinking has empty display text but a load-bearing signature.
 							if (c.thinking.trim().length === 0 && !c.thinkingSignature) continue;
 							// A captured signature is authoritative even when the model id is an opaque ARN:
