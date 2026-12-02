@@ -55,6 +55,7 @@ import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspEditorDecoration, TspEffect, TspPickerLevel, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
 import "../styles/composer";
+import { CHIP_BAND_ROWS } from "../styles/composer/chips";
 import type { UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
 import { mentionTypedPart } from "../../autocomplete/mentions/parse";
 import { mentionScopeToken } from "../../autocomplete/mentions/scopes";
@@ -562,14 +563,21 @@ export class Composer {
 
 	/** Undo the last change. */
 	undo(): void {
-		const last = this.#history.undo({ text: this.#text(), cursor: this.#cursor() });
-		if (!last) return;
+		this.#stepHistory("undo");
+	}
+
+	#stepHistory(direction: "undo" | "redo"): void {
+		// A speech preview must never become an undo or redo snapshot.
+		if (this.#volatile.peek()) return;
+		const snapshot = this.#history[direction]({ text: this.#text(), cursor: this.#cursor() });
+		if (!snapshot) return;
+		this.field.fieldSelection!.anchor = null;
 		this.#typingAt = -1;
 		this.#closeCompletion();
 		this.#revision++;
 		batch(() => {
-			this.#text.set(last.text);
-			this.#cursor.set(last.cursor);
+			this.#text.set(snapshot.text);
+			this.#cursor.set(Math.min(snapshot.cursor, snapshot.text.length));
 		});
 	}
 
@@ -1258,6 +1266,18 @@ export class Composer {
 		const text = this.#text();
 		return this.#atoms().filter(atom => atom.kind !== "token" && text.includes(atom.label));
 	}
+
+	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
+	chipRanges(): readonly { readonly from: number; readonly to: number }[] {
+		return atomRanges(this.#text(), this.#atoms());
+	}
+
+	/**
+	 * Rows the terminal's attachment band takes above the editor: one 12×4 chip card plus its
+	 * borders while the draft has chips, 0 without (`paintChips` paints a fixed-height band).
+	 * Memoized, so readers rerun only when a chip appears or the last one leaves, not per keystroke.
+	 */
+	readonly chipsBandRows = computed(() => (this.chips().length > 0 ? CHIP_BAND_ROWS : 0));
 
 	/**
 	 * A paste into the field: the app's handlers first ({@link addPasteHandler}), then a large
@@ -2003,6 +2023,10 @@ export class Composer {
 		}
 		if (this.#backslashSubmit(key)) return true;
 		const bindings = getKeybindings();
+		if (!vim && bindings.matches(key, "tui.editor.redo")) {
+			this.#stepHistory("redo");
+			return true;
+		}
 		const submit = bindings.matches(key, "tui.input.submit");
 		const tab = bindings.matches(key, "tui.input.tab");
 		const right = bindings.matches(key, "tui.editor.cursorRight");

@@ -292,7 +292,7 @@ impl GitRepo {
 		if cancel.is_some_and(CancellationToken::is_cancelled) {
 			return Err(Error::Canceled);
 		}
-		let repo = self.gix()?;
+		let repo = self.gix_commit()?;
 		// Git rejects a malformed value before doing any work; reading it as
 		// `false` would silently write unsigned commits.
 		let sign = repo
@@ -321,7 +321,7 @@ impl GitRepo {
 			.then(|| write_index_tree(&repo, &index))
 			.transpose()?;
 		if !options.no_verify {
-			run_commit_hook(self, "pre-commit", &[], options)?;
+			run_commit_hook(self, &repo, "pre-commit", &[], options)?;
 			// The hook may have edited the index.
 			index = load_index()?;
 			reject_unmerged_index(&index, "git commit")?;
@@ -423,13 +423,14 @@ impl GitRepo {
 		// and later hooks must not keep the next commit waiting.
 		let commit_editmsg = self.info().git_dir.join("COMMIT_EDITMSG");
 		let editmsg_read = !options.no_verify
-			&& (self.hook_path("commit-msg")?.is_some() || hook_configured(self, "commit-msg")?);
+			&& (self.hook_path_in(&repo, "commit-msg").is_some()
+				|| hook_configured(&repo, "commit-msg"));
 		// Git writes the message before `prepare-commit-msg` and runs that hook
 		// even under `--no-verify`, so a session commit writes the shared file
 		// too.
 		let prepare_writes = git_like
-			&& (self.hook_path("prepare-commit-msg")?.is_some()
-				|| hook_configured(self, "prepare-commit-msg")?);
+			&& (self.hook_path_in(&repo, "prepare-commit-msg").is_some()
+				|| hook_configured(&repo, "prepare-commit-msg"));
 		let shared = if editmsg_read || prepare_writes {
 			Some(shared_repository_policy(&repo)?)
 		} else {
@@ -445,6 +446,7 @@ impl GitRepo {
 			// Git runs `prepare-commit-msg` even under `--no-verify`.
 			run_commit_hook(
 				self,
+				&repo,
 				"prepare-commit-msg",
 				&[message_file.path.as_os_str(), OsStr::new("message")],
 				options,
@@ -462,7 +464,7 @@ impl GitRepo {
 		if editmsg_read {
 			let shared = shared.expect("a commit-msg hook implies the shared-file lock");
 			write_commit_editmsg(&commit_editmsg, &message, shared)?;
-			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], options)?;
+			run_commit_hook(self, &repo, "commit-msg", &[message_file.path.as_os_str()], options)?;
 			message = fs::read_to_string(&message_file.path)
 				.map_err(|err| Error::backend("git commit read hook-edited message", err))?;
 		}
@@ -556,7 +558,7 @@ impl GitRepo {
 		} else {
 			Vec::new()
 		};
-		let _ = run_commit_hook(self, "post-commit", &[], options);
+		let _ = run_commit_hook(self, &repo, "post-commit", &[], options);
 		Ok((id.to_hex().to_string(), notes))
 	}
 
@@ -1263,16 +1265,18 @@ impl GitRepo {
 	/// or else the shared `hooks` directory, which linked worktrees read from
 	/// the common dir. `None` when the hook is missing or not executable.
 	pub fn hook_path(&self, name: &str) -> Result<Option<PathBuf>> {
-		let dir = self
-			.gix()?
-			.config_snapshot()
-			.string("core.hooksPath")
-			.map_or_else(
-				|| self.info().common_dir.join("hooks"),
-				|value| self.root().join(value.to_str_lossy().as_ref()),
-			);
+		Ok(self.hook_path_in(&self.gix()?, name))
+	}
+
+	/// [`Self::hook_path`] read through `repo`'s config; the commit path passes
+	/// its handle so a `core.hooksPath` from `GIT_CONFIG_GLOBAL` applies.
+	fn hook_path_in(&self, repo: &gix::Repository, name: &str) -> Option<PathBuf> {
+		let dir = repo.config_snapshot().string("core.hooksPath").map_or_else(
+			|| self.info().common_dir.join("hooks"),
+			|value| self.root().join(value.to_str_lossy().as_ref()),
+		);
 		let hook = dir.join(name);
-		Ok(hook_is_executable(&hook).then_some(hook))
+		hook_is_executable(&hook).then_some(hook)
 	}
 
 	/// Remove a linked worktree, returning false when dirty and not forced.
@@ -1642,12 +1646,13 @@ const SESSION_HOOK_ENV: [(&str, &str); 3] =
 /// failure.
 fn run_commit_hook(
 	repository: &GitRepo,
+	repo: &gix::Repository,
 	name: &str,
 	args: &[&OsStr],
 	options: &CommitOptions,
 ) -> Result<()> {
-	let configured = hook_configured(repository, name)?;
-	let mut command = match repository.hook_path(name)? {
+	let configured = hook_configured(repo, name);
+	let mut command = match repository.hook_path_in(repo, name) {
 		// Windows CreateProcess cannot execute a shebang script directly.
 		Some(hook) if !configured && !cfg!(windows) => Command::new(hook),
 		None if !configured => return Ok(()),
@@ -1713,8 +1718,7 @@ fn run_commit_hook(
 /// runs such config-defined hooks in addition to the hooks-directory file;
 /// `hook.<id>.enabled = false` disables the hook, and an empty `event =`
 /// clears earlier event entries for that hook.
-fn hook_configured(repository: &GitRepo, name: &str) -> Result<bool> {
-	let repo = repository.gix()?;
+fn hook_configured(repo: &gix::Repository, name: &str) -> bool {
 	let config = repo.config_snapshot();
 	let mut seen = HashSet::new();
 	for section in config.sections_by_name("hook").into_iter().flatten() {
@@ -1740,10 +1744,10 @@ fn hook_configured(repository: &GitRepo, name: &str) -> Result<bool> {
 			}
 		}
 		if active {
-			return Ok(true);
+			return true;
 		}
 	}
-	Ok(false)
+	false
 }
 
 /// Write a signed commit object through `git commit-tree -S`, which runs the
@@ -4938,17 +4942,17 @@ mod tests {
 		let (temp, _) = fixture();
 		git(temp.path(), &["config", "hook.disabled.event", "commit-msg"]);
 		git(temp.path(), &["config", "hook.disabled.enabled", "false"]);
-		let repo = GitRepo::require(temp.path()).unwrap();
-		assert!(!hook_configured(&repo, "commit-msg").unwrap());
+		let repo = GitRepo::require(temp.path()).unwrap().gix().unwrap();
+		assert!(!hook_configured(&repo, "commit-msg"));
 
 		git(temp.path(), &["config", "hook.cleared.event", "commit-msg"]);
 		git(temp.path(), &["config", "--add", "hook.cleared.event", ""]);
-		let repo = GitRepo::require(temp.path()).unwrap();
-		assert!(!hook_configured(&repo, "commit-msg").unwrap());
+		let repo = GitRepo::require(temp.path()).unwrap().gix().unwrap();
+		assert!(!hook_configured(&repo, "commit-msg"));
 
 		git(temp.path(), &["config", "hook.active.event", "commit-msg"]);
-		let repo = GitRepo::require(temp.path()).unwrap();
-		assert!(hook_configured(&repo, "commit-msg").unwrap());
+		let repo = GitRepo::require(temp.path()).unwrap().gix().unwrap();
+		assert!(hook_configured(&repo, "commit-msg"));
 	}
 
 	#[cfg(unix)]
