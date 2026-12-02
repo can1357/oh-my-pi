@@ -1,7 +1,16 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { $which, isEnoent, type RuntimeInstallPhase, withFileLock } from "@oh-my-pi/pi-utils";
+import { $which, $whichAll, isEnoent, type RuntimeInstallPhase, withFileLock } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
+
+/**
+ * Microsoft Store's Python execution aliases sit in a `WindowsApps` directory
+ * and open the Store instead of running an interpreter. They resolve through
+ * `PATH` like a real Python, so discovery must skip them.
+ */
+export function isWindowsStorePythonAlias(pythonPath: string): boolean {
+	return process.platform === "win32" && /[\\/]WindowsApps[\\/]/i.test(pythonPath);
+}
 
 /** Version-keyed Python environment provisioned by uv or a compatible system interpreter. */
 export interface ManagedVenvOptions {
@@ -26,7 +35,9 @@ async function systemPython(options: ManagedVenvOptions): Promise<string> {
 	const { min, below } = options.python;
 	const probe =
 		"import sys; lo,hi=(tuple(map(int,v.split('.'))) for v in sys.argv[1:]); sys.exit(0 if lo <= sys.version_info[:2] < hi else 1)";
-	const candidates = new Set([$which("python3"), $which("python")]);
+	const candidates = new Set(
+		[...$whichAll("python3"), ...$whichAll("python")].filter(python => !isWindowsStorePythonAlias(python)),
+	);
 	for (const python of candidates) {
 		if (!python) continue;
 		const check = await $`${python} -c ${probe} ${min} ${below}`.quiet().nothrow();
