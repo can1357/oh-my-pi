@@ -1,4 +1,5 @@
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -9,6 +10,17 @@ _DARWIN_RUSTC_ENV_FILES = select({
     "@platforms//os:macos": ["//bazel/toolchains/darwin:rustc_sdk_env"],
     "//conditions:default": [],
 })
+
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "RUSTY_V8_ARCHIVE": "${pwd}/external/+rusty_v8_prebuilt_repository+rusty_v8_prebuilts",
+    },
+    data = ["@rusty_v8_prebuilts//:all"],
+    edition = "2024",
+    deps = all_crate_deps(build = True),
+)
 
 rust_binary(
     name = "omp_v8_eval",
@@ -31,7 +43,7 @@ rust_binary(
         "//bazel/triples:aarch64-pc-windows-msvc": ["-Ctarget-feature=+crt-static"],
         "//conditions:default": [],
     }),
-    deps = all_crate_deps(normal = True),
+    deps = all_crate_deps(normal = True) + [":build_script"],
 )
 
 rust_test(

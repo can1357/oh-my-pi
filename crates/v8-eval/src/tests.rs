@@ -600,3 +600,42 @@ fn reentrant_console_and_oversized_codec_or_yaml_inputs_are_bounded() {
 	assert_eq!(parsed["yamlDepthRejected"], true);
 	assert_eq!(parsed["writePathRejected"], true);
 }
+
+#[test]
+fn minimal_icu_data_supports_unicode_timezones_and_en_intl() {
+	let mut h = TestHarness::new(64);
+	let code = r#"(async () => {
+		const nfc = "\u0065\u0301".normalize("NFC");
+		const greek = /\p{Script=Greek}/u.test("Ω");
+		const dt = new Intl.DateTimeFormat("en-US", {
+			timeZone: "America/New_York",
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit",
+			hour: "2-digit",
+			hour12: false,
+		}).format(new Date(0));
+		const num = new Intl.NumberFormat("en-US").format(1234.5);
+		const cmp = new Intl.Collator("en").compare("a", "b");
+		const enFr = new Intl.DisplayNames(["en"], { type: "language" }).of("fr");
+		const jaFr = new Intl.DisplayNames(["ja"], { type: "language" }).of("fr");
+		__omp_set_final_expr__(JSON.stringify({ nfc, greek, dt, num, cmp, enFr, jaFr }));
+	})()"#;
+	let (out, _) = h.run_as("r_icu", code, "cell.js", true);
+	assert_ok(&out);
+	let text = text_output(&out);
+	let parsed: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+	assert_eq!(parsed["nfc"], "\u{00e9}");
+	assert_eq!(parsed["greek"], true);
+	assert!(parsed["dt"].as_str().unwrap().contains("1969"));
+	assert_eq!(parsed["num"], "1,234.5");
+	assert_eq!(parsed["cmp"], -1);
+	assert_eq!(parsed["enFr"], "French");
+	// `lang/ja.res` is stripped from `icudt78l-minimal.dat`; if
+	// `librusty_v8.a`'s full `icudtl_dat.o` were linked in (e.g. after an ICU
+	// major version bump), `jaFr` would resolve to "フランス語".
+	assert_ne!(
+		parsed["jaFr"], "フランス語",
+		"full ICU data was linked instead of icudt78_dat override"
+	);
+}
