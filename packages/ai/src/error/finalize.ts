@@ -1,7 +1,11 @@
 import type { Api } from "../types";
 import { callerAbortReason } from "./abort";
 import type { AbortSourceTracker } from "../utils/abort";
-import type { CapturedHttpErrorResponse, RawHttpRequestDump } from "../utils/http-inspector";
+import {
+	type CapturedHttpErrorResponse,
+	type RawHttpRequestDump,
+	stripRawHttpRequestDiagnostics,
+} from "../utils/http-inspector";
 import { classify, classifyMessage, status } from "./flags";
 import { formatMessage } from "./format";
 
@@ -31,7 +35,10 @@ export interface FinalizeResult {
 	status: number | undefined;
 	/** `"aborted"` when the caller cancelled, otherwise `"error"`. */
 	stopReason: "aborted" | "error";
-	/** User-facing message: a local abort reason, else the caller's abort reason, else from {@link formatMessage}. */
+	/**
+	 * User-facing message: a local abort reason, else the caller's abort reason, else from {@link formatMessage}.
+	 * Never blank: an error that formats to nothing is described by {@link describeBlankError}.
+	 */
 	message: string;
 }
 
@@ -56,9 +63,14 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		const callerReason = opts.abortTracker
 			? opts.abortTracker.getCallerAbortReason()
 			: callerAbortReason(opts.signal);
-		message = localReason?.message ?? callerReason ?? (await formatMessage(error, opts));
+		message = localReason?.message ?? callerReason ?? (error == null ? "" : await formatMessage(error, opts));
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
+	}
+	// Judge only the provider-facing text: local request-dump lines name no cause.
+	const providerText = stripRawHttpRequestDiagnostics(message);
+	if (!providerText.trim()) {
+		message = `${describeBlankError(error, opts.provider, currentStatus)}${message.slice(providerText.length)}`;
 	}
 
 	// A captured status is transport context for the original error. Put it at
@@ -82,4 +94,24 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		stopReason: aborted ? "aborted" : "error",
 		message,
 	};
+}
+
+/**
+ * Cause text for a failure that formats to nothing: an `Error` with an empty
+ * message, an error frame without a payload, or a thrown `undefined`. Names the
+ * provider and whatever the error still carries (HTTP status, error code or
+ * type, its cause's message), else the kind of value thrown.
+ */
+function describeBlankError(error: unknown, provider: string | undefined, httpStatus: number | undefined): string {
+	const details: string[] = [];
+	if (httpStatus !== undefined) details.push(`HTTP ${httpStatus}`);
+	if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" && error.code) {
+		details.push(error.code);
+	}
+	const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message.trim() : "";
+	if (cause) details.push(cause);
+	if (details.length === 0) {
+		details.push(error instanceof Error ? `${error.name} without a message` : `${String(error)} thrown`);
+	}
+	return `${provider ?? "Provider"} request failed: ${details.join(", ")}`;
 }
