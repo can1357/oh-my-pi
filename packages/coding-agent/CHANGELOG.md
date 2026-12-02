@@ -1,13 +1,6 @@
 # Changelog
 
 ## [Unreleased]
-### Added
-
-- Added the billed cost to each request's transcript usage row, alongside tokens, TTFT, and throughput.
-
-### Added
-
-- Added the billed cost to each request's transcript usage row, alongside tokens, TTFT, and throughput.
 
 ### Breaking Changes
 
@@ -16,6 +9,8 @@
 ### Added
 
 - The `usage` status segment shows `limited 1/2 (10h 42m)` when a provider's retry-after refusal (e.g. a Gemini daily per-user quota) stopped some of its accounts for the active model, refreshing right after the failed turn; `/usage` lists the same accounts as exhausted until their reset
+- Added per-request cost estimates to transcript usage rows, including grouped read-only calls; subscription estimates use the `S` unit where applicable, and `display.showRequestCost` toggles them (on by default) ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
+
 - SDK `allowRestrictedExtensionTools: true` lets a `restrictToolNames` session (and its restricted subagents) admit tools registered by its bound extensions, including same-name overrides such as a sandboxed `bash`; they start active only when named in `toolNames` ([#20291](https://github.com/can1357/oh-my-pi/issues/20291))
 - A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
 - Each file a bash run or eval cell changes outside the edit tools (`sed -i`, redirections, the programs it runs, a JS cell's `node:fs`/`Bun.write` writes, eval's `sh()`/`write()`) now follows the call in the transcript as its own Edit or Write card
@@ -26,12 +21,6 @@
 - Local dictation model `local/gigaam-multilingual-v2` (GigaAM Multilingual v2): 21 languages including Russian, Kazakh, Uzbek and Tatar, with punctuated output ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH))
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
-- Added each request's list-price estimate to transcript usage rows, including grouped read-only calls ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
-- Added per-request list-price estimates to transcript usage rows, including grouped read-only calls; toggle with `display.showRequestCost` (on by default) ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
-- Added per-request cost estimates to transcript usage rows, including grouped read-only calls; subscription estimates use the `S` unit where applicable, and `display.showRequestCost` toggles them (on by default) ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
-- Added each request's list-price estimate to transcript usage rows, including grouped read-only calls ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
-- Added per-request list-price estimates to transcript usage rows, including grouped read-only calls; toggle with `display.showRequestCost` (on by default) ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
-- Added per-request cost estimates to transcript usage rows, including grouped read-only calls; subscription estimates use the `S` unit where applicable, and `display.showRequestCost` toggles them (on by default) ([#21194](https://github.com/can1357/oh-my-pi/pull/21194) by [@slact](https://github.com/slact)).
 - Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
 
