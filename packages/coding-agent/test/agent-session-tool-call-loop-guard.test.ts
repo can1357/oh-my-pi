@@ -215,6 +215,55 @@ describe("AgentSession tool-call loop guard", () => {
 		},
 	);
 
+	it("counts an empty vibe_wait poll a cell makes, though vibe_wait is exempt by default (issue #18871)", async () => {
+		const emptyPoll = "No turns in flight to wait for.";
+		const pollTool: AgentTool = {
+			...mockTool("vibe_wait", emptyPoll),
+			execute: async () => ({ content: [{ type: "text", text: emptyPoll }], useless: true, noop: true }),
+		};
+		const cellSession = cellSessionFor(() => current!, [pollTool]);
+		const cellTool: AgentTool = {
+			name: "run_cell",
+			label: "Run cell",
+			description: "Mock cell tool that polls vibe_wait three times",
+			parameters: type({ "code?": "string" }),
+			execute: async () => {
+				for (let index = 0; index < 3; index++) {
+					await callSessionTool(
+						"vibe_wait",
+						{ sessions: ["worker"], timeout: 600 },
+						{ session: cellSession, parentToolCallId: "tc-cell" },
+					);
+				}
+				return { content: [{ type: "text" as const, text: "3 polls" }] };
+			},
+		};
+		const mock = createMockModel({
+			provider: "openai",
+			responses: [toolCallResponse("run_cell", { code: "poll" }, "tc-cell"), { content: ["Stopped polling."] }],
+		});
+		const { session, settings } = harness.create({
+			mock,
+			model: mock,
+			tools: [cellTool],
+			agent: { convertToLlm },
+			settings: {
+				"todo.enabled": false,
+				"model.toolCallLoopGuard.enabled": true,
+				"model.toolCallLoopGuard.threshold": 2,
+			},
+		});
+		current = session;
+		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
+
+		await session.prompt("poll the worker");
+		await session.waitForIdle();
+
+		// The second empty poll reaches the threshold, so the cell's streak is redirected at the turn's end.
+		expect(mock.calls).toHaveLength(2);
+		expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("tool_call_loop_detected");
+	});
+
 	it("redirects a streak of varied calls to tools that do not exist (issue #10876)", async () => {
 		const { mock, redirects } = await run(
 			mockTool("write", "written"),
