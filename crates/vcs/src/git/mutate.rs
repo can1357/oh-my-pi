@@ -1426,7 +1426,13 @@ fn export_git_exec_path(command: &mut Command, cwd: &Path) {
 	let Some(exec_path) = exec_path else {
 		return;
 	};
-	let mut path = OsString::from(exec_path);
+	// Git keeps the exported value verbatim, but anchors the PATH entry
+	// before starting the hook so it survives a change of directory.
+	let mut path = if Path::new(exec_path).is_absolute() {
+		OsString::from(exec_path)
+	} else {
+		cwd.join(exec_path).into_os_string()
+	};
 	if let Some(inherited) = std::env::var_os("PATH") {
 		path.push(if cfg!(windows) { ";" } else { ":" });
 		path.push(inherited);
@@ -3207,31 +3213,39 @@ mod tests {
 		assert_eq!(fs::read_to_string(&log).unwrap(), expected);
 	}
 
-	/// Hooks get the `GIT_EXEC_PATH` and exec-path-first `PATH` that `git
-	/// commit` exports even when the parent environment lacks the variable;
-	/// formatters use it to detect hook mode. The test re-runs itself without
-	/// `GIT_EXEC_PATH` so the runner's environment cannot mask the gap.
+	/// Compare native and helper hook environments with an unset or relative
+	/// `GIT_EXEC_PATH`. The PATH entry must work even after the hook changes
+	/// directories.
 	#[cfg(unix)]
 	#[test]
 	fn commit_hooks_see_git_exec_path_like_git_commit() {
 		const TEST: &str = "git::mutate::tests::commit_hooks_see_git_exec_path_like_git_commit";
 		if std::env::var_os("OMP_VCS_HOOK_EXEC_PATH_CHILD").is_none() {
-			let output = Command::new(std::env::current_exe().unwrap())
-				.args(["--exact", TEST])
-				.env("OMP_VCS_HOOK_EXEC_PATH_CHILD", "1")
-				.env_remove("GIT_EXEC_PATH")
-				.output()
-				.unwrap();
-			let stdout = String::from_utf8_lossy(&output.stdout);
-			// A renamed test would run nothing and pass.
-			assert!(
-				output.status.success() && stdout.contains(" 1 passed;"),
-				"{stdout}{}",
-				String::from_utf8_lossy(&output.stderr)
-			);
+			for exec_path in [None, Some("relative-git-exec")] {
+				let mut command = Command::new(std::env::current_exe().unwrap());
+				command
+					.args(["--exact", TEST])
+					.env("OMP_VCS_HOOK_EXEC_PATH_CHILD", "1")
+					.env_remove("GIT_EXEC_PATH");
+				if let Some(exec_path) = exec_path {
+					command.env("GIT_EXEC_PATH", exec_path);
+				}
+				let output = command.output().unwrap();
+				let stdout = String::from_utf8_lossy(&output.stdout);
+				// A renamed test would run nothing and pass.
+				assert!(
+					output.status.success() && stdout.contains(" 1 passed;"),
+					"GIT_EXEC_PATH={exec_path:?}: {stdout}{}",
+					String::from_utf8_lossy(&output.stderr)
+				);
+			}
 			return;
 		}
-		let (temp, repo) = fixture();
+		let (temp, _) = fixture();
+		// Git can spell a symlinked temp root (such as /var on macOS)
+		// differently.
+		let root = fs::canonicalize(temp.path()).unwrap();
+		let repo = GitRepo::require(&root).unwrap();
 		let log = temp.path().join(".git").join("env");
 		install_hook(
 			&temp,
@@ -3241,7 +3255,7 @@ mod tests {
 				log.display()
 			),
 		);
-		git(temp.path(), &["commit", "-q", "--allow-empty", "-m", "native"]);
+		git(&root, &["commit", "-q", "--allow-empty", "-m", "native"]);
 		let native = fs::read_to_string(&log).unwrap();
 		assert!(!native.starts_with("unset\n"), "{native}");
 		let alt = alternate_index(&temp);
