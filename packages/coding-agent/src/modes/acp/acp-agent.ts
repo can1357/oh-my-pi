@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, VERSION } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -45,6 +45,7 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
+import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { Settings } from "../../config/settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
@@ -2673,26 +2674,14 @@ export class AcpAgent implements Agent {
 			if (current?.enabled && current.planFilePath !== planFilePath) {
 				session.setPlanModeState({ ...current, planFilePath });
 			}
-			const normalizedTitle = normalizePlanTitle(resolvedTitle).title;
-			// Without elicitation.form the confirmation cannot be shown, so a retry of
-			// propose would hit the same refusal. The client still presents its mode selector,
-			// and a Default switch is the path that ends plan mode here (#applyModeChange), so the
-			// refusal names it. A Default switch during the plan read clears the state, so only
-			// claim that plan mode stays on when it is still on.
-			const stillPlanning = current?.enabled ? " Plan mode stays on." : "";
-			const text =
-				this.#clientCapabilities?.elicitation?.form == null
-					? `Plan approval needs a client that can show a confirmation form, and this client cannot.${stillPlanning} Do not call propose again. Show the plan to the user in your reply, and ask them to switch the session to Default mode in the client to start implementation.`
-					: `Plan refinement requested. Update the plan file, then submit ${normalizedTitle} with \`propose\` again when ready.`;
-			return {
-				content: [
-					{
-						type: "text" as const,
-						text,
-					},
-				],
-				details,
-			};
+			// Without elicitation.form a retried propose hits the same refusal; a Default mode switch
+			// (#applyModeChange) is the way out, and it may already have cleared plan mode.
+			const text = prompt.render(acpPlanNotApprovedPrompt, {
+				noForm: this.#clientCapabilities?.elicitation?.form == null,
+				stillPlanning: current?.enabled === true,
+				title: normalizePlanTitle(resolvedTitle).title,
+			});
+			return { content: [{ type: "text" as const, text }], details };
 		}
 		// Approved. Set the plan reference so the next turn injects the plan
 		// content as context (the file keeps its agent-chosen name — no rename),
