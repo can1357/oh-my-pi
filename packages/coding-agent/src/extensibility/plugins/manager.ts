@@ -20,7 +20,7 @@ import { refreshBunGitCache } from "./bun-git-cache";
 import { linkPluginDirectory } from "./directory-link";
 import { type GitSource, parseGitUrl } from "./git-url";
 import { resolvePluginManifestEntries } from "./loader";
-import { DEPENDENCY_INSTALL_ARGS } from "./marketplace/cache";
+import { DEPENDENCY_INSTALL_ARGS, readDeclaredDependencies } from "./marketplace/cache";
 import { getInstalledPluginsRegistryPath, readInstalledPluginsRegistry } from "./marketplace/registry";
 import { parsePluginId } from "./marketplace/types";
 import { extractPackageName, parsePluginSpec } from "./parser";
@@ -1248,16 +1248,11 @@ export class PluginManager {
 				for (const entry of entries) {
 					if (checkedInstallPaths.has(entry.installPath)) continue;
 					checkedInstallPaths.add(entry.installPath);
-					let manifest: { dependencies?: Record<string, string> };
-					try {
-						manifest = await Bun.file(path.join(entry.installPath, "package.json")).json();
-					} catch (err) {
-						if (isEnoent(err)) continue;
-						throw err;
-					}
 					const isInstalled = (dependency: string) =>
 						fs.existsSync(path.join(entry.installPath, "node_modules", dependency));
-					const missing = Object.keys(manifest.dependencies ?? {}).filter(dependency => !isInstalled(dependency));
+					const missing = (await readDeclaredDependencies(entry.installPath)).filter(
+						dependency => !isInstalled(dependency),
+					);
 					if (missing.length === 0) continue;
 					let fixed = false;
 					if (options.fix) {
