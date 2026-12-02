@@ -87,9 +87,7 @@ describe("UiHelpers.updatePendingMessagesDisplay", () => {
 		const { ctx, queue, dequeued } = contextFor(fixture.session);
 		const helpers = new UiHelpers(ctx);
 		helpers.updatePendingMessagesDisplay();
-		expect(queue.groups.peek()).toEqual([
-			{ kind: "steering", label: "Steering", messages: ["/skill:test-skill arg1 arg2"] },
-		]);
+		expect(queue.groups.peek()).toEqual([{ kind: "steering", messages: ["/skill:test-skill arg1 arg2"] }]);
 		expect(queue.dequeueKey.peek()).toBe("alt+up");
 		queue.onEdit?.();
 		expect(dequeued()).toBe(1);
@@ -107,9 +105,7 @@ describe("UiHelpers.updatePendingMessagesDisplay", () => {
 
 		const main = contextFor(fixture.session, { compactionQueuedMessages });
 		new UiHelpers(main.ctx).updatePendingMessagesDisplay();
-		expect(main.queue.groups.peek()).toEqual([
-			{ kind: "steering", label: "Steering", messages: ["main compaction"] },
-		]);
+		expect(main.queue.groups.peek()).toEqual([{ kind: "steering", messages: ["main compaction"] }]);
 	});
 
 	it("groups yield follow-ups under one heading, in order", () => {
@@ -119,7 +115,7 @@ describe("UiHelpers.updatePendingMessagesDisplay", () => {
 		const { ctx, queue } = contextFor(fixture.session);
 		new UiHelpers(ctx).updatePendingMessagesDisplay();
 		expect(queue.groups.peek()).toEqual([
-			{ kind: "follow-up", label: "After yield", messages: ["inspect types", "run tests", "summarize"] },
+			{ kind: "follow-up", messages: ["inspect types", "run tests", "summarize"] },
 		]);
 	});
 });

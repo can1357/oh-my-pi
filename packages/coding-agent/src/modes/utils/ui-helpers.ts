@@ -40,6 +40,7 @@ import {
 } from "../../session/transcript/transcript-render-helpers";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
+import type { QueuedMessageGroup } from "../../ui/dock/queue";
 import type { Shell, TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
@@ -1139,12 +1140,11 @@ export class UiHelpers {
 		const queue = this.ctx.hud.queue;
 		queue.dequeueKey.set(this.ctx.keybindings.keysFor("app.message.dequeue")[0] ?? "alt+up");
 		queue.onEdit = () => this.ctx.handleDequeue();
-		queue.groups.set(
-			[
-				{ kind: "steering" as const, label: "Steering", messages: steeringMessages },
-				{ kind: "follow-up" as const, label: "After yield", messages: followUpMessages },
-			].filter(group => group.messages.length > 0),
-		);
+		const groups: QueuedMessageGroup[] = [
+			{ kind: "steering", messages: steeringMessages },
+			{ kind: "follow-up", messages: followUpMessages },
+		];
+		queue.groups.set(groups.filter(group => group.messages.length > 0));
 	}
 
 	queueCompactionMessage(
