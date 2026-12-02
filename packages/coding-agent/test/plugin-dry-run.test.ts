@@ -1,25 +1,13 @@
-/**
- * Regression tests for `--dry-run` on `omp plugin` actions beyond install/uninstall/link.
- *
- * These actions used to accept `--dry-run` and silently apply their change:
- * `upgrade --dry-run` rewrote installed_plugins.json and replaced the plugin's
- * cache directory, and `marketplace update --dry-run` rewrote the catalog cache.
- * `upgrade` now previews what the real command would do; the actions with no
- * preview mode refuse the flag. Either way every file and symlink stays as it was.
- *
- * The fixture is a real local-directory marketplace plugin and a linked local
- * plugin in a temp plugins tree, so the assertions run against the files the CLI writes.
- */
 import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type PluginCommandArgs, runPluginCommand } from "@oh-my-pi/pi-coding-agent/cli/plugin-cli";
 import Update from "@oh-my-pi/pi-coding-agent/commands/update";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { CliConfig } from "@oh-my-pi/pi-utils/cli";
+import { initTheme } from "../src/ui/theme/service";
 
 const PLUGIN_ID = "hello@fixmkt";
 const LINKED = "lp";
@@ -65,7 +53,7 @@ describe("plugin --dry-run beyond install, uninstall and link", () => {
 	let output: string[];
 
 	beforeAll(async () => {
-		await initTheme();
+		initTheme();
 	});
 
 	beforeEach(async () => {
@@ -124,232 +112,129 @@ describe("plugin --dry-run beyond install, uninstall and link", () => {
 		await removeWithRetries(root);
 	});
 
-	/** Everything the command printed to stdout so far in this test. */
-	function logged(): string {
+	async function record(run: () => Promise<unknown>): Promise<string> {
+		output.length = 0;
+		await run();
 		return output.join("\n");
 	}
 
-	const previewed: Array<[string, Pick<PluginCommandArgs, "action" | "args">]> = [
-		["upgrade <id>", { action: "upgrade", args: [PLUGIN_ID] }],
-		["upgrade (all plugins)", { action: "upgrade", args: [] }],
-	];
-
-	for (const [label, cmd] of previewed) {
-		test(`${label} --dry-run reports the version change and changes no plugin state`, async () => {
-			const before = await snapshotTree(root);
-
-			await runPluginCommand({ ...cmd, flags: { dryRun: true } });
-
-			expect(logged()).toContain(UPGRADE_PREVIEW);
-			expect(await snapshotTree(root)).toEqual(before);
-		});
+	function command(action: PluginCommandArgs["action"], args: string[] = [], flags: PluginCommandArgs["flags"] = {}) {
+		return runPluginCommand({ action, args, flags });
 	}
 
-	// `upgrade <id>` force-reinstalls whatever the catalog publishes now, while `upgrade` with no id
-	// only touches outdated plugins; the previews must say the same.
-	const reinstalls: Array<[string, string, string]> = [
-		["same", "1.0.0", `Would reinstall ${PLUGIN_ID} (user): 1.0.0 -> 1.0.0`],
-		["older", "0.5.0", `Would downgrade ${PLUGIN_ID} (user): 1.0.0 -> 0.5.0`],
-	];
-
-	for (const [kind, version, expected] of reinstalls) {
-		test(`upgrade <id> --dry-run with a ${kind} catalog version reports the reinstall the real command makes`, async () => {
-			await writeMarketplace(marketplaceDir, "fixmkt", version);
-			const before = await snapshotTree(root);
-
-			await runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: { dryRun: true } });
-			expect(logged()).toContain(expected);
-
-			await runPluginCommand({ action: "upgrade", args: [], flags: { dryRun: true } });
-			expect(logged()).toContain("All marketplace plugins are up to date");
-			expect(await snapshotTree(root)).toEqual(before);
-
-			await runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: {} });
-			expect(logged()).toContain(`Upgraded ${PLUGIN_ID} (user) to ${version}`);
-		});
+	function upgrade(args: string[] = [PLUGIN_ID], dryRun = true) {
+		return record(() => command("upgrade", args, { dryRun }));
 	}
 
-	// A local source that declares no version installs as "0.0.0"; the preview must show that downgrade.
-	test("upgrade <id> --dry-run shows the 0.0.0 fallback of a local plugin with no declared version", async () => {
-		await writeMarketplace(marketplaceDir, "fixmkt", undefined);
-		// The cached catalog keeps the old entry version until the marketplace is updated.
-		await runPluginCommand({ action: "marketplace", args: ["update", "fixmkt"], flags: {} });
+	async function unchanged(run: () => Promise<string>, expected: string): Promise<void> {
+		const before = await snapshotTree(root);
+		expect(await run()).toContain(expected);
+		expect(await snapshotTree(root)).toEqual(before);
+	}
 
-		await runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: { dryRun: true } });
-		expect(logged()).toContain(`Would downgrade ${PLUGIN_ID} (user): 1.0.0 -> 0.0.0`);
-
-		await runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: {} });
-		expect(logged()).toContain(`Upgraded ${PLUGIN_ID} (user) to 0.0.0`);
-	});
-
-	// Tags that are not semver have no known order, so every different tag counts as an upgrade,
-	// and both previews must use that same rule.
-	test("upgrade --dry-run with and without an id agree on a non-semver catalog version", async () => {
-		await writeMarketplace(marketplaceDir, "fixmkt", "nightly");
-		const expected = `Would upgrade ${PLUGIN_ID} (user): 1.0.0 -> nightly`;
-
-		await runPluginCommand({ action: "upgrade", args: [], flags: { dryRun: true } });
-		expect(logged()).toContain(expected);
-		output.length = 0;
-
-		await runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: { dryRun: true } });
-		expect(logged()).toContain(expected);
-	});
-
-	test("upgrade <id> --scope --dry-run reports a scope the plugin is not installed in, like the real command", async () => {
+	async function refused(run: () => Promise<unknown>, message: string): Promise<void> {
 		const exit = spyOn(process, "exit").mockImplementation(() => {
 			throw new Error("process.exit");
 		});
-		const before = await snapshotTree(root);
+		try {
+			await expect(run()).rejects.toThrow("process.exit");
+			expect(exit).toHaveBeenCalledWith(1);
+			expect(console.error).toHaveBeenCalledWith(expect.stringContaining(message));
+		} finally {
+			exit.mockRestore();
+		}
+	}
 
-		await expect(
-			runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: { dryRun: true, scope: "project" } }),
-		).rejects.toThrow("process.exit");
+	test.each(["named", "all", "update command"] as const)(
+		"previews upgrades without editing plugin state (%s)",
+		async kind => {
+			const run =
+				kind === "update command"
+					? () => record(() => new Update(["--plugins", "--check"], CLI_CONFIG).run())
+					: () => upgrade(kind === "named" ? [PLUGIN_ID] : []);
+			await unchanged(run, UPGRADE_PREVIEW);
+		},
+	);
 
-		expect(exit).toHaveBeenCalledWith(1);
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining("is not installed in project scope"));
-		expect(await snapshotTree(root)).toEqual(before);
+	test.each([
+		["1.0.0", "reinstall"],
+		["0.5.0", "downgrade"],
+		[undefined, "downgrade"],
+		["nightly", "upgrade"],
+	] as const)("previews %s releases consistently with real upgrade", async (version, verb) => {
+		await writeMarketplace(marketplaceDir, "fixmkt", version);
+		if (!version) await command("marketplace", ["update", "fixmkt"]);
+		const release = version ?? "0.0.0";
+		const expected = `Would ${verb} ${PLUGIN_ID} (user): 1.0.0 -> ${release}`;
+		await unchanged(() => upgrade(), expected);
+		await unchanged(() => upgrade([]), version === "nightly" ? expected : "All marketplace plugins are up to date");
+		expect(await upgrade([PLUGIN_ID], false)).toContain(`Upgraded ${PLUGIN_ID} (user) to ${release}`);
 	});
 
-	test("upgrade --scope --dry-run with no id keeps the --scope warning", async () => {
-		await runPluginCommand({ action: "upgrade", args: [], flags: { dryRun: true, scope: "user" } });
-
+	test("validates --scope only when targeting one plugin", async () => {
+		const before = await snapshotTree(root);
+		await refused(
+			() => command("upgrade", [PLUGIN_ID], { dryRun: true, scope: "project" }),
+			"is not installed in project scope",
+		);
+		const preview = await record(() => command("upgrade", [], { dryRun: true, scope: "user" }));
 		expect(console.error).toHaveBeenCalledWith(expect.stringContaining("--scope is ignored"));
-		expect(logged()).toContain(UPGRADE_PREVIEW);
-	});
-
-	// A release that renames the runtime package onto a name another plugin owns is rejected by the
-	// real upgrade before its first write. The preview reads the same local source, so it must refuse
-	// too instead of promising an upgrade that cannot happen.
-	test("upgrade <id> --dry-run refuses a release whose runtime package name another plugin owns", async () => {
-		await Bun.write(
-			path.join(marketplaceDir, "plugins", "hello", "package.json"),
-			JSON.stringify({ name: LINKED, version: "2.0.0" }),
-		);
-		const exit = spyOn(process, "exit").mockImplementation(() => {
-			throw new Error("process.exit");
-		});
-		const before = await snapshotTree(root);
-
-		await expect(runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: { dryRun: true } })).rejects.toThrow(
-			"process.exit",
-		);
-
-		expect(exit).toHaveBeenCalledWith(1);
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining(`Runtime package name "${LINKED}" conflicts`));
-		expect(logged()).not.toContain(UPGRADE_PREVIEW);
-		expect(await snapshotTree(root)).toEqual(before);
-
-		// The real upgrade refuses it the same way, so the preview promised nothing it would not.
-		await expect(runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: {} })).rejects.toThrow(
-			"process.exit",
-		);
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining(`Runtime package name "${LINKED}" conflicts`));
-	});
-
-	// `upgrade` with no id and the startup auto-update take their rows from checkForUpdates. The
-	// "0.0.0" a source with no declared version falls back to is not a newer version, so it must
-	// stay out of those rows, while the named force-reinstall preview still shows it.
-	test("upgrade --dry-run with no id leaves out a local plugin whose source declares no version", async () => {
-		await writeMarketplace(marketplaceDir, "fixmkt", "nightly");
-		await runPluginCommand({ action: "marketplace", args: ["update", "fixmkt"], flags: {} });
-		await runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: {} });
-		await writeMarketplace(marketplaceDir, "fixmkt", undefined);
-		await runPluginCommand({ action: "marketplace", args: ["update", "fixmkt"], flags: {} });
-		output.length = 0;
-		const before = await snapshotTree(root);
-
-		await runPluginCommand({ action: "upgrade", args: [], flags: { dryRun: true } });
-		expect(logged()).toContain("All marketplace plugins are up to date");
-		expect(logged()).not.toContain("0.0.0");
-
-		await runPluginCommand({ action: "upgrade", args: [], flags: {} });
-		expect(await snapshotTree(root)).toEqual(before);
-
-		// The named command still force-reinstalls it, so its preview still shows the fallback.
-		output.length = 0;
-		await runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: { dryRun: true } });
-		expect(logged()).toContain(`Would upgrade ${PLUGIN_ID} (user): nightly -> 0.0.0`);
-	});
-
-	// The real install builds a cache path from the version the plugin manifest resolves to, not
-	// from the catalog entry's. A manifest version that is unsafe as a path component must stop
-	// the preview with the same error.
-	test("upgrade <id> --dry-run refuses a manifest version that is unsafe as a cache path", async () => {
-		await writeMarketplace(marketplaceDir, "fixmkt", "2.0.0");
-		await Bun.write(
-			path.join(marketplaceDir, "plugins", "hello", ".claude-plugin", "plugin.json"),
-			JSON.stringify({ name: "hello", version: "2/0", description: "fixture" }),
-		);
-		await runPluginCommand({ action: "marketplace", args: ["update", "fixmkt"], flags: {} });
-		const exit = spyOn(process, "exit").mockImplementation(() => {
-			throw new Error("process.exit");
-		});
-		const before = await snapshotTree(root);
-
-		await expect(runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: { dryRun: true } })).rejects.toThrow(
-			"process.exit",
-		);
-
-		expect(exit).toHaveBeenCalledWith(1);
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Invalid version for cache: "2/0"'));
-		expect(await snapshotTree(root)).toEqual(before);
-
-		await expect(runPluginCommand({ action: "upgrade", args: [PLUGIN_ID], flags: {} })).rejects.toThrow(
-			"process.exit",
-		);
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Invalid version for cache: "2/0"'));
-	});
-
-	// `upgradeAllPlugins` skips a row whose install fails, so the no-id preview must not promise it.
-	test("upgrade --dry-run with no id leaves out a row the real run skips", async () => {
-		await Bun.write(
-			path.join(marketplaceDir, "plugins", "hello", "package.json"),
-			JSON.stringify({ name: LINKED, version: "2.0.0" }),
-		);
-		await runPluginCommand({ action: "marketplace", args: ["update", "fixmkt"], flags: {} });
-		output.length = 0;
-		const before = await snapshotTree(root);
-
-		await runPluginCommand({ action: "upgrade", args: [], flags: { dryRun: true } });
-		expect(logged()).toContain("All marketplace plugins are up to date");
-		expect(logged()).not.toContain(UPGRADE_PREVIEW);
-
-		output.length = 0;
-		await runPluginCommand({ action: "upgrade", args: [], flags: {} });
-		expect(logged()).toContain("All marketplace plugins are up to date");
+		expect(preview).toContain(UPGRADE_PREVIEW);
 		expect(await snapshotTree(root)).toEqual(before);
 	});
 
-	test("update --plugins --check reports plugin upgrades and changes no plugin state", async () => {
+	test.each(["runtime conflict", "invalid cache version"] as const)(
+		"refuses a release with %s before changing state",
+		async problem => {
+			const pluginDir = path.join(marketplaceDir, "plugins", "hello");
+			const conflict = problem === "runtime conflict";
+			if (conflict)
+				await Bun.write(path.join(pluginDir, "package.json"), JSON.stringify({ name: LINKED, version: "2.0.0" }));
+			else
+				await Bun.write(
+					path.join(pluginDir, ".claude-plugin", "plugin.json"),
+					JSON.stringify({ name: "hello", version: "2/0" }),
+				);
+			await command("marketplace", ["update", "fixmkt"]);
+			const before = await snapshotTree(root);
+			const message = conflict ? `Runtime package name "${LINKED}" conflicts` : 'Invalid version for cache: "2/0"';
+			for (const dryRun of [true, false]) await refused(() => upgrade([PLUGIN_ID], dryRun), message);
+			if (conflict) {
+				for (const dryRun of [true, false]) {
+					const log = await upgrade([], dryRun);
+					expect(log).toContain("All marketplace plugins are up to date");
+					expect(log).not.toContain(UPGRADE_PREVIEW);
+				}
+			}
+			expect(await snapshotTree(root)).toEqual(before);
+		},
+	);
+
+	test("all-plugin upgrade leaves out an unversioned source installed from a non-semver tag", async () => {
+		for (const version of ["nightly", undefined]) {
+			await writeMarketplace(marketplaceDir, "fixmkt", version);
+			await command("marketplace", ["update", "fixmkt"]);
+			if (version) await upgrade([PLUGIN_ID], false);
+		}
 		const before = await snapshotTree(root);
-
-		await new Update(["--plugins", "--check"], CLI_CONFIG).run();
-
-		expect(logged()).toContain(UPGRADE_PREVIEW);
+		const log = await upgrade([]);
+		expect(log).toContain("All marketplace plugins are up to date");
+		expect(log).not.toContain("0.0.0");
+		await upgrade([], false);
 		expect(await snapshotTree(root)).toEqual(before);
+		expect(await upgrade()).toContain(`Would upgrade ${PLUGIN_ID} (user): nightly -> 0.0.0`);
 	});
 
 	test("install <npm-pkg> --dry-run does not create the plugins package.json", async () => {
 		await fs.rm(path.join(pluginsDir, "package.json"));
-		const before = await snapshotTree(root);
-
-		await runPluginCommand({ action: "install", args: ["left-pad"], flags: { dryRun: true } });
-
-		expect(logged()).toContain("Would install left-pad");
-		expect(await snapshotTree(root)).toEqual(before);
+		await unchanged(() => record(() => command("install", ["left-pad"], { dryRun: true })), "Would install left-pad");
 	});
 
 	test("list --dry-run still lists installed plugins", async () => {
-		const before = await snapshotTree(root);
-
-		await runPluginCommand({ action: "list", args: [], flags: { dryRun: true } });
-
-		expect(logged()).toContain(PLUGIN_ID);
-		expect(await snapshotTree(root)).toEqual(before);
+		await unchanged(() => record(() => command("list", [], { dryRun: true })), PLUGIN_ID);
 	});
 
-	const refused: Array<[string, () => Pick<PluginCommandArgs, "action" | "args"> & Partial<PluginCommandArgs>]> = [
+	const unsupported: Array<[string, () => Pick<PluginCommandArgs, "action" | "args"> & Partial<PluginCommandArgs>]> = [
 		["marketplace update <name>", () => ({ action: "marketplace", args: ["update", "fixmkt"] })],
 		["marketplace update (all)", () => ({ action: "marketplace", args: ["update"] })],
 		["marketplace add", () => ({ action: "marketplace", args: ["add", otherMarketplaceDir] })],
@@ -364,31 +249,16 @@ describe("plugin --dry-run beyond install, uninstall and link", () => {
 		["doctor --fix", () => ({ action: "doctor", args: [], flags: { fix: true } })],
 	];
 
-	for (const [label, cmd] of refused) {
+	for (const [label, cmd] of unsupported) {
 		test(`${label} --dry-run exits 1 and changes no plugin state`, async () => {
 			const before = await snapshotTree(root);
-			const exit = spyOn(process, "exit").mockImplementation(() => {
-				throw new Error("process.exit");
-			});
-			const { flags, ...rest } = cmd();
-
-			await expect(runPluginCommand({ ...rest, flags: { ...flags, dryRun: true } })).rejects.toThrow("process.exit");
-
-			expect(exit).toHaveBeenCalledWith(1);
-			expect(console.error).toHaveBeenCalledWith(expect.stringContaining("--dry-run is not supported"));
+			const { action, args, flags } = cmd();
+			await refused(() => command(action, args, { ...flags, dryRun: true }), "--dry-run is not supported");
 			expect(await snapshotTree(root)).toEqual(before);
 		});
 	}
 
 	test("upgrade <unknown name> --dry-run reports that it is not installed", async () => {
-		spyOn(process, "exit").mockImplementation(() => {
-			throw new Error("process.exit");
-		});
-
-		await expect(
-			runPluginCommand({ action: "upgrade", args: ["nosuchplugin"], flags: { dryRun: true } }),
-		).rejects.toThrow("process.exit");
-
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining("nosuchplugin is not installed"));
+		await refused(() => upgrade(["nosuchplugin"]), "nosuchplugin is not installed");
 	});
 });

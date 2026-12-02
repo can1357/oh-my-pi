@@ -15,9 +15,11 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { initTheme } from "../src/ui/theme/service";
+import { createModeTerminal } from "./helpers/mode-terminal";
+import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 function refusal(result: SessionModeResult): string {
 	if (result.ok) throw new Error("Expected the transition to be refused");
@@ -74,15 +76,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				"compaction.enabled": false,
 				...settings,
 			}),
-			disableExtensionDiscovery: true,
+			...bareSessionOptions(),
 			extensions: [extension],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
 			rules: [],
-			enableMCP: false,
-			enableLsp: false,
 			cacheWarming: "off",
 			workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 		});
@@ -106,8 +102,15 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				events.push(event);
 			});
 		}, settings);
-		const mode = new InteractiveMode(session, "test");
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		const mode = new InteractiveMode(
+			session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
 		cleanups.push(() => mode.stop());
 		await mode.init();
 		const modes = ctx?.sessionModes;
@@ -115,18 +118,37 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		return { session, provider, mode, modes, events };
 	}
 
-	it("a /mission command enters plan, sends its own prompt, and exits without approving or deleting the draft", async () => {
-		let planActiveDuringTurn: boolean | undefined;
-		const { session, provider, modes, events } = await tui(pi => {
-			pi.registerCommand("mission", {
-				description: "plan a mission",
+	function command(name: string, mode: "plan" | "loop"): ExtensionFactory {
+		return pi =>
+			pi.registerCommand(name, {
+				description: `Enter ${mode} and submit an extension prompt`,
 				handler: async (args, ctx) => {
-					const entered = await ctx.sessionModes!.set({ mode: "plan", action: "enter" });
+					const entered = await ctx.sessionModes!.set(
+						mode === "loop" ? { mode, action: "enter", prompt: args } : { mode, action: "enter" },
+					);
 					if (!entered.ok) throw new Error(entered.message);
 					pi.sendUserMessage(args);
 				},
 			});
+	}
+
+	async function observeGoal(onInactive?: () => void) {
+		const seen: Array<[string, boolean]> = [];
+		const live: { session?: AgentSession } = {};
+		const host = await tui(pi => {
+			pi.on("mode_changed", event => {
+				const status = event.state.goal.status;
+				seen.push([status, live.session!.getEnabledToolNames().includes("goal")]);
+				if (status === "inactive") onInactive?.();
+			});
 		});
+		live.session = host.session;
+		return { ...host, seen };
+	}
+
+	it("a /mission command enters plan, sends its own prompt, and exits without approving or deleting the draft", async () => {
+		let planActiveDuringTurn: boolean | undefined;
+		const { session, provider, modes, events } = await tui(command("mission", "plan"));
 		const turnEnded = Promise.withResolvers<void>();
 		provider.fallback = () => {
 			planActiveDuringTurn = session.getPlanModeState()?.enabled === true;
@@ -238,16 +260,9 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("reports native /goal transitions only after the goal tool has been toggled", async () => {
-		const seen: Array<[string, boolean]> = [];
-		const live: { session?: AgentSession } = {};
-		const harness = await tui(pi => {
-			pi.on("mode_changed", event => {
-				seen.push([event.state.goal.status, live.session!.getEnabledToolNames().includes("goal")]);
-			});
-		});
-		live.session = harness.session;
-		await harness.mode.handleGoalModeCommand("set Ship gamma");
-		await harness.mode.handleGoalModeCommand("pause");
+		const { mode, seen } = await observeGoal();
+		await mode.handleGoalModeCommand("set Ship gamma");
+		await mode.handleGoalModeCommand("pause");
 		expect(seen).toEqual([
 			["active", true],
 			["paused", false],
@@ -267,16 +282,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("reports automatic goal completion only once the goal tool is gone", async () => {
-		const seen: Array<[string, boolean]> = [];
-		const live: { session?: AgentSession } = {};
 		const completed = Promise.withResolvers<void>();
-		const { session, provider, modes } = await tui(pi => {
-			pi.on("mode_changed", event => {
-				seen.push([event.state.goal.status, live.session!.getEnabledToolNames().includes("goal")]);
-				if (event.state.goal.status === "inactive") completed.resolve();
-			});
-		});
-		live.session = session;
+		const { session, provider, modes, seen } = await observeGoal(completed.resolve);
 		let calls = 0;
 		provider.fallback = () =>
 			calls++ === 0
@@ -412,16 +419,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 
 	it("repeats an extension's loop prompt after the turn it sent, and resumes a paused loop", async () => {
-		const { session, mode, modes } = await tui(pi => {
-			pi.registerCommand("grind", {
-				description: "loop a prompt",
-				handler: async (args, ctx) => {
-					const entered = await ctx.sessionModes!.set({ mode: "loop", action: "enter", prompt: args });
-					if (!entered.ok) throw new Error(entered.message);
-					pi.sendUserMessage(args);
-				},
-			});
-		});
+		const { session, mode, modes } = await tui(command("grind", "loop"));
 		// The TUI sits idle waiting for input while the extension's turn runs.
 		const nextInput = mode.getUserInput();
 		await session.prompt("/grind polish the docs");
@@ -445,7 +443,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				ctx = context;
 			});
 		});
-		await initializeExtensions(session as AgentSession, {
+		await initializeExtensions(session, {
 			mode: "print",
 			reportSendError: (_action, error) => {
 				throw error;
@@ -454,7 +452,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				throw new Error(error.error);
 			},
 		});
-		expect(ctx).toBeDefined();
-		expect(ctx?.sessionModes).toBeUndefined();
+		if (!ctx) throw new Error("session_start did not run");
+		expect(ctx.sessionModes).toBeUndefined();
 	});
 });

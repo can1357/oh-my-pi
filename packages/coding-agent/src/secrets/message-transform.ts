@@ -8,6 +8,7 @@ import type {
 	ProviderPayload,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
+import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionContext } from "../session/session-context";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
@@ -55,11 +56,20 @@ export function deobfuscateAgentMessages(obfuscator: SecretObfuscator, messages:
 				const summary = deob(message.summary);
 				const shortSummary = message.shortSummary === undefined ? undefined : deob(message.shortSummary);
 				const blocks = message.blocks === undefined ? undefined : deobfuscateTextBlocks(obfuscator, message.blocks);
-				if (summary === message.summary && shortSummary === message.shortSummary && blocks === message.blocks) {
+				const retainedPrompts =
+					message.retainedPrompts === undefined
+						? undefined
+						: deobfuscateTextBlocks(obfuscator, message.retainedPrompts);
+				if (
+					summary === message.summary &&
+					shortSummary === message.shortSummary &&
+					blocks === message.blocks &&
+					retainedPrompts === message.retainedPrompts
+				) {
 					return message;
 				}
 				changed = true;
-				return { ...message, summary, shortSummary, blocks };
+				return { ...message, summary, shortSummary, blocks, retainedPrompts };
 			}
 			default:
 				return message;
@@ -506,12 +516,15 @@ export function obfuscateNativeReplay<
 
 type UserFacingMessage = Extract<Message, { role: "user" | "developer" | "toolResult" }>;
 
-/** Obfuscate `text` blocks of a content array; image and other blocks pass through. */
-function obfuscateTextBlocks(
+/**
+ * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
+ * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
+ */
+export function obfuscateTextBlocks<C extends readonly (TextContent | ImageContent)[]>(
 	obfuscator: SecretObfuscator,
-	content: (TextContent | ImageContent)[],
+	content: C,
 	sharedRegexSecretValues?: ReadonlySet<string>,
-): (TextContent | ImageContent)[] {
+): C | (TextContent | ImageContent)[] {
 	let changed = false;
 	const result = content.map((block): TextContent | ImageContent => {
 		if (block.type !== "text") return block;
@@ -524,12 +537,9 @@ function obfuscateTextBlocks(
 }
 
 /** Restore placeholders in `text` blocks of a content array; image and other blocks pass through. */
-function deobfuscateTextBlocks(
-	obfuscator: SecretObfuscator,
-	content: (TextContent | ImageContent)[],
-): (TextContent | ImageContent)[] {
+function deobfuscateTextBlocks<T extends TextContent | ImageContent>(obfuscator: SecretObfuscator, content: T[]): T[] {
 	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
+	const result = content.map((block): T => {
 		if (block.type !== "text") return block;
 		const text = obfuscator.deobfuscate(block.text);
 		if (text === block.text) return block;
@@ -547,7 +557,9 @@ function deobfuscateTextBlocks(
  * attestation over the function call it rides on, so replaying obfuscated
  * arguments under a signature issued for the raw ones pairs a valid signature
  * with a payload it does not cover. `intent` and `rawBlock` are harness-side
- * fields the signed part never carries, so they keep it.
+ * fields the signed part never carries, so they keep it. Either change also
+ * drops the turn's chat-completions `reasoning_details` envelope, which holds
+ * the raw reasoning text and every call's signature.
  * https://ai.google.dev/gemini-api/docs/thought-signatures
  */
 function obfuscateAssistantContentForReplay(
@@ -561,6 +573,7 @@ function obfuscateAssistantContentForReplay(
 			sharedRegexSecretValues,
 		);
 	let changed = false;
+	let replayStateChanged = false;
 	const result = content.map((block): AssistantMessage["content"][number] => {
 		if (block.type === "text") {
 			const text = obfuscate(block.text);
@@ -572,6 +585,7 @@ function obfuscateAssistantContentForReplay(
 			const thinking = obfuscate(block.thinking);
 			if (thinking === block.thinking) return block;
 			changed = true;
+			replayStateChanged = true;
 			return { ...block, thinking, thinkingSignature: undefined };
 		}
 		if (block.type === "toolCall") {
@@ -580,13 +594,14 @@ function obfuscateAssistantContentForReplay(
 			const rawBlock = block.rawBlock === undefined ? undefined : obfuscate(block.rawBlock);
 			if (args === block.arguments && intent === block.intent && rawBlock === block.rawBlock) return block;
 			changed = true;
-			return args === block.arguments
-				? { ...block, intent, rawBlock }
-				: { ...block, arguments: args, intent, rawBlock, thoughtSignature: undefined };
+			if (args === block.arguments) return { ...block, intent, rawBlock };
+			replayStateChanged = true;
+			return { ...block, arguments: args, intent, rawBlock, thoughtSignature: undefined };
 		}
 		return block;
 	});
-	return changed ? result : content;
+	if (!changed) return content;
+	return replayStateChanged ? dropReasoningDetailsEnvelopes(result) : result;
 }
 
 /**

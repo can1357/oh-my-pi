@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -10,6 +10,31 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("--service-tier", () => {
+	async function fixture() {
+		const auth = await AuthStorage.create(":memory:");
+		return { auth, registry: new ModelRegistry(auth) };
+	}
+
+	async function readTiers(cwd: string, options: CreateAgentSessionOptions) {
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			...options,
+		});
+		try {
+			return session.serviceTierByFamily;
+		} finally {
+			await session.dispose();
+		}
+	}
+
 	it("parses supported OpenAI tiers without leaking the value into the prompt", () => {
 		const parsed = parseArgs(["--service-tier=flex", "hello"]);
 
@@ -24,109 +49,57 @@ describe("--service-tier", () => {
 	});
 
 	it("maps none to an explicit OpenAI service-tier omission", async () => {
-		const authStorage = await AuthStorage.create(":memory:");
+		const { auth, registry } = await fixture();
 		try {
 			const options = await buildSessionOptions(
 				parseArgs(["--service-tier", "none"]),
 				[],
 				SessionManager.inMemory(),
-				new ModelRegistry(authStorage),
+				registry,
 				Settings.isolated(),
 			);
-
 			expect(options.openAIServiceTier).toBeNull();
 		} finally {
-			authStorage.close();
+			auth.close();
 		}
 	});
 
-	it("overrides only the OpenAI family in the live session", async () => {
-		const authStorage = await AuthStorage.create(":memory:");
-		const sessionManager = SessionManager.inMemory();
+	it("overrides the OpenAI tier without changing other families", async () => {
+		const { auth, registry } = await fixture();
 		try {
-			const { session } = await createAgentSession({
-				cwd: process.cwd(),
-				agentDir: process.cwd(),
-				modelRegistry: new ModelRegistry(authStorage),
-				settings: Settings.isolated({ "tier.anthropic": "priority" }),
-				sessionManager,
+			const tiers = await readTiers(process.cwd(), {
+				modelRegistry: registry,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({ "tier.anthropic": "priority", "tier.devin": "priority" }),
 				openAIServiceTier: "flex",
-				disableExtensionDiscovery: true,
-				skills: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				enableMCP: false,
-				enableLsp: false,
 			});
-			try {
-				expect(session.serviceTierByFamily).toEqual({ openai: "flex", anthropic: "priority" });
-			} finally {
-				await session.dispose();
-			}
+			expect(tiers).toEqual({ openai: "flex", anthropic: "priority", devin: "priority" });
 		} finally {
-			authStorage.close();
+			auth.close();
 		}
 	});
 
-	it("persists a resumed OpenAI override without changing other families", async () => {
-		using tempDir = TempDir.createSync("@omp-service-tier-resume-");
-		const authStorage = await AuthStorage.create(":memory:");
-		const sessionFile = path.join(tempDir.path(), "session.jsonl");
-		const seededManager = await SessionManager.open(sessionFile, tempDir.path());
-		seededManager.appendServiceTierChange({ openai: "priority", anthropic: "priority", google: "flex" });
-		await seededManager.flush();
-		await seededManager.close();
+	it("persists the OpenAI override on resume without changing other families", async () => {
+		await using dir = await TempDir.create("@omp-service-tier-resume-");
+		const { auth, registry } = await fixture();
+		const open = () => SessionManager.open(dir.join("session.jsonl"), dir.path());
 		try {
-			const firstManager = await SessionManager.open(sessionFile, tempDir.path());
-			const { session: overridden } = await createAgentSession({
-				cwd: tempDir.path(),
-				agentDir: tempDir.path(),
-				modelRegistry: new ModelRegistry(authStorage),
-				settings: Settings.isolated(),
-				sessionManager: firstManager,
-				openAIServiceTier: "flex",
-				disableExtensionDiscovery: true,
-				skills: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				enableMCP: false,
-				enableLsp: false,
-			});
-			expect(overridden.serviceTierByFamily).toEqual({
-				openai: "flex",
-				anthropic: "priority",
-				google: "flex",
-			});
-			await overridden.dispose();
-
-			const resumedManager = await SessionManager.open(sessionFile, tempDir.path());
-			const { session: resumed } = await createAgentSession({
-				cwd: tempDir.path(),
-				agentDir: tempDir.path(),
-				modelRegistry: new ModelRegistry(authStorage),
-				settings: Settings.isolated(),
-				sessionManager: resumedManager,
-				disableExtensionDiscovery: true,
-				skills: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				enableMCP: false,
-				enableLsp: false,
-			});
-			try {
-				expect(resumed.serviceTierByFamily).toEqual({
-					openai: "flex",
-					anthropic: "priority",
-					google: "flex",
+			const seed = await open();
+			seed.appendServiceTierChange({ openai: "priority", anthropic: "priority", google: "flex" });
+			await seed.flush();
+			await seed.close();
+			const expected = { openai: "flex", anthropic: "priority", google: "flex" } as const;
+			for (const openAIServiceTier of ["flex", undefined] as const) {
+				const tiers = await readTiers(dir.path(), {
+					modelRegistry: registry,
+					sessionManager: await open(),
+					settings: Settings.isolated(),
+					openAIServiceTier,
 				});
-			} finally {
-				await resumed.dispose();
+				expect(tiers).toEqual(expected);
 			}
 		} finally {
-			authStorage.close();
+			auth.close();
 		}
 	});
 });

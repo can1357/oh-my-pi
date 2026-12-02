@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
+import pytest
+
+from robomp.config import Settings
 from robomp.db import Database, iso_seconds_ago, issue_key
 
 
@@ -194,7 +200,27 @@ def test_latest_issue_events_ignore_skipped_noise(db: Database) -> None:
     assert counts["skipped"] == 0
 
 
-def test_reset_stuck_running_recovers(db: Database) -> None:
+def test_abrupt_recovery_backs_off_and_exhausts_only_the_crash_budget(
+    db: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("robomp.db.datetime", Clock)
+    monkeypatch.setattr("robomp.config.random.random", lambda: 0.5)
+    settings.event_max_retries = 2
+    settings.event_retry_delays_raw = "30,60"
+
+    def recover() -> int:
+        with closing(Database(db.path)) as restarted:
+            return restarted.reset_stuck_running(
+                max_retries=settings.event_max_retries, retry_delay_seconds=settings.retry_delay_seconds
+            )
+
     db.record_event(
         delivery_id="d1",
         event_type="issues",
@@ -202,8 +228,12 @@ def test_reset_stuck_running_recovers(db: Database) -> None:
         issue_key="octo/widget#1",
         payload={},
     )
+    # Collision claims also increment attempts without running a handler.
+    for _ in range(3):
+        assert db.claim_next_event() is not None
+        assert db.requeue_event("d1", from_states=("running",))
     row = db.claim_next_event()
-    assert row is not None
+    assert row is not None and row.attempts == 4
     # Capture `started_at` set by the claim so we can prove the recovery flip preserves it.
     with db._lock:  # noqa: SLF001
         before = db._conn.execute(  # noqa: SLF001
@@ -211,16 +241,71 @@ def test_reset_stuck_running_recovers(db: Database) -> None:
         ).fetchone()
     assert before is not None
     assert before["started_at"] is not None
-    # Simulate crash: row still running.
-    recovered = db.reset_stuck_running()
-    assert recovered == 1
-    assert db.get_event("d1").state == "queued"
+    assert recover() == 1
+    stored = db.get_event("d1")
+    assert stored is not None and stored.state == "queued"
+    assert "Orchestrator exited" in (stored.last_error or "")
+    assert "crash 1" in (stored.last_error or "")
     with db._lock:  # noqa: SLF001
         after = db._conn.execute(  # noqa: SLF001
             "SELECT started_at FROM events WHERE delivery_id=?", ("d1",)
         ).fetchone()
     assert after is not None
     assert after["started_at"] == before["started_at"]
+
+    # Restarting while the delivery is queued neither clears nor extends its backoff.
+    for delay in (30, 60):
+        assert recover() == 0
+        now += timedelta(seconds=delay - 1)
+        assert db.claim_next_event() is None
+        now += timedelta(seconds=1)
+        assert db.claim_next_event() is not None
+        assert recover() == 1
+
+    stored = db.get_event("d1")
+    assert stored is not None and stored.state == "failed"
+    assert "crash 3" in (stored.last_error or "")
+    assert "budget exhausted" in (stored.last_error or "")
+    assert db.claim_next_event() is None
+
+
+def test_migration_resumes_legacy_running_delivery_once_and_preserves_other_rows(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    with closing(sqlite3.connect(path)) as old:
+        old.executescript(
+            """
+            CREATE TABLE events (
+              delivery_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, repo TEXT, issue_key TEXT,
+              payload_json TEXT NOT NULL, received_at TEXT NOT NULL, state TEXT NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, started_at TEXT,
+              finished_at TEXT, model TEXT, available_at TEXT
+            );
+            INSERT INTO events (delivery_id, event_type, payload_json, received_at, state, attempts, last_error)
+            VALUES ('queued', 'issues', '{}', '2026-01-01', 'queued', 4, 'earlier failure'),
+                   ('done', 'issues', '{}', '2026-01-02', 'done', 2, NULL),
+                   ('interrupted', 'issues', '{}', '2026-01-03', 'running', 7, NULL);
+            """
+        )
+
+    with closing(Database(path)) as migrated:
+        assert migrated.reset_stuck_running(max_retries=0, retry_delay_seconds=lambda _: 30) == 1
+        queued = migrated.claim_next_event()
+        assert queued is not None and queued.delivery_id == "queued" and queued.attempts == 5
+        assert queued.last_error == "earlier failure"
+        migrated.mark_event(queued.delivery_id, "done")
+        done = migrated.get_event("done")
+        assert done is not None and done.state == "done" and done.attempts == 2
+        resumed = migrated.claim_next_event()
+        assert resumed is not None and resumed.delivery_id == "interrupted" and resumed.attempts == 8
+        assert resumed.last_error is None
+
+    # After the resumed claim, another abrupt exit is subject to the new budget.
+    with closing(Database(path)) as restarted:
+        assert restarted.reset_stuck_running(max_retries=0, retry_delay_seconds=lambda _: 30) == 1
+        interrupted = restarted.get_event("interrupted")
+        assert interrupted is not None and interrupted.state == "failed" and interrupted.attempts == 8
+        assert "crash 1" in (interrupted.last_error or "")
+        assert "budget exhausted" in (interrupted.last_error or "")
 
 
 def test_upsert_issue_round_trip(db: Database) -> None:

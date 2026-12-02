@@ -28,15 +28,17 @@ use parking_lot::Mutex;
 use crate::{
 	bash::{
 		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		ModeId, NativeRef, OsHandle, ResolveCtx, Resolved, Rlimit, Signal, SpawnFuture, SpawnSpec,
-		StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict,
+		ModeId, NativeRef, OsHandle, ProcUsage, ResolveCtx, Resolved, Rlimit, Signal, SpawnFuture,
+		SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict,
 	},
+	commands::{self, SessionCommands},
 	output_decode,
 	sys::{End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnConfig, StdFile},
 	tools::{SpawnLog, ToolConfig},
 };
 
 mod loopback;
+mod touch;
 mod urls;
 
 /// Time between TERM and KILL when a running external is abandoned (a cancel
@@ -49,8 +51,9 @@ pub const TERM_GRACE: Duration = Duration::from_secs(1);
 /// through it (pi's `Shell::pids()`). Implementations must not block.
 pub trait SpawnObserver: Send + Sync {
 	/// `pid` was spawned; it leads its own session and process group, so
-	/// its process group id is `pid` too (Unix).
-	fn spawned(&self, pid: u32);
+	/// its process group id is `pid` too (Unix). `detached`: it runs in a
+	/// detached (`nohup`) tree ([`crate::bash::Lineage::detached`]).
+	fn spawned(&self, pid: u32, detached: bool);
 	/// `pid`'s exit was observed, or the engine abandoned it (the spawner
 	/// then terminates it in the background).
 	fn released(&self, pid: u32);
@@ -295,25 +298,29 @@ impl File for StreamFile {
 /// per-command standard streams, and no OS signal, fd or terminal state of
 /// the host process.
 pub struct PiHost {
-	fs:       Box<dyn Fs + Send>,
+	fs:           Box<dyn Fs + Send>,
 	/// Launches externals; a spawn that waits on the filesystem provider
 	/// carries a clone.
-	launcher: Launcher,
+	launcher:     Launcher,
 	/// pi's commands that are host callouts ([`crate::tools`]).
-	tools:    ToolConfig,
-	runtime:  tokio::runtime::Handle,
-	start:    Instant,
-	random:   RandomState,
-	draws:    u64,
+	tools:        ToolConfig,
+	runtime:      tokio::runtime::Handle,
+	start:        Instant,
+	random:       RandomState,
+	draws:        u64,
 	/// [`crate::bash::Host::user`], read once.
-	user:     OnceCell<UserInfo>,
+	user:         OnceCell<UserInfo>,
 	/// The omp-vfs filesystem behind `fs`, when there is one: what an
 	/// external's URL arguments and working directory alias.
-	vfs:      Option<crate::vfs::VfsFs>,
+	vfs:          Option<crate::vfs::VfsFs>,
 	/// Mirrors the pipeline pipes of the command being run.
-	pipe_tap: Option<Arc<dyn crate::bash::PipeTap>>,
+	pipe_tap:     Option<Arc<dyn crate::bash::PipeTap>>,
 	/// Observes the events of the command being run.
-	events:   Option<Arc<dyn crate::bash::EventSink>>,
+	events:       Option<Arc<dyn crate::bash::EventSink>>,
+	/// Externals running under each touch socket, and each socket's
+	/// server; the last external under one to exit reports it ([`touch`]).
+	/// Dropping the host unbinds the sockets.
+	touch_active: Arc<touch::TouchActive>,
 }
 
 /// What launching an external needs of a [`PiHost`], owned and cheap to
@@ -414,7 +421,11 @@ impl Launcher {
 
 	/// Start the external `spec` names, now. Text routing and the observer
 	/// see a spawn only once it succeeded.
-	fn launch(&self, mut spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+	fn launch(
+		&self,
+		mut spec: SpawnSpec<'_>,
+		collector: Option<omp_vfs::ChangeCollector>,
+	) -> io::Result<Box<dyn ExtProc>> {
 		let observed = spec.stdio[1..]
 			.iter()
 			.chain(spec.extra_fds.iter().map(|(_, stdio)| stdio))
@@ -425,15 +436,19 @@ impl Launcher {
 			self.route_text(&mut spec, relays, self.decoding.is_none())?;
 		}
 		let lineage = spec.lineage;
-		let mut child = self.spawner.spawn(spec)?;
+		let mut child = if self.spawns.measured(lineage.label) {
+			self.spawner.spawn_measured_tracked(spec, collector)?
+		} else {
+			self.spawner.spawn_tracked(spec, collector)?
+		};
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
 		}
-		self.spawns.record(lineage, child.pid());
+		child = self.spawns.track(lineage, child);
 		Ok(match &self.observer {
 			Some(observer) => {
 				let pid = child.pid();
-				observer.spawned(pid);
+				observer.spawned(pid, lineage.detached);
 				Box::new(Observed { child, observer: Arc::clone(observer), released: false })
 			},
 			None => child,
@@ -483,6 +498,7 @@ impl PiHost {
 			vfs: None,
 			pipe_tap: None,
 			events: None,
+			touch_active: Arc::default(),
 		}
 	}
 
@@ -496,12 +512,20 @@ impl PiHost {
 	/// program or working directory the filesystem backs with a host file is
 	/// handed to the external as that file (see [`PiHost::spawn`]).
 	pub fn set_vfs(&mut self, vfs: Option<crate::vfs::VfsFs>) {
+		// The touch sockets report to the filesystem they were bound for.
+		self.touch_active.close_sockets();
 		self.vfs = vfs;
 	}
 
 	/// The omp-vfs filesystem slot set by [`PiHost::set_vfs`].
 	pub const fn vfs(&self) -> Option<&crate::vfs::VfsFs> {
 		self.vfs.as_ref()
+	}
+
+	/// Retire every bound touch socket; idle ones close and unlink at once,
+	/// busy ones once their last running external exits.
+	pub fn close_touch_sockets(&self) {
+		self.touch_active.close_sockets();
 	}
 
 	/// Mirror the pipeline pipes of the commands run from now on to `tap`
@@ -534,6 +558,13 @@ impl PiHost {
 		self.tools.speech.set(speech);
 	}
 
+	/// Resolve the names of `commands` for the commands run from now on,
+	/// after pi's extras and before shell functions, aliases and `PATH`;
+	/// `None`: no session commands.
+	pub fn set_commands(&self, commands: Option<SessionCommands>) {
+		self.tools.commands.set(commands);
+	}
+
 	/// The standard streams the shell's fds 0, 1 and 2 forward to.
 	pub const fn streams(&self) -> &StdStreams {
 		&self.launcher.streams
@@ -564,7 +595,9 @@ impl crate::bash::Host for PiHost {
 	/// pi's order ([`crate::extras`]): the engine's intrinsics (`suspend`
 	/// withheld), the tools (`timeout`, `nohup`, `git`, the extras that run
 	/// command lines), the other extras, the shells the engine runs itself
-	/// (`sh`, `bash`, `zsh`: [`loopback`]), then `PATH`. A name with a slash
+	/// (`sh`, `bash`, `zsh`: [`loopback`]), the run's session commands
+	/// ([`crate::commands`], which the engine asks for before functions and
+	/// aliases: [`Self::preempts_functions`]), then `PATH`. A name with a slash
 	/// is only ever a path; `exec` searches `PATH` without asking.
 	fn resolve(&mut self, name: &BStr, mode: ModeId, why: ResolveCtx) -> Resolved {
 		if why.has_slash {
@@ -586,41 +619,53 @@ impl crate::bash::Host for PiHost {
 		if crate::sys::shebang::is_self_shell(name) {
 			return Resolved::SelfShell;
 		}
+		if let Some(command) = self.tools.commands.lookup(name) {
+			return Resolved::Device(command);
+		}
 		Resolved::NotFound
 	}
 
-	/// On Windows, a utility written in the syntax of the System32 program it
-	/// shadows (`find /c /v ""`, `sort /r`, `timeout /t 5`, `whoami /all`)
-	/// goes to `PATH`'s program of that name ([`crate::cmd_dialect`]).
-	/// Elsewhere, an extra given an option it does not implement (`ps --forest`,
-	/// `tar --hard-dereference`) goes to `PATH`'s program, which may have it;
-	/// with none there the extra runs and reports the option. Windows' `PATH`
-	/// programs of those names are System32's, a different command language.
-	/// A shell command line the engine's own shell does not stand in for
+	/// An extra or tool written for the program it shadows
+	/// ([`crate::extras::defers_to_path`]), or a tool given an option it does
+	/// not implement (`time -o`), goes to `PATH`'s program of that name. A
+	/// shell command line the engine's own shell does not stand in for
 	/// (`bash -i`, restricted mode) goes to `PATH`'s shell
 	/// ([`loopback::needs_program`]).
 	fn defers_to_path(&mut self, name: &BStr, argv: &[BString]) -> bool {
 		if crate::sys::shebang::is_self_shell(name) {
 			return loopback::needs_program(argv, self.launcher.streams.on_terminal());
 		}
-		(cfg!(windows)
-			&& crate::cmd_dialect::speaks_shadowed_program(name, argv.get(1..).unwrap_or_default()))
-			|| (!cfg!(windows)
-				&& omp_builtins::extras::lacks_option(
-					&name.to_str_lossy(),
-					argv
-						.iter()
-						.map(|arg| arg.to_str_lossy().into_owned())
-						.collect(),
-				))
+		crate::extras::defers_to_path(name, argv)
+			|| (!cfg!(windows) && crate::tools::lacks_option(name, argv))
 	}
 
-	/// Runs the extra `cmd` names on the runtime ([`crate::extras::ExtraTask`]),
-	/// or refuses `suspend`.
+	/// [`crate::extras::prefers_background_program`]. `nohup` stays the tool:
+	/// only it detaches its operand from the cancel and the teardown
+	/// (`PATH`'s `nohup` would die with them), and its `$!` already names the
+	/// operand's process.
+	fn prefers_background_program(&mut self, name: &BStr, resolved: &Resolved) -> bool {
+		crate::extras::prefers_background_program(name, resolved)
+	}
+
+	/// The run's session commands ([`crate::commands`]) come before shell
+	/// functions and aliases of their names, so nothing the persistent shell
+	/// defined earlier stands in for one.
+	fn preempts_functions(&mut self, name: &BStr) -> bool {
+		self.tools.commands.lookup(name).is_some()
+	}
+
+	/// Runs the extra `cmd` names ([`crate::extras::ExtraTask`]) on the
+	/// extras' runtime ([`ToolConfig::runtime`], else the host's), or the
+	/// run's session command it names ([`crate::commands`]), or refuses
+	/// `suspend`.
 	fn start(&mut self, cmd: &NativeRef, inv: Invocation<'_>) -> io::Result<Box<dyn Task>> {
 		if *cmd == crate::extras::SUSPEND {
 			let [_, _, stderr] = inv.stdio;
 			return Ok(Box::new(crate::extras::Refusal::new(b"suspend", stderr)));
+		}
+		if commands::is_command(*cmd) {
+			let commands = self.tools.commands.get().ok_or(io::ErrorKind::NotFound)?;
+			return Ok(Box::new(commands.start(&self.runtime, *cmd, inv)?));
 		}
 		let name = crate::extras::native_name(*cmd).ok_or(io::ErrorKind::NotFound)?;
 		let mut invocation = crate::extras::invocation(
@@ -634,7 +679,8 @@ impl crate::bash::Host for PiHost {
 		);
 		// The table's spelling selects the extra (`sg` stays `sg`).
 		name.clone_into(&mut invocation.name);
-		Ok(Box::new(crate::extras::ExtraTask::start(&self.runtime, invocation)))
+		let runtime = self.tools.runtime.as_ref().unwrap_or(&self.runtime);
+		Ok(Box::new(crate::extras::ExtraTask::start(runtime, invocation)))
 	}
 
 	/// pi's extras keep no state across a snapshot ([`Task::checkpoint`] is
@@ -658,20 +704,52 @@ impl crate::bash::Host for PiHost {
 	/// the spawn's descriptors, and launches (routing, observer and all)
 	/// only after the resolution succeeded, so dropping it earlier spawns
 	/// nothing. Any other spawn launches at once and returns a ready future.
+	///
+	/// While the environment names a touch socket or log, each external counts
+	/// as running under it, and the filesystem reports what the Python, Node and
+	/// Bun in their process trees changed once the last of them exits
+	/// ([`touch`]).
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
+		// Every external launches through here: the filesystem's sink hears
+		// that the run left the process.
+		if let Some(vfs) = &self.vfs {
+			vfs.filesystem()
+				.note_access(omp_vfs::FileAccess::Execute, None);
+		}
+		let (log, env) = self
+			.vfs
+			.as_ref()
+			.and_then(|vfs| touch::TouchLog::start(&spec, vfs.filesystem(), &self.touch_active))
+			.unzip();
+		let env = env.flatten();
+		let spec = match &env {
+			Some(env) => SpawnSpec { env, ..spec },
+			None => spec,
+		};
+		// Where seccomp can watch the process tree, the filesystem hears what
+		// any program in it changed, once the external exits.
+		let collector = self
+			.vfs
+			.as_ref()
+			.filter(|_| crate::sys::has_seccomp_tracking())
+			.and_then(|vfs| vfs.filesystem().change_collector());
+		let logged = move |child: io::Result<Box<dyn ExtProc>>| match log {
+			Some(log) => child.map(|child| log.watch(child)),
+			None => child,
+		};
 		let Some(fs) = self
 			.vfs
 			.as_ref()
 			.filter(|_| urls::names_url(&spec))
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
-			return Box::pin(std::future::ready(self.launcher.launch(spec)));
+			return Box::pin(std::future::ready(logged(self.launcher.launch(spec, collector))));
 		};
 		let launcher = self.launcher.clone();
 		let (names, rest) = urls::split(spec);
 		Box::pin(async move {
 			let hosted = urls::resolve(&fs, &names).await?;
-			rest.launch(&hosted, |spec| launcher.launch(spec))
+			logged(rest.launch(&hosted, |spec| launcher.launch(spec, collector)))
 		})
 	}
 
@@ -956,6 +1034,10 @@ impl ExtProc for Observed {
 
 	fn cont(&mut self) -> io::Result<()> {
 		self.child.cont()
+	}
+
+	fn usage(&mut self) -> Option<ProcUsage> {
+		self.child.usage()
 	}
 }
 

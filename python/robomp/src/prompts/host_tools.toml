@@ -36,11 +36,20 @@ description = "Post a comment on the inbound thread (PR for PR conversations/rev
 body = "Markdown comment body."
 number = "Optional issue/PR override. Defaults to the inbound thread."
 
+[gh_close_duplicate]
+description = "Close the originating issue as already tracked or already fixed: posts one comment headed `Duplicate of #N` (or `Fixed in <sha>`) plus `body`, labels it `duplicate`, and closes it (`duplicate` / `completed`). Requires `classify_issue` first. Refuses an issue a human reopened."
+
+[gh_close_duplicate.parameters]
+duplicate_of = "Issue or PR number that already tracks or fixed this problem. Omit when passing `fixed_in`."
+fixed_in = "SHA of the default-branch commit that already fixed this when no issue or PR tracks it. Omit when passing `duplicate_of`."
+body = "One or two sentences for the reporter: why it is the same problem and where it stands (release carrying the fix, or the tracking issue). The `Duplicate of`/`Fixed in` line and the reopen note are added for you."
+
 [gh_push_branch]
 description = "Push the workspace branch to origin. Pre-publish gate (when the repo defines them): `bun run fix` → amend any formatter diff into your HEAD commit → `bun check`. On `bun check` failure, fix the cause and retry. Pre-existing breakage on `main` against the same paths NOT caused by your diff → retry with `skip_checks=true` and document the bypass in the follow-up comment. Dirty-tree gate runs unconditionally. Commit messages carrying shell-literal `\\n` escapes are rewritten to real newlines before the push."
 
 [gh_push_branch.parameters]
 branch = "Optional branch override; defaults to the workspace branch."
+base = "Optional base branch the pre-push gates diff against (default: repo default). Pass the same `base` you will give `gh_open_pr`."
 skip_checks = "Bypass `bun run fix` + `bun check`. Use ONLY after verifying (e.g. `git diff origin/<default>..HEAD` against the failing paths) the failure exists on `main` and is NOT caused by your diff. Dirty-tree gate still runs — commit everything first."
 
 [release_ci_status]
@@ -87,13 +96,16 @@ description = "Irrecoverably abandon this task WITHOUT posting any visible messa
 reason = "Internal diagnosis for the operator. Concrete, specific, blameless. NEVER shown to the reporter."
 
 [fetch_issue_thread]
-description = "Refetch the originating issue and its comments. Use sparingly."
+description = "Fetch an issue or PR thread (body + comments) of the current repo: the originating issue by default, or `number` to read a duplicate candidate before judging it."
+
+[fetch_issue_thread.parameters]
+number = "Issue or PR number to read instead of the originating issue."
 
 [gh_search_issues]
-description = "Search issues and pull requests in the current repo for keywords that must ALL appear in the title or body (AND, case-insensitive). Use one distinctive keyword at a time for best recall; retry synonyms. Qualifiers: is:pr/is:issue are always honored; other qualifiers (is:open/is:closed, label:, author:) are honored only when results come from the local index. Results are ranked by relevance for local-index hits and newest-first for the live-API fallback."
+description = "Search issues and pull requests in the current repo. Use distinctive symptom words to find duplicates and merged fixes before triage. The local index ranks matches by relevance; the live fallback may return fewer matches."
 
 [gh_search_issues.parameters]
-query = "Bare keywords (AND, case-insensitive, title or body) plus qualifiers. is:pr/is:issue are always honored; is:open/is:closed, label:, author: only apply to local-index results. NEVER include a `repo:` qualifier — scope is applied automatically."
+query = "GitHub index results match any keyword; Forgejo results require all keywords. is:pr and is:issue filter by type. The local index also supports is:open, is:closed, is:merged, label:, and author:. NEVER include repo:; the tool scopes the search automatically."
 limit = "Max results, 1-20. Default 10."
 
 [search_commits]
@@ -131,4 +143,4 @@ question = "answer in a single gh_post_comment; no PR, no repro"
 enhancement = "post one thoughtful gh_post_comment on feasibility/scope; no PR"
 proposal = "post one thoughtful gh_post_comment on feasibility/scope; no PR"
 invalid = "post one explanatory gh_post_comment; no further action"
-duplicate = "post one explanatory gh_post_comment; no further action"
+duplicate = "call gh_close_duplicate once (it comments and closes the issue); no further action"

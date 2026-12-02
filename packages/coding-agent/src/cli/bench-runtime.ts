@@ -1,16 +1,19 @@
 /**
- * Shared plumbing for the benchmark-style CLI commands (`omp bench`, `omp if-bench`).
+ * Shared plumbing for the benchmark-style CLI commands (`omp bench`, `omp if-bench`, `omp dry-balance`).
  *
  * Owns the three pieces every benchmark command needs before it can talk to a
  * provider: the auth/settings/model-registry runtime, selector → model
  * resolution (including the credential fallback that keeps a bare fuzzy id from
  * landing on an unauthenticated provider), and the injectable `streamSimple`
- * signature tests substitute for a synthetic stream.
+ * signature tests substitute for a synthetic stream. The injectable process
+ * output hooks live here too.
  */
 import type { ResolvedThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type {
 	Api,
 	ApiKeyResolver,
+	AssistantMessage,
+	AssistantMessageEvent,
 	AssistantMessageEventStream,
 	Context,
 	Model,
@@ -25,7 +28,61 @@ import { formatModelString, getModelMatchPreferences, resolveCliModel } from "..
 import { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
-import { concreteThinkingLevel, resolveThinkingLevelForModel } from "@oh-my-pi/pi-tui/thinking";
+import { concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
+
+/** Process output hooks a benchmark command writes through; tests override them to capture output. */
+export interface BenchOutputDeps {
+	writeStdout?: (text: string) => void;
+	writeStderr?: (text: string) => void;
+	setExitCode?: (code: number) => void;
+}
+
+/** `deps`' output hooks, defaulting to the real stdout, stderr and `process.exitCode`. */
+export function resolveBenchOutput(deps: BenchOutputDeps): Required<BenchOutputDeps> {
+	return {
+		writeStdout: deps.writeStdout ?? ((text: string) => process.stdout.write(text)),
+		writeStderr: deps.writeStderr ?? ((text: string) => process.stderr.write(text)),
+		setExitCode:
+			deps.setExitCode ??
+			((code: number) => {
+				process.exitCode = code;
+			}),
+	};
+}
+
+/** Outcome of {@link drainBenchStream}: the final message and when its first token arrived, or the error text. */
+export type DrainedBenchStream =
+	| { ok: true; message: AssistantMessage; firstTokenAt: number | undefined }
+	| { ok: false; error: string };
+
+/**
+ * Drains a benchmark request `stream`, stamping `now()` at the first event `isFirstToken` accepts. A stream error
+ * event or an errored final message fails the run.
+ */
+export async function drainBenchStream(
+	stream: AssistantMessageEventStream,
+	now: () => number,
+	isFirstToken: (event: AssistantMessageEvent) => boolean,
+): Promise<DrainedBenchStream> {
+	let firstTokenAt: number | undefined;
+	let message: AssistantMessage | undefined;
+	for await (const event of stream) {
+		if (firstTokenAt === undefined && isFirstToken(event)) {
+			firstTokenAt = now();
+		}
+		if (event.type === "error") {
+			return { ok: false, error: event.error.errorMessage ?? "request failed" };
+		}
+		if (event.type === "done") {
+			message = event.message;
+		}
+	}
+	message ??= await stream.result();
+	if (message.stopReason === "error" || message.errorMessage) {
+		return { ok: false, error: message.errorMessage ?? "request failed" };
+	}
+	return { ok: true, message, firstTokenAt };
+}
 
 /** Injection point for the provider call; tests pass a synthetic event stream. */
 export type StreamSimpleFn = (
@@ -66,10 +123,10 @@ export interface BenchTarget {
 	thinking: ResolvedThinkingLevel | undefined;
 }
 
-/** Open the auth vault, settings, and model registry for a benchmark run. */
-export async function createDefaultBenchRuntime(): Promise<BenchRuntime> {
+/** Open the auth vault, settings (plus `configFiles` overlays), and model registry for a benchmark run. */
+export async function createDefaultBenchRuntime(configFiles?: string[]) {
 	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd });
+	const settings = await Settings.init({ cwd, configFiles });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);

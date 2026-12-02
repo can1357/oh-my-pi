@@ -1,0 +1,313 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
+import {
+	ChangeJournal,
+	type ChangeRecord,
+	shellChangeSnapshots,
+} from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
+import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
+import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
+
+/** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
+async function repoWith(files: Record<string, string>): Promise<string> {
+	const root = await tempDir("omp-shell-journal-repo-");
+	await initRepo(root);
+	await commitFiles(root, files);
+	return root;
+}
+
+/**
+ * Run `script` in the embedded shell at `cwd`, journaling what it reports as agent Main's. The
+ * script's last command writes `end`, whose report follows every other.
+ */
+async function runJournaled(script: string, cwd: string, journal: ChangeJournal, end: string): Promise<void> {
+	const done = Promise.withResolvers<void>();
+	const result = await executeBash(script, {
+		cwd,
+		timeout: 20_000,
+		filesystem: new InternalUrlFilesystem({
+			context: { cwd },
+			tier: "read",
+			onFileChange: change => {
+				journal.recordChange({ agent: "Main", tool: "bash", ...shellChangeSnapshots(change) });
+				if (change.path === path.join(cwd, end)) done.resolve();
+			},
+		}).shellFilesystem(),
+	});
+	expect({ exitCode: result.exitCode, output: result.output }).toEqual({ exitCode: 0, output: "" });
+	await done.promise;
+}
+
+describe.skipIf(process.platform === "win32")("selective commit of shell changes", () => {
+	beforeEach(async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, cwd: os.tmpdir() });
+	});
+
+	afterEach(async () => {
+		resetSettingsForTest();
+		await cleanupTempDirs();
+	});
+
+	it("attributes what a command's builtins and redirections wrote, and nothing a spawned program wrote itself", async () => {
+		const root = await repoWith({
+			"a.ts": "export const a = 1;\n",
+			"old.ts": "old\n",
+			"gone.ts": "gone\n",
+			"log.md": "one\n",
+			"dir/x.ts": "x\n",
+			".gitignore": "*.log\n",
+		});
+		const outside = await tempDir("omp-shell-journal-outside-");
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+
+		await runJournaled(
+			[
+				"sed -i 's/1/2/' a.ts",
+				"cat > new.ts <<'EOF'\nexport const fresh = true;\nEOF",
+				"mv old.ts moved.ts",
+				"rm gone.ts",
+				"echo two >> log.md",
+				"cp a.ts copy.ts",
+				"mv dir lib",
+				// The shell opened `late.txt`; the program it spawned opened `external.txt` itself.
+				"/bin/sh -c 'sleep 0.2; echo late' > late.txt",
+				"/bin/sh -c 'echo own > external.txt'",
+				// Nothing a commit could hold: outside any checkout, or ignored by git.
+				`echo scratch > '${outside}/scratch.txt'`,
+				"echo noise > build.log",
+				"echo end > zz.end",
+			].join("\n"),
+			root,
+			journal,
+			"zz.end",
+		);
+
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		const seccomp = hasSeccompTracking();
+		expect(draft.selection().map(change => change.path)).toEqual([
+			"a.ts",
+			"copy.ts",
+			"dir/x.ts",
+			...(seccomp ? ["external.txt"] : []),
+			"gone.ts",
+			"late.txt",
+			"lib/x.ts",
+			"log.md",
+			"moved.ts",
+			"new.ts",
+			"old.ts",
+			"zz.end",
+		]);
+		const summary = draft.summary();
+		expect(summary).not.toContain("Review:");
+		if (seccomp) {
+			expect(summary).not.toContain("Unrecorded");
+		} else {
+			expect(summary).toContain("Unrecorded: 1 path(s)");
+			expect(summary).toContain("· external.txt  +1");
+		}
+
+		const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
+		expect(records.filter(entry => entry.path.startsWith(outside) || entry.path.endsWith(".log"))).toEqual([]);
+		// The redirection's file is compared once the spawned program is done writing through it.
+		const late = records.filter(entry => entry.path === path.join(root, "late.txt"));
+		expect(await journal.snapshots(late)).toEqual([{ agent: "Main", before: null, after: "late\n" }]);
+	});
+
+	it.skipIf(!Bun.which("python3"))(
+		"attributes what the Python a command launches wrote, and what its Python children wrote",
+		async () => {
+			const root = await repoWith({
+				"a.py": "x = 1\n",
+				"gone.txt": "gone\n",
+				"notes.md": "one\ntwo\n",
+				"pkg/m.py": "m\n",
+				".gitignore": "out/\n",
+			});
+			const outside = await tempDir("omp-shell-journal-outside-");
+			const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+			const script = [
+				"import os, pathlib, subprocess, sys",
+				// An atomic rewrite: a temporary file replaced over the target.
+				"open('a.py.tmp', 'w').write('x = 2\\n'); os.replace('a.py.tmp', 'a.py')",
+				"os.remove('gone.txt')",
+				"pathlib.Path('new').mkdir(); pathlib.Path('new/b.txt').write_text('b\\n')",
+				"open('notes.md', 'a').write('three\\n')",
+				"os.rename('pkg', 'lib')",
+				"pathlib.Path('out').mkdir(); open('out/x.txt', 'w').write('ignored\\n')",
+				`open(${JSON.stringify(path.join(outside, "scratch.txt"))}, 'w').write('scratch\\n')`,
+				"subprocess.run([sys.executable, '-c', \"open('child.txt', 'w').write('child\\\\n')\"], check=True)",
+			].join("\n");
+			await runJournaled(
+				[
+					`python3 - <<'EOF'\n${script}\nEOF`,
+					// The shell's own edit lands after the interpreter's, on what it left.
+					"sed -i 's/three/3/' notes.md",
+					"cat > tool.py <<'EOF'\n#!/usr/bin/env python3\nimport sys\nopen(sys.argv[1], 'w').write('s\\n')\nEOF",
+					"chmod +x tool.py && ./tool.py script.txt",
+					// A Python another program starts: the system shell, by path.
+					"/bin/sh -c 'python3 tool.py launched.txt'",
+					"echo end > zz.end",
+				].join("\n"),
+				root,
+				journal,
+				"zz.end",
+			);
+
+			const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+			expect(draft.selection().map(change => change.path)).toEqual([
+				"a.py",
+				"child.txt",
+				"gone.txt",
+				"launched.txt",
+				"lib/m.py",
+				"new/b.txt",
+				"notes.md",
+				"pkg/m.py",
+				"script.txt",
+				"tool.py",
+				"zz.end",
+			]);
+			expect(draft.summary()).not.toContain("Review:");
+			expect(draft.summary()).not.toContain("Unrecorded");
+			const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
+			expect(records.filter(entry => entry.path.startsWith(outside) || entry.path.includes("/out/"))).toEqual([]);
+			const notes = records.filter(entry => entry.path === path.join(root, "notes.md"));
+			expect(await journal.snapshots(notes)).toEqual([
+				{ agent: "Main", before: "one\ntwo\n", after: "one\ntwo\nthree\n" },
+				{ agent: "Main", before: "one\ntwo\nthree\n", after: "one\ntwo\n3\n" },
+			]);
+		},
+	);
+
+	it.skipIf(!Bun.which("node") || !Bun.which("python3"))(
+		"attributes what the Bun and Node programs a command launches wrote, and their Python children",
+		async () => {
+			const root = await repoWith({ "a.txt": "one\n", "old/x.ts": "x\n", "gone.txt": "gone\n" });
+			const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+			const bunScript = [
+				'import * as fs from "node:fs";',
+				'import { appendFileSync } from "node:fs";',
+				'fs.writeFileSync("a.txt", "two\\n");',
+				'appendFileSync("a.txt", "three\\n");',
+				'await Bun.write("bun.txt", "b\\n");',
+				'fs.renameSync("old", "new");',
+			].join("\n");
+			const nodeScript = [
+				'const fs = require("node:fs");',
+				'fs.rmSync("gone.txt");',
+				'fs.writeFileSync("node.txt", "n\\n");',
+				'require("node:child_process").execFileSync("python3", ["-c", "open(\'py.txt\', \'w\').write(\'p\\\\n\')"]);',
+			].join("\n");
+			await runJournaled(
+				[
+					`cat > script.ts <<'EOF'\n${bunScript}\nEOF`,
+					"bun script.ts",
+					`node -e '${nodeScript.replaceAll("'", "'\\''")}'`,
+					// A Node ESM module importing `node:fs` by name.
+					`printf '%s\\n' 'import { writeFileSync } from "node:fs"; writeFileSync("esm.txt", "e\\\\n");' > esm.mjs`,
+					"node esm.mjs",
+					// Bun's subcommands still run with the hook preloaded.
+					`printf '%s\\n' 'import { test } from "bun:test"; import { writeFileSync } from "node:fs";' 'test("w", () => writeFileSync("from-test.txt", "t\\\\n"));' > w.test.ts`,
+					"bun test ./w.test.ts >/dev/null 2>&1 || exit 7",
+					"rm script.ts esm.mjs w.test.ts",
+					"echo end > zz.end",
+				].join("\n"),
+				root,
+				journal,
+				"zz.end",
+			);
+
+			const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+			expect(draft.selection().map(change => change.path)).toEqual([
+				"a.txt",
+				"bun.txt",
+				"esm.txt",
+				"from-test.txt",
+				"gone.txt",
+				"new/x.ts",
+				"node.txt",
+				"old/x.ts",
+				"py.txt",
+				"zz.end",
+			]);
+			expect(draft.summary()).not.toContain("Unrecorded");
+		},
+	);
+
+	it("keeps a later edit of the same file apart from what the shell wrote before it", async () => {
+		const root = await repoWith({ "notes.md": "one\ntwo\nthree\n" });
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+
+		await runJournaled("sed -i 's/two/2/' notes.md\necho end > zz.end", root, journal, "zz.end");
+		// The user edits another line afterwards, outside any tool.
+		await Bun.write(path.join(root, "notes.md"), "one\n2\nTHREE\n");
+
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		const notes = draft.selection().find(change => change.path === "notes.md");
+		expect(notes?.kind === "text" ? notes.after?.text : undefined).toBe("one\n2\nthree\n");
+	});
+
+	it.skipIf(!Bun.which("python3"))(
+		"attributes an edit a program made after writing more ignored files than one run logs",
+		async () => {
+			const root = await repoWith({ "tracked.txt": "one\n", ".gitignore": "dist/\n" });
+			const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+			const script = [
+				"import os",
+				"os.mkdir('dist')",
+				"for i in range(1100): open('dist/%d.js' % i, 'w').write('x\\n')",
+				"open('tracked.txt', 'w').write('two\\n')",
+			].join("\n");
+			await runJournaled(`python3 - <<'EOF'\n${script}\nEOF\necho end > zz.end`, root, journal, "zz.end");
+
+			const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+			expect(draft.selection().map(change => change.path)).toEqual(["tracked.txt", "zz.end"]);
+			expect(draft.summary()).not.toContain("Unrecorded");
+		},
+	);
+
+	it.skipIf(!Bun.which("python3"))(
+		"attributes what a program wrote in another repository the command changed into",
+		async () => {
+			const first = await repoWith({ "a.txt": "a\n" });
+			const second = await repoWith({ "seed.txt": "seed\n" });
+			const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+			await runJournaled(
+				`cd '${second}' && python3 -c "open('b.txt', 'w').write('from-b\\n')" && echo end > zz.end`,
+				first,
+				journal,
+				// The run ends in the second repository.
+				path.relative(first, path.join(second, "zz.end")),
+			);
+
+			const draft = await createDraft({ cwd: second, journal, caller: "Main" });
+			expect(draft.selection().map(change => change.path)).toEqual(["b.txt", "zz.end"]);
+			expect(draft.summary()).not.toContain("Unrecorded");
+		},
+	);
+
+	it.skipIf(!Bun.which("python3"))("attributes what both programs of a pipeline wrote", async () => {
+		const root = await repoWith({ "seed.txt": "seed\n" });
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
+		await runJournaled(
+			[
+				`python3 -c "open('p1.txt', 'w').write('1\\n'); print('ok')" | python3 -c "import sys; sys.stdin.read(); open('p2.txt', 'w').write('2\\n')"`,
+				"echo end > zz.end",
+			].join("\n"),
+			root,
+			journal,
+			"zz.end",
+		);
+
+		const draft = await createDraft({ cwd: root, journal, caller: "Main" });
+		expect(draft.selection().map(change => change.path)).toEqual(["p1.txt", "p2.txt", "zz.end"]);
+		expect(draft.summary()).not.toContain("Unrecorded");
+	});
+});

@@ -6,7 +6,7 @@ use omp_edit::{
 	files::FileCache,
 	modes::sloppy::{
 		SloppyEngine,
-		apply::{Applied, ApplyContext, apply_sloppy, normalize_text},
+		apply::{Applied, ApplyContext, ApplyPass, apply_sloppy, normalize_text},
 		parse::extract_inline_sloppy_regions,
 	},
 	path_policy::canonical_key,
@@ -140,7 +140,7 @@ async fn after_requires_all_even_when_ambiguous_insertions_have_identical_outcom
 	assert!(writer.requests.lock().is_empty());
 	assert_eq!(workspace.read("a.txt").unwrap(), "item\nitem\n");
 
-	let input = copy_ready_payload(&error.to_string(), "*** Edit File: a.txt all");
+	let input = copy_ready_payload(&error.to_string(), "*** Edit File: a.txt\n*** Find all");
 	workspace
 		.apply_json(&json!({ "input": input }), &writer)
 		.await
@@ -367,7 +367,7 @@ fn escalates_the_third_identical_no_op_with_stop_guidance() {
 	let path = dir.path().join("noop.ts");
 	let content = "const a = current;\nconst b = current;\n";
 	std::fs::write(&path, content).expect("fixture");
-	let canonical = canonical_key(&path);
+	let canonical = canonical_key(&path).into();
 	let store = EditStore::new();
 	// Two no-op operations per payload still count as one repeat per attempt.
 	let input =
@@ -379,7 +379,7 @@ fn escalates_the_third_identical_no_op_with_stop_guidance() {
 			notes:     &mut notes,
 			store:     &store,
 			canonical: &canonical,
-			streaming: false,
+			pass:      ApplyPass::Stage,
 		})
 		.expect("payload parses");
 		let Applied::Unchanged(error) = applied else {
@@ -397,6 +397,34 @@ fn escalates_the_third_identical_no_op_with_stop_guidance() {
 			);
 		}
 	}
+}
+
+#[tokio::test]
+async fn previews_of_a_no_op_payload_do_not_count_toward_its_stop_escalation() {
+	let workspace = Workspace::new(EditMode::Sloppy);
+	workspace.write("a.ts", "const a = current;\nconst b = 1;\n");
+	let input =
+		"*** Edit File: a.ts\n*** Find\nconst a = current;\n*** Replace\nconst a = current;\n";
+	let engine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
+	let complete =
+		ArgSnapshot { input: Some(input.to_owned()), complete: true, ..ArgSnapshot::default() };
+	let mut files = FileCache::new(workspace.config.policy.clone());
+	// Every streamed delta and the final pass preview the same payload.
+	for _ in 0..3 {
+		let preview = engine.preview(&complete, false, &mut files, &workspace.store);
+		let error = preview[0]
+			.error
+			.as_deref()
+			.expect("a no-op preview reports it");
+		assert!(error.contains("Operation 1 makes no change to a.ts."), "{error}");
+	}
+	let error = workspace
+		.apply_json(&json!({ "input": input }), &DiskWriter::default())
+		.await
+		.expect_err("a no-op apply fails")
+		.to_string();
+	assert!(error.contains("Operation 1 makes no change to a.ts."), "{error}");
+	assert!(!error.contains("STOP"), "{error}");
 }
 
 #[tokio::test]
@@ -469,15 +497,13 @@ async fn streaming_preview_keeps_finished_ops_while_the_next_find_streams() {
 }
 
 #[tokio::test]
-async fn streaming_preview_recovers_a_bare_find_in_a_closed_section() {
+async fn closed_find_only_section_previews_an_error_instead_of_a_rewrite() {
 	let workspace = Workspace::new(EditMode::Sloppy);
 	workspace.write("a.txt", "alpha one two three\n");
 	workspace.write("b.txt", "beta\n");
 	let mut files = FileCache::new(workspace.config.policy.clone());
 	let engine = SloppyEngine { allow_fuzzy: true, fuzzy_threshold: 0.95 };
-	// The `b.txt` header closes the a.txt section, so its bare Find is final
-	// and recovers exactly as it will on apply; only the last section may
-	// still be streaming.
+	// Starting b.txt closes the incomplete operation in a.txt.
 	let args = ArgSnapshot {
 		input: Some(
 			"*** Edit File: a.txt\n*** Find\nalpha one two threX\n*** Edit File: b.txt\n*** \
@@ -488,16 +514,9 @@ async fn streaming_preview_recovers_a_bare_find_in_a_closed_section() {
 	};
 	let streaming = engine.preview(&args, true, &mut files, &workspace.store);
 	let finished = engine.preview(&args, false, &mut files, &workspace.store);
-	let a_txt = |preview: &[omp_edit::PreviewFile]| {
-		preview
-			.iter()
-			.find(|file| file.display == "a.txt")
-			.cloned()
-			.expect("a.txt previews")
-	};
-	let streamed = a_txt(&streaming);
-	assert_eq!(streamed.error, None, "{streamed:?}");
-	assert_eq!(streamed.diff, a_txt(&finished).diff);
+	assert_eq!(streaming, finished);
+	assert!(finished.iter().all(|file| file.diff.is_none()));
+	assert!(finished.iter().any(|file| file.error.is_some()));
 }
 
 #[test]
@@ -517,7 +536,8 @@ fn inspect_exposes_matcher_paths_and_entries() {
 	let inspection = engine.inspect(&args);
 	assert_eq!(inspection.paths, ["a.ts", "b.ts"]);
 	assert_eq!(inspection.entries.len(), 2);
-	assert!(inspection.entries[0].1.contains('b'));
+	// Matchers see the edit itself, never the parser's internal markers.
+	assert_eq!(inspection.entries[0].1, "«\na\n»\nb");
 }
 
 #[tokio::test]

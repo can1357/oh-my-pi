@@ -2,6 +2,18 @@ import { describe, expect, it } from "bun:test";
 import { IncomingDoc, IncomingJsonError, rescannedMembers } from "@oh-my-pi/pi-utils/incoming-json";
 import { parseJsonWithRepair } from "@oh-my-pi/pi-utils/json-parse";
 
+function start(input: string) {
+	const { doc, feed } = IncomingDoc.channel();
+	feed.push(input);
+	return { doc, feed };
+}
+
+function finished(input: string) {
+	const { doc, feed } = start(input);
+	feed.finish();
+	return doc;
+}
+
 /** Whether `promise` is still unsettled after the microtask queue and one macrotask drain. */
 async function pending(promise: Promise<unknown>): Promise<boolean> {
 	let settled = false;
@@ -31,8 +43,7 @@ async function failure(promise: Promise<unknown>): Promise<IncomingJsonError> {
 
 describe("incoming JSON cursors", () => {
 	it("yields a nested key's string chunks before the enclosing object finishes", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push('{"meta":{"name":"hel');
+		const { feed, doc } = start('{"meta":{"name":"hel');
 
 		const name = doc.root().object().key("meta").object().key("name").string();
 		expect(await name.nextChunk()).toBe("hel");
@@ -46,8 +57,7 @@ describe("incoming JSON cursors", () => {
 	});
 
 	it("emits only stable decoded chunks across split escapes and surrogate pairs", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push('{text:"a\\');
+		const { feed, doc } = start('{text:"a\\');
 		const text = doc.root().object().key("text").string();
 		expect(await text.nextChunk()).toBe("a");
 
@@ -62,15 +72,12 @@ describe("incoming JSON cursors", () => {
 	});
 
 	it("hands out array elements as they begin and collects them once closed", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{items:[{x:1},[");
+		const { feed, doc } = start("{items:[{x:1},[");
 		const items = doc.root().object().key("items").array();
 
 		const first = await items.next();
 		expect(await first?.value<{ x: number }>()).toEqual({ x: 1 });
-		const second = await items.next();
-		expect(second).toBeDefined();
-		const value = second!.value<unknown[]>();
+		const value = (await items.next())!.value<unknown[]>();
 		expect(await pending(value)).toBe(true);
 
 		feed.push("True,None]]}");
@@ -80,12 +87,9 @@ describe("incoming JSON cursors", () => {
 	});
 
 	it("supports async iteration over elements and string chunks", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push('["ab');
+		const { feed, doc } = start('["ab');
 		const elements = doc.root().array()[Symbol.asyncIterator]();
-		const first = (await elements.next()).value;
-		expect(first).toBeDefined();
-		const chunks = first!.string()[Symbol.asyncIterator]();
+		const chunks = (await elements.next()).value!.string()[Symbol.asyncIterator]();
 		expect((await chunks.next()).value).toBe("ab");
 		const rest = chunks.next();
 		expect(await pending(rest)).toBe(true);
@@ -93,16 +97,12 @@ describe("incoming JSON cursors", () => {
 		feed.finish();
 		expect((await rest).value).toBe("c");
 		expect((await chunks.next()).done).toBe(true);
-		const second = (await elements.next()).value;
-		expect(second).toBeDefined();
-		expect(await second!.string().text()).toBe("d");
+		expect(await (await elements.next()).value?.string().text()).toBe("d");
 		expect((await elements.next()).done).toBe(true);
 	});
 
 	it("scalar and container pulls use the tolerant grammar", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{n:12.5, yes:True, nil:None, values:[1,'two',False]}");
-		feed.finish();
+		const doc = finished("{n:12.5, yes:True, nil:None, values:[1,'two',False]}");
 
 		const root = doc.root().object();
 		expect(await root.key("n").number()).toBe(12.5);
@@ -114,111 +114,51 @@ describe("incoming JSON cursors", () => {
 
 	it("matches the final parser on comments and radix literals", async () => {
 		const text = "{\"a\"/*c*/: 0x1F, // note\n 'b': 0b101}";
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push(text);
-		feed.finish();
+		const doc = finished(text);
 
 		expect(await doc.root().value<unknown>()).toEqual(parseJsonWithRepair<unknown>(text));
 		expect(await doc.root().object().key("a").number()).toBe(31);
 		expect(await doc.root().object().key("b").number()).toBe(5);
 	});
 
-	it("does not commit an edge closing quote while the feed is open", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{text:'a'");
-
-		// The closing quote sits at the buffer edge: more text may still reopen
-		// it via inner-quote recovery, so the string must not end yet.
+	it.each([
+		["recovers an edge quote", "{text:'a'", "b'}", "'b"],
+		["waits on slash after a double quote", '{text:"a"/', "*c*/}", undefined],
+		["waits on slash after a single quote", "{text:'a'/", "*c*/}", undefined],
+		["appends after comment recovery", "{text:'a'/*c", "*/x'}", "'/*c*/x"],
+	])("%s without re-emitting chunks", async (_label, head, tail, suffix) => {
+		const { feed, doc } = start(head);
 		const text = doc.root().object().key("text").string();
 		expect(await text.nextChunk()).toBe("a");
-		const rest = text.nextChunk();
-		expect(await pending(rest)).toBe(true);
-
-		feed.push("b'}");
-		expect(await rest).toBe("'b");
-		expect(await text.nextChunk()).toBeUndefined();
-		feed.finish();
-		expect(await doc.root().value<unknown>()).toEqual(parseJsonWithRepair<unknown>("{text:'a'b'}"));
-	});
-
-	it("defers chunks past a lone edge slash until the comment or content resolves", async () => {
-		for (const [head, tail, full] of [
-			['{text:"a"/', "*c*/}", '{text:"a"/*c*/}'],
-			["{text:'a'/", "*c*/}", "{text:'a'/*c*/}"],
-		] as const) {
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push(head);
-
-			const text = doc.root().object().key("text").string();
-			expect(await text.nextChunk()).toBe("a");
-			const rest = text.nextChunk();
-			expect(await pending(rest)).toBe(true);
-
-			feed.push(tail);
-			expect(await rest).toBeUndefined();
-			feed.finish();
-			expect(await doc.root().value<unknown>()).toEqual(parseJsonWithRepair<unknown>(full));
-		}
-	});
-
-	it("only appends to emitted chunks when an unterminated comment flips an edge close", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{text:'a'/*c");
-
-		const text = doc.root().object().key("text").string();
-		expect(await text.nextChunk()).toBe("a");
-		const rest = text.nextChunk();
-		expect(await pending(rest)).toBe(true);
-
-		feed.push("*/x'}");
-		expect(await rest).toBe("'/*c*/x");
-		expect(await text.nextChunk()).toBeUndefined();
-		feed.finish();
-		expect(await doc.root().value<unknown>()).toEqual(parseJsonWithRepair<unknown>("{text:'a'/*c*/x'}"));
-	});
-
-	it("finish alone settles an edge-closed string but reports a truly unterminated one incomplete", async () => {
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push("{text:'a'");
-			const text = doc.root().object().key("text").string();
-			expect(await text.nextChunk()).toBe("a");
-			const next = text.nextChunk();
-			expect(await pending(next)).toBe(true);
-			feed.finish();
-			expect(await next).toBeUndefined();
-		}
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push("{text:'a");
-			const text = doc.root().object().key("text").string();
-			expect(await text.nextChunk()).toBe("a");
-			const next = text.nextChunk();
-			expect(await pending(next)).toBe(true);
-			feed.finish();
-			expect((await failure(next)).kind).toBe("incomplete");
-		}
-	});
-
-	it("a single push makes a pending chunk pull ready", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{text:'hel");
-		const text = doc.root().object().key("text").string();
-		expect(await text.nextChunk()).toBe("hel");
 		const next = text.nextChunk();
 		expect(await pending(next)).toBe(true);
-		feed.push("lo");
-		expect(await next).toBe("lo");
+		feed.push(tail);
+		expect(await next).toBe(suffix);
+		expect(await text.nextChunk()).toBeUndefined();
 		feed.finish();
+		expect(await doc.root().value()).toEqual(parseJsonWithRepair(head + tail));
+	});
+
+	it.each([
+		["settles an edge quote", "{text:'a'", false],
+		["reports an unterminated string", "{text:'a", true],
+	])("finish %s", async (_label, input, incomplete) => {
+		const { feed, doc } = start(input);
+		const text = doc.root().object().key("text").string();
+		expect(await text.nextChunk()).toBe("a");
+		const next = text.nextChunk();
+		expect(await pending(next)).toBe(true);
+		feed.finish();
+		if (incomplete) expect((await failure(next)).kind).toBe("incomplete");
+		else expect(await next).toBeUndefined();
 	});
 
 	it("chunk pulls surface a mismatch for non-string values", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{text: 42}");
-		feed.finish();
-		const issue = await failure(doc.root().object().key("text").string().nextChunk());
-		expect(issue.kind).toBe("mismatch");
-		expect(issue.found).toBe("number");
+		const doc = finished("{text: 42}");
+		await expect(doc.root().object().key("text").string().nextChunk()).rejects.toMatchObject({
+			kind: "mismatch",
+			found: "number",
+		});
 	});
 
 	it("never swallows a sibling through quote recovery", async () => {
@@ -233,17 +173,13 @@ describe("incoming JSON cursors", () => {
 			['{"a" "b":1}', "a"],
 		] as const) {
 			expect(() => parseJsonWithRepair(text)).toThrow();
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push(text);
-			feed.finish();
+			const doc = finished(text);
 			expect((await failure(doc.root().object().key(key).value())).kind).toBe("incomplete");
 		}
 
 		// The recovered key spelling must not match either: the key token itself never swallows.
 		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push('{"a" "b":1}');
-			feed.finish();
+			const doc = finished('{"a" "b":1}');
 			expect((await failure(doc.root().object().key('a" "b').number())).kind).toBe("incomplete");
 		}
 
@@ -251,86 +187,59 @@ describe("incoming JSON cursors", () => {
 		{
 			const text = "{'a':'x' 'y'}";
 			expect(parseJsonWithRepair<unknown>(text)).toEqual({ a: "x' 'y" });
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push(text);
-			feed.finish();
+			const doc = finished(text);
 			expect(await doc.root().object().key("a").string().text()).toBe("x' 'y");
 		}
 	});
 
 	it("reports a truncated string as incomplete at its path", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push('{message:"not done');
+		const { feed, doc } = start('{message:"not done');
 		const message = doc.root().object().key("message").string();
 		feed.finish();
-		const issue = await failure(message.text());
-		expect(issue.path).toEqual(["message"]);
-		expect(issue.expected).toBe("string");
-		expect(issue.kind).toBe("incomplete");
+		expect(await failure(message.text())).toMatchObject({
+			path: ["message"],
+			expected: "string",
+			kind: "incomplete",
+		});
 	});
 
 	it("binds the first duplicate key on cursors but the last on collection", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{dup:1, dup:2}");
-		feed.finish();
+		const doc = finished("{dup:1, dup:2}");
 		expect(await doc.root().object().key("dup").value<number>()).toBe(1);
 		expect(await doc.root().object().collect<unknown>()).toEqual({ dup: 2 });
 	});
 
-	it("pulled keys are required while unpulled members are never validated", async () => {
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push("{path:'ok', unknown:[unfinished");
-			feed.finish();
-			expect(await doc.root().object().key("path").string().text()).toBe("ok");
-			expect((await failure(doc.whole())).kind).toBe("malformed");
-		}
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push("{path:'ok'}");
-			feed.finish();
-			const missing = await failure(doc.root().object().key("missing").value());
-			expect(missing.path).toEqual(["missing"]);
-			expect(missing.expected).toBe("value");
-			expect(missing.kind).toBe("missing");
+	it("only validates pulled members unless the whole document is requested", async () => {
+		const doc = finished("{path:'ok', unknown:[unfinished");
+		expect(await doc.root().object().key("path").string().text()).toBe("ok");
+		expect((await failure(doc.whole())).kind).toBe("malformed");
+	});
 
-			const mistyped = await failure(doc.root().object().key("path").number());
-			expect(mistyped.path).toEqual(["path"]);
-			expect(mistyped.expected).toBe("number");
-			expect(mistyped.kind).toBe("mismatch");
-			expect(mistyped.found).toBe("string");
-		}
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push("{meta:{count:'many'}}");
-			feed.finish();
-			const mistyped = await failure(doc.root().object().key("meta").object().key("count").number());
-			expect(mistyped.path).toEqual(["meta", "count"]);
-			expect(mistyped.expected).toBe("number");
-			expect(mistyped.found).toBe("string");
-		}
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.push("{meta:5}");
-			feed.finish();
-			const mistyped = await failure(doc.root().object().key("meta").object().key("count").number());
-			expect(mistyped.path).toEqual(["meta", "count"]);
-			expect(mistyped.expected).toBe("object");
-			expect(mistyped.found).toBe("number");
-		}
+	it("reports missing and mismatched values at their requested paths", async () => {
+		const root = finished("{path:'ok', meta:{count:'many'}, scalar:5}").root().object();
+		const errors = [
+			[root.key("missing").value(), { path: ["missing"], expected: "value", kind: "missing" }],
+			[root.key("path").number(), { path: ["path"], expected: "number", found: "string" }],
+			[
+				root.key("meta").object().key("count").number(),
+				{ path: ["meta", "count"], expected: "number", found: "string" },
+			],
+			[
+				root.key("scalar").object().key("count").number(),
+				{ path: ["scalar", "count"], expected: "object", found: "number" },
+			],
+		] as const;
+		for (const [pull, expected] of errors) expect(await failure(pull)).toMatchObject(expected);
 	});
 
 	it("whole-document validation is an explicit pull that recovers barewords", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{path: packages/foo/*, enabled: True}");
-		feed.finish();
+		const doc = finished("{path: packages/foo/*, enabled: True}");
 		expect(await doc.whole<unknown>()).toEqual({ path: "packages/foo/*", enabled: true });
 		expect(await doc.root().object().key("path").value<string>()).toBe("packages/foo/*");
 	});
 
 	it("an abandoned pull leaves no state behind for later pulls", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push("{a:");
+		const { feed, doc } = start("{a:");
 		const abandoned = doc.root().object().key("a").number();
 		expect(await pending(abandoned)).toBe(true);
 
@@ -343,27 +252,16 @@ describe("incoming JSON cursors", () => {
 	});
 
 	it("distinguishes finished from aborted terminal states", async () => {
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.finish();
-			await doc.finished();
-			expect(() => feed.push("x")).toThrow();
-		}
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			feed.abort();
-			expect((await failure(doc.finished())).kind).toBe("aborted");
-		}
-		{
-			const { feed, doc } = IncomingDoc.channel();
-			const missing = doc.root().object().key("missing").value();
-			feed.abort();
-			const issue = await failure(missing);
-			expect(issue.path).toEqual(["missing"]);
-			expect(issue.expected).toBe("value");
-			expect(issue.kind).toBe("aborted");
-			expect((await failure(doc.whole())).kind).toBe("aborted");
-		}
+		const complete = IncomingDoc.channel();
+		complete.feed.finish();
+		await complete.doc.finished();
+		expect(() => complete.feed.push("x")).toThrow();
+
+		const { feed, doc } = IncomingDoc.channel();
+		const missing = doc.root().object().key("missing").value();
+		feed.abort();
+		expect(await failure(missing)).toMatchObject({ path: ["missing"], expected: "value", kind: "aborted" });
+		for (const pull of [doc.finished(), doc.whole()]) expect((await failure(pull)).kind).toBe("aborted");
 	});
 
 	it("rounds line pulls down to complete lines until the string closes", async () => {
@@ -408,8 +306,7 @@ describe("incoming JSON cursors", () => {
 	});
 
 	it("resumes root scans across an unterminated comment at the buffer edge", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push('{"a":1, /* comm');
+		const { feed, doc } = start('{"a":1, /* comm');
 		const root = doc.root().object();
 		expect(await root.key("a").number()).toBe(1);
 		const b = root.key("b").number();
@@ -425,9 +322,6 @@ describe("incoming JSON cursors", () => {
 		const count = 20_000;
 		const items = doc.root().object().key("items").array();
 		feed.push('{"items":[');
-		// The property under test is the cost curve, not the clock: an absolute
-		// wall-clock budget here measures how loaded the runner is. Count the
-		// members the selecting scans actually re-lex instead.
 		const before = rescannedMembers;
 		let sum = 0;
 		for (let i = 0; i < count; i++) {
@@ -439,19 +333,12 @@ describe("incoming JSON cursors", () => {
 		feed.finish();
 		expect(await items.next()).toBeUndefined();
 		expect(sum).toBe((count * (count - 1)) / 2);
-		// Resuming from the container index re-lexes a bounded number of members
-		// per pull — currently one, the previous element being committed to the
-		// index — so the traversal stays linear. Restarting each scan at the
-		// opening bracket would re-lex ~count^2/2 members, 2e8 at this size.
+		// Resuming from the container index must keep the traversal linear.
 		expect(rescannedMembers - before).toBeLessThanOrEqual(2 * count);
-		// Retain upstream's explicit budget so loaded runners can finish the
-		// 20k-element behavioral traversal without making elapsed time the oracle.
 	}, 30_000);
 
 	it("counts every member a selecting scan walks past", async () => {
-		const { feed, doc } = IncomingDoc.channel();
-		feed.push('{"a":1,"b":2,"c":3}');
-		feed.finish();
+		const doc = finished('{"a":1,"b":2,"c":3}');
 		const before = rescannedMembers;
 		expect(await doc.root().object().key("c").number()).toBe(3);
 		// "c" is unreachable without lexing "a" and "b", and neither is lexed

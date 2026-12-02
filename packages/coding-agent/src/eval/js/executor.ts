@@ -1,20 +1,24 @@
-import { DEFAULT_MAX_BYTES, type OutputArtifactError, OutputSink } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { type ArtifactAllocator, DEFAULT_MAX_BYTES, OutputSink } from "../../tools/streaming-output";
 import type { ToolSession } from "../../tools";
+import { formatTimeoutNotice } from "../../tools/details/bash";
+import { PAGE_ONLY_GLOBAL_RE } from "../../tools/browser/tab-protocol";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
 	resolveOutputSinkHeadBytes,
 } from "../../tools/output-meta";
 import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-timeout";
-import { DisplayOutputCollector } from "../executor-base";
-import type { EvalDisplayOutput } from "../types";
+import { DisplayOutputCollector, type EvalCellResult } from "../executor-base";
 import { executeInVmContext, hasLiveVmContext } from "./context-manager";
 import { formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
 import type { JsStatusEvent } from "./shared/types";
+import type { FileChange } from "../../tools/file-changes";
 
 import { cfgEvalAutoProvision } from "../settings";
+import { openCellTouchLog } from "../touch-log";
+import { touchHookDir } from "../touch-hook/stage";
 
 export interface JsExecutorOptions {
 	cwd?: string;
@@ -30,8 +34,11 @@ export interface JsExecutorOptions {
 	onStatus?: (event: JsStatusEvent) => void;
 	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the cell's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
 	signal?: AbortSignal;
 	sessionId: string;
+	parentToolCallId?: string;
 	/** Logical owner identifier; scopes retained-worker cleanup. */
 	kernelOwnerId?: string;
 	reset?: boolean;
@@ -42,27 +49,10 @@ export interface JsExecutorOptions {
 	packages?: string[];
 	/** Package target. Repository mutation requires explicit project selection. */
 	environment?: JsPackageEnvironmentMode;
-	artifactPath?: string;
-	artifactId?: string;
+	allocateArtifact?: ArtifactAllocator;
 	session: ToolSession;
 	/** On-disk roots the helpers substitute for internal-URL schemes (e.g. `local://`). */
 	localRoots?: Record<string, string>;
-}
-
-export interface JsResult {
-	output: string;
-	exitCode: number | undefined;
-	cancelled: boolean;
-	truncated: boolean;
-	artifactId?: string;
-	/** Bytes the artifact cap dropped from the saved file's middle (the artifact is a head/tail sample). */
-	artifactElidedBytes?: number;
-	artifactError?: OutputArtifactError;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	displayOutputs: EvalDisplayOutput[];
 }
 
 function getExecutionTimeoutMs(options: Pick<JsExecutorOptions, "deadlineMs" | "timeoutMs">): number | undefined {
@@ -85,28 +75,21 @@ function formatJsTimeoutAnnotation(timeoutMs: number | undefined): string {
 	// Timeout cancellation force-kills the worker (the only way to interrupt
 	// synchronous user code), which discards the persistent VM state. Say so,
 	// or the model will keep referencing variables that no longer exist.
-	const reset = "The JS worker was force-killed and its VM state was reset; variables from earlier cells are gone.";
-	if (timeoutMs === undefined) return `Command timed out. ${reset}`;
-	const secs = Math.max(1, Math.round(timeoutMs / 1000));
-	return `Command timed out after ${secs} seconds. ${reset}`;
+	return `${formatTimeoutNotice(timeoutMs)}; JS worker killed, state gone`;
 }
 
 function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean): string {
 	const timing = installDeadlineReached
-		? `timed out after ${Math.round(JS_PACKAGE_INSTALL_TIMEOUT_MS / 1000)} seconds`
-		: "was cancelled by the caller's timeout";
-	return (
-		`JavaScript package installation ${timing}. ` +
-		"Any existing retained JS worker was not restarted; earlier variables, if any, remain available."
-	);
+		? `timed out after ${Math.round(JS_PACKAGE_INSTALL_TIMEOUT_MS / 1000)}s`
+		: "cut off by the cell timeout";
+	return `package install ${timing}; JS state kept`;
 }
 
-export async function executeJs(code: string, options: JsExecutorOptions): Promise<JsResult> {
+export async function executeJs(code: string, options: JsExecutorOptions): Promise<EvalCellResult> {
 	const display = new DisplayOutputCollector();
 	const displayOutputs = display.outputs;
 	const outputSink = new OutputSink({
-		artifactPath: options.artifactPath,
-		artifactId: options.artifactId,
+		allocateArtifact: options.allocateArtifact,
 		spillThreshold: DEFAULT_MAX_BYTES,
 		headBytes: resolveOutputSinkHeadBytes(options.session.settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(options.session.settings),
@@ -128,6 +111,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 	let runtimeEntered = false;
 	const filename = options.filename ?? `js-cell-${crypto.randomUUID()}.js`;
 	const cwd = options.cwd ?? options.session.cwd;
+	// What the cell's own file I/O writes is recorded as the agent's edits.
+	const touchLog = await openCellTouchLog(options.session, options.onFileChange, cwd);
 
 	try {
 		const installOptions = {
@@ -147,9 +132,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 		// worker cannot see packages added after it looked there: restart it to resolve them.
 		const restartForInstall = packages.length > 0 && !options.reset && hasLiveVmContext(options.sessionId);
 		if (restartForInstall) {
-			outputSink.push(
-				"The retained JS worker was restarted so the new packages resolve; earlier JS globals were cleared.\n",
-			);
+			outputSink.push("[JS worker restarted for new packages; globals cleared]\n");
 		}
 		packageWorkComplete = true;
 		// Start the legacy compute timer only after host-side package work. The
@@ -179,9 +162,18 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			code,
 			filename,
 			timeoutMs: runtimeTimeoutMs ?? options.idleTimeoutMs,
+			touchLog: touchLog && {
+				sock: touchLog.sock,
+				hook: await touchHookDir(),
+				roots: touchLog.scope?.roots,
+				skip: touchLog.scope?.skip,
+			},
 			runState: {
 				signal,
 				onReply: options.onReply,
+				onFileChange: options.onFileChange,
+				syncFileChanges: touchLog?.sync,
+				parentToolCallId: options.parentToolCallId,
 				onText: chunk => outputSink.push(chunk),
 				onDisplay: output => {
 					if (output.type === "status") {
@@ -222,9 +214,9 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				const annotation = runtimeEntered
 					? formatJsTimeoutAnnotation(runtimeTimeoutMs ?? options.idleTimeoutMs)
 					: packageWorkComplete
-						? "Command timed out before JavaScript execution began. Any existing retained JS worker remains available."
+						? "timed out before JS ran; JS state kept"
 						: formatPackageInstallTimeoutAnnotation(packageTimeoutSignal?.aborted === true);
-				outputSink.push(annotation);
+				outputSink.push(`[${annotation}]`);
 			}
 			const summary = await outputSink.dump();
 			return {
@@ -250,7 +242,15 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 						header: Error.prototype.toString.call(error),
 					})
 				: String(error);
-		outputSink.push(message);
+		// The cell's own code reached for a page global (`document.querySelector(…)` written for the page). Checked by
+		// name: the worker's error arrives rebuilt as a plain Error carrying it.
+		const pageGlobal =
+			error instanceof Error && error.name === "ReferenceError" && PAGE_ONLY_GLOBAL_RE.test(error.message);
+		outputSink.push(
+			pageGlobal
+				? `${message}\nEval code runs in omp's Bun runtime, not in a page; run page code in a browser tab with tab.evaluate(() => …).`
+				: message,
+		);
 		const summary = await outputSink.dump();
 		return {
 			output: summary.output,
@@ -267,6 +267,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			displayOutputs,
 		};
 	} finally {
+		await touchLog?.record();
 		await outputSink.dispose();
 	}
 }

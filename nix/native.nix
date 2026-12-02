@@ -30,14 +30,15 @@ let
         nativeLibrary = "libpi_natives.so";
       };
       x86_64-darwin = {
-        addon = "pi_natives.darwin-x64-baseline.node";
+        addon = "pi_natives.darwin-x64.node";
         nativeLibrary = "libpi_natives.dylib";
-        rustFlags = "-C target-cpu=x86-64-v2";
+        # Mirrors _X64_RUSTC_FLAGS in crates/natives/BUILD.bazel.
+        rustFlags = "-C target-cpu=x86-64-v2 -Z tune-cpu=generic";
       };
       x86_64-linux = {
-        addon = "pi_natives.linux-x64-baseline.node";
+        addon = "pi_natives.linux-x64.node";
         nativeLibrary = "libpi_natives.so";
-        rustFlags = "-C target-cpu=x86-64-v2";
+        rustFlags = "-C target-cpu=x86-64-v2 -Z tune-cpu=generic";
       };
     }
     .${stdenv.hostPlatform.system} or (throw "Unsupported OMP platform: ${stdenv.hostPlatform.system}");
@@ -101,7 +102,7 @@ let
     ) (builtins.fromTOML lockText).package
   );
   # Vendored crates are built from real source in the dependency stage, since
-  # registry crates depend on their real APIs (e.g. nix -> cfg_aliases). A
+  # registry crates depend on their real APIs (e.g. grep-printer -> grep-searcher). A
   # vendored crate that depends on an OMP crate, directly or through another
   # vendored crate, would compile against a dummy there, so it stays a dummy
   # and builds with the OMP crates instead (none does today).

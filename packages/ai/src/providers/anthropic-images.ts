@@ -1,11 +1,17 @@
 /**
- * Claude's image contract, enforced before a request leaves the client. Every
- * wire that delivers images to a Claude reader shares it: `anthropic-messages`
- * always, and Google's Cloud Code Assist wire when resolved policy declares
- * the host's limits (`max-image-dimension` / `max-image-payload-bytes`).
+ * Claude's image contract, enforced before an `anthropic-messages` request
+ * leaves the client. Resolved policy may declare the host's limits
+ * (`max-image-dimension` / `max-image-payload-bytes`).
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { Context, ImageContent, Message, Model, TextContent } from "../types";
+import {
+	type Context,
+	type ImageContent,
+	type Message,
+	type Model,
+	messageImageBlocks,
+	type TextContent,
+} from "../types";
 
 const ANTHROPIC_MANY_IMAGE_THRESHOLD = 20;
 const ANTHROPIC_MANY_IMAGE_MAX_DIMENSION = 2000;
@@ -41,13 +47,7 @@ interface AnthropicImageCaps {
 
 function countAnthropicImageBlocks(messages: Message[]): number {
 	let count = 0;
-	for (const message of messages) {
-		if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-		if (!Array.isArray(message.content)) continue;
-		for (const block of message.content) {
-			if (block.type === "image") count++;
-		}
-	}
+	for (const _ of messageImageBlocks(messages)) count++;
 	return count;
 }
 
@@ -225,7 +225,7 @@ async function resizeAnthropicImageMessage(
  */
 export async function prepareAnthropicImageContext(
 	context: Context,
-	model: Model<"anthropic-messages"> | Model<"google-gemini-cli">,
+	model: Model<"anthropic-messages">,
 ): Promise<Context> {
 	if (!model.input.includes("image")) return context;
 	const imageCount = countAnthropicImageBlocks(context.messages);

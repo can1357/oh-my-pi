@@ -18,8 +18,16 @@ afterAll(async () => {
 });
 
 describe("StreamRedactor", () => {
-	it("redacts a vendor token while it is still being typed", () => {
-		expect(redactor.redactRow("token sk-ant-api03-x pending")).toBe("token •••••• pending");
+	it.each([
+		["a vendor token while it is still being typed", "token sk-ant-api03-x pending", "token •••••• pending"],
+		["only the value in a secret assignment", "prefix API_KEY=abcd1234 suffix", "prefix API_KEY=•••••• suffix"],
+		[
+			"a connection URL password without hiding the username or host",
+			"db postgres://alice:hunter2-db@db.local/main",
+			"db postgres://alice:••••••@db.local/main",
+		],
+	])("redacts %s", (_name, row, expected) => {
+		expect(redactor.redactRow(row)).toBe(expected);
 	});
 
 	it("redacts an incomplete six-character prefix of a dotenv-derived value", async () => {
@@ -40,12 +48,7 @@ describe("StreamRedactor", () => {
 
 	it("drops ANSI styling from a row containing a secret", async () => {
 		const styledRedactor = await StreamRedactor.load(cwd, ["styled-secret"]);
-		const row = "value \x1b[31mstyled-secret\x1b[0m remains";
-		expect(styledRedactor.redactRow(row)).toBe("value •••••• remains");
-	});
-
-	it("redacts only the value in a secret assignment", () => {
-		expect(redactor.redactRow("prefix API_KEY=abcd1234 suffix")).toBe("prefix API_KEY=•••••• suffix");
+		expect(styledRedactor.redactRow("value \x1b[31mstyled-secret\x1b[0m remains")).toBe("value •••••• remains");
 	});
 
 	it("skips an invalid user pattern while applying the remaining patterns", async () => {
@@ -57,11 +60,5 @@ describe("StreamRedactor", () => {
 		} finally {
 			warn.mockRestore();
 		}
-	});
-
-	it("redacts a connection URL password without hiding the username or host", () => {
-		expect(redactor.redactRow("db postgres://alice:hunter2-db@db.local/main")).toBe(
-			"db postgres://alice:••••••@db.local/main",
-		);
 	});
 });

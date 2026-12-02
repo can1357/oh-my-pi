@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import type { Api, Context, Model, OptionsForApi, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { simplePayload as captureSimple } from "./helpers/uai4";
+import { userMessage, testModel } from "./helpers/uai7";
+import { capturePayload } from "./helpers/uai8";
 
 // Whether a model accepts `temperature`/`top_p` is a property of the model
 // lineage, not of the provider serving it: GPT-5+/GPT-6 and adaptive Claude
@@ -12,7 +14,7 @@ import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/mo
 // rules assign `supportsSamplingParams` on every compat record, and the
 // stream entry points drop sampling options when it resolves `false`.
 
-const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+const context: Context = { messages: [userMessage("hi")] };
 
 function bundled<TApi extends Api>(provider: GeneratedProvider, id: string): Model<TApi> {
 	const model = getBundledModel<TApi>(provider, id);
@@ -20,24 +22,14 @@ function bundled<TApi extends Api>(provider: GeneratedProvider, id: string): Mod
 	return model;
 }
 
-const emptyResponse = async () => new Response(new Uint8Array(), { status: 200 });
-
-/** The body as sent: providers may build `temperature: undefined`, which serialization drops. */
+const sampling = { temperature: 0, topP: 0.9, frequencyPenalty: 1 };
 const wire = (payload: unknown): Record<string, unknown> => JSON.parse(JSON.stringify(payload));
-
-function simplePayload(model: Model<Api>): Promise<Record<string, unknown>> {
-	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	void streamSimple(model, context, {
-		apiKey: "test-key",
-		providerOptions: { bearerToken: "test-token" },
+function simplePayload(model: Model<Api>) {
+	return captureSimple(model, context, {
+		...sampling,
 		maxTokens: 16,
-		temperature: 0,
-		topP: 0.9,
-		frequencyPenalty: 1,
-		fetch: emptyResponse,
-		onPayload: payload => resolve(wire(payload)),
-	});
-	return promise;
+		providerOptions: { bearerToken: "test-token" },
+	}).then(wire);
 }
 
 function bedrockInference(payload: Record<string, unknown>): Record<string, unknown> {
@@ -50,15 +42,17 @@ afterEach(() => {
 });
 
 describe("sampling params are gated by model, on every provider", () => {
-	test.each([["global.openai.gpt-6-luna"], ["global.anthropic.claude-opus-5-5"]])(
-		"Bedrock %s omits temperature and topP",
-		async id => {
-			const inference = bedrockInference(await simplePayload(bundled("amazon-bedrock", id)));
-			expect(inference).not.toHaveProperty("temperature");
-			expect(inference).not.toHaveProperty("topP");
-			expect(inference.maxTokens).toBe(16);
-		},
-	);
+	test.each([
+		["global.openai.gpt-6-luna"],
+		["global.anthropic.claude-opus-5-5"],
+		["global.moonshotai.kimi-k3.1"],
+		["us.moonshotai.kimi-k3.1"],
+	])("Bedrock %s omits temperature and topP", async id => {
+		const inference = bedrockInference(await simplePayload(bundled("amazon-bedrock", id)));
+		expect(inference).not.toHaveProperty("temperature");
+		expect(inference).not.toHaveProperty("topP");
+		expect(inference.maxTokens).toBe(16);
+	});
 
 	test("Bedrock Claude Sonnet 4.5 still sends temperature and topP", async () => {
 		const inference = bedrockInference(
@@ -100,16 +94,12 @@ describe("sampling params are gated by model, on every provider", () => {
 	});
 
 	test("an explicit compat override re-enables sampling for a custom endpoint", async () => {
-		const model = buildModel({
+		const model = testModel({
 			id: "gpt-5",
-			name: "gpt-5",
 			api: "openai-completions",
 			provider: "custom-proxy",
 			baseUrl: "http://127.0.0.1:9/v1",
 			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
 			maxTokens: 32_000,
 			compat: { supportsSamplingParams: true },
 		});
@@ -118,14 +108,13 @@ describe("sampling params are gated by model, on every provider", () => {
 	});
 
 	test("the non-simple stream() entry applies the same gate", async () => {
-		const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-		void stream(bundled<"bedrock-converse-stream">("amazon-bedrock", "global.openai.gpt-6-luna"), context, {
+		const model = bundled<"bedrock-converse-stream">("amazon-bedrock", "global.openai.gpt-6-luna");
+		const options: OptionsForApi<"bedrock-converse-stream"> = {
 			bearerToken: "test-token",
 			maxTokens: 16,
 			temperature: 0,
-			fetch: emptyResponse,
-			onPayload: payload => resolve(wire(payload)),
-		});
-		expect(bedrockInference(await promise)).not.toHaveProperty("temperature");
+		};
+		const payload = await capturePayload(stream<"bedrock-converse-stream">, model, context, options);
+		expect(bedrockInference(wire(payload))).not.toHaveProperty("temperature");
 	});
 });

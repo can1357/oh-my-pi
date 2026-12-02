@@ -4,19 +4,19 @@
 
 Autoresearch mode is active and there is no session yet. Your job in this turn is to **build the benchmark harness**, not to optimise anything. Optimisation starts only after you call `init_experiment`.
 
-{{#if has_goal}}
+{% if goal | trim %}
 Primary goal (for context — implement the harness so it can measure this):
 {{goal}}
-{{else}}
+{% else %}
 There is no goal recorded yet. Infer what to optimise from the latest user message and design the harness to measure that. Capture the goal when you call `init_experiment`.
-{{/if}}
+{% endif %}
 
 Working directory: `{{working_dir}}`
-{{#if has_branch}}Active branch: `{{branch}}`{{/if}}
-{{#if has_baseline_warning}}
+{% if branch %}Active branch: `{{branch}}`{% endif %}
+{% if baseline_warning %}
 
 {{baseline_warning}}
-{{/if}}
+{% endif %}
 
 ### What you MUST produce
 

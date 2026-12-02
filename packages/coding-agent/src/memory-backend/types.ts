@@ -121,12 +121,16 @@ export interface MemoryBackend {
 	 * Markdown injected as the system-prompt append section.
 	 * Returned on every prompt rebuild via `refreshBaseSystemPrompt()`.
 	 * `cwd` is the session's project directory and selects project-scoped memory.
+	 * `taskDepth` is the session's task recursion depth (0 or absent for a top-level
+	 * session). The first rebuild runs before `start`, so a backend whose instructions
+	 * differ for a subagent reads it here, not from its own session state.
 	 */
 	buildDeveloperInstructions(
 		agentDir: string,
 		cwd: string,
 		settings: Settings,
 		session?: AgentSession,
+		taskDepth?: number,
 	): Promise<string | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */
@@ -162,7 +166,8 @@ export interface MemoryBackend {
 	 * This is the only place a backend can affect the very first answer of a
 	 * fresh session. Context is appended to the winning base prompt at delivery;
 	 * commit publishes the cached snippet and first-turn consumption together.
-	 * Return undefined for an ineligible or failed recall, not an empty success.
+	 * Return undefined when the turn should not count as the first one (ineligible or
+	 * cancelled); a context-less preparation consumes the turn without changing the prompt.
 	 */
 	beforeAgentStartPrompt?(
 		session: AgentSession,

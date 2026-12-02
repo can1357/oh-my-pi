@@ -1,34 +1,41 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { assistantMessage, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { rejectionOf } from "./helpers/rejection";
 
+const h = useSessionHarness({});
+afterEach(() => vi.restoreAllMocks());
+
+/** A session on `model` whose persisted and loaded branch is user → assistant(`answer`) → user. */
+function seeded(
+	model: Model,
+	settings: Record<string, unknown>,
+	answer: AssistantMessage["content"] = [{ type: "text", text: "first answer" }],
+) {
+	h.auth.keys.setRuntime(model.provider, "test-key");
+	const messages: Message[] = [
+		{ role: "user", content: "first question", timestamp: Date.now() },
+		assistantMessage(model, answer),
+		{ role: "user", content: "second question", timestamp: Date.now() },
+	];
+	const sessionManager = SessionManager.create(h.dir.path(), h.dir.path());
+	for (const message of messages) sessionManager.appendMessage(message);
+	const created = h.create({ model, messages, sessionManager, settings });
+	const compactionEntry = () => sessionManager.getBranch().find(entry => entry.type === "compaction");
+	return { ...created, sessionManager, compactionEntry };
+}
+
 /**
- * Regression for issue #5064.
- *
- * Manual `/compact` with the default snapcompact strategy hard-threw
- * ("snapcompact cannot run locally: <id> is text-only") when the active model
- * lacked image input, even though the auto-compaction path already downgraded
- * to LLM-backed compaction in the same situation. The manual path MUST mirror
- * that behavior: warn, then summarize via the LLM fallback candidate chain
- * (which tries the active text→text model first).
- *
- * An *explicit* `/compact snapcompact` (mode override) is a deliberate no-LLM
- * archive request, so it MUST keep failing locally instead of silently
- * shipping the transcript to a provider.
- *
- * A model whose wire strips images (`compat.stripImageInput`) declares image
- * input but is text-only on the wire, so it takes the same path.
+ * Regression for issue #5064: manual `/compact` with the default snapcompact strategy
+ * must downgrade to LLM compaction (active model first) on a text-only model, like the
+ * auto path; an explicit `/compact snapcompact` is a no-LLM request and keeps failing
+ * locally. Models whose wire strips images (`compat.stripImageInput`) count as text-only.
+ * A configured order without `soft` still ends in soft compaction for a manual pass.
  */
 describe.each([
 	{
@@ -44,119 +51,111 @@ describe.each([
 		reason: "deepseek-v4-flash's provider strips image input",
 	},
 ] as const)("AgentSession manual snapcompact $label fallback", ({ provider, id, reason }) => {
-	let session: AgentSession | undefined;
-	let authStorage: AuthStorage | undefined;
-	let tempDir: TempDir | undefined;
-
-	afterEach(async () => {
-		try {
-			await session?.dispose();
-		} finally {
-			authStorage?.close();
-			await tempDir?.remove();
-			vi.restoreAllMocks();
-			session = undefined;
-			authStorage = undefined;
-			tempDir = undefined;
-		}
-	});
-
-	async function createHarness(): Promise<{
-		session: AgentSession;
-		sessionManager: SessionManager;
-		activeModel: Model;
-		notices: string[];
-	}> {
-		const activeModel = getBundledModel(provider, id);
-		if (!activeModel) throw new Error(`Expected bundled model ${provider}/${id}`);
-
-		tempDir = TempDir.createSync("@pi-manual-snapcompact-text-only-");
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		authStorage.keys.setRuntime(provider, "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
-
-		const agent = new Agent({
-			initialState: { model: activeModel, systemPrompt: ["Test"], tools: [], messages: [] },
-		});
-		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
-		const seed: Message[] = [
-			{ role: "user", content: "first question", timestamp: Date.now() },
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "first answer" }],
-				api: activeModel.api,
-				provider: activeModel.provider,
-				model: activeModel.id,
-				stopReason: "stop",
-				usage: {
-					input: 10,
-					output: 10,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 20,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				timestamp: Date.now(),
-			},
-			{ role: "user", content: "second question", timestamp: Date.now() },
-		];
-		for (const message of seed) sessionManager.appendMessage(message);
-		if (!sessionManager.getBranch()[0]?.id) throw new Error("Expected seeded branch entry");
-
-		const settings = Settings.isolated({
-			"compaction.methodOrder": ["snapcompact", "soft"],
-			"compaction.keepRecentTokens": 1,
-		});
-		session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+	function setup(methodOrder: CompactionMethod[] = ["snapcompact", "soft"]) {
+		const model = getBundledModel(provider, id)!;
+		const created = seeded(model, { "compaction.methodOrder": methodOrder, "compaction.keepRecentTokens": 1 });
 		const notices: string[] = [];
-		session.subscribe(event => {
+		created.session.subscribe(event => {
 			if (event.type === "notice" && event.source === "compaction") notices.push(event.message);
 		});
-
-		return { session, sessionManager, activeModel, notices };
-	}
-
-	it("falls back to LLM compaction instead of throwing on a text-only active model", async () => {
-		const harness = await createHarness();
-
 		const snapcompactSpy = vi.spyOn(snapcompact, "compact");
-		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, model) => ({
+		const compactSpy = vi.spyOn(compactionModule, "compact").mockImplementation(async (preparation, candidate) => ({
 			summary: "llm summary",
 			shortSummary: "llm",
 			firstKeptEntryId: preparation.firstKeptEntryId,
 			tokensBefore: 42,
-			details: { provider: model.provider, model: model.id },
+			details: { provider: candidate.provider, model: candidate.id },
 		}));
+		return { ...created, model, notices, snapcompactSpy, compactSpy };
+	}
 
-		const result = await harness.session.compact();
+	it("falls back to LLM compaction on the active model instead of throwing", async () => {
+		const { session, model, snapcompactSpy, compactSpy, compactionEntry } = setup();
 
-		expect(result.summary).toBe("llm summary");
-		// The preference resolver skips snapcompact and tries the active model for soft compaction.
+		expect((await session.compact()).summary).toBe("llm summary");
+
 		expect(snapcompactSpy).not.toHaveBeenCalled();
-		expect(compactSpy).toHaveBeenCalled();
 		const [, firstCandidate] = compactSpy.mock.calls[0]!;
-		expect(`${firstCandidate.provider}/${firstCandidate.id}`).toBe(
-			`${harness.activeModel.provider}/${harness.activeModel.id}`,
-		);
-		expect(harness.sessionManager.getBranch().find(entry => entry.type === "compaction")).toMatchObject({
-			type: "compaction",
-			summary: "llm summary",
-		});
+		expect(`${firstCandidate.provider}/${firstCandidate.id}`).toBe(`${model.provider}/${model.id}`);
+		expect(compactionEntry()).toMatchObject({ type: "compaction", summary: "llm summary" });
 	});
 
-	it("still fails locally for explicit /compact snapcompact on a text-only model (no-LLM contract)", async () => {
-		const harness = await createHarness();
+	it("ends a configured order without soft in soft compaction for plan approval", async () => {
+		const { session, snapcompactSpy, compactSpy } = setup(["remote", "snapcompact", "shake", "handoff"]);
 
-		const compactSpy = vi.spyOn(compactionModule, "compact");
+		const result = await session.compact(undefined, { internalGuidance: "distill the plan" });
 
-		const error = String(await rejectionOf(harness.session.compact(undefined, { mode: "snapcompact" })));
+		expect(result.summary).toBe("llm summary");
+		expect(snapcompactSpy).not.toHaveBeenCalled();
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("still fails locally for explicit /compact snapcompact (no-LLM contract)", async () => {
+		const { session, notices, compactSpy, compactionEntry } = setup();
+
+		const error = String(await rejectionOf(session.compact(undefined, { mode: "snapcompact" })));
 
 		// One message carries the reason and what to run instead; no separate notice repeats it.
 		expect(error).toContain(`snapcompact needs a vision-capable model (${reason})`);
 		expect(error).toContain("Run /compact soft instead");
-		// Explicit no-LLM request must never reach the provider-backed summarizer.
 		expect(compactSpy).not.toHaveBeenCalled();
-		expect(harness.notices.filter(notice => notice.includes("vision-capable"))).toEqual([]);
-		expect(harness.sessionManager.getBranch().find(entry => entry.type === "compaction")).toBeUndefined();
+		expect(notices.filter(notice => notice.includes("vision-capable"))).toEqual([]);
+		expect(compactionEntry()).toBeUndefined();
 	});
+});
+
+// Snapcompact yields between its preflight (shape resolution, renderability scan) and the render; a
+// model switch in that yield must not pair the shape scanned for one model with frames sized for another.
+it("refuses to render when the active model changed after the preflight", async () => {
+	const { session, agent, compactionEntry } = seeded(sonnet(), {
+		"compaction.methodOrder": ["snapcompact", "soft"],
+		"compaction.keepRecentTokens": 1,
+	});
+	const resolveShapeAndScan = snapcompact.resolveShapeAndScan;
+	vi.spyOn(snapcompact, "resolveShapeAndScan").mockImplementation((...args) => {
+		// Lands while the preflight's font scan is in flight, before the yield ahead of the render.
+		queueMicrotask(() => agent.setModel(getBundledModel("openai-codex", "gpt-6.1-sol")!));
+		return resolveShapeAndScan(...args);
+	});
+	const renderSpy = vi.spyOn(snapcompact, "compact");
+
+	const error = String(await rejectionOf(session.compact(undefined, { mode: "snapcompact" })));
+
+	expect(error).toContain("the active model changed while it was preparing");
+	expect(renderSpy).not.toHaveBeenCalled();
+	expect(compactionEntry()).toBeUndefined();
+});
+
+// Regression #10716: the no-reduction guard (#10023) counted opaque replay payloads
+// (`thinkingSignature`) in the baseline while the imaged projection excluded them (#2628), so a
+// huge archived signature let an inflating frame result through. Both sides must exclude them.
+it("rejects an inflating snapcompact result even when the archived region has a huge opaque signature", async () => {
+	const { session, sessionManager, compactionEntry } = seeded(
+		{ ...sonnet(), contextWindow: 200_000, maxTokens: 64_000 },
+		{
+			"compaction.methodOrder": ["snapcompact"],
+			"compaction.autoContinue": false,
+			"compaction.asyncEnabled": false,
+			"compaction.keepRecentTokens": 1,
+		},
+		[
+			{ type: "thinking", thinking: "short", thinkingSignature: "x".repeat(400_000) },
+			{ type: "text", text: "first answer" },
+		],
+	);
+	const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 4 } as const;
+	vi.spyOn(snapcompact, "compact").mockResolvedValue({
+		summary: "archived onto frames",
+		shortSummary: "archived",
+		firstKeptEntryId: sessionManager.getBranch().at(-1)!.id,
+		tokensBefore: 100_000,
+		details: { readFiles: [], modifiedFiles: [] },
+		preserveData: { snapcompact: { frames: [frame, frame, frame], totalChars: 12, truncatedChars: 0 } },
+	});
+
+	// 3 frames ≈ 15k tokens >> the handful of real archived text tokens: the result grows context.
+	await expect(session.compact(undefined, { mode: "snapcompact" })).rejects.toThrow(
+		"snapcompact would not reduce context",
+	);
+	expect(compactionEntry()).toBeUndefined();
 });

@@ -4,6 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type AuthStorage, type Context, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
@@ -194,6 +197,16 @@ describe("worker model registry mirror", () => {
 		await Promise.resolve();
 	}
 
+	/** Builds the worker mirror first, then registers the main-only runtime provider and flushes it across. */
+	async function registerRuntimeAfterMirror(
+		calls: StreamCalls = { apiKeys: [], aborted: false },
+	): Promise<StreamCalls> {
+		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
+		registry.registerProvider(PROVIDER, runtimeConfig(calls), SOURCE);
+		await flushToMirrors();
+		return calls;
+	}
+
 	it("re-runs a worker-cached `!command` header after main's credential refresh", async () => {
 		const tokenFile = path.join(dir, "header-token.txt");
 		fs.writeFileSync(tokenFile, "stale-header");
@@ -256,11 +269,7 @@ describe("worker model registry mirror", () => {
 	}
 
 	it("mirrors a provider main registers after the mirror was built, with identical models and its runtime key", async () => {
-		// Build the mirror before main registers anything.
-		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
-
-		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
-		await flushToMirrors();
+		await registerRuntimeAfterMirror();
 
 		const mirrored = await probe.providerModels(registry, PROVIDER);
 		expect(JSON.parse(mirrored)).toHaveLength(6);
@@ -273,10 +282,7 @@ describe("worker model registry mirror", () => {
 	});
 
 	it("streams a custom API defined only on main from the worker, including abort and failure", async () => {
-		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
-		const calls: StreamCalls = { apiKeys: [], aborted: false };
-		registry.registerProvider(PROVIDER, runtimeConfig(calls), SOURCE);
-		await flushToMirrors();
+		const calls = await registerRuntimeAfterMirror();
 
 		const inProcess = await streamOnMain("runtime-model");
 		expect(inProcess).toMatchObject({ stopReason: "stop", text: "hello" });
@@ -303,10 +309,7 @@ describe("worker model registry mirror", () => {
 	});
 
 	it("streams a worker request whose tools carry class instances, handing main only their tool definitions", async () => {
-		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
-		const calls: StreamCalls = { apiKeys: [], aborted: false, tools: [] };
-		registry.registerProvider(PROVIDER, runtimeConfig(calls), SOURCE);
-		await flushToMirrors();
+		const calls = await registerRuntimeAfterMirror({ apiKeys: [], aborted: false, tools: [] });
 
 		expect(await probe.streamWithTools(registry, PROVIDER, "runtime-model")).toMatchObject({
 			stopReason: "stop",
@@ -325,9 +328,7 @@ describe("worker model registry mirror", () => {
 	});
 
 	it("runs the worker's fetch override for a main-side custom API, streaming the response body back", async () => {
-		expect(await probe.providerModels(registry, PROVIDER)).toBe("[]");
-		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
-		await flushToMirrors();
+		await registerRuntimeAfterMirror();
 		const request: FetchSeen = {
 			url: "https://fetch.example.invalid/ok",
 			method: "POST",
@@ -384,6 +385,28 @@ describe("worker model registry mirror", () => {
 		const second = await probe.providerModels(registry, DYNAMIC_PROVIDER);
 		expect(JSON.parse(second)).toHaveLength(2);
 		expect(second).toBe(mainProviderModels(DYNAMIC_PROVIDER));
+	});
+
+	it("makes only the requested credential-scoped roster visible on a worker mirror", async () => {
+		const id = "worker-cache-only";
+		for (const [provider, baseUrl] of [
+			["opencode-go", "https://opencode.ai/zen/go/v1"],
+			["opencode-zen", "https://opencode.ai/zen/v1"],
+		]) {
+			const apiKey = `fixture-${provider}`;
+			authStorage.keys.setRuntime(provider, apiKey);
+			const model = buildModel({ ...modelDefinition(id), provider, baseUrl, api: "openai-responses" });
+			const namespace = resolveModelCacheProviderId(provider, { apiKey });
+			writeModelCache(namespace, Date.now(), [model], true, "", path.join(dir, "models.db"));
+		}
+
+		await probe.hydrateCredentialScopedModelCaches(registry, []);
+		expect(await probe.available(registry, "opencode-go", id)).toBe(false);
+		await probe.hydrateCredentialScopedModelCaches(registry, ["OpenCode-Go"]);
+		expect(await probe.available(registry, "opencode-go", id)).toBe(true);
+		expect(await probe.available(registry, "opencode-zen", id)).toBe(false);
+		await probe.hydrateCredentialScopedModelCaches(registry);
+		expect(await probe.available(registry, "opencode-zen", id)).toBe(true);
 	});
 
 	it("drops providers main unregisters or whose extension source goes away", async () => {

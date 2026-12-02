@@ -1,6 +1,8 @@
+import { assistant as replayedAssistant } from "./helpers/tai7";
 import { describe, expect, it } from "bun:test";
 import { gunzipSync } from "node:zlib";
-import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
+import { mockFetch } from "./helpers/fetch-mock";
+import { type DevinOptions, streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -15,10 +17,12 @@ import {
 	GetUserJwtRequestSchema,
 	GetUserJwtResponseSchema,
 	ModelAssignmentSchema,
+	type ModelUsageStats,
+	ModelUsageStatsSchema,
 	StopReason,
 } from "@oh-my-pi/pi-catalog/discovery/devin-proto";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
-import type { DevinCompat } from "@oh-my-pi/pi-catalog/types";
+import type { DevinCompat, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
 const AUTH_PAYLOAD = toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "user-jwt" }));
 
@@ -31,7 +35,11 @@ function frameConnectMessage(payload: Uint8Array): Uint8Array {
 	return out;
 }
 
-function devinModel(compat: DevinCompat, requestModelId = "adaptive"): Model<"devin-agent"> {
+function devinModel(
+	compat: DevinCompat,
+	requestModelId = "adaptive",
+	spec: Partial<ModelSpec<"devin-agent">> = {},
+): Model<"devin-agent"> {
 	return buildModel({
 		id: "devin-router-test",
 		name: "Devin Router Test",
@@ -45,11 +53,13 @@ function devinModel(compat: DevinCompat, requestModelId = "adaptive"): Model<"de
 		contextWindow: 200_000,
 		maxTokens: 64_000,
 		compat,
+		...spec,
 	});
 }
 
 interface ChatResponseFields {
 	actualModelUid?: string;
+	usage?: ModelUsageStats;
 	creditCost?: number;
 	committedCreditCost?: number;
 	committedAcuCost?: number;
@@ -78,8 +88,9 @@ function decodeAuthRequest(body: RequestInit["body"]): GetUserJwtRequest {
 	return fromBinary(GetUserJwtRequestSchema, new Uint8Array(body as ArrayBuffer));
 }
 
+type FakeDevinBackend = { assignment?: { assignmentJwt: string; modelUid: string }; chat?: ChatResponseFields };
 /** Fake Devin edge: serves auth, a fixed model assignment, and one chat response frame. */
-function fakeDevin(options: { assignment?: { assignmentJwt: string; modelUid: string }; chat?: ChatResponseFields }): {
+function fakeDevin(options: FakeDevinBackend): {
 	fetch: typeof fetch;
 	recorded: RecordedTurn;
 } {
@@ -117,38 +128,49 @@ function fakeDevin(options: { assignment?: { assignmentJwt: string; modelUid: st
 const context: Context = {
 	messages: [
 		{ role: "user", content: "older turn", timestamp: 1 },
-		{
-			role: "assistant",
-			content: [{ type: "text", text: "ok" }],
+		replayedAssistant([{ type: "text", text: "ok" }], {
 			api: "devin-agent",
 			provider: "devin",
 			model: "devin-router-test",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
 			timestamp: 2,
-		},
+		}),
 		{ role: "user", content: "route me", timestamp: 3 },
 	],
 };
 
+const concreteModel = "claude-sonnet-4-5";
+const assignment = { assignmentJwt: "assign-jwt", modelUid: concreteModel };
+const router = devinModel({ modelRouter: true });
+const direct = devinModel({}, concreteModel);
+const gemini = devinModel({}, "gemini-3-7-flash-medium");
+const codex = devinModel({}, "gpt-5-6-sol-medium");
+
+async function run(model = direct, backend: FakeDevinBackend = {}, options: DevinOptions = {}, ctx = context) {
+	const { fetch, recorded } = fakeDevin(backend);
+	const result = await streamDevin(model, ctx, { apiKey: "token", fetch, ...options }).result();
+	return { result, recorded };
+}
+
+function runWithChatError(response: Response) {
+	const auth = fakeDevin({});
+	return streamDevin(gemini, context, {
+		apiKey: "token",
+		fetch: mockFetch((input, init) =>
+			String(input).includes("GetChatMessage") ? response : auth.fetch(input, init),
+		),
+	}).result();
+}
+
 describe("streamDevin router assignment", () => {
 	it("assigns a concrete model before chat and forwards the assignment", async () => {
-		const { fetch: fetchImpl, recorded } = fakeDevin({
-			assignment: { assignmentJwt: "assign-jwt", modelUid: "claude-sonnet-4-5" },
-		});
-
-		const result = await streamDevin(devinModel({ modelRouter: true }), context, {
-			apiKey: "header.payload.signature",
-			fetch: fetchImpl,
-			conversationId: "cascade-42",
-		}).result();
+		const { result, recorded } = await run(
+			router,
+			{ assignment },
+			{
+				apiKey: "header.payload.signature",
+				conversationId: "cascade-42",
+			},
+		);
 
 		expect(recorded.paths).toEqual([
 			"/exa.auth_pb.AuthService/GetUserJwt",
@@ -182,14 +204,7 @@ describe("streamDevin router assignment", () => {
 	it("sends a legacy Windsurf key bare on the first and only auth attempt", async () => {
 		// Legacy `sk-ws-` keys are rejected with the session-token prefix, so they
 		// must go out bare everywhere, without a failing prefixed probe.
-		const { fetch: fetchImpl, recorded } = fakeDevin({
-			assignment: { assignmentJwt: "assign-jwt", modelUid: "claude-sonnet-4-5" },
-		});
-
-		const result = await streamDevin(devinModel({ modelRouter: true }), context, {
-			apiKey: "sk-ws-01-legacy",
-			fetch: fetchImpl,
-		}).result();
+		const { result, recorded } = await run(router, { assignment }, { apiKey: "sk-ws-01-legacy" });
 
 		expect(recorded.authApiKeys).toEqual(["sk-ws-01-legacy"]);
 		expect(recorded.assignment?.metadata?.apiKey).toBe("sk-ws-01-legacy");
@@ -198,26 +213,13 @@ describe("streamDevin router assignment", () => {
 	});
 
 	it("prefers the model the response actually ran on", async () => {
-		const { fetch: fetchImpl } = fakeDevin({
-			assignment: { assignmentJwt: "assign-jwt", modelUid: "claude-sonnet-4-5" },
-			chat: { actualModelUid: "gpt-5-codex" },
-		});
-
-		const result = await streamDevin(devinModel({ modelRouter: true }), context, {
-			apiKey: "token",
-			fetch: fetchImpl,
-		}).result();
+		const { result } = await run(router, { assignment, chat: { actualModelUid: "gpt-5-codex" } });
 
 		expect(result.upstreamModel).toBe("gpt-5-codex");
 	});
 
 	it("fails the turn when the assignment is incomplete instead of chatting with the router uid", async () => {
-		const { fetch: fetchImpl, recorded } = fakeDevin({ assignment: { assignmentJwt: "", modelUid: "" } });
-
-		const result = await streamDevin(devinModel({ modelRouter: true }), context, {
-			apiKey: "token",
-			fetch: fetchImpl,
-		}).result();
+		const { result, recorded } = await run(router, { assignment: { assignmentJwt: "", modelUid: "" } });
 
 		expect(result.stopReason).toBe("error");
 		expect(recorded.chat).toBeUndefined();
@@ -225,13 +227,7 @@ describe("streamDevin router assignment", () => {
 	});
 
 	it("skips assignment for non-router models", async () => {
-		const { fetch: fetchImpl, recorded } = fakeDevin({});
-
-		const result = await streamDevin(devinModel({}, "claude-sonnet-4-5"), context, {
-			apiKey: "token",
-			fetch: fetchImpl,
-			sessionId: "session-7",
-		}).result();
+		const { result, recorded } = await run(direct, {}, { sessionId: "session-7" });
 
 		expect(recorded.paths).not.toContain("/exa.api_server_pb.ApiServerService/AssignModel");
 		expect(recorded.chat?.chatModelUid).toBe("claude-sonnet-4-5");
@@ -240,40 +236,52 @@ describe("streamDevin router assignment", () => {
 		expect(result.upstreamModel).toBeUndefined();
 	});
 
-	it("surfaces credit metering onto usage", async () => {
-		const { fetch: fetchImpl } = fakeDevin({
-			chat: { creditCost: 3, committedCreditCost: 2, committedAcuCost: 0.25 },
+	it("sends the fast-lane uid under /fast and bills the lane's card", async () => {
+		const model = devinModel({}, "claude-sonnet-4-5", {
+			cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 },
+			priorityLane: {
+				id: "devin-router-test-fast",
+				routes: { "claude-sonnet-4-5": "claude-sonnet-4-5-fast" },
+				cost: { input: 6, output: 30, cacheRead: 0, cacheWrite: 0 },
+			},
 		});
+		const usage = create(ModelUsageStatsSchema, { inputTokens: 1_000_000n });
 
-		const result = await streamDevin(devinModel({}), context, { apiKey: "token", fetch: fetchImpl }).result();
-
-		expect(result.usage.credits).toEqual({ cost: 3, committedCost: 2, acuCost: 0.25 });
+		for (const serviceTier of [undefined, "priority"] as const) {
+			const { result, recorded } = await run(model, { chat: { usage } }, { serviceTier });
+			expect(recorded.chat?.chatModelUid).toBe(serviceTier ? "claude-sonnet-4-5-fast" : concreteModel);
+			expect(result.serviceTier).toBe(serviceTier);
+			expect(result.usage.cost.input).toBe(serviceTier ? 6 : 3);
+		}
 	});
 
-	it("leaves credits unset when the response reports no billing", async () => {
-		const { fetch: fetchImpl } = fakeDevin({});
+	it.each([undefined, { creditCost: 3, committedCreditCost: 2, committedAcuCost: 0.25 }])(
+		"maps Devin billing %j to usage",
+		async chat => {
+			const { result } = await run(direct, { chat });
+			expect(result.usage.credits).toEqual(chat ? { cost: 3, committedCost: 2, acuCost: 0.25 } : undefined);
+		},
+	);
 
-		const result = await streamDevin(devinModel({}), context, { apiKey: "token", fetch: fetchImpl }).result();
+	it.each([false, true])(
+		"enables parallel tool calls only when compat support is %s",
+		async supportsParallelToolCalls => {
+			const { recorded } = await run(devinModel(supportsParallelToolCalls ? { supportsParallelToolCalls } : {}));
+			expect(recorded.chat?.disableParallelToolCalls).toBe(!supportsParallelToolCalls);
+		},
+	);
 
-		expect(result.usage.credits).toBeUndefined();
-	});
-
-	it("enables parallel tool calls only when compat advertises support", async () => {
-		const off = fakeDevin({});
-		await streamDevin(devinModel({}), context, { apiKey: "token", fetch: off.fetch }).result();
-		expect(off.recorded.chat?.disableParallelToolCalls).toBe(true);
-
-		const on = fakeDevin({});
-		await streamDevin(devinModel({ supportsParallelToolCalls: true }), context, {
-			apiKey: "token",
-			fetch: on.fetch,
-		}).result();
-		expect(on.recorded.chat?.disableParallelToolCalls).toBe(false);
-	});
-
-	it("normalizes tool schemas for Gemini-backed Devin models", async () => {
-		const { fetch: fetchImpl, recorded } = fakeDevin({});
-		const geminiContext: Context = {
+	it.each([
+		["direct Gemini", gemini, {}, { type: "number", nullable: true }],
+		[
+			"routed Gemini",
+			router,
+			{ assignment: { ...assignment, modelUid: "MODEL_GOOGLE_GEMINI_3_0_FLASH_LOW" } },
+			{ type: "number", nullable: true },
+		],
+		["Claude", direct, {}, { type: ["number", "null"] }],
+	] as const)("serializes the nullable tool schema for %s", async (_label, model, backend, expected) => {
+		const ctx: Context = {
 			...context,
 			tools: [
 				{
@@ -288,161 +296,48 @@ describe("streamDevin router assignment", () => {
 				},
 			],
 		};
-
-		const result = await streamDevin(devinModel({}, "gemini-3-7-flash-medium"), geminiContext, {
-			apiKey: "token",
-			fetch: fetchImpl,
-		}).result();
-
-		const schema = JSON.parse(recorded.chat?.tools[0]?.jsonSchemaString ?? "{}") as {
-			properties?: { skip?: { type?: unknown; nullable?: unknown } };
-		};
-		expect(schema.properties?.skip).toEqual({ type: "number", nullable: true });
+		const { result, recorded } = await run(model, backend, {}, ctx);
+		const schema = JSON.parse(recorded.chat?.tools[0]?.jsonSchemaString ?? "{}");
+		expect(schema.properties?.skip).toEqual(expected);
 		expect(result.stopReason).toBe("stop");
 	});
 
-	it("normalizes tool schemas when the router assigns a Gemini backend", async () => {
-		const { fetch: fetchImpl, recorded } = fakeDevin({
-			assignment: { assignmentJwt: "assign-jwt", modelUid: "MODEL_GOOGLE_GEMINI_3_0_FLASH_LOW" },
-		});
-		const toolContext: Context = {
-			...context,
-			tools: [
-				{
-					name: "grep",
-					description: "Search files",
-					parameters: {
-						type: "object",
-						properties: { skip: { type: ["number", "null"] } },
-						required: [],
-						additionalProperties: false,
-					},
-				},
-			],
-		};
-
-		await streamDevin(devinModel({ modelRouter: true }), toolContext, {
-			apiKey: "token",
-			fetch: fetchImpl,
-		}).result();
-
-		const schema = JSON.parse(recorded.chat?.tools[0]?.jsonSchemaString ?? "{}") as {
-			properties?: { skip?: { type?: unknown; nullable?: unknown } };
-		};
-		expect(schema.properties?.skip).toEqual({ type: "number", nullable: true });
-	});
-
-	it("keeps verbatim tool schemas for non-Gemini models", async () => {
-		const { fetch: fetchImpl, recorded } = fakeDevin({});
-		const toolContext: Context = {
-			...context,
-			tools: [
-				{
-					name: "grep",
-					description: "Search files",
-					parameters: {
-						type: "object",
-						properties: { skip: { type: ["number", "null"] } },
-						required: [],
-						additionalProperties: false,
-					},
-				},
-			],
-		};
-
-		await streamDevin(devinModel({}, "claude-sonnet-4-5"), toolContext, {
-			apiKey: "token",
-			fetch: fetchImpl,
-		}).result();
-
-		const schema = JSON.parse(recorded.chat?.tools[0]?.jsonSchemaString ?? "{}") as {
-			properties?: { skip?: { type?: unknown } };
-		};
-		expect(schema.properties?.skip).toEqual({ type: ["number", "null"] });
-	});
-
 	it("hides proxy HTML in Devin HTTP errors while preserving the status", async () => {
-		const auth = fakeDevin({});
-		const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-			if (String(input).includes("GetChatMessage")) {
-				return new Response(
-					"<html><head><title>504 Gateway Time-out</title></head><body><h1>504 Gateway Time-out</h1></body></html>",
-					{
-						status: 504,
-						statusText: "Gateway Time-out",
-						headers: { "content-type": "text/html", "retry-after": "1" },
-					},
-				);
-			}
-			return auth.fetch(input, init);
-		}) as typeof fetch;
-
-		const result = await streamDevin(devinModel({}, "gemini-3-7-flash-medium"), context, {
-			apiKey: "token",
-			fetch: fetchImpl,
-		}).result();
+		const result = await runWithChatError(
+			new Response("<html><title>Gateway Time-out</title></html>", {
+				status: 504,
+				statusText: "Gateway Time-out",
+				headers: { "content-type": "text/html", "retry-after": "1" },
+			}),
+		);
 
 		expect(result.errorMessage).toBe("Devin API error 504 Gateway Time-out retry-after-ms=1000");
 		expect(result.errorMessage).not.toContain("<html>");
 	});
 
+	const chatError = (message: string) =>
+		Response.json({ error: { message } }, { status: 502, statusText: "Bad Gateway" });
 	it.each([
 		["C0 escape", "\u001b[2J<html>injected</html>"],
 		["C1 CSI", "\u009b2Jinjected"],
 		["DEL", "inject\u007fed"],
 	])("suppresses %s bytes materialized from JSON error envelopes", async (_label, message) => {
-		const auth = fakeDevin({});
-		const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-			if (String(input).includes("GetChatMessage")) {
-				return new Response(JSON.stringify({ error: { message } }), {
-					status: 502,
-					statusText: "Bad Gateway",
-					headers: { "content-type": "application/json" },
-				});
-			}
-			return auth.fetch(input, init);
-		}) as typeof fetch;
-
-		const result = await streamDevin(devinModel({}, "gemini-3-7-flash-medium"), context, {
-			apiKey: "token",
-			fetch: fetchImpl,
-		}).result();
-
+		const result = await runWithChatError(chatError(message));
 		expect(result.errorMessage).toBe("Devin API error 502 Bad Gateway");
 	});
 
 	it("truncates oversized error details on a code-point boundary", async () => {
-		const auth = fakeDevin({});
 		// 4095 units of padding put the astral pair astride the 4096 cutoff.
-		const message = `${"x".repeat(4095)}\u{1f600}tail`;
-		const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-			if (String(input).includes("GetChatMessage")) {
-				return new Response(JSON.stringify({ error: { message } }), {
-					status: 502,
-					statusText: "Bad Gateway",
-					headers: { "content-type": "application/json" },
-				});
-			}
-			return auth.fetch(input, init);
-		}) as typeof fetch;
-
-		const result = await streamDevin(devinModel({}, "gemini-3-7-flash-medium"), context, {
-			apiKey: "token",
-			fetch: fetchImpl,
-		}).result();
-
-		expect(result.errorMessage).toBeDefined();
+		const result = await runWithChatError(chatError(`${"x".repeat(4095)}😀tail`));
 		expect(result.errorMessage?.isWellFormed()).toBe(true);
 		expect(result.errorMessage?.endsWith("x")).toBe(true);
 		expect(result.errorMessage).not.toContain("\ufffd");
 	});
 
 	it("sends the native CLI's completion configuration by default", async () => {
-		const edge = fakeDevin({});
+		const { recorded } = await run(codex);
 
-		await streamDevin(devinModel({}, "gpt-5-6-sol-medium"), context, { apiKey: "token", fetch: edge.fetch }).result();
-
-		expect(edge.recorded.chat?.configuration).toMatchObject({
+		expect(recorded.chat?.configuration).toMatchObject({
 			numCompletions: 1n,
 			maxTokens: 64_000n,
 			maxNewlines: 400n,
@@ -453,23 +348,23 @@ describe("streamDevin router assignment", () => {
 			fimEotProbThreshold: 0,
 		});
 		// float32-widened, matching the native CLI's bytes rather than the double 0.95.
-		expect(edge.recorded.chat?.configuration?.topP).toBe(Math.fround(0.95));
-		expect(edge.recorded.chat?.configuration?.topP).not.toBe(0.95);
+		expect(recorded.chat?.configuration?.topP).toBe(Math.fround(0.95));
+		expect(recorded.chat?.configuration?.topP).not.toBe(0.95);
 	});
 
 	it("keeps explicit completion overrides without adding stop patterns", async () => {
-		const edge = fakeDevin({});
+		const { recorded } = await run(
+			codex,
+			{},
+			{
+				maxTokens: 32_000,
+				temperature: 0.2,
+				topP: 0.8,
+				stopSequences: ["END"],
+			},
+		);
 
-		await streamDevin(devinModel({}, "gpt-5-6-sol-medium"), context, {
-			apiKey: "token",
-			fetch: edge.fetch,
-			maxTokens: 32_000,
-			temperature: 0.2,
-			topP: 0.8,
-			stopSequences: ["END"],
-		}).result();
-
-		expect(edge.recorded.chat?.configuration).toMatchObject({
+		expect(recorded.chat?.configuration).toMatchObject({
 			maxTokens: 32_000n,
 			temperature: 0.2,
 			topP: Math.fround(0.8),
@@ -478,17 +373,9 @@ describe("streamDevin router assignment", () => {
 	});
 
 	it("raises temperature 0 to the wire floor Cascade accepts", async () => {
-		const edge = fakeDevin({});
+		// Cascade rejects 0 with `invalid_argument` (#18423).
+		const { recorded } = await run(codex, {}, { temperature: 0 });
 
-		// Session titles and memory extraction pin 0 for deterministic decoding;
-		// Cascade answers 0 with an opaque `invalid_argument` (issue #18423), so
-		// the frame must carry the catalog floor instead of 0.
-		await streamDevin(devinModel({}, "gpt-5-6-sol-medium"), context, {
-			apiKey: "token",
-			fetch: edge.fetch,
-			temperature: 0,
-		}).result();
-
-		expect(edge.recorded.chat?.configuration?.temperature).toBe(0.0001);
+		expect(recorded.chat?.configuration?.temperature).toBe(0.0001);
 	});
 });
