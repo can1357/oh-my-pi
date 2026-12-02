@@ -4787,14 +4787,15 @@ export function isOpenAIResponsesStalePreviousResponseError(error: unknown): boo
  * The server refused a replayed `encrypted_content` blob it no longer honors:
  * issued under another key or credential (Meta: "reasoning `encrypted_content`
  * was not issued to this caller", also behind gateways that prefix their own
- * wording), expired, or unverifiable (OpenAI `invalid_encrypted_content`).
+ * wording, and Bedrock with "encrypted reasoning was created for a different
+ * account or provider"), expired, or unverifiable (OpenAI `invalid_encrypted_content`).
  * Resending the same history fails the same way; one without the blobs does not.
  */
 export function isOpenAIResponsesRefusedEncryptedReasoningError(error: unknown): boolean {
 	if (!error || typeof error !== "object") return false;
 	if ("code" in error && error.code === "invalid_encrypted_content") return true;
 	if (!("message" in error) || typeof error.message !== "string") return false;
-	return /encrypted[ _]content\b.*?\b(?:was not issued to this caller|has expired|could not be verified)/i.test(
+	return /encrypted[ _](?:content|reasoning)\b.*?\b(?:was not issued to this caller|has expired|could not be verified|was created for a different account or provider)/i.test(
 		error.message,
 	);
 }
