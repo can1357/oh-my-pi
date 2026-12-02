@@ -1022,6 +1022,31 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(state?.models).toContain("local-coder");
 	});
 
+	test("an expired roster without credentials stays cached instead of being fetched unauthenticated", async () => {
+		const endpoint = "http://127.0.0.1:11500";
+		writeRawModelsJson({
+			"custom-local": { baseUrl: `${endpoint}/v1`, api: "openai-completions", discovery: { type: "ollama" } },
+		});
+		const startedAt = Date.now();
+		try {
+			setSystemTime(new Date(startedAt));
+			authStorage.keys.setRuntime("custom-local", "test-key");
+			await newRegistry(routes(ollamaRoutes(["local-coder"], endpoint))).refreshProvider("custom-local");
+
+			authStorage.keys.setRuntime("custom-local", "");
+			setSystemTime(new Date(startedAt + 3 * 60 * 60 * 1000));
+			const fetch = routes(ollamaRoutes(["anonymous-model"], endpoint));
+			const registry = newRegistry(fetch);
+			await registry.refresh("online-if-uncached");
+
+			expect(fetch.to(endpoint)).toHaveLength(0);
+			expect(registry.getProviderDiscoveryState("custom-local")?.status).toBe("unauthenticated");
+			expect(providerIds(registry, "custom-local")).toEqual(["local-coder"]);
+		} finally {
+			setSystemTime();
+		}
+	});
+
 	test.each([
 		["test-llama-key", "Bearer test-llama-key", "test-llama-key"],
 		[undefined, null, kNoAuth],
