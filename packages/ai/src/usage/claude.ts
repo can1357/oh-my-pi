@@ -961,14 +961,21 @@ function scopeClaudeLimitsForModel(
 	trustGate?: (limit: UsageLimit) => boolean,
 ): UsageLimit[] {
 	const kind = getClaudeModelKind(context);
-	if (!isScopedWeeklyKind(kind)) {
-		return report.limits.filter(
-			limit => limit.scope.shared === true || (kind !== undefined && limit.scope.tier === kind),
-		);
+	const gates = new Set<UsageLimit>();
+	if (isScopedWeeklyKind(kind)) {
+		const gateRows = scopedWeeklyGates(report, kind);
+		for (const limit of trustGate ? gateRows.filter(trustGate) : gateRows) gates.add(limit);
 	}
-	const gateRows = scopedWeeklyGates(report, kind);
-	const gates = new Set(trustGate ? gateRows.filter(trustGate) : gateRows);
-	return report.limits.filter(limit => limit.scope.shared === true || gates.has(limit));
+	const hasSharedWindow = report.limits.some(limit => limit.scope.shared === true);
+	return report.limits.filter(
+		limit =>
+			limit.scope.shared === true ||
+			(isScopedWeeklyKind(kind) ? gates.has(limit) : kind !== undefined && limit.scope.tier === kind) ||
+			// Usage-billed seats (Enterprise/Team) report Extra Usage as their only
+			// quota, so it is the account's wall; on Max/Pro it is an overage
+			// wallet behind the shared windows and stays out.
+			(!hasSharedWindow && limit.id === EXTRA_USAGE_LIMIT_ID),
+	);
 }
 
 /**
