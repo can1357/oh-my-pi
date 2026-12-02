@@ -120,4 +120,55 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(redirects[0]!.details).toMatchObject({ kind: "unresolved_tool_call", toolName: "ed", count: 2 });
 		expect(JSON.stringify(redirects[0]!.content)).toContain("tools that do not exist");
 	});
+
+	it("injects a cyclic redirect for 2- and 4-turn alternating loops under default maxCycleLength", async () => {
+		const bash = mockTool("bash", "still pending");
+		const { mock, redirects } = await run(
+			bash,
+			[
+				["bash", { command: "sleep 30" }],
+				["bash", { command: "gh pr checks" }],
+				["bash", { command: "sleep 30" }],
+				["bash", { command: "gh pr checks" }],
+			],
+			["wait"],
+		);
+
+		expect(mock.calls).toHaveLength(5);
+		expect(redirects).toHaveLength(1);
+		expect(redirects[0]!.details).toMatchObject({
+			kind: "repeated_tool_call",
+			toolName: "bash",
+			count: 2,
+			cycle: { length: 2 },
+		});
+		expect(String(redirects[0]!.content)).toContain("2-turn tool-call cycle");
+		expect(String(redirects[0]!.content)).toContain("sleep 30");
+		expect(String(redirects[0]!.content)).toContain("gh pr checks");
+
+		// Default maxCycleLength (4) also catches a 4-command repeating loop (issue #21283)
+		const cycle4 = await run(
+			bash,
+			[
+				["bash", { command: "grep -n a src/a.ts" }],
+				["bash", { command: "grep -n b src/b.ts" }],
+				["bash", { command: "grep -n c src/c.ts" }],
+				["bash", { command: "grep -n d src/d.ts" }],
+				["bash", { command: "grep -n a src/a.ts" }],
+				["bash", { command: "grep -n b src/b.ts" }],
+				["bash", { command: "grep -n c src/c.ts" }],
+				["bash", { command: "grep -n d src/d.ts" }],
+			],
+			["wait"],
+		);
+		expect(cycle4.mock.calls).toHaveLength(9);
+		expect(cycle4.redirects).toHaveLength(1);
+		expect(cycle4.redirects[0]!.details).toMatchObject({
+			kind: "repeated_tool_call",
+			toolName: "bash",
+			count: 2,
+			cycle: { length: 4 },
+		});
+		expect(String(cycle4.redirects[0]!.content)).toContain("4-turn tool-call cycle");
+	});
 });

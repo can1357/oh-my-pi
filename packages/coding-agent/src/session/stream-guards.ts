@@ -235,6 +235,7 @@ export class LoopGuards {
 			kind: detection.kind,
 			toolName: detection.toolName,
 			count: detection.count,
+			...(detection.cycle ? { cycleLength: detection.cycle.length } : {}),
 		});
 		const content = renderToolCallLoopRedirect(detection);
 		const details = toolCallLoopRedirectDetails(detection);

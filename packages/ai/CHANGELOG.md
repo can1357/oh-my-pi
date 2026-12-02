@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extended `ToolCallLoopGuard` with optional `maxCycleLength` (clamped to `[1, 8]`, default `1`) to detect repeating multi-turn tool-call cycles (e.g. alternating `sleep`/status checks or 4-command verification loops) and attach `cycle: { length, summary }` to `RepeatedToolCallDetection` ([#20950](https://github.com/can1357/oh-my-pi/pull/20950) by [@jerryfane](https://github.com/jerryfane), [#21283](https://github.com/can1357/oh-my-pi/issues/21283))
+
 ### Fixed
 
 - Kiro GPT models no longer fail with `400 ValidationException: property 'mode' is not defined in the schema`; requests now send only the reasoning effort ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).

@@ -5,6 +5,7 @@ import { toolCommandCallName } from "../tools/tool-commands";
 import {
 	cfgModelToolCallLoopGuardEnabled,
 	cfgModelToolCallLoopGuardExemptTools,
+	cfgModelToolCallLoopGuardMaxCycleLength,
 	cfgModelToolCallLoopGuardThreshold,
 } from "./settings";
 
@@ -49,12 +50,18 @@ export class SettingsToolCallLoopGuard {
 			return undefined;
 		}
 		const threshold = cfgModelToolCallLoopGuardThreshold.get(settings);
+		const maxCycleLength = cfgModelToolCallLoopGuardMaxCycleLength.get(settings);
 		const exemptTools = cfgModelToolCallLoopGuardExemptTools
 			.get(settings)
 			.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
-		const settingsKey = `${threshold}:${JSON.stringify(exemptTools)}`;
+		const settingsKey = `${threshold}:${maxCycleLength}:${JSON.stringify(exemptTools)}`;
 		if (!this.#guard || this.#settingsKey !== settingsKey) {
-			this.#guard = new ToolCallLoopGuard({ threshold, exemptTools, exemptionAlias: toolCommandCallName });
+			this.#guard = new ToolCallLoopGuard({
+				threshold,
+				maxCycleLength,
+				exemptTools,
+				exemptionAlias: toolCommandCallName,
+			});
 			this.#settingsKey = settingsKey;
 		}
 		return this.#guard;
