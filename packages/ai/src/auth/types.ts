@@ -815,12 +815,12 @@ export type MarkUsageLimitOptions = {
 	 */
 	providerTimed?: boolean;
 	/**
-	 * Refusal text. When it names only the requested model (Devin "rate limit
-	 * for this model"), `modelId` is blocked on the credential instead of the
-	 * whole account, whose other models still serve, until the provider-stated
-	 * reset rather than any account usage-report window.
+	 * The limit covers only `modelId` (`AIError.isModelScopedLimit`): block that
+	 * model on the credential instead of the whole account, whose other models
+	 * still serve, until the provider-stated reset rather than any account
+	 * usage-report window.
 	 */
-	errorMessage?: string;
+	modelScoped?: boolean;
 	baseUrl?: string;
 	modelId?: string;
 	apiKey?: string;
