@@ -127,7 +127,7 @@ export const USELESS_NOTICE = "[Uneventful result elided]";
  * identical to a newer result of the same call (same tool, same input).
  */
 export function dedupedNotice(toolName: string): string {
-	return `[Result identical to newer ${toolName} call - see the most recent result]`;
+	return `[Result identical to a later ${toolName} result for the same input]`;
 }
 
 /**
@@ -476,7 +476,8 @@ export const MIN_DEDUPE_TOKENS = MIN_PRUNE_TOKENS;
  * another reason cannot vouch for the copy. Protected results and spill
  * recovery reads ({@link isArtifactRecoveryToolResult}) may serve as the
  * reference but are never blanked. The newest copy of every group always
- * survives. Returned in message order.
+ * survives, and a group is left whole when a later result for the same input
+ * differs from its newest copy. Returned in message order.
  *
  * Recorded call arguments never decide identity: they show what the model
  * asked for, not what the tool received after intent stripping, validation,
@@ -507,6 +508,11 @@ function collectDuplicateResults(
 	// always share it, so content is serialized only for results whose key
 	// repeats.
 	const byInput = new Map<string, Occurrence[]>();
+	// Entry index of the newest result per tool and input digest, whatever it
+	// holds (an error, a notice, a result another pass claims): a copy is
+	// blanked only when that newest result is its identical reference, so the
+	// notice never sends the model to a later result that differs.
+	const newestByInput = new Map<string, number>();
 	let turn = -1;
 	for (let i = start; i < entries.length; i++) {
 		const entry = entries[i];
@@ -515,8 +521,10 @@ function collectDuplicateResults(
 			continue;
 		}
 		const message = getToolResultMessage(entry);
-		if (!message || message.prunedAt !== undefined || message.isError === true || exclude.has(message)) continue;
-		if (typeof message.inputDigest !== "string") continue;
+		if (!message || typeof message.inputDigest !== "string") continue;
+		const inputKey = `${message.toolName}\0${message.inputDigest}`;
+		newestByInput.set(inputKey, i);
+		if (message.prunedAt !== undefined || message.isError === true || exclude.has(message)) continue;
 		const toolCall = toolCalls.get(message.toolCallId);
 		if (!toolCall) continue;
 		const key = `${message.inputDigest}\0${contentShapeKey(message)}`;
@@ -551,8 +559,11 @@ function collectDuplicateResults(
 		}
 		for (const group of byContent.values()) {
 			if (group.length < 2) continue;
-			// The newest copy is the reference for every older one.
-			const newestTurn = group[group.length - 1].turn;
+			// The newest copy is the reference for every older one, and only while
+			// no later result for the same input differs from it.
+			const newest = group[group.length - 1];
+			if (newestByInput.get(`${newest.message.toolName}\0${newest.message.inputDigest}`) !== newest.index) continue;
+			const newestTurn = newest.turn;
 			for (let k = group.length - 2; k >= 0; k--) {
 				const occurrence = group[k];
 				if (occurrence.turn === newestTurn) continue;

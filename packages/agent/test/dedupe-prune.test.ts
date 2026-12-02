@@ -722,6 +722,17 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(text(last[1])).toBe(STATUS_OUTPUT);
 	});
 
+	test("identical copies stay whole once a later result for the same input differs", () => {
+		const first = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0);
+		const middle = turn("bash", GIT_STATUS, OTHER_OUTPUT, T0 + 1_000);
+		const repeat = turn("bash", GIT_STATUS, STATUS_OUTPUT, T0 + 2_000);
+		const latest = turn("bash", GIT_STATUS, `${STATUS_OUTPUT}\n?? src/new.ts`, T0 + 3_000);
+
+		expect(dedupe([...first, ...middle, ...repeat, ...latest]).prunedCount).toBe(0);
+		expect(text(first[1])).toBe(STATUS_OUTPUT);
+		expect(text(repeat[1])).toBe(STATUS_OUTPUT);
+	});
+
 	test("results below the token floor are left alone", () => {
 		const small = "nothing to commit, working tree clean";
 		expect(
