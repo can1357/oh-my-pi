@@ -34,6 +34,20 @@ export function toBoolean(value: unknown): boolean | undefined {
 	return typeof value === "boolean" ? value : undefined;
 }
 
+const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/;
+
+/**
+ * Unix ms of an ISO UTC instant as KDL rules write it (`YYYY-MM-DDTHH:mm:ssZ`,
+ * optional milliseconds); undefined for any other shape or for a date the
+ * calendar lacks (`2026-02-30T00:00:00Z`).
+ */
+export function utcInstant(text: string): number | undefined {
+	if (!UTC_INSTANT.test(text)) return undefined;
+	const instant = Date.parse(text);
+	const canonical = text.includes(".") ? text : text.replace("Z", ".000Z");
+	return Number.isFinite(instant) && new Date(instant).toISOString() === canonical ? instant : undefined;
+}
+
 /**
  * Service-tier ids from a discovery row's `service_tiers` array, deduplicated
  * in advertisement order. Entries may be codex-rs `{ id, name, description }`

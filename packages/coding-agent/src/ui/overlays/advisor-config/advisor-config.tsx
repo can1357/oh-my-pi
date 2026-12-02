@@ -49,6 +49,7 @@ import {
 	type AdvisorPreviewLine,
 	type AdvisorScreenLook,
 } from "../../styles/advisor-config/look";
+import { providerMark } from "../../../modes/view-model/overlays/model-browser";
 import { closeAction, pickerAction } from "../pickers/select-sheet";
 import { editLine, type LineState } from "../settings/line-edit";
 import {
@@ -1464,11 +1465,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					id: entry.selector,
 					label: entry.selector,
 					mono: true,
-					mark: {
-						icon: `provider:${entry.provider}`,
-						seed: entry.provider,
-						text: entry.provider.charAt(0).toUpperCase() + entry.provider.slice(1, 2),
-					},
+					mark: providerMark(entry.provider),
 					facts: { ctx: entry.model.contextWindow ?? 0, price: modelPrice(entry.model, "·") },
 				}))}
 				order={order}

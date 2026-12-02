@@ -3387,10 +3387,11 @@ function parseWireEfforts(value: unknown): Effort[] {
 		: [];
 }
 
-/** ai& rows carry capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
+/** ai& rows carry a blurb, capabilities, an effort ladder, context, and per-1M prices in the org's billing currency. */
 function mapAiandModel(
 	entry: OpenAICompatibleModelRecord,
 	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
 ): ModelSpec<"openai-completions"> {
 	const capabilities: unknown[] = Array.isArray(entry.capabilities) ? entry.capabilities : [];
 	const reasoning = Array.isArray(entry.capabilities) ? capabilities.includes("reasoning") : defaults.reasoning;
@@ -3409,7 +3410,8 @@ function mapAiandModel(
 	const usd = typeof entry.currency !== "string" || entry.currency === "usd";
 	return {
 		...defaults,
-		name: description ?? toModelName(entry.name, defaults.name),
+		name: toModelName(entry.name, reference?.name ?? defaults.name),
+		...(description && { description }),
 		reasoning,
 		input: capabilities.includes("vision") ? ["text", "image"] : ["text"],
 		cost: {

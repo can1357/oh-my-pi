@@ -36,6 +36,25 @@ describe("SHMR embedding integration", () => {
 		expect(spy.mock.calls.map(([batch]) => batch)).toEqual([texts]);
 	});
 
+	it("keeps the provider vectors of a batch when the provider refuses one input", async () => {
+		// Hashing the whole batch would split the first two, which share no words.
+		const texts = ["alpha beta", "gamma delta", '<img src="x.png">'];
+		const spy = spyOn(embeddings, "embed").mockResolvedValue([
+			new Float32Array([1, 0]),
+			new Float32Array([1, 0]),
+			null,
+		]);
+		using _provider = { [Symbol.dispose]: () => spy.mockRestore() };
+		const clusters = await clusterBySimilarity(
+			texts.map(object => ({ object })),
+			0.9,
+		);
+		expect(clusters.map(cluster => cluster.map(item => item.object).sort())).toContainEqual([
+			"alpha beta",
+			"gamma delta",
+		]);
+	});
+
 	it("falls back to deterministic hash vectors when no provider is available", async () => {
 		using _provider = noProvider();
 		const text = "dark mode preference";
