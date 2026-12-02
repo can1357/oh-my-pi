@@ -73,7 +73,7 @@ use crate::bash::{
 	fd::{FdOrigin, FdRef, FdTable},
 	fs::File,
 	host::{EnvView, Host, StdFd, Verdict},
-	ids::{CallId, CmdTag, Dialect, JobId, ModeId, RunId, ToolRef, UnitId, Vpid},
+	ids::{CallId, CmdTag, Dialect, IntrinsicId, JobId, ModeId, RunId, ToolRef, UnitId, Vpid},
 	image::Records,
 	ir::{self, Unit},
 	signal::{DefaultAction, SigTarget, Signal},
@@ -258,35 +258,11 @@ pub struct Script {
 	/// none of its DEBUG, ERR and RETURN traps, even under `functrace` or
 	/// `errtrace`, as a program's children have no shell state. An exported
 	/// function still reaches programs in the environment
-	/// (`BASH_FUNC_name%%`); what the subshell defines or sets itself is its
-	/// own.
-	///
-	/// For [`ProgramSubshell::External`] (`exec -a` of a real program),
-	/// `xtrace` is turned off without rewriting `SHELLOPTS`, so the program
-	/// inherits any caller-exported `SHELLOPTS` verbatim. For
-	/// [`ProgramSubshell::Builtin`] (an in-process builtin callout),
-	/// `SHELLOPTS` is refreshed in place while keeping its export attribute,
-	/// so `$-`, `$SHELLOPTS`, `export`, `export -n`, and `set` all act on
-	/// the single live variable.
-	pub as_program:      ProgramSubshell,
-}
-
-/// How a submitted subshell hides caller shell state when it stands for a
-/// program ([`Script::as_program`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ProgramSubshell {
-	/// A normal subshell of the caller.
-	#[default]
-	None,
-	/// The subshell only `exec`s an external program: drop shell state and
-	/// turn `xtrace` off without rewriting `SHELLOPTS`, so an explicitly
-	/// exported `SHELLOPTS` reaches the program unchanged.
-	External,
-	/// The subshell runs an in-process builtin: drop shell state, turn
-	/// `xtrace` off, and refresh bash's readonly `SHELLOPTS` in place
-	/// (preserving `EXPORT`) so `$-`, `$SHELLOPTS`, and child environments
-	/// follow the callout's own `export`/`set` changes.
-	Builtin,
+	/// (`BASH_FUNC_name%%`), and so does the caller's exported `SHELLOPTS`,
+	/// `xtrace` included, as GNU's tools pass it on, unless the subshell runs
+	/// shell code itself (`env eval`): its `SHELLOPTS` then follows its own
+	/// options. What the subshell defines or sets itself is its own.
+	pub as_program:      bool,
 }
 
 impl Script {
@@ -304,7 +280,7 @@ impl Script {
 			foreign_env:     Vec::new(),
 			unexport_env:    Vec::new(),
 			source_snapshot: None,
-			as_program:      ProgramSubshell::None,
+			as_program:      false,
 		}
 	}
 }
@@ -3062,7 +3038,7 @@ struct ForkEdits {
 	foreign_env:  Vec<(Option<BString>, Option<BString>)>,
 	unexport_env: Vec<BString>,
 	args:         Option<Vec<BString>>,
-	as_program:   ProgramSubshell,
+	as_program:   bool,
 }
 
 impl ForkEdits {
@@ -3080,25 +3056,34 @@ impl ForkEdits {
 			vp.locale_gen = None;
 		}
 		let dialect = vp.mode.dialect();
+		// A program's subshell runs shell code itself only for a builtin of
+		// the shell (`env eval`, `xargs eval`): its `SHELLOPTS` then follows
+		// its own options. A program, a shell the engine runs itself, a tool
+		// or an extra gets the caller's `SHELLOPTS`, as GNU's tools pass it on.
+		let shell_code = self.as_program
+			&& self
+				.args
+				.as_ref()
+				.and_then(|args| args.first())
+				.is_some_and(|name| IntrinsicId::lookup(name, vp.mode).is_some());
 		let Some(image) = vp.image.as_mut() else {
 			return;
 		};
 		// A program's exported functions are entries of its environment,
 		// ahead of the changes, which then reach them too (`env -i`, `env -u`).
-		let foreign_env: Vec<_> = if self.as_program == ProgramSubshell::None {
-			self.foreign_env
-		} else {
+		let foreign_env: Vec<_> = if self.as_program {
 			// A program has no shell traps and does not trace.
 			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
 				image.del(Key::Trap(key));
 			}
-			let sync_shellopts = self.as_program == ProgramSubshell::Builtin;
-			state::clear_image_option(image, dialect, OptId::Xtrace, sync_shellopts);
+			state::clear_image_option(image, dialect, OptId::Xtrace, shell_code);
 			hide_shell_commands(image)
 				.into_iter()
 				.map(|(name, value)| (Some(name), Some(value)))
 				.chain(self.foreign_env)
 				.collect()
+		} else {
+			self.foreign_env
 		};
 		if !foreign_env.is_empty() {
 			let mut foreign = match image.get(Key::Misc(MiscKey::ForeignEnv)) {

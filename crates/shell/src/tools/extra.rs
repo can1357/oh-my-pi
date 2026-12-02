@@ -54,8 +54,8 @@ use tokio_util::sync::CancellationToken;
 use super::{Child, ToolConfig, Turn, signal_os};
 use crate::{
 	bash::{
-		CallOutcome, IntrinsicId, Lineage, ModeId, Platform, ProgramSubshell, RunId, RunStdio,
-		Script, ShellApi, SigTarget, Signal, ToolCall, VprocSel,
+		CallOutcome, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script, ShellApi,
+		SigTarget, Signal, ToolCall, VprocSel,
 	},
 	extras::Done,
 	sys::StdFile,
@@ -425,13 +425,10 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	script.vproc = VprocSel::NewSubshellWithStdio([stdin, stdout, stderr]);
 	// A command, which the utility runs as a program: neither it nor what it
 	// runs sees the caller's functions, aliases, traps, `set -x` or `enable`
-	// state, nor do they change the words above. A command line is the
-	// invoking shell's.
-	script.as_program = match program {
-		Program::Line => ProgramSubshell::None,
-		Program::Path(_) => ProgramSubshell::External,
-		Program::Builtin => ProgramSubshell::Builtin,
-	};
+	// state, nor do they change the words above; only an exported
+	// `SHELLOPTS` passes `xtrace` on, as the environment. A command line is
+	// the invoking shell's.
+	script.as_program = !matches!(program, Program::Line);
 	(script, plain)
 }
 

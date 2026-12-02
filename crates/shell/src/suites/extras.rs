@@ -483,8 +483,8 @@ async fn the_callers_xtrace_does_not_trace_the_commands_xargs_runs() {
 }
 
 /// Turning `xtrace` off for a callout keeps `$-` and `$SHELLOPTS` in sync
-/// for in-process commands without rewriting an explicitly exported
-/// `SHELLOPTS` handed to a real program.
+/// for shell code the callout runs itself (`env eval`) without rewriting an
+/// explicitly exported `SHELLOPTS` handed to a real program.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn callout_xtrace_reset_syncs_shellopts_without_rewriting_exported_value() {
 	for prefix in ["set -x", "set -x; export SHELLOPTS"] {
@@ -597,6 +597,32 @@ async fn callout_builtin_shellopts_changes_reach_programs() {
 		"unset kept caller xtrace: {:?}",
 		entries[0]
 	);
+}
+
+/// A program a callout starts gets the caller's exported `SHELLOPTS`
+/// unchanged, as GNU's tools pass it on: a shell the engine runs itself,
+/// started by `xargs`, `env` or `find -exec`, or through `env`, `timeout`
+/// or `nohup`, turns on `xtrace` from it, as bash's child shells do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shell_a_callout_starts_gets_the_callers_exported_shellopts() {
+	let dir = tempfile::tempdir().unwrap();
+	for command in [
+		"echo x | xargs bash -c 'echo \"$-\"'",
+		"env bash -c 'echo \"$-\"'",
+		"find . -exec sh -c 'echo \"$-\"' \\;",
+		"echo x | xargs env bash -c 'echo \"$-\"'",
+		"timeout 5 bash -c 'echo \"$-\"'",
+		"nohup bash -c 'echo \"$-\"'",
+	] {
+		let line = format!("set -x; export SHELLOPTS; {command}");
+		let ran = run(&mut session_in(dir.path(), &[]), &line).await;
+		assert_eq!(ran.status, 0, "{command}: {}", ran.stderr);
+		let flags: Vec<&str> = ran.stdout.lines().collect();
+		assert!(
+			flags.len() == 1 && flags[0].contains('x'),
+			"{command}: the child shell's $- lacks x: {flags:?}"
+		);
+	}
 }
 
 /// The commands xargs runs run none of the caller's DEBUG or ERR traps,
