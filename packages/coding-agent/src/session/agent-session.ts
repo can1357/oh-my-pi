@@ -1548,6 +1548,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  incremented, so `isStreaming` alone cannot tell a host that a submission is admitted. */
 	#admittedSubmissionCount = 0;
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
+	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
+	readonly #preparingSteers = new Set<Promise<void>>();
 	#promptGeneration = 0;
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
@@ -4251,6 +4253,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#runEnded?.promise;
 			await this.waitForIdle();
 		}
+	}
+
+	/**
+	 * Whether a steer is being prepared or waits in the agent queue. The task executor checks this
+	 * at a terminal `yield`: an admitted steer extends the run instead of being replayed after it.
+	 */
+	hasQueuedSteering(): boolean {
+		return this.#preparingSteers.size > 0 || this.agent.peekSteeringQueue().length > 0;
 	}
 
 	/** True while a submission has been admitted but has not yet started a turn, queued, or bailed. */
@@ -8204,6 +8214,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The agent loop stops before abort() finishes unwinding; only its last
 			// step schedules the turn that delivers a queued steer (interrupt-and-send).
 			await Promise.all(this.#abortUnwinds);
+			await Promise.all(this.#preparingSteers);
 			await this.#advisors.waitForPendingCardEvents();
 			// Core subscribers run asynchronously. Retry recovery can still be
 			// rewriting entries before it publishes auto_retry_end.
@@ -8214,6 +8225,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!this.agent.state.isStreaming &&
 				this.#inFlightEventHandlers.size === 0 &&
 				this.#abortUnwinds.size === 0 &&
+				this.#preparingSteers.size === 0 &&
 				this.#postPromptTasks.size === 0
 			) {
 				return;
@@ -10997,13 +11009,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		await this.#queueUserMessage(queued.text, images, "steer", {
+		const preparing = this.#queueUserMessage(queued.text, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
 			prependMessages: queued.prependMessages,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
 		});
+		const tracked = preparing.then(
+			() => {},
+			() => {},
+		);
+		this.#preparingSteers.add(tracked);
+		try {
+			await preparing;
+		} finally {
+			this.#preparingSteers.delete(tracked);
+		}
 	}
 
 	/**
