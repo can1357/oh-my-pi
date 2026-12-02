@@ -205,7 +205,7 @@ const PART_BYTES = 1024 * 1024;
 const SCHEMA_DOCS = 'docs/session.md ("SQL session storage")';
 /** How long a SQLite connection waits for another process's write lock, when the client sets no wait itself. */
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
-/** Attempts per write when PostgreSQL or MySQL picks it as a deadlock victim. */
+/** Attempts per write the database rolls back so that it can run again (see {@link isRetryableConflict}). */
 const WRITE_ATTEMPTS = 5;
 /**
  * Key of the PostgreSQL advisory lock every start-up statement takes (see
@@ -670,12 +670,20 @@ function nextTurn(): Promise<void> {
 	return promise;
 }
 
-/** MySQL `ER_LOCK_DEADLOCK` (errno 1213, SQLSTATE 40001) or PostgreSQL `deadlock_detected` / `serialization_failure`. */
-function isDeadlockError(error: unknown): boolean {
+/**
+ * A transaction the database rolled back so that it can run again: MySQL
+ * `ER_LOCK_DEADLOCK` (errno 1213, SQLSTATE 40001), MariaDB `ER_CHECKREAD`
+ * (errno 1020), or PostgreSQL `deadlock_detected` / `serialization_failure`.
+ * MariaDB answers 1020 ("Record has changed since last read in table ...")
+ * under `innodb_snapshot_isolation`, ON by default from MariaDB 11.6.2, when
+ * a locking read or a write meets a row changed after the transaction's read
+ * view was made; it rolls the transaction back, as it does a deadlock victim.
+ */
+function isRetryableConflict(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	const errno = "errno" in error ? error.errno : undefined;
 	const sqlState = "sqlState" in error ? error.sqlState : undefined;
-	return errno === 1213 || errno === "40P01" || errno === "40001" || sqlState === "40001";
+	return errno === 1213 || errno === 1020 || errno === "40P01" || errno === "40001" || sqlState === "40001";
 }
 /**
  * A primary-key collision, as each dialect reports it: PostgreSQL
@@ -1028,13 +1036,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * taking the write lock up front, so a writer in another process makes it
 	 * wait (busy timeout) or fail before anything ran. On PostgreSQL it starts
 	 * with the write opening of `#readWrite`. On PostgreSQL and MySQL a
-	 * transaction the database aborts as a deadlock victim runs again; each
-	 * one recomputes everything under its own locks. A refused read-only
-	 * default is no deadlock and does not run again.
+	 * transaction the database aborts as a deadlock victim, or on MariaDB as a
+	 * write conflict, runs again; each one recomputes everything under its own
+	 * locks. A refused read-only default is no conflict and does not run again.
 	 */
 	#transaction(work: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void> {
-		if (this.#adapter === "postgres") return this.#retryDeadlocks(() => this.#readWrite(work));
-		if (this.#adapter === "mysql") return this.#retryDeadlocks(() => this.#client.transaction(work));
+		if (this.#adapter === "postgres") return this.#retryConflicts(() => this.#readWrite(work));
+		if (this.#adapter === "mysql") return this.#retryConflicts(() => this.#client.transaction(work));
 		return this.#exclusive(async () => {
 			await this.#client.unsafe("BEGIN IMMEDIATE");
 			try {
@@ -1062,13 +1070,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		});
 	}
 
-	async #retryDeadlocks(write: () => Promise<unknown>): Promise<void> {
+	async #retryConflicts(write: () => Promise<unknown>): Promise<void> {
 		for (let attempt = 1; ; attempt++) {
 			try {
 				await write();
 				return;
 			} catch (err) {
-				if (attempt >= WRITE_ATTEMPTS || !isDeadlockError(err)) throw err;
+				if (attempt >= WRITE_ATTEMPTS || !isRetryableConflict(err)) throw err;
 				await Bun.sleep(Math.random() * 20 * attempt);
 			}
 		}

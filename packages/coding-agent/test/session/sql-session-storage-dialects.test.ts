@@ -620,5 +620,49 @@ for (const { adapter, url } of BACKENDS) {
 			expect((await db.open()).statSync(artifact).size).toBe(Buffer.byteLength(stored ?? ""));
 			expect(await db.stored(session)).toBeNull();
 		});
+
+		// MariaDB 11.6.2 and later run with `innodb_snapshot_isolation` on: a locking read or a write that meets a row
+		// changed after the transaction's read view was made fails with error 1020 ("Record has changed since last
+		// read"), and MariaDB rolls the transaction back, as it does a deadlock victim. MySQL raises no 1020: there the
+		// write deletes the changed part with the rest, and the case guards that nothing else changes.
+		it.skipIf(adapter !== "mysql")("runs a write again when MariaDB rolls it back as a write conflict", async () => {
+			await using db = new Db(adapter, url ?? "");
+			const path = "/conflict.jsonl";
+			await (await db.open()).writeText(path, "initial\n");
+			const peer = db.connect({ max: 1 });
+			const [server] = (await db.client.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>;
+			const mariadb = /mariadb/i.test(server?.version ?? "");
+
+			// The full write's look for parts is its first plain read, so it makes the read view. Right after it, a
+			// peer changes the session's part and commits, before the write deletes the parts.
+			let changed = false;
+			const errnos: unknown[] = [];
+			const run = async (sql: string, values: unknown[] | undefined, executor: SqlSessionStorageTransaction) => {
+				try {
+					const result = await executor.unsafe(sql, values);
+					if (!changed && sql.startsWith(`SELECT 1 AS found FROM ${db.table}_parts`)) {
+						changed = true;
+						await peer.unsafe(`UPDATE ${db.table}_parts SET content = ? WHERE path = ?`, ["changed\n", path]);
+					}
+					return result;
+				} catch (error) {
+					errnos.push(error instanceof Error && "errno" in error ? error.errno : error);
+					throw error;
+				}
+			};
+			const pausing: SqlSessionStorageClient = {
+				options: db.client.options,
+				unsafe: (sql, values) => run(sql, values, db.client),
+				transaction: work =>
+					db.client.transaction(async transaction =>
+						work({ unsafe: (sql, values) => run(sql, values, transaction) }),
+					),
+			};
+			const writer = await SqlSessionStorage.create({ client: pausing, table: db.table });
+			await writer.writeText(path, "replacement\n");
+
+			expect({ changed, errnos }).toEqual({ changed: true, errnos: mariadb ? [1020] : [] });
+			expect(await db.stored(path)).toBe("replacement\n");
+		});
 	});
 }
