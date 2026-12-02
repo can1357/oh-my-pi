@@ -289,6 +289,7 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 	expect(requests).toHaveLength(1);
 	expect(requests[0]!.call).toMatchObject({
 		toolCallId: "write-1",
+		title: "write: test.txt",
 		kind: "edit",
 		rawInput: { path: "test.txt", content: "hello" },
 	});

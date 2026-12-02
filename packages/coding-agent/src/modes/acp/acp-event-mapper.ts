@@ -575,7 +575,7 @@ function isCommandToolName(toolName: string): boolean {
 	return toolName === "bash" || toolName === "shell" || toolName === "exec";
 }
 
-function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
+export function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
 	if (isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);
 		if (commandText) return commandText;

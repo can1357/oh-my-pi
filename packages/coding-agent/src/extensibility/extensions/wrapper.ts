@@ -34,7 +34,7 @@ import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
-import { mapToolKind } from "../../modes/acp/acp-event-mapper";
+import { buildToolTitle, mapToolKind } from "../../modes/acp/acp-event-mapper";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
@@ -557,7 +557,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							{
 								toolCallId,
 								toolName: this.tool.name,
-								title: this.tool.label || this.tool.name,
+								title: buildToolTitle(this.tool.name, effectiveParams, undefined),
 								kind: mapToolKind(this.tool.name, effectiveParams),
 								status: "pending",
 								rawInput: effectiveParams,
