@@ -1,8 +1,4 @@
-/**
- * The annotation review's terminal look: the whole review drawn as one box
- * by {@link AnnotationReviewModel.frame} (the file rail beside the lines,
- * the actions, the hints, the note editor or chooser).
- */
+/** The annotation review: one box drawn by {@link AnnotationReviewModel.frame}. */
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import type { AnnotationReviewModel } from "../../overlays/panels/annotation-review-model";
 import { termOf } from "./common";

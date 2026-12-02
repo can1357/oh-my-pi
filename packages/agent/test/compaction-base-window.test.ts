@@ -6,9 +6,22 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction/compaction";
 import type { SessionEntry } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { textReply } from "./helpers/tagent2";
 
 const base: CompactionSettings = { enabled: true, thresholdPercent: -1, thresholdTokens: -1, keepRecentTokens: 20000 };
+const lowTrigger: CompactionSettings = { ...base, thresholdPercent: 40, reserveTokens: 16_384 };
 const window = 1_000_000;
+const haiku = (contextWindow: number) => ({ ...getBundledModel("anthropic", "claude-haiku-4-5"), contextWindow });
+
+function userEntry(id: string, parentId: string | null, words: number, index: number): SessionEntry {
+	return {
+		type: "message",
+		id,
+		parentId,
+		timestamp: new Date(Date.UTC(2026, 9, 1, 0, 0, index)).toISOString(),
+		message: { role: "user", content: `${id} ${"word ".repeat(words)}`, timestamp: index },
+	};
+}
 
 describe("baseWindowTokens", () => {
 	it("rescales the reserve and percentage policies from the base", () => {
@@ -35,69 +48,30 @@ describe("baseWindowTokens", () => {
 	});
 
 	it("keeps a low percentage trigger and shrinks the kept tail to land in its recovery band", () => {
-		const settings: CompactionSettings = {
-			enabled: true,
-			thresholdPercent: 40,
-			thresholdTokens: -1,
-			reserveTokens: 16_384,
-			keepRecentTokens: 20_000,
-		};
 		// The configured trigger is honored, not raised.
-		expect(resolveThresholdTokens(100_000, settings)).toBe(40_000);
+		expect(resolveThresholdTokens(100_000, lowTrigger)).toBe(40_000);
 
-		const entries: SessionEntry[] = Array.from({ length: 12 }, (_, index) => ({
-			type: "message",
-			id: `u${index}`,
-			parentId: index === 0 ? null : `u${index - 1}`,
-			timestamp: new Date(Date.UTC(2026, 9, 1, 0, 0, index)).toISOString(),
-			message: { role: "user", content: `turn-${index} ${"word ".repeat(2_000)}`, timestamp: index },
-		}));
-		const bundled = getBundledModel("anthropic", "claude-haiku-4-5");
-		if (!bundled) throw new Error("Expected bundled anthropic/claude-haiku-4-5 model");
-		const model = { ...bundled, contextWindow: 100_000 };
-		// 20K of ~2K-token turns would leave the compacted context above 0.8 × 40K once the
-		// 16K reserve is counted, so it would compact again at once; the tail is capped at
-		// 32_000 − 16_384 = 15_616 tokens instead.
-		const capped = prepareCompaction(entries, settings, model);
-		const uncapped = prepareCompaction(entries, { ...settings, thresholdPercent: -1 }, model);
-		expect(capped).toBeDefined();
-		expect(uncapped).toBeDefined();
+		const entries = Array.from({ length: 12 }, (_, i) => userEntry(`u${i}`, i === 0 ? null : `u${i - 1}`, 2_000, i));
+		// 20K of ~2K-token turns would leave the compacted context above 0.8 × 40K once the 16K reserve
+		// is counted, compacting again at once; the tail is capped at 32_000 − 16_384 tokens instead.
+		const capped = prepareCompaction(entries, lowTrigger, haiku(100_000));
+		const uncapped = prepareCompaction(entries, { ...lowTrigger, thresholdPercent: -1 }, haiku(100_000));
 		expect(capped!.recentMessages.length).toBeLessThan(uncapped!.recentMessages.length);
 		expect(capped!.recentMessages.length).toBeGreaterThan(0);
 	});
 
 	it("scopes prepareCompaction usage ratio to post-compaction entries and caps keepRecentTokens on small windows", () => {
+		const reply = textReply(`old-assistant ${"word ".repeat(800)}`);
+		const stale = {
+			...reply,
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-haiku-4-5",
+			usage: { ...reply.usage, input: 180_000, output: 1_000, totalTokens: 181_000 },
+		};
 		const entries: SessionEntry[] = [
-			{
-				type: "message",
-				id: "pre-u1",
-				parentId: null,
-				timestamp: "2026-10-01T00:00:00Z",
-				message: { role: "user", content: `old-user ${"word ".repeat(800)}`, timestamp: 1 },
-			},
-			{
-				type: "message",
-				id: "pre-a1",
-				parentId: "pre-u1",
-				timestamp: "2026-10-01T00:00:01Z",
-				message: {
-					role: "assistant",
-					content: [{ type: "text", text: `old-assistant ${"word ".repeat(800)}` }],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-haiku-4-5",
-					usage: {
-						input: 180_000,
-						output: 1_000,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 181_000,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "stop",
-					timestamp: 2,
-				},
-			},
+			userEntry("pre-u1", null, 800, 0),
+			{ type: "message", id: "pre-a1", parentId: "pre-u1", timestamp: "2026-10-01T00:00:01Z", message: stale },
 			{
 				type: "compaction",
 				id: "comp-1",
@@ -107,47 +81,15 @@ describe("baseWindowTokens", () => {
 				firstKeptEntryId: "post-u1",
 				tokensBefore: 181_000,
 			},
-			{
-				type: "message",
-				id: "post-u1",
-				parentId: "comp-1",
-				timestamp: "2026-10-01T00:00:03Z",
-				message: { role: "user", content: `turn-1 ${"word ".repeat(5_000)}`, timestamp: 3 },
-			},
-			{
-				type: "message",
-				id: "post-u2",
-				parentId: "post-u1",
-				timestamp: "2026-10-01T00:00:04Z",
-				message: { role: "user", content: `turn-2 ${"word ".repeat(5_000)}`, timestamp: 4 },
-			},
-			{
-				type: "message",
-				id: "post-u3",
-				parentId: "post-u2",
-				timestamp: "2026-10-01T00:00:05Z",
-				message: { role: "user", content: `turn-3 ${"word ".repeat(5_000)}`, timestamp: 5 },
-			},
+			userEntry("post-u1", "comp-1", 5_000, 3),
+			userEntry("post-u2", "post-u1", 5_000, 4),
+			userEntry("post-u3", "post-u2", 5_000, 5),
 		];
-		const bundled = getBundledModel("anthropic", "claude-haiku-4-5");
-		if (!bundled) throw new Error("Expected bundled anthropic/claude-haiku-4-5 model");
-		const smallModel = { ...bundled, contextWindow: 32_000, maxTokens: 4_096 };
-		const prep = prepareCompaction(
-			entries,
-			{
-				enabled: true,
-				thresholdPercent: 40,
-				thresholdTokens: -1,
-				reserveTokens: 16_384,
-				keepRecentTokens: 20_000,
-			},
-			smallModel,
-		);
-		expect(prep).toBeDefined();
+		const prep = prepareCompaction(entries, lowTrigger, { ...haiku(32_000), maxTokens: 4_096 });
 		// Stale pre-compaction usage (181K) must not leak into tokensBefore after comp-1.
 		expect(prep!.tokensBefore).toBe(0);
-		// The kept tail is capped to land in the recovery band under the 40% trigger of the
-		// 32K window, so only the final ~6K-token message is kept instead of two (~12K).
+		// The kept tail lands in the recovery band under the 40% trigger of the 32K window,
+		// so only the final ~6K-token message is kept instead of two (~12K).
 		expect(prep!.messagesToSummarize).toHaveLength(2);
 		expect(prep!.recentMessages).toHaveLength(1);
 	});

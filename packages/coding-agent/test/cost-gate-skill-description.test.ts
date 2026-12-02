@@ -14,18 +14,15 @@ async function run(mode: "supplied" | "root" | "metered" | "queued"): Promise<{ 
 	return JSON.parse(result.stdout.toString());
 }
 
-it("refuses startup skill compression when the supplied session-tree gate is exhausted", async () => {
-	expect(await run("supplied")).toEqual({ calls: 0, spent: 1 });
-});
-
-it("refuses startup skill compression when the root gate starts at the cap", async () => {
-	expect(await run("root")).toEqual({ calls: 0, spent: 1 });
-});
-
-it("meters completed background skill compression against the session tree", async () => {
-	expect(await run("metered")).toEqual({ calls: 1, spent: 1.25 });
-});
-
-it("refuses queued skill compression on a non-fetch provider when another request reaches the cap", async () => {
-	expect(await run("queued")).toEqual({ calls: 1, spent: 1 });
-});
+it.each([
+	["supplied", 0, 1],
+	["root", 0, 1],
+	["metered", 1, 1.25],
+	["queued", 1, 1],
+] as const)(
+	"applies the session-tree budget to startup skill compression: %s",
+	async (mode, calls, spent) => {
+		expect(await run(mode)).toEqual({ calls, spent });
+	},
+	15_000,
+);

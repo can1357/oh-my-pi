@@ -1,76 +1,36 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import { Buffer } from "node:buffer";
+/**
+ * On darwin the in-process AppKit write logs `-[NSPasteboard _setData:...] returns false` to the
+ * user's terminal whenever it loses pasteboard ownership, so the copy goes through `pbcopy`
+ * (mirroring the read path's `pbpaste`). Platform and child are faked: a real `pbcopy` would
+ * overwrite the developer's pasteboard.
+ */
+import { describe, expect, it, vi } from "bun:test";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as natives from "@oh-my-pi/pi-natives/clipboard";
+import type { Subprocess } from "bun";
+import { fakeProcess, type SpawnCall, spySpawn, usePlatformEnv } from "../helpers/ucodingagen14";
 
-const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+const setPlatform = usePlatformEnv();
 
-function setPlatform(value: string): void {
-	Object.defineProperty(process, "platform", { value, configurable: true });
-}
-
-/** Minimal stand-in for the `pbcopy` child: empty stdout, given exit code. */
-function fakeProcess(exitCode: number): Bun.Subprocess {
-	return {
-		stdout: new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.close();
-			},
-		}),
-		exited: Promise.resolve(exitCode),
-		exitCode,
-		kill: () => {},
-	} as unknown as Bun.Subprocess;
-}
-
-type SpawnCall = { cmd: string[]; stdin: string; env: Record<string, string | undefined> | undefined };
-
-/**
- * On macOS the in-process AppKit write logs
- * `-[NSPasteboard _setData:forType:index:usesPboardTypes:] returns false` to
- * stderr whenever it loses pasteboard ownership — at process teardown, or to
- * another app writing at the same moment. The copy is best-effort and the
- * failure is swallowed, but that line still lands in the user's terminal. So on
- * darwin the write goes through `pbcopy`, mirroring the read path's `pbpaste`.
- *
- * The platform and the child are both faked: the darwin branch has to be
- * exercised on the Linux test runner, and a real `pbcopy` would overwrite
- * whatever the developer has on the pasteboard.
- */
-describe("copyToClipboard local backend order", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-		if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+/** Darwin with a stubbed native write; `pbcopy` children come from `onPbcopy`. */
+function darwin(onPbcopy: (call: SpawnCall) => Subprocess = () => fakeProcess()) {
+	setPlatform("darwin");
+	const nativeCopy = vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
+	const spawn = spySpawn(call => {
+		if (call.cmd[0] === "pbcopy") return onPbcopy(call);
+		throw new Error(`unexpected spawn: ${call.cmd.join(" ")}`);
 	});
+	return { nativeCopy, spawn };
+}
 
-	function captureSpawns(calls: SpawnCall[], onPbcopy: () => Bun.Subprocess) {
-		return vi.spyOn(Bun, "spawn").mockImplementation((...args: unknown[]) => {
-			const first = args[0];
-			const cmd = Array.isArray(first) ? (first as string[]) : ((first as { cmd?: string[] }).cmd ?? []);
-			const options = (Array.isArray(first) ? args[1] : first) as
-				| { stdin?: unknown; env?: Record<string, string | undefined> }
-				| undefined;
-			const stdin = options?.stdin;
-			calls.push({
-				cmd,
-				stdin: stdin instanceof Uint8Array ? Buffer.from(stdin).toString() : "",
-				env: options?.env,
-			});
-			if (cmd[0] === "pbcopy") return onPbcopy();
-			throw new Error(`unexpected spawn: ${cmd.join(" ")}`);
-		});
-	}
-
-	it("writes through pbcopy, never the AppKit path", async () => {
-		setPlatform("darwin");
-		const nativeCopy = vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
-		const calls: SpawnCall[] = [];
-		captureSpawns(calls, () => fakeProcess(0));
-
-		await copyToClipboard("omp-clipboard-order-probe");
-
-		expect(calls.map(call => call.cmd[0])).toEqual(["pbcopy"]);
-		expect(calls[0]?.stdin).toBe("omp-clipboard-order-probe");
+describe("copyToClipboard local backend order", () => {
+	it("writes through pbcopy with a UTF-8 locale, never the AppKit path", async () => {
+		const { nativeCopy, spawn } = darwin();
+		await copyToClipboard("привет — non-ASCII");
+		expect(spawn.cmds()).toEqual([["pbcopy"]]);
+		// Non-ASCII text survives LANG=C.
+		expect(spawn.calls[0]!.stdin).toBe("привет — non-ASCII");
+		expect(spawn.calls[0]!.options.env).toMatchObject({ LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8" });
 		expect(nativeCopy).not.toHaveBeenCalled();
 	});
 
@@ -79,24 +39,21 @@ describe("copyToClipboard local backend order", () => {
 		["native header", String.raw`{\rtf1 latest}`, 0],
 		["pbcopy after native fallback", "newer", 1],
 	] as const)("keeps the latest %s copy after a slower earlier write", async (_backend, latest, firstExitCode) => {
-		setPlatform("darwin");
 		let clipboard = "";
-		vi.spyOn(natives, "copyToClipboard").mockImplementation(text => {
-			clipboard = text;
-		});
 		const firstFinished = Promise.withResolvers<void>();
-		const calls: SpawnCall[] = [];
-		captureSpawns(calls, () => {
-			const text = calls.at(-1)!.stdin;
-			const exitCode = text === "older" ? firstExitCode : 0;
-			const ready = text === "older" ? firstFinished.promise : Promise.resolve();
+		const { nativeCopy } = darwin(({ stdin }) => {
+			const exitCode = stdin === "older" ? firstExitCode : 0;
+			const ready = stdin === "older" ? firstFinished.promise : Promise.resolve();
 			return {
-				...fakeProcess(exitCode),
+				...fakeProcess("", exitCode),
 				exited: ready.then(() => {
-					if (exitCode === 0) clipboard = text;
+					if (exitCode === 0) clipboard = stdin;
 					return exitCode;
 				}),
-			};
+			} as unknown as Subprocess;
+		});
+		nativeCopy.mockImplementation(text => {
+			clipboard = text;
 		});
 
 		const writes = [copyToClipboard("older"), copyToClipboard(latest)];
@@ -104,71 +61,32 @@ describe("copyToClipboard local backend order", () => {
 		await Bun.sleep(0);
 		firstFinished.resolve();
 		await Promise.all(writes);
-
 		expect(clipboard).toBe(latest);
 	});
 
-	it("hands pbcopy a UTF-8 locale so non-ASCII text survives LANG=C", async () => {
-		setPlatform("darwin");
-		vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
-		const calls: SpawnCall[] = [];
-		captureSpawns(calls, () => fakeProcess(0));
-
-		await copyToClipboard("привет — non-ASCII");
-
-		expect(calls[0]?.stdin).toBe("привет — non-ASCII");
-		expect(calls[0]?.env?.LANG).toBe("en_US.UTF-8");
-		expect(calls[0]?.env?.LC_ALL).toBe("en_US.UTF-8");
-	});
-
-	it("keeps PDF-header text off pbcopy, which would type it as a document", async () => {
-		setPlatform("darwin");
-		const nativeCopy = vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
-		const calls: SpawnCall[] = [];
-		captureSpawns(calls, () => fakeProcess(0));
-
-		await copyToClipboard("%PDF-1.7\nnot really a pdf");
-
-		expect(calls).toEqual([]);
-		expect(nativeCopy).toHaveBeenCalledWith("%PDF-1.7\nnot really a pdf");
-	});
-
-	it("preserves literal RTF source instead of letting pbcopy interpret it as rich text", async () => {
-		setPlatform("darwin");
-		const nativeCopy = vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
-		const calls: SpawnCall[] = [];
-		captureSpawns(calls, () => fakeProcess(0));
-		const text = String.raw`{\rtf1\ansi Literal \b bold\b0 text}`;
-
+	it.each([
+		// pbcopy would type these as a document / rich text.
+		["PDF-header text", "%PDF-1.7\nnot really a pdf"],
+		["literal RTF source", String.raw`{\rtf1\ansi Literal \b bold\b0 text}`],
+	])("keeps %s off pbcopy", async (_name, text) => {
+		const { nativeCopy, spawn } = darwin();
 		await copyToClipboard(text);
-
-		expect(calls.map(call => call.cmd[0])).toEqual([]);
+		expect(spawn.calls).toEqual([]);
 		expect(nativeCopy).toHaveBeenCalledWith(text);
 	});
 
-	it("still reaches the native write when pbcopy is unavailable", async () => {
-		setPlatform("darwin");
-		const nativeCopy = vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
-		const calls: SpawnCall[] = [];
-		captureSpawns(calls, () => {
-			throw new Error("spawn pbcopy ENOENT");
-		});
-
+	it.each([
+		[
+			"is unavailable",
+			() => {
+				throw new Error("spawn pbcopy ENOENT");
+			},
+		],
+		["exits non-zero", () => fakeProcess("", 1)],
+	])("still reaches the native write when pbcopy %s", async (_name, onPbcopy) => {
+		const { nativeCopy, spawn } = darwin(onPbcopy);
 		await copyToClipboard("fallback probe");
-
-		expect(calls.map(call => call.cmd[0])).toEqual(["pbcopy"]);
+		expect(spawn.cmds()).toEqual([["pbcopy"]]);
 		expect(nativeCopy).toHaveBeenCalledWith("fallback probe");
-	});
-
-	it("falls back when pbcopy exits non-zero", async () => {
-		setPlatform("darwin");
-		const nativeCopy = vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
-		const calls: SpawnCall[] = [];
-		captureSpawns(calls, () => fakeProcess(1));
-
-		await copyToClipboard("nonzero probe");
-
-		expect(calls.map(call => call.cmd[0])).toEqual(["pbcopy"]);
-		expect(nativeCopy).toHaveBeenCalledWith("nonzero probe");
 	});
 });

@@ -658,7 +658,8 @@ export class CredentialPool implements CredentialsApi {
 		return rows;
 	}
 
-	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<void> {
+	/** Store an interactively logged-in OAuth credential; resolves with the row id now holding it. */
+	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<number | undefined> {
 		const prospectiveCredentials = this.dedupe(provider, [
 			...this.#store.listAuthCredentials(provider).map(entry => entry.credential),
 			credential,
@@ -674,6 +675,8 @@ export class CredentialPool implements CredentialsApi {
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
 		);
 		this.reset(provider);
+		return stored.find(entry => entry.credential.type === "oauth" && entry.credential.access === credential.access)
+			?.id;
 	}
 
 	/**

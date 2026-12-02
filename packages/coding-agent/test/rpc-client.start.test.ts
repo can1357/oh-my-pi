@@ -39,124 +39,95 @@ describe("RpcClient.start", () => {
 	});
 });
 
-describe("RpcClient stdin failures", () => {
-	test("fails the request and stops the client when write rejects and flush throws", async () => {
-		const exited = Promise.withResolvers<number>();
-		const proc: RpcAgentProcess & { stdin: { flush(): never } } = {
-			stdin: {
-				// A pending pipe write rejects with EPIPE once the agent is gone; flush() can throw synchronously.
-				write: () => Promise.reject(new Error("EPIPE: broken pipe, write")),
-				flush: () => {
-					throw new Error("flush failed");
-				},
+function fakeAgent(overrides: Partial<RpcAgentProcess> = {}) {
+	const exited = Promise.withResolvers<number>();
+	const encoder = new TextEncoder();
+	let stdout!: ReadableStreamDefaultController<Uint8Array>;
+	const written: string[] = [];
+	const emit = (frame: object) => stdout.enqueue(encoder.encode(`${JSON.stringify(frame)}\n`));
+	const proc: RpcAgentProcess = {
+		stdin: { write: (data: string) => written.push(data) },
+		stdout: new ReadableStream<Uint8Array>({
+			start(controller) {
+				stdout = controller;
+				emit({ type: "ready" });
 			},
-			stdout: new ReadableStream<Uint8Array>({
-				start(controller) {
-					controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: "ready" })}\n`));
-				},
-			}),
-			peekStderr: () => "",
-			kill: () => exited.resolve(0),
-			exited: exited.promise,
-		};
-		using client = new RpcClient({ spawn: () => proc });
-		await client.start();
+		}),
+		peekStderr: () => "",
+		kill: () => exited.resolve(0),
+		exited: exited.promise,
+		...overrides,
+	};
+	const client = new RpcClient({ spawn: () => proc });
+	return { client, emit, written, exited: exited.promise };
+}
 
-		const unhandled: unknown[] = [];
-		const onUnhandled = (reason: unknown) => unhandled.push(reason);
-		process.on("unhandledRejection", onUnhandled);
-		try {
-			await expect(client.getState()).rejects.toThrow("flush failed");
-			// Unhandled rejections are reported once the microtask queue drains; one macrotask turn suffices.
-			const turn = Promise.withResolvers<void>();
-			setImmediate(turn.resolve);
-			await turn.promise;
-			expect(unhandled).toEqual([]);
-			// The broken pipe is terminal: the agent is killed and the client no longer accepts commands.
-			expect(await exited.promise).toBe(0);
+async function nextTurn() {
+	const turn = Promise.withResolvers<void>();
+	setImmediate(turn.resolve);
+	await turn.promise;
+}
+
+async function withoutUnhandled(run: () => Promise<void>) {
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		await run();
+		await nextTurn();
+		expect(unhandled).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+}
+
+describe("RpcClient stdin failures", () => {
+	test.each(["flush", "kill"] as const)("stops after a broken pipe even if %s throws", async failure => {
+		const stdin = {
+			write: () => Promise.reject(new Error("EPIPE")),
+			flush: () => {
+				if (failure === "flush") throw new Error("flush failed");
+			},
+		};
+		const agent = fakeAgent(
+			failure === "flush"
+				? { stdin }
+				: {
+						stdin,
+						kill: () => {
+							throw new Error("kill failed");
+						},
+					},
+		);
+		using client = agent.client;
+		await client.start();
+		await withoutUnhandled(async () => {
+			await expect(client.getState()).rejects.toThrow(failure === "flush" ? "flush failed" : "EPIPE");
+			if (failure === "flush") expect(await agent.exited).toBe(0);
 			await expect(client.getState()).rejects.toThrow("Client not started");
-		} finally {
-			process.off("unhandledRejection", onUnhandled);
-		}
+		});
 	});
 
-	test("rejects a non-serializable command without stopping a healthy client", async () => {
-		const exited = Promise.withResolvers<number>();
+	test("rejects a non-serializable command without killing a healthy agent", async () => {
 		let killed = false;
-		const proc: RpcAgentProcess = {
-			stdin: { write: () => 0 },
-			stdout: new ReadableStream<Uint8Array>({
-				start(controller) {
-					controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: "ready" })}\n`));
-				},
-			}),
-			peekStderr: () => "",
+		const done = Promise.withResolvers<number>();
+		const agent = fakeAgent({
+			exited: done.promise,
 			kill: () => {
 				killed = true;
-				exited.resolve(0);
+				done.resolve(0);
 			},
-			exited: exited.promise,
-		};
-		using client = new RpcClient({ spawn: () => proc });
+		});
+		using client = agent.client;
 		await client.start();
-
-		// A serialization error is not a pipe failure: only this request fails.
 		await expect(client.goal("create", { tokenBudget: 1n as unknown as number })).rejects.toThrow(TypeError);
 		expect(killed).toBe(false);
 	});
 
-	test("still stops the client when killing the agent throws during pipe-failure cleanup", async () => {
-		const proc: RpcAgentProcess = {
-			stdin: { write: () => Promise.reject(new Error("EPIPE: broken pipe, write")) },
-			stdout: new ReadableStream<Uint8Array>({
-				start(controller) {
-					controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type: "ready" })}\n`));
-				},
-			}),
-			peekStderr: () => "",
-			kill: () => {
-				throw new Error("kill failed");
-			},
-			exited: Promise.withResolvers<number>().promise,
-		};
-		using client = new RpcClient({ spawn: () => proc });
-		await client.start();
-
-		const unhandled: unknown[] = [];
-		const onUnhandled = (reason: unknown) => unhandled.push(reason);
-		process.on("unhandledRejection", onUnhandled);
-		try {
-			await expect(client.getState()).rejects.toThrow("EPIPE");
-			const turn = Promise.withResolvers<void>();
-			setImmediate(turn.resolve);
-			await turn.promise;
-			expect(unhandled).toEqual([]);
-			await expect(client.getState()).rejects.toThrow("Client not started");
-		} finally {
-			process.off("unhandledRejection", onUnhandled);
-		}
-	});
-
 	test("drops a manual login code that arrives after the client stopped", async () => {
-		const exited = Promise.withResolvers<number>();
-		const encoder = new TextEncoder();
-		let stdout!: ReadableStreamDefaultController<Uint8Array>;
-		const written: string[] = [];
-		const proc: RpcAgentProcess = {
-			stdin: { write: (data: string) => written.push(data) },
-			stdout: new ReadableStream<Uint8Array>({
-				start(controller) {
-					stdout = controller;
-					controller.enqueue(encoder.encode(`${JSON.stringify({ type: "ready" })}\n`));
-				},
-			}),
-			peekStderr: () => "",
-			kill: () => exited.resolve(0),
-			exited: exited.promise,
-		};
-		using client = new RpcClient({ spawn: () => proc });
+		const agent = fakeAgent();
+		using client = agent.client;
 		await client.start();
-
 		const code = Promise.withResolvers<string>();
 		const prompted = Promise.withResolvers<void>();
 		const login = client.login("test-provider", {
@@ -165,52 +136,22 @@ describe("RpcClient stdin failures", () => {
 				return code.promise;
 			},
 		});
-		stdout.enqueue(
-			encoder.encode(
-				`${JSON.stringify({ type: "extension_ui_request", id: "ui_1", method: "input", title: "Paste code" })}\n`,
-			),
-		);
+		agent.emit({ type: "extension_ui_request", id: "ui_1", method: "input", title: "Paste code" });
 		await prompted.promise;
-
-		const unhandled: unknown[] = [];
-		const onUnhandled = (reason: unknown) => unhandled.push(reason);
-		process.on("unhandledRejection", onUnhandled);
-		try {
-			// The client stops (as it does on a broken stdin pipe) while the user is still typing the code.
+		await withoutUnhandled(async () => {
 			await client.stop();
 			await expect(login).rejects.toThrow("Client stopped");
-			const writesBefore = written.length;
+			const writesBefore = agent.written.length;
 			code.resolve("pasted-code");
-			const turn = Promise.withResolvers<void>();
-			setImmediate(turn.resolve);
-			await turn.promise;
-			expect(unhandled).toEqual([]);
-			expect(written.length).toBe(writesBefore);
-		} finally {
-			process.off("unhandledRejection", onUnhandled);
-		}
+			await nextTurn();
+			expect(agent.written.length).toBe(writesBefore);
+		});
 	});
 
-	test("does not route concurrent secret extension input requests to login onManualCodeInput", async () => {
-		const exited = Promise.withResolvers<number>();
-		const encoder = new TextEncoder();
-		let stdout!: ReadableStreamDefaultController<Uint8Array>;
-		const written: string[] = [];
-		const proc: RpcAgentProcess = {
-			stdin: { write: (data: string) => written.push(data) },
-			stdout: new ReadableStream<Uint8Array>({
-				start(controller) {
-					stdout = controller;
-					controller.enqueue(encoder.encode(`${JSON.stringify({ type: "ready" })}\n`));
-				},
-			}),
-			peekStderr: () => "",
-			kill: () => exited.resolve(0),
-			exited: exited.promise,
-		};
-		using client = new RpcClient({ spawn: () => proc });
+	test("does not route a concurrent secret extension prompt to the login callback", async () => {
+		const agent = fakeAgent();
+		using client = agent.client;
 		await client.start();
-
 		const manualPrompts: string[] = [];
 		const login = client.login("test-provider", {
 			onManualCodeInput: ({ title }) => {
@@ -218,47 +159,15 @@ describe("RpcClient stdin failures", () => {
 				return "oauth-code";
 			},
 		});
-
-		// Concurrent extension secret input request arrives while login is waiting:
-		stdout.enqueue(
-			encoder.encode(
-				`${JSON.stringify({
-					type: "extension_ui_request",
-					id: "ui_secret",
-					method: "input",
-					title: "Enter API key",
-					secret: true,
-				})}\n`,
-			),
-		);
-		// Followed by the actual non-secret OAuth code input request:
-		stdout.enqueue(
-			encoder.encode(
-				`${JSON.stringify({
-					type: "extension_ui_request",
-					id: "ui_oauth",
-					method: "input",
-					title: "Paste authorization code",
-				})}\n`,
-			),
-		);
-
-		const turn = Promise.withResolvers<void>();
-		setImmediate(turn.resolve);
-		await turn.promise;
-
+		const input = { type: "extension_ui_request", method: "input" };
+		agent.emit({ ...input, id: "ui_secret", title: "Enter API key", secret: true });
+		agent.emit({ ...input, id: "ui_oauth", title: "Paste authorization code" });
+		await nextTurn();
 		expect(manualPrompts).toEqual(["Paste authorization code"]);
-		const responses = written
-			.map(line => JSON.parse(line.trim()) as { type: string; id?: string; value?: string })
+		const responses = agent.written
+			.map(line => JSON.parse(line))
 			.filter(frame => frame.type === "extension_ui_response");
-		expect(responses).toEqual([
-			{
-				type: "extension_ui_response",
-				id: "ui_oauth",
-				value: "oauth-code",
-			},
-		]);
-
+		expect(responses).toEqual([{ type: "extension_ui_response", id: "ui_oauth", value: "oauth-code" }]);
 		await client.stop();
 		await expect(login).rejects.toThrow("Client stopped");
 	});

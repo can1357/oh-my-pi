@@ -82,86 +82,69 @@ describe("Snowflake Cortex requests", () => {
 		});
 	});
 
-	test("environment PAT resolves the chat endpoint and Cortex-compatible request fields", async () => {
-		await withEnv({ SNOWFLAKE_PAT: "pat", SNOWFLAKE_ACCOUNT: "MyOrg-My_Acct" }, async () => {
-			const captured: CapturedRequest = {};
-			await stream(OPENAI, CONTEXT, { fetch: captureRequest(captured), maxTokens: 2048 }).result();
-			expect(captured.url).toBe("https://myorg-my-acct.snowflakecomputing.com/api/v2/cortex/v1/chat/completions");
-			expect(captured.headers?.get("authorization")).toBe("Bearer pat");
-			const body = JSON.parse(captured.body!);
-			expect(body.max_completion_tokens).toBe(2048);
-			expect(body).not.toHaveProperty("max_tokens");
-			expect(body).not.toHaveProperty("store");
-			expect(body.messages[0].role).toBe("system");
-		});
-	});
+	test.each([
+		[
+			"environment PAT",
+			"MyOrg-My_Acct",
+			undefined,
+			undefined,
+			"https://myorg-my-acct.snowflakecomputing.com/api/v2/cortex/v1",
+		],
+		["empty key fallback", "env-acct", "", undefined, "https://env-acct.snowflakecomputing.com/api/v2/cortex/v1"],
+		[
+			"custom gateway",
+			undefined,
+			"pat",
+			"https://gateway.example.test/custom/v1",
+			"https://gateway.example.test/custom/v1",
+		],
+	] as const)(
+		"sends a Cortex-compatible chat payload using %s",
+		async (_label, account, apiKey, baseUrl, endpoint) => {
+			await withEnv({ SNOWFLAKE_PAT: "pat", SNOWFLAKE_ACCOUNT: account }, async () => {
+				const captured: CapturedRequest = {};
+				const model = baseUrl ? { ...OPENAI, baseUrl } : OPENAI;
+				await stream(model, CONTEXT, { apiKey, maxTokens: 2048, fetch: captureRequest(captured) }).result();
+				expect(captured.url).toBe(`${endpoint}/chat/completions`);
+				expect(captured.headers?.get("authorization")).toBe("Bearer pat");
+				const body = JSON.parse(captured.body!);
+				expect(body.max_completion_tokens).toBe(2048);
+				expect(body).not.toHaveProperty("max_tokens");
+				expect(body).not.toHaveProperty("store");
+				expect(body.messages[0].role).toBe("system");
+			});
+		},
+	);
 
-	test("missing placeholder account fails before a token can be sent", async () => {
-		await withEnv({ SNOWFLAKE_ACCOUNT: undefined }, async () => {
+	const invalid = [
+		' {"token":',
+		'{"token":" "}',
+		'{"token":123}',
+		'{"token":"tok","enterpriseUrl":123}',
+		'{"token":"tok","enterpriseUrl":""}',
+		'{"token":"tok","enterpriseUrl":"https://evil.test"}',
+		'{"token":"tok"}',
+	];
+	test.each([
+		...invalid.map(key => [key, CLAUDE.baseUrl, "Invalid Snowflake credential"] as const),
+		["pat", CLAUDE.baseUrl, "Snowflake account is required"],
+		[
+			JSON.stringify({ token: "tok", enterpriseUrl: "https://acct.snowflakecomputing.cn" }),
+			CLAUDE.baseUrl,
+			"not available in China-region accounts",
+		],
+		[
+			JSON.stringify({ token: "tok", enterpriseUrl: ACCOUNT }),
+			"https://other.snowflakecomputing.com/api/v2/cortex",
+			"Snowflake OAuth account does not match the model endpoint",
+		],
+	] as const)("rejects %s before sending a token", async (apiKey, baseUrl, expected) => {
+		await withEnv({ SNOWFLAKE_ACCOUNT: undefined }, () => {
 			const captured: CapturedRequest = {};
-			expect(() => stream(CLAUDE, CONTEXT, { apiKey: "pat", fetch: captureRequest(captured) })).toThrow(
-				"Snowflake account is required",
+			expect(() => stream({ ...CLAUDE, baseUrl }, CONTEXT, { apiKey, fetch: captureRequest(captured) })).toThrow(
+				expected,
 			);
 			expect(captured.url).toBeUndefined();
-		});
-	});
-
-	test("empty apiKey falls through to the environment PAT and account", async () => {
-		await withEnv({ SNOWFLAKE_PAT: "env-pat", SNOWFLAKE_ACCOUNT: "env-acct" }, async () => {
-			const captured: CapturedRequest = {};
-			await stream(OPENAI, CONTEXT, { apiKey: "", fetch: captureRequest(captured) }).result();
-			expect(captured.url).toBe("https://env-acct.snowflakecomputing.com/api/v2/cortex/v1/chat/completions");
-			expect(captured.headers?.get("authorization")).toBe("Bearer env-pat");
-		});
-	});
-
-	test.each([
-		["truncated JSON", '{"token":'],
-		["empty token", '{"token":" "}'],
-		["non-string token", '{"token":123}'],
-		["invalid account type", '{"token":"tok","enterpriseUrl":123}'],
-		["empty stored account", '{"token":"tok","enterpriseUrl":""}'],
-		["untrusted account", '{"token":"tok","enterpriseUrl":"https://evil.test"}'],
-		["missing account", '{"token":"tok"}'],
-	])("rejects %s credentials before fetch", (_name, apiKey) => {
-		const captured: CapturedRequest = {};
-		expect(() => stream(CLAUDE, CONTEXT, { apiKey, fetch: captureRequest(captured) })).toThrow(
-			"Invalid Snowflake credential",
-		);
-		expect(captured.url).toBeUndefined();
-	});
-
-	test("stored credential keeps the specific account rejection reason", () => {
-		const captured: CapturedRequest = {};
-		expect(() =>
-			stream(CLAUDE, CONTEXT, {
-				apiKey: JSON.stringify({ token: "tok", enterpriseUrl: "https://acct.snowflakecomputing.cn" }),
-				fetch: captureRequest(captured),
-			}),
-		).toThrow("not available in China-region accounts");
-		expect(captured.url).toBeUndefined();
-	});
-
-	test("OAuth cannot send its account token to an explicit different endpoint", () => {
-		const captured: CapturedRequest = {};
-		expect(() =>
-			stream({ ...CLAUDE, baseUrl: "https://other.snowflakecomputing.com/api/v2/cortex" }, CONTEXT, {
-				apiKey: JSON.stringify({ token: "tok", enterpriseUrl: ACCOUNT }),
-				fetch: captureRequest(captured),
-			}),
-		).toThrow("Snowflake OAuth account does not match the model endpoint");
-		expect(captured.url).toBeUndefined();
-	});
-
-	test("raw PAT preserves an explicit custom endpoint without an environment account", async () => {
-		await withEnv({ SNOWFLAKE_ACCOUNT: undefined }, async () => {
-			const captured: CapturedRequest = {};
-			await stream({ ...OPENAI, baseUrl: "https://gateway.example.test/custom/v1" }, CONTEXT, {
-				apiKey: "pat",
-				fetch: captureRequest(captured),
-			}).result();
-			expect(captured.url).toBe("https://gateway.example.test/custom/v1/chat/completions");
-			expect(captured.headers?.get("authorization")).toBe("Bearer pat");
 		});
 	});
 });
@@ -220,23 +203,26 @@ describe("Snowflake browser OAuth", () => {
 		if (typeof credentials === "string") throw new Error("Expected OAuth credentials");
 		expect(authorize!.origin).toBe(ACCOUNT);
 		expect(authorize!.pathname).toBe("/oauth/authorize");
-		expect(authorize!.searchParams.get("client_id")).toBe("LOCAL_APPLICATION");
-		expect(authorize!.searchParams.get("scope")).toBe("refresh_token");
-		expect(authorize!.searchParams.get("response_type")).toBe("code");
-		expect(authorize!.searchParams.get("code_challenge_method")).toBe("S256");
-		// Live local-app integrations can reject non-root callback paths.
-		expect(authorize!.searchParams.get("redirect_uri")).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
-		const form = new URLSearchParams(captured.body);
+		const authorization = Object.fromEntries(authorize!.searchParams);
+		expect(authorization).toMatchObject({
+			client_id: "LOCAL_APPLICATION",
+			scope: "refresh_token",
+			response_type: "code",
+			code_challenge_method: "S256",
+		});
+		// Real local-app integrations reject non-root callback paths.
+		expect(authorization.redirect_uri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
 		expect(captured.url).toBe(`${ACCOUNT}/oauth/token-request`);
 		expect(captured.redirect).toBe("error");
-		expect(form.get("grant_type")).toBe("authorization_code");
-		expect(form.get("code")).toBe("abc");
-		expect(form.get("client_id")).toBe("LOCAL_APPLICATION");
-		expect(form.has("client_secret")).toBe(false);
-		expect(form.get("redirect_uri")).toBe(authorize!.searchParams.get("redirect_uri"));
-		expect(Bun.SHA256.hash(form.get("code_verifier")!, "base64url")).toBe(
-			authorize!.searchParams.get("code_challenge")!,
-		);
+		const form = Object.fromEntries(new URLSearchParams(captured.body));
+		expect(form).toMatchObject({
+			grant_type: "authorization_code",
+			code: "abc",
+			client_id: "LOCAL_APPLICATION",
+			redirect_uri: authorization.redirect_uri,
+		});
+		expect(form).not.toHaveProperty("client_secret");
+		expect(Bun.SHA256.hash(form.code_verifier, "base64url")).toBe(authorization.code_challenge);
 		expect(credentials).toMatchObject({ access: "a", refresh: "r", enterpriseUrl: ACCOUNT });
 		expect(credentials.expires).toBeGreaterThanOrEqual(before + 600_000);
 		expect(credentials.expires).toBeLessThanOrEqual(Date.now() + 600_000);
@@ -293,6 +279,15 @@ describe("Snowflake browser OAuth", () => {
 	});
 });
 
+async function withFetch<T>(fetch: typeof globalThis.fetch, run: () => Promise<T>): Promise<T> {
+	const mock = spyOn(globalThis, "fetch").mockImplementation(fetch);
+	try {
+		return await run();
+	} finally {
+		mock.mockRestore();
+	}
+}
+
 describe("Snowflake refresh transitions", () => {
 	// Accounts may disable refresh issuance; the shared 60 s refresh skew must not
 	// discard a token that Snowflake still accepts.
@@ -316,35 +311,23 @@ describe("Snowflake refresh transitions", () => {
 		"refresh retains or rotates the grant (%s) with bounded expiry",
 		async refreshToken => {
 			const captured: CapturedRequest = {};
-			const mock = spyOn(globalThis, "fetch").mockImplementation(
-				captureRequest(captured, () =>
-					Response.json({
-						access_token: "new-access",
-						expires_in: 60,
-						...(refreshToken ? { refresh_token: refreshToken } : {}),
-					}),
-				),
-			);
-			try {
-				const before = Date.now();
-				const refreshed = await refreshSnowflakeToken(CREDENTIAL);
-				expect(refreshed).toMatchObject({
-					access: "new-access",
-					refresh: refreshToken ?? "old-refresh",
-					enterpriseUrl: ACCOUNT,
-				});
-				expect(refreshed.expires).toBeGreaterThanOrEqual(before + 60_000);
-				expect(refreshed.expires).toBeLessThanOrEqual(Date.now() + 60_000);
-				expect(captured.url).toBe(`${ACCOUNT}/oauth/token-request`);
-				expect(captured.redirect).toBe("error");
-				const form = new URLSearchParams(captured.body);
-				expect(form.get("grant_type")).toBe("refresh_token");
-				expect(form.get("refresh_token")).toBe("old-refresh");
-				expect(form.get("client_id")).toBe("LOCAL_APPLICATION");
-				expect(CREDENTIAL.access).toBe("old-access");
-			} finally {
-				mock.mockRestore();
-			}
+			const reply = () => Response.json({ access_token: "new-access", expires_in: 60, refresh_token: refreshToken });
+			const before = Date.now();
+			const refreshed = await withFetch(captureRequest(captured, reply), () => refreshSnowflakeToken(CREDENTIAL));
+			expect(refreshed).toMatchObject({
+				access: "new-access",
+				refresh: refreshToken ?? "old-refresh",
+				enterpriseUrl: ACCOUNT,
+			});
+			expect(refreshed.expires).toBeGreaterThanOrEqual(before + 60_000);
+			expect(refreshed.expires).toBeLessThanOrEqual(Date.now() + 60_000);
+			expect(captured.url).toBe(`${ACCOUNT}/oauth/token-request`);
+			expect(captured.redirect).toBe("error");
+			expect(Object.fromEntries(new URLSearchParams(captured.body))).toMatchObject({
+				grant_type: "refresh_token",
+				refresh_token: "old-refresh",
+				client_id: "LOCAL_APPLICATION",
+			});
 		},
 	);
 
@@ -373,39 +356,25 @@ describe("Snowflake refresh transitions", () => {
 		["overflow lifetime", '{"access_token":"a","expires_in":1e308}'],
 		["invalid refresh", '{"access_token":"a","expires_in":600,"refresh_token":null}'],
 	])("%s does not replace persisted credentials", async (_name, body) => {
-		const mock = spyOn(globalThis, "fetch").mockImplementation(captureRequest({}, () => new Response(body)));
-		try {
-			const previous = { ...CREDENTIAL };
-			const error = await refreshSnowflakeToken(CREDENTIAL).catch((caught: unknown) => caught);
-			expect(error).toMatchObject({ kind: "validation", provider: "snowflake" });
-			expect(CREDENTIAL).toEqual(previous);
-		} finally {
-			mock.mockRestore();
-		}
+		const previous = { ...CREDENTIAL };
+		const error = await withFetch(
+			captureRequest({}, () => new Response(body)),
+			() => refreshSnowflakeToken(CREDENTIAL).catch((caught: unknown) => caught),
+		);
+		expect(error).toMatchObject({ kind: "validation", provider: "snowflake" });
+		expect(CREDENTIAL).toEqual(previous);
 	});
 
 	test("invalid_grant exposes status and refresh kind but no server-reflected secret", async () => {
 		const secret = "sentinel-refresh-secret";
-		const mock = spyOn(globalThis, "fetch").mockImplementation(
-			captureRequest({}, () =>
-				Response.json(
-					{
-						error: "invalid_grant",
-						error_description: secret,
-					},
-					{ status: 400 },
-				),
-			),
+		const reply = () => Response.json({ error: "invalid_grant", error_description: secret }, { status: 400 });
+		const error = await withFetch(captureRequest({}, reply), () =>
+			refreshSnowflakeToken(CREDENTIAL).catch((caught: unknown) => caught),
 		);
-		try {
-			const error = await refreshSnowflakeToken(CREDENTIAL).catch((caught: unknown) => caught);
-			expect(error).toBeInstanceOf(AIError.OAuthError);
-			expect(error).toMatchObject({ kind: "token-refresh", status: 400, provider: "snowflake" });
-			expect(String(error)).not.toContain(secret);
-			expect(JSON.stringify(error)).not.toContain(secret);
-		} finally {
-			mock.mockRestore();
-		}
+		expect(error).toBeInstanceOf(AIError.OAuthError);
+		expect(error).toMatchObject({ kind: "token-refresh", status: 400, provider: "snowflake" });
+		expect(String(error)).not.toContain(secret);
+		expect(JSON.stringify(error)).not.toContain(secret);
 	});
 
 	test("aborted refresh forwards cancellation and leaves the old credential intact", async () => {

@@ -978,7 +978,7 @@ impl Kernel {
 				&& let Some(origins) = self.trace_unit_origins.get(&vp.vpid).cloned()
 			{
 				match &data {
-					EventData::Subshell { child } | EventData::Background { pid: child, .. } => {
+					EventData::Subshell { child, .. } | EventData::Background { pid: child, .. } => {
 						self.trace_unit_origins.entry(*child).or_insert(origins);
 					},
 					EventData::Pipeline { stages } => {
@@ -2094,21 +2094,33 @@ impl Shell {
 
 	/// A background job's lone command was a host callout
 	/// ([`proc::BangStage::Callout`]) the host has seen: unless it handed
-	/// the job to a subshell meanwhile
-	/// ([`ShellApi::exec_subshell_in`]), the job keeps its virtual pid.
-	/// Called when the host steps the shell again.
+	/// the job to a subshell meanwhile ([`ShellApi::exec_subshell_in`]),
+	/// the job keeps its virtual pid. Called when the host steps the shell
+	/// again. A [held](ShellApi::hold_callout) callout, whose utility runs
+	/// its command on a later turn, decides when it hands over or releases;
+	/// failing both, once its call is answered.
 	fn settle_callouts(&mut self) {
-		let seen: Vec<Vpid> = self
-			.k
+		let k = &self.k;
+		// Whether `vproc` still awaits a call that has not been answered.
+		let awaits = |vproc: Vpid| {
+			self.procs.iter().filter(|p| p.vpid == vproc).any(|p| {
+				p.frames.iter().any(|f| {
+					f.scratch
+						.as_ref()
+						.and_then(|s| s.exec.as_ref())
+						.is_some_and(
+							|e| matches!(&e.waiting, Some(proc::Awaited::Call(id)) if !k.results.contains_key(id)),
+						)
+				})
+			})
+		};
+		let seen: Vec<Vpid> = k
 			.bangs
 			.iter()
-			.filter(|b| {
-				b.stage == proc::BangStage::Callout
-					&& !self
-						.k
-						.calls_out
-						.iter()
-						.any(|(_, call)| call.vpid == b.vproc)
+			.filter(|b| match b.stage {
+				proc::BangStage::Callout => !k.calls_out.iter().any(|(_, call)| call.vpid == b.vproc),
+				proc::BangStage::CalloutHeld => !awaits(b.vproc),
+				_ => false,
 			})
 			.map(|b| b.vproc)
 			.collect();
@@ -2916,10 +2928,11 @@ fn interrupt_wait(p: &mut Vproc, status: i32) {
 /// rather than of `p` itself, as when bash `exec`s a subshell's last
 /// command: `Some(true)` when `p` is a subshell vproc (no `EXIT` trap of its
 /// own) whose one frame awaits the external that is its last command (`cmd
-/// &`, a pipeline stage, `( cmd )`) or one it `exec`s; `Some(false)` when it
-/// only waits for the stages of its pipeline or its `( … )` before it exits
-/// (the job vproc of `a | b &`), and the signal reaches those too
-/// (`children`: a job, label or broadcast target); `None` otherwise.
+/// &`, a pipeline stage, `( cmd )`, a callout's operand) or one it `exec`s;
+/// `Some(false)` when it only waits for the stages of its pipeline or its
+/// `( … )` before it exits (the job vproc of `a | b &`), and the signal
+/// reaches those too (`children`: a job, label or broadcast target); `None`
+/// otherwise.
 fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 	if !p.transient || p.own_traps.has(crate::bash::store::TrapKey::Exit) {
 		return None;
@@ -2934,7 +2947,8 @@ fn transparent(p: &Vproc, children: bool) -> Option<bool> {
 	match (&sc.live, op.code) {
 		(Live::Ext(_), ir::Opcode::Exec) => {
 			let exec = sc.exec.as_ref().is_some_and(|e| e.exec_as.is_some());
-			(exec || code_at(frame.pc + 1) == Some(ir::Opcode::SubExit)).then_some(true)
+			let last = matches!(code_at(frame.pc + 1), Some(ir::Opcode::SubExit | ir::Opcode::End));
+			(exec || last).then_some(true)
 		},
 		(_, ir::Opcode::Spawn) if children && !sc.children.is_empty() => {
 			let spawn = unit.spawns.get(op.a as usize)?;

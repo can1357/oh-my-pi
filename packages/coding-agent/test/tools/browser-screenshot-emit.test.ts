@@ -39,6 +39,9 @@ interface Emitted {
 	stored: { width: number; height: number };
 }
 
+const textOf = (blocks: { type: string; text?: string }[]) =>
+	blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+
 /** Emit a blank `width`x`height` PNG capture. */
 async function emit(
 	width: number,
@@ -68,7 +71,7 @@ async function emit(
 	const metadata = await new Bun.Image(await fs.readFile(dest)).metadata();
 	return {
 		dest,
-		text: displays.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n"),
+		text: textOf(displays),
 		imageCount: displays.filter(block => block.type === "image").length,
 		screenshots,
 		stored: { width: metadata.width, height: metadata.height },
@@ -101,17 +104,16 @@ describe("emitScreenshot", () => {
 		// The image's centre is the viewport's centre; a page-measured position passes through.
 		expect(pointer.toViewport({ x: 1000, y: 500 })).toEqual({ x: 1250, y: 625 });
 		expect(pointer.toViewport({ x: 1250, y: 625, css: true })).toEqual({ x: 1250, y: 625 });
+		// Once a screenshot is in CSS pixels again, so are the pointer helpers.
+		await emit(1280, 720, {}, { pointer });
+		expect(pointer.toViewport({ x: 1000, y: 500 })).toEqual({ x: 1000, y: 500 });
 	});
 
 	it("sizes a viewport for the detail level the model's wire sends", async () => {
 		// 2000x1500 is 63x47 patches of 32px: more than the 2,500 the default level keeps, which leaves 57x43.
 		const dropped = await emit(2000, 1500, {}, { session: { screenshotLimits: { tokenization: GPT_AUTO_HIGH } } });
-		const sent = await emit(
-			2000,
-			1500,
-			{},
-			{ session: { screenshotLimits: { tokenization: GPT_AUTO_HIGH, detail: "original" } } },
-		);
+		const limits = { tokenization: GPT_AUTO_HIGH, detail: "original" as const };
+		const sent = await emit(2000, 1500, {}, { session: { screenshotLimits: limits } });
 
 		expect(Math.ceil(dropped.stored.width / 32)).toBe(57);
 		expect(Math.ceil(dropped.stored.height / 32)).toBe(43);
@@ -130,14 +132,6 @@ describe("emitScreenshot", () => {
 		expect(shot.stored).toEqual({ width: size[0], height: size[1] });
 		// Whatever size the model sees, the image's right edge is the viewport's.
 		expect(pointer.toViewport({ x: size[0], y: 0 }).x).toBeCloseTo(1440, 6);
-	});
-
-	it("returns the pointer helpers to CSS pixels once a screenshot is in them again", async () => {
-		const pointer = new PointerSpace();
-		await emit(2500, 1250, {}, { pointer });
-		await emit(1280, 720, {}, { pointer });
-
-		expect(pointer.toViewport({ x: 1000, y: 500 })).toEqual({ x: 1000, y: 500 });
 	});
 
 	it("keeps an explicit factor for a full-page capture and leaves the pointer helpers on the viewport", async () => {
@@ -199,13 +193,10 @@ describe("emitScreenshot", () => {
 	it("shows a capture it cannot decode as it is, and still maps positions on it", async () => {
 		// A PNG header with no image data: its size is readable, its pixels are not.
 		const png = Buffer.alloc(33);
-		Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
-		png.writeUInt32BE(13, 8);
-		png.write("IHDR", 12, "ascii");
+		png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, ...Buffer.from("IHDR")]);
 		png.writeUInt32BE(1900, 16);
 		png.writeUInt32BE(1200, 20);
-		png[24] = 8;
-		png[25] = 2;
+		png.set([8, 2], 24);
 		const output = new RunOutput();
 		const pointer = new PointerSpace();
 		const dest = await emitScreenshot(
@@ -214,10 +205,7 @@ describe("emitScreenshot", () => {
 		);
 		stored.push(dest);
 
-		const text = output
-			.finish()
-			.flatMap(block => (block.type === "text" ? [block.text] : []))
-			.join("\n");
+		const text = textOf(output.finish());
 		expect(text).toContain("Screenshot 1900x1200.");
 		expect(text).toContain("The image decoder failed");
 		expect(pointer.toViewport({ x: 1900, y: 1200 })).toEqual({ x: 950, y: 600 });
@@ -243,10 +231,8 @@ describe("PointerSpace", () => {
 		expect(pointer.toViewport({ x: 784, y: 441 }, { width: 1921, height: 1080 })).toEqual({ x: 960, y: 540 });
 		expect(() => pointer.toViewport({ x: 784, y: 441 }, { width: 1280, height: 800 })).toThrow(ToolError);
 		// Page-measured positions never depended on the screenshot.
-		expect(pointer.toViewport({ x: 640, y: 400, css: true }, { width: 1280, height: 800 })).toEqual({
-			x: 640,
-			y: 400,
-		});
+		const css = { x: 640, y: 400 };
+		expect(pointer.toViewport({ ...css, css: true }, { width: 1280, height: 800 })).toEqual(css);
 
 		pointer.resized({ width: 1280, height: 800 });
 		expect(() => pointer.toViewport({ x: 784, y: 441 })).toThrow(/new screenshot/);
