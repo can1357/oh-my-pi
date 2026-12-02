@@ -12,7 +12,7 @@ import type {
 import { batch, createRoot, effect } from "@oh-my-pi/pi-tui/reactive";
 import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend } from "@oh-my-pi/pi-tui/term/backend";
-import { TranscriptDocument, transcriptIndex } from "@oh-my-pi/pi-tui/term/transcript-document";
+import { TranscriptDocument, type TranscriptEntry, transcriptIndex } from "@oh-my-pi/pi-tui/term/transcript-document";
 import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
 import { compactDiffText, renderDiff, renderDiffHunks, wrapDiffRow } from "@oh-my-pi/pi-tui/text/diff";
 import { renderMarkdown, renderMarkdownFrame, speculativeStreamingSource } from "@oh-my-pi/pi-tui/text/markdown/index";
@@ -386,7 +386,7 @@ describe("rendering performance regressions", () => {
 		expect(speculativeStreamingSource(`${largeDoc} [open](https://ex`)).toBe(`${largeDoc} [open](https://ex)`);
 	});
 
-	it("reduces TranscriptDocument tail wrap and append work via chunked lazy computeds with exact offsets", () => {
+	it("keeps exact transcript offsets and stable snapshots through growth, appends, edits, separator toggles and removals", () => {
 		const N = 2000;
 		const nodeLines = Array.from({ length: N }, (_, i) => signal<readonly string[]>([`row-${i}-0`, `row-${i}-1`]));
 		const compactFlags = Array.from({ length: N }, () => signal(false));
@@ -415,9 +415,6 @@ describe("rendering performance regressions", () => {
 		const initialDoc = index.read();
 		expect(initialDoc.rows).toBe(N * 2 + (N - 1));
 
-		// 20 tail-node height wraps: lines <= 20, separator <= 40.
-		linesCalls = 0;
-		sepCalls = 0;
 		for (let step = 1; step <= 20; step++) {
 			const tailSig = nodeLines[N - 1]!;
 			tailSig.set([...tailSig.peek(), `wrapped-${step}`]);
@@ -425,9 +422,6 @@ describe("rendering performance regressions", () => {
 			expect(doc.rows).toBe(N * 2 + (N - 1) + step);
 		}
 
-		// 20 tail appends: lines <= 20, separator <= 40.
-		linesCalls = 0;
-		sepCalls = 0;
 		for (let step = 0; step < 20; step++) {
 			const nextId = nodeLines.length;
 			nodeLines.push(signal([`appended-${nextId}-0`, `appended-${nextId}-1`]));
@@ -437,19 +431,25 @@ describe("rendering performance regressions", () => {
 			expect(doc.at(doc.rows - 1)?.node).toBe(nodes.peek().at(-1));
 		}
 
-		// Verify exact offsets against reference TranscriptDocument across middle edit, removal, and reactive compact toggle.
+		// Every non-empty node from scratch: separators belong to the block below, empty nodes take no rows.
+		const reference = (curNodes: readonly UiNode[]): TranscriptDocument => {
+			const entries: TranscriptEntry[] = [];
+			let top = 0;
+			let above: UiNode | undefined;
+			curNodes.forEach((node, index) => {
+				const count = linesFn(node).length;
+				if (count === 0) return;
+				const lead = above ? sepFn(above, node) : 0;
+				entries.push({ node, top, lead, index, size: count + lead });
+				top += lead + count;
+				above = node;
+			});
+			return new TranscriptDocument(linesFn, entries, top);
+		};
 		const verifyAgainstReference = () => {
 			const actual = index.read();
 			const curNodes = nodes.peek();
-			const ref = createRoot(disposeRef => {
-				const d = new TranscriptDocument(
-					curNodes.map(n => ({ node: n, height: () => linesFn(n).length })),
-					linesFn,
-					sepFn,
-				);
-				disposeRef();
-				return d;
-			});
+			const ref = reference(curNodes);
 			expect(actual.rows).toBe(ref.rows);
 			for (const sampleRow of [0, 1, 2, Math.floor(ref.rows / 2), ref.rows - 2, ref.rows - 1]) {
 				expect(actual.at(sampleRow)).toEqual(ref.at(sampleRow));
@@ -459,9 +459,14 @@ describe("rendering performance regressions", () => {
 			}
 		};
 
-		// Middle edit (expand node 1000).
+		// Middle edit (expand node 1000). A document read before it (a painted window) keeps its layout.
+		const painted = index.read();
+		const paintedRows = painted.rows;
+		const paintedTail = painted.at(paintedRows - 1);
 		nodeLines[1000]!.set(["mid-0", "mid-1", "mid-2", "mid-3"]);
 		verifyAgainstReference();
+		expect(painted.rows).toBe(paintedRows);
+		expect(painted.at(paintedRows - 1)).toEqual(paintedTail!);
 
 		// Reactive separator compact toggle on nodes 999 and 1000.
 		compactFlags[999]!.set(true);
