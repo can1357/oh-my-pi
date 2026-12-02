@@ -11,13 +11,6 @@ function threeTurns(session: SessionManager): [string, string][] {
 }
 
 describe("SessionManager.getTreePosition", () => {
-	it("has none at the tip of a single line", () => {
-		const session = SessionManager.inMemory();
-		threeTurns(session);
-		session.appendThinkingLevelChange("high");
-		expect(session.getTreePosition()).toBeUndefined();
-	});
-
 	it("counts the turns a rewind left past the leaf", () => {
 		const session = SessionManager.inMemory();
 		const turns = threeTurns(session);
@@ -47,7 +40,12 @@ describe("SessionManager.getTreePosition", () => {
 		expect(session.getTreePosition()).toEqual({ branch: { index: 1, count: 2 }, ahead: 1 });
 	});
 
-	it("ignores branches without a user turn, such as a dropped failed reply", () => {
+	it("has none on a single line, nor for branches without a user turn such as a dropped failed reply", () => {
+		const line = SessionManager.inMemory();
+		threeTurns(line);
+		line.appendThinkingLevelChange("high");
+		expect(line.getTreePosition()).toBeUndefined();
+
 		const session = SessionManager.inMemory();
 		const prompt = session.appendMessage(userMsg("prompt"));
 		session.appendMessage(assistantMsg("failed reply"));

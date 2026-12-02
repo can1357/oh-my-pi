@@ -1,13 +1,6 @@
 import { RunTrace, ShellVisualization, type ShellVizOptions } from "@oh-my-pi/pi-natives";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import type {
-	ShellTrace,
-	ShellVizPreferences,
-	ShellVizPresentation,
-	ShellVizRow,
-	ShellVizSegment,
-	ShellVizWatch,
-} from "@oh-my-pi/pi-wire";
+import type { ShellTrace, ShellVizPreferences, ShellVizPresentation } from "@oh-my-pi/pi-wire";
 
 /** Native live-run or restored-trace owner; the UI never holds shell syntax. */
 export type ShellVisualizationSource = RunTrace | ShellVisualization;
@@ -24,11 +17,7 @@ export function attachShellTrace(snapshot: ShellTrace, trace: RunTrace): void {
 	(snapshot as VisualizedShellTrace)[kVisualization] = trace;
 }
 
-/**
- * The native owner of `snapshot`: the live run it was bound to, else its
- * canonical archive restored once. Undefined when the engine rejects it
- * (e.g. a `tool_result` hook rewrote `script`).
- */
+/** The live run `snapshot` was bound to, else its archive restored once; undefined when the engine rejects it. */
 export function shellVisualization(snapshot: ShellTrace): ShellVisualizationSource | undefined {
 	const held = snapshot as VisualizedShellTrace;
 	let visualization = held[kVisualization];
@@ -74,140 +63,96 @@ export function readShellPresentation(
 		cursorSeq: preferences.cursor === undefined ? undefined : snapshot?.history?.[preferences.cursor - 1]?.seq,
 		streaming,
 	};
-	const presentation = decodeShellPresentation(source.present(options));
+	// Decode semantic display data, never shell syntax or execution state.
+	const presentation: ShellVizPresentation = JSON.parse(source.present(options));
+	if (!isPresentation(presentation)) throw new Error("Native shell returned an invalid visualization presentation");
 	if (preferences.cursor === undefined && output !== undefined) presentation.output = output;
 	return presentation;
 }
 
-function finite(value: unknown): value is number {
-	return typeof value === "number" && Number.isFinite(value);
-}
-
-function string(value: unknown): value is string {
-	return typeof value === "string";
-}
-
-function boolean(value: unknown): value is boolean {
-	return typeof value === "boolean";
-}
+type Check = (value: unknown) => boolean;
 
 /** Node keys are opaque; validation must never invent or reinterpret engine identity. */
 export function isShellVizNode(value: unknown): value is string {
 	return typeof value === "string" && /^(0|[1-9][0-9]*):(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/.test(value);
 }
 
-function optional(value: Record<string, unknown>, key: string, valid: (value: unknown) => boolean): boolean {
-	return value[key] === undefined || valid(value[key]);
+function oneOf(...options: readonly unknown[]): Check {
+	return value => options.includes(value);
 }
 
-function range(value: unknown): boolean {
-	return Array.isArray(value) && value.length === 2 && value.every(finite) && value[0] >= 0 && value[1] >= value[0];
+function list(item: Check): Check {
+	return value => Array.isArray(value) && value.every(item);
 }
 
-function state(value: unknown): boolean {
-	return value === "pending" || value === "running" || value === "ok" || value === "fail" || value === "skipped";
-}
-
-function preferences(value: unknown): value is ShellVizPreferences {
-	if (!isRecord(value) || !isRecord(value.layers)) return false;
-	const layers = value.layers;
-	return (
-		(value.view === "raw" || value.view === "pseudo") &&
-		["color", "inline", "idioms", "effects", "unwrap"].every(key => boolean(layers[key])) &&
-		boolean(value.split) &&
-		boolean(value.playing) &&
-		finite(value.speed) &&
-		optional(value, "cursor", finite) &&
-		optional(value, "selectedNode", isShellVizNode) &&
-		Array.isArray(value.expandedNodes) &&
-		value.expandedNodes.every(isShellVizNode)
-	);
-}
-
-function watch(value: unknown): value is ShellVizWatch {
-	return (
+/** A record whose `required` keys pass their checks and whose `optional` keys are absent or pass. */
+function shape(required: Record<string, Check>, optional: Record<string, Check> = {}): Check {
+	const must = Object.entries(required);
+	const may = Object.entries(optional);
+	return value =>
 		isRecord(value) &&
-		string(value.name) &&
-		string(value.value) &&
-		optional(value, "fullLength", finite) &&
-		optional(value, "scope", string) &&
-		optional(value, "scopeId", string) &&
-		optional(value, "node", isShellVizNode) &&
-		optional(value, "range", range) &&
-		optional(value, "setterSeq", finite)
-	);
+		must.every(([key, check]) => check(value[key])) &&
+		may.every(([key, check]) => value[key] === undefined || check(value[key]));
 }
 
-function segment(value: unknown): value is ShellVizSegment {
-	return (
-		isRecord(value) &&
-		string(value.text) &&
-		optional(value, "active", boolean) &&
-		optional(value, "state", state) &&
-		optional(value, "executedAtNs", finite) &&
-		optional(value, "executionSeq", finite) &&
-		optional(value, "style", string) &&
-		optional(value, "node", isShellVizNode) &&
-		optional(value, "executionNode", isShellVizNode) &&
-		optional(value, "range", range) &&
-		optional(value, "tip", string) &&
-		optional(value, "expanded", string) &&
-		optional(value, "language", string)
-	);
-}
+const finite: Check = value => typeof value === "number" && Number.isFinite(value);
+const string: Check = value => typeof value === "string";
+const boolean: Check = value => typeof value === "boolean";
+const node = isShellVizNode;
+const range: Check = value =>
+	Array.isArray(value) && value.length === 2 && value.every(finite) && value[0] >= 0 && value[1] >= value[0];
+const state = oneOf("pending", "running", "ok", "fail", "skipped");
 
-function row(value: unknown): value is ShellVizRow {
-	return (
-		isRecord(value) &&
-		string(value.id) &&
-		finite(value.depth) &&
-		optional(value, "node", isShellVizNode) &&
-		optional(value, "range", range) &&
-		optional(value, "active", boolean) &&
-		optional(value, "state", state) &&
-		optional(value, "role", role => ["stmt", "head", "mid", "tail", "raw", "document"].includes(String(role))) &&
-		Array.isArray(value.segments) &&
-		value.segments.every(segment) &&
-		Array.isArray(value.effects) &&
-		value.effects.every(
-			effect =>
-				isRecord(effect) &&
-				["network", "write", "destructive", "secret", "privilege", "background"].includes(String(effect.kind)) &&
-				string(effect.glyph) &&
-				string(effect.label) &&
-				string(effect.why),
-		) &&
-		optional(value, "executedAtNs", finite) &&
-		optional(value, "executionSeq", finite) &&
-		optional(value, "meta", string) &&
-		optional(value, "detail", string) &&
-		optional(value, "annotations", annotations => Array.isArray(annotations) && annotations.every(watch))
-	);
-}
+const watch = shape(
+	{ name: string, value: string },
+	{ fullLength: finite, scope: string, scopeId: string, node, range, setterSeq: finite },
+);
 
-function presentation(value: unknown): value is ShellVizPresentation {
-	if (!isRecord(value) || !isRecord(value.timeline)) return false;
-	const timeline = value.timeline;
-	return (
-		preferences(value.preferences) &&
-		Array.isArray(value.rows) &&
-		value.rows.every(row) &&
-		Array.isArray(value.original) &&
-		value.original.every(row) &&
-		string(value.output) &&
-		optional(value, "running", boolean) &&
-		boolean(value.executing) &&
-		Array.isArray(value.watches) &&
-		value.watches.every(watch) &&
-		["length", "cursor", "elapsedNs", "durationNs"].every(key => finite(timeline[key])) &&
-		optional(timeline, "trimmed", boolean) &&
-		optional(value, "message", string)
-	);
-}
+/** Execution fields rows and segments share. */
+const executed = { node, range, active: boolean, state, executedAtNs: finite, executionSeq: finite };
 
-/** Decode semantic display data, never shell syntax or execution state. */
-export function decodeShellPresentation(json: string): ShellVizPresentation {
-	const value: unknown = JSON.parse(json);
-	if (!presentation(value)) throw new Error("Native shell returned an invalid visualization presentation");
-	return value;
-}
+const segment = shape(
+	{ text: string },
+	{ ...executed, style: string, executionNode: node, tip: string, expanded: string, language: string },
+);
+
+const effect = shape({
+	kind: oneOf("network", "write", "destructive", "secret", "privilege", "background"),
+	glyph: string,
+	label: string,
+	why: string,
+});
+
+const row = shape(
+	{ id: string, depth: finite, segments: list(segment), effects: list(effect) },
+	{
+		...executed,
+		role: oneOf("stmt", "head", "mid", "tail", "raw", "document"),
+		meta: string,
+		detail: string,
+		annotations: list(watch),
+	},
+);
+
+const isPresentation = shape(
+	{
+		preferences: shape(
+			{
+				view: oneOf("raw", "pseudo"),
+				layers: shape({ color: boolean, inline: boolean, idioms: boolean, effects: boolean, unwrap: boolean }),
+				split: boolean,
+				playing: boolean,
+				speed: finite,
+				expandedNodes: list(node),
+			},
+			{ cursor: finite, selectedNode: node },
+		),
+		rows: list(row),
+		original: list(row),
+		output: string,
+		executing: boolean,
+		watches: list(watch),
+		timeline: shape({ length: finite, cursor: finite, elapsedNs: finite, durationNs: finite }, { trimmed: boolean }),
+	},
+	{ running: boolean, message: string },
+);

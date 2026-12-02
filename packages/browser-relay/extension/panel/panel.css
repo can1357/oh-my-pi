@@ -1320,6 +1320,12 @@ pre[data-pn]:hover .pn-code-copy,
 	font-size: 13px;
 }
 
+.pn-secondary-actions {
+	display: flex;
+	gap: 8px;
+	margin-top: 12px;
+}
+
 /* ---- composer ---- */
 
 .pn-composer {
@@ -1884,7 +1890,6 @@ pre[data-pn]:hover .pn-code-copy,
 }
 
 .pn-btn--open {
-	margin-top: 12px;
 	padding: 0 16px;
 }
 

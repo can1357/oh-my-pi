@@ -1,9 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { Effort, type FetchImpl } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
+import { inspectPayload, modelFixture, userContext } from "./helpers/uai9";
 
 interface CapturedPayload {
 	reasoning?: { effort?: string; enabled?: boolean };
@@ -12,14 +11,11 @@ interface CapturedPayload {
 
 type RouteApi = "openai-completions" | "openrouter";
 
-const context: Context = {
-	messages: [{ role: "user", content: "hello", timestamp: Date.now() }],
-};
+const context = userContext("hello");
 
 function fixture<TApi extends RouteApi>(api: TApi, provider: string, baseUrl: string, id: string): Model<TApi> {
-	return buildModel({
+	return modelFixture<TApi>({
 		id,
-		name: id,
 		api,
 		provider,
 		baseUrl,
@@ -28,32 +24,16 @@ function fixture<TApi extends RouteApi>(api: TApi, provider: string, baseUrl: st
 			mode: "effort",
 			efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High],
 		},
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 400_000,
 		maxTokens: 128_000,
-	} as ModelSpec<TApi>);
+	});
 }
 
-async function capturePayload<TApi extends RouteApi>(
-	model: Model<TApi>,
-	options: SimpleStreamOptions,
-): Promise<CapturedPayload> {
-	let captured: CapturedPayload | undefined;
-	const fetchMock: FetchImpl = async () =>
-		new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
-
-	await streamSimple(model, context, {
-		...options,
-		apiKey: "test-key",
-		fetch: fetchMock,
-		onPayload: payload => {
-			captured = payload as CapturedPayload;
-		},
-	}).result();
-
-	if (!captured) throw new Error("request payload was not captured");
-	return captured;
+async function capturePayload(model: Model<RouteApi>, options: SimpleStreamOptions) {
+	const { payload } = await inspectPayload<CapturedPayload>(observer =>
+		streamSimple(model, context, { ...options, ...observer, apiKey: "test-key" }),
+	);
+	return payload;
 }
 
 const chatCompletions = fixture("openai-completions", "openai", "https://api.openai.com/v1", "gpt-5.1");

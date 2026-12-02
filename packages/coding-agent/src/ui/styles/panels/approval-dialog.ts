@@ -9,7 +9,8 @@ import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/ter
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
-import { bindingGlyph, boxRows, findNode, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
+import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
+import { findNode } from "../../node-tree";
 import { appApproveKeys } from "../../../config/keybindings/matchers";
 import { expandKeyLabel } from "../../keys/hints";
 

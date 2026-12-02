@@ -4,37 +4,26 @@
  * tree cost, modes, extension statuses), and that git is only probed while
  * git integration is on and a git-backed segment is visible.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGitEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { STATUS_LINE_PRESETS } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/presets";
 import type { StatusLineSettings } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import { effectiveStatusSettings } from "@oh-my-pi/pi-coding-agent/ui/status/segments";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { disposeStatusLines, flushStatus, lineText, statusLine, statusSession } from "./helpers/session-status-line";
+import { useInMemorySettings } from "./helpers/ucodingagen13";
 
-beforeAll(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-});
-
-afterAll(() => {
-	resetSettingsForTest();
-});
+useInMemorySettings();
 
 afterEach(() => {
 	disposeStatusLines();
 	cfgGitEnabled.clearOverride(Settings.instance);
+	vi.restoreAllMocks();
 });
 
 function makeLine(settings: Partial<StatusLineSettings>) {
-	const model = {
-		id: "test-model",
-		name: "Test Model",
-		provider: "test",
-		contextWindow: 100_000,
-		input: ["text"],
-	};
+	const model = { id: "test-model", name: "Test Model", provider: "test", contextWindow: 100_000, input: ["text"] };
 	return statusLine(
 		statusSession({
 			model,
@@ -51,38 +40,27 @@ describe("effective status-line settings", () => {
 			preset: "default",
 			segmentOptions: { path: { maxLength: 7 }, git: { showUntracked: false } },
 		});
-		expect(effective.segmentOptions.path).toEqual({
-			abbreviate: true,
-			maxLength: 7,
-			stripWorkPrefix: true,
+		expect(effective.segmentOptions.path).toEqual({ abbreviate: true, maxLength: 7, stripWorkPrefix: true });
+		expect(effective.segmentOptions.git).toMatchObject({
+			showBranch: true,
+			showStaged: true,
+			showUnstaged: true,
+			showUntracked: false,
 		});
-		expect(effective.segmentOptions.git?.showBranch).toBe(true);
-		expect(effective.segmentOptions.git?.showStaged).toBe(true);
-		expect(effective.segmentOptions.git?.showUnstaged).toBe(true);
-		expect(effective.segmentOptions.git?.showUntracked).toBe(false);
 	});
 
-	it("uses custom segment arrays only for the custom preset", () => {
-		expect(
-			effectiveStatusSettings({
-				preset: "default",
-				leftSegments: ["session_name"],
-			}).leftSegments,
-		).toEqual(STATUS_LINE_PRESETS.default.leftSegments);
-		const custom = effectiveStatusSettings({
-			preset: "custom",
+	it("uses custom segment arrays only for the custom preset, falling back to its defaults when unset", () => {
+		expect(effectiveStatusSettings({ preset: "default", leftSegments: ["session_name"] }).leftSegments).toEqual(
+			STATUS_LINE_PRESETS.default.leftSegments,
+		);
+		expect(effectiveStatusSettings({ preset: "custom", leftSegments: [], rightSegments: [] })).toMatchObject({
 			leftSegments: [],
 			rightSegments: [],
 		});
-		expect(custom.leftSegments).toEqual([]);
-		expect(custom.rightSegments).toEqual([]);
-	});
-
-	it("falls back to the custom preset's segments when the arrays are unconfigured", () => {
-		const effective = effectiveStatusSettings({ preset: "custom" });
-		expect(effective.leftSegments).toEqual(STATUS_LINE_PRESETS.custom.leftSegments);
-		expect(effective.rightSegments).toEqual(STATUS_LINE_PRESETS.custom.rightSegments);
-
+		expect(effectiveStatusSettings({ preset: "custom" })).toMatchObject({
+			leftSegments: STATUS_LINE_PRESETS.custom.leftSegments,
+			rightSegments: STATUS_LINE_PRESETS.custom.rightSegments,
+		});
 		const text = lineText(makeLine({ preset: "custom", sessionAccent: false }), 120);
 		expect(text).toContain("Test Model");
 		expect(text).toContain("Cache Session");
@@ -90,11 +68,7 @@ describe("effective status-line settings", () => {
 
 	it("does not mutate shared preset segment options", () => {
 		const before = structuredClone(STATUS_LINE_PRESETS.default.segmentOptions);
-		const line = makeLine({
-			preset: "default",
-			sessionAccent: false,
-			segmentOptions: { path: { maxLength: 3 } },
-		});
+		const line = makeLine({ preset: "default", sessionAccent: false, segmentOptions: { path: { maxLength: 3 } } });
 		lineText(line, 12);
 		lineText(line, 200);
 		expect(STATUS_LINE_PRESETS.default.segmentOptions).toEqual(before);
@@ -103,11 +77,7 @@ describe("effective status-line settings", () => {
 
 describe("status-line live state", () => {
 	it("reports running-subagent changes by count, ignoring reordered ids", () => {
-		const line = makeLine({
-			preset: "custom",
-			leftSegments: [],
-			rightSegments: [],
-		});
+		const line = makeLine({ preset: "custom", leftSegments: [], rightSegments: [] });
 		expect(line.setRunningSubagents([])).toBe(false);
 		expect(line.setRunningSubagents(["sub-1", "sub-2"])).toBe(true);
 		expect(line.facts().subagents).toBe(2);
@@ -116,26 +86,14 @@ describe("status-line live state", () => {
 		expect(line.facts().subagents).toBe(1);
 	});
 
-	it("adds the subagent tree's cost to the cost segment", () => {
-		const line = makeLine({
-			preset: "custom",
-			leftSegments: ["cost"],
-			rightSegments: [],
-		});
-		expect(lineText(line)).not.toContain("(+0.50)");
-		line.setModes({ subagentTreeCost: 0.5 });
-		expect(lineText(line)).toContain("(+0.50)");
-	});
-
-	it("shows plan mode as soon as it is set", () => {
-		const line = makeLine({
-			preset: "custom",
-			leftSegments: ["mode"],
-			rightSegments: [],
-		});
-		expect(lineText(line)).not.toContain("Plan");
-		line.setModes({ plan: { enabled: true, paused: false } });
-		expect(lineText(line)).toContain("Plan");
+	it.each([
+		{ segment: "cost", modes: { subagentTreeCost: 0.5 }, text: "(+0.50)" },
+		{ segment: "mode", modes: { plan: { enabled: true, paused: false } }, text: "Plan" },
+	] as const)("shows $text in the $segment segment as soon as its mode is set", ({ segment, modes, text }) => {
+		const line = makeLine({ preset: "custom", leftSegments: [segment], rightSegments: [] });
+		expect(lineText(line)).not.toContain(text);
+		line.setModes(modes);
+		expect(lineText(line)).toContain(text);
 	});
 
 	it("lists extension statuses in key order without their hyperlinks, and drops cleared ones", () => {
@@ -165,44 +123,16 @@ describe("status-line live state", () => {
 		expect(cleared).not.toContain("Tests passing");
 	});
 
-	it("skips git probes when git integration is disabled", async () => {
+	it.each([
+		{ name: "git integration is disabled", gitEnabled: false, leftSegments: ["git", "pr"] },
+		{ name: "no git-backed segment is visible", gitEnabled: true, leftSegments: ["pi"] },
+	] as const)("skips git probes when $name", async ({ gitEnabled, leftSegments }) => {
 		const repoSpy = spyOn(vcs, "repo");
 		const displaySpy = spyOn(vcs, "repoForDisplay");
-		try {
-			cfgGitEnabled.override(Settings.instance, false);
-			lineText(
-				makeLine({
-					preset: "custom",
-					leftSegments: ["git", "pr"],
-					rightSegments: [],
-				}),
-			);
-			await flushStatus();
-			expect(repoSpy).not.toHaveBeenCalled();
-			expect(displaySpy).not.toHaveBeenCalled();
-		} finally {
-			repoSpy.mockRestore();
-			displaySpy.mockRestore();
-		}
-	});
-
-	it("skips git probes when no git-backed segment is visible", async () => {
-		const repoSpy = spyOn(vcs, "repo");
-		const displaySpy = spyOn(vcs, "repoForDisplay");
-		try {
-			lineText(
-				makeLine({
-					preset: "custom",
-					leftSegments: ["pi"],
-					rightSegments: ["session_name"],
-				}),
-			);
-			await flushStatus();
-			expect(repoSpy).not.toHaveBeenCalled();
-			expect(displaySpy).not.toHaveBeenCalled();
-		} finally {
-			repoSpy.mockRestore();
-			displaySpy.mockRestore();
-		}
+		if (!gitEnabled) cfgGitEnabled.override(Settings.instance, false);
+		lineText(makeLine({ preset: "custom", leftSegments: [...leftSegments], rightSegments: ["session_name"] }));
+		await flushStatus();
+		expect(repoSpy).not.toHaveBeenCalled();
+		expect(displaySpy).not.toHaveBeenCalled();
 	});
 });

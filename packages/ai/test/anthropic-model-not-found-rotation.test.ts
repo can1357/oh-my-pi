@@ -1,7 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { deriveClaudeDeviceId } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -39,90 +36,89 @@ function rejection(body: string, status = 404, headers?: Record<string, string>)
 	return new Response(body, { status, headers: { "Content-Type": "application/json", ...headers } });
 }
 
-describe("Anthropic OAuth model-not-found credential rotation", () => {
-	let dir: string;
-	let store: SqliteAuthCredentialStore;
-	let storage: AuthStorage;
-	let requests: CapturedRequest[];
-	let unexpectedRequests: string[];
-	let previousApiKey: string | undefined;
-	let previousOAuthToken: string | undefined;
+let store: SqliteAuthCredentialStore;
+let storage: AuthStorage;
+let requests: CapturedRequest[];
+const envKeys = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
+let savedEnv: Array<string | undefined>;
+let unexpectedRequests: string[];
 
-	beforeEach(async () => {
-		previousApiKey = process.env.ANTHROPIC_API_KEY;
-		previousOAuthToken = process.env.ANTHROPIC_OAUTH_TOKEN;
-		delete process.env.ANTHROPIC_API_KEY;
-		delete process.env.ANTHROPIC_OAUTH_TOKEN;
-		unexpectedRequests = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: string | URL | Request) => {
-					const url = input instanceof Request ? input.url : String(input);
-					unexpectedRequests.push(url);
-					throw new Error(`Unexpected network or OAuth token request: ${url}`);
-				},
-				{ preconnect: fetch.preconnect },
-			),
-		);
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-anthropic-model-404-"));
-		store = await SqliteAuthCredentialStore.open(path.join(dir, "auth.db"));
-		storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
-		await storage.credentials.set(
-			"anthropic",
-			TOKENS.map((access, index) => ({
-				type: "oauth" as const,
-				access,
-				refresh: `test-refresh-${index}`,
-				expires: Date.now() + 3_600_000,
-				accountId: `test-account-${index}`,
-				orgId: `test-org-${index}`,
-				email: `account-${index}@example.test`,
-			})),
-		);
-		requests = [];
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		if (previousApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
-		else process.env.ANTHROPIC_API_KEY = previousApiKey;
-		if (previousOAuthToken === undefined) delete process.env.ANTHROPIC_OAUTH_TOKEN;
-		else process.env.ANTHROPIC_OAUTH_TOKEN = previousOAuthToken;
-		storage.close();
-		await fs.rm(dir, { recursive: true, force: true });
-		expect(unexpectedRequests).toEqual([]);
-	});
-
-	async function turn(
-		respond: (request: CapturedRequest, index: number) => Response | undefined,
-		sessionId = "model-404-session",
-		signal?: AbortSignal,
-	): Promise<AssistantMessage> {
-		const success = captureFetch(requests, anthropicChunks("ok"));
-		const fetch: FetchImpl = async (input, init) => {
-			const response = await success(input, init);
-			const request = requests.at(-1)!;
-			expect(new URL(request.url).pathname).toBe("/v1/messages");
-			expect(request.body.model).toBe(MODEL_ID);
-			return respond(request, requests.length - 1) ?? response;
-		};
-		return streamSimple(
-			model,
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
-			{
-				apiKey: storage.keys.resolver("anthropic", { sessionId, modelId: MODEL_ID }),
-				sessionId,
-				signal,
-				fetch,
-				// Anthropic already pins HTTP maxRetries to zero; cap any provider-level retry hint too.
-				maxRetryDelayMs: 1,
+beforeEach(async () => {
+	savedEnv = envKeys.map(key => Bun.env[key]);
+	for (const key of envKeys) delete Bun.env[key];
+	unexpectedRequests = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		Object.assign(
+			async (input: string | URL | Request) => {
+				const url = input instanceof Request ? input.url : String(input);
+				unexpectedRequests.push(url);
+				throw new Error(`Unexpected network or OAuth token request: ${url}`);
 			},
-		).result();
-	}
+			{ preconnect: fetch.preconnect },
+		),
+	);
+	store = await SqliteAuthCredentialStore.open(":memory:");
+	storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
+	requests = [];
+});
 
-	function bearers(): string[] {
-		return requests.map(request => request.headers.authorization);
+afterEach(() => {
+	vi.restoreAllMocks();
+	for (const [index, key] of envKeys.entries()) {
+		const value = savedEnv[index];
+		if (value !== undefined) Bun.env[key] = value;
 	}
+	storage.close();
+	expect(unexpectedRequests).toEqual([]);
+});
+
+async function seed(accountIds: readonly (string | undefined)[]): Promise<void> {
+	await storage.credentials.set(
+		"anthropic",
+		accountIds.map((accountId, index) => ({
+			type: "oauth" as const,
+			access: TOKENS[index],
+			refresh: `test-refresh-${index}`,
+			expires: Date.now() + 3_600_000,
+			accountId,
+			orgId: `test-org-${index}`,
+			email: `account-${index}@example.test`,
+		})),
+	);
+}
+
+async function turn(
+	respond?: (request: CapturedRequest, index: number) => Response | undefined,
+	sessionId = "model-404-session",
+	signal?: AbortSignal,
+	metadata?: Record<string, unknown>,
+): Promise<AssistantMessage> {
+	const success = captureFetch(requests, anthropicChunks("ok"));
+	const fetch: FetchImpl = async (input, init) => {
+		const response = await success(input, init);
+		const request = requests.at(-1)!;
+		expect(new URL(request.url).pathname).toBe("/v1/messages");
+		expect(request.body.model).toBe(MODEL_ID);
+		return respond?.(request, requests.length - 1) ?? response;
+	};
+	return streamSimple(
+		model,
+		{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+		{
+			apiKey: storage.keys.resolver("anthropic", { sessionId, modelId: MODEL_ID }),
+			sessionId,
+			signal,
+			fetch,
+			metadata,
+			maxRetryDelayMs: 1,
+		},
+	).result();
+}
+
+const bearers = () => requests.map(request => request.headers.authorization);
+
+describe("Anthropic OAuth model-not-found credential rotation", () => {
+	beforeEach(() => seed(TOKENS.map((_, index) => `test-account-${index}`)));
 
 	function blocks(index: number): string[] {
 		const row = store.listAuthCredentials("anthropic")[index]!;
@@ -131,32 +127,23 @@ describe("Anthropic OAuth model-not-found credential rotation", () => {
 		return rows.map(block => block.blockScope).sort();
 	}
 
-	it("retries a denied model on a sibling without denying the first account access to Opus", async () => {
+	it.each([1, 2])("rotates past %s denied accounts but keeps the first account available to Opus", async denied => {
 		const result = await turn((request, index) =>
-			index === 0 ? rejection(modelNotFoundBody(request.body.model)) : undefined,
+			index < denied ? rejection(modelNotFoundBody(request.body.model)) : undefined,
 		);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toEqual([{ type: "text", text: "ok" }]);
-		expect(bearers()).toEqual([`Bearer ${TOKENS[0]}`, `Bearer ${TOKENS[1]}`]);
-		expect(blocks(0)).toEqual([`model-policy:${MODEL_ID}`]);
-		expect(blocks(1)).toEqual([]);
+		expect(bearers()).toEqual(TOKENS.slice(0, denied + 1).map(token => `Bearer ${token}`));
+		for (const [index] of TOKENS.entries())
+			expect(blocks(index)).toEqual(index < denied ? [`model-policy:${MODEL_ID}`] : []);
 		expect(await storage.credentials.listDisabled("anthropic")).toEqual([]);
 		expect(await storage.keys.get("anthropic", "new-opus-session", { modelId: OPUS_ID })).toBe(TOKENS[0]);
-	});
-
-	it("tries each denied OAuth sibling before the third account serves the model", async () => {
-		const result = await turn((request, index) =>
-			index < 2 ? rejection(modelNotFoundBody(request.body.model)) : undefined,
-		);
-		expect(result.stopReason).toBe("stop");
-		expect(bearers()).toEqual(TOKENS.map(token => `Bearer ${token}`));
 	});
 
 	it("surfaces the original model 404 after every distinct OAuth account denies it", async () => {
 		const body = modelNotFoundBody();
 		const result = await turn(() => rejection(body));
 		expect(bearers()).toEqual(TOKENS.map(token => `Bearer ${token}`));
-		expect(new Set(bearers()).size).toBe(3);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(404);
 		expect(result.errorMessage).toBe(`404 ${body}`);
@@ -267,70 +254,6 @@ describe("Anthropic OAuth model-not-found credential rotation", () => {
 
 describe("Anthropic pooled OAuth metadata identity", () => {
 	const ACCOUNTS = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"] as const;
-	let dir: string;
-	let store: SqliteAuthCredentialStore;
-	let storage: AuthStorage;
-	let requests: CapturedRequest[];
-	let previousApiKey: string | undefined;
-	let previousOAuthToken: string | undefined;
-
-	beforeEach(async () => {
-		previousApiKey = process.env.ANTHROPIC_API_KEY;
-		previousOAuthToken = process.env.ANTHROPIC_OAUTH_TOKEN;
-		delete process.env.ANTHROPIC_API_KEY;
-		delete process.env.ANTHROPIC_OAUTH_TOKEN;
-		dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-anthropic-device-id-"));
-		store = await SqliteAuthCredentialStore.open(path.join(dir, "auth.db"));
-		storage = new AuthStorage(store, { usageProviderResolver: () => undefined });
-		requests = [];
-	});
-
-	afterEach(async () => {
-		if (previousApiKey === undefined) delete process.env.ANTHROPIC_API_KEY;
-		else process.env.ANTHROPIC_API_KEY = previousApiKey;
-		if (previousOAuthToken === undefined) delete process.env.ANTHROPIC_OAUTH_TOKEN;
-		else process.env.ANTHROPIC_OAUTH_TOKEN = previousOAuthToken;
-		storage.close();
-		await fs.rm(dir, { recursive: true, force: true });
-	});
-
-	async function seed(accountIds: readonly (string | undefined)[]): Promise<void> {
-		await storage.credentials.set(
-			"anthropic",
-			accountIds.map((accountId, index) => ({
-				type: "oauth" as const,
-				access: TOKENS[index]!,
-				refresh: `test-refresh-${index}`,
-				expires: Date.now() + 3_600_000,
-				...(accountId ? { accountId } : {}),
-				email: `account-${index}@example.test`,
-			})),
-		);
-	}
-
-	async function turn(
-		sessionId: string,
-		respond?: (index: number) => Response | undefined,
-		metadata?: Record<string, unknown>,
-	): Promise<AssistantMessage> {
-		const success = captureFetch(requests, anthropicChunks("ok"));
-		const fetch: FetchImpl = async (input, init) => {
-			const response = await success(input, init);
-			return respond?.(requests.length - 1) ?? response;
-		};
-		return streamSimple(
-			model,
-			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
-			{
-				apiKey: storage.keys.resolver("anthropic", { sessionId, modelId: MODEL_ID }),
-				sessionId,
-				fetch,
-				metadata,
-				maxRetryDelayMs: 1,
-			},
-		).result();
-	}
-
 	function rawUserId(request: CapturedRequest): string {
 		const metadata = request.body.metadata;
 		if (!metadata || typeof metadata !== "object" || !("user_id" in metadata)) {
@@ -346,10 +269,13 @@ describe("Anthropic pooled OAuth metadata identity", () => {
 		const sessionId = "pooled-device-session";
 		// Account A serves two requests; a model denial then rotates the session to
 		// account B mid-conversation, which serves the retry and one more request.
-		expect((await turn(sessionId)).stopReason).toBe("stop");
-		const rotated = await turn(sessionId, index => (index === 1 ? rejection(modelNotFoundBody()) : undefined));
+		expect((await turn(undefined, sessionId)).stopReason).toBe("stop");
+		const rotated = await turn(
+			(_request, index) => (index === 1 ? rejection(modelNotFoundBody()) : undefined),
+			sessionId,
+		);
 		expect(rotated.stopReason).toBe("stop");
-		expect((await turn(sessionId)).stopReason).toBe("stop");
+		expect((await turn(undefined, sessionId)).stopReason).toBe("stop");
 
 		expect(requests.map(request => request.headers.authorization)).toEqual([
 			`Bearer ${TOKENS[0]}`,
@@ -375,7 +301,7 @@ describe("Anthropic pooled OAuth metadata identity", () => {
 	it("keeps the install-wide device_id when the serving credential has no account id", async () => {
 		await seed([undefined]);
 		const sessionId = "no-account-session";
-		expect((await turn(sessionId)).stopReason).toBe("stop");
+		expect((await turn(undefined, sessionId)).stopReason).toBe("stop");
 		expect(rawUserId(requests[0]!)).toBe(
 			JSON.stringify({ device_id: deriveClaudeDeviceId(getInstallId()), session_id: sessionId }),
 		);
@@ -392,8 +318,9 @@ describe("Anthropic pooled OAuth metadata identity", () => {
 			session_id: "caller-session",
 		});
 		const rotated = await turn(
+			(_request, index) => (index === 0 ? rejection(modelNotFoundBody()) : undefined),
 			"caller-rotation-session",
-			index => (index === 0 ? rejection(modelNotFoundBody()) : undefined),
+			undefined,
 			{ user_id: callerUserId },
 		);
 		expect(rotated.stopReason).toBe("stop");

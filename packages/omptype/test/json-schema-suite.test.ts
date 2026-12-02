@@ -26,34 +26,23 @@ const suite = path.join(fixtures, "json-schema-test-suite");
  */
 const UNSUPPORTED = new Set(["draft2020-12/optional/format-assertion.json", "draft7/optional/content.json"]);
 
-async function loadSchemas(): Promise<Record<string, unknown>> {
-	const schemas: Record<string, unknown> = {};
-	const remotes = path.join(suite, "remotes");
-	for (const file of new Bun.Glob("**/*.json").scanSync({ cwd: remotes })) {
-		schemas[`http://localhost:1234/${file.replaceAll("\\", "/")}`] = await Bun.file(path.join(remotes, file)).json();
-	}
-	const meta = path.join(fixtures, "meta-schemas");
-	schemas["http://json-schema.org/draft-07/schema"] = await Bun.file(path.join(meta, "draft-07-schema.json")).json();
-	schemas["https://json-schema.org/draft/2020-12/schema"] = await Bun.file(
-		path.join(meta, "draft2020-12-schema.json"),
-	).json();
-	for (const vocabulary of [
-		"core",
-		"applicator",
-		"unevaluated",
-		"validation",
-		"meta-data",
-		"format-annotation",
-		"content",
-	]) {
-		schemas[`https://json-schema.org/draft/2020-12/meta/${vocabulary}`] = await Bun.file(
-			path.join(meta, `draft2020-12-meta-${vocabulary}.json`),
-		).json();
-	}
-	return schemas;
-}
-
-const schemas = await loadSchemas();
+const remotes = path.join(suite, "remotes");
+const meta = path.join(fixtures, "meta-schemas");
+const schemaFiles = [
+	...Array.from(new Bun.Glob("**/*.json").scanSync({ cwd: remotes }), file => [
+		`http://localhost:1234/${file.replaceAll("\\", "/")}`,
+		path.join(remotes, file),
+	]),
+	["http://json-schema.org/draft-07/schema", path.join(meta, "draft-07-schema.json")],
+	["https://json-schema.org/draft/2020-12/schema", path.join(meta, "draft2020-12-schema.json")],
+	...["core", "applicator", "unevaluated", "validation", "meta-data", "format-annotation", "content"].map(name => [
+		`https://json-schema.org/draft/2020-12/meta/${name}`,
+		path.join(meta, `draft2020-12-meta-${name}.json`),
+	]),
+];
+const schemas: Record<string, unknown> = Object.fromEntries(
+	await Promise.all(schemaFiles.map(async ([id, file]) => [id, await Bun.file(file).json()])),
+);
 
 for (const [directory, draft] of [
 	["draft2020-12", "2020-12"],
@@ -72,19 +61,19 @@ for (const [directory, draft] of [
 					);
 					const generated = generate(plan);
 					if (generated === undefined) throw new Error("code generation unavailable");
-					for (const test of group.tests) {
+					for (const { description, data, valid } of group.tests) {
 						const sink = new Sink();
-						const outcome = {
-							test: test.description,
-							interpreted: validate(plan, test.data),
-							generated: generated(test.data),
-							explained: (validate(plan, test.data, sink), sink.issues.length === 0),
-						};
-						expect(outcome).toEqual({
-							test: test.description,
-							interpreted: test.valid,
-							generated: test.valid,
-							explained: test.valid,
+						validate(plan, data, sink);
+						expect({
+							description,
+							interpreted: validate(plan, data),
+							generated: generated(data),
+							explained: sink.issues.length === 0,
+						}).toEqual({
+							description,
+							interpreted: valid,
+							generated: valid,
+							explained: valid,
 						});
 					}
 				});

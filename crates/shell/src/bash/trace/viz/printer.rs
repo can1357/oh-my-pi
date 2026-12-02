@@ -262,7 +262,8 @@ pub fn render(source: &impl VizSource, runtime: &Runtime<'_>, options: &Options)
 		p.root_units();
 		// What no drawn command stands for stays explicitly unlocated: a
 		// script whose command was not drawn, or one no command ran (a trap
-		// action). A callout's script is drawn by its calling command.
+		// action). A callout's script or an executed script file is drawn by
+		// its calling command.
 		let mut framed = HashSet::new();
 		for index in 0..source.unit_count() {
 			let Some(unit) = source.unit(index) else {
@@ -1146,7 +1147,7 @@ impl<S: VizSource> Printer<'_, S> {
 					prev_stderr = stage.pipe_stderr();
 					let mut prefix = link.to_owned();
 					if si == 0 && p.bang() {
-						prefix.push_str("not ");
+						prefix.push('!');
 					}
 					if si == 0 && p.time().is_some() {
 						prefix.push_str("timed ");
@@ -1165,7 +1166,7 @@ impl<S: VizSource> Printer<'_, S> {
 	fn pipeline(&self, p: Pipeline<'_>, c: &Context<'_>) -> Vec<Segment> {
 		let mut out = Vec::new();
 		if p.bang() {
-			out.push(self.segment(c, p.id(), p.span(), "not ", "kw", false));
+			out.push(self.segment(c, p.id(), p.span(), "!", "op", false));
 		}
 		if p.time().is_some() {
 			out.push(self.segment(c, p.id(), p.span(), "timed ", "badge", false));
@@ -1657,9 +1658,8 @@ impl<S: VizSource> Printer<'_, S> {
 			},
 			CommandKind::While(v) => {
 				let cond = v.cond();
-				let mut seg =
-					head(self, (if v.until() { "while not " } else { "while " }).into(), "kw");
-				let read = single_list(cond).and_then(|cmd| {
+				let mut seg = head(self, (if v.until() { "until " } else { "while " }).into(), "kw");
+				let read = single_list(cond).filter(|_| !v.until()).and_then(|cmd| {
 					if let CommandKind::Simple(s) = cmd.kind() {
 						(command_name(s).as_deref() == Some("read")).then_some((cmd, s))
 					} else {
@@ -3564,7 +3564,7 @@ fn test_words(words: Seq<'_, Word<'_>>, p: &WordPrinter<'_>) -> String {
 			return format!("{} {} \"\"", values[1], if op == "-n" { "!=" } else { "==" });
 		}
 		if op == "!" {
-			return format!("not {}", values[1]);
+			return format!("!{}", values[1]);
 		}
 	}
 	if words.len() == 3 {

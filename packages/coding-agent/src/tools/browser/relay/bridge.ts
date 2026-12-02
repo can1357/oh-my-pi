@@ -26,6 +26,7 @@ import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { type CollabHostSnapshot, listCollabHosts, resolveCollabHostLink } from "../../../collab/registry";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "../launch";
 import { readRelayInstalls } from "./installs";
+import { listPanelPastSessions } from "./panel-sessions";
 import type {
 	ExtToRelayMessage,
 	HiddenFrame,
@@ -34,6 +35,7 @@ import type {
 	PanelCall,
 	PanelCollabHost,
 	PanelInstall,
+	PanelPastSession,
 	RelayExtensionStamp,
 	RelayRpcRequest,
 	RelayToExtMessage,
@@ -148,7 +150,8 @@ class CdpConnection {
 
 /**
  * Local state a side panel's calls read: the collab registry (live omp sessions it can attach to, and their control
- * links) and the extension install registry. The bridge reads this machine's unless a test substitutes its own.
+ * links), the extension install registry, and the panel's past chats. The bridge reads this machine's unless a test
+ * substitutes its own.
  */
 export interface RelayBridgePanelSources {
 	/** Live local collab hosts, as {@link listCollabHosts} lists them. */
@@ -157,6 +160,8 @@ export interface RelayBridgePanelSources {
 	controlLink(instanceId: string): Promise<string>;
 	/** Registered extension install folders, as {@link readRelayInstalls} reports them. */
 	installs(): Promise<PanelInstall[]>;
+	/** The panel's past chats started in any of `cwds`, as {@link listPanelPastSessions} lists them. */
+	pastSessions(cwds: readonly string[]): Promise<PanelPastSession[]>;
 }
 
 /** This machine's registries. */
@@ -164,6 +169,7 @@ const LOCAL_PANEL_SOURCES: RelayBridgePanelSources = {
 	listHosts: () => listCollabHosts(),
 	controlLink: async instanceId => (await resolveCollabHostLink(instanceId, "control")).url,
 	installs: () => readRelayInstalls(),
+	pastSessions: cwds => listPanelPastSessions(cwds),
 };
 
 /** Transport replacement is retryable and must not permanently ban a tab. */
@@ -832,7 +838,7 @@ export class RelayBridge {
 		socket.send(JSON.stringify(reply));
 	}
 
-	async #runCall(call: PanelCall): Promise<PanelCollabHost[] | { url: string } | PanelInstall[]> {
+	async #runCall(call: PanelCall): Promise<PanelCollabHost[] | { url: string } | PanelInstall[] | PanelPastSession[]> {
 		switch (call?.op) {
 			case "collabHosts":
 				return (await this.#panelSources.listHosts()).map(panelCollabHost);
@@ -841,6 +847,10 @@ export class RelayBridge {
 				return { url: await this.#panelSources.controlLink(call.instanceId) };
 			case "installs":
 				return await this.#panelSources.installs();
+			case "pastSessions":
+				if (!Array.isArray(call.cwds) || !call.cwds.every(cwd => typeof cwd === "string"))
+					throw new Error("pastSessions requires the cwds to list");
+				return await this.#panelSources.pastSessions(call.cwds);
 			default:
 				throw new Error(`unknown panel call ${JSON.stringify(call)}`);
 		}

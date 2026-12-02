@@ -2,6 +2,7 @@
  * The composer card: error strip, attachment tray, tab chips, editor (or the agent's pending question), footer
  * with Actions, queued pill, model chip and Send/Stop, plus the slash menu that opens above it.
  */
+import { AskOptions } from "@oh-my-pi/collab-web/src/components/shell/AskOptions";
 import type { CollabUiRequest, ImageContent } from "@oh-my-pi/pi-wire";
 import {
 	Brain,
@@ -187,30 +188,7 @@ function AskCard(props: { request: CollabUiRequest; onAnswer(value: string | und
 		<div className="pn-ask">
 			<div className="sh-ask-title">{request.title}</div>
 			{request.kind === "select" ? (
-				<div className="sh-ask-options">
-					{request.options.map((option, index) => {
-						const label = typeof option === "string" ? option : option.label;
-						const checked = request.checkedIndices?.includes(index) ?? false;
-						return (
-							<button
-								key={`${index}-${label}`}
-								type="button"
-								className={`sh-ask-option${checked ? " sh-ask-option-checked" : ""}`}
-								onClick={() => props.onAnswer(label)}
-							>
-								<span className="sh-ask-option-marker">
-									{request.selectionMarker === "checkbox" ? (checked ? "☑" : "☐") : checked ? "◉" : "○"}
-								</span>
-								<span className="sh-ask-option-copy">
-									<span className="sh-ask-option-label">{label}</span>
-									{typeof option !== "string" && option.description && (
-										<span className="sh-ask-option-description">{option.description}</span>
-									)}
-								</span>
-							</button>
-						);
-					})}
-				</div>
+				<AskOptions request={request} onPick={props.onAnswer} />
 			) : (
 				<textarea
 					className="pn-field pn-ask-editor"
