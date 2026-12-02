@@ -2224,7 +2224,7 @@ describe("ACP agent", () => {
 					isError: false,
 					result: { content: [{ type: "text", text: "followup result" }], details: {} },
 				},
-				{ type: "agent_end", messages: [] },
+				{ type: "agent_end", messages: [{ ...makeAssistantMessage("partial follow-up"), stopReason: "length" }] },
 			);
 			return true;
 		};
@@ -2233,7 +2233,7 @@ describe("ACP agent", () => {
 		try {
 			expect(await settlesThisTick(prompt)).toBe(false);
 			release.resolve();
-			expect((await prompt).stopReason).toBe("end_turn");
+			expect((await prompt).stopReason).toBe("max_tokens");
 			expect(
 				toolUpdates(
 					harness.updates.map(n => n.update),

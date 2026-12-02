@@ -203,6 +203,7 @@ type PromptTurnState = {
 	cancelRequested: boolean;
 	settled: boolean;
 	settlementClaimed: boolean;
+	latestTerminalOutcome: PromptResponse["stopReason"] | RequestError | undefined;
 	deliveryExpired: boolean;
 	promptEventHandlers: Set<Promise<void>>;
 	/**
@@ -1307,6 +1308,7 @@ export class AcpAgent implements Agent {
 					cancelRequested: false,
 					settled: false,
 					settlementClaimed: false,
+					latestTerminalOutcome: undefined,
 					deliveryExpired: false,
 					promptEventHandlers: new Set(),
 					errorTextDelivery: undefined,
@@ -1400,6 +1402,8 @@ export class AcpAgent implements Agent {
 	#trackPromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const turn = record.promptTurn;
 		if (!turn) return;
+		if (event.type === "agent_end")
+			turn.latestTerminalOutcome = this.#resolvePromptOutcome(event, turn.cancelRequested);
 		// Only one terminal handler settles the prompt; it drains the others without waiting on itself.
 		const owner = event.type === "agent_end" && !turn.settlementClaimed;
 		if (owner) turn.settlementClaimed = true;
@@ -2244,7 +2248,8 @@ export class AcpAgent implements Agent {
 			if (record.promptTurn !== promptTurn || promptTurn.settled) return;
 			record.liveMessageId = undefined;
 			record.liveMessageProgress = undefined;
-			const outcome = this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
+			const outcome =
+				promptTurn.latestTerminalOutcome ?? this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
 			if (outcome instanceof RequestError) {
 				this.#finishPrompt(record, undefined, outcome);
 				return;
