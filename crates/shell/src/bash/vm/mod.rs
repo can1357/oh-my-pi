@@ -77,7 +77,9 @@ use crate::bash::{
 	image::Records,
 	ir::{self, Unit},
 	signal::{DefaultAction, SigTarget, Signal},
-	store::{Attrs, Change, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, VarValue},
+	store::{
+		Attrs, Change, Key, KeyBuf, MiscKey, OptId, Record, StateStore, StoreError, TrapKey, VarValue,
+	},
 };
 
 /// Ops a vproc runs per scheduler turn.
@@ -3051,20 +3053,54 @@ impl ForkEdits {
 		{
 			vp.locale_gen = None;
 		}
+		let dialect = vp.mode.dialect();
+		let scoped_shellopts = self.as_program
+			&& vp
+				.scopes
+				.iter()
+				.any(|scope| scope.vars.contains_key(b"SHELLOPTS".as_slice()));
 		let Some(image) = vp.image.as_mut() else {
 			return;
 		};
-		// A program's exported functions are entries of its environment,
-		// ahead of the changes, which then reach them too (`env -i`).
-		let foreign_env: Vec<_> = if self.as_program {
+		// A program's exported functions (and any caller-exported `SHELLOPTS`
+		// preserved across clearing `xtrace`) are entries of its environment,
+		// ahead of the changes, which then reach them too (`env -i`, `env -u`).
+		let mut foreign_env: Vec<_> = if self.as_program {
+			// A program has no shell traps and does not trace.
+			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
+				image.del(Key::Trap(key));
+			}
+			let exported_shellopts =
+				state::clear_image_option(image, dialect, scoped_shellopts, OptId::Xtrace);
 			hide_shell_commands(image)
 				.into_iter()
+				.chain(exported_shellopts)
 				.map(|(name, value)| (Some(name), Some(value)))
 				.chain(self.foreign_env)
 				.collect()
 		} else {
 			self.foreign_env
 		};
+		// Identifier-named removals/overrides (`env -u SHELLOPTS`,
+		// `env SHELLOPTS=…`) also drop any matching carried entry in
+		// `ForeignEnv`.
+		if !self.env.is_empty() || !self.unexport_env.is_empty() {
+			let has_foreign = !foreign_env.is_empty()
+				|| matches!(
+					image.get(Key::Misc(MiscKey::ForeignEnv)),
+					Some(Record::Words(entries)) if !entries.is_empty()
+				);
+			if has_foreign {
+				for (name, _) in &self.env {
+					if is_ident(name) {
+						foreign_env.push((Some(name.clone()), None));
+					}
+				}
+				for name in &self.unexport_env {
+					foreign_env.push((Some(name.clone()), None));
+				}
+			}
+		}
 		if !foreign_env.is_empty() {
 			let mut foreign = match image.get(Key::Misc(MiscKey::ForeignEnv)) {
 				Some(Record::Words(entries)) => entries.clone(),
@@ -3098,14 +3134,6 @@ impl ForkEdits {
 				}
 			}
 		}
-		if self.as_program {
-			use crate::bash::store::TrapKey;
-			// A program has no shell traps and does not trace.
-			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
-				image.del(Key::Trap(key));
-			}
-			image.put(Key::Opt(OptId::Xtrace), Record::Opt(false));
-		}
 		if let Some(args) = self.args {
 			// A copied function scope takes precedence: install the
 			// script's arguments at that level, as `set --` does.
@@ -3122,23 +3150,25 @@ impl ForkEdits {
 }
 
 /// Drops from `image` what a program's children never see of a shell's
-/// commands: its functions, aliases and `enable -n`. Returns the environment
-/// entries of the exported functions (`BASH_FUNC_name%%`), which still reach
-/// programs.
+/// commands: its functions, aliases, `enable -n` and `enable -f`. Returns
+/// the environment entries of the exported functions (`BASH_FUNC_name%%`),
+/// which still reach programs.
 fn hide_shell_commands(image: &mut Image) -> Vec<(BString, BString)> {
-	use crate::bash::store::Table;
-	let mut hidden = vec![KeyBuf::Misc(MiscKey::DisabledBuiltins)];
+	let mut hidden =
+		vec![KeyBuf::Misc(MiscKey::DisabledBuiltins), KeyBuf::Misc(MiscKey::LoadedBuiltins)];
 	let mut exported = Vec::new();
-	for table in [Table::Func, Table::Alias, Table::ZshAlias] {
-		image.each_record(table, &mut |key, rec| {
-			if let (Key::Func(name), Record::Func { source, attrs, .. }) = (key, rec)
+	image.each_other(&mut |key, rec| match key {
+		Key::Func(name) => {
+			if let Record::Func { source, attrs, .. } = rec
 				&& attrs.contains(Attrs::EXPORT)
 			{
 				exported.push(command::function_env(name, source));
 			}
 			hidden.push(key.to_buf());
-		});
-	}
+		},
+		Key::Alias(_) | Key::ZshAlias { .. } => hidden.push(key.to_buf()),
+		_ => {},
+	});
 	for key in hidden {
 		image.del(key.as_key());
 	}

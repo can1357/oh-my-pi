@@ -365,6 +365,18 @@ async fn the_commands_xargs_runs_have_none_of_the_callers_functions() {
 	// No input: xargs runs `/usr/bin/env` once, with no argument.
 	let ran = run(&mut s, &format!("{f}; export -f f; xargs /usr/bin/env < /dev/null")).await;
 	assert!(ran.stdout.contains("BASH_FUNC_f%%=() "), "the exported f did not reach the program");
+	let single = format!(
+		"{f}; g() {{ echo G; }}; export -f f g; xargs env -u 'BASH_FUNC_f%%' /usr/bin/env < \
+		 /dev/null"
+	);
+	let ran = run(&mut session(), &single).await;
+	assert_eq!((ran.status, ran.stderr.as_str()), (0, ""), "{}", ran.stdout);
+	assert!(!ran.stdout.contains("BASH_FUNC_f"), "env -u left the exported f: {}", ran.stdout);
+	assert!(
+		ran.stdout.contains("BASH_FUNC_g%%=() "),
+		"env -u dropped the other exported g: {}",
+		ran.stdout
+	);
 	let readonly = format!("{f}; export -f f; readonly -f f; xargs env -i /usr/bin/env < /dev/null");
 	let ran = run(&mut s, &readonly).await;
 	assert_eq!((ran.status, ran.stderr.as_str()), (0, ""), "{}", ran.stdout);
@@ -427,6 +439,25 @@ async fn the_words_a_callout_generates_take_no_alias_or_disabled_builtin() {
 	}
 }
 
+/// A caller-loaded builtin (`enable -f`) is not visible inside a callout,
+/// whether enabled or disabled with `enable -n`, while the caller keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callout_does_not_expose_caller_loaded_builtins() {
+	let disabled = "enable -f dummy strmatch; enable -n strmatch; env eval 'strmatch abc \"a*\"'";
+	let ran = run(&mut session(), disabled).await;
+	assert_eq!(ran.status, 127, "disabled loadable ran: {:?}", ran.stderr);
+	assert!(ran.stderr.contains("strmatch: command not found"), "stderr: {:?}", ran.stderr);
+
+	let enabled = "enable -f dummy strmatch; env eval 'strmatch abc \"a*\"'";
+	let mut s = session();
+	let ran = run(&mut s, enabled).await;
+	assert_eq!(ran.status, 127, "loaded builtin ran in callout: {:?}", ran.stderr);
+	assert!(ran.stderr.contains("strmatch: command not found"), "stderr: {:?}", ran.stderr);
+
+	let caller = run(&mut s, "strmatch abc 'a*'").await;
+	assert_eq!(caller.status, 0, "caller lost its loaded strmatch: {:?}", caller.stderr);
+}
+
 /// The caller's `set -x` traces `xargs` once, and none of the commands it
 /// runs, as GNU's xargs' children do not trace: directly and through
 /// `env`. The caller still traces what follows.
@@ -449,6 +480,57 @@ async fn the_callers_xtrace_does_not_trace_the_commands_xargs_runs() {
 		);
 		assert_eq!((ran.status, ran.stdout.as_str()), (0, "1\n2\n"), "{wrapper}: {}", ran.stderr);
 	}
+}
+
+/// Turning `xtrace` off for a callout keeps `$-` and `$SHELLOPTS` in sync
+/// for in-process commands without rewriting an explicitly exported
+/// `SHELLOPTS` handed to a real program.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callout_xtrace_reset_syncs_shellopts_without_rewriting_exported_value() {
+	for prefix in ["set -x", "set -x; export SHELLOPTS"] {
+		let line = format!("{prefix}; env eval 'printf \"%s\\n\" \"$-\" \"$SHELLOPTS\"'");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!(ran.status, 0, "{prefix}: {}", ran.stderr);
+		let lines: Vec<&str> = ran.stdout.lines().collect();
+		assert_eq!(lines.len(), 2, "{prefix}: {:?}", ran.stdout);
+		assert!(!lines[0].contains('x'), "{prefix}: $- still has x: {:?}", lines[0]);
+		assert!(
+			!lines[1].split(':').any(|opt| opt == "xtrace"),
+			"{prefix}: SHELLOPTS still lists xtrace: {:?}",
+			lines[1]
+		);
+	}
+
+	let ran = run(&mut session(), "set -x; export SHELLOPTS; env /usr/bin/env").await;
+	assert_eq!(ran.status, 0, "{}", ran.stderr);
+	let shellopts = ran
+		.stdout
+		.lines()
+		.find_map(|line| line.strip_prefix("SHELLOPTS="));
+	assert!(
+		shellopts.is_some_and(|v| v.split(':').any(|opt| opt == "xtrace")),
+		"exported SHELLOPTS lost xtrace for real program: {shellopts:?}"
+	);
+
+	let ran = run(&mut session(), "set -x; export SHELLOPTS; env -u SHELLOPTS /usr/bin/env").await;
+	assert_eq!(ran.status, 0, "{}", ran.stderr);
+	assert!(
+		!ran
+			.stdout
+			.lines()
+			.any(|line| line.starts_with("SHELLOPTS=")),
+		"env -u SHELLOPTS left SHELLOPTS in env: {}",
+		ran.stdout
+	);
+
+	let override_env = "set -x; export SHELLOPTS; env SHELLOPTS=posix /usr/bin/env";
+	let ran = run(&mut session(), override_env).await;
+	assert_eq!(ran.status, 0, "{}", ran.stderr);
+	assert!(
+		ran.stdout.lines().any(|line| line == "SHELLOPTS=posix"),
+		"env SHELLOPTS=posix was overwritten: {}",
+		ran.stdout
+	);
 }
 
 /// The commands xargs runs run none of the caller's DEBUG or ERR traps,
