@@ -4935,8 +4935,7 @@ pub mod matchers {
 									parse_date_str_to_timestamps(time, &now.to_zoned(shell_time_zone(host)))
 								});
 								let Some(comparable_time) = comparable_time else {
-									let utf8 = crate::locale::locale_is_utf8(host);
-									let quoted = crate::locale::gnu_quote(utf8, time.as_bytes());
+									let quoted = crate::locale::quote_name(host, time.as_bytes());
 									return Err(From::from(format!(
 										"find: I cannot figure out how to interpret {quoted} as a date or time"
 									)));

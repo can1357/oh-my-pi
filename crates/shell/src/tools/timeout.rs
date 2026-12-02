@@ -137,52 +137,48 @@ impl omp_builtins::Environment for EnvView {
 	}
 }
 
-/// `name` quoted as GNU `timeout` quotes it in a message (gnulib's `quote`),
-/// for the locale `env` names: `'name'` in C, `‘name’` in UTF-8.
-fn quote(env: &EnvView, name: &[u8]) -> String {
-	omp_builtins::gnu_quote(omp_builtins::locale_is_utf8(env), name)
-}
-
-/// The message for an interval `timeout` cannot read.
+/// The message for an interval `timeout` cannot read, quoted as GNU
+/// `timeout` quotes it for the locale `env` names.
 fn invalid_interval(env: &EnvView, spec: &[u8]) -> String {
-	format!("timeout: invalid time interval {}\n", quote(env, spec))
+	format!("timeout: invalid time interval {}\n", omp_builtins::quote_name(env, spec))
 }
 
 /// The message for a signal `timeout` does not know.
 fn invalid_signal(env: &EnvView, spec: &[u8]) -> String {
-	format!("timeout: {}: invalid signal\n", quote(env, spec))
+	format!("timeout: {}: invalid signal\n", omp_builtins::quote_name(env, spec))
 }
 
 /// Parse `argv` (with `timeout` itself) the way GNU's `getopt_long` with a
 /// leading `+` does: options end at the first operand. `env` is the
-/// command's environment, for the quotes of a message.
+/// command's environment, for the quotes of a message. Option values stay
+/// bytes until they are read, so a message quotes the bytes given.
 fn parse(argv: &[BString], env: &EnvView) -> Parsed {
 	let mut signal = None;
 	let mut kill_after = None;
 	let (mut preserve, mut foreground, mut verbose) = (false, false, false);
 	let mut i = 1;
-	while let Some(arg) = argv.get(i) {
-		let arg = arg.to_str_lossy();
+	while let Some(raw) = argv.get(i) {
+		let raw: &[u8] = raw;
+		// Option names are ASCII: a value is the rest of `raw` after the
+		// first `=`, or after the `s`/`k` at the same offset in `arg`.
+		let arg = raw.to_str_lossy();
 		if arg == "--" {
 			i += 1;
 			break;
 		}
-		let value = |inline: Option<&str>, name: &str, i: &mut usize| {
+		let value = |inline: Option<&[u8]>, name: &str, i: &mut usize| {
 			if let Some(v) = inline {
-				Ok(v.to_owned())
+				Ok(BString::from(v))
 			} else {
 				*i += 1;
-				argv
-					.get(*i)
-					.map(|v| v.to_str_lossy().into_owned())
-					.ok_or_else(|| {
-						format!("timeout: option requires an argument -- '{name}'\n{USAGE_HINT}")
-					})
+				argv.get(*i).cloned().ok_or_else(|| {
+					format!("timeout: option requires an argument -- '{name}'\n{USAGE_HINT}")
+				})
 			}
 		};
 		if let Some(spelled) = arg.strip_prefix("--") {
 			let (spelled, inline) = match spelled.split_once('=') {
-				Some((name, v)) => (name, Some(v)),
+				Some((name, _)) => (name, raw.split_once_str("=").map(|(_, v)| v)),
 				None => (spelled, None),
 			};
 			let (name, takes) = match long(spelled) {
@@ -216,7 +212,7 @@ fn parse(argv: &[BString], env: &EnvView) -> Parsed {
 				match flag {
 					'v' => verbose = true,
 					's' | 'k' => {
-						let rest = &arg[at + 1..];
+						let rest = &raw[at + 1..];
 						let inline = (!rest.is_empty()).then_some(rest);
 						let name = if flag == 's' { "s" } else { "k" };
 						match value(inline, name, &mut i) {
@@ -248,16 +244,16 @@ fn parse(argv: &[BString], env: &EnvView) -> Parsed {
 		return Parsed::Fail(invalid_interval(env, duration));
 	};
 	let kill_after = match kill_after {
-		Some(spec) => match omp_builtins::parse_duration(&spec) {
+		Some(spec) => match omp_builtins::parse_duration(&spec.to_str_lossy()) {
 			Some(d) => Some(d),
-			None => return Parsed::Fail(invalid_interval(env, spec.as_bytes())),
+			None => return Parsed::Fail(invalid_interval(env, &spec)),
 		},
 		None => None,
 	};
 	let signal = match signal {
-		Some(spec) => match Signal::parse_spec(spec.trim().as_bytes(), Platform::current()) {
+		Some(spec) => match Signal::parse_spec(spec.trim(), Platform::current()) {
 			Some(sig) => sig,
-			None => return Parsed::Fail(invalid_signal(env, spec.as_bytes())),
+			None => return Parsed::Fail(invalid_signal(env, &spec)),
 		},
 		None => Signal::Term,
 	};
@@ -326,7 +322,7 @@ impl Timeout {
 	fn send(&mut self, turn: &Turn<'_>, opts: &Options, signal: Signal) {
 		if opts.verbose {
 			let name: &'static str = signal.into();
-			let command = quote(&self.call.env, &opts.command[0]);
+			let command = omp_builtins::quote_name(&self.call.env, &opts.command[0]);
 			self
 				.out
 				.push(2, format!("timeout: sending signal {name} to command {command}\n"));
@@ -510,5 +506,30 @@ mod tests {
 		assert!(
 			matches!(parsed("timeout --help"), Parsed::Print(text) if text.starts_with("Usage: timeout"))
 		);
+	}
+
+	/// A `-k` or `-s` value that is not UTF-8 is quoted as its bytes, as GNU
+	/// `timeout` quotes it (`\377` for the byte 0xff in the C locale), in each
+	/// way the value can be given. Failure mode: the bytes of U+FFFD
+	/// (`\357\277\275`), from a value read as text.
+	#[test]
+	fn values_that_are_not_utf8_are_quoted_as_their_bytes() {
+		let interval = "timeout: invalid time interval 'a\\377'\n";
+		let signal = "timeout: 'a\\377': invalid signal\n";
+		let cases: [(&[u8], &str); 6] = [
+			(b"timeout -k a\xff 1 cmd", interval),
+			(b"timeout -ka\xff 1 cmd", interval),
+			(b"timeout --kill-after=a\xff 1 cmd", interval),
+			(b"timeout -s a\xff 1 cmd", signal),
+			(b"timeout -vsa\xff 1 cmd", signal),
+			(b"timeout --signal=a\xff 1 cmd", signal),
+		];
+		for (line, said) in cases {
+			let argv: Vec<BString> = line.split_str(" ").map(BString::from).collect();
+			match parse(&argv, &EnvView::default()) {
+				Parsed::Fail(msg) => assert_eq!(msg, said, "{}", line.as_bstr()),
+				other => panic!("{}: {other:?}", line.as_bstr()),
+			}
+		}
 	}
 }

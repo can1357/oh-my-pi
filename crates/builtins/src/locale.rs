@@ -11,7 +11,7 @@
 //! characters, case-insensitive matching and letter classes), and `sed`
 //! (case-insensitive matching); and by `env`, `find` and the embedding
 //! shell's `timeout` for the quotes around a name in a message
-//! ([`gnu_quote`]).
+//! ([`quote_name`]).
 
 #![allow(dead_code, reason = "each utility uses a subset")]
 
@@ -75,11 +75,11 @@ pub(crate) fn ctype_is_utf8(env: &impl Environment) -> bool {
 }
 
 /// Whether the shell's locale is a UTF-8 one as a GNU utility reads it (GNU
-/// grep's matching, and GNU's quotes: [`gnu_quote`]). GNU sets its locale
+/// grep's matching, and GNU's quotes: [`quote_name`]). GNU sets its locale
 /// once with `setlocale(LC_ALL, "")`, which changes nothing when any
 /// category the environment names fails to load: the process then stays in
 /// the C locale whatever `LC_CTYPE` names.
-pub fn locale_is_utf8(env: &impl Environment) -> bool {
+pub(crate) fn locale_is_utf8(env: &impl Environment) -> bool {
 	ctype_is_utf8(env) && named_categories_load(env)
 }
 
@@ -237,8 +237,14 @@ pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 	true
 }
 
-/// `name` quoted as GNU's `quote` (gnulib quotearg's `locale_quoting_style`)
-/// quotes a name in a message, as GNU `env`, `find` and `timeout` print one;
+/// `name` quoted as GNU's `quote` quotes a name in a message, as GNU `env`,
+/// `find` and `timeout` print one, for the locale `env` names: `‘name’` when
+/// it is UTF-8 ([`locale_is_utf8`]), `'name'` otherwise ([`gnu_quote`]).
+pub fn quote_name(env: &impl Environment, name: &[u8]) -> String {
+	gnu_quote(locale_is_utf8(env), name)
+}
+
+/// `name` quoted as GNU's `quote` (gnulib quotearg's `locale_quoting_style`);
 /// `utf8` is whether the utility's locale is UTF-8 ([`locale_is_utf8`]).
 /// `‘name’` in UTF-8, `'name'` in any other locale. A backslash and the
 /// closing quote get a backslash (`\\`; `\'` in C, `\’` in UTF-8). A
@@ -247,7 +253,7 @@ pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
 /// each byte that is not UTF-8 (`\377`). In UTF-8 every character but a
 /// control prints as itself, also the few others glibc's `iswprint` refuses
 /// (U+2028, unassigned code points).
-pub fn gnu_quote(utf8: bool, name: &[u8]) -> String {
+fn gnu_quote(utf8: bool, name: &[u8]) -> String {
 	let (open, close) = if utf8 { ('‘', '’') } else { ('\'', '\'') };
 	let mut out = String::with_capacity(name.len() + 2);
 	out.push(open);

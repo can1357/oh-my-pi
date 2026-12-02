@@ -289,7 +289,7 @@ pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global
 /// GNU's quotes around a name in a message, for the locale an environment
 /// names. Public so the embedding shell's `timeout` quotes as `env` and
 /// `find` do.
-pub use locale::{Environment, gnu_quote, locale_is_utf8};
+pub use locale::{Environment, quote_name};
 /// The process table the process builtins read, and the liveness state of an
 /// entry in it. Public so an embedding shell can inspect processes through the
 /// same snapshot its `ps`/`pgrep` builtins use.
