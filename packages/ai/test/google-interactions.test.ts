@@ -19,7 +19,7 @@ function hostModel(id: string): Model<"google-interactions"> {
 		id,
 		name: id,
 		api: "google-interactions",
-		provider: "gemini-host",
+		provider: "google-ai-ultra",
 		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 		reasoning: true,
 		input: ["text", "image"],
@@ -141,7 +141,7 @@ describe("Gemini Interactions request", () => {
 		const ownTurn: AssistantMessage = {
 			role: "assistant",
 			api: "google-interactions",
-			provider: "gemini-host",
+			provider: "google-ai-ultra",
 			model: "gemini-4-hydrogen",
 			content: [
 				{ type: "thinking", thinking: "Reading the file first.", thinkingSignature: SIG_CALL },
@@ -209,7 +209,7 @@ describe("Gemini Interactions request", () => {
 		await streamSimple(hydrogen, context, {
 			apiKey: "ya29.token",
 			fetch,
-			reasoning: Effort.High,
+			reasoning: Effort.XHigh,
 			temperature: 0.2,
 			topP: 0.9,
 			toolChoice: { type: "tool", name: "read_file" },
@@ -226,7 +226,7 @@ describe("Gemini Interactions request", () => {
 		expect(body.top_p).toBeUndefined();
 		expect(body.tool_choice).toBeUndefined();
 		expect(body.generation_config).toEqual({
-			thinking_level: "high",
+			thinking_level: "xhigh",
 			thinking_summaries: "auto",
 			tool_choice: { allowed_tools: { mode: "any", tools: ["read_file"] } },
 		});
@@ -448,6 +448,26 @@ describe("Gemini Interactions stream", () => {
 describe("Gemini Interactions errors", () => {
 	const noWait = { providerRetryWait: async () => {} };
 
+	it("classifies the plan-eligibility 403 as an account denial, not a dead credential or a quota", async () => {
+		const { fetch, captured } = scripted([
+			() =>
+				jsonError(
+					403,
+					"Using your Google AI plan in third-party apps requires an active Google AI Pro or Google AI Ultra subscription: https://one.google.com/ai",
+					"permission_denied",
+				),
+		]);
+
+		const message = await streamGoogleInteractions(hydrogen, userTurn, { apiKey: "k", fetch, ...noWait }).result();
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorStatus).toBe(403);
+		expect(message.errorMessage).toContain("https://one.google.com/ai");
+		expect(AIError.is(message.errorId, AIError.Flag.AccountPolicy)).toBe(true);
+		expect(AIError.is(message.errorId, AIError.Flag.UsageLimit)).toBe(false);
+		expect(captured.bodies).toHaveLength(1);
+	});
+
 	it("reads an SSE-framed rejection body and denies only the named model", async () => {
 		const body = `event: error\ndata: ${JSON.stringify({
 			error: {
@@ -467,8 +487,8 @@ describe("Gemini Interactions errors", () => {
 		expect(message.errorMessage).toBe(
 			"Gemini API error (400 invalid_request): Model gemini-4-argon is not supported for per-user quota requests.",
 		);
-		expect(AIError.isModelEntitlementDenial(error, "gemini-host", "gemini-4-argon")).toBe(true);
-		expect(AIError.isModelEntitlementDenial(error, "gemini-host", "gemini-4-hydrogen")).toBe(false);
+		expect(AIError.isModelEntitlementDenial(error, "google-ai-ultra", "gemini-4-argon")).toBe(true);
+		expect(AIError.isModelEntitlementDenial(error, "google-ai-ultra", "gemini-4-hydrogen")).toBe(false);
 	});
 
 	it("pauses on a daily cap: one request, a reset time, no upgrade link, and a quota for that model only", async () => {
@@ -509,7 +529,7 @@ describe("Gemini Interactions errors", () => {
 		const message = await streamGoogleInteractions(neon, userTurn, { apiKey: "k", fetch, ...noWait }).result();
 		const error = new AIError.ProviderHttpError(message.errorMessage ?? "", 429);
 
-		expect(AIError.isModelEntitlementDenial(error, "gemini-host", "gemini-4-neon")).toBe(true);
+		expect(AIError.isModelEntitlementDenial(error, "google-ai-ultra", "gemini-4-neon")).toBe(true);
 	});
 
 	it("reads a per-day QuotaFailure of zero as a model refusal even when the text reads as a rate limit", async () => {
@@ -535,7 +555,7 @@ describe("Gemini Interactions errors", () => {
 		const error = new AIError.ProviderHttpError(message.errorMessage ?? "", 429);
 
 		expect(captured.bodies).toHaveLength(1);
-		expect(AIError.isModelEntitlementDenial(error, "gemini-host", "gemini-4-neon")).toBe(true);
+		expect(AIError.isModelEntitlementDenial(error, "google-ai-ultra", "gemini-4-neon")).toBe(true);
 	});
 
 	it("keeps a per-minute 429 transient and retries it in the transport", async () => {
@@ -579,7 +599,7 @@ describe("Gemini Interactions errors", () => {
 			"an unauthorized OAuth client",
 			JSON.stringify({ error: { code: 403, message: "The OAuth client is not authorized to use this API." } }),
 		],
-	])("treats %s as the OAuth client being off: one request, no refresh or rotation", async (_, body) => {
+	])("treats %s as omp's client being off: one request, no refresh or rotation, no upgrade link", async (_, body) => {
 		const { fetch, captured } = scripted([
 			() => new Response(body, { status: 403, headers: { "content-type": "application/json" } }),
 		]);
@@ -587,8 +607,9 @@ describe("Gemini Interactions errors", () => {
 		const message = await streamGoogleInteractions(hydrogen, userTurn, { apiKey: "k", fetch, ...noWait }).result();
 
 		expect(captured.bodies).toHaveLength(1);
-		expect(message.errorMessage).toContain("Google has turned off Gemini access for this sign-in");
+		expect(message.errorMessage).toContain("Google has turned off Gemini access for omp's sign-in");
 		expect(message.errorMessage).toContain("signing in again will not help");
+		expect(message.errorMessage).not.toContain("one.google.com");
 		expect(AIError.isAuthRetryableError(message)).toBe(false);
 		expect(AIError.isAuthRetryableError(new AIError.ProviderHttpError(message.errorMessage ?? "", 403))).toBe(false);
 		expect(AIError.isAccountPolicyError(message)).toBe(false);

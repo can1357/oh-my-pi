@@ -1,6 +1,6 @@
 /**
  * Gemini Interactions API (`google-interactions`): stateless streamed turns on
- * the per-user quota endpoint, which bills the signed-in user's own quota.
+ * the per-user quota endpoint that bills the signed-in user's Google AI plan.
  *
  * Every request resends the full ordered step history with `store: false`.
  * Gemini signs its reasoning in `thought` steps; those steps replay verbatim,
@@ -19,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import type { SseEventObserver } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { requestGoogleAiUltraReconsent } from "../registry/oauth/google-ai-ultra-consent";
 import type {
 	AssistantMessage,
 	Context,
@@ -304,7 +305,7 @@ export function buildInteractionsRequest(
 // ---------------------------------------------------------------------------
 
 /**
- * Google provisions an account's project on first use; for about a minute the
+ * Google provisions a plan user's project on first use; for about a minute the
  * endpoint alternates successes with this 403. It clears by itself, so the
  * request is retried here instead of rotating away from a healthy account.
  */
@@ -317,12 +318,16 @@ const TRANSIENT_MAX_ATTEMPTS = 3;
 const ZERO_DAILY_ALLOWANCE_PATTERN = /\blimit: 0 (?:tokens|requests) per day\b/i;
 const UPGRADE_TIER_PATTERN = /\bupgrade your tier\b/i;
 const RETRY_IN_PATTERN = /\bretry in\b/i;
+/** Google AI plans page: where an account without an eligible plan upgrades. */
+const GOOGLE_AI_PLANS_URL =
+	"https://one.google.com/ai?utm_source=ai_studio&utm_medium=web&utm_campaign=ais_gemini_api_upsell&sc=OgIICg&g1_landing_page=75";
+const GOOGLE_ONE_URL_PATTERN = /https:\/\/one\.google\.com\/\S+/;
 const UNSUPPORTED_LOCATION_PATTERN = /\blocation is not supported\b|\bnot available in your current location\b/i;
-/** The way past a daily cap or a missing allowance: the `google` provider's API key. */
+/** The plan's way past a daily cap or a missing entitlement: the `google` provider's API key. */
 const GEMINI_API_KEY_HINT = "use a Gemini API key (GEMINI_API_KEY)";
-/** A token whose grant lacks a scope the endpoint needs: only signing in again heals it. */
+/** A token whose grant lacks the plan scope: only re-consent at Google heals it. */
 const INSUFFICIENT_SCOPES_PATTERN = /\binsufficient authentication scopes\b/i;
-/** Google switched off the OAuth client or the API for it: no account action helps. */
+/** Google switched off omp's OAuth client or the API for it: no account action helps. */
 const CLIENT_NOT_AUTHORIZED_PATTERN = /\bOAuth client is not authorized\b/i;
 
 function isScopeInsufficient(status: number, error: InteractionError | undefined, detail: string): boolean {
@@ -427,13 +432,19 @@ function httpError(
 	// Copy stays classifiable: AIError.isClientAccessDisabledMessage keeps it out of refresh and rotation.
 	if (status === 403 && (error?.reason === "SERVICE_DISABLED" || CLIENT_NOT_AUTHORIZED_PATTERN.test(detail))) {
 		return fail(
-			`Google has turned off Gemini access for this sign-in right now; signing in again will not help. Try again later or ${GEMINI_API_KEY_HINT}.`,
+			`Google has turned off Gemini access for omp's sign-in right now; signing in again will not help. Try again later or ${GEMINI_API_KEY_HINT}.`,
 		);
 	}
 	// The sign-in stays stored: a grant without the scope (declined, or turned off at Google) is off, not dead.
 	if (isScopeInsufficient(status, error, detail)) {
 		return fail(
-			"Gemini access is off for this Google sign-in (declined at sign-in or turned off at https://myaccount.google.com/permissions). Sign in again to turn it on.",
+			"Your Google AI Ultra plan is off for this Google account (declined at sign-in or turned off at https://myaccount.google.com/connections). Run /login google-ai-ultra to turn it on.",
+		);
+	}
+	if (status === 403 && AIError.isGoogleAiPlanRequiredText(detail)) {
+		const upgradeUrl = GOOGLE_ONE_URL_PATTERN.exec(detail)?.[0].replace(/[.,)]+$/, "") ?? GOOGLE_AI_PLANS_URL;
+		return fail(
+			`Using your Google AI Ultra plan in omp requires an active Google AI Ultra subscription. Upgrade to Google AI Ultra at ${upgradeUrl}, or ${GEMINI_API_KEY_HINT}.`,
 		);
 	}
 	if (status === 400 && UNSUPPORTED_LOCATION_PATTERN.test(detail)) {
@@ -717,7 +728,7 @@ const streamGoogleInteractionsOnce = (
 			const headers: Record<string, string> = {
 				...model.headers,
 				...options.headers,
-				// The User-Agent stays this exact `omp/<semver>`; no header override may replace it.
+				// Google attributes plan traffic by this exact `omp/<semver>`; no header override may replace it.
 				"User-Agent": USER_AGENT,
 				Authorization: `Bearer ${apiKey}`,
 				"Content-Type": "application/json",
@@ -770,6 +781,10 @@ const streamGoogleInteractionsOnce = (
 				}
 				transportOwnedStatus = AIError.isTransientStatus(response.status);
 				transportRetriedStatus = response.status === 503 || response.status === 504;
+				// The next user-initiated sign-in must force Google's consent screen.
+				if (isScopeInsufficient(response.status, error, error?.message ?? bodyText)) {
+					await requestGoogleAiUltraReconsent();
+				}
 				throw httpError(response.status, error, bodyText, response.headers, model.id);
 			}
 			await notifyProviderResponse(options, response, model, response.headers.get("x-goog-request-id"));

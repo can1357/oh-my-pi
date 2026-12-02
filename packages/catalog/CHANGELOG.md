@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the google-ai-ultra provider with Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite included in the signed-in Google AI Ultra plan
+- Added the Google AI Ultra plan's accepted thinking levels per model, with thinking that cannot be switched off on Flash-Lite
+- Added Google AI Ultra's Gemini 3.5 Flash-Lite as the last fast-tier default so background work stays on the plan pool
+
+### Changed
+
+- `/login` lists Google (Google AI Ultra plan first, then Gemini API key) at the top
+
 ### Fixed
 
 - Fixed Antigravity CLI usage showing $0: its models now carry their API list prices, so plan usage shows the pay-as-you-go equivalent cost
