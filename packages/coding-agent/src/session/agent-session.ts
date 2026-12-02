@@ -9555,7 +9555,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.model });
+		return normalizeModelContextImages(images, {
+			model: this.model,
+			autoResize: cfgImagesAutoResize.get(this.settings),
+		});
 	}
 
 	/**
@@ -9587,8 +9590,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return notices;
 	}
 
-	#normalizeAgentMessageImages<T extends AgentMessage>(message: T): Promise<T> {
-		return this.#providerBoundary.normalizeAgentMessageImages(message);
+	#normalizeAgentMessageImages<T extends AgentMessage>(message: T, autoResize = true): Promise<T> {
+		return this.#providerBoundary.normalizeAgentMessageImages(message, autoResize);
 	}
 
 	#magicKeywordEnabled(keyword: MagicKeywordId): boolean {
@@ -10643,8 +10646,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Auto-read @filepath mentions
 			const fileMentions = extractFileMentions(expandedText);
 			if (fileMentions.length > 0) {
+				const autoResizeImages = cfgImagesAutoResize.get(this.settings);
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
-					autoResizeImages: cfgImagesAutoResize.get(this.settings),
+					autoResizeImages,
 					useHashLines: resolveFileDisplayMode(this).hashLines,
 					// Mentions display tagged rows like `read`: record them where edit
 					// checks provenance, the tool session's store.
@@ -10653,8 +10657,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: (this.editStore ??= new EditStore()),
 					signal: setupAbort.signal,
 				});
+				// Attached-file images follow images.autoResize for the WebP pass too; other payloads keep the cap.
 				for (const fileMentionMessage of fileMentionMessages) {
-					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage));
+					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage, autoResizeImages));
 				}
 			}
 
