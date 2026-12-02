@@ -304,6 +304,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			return storage.health.check({ ...rest, baseUrlResolver: tableResolver(baseUrls) });
 		},
 
+		"limits.credentialBlocks": (storage, provider, sessionId, modelId) =>
+			storage.limits.credentialBlocks(provider, sessionId, modelId),
 		"limits.markReached": (storage, provider, sessionId, options) =>
 			storage.limits.markReached(provider, sessionId, options),
 		"limits.rotate": (storage, provider, sessionId, options) => storage.limits.rotate(provider, sessionId, options),
