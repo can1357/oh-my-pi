@@ -1352,6 +1352,8 @@ fn draw_labels(
 	const SHARED: u8 = 0b100;
 	// Route marks and subgraph titles.
 	const MARK: u8 = 0b1000;
+	// Frames and boxes: all the canvas holds yet.
+	const DRAWN: u8 = 0b1_0000;
 	let titles: Vec<(i32, i32)> = graph
 		.subgraphs
 		.iter()
@@ -1383,6 +1385,13 @@ fn draw_labels(
 			flags.add(x, y, SHARED);
 		}
 	}
+	for x in 0..graph.canvas.width() {
+		for y in 0..graph.canvas.height() {
+			if graph.canvas.get(x, y).is_some_and(|cell| !cell.is_space()) {
+				flags.add(x, y, DRAWN);
+			}
+		}
+	}
 	// A frame wall, not a corner or a junction, that the stroke crosses. Box
 	// borders look the same, but labels never overlap boxes.
 	let (across, down) = line_chars(EdgeStyle::Solid, graph.config.use_ascii);
@@ -1403,7 +1412,7 @@ fn draw_labels(
 					&& (left..left + width).all(|x| {
 						let axes = flags.get(x, row);
 						x >= 0 && row >= 0
-							&& (graph.canvas.get(x, row).is_none_or(Cell::is_space)
+							&& (axes & DRAWN == 0
 								|| std::mem::take(&mut wall)
 									&& own_line.cell(x, row).is_some_and(|c| crosses_wall(x, row, c)))
 							&& axes & MARK == 0
