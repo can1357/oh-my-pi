@@ -8,6 +8,7 @@ import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
 import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { nativeShell } from "../../helpers/native-shell";
 
 const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
@@ -98,5 +99,25 @@ describe("IRC tool activity visibility", () => {
 		expect(tree).toContain("Main");
 		expect(tree).toContain(body);
 		expect(renderTranscript(ctx).join("\n")).toContain(body);
+	});
+
+	it("stands IRC cards in Tern's transcript as notes, so they fold into the work run around them", async () => {
+		const { ctx, helpers } = context();
+		await using ui = await nativeShell(ctx.shell);
+		helpers.addMessageToChat(messages[0]!);
+		helpers.addMessageToChat({
+			role: "user",
+			content: '<irc from="parent" agent="Main">\nkeep going\n</irc>',
+			parentIrc: { from: "Main", body: "keep going" },
+			attribution: "agent",
+			timestamp: Date.now(),
+		} satisfies UserMessage);
+		const blocks = ui
+			.surface()
+			.main.filter(node => node.p.role === "omp.activity" || String(node.p.role).startsWith("omp.irc."));
+		expect(blocks.map(node => [node.p.role, node.p.chatPart])).toEqual([
+			["omp.activity", "note"],
+			["omp.irc.incoming", "note"],
+		]);
 	});
 });
