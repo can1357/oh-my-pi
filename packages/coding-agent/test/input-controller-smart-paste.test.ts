@@ -19,7 +19,7 @@ import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { $which } from "@oh-my-pi/pi-utils";
 import { chipLabel } from "../src/ui/composer/attachments";
-import { createInputContext } from "./helpers/tcodingagen16";
+import { createInputContext, nextCall } from "./helpers/tcodingagen16";
 
 type Clipboard = ConstructorParameters<typeof InputController>[1];
 
@@ -369,5 +369,57 @@ describe("bracketed paste into the composer", () => {
 		t.paste("/tmp/screenshot.png");
 		expect(t.handleImagePathPaste).toHaveBeenCalledWith("/tmp/screenshot.png");
 		expect(t.handleImagePaste).not.toHaveBeenCalled();
+	});
+
+	it.each(["bracketed paste", "OSC 5522"])(
+		"pastes plain text instead of the staged RTFD path from %s",
+		async source => {
+			const path = "/Users/timmy/Library/Group Containers/group.com.apple.coreservices.useractivityd/example.rtfd";
+			const pastedPath = path.replace("Group Containers", "Group\\ Containers");
+			const copiedText = "Text copied on iPhone";
+			const readText = vi.fn(async () => copiedText);
+			const t = wired({ readImage: async () => null, readText, readMacFileUrls: async () => [path] });
+			t.fn.shell.paste.mockImplementation((text: string) => {
+				t.input.dispatch(t.ctx, { type: "paste", paste: { text } });
+				return true;
+			});
+			const inserted = nextCall(t.insertText);
+
+			if (source === "bracketed paste") {
+				t.paste(pastedPath);
+			} else {
+				const textMime = Buffer.from("text/plain").toString("base64");
+				for (const raw of [
+					"\x1b]5522;type=read:status=OK\x07",
+					`\x1b]5522;type=read:status=DATA:mime=${textMime}\x07`,
+					"\x1b]5522;type=read:status=DONE\x07",
+					"\x1b]5522;type=read:status=OK\x07",
+					`\x1b]5522;type=read:status=DATA:mime=${textMime};${Buffer.from(pastedPath).toString("base64")}\x07`,
+					"\x1b]5522;type=read:status=DONE\x07",
+				])
+					t.input.dispatch(t.ctx, { type: "osc", raw });
+			}
+
+			await inserted;
+			expect(t.editor.text()).toBe(copiedText);
+			expect(readText).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("keeps a pasted RTFD path when the clipboard file URL belongs to another item", async () => {
+		const pastedPath = "/tmp/staged-example.rtfd";
+		const readText = vi.fn(async () => "unrelated clipboard text");
+		const t = wired({
+			readImage: async () => null,
+			readText,
+			readMacFileUrls: async () => ["/tmp/other.rtfd"],
+		});
+		const inserted = nextCall(t.insertText);
+
+		t.paste(pastedPath);
+
+		await inserted;
+		expect(t.editor.text()).toBe(pastedPath);
+		expect(readText).not.toHaveBeenCalled();
 	});
 });
