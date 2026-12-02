@@ -107,4 +107,13 @@ describe("InteractiveMode command reports", () => {
 		expect(h.mode.shell.overlays.open()).toBe(false);
 		expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
 	});
+
+	it("does not open a context report whose transcript was reset while its estimate was pending", async () => {
+		goNative();
+		const pending = h.mode.handleContextCommand();
+		h.mode.resetTranscript();
+		await pending;
+
+		expect(h.mode.shell.overlays.open()).toBe(false);
+	});
 });
