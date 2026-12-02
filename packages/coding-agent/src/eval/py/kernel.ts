@@ -24,6 +24,8 @@ import { stageRunnerScript } from "../runner-cache";
 import { indexPreludeSnippets, samePreludeSnippet } from "../prelude-sync";
 import { PYTHON_PRELUDE } from "./prelude";
 import RUNNER_SCRIPT from "./runner.py" with { type: "text" };
+import { touchHookEnv } from "../touch-hook/env";
+import { touchHookDir } from "../touch-hook/stage";
 import {
 	enumeratePythonRuntimes,
 	filterEnv,
@@ -388,6 +390,9 @@ export class PythonKernel extends BaseKernel {
 		for (const [key, value] of Object.entries(options.env ?? {})) {
 			if (typeof value === "string") spawnEnv[key] = value;
 		}
+		// Logs what each cell, and the Python, Node and Bun it starts, change once the cell names a touch channel
+		// (`PI_TOUCH_SOCK`; see ../touch-hook/env.ts).
+		Object.assign(spawnEnv, touchHookEnv(await touchHookDir(), spawnEnv));
 		spawnEnv.PYTHONUNBUFFERED = "1";
 		spawnEnv.PYTHONIOENCODING = "utf-8";
 		// UTF-8 mode: text-mode subprocess pipes otherwise decode with the ANSI code page on
