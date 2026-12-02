@@ -44,7 +44,7 @@ describe("status segment gallery", () => {
 		async preset => {
 			const { symbols } = loadThemeSync("dark", { symbolPreset: preset });
 			const advisor = symbols.icon("advisor");
-			const advisorCost = preset === "ascii" ? `0.08 ${advisor}` : `${advisor} 0.08`;
+			const advisorCost = preset === "ascii" ? `0.08 ${advisor}` : `${advisor} 0.08 (adv)`;
 			const subscription = symbols.icon("subscription");
 			const subscriptionUnit = preset === "nerd" ? `${subscription} ` : "S";
 			expect(await rows("cost", 0, preset)).toEqual([`$0.42 ★ 2 + ${advisorCost}`]);

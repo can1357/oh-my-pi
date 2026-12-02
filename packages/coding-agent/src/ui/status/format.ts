@@ -130,7 +130,7 @@ export function billingSummary(billing: Billing, symbols: SymbolSet): string | u
 		const unit = shown === usingSubscription ? "" : usingSubscription ? subscriptionUnit : "$";
 		const amount = `${unit}${advisorCost.toFixed(billing.digits)}`;
 		const advisor = symbols.icon("advisor") || "(adv)";
-		const labelled = advisor === "(adv)" ? `${amount} ${advisor}` : `${advisor} ${amount}`;
+		const labelled = advisor === "(adv)" ? `${amount} ${advisor}` : `${advisor} ${amount} (adv)`;
 		parts.push(parts.length > 0 ? `+ ${labelled}` : labelled);
 	}
 	return parts.length > 0 ? parts.join(" ") : undefined;

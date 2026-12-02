@@ -253,8 +253,9 @@ export function createStatusLine(props: StatusLineProps): {
 	const bottoms = { full: bottom("both"), left: bottom("left") };
 	const chrome: StatusChrome = {
 		composerStatus(cx, attachment, width) {
-			const row = cx.paint(tops[attachment], width).rows[0];
-			return row ? { content: row, width: visibleWidth(row) } : undefined;
+			const [row, overflow] = cx.paint(tops[attachment], width).rows;
+			if (!row) return undefined;
+			return { content: row, width: visibleWidth(row), ...(overflow ? { overflow } : {}) };
 		},
 		bottomBar: (cx, groups, width) => cx.paint(bottoms[groups], width).rows[0] ?? "",
 	};
