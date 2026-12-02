@@ -7,6 +7,7 @@
 ### Fixed
 
 - ai& models are named by their upstream model name instead of their description; the description shows in model details
+- Command Code's Tencent Hy4 Flash no longer fails with `400 unsupported_model`; requests now go to the chat completions endpoint it is served on ([#21374](https://github.com/can1357/oh-my-pi/issues/21374))
 
 ## [19.4.1] - 2026-12-01
 
