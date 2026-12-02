@@ -272,6 +272,7 @@ import { recoverAskHtml } from "../tools/ask";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
+	demotePersistTabsForOwner,
 	freezeTabsForOwner,
 	releaseIdleTabsForOwner,
 	releaseTabsForOwner,
@@ -7546,6 +7547,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Hand `persist` tabs from the conversation being replaced back to the idle-close
+	 * sweep (issue #21359). `persist` is a conversation-scoped opt-out: a tab opened in a
+	 * conversation the user left must not pin its browser host — and WebKit's renderer
+	 * and network processes — for the rest of the process. A relay page stays the user's.
+	 */
+	#releasePersistedBrowserTabs(): void {
+		const ownerId = this.#eval.getKernelOwnerId();
+		if (!ownerId) return;
+		const demoted = demotePersistTabsForOwner(ownerId);
+		if (demoted === 0) return;
+		logger.debug("Returned persisted browser tabs to idle close across a conversation boundary", {
+			ownerId,
+			demoted,
+		});
+		const idleSec = cfgBrowserIdleCloseSec.get(this.settings);
+		if (idleSec > 0) armIdleCloseForOwner(ownerId, idleSec * 1000);
+	}
+
+	/**
 	 * Turn-settle checkpoint for owned headless browser tabs (issue #8246).
 	 * Close tabs idle past `browser.idleCloseSec` as the memory backstop,
 	 * then freeze the survivors so idle animated pages stop burning CPU/GPU
@@ -7980,6 +8000,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.refreshBaseSystemPrompt();
 		await this.#extensionRunner?.emit({ type: "session_clear" });
 
+		this.#releasePersistedBrowserTabs();
 		return { droppedCount };
 	}
 
@@ -13557,6 +13578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
+			this.#releasePersistedBrowserTabs();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) {
@@ -13609,10 +13631,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const leafId = this.#resolveForkLeaf(entryId);
 			// Await inside the `using` scope so the transition stays open until it settles.
 			// Kept tool results may cite `local://N.log`, so the fork carries the spills too.
-			return await this.#branchIntoNewSession("fork", leafId, leafId, {
+			const forked = await this.#branchIntoNewSession("fork", leafId, leafId, {
 				copyArtifacts: true,
 				requireIdleFor,
 			});
+			if (forked) this.#releasePersistedBrowserTabs();
+			return forked;
 		}
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		const previousSessionFile = this.sessionFile;
@@ -13687,6 +13711,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
+			this.#releasePersistedBrowserTabs();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
@@ -15600,6 +15625,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else this.emitNotice("warning", modelFallbackWarning);
 			}
 			if (switchingToDifferentSession) this.#recordActivation();
+			this.#releasePersistedBrowserTabs();
 			return true;
 		} catch (error) {
 			this.sessionManager.restoreState(previousSessionState);

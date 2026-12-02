@@ -22,9 +22,14 @@ import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/s
 import { acquireBrowser, getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import {
 	acquireTab,
+	armIdleCloseForOwner,
+	demotePersistTabsForOwner,
 	getTabsMapForTest,
+	hasIdleCloseTimerForTest,
+	isIdleCloseCandidate,
 	releaseTab,
 	releaseTabsForOwner,
+	type TabSession,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { browserHarness, resultText, toolSession } from "../helpers/Ucodingagen5";
@@ -145,6 +150,86 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 			expect([...getTabsMapForTest().keys()]).toEqual(owner ? ["parent-tab"] : []);
 		},
 	);
+});
+
+describe("browser lifecycle — persist is scoped to its conversation", () => {
+	function stubTab(name: string, overrides: Record<string, unknown> = {}): TabSession {
+		return {
+			name,
+			backend: "webkit",
+			kindTag: "webkit",
+			state: "alive",
+			pending: new Map(),
+			ownerSessionId: "session-A",
+			persist: true,
+			lastActivityAt: 0,
+			...overrides,
+		} as unknown as TabSession;
+	}
+
+	it("demotes omp-launched persist tabs on a conversation boundary, keeping relay pages", () => {
+		const tabs = getTabsMapForTest();
+		const owned = stubTab("persist-owned");
+		const relay = stubTab("persist-relay", { kindTag: "relay" });
+		const adopted = stubTab("persist-tern", {
+			backend: "tern",
+			kindTag: "tern",
+			ternTab: { adopted: { block: 3 } },
+		});
+		const otherOwner = stubTab("persist-other", { ownerSessionId: "session-B" });
+		const plain = stubTab("persist-plain", { persist: false });
+		for (const tab of [owned, relay, adopted, otherOwner, plain]) tabs.set(tab.name, tab);
+		try {
+			expect(demotePersistTabsForOwner("session-A")).toBe(1);
+			expect(owned.persist).toBe(false);
+			expect(relay.persist).toBe(true);
+			expect(adopted.persist).toBe(true);
+			expect(otherOwner.persist).toBe(true);
+			expect(plain.persist).toBe(false);
+			expect(demotePersistTabsForOwner("")).toBe(0);
+			// A demoted tab returns to the idle-close sweep instead of staying exempt.
+			expect(isIdleCloseCandidate(owned, "session-A", 60_000, 30_000)).toBe(true);
+			expect(isIdleCloseCandidate(relay, "session-A", 60_000, 30_000)).toBe(false);
+		} finally {
+			for (const tab of [owned, relay, adopted, otherOwner, plain]) tabs.delete(tab.name);
+		}
+	});
+
+	it("reaps a demoted persist tab on the idle timer without another turn", async () => {
+		vi.useFakeTimers();
+		const closed = Promise.withResolvers<void>();
+		const tab = stubTab("persist-timer", {
+			targetId: "1",
+			browser: {
+				key: "webkit:persist-timer",
+				kind: { kind: "webkit", path: "/nonexistent/ABHost" },
+				refCount: 1,
+				webkit: {
+					close: () => {
+						closed.resolve();
+						return Promise.resolve();
+					},
+				},
+			},
+			ternTab: {
+				product: "WebKit",
+				adopted: undefined,
+				discardRuntime: () => undefined,
+				close: async () => undefined,
+			},
+		});
+		getTabsMapForTest().set(tab.name, tab);
+		try {
+			expect(demotePersistTabsForOwner("session-A")).toBe(1);
+			armIdleCloseForOwner("session-A", 60_000);
+			expect(hasIdleCloseTimerForTest("session-A")).toBe(true);
+			vi.advanceTimersByTime(90_000);
+			await closed.promise;
+			expect(getTabsMapForTest().has("persist-timer")).toBe(false);
+		} finally {
+			getTabsMapForTest().delete("persist-timer");
+		}
+	});
 });
 
 describe("browser lifecycle — close deadlines", () => {
