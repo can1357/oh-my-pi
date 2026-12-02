@@ -15,7 +15,7 @@ const model = modelRegistry.find("web", "parallel");
 if (!model) throw new Error("Expected bundled web/parallel model");
 afterAll(() => anonymous.close());
 
-const endpoint = "https://api.parallel.ai/v1beta/search";
+const endpoint = "https://api.parallel.ai/v1/search";
 const article = {
 	title: "Parallel result",
 	url: "https://example.com/article",
@@ -29,7 +29,7 @@ const source = {
 	snippet: "First excerpt\n\nSecond excerpt",
 	publishedDate: "2025-01-01",
 };
-const defaults = { mode: "fast", excerpts: { max_chars_per_result: 10_000 } };
+const defaults = { mode: "fast", max_chars_total: 100_000 };
 const oauth = {
 	listAuthCredentials: async () => [
 		{ id: 1, credential: { type: "oauth", access: "token", expires: Date.now() + 60_000, accountId: "account" } },
@@ -94,6 +94,16 @@ describe("Parallel REST", () => {
 		});
 	});
 
+	it.each([
+		[undefined, "fast"],
+		["fast", "fast"],
+		["research", "basic"],
+	] as const)("sends option mode %s as v1 mode %s", async (mode, expected) => {
+		const f = fixture();
+		await searchWithParallel("query", ["query"], { mode, fetch: f.fetch }, oauth);
+		expect(f.request()).toMatchObject({ url: endpoint, body: { mode: expected } });
+	});
+
 	it("uses a stored API key instead of anonymous MCP and maps public sources", async () => {
 		const f = fixture();
 		expect(await searchParallel({ query: "query", fetch: f.fetch }, restKey())).toMatchObject({
@@ -101,9 +111,10 @@ describe("Parallel REST", () => {
 			requestId: "search-1",
 			sources: [{ ...source, ageSeconds: expect.any(Number) }],
 		});
-		expect(f.request()).toMatchObject({
+		expect(f.request()).toEqual({
 			url: endpoint,
-			headers: { "x-api-key": "parallel-key", "parallel-beta": "search-extract-2025-10-10" },
+			headers: { Accept: "application/json", "Content-Type": "application/json", "x-api-key": "parallel-key" },
+			body: { objective: "query", search_queries: ["query"], ...defaults },
 		});
 	});
 
@@ -135,7 +146,7 @@ describe("Parallel REST", () => {
 				...defaults,
 				objective,
 				search_queries: [objective],
-				source_policy: policy,
+				advanced_settings: { source_policy: policy },
 			});
 		},
 	);

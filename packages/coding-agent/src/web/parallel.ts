@@ -3,8 +3,9 @@ import type { AgentStorageApi } from "../session/agent-storage";
 import { findCredential, withHardTimeout } from "./search/providers/utils";
 
 const PARALLEL_API_URL = "https://api.parallel.ai";
-export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1beta/search`;
-export const PARALLEL_BETA_HEADER = "search-extract-2025-10-10";
+export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1/search`;
+/** Excerpt budget across all results: the beta per-result cap of 10,000 chars over its default 10 results. */
+export const PARALLEL_MAX_CHARS_TOTAL = 100_000;
 
 export interface ParallelUsageItem {
 	name?: string;
@@ -28,7 +29,7 @@ export interface ParallelSearchResult {
 
 export interface ParallelSearchOptions {
 	mode?: "fast" | "research";
-	maxCharsPerResult?: number;
+	maxCharsTotal?: number;
 	signal?: AbortSignal;
 	fetch?: FetchImpl;
 }
@@ -126,13 +127,11 @@ function getAuthHeaders(apiKey: string): {
 	Accept: string;
 	"Content-Type": string;
 	"x-api-key": string;
-	"parallel-beta": string;
 } {
 	return {
 		Accept: "application/json",
 		"Content-Type": "application/json",
 		"x-api-key": apiKey,
-		"parallel-beta": PARALLEL_BETA_HEADER,
 	};
 }
 
@@ -229,10 +228,9 @@ export async function searchWithParallel(
 		body: JSON.stringify({
 			objective,
 			search_queries: queries,
-			mode: options.mode === "research" ? "one-shot" : "fast",
-			excerpts: {
-				max_chars_per_result: options.maxCharsPerResult ?? 10_000,
-			},
+			// Beta `fast` and `one-shot` (research) map to their v1 replacements, `fast` and `basic`.
+			mode: options.mode === "research" ? "basic" : "fast",
+			max_chars_total: options.maxCharsTotal ?? PARALLEL_MAX_CHARS_TOTAL,
 		}),
 		signal: withHardTimeout(options.signal),
 	});

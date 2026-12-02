@@ -4,7 +4,7 @@ import { callMCP } from "../../../mcp/json-rpc";
 import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import {
-	PARALLEL_BETA_HEADER,
+	PARALLEL_MAX_CHARS_TOTAL,
 	PARALLEL_SEARCH_URL,
 	ParallelApiError,
 	type ParallelSearchResult,
@@ -27,7 +27,7 @@ const PARALLEL_QUERY_SYNTAX = { phrases: true, negation: true, or: true } as con
 /** Public MCP accepts search operators in search_queries instead of REST source_policy. */
 const PARALLEL_MCP_QUERY_SYNTAX = { ...PARALLEL_QUERY_SYNTAX, site: true, dateRange: true } as const;
 
-/** Parallel `source_policy` (beta Search API): bare-host allow/deny lists + freshness floor. */
+/** Parallel `advanced_settings.source_policy` (v1 Search API): bare-host allow/deny lists + freshness floor. */
 interface ParallelSourcePolicy {
 	include_domains?: string[];
 	exclude_domains?: string[];
@@ -181,16 +181,13 @@ async function searchWithAuthStorage(
 					Accept: "application/json",
 					"Content-Type": "application/json",
 					"x-api-key": key,
-					"parallel-beta": PARALLEL_BETA_HEADER,
 				},
 				body: JSON.stringify({
 					objective,
 					search_queries: queries,
 					mode: "fast",
-					excerpts: {
-						max_chars_per_result: 10_000,
-					},
-					...(sourcePolicy && { source_policy: sourcePolicy }),
+					max_chars_total: PARALLEL_MAX_CHARS_TOTAL,
+					...(sourcePolicy && { advanced_settings: { source_policy: sourcePolicy } }),
 				}),
 				signal: withHardTimeout(params.signal, params.timeoutMs),
 			});
