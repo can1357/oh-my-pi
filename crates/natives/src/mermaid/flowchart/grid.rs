@@ -40,8 +40,8 @@ pub fn reserve_spot_in_grid(
 	let direction = graph.config.direction;
 	while graph.grid.contains_key(&requested) {
 		match direction {
-			LayoutDirection::LR => requested.y += 4,
-			LayoutDirection::TD => requested.x += 4,
+			LayoutDirection::LR => requested.y += routing::RANK_PITCH,
+			LayoutDirection::TD => requested.x += routing::RANK_PITCH,
 		}
 	}
 
@@ -338,7 +338,13 @@ pub fn offset_drawing_for_subgraphs(graph: &mut AsciiGraph) {
 
 	graph.offset_x = offset_x;
 	graph.offset_y = offset_y;
-	for subgraph in &mut graph.subgraphs {
+	// An empty subgraph's bounds are never laid out; shifting them on every
+	// redraw would push its 1×1 box, and the canvas, further out each time.
+	for subgraph in graph
+		.subgraphs
+		.iter_mut()
+		.filter(|subgraph| !subgraph.nodes.is_empty())
+	{
 		subgraph.min_x += offset_x;
 		subgraph.min_y += offset_y;
 		subgraph.max_x += offset_x;
@@ -377,12 +383,17 @@ pub fn create_mapping(graph: &mut AsciiGraph) {
 	// A rerouted repeat may need to pass outside the first row (LR) or column
 	// (TD) of nodes to reach a free port; leave a corridor there, and drop it
 	// again below when no route uses it.
-	let corridor = if repeats.contains(&true) { 4 } else { 0 };
+	let corridor = if repeats.contains(&true) {
+		routing::RANK_PITCH
+	} else {
+		0
+	};
 	let layering = layering::layer(graph);
 	for row in &layering.order {
 		for &node in row {
+			let pitch = routing::RANK_PITCH;
 			let (level, position) =
-				(layering.rank[node] as i32 * 4, layering.slot[node] as i32 * 4 + corridor);
+				(layering.rank[node] as i32 * pitch, layering.slot[node] as i32 * pitch + corridor);
 			let requested = match direction {
 				LayoutDirection::LR => GridCoord::new(level, position),
 				LayoutDirection::TD => GridCoord::new(position, level),
@@ -424,13 +435,22 @@ pub fn create_mapping(graph: &mut AsciiGraph) {
 			}
 		}
 	}
+	let centers = graph
+		.nodes
+		.iter()
+		.filter_map(|n| n.grid_coord.map(|p| p.x + 1))
+		.collect();
 	// Label placement widens columns, so it keeps declaration order.
 	for edge in 0..graph.edges.len() {
 		let path = graph.edges[edge].path.clone();
 		increase_grid_size_for_path(graph, &path, graph.edges[edge].has_arrow_start);
-		routing::determine_label_line(graph, edge);
+		routing::determine_label_line(graph, edge, &centers);
 	}
 
+	position_drawings(graph);
+}
+
+pub(super) fn position_drawings(graph: &mut AsciiGraph) {
 	for node in 0..graph.nodes.len() {
 		if let Some(grid_coordinate) = graph.nodes[node].grid_coord {
 			graph.nodes[node].drawing_coord = Some(grid_to_drawing_coord(graph, grid_coordinate));

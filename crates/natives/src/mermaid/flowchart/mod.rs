@@ -249,7 +249,8 @@ pub struct AsciiEdge {
 	/// Edge label (empty when none).
 	pub text:             String,
 	pub path:             Vec<GridCoord>,
-	pub label_line:       Vec<GridCoord>,
+	/// Index of the chosen pair of adjacent points in `path`.
+	pub label_segment:    Option<usize>,
 	pub start_dir:        Dir,
 	pub end_dir:          Dir,
 	pub style:            EdgeStyle,

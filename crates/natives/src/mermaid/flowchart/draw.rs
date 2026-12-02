@@ -1,10 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+	borrow::Cow,
+	collections::{HashMap, HashSet},
+};
 
 use super::{
 	AsciiEdge, AsciiGraph, BundleKind, Dir, EdgeBundle, EdgeStyle, GridCoord, NodeId, NodeShape,
 	SubgraphId,
 	grid::{grid_to_drawing_coord, line_to_drawing},
-	routing::determine_direction,
+	routing::{RANK_PITCH, determine_direction, edge_label_size},
 	shapes::{LabelArea, ShapeDimensions, corners::corners, shape_attachment_point},
 };
 use crate::mermaid::{
@@ -381,12 +384,14 @@ const fn reverse_direction(dir: Dir) -> Dir {
 	}
 }
 
-/// Drawing coordinates of an edge's path: [`line_to_drawing`], except that a
-/// parallel edge sharing a port with another edge moves its stem segment beside
-/// that edge's stem, so the two lines, tee and arrowhead stay apart. The end
-/// stem moves when another edge leaves the port it enters; the start stem of a
-/// repeated edge moves when another edge already uses the port it leaves.
-fn edge_drawing_path(graph: &AsciiGraph, edge: &AsciiEdge) -> Vec<DrawingCoord> {
+/// Drawing coordinates of an edge's path: [`line_to_drawing`], with stems of
+/// parallel edges moved apart.
+///
+/// A parallel edge sharing a port with another edge moves its stem segment
+/// beside that edge's stem, so the two lines, tee and arrowhead stay apart. The
+/// end stem moves when another edge leaves the port it enters; the start stem
+/// of a repeated edge moves when another edge already uses the port it leaves.
+pub fn edge_drawing_path(graph: &AsciiGraph, edge: &AsciiEdge) -> Vec<DrawingCoord> {
 	let mut coords = line_to_drawing(graph, &edge.path);
 	let n = edge.path.len();
 	if n < 3 || edge.from == edge.to {
@@ -639,45 +644,19 @@ fn draw_corners(graph: &AsciiGraph, path: &[GridCoord], drawing_path: &[DrawingC
 
 /// The label of `edge`, or `None` when it has none.
 fn edge_label(
-	graph: &AsciiGraph,
+	id: usize,
+	layer: usize,
 	edge: &AsciiEdge,
-	drawing_path: &[DrawingCoord],
-) -> Option<EdgeLabel> {
-	if edge.text.is_empty() || edge.path.is_empty() {
-		return None;
-	}
-	let line = if let [a, b] = edge.label_line.as_slice() {
-		edge
-			.path
-			.array_windows()
-			.enumerate()
-			.find_map(|(i, [from, to])| {
-				(from == a && to == b).then(|| vec![drawing_path[i], drawing_path[i + 1]])
-			})
-			.unwrap_or_else(|| line_to_drawing(graph, &edge.label_line))
-	} else {
-		line_to_drawing(graph, &edge.label_line)
-	};
-	let upward = match (edge.path.first(), edge.path.last()) {
-		(Some(start), Some(end)) if edge.path.len() >= 2 && end.y < start.y => Some(true),
-		(Some(start), Some(end)) if edge.path.len() >= 2 && end.y > start.y => Some(false),
-		_ => None,
-	};
-	let (Some(first), Some(second)) = (line.first(), line.get(1)) else {
-		return None;
-	};
-	let min_x = first.x.min(second.x);
-	let max_x = first.x.max(second.x);
-	let min_y = first.y.min(second.y);
-	let max_y = first.y.max(second.y);
-	let middle_x = min_x + (max_x - min_x).div_euclid(2);
-	let mut middle_y = min_y + (max_y - min_y).div_euclid(2);
-	if let Some(upward) = upward.filter(|_| min_x == max_x) {
-		let offset = 1.max((max_y - min_y).div_euclid(4));
-		middle_y += if upward { offset } else { -offset };
-	}
-	let lines: Vec<(String, i32)> = split_lines(&edge.text)
+	drawing_path: Vec<DrawingCoord>,
+) -> Option<EdgeLabel<'_>> {
+	let primary = edge.label_segment?;
+	let line = [drawing_path[primary], drawing_path[primary + 1]];
+	let bias = (edge.path.first()?.y - edge.path.last()?.y).signum();
+	let lines = split_lines(&edge.text)
 		.map(|line| {
+			if !line.contains(' ') {
+				return (Cow::Borrowed(line), display_width(line) as i32);
+			}
 			// Protect only lone spaces: replacing the space of a space plus
 			// combining mark would split that grapheme into two cells.
 			let mut text = String::with_capacity(line.len());
@@ -690,43 +669,25 @@ fn edge_label(
 				}
 				width += grapheme_width(grapheme) as i32;
 			}
-			(text, width)
+			(Cow::Owned(text), width)
 		})
-		.collect();
-	let vertical = min_x == max_x;
-	let centers = if vertical {
-		min_y + 1..max_y
-	} else if min_y == max_y {
-		// Along a horizontal line, even the widest row stays between its ends.
-		let width = lines.iter().map(|&(_, width)| width).max().unwrap_or(0);
-		let left = width.div_euclid(2);
-		min_x + 1 + left..max_x + 1 - (width - left).max(1)
-	} else {
-		// A diagonal line, left when routing fails, is drawn bent, so its
-		// label stays home.
-		0..0
-	};
-	Some(EdgeLabel {
-		lines,
-		home: (middle_x, middle_y),
-		vertical,
-		centers,
-		line: [(min_x, min_y), (max_x, max_y)],
-	})
+		.collect::<Vec<_>>();
+	let width = lines.iter().map(|line| line.1).max().unwrap_or(0);
+	let run = LabelRun::new(line, width, lines.len() as i32, bias);
+	Some(EdgeLabel { id, layer, path: drawing_path, lines, width, run, primary })
 }
 
-/// An edge label's lines with their widths in cells, its default center, the
-/// other centers along its line (rows if `vertical`, else columns), and the
-/// top-left and bottom-right corners of that line.
-struct EdgeLabel {
-	lines:    Vec<(String, i32)>,
-	home:     (i32, i32),
-	vertical: bool,
-	centers:  std::ops::Range<i32>,
-	line:     [(i32, i32); 2],
+struct EdgeLabel<'a> {
+	id:      usize,
+	layer:   usize,
+	path:    Vec<DrawingCoord>,
+	primary: usize,
+	lines:   Vec<(Cow<'a, str>, i32)>,
+	width:   i32,
+	run:     LabelRun,
 }
 
-impl EdgeLabel {
+impl EdgeLabel<'_> {
 	/// Left column, row and width of each label line centered on `(x, y)`.
 	fn spans(&self, (x, y): (i32, i32)) -> impl Iterator<Item = (i32, i32, i32)> + '_ {
 		let rows = self.lines.len() as i32;
@@ -735,19 +696,92 @@ impl EdgeLabel {
 		})
 	}
 
-	fn cells(&self, spot: (i32, i32)) -> impl Iterator<Item = (i32, i32)> + '_ {
-		self
-			.spans(spot)
-			.flat_map(|(left, row, width)| (left..left + width).map(move |column| (column, row)))
+	/// Centers at which a row of text can touch this edge at `reach` cells
+	/// from it, but not nearer, with every row above `height`.
+	fn touching(&self, reach: i32, height: i32) -> impl Iterator<Item = (i32, i32)> + '_ {
+		let (w, h) = (self.width, self.lines.len() as i32);
+		let (dx, dy) = (w / 2, (h - 1) / 2);
+		self.path.array_windows().rev().flat_map(move |&[a, b]| {
+			// Centers that put the text against the segment, before `reach`.
+			let (x0, x1) = (a.x.min(b.x) - w + 1 + dx, a.x.max(b.x) + dx);
+			let (y0, y1) = (a.y.min(b.y) - h + 1 + dy, a.y.max(b.y) + dy);
+			let (left, right) = (x0 - reach, x1 + reach);
+			let ys = (y0 - reach).max(dy)..=(y1 + reach).min(height - 1 - h / 2);
+			// Nearer centers were tried at a smaller `reach`: past the first,
+			// only the outer rows and the two outer columns are new.
+			ys.flat_map(move |y| {
+				let whole = reach == 1 || y == y0 - reach || y == y1 + reach;
+				let (from, step) = if whole {
+					(left.max(dx), 1)
+				} else {
+					(left, (right - left) as usize)
+				};
+				(from..=right)
+					.step_by(step)
+					.filter(move |&x| x >= dx)
+					.map(move |x| (x, y))
+			})
+		})
 	}
 
-	fn on_line(&self, (x, y): (i32, i32)) -> bool {
-		let [(min_x, min_y), (max_x, max_y)] = self.line;
-		(min_x..=max_x).contains(&x) && (min_y..=max_y).contains(&y)
+	fn overlaps_node(&self, graph: &AsciiGraph, spot: (i32, i32)) -> bool {
+		graph
+			.nodes
+			.iter()
+			.filter_map(|n| n.drawing_coord.zip(n.drawing.as_ref()))
+			.any(|(p, drawing)| {
+				self.spans(spot).any(|(left, row, w)| {
+					(p.y..p.y + drawing.height()).contains(&row)
+						&& left < p.x + drawing.width()
+						&& left + w > p.x
+				})
+			})
+	}
+
+	/// Spots on either side of the chosen run, touching its route.
+	fn beside(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+		let w = self.width;
+		let h = self.lines.len() as i32;
+		self.run.candidates(true).flat_map(move |(x, y)| {
+			if self.run.vertical {
+				[(x + w / 2 + 1, y), (x - (w + 1) / 2, y)]
+			} else {
+				[(x, y - h / 2 - 1), (x, y + (h + 1) / 2)]
+			}
+		})
+	}
+}
+
+struct LabelRun {
+	home:     (i32, i32),
+	vertical: bool,
+	centers:  std::ops::Range<i32>,
+	line:     [(i32, i32); 2],
+}
+
+impl LabelRun {
+	fn new([a, b]: [DrawingCoord; 2], width: i32, rows: i32, bias: i32) -> Self {
+		let (left, right) = (a.x.min(b.x), a.x.max(b.x));
+		let (top, bottom) = (a.y.min(b.y), a.y.max(b.y));
+		let vertical = left == right;
+		let x = left + (right - left) / 2;
+		let mut y = top + (bottom - top) / 2;
+		let centers = if vertical {
+			y += bias * (1.max((bottom - top) / 4));
+			top + 1 + (rows - 1) / 2..bottom - rows / 2
+		} else if top == bottom {
+			left + 1 + width / 2..right + 1 - (width - width / 2).max(1)
+		} else {
+			0..0
+		};
+		if vertical && !centers.is_empty() {
+			y = y.clamp(centers.start, centers.end - 1);
+		}
+		Self { home: (x, y), vertical, centers, line: [(left, top), (right, bottom)] }
 	}
 
 	/// Home, then the other centers nearest first, the lower one first on ties.
-	fn candidates(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+	fn candidates(&self, include_home: bool) -> impl Iterator<Item = (i32, i32)> + '_ {
 		let (home_x, home_y) = self.home;
 		let center = if self.vertical { home_y } else { home_x };
 		let reach = if self.centers.is_empty() {
@@ -755,18 +789,21 @@ impl EdgeLabel {
 		} else {
 			(center - self.centers.start).max(self.centers.end - 1 - center)
 		};
-		std::iter::once(self.home).chain(
-			(1..=reach)
-				.flat_map(move |distance| [center - distance, center + distance])
-				.filter(|c| self.centers.contains(c))
-				.map(move |c| {
-					if self.vertical {
-						(home_x, c)
-					} else {
-						(c, home_y)
-					}
-				}),
-		)
+		(include_home || self.centers.contains(&center))
+			.then_some(self.home)
+			.into_iter()
+			.chain(
+				(1..=reach)
+					.flat_map(move |distance| [center - distance, center + distance])
+					.filter(|c| self.centers.contains(c))
+					.map(move |c| {
+						if self.vertical {
+							(home_x, c)
+						} else {
+							(c, home_y)
+						}
+					}),
+			)
 	}
 }
 
@@ -1054,7 +1091,11 @@ pub fn draw_subgraph_box(graph: &AsciiGraph, sg: SubgraphId) -> Canvas {
 }
 
 /// Draw a subgraph label and return its placement offset.
-pub fn draw_subgraph_label(graph: &AsciiGraph, sg: SubgraphId) -> (Canvas, DrawingCoord) {
+fn draw_subgraph_label(
+	graph: &AsciiGraph,
+	sg: SubgraphId,
+	avoid_heads: bool,
+) -> (Canvas, DrawingCoord) {
 	let Some(bounds) = graph.subgraphs.get(sg) else {
 		return (Canvas::new(1, 1), DrawingCoord::new(0, 0));
 	};
@@ -1064,14 +1105,18 @@ pub fn draw_subgraph_label(graph: &AsciiGraph, sg: SubgraphId) -> (Canvas, Drawi
 		return (Canvas::new(1, 1), DrawingCoord::new(0, 0));
 	}
 	let mut canvas = Canvas::new(width + 1, height + 1);
-	for (x, y, cell) in subgraph_title_cells(graph, sg) {
+	for (x, y, cell) in subgraph_title_cells(graph, sg, avoid_heads) {
 		canvas.set(x, y, cell);
 	}
 	(canvas, DrawingCoord::new(bounds.min_x, bounds.min_y))
 }
 
 /// The cells of a subgraph's title, relative to its bounding-box origin.
-fn subgraph_title_cells(graph: &AsciiGraph, sg: SubgraphId) -> Vec<(i32, i32, Cell)> {
+fn subgraph_title_cells(
+	graph: &AsciiGraph,
+	sg: SubgraphId,
+	avoid_heads: bool,
+) -> Vec<(i32, i32, Cell)> {
 	let mut title = Vec::new();
 	let Some(sg) = graph.subgraphs.get(sg) else {
 		return title;
@@ -1080,7 +1125,22 @@ fn subgraph_title_cells(graph: &AsciiGraph, sg: SubgraphId) -> Vec<(i32, i32, Ce
 	let height = sg.max_y - sg.min_y;
 	for (i, line) in split_lines(&sg.name).enumerate() {
 		let y = 1 + i as i32;
-		let x = (width.div_euclid(2) - (display_width(line) as i32).div_euclid(2)).max(1);
+		let text_width = display_width(line) as i32;
+		let home = (width / 2 - text_width / 2).max(1);
+		let row = sg.min_y + y;
+		// A narrower layout can center the title over a head entering its
+		// first node. Slide the title only onto an empty span of the same row.
+		let x = if avoid_heads
+			&& (home..home + text_width)
+				.any(|x| graph.role_canvas.get(sg.min_x + x, row) == Some(&Some(CharRole::Arrow)))
+		{
+			(1..=width - text_width)
+				.filter(|&x| (x..x + text_width).all(|c| graph.canvas.is_space_at(sg.min_x + c, row)))
+				.min_by_key(|&x| (x - home).abs())
+				.unwrap_or(home)
+		} else {
+			home
+		};
 		let cells = to_cells(line);
 		for (j, cell) in cells.iter().enumerate() {
 			if cell.is_wide_pad() {
@@ -1205,31 +1265,77 @@ fn fill_roles_for_node_box(roles: &mut RoleCanvas, canvas: &Canvas, offset: Draw
 	}
 }
 
+/// Flag bits per cell over a `width × height` extent; cells outside it have
+/// none.
+struct CellFlags {
+	width: i32,
+	cells: Vec<u8>,
+}
+
+impl CellFlags {
+	fn new((width, height): (i32, i32)) -> Self {
+		Self { width, cells: vec![0; width.max(0) as usize * height.max(0) as usize] }
+	}
+
+	fn index(&self, x: i32, y: i32) -> Option<usize> {
+		(x >= 0 && y >= 0 && x < self.width)
+			.then(|| y as usize * self.width as usize + x as usize)
+			.filter(|&i| i < self.cells.len())
+	}
+
+	fn get(&self, x: i32, y: i32) -> u8 {
+		self.index(x, y).map_or(0, |i| self.cells[i])
+	}
+
+	/// Set `bits` at `(x, y)` and return the flags it had.
+	fn add(&mut self, x: i32, y: i32, bits: u8) -> u8 {
+		let Some(i) = self.index(x, y) else {
+			return 0;
+		};
+		let old = self.cells[i];
+		self.cells[i] |= bits;
+		old
+	}
+}
+
+enum CoverStroke {
+	None,
+	/// The run's cells that no other route strokes along the same axis.
+	Alone([(i32, i32); 2]),
+	Run([(i32, i32); 2]),
+	OwnRoute,
+}
+
+/// Where `draw_labels` looks for a label's spot.
+#[derive(Clone, Copy, PartialEq)]
+enum Search {
+	Route,
+	/// On the route, a one-row label may cover one cell where its own stroke
+	/// crosses a subgraph wall: the wall still reads as whole around it.
+	Wall,
+	/// Beside the route, then against it.
+	Near,
+	/// Against the route at any distance.
+	Far,
+}
+
 /// Draw the edge labels once every route is known, moving each along its line
 /// off nodes, labels, subgraph titles and route marks, and off other routes
 /// when it can.
+///
+/// Fails with the first label that has no spot, unless its id is below
+/// `resolved`. Labels marked in `given_up` skip the spots beside their route.
+/// Returns the layers and the ids of labels the far search placed.
 fn draw_labels(
 	graph: &AsciiGraph,
-	labels: Vec<EdgeLabel>,
+	labels: Vec<EdgeLabel<'_>>,
 	lines: &[Layer],
 	marks: [&[Layer]; 5],
-) -> Vec<Layer> {
+	resolved: usize,
+	given_up: &[bool],
+) -> Result<(Vec<Layer>, Vec<usize>), usize> {
 	if labels.is_empty() {
-		return Vec::new();
-	}
-	let mut marks: HashSet<(i32, i32)> = marks
-		.into_iter()
-		.flatten()
-		.flat_map(|layer| layer.cells().map(|(x, y, _)| (x, y)))
-		.collect();
-	for (sg, bounds) in graph.subgraphs.iter().enumerate() {
-		if !bounds.nodes.is_empty() {
-			marks.extend(
-				subgraph_title_cells(graph, sg)
-					.into_iter()
-					.map(|(x, y, _)| (bounds.min_x + x, bounds.min_y + y)),
-			);
-		}
+		return Ok((Vec::new(), Vec::new()));
 	}
 	// Avoid hiding routes: cells where a horizontal and a vertical route meet,
 	// and other routes off the label's own line. Routes running along its line
@@ -1239,92 +1345,420 @@ fn draw_labels(
 			.into_iter()
 			.any(|style| *cell == line_chars(style, graph.config.use_ascii).0)
 	};
-	let mut drawn = HashMap::new();
-	let mut crossings = HashSet::new();
-	for layer in lines {
-		for (x, y, cell) in layer.cells() {
-			let across = horizontal(cell);
-			if drawn
-				.insert((x, y), across)
-				.is_some_and(|other| other != across)
-			{
-				crossings.insert((x, y));
-			}
+	const CROSSING: u8 = 0b11;
+	// Set where a second route strokes a cell along the same axis.
+	const SHARED: u8 = 0b100;
+	// Route marks and subgraph titles.
+	const MARK: u8 = 0b1000;
+	let titles: Vec<(i32, i32)> = graph
+		.subgraphs
+		.iter()
+		.enumerate()
+		.filter(|(_, bounds)| !bounds.nodes.is_empty())
+		.flat_map(|(sg, bounds)| {
+			subgraph_title_cells(graph, sg, false)
+				.into_iter()
+				.map(|(x, y, _)| (bounds.min_x + x, bounds.min_y + y))
+		})
+		.collect();
+	let mark_cells = || marks.into_iter().flatten().flat_map(Layer::cells);
+	let stroke_cells = || lines.iter().flat_map(Layer::cells);
+	let mut flags = CellFlags::new(
+		mark_cells()
+			.chain(stroke_cells())
+			.map(|(x, y, _)| (x, y))
+			.chain(titles.iter().copied())
+			.fold((graph.canvas.width(), graph.canvas.height()), |(w, h), (x, y)| {
+				(w.max(x + 1), h.max(y + 1))
+			}),
+	);
+	for (x, y) in mark_cells().map(|(x, y, _)| (x, y)).chain(titles) {
+		flags.add(x, y, MARK);
+	}
+	for (x, y, cell) in stroke_cells() {
+		let axis = 1 << u8::from(horizontal(cell));
+		if flags.add(x, y, axis) & axis != 0 {
+			flags.add(x, y, SHARED);
 		}
 	}
-	// Cells past the right or bottom edge are free: drawing text grows the
-	// canvas.
-	let free = |x: i32, y: i32| {
-		x >= 0
-			&& y >= 0
-			&& graph.canvas.get(x, y).is_none_or(Cell::is_space)
-			&& !marks.contains(&(x, y))
+	// A frame wall, not a corner or a junction, that the stroke crosses. Box
+	// borders look the same, but labels never overlap boxes.
+	let (across, down) = line_chars(EdgeStyle::Solid, graph.config.use_ascii);
+	let crosses_wall = |x: i32, y: i32, stroke: &Cell| {
+		!stroke.is_space()
+			&& graph
+				.canvas
+				.get(x, y)
+				.is_some_and(|wall| *wall == if horizontal(stroke) { down } else { across })
 	};
-	let mut occupied = HashMap::new();
-	for cell in labels.iter().flat_map(|label| label.cells(label.home)) {
-		*occupied.entry(cell).or_insert(0) += 1;
+	let place = |label: &EdgeLabel<'_>, occupied: &HashSet<(i32, i32)>, search: Search| {
+		let own_line = &lines[label.layer];
+		let height = graph.canvas.height().max(label.lines.len() as i32);
+		let clear = |spot, cover| {
+			let mut wall = search == Search::Wall;
+			label.spans(spot).all(|(left, row, width)| {
+				row < height
+					&& (left..left + width).all(|x| {
+						let axes = flags.get(x, row);
+						x >= 0 && row >= 0
+							&& (graph.canvas.get(x, row).is_none_or(Cell::is_space)
+								|| std::mem::take(&mut wall)
+									&& own_line.cell(x, row).is_some_and(|c| crosses_wall(x, row, c)))
+							&& axes & MARK == 0
+							&& (axes & CROSSING == 0
+								|| axes & CROSSING != CROSSING
+									&& match cover {
+										CoverStroke::None => false,
+										CoverStroke::Alone([(l, t), (r, b)]) => {
+											axes & SHARED == 0
+												&& (l..=r).contains(&x) && (t..=b).contains(&row)
+										}
+										CoverStroke::Run([(l, t), (r, b)]) => {
+											(l..=r).contains(&x) && (t..=b).contains(&row)
+										}
+										CoverStroke::OwnRoute => true,
+									}
+									&& own_line.cell(x, row).is_some_and(|v| !v.is_space()))
+					})
+					// Leave a separating cell on each side of the label.
+					&& (left - 1..=left + width).all(|x| !occupied.contains(&(x, row)))
+			}) && !label.overlaps_node(graph, spot)
+		};
+		let touching = |reach| {
+			label
+				.touching(reach, height)
+				.filter(|&p| clear(p, CoverStroke::OwnRoute))
+				.min_by_key(|p| (p.0 - label.run.home.0).abs() + (p.1 - label.run.home.1).abs())
+		};
+		match search {
+			// Cells past the right edge are free, so this ends.
+			Search::Far => return (1..).find_map(touching),
+			Search::Near => {
+				return label
+					.beside()
+					.find(|&p| clear(p, CoverStroke::None))
+					.or_else(|| touching(1));
+			},
+			Search::Wall if label.lines.len() > 1 => return None,
+			Search::Route | Search::Wall => {},
+		}
+		let on = |run: &LabelRun, primary| {
+			run.candidates(primary)
+				.find(|&p| clear(p, CoverStroke::Run(run.line)))
+		};
+		// A stroke other routes share reads as theirs too: try the stretch of
+		// the chosen run that only this route draws first, at its middle when
+		// only sharing moved the text off home. Obstacles drawn after sizing can
+		// split the chosen run. Then try the rest of this edge.
+		let run = &label.run;
+		let alone = |p| clear(p, CoverStroke::Alone(run.line));
+		run.candidates(true)
+			.find(|&p| alone(p))
+			.map(|first| {
+				if first == run.home || !clear(run.home, CoverStroke::Run(run.line)) {
+					return first;
+				}
+				let (sx, sy) = if run.vertical { (0, 1) } else { (1, 0) };
+				let end = |dir: i32| {
+					let mut p = first;
+					loop {
+						let next = (p.0 + dir * sx, p.1 + dir * sy);
+						if !run.centers.contains(&(next.0 * sx + next.1 * sy)) || !alone(next) {
+							return p;
+						}
+						p = next;
+					}
+				};
+				let (low, high) = (end(-1), end(1));
+				(low.0.midpoint(high.0), low.1.midpoint(high.1))
+			})
+			.or_else(|| on(run, true))
+			.or_else(|| {
+				label
+					.path
+					.array_windows()
+					.enumerate()
+					.rev()
+					.find_map(|(i, &line)| {
+						if i == label.primary {
+							return None;
+						}
+						on(&LabelRun::new(line, label.width, label.lines.len() as i32, 0), false)
+					})
+			})
+	};
+	let mut occupied = HashSet::new();
+	let mut layers = Vec::with_capacity(labels.len());
+	let mut far = Vec::new();
+	let mut draw = |label: &EdgeLabel<'_>, spot, occupied: &mut HashSet<_>| {
+		let mut canvas = Layer::over(&graph.canvas);
+		for ((text, _), (left, row, width)) in label.lines.iter().zip(label.spans(spot)) {
+			canvas.draw_text(DrawingCoord::new(left, row), text, false);
+			for column in left..left + width {
+				occupied.insert((column, row));
+			}
+		}
+		layers.push(canvas);
+	};
+	for label in &labels {
+		let id = label.id;
+		// Growing the drawing comes before covering a wall, and that before
+		// leaving the route.
+		let spot = match place(label, &occupied, Search::Route) {
+			Some(spot) => Some(spot),
+			None => match place(label, &occupied, Search::Wall) {
+				// Below `resolved`, growing failed or ran out of budget.
+				Some(_) if id >= resolved => return Err(id),
+				Some(spot) => Some(spot),
+				None if given_up[id] => None,
+				None => place(label, &occupied, Search::Near),
+			},
+		};
+		match spot {
+			Some(spot) => draw(label, spot, &mut occupied),
+			// The drawing could not make room for it: place it farther away
+			// once every other label is set, so a pass that fails on a later
+			// label never searches for it.
+			None if id < resolved => far.push(label),
+			None => return Err(id),
+		}
 	}
-	// In edge order, so where two labels that cannot move overlap, the earlier
-	// one shows.
-	labels
-		.iter()
-		.map(|label| {
-			// `occupied` counts drawn labels and homes not drawn yet; releasing
-			// only this label's home keeps it off labels that cannot move.
-			for cell in label.cells(label.home) {
-				if let Some(count) = occupied.get_mut(&cell) {
-					*count -= 1;
-					if *count == 0 {
-						occupied.remove(&cell);
+	let far_ids = far.iter().map(|label| label.id).collect();
+	for label in far {
+		if let Some(spot) = place(label, &occupied, Search::Far) {
+			draw(label, spot, &mut occupied);
+		}
+	}
+	Ok((layers, far_ids))
+}
+
+/// Trial redraws a chart may spend making room for labels, and one label may.
+/// Random charts with labels of one or two lines needed at most 12 in a sample
+/// of 11,500, at the smallest padding.
+const LABEL_REDRAWS: usize = 24;
+const LABEL_TRIALS: usize = 8;
+
+/// Where the drawing can grow to make room for the label of an edge.
+struct LabelRoom {
+	segment: [GridCoord; 2],
+	/// Columns on the route with the width each needs: gaps, then box
+	/// centers, the label's segment first.
+	columns: Vec<(i32, i32)>,
+	/// Gap rows the segment spans that may grow.
+	gaps:    Vec<i32>,
+	rows:    i32,
+	/// Rows the segment spans.
+	room:    i32,
+}
+
+impl LabelRoom {
+	fn new(graph: &AsciiGraph, edge: &AsciiEdge) -> Self {
+		let segment = edge.label_segment.unwrap();
+		let [a, b] = [edge.path[segment], edge.path[segment + 1]];
+		let (width, rows) = edge_label_size(&edge.text);
+		let width = width.saturating_add(2);
+		// Boxes sit at multiples of the pitch: their centers one slot in, and
+		// the gap between ranks or slots in the last one.
+		let (gap, center) = (RANK_PITCH - 1, 1);
+		let mut columns = Vec::new();
+		// Prefer gaps, then center columns. Do not grow node walls.
+		for kind in [gap, center] {
+			for &[a, b] in std::iter::once(&[a, b]).chain(edge.path.array_windows()) {
+				for x in a.x.min(b.x)..=a.x.max(b.x) {
+					if x.rem_euclid(RANK_PITCH) == kind && !columns.iter().any(|&(col, _)| x == col) {
+						if kind == gap {
+							columns.push((x, width));
+						}
+						columns.push((x, 2 * width));
 					}
 				}
 			}
-			// The nearest free spot with no other label beside each row; failing
-			// that, the nearest that covers a route stroke off its own line but
-			// no crossing, then the nearest that covers a crossing.
-			let mut on_route = None;
-			let mut on_crossing = None;
-			let spot = label
-				.candidates()
-				.find(|&spot| {
-					let clear = label.spans(spot).all(|(left, row, width)| {
-						(left..left + width).all(|x| free(x, row))
-							&& (left - 1..=left + width).all(|x| !occupied.contains_key(&(x, row)))
-					});
-					if !clear {
-						return false;
-					}
-					if label.cells(spot).any(|cell| crossings.contains(&cell)) {
-						on_crossing.get_or_insert(spot);
-						return false;
-					}
-					if label
-						.cells(spot)
-						.any(|cell| drawn.contains_key(&cell) && !label.on_line(cell))
-					{
-						on_route.get_or_insert(spot);
-						return false;
-					}
-					true
-				})
-				.or(on_route)
-				.or(on_crossing)
-				.unwrap_or(label.home);
-			let mut canvas = Layer::over(&graph.canvas);
-			for ((text, _), (left, row, width)) in label.lines.iter().zip(label.spans(spot)) {
-				canvas.draw_text(DrawingCoord::new(left, row), text, false);
-				for column in left..left + width {
-					*occupied.entry((column, row)).or_insert(0) += 1;
-				}
-			}
-			canvas
-		})
-		.collect()
+		}
+		let gaps = (a.y.min(b.y)..=a.y.max(b.y))
+			.filter(|&y| y.rem_euclid(RANK_PITCH) == gap && can_grow_label_row(graph, y))
+			.collect();
+		let room = (a.y.min(b.y)..=a.y.max(b.y))
+			.map(|y| graph.row_height.get(&y).copied().unwrap_or(0))
+			.sum();
+		Self { segment: [a, b], columns, gaps, rows, room }
+	}
+
+	/// Changes of one column and one gap row to try: width only, then each
+	/// height alone and with each width. Growing a gap row by less than the
+	/// rows the segment lacks cannot fit the text there, so heights start
+	/// there and double up to the text's height; a label taller than its
+	/// segment tries them alone first.
+	fn trials(&self) -> impl Iterator<Item = [Option<(i32, i32)>; 2]> + '_ {
+		let tall = self.rows > self.room;
+		let widths = std::iter::once(None).chain(self.columns.iter().copied().map(Some));
+		let extras = std::iter::successors(Some((self.rows - self.room).max(1)), |&extra| {
+			(extra < self.rows).then(|| extra.saturating_mul(2).min(self.rows))
+		});
+		let heights = extras.flat_map(|extra| self.gaps.iter().map(move |&y| Some((y, extra))));
+		let heights_alone = heights.clone().map(|height| [None, height]);
+		let trials = std::iter::once(None)
+			.chain(heights)
+			.flat_map(move |height| {
+				widths
+					.clone()
+					.skip(usize::from(height.is_none()))
+					.map(move |width| [width, height])
+			})
+			.filter(move |&[width, _]| !tall || width.is_some());
+		tall
+			.then_some(heights_alone)
+			.into_iter()
+			.flatten()
+			.chain(trials)
+	}
+
+	/// A column on the segment, and its first gap row grown by the whole text.
+	fn whole(&self) -> [Option<(i32, i32)>; 2] {
+		let [a, b] = self.segment;
+		let column = self
+			.columns
+			.iter()
+			.find(|(x, _)| (a.x.min(b.x)..=a.x.max(b.x)).contains(x))
+			.or_else(|| self.columns.first());
+		[column.copied(), self.gaps.first().map(|&y| (y, self.rows))]
+	}
 }
 
 /// Composite subgraphs, nodes, edges, labels, and role metadata into the graph
 /// canvases.
 pub fn draw_graph(graph: &mut AsciiGraph) {
+	let mut given_up = vec![false; graph.edges.len()];
+	let mut attempt = draw_once(graph, 0, &given_up);
+	let mut resolved = 0;
+	let mut redraws = 0;
+	'placement: while let Err(id) = attempt {
+		let room = LabelRoom::new(graph, &graph.edges[id]);
+		for change in room.trials().take(LABEL_TRIALS) {
+			if redraws == LABEL_REDRAWS {
+				break;
+			}
+			redraws += 1;
+			resize_label_gap(graph, change, 1);
+			reset_drawing(graph);
+			let next = draw_once(graph, resolved, &given_up);
+			if next.as_ref().err().is_none_or(|&next_id| next_id > id) {
+				attempt = next;
+				continue 'placement;
+			}
+			resize_label_gap(graph, change, -1);
+		}
+		given_up[id] = true;
+		resolved = if redraws == LABEL_REDRAWS {
+			graph.edges.len()
+		} else {
+			id + 1
+		};
+		reset_drawing(graph);
+		attempt = draw_once(graph, resolved, &given_up);
+	}
+	// Text set away from its route reads as no edge's: grow the drawing by the
+	// whole text on each such segment, planned on the current drawing and
+	// applied in one redraw, twice at most. Labels on one gap share its
+	// growth. A round is kept only if fewer labels end up away.
+	let Ok(mut far) = attempt else { return };
+	for _ in 0..2 {
+		if far.is_empty() {
+			break;
+		}
+		let (mut columns, mut rows) = (HashMap::new(), HashMap::new());
+		for &id in &far {
+			let [column, row] = LabelRoom::new(graph, &graph.edges[id]).whole();
+			for (sizes, growth) in [(&mut columns, column), (&mut rows, row)] {
+				if let Some((index, extra)) = growth {
+					let size = sizes.entry(index).or_insert(0);
+					*size = extra.max(*size);
+				}
+			}
+		}
+		let changes: Vec<_> = columns
+			.into_iter()
+			.map(|growth| [Some(growth), None])
+			.chain(rows.into_iter().map(|growth| [None, Some(growth)]))
+			.collect();
+		let kept = given_up.clone();
+		for &change in &changes {
+			resize_label_gap(graph, change, 1);
+		}
+		for &id in &far {
+			given_up[id] = false;
+		}
+		reset_drawing(graph);
+		match draw_once(graph, graph.edges.len(), &given_up) {
+			Ok(now) if now.len() < far.len() => far = now,
+			_ => {
+				for &change in &changes {
+					resize_label_gap(graph, change, -1);
+				}
+				reset_drawing(graph);
+				_ = draw_once(graph, graph.edges.len(), &kept);
+				return;
+			},
+		}
+	}
+}
+
+/// A row holding a subgraph's top or bottom wall that crosses a box cannot
+/// grow: the wall would split from the box.
+fn can_grow_label_row(graph: &AsciiGraph, row: i32) -> bool {
+	let center = grid_to_drawing_coord(graph, GridCoord::new(0, row)).y;
+	let height = graph.row_height.get(&row).copied().unwrap_or(0);
+	let top = center - height / 2;
+	!graph
+		.subgraphs
+		.iter()
+		.filter(|s| !s.nodes.is_empty())
+		.any(|s| {
+			[s.min_y, s.max_y]
+				.into_iter()
+				.filter(|wall| (top..=top + height).contains(wall))
+				.any(|wall| {
+					graph.nodes.iter().any(|n| {
+						n.drawing_coord
+							.zip(n.drawing.as_ref())
+							.is_some_and(|(p, d)| {
+								p.x <= s.max_x
+									&& p.x + d.width() > s.min_x
+									&& (p.y..p.y + d.height()).contains(&wall)
+							})
+					})
+				})
+		})
+}
+
+fn resize_label_gap(graph: &mut AsciiGraph, change: [Option<(i32, i32)>; 2], direction: i32) {
+	for (sizes, growth) in [&mut graph.column_width, &mut graph.row_height]
+		.into_iter()
+		.zip(change)
+	{
+		if let Some((index, extra)) = growth {
+			*sizes.entry(index).or_default() += direction * extra;
+		}
+	}
+}
+
+fn reset_drawing(graph: &mut AsciiGraph) {
+	graph.offset_x = 0;
+	graph.offset_y = 0;
+	graph.canvas = Canvas::new(0, 0);
+	graph.role_canvas = RoleCanvas::new(0, 0);
+	for node in &mut graph.nodes {
+		node.drawn = false;
+	}
+	super::grid::position_drawings(graph);
+}
+
+/// Draw the chart once. Fails like `draw_labels`; otherwise returns the ids
+/// of labels the far search placed.
+fn draw_once(
+	graph: &mut AsciiGraph,
+	resolved: usize,
+	given_up: &[bool],
+) -> Result<Vec<usize>, usize> {
 	let use_ascii = graph.config.use_ascii;
 	let mut subgraphs: Vec<SubgraphId> = (0..graph.subgraphs.len()).collect();
 	subgraphs.sort_by_key(|&sg| subgraph_depth(graph, sg));
@@ -1357,7 +1791,7 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 	let mut labels = Vec::new();
 	let mut processed_bundles = HashSet::new();
 
-	for edge in &graph.edges {
+	for (id, edge) in graph.edges.iter().enumerate() {
 		if let Some(bundle_id) = edge.bundle {
 			let Some(bundle) = graph.bundles.get(bundle_id) else {
 				continue;
@@ -1386,7 +1820,7 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 			let drawing_path = edge_drawing_path(graph, edge);
 			let [path, box_start, arrow_end, arrow_start, edge_corners] =
 				draw_arrow(graph, edge, &drawing_path);
-			labels.extend(edge_label(graph, edge, &drawing_path));
+			labels.extend(edge_label(id, lines.len(), edge, drawing_path));
 			lines.push(path);
 			corners.push(edge_corners);
 			arrow_ends.push(arrow_end);
@@ -1395,13 +1829,14 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 		}
 	}
 
-	let labels = draw_labels(graph, labels, &lines, [
-		&corners,
-		&junctions,
-		&arrow_ends,
-		&box_starts,
-		&arrow_starts,
-	]);
+	let (labels, far) = draw_labels(
+		graph,
+		labels,
+		&lines,
+		[&corners, &junctions, &arrow_ends, &box_starts, &arrow_starts],
+		resolved,
+		given_up,
+	)?;
 
 	// Edge layers composite by kind, each kind over every edge in order.
 	for (layers, role) in [
@@ -1421,10 +1856,11 @@ pub fn draw_graph(graph: &mut AsciiGraph) {
 		if graph.subgraphs[sg].nodes.is_empty() {
 			continue;
 		}
-		let (label, offset) = draw_subgraph_label(graph, sg);
+		let (label, offset) = draw_subgraph_label(graph, sg, !labels.is_empty());
 		graph.canvas.merge(offset, use_ascii, &[&label]);
 		fill_roles_from_canvas(&mut graph.role_canvas, &label, offset, CharRole::Text);
 	}
+	Ok(far)
 }
 
 #[cfg(test)]
