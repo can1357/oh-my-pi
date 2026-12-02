@@ -430,6 +430,13 @@ export class GoalRuntime {
 			const state = this.#getStateClone();
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
+			// Refuse before any mutation or commit: a spent budget must be raised first
+			// (onBudgetMutated reactivates a budget-limited goal under the new allowance).
+			if (state.goal.tokenBudget !== undefined && state.goal.tokensUsed >= state.goal.tokenBudget) {
+				throw new Error(
+					`Goal is out of token budget (used ${state.goal.tokensUsed} of ${state.goal.tokenBudget}); raise the budget first.`,
+				);
+			}
 			state.enabled = true;
 			state.mode = "active";
 			state.reason = undefined;

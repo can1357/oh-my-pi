@@ -259,6 +259,11 @@ export class RpcGoalController {
 		const current = this.#session.getGoalModeState();
 		if (current?.enabled) return this.#state;
 		if (current?.goal.status !== "paused") throw new Error("No paused goal to resume.");
+		if (current.goal.tokenBudget !== undefined && current.goal.tokensUsed >= current.goal.tokenBudget) {
+			throw new Error(
+				`Goal is out of token budget (used ${current.goal.tokensUsed} of ${current.goal.tokenBudget}); raise the budget first.`,
+			);
+		}
 		await this.#enter(() => this.#session.goalRuntime.resumeGoal());
 		return this.#state;
 	}

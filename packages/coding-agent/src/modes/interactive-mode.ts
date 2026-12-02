@@ -4012,13 +4012,16 @@ export class InteractiveMode implements InteractiveModeContext {
 					case "pause":
 						if (this.goalModeEnabled) return () => this.#pauseGoalAction();
 						return this.goalModePaused ? undefined : invalid("There is no active goal to pause.");
-					case "resume":
+					case "resume": {
 						if (this.goalModeEnabled) return undefined;
 						if (!this.#getPausedGoalState()) return invalid("There is no paused goal to resume.");
 						if (!cfgGoalEnabled.get(this.session.settings)) {
 							return { code: "disabled", message: "Goal mode is disabled in settings (goal.enabled)." };
 						}
+						const spent = this.#spentGoalBudgetMessage();
+						if (spent) return invalid(spent);
 						return () => this.#enterGoalMode({ resume: true });
+					}
 					case "drop":
 						if (!goalBlocks) return undefined;
 						return async () => {
@@ -5910,6 +5913,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		return state;
 	}
 
+	/** A paused goal whose recorded usage already meets its budget cannot resume until the budget is raised. */
+	#spentGoalBudgetMessage(): string | undefined {
+		const goal = this.#getPausedGoalState()?.goal;
+		if (!goal || goal.tokenBudget === undefined || goal.tokensUsed < goal.tokenBudget) return undefined;
+		return `Goal is out of token budget (used ${goal.tokensUsed} of ${goal.tokenBudget}); raise the budget first.`;
+	}
+
 	async #handleGoalSessionEvent(event: AgentSessionEvent): Promise<void> {
 		if (event.type === "agent_start") {
 			this.#cancelGoalContinuation();
@@ -7775,6 +7785,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #resumeGoalAction(): Promise<void> {
 		if (!this.#getPausedGoalState()) {
 			this.showWarning("No paused goal to resume.");
+			return;
+		}
+		const spent = this.#spentGoalBudgetMessage();
+		if (spent) {
+			this.showWarning(spent);
 			return;
 		}
 		await this.#enterGoalMode({ resume: true, silent: true });
