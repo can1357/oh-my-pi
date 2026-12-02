@@ -2632,8 +2632,7 @@ export class AcpAgent implements Agent {
 	 *
 	 * Mirrors `InteractiveMode.#handlePlanProposal` for the parts the agent sees
 	 * (same `PlanApprovalDetails` shape). Clients without form-mode elicitation
-	 * get an auto-approve so plan mode is never stranded — the agent always has
-	 * a way out.
+	 * cannot approve, so the plan is refused and plan mode stays on (#11686).
 	 */
 	async #handleAcpPlanProposal(record: ManagedSessionRecord, title: string): Promise<AgentToolResult<unknown>> {
 		const session = record.session;
@@ -2668,15 +2667,28 @@ export class AcpAgent implements Agent {
 			// Rejection keeps plan mode active for another planning turn. Promote the
 			// reviewed path into plan-mode state so the next `#buildPlanModeMessage()`
 			// targets the plan just reviewed, not the stale state path.
-			if (state.planFilePath !== planFilePath) {
-				session.setPlanModeState({ ...state, planFilePath });
+			// Re-read the state: a Default switch during the awaited plan read clears it, and
+			// writing back the stale snapshot would re-enable plan mode.
+			const current = session.getPlanModeState();
+			if (current?.enabled && current.planFilePath !== planFilePath) {
+				session.setPlanModeState({ ...current, planFilePath });
 			}
 			const normalizedTitle = normalizePlanTitle(resolvedTitle).title;
+			// Without elicitation.form the confirmation cannot be shown, so a retry of
+			// propose would hit the same refusal. The client still presents its mode selector,
+			// and a Default switch is the path that ends plan mode here (#applyModeChange), so the
+			// refusal names it. A Default switch during the plan read clears the state, so only
+			// claim that plan mode stays on when it is still on.
+			const stillPlanning = current?.enabled ? " Plan mode stays on." : "";
+			const text =
+				this.#clientCapabilities?.elicitation?.form == null
+					? `Plan approval needs a client that can show a confirmation form, and this client cannot.${stillPlanning} Do not call propose again. Show the plan to the user in your reply, and ask them to switch the session to Default mode in the client to start implementation.`
+					: `Plan refinement requested. Update the plan file, then submit ${normalizedTitle} with \`propose\` again when ready.`;
 			return {
 				content: [
 					{
 						type: "text" as const,
-						text: `Plan refinement requested. Update the plan file, then submit ${normalizedTitle} with \`propose\` again when ready.`,
+						text,
 					},
 				],
 				details,
@@ -2733,13 +2745,13 @@ export class AcpAgent implements Agent {
 	 * explicit `APPROVE_OPTION` selection. Refine, dismissal (`undefined`), or
 	 * any unrecognized value falls through to refine semantics — the caller
 	 * keeps plan mode active and surfaces guidance text to the agent. Clients
-	 * without `elicitation.form` support auto-approve because there is no
-	 * confirmation surface available; without that, plan mode would strand
-	 * the agent (the bug this method exists to fix).
+	 * without `elicitation.form` support get `false` without a prompt, since no
+	 * confirmation surface exists and silence must never read as approval (#11686);
+	 * the caller tells the agent how to proceed.
 	 */
 	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {
 		const supportsForm = this.#clientCapabilities?.elicitation?.form != null;
-		if (!supportsForm) return true;
+		if (!supportsForm) return false;
 		// Include a short preview of the plan so the user has context in the
 		// dialog. Keep the body bounded — Zed renders elicitation messages
 		// inline and a multi-thousand-line plan blows out the dialog.
