@@ -174,6 +174,22 @@ export interface GoalUpdatedEvent {
 	state?: GoalModeState;
 }
 
+/** Why a submission was cancelled before its turn started. */
+export type TurnCancelledReason = "escape" | "loop_escape";
+
+/**
+ * Fired when Esc cancels a submission before its turn starts, after the composer has been restored.
+ * No `agent_start`/`agent_end` follows, so this is the only signal the interruption leaves.
+ */
+export interface TurnCancelledEvent {
+	type: "turn_cancelled";
+	reason: TurnCancelledReason;
+	/** The text handed back to the composer; empty when nothing was restored (a host-originated turn or a preserved draft). */
+	recoveredText: string;
+	/** Set when the cancelled submission was a host-originated turn rather than typed input. */
+	customType?: string;
+}
+
 export type SessionEvent =
 	| SessionStartEvent
 	| SessionBeforeSwitchEvent
@@ -189,9 +205,10 @@ export type SessionEvent =
 	| SessionShutdownEvent
 	| SessionBeforeTreeEvent
 	| SessionTreeEvent
-	| GoalUpdatedEvent;
+	| GoalUpdatedEvent
+	| TurnCancelledEvent;
 
-// ============================================================================
+// ====
 // Agent / Turn Events
 // ============================================================================
 

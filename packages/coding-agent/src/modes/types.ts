@@ -28,6 +28,7 @@ import type {
 	PlanReviewChoice,
 	PlanReviewRequestedEvent,
 } from "../extensibility/extensions/types";
+import type { TurnCancelledReason } from "../extensibility/shared-events";
 import type { Skill } from "../extensibility/skills";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
@@ -511,7 +512,7 @@ export interface InteractiveModeContext {
 		},
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
-	cancelPendingSubmission(): boolean;
+	cancelPendingSubmission(reason?: TurnCancelledReason): boolean;
 	/** Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor. */
 	restoreDroppedPrompt(prompt: DroppedPrompt): void;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;

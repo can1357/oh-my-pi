@@ -605,8 +605,8 @@ export class InputController {
 					this.#abortStreamingTurn();
 				}
 				this.ctx.pauseLoop();
-				this.ctx.cancelPendingSubmission();
-				// A setup cancelled before its turn starts emits no `agent_end`: hand the queue back here.
+				this.ctx.cancelPendingSubmission("loop_escape");
+				// A setup cancelled
 				this.#restoreYieldCompactionOnStop();
 				return;
 			}

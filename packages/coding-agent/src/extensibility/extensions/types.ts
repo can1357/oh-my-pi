@@ -119,6 +119,7 @@ import type {
 	CacheWarmingDecisionEventResult,
 	ContextEvent,
 	GoalUpdatedEvent,
+	TurnCancelledEvent,
 	RetryFallbackAppliedEvent,
 	RetryFallbackSucceededEvent,
 	SessionBeforeBranchEvent,
@@ -1180,6 +1181,8 @@ export type {
 	SessionSwitchEvent,
 	SessionTreeEvent,
 	TreePreparation,
+	TurnCancelledEvent,
+	TurnCancelledReason,
 } from "../shared-events";
 
 // ============================================================================
@@ -1712,6 +1715,7 @@ export type ExtensionEvent =
 	| TtsrTriggeredEvent
 	| TodoReminderEvent
 	| GoalUpdatedEvent
+	| TurnCancelledEvent
 	| CredentialDisabledEvent
 	| McpNotificationEvent
 	| LinkActivateEvent
@@ -1943,6 +1947,8 @@ export interface ExtensionAPI {
 	on(event: "ttsr_triggered", handler: ExtensionHandler<TtsrTriggeredEvent>): void;
 	on(event: "todo_reminder", handler: ExtensionHandler<TodoReminderEvent>): void;
 	on(event: "goal_updated", handler: ExtensionHandler<GoalUpdatedEvent>): void;
+/** Esc cancelled a submission before its turn started; fires after the composer was restored. */
+	on(event: "turn_cancelled", handler: ExtensionHandler<TurnCancelledEvent>): void;
 	on(event: "credential_disabled", handler: ExtensionHandler<CredentialDisabledEvent>): void;
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): void;
 	on(event: "tool_approval_requested", handler: ExtensionHandler<ToolApprovalRequestedEvent>): void;

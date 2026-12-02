@@ -116,6 +116,7 @@ import type {
 	SessionModeResult,
 	SessionModeState,
 } from "../extensibility/extensions/types";
+import type { TurnCancelledReason } from "../extensibility/shared-events";
 import type { Skill } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import { loadSlashCommands } from "../extensibility/slash-commands";
@@ -4261,7 +4262,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return submission;
 	}
 
-	cancelPendingSubmission(): boolean {
+	cancelPendingSubmission(reason: TurnCancelledReason = "escape"): boolean {
 		const submission = this.#pendingSubmittedInput;
 		if (!submission || submission.started) {
 			return false;
@@ -4277,6 +4278,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.loadingAnimation) {
 			this.#stopLoadingAnimation(true);
 		}
+		let restoredText = "";
 		if (!submission.customType && !preserveDraft) {
 			// Enter clears the submitted draft before this cancellation can run.
 			// Keep anything typed or attached since then, after the recovered input.
@@ -4297,9 +4299,20 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.editor.imageLinks = this.editor.pendingImageLinks;
 			this.rebuildChatFromMessages();
 			this.editor.setCollapsedText(recoveredText);
+			restoredText = recoveredText;
 		}
 		this.updateEditorBorderColor();
 		this.ui.requestRender();
+		// No agent_start/agent_end follows a submission cancelled before its turn: this is the only signal extensions get.
+		// Emitted after the editor restoration so the payload describes what the composer now holds.
+		void this.session.extensionRunner
+			?.emit({
+				type: "turn_cancelled",
+				reason,
+				recoveredText: restoredText,
+				...(submission.customType ? { customType: submission.customType } : {}),
+			})
+			.catch((error: unknown) => logger.warn("turn_cancelled handler failed", { error: String(error) }));
 		return true;
 	}
 
