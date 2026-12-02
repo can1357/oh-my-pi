@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed Codex and OpenAI Responses usage recording cache writes as 0 when the provider reported only `cache_write_tokens_details` TTL buckets ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria))
 - Tool-call arguments on OpenAI-compatible chat completions hosts show as they stream, so tool cards fill in and speculative subagent launch can start early ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Claude usage polling probes each account once per cycle whichever API URL form a caller passes, and a 429 holds every account on the endpoint (across sessions) for the server's `Retry-After` instead of letting each account collect its own ([#16950](https://github.com/can1357/oh-my-pi/issues/16950))
 - Kiro GPT models no longer fail with `400 ValidationException: property 'mode' is not defined in the schema`; requests now send only the reasoning effort ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
@@ -12,6 +13,7 @@
 - A Responses turn no longer fails with "encrypted reasoning was created for a different account or provider" from a gateway in front of Bedrock. omp now retries it once without the earlier encrypted reasoning, as it does for the other refused-reasoning errors ([#21372](https://github.com/can1357/oh-my-pi/pull/21372) by [@nick-maderight](https://github.com/nick-maderight)).
 - `auth.accountPolicies[].reservePct` now protects Anthropic Enterprise and Team usage-billed seats, whose only quota is Extra Usage: sessions move to a sibling account inside the reserve, and an account with exhausted Extra Usage is skipped before Anthropic refuses the request ([#21384](https://github.com/can1357/oh-my-pi/pull/21384) by [@thiefjim](https://github.com/thiefjim)).
 - Amazon Ergo on Bedrock now shows its reasoning summary as thinking, and keeps its encrypted reasoning for later turns instead of dropping it ([#21439](https://github.com/can1357/oh-my-pi/pull/21439) by [@Giardi77](https://github.com/Giardi77)).
+- With an auth broker, a failed OAuth refresh no longer disables an account another session has rotated, even when this client has not received the rotation yet; brokers older than this release still disable it in that case ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
 
 ## [19.4.1] - 2026-12-01
 
