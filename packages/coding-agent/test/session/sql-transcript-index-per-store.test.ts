@@ -501,11 +501,13 @@ describe("one transcript index per session store", () => {
 			const [row] = (await admin.unsafe(
 				backend === "postgres"
 					? "SELECT system_identifier::text AS id FROM pg_catalog.pg_control_system()"
-					: "SELECT @@server_uuid AS id",
-			)) as Array<{ id: string }>;
+					: "SHOW GLOBAL VARIABLES WHERE Variable_name = 'server_uuid'",
+			)) as Array<{ id?: string; Value?: string }>;
+			// MariaDB has no `server_uuid`: it gives no row, and the store is named without the identity.
+			const server = backend === "postgres" ? `:server=${row!.id}` : row ? `:server=${row.Value}` : "";
 			const schema = backend === "postgres" ? ":schema=public" : "";
 			expect({ key, shared, index }).toMatchObject({
-				key: `sql:${backend}:${url.hostname}:${port}/${database}:${store.table}:server=${row!.id}${schema}`,
+				key: `sql:${backend}:${url.hostname}:${port}/${database}:${store.table}${server}${schema}`,
 				shared: true,
 				index: expect.stringMatching(/^transcripts-[0-9a-f]{16}\.db$/),
 			});
