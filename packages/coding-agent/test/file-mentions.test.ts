@@ -103,6 +103,68 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(files[0]?.path).toBe("My Folder/my file.png");
 	});
 
+	test("injects only the selected lines with their original line numbers", async () => {
+		const cwd = await createTempDir();
+		await Bun.write(path.join(cwd, "notes.txt"), "one\ntwo\nthree\nfour\nfive\nsix");
+
+		expect(await mentionedFiles(["notes.txt:2-3,5"], cwd)).toMatchObject([
+			{ path: "notes.txt:2-3,5", content: "2|two\n3|three\n5|five", lineCount: 3 },
+		]);
+		expect((await mentionedFiles(["notes.txt:2"], cwd))[0]?.content).toBe("2|two");
+		expect((await mentionedFiles(["notes.txt:5-"], cwd))[0]?.content).toBe("5|five\n6|six");
+		expect((await mentionedFiles(["notes.txt:2,-2"], cwd))[0]?.content).toBe("2|two\n5|five\n6|six");
+	});
+
+	test("keeps a literal selector-shaped filename ahead of range parsing", async () => {
+		const cwd = await createTempDir();
+		await Bun.write(path.join(cwd, "notes.txt"), "base");
+		await Bun.write(path.join(cwd, "notes.txt:2-3"), "literal");
+
+		expect((await mentionedFiles(["notes.txt:2-3"], cwd))[0]?.content).toBe("literal");
+	});
+
+	test("drops mentions whose selector is past EOF, malformed, or display-only", async () => {
+		const cwd = await createTempDir();
+		await Bun.write(path.join(cwd, "a.ts"), "one\ntwo\nthree");
+
+		for (const sel of ["20-30", "0", "3-1", "raw", "1-2:raw"]) {
+			expect(await generateFileMentionMessages([`a.ts:${sel}`], cwd)).toHaveLength(0);
+		}
+	});
+
+	test("records exactly the selected rows as seen in hashline mode", async () => {
+		const cwd = await createTempDir();
+		await Bun.write(path.join(cwd, "notes.txt"), "one\ntwo\nthree\nfour");
+		const snapshotStore = new EditStore();
+
+		const files = await mentionedFiles(["notes.txt:2-3"], cwd, { useHashLines: true, snapshotStore });
+		expect(files[0]?.content).toEndWith("\n2:two\n3:three");
+
+		const absolutePath = path.join(cwd, "notes.txt");
+		const tag = snapshotStore.headHash(absolutePath);
+		expect(tag && snapshotStore.seenLines(absolutePath, tag)).toEqual([2, 3]);
+	});
+
+	test("reports original line numbers when a selection is truncated", async () => {
+		const cwd = await createTempDir();
+		const lines = Array.from({ length: 3500 }, (_, i) => `line ${i + 1}`);
+		await Bun.write(path.join(cwd, "big.txt"), lines.join("\n"));
+
+		const content = (await mentionedFiles(["big.txt:2-3500"], cwd))[0]?.content ?? "";
+		expect(content.startsWith("2|line 2\n")).toBe(true);
+		expect(content).toContain("[Showing lines 2-3001 of 3500. Use :3002- to continue]");
+	});
+
+	test("keeps a typed selector following a quoted path mention", async () => {
+		const cwd = await createTempDir();
+		await fs.mkdir(path.join(cwd, "My Folder"), { recursive: true });
+		await Bun.write(path.join(cwd, "My Folder", "notes.txt"), "one\ntwo\nthree");
+
+		const mentions = extractFileMentions('see @"My Folder/notes.txt":2-3 now');
+		expect(mentions).toEqual(["My Folder/notes.txt:2-3"]);
+		expect((await mentionedFiles(mentions, cwd))[0]?.content).toBe("2|two\n3|three");
+	});
+
 	test("skips auto-reading a binary file instead of injecting raw bytes", async () => {
 		const cwd = await createTempDir();
 		// TTF header begins with a NUL run; auto-reading it as text would leak
