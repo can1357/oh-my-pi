@@ -2,7 +2,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Settings } from "../config/settings";
 import { type GhCommandOptions, github } from "../utils/github";
 import type { ToolSession } from ".";
-import type { GhToolDetails } from "@oh-my-pi/pi-tui/tools/github";
+import type { GhToolDetails } from "./details/github";
 import {
 	appendRepoFlag,
 	buildTextResult,
@@ -17,8 +17,8 @@ import {
 	requireNonEmpty,
 	resolveDefaultRepoMemoized,
 } from "./gh-common";
-import { pushLine } from "@oh-my-pi/pi-tui/tools/gh-format";
-import { formatShortSha } from "@oh-my-pi/pi-tui/tools/gh-format";
+import { pushLine } from "./gh-format";
+import { formatShortSha } from "./gh-format";
 import { FILE_PREVIEW_LIMIT } from "./gh-search";
 import type {
 	GhComment,
@@ -32,7 +32,7 @@ import type {
 	GithubInput,
 } from "./gh-types";
 import { type CacheStatus, getOrFetchView, resolveGithubCacheAuthKey } from "./github-cache";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 export const GH_REPO_FIELDS = [
 	"nameWithOwner",
@@ -347,6 +347,15 @@ export function formatIssueView(
 	pushLine(lines, "State", data.state);
 	pushLine(lines, "State reason", data.stateReason ?? undefined);
 	pushLine(lines, "Author", formatAuthor(data.author));
+	pushDatesAndBody(lines, data);
+
+	if ((input.comments ?? true) && data.comments) pushSection(lines, formatCommentsSection(data.comments));
+
+	return lines.join("\n").trim();
+}
+
+/** Created/Updated/Labels/URL fields, then the `## Body` section; shared by the issue and PR views. */
+function pushDatesAndBody(lines: string[], data: GhIssueViewData): void {
 	pushLine(lines, "Created", data.createdAt);
 	pushLine(lines, "Updated", data.updatedAt);
 	pushLine(lines, "Labels", formatLabels(data.labels));
@@ -355,16 +364,13 @@ export function formatIssueView(
 	lines.push("## Body");
 	lines.push("");
 	lines.push(normalizeText(data.body) || "No description provided.");
+}
 
-	if ((input.comments ?? true) && data.comments) {
-		const commentSection = formatCommentsSection(data.comments);
-		if (commentSection.length > 0) {
-			lines.push("");
-			lines.push(...commentSection);
-		}
-	}
-
-	return lines.join("\n").trim();
+/** Appends `section` after a blank line, unless it is empty. */
+function pushSection(lines: string[], section: readonly string[]): void {
+	if (section.length === 0) return;
+	lines.push("");
+	lines.push(...section);
 }
 
 export function formatPrFiles(files: GhPrFile[] | undefined): string[] {
@@ -397,44 +403,13 @@ export function formatPrView(data: GhPrViewData, input: { pr?: string; repo?: st
 	pushLine(lines, "Head", data.headRefName);
 	pushLine(lines, "Review decision", data.reviewDecision ?? undefined);
 	pushLine(lines, "Merge state", data.mergeStateStatus);
-	pushLine(lines, "Created", data.createdAt);
-	pushLine(lines, "Updated", data.updatedAt);
-	pushLine(lines, "Labels", formatLabels(data.labels));
-	pushLine(lines, "URL", data.url);
-	lines.push("");
-	lines.push("## Body");
-	lines.push("");
-	lines.push(normalizeText(data.body) || "No description provided.");
+	pushDatesAndBody(lines, data);
 
-	const fileSection = formatPrFiles(data.files);
-	if (fileSection.length > 0) {
-		lines.push("");
-		lines.push(...fileSection);
-	}
-
-	if ((input.comments ?? true) && data.reviews) {
-		const reviewSection = formatReviewsSection(data.reviews);
-		if (reviewSection.length > 0) {
-			lines.push("");
-			lines.push(...reviewSection);
-		}
-	}
-
-	if ((input.comments ?? true) && data.reviewComments) {
-		const reviewCommentsSection = formatReviewCommentsSection(data.reviewComments);
-		if (reviewCommentsSection.length > 0) {
-			lines.push("");
-			lines.push(...reviewCommentsSection);
-		}
-	}
-
-	if ((input.comments ?? true) && data.comments) {
-		const commentSection = formatCommentsSection(data.comments);
-		if (commentSection.length > 0) {
-			lines.push("");
-			lines.push(...commentSection);
-		}
-	}
+	pushSection(lines, formatPrFiles(data.files));
+	const withComments = input.comments ?? true;
+	if (withComments && data.reviews) pushSection(lines, formatReviewsSection(data.reviews));
+	if (withComments && data.reviewComments) pushSection(lines, formatReviewCommentsSection(data.reviewComments));
+	if (withComments && data.comments) pushSection(lines, formatCommentsSection(data.comments));
 
 	return lines.join("\n").trim();
 }

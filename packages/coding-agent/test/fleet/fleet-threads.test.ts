@@ -1,0 +1,568 @@
+/**
+ * Fleet threads: an agent unfolds at its task card's row (open, reveal, its tail, ask and
+ * actions) and a background job at its own tool card; prose names of fleet items become
+ * chips that follow the item's state; a main-owned background job that settles leaves one
+ * receipt; a draft that starts with an agent's mention addresses that agent.
+ */
+import { describe, expect, it, vi } from "bun:test";
+import {
+	computed,
+	createRoot,
+	isUiNode,
+	type JSXNode,
+	setNativeRenderingForTest,
+	signal,
+	type UiNode,
+} from "@oh-my-pi/pi-tui";
+import type { AsyncJob, AsyncJobManagerApi } from "../../src/async/job-manager";
+import { InputController } from "../../src/modes/controllers/input-controller";
+import { type FleetRow, FleetThreads, type FleetThreadsHost, fleetMarks } from "../../src/modes/fleet-threads";
+import type { InteractiveModeContext } from "../../src/modes/types";
+import type { ObservableSession } from "../../src/task/session-observer-registry";
+import type { AgentProgress, TaskToolDetails } from "../../src/task/task-details";
+import type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "../../src/tools/details/wait";
+import { addressTo, draftAddress } from "../../src/ui/composer/address";
+import { Composer } from "../../src/ui/composer/composer";
+import type { TrayAgentItem, TrayItem } from "../../src/ui/dock/tray";
+import { FleetReceipt } from "../../src/ui/fleet/thread";
+import type { FleetView, Receipt } from "../../src/ui/fleet/types";
+import "../../src/ui/tools/task";
+import "../../src/ui/tools/wait";
+import { AsyncResult, type AsyncResultJob } from "../../src/ui/transcript/messages/async-cards";
+import { ToolCall } from "../../src/ui/transcript/tool-block";
+
+/** Every node under `value` (accessors read, lists flattened), depth first. */
+function nodes(value: JSXNode): UiNode[] {
+	if (value === undefined || value === null || typeof value === "boolean" || value === "") return [];
+	if (Array.isArray(value)) return value.flatMap(item => nodes(item as JSXNode));
+	if (typeof value === "function") return nodes(value());
+	if (!isUiNode(value)) return [];
+	return [value, ...value.children().flatMap(child => nodes(child))];
+}
+
+/** A node's wire props, read by name. */
+function propsOf(node: UiNode): Readonly<Record<string, unknown>> {
+	return node.props();
+}
+
+/** The click acts of the buttons under `value`, in order. */
+function clicks(value: JSXNode): string[] {
+	return nodes(value).flatMap(node => {
+		const actions = propsOf(node).actions;
+		const click =
+			node.kind === "button" && typeof actions === "object" && actions && "click" in actions
+				? actions.click
+				: undefined;
+		return typeof click === "string" ? [click] : [];
+	});
+}
+
+function byRole(value: JSXNode, role: string): UiNode[] {
+	return nodes(value).filter(node => propsOf(node).role === role);
+}
+
+function progress(id: string, extra: Partial<AgentProgress> = {}): AgentProgress {
+	return {
+		index: 0,
+		id,
+		agent: "task",
+		agentSource: "bundled",
+		status: "running",
+		task: `${id}'s assignment`,
+		recentTools: [],
+		recentOutput: [],
+		toolCount: 1,
+		requests: 1,
+		tokens: 100,
+		cost: 0,
+		durationMs: 1000,
+		...extra,
+	} as AgentProgress;
+}
+
+function taskCall(id: string, agents: readonly string[]): ToolCall {
+	const call = new ToolCall({ id, name: "task", args: { tasks: [] } });
+	const details: TaskToolDetails = {
+		projectAgentsDir: null,
+		results: [],
+		totalDurationMs: 0,
+		progress: agents.map(agent => progress(agent)),
+	};
+	call.updateResult({ content: [{ type: "text", text: "" }], details }, true);
+	return call;
+}
+
+function agentItem(ref: string, status: TrayAgentItem["status"], extra: Partial<TrayAgentItem> = {}): TrayItem {
+	return {
+		item: "agent",
+		key: `agent:${ref}`,
+		ref,
+		name: ref,
+		status,
+		why: "",
+		...extra,
+	} as TrayAgentItem;
+}
+
+function job(id: string, status: AsyncJob["status"], extra: Partial<AsyncJob> = {}): AsyncJob {
+	return { id, type: "bash", status, startTime: 1_000, label: id, ownerId: "Main", ...extra } as AsyncJob;
+}
+
+/** A job manager whose jobs the test sets; `change()` tells the listeners. */
+function jobManager(initial: AsyncJob[] = []) {
+	let jobs = initial;
+	const listeners = new Set<() => void>();
+	const manager = {
+		getAllJobs: () => jobs,
+		getJob: (id: string) => jobs.find(candidate => candidate.id === id),
+		onJobsChanged: (listener: () => void) => {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+	} as unknown as AsyncJobManagerApi;
+	return {
+		manager,
+		set(next: AsyncJob[]) {
+			jobs = next;
+			for (const listener of listeners) listener();
+		},
+	};
+}
+
+function fleet(overrides: Partial<FleetThreadsHost> & { sessions?: Map<string, ObservableSession> } = {}) {
+	const items = signal<readonly TrayItem[]>([]);
+	const rows: FleetRow[] = [];
+	const acts: [string, string][] = [];
+	const sessions = overrides.sessions ?? new Map<string, ObservableSession>();
+	const observerListeners = new Set<() => void>();
+	const threads = new FleetThreads({
+		items,
+		observers: {
+			getSession: id => sessions.get(id),
+			onChange: listener => {
+				observerListeners.add(listener);
+				return () => observerListeners.delete(listener);
+			},
+		},
+		jobs: () => undefined,
+		toolCalls: () => [],
+		receipts: () => true,
+		record: row => rows.push(row),
+		act: (act, ref) => acts.push([act, ref]),
+		now: () => 10_000,
+		...overrides,
+	});
+	const observed = () => {
+		for (const listener of observerListeners) listener();
+	};
+	return { threads, items, rows, acts, observed };
+}
+
+describe("unfolded agents", () => {
+	it("open an agent at its task card's row with its tail, output and actions, and fold it back", () => {
+		const card = taskCall("call-1", ["UxPhone", "UxDialogs"]);
+		const sessions = new Map<string, ObservableSession>([
+			[
+				"UxPhone",
+				{
+					id: "UxPhone",
+					kind: "subagent",
+					label: "UxPhone",
+					status: "active",
+					lastUpdate: 0,
+					progress: progress("UxPhone", {
+						currentTool: "bash",
+						currentToolArgs: '{"command":"git push origin proto-phone"}',
+						currentToolStartMs: 9_000,
+						recentTools: [{ tool: "edit", args: '{"path":"phone.rs"}', endMs: 8_000 }],
+						recentOutput: ["pushed the branch"],
+					}),
+				},
+			],
+		]);
+		const { threads, items } = fleet({ sessions, toolCalls: () => [card] });
+		items.set([agentItem("UxPhone", "running")]);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		createRoot(dispose => {
+			const rowOf = (id: string) =>
+				nodes(card.view()?.body).find(node => node.kind === "agent" && propsOf(node).name === id)!;
+			expect(propsOf(rowOf("UxPhone")).open).toBeUndefined();
+
+			expect(threads.open("UxPhone")).toBe(true);
+			const row = rowOf("UxPhone");
+			expect(propsOf(row)).toMatchObject({ open: true, reveal: 1, collapsed: false });
+			const evs = byRole(row, "omp.agent.ev");
+			expect(evs.map(ev => propsOf(ev).state)).toEqual(["ok", "run"]);
+			expect(byRole(row, "omp.agent.out").length).toBe(1);
+			const acts = byRole(row, "omp.agent.acts")[0]!;
+			expect(clicks(acts)).toEqual([
+				"tray.open=UxPhone",
+				"tray.stop=UxPhone",
+				"tray.kill=UxPhone",
+				"agent.fold=UxPhone",
+			]);
+			// Only the unfolded agent: its sibling stays a plain row.
+			expect(propsOf(rowOf("UxDialogs")).open).toBeUndefined();
+
+			// Asked again, the row reveals again.
+			threads.open("UxPhone");
+			expect(propsOf(rowOf("UxPhone")).reveal).toBe(2);
+
+			threads.fold("UxPhone");
+			expect(propsOf(rowOf("UxPhone")).open).toBeUndefined();
+			expect(byRole(rowOf("UxPhone"), "omp.agent.acts")).toEqual([]);
+			dispose();
+		});
+	});
+
+	it("find nothing to unfold when no card here spawned the agent", () => {
+		const { threads } = fleet({ toolCalls: () => [taskCall("call-1", ["UxDialogs"])] });
+		expect(threads.open("UxCharts")).toBe(false);
+	});
+
+	it("unfold a job at its tool card with Cancel while it runs and Re-run once it failed", () => {
+		const card = new ToolCall({ id: "call-2", name: "bash", args: { command: "cargo build --release" } });
+		card.updateResult({ content: [{ type: "text", text: "" }], details: { async: { jobId: "bg_7" } } }, false);
+		const jobs = jobManager([job("bg_7", "running")]);
+		const { threads } = fleet({ toolCalls: () => [card], jobs: () => jobs.manager });
+		expect(threads.open("bg_7")).toBe(true);
+		expect(card.thread()).toMatchObject({ reveal: 1 });
+		expect(card.thread()?.buttons.map(button => button.act)).toEqual(["tray.stop=bg_7", "agent.fold=bg_7"]);
+		expect(card.state().expanded).toBe(true);
+
+		jobs.set([job("bg_7", "failed")]);
+		expect(card.thread()?.buttons.map(button => button.act)).toEqual(["tray.retry=bg_7", "agent.fold=bg_7"]);
+
+		threads.fold("bg_7");
+		expect(card.thread()).toBeUndefined();
+	});
+
+	it("unfold a background subagent's job as the agent", () => {
+		const card = taskCall("call-3", ["UxMenus"]);
+		const jobs = jobManager([job("task-9", "running", { type: "task", agentId: "UxMenus" })]);
+		const { threads } = fleet({ toolCalls: () => [card], jobs: () => jobs.manager });
+		expect(threads.open("task-9")).toBe(true);
+		expect(threads.thread("UxMenus")).toBeDefined();
+	});
+});
+
+describe("wait cards", () => {
+	function snapshot(
+		id: string,
+		type: JobSnapshot["type"],
+		status: JobSnapshot["status"],
+		extra: Partial<JobSnapshot> = {},
+	): JobSnapshot {
+		return { id, type, status, label: id, durationMs: 5_000, ...extra };
+	}
+
+	function waitCall(jobs: JobSnapshot[], agents: AgentActivitySnapshot[]): ToolCall {
+		const call = new ToolCall({ id: "wait-1", name: "wait", args: {} });
+		const details: CoordinationDetails = { op: "wait", jobs, agents };
+		call.updateResult({ content: [{ type: "text", text: "" }], details }, false);
+		return call;
+	}
+
+	/** The click act of `node`. */
+	function act(node: UiNode): string | undefined {
+		const actions = propsOf(node).actions;
+		if (typeof actions !== "object" || actions === null || !("click" in actions)) return undefined;
+		return typeof actions.click === "string" ? actions.click : undefined;
+	}
+
+	/** The job a tile node draws (its terminal look's `tile`). */
+	function tileId(node: UiNode): string | undefined {
+		const term = propsOf(node).term;
+		if (typeof term !== "object" || term === null || !("tile" in term)) return undefined;
+		const tile = term.tile;
+		return typeof tile === "object" && tile !== null && "id" in tile && typeof tile.id === "string"
+			? tile.id
+			: undefined;
+	}
+
+	/** Click `node` as Tern does: its action event goes to the node's own handler. */
+	function click(node: UiNode): void {
+		const name = act(node)!;
+		node.handlers.onAction?.(name, { type: "action", key: "", act: name, mods: [] });
+	}
+
+	it("show a command job's output under its tile, live while it runs; a task's tile and an agent row open its chat", () => {
+		const jobs = jobManager([job("bg_2", "running", { progressText: "compiling 3/9" })]);
+		const { threads } = fleet({ jobs: () => jobs.manager });
+		const card = waitCall(
+			[
+				snapshot("bg_1", "bash", "completed", { label: "cargo test", resultText: "test result: ok", exitCode: 0 }),
+				snapshot("bg_2", "bash", "running", { label: "cargo build" }),
+				snapshot("Charts-2", "task", "running", { agentUrlId: "Charts" }),
+			],
+			[{ id: "Scout", ageMs: 1_000, live: true }],
+		);
+		card.setRenderContext({ fleet: threads satisfies FleetView });
+		createRoot(dispose => {
+			const body = () => card.view()?.body;
+			const tile = (id: string) => byRole(body(), "omp.job.tile").find(node => tileId(node) === id)!;
+			const output = () => byRole(body(), "omp.wait.output").map(node => propsOf(node).text);
+
+			// A subagent's tile and an agent row go on to the transcript, which opens the agent's chat.
+			expect(act(tile("Charts-2"))).toBe("fleet.open=Charts");
+			expect(tile("Charts-2").handlers.onAction).toBeUndefined();
+			expect(byRole(body(), "omp.wait.agent").map(act)).toEqual(["fleet.open=Scout"]);
+
+			// A settled job the manager no longer holds shows what the wait saw.
+			expect(output()).toEqual([]);
+			click(tile("bg_1"));
+			expect(output()).toEqual(["test result: ok"]);
+			expect(propsOf(tile("bg_1")).mark).toBe("pick");
+
+			// Another tile moves the console; a running job's output follows the manager.
+			click(tile("bg_2"));
+			expect(output()).toEqual(["compiling 3/9"]);
+			expect(propsOf(tile("bg_1")).mark).toBeUndefined();
+			jobs.set([job("bg_2", "running", { progressText: "compiling 3/9\ncompiling 9/9" })]);
+			expect(output()).toEqual(["compiling 3/9\ncompiling 9/9"]);
+
+			// Its tile again closes it.
+			click(tile("bg_2"));
+			expect(output()).toEqual([]);
+			dispose();
+		});
+	});
+});
+
+describe("mention marks", () => {
+	const known = new Map([
+		["UxDialogs", { kind: "agent" as const, status: "running" as const }],
+		["bg_4", { kind: "job" as const, status: "failed" as const }],
+		["Main", { kind: "agent" as const, status: "running" as const }],
+		["Ux", { kind: "agent" as const, status: "done" as const }],
+	]);
+
+	it("mark whole-word names of known agents and jobs, never Main or a short id", () => {
+		expect(fleetMarks("UxDialogs is editing; bg_4 failed. Main and Ux wait.", known)).toEqual([
+			{ t: "UxDialogs", href: "agent://UxDialogs", status: "running" },
+			{ t: "bg_4", href: "job://bg_4", status: "failed" },
+		]);
+		expect(fleetMarks("UxDialogsX and xbg_4 and bg_40", known)).toBeUndefined();
+	});
+
+	it("follow the item's state, and keep a card that went at how its run ended", () => {
+		const sessions = new Map<string, ObservableSession>();
+		const { threads, items } = fleet({ sessions });
+		items.set([agentItem("UxSettings", "running")]);
+		createRoot(dispose => {
+			const marks = computed(() => threads.marks("UxSettings finished the page"));
+			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "running" }]);
+			sessions.set("UxSettings", {
+				id: "UxSettings",
+				kind: "subagent",
+				label: "UxSettings",
+				status: "completed",
+				lastUpdate: 0,
+			});
+			// Its result reached the parent: the card goes, the chip reads done.
+			items.set([]);
+			expect(marks()).toEqual([{ t: "UxSettings", href: "agent://UxSettings", status: "done" }]);
+			dispose();
+		});
+	});
+});
+
+describe("receipts", () => {
+	it("record one receipt when a main-owned background agent settles, none for plain jobs or others", () => {
+		const jobs = jobManager([
+			job("bg_2", "running"),
+			job("bg_9", "running", { ownerId: "Worker" }),
+			job("task-1", "running", { type: "task", agentId: "UxSettings" }),
+		]);
+		const sessions = new Map<string, ObservableSession>([
+			[
+				"UxSettings",
+				{
+					id: "UxSettings",
+					kind: "subagent",
+					label: "UxSettings",
+					status: "completed",
+					lastUpdate: 0,
+					progress: progress("UxSettings", {
+						status: "completed",
+						cost: 0.58,
+						recentTools: [
+							{ tool: "edit", args: "a.rs", added: 100, removed: 20, endMs: 1 },
+							{ tool: "edit", args: "b.rs", added: 84, removed: 21, endMs: 2 },
+						],
+						recentOutput: ["Added the Files & Editor settings page"],
+					}),
+				},
+			],
+		]);
+		const { rows, items } = fleet({ sessions, jobs: () => jobs.manager });
+		items.set([agentItem("UxSettings", "running")]);
+		jobs.set([
+			job("bg_2", "failed", { endTime: 61_000, errorText: "bench: regression\n" }),
+			job("bg_9", "completed", { ownerId: "Worker", endTime: 2_000 }),
+			job("task-1", "completed", { type: "task", agentId: "UxSettings", endTime: 721_000 }),
+		]);
+		expect(rows.map(row => row.details)).toEqual([
+			{
+				ref: "UxSettings",
+				kind: "agent",
+				name: "UxSettings",
+				status: "done",
+				added: 184,
+				removed: 41,
+				durationMs: 720_000,
+				cost: 0.58,
+				summary: "Added the Files & Editor settings page",
+			},
+		]);
+		// Settled already: a later change records nothing more.
+		jobs.set([...jobs.manager.getAllJobs()]);
+		expect(rows.length).toBe(1);
+	});
+
+	it("say what the report leads with, as plain text, and count only the run's own edits", () => {
+		const report = (body: string) =>
+			`<task-result id="UxMenus" agent="task" status="completed" duration="1m">\n<output>\n${body}\n</output>\n</task-result>`;
+		const tools = [{ tool: "edit", args: "a.rs", added: 10, removed: 2, endMs: 1 }];
+		const session = (recentTools: AgentProgress["recentTools"]): ObservableSession => ({
+			id: "UxMenus",
+			kind: "subagent",
+			label: "UxMenus",
+			status: "completed",
+			lastUpdate: 0,
+			progress: progress("UxMenus", { status: "completed", recentTools, recentOutput: ["Nothing is committed."] }),
+		});
+		const sessions = new Map([["UxMenus", session(tools)]]);
+		const run = (id: string, status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job(id, status, { type: "task", agentId: "UxMenus", ...extra });
+		const jobs = jobManager([run("task-1", "running")]);
+		const { rows } = fleet({ sessions, jobs: () => jobs.manager });
+		jobs.set([
+			run("task-1", "completed", {
+				resultText: report(
+					"## Summary\n\n- **Gave** git menus visible row actions (`menus.rs`).\n- Rendered goldens.",
+				),
+			}),
+		]);
+		sessions.set("UxMenus", session([...tools, { tool: "edit", args: "b.rs", added: 3, removed: 1, endMs: 2 }]));
+		jobs.set([run("task-2", "running")]);
+		jobs.set([run("task-2", "completed", { resultText: report("Done: the menus golden is green.") })]);
+		const receipts = rows.map(row => row.details as Receipt);
+		expect(receipts.map(({ summary, added, removed }) => ({ summary, added, removed }))).toEqual([
+			{ summary: "Gave git menus visible row actions (menus.rs).", added: 10, removed: 2 },
+			{ summary: "Done: the menus golden is green.", added: 3, removed: 1 },
+		]);
+	});
+
+	it("record none where the tray is not drawn", () => {
+		const jobs = jobManager([job("task-1", "running", { type: "task", agentId: "UxSettings" })]);
+		const { rows } = fleet({ jobs: () => jobs.manager, receipts: () => false });
+		jobs.set([job("task-1", "completed", { type: "task", agentId: "UxSettings", endTime: 2_000 })]);
+		expect(rows).toEqual([]);
+	});
+
+	it("offer Show (the agent's chat), and Retry for a failure", () => {
+		const details: Receipt = {
+			ref: "UxCharts",
+			kind: "agent",
+			name: "UxCharts",
+			status: "failed",
+			summary: "error[E0425] cpu.rs:652",
+		};
+		createRoot(dispose => {
+			const receipt = FleetReceipt({ details });
+			expect(propsOf(nodes(receipt)[0]!)).toMatchObject({
+				role: "omp.fleet.receipt",
+				ref: "UxCharts",
+				status: "failed",
+			});
+			expect(clicks(receipt)).toEqual(["tray.open=UxCharts", "tray.retry=UxCharts"]);
+			dispose();
+		});
+	});
+
+	it("draw a delivery's jobs natively, leaving its task jobs to their agents' receipts", () => {
+		const delivery = (...jobs: AsyncResultJob[]) => ({ customType: "async-result", content: "", details: { jobs } });
+		const task: AsyncResultJob = { jobId: "UxCharts", type: "task", status: "completed" };
+		const bash: AsyncResultJob = {
+			jobId: "bg_4",
+			type: "bash",
+			status: "failed",
+			intent: "Clippy: lint",
+			exitCode: 101,
+		};
+		setNativeRenderingForTest(true);
+		try {
+			createRoot(dispose => {
+				const mixed = AsyncResult({ message: delivery(task, bash), expanded: false, visible: true });
+				expect(byRole(mixed, "omp.fleet.receipt").map(node => propsOf(node).ref)).toEqual(["bg_4"]);
+				expect(byRole(mixed, "omp.fleet.receipt.line").map(node => propsOf(node).text)).toEqual(["Clippy"]);
+				// Show unfolds the job's tool card; a failed job is re-run.
+				expect(clicks(mixed)).toEqual(["tray.thread=bg_4", "tray.retry=bg_4"]);
+				const tasks = AsyncResult({ message: delivery(task), expanded: false, visible: true });
+				expect(byRole(tasks, "omp.activity").map(node => propsOf(node).hidden)).toEqual([true]);
+				dispose();
+			});
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+	});
+});
+
+describe("composer address", () => {
+	it("read a leading local agent mention as the address, and re-address a draft", () => {
+		expect(draftAddress("agent://UxDialogs tighten the radius")).toEqual({ id: "UxDialogs", bodyFrom: 18 });
+		expect(draftAddress("  agent://UxDialogs")).toEqual({ id: "UxDialogs", bodyFrom: 19 });
+		expect(draftAddress("ask agent://UxDialogs")).toBeUndefined();
+		expect(draftAddress("agent://4242/Worker hi")).toBeUndefined();
+		expect(draftAddress("agent://all hi")).toBeUndefined();
+		expect(addressTo("agent://UxMenus fix it", "UxDialogs")).toBe("agent://UxDialogs fix it");
+		expect(addressTo("  fix it", "UxDialogs")).toBe("agent://UxDialogs fix it");
+	});
+
+	it("show the addressee's state and drop the address, keeping the message", () => {
+		const composer = new Composer();
+		composer.setAddressee(id =>
+			id === "UxDialogs" ? { status: "running", doing: "running · Edit dialog.css" } : undefined,
+		);
+		composer.setText("agent://UxDialogs tighten the radius");
+		expect(composer.address()).toMatchObject({ id: "UxDialogs", status: "running" });
+		const part = byRole(composer.node, "omp.composer.to")[0]!;
+		expect(propsOf(part)).toMatchObject({ ref: "UxDialogs", status: "running" });
+		composer.setText("agent://Nobody hi");
+		expect(composer.address()).toBeUndefined();
+		composer.setText("agent://UxDialogs tighten the radius");
+		expect(composer.clearAddress()).toBe(true);
+		expect(composer.text()).toBe("tighten the radius");
+		expect(composer.clearAddress()).toBe(false);
+	});
+
+	it("send an addressed draft to the agent without touching the viewed session", async () => {
+		const prompt = vi.fn(async () => true);
+		const sendToAgent = vi.fn(async () => {});
+		const ctx = {
+			composer: new Composer(),
+			session: { isStreaming: false, isCompacting: false, prompt, extensionRunner: undefined },
+			viewSession: { isStreaming: false, prompt },
+			approvalOwnsComposer: false,
+			isAddressable: (id: string) => id === "UxDialogs",
+			sendToAgent,
+			showError: vi.fn(),
+			sessionManager: { putBlob: vi.fn(), getSessionId: () => "s" },
+			locallySubmittedUserSignatures: new Set<string>(),
+		} as unknown as InteractiveModeContext;
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
+
+		ctx.composer.onSubmit?.("agent://UxDialogs tighten the radius");
+		await controller.waitForSubmissionDispatches();
+		expect(sendToAgent).toHaveBeenCalledWith("UxDialogs", "tighten the radius", undefined);
+		expect(prompt).not.toHaveBeenCalled();
+
+		// A bare address sends nothing and stays for the message.
+		ctx.composer.onSubmit?.("agent://UxDialogs ");
+		await controller.waitForSubmissionDispatches();
+		expect(sendToAgent).toHaveBeenCalledTimes(1);
+		expect(ctx.composer.text()).toBe("agent://UxDialogs ");
+	});
+});

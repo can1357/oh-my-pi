@@ -1,113 +1,43 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, expect, it, mock } from "bun:test";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { initTheme } from "../src/ui/theme/service";
 
-beforeAll(async () => {
-	await initTheme(false);
-});
+beforeAll(() => initTheme());
 
-interface NewSessionHarness {
-	ctx: InteractiveModeContext;
-	controller: CommandController;
-	counts: {
-		newSession: () => number;
-		unfocusSession: () => number;
-		resetTranscriptAnchors: () => number;
-		resetTranscript: () => number;
-		presented: () => number;
-	};
-	setFocused: (id: string | undefined) => void;
-}
-
-function makeHarness(): NewSessionHarness {
-	let newSession = 0;
-	let unfocusSession = 0;
-	let resetTranscriptAnchors = 0;
-	let resetTranscript = 0;
-	let presented = 0;
-	let focusedAgentId: string | undefined = "subagent-1";
-
+it.each([false, true])("resets transcript state on /new with a focused subagent: %s", async focused => {
+	let focusedAgentId = focused ? "subagent-1" : undefined;
+	const calls: string[] = [];
+	const unfocus = mock(async () => {
+		focusedAgentId = undefined;
+	});
 	const ctx = {
 		session: {
 			isCompacting: false,
 			newSession: async () => {
-				newSession++;
+				calls.push("new");
 				return true;
 			},
 		},
-		sessionManager: {
-			getSessionName: () => undefined,
-			getCwd: () => "/tmp",
-		},
+		sessionManager: { getSessionName: () => undefined, getCwd: () => "/tmp" },
 		get focusedAgentId() {
 			return focusedAgentId;
 		},
-		unfocusSession: async () => {
-			unfocusSession++;
-			focusedAgentId = undefined;
-		},
-		eventController: {
-			resetTranscriptAnchors: () => {
-				resetTranscriptAnchors++;
-			},
-		},
+		unfocusSession: unfocus,
+		eventController: { resetTranscriptAnchors: () => calls.push("anchors") },
 		resetObserverRegistry: () => {},
-		statusLine: {
-			invalidate: () => {},
-			resetActiveTime: () => {},
-		},
+		statusLine: { refresh: () => {}, resetActiveTime: () => {} },
 		updateEditorBorderColor: () => {},
 		clearTransientSessionUi: () => {},
-		resetTranscript: () => {
-			resetTranscript++;
-		},
-		present: () => {
-			presented++;
-		},
+		resetTranscript: () => calls.push("transcript"),
+		present: () => calls.push("present"),
 		reloadTodos: async () => {},
-		ui: { requestRender: () => {} },
+		shell: { host: undefined },
 	} as unknown as InteractiveModeContext;
 
-	return {
-		ctx,
-		controller: new CommandController(ctx),
-		counts: {
-			newSession: () => newSession,
-			unfocusSession: () => unfocusSession,
-			resetTranscriptAnchors: () => resetTranscriptAnchors,
-			resetTranscript: () => resetTranscript,
-			presented: () => presented,
-		},
-		setFocused: id => {
-			focusedAgentId = id;
-		},
-	};
-}
+	await new CommandController(ctx).handleClearCommand();
 
-describe("CommandController new-session teardown", () => {
-	it("returns a focused subagent view to main and purges transcript anchors on /new", async () => {
-		const harness = makeHarness();
-
-		await harness.controller.handleClearCommand();
-
-		expect(harness.counts.newSession()).toBe(1);
-		expect(harness.counts.unfocusSession()).toBe(1);
-		expect(harness.ctx.focusedAgentId).toBeUndefined();
-		expect(harness.counts.resetTranscriptAnchors()).toBe(1);
-		expect(harness.counts.resetTranscript()).toBe(1);
-		expect(harness.counts.presented()).toBe(1);
-	});
-
-	it("skips the unfocus round-trip when already on the main session", async () => {
-		const harness = makeHarness();
-		harness.setFocused(undefined);
-
-		await harness.controller.handleClearCommand();
-
-		expect(harness.counts.newSession()).toBe(1);
-		expect(harness.counts.unfocusSession()).toBe(0);
-		expect(harness.counts.resetTranscriptAnchors()).toBe(1);
-		expect(harness.counts.resetTranscript()).toBe(1);
-	});
+	expect(unfocus).toHaveBeenCalledTimes(focused ? 1 : 0);
+	expect(ctx.focusedAgentId).toBeUndefined();
+	expect(calls.toSorted()).toEqual(["anchors", "new", "present", "transcript"]);
 });

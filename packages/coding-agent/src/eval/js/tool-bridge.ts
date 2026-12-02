@@ -9,9 +9,9 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
 import { committedTodoPhases } from "../../tools/todo";
-import { isReplyWrite, toolResultReplies } from "@oh-my-pi/pi-tui/chat/reply-write";
-import { parseMCPProgress } from "@oh-my-pi/pi-tui/tools/mcp";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { isReplyWrite, toolResultReplies } from "../../session/transcript/reply-write";
+import { parseMCPProgress } from "../../tools/mcp-progress";
+import { ToolError } from "../../tools/tool-errors";
 import { schemaDeclaresIntentField } from "../../utils/tool-schema";
 import { findEnabledEvalPrelude, invokeEvalPrelude } from "../preludes";
 import { EVAL_AGENT_BRIDGE_NAME, type EvalAgentHandleResult, runEvalAgent } from "../agent-bridge";
@@ -27,17 +27,16 @@ import { EVAL_JUDGMENT_BRIDGE_NAME, type EvalJudgmentResult, runEvalJudgment } f
 import { EVAL_SHELL_BRIDGE_NAME, type EvalShellResult, runEvalShell } from "../shell-bridge";
 import {
 	EVAL_CANCEL_BRIDGE_NAME,
-	type EvalHandleSnapshot,
 	EVAL_STATUS_BRIDGE_NAME,
 	EVAL_WAIT_BRIDGE_NAME,
+	type EvalHandleSnapshot,
 	runEvalCancel,
 	runEvalStatus,
 	runEvalWait,
 } from "../handle-bridge";
-import type { EvalShadowCellSession } from "../speculation/cell-session";
-import { getActiveEvalShadowCell } from "../speculation/runtime-context";
 import { isEvalBridgeToolCallable, withEvalBridgeToolCall } from "../tool-bridge-policy";
 import { EVAL_WORKPOOL_BRIDGE_NAME, type EvalWorkpoolResult, runEvalWorkpool } from "../workpool-bridge";
+import { EVAL_WRITE_BRIDGE_NAME, runEvalWrite } from "../write-bridge";
 import {
 	EVAL_MCP_BRIDGE_NAME,
 	isEvalNamespaceTool,
@@ -45,8 +44,8 @@ import {
 	mcpNamespaceValue,
 	parseMCPNamespaceCall,
 } from "../../mcp/eval-namespaces";
-import type { RuntimeCallIdentity } from "./shared/runtime";
 import type { JsStatusEvent } from "./shared/types";
+import type { FileChange } from "../../tools/file-changes";
 
 const NO_REPLY_SINK =
 	"out:// replies do not reach the user from here; write to out:// from a foreground eval cell or reply in your final message.";
@@ -55,18 +54,21 @@ export type { JsStatusEvent } from "./shared/types";
 
 export interface ToolBridgeOptions {
 	session: ToolSession;
+	parentToolCallId?: string;
 	signal?: AbortSignal;
 	/** The cell's `timeout` in ms, the budget of a prelude call that sets none (`EvalPreludeContext.cellTimeoutMs`). */
 	cellTimeoutMs?: number;
 	emitStatus?: (event: JsStatusEvent) => void;
-	identity?: RuntimeCallIdentity;
-	shadowCell?: EvalShadowCellSession;
 	/**
 	 * Shows the user what a bridged call sent to a reply URL (`out://`): a `write`'s content, or the
 	 * `details.replies` of a call whose commands wrote there. Throws to refuse a reply. Absent: nothing
 	 * would draw them, so such calls fail instead of reporting a reply nobody sees.
 	 */
 	onReply?: (text: string) => void;
+	/** Each file the `sh()` and `write()` helpers change, for the eval card (`details.changes`). */
+	onFileChange?: (change: FileChange) => void;
+	/** Journal the cell's deferred file changes so far ({@link EvalPreludeContext.syncFileChanges}). */
+	syncFileChanges?: () => Promise<void>;
 }
 
 type ToolValue =
@@ -211,30 +213,8 @@ export function bridgeValueFromToolResult(
 	return value;
 }
 
-function waitForSpeculativeClaim<T>(claim: Promise<T>, signal?: AbortSignal): Promise<T> {
-	if (!signal) return claim;
-	signal.throwIfAborted();
-	const { promise, resolve, reject } = Promise.withResolvers<T>();
-	let settled = false;
-	let onAbort: () => void = () => {};
-	const finish = (settle: () => void): void => {
-		if (settled) return;
-		settled = true;
-		signal.removeEventListener("abort", onAbort);
-		settle();
-	};
-	onAbort = (): void =>
-		finish(() => reject(signal.reason ?? new DOMException("Speculative claim was interrupted", "AbortError")));
-	signal.addEventListener("abort", onAbort, { once: true });
-	void claim.then(
-		value => finish(() => resolve(value)),
-		error => finish(() => reject(error)),
-	);
-	return promise;
-}
-
 export function callSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
-	return withEvalBridgeToolCall(options.session.xdev, () => dispatchSessionTool(name, args, options));
+	return withEvalBridgeToolCall(options.session.toolCommands, () => dispatchSessionTool(name, args, options));
 }
 
 async function dispatchSessionTool(name: string, args: unknown, options: ToolBridgeOptions): Promise<ToolValue> {
@@ -253,6 +233,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 					signal: options.signal,
 					cellTimeoutMs: options.cellTimeoutMs,
 					context: options.session.getToolContext?.(),
+					syncFileChanges: options.syncFileChanges,
 				}),
 			);
 			return bridgeValueFromToolResult(
@@ -287,6 +268,9 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 	}
 	if (name === EVAL_SHELL_BRIDGE_NAME) {
 		return await runEvalShell(args, options);
+	}
+	if (name === EVAL_WRITE_BRIDGE_NAME) {
+		return await runEvalWrite(args, options);
 	}
 	if (name === EVAL_WAIT_BRIDGE_NAME) {
 		return await runEvalWait(args, options);
@@ -372,15 +356,6 @@ async function runSessionTool(
 		options.emitStatus?.({ op: name, error: NO_REPLY_SINK });
 		throw new ToolError(NO_REPLY_SINK);
 	}
-	const shadowCell = options.shadowCell ?? getActiveEvalShadowCell();
-	if (shadowCell && options.identity) {
-		const claimed = await waitForSpeculativeClaim(
-			shadowCell.claim(name, validatedArgs, options.identity, Number.MAX_SAFE_INTEGER, options.signal),
-			options.signal,
-		);
-		options.signal?.throwIfAborted();
-		if (claimed) return { name, args: validatedArgs, result: claimed };
-	}
 	let settled = false;
 	const isMcpTool = "mcpServerName" in tool && typeof tool.mcpServerName === "string";
 	const onUpdate: AgentToolUpdateCallback | undefined =
@@ -405,7 +380,7 @@ async function runSessionTool(
 					validatedArgs,
 					options.signal,
 					onUpdate,
-					context && { ...context, programmatic: true },
+					context && { ...context, programmatic: true, parentToolCallId: options.parentToolCallId },
 				);
 			} finally {
 				settled = true;

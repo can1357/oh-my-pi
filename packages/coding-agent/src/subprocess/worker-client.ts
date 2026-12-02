@@ -4,6 +4,8 @@ import * as path from "node:path";
 import {
 	$env,
 	$which,
+	directoryIsEnterableSync,
+	getSafeProjectCwd,
 	isBunTestRuntime,
 	isCompiledBinary,
 	isExecutable,
@@ -41,12 +43,6 @@ export type WorkerLogMessage = {
 	msg: string;
 	meta?: Record<string, unknown>;
 };
-
-/** Minimal outbound contract shared by every worker: `pong`, `error`, `log`. */
-export type WorkerOutboundBase =
-	| { type: "pong"; id: string }
-	| { type: "error"; id: string; error: string }
-	| WorkerLogMessage;
 
 /**
  * Parent-side view of a worker subprocess: send typed inbound messages,
@@ -219,7 +215,9 @@ function runningImageReplaced(): boolean {
  * newest process in that group, so anchoring them to the install dir leaks
  * into newly opened terminal tabs. With no declared host entry (bun test, SDK
  * embedding) fall back to a cwd-relative `src/cli.ts`, which Bun subprocess
- * IPC handles more reliably under `bun test`.
+ * IPC handles more reliably under `bun test`. A compiled binary refuses to
+ * start in a deleted working directory, so once this process's cwd is gone
+ * (e.g. a removed worktree) the hosted branches pin {@link getSafeProjectCwd}.
  *
  * `sameBuild` keeps a worker that runs host-sent code (JS eval preludes) on
  * this process's build: after an in-place upgrade the on-disk binary is a
@@ -230,10 +228,17 @@ export function resolveWorkerSpawnCmd(workerArg: string, options?: { sameBuild?:
 		options?.sameBuild && process.platform === "linux" && isCompiledBinary() && runningImageReplaced()
 			? "/proc/self/exe"
 			: resolveExecutablePath();
-	if (isCompiledBinary()) return { cmd: [executable, workerArg] };
+	// Bun caches `process.cwd()` on the main thread (it throws only in workers),
+	// so check the directory itself.
+	let inherited: string | undefined;
+	try {
+		inherited = process.cwd();
+	} catch {}
+	const cwd = inherited !== undefined && directoryIsEnterableSync(inherited) ? undefined : getSafeProjectCwd();
+	if (isCompiledBinary()) return { cmd: [executable, workerArg], cwd };
 	const hostEntry = workerHostEntry();
 	if (hostEntry) {
-		return { cmd: [executable, hostEntry, workerArg] };
+		return { cmd: [executable, hostEntry, workerArg], cwd };
 	}
 	const packageRoot = path.resolve(import.meta.dir, "..", "..");
 	return { cmd: [executable, "src/cli.ts", workerArg], cwd: packageRoot };
@@ -552,62 +557,32 @@ export function createWorkerHandle<Inbound, Outbound>(
 	};
 }
 
-/**
- * A stand-in handle used when the worker subprocess cannot be spawned. It
- * ponges `ping` (so the smoke probe and readiness checks still resolve) and
- * answers every other request with the spawn error so callers fail fast
- * instead of awaiting forever.
- */
-export function createUnavailableWorker<
-	Inbound extends { type: string; id: string },
-	Outbound extends { type: string },
->(error: unknown): WorkerHandle<Inbound, Outbound> {
-	const listeners = new Set<(message: Outbound) => void>();
-	const errorMessage = error instanceof Error ? error.message : String(error);
-	const emit = (message: WorkerOutboundBase): void => {
-		// The stub only ever emits pong/error — members of every concrete worker
-		// Outbound union — but the generic cannot prove it, hence the assertion.
-		for (const listener of listeners) listener(message as unknown as Outbound);
-	};
-	return {
-		send(message) {
-			queueMicrotask(() => {
-				if (message.type === "ping") {
-					emit({ type: "pong", id: message.id });
-					return;
-				}
-				emit({ type: "error", id: message.id, error: errorMessage });
-			});
-		},
-		onMessage(handler) {
-			listeners.add(handler);
-			return () => listeners.delete(handler);
-		},
-		onError() {
-			return () => {};
-		},
-		async terminate() {
-			listeners.clear();
-		},
-	};
+/** Builds the error {@link listenWorkerErrors} reports for each Worker failure event. */
+export interface WorkerErrorSources {
+	event(event: ErrorEvent): Error;
+	messageError(data: unknown): Error;
+	/** When set, the worker's `close` event is reported as this error. */
+	exit?(): Error;
 }
 
-/**
- * Spawn a worker handle, falling back to {@link createUnavailableWorker} (after
- * a warning) when the subprocess cannot be created so the feature degrades
- * gracefully instead of throwing into callers.
- */
-export function spawnWorkerOrUnavailable<Handle>(
-	spawn: () => Handle,
-	unavailable: (error: unknown) => Handle,
-	warnMessage: string,
-): Handle {
-	try {
-		return spawn();
-	} catch (error) {
-		logger.warn(warnMessage, { error: error instanceof Error ? error.message : String(error) });
-		return unavailable(error);
-	}
+/** Forwards a Worker's `error`, `messageerror` and (optionally) `close` events to `handler`; returns the unsubscribe. Shared by the in-thread worker handles. */
+export function listenWorkerErrors(
+	worker: Worker,
+	handler: (error: Error) => void,
+	sources: WorkerErrorSources,
+): () => void {
+	const onError = (event: ErrorEvent): void => handler(sources.event(event));
+	const onMessageError = (event: MessageEvent): void => handler(sources.messageError(event.data));
+	const exit = sources.exit;
+	const onClose = exit ? (): void => handler(exit()) : undefined;
+	worker.addEventListener("error", onError);
+	worker.addEventListener("messageerror", onMessageError);
+	if (onClose) worker.addEventListener("close", onClose);
+	return () => {
+		worker.removeEventListener("error", onError);
+		worker.removeEventListener("messageerror", onMessageError);
+		if (onClose) worker.removeEventListener("close", onClose);
+	};
 }
 
 /** Forward a worker's structured `log` message to the matching logger level. */
@@ -615,37 +590,4 @@ export function logWorkerMessage(message: WorkerLogMessage): void {
 	if (message.level === "debug") logger.debug(message.msg, message.meta);
 	else if (message.level === "warn") logger.warn(message.msg, message.meta);
 	else logger.error(message.msg, message.meta);
-}
-
-/**
- * Drive the ping/pong readiness probe wired into `omp --smoke-test`: send one
- * `ping`, resolve on the first `pong` (ignoring `log` chatter), and reject on
- * any other message, a worker error, or the timeout. Always tears the handle
- * down on the way out. `label` prefixes the failure messages.
- */
-export async function smokeTestWorker<Inbound extends { type: string; id: string }, Outbound extends { type: string }>(
-	handle: WorkerHandle<Inbound, Outbound>,
-	label: string,
-	timeoutMs: number,
-): Promise<void> {
-	const { promise, resolve, reject } = Promise.withResolvers<void>();
-	const timer = setTimeout(() => reject(new Error(`${label} did not pong within ${timeoutMs}ms`)), timeoutMs);
-	const unsubscribeMessage = handle.onMessage(message => {
-		if (message.type === "pong") {
-			resolve();
-			return;
-		}
-		if (message.type === "log") return;
-		reject(new Error(`${label}: expected pong, got ${JSON.stringify(message)}`));
-	});
-	const unsubscribeError = handle.onError(reject);
-	try {
-		handle.send({ type: "ping", id: "smoke" } as Inbound);
-		await promise;
-	} finally {
-		clearTimeout(timer);
-		unsubscribeMessage();
-		unsubscribeError();
-		await handle.terminate();
-	}
 }

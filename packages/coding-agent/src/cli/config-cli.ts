@@ -1,21 +1,11 @@
-/**
- * Config CLI command handlers.
- *
- * Handles `omp config <command>` subcommands for managing settings.
- * The settings registry (`config/registry.ts`) is the source of truth for available settings.
- */
-
+/** `omp config <command>` handlers; the settings registry (`config/registry.ts`) is the source of truth. */
 import { APP_NAME, getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { orderedSettings } from "../config/all-settings";
 import { type AnySetting, lookup } from "../config/registry";
 import { Settings, settings } from "../config/settings";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { initXdg } from "./commands/init-xdg";
-
-// =============================================================================
-// Types
-// =============================================================================
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 export type ConfigAction = "list" | "get" | "set" | "reset" | "path" | "init-xdg";
 
@@ -30,164 +20,106 @@ export interface ConfigCommandArgs {
 		json?: boolean;
 		/** `list` shows only the keys this layer sets, with the values as written. */
 		scope?: ConfigScope;
+		/** Extra `config.yml` overlays layered for `get`/`list`; `set`/`reset` always write global config. */
+		config?: string[];
 	};
 }
-// =============================================================================
-// Setting Filtering
-// =============================================================================
-
-type CliSettingDef = {
-	setting: AnySetting;
-	path: string;
-	type: string;
-	description: string;
-	tab: string;
-};
 
 /** Printed instead of a credential value in human output only. */
 const REDACTED = "********";
 
-function toSettingDef(setting: AnySetting): CliSettingDef {
-	const ui = setting.ui;
-	return {
-		setting,
-		path: setting.id,
-		type: setting.type,
-		description: ui?.description ?? "",
-		tab: ui?.tab ?? "internal",
-	};
+const LIST_HINT = `\nRun '${APP_NAME} config list' to see available keys`;
+
+/** Messages for layers that shadow the global config; `env` is handled separately. */
+const LAYER_OVERRIDES: Partial<Record<string, string>> = {
+	project: "Project settings override this value here; edit or remove it there for the saved value to apply.",
+	overlay: "A --config / PI_CONFIG_FILES overlay overrides this value for this process.",
+	runtime: "A runtime override supplies the effective value for this process.",
+};
+
+function fail(message: string, hint?: string): never {
+	console.error(chalk.red(message));
+	if (hint) console.error(chalk.dim(hint));
+	process.exit(1);
 }
 
-/** Find setting definition by path */
-function findSettingDef(path: string): CliSettingDef | undefined {
-	const setting = lookup(path);
-	return setting ? toSettingDef(setting) : undefined;
+/** A credential is redacted only when set: masking an unset or "" one would imply it is configured. */
+function isRedacted(setting: AnySetting, value: unknown): boolean {
+	return setting.isCredential && !!value;
 }
-
-// =============================================================================
-// Argument Parser
-// =============================================================================
-
-const VALID_ACTIONS: ConfigAction[] = ["list", "get", "set", "reset", "path", "init-xdg"];
-
-/**
- * Parse config subcommand arguments.
- * Returns undefined if not a config command.
- */
-export function parseConfigArgs(args: string[]): ConfigCommandArgs | undefined {
-	if (args.length === 0 || args[0] !== "config") {
-		return undefined;
-	}
-
-	if (args.length < 2 || args[1] === "--help" || args[1] === "-h") {
-		return { action: "list", flags: {} };
-	}
-
-	const action = args[1];
-	if (!VALID_ACTIONS.includes(action as ConfigAction)) {
-		console.error(chalk.red(`Unknown config command: ${action}`));
-		console.error(`Valid commands: ${VALID_ACTIONS.join(", ")}`);
-		process.exit(1);
-	}
-
-	const result: ConfigCommandArgs = {
-		action: action as ConfigAction,
-		flags: {},
-	};
-
-	const positionalArgs: string[] = [];
-	for (let i = 2; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--json") {
-			result.flags.json = true;
-		} else if (!arg.startsWith("-")) {
-			positionalArgs.push(arg);
-		}
-	}
-
-	if (positionalArgs.length > 0) {
-		result.key = positionalArgs[0];
-	}
-	if (positionalArgs.length > 1) {
-		result.value = positionalArgs.slice(1).join(" ");
-	}
-
-	return result;
-}
-
-// =============================================================================
-// Value Formatting
-// =============================================================================
 
 function formatValue(value: unknown): string {
-	if (value === undefined || value === null) {
-		return chalk.dim("(not set)");
+	if (value === undefined || value === null) return chalk.dim("(not set)");
+	if (typeof value === "boolean") return value ? chalk.green("true") : chalk.red("false");
+	if (typeof value === "number") return chalk.cyan(String(value));
+	if (typeof value !== "object") return chalk.yellow(String(value));
+	try {
+		return chalk.yellow(JSON.stringify(value));
+	} catch {
+		return chalk.yellow(String(value));
 	}
-	if (typeof value === "boolean") {
-		return value ? chalk.green("true") : chalk.red("false");
-	}
-	if (typeof value === "number") {
-		return chalk.cyan(String(value));
-	}
-	if (typeof value === "string") {
-		return chalk.yellow(value);
-	}
-	if (Array.isArray(value) || typeof value === "object") {
-		try {
-			return chalk.yellow(JSON.stringify(value));
-		} catch {
-			return chalk.yellow(String(value));
+}
+
+function typeDisplay(setting: AnySetting): string {
+	const values = setting.enumValues;
+	if (values && values.length > 0) return `(${values.join("|")})`;
+	return ["boolean", "number", "array", "record"].includes(setting.type) ? `(${setting.type})` : "(string)";
+}
+
+/** Value `setting` holds in a raw settings layer, without defaults or other layers. */
+function layerValue(layer: unknown, setting: AnySetting): unknown {
+	let value = layer;
+	for (const segment of setting.segments) value = isRecord(value) ? value[segment] : undefined;
+	return value;
+}
+
+function writeStdout(text: string): Promise<void> {
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	process.stdout.write(text, error => (error ? reject(error) : resolve()));
+	return promise;
+}
+
+/**
+ * Print `list` entries. Human output masks set credentials; JSON omits their
+ * `value` and says so, since a consumer could write a stand-in back as the credential.
+ */
+async function printEntries(entries: [AnySetting, unknown][], json: boolean | undefined): Promise<void> {
+	if (json) {
+		const result: Record<string, { value?: unknown; redacted?: true; type: string; description: string }> = {};
+		for (const [setting, value] of entries) {
+			const meta = { type: setting.type, description: setting.ui?.description ?? "" };
+			result[setting.id] = isRedacted(setting, value) ? { redacted: true, ...meta } : { value, ...meta };
 		}
+		await writeStdout(`${JSON.stringify(result, null, 2)}\n`);
+		return;
 	}
-	return chalk.yellow(String(value));
-}
-
-function getTypeDisplay(def: CliSettingDef): string {
-	const values = def.setting.enumValues;
-	if (values && values.length > 0) {
-		return `(${values.join("|")})`;
-	}
-	switch (def.type) {
-		case "boolean":
-			return "(boolean)";
-		case "number":
-			return "(number)";
-		case "array":
-			return "(array)";
-		case "record":
-			return "(record)";
-		default:
-			return "(string)";
+	for (const [setting, value] of entries) {
+		const valueStr = isRedacted(setting, value) ? REDACTED : formatValue(value);
+		console.log(`  ${chalk.white(setting.id)} = ${valueStr} ${chalk.dim(typeDisplay(setting))}`);
 	}
 }
-
-// =============================================================================
-// Command Handlers
-// =============================================================================
 
 export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
-	if (cmd.flags.scope !== undefined && cmd.action !== "list") {
-		console.error(chalk.red("--scope applies to `config list` only"));
-		process.exit(1);
-	}
-	await Settings.init();
+	if (cmd.flags.scope !== undefined && cmd.action !== "list") fail("--scope applies to `config list` only");
+	const readsEffective = cmd.action === "get" || cmd.action === "list";
+	await Settings.init(readsEffective ? { configFiles: cmd.flags.config } : undefined);
 
 	switch (cmd.action) {
 		case "list":
-			if (cmd.flags.scope === undefined) await handleList(cmd.flags);
-			else await handleListLayer(cmd.flags.scope, cmd.flags);
+			if (cmd.flags.scope === undefined) await handleList(cmd.flags.json);
+			else await handleListLayer(cmd.flags.scope, cmd.flags.json);
 			break;
 		case "get":
-			handleGet(cmd.key, cmd.flags);
+			handleGet(cmd.key, cmd.flags.json);
 			break;
 		case "set":
-			await handleSet(cmd.key, cmd.value, cmd.flags);
+			await handleSet(cmd.key, cmd.value, cmd.flags.json);
 			break;
 		case "reset":
-			await handleReset(cmd.key, cmd.flags);
+			await handleReset(cmd.key, cmd.flags.json);
 			break;
 		case "path":
-			handlePath();
+			console.log(getAgentDir());
 			break;
 		case "init-xdg":
 			await initXdg();
@@ -195,284 +127,113 @@ export async function runConfigCommand(cmd: ConfigCommandArgs): Promise<void> {
 	}
 }
 
-async function writeStdout(text: string): Promise<void> {
-	const pending = Promise.withResolvers<void>();
-	process.stdout.write(text, error => {
-		if (error) {
-			pending.reject(error);
-			return;
-		}
-		pending.resolve();
-	});
-	await pending.promise;
-}
-
-async function handleList(flags: { json?: boolean }): Promise<void> {
-	const defs = orderedSettings().map(toSettingDef);
-
-	if (flags.json) {
-		// A redacted entry omits `value` and says so, rather than substituting a
-		// placeholder string: a consumer cannot tell a stand-in from a real value
-		// and could write it back as the credential.
-		//
-		// Redaction is driven by the value, not by classification alone. Marking an
-		// unset credential as redacted would report every fresh install as having
-		// one configured, which leaks the opposite of what redaction is for. A
-		// configured "" renders as unset, like in the settings panel (credentials
-		// are all strings).
-		const result: Record<string, { value?: unknown; redacted?: true; type: string; description: string }> = {};
-		for (const def of defs) {
-			const value = def.setting.get(settings);
-			result[def.path] =
-				def.setting.isCredential && value
-					? { redacted: true, type: def.type, description: def.description }
-					: { value, type: def.type, description: def.description };
-		}
-		await writeStdout(`${JSON.stringify(result, null, 2)}\n`);
-		return;
-	}
+async function handleList(json: boolean | undefined): Promise<void> {
+	const entries = orderedSettings().map((setting): [AnySetting, unknown] => [setting, setting.get(settings)]);
+	if (json) return printEntries(entries, json);
 
 	console.log(chalk.bold("Settings:\n"));
-
-	const groups: Record<string, CliSettingDef[]> = {};
-	for (const def of defs) {
-		if (!groups[def.tab]) {
-			groups[def.tab] = [];
-		}
-		groups[def.tab].push(def);
-	}
-
-	const sortedGroups = Object.keys(groups).sort((a, b) => {
-		if (a === "config") return -1;
-		if (b === "config") return 1;
-		return a.localeCompare(b);
-	});
-
-	for (const group of sortedGroups) {
+	const groups = Map.groupBy(entries, ([setting]) => setting.ui?.tab ?? "internal");
+	for (const group of [...groups.keys()].sort((a, b) => a.localeCompare(b))) {
 		console.log(chalk.bold.blue(`[${group}]`));
-		for (const def of groups[group]) {
-			// `list` dumps every value without anyone asking for a specific
-			// credential, so redact here. `get <path>` stays an explicit
-			// single-value request and is left alone. An unset or cleared ("")
-			// credential keeps its ordinary rendering: masking it would imply one
-			// is configured.
-			const value = def.setting.get(settings);
-			const valueStr = def.setting.isCredential && value ? REDACTED : formatValue(value);
-			const typeStr = getTypeDisplay(def);
-			console.log(`  ${chalk.white(def.path)} = ${valueStr} ${chalk.dim(typeStr)}`);
-		}
+		await printEntries(groups.get(group) ?? [], false);
 		console.log("");
 	}
 }
 
 /**
  * The keys the `scope` layer sets, with the values as written: path-scoped arrays
- * (`enabledModels`, `enabledProviders`, `disabledProviders`) keep their `{ path, … }` entries
- * unresolved, so a host can edit the layer's own value without dropping them. Defaults, other
- * layers and the environment are not consulted. Credentials are redacted as in `list`.
+ * (`enabledModels`, `disabledProviders`) keep their `{ path, … }` entries
+ * unresolved, so a host can edit the layer's own value without dropping them.
  */
-async function handleListLayer(scope: ConfigScope, flags: { json?: boolean }): Promise<void> {
+async function handleListLayer(scope: ConfigScope, json: boolean | undefined): Promise<void> {
 	const layer = scope === "project" ? settings.getProjectSettings() : settings.getGlobalSettings();
-	const entries: [CliSettingDef, unknown][] = [];
-	for (const def of orderedSettings().map(toSettingDef)) {
-		let value: unknown = layer;
-		for (const segment of def.setting.segments) value = isRecord(value) ? value[segment] : undefined;
-		if (value !== undefined) entries.push([def, value]);
+	const entries: [AnySetting, unknown][] = [];
+	for (const setting of orderedSettings()) {
+		const value = layerValue(layer, setting);
+		if (value !== undefined) entries.push([setting, value]);
 	}
-
-	if (flags.json) {
-		const result: Record<string, { value?: unknown; redacted?: true; type: string; description: string }> = {};
-		for (const [def, value] of entries) {
-			result[def.path] =
-				def.setting.isCredential && value
-					? { redacted: true, type: def.type, description: def.description }
-					: { value, type: def.type, description: def.description };
-		}
-		await writeStdout(`${JSON.stringify(result, null, 2)}\n`);
-		return;
-	}
-
-	console.log(chalk.bold(`Settings in the ${scope} layer:\n`));
-	for (const [def, value] of entries) {
-		const valueStr = def.setting.isCredential && value ? REDACTED : formatValue(value);
-		console.log(`  ${chalk.white(def.path)} = ${valueStr} ${chalk.dim(getTypeDisplay(def))}`);
-	}
+	if (!json) console.log(chalk.bold(`Settings in the ${scope} layer:\n`));
+	await printEntries(entries, json);
 }
 
-function handleGet(key: string | undefined, flags: { json?: boolean }): void {
-	if (!key) {
-		console.error(chalk.red(`Usage: ${APP_NAME} config get <key>`));
-		console.error(chalk.dim(`\nRun '${APP_NAME} config list' to see available keys`));
-		process.exit(1);
-	}
+/** The setting named by `key`, or exit with `usage` / an unknown-setting error. */
+function requireSetting(key: string | undefined, usage: string): AnySetting {
+	if (!key) fail(`Usage: ${APP_NAME} config ${usage}`, LIST_HINT);
+	return lookup(key) ?? fail(`Unknown setting: ${key}`, LIST_HINT);
+}
 
-	const def = findSettingDef(key);
-	if (!def) {
-		console.error(chalk.red(`Unknown setting: ${key}`));
-		console.error(chalk.dim(`\nRun '${APP_NAME} config list' to see available keys`));
-		process.exit(1);
-	}
-
-	const value = def.setting.get(settings);
-
-	if (flags.json) {
-		console.log(JSON.stringify({ key: def.path, value, type: def.type, description: def.description }, null, 2));
+/** `get <key>` is an explicit single-value request, so credentials are not redacted. */
+function handleGet(key: string | undefined, json: boolean | undefined): void {
+	const setting = requireSetting(key, "get <key>");
+	const value = setting.get(settings);
+	if (json) {
+		console.log(
+			JSON.stringify(
+				{ key: setting.id, value, type: setting.type, description: setting.ui?.description ?? "" },
+				null,
+				2,
+			),
+		);
 		return;
 	}
-
 	console.log(formatValue(value));
 }
 
-async function handleSet(key: string | undefined, value: string | undefined, flags: { json?: boolean }): Promise<void> {
-	if (!key || value === undefined) {
-		console.error(chalk.red(`Usage: ${APP_NAME} config set <key> <value>`));
-		console.error(chalk.dim(`\nRun '${APP_NAME} config list' to see available keys`));
-		process.exit(1);
-	}
-
-	const def = findSettingDef(key);
-	if (!def) {
-		console.error(chalk.red(`Unknown setting: ${key}`));
-		console.error(chalk.dim(`\nRun '${APP_NAME} config list' to see available keys`));
-		process.exit(1);
-	}
-
+async function writeSetting(write: () => void): Promise<void> {
 	try {
-		def.setting.set(settings, def.setting.parse(value));
+		write();
 		await settings.flush();
 	} catch (err) {
-		console.error(chalk.red(String(err)));
-		process.exit(1);
+		fail(String(err));
 	}
+}
+
+async function handleSet(key: string | undefined, value: string | undefined, json: boolean | undefined): Promise<void> {
+	const setting = requireSetting(value === undefined ? undefined : key, "set <key> <value>");
+	await writeSetting(() => setting.set(settings, setting.parse(value ?? "")));
 
 	// Report the value written to config.yml. When another layer or an environment variable still
 	// supplies the effective value, say which instead of echoing its value as if it had been set.
-	const saved = globalValue(def.setting);
-	const shadow = shadowingSource(def.setting);
-
-	if (flags.json) {
-		console.log(JSON.stringify({ key: def.path, value: saved, ...shadow?.json }));
+	const saved = layerValue(settings.getGlobalSettings(), setting);
+	const shadow = shadowingSource(setting);
+	if (json) {
+		console.log(JSON.stringify({ key: setting.id, value: saved, ...shadow?.json }));
 		return;
 	}
-	console.log(chalk.green(`${theme.status.success} Set ${def.path} = ${formatValue(saved)}`));
-	if (shadow) console.log(chalk.yellow(`${theme.status.warning} ${shadow.message}`));
-}
-
-/** Value `setting` holds in the global config layer — what `config set` wrote. */
-function globalValue(setting: AnySetting): unknown {
-	let value: unknown = settings.getGlobalSettings();
-	for (const segment of setting.segments) value = isRecord(value) ? value[segment] : undefined;
-	return value;
+	const { symbols } = currentTheme();
+	console.log(chalk.green(`${symbols.symbol("status.success")} Set ${setting.id} = ${formatValue(saved)}`));
+	if (shadow) console.log(chalk.yellow(`${symbols.symbol("status.warning")} ${shadow.message}`));
 }
 
 /** Where the effective value comes from when it is not the global config (or the default), if anywhere. */
 function shadowingSource(setting: AnySetting): { json: Record<string, string>; message: string } | undefined {
 	const provenance = setting.provenance(settings);
-	switch (provenance) {
-		case "global":
-		case "default":
-			return undefined;
-		case "env": {
-			const name = setting.envName;
-			if (!name) return undefined;
-			return setting.envFallback
-				? {
-						json: { fallbackEnv: name },
-						message: `$${name} is used as a fallback while the saved value is blank.`,
-					}
-				: {
-						json: { overriddenBy: name },
-						message: `$${name} overrides this value; unset it for the saved value to apply.`,
-					};
-		}
-		case "project":
-			return {
-				json: { overriddenBy: provenance },
-				message: "Project settings override this value here; edit or remove it there for the saved value to apply.",
-			};
-		case "overlay":
-			return {
-				json: { overriddenBy: provenance },
-				message: "A --config / PI_CONFIG_FILES overlay overrides this value for this process.",
-			};
-		case "runtime":
-			return {
-				json: { overriddenBy: provenance },
-				message: "A runtime override supplies the effective value for this process.",
-			};
+	if (provenance === "env") {
+		const name = setting.envName;
+		if (!name) return undefined;
+		return setting.envFallback
+			? { json: { fallbackEnv: name }, message: `$${name} is used as a fallback while the saved value is blank.` }
+			: {
+					json: { overriddenBy: name },
+					message: `$${name} overrides this value; unset it for the saved value to apply.`,
+				};
 	}
+	const message = LAYER_OVERRIDES[provenance];
+	return message ? { json: { overriddenBy: provenance }, message } : undefined;
 }
 
-async function handleReset(key: string | undefined, flags: { json?: boolean }): Promise<void> {
-	if (!key) {
-		console.error(chalk.red(`Usage: ${APP_NAME} config reset <key>`));
-		console.error(chalk.dim(`\nRun '${APP_NAME} config list' to see available keys`));
-		process.exit(1);
-	}
-
-	const def = findSettingDef(key);
-	if (!def) {
-		console.error(chalk.red(`Unknown setting: ${key}`));
-		console.error(chalk.dim(`\nRun '${APP_NAME} config list' to see available keys`));
-		process.exit(1);
-	}
-
-	try {
-		// Remove the key rather than writing the default, so later default changes still apply.
-		def.setting.unset(settings);
-		await settings.flush();
-	} catch (err) {
-		console.error(chalk.red(String(err)));
-		process.exit(1);
-	}
+async function handleReset(key: string | undefined, json: boolean | undefined): Promise<void> {
+	const setting = requireSetting(key, "reset <key>");
+	// Remove the key rather than writing the default, so later default changes still apply.
+	await writeSetting(() => setting.unset(settings));
 
 	// The effective value may now come from another layer or the environment: never echo a credential.
-	const value = def.setting.get(settings);
-	const redacted = def.setting.isCredential && !!value;
-	if (flags.json) {
-		console.log(JSON.stringify(redacted ? { key: def.path, redacted: true } : { key: def.path, value }));
-	} else {
-		console.log(
-			chalk.green(`${theme.status.success} Reset ${def.path} to ${redacted ? REDACTED : formatValue(value)}`),
-		);
+	const value = setting.get(settings);
+	const redacted = isRedacted(setting, value);
+	if (json) {
+		console.log(JSON.stringify(redacted ? { key: setting.id, redacted: true } : { key: setting.id, value }));
+		return;
 	}
-}
-
-function handlePath(): void {
-	console.log(getAgentDir());
-}
-
-// =============================================================================
-// Help
-// =============================================================================
-
-export function printConfigHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} config`)} - Manage settings
-
-${chalk.bold("Commands:")}
-  list               List all settings with current values
-  get <key>          Get a specific setting value
-  set <key> <value>  Set a setting value
-  reset <key>        Remove a setting from config.yml so its default applies
-  path               Print the config directory path
-  init-xdg           Initialize XDG Base Directory structure
-
-${chalk.bold("Options:")}
-  --json             Output as JSON
-  --scope <scope>    With list: only the keys the global or project layer sets, as written
-
-${chalk.bold("Examples:")}
-  ${APP_NAME} config list
-  ${APP_NAME} config get theme
-  ${APP_NAME} config set theme catppuccin-mocha
-  ${APP_NAME} config set compaction.enabled false
-  ${APP_NAME} config set defaultThinkingLevel medium
-  ${APP_NAME} config reset steeringMode
-  ${APP_NAME} config list --json
-  ${APP_NAME} config list --scope global --json
-  ${APP_NAME} config init-xdg
-
-${chalk.bold("Boolean Values:")}
-  true, false, yes, no, on, off, 1, 0
-`);
+	const shown = redacted ? REDACTED : formatValue(value);
+	console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} Reset ${setting.id} to ${shown}`));
 }

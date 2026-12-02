@@ -1,101 +1,59 @@
 import { describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
+	type DiffChange,
 	DiffSide,
 	DiffStream,
 	diffLineRuns,
+	diffLineRunsWithin,
 	diffLines,
 	diffWords,
 	type PatchHunk,
 	structuredPatchHunks,
 } from "@oh-my-pi/pi-natives";
+import { useTempDirs } from "./helpers/tnatives1";
+
+const tempDir = useTempDirs();
 
 function applyHunks(oldText: string, hunks: PatchHunk[]): string {
-	if (hunks.length === 0) return oldText;
 	const oldLines = oldText.split("\n");
-	const resultLines: string[] = [];
+	const result: string[] = [];
 	let oldIdx = 0;
 	let removeEofNewline = false;
-
 	for (const hunk of hunks) {
-		const targetOldIdx = hunk.oldStart > 0 ? hunk.oldStart - 1 : 0;
-		while (oldIdx < targetOldIdx && oldIdx < oldLines.length) {
-			resultLines.push(oldLines[oldIdx]!);
-			oldIdx++;
-		}
-		for (let i = 0; i < hunk.lines.length; i++) {
-			const line = hunk.lines[i]!;
+		while (oldIdx < Math.max(hunk.oldStart - 1, 0) && oldIdx < oldLines.length) result.push(oldLines[oldIdx++]!);
+		for (const [i, line] of hunk.lines.entries()) {
 			if (line.startsWith("\\ No newline at end of file")) {
-				const prevLine = hunk.lines[i - 1];
-				if (prevLine && (prevLine.startsWith("+") || prevLine.startsWith(" "))) {
-					removeEofNewline = true;
-				}
+				if (/^[+ ]/.test(hunk.lines[i - 1] ?? "")) removeEofNewline = true;
 				continue;
 			}
-			if (line.startsWith("-")) {
-				oldIdx++;
-			} else if (line.startsWith("+")) {
-				resultLines.push(line.slice(1));
-			} else if (line.startsWith(" ")) {
-				resultLines.push(line.slice(1));
-				oldIdx++;
-			}
+			if (line[0] !== "+") oldIdx++;
+			if (line[0] !== "-") result.push(line.slice(1));
 		}
 	}
-	while (oldIdx < oldLines.length) {
-		resultLines.push(oldLines[oldIdx]!);
-		oldIdx++;
-	}
-
-	if (removeEofNewline && resultLines[resultLines.length - 1] === "") {
-		resultLines.pop();
-	}
-	return resultLines.join("\n");
+	result.push(...oldLines.slice(oldIdx));
+	if (removeEofNewline && result.at(-1) === "") result.pop();
+	return result.join("\n");
 }
 
+/** diffLines, structuredPatchHunks and diffLineRuns each reconstruct both sides exactly. */
 function verifyDiffInvariants(oldText: string, newText: string) {
-	// 1. diffLines reconstruction
-	const lineChanges = diffLines(oldText, newText);
-	let reconstructedOld = "";
-	let reconstructedNew = "";
-	for (const change of lineChanges) {
-		if (change.removed) {
-			reconstructedOld += change.value;
-		} else if (change.added) {
-			reconstructedNew += change.value;
-		} else {
-			reconstructedOld += change.value;
-			reconstructedNew += change.value;
-		}
+	const sides = { old: "", new: "" };
+	for (const change of diffLines(oldText, newText)) {
+		if (!change.added) sides.old += change.value;
+		if (!change.removed) sides.new += change.value;
 	}
-	expect(reconstructedOld).toBe(oldText);
-	expect(reconstructedNew).toBe(newText);
+	expect(sides).toEqual({ old: oldText, new: newText });
 
-	// 2. structuredPatchHunks reconstruction
-	for (const context of [0, 3, 4]) {
-		const hunks = structuredPatchHunks(oldText, newText, context);
-		const patchedText = applyHunks(oldText, hunks);
-		expect(patchedText).toBe(newText);
-	}
+	for (const context of [0, 3, 4])
+		expect(applyHunks(oldText, structuredPatchHunks(oldText, newText, context))).toBe(newText);
 
-	// 3. diffLineRuns counts
-	const oldLineCount = oldText.split("\n").length;
-	const newLineCount = newText.split("\n").length;
-	const runs = diffLineRuns(oldText, newText);
-	let sumOld = 0;
-	let sumNew = 0;
-	for (const run of runs) {
-		if (run.removed) sumOld += run.count;
-		else if (run.added) sumNew += run.count;
-		else {
-			sumOld += run.count;
-			sumNew += run.count;
-		}
+	const counts = { old: 0, new: 0 };
+	for (const run of diffLineRuns(oldText, newText)) {
+		if (!run.added) counts.old += run.count;
+		if (!run.removed) counts.new += run.count;
 	}
-	expect(sumOld).toBe(oldLineCount);
-	expect(sumNew).toBe(newLineCount);
+	expect(counts).toEqual({ old: oldText.split("\n").length, new: newText.split("\n").length });
 }
 
 /** Deterministic LCG so failures are reproducible. */
@@ -107,21 +65,17 @@ function makeRng(seed: number) {
 	};
 }
 
-function randomText(rng: () => number, lines: number, opts: { crlf?: boolean; unicode?: boolean } = {}) {
-	const words = opts.unicode
+const pick = <T>(rng: () => number, items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+
+function randomText(rng: () => number, lines: number, { crlf = false, unicode = false } = {}) {
+	const words = unicode
 		? ["alpha", "béta", "γάμμα", "デルタ", "🚀rocket", "ω"]
 		: ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
-	const eol = opts.crlf ? "\r\n" : "\n";
-	const out: string[] = [];
-	for (let i = 0; i < lines; i++) {
-		const n = 1 + Math.floor(rng() * 4);
-		const parts: string[] = [];
-		for (let j = 0; j < n; j++) parts.push(words[Math.floor(rng() * words.length)]!);
-		out.push(parts.join(" "));
-	}
-	let text = out.join(eol);
-	if (rng() > 0.5) text += eol;
-	return text;
+	const eol = crlf ? "\r\n" : "\n";
+	const out = Array.from({ length: lines }, () =>
+		Array.from({ length: 1 + Math.floor(rng() * 4) }, () => pick(rng, words)).join(" "),
+	);
+	return out.join(eol) + (rng() > 0.5 ? eol : "");
 }
 
 function mutate(rng: () => number, text: string, density: number) {
@@ -129,122 +83,109 @@ function mutate(rng: () => number, text: string, density: number) {
 	for (let i = 0; i < lines.length; i++) {
 		const roll = rng();
 		if (roll < density / 3) lines[i] = `${lines[i]} edited`;
-		else if (roll < (density * 2) / 3) {
-			lines.splice(i, 1);
-			i--;
-		} else if (roll < density) lines.splice(i, 0, `inserted ${Math.floor(rng() * 1000)}`);
+		else if (roll < (density * 2) / 3) lines.splice(i--, 1);
+		else if (roll < density) lines.splice(i, 0, `inserted ${Math.floor(rng() * 1000)}`);
 	}
 	return lines.join("\n");
 }
+
+const change = (value: string, kind?: "added" | "removed") => ({
+	value,
+	count: 1,
+	added: kind === "added",
+	removed: kind === "removed",
+});
 
 describe("native diff correctness", () => {
 	test("streamed chunks produce the exact complete-file hunks", async () => {
 		const oldText = "same\nold 🚀\ntail\n";
 		const newText = "same\nnew 🚀\ntail\n";
-		const encoder = new TextEncoder();
-		const oldBytes = encoder.encode(oldText);
-		const newBytes = encoder.encode(newText);
 		const stream = new DiffStream();
-		stream.pushBytes(DiffSide.Old, oldBytes.subarray(0, 11));
-		stream.pushBytes(DiffSide.Old, oldBytes.subarray(11));
-		stream.pushBytes(DiffSide.New, newBytes.subarray(0, 11));
-		stream.pushBytes(DiffSide.New, newBytes.subarray(11));
+		for (const [side, text] of [
+			[DiffSide.Old, oldText],
+			[DiffSide.New, newText],
+		] as const) {
+			const bytes = new TextEncoder().encode(text);
+			stream.pushBytes(side, bytes.subarray(0, 11));
+			stream.pushBytes(side, bytes.subarray(11));
+		}
 		expect(stream.progress().stableCommonLines).toBe(1);
 		stream.finishSide(DiffSide.Old);
 		stream.finishSide(DiffSide.New);
 
-		const result = await stream.finish(3);
-		expect(result.hunks).toEqual(structuredPatchHunks(oldText, newText, 3));
+		expect((await stream.finish(3)).hunks).toEqual(structuredPatchHunks(oldText, newText, 3));
 		expect(stream.text(DiffSide.Old)).toBe(oldText);
 		expect(stream.text(DiffSide.New)).toBe(newText);
 		expect(stream.lines(DiffSide.New, 1, 1)).toEqual(["new 🚀"]);
 	});
 
 	test("native file open streams complete lines without a JS file read", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-diff-stream-"));
-		const file = path.join(dir, "source.txt");
-		try {
-			await Bun.write(file, "first\nsecond\n");
-			const stream = new DiffStream();
-			stream.finishSide(DiffSide.Old);
-			await stream.openFile(DiffSide.New, file, 1024);
-			expect(stream.progress()).toMatchObject({ newDone: true, newLines: 2, tooLarge: false });
-			expect(stream.lines(DiffSide.New, 0)).toEqual(["first", "second"]);
-		} finally {
-			await fs.rm(dir, { recursive: true, force: true });
-		}
+		const file = path.join(tempDir("pi-diff-stream-"), "source.txt");
+		await Bun.write(file, "first\nsecond\n");
+		const stream = new DiffStream();
+		stream.finishSide(DiffSide.Old);
+		await stream.openFile(DiffSide.New, file, 1024);
+		expect(stream.progress()).toMatchObject({ newDone: true, newLines: 2, tooLarge: false });
+		expect(stream.lines(DiffSide.New, 0)).toEqual(["first", "second"]);
 	});
 
-	test("fixed edge cases", () => {
-		verifyDiffInvariants("", "");
-		verifyDiffInvariants("", "a\nb\n");
-		verifyDiffInvariants("a\nb\n", "");
-		verifyDiffInvariants("same\ntext\n", "same\ntext\n");
-		verifyDiffInvariants("a\nb\nc", "a\nx\nc");
-		verifyDiffInvariants("a\r\nb\r\nc\r\n", "a\r\nx\r\nc\r\n");
-		verifyDiffInvariants("a\nb\n", "a\r\nb\r\n");
-		verifyDiffInvariants("líne ünicode 🚀\nsecond\n", "líne ünicode 🚀\nsécond\n");
-		verifyDiffInvariants("lone\rcarriage\n", "lone\rreturn\n");
+	test.each([
+		["", ""],
+		["", "a\nb\n"],
+		["a\nb\n", ""],
+		["same\ntext\n", "same\ntext\n"],
+		["a\nb\nc", "a\nx\nc"],
+		["a\r\nb\r\nc\r\n", "a\r\nx\r\nc\r\n"],
+		["a\nb\n", "a\r\nb\r\n"],
+		["líne ünicode 🚀\nsecond\n", "líne ünicode 🚀\nsécond\n"],
+		["lone\rcarriage\n", "lone\rreturn\n"],
 		// A legitimate embedded NUL is content, not a terminator.
-		verifyDiffInvariants("a\u0000\nb\n", "a\u0000\nc\n");
+		["a\u0000\nb\n", "a\u0000\nc\n"],
+	])("edge case %j -> %j", (oldText, newText) => {
+		verifyDiffInvariants(oldText, newText);
 	});
 
 	test("word diff behavior", () => {
-		const changes = diffWords("foo bar baz", "foo qux baz");
-		expect(changes).toEqual([
-			{ value: "foo ", count: 1, added: false, removed: false },
-			{ value: "bar", count: 1, added: false, removed: true },
-			{ value: "qux", count: 1, added: true, removed: false },
-			{ value: " baz", count: 1, added: false, removed: false },
+		expect(diffWords("foo bar baz", "foo qux baz")).toEqual([
+			change("foo "),
+			change("bar", "removed"),
+			change("qux", "added"),
+			change(" baz"),
 		]);
 	});
 
 	test("ill-formed UTF-16 is legal content, preserved code unit for code unit", () => {
+		// UTF-8 conversion would collapse distinct lone surrogates into U+FFFD and report "no change".
 		const a = "a\ud800b";
 		const b = "a\ud801b";
-		// Distinct lone surrogates must survive the N-API round trip untouched
-		// (UTF-8 conversion would collapse both into U+FFFD and report "no
-		// change") and diff as distinct content.
-		expect(diffLines(a, b)).toEqual([
-			{ value: a, count: 1, added: false, removed: true },
-			{ value: b, count: 1, added: true, removed: false },
-		]);
+		expect(diffLines(a, b)).toEqual([change(a, "removed"), change(b, "added")]);
 		expect(diffWords("alpha \ud800 beta", "alpha \ud801 beta")).toEqual([
-			{ value: "alpha ", count: 1, added: false, removed: false },
-			{ value: "\ud800", count: 1, added: false, removed: true },
-			{ value: "\ud801", count: 1, added: true, removed: false },
-			{ value: " beta", count: 1, added: false, removed: false },
+			change("alpha "),
+			change("\ud800", "removed"),
+			change("\ud801", "added"),
+			change(" beta"),
 		]);
 		expect(diffLineRuns(a, b)).toEqual([
 			{ count: 1, added: false, removed: true },
 			{ count: 1, added: true, removed: false },
 		]);
-		expect(structuredPatchHunks(a, b, 3).length).toBeGreaterThan(0);
 		verifyDiffInvariants(a, b);
 	});
 
+	test("bounded line runs stop exactly past the edit limit", () => {
+		// One line replaced by two: three edits.
+		const before = "a\nb\nc\nd";
+		const after = "a\nx\ny\nc\nd";
+		expect(diffLineRunsWithin(before, after, 3)).toEqual(diffLineRuns(before, after));
+		expect(diffLineRunsWithin(before, after, 2)).toBeNull();
+		expect(diffLineRunsWithin(before, before, 0)).toEqual([{ count: 4, added: false, removed: false }]);
+	});
+
 	test("seeded random word diffs reconstruct the new text exactly", () => {
-		// Token pool stresses word/whitespace boundary rules: repeated and
-		// mixed whitespace, tabs, newlines, punctuation runs, Latin extended,
-		// non-Latin scripts, emoji (surrogate pairs), digits, and lone
-		// surrogates.
+		// Stresses word/whitespace boundaries: mixed whitespace, punctuation runs, non-Latin scripts,
+		// emoji (surrogate pairs), digits, and lone surrogates.
 		const tokens = [
-			"word",
-			"Wörter",
-			"naïve",
-			"λέξη",
-			"слово",
-			"単語",
-			"🚀",
-			"👍🏽",
-			"can't",
-			"co-op",
-			"...",
-			"!?",
-			";",
-			"(x)",
-			"42",
-			"3.14",
+			..."word Wörter naïve λέξη слово 単語 🚀 👍🏽 can't co-op ... !? ; (x) 42 3.14".split(" "),
 			" ",
 			"  ",
 			"\t",
@@ -256,47 +197,30 @@ describe("native diff correctness", () => {
 			"\udc00",
 		];
 		const rng = makeRng(0xd1ff);
-		const build = (len: number) => {
-			let s = "";
-			for (let i = 0; i < len; i++) s += tokens[Math.floor(rng() * tokens.length)];
-			return s;
-		};
-		for (let round = 0; round < 200; round++) {
-			const a = build(Math.floor(rng() * 40));
-			const b = build(Math.floor(rng() * 40));
-			const changes = diffWords(a, b);
-			// Common tokens carry the new text's whitespace and the post-pass
-			// dedupes boundary whitespace, so the kept+added side concatenates
-			// back to the new text byte for byte...
-			expect(
-				changes
-					.filter(c => !c.removed)
-					.map(c => c.value)
-					.join(""),
-			).toBe(b);
-			// ...while the kept+removed side preserves all non-whitespace
-			// content of the old text in order.
-			const oldSide = changes
-				.filter(c => !c.added)
+		const build = () => Array.from({ length: Math.floor(rng() * 40) }, () => pick(rng, tokens)).join("");
+		const joined = (changes: DiffChange[], skip: "added" | "removed") =>
+			changes
+				.filter(c => !c[skip])
 				.map(c => c.value)
 				.join("");
-			expect(oldSide.replace(/\s+/gu, "")).toBe(a.replace(/\s+/gu, ""));
+		for (let round = 0; round < 200; round++) {
+			const a = build();
+			const b = build();
+			const changes = diffWords(a, b);
+			// Common tokens carry the new text's whitespace, so the kept+added side is the new text byte for
+			// byte, while the kept+removed side keeps all non-whitespace content of the old text in order.
+			expect(joined(changes, "removed")).toBe(b);
+			expect(joined(changes, "added").replace(/\s+/gu, "")).toBe(a.replace(/\s+/gu, ""));
 		}
 	});
 
-	test("seeded random documents", () => {
+	test("seeded random documents, including a 10k-line one", () => {
 		const rng = makeRng(0xc0ffee);
 		for (let round = 0; round < 30; round++) {
-			const crlf = round % 3 === 1;
-			const unicode = round % 4 === 2;
-			const base = randomText(rng, 5 + Math.floor(rng() * 120), { crlf, unicode });
+			const base = randomText(rng, 5 + Math.floor(rng() * 120), { crlf: round % 3 === 1, unicode: round % 4 === 2 });
 			verifyDiffInvariants(base, mutate(rng, base, round % 2 === 0 ? 0.01 : 0.2));
 		}
-	});
-
-	test("10k-line document", () => {
-		const rng = makeRng(0xbeef);
-		const base = randomText(rng, 10_000);
-		verifyDiffInvariants(base, mutate(rng, base, 0.01));
+		const large = randomText(rng, 10_000);
+		verifyDiffInvariants(large, mutate(rng, large, 0.01));
 	});
 });

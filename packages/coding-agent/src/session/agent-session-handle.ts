@@ -10,10 +10,10 @@
  */
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { IrcMessage } from "../irc/irc-types";
+import type { JobWidgetEntry } from "../tools/details/job-widget";
+import type { TodoPhase } from "../tools/details/todo";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
@@ -22,7 +22,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
-import type { TokenRateMeter } from "../utils/token-rate";
+import type { TokenRateReading } from "../utils/token-rate";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
@@ -50,7 +50,7 @@ import type { CustomMessage } from "./messages";
 import type { ServingModel } from "./retry-fallback-chains";
 import type { AdvisorStatusOverviewEntry } from "./session-advisors";
 import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
-import type { ModelUsageRecord, SessionEntry, UsageStatistics } from "./session-entries";
+import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "./session-entries";
 
 /** Session-manager reads other agents' code performs on a session it does not own. */
 export interface AgentSessionManagerHandle {
@@ -64,6 +64,8 @@ export interface AgentSessionManagerHandle {
 	getArtifactsDir(): string | null;
 	/** Cumulative usage, including off-transcript model calls and nested task results. */
 	getUsageStatistics(): UsageStatistics;
+	/** Spend the session held when it was forked; its counters start from zero above it. */
+	getForkBaseline(): SessionSpend | undefined;
 }
 
 /** Live agent-loop state other agents' code reads on a session it does not own. */
@@ -90,6 +92,23 @@ export interface AgentSessionAdvisorOverview {
 	configured: boolean;
 	/** Per-advisor status rows. */
 	advisors: AdvisorStatusOverviewEntry[];
+}
+
+/** Model patterns selected from an authorized task agent kind. */
+export interface AgentKindModelChange {
+	kind: string;
+	patterns: string[];
+	thinkingLevel?: ConfiguredThinkingLevel;
+	defaultThinkingLevel?: ConfiguredThinkingLevel;
+}
+
+/** A session-only change authorized by the calling agent's URL write. */
+export type AgentModelChange = AgentKindModelChange | { effort: ConfiguredThinkingLevel };
+
+/** Model and configured effort after the home session applies a control write. */
+export interface AgentModelSelectionState {
+	model: string;
+	effort: ConfiguredThinkingLevel | undefined;
 }
 
 /** The surface other agents' code uses on a session obtained from the registry, lifecycle, or IRC delivery. */
@@ -156,7 +175,10 @@ export interface AgentSessionHandle {
 		reason?: string;
 		preserveCompaction?: boolean;
 		deliverQueuedMessages?: boolean;
+		detachTools?: boolean;
 	}): Promise<void>;
+	/** Apply a validated agent URL change on the session's home thread. */
+	applyAgentModelChange(change: AgentModelChange): Promise<AgentModelSelectionState>;
 	/** Replace the pooled-turn yield contract. */
 	setWorkPoolYieldItems(items: readonly WorkPoolYieldItem[]): Promise<void>;
 	/** Dispose the session and release its resources. */
@@ -173,6 +195,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getBranch(fromId?: string): SessionEntry[];
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
+	/** How many times the active branch's context was compacted. */
+	getCompactionCount(): number;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
 	/** Append a custom entry (a worker-homed session appends on its home thread). */
@@ -265,7 +289,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Stable session id. */
 	readonly sessionId: string;
 	/** Generation tok/s meter of this session. */
-	readonly tokenRate: TokenRateMeter;
+	readonly tokenRate: TokenRateReading;
 	/** TTSR rule manager, when rules are loaded. */
 	readonly ttsrManager: AgentViewRuleSource | undefined;
 	/** Whether the transcript ends in a tool call that was aborted before its result. */

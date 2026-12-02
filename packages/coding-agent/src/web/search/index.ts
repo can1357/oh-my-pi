@@ -21,7 +21,7 @@ import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { ty
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
 import { journalCompletion, type ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../../session/role-models";
-import { discoverAuthStorage } from "../../sdk";
+import { discoverSessionAuthStorage as discoverAuthStorage } from "../../session/auth-broker-config";
 import type { ToolSession } from "../../tools";
 import { throwIfAborted } from "../../tools/tool-errors";
 import {
@@ -29,6 +29,7 @@ import {
 	formatSearchProviderFailures,
 	getGroundedSearchProvider,
 	getSearchProvider,
+	type SearchParams,
 	type SearchProvider,
 	type SearchProviderFailure,
 } from "./provider";
@@ -43,11 +44,7 @@ import {
 	type SearchResultDetails,
 } from "./types";
 
-import {
-	cfgProvidersAntigravityEndpoint,
-	cfgProvidersWebKeyless,
-	cfgProvidersWebSearchTimeoutSeconds,
-} from "../../session/settings";
+import { cfgProvidersWebKeyless, cfgProvidersWebSearchTimeoutSeconds } from "../../session/settings";
 
 /** Web search tool parameters schema */
 export const webSearchSchema = type({
@@ -236,10 +233,14 @@ function expandHostedCandidate(
  * or prepend {@link xaiModelChain} when the chain has none. Unchanged without
  * xAI credentials.
  */
-function preferXAI(chain: RoleChainCandidate[], modelRegistry: ModelRegistry): RoleChainCandidate[] {
+function preferXAI(
+	chain: RoleChainCandidate[],
+	modelRegistry: ModelRegistry,
+	activeSettings: Settings,
+): RoleChainCandidate[] {
 	const xai = chain.filter(candidate => candidate.model.webSearch === "xai");
 	if (xai.length > 0) return [...xai, ...chain.filter(candidate => candidate.model.webSearch !== "xai")];
-	return [...xaiModelChain(modelRegistry, settings).map(model => ({ model, explicit: false })), ...chain];
+	return [...xaiModelChain(modelRegistry, activeSettings).map(model => ({ model, explicit: false })), ...chain];
 }
 
 function isHackerNewsEngine(model: Model<Api>): boolean {
@@ -264,41 +265,36 @@ async function executeSearch(
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
-	const modelRegistry = options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings });
-	const pool = roleCandidatePool("web", settings, modelRegistry);
+	// The session's own settings (an ACP session's project, a subagent overlay) win over the process global.
+	const activeSettings = options.settings ?? settings;
+	const modelRegistry =
+		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
+	const pool = roleCandidatePool("web", activeSettings, modelRegistry);
 	const candidates = params.model
 		? (() => {
-				const resolved = resolveModelRoleValue(params.model, pool, { settings });
+				const resolved = resolveModelRoleValue(params.model, pool, { settings: activeSettings });
 				return resolved.model
 					? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
 					: [];
 			})()
-		: resolveRoleChain("web", settings, pool);
+		: resolveRoleChain("web", activeSettings, pool);
 	const parsedQuery = parseSearchQuery(params.query);
 	let expanded = rankXAIProviders(
 		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
 		candidate => candidate.model,
-		settings,
+		activeSettings,
 	);
 	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
-	if (!params.model && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry);
+	if (!params.model && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, activeSettings);
 	// General engines index HN threads sparsely and late; a query whose every
 	// `site:` is Hacker News (with or without a path) tries the HN Search API first.
 	const hnOnly =
 		parsedQuery.sites.length > 0 && parsedQuery.sites.every(site => site.split("/", 1)[0] === "news.ycombinator.com");
 	if (!params.model && hnOnly) expanded = preferHackerNews(expanded, pool);
 
-	// Invariant across candidates; resolve once before walking the role chain.
-	let antigravityEndpointMode: "auto" | "production" | "sandbox" | undefined;
-	try {
-		antigravityEndpointMode = cfgProvidersAntigravityEndpoint.get(settings);
-	} catch {
-		antigravityEndpointMode = undefined;
-	}
-
 	let timeoutMs = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS * 1_000;
 	try {
-		const configuredSeconds = cfgProvidersWebSearchTimeoutSeconds.get(settings);
+		const configuredSeconds = cfgProvidersWebSearchTimeoutSeconds.get(activeSettings);
 		if (Number.isFinite(configuredSeconds) && configuredSeconds > 0) {
 			timeoutMs = Math.ceil(Math.min(configuredSeconds, MAX_WEB_SEARCH_TIMEOUT_SECONDS) * 1_000);
 		}
@@ -307,19 +303,22 @@ async function executeSearch(
 	}
 
 	// Only a per-request selector reaches a keyless service once the user turned them off.
-	const keylessAllowed = params.model !== undefined || cfgProvidersWebKeyless.get(options.settings ?? settings);
+	const keylessAllowed = params.model !== undefined || cfgProvidersWebKeyless.get(activeSettings);
 	let keylessSkipped = false;
 	const failures: SearchProviderFailure[] = [];
 	let availableProviderCount = 0;
 	let lastProvider: { id: string; label: string } | undefined;
 	let failedResponseProvider: SearchResponse["provider"] = "none";
 	const scope = parsedQuery.hasConstraints ? scopeConstraints(parsedQuery) : undefined;
-	/** Engines that answered, but with nothing inside the query's scope directives. */
-	const scopeMisses: { id: SearchResponse["provider"]; label: string }[] = [];
+	/**
+	 * Engines that answered, but with nothing inside the query's scope directives. Also in
+	 * `failures`, so an engine that answers later names them in its fallback note.
+	 */
+	const scopeMisses: { provider: SearchProvider; error: SearchProviderError }[] = [];
 	// The tool result holds the text; this is the only place a search's tokens reach session totals.
 	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
 	for (const candidate of expanded) {
-		if (cfgOffline.get(options.settings ?? settings)) {
+		if (cfgOffline.get(activeSettings)) {
 			const activeProvider = options.sessionModel?.provider;
 			// Search-only catalog entries use the synthetic "web" provider; their
 			// backend is not the session's model endpoint, so do not infer a match.
@@ -379,7 +378,7 @@ async function executeSearch(
 			lastProvider = provider;
 
 			const sentAt = Date.now();
-			const response = await provider.search({
+			const searchParams: SearchParams = {
 				query: params.query,
 				parsedQuery,
 				limit: params.limit,
@@ -396,8 +395,10 @@ async function executeSearch(
 				modelRegistry,
 				explicit: candidate.explicit,
 				sessionId,
-				antigravityEndpointMode,
-			});
+			};
+			// An extension may own the request for its provider's models; availability stays the backend's.
+			const extensionSearch = modelRegistry.getProviderWebSearch(model.provider);
+			const response = await (extensionSearch ? extensionSearch(searchParams) : provider.search(searchParams));
 			// Before any rejection below: a response a later check discards was still billed.
 			const billed = searchUsageMessage(model, response, Date.now() - sentAt);
 			if (billed) journal?.(billed);
@@ -435,7 +436,12 @@ async function executeSearch(
 				}
 				if (scope) {
 					if (filtered.sources.length === 0 && !citations?.length) {
-						scopeMisses.push({ id: provider.id, label: provider.label });
+						const miss = {
+							provider,
+							error: new SearchProviderError(provider.id, `no results inside \`${scope.label}\``, 204),
+						};
+						failures.push(miss);
+						scopeMisses.push(miss);
 						continue;
 					}
 					const offScope =
@@ -483,20 +489,21 @@ async function executeSearch(
 
 	if (scope && scopeMisses.length > 0) {
 		// Engines answered, just not inside the requested scope: an empty result, not an error.
-		const searched = scopeMisses.map(miss => miss.label).join(", ");
-		const notes = fallbackNotes(failureDetails(failures), { label: searched });
+		const searched = scopeMisses.map(miss => miss.provider.label).join(", ");
+		const failed = failureDetails(failures.filter(failure => !scopeMisses.some(miss => miss === failure)));
 		const text = [
-			...notes.map(note => `Note: ${note}`),
+			...fallbackNotes(failed, { label: searched }).map(note => `Note: ${note}`),
 			`No results from ${searched} matched \`${scope.label}\`.`,
 		].join("\n");
+		const response: SearchResponse = { provider: scopeMisses[0]!.provider.id, sources: [] };
 		return {
 			content: [{ type: "text" as const, text }],
-			details: { response: { provider: scopeMisses[0]!.id, sources: [] } },
+			details: failed.length > 0 ? { response, failures: failed } : { response },
 		};
 	}
 
 	if (availableProviderCount === 0 && failures.length === 0) {
-		const message = cfgOffline.get(options.settings ?? settings)
+		const message = cfgOffline.get(activeSettings)
 			? "No web search backend is available on the active model's provider under --offline."
 			: params.model
 				? `No web search model matches selector "${params.model}".`
@@ -526,6 +533,15 @@ async function executeSearch(
 	};
 }
 
+export interface RunSearchQueryOptions {
+	authStorage?: AuthStorage;
+	modelRegistry?: ModelRegistry;
+	sessionId?: string;
+	sessionModel?: Model<Api>;
+	settings?: Settings;
+	signal?: AbortSignal;
+}
+
 /**
  * Execute a web search query for CLI/testing workflows.
  *
@@ -535,14 +551,7 @@ async function executeSearch(
  */
 export async function runSearchQuery(
 	params: SearchQueryParams,
-	options: {
-		authStorage?: AuthStorage;
-		modelRegistry?: ModelRegistry;
-		sessionId?: string;
-		sessionModel?: Model<Api>;
-		settings?: Settings;
-		signal?: AbortSignal;
-	} = {},
+	options: RunSearchQueryOptions = {},
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const createdAuthStorage = options.authStorage || options.modelRegistry ? undefined : await discoverAuthStorage();
 	const authStorage = options.authStorage ?? options.modelRegistry?.authStorage ?? createdAuthStorage;

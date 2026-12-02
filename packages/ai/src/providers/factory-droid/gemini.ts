@@ -1,6 +1,7 @@
 import { resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import type { RequestPolicy } from "@oh-my-pi/pi-catalog/compat/types";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { readSseJson } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
@@ -37,17 +38,24 @@ import type { Content, GenerateContentResponse, Part } from "../google-types";
 import { redactSensitiveInObject, transformMessages } from "../transform-messages";
 import { toolNamesByWire } from "../../utils/tool-names";
 import { sanitizeFactoryDroidToolName } from "./tool-names";
+import { failStream } from "../assistant-stream";
 
 /** Factory's Gemini endpoint speaks native generateContent SSE at `/api/llm/g/v1/generate`. */
 
-/** OMP effort → Gemini thinkingLevel (low/minimal→LOW, medium→MEDIUM when supported, else HIGH). */
-function geminiThinkingLevel(effort: string | undefined, supportsMedium: boolean): "LOW" | "MEDIUM" | "HIGH" {
+/**
+ * OMP effort → Gemini thinkingLevel (low/minimal→LOW, medium→MEDIUM when
+ * supported, xhigh→the Gemini API's lowercase `xhigh`, else HIGH). `xhigh`
+ * arrives only for ladders that expose it.
+ */
+function geminiThinkingLevel(effort: Effort | undefined, supportsMedium: boolean): "LOW" | "MEDIUM" | "HIGH" | "xhigh" {
 	switch (effort) {
 		case "low":
 		case "minimal":
 			return "LOW";
 		case "medium":
 			return supportsMedium ? "MEDIUM" : "HIGH";
+		case "xhigh":
+			return "xhigh";
 		default:
 			return "HIGH";
 	}
@@ -93,7 +101,6 @@ function mapFactoryDroidFinishReason(reason: string): {
 const GOOGLE_APIS: Record<string, true> = {
 	"google-generative-ai": true,
 	"google-vertex": true,
-	"google-gemini-cli": true,
 };
 
 /** Whether Factory serves `model` on this Gemini generate wire rather than through an inner Anthropic or OpenAI model. */
@@ -443,7 +450,7 @@ export function streamFactoryDroidGemini(
 							: {
 									includeThoughts: true,
 									thinkingLevel: geminiThinkingLevel(
-										options.reasoning,
+										clampThinkingLevelForModel(model, options.reasoning),
 										options.thinkingDialect === "level-medium",
 									),
 								},
@@ -625,14 +632,7 @@ export function streamFactoryDroidGemini(
 				provider: model.provider,
 				abortTracker: tracker,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime !== undefined) output.ttft = firstTokenTime - startTime;
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		} finally {
 			clearTimeout(firstEventTimer);
 		}

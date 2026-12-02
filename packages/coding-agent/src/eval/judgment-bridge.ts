@@ -14,6 +14,7 @@
 import type {
 	ImageContent,
 	Answer,
+	BoxQuestion,
 	ChoiceQuestion,
 	JudgmentResult,
 	JudgmentState,
@@ -34,7 +35,7 @@ import {
 	resolveJudge,
 	sharedJudgmentCache,
 } from "../judgment";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type EvalCompletionBridgeOptions, evalRequestSlots } from "./completion-bridge";
 
@@ -193,6 +194,15 @@ function parseScore(id: string, value: Record<string, unknown>): ScoreQuestion {
 	return { type: "score", instructions, criteria: [lowest, second, ...rest] };
 }
 
+function parseBox(id: string, value: Record<string, unknown>): BoxQuestion {
+	const instructions = parseInstructions(id, value.instructions);
+	const image = value.image ?? 0;
+	if (typeof image !== "number" || !Number.isInteger(image) || image < 0) {
+		throw invalid(`box question "${id}" image must be an index into images`);
+	}
+	return { type: "box", instructions, image };
+}
+
 function parseQuestion(id: string, value: unknown): Question {
 	if (!isRecord(value)) throw invalid(`question "${id}" must be an object`);
 	switch (value.type) {
@@ -202,8 +212,10 @@ function parseQuestion(id: string, value: unknown): Question {
 			return parseBool(id, value);
 		case "score":
 			return parseScore(id, value);
+		case "box":
+			return parseBox(id, value);
 		default:
-			throw invalid(`question "${id}" type must be "choice", "bool", or "score"`);
+			throw invalid(`question "${id}" type must be "choice", "bool", "score", or "box"`);
 	}
 }
 

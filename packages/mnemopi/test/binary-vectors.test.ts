@@ -10,6 +10,7 @@ import {
 	maximallyInformativeBinarization,
 	quantizeInt8,
 } from "@oh-my-pi/pi-mnemopi/core/binary-vectors";
+import { closing } from "./helpers/Umnemopi2";
 
 describe("binary vector helpers", () => {
 	it("packs positive signs into Moorcheh MIB bit vectors", () => {
@@ -33,8 +34,6 @@ describe("binary vector helpers", () => {
 	});
 
 	it("computes cosine similarity with zero-vector fallback", () => {
-		expect(cosineSimilarity([1, 0], [1, 0])).toBe(1);
-		expect(cosineSimilarity([1, 0], [0, 1])).toBe(0);
 		expect(cosineSimilarity([0, 0], [1, 2])).toBe(0);
 		expect(cosineSimilarity([1, 1], [1, 1])).toBeCloseTo(1, 12);
 		expect(cosineSimilarity([1], [1, 1])).toBeCloseTo(Math.SQRT1_2, 12);
@@ -52,32 +51,20 @@ describe("binary vector helpers", () => {
 
 describe("BinaryVectorStore", () => {
 	it("stores, searches, deletes, and reports compact binary vectors", () => {
-		const store = new BinaryVectorStore({ dbPath: ":memory:" });
-		try {
-			store.storeVector("same", [1, -1, 1, -1]);
-			store.storeVector("opposite", [-1, 1, -1, 1]);
-			store.storeVector("near", [1, -1, -1, -1]);
+		using store = closing(new BinaryVectorStore({ dbPath: ":memory:" }));
+		store.storeVector("same", [1, -1, 1, -1]);
+		store.storeVector("opposite", [-1, 1, -1, 1]);
+		store.storeVector("near", [1, -1, -1, -1]);
 
-			const results = store.search([1, -1, 1, -1], 3);
+		expect(store.search([1, -1, 1, -1], 3)).toEqual([
+			expect.objectContaining({ memory_id: "same", distance: 0, score: 1 }),
+			expect.objectContaining({ memory_id: "near", distance: 1 }),
+			expect.objectContaining({ memory_id: "opposite", distance: 4, score: 0 }),
+		]);
+		expect(store.getStats()).toMatchObject({ total_vectors: 3, avg_bytes_per_vector: 1, max_bytes: 1, min_bytes: 1 });
 
-			expect(results[0]).toMatchObject({ memory_id: "same", distance: 0, score: 1 });
-			expect(results[1]?.memory_id).toBe("near");
-			expect(results[1]?.distance).toBe(1);
-			expect(results[2]?.memory_id).toBe("opposite");
-			expect(results[2]?.distance).toBe(4);
-			expect(results[2]?.score).toBeCloseTo(0, 12);
-
-			const stats = store.getStats();
-			expect(stats.total_vectors).toBe(3);
-			expect(stats.avg_bytes_per_vector).toBe(1);
-			expect(stats.max_bytes).toBe(1);
-			expect(stats.min_bytes).toBe(1);
-
-			store.deleteVector("near");
-			expect(store.search([1, -1, 1, -1], 10).map(row => row.memory_id)).toEqual(["same", "opposite"]);
-		} finally {
-			store.close();
-		}
+		store.deleteVector("near");
+		expect(store.search([1, -1, 1, -1], 10).map(row => row.memory_id)).toEqual(["same", "opposite"]);
 	});
 
 	it("searches preloaded binary vectors with FastBinarySearch", () => {

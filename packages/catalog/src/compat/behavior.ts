@@ -103,6 +103,17 @@ export function quotaTierFor(provider: string, model: string): string | undefine
 	return rule.defaultTier;
 }
 
+/** Every quota scope a provider's `quota-tiers` rule declares (tiers, fallbacks, default), in authored order. */
+export function quotaTierLabels(provider: string): readonly string[] {
+	const rule = behavior.quotaTiers.find(candidate => candidate.provider === provider);
+	if (!rule) return [];
+	const labels = new Set<string>();
+	for (const tier of rule.tiers) labels.add(tier.label);
+	for (const fallback of rule.fallbacks) labels.add(fallback.label);
+	if (rule.defaultTier !== undefined) labels.add(rule.defaultTier);
+	return [...labels];
+}
+
 /** UTC offset for a provider's timezone-naive reset stamps, including its declared upstream endpoint. */
 export function retryResetTimezoneOffsetFor(provider: string, baseUrl?: string): string | undefined {
 	const direct = behavior.retryResetTimezones.find(rule => rule.provider === provider);
@@ -116,11 +127,6 @@ export function retryResetTimezoneOffsetFor(provider: string, baseUrl?: string):
 	)?.offset;
 }
 
-/** Whether a provider has catalog-authored model quota scopes. */
-export function hasQuotaTierPolicy(provider: string): boolean {
-	return behavior.quotaTiers.some(rule => rule.provider === provider);
-}
-
 /** The provider-default wire model for a model-less hosted operation. */
 export function hostedDefaultModel(provider: string): string | undefined {
 	return behavior.hostedDefaults.find(entry => entry.provider === provider)?.model;
@@ -132,6 +138,8 @@ export interface ApiRouteMatch {
 	api: string;
 	/** Wire id after prefix stripping, when the route declares `strip-prefix`. */
 	requestModelId?: string;
+	/** True when no explicit `route` matched and the table's `default` API was returned. */
+	isDefault?: true;
 }
 
 /**
@@ -152,7 +160,7 @@ export function apiRouteFor(provider: string, model: string): ApiRouteMatch | un
 		}
 		return out;
 	}
-	return table.default !== undefined ? { api: table.default } : undefined;
+	return table.default !== undefined ? { api: table.default, isDefault: true } : undefined;
 }
 
 /** Exact model ids named by a provider's api-routes rules (cache-migration drop lists). */

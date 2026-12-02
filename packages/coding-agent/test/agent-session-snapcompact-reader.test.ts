@@ -1,467 +1,268 @@
-/**
- * A snapcompact archive is rendered for the model that compacted, and the
- * model reading it later may differ:
- * - The archive keeps its `¶think:` sections and reasoning legend. Claude
- *   refuses requests that replay them (`reasoning_extraction`), so whatever
- *   brings a Claude model to such an archive (a model switch, a resume, a side
- *   request) must send the archive's no-reasoning view.
- * - A model without image input reads frames as image-omitted placeholders, so
- *   it must get the archive's kept text in place of the frames.
- * The original stays intact for other readers.
- */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Context, Message, Model } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+// A snapcompact archive rendered under GPT keeps its `¶think:` reasoning, which Claude refuses to replay
+// (`reasoning_extraction`): a switch, resume, or side request bringing Claude to it must send its no-reasoning view.
+// A model without image input must get the archive's kept text in place of frames. The original stays intact.
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import * as harness from "./helpers/t-agent-session-7";
 
 const REASONING = "PRIVATE-REASONING";
+const NO_REASONING = ["¶think:", REASONING];
 const PLAIN_LEGEND = "`¶user:`, `¶ai:`, `¶call:`: user, assistant reply, tool call.";
 const FRAME_LEGEND = "Some middle sections: images, not text.";
+const OMITTED = "middle history omitted above";
+// An extension may write its own summary over an archive, without the `¶think:` legend, while the archive's kept
+// source still carries GPT's reasoning. The fact only that summary holds must survive the swap.
+const EXTENSION_FACT = "deployment is paused";
+const EXTENSION_SUMMARY = `Earlier work, summarized by an extension: ${EXTENSION_FACT}.`;
+const gpt = getBundledModel("openai", "gpt-5.4")!;
+const claude = getBundledModel("anthropic", "claude-opus-5-5")!;
+const deepseek = getBundledModel("fireworks", "deepseek-v4-flash")!; // No image input.
+const textOnlyClaude: Model = { ...claude, input: ["text"] };
 
-function bundled(provider: GeneratedProvider, modelId: string): Model {
-	const model = getBundledModel(provider, modelId);
-	if (!model) throw new Error(`Expected bundled ${provider}/${modelId}`);
-	return model;
+interface Reader extends Pick<harness.TestSession, "session" | "mock" | "sessionManager"> {
+	original: snapcompact.CompactionResult;
+	archive: snapcompact.Archive;
 }
 
-const gpt = bundled("openai", "gpt-5.4");
-const claude = bundled("anthropic", "claude-opus-5-5");
-// Takes no image input.
-const deepseek = bundled("fireworks", "deepseek-v4-flash");
+/** `frames`: `variant` = every frame of the stored no-reasoning variant (or these payloads); `original` = the newest. */
+interface Expected {
+	contains?: string[];
+	absent?: string[];
+	frames: "variant" | "original" | "none" | string[];
+}
 
-function assistant(model: Model, content: AssistantMessage["content"]): AssistantMessage {
+const VARIANT: Expected = { contains: ["HISTORY", PLAIN_LEGEND], absent: NO_REASONING, frames: "variant" };
+const EXTENSION_VARIANT: Expected = { contains: [EXTENSION_FACT], absent: NO_REASONING, frames: "variant" };
+const TEXT_ONLY_EXTENSION: Expected = { ...EXTENSION_VARIANT, frames: "none" };
+// DeepSeek may read reasoning: the archive keeps it.
+const TEXT_WITH_REASONING: Expected = { contains: ["HISTORY", REASONING], absent: [FRAME_LEGEND], frames: "none" };
+
+function gptReply(content: AssistantMessage["content"]): AssistantMessage {
+	return { ...createAssistantMessage(""), api: gpt.api, provider: gpt.provider, model: gpt.id, content };
+}
+
+/** Every text block and image payload the request's user turns carry. */
+function requestContent(messages: readonly Message[] = []): { text: string; images: string[] } {
+	const blocks = messages.flatMap(message =>
+		message.role === "user" && typeof message.content !== "string" ? message.content : [],
+	);
 	return {
-		role: "assistant",
-		content,
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		stopReason: "stop",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		timestamp: Date.now(),
+		text: blocks.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n"),
+		images: blocks.flatMap(block => (block.type === "text" ? [] : [block.data])),
 	};
 }
 
-/** Archived turns long enough to image the middle even without their reasoning. */
-function archivedTurns(): Message[] {
+function expectText(text: string, contains: string[], absent: string[] = []): void {
+	for (const part of contains) expect(text).toContain(part);
+	for (const part of absent) expect(text).not.toContain(part);
+}
+
+async function sideRequestText(session: AgentSession, model?: Model): Promise<string> {
+	return requestContent(await session.convertMessagesToLlm(session.messages, undefined, model)).text;
+}
+
+function storedArchive(sessionManager: SessionManager) {
+	const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
+	if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
+	return { summary: entry.summary, archive: snapcompact.getPreservedArchive(entry.preserveData)! };
+}
+
+/** A reply marker the archive keeps only on its frames, not in its plain text edges. */
+function imagedReply({ text, textHead, textTail }: snapcompact.Archive): string {
+	const marker = Array.from({ length: 40 }, (_, i) => `reply ${i}:`).find(
+		marker => !textHead?.includes(marker) && !textTail?.includes(marker) && text?.includes(marker),
+	);
+	if (!marker) throw new Error("Expected a reply kept only on frames");
+	return marker;
+}
+
+function expectOriginalIntact({ sessionManager, original }: Reader): void {
+	const { summary, archive } = storedArchive(sessionManager);
+	const expected = snapcompact.getPreservedArchive(original.preserveData)!;
+	expect(summary).toBe(original.summary);
+	const shape = ({ frames, ...rest }: snapcompact.Archive) => ({ ...rest, frames: frames.length, withoutThinking: 0 });
+	expect(shape(archive)).toEqual(shape(expected));
+	archive.frames.forEach((frame, index) => {
+		if (!frame.data.startsWith("blob:sha256:")) expect(frame.data).toBe(expected.frames[index]!.data);
+	});
+}
+
+/** Prompts `reader` (after switching to `model`), checks the request and that the stored original is untouched. */
+async function turn(reader: Reader, model: Model | undefined, expected: Expected) {
+	if (model) await reader.session.setModel(model);
+	await reader.session.prompt("Continue.");
+	const { text, images } = requestContent(reader.mock.calls.at(-1)?.context.messages);
+	expectText(text, expected.contains ?? [], expected.absent);
+	expectOriginalIntact(reader);
+	expect(images.length > 0).toBe(expected.frames !== "none");
+	if (expected.frames === "original") {
+		expect(images).toEqual(reader.archive.frames.slice(-images.length).map(frame => frame.data));
+	} else if (expected.frames !== "none") {
+		const variant = storedArchive(reader.sessionManager).archive.withoutThinking!;
+		expect(variant.summary).not.toContain("¶think:");
+		expect(snapcompact.archiveSourceText(variant.archive)).not.toContain(REASONING);
+		const variantFrames = variant.archive.frames.map(frame => frame.data);
+		expect(images).toEqual(expected.frames === "variant" ? variantFrames : expected.frames);
+	}
+	return { text, images };
+}
+
+function startSession(sessionManager: SessionManager, model: Model): harness.TestSession {
+	const registry = harness.createTestRegistry();
+	for (const provider of ["openai", "fireworks"]) registry.authStorage.keys.setRuntime(provider, "test-key");
+	const mock = { handler: { content: ["ok"] } };
+	return harness.createTestSession({ model, sessionManager, registry, mock, agent: { convertToLlm } });
+}
+
+/** Seeds a GPT-rendered archive (`summary` replaces its summary, as an extension may) and starts `model` on it. */
+async function setup(model: Model, summary?: string, sessionManager = SessionManager.inMemory()): Promise<Reader> {
+	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
 	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
-	return Array.from({ length: 40 }, (_, i) => [
-		{ role: "user" as const, content: `turn ${i}: ${filler}`, timestamp: Date.now() },
-		assistant(gpt, [
+	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
+		{ role: "user", content: `turn ${i}: ${filler}`, timestamp: Date.now() },
+		gptReply([
 			{ type: "thinking", thinking: `${REASONING} ${i}: ${filler}\n\n${REASONING} ${i} continued: ${filler}` },
 			{ type: "text", text: `reply ${i}: ${filler}` },
 		]),
 	]).flat();
-}
-
-/** Every text block and image payload the request's user turns carry. */
-function requestContent(messages: readonly Message[] | undefined): { text: string; images: string[] } {
-	const texts: string[] = [];
-	const images: string[] = [];
-	for (const message of messages ?? []) {
-		if (message.role !== "user" || typeof message.content === "string") continue;
-		for (const block of message.content) {
-			if (block.type === "text") texts.push(block.text);
-			else images.push(block.data);
-		}
-	}
-	return { text: texts.join("\n"), images };
-}
-
-function latestCompaction(sessionManager: SessionManager): CompactionEntry {
-	const entry = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
-	if (entry?.type !== "compaction") throw new Error("Expected a compaction entry");
-	return entry;
-}
-
-/** A reply marker the archive keeps only on its frames, not in its plain text edges. */
-function imagedReply(archive: snapcompact.Archive): string {
-	for (let i = 0; i < 40; i++) {
-		const marker = `reply ${i}:`;
-		if (archive.textHead?.includes(marker) || archive.textTail?.includes(marker)) continue;
-		if (archive.text?.includes(marker)) return marker;
-	}
-	throw new Error("Expected a reply kept only on frames");
+	const fileOps = snapcompact.createFileOps();
+	const rendered = await snapcompact.compact(
+		{ firstKeptEntryId: keptId, messagesToSummarize, turnPrefixMessages: [], tokensBefore: 100_000, fileOps },
+		{ model: gpt },
+	);
+	const archive = snapcompact.getPreservedArchive(rendered.preserveData)!;
+	expect(archive.frames.length).toBeGreaterThan(0);
+	expect(rendered.summary).toContain("¶think:");
+	const original = { ...rendered, summary: summary ?? rendered.summary };
+	sessionManager.appendCompaction(original.summary, original.shortSummary, keptId, original.tokensBefore, {
+		details: original.details,
+		preserveData: original.preserveData,
+		method: "snapcompact",
+	});
+	sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+	return { ...startSession(sessionManager, model), original, archive };
 }
 
 describe("snapcompact archive read by another model", () => {
 	const originalAgentDir = getAgentDir();
-	let tempDir: string;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	const sessions: AgentSession[] = [];
-
-	beforeAll(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snapcompact-reader-"));
-		setAgentDir(path.join(tempDir, "agent"));
-		authStorage = await AuthStorage.create(":memory:");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		authStorage.keys.setRuntime("openai", "test-key");
-		authStorage.keys.setRuntime("fireworks", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
-	});
-
+	beforeEach(() => setAgentDir(harness.harnessDir().join("agent")));
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		await Promise.all(sessions.splice(0).map(session => session.dispose()));
-	});
-
-	afterAll(async () => {
-		authStorage.close();
+		await harness.disposeTestSessions();
 		setAgentDir(originalAgentDir);
-		await fs.rm(tempDir, { recursive: true, force: true });
 	});
 
-	/** Appends an archive rendered under GPT (reasoning included) and a kept reply; `withoutMethod`
-	 *  records it as a legacy or extension-provided entry would, with no method, and `summary`
-	 *  stands in for one an extension wrote over the archive. */
-	async function seedArchive(
-		sessionManager: SessionManager,
-		{ withoutMethod = false, summary }: { withoutMethod?: boolean; summary?: string } = {},
-	): Promise<snapcompact.CompactionResult> {
-		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-		const rendered = await snapcompact.compact(
-			{
-				firstKeptEntryId: keptId,
-				messagesToSummarize: archivedTurns(),
-				turnPrefixMessages: [],
-				tokensBefore: 100_000,
-				fileOps: snapcompact.createFileOps(),
-			},
-			{ model: gpt },
-		);
-		expect(snapcompact.getPreservedArchive(rendered.preserveData)?.frames.length).toBeGreaterThan(0);
-		expect(rendered.summary).toContain("¶think:");
-		const archive = summary === undefined ? rendered : { ...rendered, summary };
-		sessionManager.appendCompaction(archive.summary, archive.shortSummary, keptId, archive.tokensBefore, {
-			details: archive.details,
-			preserveData: archive.preserveData,
-			...(withoutMethod ? {} : { method: "snapcompact" }),
-		});
-		sessionManager.appendMessage(assistant(gpt, [{ type: "text", text: "Kept reply." }]));
-		return archive;
-	}
-
-	function startSession(
-		sessionManager: SessionManager,
-		model: Model,
-		options: { settings?: Settings; maxFrameDataBytes?: number } = {},
-	): { session: AgentSession; mock: MockModel } {
-		const mock = createMockModel({ handler: { content: ["ok"] } });
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: sessionManager.buildSessionContext({ maxFrameDataBytes: options.maxFrameDataBytes }).messages,
-			},
-			convertToLlm,
-			streamFn: mock.stream,
-		});
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: options.settings ?? Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry,
-		});
-		sessions.push(session);
-		return { session, mock };
-	}
-
-	/**
-	 * The request carries the stored no-reasoning variant (`frames`, or the
-	 * entry's own when its payloads are loaded), and the original archive is
-	 * untouched. Returns the variant's frame payloads.
-	 */
-	function expectVariantSent(
-		sessionManager: SessionManager,
-		original: snapcompact.CompactionResult,
-		context: Context | undefined,
-		frames?: string[],
-	): string[] {
-		const { text, images } = requestContent(context?.messages);
-		expect(text).toContain("HISTORY");
-		expect(text).toContain(PLAIN_LEGEND);
-		expect(text).not.toContain("¶think:");
-		expect(text).not.toContain(REASONING);
-		const entry = latestCompaction(sessionManager);
-		const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
-		const variant = archive.withoutThinking!;
-		expect(variant.summary).not.toContain("¶think:");
-		expect(snapcompact.archiveSourceText(variant.archive)).not.toContain(REASONING);
-		expect(images.length).toBeGreaterThan(0);
-		expect(images).toEqual(frames ?? variant.archive.frames.map(frame => frame.data));
-		expectOriginalIntact(entry, original);
-		return images;
-	}
-
-	function expectOriginalIntact(entry: CompactionEntry, original: snapcompact.CompactionResult): void {
-		const stored = snapcompact.getPreservedArchive(entry.preserveData)!;
-		const expected = snapcompact.getPreservedArchive(original.preserveData)!;
-		expect(entry.summary).toBe(original.summary);
-		expect({ ...stored, frames: stored.frames.length, withoutThinking: undefined }).toEqual({
-			...expected,
-			frames: expected.frames.length,
-			withoutThinking: undefined,
-		});
-		stored.frames.forEach((frame, index) => {
-			if (!frame.data.startsWith("blob:sha256:")) expect(frame.data).toBe(expected.frames[index]!.data);
-		});
-	}
-
-	it("sends the no-reasoning variant after a switch to Claude, and the original after a switch back", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const { session, mock } = startSession(sessionManager, gpt);
-
-		await session.setModel(claude);
-		await session.prompt("Continue.");
-		expectVariantSent(sessionManager, original, mock.calls[0]?.context);
-
-		await session.setModel(gpt);
-		await session.prompt("Continue again.");
-		const { text, images } = requestContent(mock.calls[1]?.context.messages);
-		expect(text).toContain("¶think:");
-		expect(text).toContain(REASONING);
-		expect(images).toEqual(snapcompact.getPreservedArchive(original.preserveData)!.frames.map(frame => frame.data));
+	it.each([
+		["Claude the no-reasoning variant", undefined, claude, VARIANT],
+		["a model without image input the archive's text", undefined, deepseek, TEXT_WITH_REASONING],
+		["Claude no reasoning under an extension's summary", EXTENSION_SUMMARY, claude, EXTENSION_VARIANT],
+		["a text-only Claude the same, as text", EXTENSION_SUMMARY, textOnlyClaude, TEXT_ONLY_EXTENSION],
+	] as const)("sends %s after a switch, then GPT the original", async (_, summary, model, expected) => {
+		const reader = await setup(gpt, summary);
+		const marker = imagedReply(reader.archive);
+		// A text-only reader gets the frames' text in their place.
+		const contains = [...(expected.contains ?? []), ...(expected.frames === "none" ? [marker] : [])];
+		await turn(reader, model, { ...expected, contains });
+		// An extension's summary carries neither the `¶think:` legend nor the frame legend.
+		const original = summary ? [REASONING] : [...NO_REASONING, FRAME_LEGEND];
+		await turn(reader, gpt, { contains: original, absent: [marker], frames: "original" });
 	});
 
 	it("sends the no-reasoning variant on resume under Claude, persisted beside the original", async () => {
-		const cwd = path.join(tempDir, "resume");
-		const sessionDir = path.join(cwd, "sessions");
-		const sessionManager = SessionManager.create(cwd, sessionDir);
-		const original = await seedArchive(sessionManager);
-		const { session, mock } = startSession(sessionManager, claude);
+		const sessionDir = harness.harnessDir().join("sessions");
+		const reader = await setup(claude, undefined, SessionManager.create(harness.harnessDir().path(), sessionDir));
+		const { images } = await turn(reader, undefined, VARIANT);
 
-		await session.prompt("Continue.");
-		const variantFrames = expectVariantSent(sessionManager, original, mock.calls[0]?.context);
-
-		// Both archives' frames persist as blob references, and a resume reads
-		// the stored variant without rendering it again.
-		await sessionManager.flush();
-		const sessionFile = sessionManager.getSessionFile()!;
-		const persisted = (await Bun.file(sessionFile).text())
-			.split("\n")
-			.filter(Boolean)
-			.map(line => JSON.parse(line))
-			.find(entry => entry.type === "compaction");
-		const slot = persisted.preserveData[snapcompact.PRESERVE_KEY];
-		const refs = [...slot.frames, ...slot.withoutThinking.archive.frames].map(frame => frame.data as string);
+		// Both archives' frames persist as blob references, and a resume reads the stored variant without re-rendering.
+		await reader.sessionManager.flush();
+		const sessionFile = reader.sessionManager.getSessionFile()!;
+		const lines = (await Bun.file(sessionFile).text()).split("\n").filter(Boolean);
+		const compaction = lines.find(line => line.includes('"type":"compaction"'))!;
+		const slot = JSON.parse(compaction).preserveData[snapcompact.PRESERVE_KEY];
+		const refs: string[] = [...slot.frames, ...slot.withoutThinking.archive.frames].map(frame => frame.data);
 		expect(refs.length).toBeGreaterThan(slot.frames.length);
 		expect(refs.every(data => data.startsWith("blob:sha256:"))).toBe(true);
 
-		const resumedManager = await SessionManager.open(sessionFile, sessionDir, undefined, {
-			suppressBreadcrumb: true,
-		});
+		const resumed = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
 		const render = vi.spyOn(snapcompact, "compact");
-		const resumed = startSession(resumedManager, claude);
-		await resumed.session.prompt("Continue.");
+		await turn({ ...reader, ...startSession(resumed, claude) }, undefined, { ...VARIANT, frames: images });
 		expect(render).not.toHaveBeenCalled();
-		expectVariantSent(resumedManager, original, resumed.mock.calls[0]?.context, variantFrames);
 	});
 
-	it("gives a side request to Claude the no-reasoning view while GPT stays active", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const { session } = startSession(sessionManager, gpt);
+	it.each([
+		["an archive", undefined, PLAIN_LEGEND],
+		["an archive whose summary declares none", EXTENSION_SUMMARY, EXTENSION_FACT],
+	])("gives Claude side requests the no-reasoning view of %s, deciding it once", async (_, summary, kept) => {
+		const reader = await setup(gpt, summary);
+		const { session } = reader;
 		const messages = session.messages;
+		const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
 
-		const forClaude = requestContent(await session.convertMessagesToLlm(messages, undefined, claude));
-		expect(forClaude.text).toContain(PLAIN_LEGEND);
-		expect(forClaude.text).not.toContain("¶think:");
-		expect(forClaude.text).not.toContain(REASONING);
+		expectText(await sideRequestText(session, claude), [kept], NO_REASONING);
+
 		// A copy: the caller's array and the live context keep the original.
 		expect(session.messages).toBe(messages);
-		expect(requestContent(await session.convertMessagesToLlm(messages)).text).toContain(REASONING);
-		expectOriginalIntact(latestCompaction(sessionManager), original);
+		expect(await sideRequestText(session)).toContain(REASONING);
+		expectOriginalIntact(reader);
+		// Later side requests read the same view without scanning the archive's text again.
+		const firstScans = archiveScans.mock.calls.length;
+		for (let call = 0; call < 3; call++) expect(await sideRequestText(session, claude)).not.toContain(REASONING);
+		expect(archiveScans).toHaveBeenCalledTimes(firstScans);
+	});
+
+	it("looks up a summary no archive backs once per branch, not once per side request", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+		sessionManager.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
+		const { session } = startSession(sessionManager, gpt);
+		const branchLookups = vi.spyOn(sessionManager.getBranchView(), "findLast");
+		for (let call = 0; call < 3; call++) expect(await sideRequestText(session, claude)).toContain(EXTENSION_FACT);
+		expect(branchLookups).toHaveBeenCalledTimes(1);
 	});
 
 	it("sends text without reasoning and no frames when the variant cannot be rendered", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const { session, mock } = startSession(sessionManager, gpt);
+		const reader = await setup(gpt);
 		vi.spyOn(snapcompact, "compact").mockRejectedValue(new Error("renderer unavailable"));
 
-		await session.setModel(claude);
-		await session.prompt("Continue.");
-
-		const { text, images } = requestContent(mock.calls[0]?.context.messages);
-		expect(text).toContain("HISTORY");
-		expect(text).toContain(PLAIN_LEGEND);
-		expect(text).not.toContain("¶think:");
-		expect(text).not.toContain(REASONING);
+		const { text } = await turn(reader, claude, { ...VARIANT, frames: "none" });
 		expect(text).toContain("reply 39");
-		expect(images).toEqual([]);
-		const entry = latestCompaction(sessionManager);
-		expect(snapcompact.getPreservedArchive(entry.preserveData)?.withoutThinking).toBeUndefined();
-		expectOriginalIntact(entry, original);
+		expect(storedArchive(reader.sessionManager).archive.withoutThinking).toBeUndefined();
 	});
 
 	it("checks only messages appended since the previous model call of a tool loop", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const { session, mock } = startSession(sessionManager, claude);
+		const reader = await setup(claude);
 		const summaryChecks = vi.spyOn(snapcompact, "summaryIncludesThinking");
 		const checksAtCall: number[] = [];
 		for (let call = 0; call < 4; call++) {
-			mock.push(() => {
+			reader.mock.push(() => {
 				checksAtCall.push(summaryChecks.mock.calls.length);
-				return call < 3
-					? { content: [{ type: "toolCall", name: "missing_tool", arguments: {} }] }
-					: { content: ["done"] };
+				const toolCall = { type: "toolCall" as const, name: "missing_tool", arguments: {} };
+				return { content: call < 3 ? [toolCall] : ["done"] };
 			});
 		}
 
-		await session.prompt("Continue.");
+		await turn(reader, undefined, VARIANT);
 
 		expect(checksAtCall).toHaveLength(4);
-		// The swap replaces the agent's message list once, which the next call
-		// checks in full; after that only the appended tool turns are visited.
+		// The swap replaces the message list once, which the next call checks in full; then only appended turns are.
 		expect(checksAtCall[3]).toBe(checksAtCall[2]);
-		expectVariantSent(sessionManager, original, mock.calls[3]?.context);
-	});
-
-	it("sends a model without image input the archive's text in place of its frames, and frames after a switch back", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const archive = snapcompact.getPreservedArchive(original.preserveData)!;
-		const marker = imagedReply(archive);
-		const { session, mock } = startSession(sessionManager, gpt);
-
-		await session.setModel(deepseek);
-		await session.prompt("Continue.");
-		const textOnly = requestContent(mock.calls[0]?.context.messages);
-		expect(textOnly.images).toEqual([]);
-		expect(textOnly.text).toContain("HISTORY");
-		expect(textOnly.text).toContain(marker);
-		expect(textOnly.text).not.toContain(FRAME_LEGEND);
-		// DeepSeek may read reasoning: the archive keeps it.
-		expect(textOnly.text).toContain(REASONING);
-		expectOriginalIntact(latestCompaction(sessionManager), original);
-
-		await session.setModel(gpt);
-		await session.prompt("Continue again.");
-		const vision = requestContent(mock.calls[1]?.context.messages);
-		expect(vision.images).toEqual(archive.frames.map(frame => frame.data));
-		expect(vision.text).toContain(FRAME_LEGEND);
-		expect(vision.text).not.toContain(marker);
 	});
 
 	it("keeps both ends of an archive's text that would crowd a small window, and all of it in a large one", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager);
-		const archive = snapcompact.getPreservedArchive(original.preserveData)!;
-		const smallWindow = 20_000;
-		const small: Model = { ...deepseek, contextWindow: smallWindow };
-		const { session, mock } = startSession(sessionManager, small);
+		const reader = await setup({ ...deepseek, contextWindow: 20_000 });
 
-		await session.prompt("Continue.");
-		const { text, images } = requestContent(mock.calls[0]?.context.messages);
-		expect(images).toEqual([]);
-		expect(text).toContain("turn 0:");
-		expect(text).toContain("reply 39:");
-		expect(text).toContain("middle history omitted above");
+		const { text } = await turn(reader, undefined, { contains: ["turn 0:", "reply 39:", OMITTED], frames: "none" });
 		// The archive takes at most its share of the window (0.6 of the compaction threshold).
-		const summaryTokens = session.agent.tokenizer.countTokens(text);
-		expect(summaryTokens).toBeLessThan(smallWindow * 0.6);
-		expect(text.length).toBeLessThan(archive.text!.length);
+		expect(reader.session.agent.tokenizer.countTokens(text)).toBeLessThan(20_000 * 0.6);
+		expect(text.length).toBeLessThan(reader.archive.text!.length);
 
-		await session.setModel(deepseek);
-		await session.prompt("Continue again.");
-		const large = requestContent(mock.calls[1]?.context.messages);
-		expect(large.text).toContain(imagedReply(archive));
-		expect(large.text).not.toContain("middle history omitted above");
-	});
-
-	// An extension or custom template may write its own summary over a snapcompact archive, without
-	// the `¶think:` legend, while the archive's kept source still carries GPT's reasoning. The fact it
-	// alone holds must survive the swap.
-	const EXTENSION_FACT = "deployment is paused";
-	const EXTENSION_SUMMARY = `Earlier work, summarized by an extension: ${EXTENSION_FACT}.`;
-
-	it("sends Claude no reasoning from an archive whose summary declares none, keeping that summary", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const { session, mock } = startSession(sessionManager, gpt);
-
-		await session.setModel(claude);
-		await session.prompt("Continue.");
-		const { text, images } = requestContent(mock.calls[0]?.context.messages);
-		expect(text).toContain(EXTENSION_FACT);
-		expect(text).not.toContain("¶think:");
-		expect(text).not.toContain(REASONING);
-		const entry = latestCompaction(sessionManager);
-		const variant = snapcompact.getPreservedArchive(entry.preserveData)!.withoutThinking!;
-		expect(snapcompact.archiveSourceText(variant.archive)).not.toContain(REASONING);
-		expect(images.length).toBeGreaterThan(0);
-		expect(images).toEqual(variant.archive.frames.map(frame => frame.data));
-		expectOriginalIntact(entry, original);
-	});
-
-	it("sends a model without image input that refuses quoted reasoning no reasoning from an archive whose summary declares none", async () => {
-		const sessionManager = SessionManager.inMemory();
-		const original = await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const archive = snapcompact.getPreservedArchive(original.preserveData)!;
-		const textOnlyClaude: Model = { ...claude, input: ["text"] };
-		const { session, mock } = startSession(sessionManager, textOnlyClaude);
-
-		await session.prompt("Continue.");
-		const { text, images } = requestContent(mock.calls[0]?.context.messages);
-		expect(images).toEqual([]);
-		expect(text).toContain(imagedReply(archive));
-		expect(text).toContain(EXTENSION_FACT);
-		expect(text).not.toContain("¶think:");
-		expect(text).not.toContain(REASONING);
-		expectOriginalIntact(latestCompaction(sessionManager), original);
-	});
-
-	it("gives side requests to Claude no reasoning from an archive whose summary declares none, deciding it once", async () => {
-		const sessionManager = SessionManager.inMemory();
-		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
-		const { session } = startSession(sessionManager, gpt);
-		const archiveScans = vi.spyOn(snapcompact, "archiveIncludesThinking");
-		const forClaude = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-		expect(forClaude.text).toContain(EXTENSION_FACT);
-		expect(forClaude.text).not.toContain(REASONING);
-		expect(requestContent(await session.convertMessagesToLlm(session.messages)).text).toContain(REASONING);
-		// Each side request reads the same view without scanning the archive's text again.
-		const firstScans = archiveScans.mock.calls.length;
-		for (let call = 0; call < 3; call++) {
-			const again = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-			expect(again.text).not.toContain(REASONING);
-		}
-		expect(archiveScans).toHaveBeenCalledTimes(firstScans);
-
-		// A summary no archive backs is looked up once per branch, not once per request.
-		const plain = SessionManager.inMemory();
-		const keptId = plain.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
-		plain.appendCompaction(EXTENSION_SUMMARY, "Earlier work.", keptId, 100);
-		const plainSession = startSession(plain, gpt).session;
-		const branchLookups = vi.spyOn(plain.getBranchView(), "findLast");
-		for (let call = 0; call < 3; call++) {
-			const sent = requestContent(await plainSession.convertMessagesToLlm(plainSession.messages, undefined, claude));
-			expect(sent.text).toContain(EXTENSION_FACT);
-		}
-		expect(branchLookups).toHaveBeenCalledTimes(1);
+		await turn(reader, deepseek, { contains: [imagedReply(reader.archive)], absent: [OMITTED], frames: "none" });
 	});
 });

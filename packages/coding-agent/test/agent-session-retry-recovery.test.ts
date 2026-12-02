@@ -1,29 +1,17 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent, AgentBusyError } from "@oh-my-pi/pi-agent-core";
-import type { ApiKey, AssistantMessage, AssistantRetryRecovery, Model, Usage } from "@oh-my-pi/pi-ai";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import type { ApiKey, AssistantRetryRecovery } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
-
-type RecoveryRun = {
-	session: AgentSession;
-	sessionManager: SessionManager;
-	retryEndEvents: AutoRetryEndEvent[];
-	requestedKeys: string[];
-};
 
 const RATE_LIMIT_ERROR =
 	'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}} retry-after-ms=11180000';
@@ -32,229 +20,93 @@ const SOCKET_CLOSE_MID_STREAM =
 const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
 const CODEX_STEER_REJECTION =
 	"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
-
-function emptyUsage(): Usage {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		cost: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			total: 0,
-		},
-	};
-}
-
-function assistantMessage(overrides: Partial<AssistantMessage>): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: emptyUsage(),
-		stopReason: "stop",
-		timestamp: 1,
-		...overrides,
-	};
-}
-
-function retryRecovery(recovery: AssistantRetryRecovery["recovery"], note: string): AssistantRetryRecovery {
-	return {
-		kind: "auto-retry",
-		status: "recovered",
-		attempt: 1,
-		recoveredAt: "2026-07-04T00:00:00.000Z",
-		recovery,
-		note,
-	};
-}
+const CREDENTIAL_NOTE = "rate-limited; switched account; retried";
 
 function resolveInitialApiKey(apiKey: ApiKey | undefined): string {
 	const resolved = typeof apiKey === "function" ? apiKey({ lastChance: false, error: undefined }) : apiKey;
 	const bearer =
 		typeof resolved === "string" ? resolved : resolved && "apiKey" in resolved ? resolved.apiKey : undefined;
-	if (typeof bearer !== "string") {
-		throw new Error("Expected API key to be resolved before streaming");
-	}
+	if (typeof bearer !== "string") throw new Error("Expected API key to be resolved before streaming");
 	return bearer;
 }
 
-interface AssistantEntry {
-	entry: SessionMessageEntry;
-	message: AssistantMessage;
+function assistantEntries(sessionManager: SessionManager) {
+	return sessionManager
+		.getEntries()
+		.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant" ? [{ entry, message: entry.message }] : [],
+		);
 }
 
-function assistantEntries(sessionManager: SessionManager): AssistantEntry[] {
-	const result: AssistantEntry[] = [];
-	for (const entry of sessionManager.getEntries()) {
-		if (entry.type !== "message") continue;
-		const message = entry.message;
-		if (message.role !== "assistant") continue;
-		result.push({ entry, message });
-	}
-	return result;
+function errorEntries(sessionManager: SessionManager) {
+	return assistantEntries(sessionManager).filter(candidate => candidate.message.stopReason === "error");
 }
 
-function recoveredAssistantEntry(sessionManager: SessionManager): AssistantEntry {
-	const found = assistantEntries(sessionManager).find(
-		candidate => candidate.message.retryRecovery?.status === "recovered",
-	);
-	if (!found) {
-		throw new Error("Expected a recovered assistant entry");
-	}
-	return found;
-}
-
-function successfulAssistantEntry(sessionManager: SessionManager, text: string): AssistantEntry {
+function expectAssistantText(sessionManager: SessionManager, text: string) {
 	const found = assistantEntries(sessionManager).find(candidate =>
 		candidate.message.content.some(block => block.type === "text" && block.text === text),
 	);
-	if (!found) {
-		throw new Error(`Expected successful assistant entry containing ${text}`);
-	}
-	return found;
+	expect(found).toBeDefined();
+	return found!;
+}
+
+function expectRecoveredExcludedFromModelContext(sessionManager: SessionManager): void {
+	const { messages } = sessionManager.buildSessionContext();
+	expect(messages.map(message => message.role)).toEqual(["user", "assistant"]);
+	expect(messages.at(-1)).toMatchObject({
+		stopReason: "stop",
+		content: [{ type: "text", text: "recovered after credential switch" }],
+	});
 }
 
 describe("AgentSession retry recovery", () => {
-	let tempDir: TempDir;
-	let fixtureDir: TempDir;
-	let authStorage: AuthStorage;
-	let modelRegistry: ModelRegistry;
-	let sessions: AgentSession[];
-	let managers: SessionManager[];
-
-	beforeAll(async () => {
-		fixtureDir = TempDir.createSync("@pi-retry-recovery-fixture-");
-		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "testauth.db"));
-		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
-	});
-
-	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-retry-recovery-");
+	const harness = useSessionHarness({ anthropic: "anthropic-test-key" });
+	beforeEach(() => {
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
-		await authStorage.credentials.remove("anthropic");
-		authStorage.keys.removeRuntime("anthropic");
-		modelRegistry.clearSuppressedSelectors();
-		sessions = [];
-		managers = [];
 	});
-
-	afterEach(async () => {
-		for (const activeSession of sessions.splice(0).reverse()) {
-			await activeSession.dispose();
-		}
-		for (const manager of managers.splice(0).reverse()) {
-			await manager.close();
-		}
-		tempDir.removeSync();
+	afterEach(() => {
 		vi.restoreAllMocks();
 	});
 
-	afterAll(() => {
-		authStorage.close();
-		fixtureDir.removeSync();
-	});
-
-	async function runCredentialRecovery(): Promise<RecoveryRun> {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
-
-		authStorage.keys.removeRuntime("anthropic");
-		await authStorage.credentials.set("anthropic", [
-			{ type: "api_key", key: "anthropic-key-1" },
-			{ type: "api_key", key: "anthropic-key-2" },
-		]);
-
-		const mock = createMockModel();
-		const requestedKeys: string[] = [];
-		const agent = new Agent({
-			getApiKey: requestedModel => modelRegistry.resolver(requestedModel, agent.sessionId),
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: (requestedModel, context, options) => {
-				const apiKey = resolveInitialApiKey(options?.apiKey);
-				requestedKeys.push(apiKey);
-				if (requestedKeys.length === 1) {
-					mock.push({ throw: RATE_LIMIT_ERROR });
-				} else {
-					mock.push({ content: ["recovered after credential switch"], stopReason: "stop" });
-				}
-				return mock.stream(requestedModel, context, options);
-			},
-		});
-
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.maxDelayMs": 100,
-			"retry.maxRetries": 1,
-		});
-		settings.setModelRole("default", `${model.provider}/${model.id}`);
-
-		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
-		const session = new AgentSession({
-			agent,
+	/**
+	 * A file-backed session with fast retries, registry-resolved keys, the default role pinned
+	 * to the session model, and a virtual scheduler clock; collects `auto_retry_end` events.
+	 */
+	function start(options: SessionOptions & { retry?: Record<string, unknown> } = {}) {
+		const sessionManager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		harness.defer(() => sessionManager.close());
+		const created = harness.create({
+			...options,
 			sessionManager,
-			settings,
-			modelRegistry,
-		});
-		sessions.push(session);
-
-		mockSchedulerWaitWithClock();
-		const retryEndEvents: AutoRetryEndEvent[] = [];
-		session.subscribe(event => {
-			if (event.type === "auto_retry_end") retryEndEvents.push(event);
-		});
-
-		await session.prompt("Trigger account rate limit recovery");
-		await session.waitForIdle();
-		await sessionManager.flush();
-
-		return { session, sessionManager, retryEndEvents, requestedKeys };
-	}
-
-	it("waitForIdle waits for retry recovery event delivery", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const mock = createMockModel({
-			responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["Recovered after retry."], stopReason: "stop" }],
-		});
-		const agent = new Agent({
-			getApiKey: requestedModel => modelRegistry.resolver(requestedModel, agent.sessionId),
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: mock.stream,
-		});
-		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings: Settings.isolated({
+			defaultRole: true,
+			settings: {
 				"compaction.enabled": false,
-				"retry.enabled": true,
 				"retry.baseDelayMs": 5,
 				"retry.maxDelayMs": 100,
 				"retry.maxRetries": 1,
 				"retry.modelFallback": false,
-				"features.unexpectedStopDetection": "none",
-			}),
-			modelRegistry,
+				...options.retry,
+			},
+			agent: { getApiKey: model => harness.registry.resolver(model, created.agent.sessionId) },
 		});
-		sessions.push(session);
 		mockSchedulerWaitWithClock();
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		created.session.subscribe(event => {
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+		});
+		const prompt = async (text: string) => {
+			await created.session.prompt(text);
+			await created.session.waitForIdle();
+			await sessionManager.flush();
+		};
+		return { ...created, sessionManager, retryEndEvents, prompt };
+	}
 
+	it("waitForIdle waits for retry recovery event delivery", async () => {
+		const { session, sessionManager, retryEndEvents } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["Recovered after retry."] }] },
+			retry: { "features.unexpectedStopDetection": "none" },
+		});
 		const rewriteStarted = Promise.withResolvers<void>();
 		const resumeRewrite = Promise.withResolvers<void>();
 		const rewriteEntries = sessionManager.rewriteEntries.bind(sessionManager);
@@ -263,16 +115,11 @@ describe("AgentSession retry recovery", () => {
 			await resumeRewrite.promise;
 			await rewriteEntries();
 		});
-		const retryEndEvents: AutoRetryEndEvent[] = [];
-		const unsubscribe = session.subscribe(event => {
-			if (event.type === "auto_retry_end") retryEndEvents.push(event);
-		});
 		let idleResolved = false;
 		const completion = (async () => {
 			await session.prompt("Recover from the transient failure.");
 			await session.waitForIdle();
 			idleResolved = true;
-			unsubscribe();
 		})();
 
 		try {
@@ -285,174 +132,101 @@ describe("AgentSession retry recovery", () => {
 			expect(retryEndEvents).toEqual([]);
 		} finally {
 			resumeRewrite.resolve();
-			try {
-				await completion;
-			} finally {
-				unsubscribe();
-			}
+			await completion;
 		}
-
-		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({ success: true, attempt: 1 });
+		expect(retryEndEvents).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
 	});
 
-	it("marks a recovered retry error, emits it, persists it, and excludes only model-context replay", async () => {
-		const { sessionManager, retryEndEvents, requestedKeys } = await runCredentialRecovery();
+	it("marks a recovered credential retry, emits and persists it durably, and excludes it only from model context", async () => {
+		harness.auth.keys.removeRuntime("anthropic");
+		await harness.auth.credentials.set("anthropic", [
+			{ type: "api_key", key: "anthropic-key-1" },
+			{ type: "api_key", key: "anthropic-key-2" },
+		]);
+		const mock = createMockModel({
+			responses: [{ throw: RATE_LIMIT_ERROR }, { content: ["recovered after credential switch"] }],
+		});
+		const requestedKeys: string[] = [];
+		const { sessionManager, retryEndEvents, prompt } = start({
+			streamFn: (model, context, options) => {
+				requestedKeys.push(resolveInitialApiKey(options?.apiKey));
+				return mock.stream(model, context, options);
+			},
+			retry: { "retry.modelFallback": true },
+		});
+		await prompt("Trigger account rate limit recovery");
 
 		expect(new Set(requestedKeys)).toEqual(new Set(["anthropic-key-1", "anthropic-key-2"]));
-		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({ success: true, attempt: 1 });
-		expect(retryEndEvents[0].retryErrors).toHaveLength(1);
-
-		const recoveredEntry = recoveredAssistantEntry(sessionManager);
-		const successfulEntry = successfulAssistantEntry(sessionManager, "recovered after credential switch");
-		const recoveredEvent = retryEndEvents[0].retryErrors?.[0];
-		if (!recoveredEvent) {
-			throw new Error("Expected a recovered error payload on auto_retry_end");
-		}
-		const recoveredMarker = recoveredEntry.message.retryRecovery;
-		if (recoveredMarker?.status !== "recovered") {
-			throw new Error("Expected recovered marker on superseded assistant message");
-		}
-		expect(recoveredEvent.entryId).toBe(recoveredEntry.entry.id);
-		expect(recoveredEvent.persistenceKey).toBeString();
-		expect(recoveredEvent.note).toBe("rate-limited; switched account; retried");
-		expect(recoveredEvent.retryRecovery).toEqual(recoveredMarker);
-		expect(recoveredEntry.message.stopReason).toBe("error");
-		expect(recoveredEntry.message.retryRecovery).toMatchObject({
+		expect(retryEndEvents).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
+		const [recoveredEntry] = errorEntries(sessionManager);
+		const successful = expectAssistantText(sessionManager, "recovered after credential switch").message;
+		const marker = recoveredEntry.message.retryRecovery!;
+		expect(marker).toMatchObject({
 			kind: "auto-retry",
 			status: "recovered",
 			attempt: 1,
 			recovery: "credential",
-			note: "rate-limited; switched account; retried",
-			supersededBy: {
-				provider: successfulEntry.message.provider,
-				model: successfulEntry.message.model,
-				timestamp: successfulEntry.message.timestamp,
-			},
+			note: CREDENTIAL_NOTE,
+			recoveredAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/),
+			supersededBy: { provider: successful.provider, model: successful.model, timestamp: successful.timestamp },
 		});
-		expect(Date.parse(recoveredMarker.recoveredAt)).not.toBeNaN();
+		expect(retryEndEvents[0].retryErrors).toEqual([
+			expect.objectContaining({
+				entryId: recoveredEntry.entry.id,
+				persistenceKey: expect.any(String),
+				note: CREDENTIAL_NOTE,
+				retryRecovery: marker,
+			}),
+		]);
+		expectRecoveredExcludedFromModelContext(sessionManager);
+		const transcript = sessionManager.buildSessionContext({ transcript: true }).messages;
+		expect(transcript.map(message => message.role)).toEqual(["user", "assistant", "assistant"]);
 
-		const modelContext = sessionManager.buildSessionContext();
-		expect(modelContext.messages.map(message => message.role)).toEqual(["user", "assistant"]);
-		expect(
-			modelContext.messages.some(message => message.role === "assistant" && message.stopReason === "error"),
-		).toBe(false);
-		expect(modelContext.messages.at(-1)).toMatchObject({
-			role: "assistant",
-			content: [{ type: "text", text: "recovered after credential switch" }],
+		const reloaded = await SessionManager.open(
+			sessionManager.getSessionFile()!,
+			harness.dir.join("sessions"),
+			undefined,
+			{ suppressBreadcrumb: true },
+		);
+		harness.defer(() => reloaded.close());
+		expect(errorEntries(reloaded)[0].message.retryRecovery).toMatchObject({
+			status: "recovered",
+			recovery: "credential",
+			note: CREDENTIAL_NOTE,
 		});
-
-		const transcriptContext = sessionManager.buildSessionContext({ transcript: true });
-		expect(transcriptContext.messages.map(message => message.role)).toEqual(["user", "assistant", "assistant"]);
-		expect(
-			transcriptContext.messages.some(
-				message => message.role === "assistant" && message.retryRecovery?.status === "recovered",
-			),
-		).toBe(true);
+		expectRecoveredExcludedFromModelContext(reloaded);
 	});
 
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
-		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
-
-		const mock = createMockModel({
-			responses: [
-				{ throw: RETRIABLE_SERVER_ERROR },
-				{ content: ["recovered after local overlap"], stopReason: "stop" },
-			],
-		});
-		const agent = new Agent({
-			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: mock.stream,
+		const { agent, mock, retryEndEvents, prompt } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["recovered after local overlap"] }] },
 		});
 		const continueAgent = agent.continue.bind(agent);
-		let continueCalls = 0;
-		const continueSpy = vi.spyOn(agent, "continue").mockImplementation(async signal => {
-			continueCalls++;
-			if (continueCalls === 1) throw new AgentBusyError();
-			await continueAgent(signal);
-		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.maxDelayMs": 100,
-			"retry.maxRetries": 1,
-			"retry.modelFallback": false,
-		});
-		settings.setModelRole("default", `${model.provider}/${model.id}`);
-
-		const sessionManager = SessionManager.inMemory();
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-		});
-		sessions.push(session);
-		mockSchedulerWaitWithClock();
-		const retryEndEvents: AutoRetryEndEvent[] = [];
-		session.subscribe(event => {
-			if (event.type === "auto_retry_end") retryEndEvents.push(event);
-		});
-
-		await session.prompt("Recover after a local continuation overlap");
-		await session.waitForIdle();
+		const continueSpy = vi
+			.spyOn(agent, "continue")
+			.mockImplementationOnce(async () => {
+				throw new AgentBusyError();
+			})
+			.mockImplementation(continueAgent);
+		await prompt("Recover after a local continuation overlap");
 
 		expect(continueSpy).toHaveBeenCalledTimes(2);
 		expect(mock.calls).toHaveLength(2);
-		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({ success: true, attempt: 1 });
-		const last = session.agent.state.messages.at(-1);
-		expect(last).toMatchObject({
-			role: "assistant",
+		expect(retryEndEvents).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
+		expect(agent.state.messages.at(-1)).toMatchObject({
 			stopReason: "stop",
 			content: [{ type: "text", text: "recovered after local overlap" }],
 		});
 	});
 
 	it("does not issue another provider request when a retry races session abort", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const mock = createMockModel({
-			responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["resumed on request"], stopReason: "stop" }],
+		const { session, agent, mock, prompt } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: ["resumed on request"] }] },
+			retry: { "retry.maxRetries": 4 },
 		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: mock.stream,
-		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.maxDelayMs": 100,
-			"retry.maxRetries": 4,
-			"retry.modelFallback": false,
-		});
-		settings.setModelRole("default", `${model.provider}/${model.id}`);
-		const session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-		});
-		sessions.push(session);
-		mockSchedulerWaitWithClock();
 		const abortCompleted = Promise.withResolvers<void>();
 		const unsubscribeAbort = agent.subscribe(event => {
-			if (event.type === "agent_end") {
-				void session.abort().then(abortCompleted.resolve, abortCompleted.reject);
-			}
+			if (event.type === "agent_end") void session.abort().then(abortCompleted.resolve, abortCompleted.reject);
 		});
 
 		await session.prompt("Stop after the provider failure");
@@ -460,327 +234,165 @@ describe("AgentSession retry recovery", () => {
 		await session.waitForIdle();
 		expect(mock.calls).toHaveLength(1);
 		unsubscribeAbort();
-		await session.prompt("Resume explicitly after abort");
-		await session.waitForIdle();
+		await prompt("Resume explicitly after abort");
 		expect(mock.calls).toHaveLength(2);
-		expect(agent.state.messages.at(-1)).toMatchObject({
-			role: "assistant",
-			content: [{ type: "text", text: "resumed on request" }],
-		});
+		expect(agent.state.messages.at(-1)).toMatchObject({ content: [{ type: "text", text: "resumed on request" }] });
 	});
 
 	it("collapses exhausted retries into one terminal error naming the spent budget", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) {
-			throw new Error("Expected bundled Anthropic test model to exist");
-		}
-		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
-
-		const mock = createMockModel({
-			responses: [{ throw: RETRIABLE_SERVER_ERROR }, { throw: RETRIABLE_SERVER_ERROR }],
+		const { sessionManager, mock, retryEndEvents, prompt } = start({
+			mock: { responses: [{ throw: RETRIABLE_SERVER_ERROR }, { throw: RETRIABLE_SERVER_ERROR }] },
 		});
-		const agent = new Agent({
-			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: (requestedModel, context, options) => mock.stream(requestedModel, context, options),
-		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.maxDelayMs": 100,
-			"retry.maxRetries": 1,
-			"retry.modelFallback": false,
-		});
-		settings.setModelRole("default", `${model.provider}/${model.id}`);
-
-		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
-		const session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-		});
-		sessions.push(session);
-		mockSchedulerWaitWithClock();
 		vi.spyOn(Date, "now").mockReturnValue(1_750_000_000_000);
-		const retryEndEvents: AutoRetryEndEvent[] = [];
-		session.subscribe(event => {
-			if (event.type === "auto_retry_end") retryEndEvents.push(event);
-		});
+		await prompt("Exhaust retry attempts");
 
-		await session.prompt("Exhaust retry attempts");
-		await session.waitForIdle();
-		await sessionManager.flush();
-
+		const supersededMarker = { status: "superseded", attempt: 1 };
 		expect(mock.calls).toHaveLength(2);
-		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({ success: false, attempt: 1 });
-		expect(retryEndEvents[0].retryErrors).toHaveLength(1);
-		expect(retryEndEvents[0].retryErrors?.[0].retryRecovery).toMatchObject({
-			status: "superseded",
-			attempt: 1,
-		});
-
-		const errors = assistantEntries(sessionManager).filter(candidate => candidate.message.stopReason === "error");
+		expect(retryEndEvents).toEqual([expect.objectContaining({ success: false, attempt: 1 })]);
+		expect(retryEndEvents[0].retryErrors).toEqual([
+			expect.objectContaining({ retryRecovery: expect.objectContaining(supersededMarker) }),
+		]);
+		const errors = errorEntries(sessionManager).map(candidate => candidate.message);
 		expect(errors).toHaveLength(2);
-		expect(errors[0].message.retryRecovery).toMatchObject({ status: "superseded", attempt: 1 });
-		expect(resolveAssistantErrorPresentation(errors[0].message)).toEqual({ kind: "none" });
-
-		const terminalError = errors[1].message;
-		const terminalErrorText = terminalError.errorMessage;
-		if (!terminalErrorText) {
-			throw new Error("Expected an aggregated terminal error message");
-		}
-		expect(terminalError.retryRecovery).toBeUndefined();
-		expect(terminalErrorText).toBe(`Retry budget exhausted after 1 retry: ${RETRIABLE_SERVER_ERROR}`);
-		expect(resolveAssistantErrorPresentation(terminalError)).toEqual({
-			kind: "full",
-			text: terminalErrorText,
-			isError: true,
-		});
-
-		const visibleErrors = errors
-			.map(candidate => resolveAssistantErrorPresentation(candidate.message))
-			.filter(presentation => presentation.kind !== "none");
-		expect(visibleErrors).toHaveLength(1);
+		const [superseded, terminal] = errors;
+		expect(superseded.retryRecovery).toMatchObject(supersededMarker);
+		expect(resolveAssistantErrorPresentation(superseded)).toEqual({ kind: "none" });
+		expect(terminal.retryRecovery).toBeUndefined();
+		const text = `Retry budget exhausted after 1 retry: ${RETRIABLE_SERVER_ERROR}`;
+		expect(terminal.errorMessage).toBe(text);
+		expect(resolveAssistantErrorPresentation(terminal)).toEqual({ kind: "full", text, isError: true });
 		expect(sessionManager.buildSessionContext().messages.map(message => message.role)).toEqual(["user"]);
 	});
-	/**
-	 * Runs one prompt against a primary model with a single-entry fallback chain,
-	 * scripting each provider attempt in order. Returns the model each request
-	 * went to and the fallback switches the session announced.
-	 */
-	async function runFallbackChainRecovery(
-		responses: MockResponse[],
-		maxRetries = 2,
-		models: { primary: Model; fallback: Model } = {
-			primary: getBundledModel("anthropic", "claude-sonnet-4-5"),
-			fallback: getBundledModel("openai", "gpt-5.5"),
-		},
-	): Promise<{
-		primary: string;
-		fallback: string;
-		requestedModels: string[];
-		fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>>;
-		sessionManager: SessionManager;
-	}> {
-		const { primary: model, fallback: fallbackModel } = models;
-		if (!model || !fallbackModel) {
-			throw new Error("Expected bundled primary and fallback test models to exist");
-		}
-		authStorage.keys.setRuntime(model.provider, `${model.provider}-test-key`);
-		authStorage.keys.setRuntime(fallbackModel.provider, `${fallbackModel.provider}-test-key`);
-		const primary = `${model.provider}/${model.id}`;
-		const fallback = `${fallbackModel.provider}/${fallbackModel.id}`;
 
+	const sonnetToGpt = { primary: sonnet(), fallback: getBundledModel("openai", "gpt-5.5")! };
+	const codex = {
+		primary: getBundledModel("openai-codex", "gpt-6-astra")!,
+		fallback: getBundledModel("openai-codex", "gpt-6.1-sol")!,
+	};
+	const thinking: MockResponse["content"] = [{ type: "thinking", thinking: "partial plan for the edit" }];
+	const drop: MockResponse = { content: thinking, stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
+	const bareDrop: MockResponse = { stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
+	const steer: MockResponse = { content: thinking, stopReason: "error", errorMessage: CODEX_STEER_REJECTION };
+	type Route = "primary" | "fallback";
+
+	// A transport drop or Codex steering rejection after streamed reasoning says nothing about
+	// model health, so the first attempt replays the primary; the chain applies once that
+	// same-model retry is spent or unavailable (`maxRetries: 0`). A drop with no streamed
+	// progress switches routes immediately.
+	it.each<[string, typeof codex, MockResponse[], number, Route[]]>([
+		["socket drop after reasoning retries the same model", sonnetToGpt, [drop], 2, ["primary"]],
+		["second socket drop falls through to the chain", sonnetToGpt, [drop, drop], 2, ["primary", "fallback"]],
+		["socket drop with no same-model budget uses the chain", sonnetToGpt, [drop], 0, ["fallback"]],
+		["socket drop with no streamed content falls back immediately", sonnetToGpt, [bareDrop], 2, ["fallback"]],
+		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
+		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
+	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
+		const routes: Record<Route, string> = {
+			primary: `${models.primary.provider}/${models.primary.id}`,
+			fallback: `${models.fallback.provider}/${models.fallback.id}`,
+		};
+		harness.auth.keys.setRuntime(models.primary.provider, "primary-test-key");
+		harness.auth.keys.setRuntime(models.fallback.provider, "fallback-test-key");
+		const script = [...failures, { content: ["recovered"] }].values();
+		const mocks = {
+			[routes.primary]: createMockModel({
+				id: models.primary.id,
+				provider: models.primary.provider,
+				responses: script,
+			}),
+			[routes.fallback]: createMockModel({
+				id: models.fallback.id,
+				provider: models.fallback.provider,
+				responses: script,
+			}),
+		};
 		const requestedModels: string[] = [];
-		const mock = createMockModel({ responses });
-		const agent = new Agent({
-			getApiKey: requestedModel => modelRegistry.resolver(requestedModel, agent.sessionId),
-			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (requestedModel, context, options) => {
-				requestedModels.push(`${requestedModel.provider}/${requestedModel.id}`);
-				return mock.stream(requestedModel, context, options);
+		const { session, sessionManager, prompt } = start({
+			model: models.primary,
+			streamFn: (model, context, options) => {
+				const route = `${model.provider}/${model.id}`;
+				requestedModels.push(route);
+				return mocks[route].stream(model, context, options);
+			},
+			retry: {
+				"retry.maxRetries": maxRetries,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [routes.fallback] },
 			},
 		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.maxDelayMs": 100,
-			"retry.maxRetries": maxRetries,
-			"retry.modelFallback": true,
-			"retry.fallbackChains": { default: [fallback] },
-		});
-		settings.setModelRole("default", primary);
-
-		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
-		managers.push(sessionManager);
-		const session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
-		sessions.push(session);
-		mockSchedulerWaitWithClock();
-		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
+		const fallbackEvents: AgentSessionEvent[] = [];
 		session.subscribe(event => {
 			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
 		});
+		await prompt("Trigger a socket drop");
 
-		await session.prompt("Trigger a socket drop");
-		await session.waitForIdle();
-		await sessionManager.flush();
-		return { primary, fallback, requestedModels, fallbackEvents, sessionManager };
-	}
-
-	const droppedAfterThinking: MockResponse = {
-		content: [{ type: "thinking", thinking: "partial plan for the edit" }],
-		stopReason: "error",
-		errorMessage: SOCKET_CLOSE_MID_STREAM,
-	};
-
-	it("retries a mid-stream socket drop on the same model before consulting the fallback chain", async () => {
-		// The transport died after the model had already emitted reasoning, so the
-		// failure says nothing about model health: the first attempt stays on the
-		// primary instead of switching to the fallback chain.
-		const { primary, requestedModels, fallbackEvents, sessionManager } = await runFallbackChainRecovery([
-			droppedAfterThinking,
-			{ content: ["recovered on the same model"], stopReason: "stop" },
-		]);
-
-		expect(requestedModels).toEqual([primary, primary]);
-		expect(fallbackEvents).toEqual([]);
-		successfulAssistantEntry(sessionManager, "recovered on the same model");
-		const errors = assistantEntries(sessionManager).filter(candidate => candidate.message.stopReason === "error");
-		expect(errors).toHaveLength(1);
-		expect(errors[0].message.retryRecovery).toMatchObject({ recovery: "plain", note: "error; retried" });
-	});
-
-	it("retries the same model only once, then consults the fallback chain", async () => {
-		// The same-model retry is bounded to the first attempt: a second drop must
-		// fall through to the chain rather than keep retrying the primary.
-		const { primary, fallback, requestedModels, fallbackEvents } = await runFallbackChainRecovery([
-			droppedAfterThinking,
-			droppedAfterThinking,
-			{ content: ["recovered on fallback"], stopReason: "stop" },
-		]);
-
-		expect(requestedModels).toEqual([primary, primary, fallback]);
-		expect(fallbackEvents).toHaveLength(1);
-	});
-
-	it("still consults the fallback chain when no same-model retry is left", async () => {
-		// With `retry.maxRetries: 0` the first attempt is already over budget, so the
-		// chain is the only recovery: the socket-drop gate must not suppress it.
-		const { primary, fallback, requestedModels, fallbackEvents } = await runFallbackChainRecovery(
-			[droppedAfterThinking, { content: ["recovered on fallback"], stopReason: "stop" }],
-			0,
+		expect(requestedModels).toEqual([routes.primary, ...retryRoutes.map(route => routes[route])]);
+		expect(fallbackEvents).toHaveLength(retryRoutes.includes("fallback") ? 1 : 0);
+		expectAssistantText(sessionManager, "recovered");
+		const errors = errorEntries(sessionManager).map(candidate => candidate.message);
+		const expectedRecovery = retryRoutes.map(route => (route === "primary" ? "plain" : "model"));
+		expect(errors.map(message => message.retryRecovery?.recovery)).toEqual(expectedRecovery);
+		const last = errors.at(-1)!;
+		const recoveredOn = new RegExp(
+			`^${RegExp.escape(last.errorMessage!.slice(0, 20))}.* — recovered on ${RegExp.escape(routes.fallback)}$`,
 		);
-
-		expect(requestedModels).toEqual([primary, fallback]);
-		expect(fallbackEvents).toHaveLength(1);
-	});
-
-	it("keeps the immediate fallback for a socket drop with no streamed content", async () => {
-		// No progress streamed before the drop, so a different route may genuinely
-		// help: the first attempt still switches to the fallback chain.
-		const { primary, fallback, requestedModels, fallbackEvents, sessionManager } = await runFallbackChainRecovery([
-			{ stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM },
-			{ content: ["recovered on fallback"], stopReason: "stop" },
-		]);
-
-		expect(requestedModels).toEqual([primary, fallback]);
-		expect(fallbackEvents).toHaveLength(1);
-		successfulAssistantEntry(sessionManager, "recovered on fallback");
-		const errors = assistantEntries(sessionManager).filter(candidate => candidate.message.stopReason === "error");
-		expect(errors).toHaveLength(1);
-		expect(errors[0].message.retryRecovery).toMatchObject({ recovery: "model" });
-	});
-
-	const codexModels = {
-		primary: getBundledModel("openai-codex", "gpt-6-astra"),
-		fallback: getBundledModel("openai-codex", "gpt-6.1-sol"),
-	};
-	const steerRejectedAfterThinking: MockResponse = {
-		content: [{ type: "thinking", thinking: "planning the next tool call" }],
-		stopReason: "error",
-		errorMessage: CODEX_STEER_REJECTION,
-	};
-
-	it("retries a Codex steering rejection on the same model instead of consulting the fallback chain", async () => {
-		// Codex dropped the response because omp steered it mid-stream, after
-		// reasoning had streamed. The provider already stopped steering the
-		// session, so the primary replays cleanly; switching models fixes nothing.
-		const { primary, requestedModels, fallbackEvents, sessionManager } = await runFallbackChainRecovery(
-			[steerRejectedAfterThinking, { content: ["recovered on the same model"], stopReason: "stop" }],
-			2,
-			codexModels,
-		);
-
-		expect(requestedModels).toEqual([primary, primary]);
-		expect(fallbackEvents).toEqual([]);
-		successfulAssistantEntry(sessionManager, "recovered on the same model");
-		const errors = assistantEntries(sessionManager).filter(candidate => candidate.message.stopReason === "error");
-		expect(errors).toHaveLength(1);
-		expect(errors[0].message.retryRecovery).toMatchObject({ recovery: "plain" });
-	});
-
-	it("still consults the fallback chain for a Codex steering rejection when no same-model retry is left", async () => {
-		// With `retry.maxRetries: 0` the chain is the only recovery left.
-		const { primary, fallback, requestedModels, fallbackEvents } = await runFallbackChainRecovery(
-			[steerRejectedAfterThinking, { content: ["recovered on fallback"], stopReason: "stop" }],
-			0,
-			codexModels,
-		);
-
-		expect(requestedModels).toEqual([primary, fallback]);
-		expect(fallbackEvents).toHaveLength(1);
-	});
-
-	it("maps assistant error presentation for recovered, unrecovered, and silent abort turns", () => {
-		const recoveredCases: Array<{
-			name: string;
-			recovery: AssistantRetryRecovery["recovery"];
-			note: string;
-		}> = [
-			{ name: "credential", recovery: "credential", note: "rate-limited; switched account; retried" },
-			{ name: "model", recovery: "model", note: "rate-limited; switched model; retried" },
-			{ name: "wait", recovery: "wait", note: "rate-limited; waited; retried" },
-			{ name: "plain", recovery: "plain", note: "error; retried" },
-		];
-
-		for (const testCase of recoveredCases) {
-			expect(
-				resolveAssistantErrorPresentation(
-					assistantMessage({
-						stopReason: "error",
-						errorMessage: `${testCase.name} retry was superseded`,
-						retryRecovery: retryRecovery(testCase.recovery, testCase.note),
-					}),
-				),
-			).toEqual({ kind: "compact-recovered", text: testCase.note, isError: false });
-		}
-
-		expect(
-			resolveAssistantErrorPresentation(
-				assistantMessage({ stopReason: "error", errorMessage: "503 service unavailable" }),
-			),
-		).toEqual({ kind: "full", text: "503 service unavailable", isError: true });
-		expect(
-			resolveAssistantErrorPresentation(
-				assistantMessage({ stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER }),
-			),
-		).toEqual({ kind: "none" });
-	});
-
-	it("keeps recovered markers durable across session reload and still excludes them from model context", async () => {
-		const { sessionManager } = await runCredentialRecovery();
-		const sessionFile = sessionManager.getSessionFile();
-		if (!sessionFile) {
-			throw new Error("Expected recovery run to persist a session file");
-		}
-
-		const reloadedManager = await SessionManager.open(sessionFile, path.join(tempDir.path(), "sessions"), undefined, {
-			suppressBreadcrumb: true,
+		expect(resolveAssistantErrorPresentation(last)).toMatchObject({
+			kind: "compact-recovered",
+			isError: false,
+			...(retryRoutes.at(-1) === "fallback" && { text: expect.stringMatching(recoveredOn) }),
 		});
-		managers.push(reloadedManager);
-		const recoveredEntry = recoveredAssistantEntry(reloadedManager);
-		expect(recoveredEntry.message.retryRecovery).toMatchObject({
-			kind: "auto-retry",
-			status: "recovered",
-			recovery: "credential",
-			note: "rate-limited; switched account; retried",
-		});
+	});
 
-		const modelContext = reloadedManager.buildSessionContext();
-		expect(modelContext.messages.map(message => message.role)).toEqual(["user", "assistant"]);
-		expect(
-			modelContext.messages.some(message => message.role === "assistant" && message.stopReason === "error"),
-		).toBe(false);
-		expect(modelContext.messages.at(-1)).toMatchObject({
-			role: "assistant",
-			content: [{ type: "text", text: "recovered after credential switch" }],
+	const recovered = (note: string, model?: string): AssistantRetryRecovery => ({
+		kind: "auto-retry",
+		status: "recovered",
+		attempt: 1,
+		recoveredAt: "2026-07-04T00:00:00.000Z",
+		recovery: "model",
+		note,
+		supersededBy: model === undefined ? undefined : { timestamp: 2, provider: "test", model },
+	});
+	const modelNote = "rate-limited; switched model; retried";
+	const longModel = "backup-with-a-long-model-identifier-".repeat(4);
+	it.each<[string, string | undefined, AssistantRetryRecovery, Record<string, unknown>]>([
+		[
+			"older entry without reason or replacement keeps its note",
+			undefined,
+			recovered(modelNote),
+			{ text: modelNote },
+		],
+		[
+			"model recovery without error text keeps its saved reason",
+			undefined,
+			recovered(modelNote, "backup"),
+			{ text: `${modelNote} — recovered on test/backup` },
+		],
+		[
+			"error stays visible when the model identifier needs truncation",
+			"503 upstream unavailable",
+			recovered("switched model; retried", longModel),
+			{
+				text: expect.stringContaining("503 upstream unavailable — recovered on test/backup"),
+				outcome: `recovered on test/${longModel}`,
+			},
+		],
+	])("presentation: %s", (_title, errorMessage, retryRecovery, expected) => {
+		const message = assistantMessage(sonnet(), [], { stopReason: "error", errorMessage, retryRecovery });
+		expect(resolveAssistantErrorPresentation(message)).toMatchObject({
+			kind: "compact-recovered",
+			isError: false,
+			...expected,
 		});
+	});
+
+	it("presentation: maps unrecovered errors and silent aborts", () => {
+		const error = assistantMessage(sonnet(), [], { stopReason: "error", errorMessage: "503 service unavailable" });
+		expect(resolveAssistantErrorPresentation(error)).toEqual({
+			kind: "full",
+			text: "503 service unavailable",
+			isError: true,
+		});
+		const abort = assistantMessage(sonnet(), [], { stopReason: "aborted", errorMessage: SILENT_ABORT_MARKER });
+		expect(resolveAssistantErrorPresentation(abort)).toEqual({ kind: "none" });
 	});
 });

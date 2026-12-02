@@ -69,20 +69,45 @@ export interface RemoteFileWriteOptions {
 	timeoutMs?: number;
 }
 
+/**
+ * Identity of the host account `target` connects to: the one key the HOME cache
+ * and `ssh://` edit mirrors share. The alias name is a label, not part of the
+ * identity, and the host is compared without case (DNS names are, and OpenSSH
+ * lowercases the destination before matching `Host` patterns), so `ssh://Prod`
+ * and `ssh://prod` share one key. The account name stays case-sensitive.
+ */
+export function sshTargetKey(target: SSHConnectionTarget): string {
+	return JSON.stringify([target.host.toLowerCase(), target.username, target.port, target.keyPath]);
+}
+
+/**
+ * Spawn `remoteCommand` on `target` over ssh, piping `stdin` when given, bounded by the caller's signal
+ * and timeout (default {@link DEFAULT_TIMEOUT_MS}).
+ */
+async function spawnSshCommand(
+	target: SSHConnectionTarget,
+	remoteCommand: string,
+	opts: { signal?: AbortSignal; timeoutMs?: number },
+	stdin?: Uint8Array,
+): Promise<ptree.ChildProcess> {
+	const args = await buildRemoteCommand(target, remoteCommand, stdin ? { allowStdin: true } : undefined);
+	return ptree.spawn(["ssh", ...args], {
+		...(stdin ? { stdin } : {}),
+		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+	});
+}
+
 /** Resolve the remote account's HOME without shell-expanding any caller-supplied path. */
 export async function remoteHomeDirectory(
 	target: SSHConnectionTarget,
 	opts: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<string> {
 	opts.signal?.throwIfAborted();
-	const key = JSON.stringify([target.name, target.host, target.username, target.port, target.keyPath]);
+	const key = sshTargetKey(target);
 	const cached = remoteHomes.get(key);
 	if (cached !== undefined) return cached;
 	const shell = await ensurePosixRemote(target);
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, `printf '%s' "$HOME"`));
-	using child = ptree.spawn(["ssh", ...args], {
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, `printf '%s' "$HOME"`), opts);
 	const home = new TextDecoder("utf-8", { fatal: true }).decode(await child.bytes());
 	await child.exitedCleanly;
 	if (!home.startsWith("/") || home.includes("\0")) {
@@ -92,8 +117,133 @@ export async function remoteHomeDirectory(
 	return home;
 }
 
+/** The cached HOME of `target`'s account, without contacting the host; `undefined` before the first lookup. */
+export function peekRemoteHomeDirectory(target: SSHConnectionTarget): string | undefined {
+	return remoteHomes.get(sshTargetKey(target));
+}
+
 /** Remote exit status `readRemoteFile` reserves for "nothing at the path" (sysexits `EX_NOINPUT`). */
 const REMOTE_MISSING_EXIT = 66;
+/** Edit transfers: the file's checksum no longer matches the fetched bytes (sysexits `EX_DATAERR`). */
+const REMOTE_CHANGED_EXIT = 65;
+/** Edit transfers: the path is a symbolic link; stdout carries its target (80s: no sysexits meaning). */
+const REMOTE_SYMLINK_EXIT = 81;
+/** Edit transfers: the path is a directory. */
+const REMOTE_DIRECTORY_EXIT = 82;
+/** Edit transfers: the path is a special file (FIFO, socket, device). */
+const REMOTE_SPECIAL_EXIT = 83;
+
+/** Why an edit transfer refused its path. `linkTarget` is set for `symlink` when the host reported it. */
+export class RemoteEditPathError extends Error {
+	constructor(
+		readonly kind: "missing" | "symlink" | "directory" | "special",
+		readonly linkTarget?: string,
+	) {
+		super(`remote edit refused: ${kind}`);
+		this.name = "RemoteEditPathError";
+	}
+}
+
+/** A guarded update found the file's checksum no longer matches the expected one; nothing was written. */
+export class RemoteFileChangedError extends Error {
+	constructor(readonly remotePath: string) {
+		super(`${remotePath} changed on the remote host; nothing was written`);
+		this.name = "RemoteFileChangedError";
+	}
+}
+
+/**
+ * Shell prelude for edit transfers on `$p`: exit with a reserved status unless
+ * it names an existing regular file that is not a symbolic link (a link prints
+ * its target first).
+ */
+const EDIT_REGULAR_FILE_GUARD =
+	`if [ -L "$p" ]; then readlink -- "$p" 2>/dev/null; exit ${REMOTE_SYMLINK_EXIT}; fi; ` +
+	`[ -e "$p" ] || exit ${REMOTE_MISSING_EXIT}; ` +
+	`if [ -d "$p" ]; then exit ${REMOTE_DIRECTORY_EXIT}; fi; ` +
+	`[ -f "$p" ] || exit ${REMOTE_SPECIAL_EXIT}; `;
+
+/**
+ * Map an edit transfer's reserved exit status to a {@link RemoteEditPathError} or,
+ * for a checksum mismatch, a {@link RemoteFileChangedError}; other failures pass through.
+ */
+async function awaitEditTransfer(
+	child: { exitedCleanly: Promise<unknown> },
+	stdout: Uint8Array,
+	remotePath: string,
+): Promise<void> {
+	try {
+		await child.exitedCleanly;
+	} catch (error) {
+		if (!(error instanceof ptree.NonZeroExitError)) throw error;
+		switch (error.exitCode) {
+			case REMOTE_MISSING_EXIT:
+				throw new RemoteEditPathError("missing");
+			case REMOTE_SYMLINK_EXIT: {
+				const target = new TextDecoder().decode(stdout).replace(/\n$/, "");
+				throw new RemoteEditPathError("symlink", target || undefined);
+			}
+			case REMOTE_DIRECTORY_EXIT:
+				throw new RemoteEditPathError("directory");
+			case REMOTE_SPECIAL_EXIT:
+				throw new RemoteEditPathError("special");
+			case REMOTE_CHANGED_EXIT:
+				throw new RemoteFileChangedError(remotePath);
+		}
+		throw error;
+	}
+}
+
+/**
+ * Fetch an existing regular file's bytes for an edit, refusing symbolic links,
+ * directories, and special files ({@link RemoteEditPathError}) in the same
+ * remote command that reads it. Fetches `maxBytes + 1` to detect truncation.
+ */
+export async function readRemoteFileForEdit(
+	target: SSHConnectionTarget,
+	remotePath: string,
+	opts: RemoteFileReadOptions,
+): Promise<RemoteFileReadResult> {
+	const shell = await ensurePosixRemote(target);
+	const command = `p=${quotePosixArgument(remotePath)}; ${EDIT_REGULAR_FILE_GUARD}exec head -c ${opts.maxBytes + 1} "$p"`;
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
+	const raw = await child.bytes();
+	await awaitEditTransfer(child, raw, remotePath);
+	const truncated = raw.length > opts.maxBytes;
+	return { bytes: truncated ? raw.subarray(0, opts.maxBytes) : raw, truncated };
+}
+
+/**
+ * Rewrite an existing regular file in place with `content`, only while its POSIX
+ * `cksum` still equals `checksum`, in one remote command: stdin is staged into a
+ * temp beside the file first, then the guard, the checksum comparison, and the
+ * in-place copy run together. A mismatch ({@link RemoteFileChangedError}), a
+ * symbolic link, or a non-regular path ({@link RemoteEditPathError}) leaves the
+ * file untouched. The temp is created under `umask 077`, so the new contents of a
+ * private file are never readable by other users while staged; the in-place copy
+ * keeps the file's own mode.
+ */
+export async function updateRemoteFileIfUnchanged(
+	target: SSHConnectionTarget,
+	remotePath: string,
+	content: Uint8Array,
+	checksum: string,
+	opts: RemoteFileWriteOptions,
+): Promise<void> {
+	const shell = await ensurePosixRemote(target);
+	const tmp = quotePosixArgument(`${remotePath}.omp-tmp.${crypto.randomUUID()}`);
+	const command =
+		`p=${quotePosixArgument(remotePath)}; t=${tmp}; trap 'rm -f -- "$t"' 0; ` +
+		`umask 077; cat > "$t" || exit 1; ` +
+		EDIT_REGULAR_FILE_GUARD +
+		// `read` splits the fields in every shell; `set -- $c` would not under zsh.
+		`c=$(cksum < "$p" | { read -r crc size && printf '%s %s' "$crc" "$size"; }) || exit 1; ` +
+		`[ "$c" = ${quotePosixArgument(checksum)} ] || exit ${REMOTE_CHANGED_EXIT}; ` +
+		`cat "$t" > "$p"`;
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts, content);
+	const out = await child.bytes();
+	await awaitEditTransfer(child, out, remotePath);
+}
 
 /**
  * Read a remote file's raw bytes. Fetches `maxBytes + 1` so the caller can
@@ -115,10 +265,7 @@ export async function readRemoteFile(
 	const command =
 		`head -c ${opts.maxBytes + 1} ${p} || { s=$?; ` +
 		`if [ ! -e ${p} ] && [ ! -L ${p} ]; then exit ${REMOTE_MISSING_EXIT}; fi; exit $s; }`;
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command));
-	using child = ptree.spawn(["ssh", ...args], {
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
 	// Drain stdout before awaiting exit so a full pipe can't deadlock the child.
 	const raw = await child.bytes();
 	try {
@@ -188,11 +335,7 @@ export async function writeRemoteFile(
 		`elif [ -e ${dest} ] && [ ! -L ${dest} ]; then echo 'ssh://: destination is a special file (not a regular file)' >&2; exit 1; ` +
 		`else mv "$t" ${dest}; fi; ` +
 		`}`;
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command), { allowStdin: true });
-	using child = ptree.spawn(["ssh", ...args], {
-		stdin: content,
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts, content);
 	await child.exitedCleanly;
 }
 
@@ -211,10 +354,7 @@ export async function statRemotePath(
 	const shell = await ensurePosixRemote(target);
 	const p = quotePosixArgument(remotePath);
 	const command = `if [ -d ${p} ]; then echo directory; elif [ -f ${p} ]; then echo file; elif [ -e ${p} ]; then echo other; else echo missing; fi`;
-	const args = await buildRemoteCommand(target, wrapInPosixShell(shell, command));
-	using child = ptree.spawn(["ssh", ...args], {
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, wrapInPosixShell(shell, command), opts);
 	const out = new TextDecoder().decode(await child.bytes()).trim();
 	await child.exitedCleanly;
 	return out === "directory" || out === "file" || out === "other" ? out : "missing";
@@ -245,11 +385,7 @@ export async function listRemoteDir(
 		`LC_ALL=C find . ! -name . -prune -exec ${shell} -c ${quotePosixArgument(classify)} ${shell} {} +\n`;
 	// The script goes over stdin: as a `-c` argument its nested quoting passes through the login shell first, which
 	// fish and csh parse differently from POSIX shells.
-	const args = await buildRemoteCommand(target, `${shell} -s`, { allowStdin: true });
-	using child = ptree.spawn(["ssh", ...args], {
-		stdin: new TextEncoder().encode(script),
-		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-	});
+	using child = await spawnSshCommand(target, `${shell} -s`, opts, new TextEncoder().encode(script));
 	const buffer = new ConcatSink();
 	let size = 0;
 	for await (const chunk of child.proc.stdout) {

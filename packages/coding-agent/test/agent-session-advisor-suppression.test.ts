@@ -3,29 +3,14 @@
  * the run, but its concerns must survive as visible, persisted transcript cards
  * so they re-enter context when the user resumes. Internal (non-user) aborts keep
  * the prior behavior — advisor advice stays in the auto-continue path.
- *
- * Five seams:
- *  1. A concern already steered into the agent queue when the user hits Esc is
- *     pulled out of the post-abort auto-continue path and re-recorded as advice.
- *  2. A concern parked hidden (#pendingNextTurnMessages) by the suppressed
- *     delivery while the turn is still tearing down is reclaimed once idle.
- *  3. A non-user abort does NOT suppress: a steered advisor card still drives the
- *     auto-continue, so the gate is keyed to the user interrupt, not any abort.
- *  4. A user message queued (as a steer) before the interrupt is delivered on
- *     resume even though the preserved advisor card is the trailing message.
- *  5. The same queued as a follow-up: continuing from the preserved advisor card
- *     (which converts to `developer`) would send an invalid provider tail, so the
- *     follow-up stays queued for the next explicit resume rather than auto-running.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { ToolCall } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -33,41 +18,87 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
-interface MockYieldDetails {
-	status: "success";
-	data?: unknown;
-	type?: string | string[];
-}
-
-const mockYieldParameters = type({
-	data: "unknown",
-	"type?": "unknown",
-});
-
 const ADVISOR_TYPE = "advisor";
 const BACKGROUND_TYPE = "test-background";
+const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+const SILENT: MockResponse = { content: [], stopReason: "stop" };
 
-interface ParkedHarness {
-	session: AgentSession;
-	sessionManager: SessionManager;
-	mock: MockModel;
-	/** Resolves the moment the first turn's model stream begins (deterministic
-	 *  "now streaming" signal — no wall-clock polling). */
-	streamStarted: Promise<void>;
-}
-
-interface CompletedAdvisorHarness {
-	session: AgentSession;
-	sessionManager: SessionManager;
-	mock: MockModel;
-	advisorMock: MockModel;
-}
+type Severity = "nit" | "concern" | "blocker";
 
 interface AdvisorTestExtensionRunner {
 	hasHandlers(eventType: string): boolean;
 	emitBeforeAgentStart(): Promise<undefined>;
 	emit(event: { type: string; message?: AgentMessage }): Promise<void>;
 	emitSessionStop?(): Promise<undefined>;
+}
+
+interface SessionOptions {
+	mock?: MockModelOptions;
+	advisor?: MockModelOptions;
+	tools?: AgentTool[];
+	advisorTools?: AgentTool[];
+	settings?: Record<string, unknown>;
+	extensionRunner?: AdvisorTestExtensionRunner;
+}
+
+const yieldParameters = type({ data: "unknown" });
+const yieldTool: AgentTool<typeof yieldParameters> = {
+	name: "yield",
+	label: "Yield",
+	description: "Mock yield tool",
+	parameters: yieldParameters,
+	execute: async (_toolCallId, params) => ({
+		content: [{ type: "text", text: "Result submitted." }],
+		details: { status: "success", data: params.data },
+	}),
+};
+
+function yieldResponse(data: unknown): MockResponse {
+	return {
+		content: [{ type: "toolCall", id: `call_yield_${Snowflake.next()}`, name: "yield", arguments: { data } }],
+		stopReason: "toolUse",
+	};
+}
+
+function adviseCall(note: string, severity: Severity) {
+	return { type: "toolCall" as const, name: "advise", arguments: { note, severity } };
+}
+
+function advisorCard(content: string) {
+	return {
+		customType: ADVISOR_TYPE,
+		content,
+		display: true,
+		attribution: "agent" as const,
+		details: { notes: [{ note: content, severity: "concern" as const }] },
+	};
+}
+
+function isAdvisorCard(message: AgentMessage): message is AgentMessage & { role: "custom"; content: string } {
+	return message.role === "custom" && "customType" in message && message.customType === ADVISOR_TYPE;
+}
+
+function customMessages(session: AgentSession, customType: string): AgentMessage[] {
+	return session.agent.state.messages.filter(
+		m => m.role === "custom" && "customType" in m && m.customType === customType,
+	);
+}
+
+function userTexts(messages: readonly AgentMessage[]): string[] {
+	return messages.flatMap(message => {
+		if (message.role !== "user") return [];
+		if (typeof message.content === "string") return [message.content];
+		return message.content.flatMap(part => (part.type === "text" ? [part.text] : []));
+	});
+}
+
+function ircPing(session: AgentSession, id: string, body = "ping") {
+	return session.deliverIrcMessage({ id, from: "peer", to: "me", body, ts: Date.now() });
+}
+
+async function deliverBackground(session: AgentSession, text: string): Promise<void> {
+	await session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, text);
+	await session.waitForIdle();
 }
 
 describe("AgentSession advisor auto-resume suppression", () => {
@@ -80,7 +111,6 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	});
 
 	afterEach(async () => {
-		// dispose() aborts the agent, cancelling the parked first-turn stream.
 		try {
 			await session?.dispose();
 		} finally {
@@ -92,43 +122,30 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		await tempDir?.remove();
 	});
 
-	/**
-	 * First turn parks open (a 60s mock delay that abort cancels) so a steer/park
-	 * + interrupt can be sequenced while the agent is genuinely streaming. The
-	 * `streamStarted` promise resolves from the mock handler, before the delay, so
-	 * tests await the real stream-begin signal rather than a timer.
-	 */
-	async function createParkedSession(tailResponses: MockResponse[] = []): Promise<ParkedHarness> {
-		const started = Promise.withResolvers<void>();
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({
-			responses: [
-				() => {
-					started.resolve();
-					return { content: ["working"], delayMs: 60_000 };
-				},
-				...tailResponses,
-			],
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			streamFn: mock.stream,
-		});
-		const sessionManager = SessionManager.inMemory();
-		const settings = Settings.isolated({ "compaction.enabled": false });
+	async function createSession(opts: SessionOptions = {}) {
+		const mock = createMockModel(opts.mock);
+		const advisorMock = opts.advisor ? createMockModel(opts.advisor) : undefined;
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...opts.settings });
+		if (advisorMock) settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
-		return { session, sessionManager, mock, streamStarted: started.promise };
-	}
-
-	/** Stands in for a background job result (async-result, launch completion): the
-	 *  delivery the yield queue's idle flush injects once the session is idle. */
-	function registerBackgroundDelivery(target: AgentSession): void {
-		target.yieldQueue.register<string>(BACKGROUND_TYPE, {
+		const sessionManager = SessionManager.inMemory();
+		session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: MODEL, systemPrompt: ["Test"], tools: opts.tools ?? [] },
+				streamFn: mock.stream,
+			}),
+			sessionManager,
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			advisorStreamFn: advisorMock?.stream,
+			advisorTools: opts.advisorTools ? fixedAdvisorTools(...opts.advisorTools) : undefined,
+			extensionRunner: opts.extensionRunner as never,
+		});
+		// Stands in for a background job result delivered by the yield queue's idle flush.
+		session.yieldQueue.register<string>(BACKGROUND_TYPE, {
 			build: entries => ({
 				role: "custom",
 				customType: BACKGROUND_TYPE,
@@ -138,556 +155,281 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				timestamp: Date.now(),
 			}),
 		});
-	}
-
-	function isYieldType(value: unknown): value is string | string[] {
-		return (
-			typeof value === "string" ||
-			(Array.isArray(value) && value.length > 0 && value.every(item => typeof item === "string"))
-		);
-	}
-
-	function createMockYieldTool(): AgentTool<typeof mockYieldParameters, MockYieldDetails> {
-		return {
-			name: "yield",
-			label: "Yield",
-			description: "Mock yield tool",
-			parameters: mockYieldParameters,
-			execute: async (_toolCallId, params) => {
-				const details: MockYieldDetails = { status: "success", data: params.data };
-				if (isYieldType(params.type)) details.type = params.type;
-				return {
-					content: [{ type: "text", text: "Result submitted." }],
-					details,
-				};
-			},
-		};
-	}
-
-	function createYieldMockResponse(args: { data: unknown; type?: string | string[] }): MockResponse {
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: `call_yield_${Snowflake.next()}`,
-			name: "yield",
-			arguments: args,
-		};
-		return {
-			content: [toolCall],
-			stopReason: "toolUse",
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-		};
-	}
-
-	/** Completed one-answer session whose advisor raises one `severity` note (default `nit`, below the default continue threshold). */
-	async function createCompletedAdvisorSession(
-		opts: {
-			severity?: "nit" | "concern" | "blocker";
-			continueSeverity?: "nit" | "concern" | "blocker";
-			extensionRunner?: AdvisorTestExtensionRunner;
-		} = {},
-	): Promise<CompletedAdvisorHarness> {
-		const { severity = "nit", continueSeverity, extensionRunner } = opts;
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({
-			responses: [
-				{ content: ["EXACT VERDICT"], stopReason: "stop" },
-				{ content: ["CHANGED VERDICT"], stopReason: "stop" },
-			],
-		});
-		const advisorMock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							name: "advise",
-							arguments: { note: "Fixture verdict confirmed", severity },
-						},
-					],
-				},
-			],
-			// Any further review stays silent; the advise-only turn above ends
-			// its own review without a follow-up request.
-			handler: () => ({ content: [], stopReason: "stop" }),
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			streamFn: mock.stream,
-		});
-		const sessionManager = SessionManager.inMemory();
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.enabled": false,
-			...(continueSeverity ? { "advisor.continueSeverity": continueSeverity } : {}),
-		});
-		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		const authStorage = await AuthStorage.create(":memory:");
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			advisorStreamFn: advisorMock.stream,
-			extensionRunner: extensionRunner as never,
-		});
-		return { session, sessionManager, mock, advisorMock };
-	}
-
-	function advisorCard(content: string) {
-		return {
-			customType: ADVISOR_TYPE,
-			content,
-			display: true,
-			attribution: "agent" as const,
-			details: { notes: [{ note: content, severity: "concern" as const }] },
-		};
-	}
-
-	function isAdvisorCard(message: AgentMessage): message is AgentMessage & { role: "custom"; content: string } {
-		return message.role === "custom" && (message as { customType?: string }).customType === ADVISOR_TYPE;
-	}
-
-	function userMessageText(messages: AgentMessage[]): string[] {
-		const out: string[] = [];
-		for (const message of messages) {
-			if (message.role !== "user") continue;
-			const content = message.content;
-			if (typeof content === "string") {
-				out.push(content);
-			} else {
-				for (const part of content) if (part.type === "text") out.push(part.text);
-			}
-		}
-		return out;
-	}
-
-	function capturePersistedAdvice(sessionManager: SessionManager): string[] {
 		const persisted: string[] = [];
 		sessionManager.onEntryAppended = entry => {
 			if (entry.type === "custom_message" && entry.customType === ADVISOR_TYPE) {
 				persisted.push(typeof entry.content === "string" ? entry.content : JSON.stringify(entry.content));
 			}
 		};
-		return persisted;
+		return { session, sessionManager, mock, advisorMock, persisted };
+	}
+
+	/** First turn parks open (a 60s delay abort cancels); resolves once it is genuinely streaming. */
+	async function startParked(...tail: MockResponse[]) {
+		const started = Promise.withResolvers<void>();
+		const harness = await createSession({
+			mock: {
+				responses: [
+					() => {
+						started.resolve();
+						return { content: ["working"], delayMs: 60_000 };
+					},
+					...tail,
+				],
+			},
+		});
+		const running = harness.session.prompt("do the thing").catch(() => {});
+		await started.promise;
+		return { ...harness, running };
+	}
+
+	async function userInterrupt({ session, running }: { session: AgentSession; running: Promise<unknown> }) {
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+		await running;
+	}
+
+	/** Completed one-answer session whose advisor raises one `severity` note. */
+	function completedAdvisorSession(
+		severity: Severity = "nit",
+		settings: Record<string, unknown> = {},
+		extensionRunner?: AdvisorTestExtensionRunner,
+	) {
+		return createSession({
+			mock: {
+				responses: [
+					{ content: ["EXACT VERDICT"], stopReason: "stop" },
+					{ content: ["CHANGED VERDICT"], stopReason: "stop" },
+				],
+			},
+			advisor: {
+				responses: [{ content: [adviseCall("Fixture verdict confirmed", severity)] }],
+				handler: () => SILENT,
+			},
+			settings,
+			extensionRunner,
+		});
 	}
 
 	it("preserves a final-yield blocker without starting a hidden post-yield turn", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({
-			responses: [
-				createYieldMockResponse({ data: "FINAL RESULT" }),
-				{ content: ["must not run"], stopReason: "stop" },
-			],
-		});
-		const advisorMock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							name: "advise",
-							arguments: { note: "Final yield needs correction", severity: "blocker" },
-						},
-					],
-				},
-			],
-			handler: () => ({ content: [], stopReason: "stop" }),
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [createMockYieldTool()] },
-			streamFn: mock.stream,
-		});
-		const sessionManager = SessionManager.inMemory();
-		const settings = Settings.isolated({
-			"advisor.syncBacklog": "1",
-			"compaction.enabled": false,
-			"retry.enabled": false,
-		});
-		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		const authStorage = await AuthStorage.create(":memory:");
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			advisorStreamFn: advisorMock.stream,
+		const { session, mock, advisorMock } = await createSession({
+			mock: { responses: [yieldResponse("FINAL RESULT"), { content: ["must not run"], stopReason: "stop" }] },
+			advisor: {
+				responses: [{ content: [adviseCall("Final yield needs correction", "blocker")] }],
+				handler: () => SILENT,
+			},
+			tools: [yieldTool],
+			settings: { "advisor.syncBacklog": "1" },
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		await session.prompt("yield the final result");
 		expect(await session.waitForAdvisorCatchup(1000)).toBe(true);
 
-		expect(advisorMock.calls).toHaveLength(1);
+		expect(advisorMock?.calls).toHaveLength(1);
 		expect(mock.calls).toHaveLength(1);
-		const advisorCards = session.agent.state.messages.filter(isAdvisorCard);
-		expect(advisorCards).toHaveLength(1);
-		expect(advisorCards[0].content).toContain("Final yield needs correction");
+		const cards = session.agent.state.messages.filter(isAdvisorCard);
+		expect(cards).toHaveLength(1);
+		expect(cards[0].content).toContain("Final yield needs correction");
 	});
 
-	it("preserves a late advisor concern below advisor.continueSeverity without waking the primary", async () => {
-		const { session, sessionManager, mock, advisorMock } = await createCompletedAdvisorSession({
+	const lateAdviceCases: Array<{
+		name: string;
+		severity?: Severity;
+		continueSeverity?: Severity;
+		prepare?: (session: AgentSession) => void;
+		calls: number;
+		cards: number;
+	}> = [
+		{
+			name: "preserves a concern below continueSeverity",
 			severity: "concern",
 			continueSeverity: "blocker",
-		});
-		const persisted = capturePersistedAdvice(sessionManager);
-
-		await session.prompt("read five fixture files and answer with exactly one line");
-		await session.waitForIdle();
-		expect(mock.calls.length).toBe(1);
-
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent to be live");
-
-		await advisor.prompt("inspect the completed turn");
-		await session.waitForIdle();
-
-		const advisorCards = session.agent.state.messages.filter(isAdvisorCard);
-		expect(advisorCards).toHaveLength(1);
-		expect(persisted.at(-1)).toContain("Fixture verdict confirmed");
-		expect(advisorMock.calls.length).toBeGreaterThanOrEqual(1);
-		expect(mock.calls.length).toBe(1);
-	});
-
-	it("persists a preserved advisor card immediately but holds catch-up until its hooks settle", async () => {
-		const hookStarted = Promise.withResolvers<void>();
-		const releaseHook = Promise.withResolvers<void>();
-		const extensionRunner: AdvisorTestExtensionRunner = {
-			hasHandlers: eventType => eventType === "message_end",
-			emitBeforeAgentStart: async () => undefined,
-			emit: async event => {
-				if (event.type !== "message_end" || !event.message || !isAdvisorCard(event.message)) return;
-				hookStarted.resolve();
-				await releaseHook.promise;
+			calls: 1,
+			cards: 1,
+		},
+		{ name: "steers a concern at the default continueSeverity", severity: "concern", calls: 2, cards: 1 },
+		{
+			name: "steers a blocker at continueSeverity",
+			severity: "blocker",
+			continueSeverity: "blocker",
+			calls: 2,
+			cards: 1,
+		},
+		{
+			name: "preserves another note after an existing advisor card",
+			prepare: session => {
+				session.agent.state.messages.push({
+					role: "custom",
+					...advisorCard("first late concern"),
+					timestamp: Date.now(),
+				});
 			},
-		};
-		const { session, sessionManager, mock } = await createCompletedAdvisorSession({ extensionRunner });
-		const persisted = capturePersistedAdvice(sessionManager);
-
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		await session.prompt("answer with exactly one line");
-		await hookStarted.promise;
-
-		// Persistence is committed in emission order and never waits on extension
-		// listeners, so the card is already durable while its hook is still held.
-		expect(persisted.at(-1)).toContain("Fixture verdict confirmed");
-		expect(await session.waitForAdvisorCatchup(0)).toBe(false);
-
-		let catchupSettled = false;
-		const catchup = session.waitForAdvisorCatchup(1000).then(caughtUp => {
-			catchupSettled = true;
-			return caughtUp;
-		});
-		await Promise.resolve();
-		expect(catchupSettled).toBe(false);
-
-		releaseHook.resolve();
-		expect(await catchup).toBe(true);
-		expect(persisted).toHaveLength(1);
-		expect(mock.calls).toHaveLength(1);
-	});
-
-	it("waits for preserved advisor card start hooks before reporting catch-up", async () => {
-		const hookStarted = Promise.withResolvers<void>();
-		const releaseHook = Promise.withResolvers<void>();
-		const extensionRunner: AdvisorTestExtensionRunner = {
-			hasHandlers: eventType => eventType === "message_start",
-			emitBeforeAgentStart: async () => undefined,
-			emit: async event => {
-				if (event.type !== "message_start" || !event.message || !isAdvisorCard(event.message)) return;
-				hookStarted.resolve();
-				await releaseHook.promise;
+			calls: 1,
+			cards: 2,
+		},
+		{
+			name: "preserves a note after terminal text with provider metadata blocks",
+			prepare: session => {
+				const answer = session.agent.state.messages.at(-1);
+				if (answer?.role !== "assistant") throw new Error("Expected terminal assistant answer");
+				answer.content.push(
+					{ type: "redactedThinking", data: "opaque provider reasoning" },
+					{ type: "fallback", from: { model: "first" }, to: { model: "second" } },
+				);
 			},
-		};
-		const { session, mock } = await createCompletedAdvisorSession({ extensionRunner });
+			calls: 1,
+			cards: 1,
+		},
+	];
 
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		await session.prompt("answer with exactly one line");
-		await hookStarted.promise;
-
-		let catchupSettled = false;
-		const catchup = session.waitForAdvisorCatchup(1000).then(caughtUp => {
-			catchupSettled = true;
-			return caughtUp;
-		});
-		await Promise.resolve();
-		expect(catchupSettled).toBe(false);
-
-		releaseHook.resolve();
-		expect(await catchup).toBe(true);
-		expect(mock.calls).toHaveLength(1);
-	});
-
-	it.each([{ severity: "concern" }, { severity: "blocker", continueSeverity: "blocker" }] as const)(
-		"steers late advice at advisor.continueSeverity after a terminal answer %j",
-		async opts => {
-			const { session, mock } = await createCompletedAdvisorSession(opts);
-
-			await session.prompt("read five fixture files and answer with exactly one line");
+	it.each(lateAdviceCases)(
+		"late advice after a terminal answer: $name",
+		async ({ severity, continueSeverity, prepare, calls, cards }) => {
+			const settings = continueSeverity ? { "advisor.continueSeverity": continueSeverity } : {};
+			const { session, mock, persisted } = await completedAdvisorSession(severity, settings);
+			await session.prompt("answer with exactly one line");
 			await session.waitForIdle();
-			expect(mock.calls.length).toBe(1);
-
+			prepare?.(session);
 			expect(session.setAdvisorEnabled(true)).toBe(true);
-			const advisor = session.getAdvisorAgent();
-			if (!advisor) throw new Error("Expected advisor agent to be live");
-
-			await advisor.prompt("inspect the completed turn");
+			await session.getAdvisorAgent()!.prompt("inspect the completed turn");
 			await session.waitForIdle();
 
-			expect(mock.calls.length).toBe(2);
+			expect(mock.calls).toHaveLength(calls);
+			expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(cards);
+			expect(persisted.at(-1)).toContain("Fixture verdict confirmed");
 		},
 	);
 
-	it("preserves another late advisor note after an existing advisor card", async () => {
-		const { session, mock } = await createCompletedAdvisorSession();
+	it.each([
+		{ hookEvent: "message_start", persistedWhileHeld: 0 },
+		{ hookEvent: "message_end", persistedWhileHeld: 1 },
+	])(
+		"holds advisor catch-up until the preserved card's $hookEvent hooks settle",
+		async ({ hookEvent, persistedWhileHeld }) => {
+			const hookStarted = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			const { session, mock, persisted } = await completedAdvisorSession(
+				"nit",
+				{},
+				{
+					hasHandlers: eventType => eventType === hookEvent,
+					emitBeforeAgentStart: async () => undefined,
+					emit: async event => {
+						if (event.type !== hookEvent || !event.message || !isAdvisorCard(event.message)) return;
+						hookStarted.resolve();
+						await releaseHook.promise;
+					},
+				},
+			);
+			expect(session.setAdvisorEnabled(true)).toBe(true);
+			await session.prompt("answer with exactly one line");
+			await hookStarted.promise;
 
-		await session.prompt("answer with exactly one line");
-		await session.waitForIdle();
-		session.agent.state.messages.push({
-			role: "custom",
-			...advisorCard("first late concern"),
-			timestamp: Date.now(),
-		});
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent to be live");
-
-		await advisor.prompt("inspect the completed turn");
-		await session.waitForIdle();
-
-		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(2);
-		expect(mock.calls.length).toBe(1);
-	});
-
-	it("preserves late advice after terminal text with provider metadata blocks", async () => {
-		const { session, mock } = await createCompletedAdvisorSession();
-
-		await session.prompt("answer with exactly one line");
-		await session.waitForIdle();
-		const answer = session.agent.state.messages.at(-1);
-		if (answer?.role !== "assistant") throw new Error("Expected terminal assistant answer");
-		answer.content.push(
-			{ type: "redactedThinking", data: "opaque provider reasoning" },
-			{ type: "fallback", from: { model: "first" }, to: { model: "second" } },
-		);
-		expect(session.setAdvisorEnabled(true)).toBe(true);
-		const advisor = session.getAdvisorAgent();
-		if (!advisor) throw new Error("Expected advisor agent to be live");
-
-		await advisor.prompt("inspect the completed turn");
-		await session.waitForIdle();
-
-		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
-		expect(mock.calls.length).toBe(1);
-	});
+			// Persistence happens at message_end and never waits on its listeners; catch-up does.
+			expect(persisted).toHaveLength(persistedWhileHeld);
+			expect(await session.waitForAdvisorCatchup(0)).toBe(false);
+			const catchup = session.waitForAdvisorCatchup(1000);
+			releaseHook.resolve();
+			expect(await catchup).toBe(true);
+			expect(persisted).toEqual([expect.stringContaining("Fixture verdict confirmed")]);
+			expect(mock.calls).toHaveLength(1);
+		},
+	);
 
 	it("preserves an advisor concern steered before the user interrupt, without auto-resuming", async () => {
-		const { session, sessionManager, mock, streamStarted } = await createParkedSession();
-		const persisted = capturePersistedAdvice(sessionManager);
-
-		const running = session.prompt("do the thing");
-		await streamStarted;
-
-		// Advisor raises an interrupting concern mid-run: it lands in the steering queue.
+		const parked = await startParked();
+		const { session, mock, persisted } = parked;
 		await session.sendCustomMessage(advisorCard("breaks the build"), { deliverAs: "steer", triggerTurn: true });
 		expect(session.agent.peekSteeringQueue().some(isAdvisorCard)).toBe(true);
 
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
+		await userInterrupt(parked);
 
-		// Pulled out of the auto-continue path and re-recorded as a visible/persisted card.
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
 		expect(persisted).toEqual(["breaks the build"]);
-		// No advisor-driven resume: only the original (aborted) turn called the model.
-		expect(mock.calls.length).toBe(1);
-
-		await running.catch(() => {});
+		expect(mock.calls).toHaveLength(1);
 	});
 
-	it("reclaims an advisor concern parked during abort cleanup so it is not lost", async () => {
-		const { session, sessionManager, mock, streamStarted } = await createParkedSession();
-		const persisted = capturePersistedAdvice(sessionManager);
-
-		const running = session.prompt("do the thing");
-		await streamStarted;
-
-		// A suppressed delivery arriving while the turn is still streaming parks the
-		// concern hidden in #pendingNextTurnMessages (the mid-abort race window).
+	it("reclaims an advisor concern parked hidden during abort cleanup so it is not lost", async () => {
+		const parked = await startParked();
+		const { session, mock, persisted } = parked;
 		await session.sendCustomMessage(advisorCard("parked mid-abort"), { deliverAs: "nextTurn", triggerTurn: false });
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(0);
 		expect(persisted).toEqual([]);
 
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
+		await userInterrupt(parked);
 
-		// Reclaimed and surfaced as a visible/persisted card once the agent settles.
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
 		expect(persisted).toEqual(["parked mid-abort"]);
-		expect(mock.calls.length).toBe(1);
-
-		await running.catch(() => {});
+		expect(mock.calls).toHaveLength(1);
 	});
 
 	it("keeps advisor auto-resume for a non-user (internal) abort", async () => {
-		const { session, mock, streamStarted } = await createParkedSession([{ content: ["resumed after advice"] }]);
-
-		const running = session.prompt("do the thing");
-		await streamStarted;
-
+		const { session, mock, running } = await startParked({ content: ["resumed after advice"] });
 		await session.sendCustomMessage(advisorCard("keep going"), { deliverAs: "steer", triggerTurn: true });
-		expect(session.agent.peekSteeringQueue().some(isAdvisorCard)).toBe(true);
 
-		// Internal abort (no USER_INTERRUPT_LABEL): the advisor card is NOT extracted;
-		// it stays in the queue and drives a normal auto-continue turn.
 		await session.abort();
 		await session.waitForIdle();
-		await running.catch(() => {});
+		await running;
 
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
-		expect(mock.calls.length).toBe(2);
+		expect(mock.calls).toHaveLength(2);
 	});
 
 	it("reclaims a stranded advisor steer on settle while suppressed, instead of auto-resuming the stopped run", async () => {
-		// Residual edge exposed once interrupting advice is steered (not parked) into a
-		// resumed streaming run: a concern can land in the steer queue past the loop's
-		// final boundary poll and strand. The steer queue otherwise bypasses the
-		// suppression latch in #canAutoContinueForFollowUp, so the idle settle would
-		// auto-resume the run the user stopped. The settle drain must instead reclaim the
-		// stranded advisor steer as visible advice. (A non-user abort is used purely as a
-		// deterministic settle trigger — it neither extracts advisor cards nor clears the
-		// latch — standing in for the natural #endInFlight settle after the resumed turn.)
-		const { session, sessionManager, mock, streamStarted } = await createParkedSession([
-			{ content: ["must not auto-resume"] },
-		]);
-		const persisted = capturePersistedAdvice(sessionManager);
+		// A concern can land in the steer queue past the loop's final boundary poll; the
+		// steer queue bypasses the suppression latch, so the settle drain must reclaim it.
+		// (A non-user abort is just a deterministic settle trigger: it does not clear the latch.)
+		const parked = await startParked({ content: ["must not auto-resume"] });
+		const { session, mock, persisted } = parked;
+		await userInterrupt(parked);
 
-		const running = session.prompt("do the thing");
-		await streamStarted;
-
-		// User interrupt latches suppression.
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await running.catch(() => {});
-		expect(mock.calls.length).toBe(1);
-
-		// A concern strands in the steer queue (steered past the resumed turn's last poll).
-		session.agent.steer({
-			role: "custom",
-			customType: ADVISOR_TYPE,
-			content: "stranded tail concern",
-			display: true,
-			attribution: "agent",
-			details: { notes: [{ note: "stranded tail concern", severity: "concern" }] },
-			timestamp: Date.now(),
-		} as AgentMessage);
-		expect(session.agent.peekSteeringQueue().some(isAdvisorCard)).toBe(true);
-
-		// Settle while suppression is still in effect.
+		session.agent.steer({ role: "custom", ...advisorCard("stranded tail concern"), timestamp: Date.now() });
 		await session.abort();
 		await session.waitForIdle();
 
-		// Reclaimed as visible/persisted advice; the steer queue is emptied and NO
-		// advisor-only auto-resume turn ran (model still called exactly once).
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
 		expect(persisted).toEqual(["stranded tail concern"]);
-		expect(mock.calls.length).toBe(1);
+		expect(mock.calls).toHaveLength(1);
 	});
 
 	it("resumes a queued user steer stranded behind a preserved advisor card", async () => {
-		// Reported bug: typing a message during a run (queued as a steer) then pressing
-		// enter again (empty-submit interrupt) recorded the advisor card but stranded the
-		// user message — nothing resumed the run. The preserved advisor card is the
-		// trailing `custom` message, which #canAutoContinueForFollowUp must look past.
-		const { session, sessionManager, mock, streamStarted } = await createParkedSession([
-			{ content: ["resumed on the steer"] },
-		]);
-		const persisted = capturePersistedAdvice(sessionManager);
-
-		const running = session.prompt("do the thing");
-		await streamStarted;
-
+		const parked = await startParked({ content: ["resumed on the steer"] });
+		const { session, mock, persisted } = parked;
 		await session.sendCustomMessage(advisorCard("breaks the build"), { deliverAs: "steer", triggerTurn: true });
 		await session.prompt("also rename the helper", { streamingBehavior: "steer" });
 
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await running.catch(() => {});
+		await userInterrupt(parked);
 
-		// Advisor card preserved as a visible/persisted card AND the user steer delivered
-		// in exactly one resume turn (no spurious extra call).
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
 		expect(persisted).toEqual(["breaks the build"]);
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
-		expect(mock.calls.length).toBe(2);
-		expect(userMessageText(session.agent.state.messages)).toContain("also rename the helper");
+		expect(mock.calls).toHaveLength(2);
+		expect(userTexts(session.agent.state.messages)).toContain("also rename the helper");
 	});
 
-	it("leaves a queued user follow-up queued behind a preserved advisor card", async () => {
-		// Same stranding, but the user message was queued as a follow-up (Ctrl+Enter).
-		// Only steering resumes safely behind a preserved advisor card: agentLoopContinue
-		// injects steering before the next model call, keeping the request tail valid. A
-		// follow-up would instead resume by continuing from the advisor card (which converts
-		// to `developer`) as the tail — a provider-invalid request — so it is NOT auto-run.
-		// It stays queued for the next explicit user resume.
-		const { session, sessionManager, mock, streamStarted } = await createParkedSession([
-			{ content: ["must not run"] },
-		]);
-		const persisted = capturePersistedAdvice(sessionManager);
-
-		const running = session.prompt("do the thing");
-		await streamStarted;
-
+	it("keeps a queued user follow-up on hold after a deliberate user interrupt", async () => {
+		// Continuing from the preserved card (which converts to `developer`) would send an invalid tail.
+		const parked = await startParked({ content: ["must not run"] });
+		const { session, mock, persisted } = parked;
 		await session.sendCustomMessage(advisorCard("missing a guard"), { deliverAs: "steer", triggerTurn: true });
 		await session.prompt("then add the test", { streamingBehavior: "followUp" });
 
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await running.catch(() => {});
+		await userInterrupt(parked);
 
-		// Advisor preserved as a visible/persisted card; the follow-up stays queued and
-		// drives no resume (only the original, aborted turn ever called the model).
 		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
 		expect(persisted).toEqual(["missing a guard"]);
-		expect(userMessageText([...session.agent.peekFollowUpQueue()])).toContain("then add the test");
-		expect(userMessageText(session.agent.state.messages)).not.toContain("then add the test");
-		expect(mock.calls.length).toBe(1);
+		expect(userTexts(session.agent.peekFollowUpQueue())).toContain("then add the test");
+		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
+		expect(mock.calls).toHaveLength(1);
 	});
 
 	it("releases a strict final-review wait on user stop and preserves its blocker without restarting the run", async () => {
-		// A strict catch-up wait has no wall-clock cap: only an explicit release
-		// (here a user interrupt) may unblock the boundary. The stop must also
-		// stay authoritative at the boundary flush afterwards: the blocker the
-		// review already delivered is preserved as a visible card, never steered
-		// into a continuation of the run the user just stopped.
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({
-			responses: [
-				{ content: ["FINAL ANSWER"], stopReason: "stop" },
-				{ content: ["must not run"], stopReason: "stop" },
-			],
-		});
 		const reviewParked = Promise.withResolvers<void>();
 		const releaseReview = Promise.withResolvers<void>();
-		// An advise-only advisor turn ends the review, so the review is held open
-		// by a sibling tool call in the same turn. `exclusive` runs it after the
-		// advise call settles: the blocker is already routed (buffered at the open
-		// boundary) while this tool parks the strict wait.
+		// The advise-only turn would end the review, so an `exclusive` sibling tool holds it
+		// open after the blocker is already buffered at the open boundary.
 		const parkTool: AgentTool = {
 			name: "read",
 			label: "Read",
@@ -700,167 +442,96 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				return { content: [{ type: "text" as const, text: "audit.sql" }] };
 			},
 		};
-		const advisorMock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							name: "advise",
-							arguments: { note: "shipped code deletes the audit table", severity: "blocker" },
-						},
-						{ type: "toolCall", name: "read", arguments: { path: "audit.sql" } },
-					],
-				},
-				{ content: [], stopReason: "stop" },
-			],
-		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			streamFn: mock.stream,
-		});
-		const sessionManager = SessionManager.inMemory();
-		const settings = Settings.isolated({
-			"advisor.syncBacklog": "strict",
-			"compaction.enabled": false,
-			"retry.enabled": false,
-		});
-		settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
-		const authStorage = await AuthStorage.create(":memory:");
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			advisorTools: fixedAdvisorTools(parkTool),
-			advisorStreamFn: advisorMock.stream,
+		const { session, mock } = await createSession({
+			mock: {
+				responses: [
+					{ content: ["FINAL ANSWER"], stopReason: "stop" },
+					{ content: ["must not run"], stopReason: "stop" },
+				],
+			},
+			advisor: {
+				responses: [
+					{
+						content: [
+							adviseCall("shipped code deletes the audit table", "blocker"),
+							{ type: "toolCall", name: "read", arguments: { path: "audit.sql" } },
+						],
+					},
+					SILENT,
+				],
+			},
+			advisorTools: [parkTool],
+			settings: { "advisor.syncBacklog": "strict" },
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);
-
-		const running = session.prompt("finish the task");
-		// The primary answered; the strict boundary wait is now parked on the
-		// review's sibling tool call. Without a release this would hang forever.
+		const running = session.prompt("finish the task").catch(() => {});
 		await reviewParked.promise;
 
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await running.catch(() => {});
+		await userInterrupt({ session, running });
 
-		// The explicit stop released the strict wait; the buffered blocker was
-		// preserved as a visible card and did NOT restart the stopped run.
-		expect(mock.calls.length).toBe(1);
+		expect(mock.calls).toHaveLength(1);
 		const cards = session.agent.state.messages.filter(isAdvisorCard);
 		expect(cards.some(card => card.content.includes("deletes the audit table"))).toBe(true);
-
-		// Releasing the parked review afterwards still starts nothing: the note
-		// was already delivered and no new advice arrives.
 		releaseReview.resolve();
 		expect(await session.waitForAdvisorCatchup(1000)).toBe(true);
-		expect(mock.calls.length).toBe(1);
+		expect(mock.calls).toHaveLength(1);
 	});
 
 	it("wakes a turn for an IRC aside stranded across a user interrupt", async () => {
-		const { session, mock, streamStarted } = await createParkedSession([{ content: ["replying to peer"] }]);
-		const running = session.prompt("do the thing");
-		await streamStarted;
-		// IRC arrives mid-turn → queued as a non-interrupting aside.
-		await session.deliverIrcMessage({ id: "m1", from: "peer", to: "me", body: "ping", ts: Date.now() } as IrcMessage);
-		// The user interrupt skips the loop's final aside poll, stranding the aside with no loop to
-		// drain it. The settle drain must wake a turn so the peer still gets a response.
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await running.catch(() => {});
+		const parked = await startParked({ content: ["replying to peer"] });
+		await ircPing(parked.session, "m1");
 
-		const sawIrc = session.agent.state.messages.some(
-			m => m.role === "custom" && (m as { customType?: string }).customType === "irc:incoming",
-		);
-		expect(sawIrc).toBe(true);
-		expect(mock.calls.length).toBe(2);
+		await userInterrupt(parked);
+
+		expect(customMessages(parked.session, "irc:incoming")).not.toHaveLength(0);
+		expect(parked.mock.calls).toHaveLength(2);
 	});
 
 	it("stops an idle IRC wake after a terminal yield", async () => {
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
 		let providerCalls = 0;
-		const mock = createMockModel({
-			handler: () => {
-				providerCalls++;
-				if (providerCalls > 1) {
-					throw new Error("terminal yield must not start a second provider call");
-				}
-				return createYieldMockResponse({ data: { ok: true } });
+		const { session } = await createSession({
+			mock: {
+				handler: () => {
+					if (++providerCalls > 1) throw new Error("terminal yield must not start a second provider call");
+					return yieldResponse({ ok: true });
+				},
 			},
+			tools: [yieldTool],
 		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [createMockYieldTool()] },
-			streamFn: mock.stream,
-		});
-		const sessionManager = SessionManager.inMemory();
-		const settings = Settings.isolated({ "compaction.enabled": false });
-		const authStorage = await AuthStorage.create(":memory:");
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
-		const msg: IrcMessage = { id: "m-yield", from: "peer", to: "me", body: "status?", ts: Date.now() };
 
-		const outcome = await session.deliverIrcMessage(msg);
+		expect(await ircPing(session, "m-yield", "status?")).toBe("woken");
 		await session.waitForIdle();
-
-		expect(outcome).toBe("woken");
 		expect(providerCalls).toBe(1);
-		expect(mock.calls.length).toBe(1);
 	});
 
 	it("flushes an accepted IRC aside on dispose instead of dropping it", async () => {
-		const { session, streamStarted } = await createParkedSession();
-		const running = session.prompt("do the thing");
-		await streamStarted;
-		await session.deliverIrcMessage({ id: "m1", from: "peer", to: "me", body: "ping", ts: Date.now() } as IrcMessage);
-		// Dispose mid-flight persists the accepted aside to the transcript rather than dropping it.
+		const { session } = await startParked();
+		await ircPing(session, "m1");
 		session.beginDispose();
-		const sawIrc = session.agent.state.messages.some(
-			m => m.role === "custom" && (m as { customType?: string }).customType === "irc:incoming",
-		);
-		expect(sawIrc).toBe(true);
-		running.catch(() => {});
+		expect(customMessages(session, "irc:incoming")).not.toHaveLength(0);
 	});
 
 	it("responds to a stranded IRC aside while keeping a blocked follow-up queued", async () => {
-		const { session, mock, streamStarted } = await createParkedSession([{ content: ["replying to peer"] }]);
-		const running = session.prompt("do the thing");
-		await streamStarted;
-		// The user queues a follow-up (Ctrl+Enter) and an IRC ping lands as an aside...
+		const parked = await startParked({ content: ["replying to peer"] });
+		const { session, mock } = parked;
 		await session.prompt("then add the test", { streamingBehavior: "followUp" });
-		await session.deliverIrcMessage({ id: "m2", from: "peer", to: "me", body: "ping", ts: Date.now() } as IrcMessage);
-		// ...then the user interrupts. The IRC must still get a response, but the user's queued
-		// follow-up must NOT auto-run (seam #5) even though the IRC wake turn leaves a valid tail.
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await running.catch(() => {});
+		await ircPing(session, "m2");
 
-		const sawIrc = session.agent.state.messages.some(
-			m => m.role === "custom" && (m as { customType?: string }).customType === "irc:incoming",
-		);
-		expect(sawIrc).toBe(true);
-		expect(userMessageText([...session.agent.peekFollowUpQueue()])).toContain("then add the test");
-		expect(userMessageText(session.agent.state.messages)).not.toContain("then add the test");
-		expect(mock.calls.length).toBe(2);
+		await userInterrupt(parked);
+
+		expect(customMessages(session, "irc:incoming")).not.toHaveLength(0);
+		expect(userTexts(session.agent.peekFollowUpQueue())).toContain("then add the test");
+		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
+		expect(mock.calls).toHaveLength(2);
 	});
 
 	it("keeps a follow-up the editor took back while parked behind an IRC wake turn out of the queue", async () => {
-		const { session, streamStarted } = await createParkedSession([{ content: ["replying to peer"] }]);
-		const running = session.prompt("do the thing");
-		await streamStarted;
+		const parked = await startParked({ content: ["replying to peer"] });
+		const { session } = parked;
 		await session.prompt("then add the test", { streamingBehavior: "followUp" });
 		const followUp = session.agent.peekFollowUpQueue().at(-1);
 		if (!followUp) throw new Error("follow-up not queued");
-		await session.deliverIrcMessage({ id: "m3", from: "peer", to: "me", body: "ping", ts: Date.now() } as IrcMessage);
+		await ircPing(session, "m3");
 		// The wake turn starts with the blocked follow-up parked aside; the editor takes it back then.
 		const withdrawn: boolean[] = [];
 		const unsubscribe = session.subscribe(event => {
@@ -868,41 +539,24 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				withdrawn.push(session.withdrawQueuedMessage(followUp));
 			}
 		});
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await running.catch(() => {});
+		await userInterrupt(parked);
 		unsubscribe();
 
 		expect(withdrawn).toEqual([true]);
 		expect(session.agent.peekFollowUpQueue()).not.toContain(followUp);
-		expect(userMessageText(session.agent.state.messages)).not.toContain("then add the test");
-		// Neither queued nor held any more: gone for good.
+		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
 		expect(session.withdrawQueuedMessage(followUp)).toBe(false);
 	});
 
 	it("folds a background completion into context after a user interrupt instead of restarting the run", async () => {
-		// Reported bug: Esc stopped the main agent, then the next background subagent
-		// completion (async-result via the yield queue's idle flush) started a fresh
-		// turn on its own. While the interrupt is in effect the completion must land in
-		// context (and the session file) without a model call.
-		const { session, sessionManager, mock, streamStarted } = await createParkedSession([
-			{ content: ["must not auto-resume"] },
-		]);
-		registerBackgroundDelivery(session);
+		const parked = await startParked({ content: ["must not auto-resume"] });
+		const { session, sessionManager, mock } = parked;
+		await userInterrupt(parked);
 
-		const running = session.prompt("do the thing");
-		await streamStarted;
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await session.waitForIdle();
-		await running.catch(() => {});
+		await deliverBackground(session, "subagent finished");
 
-		await session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, "subagent finished");
-		await session.waitForIdle();
-
-		expect(mock.calls.length).toBe(1);
-		expect(
-			session.agent.state.messages.filter(m => "customType" in m && m.customType === BACKGROUND_TYPE),
-		).toHaveLength(1);
+		expect(mock.calls).toHaveLength(1);
+		expect(customMessages(session, BACKGROUND_TYPE)).toHaveLength(1);
 		expect(
 			sessionManager
 				.getEntries()
@@ -911,36 +565,15 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	});
 
 	it("wakes on a background completion when the user interrupt stopped nothing", async () => {
-		// Reported bug: one Esc on an idle session killed every later background wake for
-		// the rest of that session's life. An interrupt with nothing streaming and nothing
-		// queued stops nothing, so it has no run to protect from a background completion.
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({ responses: [{ content: ["reading the background result"] }] });
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			streamFn: mock.stream,
+		const { session, mock } = await createSession({
+			mock: { responses: [{ content: ["reading the background result"] }] },
 		});
-		const sessionManager = SessionManager.inMemory();
-		const settings = Settings.isolated({ "compaction.enabled": false });
-		const authStorage = await AuthStorage.create(":memory:");
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
-		registerBackgroundDelivery(session);
-
-		expect(session.isStreaming).toBe(false);
-		expect(session.agent.hasQueuedMessages()).toBe(false);
 		await session.abort({ reason: USER_INTERRUPT_LABEL });
 		await session.waitForIdle();
 
-		await session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, "hourly job finished");
-		await session.waitForIdle();
+		await deliverBackground(session, "hourly job finished");
 
-		// A turn ran, and it ran on top of the delivered completion: the model was asked
-		// to read the result instead of it sitting unread in the transcript.
-		expect(mock.calls.length).toBe(1);
+		expect(mock.calls).toHaveLength(1);
 		expect(session.agent.state.messages.map(m => ("customType" in m ? m.customType : m.role))).toEqual([
 			BACKGROUND_TYPE,
 			"assistant",
@@ -948,96 +581,57 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	});
 
 	it("resumes background wakes once a turn has run and ended since the user interrupt", async () => {
-		// The interrupt that DID stop a run still folds the completion that lands while the
-		// session sits where the user stopped it. Once a later turn has run and ended on its
-		// own, that run is over, so the next completion wakes the session instead.
-		const { session, mock, streamStarted } = await createParkedSession([
+		const parked = await startParked(
 			{ content: ["replying to peer"] },
 			{ content: ["reading the background result"] },
-		]);
-		registerBackgroundDelivery(session);
+		);
+		const { session, mock } = parked;
+		await userInterrupt(parked);
 
-		const running = session.prompt("do the thing");
-		await streamStarted;
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await deliverBackground(session, "first job finished");
+		expect(mock.calls).toHaveLength(1);
+		await ircPing(session, "m1");
 		await session.waitForIdle();
-		await running.catch(() => {});
-
-		await session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, "first job finished");
-		await session.waitForIdle();
-		expect(mock.calls.length).toBe(1);
-
-		await session.deliverIrcMessage({ id: "m1", from: "peer", to: "me", body: "ping", ts: Date.now() } as IrcMessage);
-		await session.waitForIdle();
-		expect(mock.calls.length).toBe(2);
-
-		await session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, "second job finished");
-		await session.waitForIdle();
-		expect(mock.calls.length).toBe(3);
+		expect(mock.calls).toHaveLength(2);
+		await deliverBackground(session, "second job finished");
+		expect(mock.calls).toHaveLength(3);
 		expect(session.agent.state.messages.at(-1)?.role).toBe("assistant");
-		expect(
-			session.agent.state.messages.filter(m => "customType" in m && m.customType === BACKGROUND_TYPE),
-		).toHaveLength(2);
+		expect(customMessages(session, BACKGROUND_TYPE)).toHaveLength(2);
 	});
 
 	it("keeps background wakes after an interrupt that lands while the finished turn still settles", async () => {
-		// The session reports streaming for the whole post-turn unwind — stop hooks,
-		// compaction, the advisor drain — long after the turn reached its own end. An Esc
-		// there stops nothing a background completion could restart, and no later turn end
-		// would lift the suppression again, so the wake must survive it.
+		// The session reports streaming through the post-turn unwind (stop hooks, compaction,
+		// advisor drain); an Esc there stops nothing a background completion could restart.
 		const settling = Promise.withResolvers<void>();
 		const releaseSettle = Promise.withResolvers<void>();
-		const extensionRunner: AdvisorTestExtensionRunner = {
-			hasHandlers: () => true,
-			emitBeforeAgentStart: async () => undefined,
-			emit: async () => {},
-			emitSessionStop: async () => {
-				settling.resolve();
-				await releaseSettle.promise;
-				return undefined;
+		const { session, mock } = await createSession({
+			mock: { responses: [{ content: ["done"] }, { content: ["reading the background result"] }] },
+			extensionRunner: {
+				hasHandlers: () => true,
+				emitBeforeAgentStart: async () => undefined,
+				emit: async () => {},
+				emitSessionStop: async () => {
+					settling.resolve();
+					await releaseSettle.promise;
+					return undefined;
+				},
 			},
-		};
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
-		const mock = createMockModel({
-			responses: [{ content: ["done"] }, { content: ["reading the background result"] }],
 		});
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [] },
-			streamFn: mock.stream,
-		});
-		const sessionManager = SessionManager.inMemory();
-		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
-		const authStorage = await AuthStorage.create(":memory:");
-		authStorages.push(authStorage);
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({
-			agent,
-			sessionManager,
-			settings,
-			modelRegistry,
-			extensionRunner: extensionRunner as never,
-		});
-		registerBackgroundDelivery(session);
-
-		const running = session.prompt("do the thing");
+		const running = session.prompt("do the thing").catch(() => {});
 		await settling.promise;
 		expect(session.isStreaming).toBe(true);
 		expect(session.agent.state.isStreaming).toBe(false);
 
-		// Arming reads the session synchronously, before abort's first await; the settle it
-		// is waiting on only finishes once the hook is released.
+		// Arming reads the session synchronously, before abort's first await.
 		const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
 		releaseSettle.resolve();
 		await aborting;
-		await running.catch(() => {});
+		await running;
 		await session.waitForIdle();
 
-		await session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, "hourly job finished");
-		await session.waitForIdle();
+		await deliverBackground(session, "hourly job finished");
 
-		expect(mock.calls.length).toBe(2);
+		expect(mock.calls).toHaveLength(2);
 		expect(session.agent.state.messages.at(-1)?.role).toBe("assistant");
 	});
 });

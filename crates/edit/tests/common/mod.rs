@@ -147,7 +147,7 @@ impl Workspace {
 		let key = omp_edit::path_policy::canonical_key(&self.cwd().join(rel));
 		self
 			.store
-			.record(&key, &omp_edit::text::normalize_to_lf(text), seen)
+			.record(&key.into(), &omp_edit::text::normalize_to_lf(text), seen)
 	}
 
 	pub fn session(&self) -> Session {
@@ -200,9 +200,7 @@ fn substitute_tags(value: &mut Value, tags: &[(String, String)]) {
 
 /// Run every case in a fixture file for `default_mode`.
 pub async fn run_fixture(path: impl AsRef<Path>, default_mode: EditMode) {
-	let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("tests/fixtures")
-		.join(path);
+	let path = Path::new("tests/fixtures").join(path);
 	let text = std::fs::read_to_string(&path)
 		.unwrap_or_else(|e| panic!("read fixture {}: {e}", path.display()));
 	let root: Value = serde_json::from_str(&text)
