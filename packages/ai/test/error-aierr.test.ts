@@ -117,6 +117,15 @@ describe("AIError.finalize", () => {
 			true,
 		);
 	});
+
+	it("keeps a blank 429 a rotatable usage limit after describing it", async () => {
+		const result = await AIError.finalize(new AIError.ProviderHttpError("", 429), { provider: "anthropic" });
+		expect(result.message).toBe("anthropic request failed: HTTP 429");
+		expect(AIError.is(result.id, UsageLimit)).toBe(true);
+		expect(
+			AIError.isAuthRetryableError({ errorId: result.id, errorStatus: result.status, errorMessage: result.message }),
+		).toBe(true);
+	});
 });
 
 it.each([
