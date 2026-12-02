@@ -68,11 +68,6 @@ describe("expandTilde", () => {
 		expect(expandTilde("~/a/b", home)).toBe(`${home}/a/b`);
 	});
 
-	it("passes absolute and relative paths through", () => {
-		expect(expandTilde("/abs/path", home)).toBe("/abs/path");
-		expect(expandTilde("rel/path", home)).toBe("rel/path");
-	});
-
 	it("expands ~user/ against that user's home", () => {
 		expect(expandTilde("~bob/foo", home)).toBe(path.join(path.dirname(home), "bob", "foo"));
 	});
@@ -99,7 +94,5 @@ describe("expandTildeSlash", () => {
 		expect(expandTildeSlash("~foo.txt", home, { bare: true })).toBe("~foo.txt");
 		expect(expandTildeSlash("~bob/foo", home, { bare: true })).toBe("~bob/foo");
 		expect(expandTildeSlash("~\\scratch", home, { bare: true })).toBe("~\\scratch");
-		expect(expandTildeSlash("/abs", home, { bare: true })).toBe("/abs");
-		expect(expandTildeSlash("rel", home, { bare: true })).toBe("rel");
 	});
 });

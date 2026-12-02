@@ -651,10 +651,14 @@ fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
 	}
 	// `~` and `~/...`: current user's home (JS `expandTilde`). The component
 	// strip below cannot see a `~\...` prefix (single component on POSIX),
-	// so handle the backslash separator explicitly first: JS treats both
-	// separators alike.
+	// so handle the backslash form explicitly first. JS concatenates
+	// (`home + rest`, no separator inserted, no normalization), so replicate
+	// it byte-for-byte with an OsString append: `home.join()` would insert a
+	// separator (`$HOME/\state` on POSIX) and disagree with JS (`$HOME\state`).
 	if let Some(rest) = config_dir.to_str().filter(|s| s.starts_with("~\\")) {
-		return home.join(&rest[1..]);
+		let mut base = home.as_os_str().to_os_string();
+		base.push(&rest[1..]);
+		return PathBuf::from(base);
 	}
 	if let Ok(rest) = path.strip_prefix("~") {
 		return home.join(rest);
@@ -871,16 +875,31 @@ mod tests {
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/.omp-dev/logs"));
 	}
 
+	#[cfg(not(windows))]
 	#[test]
 	fn resolve_logs_dir_honors_absolute_pi_config_dir() {
 		// Mirrors the JS `getBaseConfigRoot`: a qualified absolute PI_CONFIG_DIR
-		// is used as-is.
+		// is used as-is. POSIX-only: on Windows a rooted-but-not-qualified
+		// path is deliberately home-joined (see the Windows case below).
 		let dir = resolve_logs_dir(
 			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("/var/tmp/pi-natives-state")),
 			None,
 		);
 		assert_eq!(dir, PathBuf::from("/var/tmp/pi-natives-state/logs"));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn resolve_logs_dir_honors_drive_qualified_pi_config_dir() {
+		// Windows counterpart: only drive-qualified absolutes (and UNC)
+		// pass the `is_qualified_root` gate, so the fixture needs a drive.
+		let dir = resolve_logs_dir(
+			Path::new(r"C:\Users\tester"),
+			Some(OsStr::new(r"D:\omp-state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from(r"D:\omp-state\logs"));
 	}
 
 	#[test]
@@ -915,14 +934,15 @@ mod tests {
 
 	#[test]
 	fn resolve_logs_dir_expands_tilde_backslash_like_js() {
-		// JS `expandTilde` treats `~\` like `~/`; the component-wise strip
-		// cannot see the backslash form, so it is handled explicitly.
+		// JS `expandTilde` concatenates (`home + rest`, no separator, no
+		// normalization), so Rust must too: `$HOME\state`, not
+		// `$HOME/state` and not `$HOME/\state` (what `join` would give).
 		let dir = resolve_logs_dir(
 			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("~\\state")),
 			None,
 		);
-		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/state/logs"));
+		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home\\state/logs"));
 	}
 
 	#[cfg(windows)]

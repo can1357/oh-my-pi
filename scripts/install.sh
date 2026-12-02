@@ -602,10 +602,12 @@ remove_state() {
         # would tilde-expand to $HOME inside case patterns and ${} strips,
         # silently misrouting ~/... values (bash performs tilde expansion on
         # both). Quoting the ~ (but not the ? glob) keeps it literal.
+        # A lone ~ is the home directory itself (CLI expandTilde rule):
+        # resolve it so the guard below refuses the true root instead of
+        # deleting a $HOME/~ directory the install does not use.
+        "~") state_root="$HOME" ;;
         "~"/*) state_root="$HOME/${PI_CONFIG_DIR#"~/"}" ;;
-        # ~user/... is a sibling of $HOME, mirroring the CLI's expandTilde
-        # rule. A lone ~ keeps the old $HOME/~ resolution: the true root
-        # would be $HOME itself, which the safety guard must refuse.
+        # ~user/... is a sibling of $HOME, mirroring the CLI's expandTilde rule.
         "~"*/*) state_root="$(dirname "$HOME")/${PI_CONFIG_DIR#?}" ;;
         *) state_root="$HOME/${PI_CONFIG_DIR:-.omp}" ;;
     esac
