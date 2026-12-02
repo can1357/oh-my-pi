@@ -12554,9 +12554,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#promptSkills;
 	}
 
-	/** Start skill and MCP namespace hint compression held by `deferHintCompression` (see `createAgentSession`). */
+	/** Start MCP namespace hint compression held by `deferHintCompression` (see `createAgentSession`). */
 	startHintCompression(): void {
-		this.#skillDescriptions.startCompression();
 		this.#mcpNamespaces?.startCompression();
 	}
 
