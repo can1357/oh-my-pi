@@ -29,7 +29,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
 	TranscriptBlock as PresentedTranscriptBlock,
@@ -120,6 +120,11 @@ export interface DisplayFlags {
 	readonly readPreview: Signal<boolean>;
 	/** `display.autoCollapseToolActivity`: a new prompt tucks the activity above it (see {@link TranscriptPresenter.collapseOlder}). */
 	readonly autoCollapseOlder: Signal<boolean>;
+	/**
+	 * `display.autoCollapseKeepTurns`: under the automatic rule, how many recent turns keep rows
+	 * of their own; the settled turns above them fold into one `Earlier work` row (0: never).
+	 */
+	readonly autoCollapseKeepTurns: Signal<number>;
 }
 
 /** What the presenter needs from the interactive mode. */
@@ -158,6 +163,14 @@ interface EntryTagged extends TranscriptBlock {
 	[kSpan]?: { readonly mountedAt: number; readonly settledAt?: number };
 }
 
+/** An `Earlier work` row: its group and the settled turns it stands for. */
+interface EarlierRow {
+	readonly group: FoldGroupHandle;
+	readonly turns: number;
+	/** The turns' summed work time (each turn's first start to its last settle); undefined when none is timed. */
+	readonly workedMs: number | undefined;
+}
+
 /** A deferred run and the block that shows it until the turn ends. */
 interface PendingRun {
 	readonly run: ExecRun;
@@ -180,6 +193,8 @@ export class TranscriptPresenter {
 	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
 	/** The fold groups standing in the transcript, in formation order. */
 	readonly #foldGroups: FoldGroupHandle[] = [];
+	/** The `Earlier work` rows among {@link #foldGroups}, by row block. */
+	readonly #earlier = new Map<TranscriptBlock, EarlierRow>();
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
 	#reactionTarget: Signal<string | undefined> | undefined;
@@ -344,10 +359,119 @@ export class TranscriptPresenter {
 				if (group.folded()) refolded += group.members.length;
 			}
 		}
+		// Turns past the kept ones fold whole once their spans did (the rows above are final).
+		const earlier = this.#foldEarlierTurns(isPrompt);
 		const shown = new Set<TranscriptBlock>(transcript.blocks());
 		let loose = 0;
 		for (const block of changed) if (shown.has(block)) loose++;
-		return grouped + loose + refolded;
+		return grouped + loose + refolded + earlier;
+	}
+
+	/**
+	 * Under the automatic rule (`display.autoCollapseToolActivity`), fold the settled turns above
+	 * the `display.autoCollapseKeepTurns` most recent prompts into one `Earlier work` row: their
+	 * prompts, span rows and replies stow behind it, and an earlier row the run reaches gives way
+	 * to one standing for all of it. A turn still running work or ended by an error stays drawn
+	 * and splits the run; an `Earlier work` row the user opened leaves the history as it is.
+	 * Returns the display units it folded (the loose blocks stowed plus each new row).
+	 */
+	#foldEarlierTurns(isPrompt: (block: TranscriptBlock) => boolean): number {
+		const { display } = this.#host;
+		const keep = display.autoCollapseKeepTurns.peek();
+		if (keep <= 0 || !display.autoCollapseOlder.peek()) return 0;
+		for (const row of this.#earlier.values()) if (row.group.live() && !row.group.folded()) return 0;
+		const shown = this.#host.shell.transcript.blocks();
+		const prompts: number[] = [];
+		for (let i = 0; i < shown.length; i++) if (isPrompt(shown[i]!)) prompts.push(i);
+		if (prompts.length <= keep) return 0;
+		const boundary = prompts[prompts.length - keep]!;
+		// Each older turn from its prompt on (startup notices above the first prompt stay), and
+		// each `Earlier work` row standing for turns folded before.
+		interface Turn {
+			readonly blocks: TranscriptBlock[];
+			readonly row?: EarlierRow;
+			stays: boolean;
+		}
+		const turns: Turn[] = [];
+		let current: Turn | undefined;
+		for (const block of shown.slice(0, boundary)) {
+			const row = this.#earlier.get(block);
+			if (row !== undefined) {
+				current = undefined;
+				turns.push({ blocks: [block], row, stays: false });
+			} else if (isPrompt(block)) {
+				current = { blocks: [block], stays: false };
+				turns.push(current);
+			} else if (current !== undefined) {
+				current.blocks.push(block);
+				// Running work and a turn-ending error never fold away.
+				const entry = this.transcriptEntry(block);
+				if (
+					this.#running(block) ||
+					(entry?.kind === "assistant" && untrack(entry.view.message)?.stopReason === "error")
+				)
+					current.stays = true;
+			}
+		}
+		let units = 0;
+		let run: Turn[] = [];
+		const finish = (): void => {
+			// A run of rows alone has nothing new to fold.
+			if (run.some(turn => turn.row === undefined)) units += this.#foldEarlierRun(run);
+			run = [];
+		};
+		for (const turn of turns) {
+			if (turn.stays) finish();
+			else run.push(turn);
+		}
+		finish();
+		return units;
+	}
+
+	/** Stow one run of whole turns (and earlier rows) behind a single `Earlier work` row. */
+	#foldEarlierRun(run: readonly { readonly blocks: readonly TranscriptBlock[]; readonly row?: EarlierRow }[]): number {
+		const transcript = this.#host.shell.transcript;
+		const groups = new Map<TranscriptBlock, FoldGroupHandle>();
+		for (const group of this.#foldGroups) groups.set(group.block, group);
+		const blocks: TranscriptBlock[] = [];
+		let turns = 0;
+		let workedMs: number | undefined;
+		let loose = 0;
+		for (const turn of run) {
+			if (turn.row !== undefined) {
+				turns += turn.row.turns;
+				if (turn.row.workedMs !== undefined) workedMs = (workedMs ?? 0) + turn.row.workedMs;
+				// The row drops (its turns return to the list first) and they join this fold.
+				transcript.remove(turn.row.group.block);
+				for (const member of turn.row.group.members)
+					if (transcript.indexOf(member.block) >= 0) blocks.push(member.block);
+				continue;
+			}
+			turns++;
+			const time = turnTime(turn.blocks, groups);
+			if (time !== undefined) workedMs = (workedMs ?? 0) + time;
+			blocks.push(...turn.blocks);
+			loose += turn.blocks.length;
+		}
+		if (blocks.length === 0) return 0;
+		const index = transcript.indexOf(blocks[0]!);
+		if (index < 0) return 0;
+		const members: FoldMember[] = blocks.map(block => ({ block }));
+		const detail = [`${turns} ${turns === 1 ? "turn" : "turns"}`];
+		if (workedMs !== undefined) detail.push(formatDuration(workedMs));
+		const replay = (): void => this.#host.shell.host?.replayHistory();
+		const group = foldGroupBlock(transcript, index, members, workedMs, replay, {
+			title: "Earlier work",
+			detail: detail.join(" · "),
+		});
+		this.#foldGroups.push(group);
+		this.#earlier.set(group.block, { group, turns, workedMs });
+		group.display.onToggleRequest = collapsed => {
+			if (collapsed) group.refold();
+			else group.expand();
+		};
+		if (members.some(member => transcript.retired(member.block))) replay();
+		return loose + 1;
 	}
 
 	/**
@@ -417,17 +541,25 @@ export class TranscriptPresenter {
 		}
 		if (entry?.kind === "exec") return entry.run.status() === "running";
 		if (entry?.kind !== "tool") return false;
-		const tool = entry.tool;
-		if (tool.call && untrack(tool.call.facts.running)) return true;
-		if (
-			tool.group &&
-			!untrack(tool.group.sealed) &&
-			untrack(tool.group.entries).some(read => read.status === "pending")
-		)
-			return true;
+		if (this.#running(block)) return true;
 		// Settled but still full-width: the user opened it and the automatic rule kept it open
 		// (under `force` every settled card tucks, so nothing but running work lands here).
 		return !untrack(block.compact);
+	}
+
+	/** Whether `block` shows work still going: a running call or `!`/`$` run, pending reads, a streaming reply. */
+	#running(block: TranscriptBlock): boolean {
+		const entry = this.transcriptEntry(block);
+		if (entry?.kind === "assistant") return !untrack(entry.view.finalized);
+		if (entry?.kind === "exec") return entry.run.status() === "running";
+		if (entry?.kind !== "tool") return false;
+		const tool = entry.tool;
+		if (tool.call && untrack(tool.call.facts.running)) return true;
+		return (
+			tool.group !== undefined &&
+			!untrack(tool.group.sealed) &&
+			untrack(tool.group.entries).some(read => read.status === "pending")
+		);
 	}
 
 	/**
@@ -499,6 +631,7 @@ export class TranscriptPresenter {
 	#dissolveGroup(group: FoldGroupHandle): void {
 		const at = this.#foldGroups.indexOf(group);
 		if (at >= 0) this.#foldGroups.splice(at, 1);
+		this.#earlier.delete(group.block);
 		group.dissolve();
 	}
 
@@ -508,6 +641,8 @@ export class TranscriptPresenter {
 	 */
 	expandFoldGroups(): number {
 		const groups = this.#foldGroups.filter(group => group.live() && group.folded());
+		// `Earlier work` rows first: the span rows they stow draw again before their members return.
+		groups.sort((a, b) => Number(this.#earlier.has(b.block)) - Number(this.#earlier.has(a.block)));
 		for (const group of groups) group.expand();
 		return groups.length;
 	}
@@ -1245,6 +1380,29 @@ function tuckFold(force: boolean, fold: CardExpansion | undefined): boolean {
 /** A prompt the user sent: a synthetic turn or a parent's IRC message only continues the work. */
 function isUserPrompt(message: AgentMessage): boolean {
 	return message.role === "user" && !message.synthetic && !message.parentIrc;
+}
+
+/**
+ * A turn's work time: its earliest start to its latest settle over the blocks it draws and the
+ * members its fold rows stow; undefined when nothing in it carries a settled time.
+ */
+function turnTime(
+	blocks: readonly TranscriptBlock[],
+	groups: ReadonlyMap<TranscriptBlock, FoldGroupHandle>,
+): number | undefined {
+	let start = Number.POSITIVE_INFINITY;
+	let end = Number.NEGATIVE_INFINITY;
+	const visit = (block: TranscriptBlock): void => {
+		const time = (block as EntryTagged)[kSpan];
+		if (time !== undefined) {
+			start = Math.min(start, time.mountedAt);
+			if (time.settledAt !== undefined) end = Math.max(end, time.settledAt);
+		}
+		const group = groups.get(block);
+		if (group !== undefined) for (const member of group.members) visit(member.block);
+	};
+	for (const block of blocks) visit(block);
+	return end >= start ? end - start : undefined;
 }
 
 /**

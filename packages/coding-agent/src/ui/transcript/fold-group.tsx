@@ -45,11 +45,14 @@ export interface FoldGroupTerm {
 	readonly kinds?: string;
 	/** Members without a label, `+N more` shaped; undefined when everything is labeled. */
 	readonly rest?: string;
+	/** A summary row's own head (`Earlier work`), in place of the span's `Worked for`. */
+	readonly title?: string;
 	readonly [fact: string]: unknown;
 }
 
-/** `Worked for 9.3s`: the head, Tern's own fold idiom; `Folded` when nothing carries a time. */
+/** `Worked for 9.3s`: the head, Tern's own fold idiom; a summary row's own title; `Folded` when nothing carries a time. */
 export function foldGroupLabel(term: FoldGroupTerm): string {
+	if (term.title !== undefined) return term.title;
 	return term.elapsedMs !== undefined ? `Worked for ${formatDuration(term.elapsedMs)}` : "Folded";
 }
 
@@ -96,7 +99,7 @@ export function foldGroupFactory(
 	count: number,
 	elapsedMs: number | undefined,
 	folded: Signal<boolean>,
-	facts?: { readonly kinds?: string; readonly rest?: string },
+	facts?: { readonly kinds?: string; readonly rest?: string; readonly title?: string },
 ): {
 	readonly display: FoldGroupDisplay;
 	factory(): JSXNode;
@@ -108,6 +111,7 @@ export function foldGroupFactory(
 			count,
 			...(elapsedMs !== undefined ? { elapsedMs } : {}),
 			...(facts?.kinds !== undefined ? { kinds: facts.kinds } : {}),
+			...(facts?.title !== undefined ? { title: facts.title } : {}),
 			...(facts?.rest !== undefined ? { rest: facts.rest } : {}),
 		}),
 		toggle(collapsed) {
@@ -179,13 +183,16 @@ export function foldGroupBlock(
 	elapsedMs: number | undefined,
 	/** What changed rows leave scrollback (stowed members had rows there): the transcript replays it. */
 	onListChange?: () => void,
+	/** A summary row (`Earlier work`): its own head and detail in place of the span's breakdown. */
+	summary?: { readonly title: string; readonly detail?: string },
 ): FoldGroupHandle {
 	const folded = signal(true);
-	const kinds = kindBreakdown(members);
-	const rest = restCount(members);
+	const kinds = summary ? summary.detail : kindBreakdown(members);
+	const rest = summary ? undefined : restCount(members);
 	const { display, factory } = foldGroupFactory(members.length, elapsedMs, folded, {
 		...(kinds !== undefined ? { kinds } : {}),
 		...(rest !== undefined ? { rest } : {}),
+		...(summary ? { title: summary.title } : {}),
 	});
 	const block = transcript.mount(factory, { compact: () => true });
 	const live = signal(true);

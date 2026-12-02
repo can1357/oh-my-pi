@@ -306,6 +306,7 @@ import {
 	cfgComposerTokenRate,
 	cfgComposerProviderIcon,
 	cfgDisplayAdvisorCollapsedLines,
+	cfgDisplayAutoCollapseKeepTurns,
 	cfgDisplayAutoCollapseToolActivity,
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
@@ -516,6 +517,7 @@ const cfgLiveUiSettings = combine({
 	"compaction.methodOrder": cfgCompactionMethodOrder,
 	"display.toolActivity": cfgDisplayToolActivity,
 	"display.autoCollapseToolActivity": cfgDisplayAutoCollapseToolActivity,
+	"display.autoCollapseKeepTurns": cfgDisplayAutoCollapseKeepTurns,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
 	"terminal.programStatus": cfgTerminalProgramStatus,
@@ -766,6 +768,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
 		autoCollapseOlder: signal(false),
+		autoCollapseKeepTurns: signal(0),
 	};
 
 	isInitialized = false;
@@ -3432,6 +3435,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
 		display.autoCollapseOlder.set(cfgDisplayAutoCollapseToolActivity.get(this.settings));
+		display.autoCollapseKeepTurns.set(cfgDisplayAutoCollapseKeepTurns.get(this.settings));
 		setMarkdownLook({
 			colorful: cfgTuiColorfulMarkdown.get(this.settings),
 			mermaid: cfgTuiRenderMermaid.get(this.settings),
@@ -3484,7 +3488,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.toolOutputExpanded = false;
 			resetDisplay = true;
 		}
-		if (any("terminal.showImages", "display.shellVisualization", "display.autoCollapseToolActivity"))
+		if (
+			any(
+				"terminal.showImages",
+				"display.shellVisualization",
+				"display.autoCollapseToolActivity",
+				"display.autoCollapseKeepTurns",
+			)
+		)
 			this.#syncTranscriptDisplaySettings();
 		if (any("tui.autoGraph")) {
 			this.#applyAutoGraphSetting();

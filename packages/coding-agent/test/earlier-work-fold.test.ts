@@ -1,0 +1,243 @@
+/**
+ * `Earlier work`: under the automatic rule, settled turns above the
+ * `display.autoCollapseKeepTurns` most recent prompts fold into one row standing for
+ * whole turns (prompts, span rows and replies). The row grows as turns age, a turn
+ * still running or ended by an error stays drawn, and the row opens like any fold.
+ */
+import { beforeAll, describe, expect, it } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { UiNode } from "@oh-my-pi/pi-tui";
+import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
+import { initTheme } from "../src/ui/theme/service";
+import { nativeShell } from "./helpers/native-shell";
+import { contextDisplay, createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+
+beforeAll(() => {
+	initTheme();
+});
+
+function prompt(text: string): AgentMessage {
+	return { role: "user", content: text, timestamp: 1 } as AgentMessage;
+}
+
+function reply(text: string, stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-test",
+		stopReason,
+		...(stopReason === "error" ? { errorMessage: text } : {}),
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		timestamp: 1,
+	} as AssistantMessage;
+}
+
+function outputOf(id: string): string {
+	return Array.from({ length: 4 }, (_, i) => `out-${id}-line-${i}`).join("\n");
+}
+
+function bash(ctx: InteractiveModeContext, id: string, done = true): PendingTool {
+	const pending = ctx.presentToolCall({
+		name: "bash",
+		args: { command: `echo ${id}` },
+		tool: undefined,
+		id,
+		cwd: "/",
+	});
+	pending.setArgsComplete(id);
+	pending.setExecutionStarted(id);
+	if (done) pending.updateResult({ content: [{ type: "text", text: outputOf(id) }], details: {} }, false, id);
+	return pending;
+}
+
+/** One whole turn: its prompt, a settled card and a final answer. */
+function turn(ctx: InteractiveModeContext, name: string): void {
+	ctx.presentMessage(prompt(`prompt-${name}`));
+	bash(ctx, name);
+	ctx.presentAssistant(reply(`answer-${name}`)).finalized.set(true);
+}
+
+function autoCtx(keep: number): InteractiveModeContext {
+	const ctx = createInteractiveModeContext();
+	contextDisplay(ctx).autoCollapseOlder.set(true);
+	contextDisplay(ctx).autoCollapseKeepTurns.set(keep);
+	return ctx;
+}
+
+function shows(ctx: InteractiveModeContext, text: string): boolean {
+	return renderTranscript(ctx).some(row => row.includes(text));
+}
+
+function earlierRows(ctx: InteractiveModeContext): string[] {
+	return renderTranscript(ctx).filter(row => row.includes("Earlier work"));
+}
+
+/** The `Earlier work` rows' toggle nodes, in transcript order. */
+function earlierNodes(ctx: InteractiveModeContext): UiNode[] {
+	const rows: UiNode[] = [];
+	for (const block of ctx.shell.transcript.blocks()) {
+		const stack = [block.node];
+		while (stack.length > 0) {
+			const node = stack.pop()!;
+			const props = node.props();
+			if (
+				"role" in props &&
+				props.role === "omp.fold-group" &&
+				"term" in props &&
+				typeof props.term === "object" &&
+				props.term !== null &&
+				"title" in props.term &&
+				props.term.title === "Earlier work"
+			)
+				rows.push(node);
+			stack.push(...node.children());
+		}
+	}
+	return rows;
+}
+
+function toggle(node: UiNode, collapsed: boolean): void {
+	node.handlers.onToggle?.(collapsed, { type: "toggle", key: "", collapsed });
+}
+
+describe("earlier work", () => {
+	it("folds the turns above the kept ones into one row that grows as turns age", () => {
+		const ctx = autoCtx(2);
+		turn(ctx, "one");
+		turn(ctx, "two");
+		turn(ctx, "three");
+		expect(earlierRows(ctx)).toHaveLength(1);
+		expect(earlierRows(ctx)[0]).toContain("1 turn");
+		ctx.presentMessage(prompt("prompt-four"));
+
+		let rows = earlierRows(ctx);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toContain("2 turns");
+		// Whole turns stow: their prompts and answers too; the kept turns stay as they are.
+		expect(shows(ctx, "prompt-one")).toBe(false);
+		expect(shows(ctx, "answer-two")).toBe(false);
+		expect(shows(ctx, "prompt-three")).toBe(true);
+		expect(shows(ctx, "answer-three")).toBe(true);
+		expect(shows(ctx, "prompt-four")).toBe(true);
+
+		bash(ctx, "four");
+		ctx.presentMessage(prompt("prompt-five"));
+		// The next aged turn joins the same row instead of starting a second one.
+		rows = earlierRows(ctx);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toContain("3 turns");
+		expect(shows(ctx, "prompt-three")).toBe(false);
+	});
+
+	it("stays off without the automatic rule or with no turns to keep", () => {
+		const manual = createInteractiveModeContext();
+		contextDisplay(manual).autoCollapseKeepTurns.set(1);
+		for (const name of ["one", "two", "three"]) turn(manual, name);
+		manual.collapseOlderToolActivity();
+		expect(earlierRows(manual)).toHaveLength(0);
+		expect(shows(manual, "prompt-one")).toBe(true);
+
+		const never = autoCtx(0);
+		for (const name of ["one", "two", "three"]) turn(never, name);
+		expect(earlierRows(never)).toHaveLength(0);
+		expect(shows(never, "answer-one")).toBe(true);
+	});
+
+	it("a turn ended by an error or still running stays drawn and splits the run", () => {
+		const ctx = autoCtx(1);
+		turn(ctx, "one");
+		ctx.presentMessage(prompt("prompt-two"));
+		ctx.presentAssistant(reply("provider exploded", "error")).finalized.set(true);
+		ctx.presentMessage(prompt("prompt-three"));
+		const slow = bash(ctx, "slow", false);
+		turn(ctx, "four");
+		ctx.presentMessage(prompt("prompt-five"));
+
+		// One row above the failed turn, one between the running turn and the kept one.
+		expect(earlierRows(ctx)).toHaveLength(2);
+		expect(shows(ctx, "prompt-one")).toBe(false);
+		expect(shows(ctx, "prompt-two")).toBe(true);
+		expect(shows(ctx, "provider exploded")).toBe(true);
+		expect(shows(ctx, "prompt-three")).toBe(true);
+		expect(ctx.shell.transcript.indexOf(slow.block)).toBeGreaterThanOrEqual(0);
+		expect(shows(ctx, "prompt-four")).toBe(false);
+
+		// Once the card settles, the next prompt folds its turn and merges the rows around it.
+		slow.updateResult({ content: [{ type: "text", text: outputOf("slow") }], details: {} }, false, "slow");
+		ctx.presentMessage(prompt("prompt-six"));
+		const rows = earlierRows(ctx);
+		expect(rows).toHaveLength(2);
+		expect(rows[0]).toContain("1 turn");
+		expect(rows[1]).toContain("3 turns");
+		expect(shows(ctx, "prompt-two")).toBe(true);
+		expect(shows(ctx, "prompt-three")).toBe(false);
+	});
+
+	it("opens to its turns in order; the automatic rule leaves it open and the collapse key refolds it", () => {
+		const ctx = autoCtx(1);
+		turn(ctx, "one");
+		turn(ctx, "two");
+		ctx.presentMessage(prompt("prompt-three"));
+		expect(earlierRows(ctx)[0]).toContain("2 turns");
+
+		toggle(earlierNodes(ctx)[0]!, false);
+		const rows = renderTranscript(ctx);
+		const at = (text: string) => rows.findIndex(row => row.includes(text));
+		expect(at("prompt-one")).toBeGreaterThan(at("Earlier work"));
+		expect(at("answer-one")).toBeGreaterThan(at("prompt-one"));
+		expect(at("prompt-two")).toBeGreaterThan(at("answer-one"));
+		// The turns' own span rows stay folded inside.
+		expect(shows(ctx, "out-one-line-0")).toBe(false);
+
+		ctx.presentMessage(prompt("prompt-four"));
+		expect(shows(ctx, "prompt-one")).toBe(true);
+		expect(shows(ctx, "prompt-three")).toBe(true);
+
+		ctx.collapseOlderToolActivity();
+		expect(earlierRows(ctx)).toHaveLength(1);
+		expect(earlierRows(ctx)[0]).toContain("3 turns");
+		expect(shows(ctx, "prompt-one")).toBe(false);
+	});
+
+	it("Ctrl+O opens the row and the span rows inside it", () => {
+		const ctx = autoCtx(1);
+		turn(ctx, "one");
+		ctx.presentMessage(prompt("prompt-two"));
+		expect(shows(ctx, "prompt-one")).toBe(false);
+
+		ctx.toolOutputExpanded = true;
+		const rows = renderTranscript(ctx);
+		const at = (text: string) => rows.findIndex(row => row.includes(text));
+		expect(at("prompt-one")).toBeGreaterThanOrEqual(0);
+		expect(at("out-one-line-0")).toBeGreaterThan(at("prompt-one"));
+		expect(at("prompt-two")).toBeGreaterThan(at("out-one-line-0"));
+	});
+
+	it("reaches Tern as one collapsed fold card standing for the turns", async () => {
+		const ctx = autoCtx(1);
+		turn(ctx, "one");
+		turn(ctx, "two");
+		ctx.presentMessage(prompt("prompt-three"));
+		await using ui = await nativeShell(ctx.shell);
+		ui.surface();
+		const cards = [...ui.tern.doc(ui.sf).nodes.values()].filter(
+			node => (node.p as { role?: string }).role === "omp.fold-group",
+		);
+		const earlier = cards.find(node => (node.p as { head?: { t: string }[] }).head?.[0]?.t === "Earlier work");
+		expect(earlier).toBeDefined();
+		const props = earlier!.p as { meta?: string; collapsed?: boolean };
+		expect(props.meta).toContain("2 turns");
+		expect(props.collapsed).toBe(true);
+		expect([...ui.tern.doc(ui.sf).nodes.values()].some(node => node.k === "tool")).toBe(false);
+	});
+});

@@ -966,6 +966,26 @@ export const cfgDisplayAutoCollapseToolActivity = register({
 	},
 });
 
+export const cfgDisplayAutoCollapseKeepTurns = register({
+	id: "display.autoCollapseKeepTurns",
+	type: "number",
+	default: 3,
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Turns Before Earlier Work",
+		description:
+			"With Auto-Collapse Older Activity on, how many recent turns keep their own rows; settled turns above them fold into one Earlier work row (a turn still running or ended by an error stays)",
+		options: [
+			{ value: "0", label: "Never", description: "Every turn keeps its own rows." },
+			{ value: "1", label: "1 turn" },
+			{ value: "3", label: "3 turns", description: "Default." },
+			{ value: "5", label: "5 turns" },
+			{ value: "10", label: "10 turns" },
+		],
+	},
+});
+
 /** {@link cfgDisplayToolActivity}'s value. */
 export type ToolActivityMode = (typeof TOOL_ACTIVITY_MODES)[number];
 

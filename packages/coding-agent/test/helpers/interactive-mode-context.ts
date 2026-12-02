@@ -506,6 +506,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				mcpMarkdown: signal(false),
 				readPreview: signal(false),
 				autoCollapseOlder: display.autoCollapseOlder,
+				autoCollapseKeepTurns: display.autoCollapseKeepTurns,
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),
@@ -537,6 +538,7 @@ export interface ContextDisplay {
 	readonly proseOnlyThinking: Signal<boolean>;
 	readonly expandThinkingBlocks: Signal<boolean>;
 	readonly autoCollapseOlder: Signal<boolean>;
+	readonly autoCollapseKeepTurns: Signal<number>;
 }
 
 const displays = new WeakMap<object, ContextDisplay>();
@@ -549,6 +551,7 @@ function createDisplay(): ContextDisplay {
 		proseOnlyThinking: signal(true),
 		expandThinkingBlocks: signal(false),
 		autoCollapseOlder: signal(false),
+		autoCollapseKeepTurns: signal(0),
 	};
 }
 
