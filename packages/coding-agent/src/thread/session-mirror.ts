@@ -1,9 +1,10 @@
 /**
  * Wire model of agent sessions homed on another thread.
  *
- * A worker's `SessionPublisher` pushes a {@link SessionMirrorState} (plus the
+ * A worker's `SessionPublisher` pushes a {@link PublishedSessionState} (plus the
  * message list and, while watched, the event stream) to the main thread, where
- * a `RemoteAgentSession` serves the {@link AgentSessionHandle} surface from it.
+ * a `RemoteAgentSession` serves the {@link AgentSessionHandle} surface from it,
+ * deriving on main what reads main-owned data (see {@link PublishedSessionState}).
  * Workers reach sessions homed elsewhere through `PeerAgentSession`, which
  * reads the same fields from main through {@link SessionBridgeProtocol.read}.
  *
@@ -16,14 +17,14 @@
  * {@link toWireData}, which strips functions and flattens foreign class
  * instances so a session's state never drags live objects across a link. The
  * exceptions are main-owned objects a worker session was built over (its
- * model registry, async job manager, settings), which travel back to main as
- * references to the originals.
+ * model registry, async job manager, settings, extension-root provider), which
+ * travel back to main as references to the originals.
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { IrcMessage } from "../irc/irc-types";
+import type { TodoPhase } from "../tools/details/todo";
 import type { AsyncJobManagerApi } from "../async";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -33,6 +34,8 @@ import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
 import type {
+	AgentModelChange,
+	AgentModelSelectionState,
 	AgentSessionAdvisorOverview,
 	AgentSessionHandle,
 	AgentViewToolSchema,
@@ -54,10 +57,118 @@ import type {
 import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
-import type { ModelUsageRecord, SessionEntry, UsageStatistics } from "../session/session-entries";
+import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } from "../session/session-entries";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { TokenRateSnapshot } from "../utils/token-rate";
 import type { RemoteObject, RpcMethod } from "./rpc";
+
+/**
+ * What main's `TokenRateMirror` of a watched session lacks after a forwarded
+ * event: the worker meter's full snapshot once it changed beyond appending,
+ * else the text it appended to its open bucket — `true` when that is exactly
+ * the event's {@link meteredDelta}. Absent when the meter did not change.
+ */
+export type TokenRateUpdate = TokenRateSnapshot | string | true;
+
+/**
+ * How one wire value became the next ({@link diffWireValue}): `v` replaces it, `a` appends to a
+ * string, `o` patches a plain record's fields (`d`: fields removed), `l` resizes an array and
+ * `i` patches its entries.
+ */
+export type WirePatch =
+	| { readonly v: unknown }
+	| { readonly a: string }
+	| { readonly o: Readonly<Record<string, WirePatch>>; readonly d?: readonly string[] }
+	| { readonly l: number; readonly i: ReadonlyArray<readonly [index: number, patch: WirePatch]> };
+
+/**
+ * A streamed `message_update` whose message (which its `assistantMessageEvent.partial` is)
+ * crosses as a patch of the message forwarded before it: the full partial grows with every
+ * delta, and re-sending it made one streamed message cost quadratic bytes.
+ */
+export interface WireStreamUpdate {
+	readonly type: "message_update";
+	readonly assistantMessageEvent: Readonly<Record<string, unknown>>;
+	readonly patch: WirePatch;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const proto: unknown = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Patch turning `previous` into `next`, its values in {@link toWireData} form; undefined when
+ * they are identical. Unchanged subtrees must keep their identity (the agent loop's
+ * incremental snapshots share every untouched block), so the walk is proportional to what
+ * changed.
+ */
+export function diffWireValue(previous: unknown, next: unknown): WirePatch | undefined {
+	if (previous === next) return undefined;
+	if (typeof previous === "string" && typeof next === "string") {
+		return next.length > previous.length && next.startsWith(previous)
+			? { a: next.slice(previous.length) }
+			: { v: next };
+	}
+	if (Array.isArray(previous) && Array.isArray(next)) {
+		const entries: Array<readonly [number, WirePatch]> = [];
+		for (let index = 0; index < next.length; index++) {
+			const patch = index < previous.length ? diffWireValue(previous[index], next[index]) : { v: wire(next[index]) };
+			if (patch) entries.push([index, patch]);
+		}
+		return entries.length === 0 && previous.length === next.length ? undefined : { l: next.length, i: entries };
+	}
+	if (isPlainObject(previous) && isPlainObject(next)) {
+		const fields: Record<string, WirePatch> = {};
+		let changed = false;
+		for (const key in next) {
+			if (!Object.hasOwn(next, key)) continue;
+			const value = next[key];
+			if (typeof value === "function" || typeof value === "symbol") continue;
+			const patch = Object.hasOwn(previous, key) ? diffWireValue(previous[key], value) : { v: wire(value) };
+			if (!patch) continue;
+			fields[key] = patch;
+			changed = true;
+		}
+		const removed: string[] = [];
+		// A field the wire drops (function, symbol) counts as absent on both sides.
+		const crosses = (value: unknown): boolean => typeof value !== "function" && typeof value !== "symbol";
+		for (const key in previous) {
+			if (!Object.hasOwn(previous, key) || !crosses(previous[key])) continue;
+			if (!Object.hasOwn(next, key) || !crosses(next[key])) removed.push(key);
+		}
+		if (!changed && removed.length === 0) return undefined;
+		return removed.length > 0 ? { o: fields, d: removed } : { o: fields };
+	}
+	return { v: wire(next) };
+}
+
+/** Apply a {@link diffWireValue} patch to `previous`, copying only the changed path. */
+export function applyWirePatch(previous: unknown, patch: WirePatch): unknown {
+	if ("v" in patch) return patch.v;
+	if ("a" in patch) return `${previous as string}${patch.a}`;
+	if ("l" in patch) {
+		const copy = (previous as unknown[]).slice(0, patch.l);
+		copy.length = patch.l;
+		for (const [index, entry] of patch.i) copy[index] = applyWirePatch(copy[index], entry);
+		return copy;
+	}
+	const copy: Record<string, unknown> = { ...(previous as Record<string, unknown>) };
+	if (patch.d) for (const key of patch.d) Reflect.deleteProperty(copy, key);
+	for (const key in patch.o) copy[key] = applyWirePatch(copy[key], patch.o[key]);
+	return copy;
+}
+
+/** Streamed text a `message_update` carries for the tok/s meter, if any. */
+export function meteredDelta(event: AgentSessionEvent): string | undefined {
+	if (event.type !== "message_update") return undefined;
+	const delta = event.assistantMessageEvent;
+	return delta.type === "text_delta" || delta.type === "thinking_delta" || delta.type === "toolcall_delta"
+		? delta.delta
+		: undefined;
+}
 
 /** Data a session homed on another thread exposes synchronously. */
 export interface SessionMirrorState {
@@ -78,11 +189,30 @@ export interface SessionMirrorState {
 	cwd: string;
 	artifactsDir: string | null;
 	usageStatistics: UsageStatistics;
+	forkBaseline: SessionSpend | undefined;
 	sessionStats: SessionStats;
 	advisorOverview: AgentSessionAdvisorOverview;
 	sessionAgents: AgentDefinition[];
 	hindsightActive: boolean;
 	effectiveExtensionRoots: EffectiveExtensionRoots;
+}
+
+/**
+ * What a worker's publisher keeps main's mirror of one session current with:
+ * {@link SessionMirrorState} minus what main derives from its own data, so a
+ * flush never reads main synchronously. The mirror adds the subagent tree's AI
+ * credits to `ownSessionStats` from main's registry, and evaluates a main-owned
+ * extension-root provider on main.
+ */
+export interface PublishedSessionState extends Omit<SessionMirrorState, "sessionStats" | "effectiveExtensionRoots"> {
+	/** `getSessionStats()` without `aiu`, whose subagent-tree part main sums from its registry. */
+	ownSessionStats: SessionStats;
+	/**
+	 * The session's extension roots: the provider itself when it is main's own
+	 * (a worker spawn's or revive's inherited policy, sent back as the original),
+	 * otherwise the value the worker-local provider returned.
+	 */
+	extensionRoots: EffectiveExtensionRoots | (() => EffectiveExtensionRoots);
 }
 
 /** One field of {@link SessionMirrorState}. */
@@ -203,7 +333,7 @@ export interface SessionOpened {
 	readonly agentId: string | undefined;
 	/** The worker's publisher, imported on main as a `SessionHostClient`. */
 	readonly host: object;
-	readonly state: SessionMirrorState;
+	readonly state: PublishedSessionState;
 	readonly messages: AgentMessage[];
 	/** Main registry the session's registry mirrors; null when the worker built its own. */
 	readonly modelRegistry: ModelRegistry | null;
@@ -217,6 +347,7 @@ export interface SessionAbortOptions {
 	reason?: string;
 	preserveCompaction?: boolean;
 	deliverQueuedMessages?: boolean;
+	detachTools?: boolean;
 }
 
 /**
@@ -231,6 +362,7 @@ export type SessionHostProtocol = {
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[], void>;
+	applyAgentModelChange: RpcMethod<[change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
@@ -277,15 +409,23 @@ export type SessionHostProtocol = {
  */
 export type SessionBridgeProtocol = {
 	opened: RpcMethod<[opened: SessionOpened], void>;
-	patch: RpcMethod<[key: string, patch: Partial<SessionMirrorState>], void>;
+	patch: RpcMethod<[key: string, patch: Partial<PublishedSessionState>], void>;
 	messages: RpcMethod<[key: string, delta: SessionMessagesDelta], void>;
-	event: RpcMethod<[key: string, event: AgentSessionEvent], void>;
+	/** A forwarded event, with what main's tok/s mirror lacks after it (see {@link TokenRateUpdate}). */
+	event: RpcMethod<
+		[key: string, event: AgentSessionEvent | WireStreamUpdate, tokenRate: TokenRateUpdate | undefined],
+		void
+	>;
 	runState: RpcMethod<[key: string, state: SessionRunState], void>;
 	/**
-	 * Watch started: the full view state, and what main's entry list (kept across
-	 * watches) lacks; undefined when it is current.
+	 * Watch started: the full view state, what main's entry list (kept across
+	 * watches) lacks (undefined when it is current), and the session's tok/s
+	 * meter, which main then keeps current from forwarded events.
 	 */
-	view: RpcMethod<[key: string, state: SessionViewState, entries: SessionEntriesDelta | undefined], void>;
+	view: RpcMethod<
+		[key: string, state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot],
+		void
+	>;
 	viewPatch: RpcMethod<[key: string, patch: Partial<SessionViewState>], void>;
 	/**
 	 * Synchronous, from the agent's queued-message gate: queued entries `ids` are
@@ -306,6 +446,7 @@ export type SessionBridgeProtocol = {
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
+	applyAgentModelChange: RpcMethod<[session: AgentSessionHandle, change: AgentModelChange], AgentModelSelectionState>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
@@ -334,6 +475,7 @@ export const SESSION_STATE_READERS: {
 	cwd: session => session.sessionManager.getCwd(),
 	artifactsDir: session => session.sessionManager.getArtifactsDir(),
 	usageStatistics: session => toWireData(session.sessionManager.getUsageStatistics()),
+	forkBaseline: session => toWireData(session.sessionManager.getForkBaseline()),
 	sessionStats: session => toWireData(session.getSessionStats()),
 	advisorOverview: session => toWireData(session.getAdvisorStatusOverview()),
 	sessionAgents: session => toWireData(session.getSessionAgents()),

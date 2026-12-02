@@ -1,32 +1,26 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { OAuthCredential, UsageReport } from "@oh-my-pi/pi-ai";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { Model, OAuthCredential, UsageReport } from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { credentialPinHash, recordCredentialPin } from "@oh-my-pi/pi-coding-agent/session/credential-pin";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-const taskAgent: AgentDefinition = {
-	name: "task",
-	description: "General-purpose task agent",
-	systemPrompt: "Do the assigned work.",
-	source: "bundled",
-};
+const PARENT = "parent-provider-session";
+const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 
-function oauthCredential(suffix: string): OAuthCredential {
+function oauthCredential(suffix: string, orgId?: string): OAuthCredential {
 	return {
 		type: "oauth",
 		access: `access-${suffix}`,
@@ -34,6 +28,7 @@ function oauthCredential(suffix: string): OAuthCredential {
 		expires: Date.now() + 60 * 60_000,
 		accountId: `account-${suffix}`,
 		email: `${suffix}@example.com`,
+		...(orgId ? { orgId } : {}),
 	};
 }
 
@@ -87,492 +82,269 @@ function reserveAuthStorage(): AuthStorage {
 	});
 }
 
-function metadataUserId(metadata: Record<string, unknown> | undefined): {
-	session_id: unknown;
-	account_uuid: unknown;
-} {
-	const encoded = metadata?.user_id;
-	if (typeof encoded !== "string") throw new Error("Expected encoded user metadata");
-	const decoded: unknown = JSON.parse(encoded);
-	if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
-		throw new Error("Expected user metadata object");
-	}
-	return {
-		session_id: "session_id" in decoded ? decoded.session_id : undefined,
-		account_uuid: "account_uuid" in decoded ? decoded.account_uuid : undefined,
-	};
+function userMeta(session: AgentSession): { session_id: unknown; account_uuid: unknown } {
+	return JSON.parse(session.agent.metadataForProvider("anthropic")?.user_id as string);
 }
 
-function subprocessResult(id: string): SingleResult {
-	return {
-		index: 0,
-		id,
-		agent: "task",
-		agentSource: "bundled",
-		task: "Inspect the target.",
-		assignment: "Inspect the target.",
-		exitCode: 0,
-		output: "done",
-		stderr: "",
-		truncated: false,
-		durationMs: 1,
-		tokens: 0,
-		requests: 1,
-	};
+const keyOf = async (session: AgentSession, target: Model = model) =>
+	resolveApiKeyOnce(await session.agent.getApiKey!(target));
+
+/** Routes the task tool to a recorder instead of spawning subprocesses. */
+function recordTaskDispatch(): executorModule.ExecutorOptions[] {
+	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
+		agents: [{ name: "task", description: "General-purpose task agent", systemPrompt: "Do it.", source: "bundled" }],
+		projectAgentsDir: null,
+	});
+	const dispatched: executorModule.ExecutorOptions[] = [];
+	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+		dispatched.push(options);
+		return {
+			index: 0,
+			id: options.id ?? "task",
+			agent: "task",
+			agentSource: "bundled",
+			task: "Inspect the target.",
+			assignment: "Inspect the target.",
+			exitCode: 0,
+			output: "done",
+			stderr: "",
+			truncated: false,
+			durationMs: 1,
+			tokens: 0,
+			requests: 1,
+		};
+	});
+	return dispatched;
 }
 
-afterEach(() => {
-	vi.restoreAllMocks();
-	AgentLifecycleManager.resetGlobalForTests();
-	AgentRegistry.resetGlobalForTests();
-});
+async function runTasks(session: AgentSession, ...names: string[]): Promise<void> {
+	await session.getToolByName("task")!.execute("task-call", {
+		context: "Check the targets.",
+		tasks: names.map(name => ({ agent: "task", name, task: `Inspect ${name}.` })),
+	});
+}
 
 describe("task subagent OAuth pin inheritance", () => {
-	it("keeps inherited credentials and metadata on the parent's account affinity", async () => {
-		const tempDir = TempDir.createSync("@pi-subagent-auth-pin-");
-		const authStorage = createInMemoryAuthStorage();
-		const sessions: AgentSession[] = [];
-		try {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			const otherProviderModel = getBundledModel("openai", "gpt-5-mini");
-			if (!model || !otherProviderModel) throw new Error("Expected bundled test models");
-			await authStorage.credentials.set("anthropic", [oauthCredential("a"), oauthCredential("b")]);
-			authStorage.keys.setRuntime("openai", "openai-key");
-			const parentProviderSessionId = "parent-provider-session";
-			const accountB = authStorage.oauth
-				.accounts("anthropic", parentProviderSessionId)
-				.find(account => account.accountId === "account-b");
-			if (!accountB) throw new Error("Expected account B");
-			expect(authStorage.sessions.pin("anthropic", parentProviderSessionId, accountB.credentialId)).toBe(true);
+	let tempDir: TempDir;
+	const sessions: AgentSession[] = [];
+	const storages: AuthStorage[] = [];
 
-			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-			const settings = Settings.isolated({
-				"async.enabled": false,
-				"compaction.enabled": false,
-				"task.batch": true,
-				"task.isolation.enabled": false,
-				"todo.enabled": false,
-			});
-			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
-			const dispatched: executorModule.ExecutorOptions[] = [];
-			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-				dispatched.push(options);
-				return subprocessResult(options.id ?? "task");
-			});
-
-			const { session: parent } = await createAgentSession({
-				cwd: tempDir.path(),
-				agentDir: tempDir.path(),
-				sessionManager: SessionManager.inMemory(tempDir.path()),
-				authStorage,
-				modelRegistry,
-				settings,
-				model,
-				providerSessionId: parentProviderSessionId,
-				toolNames: ["task"],
-				disableExtensionDiscovery: true,
-			});
-			sessions.push(parent);
-			const parentTask = parent.getToolByName("task");
-			if (!parentTask) throw new Error("Expected parent task tool");
-			await parentTask.execute("parallel-task-call", {
-				context: "Check both targets.",
-				tasks: [
-					{ agent: "task", name: "ChildA", task: "Inspect target A." },
-					{ agent: "task", name: "ChildB", task: "Inspect target B." },
-				],
-			});
-
-			expect(dispatched).toHaveLength(2);
-			for (const childOptions of dispatched) {
-				expect(childOptions.getApiKey).toBeUndefined();
-				expect(childOptions.credentialSourceSessionId).toBe(parentProviderSessionId);
-			}
-
-			// The spawn captured the old affinity. A later parent `/fresh` cannot
-			// change which sticky credential is copied into either child.
-			parent.agent.sessionId = "rotated-parent-session";
-			const children: AgentSession[] = [];
-			for (const [index, childOptions] of dispatched.entries()) {
-				const providerSessionId = `child-provider-session-${index + 1}`;
-				const { session: child } = await createAgentSession({
-					cwd: tempDir.path(),
-					agentDir: tempDir.path(),
-					sessionManager: SessionManager.inMemory(tempDir.path()),
-					authStorage,
-					modelRegistry,
-					settings,
-					model,
-					providerSessionId,
-					getApiKey: childOptions.getApiKey,
-					credentialSourceSessionId: childOptions.credentialSourceSessionId,
-					toolNames: ["task"],
-					disableExtensionDiscovery: true,
-				});
-				sessions.push(child);
-				children.push(child);
-				const childGetApiKey = child.agent.getApiKey;
-				if (!childGetApiKey) throw new Error("Expected child credential resolver");
-				expect(await resolveApiKeyOnce(await childGetApiKey(model))).toBe("access-b");
-				expect(metadataUserId(child.agent.metadataForProvider("anthropic"))).toMatchObject({
-					session_id: providerSessionId,
-					account_uuid: "account-b",
-				});
-			}
-			const child = children[0];
-			if (!child) throw new Error("Expected first child session");
-			const childGetApiKey = child.agent.getApiKey;
-			if (!childGetApiKey) throw new Error("Expected first child credential resolver");
-			expect(await resolveApiKeyOnce(await childGetApiKey(otherProviderModel))).toBe("openai-key");
-
-			const childTask = child.getToolByName("task");
-			if (!childTask) throw new Error("Expected child task tool");
-			await childTask.execute("nested-task-call", {
-				context: "Check the nested target.",
-				tasks: [{ agent: "task", name: "Grandchild", task: "Inspect the nested target." }],
-			});
-
-			expect(dispatched).toHaveLength(3);
-			const nestedOptions = dispatched[2];
-			if (!nestedOptions) throw new Error("Expected nested child options");
-			expect(nestedOptions.getApiKey).toBeUndefined();
-			expect(nestedOptions.credentialSourceSessionId).toBe("child-provider-session-1");
-			const { session: grandchild } = await createAgentSession({
-				cwd: tempDir.path(),
-				agentDir: tempDir.path(),
-				sessionManager: SessionManager.inMemory(tempDir.path()),
-				authStorage,
-				modelRegistry,
-				settings,
-				model,
-				providerSessionId: "grandchild-provider-session",
-				getApiKey: nestedOptions.getApiKey,
-				credentialSourceSessionId: nestedOptions.credentialSourceSessionId,
-				toolNames: ["task"],
-				disableExtensionDiscovery: true,
-			});
-			sessions.push(grandchild);
-			const grandchildGetApiKey = grandchild.agent.getApiKey;
-			if (!grandchildGetApiKey) throw new Error("Expected grandchild credential resolver");
-			expect(await resolveApiKeyOnce(await grandchildGetApiKey(model))).toBe("access-b");
-			expect(metadataUserId(grandchild.agent.metadataForProvider("anthropic"))).toMatchObject({
-				session_id: "grandchild-provider-session",
-				account_uuid: "account-b",
-			});
-		} finally {
-			for (const session of sessions.reverse()) await session.dispose();
-			authStorage.close();
-			tempDir.removeSync();
-		}
+	beforeEach(() => {
+		tempDir = TempDir.createSync("@pi-subagent-auth-pin-");
 	});
 
-	// A parked subagent is revived by re-running createAgentSession with its spawn options
-	// (credentialSourceSessionId included) over its reopened transcript. The child's earlier
-	// run pinned `childAccount` there; the parent was pinned to `parentAccount` after.
-	async function reviveChildKey(
-		authStorage: AuthStorage,
-		childAccount: string,
-		parentAccount: string,
-		parentPinOptions?: { restoredAtMs: number },
-		oauthAccountPools?: Record<string, string[]>,
-	): Promise<string | undefined> {
-		const tempDir = TempDir.createSync("@pi-subagent-revive-pin-");
-		let child: AgentSession | undefined;
-		try {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled test model");
-			await authStorage.credentials.set("anthropic", [oauthCredential("a"), oauthCredential("b")]);
-			const childTranscript = SessionManager.inMemory(tempDir.path());
-			const childHash = credentialPinHash("anthropic", {
-				accountId: `account-${childAccount}`,
-				email: `${childAccount}@example.com`,
-			});
-			if (!childHash) throw new Error("Expected a pin hash");
-			childTranscript.appendCredentialPin("anthropic", childHash);
+	afterEach(async () => {
+		for (const session of sessions.splice(0).reverse()) if (!session.isDisposed) await session.dispose();
+		for (const storage of storages.splice(0)) storage.close();
+		tempDir.removeSync();
+		vi.restoreAllMocks();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+	});
 
-			const parentProviderSessionId = "parent-provider-session";
-			const parentCredential = authStorage.oauth
-				.accounts("anthropic", parentProviderSessionId)
-				.find(account => account.accountId === `account-${parentAccount}`);
-			if (!parentCredential) throw new Error("Expected the parent's account");
-			expect(
-				authStorage.sessions.pin(
-					"anthropic",
-					parentProviderSessionId,
-					parentCredential.credentialId,
-					parentPinOptions,
-				),
-			).toBe(true);
-
-			({ session: child } = await createAgentSession({
+	/** Seeds `credentials` (default accounts a and b) and returns a session opener sharing one registry. */
+	async function env(
+		auth: AuthStorage,
+		settings: Record<string, unknown> = {},
+		credentials = [oauthCredential("a"), oauthCredential("b")],
+	) {
+		storages.push(auth);
+		await auth.credentials.set("anthropic", credentials);
+		const modelRegistry = new ModelRegistry(auth, tempDir.join("models.yml"));
+		const resolvedSettings = Settings.isolated({
+			"async.enabled": false,
+			"compaction.enabled": false,
+			"task.batch": true,
+			"task.isolation.enabled": false,
+			"todo.enabled": false,
+			...settings,
+		});
+		const open = async (extra: Partial<CreateAgentSessionOptions>): Promise<AgentSession> => {
+			const { session } = await createAgentSession({
 				cwd: tempDir.path(),
 				agentDir: tempDir.path(),
-				sessionManager: childTranscript,
-				authStorage,
-				modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-				settings: Settings.isolated({ "async.enabled": false, "compaction.enabled": false }),
+				sessionManager: SessionManager.inMemory(tempDir.path()),
+				authStorage: auth,
+				modelRegistry,
+				settings: resolvedSettings,
 				model,
-				credentialSourceSessionId: parentProviderSessionId,
-				oauthAccountPools,
 				toolNames: ["read"],
 				disableExtensionDiscovery: true,
-			}));
-			const childGetApiKey = child.agent.getApiKey;
-			if (!childGetApiKey) throw new Error("Expected child credential resolver");
-			return await resolveApiKeyOnce(await childGetApiKey(model));
-		} finally {
-			await child?.dispose();
-			authStorage.close();
-			tempDir.removeSync();
-		}
+				...extra,
+			});
+			sessions.push(session);
+			return session;
+		};
+		const pin = (account: string, options?: { restoredAtMs: number }) => {
+			const stored = auth.oauth
+				.accounts("anthropic", PARENT)
+				.find(entry => entry.accountId === `account-${account}`);
+			expect(auth.sessions.pin("anthropic", PARENT, stored!.credentialId, options)).toBe(true);
+		};
+		return { modelRegistry, open, pin };
 	}
 
-	it("keeps a revived child's own warm transcript pin over the parent's automatic affinity", async () => {
-		const key = await reviveChildKey(createInMemoryAuthStorage(), "b", "a", { restoredAtMs: Date.now() });
-		expect(key).toBe("access-b");
+	it("keeps inherited credentials and metadata on the parent's account affinity", async () => {
+		const auth = createInMemoryAuthStorage();
+		const { open, pin } = await env(auth);
+		auth.keys.setRuntime("openai", "openai-key");
+		pin("b");
+		const dispatched = recordTaskDispatch();
+		const parent = await open({ providerSessionId: PARENT, toolNames: ["task"] });
+		await runTasks(parent, "ChildA", "ChildB");
+
+		expect(dispatched.map(o => [o.getApiKey, o.credentialSourceSessionId])).toEqual([
+			[undefined, PARENT],
+			[undefined, PARENT],
+		]);
+		// The spawn captured the old affinity; a later parent `/fresh` cannot change it.
+		parent.agent.sessionId = "rotated-parent-session";
+		const openChild = async (options: executorModule.ExecutorOptions, providerSessionId: string) => {
+			const child = await open({
+				providerSessionId,
+				getApiKey: options.getApiKey,
+				credentialSourceSessionId: options.credentialSourceSessionId,
+				toolNames: ["task"],
+			});
+			expect(await keyOf(child)).toBe("access-b");
+			expect(userMeta(child)).toMatchObject({ session_id: providerSessionId, account_uuid: "account-b" });
+			return child;
+		};
+		const child = await openChild(dispatched[0]!, "child-provider-session-1");
+		await openChild(dispatched[1]!, "child-provider-session-2");
+		expect(await keyOf(child, getBundledModel("openai", "gpt-5-mini"))).toBe("openai-key");
+
+		await runTasks(child, "Grandchild");
+		expect(dispatched[2]?.getApiKey).toBeUndefined();
+		expect(dispatched[2]?.credentialSourceSessionId).toBe("child-provider-session-1");
+		await openChild(dispatched[2]!, "grandchild-provider-session");
 	});
 
-	it("moves a revived child onto the parent's explicit pin over its transcript pin", async () => {
-		expect(await reviveChildKey(createInMemoryAuthStorage(), "b", "a")).toBe("access-a");
-	});
-
-	it("keeps the parent's explicit pin explicit in a revived child pinned to the same account", async () => {
-		expect(await reviveChildKey(reserveAuthStorage(), "b", "b")).toBe("access-b");
-	});
-
-	it("keeps a revived child inside its account pool over the parent's explicit pin", async () => {
-		const key = await reviveChildKey(createInMemoryAuthStorage(), "b", "a", undefined, {
-			anthropic: ["email:b@example.com"],
+	// A parked subagent is revived by re-running createAgentSession with its spawn options over
+	// its reopened transcript, where its earlier run pinned `childAccount`.
+	it.each([
+		{
+			name: "keeps its warm transcript pin over the parent's automatic affinity",
+			parent: "a",
+			restored: true,
+			expected: "access-b",
+		},
+		{ name: "moves onto the parent's explicit pin over its transcript pin", parent: "a", expected: "access-a" },
+		{
+			name: "keeps the parent's same-account explicit pin explicit",
+			parent: "b",
+			reserve: true,
+			expected: "access-b",
+		},
+		{
+			name: "stays inside its account pool over the parent's explicit pin",
+			parent: "a",
+			pool: true,
+			expected: "access-b",
+		},
+	])("revived child $name", async ({ parent, restored, reserve, pool, expected }) => {
+		const { open, pin } = await env(reserve ? reserveAuthStorage() : createInMemoryAuthStorage());
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		sessionManager.appendCredentialPin(
+			"anthropic",
+			credentialPinHash("anthropic", { accountId: "account-b", email: "b@example.com" })!,
+		);
+		pin(parent, restored ? { restoredAtMs: Date.now() } : undefined);
+		const child = await open({
+			sessionManager,
+			credentialSourceSessionId: PARENT,
+			oauthAccountPools: pool ? { anthropic: ["email:b@example.com"] } : undefined,
 		});
-		expect(key).toBe("access-b");
+		expect(await keyOf(child)).toBe(expected);
 	});
 
 	it("keeps a child explicit through revival when the parent's pin predates its first run", async () => {
-		const tempDir = TempDir.createSync("@pi-subagent-revive-pin-");
-		const authStorage = reserveAuthStorage();
-		let child: AgentSession | undefined;
-		try {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled test model");
-			await authStorage.credentials.set("anthropic", [oauthCredential("a"), oauthCredential("b")]);
-			const parentProviderSessionId = "parent-provider-session";
-			const accountB = authStorage.oauth.accounts("anthropic").find(account => account.accountId === "account-b");
-			if (!accountB) throw new Error("Expected account B");
-			expect(authStorage.sessions.pin("anthropic", parentProviderSessionId, accountB.credentialId)).toBe(true);
+		const auth = reserveAuthStorage();
+		const { open, pin } = await env(auth);
+		pin("b");
+		const transcript = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
+		// The child's first run records B in its transcript, then a later turn.
+		const firstRun = await open({ sessionManager: transcript, credentialSourceSessionId: PARENT });
+		expect(await keyOf(firstRun)).toBe("access-b");
+		const childSessionId = transcript.getSessionId();
+		recordCredentialPin(auth, transcript, childSessionId, "anthropic");
+		const laterTurn = createAssistantMessage("earlier child turn");
+		laterTurn.timestamp = Date.now() + 1000;
+		transcript.appendMessage(laterTurn);
+		const sessionFile = transcript.getSessionFile()!;
+		await firstRun.dispose();
+		auth.sessions.release("anthropic", childSessionId);
 
-			const childTranscript = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
-			const childOptions = {
-				cwd: tempDir.path(),
-				agentDir: tempDir.path(),
-				authStorage,
-				modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-				settings: Settings.isolated({ "async.enabled": false, "compaction.enabled": false }),
-				model,
-				credentialSourceSessionId: parentProviderSessionId,
-				toolNames: ["read"],
-				disableExtensionDiscovery: true,
-			};
-			// The child's first run records B in its transcript, then a later turn.
-			({ session: child } = await createAgentSession({ ...childOptions, sessionManager: childTranscript }));
-			const firstRunGetApiKey = child.agent.getApiKey;
-			if (!firstRunGetApiKey) throw new Error("Expected child credential resolver");
-			expect(await resolveApiKeyOnce(await firstRunGetApiKey(model))).toBe("access-b");
-			const childSessionId = childTranscript.getSessionId();
-			recordCredentialPin(authStorage, childTranscript, childSessionId, "anthropic");
-			const laterTurn = createAssistantMessage("earlier child turn");
-			laterTurn.timestamp = Date.now() + 1000;
-			childTranscript.appendMessage(laterTurn);
-			const sessionFile = childTranscript.getSessionFile();
-			if (!sessionFile) throw new Error("Expected a session file");
-			await child.dispose();
-			child = undefined;
-			authStorage.sessions.release("anthropic", childSessionId);
-
-			// Its reopened transcript pin is newer than the inherited explicit pin; restoring it
-			// must not downgrade B to an automatic pin that reserve ranks away to A.
-			const reopened = await SessionManager.open(sessionFile);
-			expect(reopened.getCredentialPins().has("anthropic")).toBe(true);
-			({ session: child } = await createAgentSession({ ...childOptions, sessionManager: reopened }));
-			const childGetApiKey = child.agent.getApiKey;
-			if (!childGetApiKey) throw new Error("Expected child credential resolver");
-			expect(await resolveApiKeyOnce(await childGetApiKey(model))).toBe("access-b");
-		} finally {
-			await child?.dispose();
-			authStorage.close();
-			tempDir.removeSync();
-		}
+		// Its reopened transcript pin is newer than the inherited explicit pin; restoring it
+		// must not downgrade B to an automatic pin that reserve ranks away to A.
+		const reopened = await SessionManager.open(sessionFile);
+		expect(reopened.getCredentialPins().has("anthropic")).toBe(true);
+		expect(await keyOf(await open({ sessionManager: reopened, credentialSourceSessionId: PARENT }))).toBe("access-b");
 	});
 
 	it("restricts a spawned agent to its task.agentAccountPools entry over the parent's pin", async () => {
-		const tempDir = TempDir.createSync("@pi-subagent-account-pool-");
-		const authStorage = createInMemoryAuthStorage();
-		const sessions: AgentSession[] = [];
-		try {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled test model");
-			const accountA = { ...oauthCredential("a"), orgId: "org-a" };
-			const accountB = { ...oauthCredential("b"), orgId: "org-b" };
-			await authStorage.credentials.set("anthropic", [
-				accountA,
-				accountB,
-				{ ...oauthCredential("c"), orgId: "org-c" },
-			]);
-			const parentProviderSessionId = "parent-provider-session";
-			const storedB = authStorage.oauth.accounts("anthropic").find(account => account.accountId === "account-b");
-			if (!storedB) throw new Error("Expected account B");
-			expect(authStorage.sessions.pin("anthropic", parentProviderSessionId, storedB.credentialId)).toBe(true);
+		const auth = createInMemoryAuthStorage();
+		const pool = ["email:c@example.com|org:org-c"];
+		const accountsAB = [oauthCredential("a", "org-a"), oauthCredential("b", "org-b")];
+		const { open, pin } = await env(auth, { "task.agentAccountPools": { task: { anthropic: pool } } }, [
+			...accountsAB,
+			oauthCredential("c", "org-c"),
+		]);
+		pin("b");
+		const dispatched = recordTaskDispatch();
+		await runTasks(await open({ providerSessionId: PARENT, toolNames: ["task"] }), "Child");
 
-			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-			const settings = Settings.isolated({
-				"async.enabled": false,
-				"compaction.enabled": false,
-				"task.batch": true,
-				"task.isolation.enabled": false,
-				"todo.enabled": false,
-				"task.agentAccountPools": { task: { anthropic: ["email:c@example.com|org:org-c"] } },
-			});
-			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
-			const dispatched: executorModule.ExecutorOptions[] = [];
-			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-				dispatched.push(options);
-				return subprocessResult(options.id ?? "task");
-			});
+		expect(dispatched).toHaveLength(1);
+		expect(dispatched[0]!.oauthAccountPools).toEqual({ anthropic: pool });
+		const child = await open({
+			providerSessionId: "child-provider-session",
+			credentialSourceSessionId: dispatched[0]!.credentialSourceSessionId,
+			oauthAccountPools: dispatched[0]!.oauthAccountPools,
+		});
+		expect(userMeta(child).account_uuid).toBe("account-c");
+		expect(await keyOf(child)).toBe("access-c");
 
-			const { session: parent } = await createAgentSession({
-				cwd: tempDir.path(),
-				agentDir: tempDir.path(),
-				sessionManager: SessionManager.inMemory(tempDir.path()),
-				authStorage,
-				modelRegistry,
-				settings,
-				model,
-				providerSessionId: parentProviderSessionId,
-				toolNames: ["task"],
-				disableExtensionDiscovery: true,
-			});
-			sessions.push(parent);
-			const parentTask = parent.getToolByName("task");
-			if (!parentTask) throw new Error("Expected parent task tool");
-			await parentTask.execute("pooled-task-call", {
-				context: "Check the target.",
-				tasks: [{ agent: "task", name: "Child", task: "Inspect the target." }],
-			});
+		// A fresh provider session id starts inside the pool too.
+		child.freshSession();
+		expect(child.agent.sessionId).not.toBe("child-provider-session");
+		expect(userMeta(child).account_uuid).toBe("account-c");
+		expect(await keyOf(child)).toBe("access-c");
 
-			expect(dispatched).toHaveLength(1);
-			const childOptions = dispatched[0];
-			if (!childOptions) throw new Error("Expected child options");
-			expect(childOptions.oauthAccountPools).toEqual({ anthropic: ["email:c@example.com|org:org-c"] });
-			const { session: child } = await createAgentSession({
-				cwd: tempDir.path(),
-				agentDir: tempDir.path(),
-				sessionManager: SessionManager.inMemory(tempDir.path()),
-				authStorage,
-				modelRegistry,
-				settings,
-				model,
-				providerSessionId: "child-provider-session",
-				credentialSourceSessionId: childOptions.credentialSourceSessionId,
-				oauthAccountPools: childOptions.oauthAccountPools,
-				toolNames: ["read"],
-				disableExtensionDiscovery: true,
-			});
-			sessions.push(child);
-			const childGetApiKey = child.agent.getApiKey;
-			if (!childGetApiKey) throw new Error("Expected child credential resolver");
-			expect(metadataUserId(child.agent.metadataForProvider("anthropic")).account_uuid).toBe("account-c");
-			expect(await resolveApiKeyOnce(await childGetApiKey(model))).toBe("access-c");
-
-			// A fresh provider session id starts inside the pool too.
-			expect(child.freshSession()).toBeDefined();
-			expect(child.agent.sessionId).not.toBe("child-provider-session");
-			expect(metadataUserId(child.agent.metadataForProvider("anthropic")).account_uuid).toBe("account-c");
-			expect(await resolveApiKeyOnce(await childGetApiKey(model))).toBe("access-c");
-
-			// Without its pooled account the child fails instead of borrowing another.
-			await authStorage.credentials.set("anthropic", [accountA, accountB]);
-			await expect(resolveApiKeyOnce(await childGetApiKey(model))).rejects.toThrow(
-				"restricted to its OAuth account pool",
-			);
-		} finally {
-			for (const session of sessions.reverse()) await session.dispose();
-			authStorage.close();
-			tempDir.removeSync();
-		}
+		// Without its pooled account the child fails instead of borrowing another.
+		await auth.credentials.set("anthropic", accountsAB);
+		await expect(keyOf(child)).rejects.toThrow("restricted to its OAuth account pool");
 	});
 
 	it("keeps every key lookup of a pooled session in its pool, whatever session id it carries", async () => {
-		const tempDir = TempDir.createSync("@pi-subagent-account-pool-scope-");
-		const authStorage = createInMemoryAuthStorage();
-		const sessions: AgentSession[] = [];
-		try {
-			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-			if (!model) throw new Error("Expected bundled test model");
-			await authStorage.credentials.set("anthropic", [
-				{ ...oauthCredential("a"), orgId: "org-a" },
-				{ ...oauthCredential("c"), orgId: "org-c" },
-			]);
-			// An unrestricted lookup takes the runtime key first.
-			authStorage.keys.setRuntime("anthropic", "runtime-key");
-			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-			const settings = Settings.isolated({
-				"async.enabled": false,
-				"compaction.enabled": false,
-				"task.batch": true,
-				"task.isolation.enabled": false,
-				"todo.enabled": false,
-			});
-			vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
-			const dispatched: executorModule.ExecutorOptions[] = [];
-			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-				dispatched.push(options);
-				return subprocessResult(options.id ?? "task");
-			});
+		const auth = createInMemoryAuthStorage();
+		const { modelRegistry, open } = await env(auth, {}, [
+			oauthCredential("a", "org-a"),
+			oauthCredential("c", "org-c"),
+		]);
+		// An unrestricted lookup takes the runtime key first.
+		auth.keys.setRuntime("anthropic", "runtime-key");
+		const dispatched = recordTaskDispatch();
+		const pooled = await open({
+			providerSessionId: "pooled-provider-session",
+			oauthAccountPools: { anthropic: ["email:c@example.com|org:org-c"] },
+			toolNames: ["task"],
+		});
+		// Side requests (title generation, skill compression) mint their own provider
+		// session ids or pass none; both stay in the pool.
+		expect(await pooled.modelRegistry.getApiKey(model, "title-provider-session")).toBe("access-c");
+		expect(await pooled.modelRegistry.getApiKey(model)).toBe("access-c");
+		expect(await resolveApiKeyOnce(pooled.modelRegistry.resolver(model, "side-provider-session"))).toBe("access-c");
+		// The shared registry the session was handed stays unrestricted.
+		expect(await modelRegistry.getApiKey(model, "unpooled-provider-session")).toBe("runtime-key");
 
-			const { session: pooled } = await createAgentSession({
-				cwd: tempDir.path(),
-				agentDir: tempDir.path(),
-				sessionManager: SessionManager.inMemory(tempDir.path()),
-				authStorage,
-				modelRegistry,
-				settings,
-				model,
-				providerSessionId: "pooled-provider-session",
-				oauthAccountPools: { anthropic: ["email:c@example.com|org:org-c"] },
-				toolNames: ["task"],
-				disableExtensionDiscovery: true,
-			});
-			sessions.push(pooled);
-			// Side requests (title generation, skill compression) mint their own
-			// provider session ids or pass none; both stay in the pool.
-			expect(await pooled.modelRegistry.getApiKey(model, "title-provider-session")).toBe("access-c");
-			expect(await pooled.modelRegistry.getApiKey(model)).toBe("access-c");
-			expect(await resolveApiKeyOnce(pooled.modelRegistry.resolver(model, "side-provider-session"))).toBe(
-				"access-c",
-			);
-			// The shared registry the session was handed stays unrestricted.
-			expect(await modelRegistry.getApiKey(model, "unpooled-provider-session")).toBe("runtime-key");
+		// A subagent it spawns without its own pool entry resolves through the same pool.
+		await runTasks(pooled, "Child");
+		expect(await dispatched[0]!.modelRegistry!.getApiKey(model, "nested-provider-session")).toBe("access-c");
 
-			// A subagent it spawns without its own pool entry resolves through the same pool.
-			const task = pooled.getToolByName("task");
-			if (!task) throw new Error("Expected task tool");
-			await task.execute("nested-task-call", {
-				context: "Check the target.",
-				tasks: [{ agent: "task", name: "Child", task: "Inspect the target." }],
-			});
-			const childRegistry = dispatched[0]?.modelRegistry;
-			if (!childRegistry) throw new Error("Expected the dispatched registry");
-			expect(await childRegistry.getApiKey(model, "nested-provider-session")).toBe("access-c");
-
-			// A config key (a models.yml apiKey, often for a proxy) fails the pool
-			// closed instead of sending a pooled OAuth token past it.
-			authStorage.keys.setConfig("anthropic", "proxy-key");
-			await expect(pooled.modelRegistry.getApiKey(model, "title-provider-session")).rejects.toThrow(
-				"pooled OAuth tokens are never sent past it",
-			);
-		} finally {
-			for (const session of sessions.reverse()) await session.dispose();
-			authStorage.close();
-			tempDir.removeSync();
-		}
+		// A config key (a models.yml apiKey, often for a proxy) fails the pool closed.
+		auth.keys.setConfig("anthropic", "proxy-key");
+		await expect(pooled.modelRegistry.getApiKey(model, "title-provider-session")).rejects.toThrow(
+			"pooled OAuth tokens are never sent past it",
+		);
 	});
 });

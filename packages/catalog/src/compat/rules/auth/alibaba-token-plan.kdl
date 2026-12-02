@@ -1,5 +1,6 @@
 auth "alibaba-token-plan" {
 	name "QwenCloud Token Plan"
+	logo "qwen-portal"
 	// The Token Plan ships as two regionally separate products with
 	// non-interchangeable keys — International (Singapore) and China (Beijing) —
 	// so login first selects the region (or a custom base URL) before pasting the

@@ -8,7 +8,10 @@ import type { HostEvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { type ApprovalOutcome, createRatchetPrelude } from "@oh-my-pi/pi-coding-agent/ratchet/prelude-definition";
 import type { ApprovalStatus, GateResult, RatchetState } from "@oh-my-pi/pi-coding-agent/ratchet/ratchet";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ExtensionAskDialogQuestion, ExtensionAskDialogResult } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
+import type {
+	ExtensionAskDialogQuestion,
+	ExtensionAskDialogResult,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/ask-dialog";
 
 const FLOW = "router";
 const CASES = Array.from({ length: 10 }, (_, index) => `case_${index}`);
@@ -109,20 +112,23 @@ async function setup(options: { hold?: string[]; models?: unknown[] } = {}): Pro
 	};
 }
 
-async function approveAll(harness: Harness): Promise<void> {
-	for (const stage of ["inputs", "grader", "plan"]) {
-		expect((await harness.approve(stage)).approved).toBe(true);
-	}
+async function ready(options?: { hold?: string[]; models?: unknown[] }): Promise<Harness> {
+	const harness = await setup(options);
+	for (const stage of ["inputs", "grader", "plan"]) await harness.approve(stage);
+	return harness;
+}
+
+async function baseline(harness: Harness, cost?: number): Promise<void> {
+	await harness.writeRows("baseline", () => 0.2, cost === undefined ? undefined : () => ({ cost_usd: cost }));
+	expect((await harness.gate("baseline")).decision).toBe("baseline");
 }
 
 describe("ratchet gate", () => {
 	it("keeps a change only when train and test both improve, and reverts a train-only gain as overfit", async () => {
-		const harness = await setup();
-		await approveAll(harness);
+		const harness = await ready();
 		const train = new Set(harness.split.train_ids);
 
-		await harness.writeRows("baseline", () => 0.2);
-		expect((await harness.gate("baseline")).decision).toBe("baseline");
+		await baseline(harness);
 
 		await harness.writeRows("v1", () => 0.5);
 		const kept = await harness.gate("v1", "define each queue");
@@ -137,14 +143,8 @@ describe("ratchet gate", () => {
 	});
 
 	it("reverts a target gain that regresses a guardrail", async () => {
-		const harness = await setup({ hold: ["cost_usd"] });
-		await approveAll(harness);
-		await harness.writeRows(
-			"baseline",
-			() => 0.2,
-			() => ({ cost_usd: 0.01 }),
-		);
-		await harness.gate("baseline");
+		const harness = await ready({ hold: ["cost_usd"] });
+		await baseline(harness, 0.01);
 		await harness.writeRows(
 			"v1",
 			() => 0.6,
@@ -156,14 +156,8 @@ describe("ratchet gate", () => {
 	});
 
 	it("refuses to gate when a guardrail cannot be measured", async () => {
-		const harness = await setup({ hold: ["cost_usd"] });
-		await approveAll(harness);
-		await harness.writeRows(
-			"baseline",
-			() => 0.2,
-			() => ({ cost_usd: 0.01 }),
-		);
-		await harness.gate("baseline");
+		const harness = await ready({ hold: ["cost_usd"] });
+		await baseline(harness, 0.01);
 		// A new model the catalog cannot price: quality rises, cost is unknown.
 		await harness.writeRows(
 			"v1",
@@ -174,10 +168,8 @@ describe("ratchet gate", () => {
 	});
 
 	it("does not keep a round whose slots only errored", async () => {
-		const harness = await setup();
-		await approveAll(harness);
-		await harness.writeRows("baseline", () => 0.2);
-		await harness.gate("baseline");
+		const harness = await ready();
+		await baseline(harness);
 		const hard = harness.split.test_ids[0]!;
 		const rows = CASES.filter(id => id !== hard).map(id =>
 			JSON.stringify({ prompt_id: id, rep: 0, grade: { quality: 0.9 } }),
@@ -189,38 +181,28 @@ describe("ratchet gate", () => {
 		expect(gate.best?.variant).toBe("baseline");
 	});
 
-	it("refuses duplicate result rows for one slot", async () => {
-		const harness = await setup();
-		await approveAll(harness);
-		await harness.writeRows("baseline", () => 0.2);
-		const extra = JSON.stringify({ prompt_id: CASES[0], rep: 0, grade: { quality: 1 } });
-		await fs.appendFile(flowPath("baseline", "results.jsonl"), `${extra}\n`);
-		await expect(harness.gate("baseline")).rejects.toThrow(/duplicate/);
-	});
-
-	it("refuses to gate a run that wrote transcripts for held-out cases", async () => {
-		const harness = await setup();
-		await approveAll(harness);
-		await harness.writeRows("baseline", () => 0.2);
-		await Bun.write(flowPath("baseline", "traces", `${harness.split.test_ids[0]}_rep0.json`), "[]");
-		await expect(harness.gate("baseline")).rejects.toThrow(/test cases/);
-	});
-
-	it("refuses to gate an incomplete run", async () => {
-		const harness = await setup();
-		await approveAll(harness);
-		await Bun.write(
-			flowPath("baseline", "results.jsonl"),
-			JSON.stringify({ prompt_id: CASES[0], rep: 0, grade: { quality: 1 } }),
-		);
-		await expect(harness.gate("baseline")).rejects.toThrow(/incomplete/);
+	it.each([
+		{ problem: "duplicate", error: /duplicate/ },
+		{ problem: "held-out trace", error: /test cases/ },
+		{ problem: "incomplete", error: /incomplete/ },
+	])("rejects a run with $problem results", async ({ problem, error }) => {
+		const harness = await ready();
+		const row = JSON.stringify({ prompt_id: CASES[0], rep: 0, grade: { quality: 1 } });
+		const results = flowPath("baseline", "results.jsonl");
+		if (problem === "incomplete") {
+			await Bun.write(results, row);
+		} else {
+			await harness.writeRows("baseline", () => 0.2);
+			if (problem === "duplicate") await fs.appendFile(results, `${row}\n`);
+			else await Bun.write(flowPath("baseline", "traces", `${harness.split.test_ids[0]}_rep0.json`), "[]");
+		}
+		await expect(harness.gate("baseline")).rejects.toThrow(error);
 	});
 });
 
 describe("ratchet approvals", () => {
 	it("marks the grader approval stale when the harness changes after approval", async () => {
-		const harness = await setup();
-		await approveAll(harness);
+		const harness = await ready();
 		await Bun.write(path.join(root, "eval/run.ts"), "// runner that now reads the answer key\n");
 		const status = await harness.call<Status>({ action: "status" });
 		expect(status.approval_status).toEqual({ inputs: "current", grader: "stale", plan: "current" });
@@ -228,17 +210,14 @@ describe("ratchet approvals", () => {
 	});
 
 	it("marks the plan approval stale when price overrides change", async () => {
-		const harness = await setup();
-		await approveAll(harness);
+		const harness = await ready();
 		await harness.call({ action: "plan", prices: { "my-model": { in: 0.01, out: 0.01 } } });
 		expect((await harness.call<Status>({ action: "status" })).approval_status.plan).toBe("stale");
 	});
 
 	it("requires a new flow when the cases change after the baseline, even if re-approved", async () => {
-		const harness = await setup();
-		await approveAll(harness);
-		await harness.writeRows("baseline", () => 0.2);
-		await harness.gate("baseline");
+		const harness = await ready();
+		await baseline(harness);
 		await fs.appendFile(path.join(root, "eval/cases.jsonl"), `\n${JSON.stringify({ id: "case_new" })}`);
 		expect((await harness.approve("inputs")).approved).toBe(true);
 		await expect(harness.call({ action: "check", variant: "v1" })).rejects.toThrow(/cases changed/);
@@ -248,14 +227,10 @@ describe("ratchet approvals", () => {
 		const harness = await setup();
 		await Promise.all([harness.approve("inputs"), harness.approve("grader")]);
 		const status = await harness.call<Status>({ action: "status" });
-		expect(status.approval_status.inputs).toBe("current");
-		expect(status.approval_status.grader).toBe("current");
-	});
-
-	it("shows the reviewed material in the question text, not only in option previews", async () => {
-		const harness = await setup();
-		await harness.approve("inputs");
-		expect(harness.questions[0]!.question).toContain("inputs table");
+		expect(status.approval_status).toMatchObject({ inputs: "current", grader: "current" });
+		expect(harness.questions.map(question => question.question)).toContainEqual(
+			expect.stringContaining("inputs table"),
+		);
 	});
 
 	it("does not record an approval from a timed-out or revised answer", async () => {
@@ -289,10 +264,8 @@ describe("ratchet plan, split, and cost", () => {
 	});
 
 	it("freezes the split once the baseline is gated", async () => {
-		const harness = await setup();
-		await approveAll(harness);
-		await harness.writeRows("baseline", () => 0.2);
-		await harness.gate("baseline");
+		const harness = await ready();
+		await baseline(harness);
 		await expect(
 			harness.call({ action: "split", cases: Object.fromEntries(CASES.map(id => [id, "x"])), seed: 1 }),
 		).rejects.toThrow(/frozen/);
@@ -305,8 +278,7 @@ describe("ratchet plan, split, and cost", () => {
 			{ id: "shared-model", provider: "paid", cost: known },
 			{ id: "shared-model", provider: "subscription", cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
 		];
-		const harness = await setup({ models });
-		await approveAll(harness);
+		const harness = await ready({ models });
 		const modelFor = (id: string) =>
 			id === CASES[0] ? "mystery-model" : id === CASES[1] ? "shared-model" : "known-model";
 		await harness.writeRows(

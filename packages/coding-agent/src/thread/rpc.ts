@@ -54,7 +54,14 @@
  * const three = link.callSync("add", 1, 2);
  * ```
  */
-import { receiveMessageOnPort } from "node:worker_threads";
+import type * as WorkerThreads from "node:worker_threads";
+
+// Lazy loader: keeps node:worker_threads off main-thread startup; only worker sync RPC calls this.
+let workerThreadsCache: typeof WorkerThreads | undefined;
+function getReceiveMessageOnPort(): typeof WorkerThreads.receiveMessageOnPort {
+	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
+	return workerThreadsCache.receiveMessageOnPort;
+}
 import { logger } from "@oh-my-pi/pi-utils";
 
 /** One RPC method: argument tuple and result. */
@@ -125,6 +132,106 @@ export interface RpcExportClassOptions {
 export type RpcServe<T, P extends RpcApi> = {
 	[K in keyof P]: (target: T, ...args: P[K]["args"]) => P[K]["result"] | Promise<P[K]["result"]>;
 };
+
+/**
+ * How a {@link remoteClass} member reaches its target: `call`, `callSync`, or `notify` with the
+ * member's arguments, or `get`, a getter reading the target's current value with `callSync`.
+ */
+export type RemoteMode = "call" | "callSync" | "notify" | "get";
+
+/**
+ * Forwarded members of a {@link remoteClass}, by local name: the mode, sending the protocol method
+ * `prefix + name`, or `[mode, method]` when the protocol names it differently.
+ */
+export type RemoteSpec = Readonly<Record<string, RemoteMode | readonly [RemoteMode, string]>>;
+
+type SpecMode<E> = E extends readonly [infer M, string] ? M : E;
+type SpecMethod<Pre extends string, L, E> = E extends readonly [RemoteMode, infer K] ? K : `${Pre}${L & string}`;
+
+/** Rejects members whose protocol method `P` lacks, and `get` members over methods that need arguments. */
+type ValidSpec<P extends RpcApi, Pre extends string, S> = {
+	readonly [L in keyof S]: SpecMethod<Pre, L, S[L]> extends infer K extends keyof P
+		? SpecMode<S[L]> extends "get"
+			? [] extends P[K]["args"]
+				? S[L]
+				: never
+			: S[L]
+		: never;
+};
+
+type RemoteMember<P extends RpcApi, M, K extends keyof P> = M extends "call"
+	? (...args: P[K]["args"]) => Promise<P[K]["result"]>
+	: M extends "callSync"
+		? (...args: P[K]["args"]) => P[K]["result"]
+		: (...args: P[K]["args"]) => void;
+
+/** Instance members a {@link remoteClass} spec `S` defines. */
+export type RemoteMembers<P extends RpcApi, Pre extends string, S> = {
+	-readonly [L in keyof S as SpecMode<S[L]> extends "get" ? never : L]: RemoteMember<
+		P,
+		SpecMode<S[L]>,
+		Extract<SpecMethod<Pre, L, S[L]>, keyof P>
+	>;
+} & {
+	readonly [L in keyof S as SpecMode<S[L]> extends "get" ? L : never]: P[Extract<
+		SpecMethod<Pre, L, S[L]>,
+		keyof P
+	>]["result"];
+};
+
+/**
+ * Base class of an importer-side proxy whose members forward unchanged to protocol `P`.
+ * Members are installed once on the prototype and reach the target through a private handle,
+ * so a holder of the proxy cannot bypass a subclass's guards. Subclasses that add members
+ * which do more keep their own `#remote` from the constructor argument.
+ *
+ * @example
+ * ```ts ignore
+ * class RemoteBlocks extends remoteClass<AuthStorageProtocol>()({ list: "callSync", upsert: "notify" }, "blocks.") {}
+ * ```
+ */
+export function remoteClass<P extends RpcApi>() {
+	return <const S extends RemoteSpec, const Pre extends string = "">(
+		spec: S & ValidSpec<P, Pre, S>,
+		prefix?: Pre,
+	): new (remote: RemoteObject<P>) => RemoteMembers<P, Pre, S> => {
+		const entries: Array<[name: string, entry: RemoteSpec[string]]> = Object.entries(spec);
+		class Forwarder {
+			readonly #remote: RemoteObject<RpcApi>;
+
+			constructor(remote: RemoteObject<RpcApi>) {
+				this.#remote = remote;
+			}
+
+			static {
+				for (const [name, entry] of entries) {
+					const [mode, method] = typeof entry === "string" ? [entry, `${prefix ?? ""}${name}`] : entry;
+					const forward =
+						mode === "get"
+							? function (this: Forwarder) {
+									return this.#remote.callSync(method);
+								}
+							: function (this: Forwarder, ...args: unknown[]) {
+									return this.#remote[mode](method, ...args);
+								};
+					// Stack traces and profiles name the member, not an anonymous forwarder.
+					Object.defineProperty(forward, "name", { value: mode === "get" ? `get ${name}` : name });
+					Object.defineProperty(
+						this.prototype,
+						name,
+						mode === "get"
+							? { get: forward, configurable: true }
+							: { value: forward, writable: true, configurable: true },
+					);
+				}
+			}
+		}
+		// The members exist only at runtime: `ValidSpec` checks the spec against `P`, each subclass's
+		// `implements` clause checks the result against its API, and test/thread/remote-class.test.ts
+		// pins both.
+		return Forwarder as unknown as new (remote: RemoteObject<P>) => RemoteMembers<P, Pre, S>;
+	};
+}
 
 /** Options for {@link RpcLink}. */
 export interface RpcLinkOptions {
@@ -516,7 +623,7 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		for (;;) {
 			// Load before draining: a reply posted after the drain bumps the counter and voids the wait.
 			const seen = Atomics.load(sync.counter, 0);
-			const received = receiveMessageOnPort(sync.port);
+			const received = getReceiveMessageOnPort()(sync.port);
 			if (received) {
 				const reply: SyncReply = received.message;
 				// A late reply to an earlier call that timed out; its caller already gave up.

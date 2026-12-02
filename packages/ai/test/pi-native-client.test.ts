@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, type Mock, mock, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, mock } from "bun:test";
+import type { BodyInit } from "bun";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { encodeStream } from "@oh-my-pi/pi-ai/providers/pi-native-server";
@@ -11,37 +12,17 @@ import type {
 	FetchImpl,
 	Model,
 	ModelSpec,
+	OptionsForApi,
 	ProviderResponseMetadata,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
-function sseBytes(events: AssistantMessageEvent[]): Uint8Array {
-	const encoder = new TextEncoder();
-	const parts: Uint8Array[] = [];
-	for (const event of events) {
-		parts.push(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
-	}
-	parts.push(encoder.encode("data: [DONE]\n\n"));
-	const total = parts.reduce((n, p) => n + p.byteLength, 0);
-	const out = new Uint8Array(total);
-	let offset = 0;
-	for (const part of parts) {
-		out.set(part, offset);
-		offset += part.byteLength;
-	}
-	return out;
-}
 function sseEventBytes(event: AssistantMessageEvent): Uint8Array {
 	return new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
 }
 
-function fakeBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
-	return new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(bytes);
-			controller.close();
-		},
-	});
+function sse(body: BodyInit, headers?: Record<string, string>) {
+	return new Response(body, { headers: { "content-type": "text/event-stream", ...headers } });
 }
 
 function stalledBody(bytes: Uint8Array[] = []): ReadableStream<Uint8Array> {
@@ -90,12 +71,8 @@ function delayedBody(chunks: Array<{ atMs: number; bytes: Uint8Array }>): Readab
 	});
 }
 
-function fakeResponse(events: AssistantMessageEvent[], init: ResponseInit = {}): Response {
-	return new Response(fakeBody(sseBytes(events)), {
-		status: 200,
-		headers: { "Content-Type": "text/event-stream" },
-		...init,
-	});
+function fakeResponse(events: AssistantMessageEvent[], headers?: Record<string, string>): Response {
+	return sse(`${events.map(event => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`, headers);
 }
 
 function baseAssistant(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
@@ -167,206 +144,115 @@ afterEach(() => {
 	mock.restore();
 });
 
+const key = { apiKey: "gw-bearer" };
+const endpoint = "http://llm-gateway.internal:4000/v1/pi/stream";
+const watchdog = { streamFirstEventTimeoutMs: 20, streamIdleTimeoutMs: 20 };
+
+function native(fetch: FetchImpl, options?: OptionsForApi<"anthropic-messages">) {
+	return streamPiNative(fakeModel(), baseContext, { ...key, fetch, ...options });
+}
+
+function capture(headers?: Record<string, string>) {
+	const requests: Array<{ url: string; init?: RequestInit }> = [];
+	const fetch: FetchImpl = async (input, init) => {
+		requests.push({ url: String(input), init });
+		return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }], headers);
+	};
+	return { fetch, requests, body: () => JSON.parse(String(requests[0].init?.body)) };
+}
+
+const silent: FetchImpl = async () => sse(stalledBody());
+
 describe("streamPiNative request shape", () => {
-	it("POSTs `{modelId, context, options, stream:true}` to `<baseUrl>/v1/pi/stream`", async () => {
-		const final = baseAssistant();
-		const captured: { url?: string; init?: RequestInit } = {};
-		const fetchImpl: FetchImpl = (async (input, init) => {
-			captured.url = typeof input === "string" ? input : input.toString();
-			captured.init = init;
-			return fakeResponse([{ type: "done", reason: "stop", message: final }]);
-		}) as FetchImpl;
-
-		const stream = streamPiNative(fakeModel(), baseContext, {
-			apiKey: "gw-bearer",
-			fetch: fetchImpl,
-			temperature: 0.7,
-		});
-		await stream.result();
-
-		expect(captured.url).toBe("http://llm-gateway.internal:4000/v1/pi/stream");
-		expect(captured.init?.method).toBe("POST");
-		const headers = captured.init?.headers as Record<string, string>;
-		expect(headers["Content-Type"]).toBe("application/json");
-		expect(headers.Accept).toBe("text/event-stream");
-		expect(headers.Authorization).toBe("Bearer gw-bearer");
-		// Bun's fetch otherwise cuts a response still silent after ~300 s, before
-		// the configurable first-event watchdog can govern it (issue #17363).
-		expect(captured.init).toMatchObject({ timeout: false });
-
-		const body = JSON.parse(captured.init?.body as string);
-		// Provider-qualified to avoid cross-provider id collisions; the gateway
-		// registry keys on `${provider}/${id}` first (see auth-gateway-cli runServe).
-		expect(body.modelId).toBe("anthropic/claude-sonnet-4-5");
-		expect(body.context).toEqual(baseContext);
-		expect(body.stream).toBe(true);
-		expect(body.options.temperature).toBe(0.7);
+	it.each([
+		[{ authorization: "Bearer from-headers" }, "Bearer from-headers"],
+		[{ authorization: "" }, "Bearer gw-bearer"],
+		[{ Authorization: "Bearer model-wins", "x-omp-slot": "robomp-1" }, "Bearer model-wins"],
+	] as const)("sends exactly one credential for model headers %j", async (headers, expected) => {
+		const { fetch, requests } = capture();
+		await streamPiNative(fakeModel({ headers }), baseContext, { ...key, fetch }).result();
+		const sent = new Headers(requests[0].init?.headers);
+		expect(sent.get("authorization")).toBe(expected);
+		if ("x-omp-slot" in headers) expect(sent.get("x-omp-slot")).toBe(headers["x-omp-slot"]);
 	});
-	it("forwards Bedrock guardrails from the model through streamSimple", async () => {
-		const captured: { init?: RequestInit } = {};
-		const fetchImpl: FetchImpl = (async (_input, init) => {
-			captured.init = init;
-			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
-		}) as FetchImpl;
 
-		await streamSimple(
-			fakeBedrockModel({
-				guardrailIdentifier: "arn:aws:bedrock:eu-west-1:123456789012:guardrail/example",
-				guardrailVersion: "7",
-				guardrailTrace: "enabled_full",
-			}),
-			baseContext,
-			{ apiKey: "gw-bearer", fetch: fetchImpl },
-		).result();
+	it.each(["", "///"])("POSTs the gateway envelope without duplicate slashes (%j)", async suffix => {
+		const { fetch, requests, body } = capture();
+		const model = fakeModel();
+		await streamPiNative(fakeModel({ baseUrl: model.baseUrl + suffix }), baseContext, {
+			...key,
+			fetch,
+			temperature: 0.7,
+		}).result();
+		expect(requests[0].url).toBe(endpoint);
+		// Disable Bun's earlier timeout while the configurable first-event watchdog governs (#17363).
+		expect(requests[0].init).toMatchObject({ method: "POST", timeout: false });
+		const headers = new Headers(requests[0].init?.headers);
+		expect(headers.get("content-type")).toBe("application/json");
+		expect(headers.get("accept")).toBe("text/event-stream");
+		expect(headers.get("authorization")).toBe("Bearer gw-bearer");
+		expect(body()).toMatchObject({
+			modelId: "anthropic/claude-sonnet-4-5",
+			context: baseContext,
+			stream: true,
+			options: { temperature: 0.7 },
+		});
+	});
 
-		const body = JSON.parse(captured.init?.body as string);
-		expect(body.options).toMatchObject({
+	it.each([undefined, "from-caller"])("merges Bedrock options and honors caller User-Agent %j", async agent => {
+		const { fetch, body } = capture();
+		const guardrail = {
 			guardrailIdentifier: "arn:aws:bedrock:eu-west-1:123456789012:guardrail/example",
 			guardrailVersion: "7",
 			guardrailTrace: "enabled_full",
+		} as const;
+		const model = fakeBedrockModel({
+			...guardrail,
+			requestMetadata: { team: "growth", environment: "prod" },
+			headers: { "User-Agent": "from-model" },
 		});
-	});
-	it("forwards requestMetadata flattened from the model and per-call options, per-call winning on collision", async () => {
-		const captured: { init?: RequestInit } = {};
-		const fetchImpl: FetchImpl = (async (_input, init) => {
-			captured.init = init;
-			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
-		}) as FetchImpl;
-
-		await streamSimple(fakeBedrockModel({ requestMetadata: { team: "growth", environment: "prod" } }), baseContext, {
-			apiKey: "gw-bearer",
-			fetch: fetchImpl,
+		await streamSimple(model, baseContext, {
+			...key,
+			fetch,
 			requestMetadata: { environment: "staging", run: "42" },
+			headers: agent ? { "user-agent": agent } : undefined,
 		}).result();
-
-		const body = JSON.parse(captured.init?.body as string);
-		expect(body.options.requestMetadata).toEqual({ team: "growth", environment: "staging", run: "42" });
+		const options = body().options;
+		expect(options).toMatchObject({
+			...guardrail,
+			requestMetadata: { team: "growth", environment: "staging", run: "42" },
+		});
+		expect(options.headers).toEqual(agent ? { "user-agent": agent } : { "User-Agent": "from-model" });
 	});
 
-	it("forwards a model-configured User-Agent override across the pi-native wire", async () => {
-		const captured: { init?: RequestInit } = {};
-		const fetchImpl: FetchImpl = (async (_input, init) => {
-			captured.init = init;
-			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
-		}) as FetchImpl;
-
-		await streamSimple(fakeBedrockModel({ headers: { "User-Agent": "custom-ua/1.0" } }), baseContext, {
-			apiKey: "gw-bearer",
-			fetch: fetchImpl,
-		}).result();
-
-		const body = JSON.parse(captured.init?.body as string);
-		expect(body.options.headers).toEqual({ "User-Agent": "custom-ua/1.0" });
-	});
-
-	it("keeps the caller's own User-Agent over a model-configured one", async () => {
-		const captured: { init?: RequestInit } = {};
-		const fetchImpl: FetchImpl = (async (_input, init) => {
-			captured.init = init;
-			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
-		}) as FetchImpl;
-
-		await streamSimple(fakeBedrockModel({ headers: { "User-Agent": "from-model" } }), baseContext, {
-			apiKey: "gw-bearer",
-			fetch: fetchImpl,
-			headers: { "user-agent": "from-caller" },
-		}).result();
-
-		const body = JSON.parse(captured.init?.body as string);
-		expect(body.options.headers).toEqual({ "user-agent": "from-caller" });
-	});
-
-	it("strips non-wire fields (signal, apiKey, fetch, callbacks) from `options`", async () => {
-		// `apiKey` must ride in the Authorization header, never the body — sending
-		// it twice would let a logged request leak the gateway bearer. The other
-		// fields are non-serializable function/runtime handles.
-		const captured: { init?: RequestInit } = {};
-		let responseMetadata: ProviderResponseMetadata | undefined;
-		const fetchImpl: FetchImpl = (async (_input, init) => {
-			captured.init = init;
-			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }], {
-				headers: {
-					"Content-Type": "text/event-stream",
-					"X-Request-Id": "gateway-request-id",
-					"CF-AIG-Cache-Status": "HIT",
-				},
-			});
-		}) as FetchImpl;
-
-		const controller = new AbortController();
-		const stream = streamPiNative(fakeModel(), baseContext, {
-			apiKey: "gw-bearer",
-			fetch: fetchImpl,
-			signal: controller.signal,
+	it("excludes secrets and runtime options from the body, and reports response metadata", async () => {
+		const headers = { "x-request-id": "gateway-request-id", "cf-aig-cache-status": "HIT" };
+		const { fetch, body } = capture(headers);
+		let metadata: ProviderResponseMetadata | undefined;
+		const excluded = {
+			...key,
+			fetch,
+			signal: new AbortController().signal,
 			onPayload: () => {
 				throw new Error("the gateway payload is unavailable to the client");
 			},
-			onResponse: response => {
-				responseMetadata = response;
+			onResponse: (response: ProviderResponseMetadata) => {
+				metadata = response;
 			},
 			onSseEvent: () => undefined,
 			providerSessionState: new Map(),
-			maxTokens: 1024,
-		});
-		await stream.result();
-
-		const body = JSON.parse(captured.init?.body as string);
-		expect("apiKey" in body.options).toBe(false);
-		expect("signal" in body.options).toBe(false);
-		expect("fetch" in body.options).toBe(false);
-		expect("onPayload" in body.options).toBe(false);
-		expect("onResponse" in body.options).toBe(false);
-		expect("onSseEvent" in body.options).toBe(false);
-		expect("providerSessionState" in body.options).toBe(false);
-		// And the legitimate options survive
-		expect(body.options.maxTokens).toBe(1024);
-		expect(responseMetadata).toMatchObject({
-			status: 200,
-			requestId: "gateway-request-id",
-			headers: {
-				"x-request-id": "gateway-request-id",
-				"cf-aig-cache-status": "HIT",
-			},
-		});
+			providerOptions: { region: "eu" },
+			cwd: "/repo",
+		};
+		await native(fetch, { ...excluded, maxTokens: 1024 }).result();
+		const options = body().options;
+		for (const field of Object.keys(excluded)) expect(options).not.toHaveProperty(field);
+		expect(options.maxTokens).toBe(1024);
+		expect(metadata).toMatchObject({ status: 200, requestId: "gateway-request-id", headers });
 	});
 
-	it("normalizes trailing slashes on `baseUrl` so the endpoint never double-slashes", async () => {
-		const captured: { url?: string } = {};
-		const fetchImpl: FetchImpl = (async (input, _init) => {
-			captured.url = typeof input === "string" ? input : input.toString();
-			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
-		}) as FetchImpl;
-
-		await streamPiNative(fakeModel({ baseUrl: "http://llm-gateway.internal:4000///" }), baseContext, {
-			apiKey: "k",
-			fetch: fetchImpl,
-		}).result();
-		expect(captured.url).toBe("http://llm-gateway.internal:4000/v1/pi/stream");
-	});
-
-	it("forwards `model.headers` and lets a caller-supplied Authorization win", async () => {
-		const captured: { init?: RequestInit } = {};
-		const fetchImpl: FetchImpl = (async (_input, init) => {
-			captured.init = init;
-			return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
-		}) as FetchImpl;
-
-		await streamPiNative(
-			fakeModel({ headers: { "x-omp-slot": "robomp-1", Authorization: "Bearer model-wins" } }),
-			baseContext,
-			{ apiKey: "options-loses", fetch: fetchImpl },
-		).result();
-
-		const headers = captured.init?.headers as Record<string, string>;
-		expect(headers["x-omp-slot"]).toBe("robomp-1");
-		expect(headers.Authorization).toBe("Bearer model-wins");
-	});
-
-	it("throws synchronously when `baseUrl` is missing", async () => {
-		const broken = fakeModel({ baseUrl: "" as unknown as string });
-		// The promise the iterator awaits surfaces the error via `.result()`.
-		const stream = streamPiNative(broken, baseContext, { apiKey: "k" });
-		await expect(stream.result()).rejects.toThrow(/baseUrl/);
+	it("rejects a missing gateway base URL", async () => {
+		await expect(streamPiNative(fakeModel({ baseUrl: "" }), baseContext, key).result()).rejects.toThrow(/baseUrl/);
 	});
 });
 
@@ -389,9 +275,7 @@ describe("streamPiNative event flow", () => {
 			{ type: "text_delta", contentIndex: 0, delta: "hi", partial },
 			{ type: "done", reason: "stop", message: final },
 		];
-		const fetchImpl: FetchImpl = (async () => fakeResponse(events)) as FetchImpl;
-
-		const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
+		const stream = native(async () => fakeResponse(events));
 		const seen = await collectEvents(stream);
 		const result = await stream.result();
 
@@ -399,50 +283,22 @@ describe("streamPiNative event flow", () => {
 		expect(result).toEqual(final);
 	});
 
-	it("classifies non-2xx responses into Errors with status + type tags", async () => {
-		const fetchImpl: FetchImpl = (async () =>
-			new Response(JSON.stringify({ error: { type: "authentication_error", message: "no credential" } }), {
-				status: 401,
-				headers: { "Content-Type": "application/json" },
-			})) as FetchImpl;
-
-		const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
-		await expect(stream.result()).rejects.toThrow(/no credential/);
+	it.each([
+		[401, '{"error":{"type":"authentication_error","message":"no credential"}}', /no credential/],
+		[502, "bad gateway", /502/],
+	] as const)("maps HTTP %i gateway errors", async (status, body, message) => {
+		await expect(native(async () => new Response(body, { status })).result()).rejects.toThrow(message);
 	});
 
-	it("falls back to plain text on a non-JSON error body", async () => {
-		const fetchImpl: FetchImpl = (async () => new Response("bad gateway", { status: 502 })) as FetchImpl;
-		const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
-		await expect(stream.result()).rejects.toThrow(/502/);
-	});
-
-	it("rejects when the gateway sends headers but no first event before the timeout", async () => {
-		const fetchImpl: FetchImpl = (async () =>
-			new Response(stalledBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } })) as FetchImpl;
-
-		const stream = streamPiNative(fakeModel(), baseContext, {
-			apiKey: "k",
-			fetch: fetchImpl,
-			streamFirstEventTimeoutMs: 20,
-			streamIdleTimeoutMs: 20,
-		});
-
-		await expect(stream.result()).rejects.toThrow(/first event/);
+	it("rejects when SSE headers arrive without a first event", async () => {
+		await expect(native(silent, watchdog).result()).rejects.toThrow(/first event/);
 	});
 
 	it("uses PI_STREAM_FIRST_EVENT_TIMEOUT_MS for silent pi-native streams", async () => {
 		const previous = Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
 		Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS = "20";
 		try {
-			const fetchImpl: FetchImpl = (async () =>
-				new Response(stalledBody(), {
-					status: 200,
-					headers: { "Content-Type": "text/event-stream" },
-				})) as FetchImpl;
-
-			const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
-
-			await expect(stream.result()).rejects.toThrow(/first event/);
+			await expect(native(silent).result()).rejects.toThrow(/first event/);
 		} finally {
 			if (previous === undefined) {
 				delete Bun.env.PI_STREAM_FIRST_EVENT_TIMEOUT_MS;
@@ -458,19 +314,10 @@ describe("streamPiNative event flow", () => {
 			sseEventBytes({ type: "start", partial: baseAssistant() }),
 			sseEventBytes({ type: "text_delta", contentIndex: 0, delta: "hi", partial }),
 		];
-		const fetchImpl: FetchImpl = (async () =>
-			new Response(stalledBody(chunks), {
-				status: 200,
-				headers: { "Content-Type": "text/event-stream" },
-			})) as FetchImpl;
-
-		const stream = streamPiNative(fakeModel(), baseContext, {
-			apiKey: "k",
-			fetch: fetchImpl,
+		const stream = native(async () => sse(stalledBody(chunks)), {
 			streamFirstEventTimeoutMs: 1_000,
 			streamIdleTimeoutMs: 20,
 		});
-
 		await expect(stream.result()).rejects.toThrow(/next event/);
 	});
 
@@ -482,17 +329,9 @@ describe("streamPiNative event flow", () => {
 			{ atMs: 35, bytes: sseEventBytes({ type: "text_delta", contentIndex: 0, delta: " world", partial: final }) },
 			{ atMs: 55, bytes: sseEventBytes({ type: "done", reason: "stop", message: final }) },
 		];
-		const fetchImpl: FetchImpl = (async () =>
-			new Response(delayedBody(chunks), {
-				status: 200,
-				headers: { "Content-Type": "text/event-stream" },
-			})) as FetchImpl;
-
-		const stream = streamPiNative(fakeModel(), baseContext, {
-			apiKey: "k",
-			fetch: fetchImpl,
-			streamFirstEventTimeoutMs: 1000,
-			streamIdleTimeoutMs: 1000,
+		const stream = native(async () => sse(delayedBody(chunks)), {
+			streamFirstEventTimeoutMs: 1_000,
+			streamIdleTimeoutMs: 1_000,
 		});
 
 		const result = await stream.result();
@@ -501,18 +340,7 @@ describe("streamPiNative event flow", () => {
 	});
 
 	it("rejects when the SSE stream closes before a terminal event", async () => {
-		const halfEvents: AssistantMessageEvent[] = [{ type: "start", partial: baseAssistant() }];
-		const encoder = new TextEncoder();
-		const body = new ReadableStream<Uint8Array>({
-			start(controller) {
-				for (const e of halfEvents) controller.enqueue(encoder.encode(`data: ${JSON.stringify(e)}\n\n`));
-				controller.close();
-			},
-		});
-		const fetchImpl: FetchImpl = (async () =>
-			new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } })) as FetchImpl;
-
-		const stream = streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl });
+		const stream = native(async () => sse(sseEventBytes({ type: "start", partial: baseAssistant() })));
 		const error = await stream.result().then(
 			() => null,
 			(error: unknown) => error,
@@ -529,19 +357,11 @@ describe("streamPiNative event flow", () => {
 	});
 
 	it("bounds a gateway that never sends response headers by the first-event timeout", async () => {
-		const fetchImpl: FetchImpl = (async (_input, init) => {
+		const stream = native((_input, init) => {
 			const { promise, reject } = Promise.withResolvers<Response>();
 			init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
 			return promise;
-		}) as FetchImpl;
-
-		const stream = streamPiNative(fakeModel(), baseContext, {
-			apiKey: "k",
-			fetch: fetchImpl,
-			streamFirstEventTimeoutMs: 20,
-			streamIdleTimeoutMs: 20,
-		});
-
+		}, watchdog);
 		await expect(stream.result()).rejects.toThrow(/timed out/);
 	});
 
@@ -552,13 +372,7 @@ describe("streamPiNative event flow", () => {
 			yield { type: "start", partial: baseAssistant() } satisfies AssistantMessageEvent;
 			throw new Error("upstream connection reset");
 		})() as unknown as AssistantMessageEventStream;
-		const fetchImpl: FetchImpl = (async () =>
-			new Response(encodeStream(broken), {
-				status: 200,
-				headers: { "Content-Type": "text/event-stream" },
-			})) as FetchImpl;
-
-		const result = await streamPiNative(fakeModel(), baseContext, { apiKey: "k", fetch: fetchImpl }).result();
+		const result = await native(async () => sse(encodeStream(broken))).result();
 
 		expect(result).toMatchObject({
 			stopReason: "error",
@@ -569,40 +383,28 @@ describe("streamPiNative event flow", () => {
 	});
 
 	it("fails fast when the caller's signal is already aborted before fetch fires", async () => {
-		const fetchImpl = spyOn({ fetch: globalThis.fetch }, "fetch") as unknown as FetchImpl;
-		const controller = new AbortController();
-		controller.abort(new Error("pre-aborted"));
-
-		const stream = streamPiNative(fakeModel(), baseContext, {
-			apiKey: "k",
-			fetch: fetchImpl,
-			signal: controller.signal,
-		});
-
+		const fetch = mock(silent);
+		const stream = native(fetch, { signal: AbortSignal.abort(new Error("pre-aborted")) });
 		await expect(stream.result()).rejects.toThrow(/pre-aborted/);
-		// fetch was never called — short-circuit happened in the abort guard
-		expect((fetchImpl as unknown as Mock<typeof globalThis.fetch>).mock.calls.length).toBe(0);
+		expect(fetch).not.toHaveBeenCalled();
 	});
 
 	it("forwards caller aborts to the underlying fetch signal", async () => {
-		const captured: { signal?: AbortSignal } = {};
-		const fetchImpl: FetchImpl = (async (_input, init) => {
-			captured.signal = init?.signal ?? undefined;
-			return new Response(stalledBody(), { status: 200, headers: { "Content-Type": "text/event-stream" } });
-		}) as FetchImpl;
+		const started = Promise.withResolvers<AbortSignal | undefined>();
 		const controller = new AbortController();
-		const stream = streamPiNative(fakeModel(), baseContext, {
-			apiKey: "k",
-			fetch: fetchImpl,
-			signal: controller.signal,
-		});
-
-		await Bun.sleep(0);
-		expect(captured.signal?.aborted).toBe(false);
+		const stream = native(
+			async (_input, init) => {
+				started.resolve(init?.signal ?? undefined);
+				return sse(stalledBody());
+			},
+			{ signal: controller.signal },
+		);
+		const signal = await started.promise;
+		expect(signal?.aborted).toBe(false);
 		controller.abort(new Error("caller aborted"));
 
 		const result = await stream.result();
-		expect(captured.signal?.aborted).toBe(true);
+		expect(signal?.aborted).toBe(true);
 		expect(result.stopReason).toBe("aborted");
 	});
 });

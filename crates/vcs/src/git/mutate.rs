@@ -83,6 +83,45 @@ pub(crate) fn update_reference(
 	Ok(())
 }
 
+/// Translate a lost compare-and-swap on HEAD into [`Error::HeadMoved`], the
+/// failure [`CommitOptions::expected_head`] documents. Returns `None` for
+/// reference errors that are not precondition failures (locks, IO, name
+/// validation), which stay backend errors.
+///
+/// `expected` is the commit the update started from. `actual` is the value that
+/// broke the swap; a reference that disappeared leaves it `None`, the same way
+/// an unborn HEAD is reported.
+fn head_moved_at_commit(expected: Option<gix::hash::ObjectId>, err: &gix::Error) -> Option<Error> {
+	use gix::refs::file::transaction::prepare::{MustNotExist, ReferenceOutOfDate};
+	let actual = if let Some(ReferenceOutOfDate { actual, .. }) = err.downcast_any_ref() {
+		match actual {
+			gix::refs::Target::Object(id) => Some(id.to_hex().to_string()),
+			gix::refs::Target::Symbolic(_) => None,
+		}
+	} else if let Some(MustNotExist { actual: gix::refs::Target::Object(id), .. }) =
+		err.downcast_any_ref()
+	{
+		Some(id.to_hex().to_string())
+	} else if is_missing_reference(err) {
+		None
+	} else {
+		return None;
+	};
+	Some(Error::HeadMoved { expected: commit_head_label(expected), actual })
+}
+
+/// A must-exist precondition failed: gix reports it as a not-found message,
+/// unlike filesystem not-found errors, which carry an I/O error.
+fn is_missing_reference(err: &gix::Error) -> bool {
+	err.classify().any(|classification| {
+		classification.class() == gix::error::Class::NotFound && classification.io_kind().is_none()
+	})
+}
+
+fn commit_head_label(head: Option<gix::ObjectId>) -> String {
+	head.map_or_else(|| "(unborn)".into(), |id| id.to_hex().to_string())
+}
+
 impl GitRepo {
 	/// Stage worktree files, or every change when `files` is empty.
 	///
@@ -194,13 +233,42 @@ impl GitRepo {
 	/// the object is written by `git commit-tree -S` so Git runs the
 	/// configured signer; a signer failure leaves HEAD unchanged.
 	pub fn commit_create(&self, message: &str, options: &CommitOptions) -> Result<String> {
-		let repo = self.gix()?;
+		self
+			.commit_with_index(message, options, None)
+			.map(|(id, _)| id)
+	}
+
+	/// Publish a private-index commit and its shared-index reconciliation.
+	/// `selection` is the patch applied to the private index; overlapping
+	/// staged edits are preserved and reported. A missing expected HEAD means
+	/// the branch must be unborn.
+	pub fn commit_reconciled(
+		&self,
+		message: &str,
+		options: &CommitOptions,
+		selection: &str,
+	) -> Result<(String, Vec<String>)> {
+		if options.index_path.is_none() || !options.files.is_empty() {
+			return Err(Error::backend(
+				"git commit",
+				"reconciliation requires a complete private index",
+			));
+		}
+		self.commit_with_index(message, options, Some(selection))
+	}
+
+	fn commit_with_index(
+		&self,
+		message: &str,
+		options: &CommitOptions,
+		reconcile: Option<&str>,
+	) -> Result<(String, Vec<String>)> {
+		let repo = self.gix_commit()?;
 		// Git rejects a malformed value before doing any work; reading it as
 		// `false` would silently write unsigned commits.
 		let sign = repo
 			.config_snapshot()
 			.try_boolean("commit.gpgSign")
-			.transpose()
 			.map_err(|err| Error::backend("git commit read commit.gpgSign", err))?
 			.unwrap_or(false);
 		let index_path = options.index_path.as_deref();
@@ -220,8 +288,11 @@ impl GitRepo {
 		// `write_index_tree`.
 		let mut index = load_index()?;
 		reject_unmerged_index(&index, "git commit")?;
+		let selected_tree = (reconcile.is_some() && !options.no_verify)
+			.then(|| write_index_tree(&repo, &index))
+			.transpose()?;
 		if !options.no_verify {
-			run_commit_hook(self, "pre-commit", &[], index_path)?;
+			run_commit_hook(self, &repo, "pre-commit", &[], options)?;
 			// The hook may have edited the index.
 			index = load_index()?;
 			reject_unmerged_index(&index, "git commit")?;
@@ -240,10 +311,15 @@ impl GitRepo {
 				.detach();
 			if old_commit != Some(expected) {
 				return Err(Error::HeadMoved {
-					expected: expected.to_hex().to_string(),
+					expected: commit_head_label(Some(expected)),
 					actual:   old_commit.map(|id| id.to_hex().to_string()),
 				});
 			}
+		} else if reconcile.is_some() && old_commit.is_some() {
+			return Err(Error::HeadMoved {
+				expected: commit_head_label(None),
+				actual:   old_commit.map(|id| id.to_hex().to_string()),
+			});
 		}
 		let tree = if options.files.is_empty() {
 			write_index_tree(&repo, &index)?
@@ -302,17 +378,54 @@ impl GitRepo {
 				.ok_or_else(|| Error::backend("git commit", "author identity is not configured"))?
 				.map_err(|err| Error::backend("git commit", err))?
 		};
+		// A commit with a hook session runs its hooks as `git commit -m` does
+		// (`prepare-commit-msg`, `GIT_EDITOR=:`). Without a session the hooks
+		// and message are as callers always saw them.
+		let git_like = options.hook_session.is_some();
 		// Not `.git/COMMIT_EDITMSG`: overlapping calls reread whichever message
-		// landed last, including when `no_verify` skips the hook.
+		// landed last, so the hooks edit a private file and only it is read back.
 		let message_file = CommitMessageFile::create(&self.info().git_dir, message)?;
 		// Hooks that read `.git/COMMIT_EDITMSG` instead of `$1` still see this
-		// message, as under `git commit`; only the private copy is read back.
-		let _ = fs::write(self.info().git_dir.join("COMMIT_EDITMSG"), message);
-		if !options.no_verify {
-			run_commit_hook(self, "commit-msg", &[message_file.path.as_os_str()], index_path)?;
+		// message, as under `git commit`.
+		let commit_editmsg = self.info().git_dir.join("COMMIT_EDITMSG");
+		let _ = fs::write(&commit_editmsg, message);
+		if git_like {
+			// Git runs `prepare-commit-msg` even under `--no-verify`.
+			run_commit_hook(
+				self,
+				&repo,
+				"prepare-commit-msg",
+				&[message_file.path.as_os_str(), OsStr::new("message")],
+				options,
+			)?;
+			// Under git `$1` is `COMMIT_EDITMSG`, so a later hook reading that
+			// file sees this hook's edit.
+			let _ = fs::copy(&message_file.path, &commit_editmsg);
 		}
-		let message = fs::read_to_string(&message_file.path)
-			.map_err(|err| Error::backend("git commit read commit-msg result", err))?;
+		if !options.no_verify {
+			run_commit_hook(self, &repo, "commit-msg", &[message_file.path.as_os_str()], options)?;
+		}
+		let mut message = fs::read_to_string(&message_file.path)
+			.map_err(|err| Error::backend("git commit read hook-edited message", err))?;
+		if git_like {
+			// Differs from git: it also treats a sign-off-only message as empty
+			// and honours `commit.cleanup`; this checks for blanks only.
+			if message
+				.bytes()
+				.all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+			{
+				return Err(Error::backend(
+					"git commit",
+					"Aborting commit due to empty commit message.",
+				));
+			}
+			// Git always ends the stored message with a newline, whatever a hook
+			// did.
+			if !message.ends_with('\n') {
+				message.push('\n');
+			}
+			let _ = fs::write(&commit_editmsg, &message);
+		}
 		let id = if sign {
 			sign_commit(self, &message, tree, &parents, author, committer)?
 		} else {
@@ -321,34 +434,66 @@ impl GitRepo {
 				.map_err(|err| Error::backend("git commit", err))?
 				.id
 		};
+		let prepared_index = if let Some(selection) = reconcile {
+			let hook_patch = match selected_tree {
+				Some(selected) if selected != tree => {
+					self.diff_tree(&selected.to_hex().to_string(), &tree.to_hex().to_string(), true)?
+				},
+				_ => String::new(),
+			};
+			Some(Self::prepare_commit_index(&repo, selection, &hook_patch, old_commit)?)
+		} else {
+			None
+		};
 		let expected = old_commit
 			.map_or(gix::refs::transaction::PreviousValue::MustNotExist, |old| {
 				gix::refs::transaction::PreviousValue::MustExistAndMatch(old.into())
 			});
-		repo
-			.edit_reference(gix::refs::transaction::RefEdit {
-				change: gix::refs::transaction::Change::Update {
-					log: gix::refs::transaction::LogChange {
-						mode:                gix::refs::transaction::RefLog::AndReference,
-						force_create_reflog: false,
-						message:             if options.amend {
-							"commit (amend)"
-						} else {
-							"commit"
-						}
-						.into(),
-					},
-					expected,
-					new: gix::refs::Target::Object(id),
+		let edit = repo.edit_reference(gix::refs::transaction::RefEdit {
+			change: gix::refs::transaction::Change::Update {
+				log: gix::refs::transaction::LogChange {
+					mode:                gix::refs::transaction::RefLog::AndReference,
+					force_create_reflog: false,
+					message:             if options.amend {
+						"commit (amend)"
+					} else {
+						"commit"
+					}
+					.into(),
 				},
-				name:   "HEAD"
-					.try_into()
-					.map_err(|err| Error::backend("git commit", err))?,
-				deref:  true,
-			})
-			.map_err(|err| Error::backend("git commit", err))?;
-		let _ = run_commit_hook(self, "post-commit", &[], index_path);
-		Ok(id.to_hex().to_string())
+				expected,
+				new: gix::refs::Target::Object(id),
+			},
+			name:   "HEAD"
+				.try_into()
+				.map_err(|err| Error::backend("git commit", err))?,
+			deref:  true,
+		});
+		if let Err(err) = edit {
+			// HEAD moved after the check above, inside the hook/signing window:
+			// the swap lost, which is the `HeadMoved` this option documents, not
+			// a backend failure. Everything else keeps its backend error.
+			if let Some(moved) = head_moved_at_commit(old_commit, &err) {
+				return Err(moved);
+			}
+			return Err(Error::backend("git commit", err));
+		}
+		let notes = if let Some((lock, mut notes)) = prepared_index {
+			// As in Git, publish the written index after the ref swap succeeds.
+			// A failed swap drops the lock and leaves the original index in place.
+			if let Err(err) = lock.commit() {
+				notes.push(format!(
+					"Commit {id} was published, but the prepared shared index could not be installed \
+					 ({}); inspect `git diff --cached` before committing again.",
+					err.error
+				));
+			}
+			notes
+		} else {
+			Vec::new()
+		};
+		let _ = run_commit_hook(self, &repo, "post-commit", &[], options);
+		Ok((id.to_hex().to_string(), notes))
 	}
 
 	/// Write a commit object for `tree` on top of `parents` without touching
@@ -631,6 +776,15 @@ impl GitRepo {
 		index
 			.write(INDEX_WRITE)
 			.map_err(|e| Error::backend("git read-tree", e))
+	}
+
+	/// Write bytes as a blob and return its full object id.
+	pub fn write_blob(&self, bytes: &[u8]) -> Result<String> {
+		self
+			.gix()?
+			.write_blob(bytes)
+			.map(|id| id.detach().to_hex().to_string())
+			.map_err(|err| Error::backend("git write blob", err))
 	}
 
 	/// Seed a private index from `treeish`, retaining the shared index's
@@ -1045,16 +1199,18 @@ impl GitRepo {
 	/// or else the shared `hooks` directory, which linked worktrees read from
 	/// the common dir. `None` when the hook is missing or not executable.
 	pub fn hook_path(&self, name: &str) -> Result<Option<PathBuf>> {
-		let dir = self
-			.gix()?
-			.config_snapshot()
-			.string("core.hooksPath")
-			.map_or_else(
-				|| self.info().common_dir.join("hooks"),
-				|value| self.root().join(value.to_str_lossy().as_ref()),
-			);
+		Ok(self.hook_path_in(&self.gix()?, name))
+	}
+
+	/// [`Self::hook_path`] read through `repo`'s config; the commit path passes
+	/// its handle so a `core.hooksPath` from `GIT_CONFIG_GLOBAL` applies.
+	fn hook_path_in(&self, repo: &gix::Repository, name: &str) -> Option<PathBuf> {
+		let dir = repo.config_snapshot().string("core.hooksPath").map_or_else(
+			|| self.info().common_dir.join("hooks"),
+			|value| self.root().join(value.to_str_lossy().as_ref()),
+		);
 		let hook = dir.join(name);
-		Ok(hook_is_executable(&hook).then_some(hook))
+		hook_is_executable(&hook).then_some(hook)
 	}
 
 	/// Remove a linked worktree, returning false when dirty and not forced.
@@ -1074,7 +1230,12 @@ impl GitRepo {
 	}
 
 	/// Prune linked-worktree administration entries whose back-reference
-	/// vanished.
+	/// vanished. As `git worktree prune`, a locked entry is kept and a
+	/// relative `gitdir` is read from the entry's own directory. Stricter
+	/// than git, a final symlink is never followed (git follows one in a
+	/// relative `gitdir`), and an entry it cannot judge (an unreadable
+	/// `gitdir`, a target whose lookup fails other than with "not found")
+	/// and a file in place of an entry's directory are kept.
 	pub fn worktree_prune(&self) -> Result<()> {
 		let root = self.info().common_dir.join("worktrees");
 		let Ok(entries) = fs::read_dir(&root) else {
@@ -1082,8 +1243,7 @@ impl GitRepo {
 		};
 		for entry in entries {
 			let entry = entry?;
-			let back = fs::read_to_string(entry.path().join("gitdir")).unwrap_or_default();
-			if back.trim().is_empty() || !Path::new(back.trim()).exists() {
+			if worktree_entry_is_dead(&entry.path()) {
 				fs::remove_dir_all(entry.path())?;
 			}
 		}
@@ -1091,12 +1251,42 @@ impl GitRepo {
 	}
 }
 
+/// Whether a `worktrees/<id>` administration entry may be pruned.
+///
+/// `locked` and the `gitdir` target are tested without following a final
+/// symlink: a dangling link is something there, not something gone. Git does
+/// the same for `locked` and an absolute target, but resolves a relative
+/// target through its last symlink first. A relative `gitdir` (git writes one
+/// with `worktree.useRelativePaths`) is joined to the entry's directory, as
+/// git joins it. Anything under `worktrees/` that is not a directory is kept.
+fn worktree_entry_is_dead(entry: &Path) -> bool {
+	if !entry.is_dir() || !is_not_found(fs::symlink_metadata(entry.join("locked"))) {
+		return false;
+	}
+	let back = match fs::read_to_string(entry.join("gitdir")) {
+		Ok(back) => back,
+		Err(err) => return err.kind() == io::ErrorKind::NotFound,
+	};
+	let back = Path::new(back.trim());
+	if back.as_os_str().is_empty() {
+		return true;
+	}
+	is_not_found(fs::symlink_metadata(entry.join(back)))
+}
+
+/// Whether a metadata lookup found nothing at its path (any other error means
+/// it cannot tell).
+fn is_not_found(metadata: io::Result<fs::Metadata>) -> bool {
+	matches!(metadata, Err(err) if err.kind() == io::ErrorKind::NotFound)
+}
+
 /// One call's commit message. Dropped on every exit, including hook, signer,
 /// and ref-update failures.
 ///
-/// `commit-msg` edits the path it is given. Sharing `.git/COMMIT_EDITMSG`
-/// lets an overlapping `commit_create` replace that file between the write
-/// and the reread, so both commits record the other call's subject and body.
+/// The message hooks edit the path they are given. Sharing
+/// `.git/COMMIT_EDITMSG` lets an overlapping `commit_create` replace that file
+/// between the write and the reread, so both commits record the other call's
+/// subject and body.
 #[must_use = "dropping the guard deletes the commit message file"]
 struct CommitMessageFile {
 	path: PathBuf,
@@ -1131,6 +1321,14 @@ impl Drop for CommitMessageFile {
 	}
 }
 
+/// Environment every hook gets when the commit has a hook session: what
+/// `git commit -m` exports (`GIT_EDITOR=:`, since no editor runs; hooks such as
+/// trailer stampers test it) plus the `OMPCODE`/`CLAUDECODE` markers the shell
+/// tool sets in `buildSpawnEnv` (`packages/utils/src/procmgr.ts`). Those two
+/// keys must stay in sync with it; its other keys are not mirrored.
+const SESSION_HOOK_ENV: [(&str, &str); 3] =
+	[("GIT_EDITOR", ":"), ("OMPCODE", "1"), ("CLAUDECODE", "1")];
+
 /// Run a commit hook; `index_path` is exported as `GIT_INDEX_FILE` when the
 /// commit is built from an alternate index, as `git commit --only` does.
 ///
@@ -1140,12 +1338,13 @@ impl Drop for CommitMessageFile {
 /// failure.
 fn run_commit_hook(
 	repository: &GitRepo,
+	repo: &gix::Repository,
 	name: &str,
 	args: &[&OsStr],
-	index_path: Option<&Path>,
+	options: &CommitOptions,
 ) -> Result<()> {
-	let configured = hook_configured(repository, name)?;
-	let mut command = match repository.hook_path(name)? {
+	let configured = hook_configured(repo, name);
+	let mut command = match repository.hook_path_in(repo, name) {
 		// Windows CreateProcess cannot execute a shebang script directly.
 		Some(hook) if !configured && !cfg!(windows) => Command::new(hook),
 		None if !configured => return Ok(()),
@@ -1166,8 +1365,15 @@ fn run_commit_hook(
 		stderr:    err.to_string(),
 	};
 	super::cli::detach_from_terminal(&mut command);
-	if let Some(index_path) = index_path {
+	if let Some(index_path) = &options.index_path {
 		command.env("GIT_INDEX_FILE", index_path);
+	}
+	if let Some(session) = &options.hook_session {
+		command
+			.env("PI_SESSION_ID", &session.session_id)
+			.env("PI_SESSION_FILE", &session.session_file)
+			.env("PI_TOOL_CALL_ID", &session.tool_call_id)
+			.envs(SESSION_HOOK_ENV);
 	}
 	let (mut reader, writer) = io::pipe().map_err(io_failed)?;
 	let stderr = writer.try_clone().map_err(io_failed)?;
@@ -1203,19 +1409,13 @@ fn run_commit_hook(
 /// Whether any `hook.<id>.event` names the hook `name`. Git (2.54+) runs such
 /// config-defined hooks in addition to the hooks-directory file; whether one is
 /// disabled or lacks a command is left to `git hook run`.
-fn hook_configured(repository: &GitRepo, name: &str) -> Result<bool> {
-	Ok(repository
-		.gix()?
+fn hook_configured(repo: &gix::Repository, name: &str) -> bool {
+	repo
 		.config_snapshot()
 		.sections_by_name("hook")
 		.into_iter()
 		.flatten()
-		.any(|section| {
-			section
-				.values("event")
-				.iter()
-				.any(|event| event.as_ref() == name)
-		}))
+		.any(|section| section.values("event").iter().any(|event| event == name))
 }
 
 /// Write a signed commit object through `git commit-tree -S`, which runs the
@@ -1485,7 +1685,10 @@ fn mark_skipped_like(index: &mut gix::index::State, shared: &gix::index::State) 
 	}
 }
 
-fn commit_tree(repo: &gix::Repository, id: &gix::hash::ObjectId) -> Result<gix::hash::ObjectId> {
+pub(super) fn commit_tree(
+	repo: &gix::Repository,
+	id: &gix::hash::ObjectId,
+) -> Result<gix::hash::ObjectId> {
 	let commit = repo
 		.find_commit(*id)
 		.map_err(|e| Error::backend("git commit", e))?;
@@ -1731,7 +1934,7 @@ struct TreeNode {
 
 /// Refuse to serialize `index` while any entry is still at a conflict stage.
 /// A tree can store only stage 0; dropping stages 1-3 deletes that path.
-fn reject_unmerged_index(index: &gix::index::File, context: &'static str) -> Result<()> {
+pub(super) fn reject_unmerged_index(index: &gix::index::File, context: &'static str) -> Result<()> {
 	let mut paths = BTreeSet::new();
 	for entry in index.entries() {
 		if entry.stage() != gix::index::entry::Stage::Unconflicted {
@@ -2229,7 +2432,7 @@ fn prune_nonrelocatable_clone_dirs(
 			} else if is_dotenv(&entry.file_name()) {
 				let path = entry.path();
 				let relative = path.strip_prefix(root).expect("cloned entry is under root");
-				let tracked = gix::path::try_into_bstr(relative).is_ok_and(|key| {
+				let tracked = gix::path::into_bstr(relative).is_ok_and(|key| {
 					index
 						.entry_by_path(&gix::path::to_unix_separators_on_windows(key))
 						.is_some()
@@ -2564,6 +2767,8 @@ mod tests {
 
 	use super::*;
 	use crate::types::CommitAuthor;
+	#[cfg(unix)]
+	use crate::types::CommitHookSession;
 
 	fn git(dir: &Path, args: &[&str]) -> String {
 		let output = Command::new("git")
@@ -2676,7 +2881,7 @@ mod tests {
 		let head = git(temp.path(), &["rev-parse", "HEAD"]);
 		let id = repo
 			.commit_create("alt", &CommitOptions {
-				index_path: Some(alt.clone()),
+				index_path: Some(alt),
 				expected_head: Some(head),
 				..Default::default()
 			})
@@ -2761,6 +2966,217 @@ mod tests {
 			.commit_create("unverified", &CommitOptions { no_verify: true, ..options })
 			.unwrap();
 		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), id);
+	}
+
+	#[cfg(unix)]
+	fn install_hook(temp: &TempDir, name: &str, body: &str) {
+		let hooks = temp.path().join(".git").join("hooks");
+		fs::create_dir_all(&hooks).unwrap();
+		write_hook(&hooks.join(name), body, true);
+	}
+
+	#[cfg(unix)]
+	fn session(id: &str) -> Option<CommitHookSession> {
+		Some(CommitHookSession {
+			session_id:   id.into(),
+			session_file: "/tmp/sess.jsonl".into(),
+			tool_call_id: "call".into(),
+		})
+	}
+
+	/// With a hook session, `prepare-commit-msg` runs after `pre-commit` and
+	/// before `commit-msg` with `<file> message`, its edit reaches the commit
+	/// and `.git/COMMIT_EDITMSG`, and `--no-verify` skips the other two but not
+	/// this one, as under `git commit -m`.
+	#[cfg(unix)]
+	#[test]
+	fn session_commit_runs_prepare_commit_msg_like_git_commit() {
+		let (temp, repo) = fixture();
+		let log = temp.path().join(".git").join("order");
+		let editmsg = temp.path().join(".git").join("COMMIT_EDITMSG");
+		install_hook(&temp, "pre-commit", &format!("echo pre-commit >> '{}'", log.display()));
+		install_hook(
+			&temp,
+			"commit-msg",
+			&format!(
+				"echo \"commit-msg $(grep -c Trailer '{}')\" >> '{}'\nprintf 'X: y' >> \"$1\"",
+				editmsg.display(),
+				log.display()
+			),
+		);
+		install_hook(
+			&temp,
+			"prepare-commit-msg",
+			&format!(
+				"echo \"prepare-commit-msg $2\" >> '{}'\nprintf 'Trailer: yes\\n' >> \"$1\"",
+				log.display()
+			),
+		);
+		let options =
+			CommitOptions { allow_empty: true, hook_session: session("s"), ..Default::default() };
+		repo.commit_create("subject\n\n", &options).unwrap();
+		assert_eq!(
+			fs::read_to_string(&log).unwrap(),
+			"pre-commit\nprepare-commit-msg message\ncommit-msg 1\n"
+		);
+		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "subject\n\nTrailer: yes\nX: y");
+		assert_eq!(fs::read_to_string(&editmsg).unwrap(), "subject\n\nTrailer: yes\nX: y\n");
+
+		fs::remove_file(&log).unwrap();
+		repo
+			.commit_create("again\n\n", &CommitOptions { no_verify: true, ..options })
+			.unwrap();
+		assert_eq!(fs::read_to_string(&log).unwrap(), "prepare-commit-msg message\n");
+	}
+
+	/// Callers without a hook session keep the base behaviour: no
+	/// `prepare-commit-msg`, the message untouched.
+	#[cfg(unix)]
+	#[test]
+	fn commit_without_hook_session_skips_prepare_commit_msg() {
+		let (temp, repo) = fixture();
+		install_hook(&temp, "prepare-commit-msg", "exit 1");
+		repo
+			.commit_create("plain", &CommitOptions { allow_empty: true, ..Default::default() })
+			.unwrap();
+		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "plain");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn rejecting_prepare_commit_msg_aborts_the_session_commit() {
+		let (temp, repo) = fixture();
+		install_hook(&temp, "prepare-commit-msg", "exit 1");
+		let head = git(temp.path(), &["rev-parse", "HEAD"]);
+		repo
+			.commit_create("rejected", &CommitOptions {
+				allow_empty: true,
+				hook_session: session("s"),
+				..Default::default()
+			})
+			.unwrap_err();
+		assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), head);
+	}
+
+	/// A trailer stamper keyed on `GIT_EDITOR=:` and `PI_SESSION_ID` gets its
+	/// trailer into the committed message.
+	#[cfg(unix)]
+	#[test]
+	fn session_commit_gets_trailer_from_editor_keyed_hook() {
+		let (temp, repo) = fixture();
+		install_hook(
+			&temp,
+			"prepare-commit-msg",
+			"[ \"$GIT_EDITOR\" = : ] && [ -n \"$PI_SESSION_ID\" ] && printf '\\nAgent-Session: x\\n' \
+			 >> \"$1\"\nexit 0",
+		);
+		repo
+			.commit_create("subject\n", &CommitOptions {
+				allow_empty: true,
+				hook_session: session("s"),
+				..Default::default()
+			})
+			.unwrap();
+		assert_eq!(git(temp.path(), &["log", "-1", "--format=%B"]), "subject\n\nAgent-Session: x");
+	}
+
+	/// A hook that leaves the message without its final newline still yields
+	/// a commit object ending in one, as git writes it.
+	#[cfg(unix)]
+	#[test]
+	fn session_commit_ends_hook_edited_message_with_newline() {
+		let (temp, repo) = fixture();
+		install_hook(&temp, "prepare-commit-msg", "printf 'rewritten' > \"$1\"");
+		repo
+			.commit_create("subject\n", &CommitOptions {
+				allow_empty: true,
+				hook_session: session("s"),
+				..Default::default()
+			})
+			.unwrap();
+		let raw = Command::new("git")
+			.arg("-C")
+			.arg(temp.path())
+			.args(["cat-file", "commit", "HEAD"])
+			.output()
+			.unwrap()
+			.stdout;
+		assert!(raw.ends_with(b"rewritten\n"), "commit object: {:?}", String::from_utf8_lossy(&raw));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn session_commit_refuses_message_emptied_by_hook() {
+		let (temp, repo) = fixture();
+		let head = git(temp.path(), &["rev-parse", "HEAD"]);
+		for body in [": > \"$1\"", "printf ' \\t\\r\\n\\n' > \"$1\""] {
+			install_hook(&temp, "prepare-commit-msg", body);
+			let err = repo
+				.commit_create("subject", &CommitOptions {
+					allow_empty: true,
+					hook_session: session("s"),
+					..Default::default()
+				})
+				.unwrap_err();
+			assert!(
+				err.to_string()
+					.contains("Aborting commit due to empty commit message.")
+			);
+			assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), head);
+		}
+	}
+
+	/// A hook session reaches every commit hook with `GIT_EDITOR=:` and the
+	/// agent markers. The parent's own values differ: the test re-runs itself
+	/// with `parent` in all three, so it fails without the overlay whatever
+	/// environment the runner has.
+	#[cfg(unix)]
+	#[test]
+	fn commit_hooks_see_hook_session_env() {
+		const TEST: &str = "git::mutate::tests::commit_hooks_see_hook_session_env";
+		if std::env::var_os("OMP_VCS_HOOK_ENV_CHILD").is_none() {
+			let output = Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", TEST])
+				.env("OMP_VCS_HOOK_ENV_CHILD", "1")
+				.env("OMPCODE", "parent")
+				.env("CLAUDECODE", "parent")
+				.env("GIT_EDITOR", "parent")
+				.output()
+				.unwrap();
+			let stdout = String::from_utf8_lossy(&output.stdout);
+			// A renamed test would run nothing and pass.
+			assert!(
+				output.status.success() && stdout.contains(" 1 passed;"),
+				"{stdout}{}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+			return;
+		}
+		let (temp, repo) = fixture();
+		let log = temp.path().join(".git").join("env");
+		let names = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"];
+		for name in names {
+			install_hook(
+				&temp,
+				name,
+				&format!(
+					"echo \"{name} $PI_SESSION_ID $GIT_EDITOR $OMPCODE $CLAUDECODE\" >> '{}'",
+					log.display()
+				),
+			);
+		}
+		repo
+			.commit_create("hooked", &CommitOptions {
+				allow_empty: true,
+				hook_session: session("sess"),
+				..Default::default()
+			})
+			.unwrap();
+		let expected: String = names
+			.iter()
+			.map(|name| format!("{name} sess : 1 1\n"))
+			.collect();
+		assert_eq!(fs::read_to_string(&log).unwrap(), expected);
 	}
 
 	/// Config-defined hooks (`hook.<id>.event`, git 2.54+) run exactly when
@@ -3576,6 +3992,110 @@ mod tests {
 		let expected = format!("worktree {}", git_metadata_path(&linked));
 		assert!(listed.lines().any(|line| line == expected), "{listed}");
 		git(temp.path(), &["worktree", "repair", linked.to_str().unwrap()]);
+	}
+
+	/// `worktree_prune` drops only an entry whose checkout is known to be
+	/// gone and that nobody locked. As `git worktree prune`, it keeps a
+	/// locked entry (a worktree on a disk that is not mounted here) and
+	/// reads a relative `gitdir` from the entry's directory. It does not
+	/// follow a final symlink: a dangling `locked`, or a dangling `.git`
+	/// where the checkout's `.git` was, keeps the entry (git keeps both as
+	/// well for an absolute `gitdir`). Stricter than git, it also keeps an
+	/// entry it cannot judge: a `gitdir` it cannot read, a target it cannot
+	/// check, or a file in place of the entry's directory.
+	#[test]
+	fn worktree_prune_keeps_locked_and_unsure_entries() {
+		let (_temp, repo) = fixture();
+		let add = |name: &str| {
+			let dir = tempfile::tempdir().unwrap();
+			let linked = dir.path().join(name);
+			repo
+				.worktree_add(&linked, "main", WorktreeAddOptions {
+					detach:       true,
+					clone:        WorktreeClone::Off,
+					keep_changes: false,
+				})
+				.unwrap();
+			let admin = registered_admin(&linked.join(".git")).unwrap().unwrap();
+			// Set the lock state here, whatever an add-time wrapper did.
+			let _ = fs::remove_file(admin.join("locked"));
+			(dir, linked, admin)
+		};
+		let (_live_dir, _live, live) = add("live");
+		let (dead_dir, _dead, dead) = add("dead");
+		let (locked_dir, _locked, locked) = add("locked");
+		fs::write(locked.join("locked"), "on a disk that is not mounted\n").unwrap();
+		drop(dead_dir);
+		drop(locked_dir);
+		#[cfg(unix)]
+		let (dangling_lock, dangling_git, _dangling_git_dir) = {
+			let nowhere = tempfile::tempdir().unwrap().path().join("nowhere");
+			let (dangling_lock_dir, _, dangling_lock) = add("dangling-lock");
+			std::os::unix::fs::symlink(&nowhere, dangling_lock.join("locked")).unwrap();
+			drop(dangling_lock_dir);
+			let (dangling_git_dir, dangling_git_worktree, dangling_git) = add("dangling-git");
+			fs::remove_file(dangling_git_worktree.join(".git")).unwrap();
+			std::os::unix::fs::symlink(&nowhere, dangling_git_worktree.join(".git")).unwrap();
+			(dangling_lock, dangling_git, dangling_git_dir)
+		};
+		let worktrees = repo.info().common_dir.join("worktrees");
+		let relative = worktrees.join("relative");
+		fs::create_dir_all(&relative).unwrap();
+		fs::write(relative.join("gitdir"), "../../elsewhere/.git\n").unwrap();
+		// A relative `gitdir` that names, from the entry's directory, a
+		// checkout which is there.
+		let relative_live = worktrees.join("relative-live");
+		fs::create_dir_all(&relative_live).unwrap();
+		let relative_checkout = repo.info().common_dir.join("relative-checkout");
+		fs::create_dir_all(&relative_checkout).unwrap();
+		fs::write(relative_checkout.join(".git"), "gitdir: elsewhere\n").unwrap();
+		fs::write(relative_live.join("gitdir"), "../../relative-checkout/.git\n").unwrap();
+		let no_gitdir = worktrees.join("no-gitdir");
+		fs::create_dir_all(&no_gitdir).unwrap();
+		let empty_gitdir = worktrees.join("empty-gitdir");
+		fs::create_dir_all(&empty_gitdir).unwrap();
+		fs::write(empty_gitdir.join("gitdir"), "\n").unwrap();
+		// A directory in place of the `gitdir` file cannot be read as one.
+		let unreadable_gitdir = worktrees.join("unreadable-gitdir");
+		fs::create_dir_all(unreadable_gitdir.join("gitdir")).unwrap();
+		let not_a_directory = worktrees.join("not-a-directory");
+		fs::write(&not_a_directory, "").unwrap();
+		#[cfg(unix)]
+		let (unknowable, _loop_dir) = {
+			// A lookup through a link to itself fails with ELOOP, not "not found".
+			let loop_dir = tempfile::tempdir().unwrap();
+			let looped = loop_dir.path().join("loop");
+			std::os::unix::fs::symlink(&looped, &looped).unwrap();
+			let unknowable = worktrees.join("unknowable-target");
+			fs::create_dir_all(&unknowable).unwrap();
+			let target = looped.join("checkout/.git");
+			fs::write(unknowable.join("gitdir"), format!("{}\n", target.display())).unwrap();
+			(unknowable, loop_dir)
+		};
+
+		repo.worktree_prune().unwrap();
+
+		assert!(live.exists(), "a live worktree's entry was pruned");
+		assert!(!dead.exists(), "a dead worktree's entry was kept");
+		assert!(locked.exists(), "a locked dead worktree's entry was pruned");
+		assert!(!relative.exists(), "an entry whose relative gitdir names nothing was kept");
+		assert!(relative_live.exists(), "an entry whose relative gitdir names a checkout was pruned");
+		assert!(!no_gitdir.exists(), "an entry with no gitdir file was kept");
+		assert!(!empty_gitdir.exists(), "an entry with an empty gitdir was kept");
+		assert!(unreadable_gitdir.exists(), "an entry whose gitdir cannot be read was pruned");
+		assert!(not_a_directory.exists(), "a file in place of an entry was pruned");
+		#[cfg(unix)]
+		{
+			assert!(
+				dangling_lock.exists(),
+				"a dead worktree's entry whose `locked` is a dangling link was pruned"
+			);
+			assert!(
+				dangling_git.exists(),
+				"an entry whose checkout's `.git` is a dangling link was pruned"
+			);
+			assert!(unknowable.exists(), "an entry whose target cannot be checked was pruned");
+		}
 	}
 
 	#[test]

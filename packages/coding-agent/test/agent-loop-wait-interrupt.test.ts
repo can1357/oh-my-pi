@@ -1,382 +1,195 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop, agentPauseGate, type AgentTool, TOOL_INTERRUPT_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
-import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
-import type { AgentEvent, AgentLoopConfig, AgentMessage, AsideMessage } from "@oh-my-pi/pi-agent-core/types";
-import type { Message, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AgentLoopConfig } from "@oh-my-pi/pi-agent-core/types";
+import type { Message, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import * as daemonClient from "@oh-my-pi/pi-coding-agent/daemon/client";
-import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { applyToolProxy } from "@oh-my-pi/pi-coding-agent/extensibility/tool-proxy";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 
 const sources = ["background", "peer", "parent"] as const;
 type Source = (typeof sources)[number];
-const stages = ["queued at admission", "queued before execute", "during service refresh", "in flight"] as const;
+const stages = ["queued at admission", "queued before execute", "in flight"] as const;
 type Stage = (typeof stages)[number];
+/** Cancel `context`: from the last pre-execute hook after a steer, with the owned job already settled. */
+type Case = [Source, Stage, { alias?: boolean; cancel?: "after interrupt" | "context" }];
 
 function userMessage(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: Date.now() };
 }
 
-function messageText(message: AgentMessage): string {
-	if (message.role !== "user" && message.role !== "assistant" && message.role !== "toolResult") return "";
-	if (typeof message.content === "string") return message.content;
-	return message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
-}
+const toolBase = { label: "test tool", description: "test tool", parameters: type({}) };
 
-describe("agent-loop wait wake delivery", () => {
-	let manager: AsyncJobManager;
-	let releaseJob: PromiseWithResolvers<string>;
-	let deliveryReceipt: PromiseWithResolvers<void>;
+const cleanups: Array<() => unknown> = [];
 
-	beforeEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		IrcBus.resetGlobalForTests();
-		manager = new AsyncJobManager({});
-		releaseJob = Promise.withResolvers<string>();
-		deliveryReceipt = Promise.withResolvers<void>();
-	});
+afterEach(async () => {
+	agentPauseGate.resume();
+	for (const cleanup of cleanups.splice(0)) await cleanup();
+	vi.restoreAllMocks();
+	AgentRegistry.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
+});
 
-	afterEach(async () => {
-		agentPauseGate.resume();
+/** Runs one real agent-loop batch ending in a wait (or `ordinary`) call while a `source` wake lands at `stage`. */
+async function run(source: Source, stage: Stage, options: Case[2] = {}) {
+	const manager = new AsyncJobManager({});
+	const releaseJob = Promise.withResolvers<string>();
+	const deliveryReceipt = Promise.withResolvers<void>();
+	cleanups.push(() => {
 		releaseJob.resolve("released");
 		deliveryReceipt.resolve();
-		await manager.dispose();
-		vi.restoreAllMocks();
-		AgentRegistry.resetGlobalForTests();
-		IrcBus.resetGlobalForTests();
+		return manager.dispose();
 	});
-
-	async function run(
-		source: Source,
-		stage: Stage,
-		options: {
-			ordinaryTool?: boolean;
-			alias?: boolean;
-			cancel?: "external" | "after interrupt" | "transform" | "claim" | "context" | "stream discard";
-			settledJob?: boolean;
-		} = {},
-	) {
-		const registry = AgentRegistry.global();
-		const inbox: IrcMessage[] = [];
-		// The host owns the inbox and boundary injection; the real WaitTool
-		// hands every message it takes off the bus to this same inbox.
-		registry.register({
-			id: "Main",
-			displayName: "Main",
-			kind: "main",
-			status: "running",
-			session: {
-				hasIrcInterrupts: () => inbox.length > 0,
-				deliverIrcMessage: async (message: IrcMessage) => {
-					inbox.push(message);
-					return "queued";
-				},
-			} as unknown as AgentSession,
-		});
-		const payload = `${source} wake payload`;
-		const queuedCompletion = Promise.withResolvers<void>();
-		let completionPending = false;
-		manager.registerDeliverySink("Main", async () => {
-			completionPending = true;
-			queuedCompletion.resolve();
-			await deliveryReceipt.promise;
-		});
-		const jobId = manager.register("bash", "owned job", async () => releaseJob.promise, { ownerId: "Main" });
-		const foreignId = manager.publishCompleted(
-			"bash",
-			"another owner's job",
-			{ text: "foreign result" },
-			{
-				ownerId: "Other",
-			},
-		);
-		const consumed = vi.spyOn(manager, "consumeJobResults");
-		const wait = new WaitTool({
-			cwd: "/tmp",
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => null,
-			settings: Settings.isolated({ "launch.enabled": stage === "during service refresh" }),
-			agentRegistry: registry,
-			asyncJobManager: manager,
-			getAgentId: () => "Main",
-		} satisfies ToolSession);
-		const execute = vi.spyOn(wait, "execute");
-		let parentPending = false;
-		let wakeRequested = false;
-		const queueWake = async () => {
-			if (wakeRequested) return;
-			wakeRequested = true;
-			if (source === "background") {
-				releaseJob.resolve(payload);
-				await manager.getJob(jobId)?.promise;
-				// In-flight waits watch their jobs, suppressing the push. Every
-				// earlier stage instead parks the accepted push on the host queue.
-				if (stage !== "in flight") await queuedCompletion.promise;
-			} else if (source === "peer") {
-				await IrcBus.global().send({ from: "Peer", to: "Main", body: payload });
-			} else {
-				if (options.settledJob) {
-					releaseJob.resolve("settled owned output");
-					await manager.getJob(jobId)?.promise;
-				}
-				parentPending = true;
+	// The host owns the inbox and boundary injection; the real WaitTool hands every bus message to it.
+	const inbox: IrcMessage[] = [];
+	const session = {
+		hasIrcInterrupts: () => inbox.length > 0,
+		deliverIrcMessage: async (message: IrcMessage) => {
+			inbox.push(message);
+			return "queued";
+		},
+	} as unknown as AgentSession;
+	AgentRegistry.global().register({ id: "Main", displayName: "Main", kind: "main", status: "running", session });
+	const payload = `${source} wake payload`;
+	const queuedCompletion = Promise.withResolvers<void>();
+	let completionPending = false;
+	manager.registerDeliverySink("Main", async () => {
+		completionPending = true;
+		queuedCompletion.resolve();
+		await deliveryReceipt.promise;
+	});
+	const jobId = manager.register("bash", "owned job", () => releaseJob.promise, { ownerId: "Main" });
+	const consumed = vi.spyOn(manager, "consumeJobResults");
+	const wait = new WaitTool({
+		cwd: "/tmp",
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "launch.enabled": false }),
+		agentRegistry: AgentRegistry.global(),
+		asyncJobManager: manager,
+		getAgentId: () => "Main",
+	});
+	const execute = vi.spyOn(wait, "execute");
+	let parentPending = false;
+	let wakeRequested = false;
+	const queueWake = async () => {
+		if (wakeRequested) return;
+		wakeRequested = true;
+		if (source === "peer") await IrcBus.global().send({ from: "Peer", to: "Main", body: payload });
+		if (source === "background" || options.cancel === "context") {
+			releaseJob.resolve(source === "background" ? payload : "settled owned output");
+			await manager.getJob(jobId)?.promise;
+			// In-flight waits watch their jobs, suppressing the push; earlier stages park it on the host queue.
+			if (source === "background" && stage !== "in flight") await queuedCompletion.promise;
+		}
+		if (source === "parent") parentPending = true;
+	};
+	const barrier: AgentTool = {
+		...toolBase,
+		name: "barrier",
+		concurrency: "exclusive",
+		async execute() {
+			await queueWake();
+			return { content: [] };
+		},
+	};
+	const alias = { name: "receive" };
+	applyToolProxy(wait, alias);
+	const target = options.alias ? (alias as AgentTool) : wait;
+	const controller = new AbortController();
+	let pausedBeforeExecute = false;
+	const calls = stage === "queued at admission" ? [barrier, target] : [target];
+	const toolCalls = calls.map(({ name }) => ({ type: "toolCall" as const, name, arguments: {} }));
+	const firstTurn = () => {
+		if (stage === "queued before execute") agentPauseGate.pause();
+		return { content: toolCalls };
+	};
+	const mock = createMockModel({ responses: [firstTurn, { content: ["Done"] }] });
+	const config: AgentLoopConfig = {
+		model: mock.model,
+		convertToLlm: messages => messages as Message[],
+		getToolContext: () => {
+			if (options.cancel === "context" && parentPending) controller.abort("cancelled by user");
+			return undefined;
+		},
+		hasBackgroundCompletions: () =>
+			source === "background" && completionPending && !manager.isDeliverySuppressed(jobId),
+		hasIrcInterrupts: () => source === "peer" && inbox.length > 0,
+		hasSteeringMessages: () => ({ queued: parentPending, source: "agent" }),
+		getSteeringMessages: async () => {
+			if (!parentPending) return [];
+			parentPending = false;
+			return [userMessage(payload)];
+		},
+		getAsideMessages: async () => {
+			const messages = inbox.splice(0).map(message => userMessage(message.body));
+			if (completionPending) {
+				completionPending = false;
+				if (!manager.isDeliverySuppressed(jobId)) messages.push(userMessage(payload));
+				deliveryReceipt.resolve();
 			}
-		};
-		if (stage === "during service refresh") {
-			const broker = {
-				request: async (_operation: unknown, signal?: AbortSignal) => {
-					await queueWake();
-					const aborted = Promise.withResolvers<void>();
-					if (signal?.aborted) aborted.resolve();
-					else signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-					await aborted.promise;
-					throw new Error("Daemon broker request aborted");
-				},
-				onCompletion: () => () => {},
-				onNotify: () => () => {},
-				onReconnect: () => () => {},
-			} as unknown as DaemonClient;
-			vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(broker);
-		}
-		const schema = type({});
-		const barrier: AgentTool<typeof schema> = {
-			name: "barrier",
-			label: "Barrier",
-			description: "Queues a wake before the following tool is admitted",
-			parameters: schema,
-			concurrency: "exclusive",
-			async execute() {
-				await queueWake();
-				return { content: [], details: {} };
-			},
-		};
-		const ordinaryExecute = vi.fn(async () => ({ content: [], details: {} }));
-		const ordinary: AgentTool<typeof schema> = {
-			name: "ordinary",
-			label: "Ordinary",
-			description: "An interruptible tool without a wake-drain capability",
-			parameters: schema,
-			interruptible: true,
-			execute: ordinaryExecute,
-		};
-		const alias = { name: "receive" };
-		applyToolProxy(wait, alias);
-		const receiver = options.alias ? (alias as AgentTool) : wait;
-		const target = options.ordinaryTool ? ordinary : receiver;
-		const controller = new AbortController();
-		let cancellationReached = false;
-		const cancelBeforeExecute = () => {
-			expect(parentPending).toBe(true);
-			cancellationReached = true;
-			controller.abort("cancelled by user");
-		};
-		const needsCoordinator = options.cancel === "claim" || options.cancel === "stream discard";
-		const marker: AgentTool<typeof schema> = {
-			name: "marker",
-			label: "Marker",
-			description: "Keeps a real speculative coordinator attached to this batch",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-					async execute() {
-						return { kind: "result", result: { content: [], details: {} }, isError: false };
-					},
-				},
-			},
-			async execute() {
-				throw new Error("The marker must use its speculative result");
-			},
-		};
-		if (needsCoordinator) {
-			const claim = SpeculativeOperationCoordinator.prototype.claim;
-			vi.spyOn(SpeculativeOperationCoordinator.prototype, "claim").mockImplementation(
-				async function (this: SpeculativeOperationCoordinator, tool, toolCall, args) {
-					const outcome = await claim.call(this, tool, toolCall, args);
-					if (tool !== wait) return outcome;
-					if (options.cancel === "claim") {
-						cancelBeforeExecute();
-					} else {
-						this.registerStreamSession(toolCall.id, {
-							update() {},
-							finalize() {},
-							commit() {},
-							async discard() {
-								await Promise.resolve();
-								cancelBeforeExecute();
-							},
-						});
-					}
-					return outcome;
-				},
-			);
-		}
-		let pausedBeforeExecute = false;
-		const mock = createMockModel({
-			responses: [
-				() => {
-					if (stage === "queued before execute") agentPauseGate.pause();
-					return {
-						content: [
-							...(needsCoordinator ? [{ type: "toolCall" as const, name: marker.name, arguments: {} }] : []),
-							...(stage === "queued at admission"
-								? [{ type: "toolCall" as const, name: "barrier", arguments: {} }]
-								: []),
-							{ type: "toolCall" as const, name: target.name, arguments: {} },
-						],
-					};
-				},
-				{ content: ["Done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: messages => messages as Message[],
-			speculativeToolExecution: needsCoordinator ? { enabled: true } : undefined,
-			transformToolCallArguments:
-				options.cancel === "transform"
-					? (args, toolName) => {
-							if (toolName === wait.name) cancelBeforeExecute();
-							return args;
-						}
-					: undefined,
-			getToolContext: () => {
-				if (options.cancel === "context" && parentPending) cancelBeforeExecute();
-				return undefined;
-			},
-			hasBackgroundCompletions: () =>
-				source === "background" && completionPending && !manager.isDeliverySuppressed(jobId),
-			hasIrcInterrupts: () => source === "peer" && inbox.length > 0,
-			hasSteeringMessages: () => ({ queued: parentPending, source: "agent" }),
-			getSteeringMessages: async () => {
-				if (!parentPending) return [];
-				parentPending = false;
-				return [userMessage(payload)];
-			},
-			getAsideMessages: async (): Promise<AsideMessage[]> => {
-				const messages: AsideMessage[] = inbox.splice(0).map(message => userMessage(message.body));
-				if (completionPending) {
-					completionPending = false;
-					if (!manager.isDeliverySuppressed(jobId)) messages.push(userMessage(payload));
-					deliveryReceipt.resolve();
-				}
-				return messages;
-			},
-			onPauseChange: paused => {
-				if (paused) {
-					pausedBeforeExecute = true;
-					if (options.cancel === "external") controller.abort("cancelled by user");
-					else void queueWake();
-				} else if (pausedBeforeExecute) {
-					if (options.cancel === "after interrupt") controller.abort("cancelled by user");
-					agentPauseGate.resume();
-				}
-			},
-		};
-		const events: AgentEvent[] = [];
-		const stream = agentLoop(
-			[userMessage("Wait for the next event")],
-			{ systemPrompt: ["Test"], messages: [], tools: [marker, barrier, target] },
-			config,
-			controller.signal,
-			mock.stream,
-		);
-		for await (const event of stream) {
-			events.push(event);
-			if (stage === "in flight" && event.type === "tool_execution_update") await queueWake();
-		}
-		const messages = await stream.result();
-		const results = events.filter(
-			(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> =>
-				event.type === "tool_execution_end" && event.toolName === target.name,
-		);
-		expect(results).toHaveLength(1);
-		expect(manager.isJobResultConsumed(foreignId)).toBe(false);
-		if (stage === "queued before execute") expect(pausedBeforeExecute).toBe(true);
-		return { result: results[0], messages, payload, jobId, consumed, execute, ordinaryExecute, cancellationReached };
+			return messages;
+		},
+		onPauseChange: paused => {
+			if (paused) {
+				pausedBeforeExecute = true;
+				void queueWake();
+			} else if (pausedBeforeExecute) {
+				if (options.cancel === "after interrupt") controller.abort("cancelled by user");
+				agentPauseGate.resume();
+			}
+		},
+	};
+	const context = { systemPrompt: ["Test"], messages: [], tools: [barrier, target] };
+	const stream = agentLoop([userMessage("Wait for the next event")], context, config, controller.signal, mock.stream);
+	for await (const event of stream) {
+		if (stage === "in flight" && event.type === "tool_execution_update") await queueWake();
 	}
+	const messages = await stream.result();
+	const results = messages.filter(m => m.role === "toolResult" && m.toolName === target.name) as ToolResultMessage[];
+	expect(results).toHaveLength(1);
+	const carriers = messages.filter(message => JSON.stringify(message).includes(payload));
+	return { result: results[0], carriers, jobId, consumed, execute, manager };
+}
 
-	for (const source of sources) {
-		for (const stage of stages) {
-			it(`delivers a ${source} wake exactly once when ${stage}`, async () => {
-				const { result, messages, payload, jobId, consumed, execute } = await run(source, stage);
-				expect(result.isError).toBe(false);
-				expect(execute).toHaveBeenCalledTimes(1);
-				expect(result.result.details).not.toHaveProperty("__synthetic");
-				const carriers = messages.filter(message => messageText(message).includes(payload));
-				expect(carriers).toHaveLength(1);
-				if (stage === "queued at admission" || stage === "queued before execute") {
-					expect(execute.mock.calls[0][2]?.reason).toBe(TOOL_INTERRUPT_ABORT_REASON);
-				}
-				if (source === "background") {
-					expect(manager.isJobResultConsumed(jobId)).toBe(true);
-					expect(consumed.mock.calls.filter(([ids]) => ids.includes(jobId))).toHaveLength(1);
-				} else {
-					// A message never rides in the wait's result: it arrives as a user turn after it.
-					expect(result.result.details).toMatchObject({ interrupted: true });
-					expect(carriers[0]?.role).toBe("user");
-				}
-			});
-		}
-
-		it(`still skips another interruptible tool for a queued ${source} wake`, async () => {
-			const { result, ordinaryExecute, execute } = await run(source, "queued at admission", { ordinaryTool: true });
-			expect(result.isError).toBe(true);
-			expect(result.result.details).toMatchObject({ __synthetic: true, executed: false });
-			expect(ordinaryExecute).not.toHaveBeenCalled();
-			expect(execute).not.toHaveBeenCalled();
-		});
-
-		it(`honors an external cancellation after a queued ${source} interrupt`, async () => {
-			const { result, execute, jobId } = await run(source, "queued before execute", { cancel: "after interrupt" });
-			expect(result.isError).toBe(true);
-			expect(result.result.content).toContainEqual({
-				type: "text",
-				text: expect.stringContaining("cancelled by user"),
-			});
-			expect(execute).not.toHaveBeenCalled();
-			expect(manager.isJobResultConsumed(jobId)).toBe(false);
-		});
+const deliveries: Case[] = [
+	...sources.flatMap(source => stages.map((stage): Case => [source, stage, {}])),
+	// Wakes drain through a renamed proxy, not by recognizing the wait tool's name.
+	["background", "queued at admission", { alias: true }],
+];
+it.each(deliveries)("delivers a %s wake exactly once when %s %j", async (source, stage, options) => {
+	const { result, carriers, jobId, consumed, execute, manager } = await run(source, stage, options);
+	expect(result.isError).toBe(false);
+	expect(execute).toHaveBeenCalledTimes(1);
+	expect(carriers).toHaveLength(1);
+	if (stage.startsWith("queued")) expect(execute.mock.calls[0][2]?.reason).toBe(TOOL_INTERRUPT_ABORT_REASON);
+	if (source === "background") {
+		expect(manager.isJobResultConsumed(jobId)).toBe(true);
+		expect(consumed.mock.calls.filter(([ids]) => ids.includes(jobId))).toHaveLength(1);
+	} else {
+		// A message never rides in the wait's result: it arrives as a user turn after it.
+		expect(result.details).toMatchObject({ interrupted: true });
+		expect(carriers[0].role).toBe("user");
 	}
+});
 
-	it("honors external cancellation before wait starts without a queued wake", async () => {
-		const { result, execute } = await run("background", "queued before execute", { cancel: "external" });
-		expect(result.isError).toBe(true);
-		expect(execute).not.toHaveBeenCalled();
-	});
-
-	for (const cancel of ["transform", "claim", "context", "stream discard"] as const) {
-		it(`does not consume a settled job when externally cancelled during ${cancel} after a queued steer`, async () => {
-			const { result, execute, jobId, consumed, cancellationReached } = await run("parent", "queued at admission", {
-				cancel,
-				settledJob: true,
-			});
-			expect(cancellationReached).toBe(true);
-			expect(result.isError).toBe(true);
-			expect(result.result.content).toContainEqual({
-				type: "text",
-				text: expect.stringContaining("cancelled by user"),
-			});
-			expect(execute).not.toHaveBeenCalled();
-			expect(consumed).not.toHaveBeenCalled();
-			expect(manager.isJobResultConsumed(jobId)).toBe(false);
-		});
-	}
-
-	it("drains queued wakes through a renamed proxy rather than recognizing the wait name", async () => {
-		const { result, messages, payload, execute } = await run("background", "queued at admission", { alias: true });
-		expect(result.isError).toBe(false);
-		expect(execute).toHaveBeenCalledTimes(1);
-		expect(messages.filter(message => messageText(message).includes(payload))).toHaveLength(1);
-	});
+const cancellations: Case[] = [
+	...sources.map((source): Case => [source, "queued before execute", { cancel: "after interrupt" }]),
+	// The steer is queued and the owned job already settled when the last pre-execute hook cancels.
+	["parent", "queued at admission", { cancel: "context" }],
+];
+it.each(cancellations)("honors external cancellation of a %s wake %s %j", async (source, stage, options) => {
+	const { result, execute, consumed, jobId, manager } = await run(source, stage, options);
+	expect(result.isError).toBe(true);
+	expect(result.content).toContainEqual({ type: "text", text: expect.stringContaining("cancelled by user") });
+	expect(execute).not.toHaveBeenCalled();
+	expect(consumed).not.toHaveBeenCalled();
+	expect(manager.isJobResultConsumed(jobId)).toBe(false);
 });

@@ -5,16 +5,22 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { Extension, ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { type KeyId } from "@oh-my-pi/pi-coding-agent/config/keybindings/key-id";
 import {
 	getKeybindings,
-	type KeyId,
+	KeybindingsManager,
 	setKeybindings,
-	type KeybindingsManager as TuiKeybindingsManager,
-} from "@oh-my-pi/pi-tui";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+} from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { logger } from "@oh-my-pi/pi-utils";
+import { noopContextActions, noopExtensionActions } from "./helpers/sdk-bare-session";
 
 const noop = (): void => {};
+/** An extension factory that registers `keys` as shortcuts. */
+const keys =
+	(...ids: string[]) =>
+	(pi: ExtensionAPI) => {
+		for (const id of ids) pi.registerShortcut(id as KeyId, { handler: noop });
+	};
 
 /** Loads `factories` as `ext-0`, `ext-1`, … and initializes the runner as a mode controller would, with `keybindings` as the session's keymap. */
 async function loadRunner(
@@ -25,57 +31,26 @@ async function loadRunner(
 	const apis: ExtensionAPI[] = [];
 	const extensions: Extension[] = [];
 	for (const [index, factory] of factories.entries()) {
-		const extension = await loadExtensionFromFactory(
-			pi => {
-				apis.push(pi);
-				factory(pi);
-			},
-			process.cwd(),
-			new EventBus(),
-			runtime,
-			`ext-${index}`,
+		extensions.push(
+			await loadExtensionFromFactory(
+				pi => {
+					apis.push(pi);
+					factory(pi);
+				},
+				process.cwd(),
+				new EventBus(),
+				runtime,
+				`ext-${index}`,
+			),
 		);
-		extensions.push(extension);
 	}
-	const runner = new ExtensionRunner(
-		extensions,
-		runtime,
-		process.cwd(),
-		SessionManager.inMemory(),
-		{} as ModelRegistry,
-	);
-	runner.initialize(
-		{
-			sendMessage: noop,
-			sendUserMessage: async () => {},
-			appendEntry: noop,
-			setLabel: noop,
-			getActiveTools: () => [],
-			getAllTools: () => [],
-			setActiveTools: async () => {},
-			getCommands: () => [],
-			setModel: async () => false,
-			getThinkingLevel: () => undefined,
-			setThinkingLevel: noop,
-			getSessionName: () => undefined,
-			setSessionName: async () => {},
-		},
-		{
-			getModel: () => undefined,
-			isIdle: () => true,
-			abort: noop,
-			hasPendingMessages: () => false,
-			shutdown: noop,
-			getContextUsage: () => undefined,
-			compact: async () => {},
-			getSystemPrompt: () => [],
-			keybindings,
-		},
-	);
+	const sessionManager = SessionManager.inMemory();
+	const runner = new ExtensionRunner(extensions, runtime, process.cwd(), sessionManager, {} as ModelRegistry);
+	runner.initialize(noopExtensionActions(), { ...noopContextActions(), keybindings });
 	return { runner, apis };
 }
 
-let loadedKeybindings: TuiKeybindingsManager;
+let loadedKeybindings: KeybindingsManager;
 
 beforeEach(() => {
 	loadedKeybindings = getKeybindings();
@@ -92,15 +67,7 @@ describe("extension shortcuts", () => {
 		const {
 			runner,
 			apis: [first, second],
-		} = await loadRunner(
-			undefined,
-			pi => {
-				pi.registerShortcut("alt+ctrl+x", { handler: noop });
-				pi.registerShortcut("ctrl+shift+p", { handler: noop });
-				pi.registerShortcut("alt+h", { handler: noop });
-			},
-			noop,
-		);
+		} = await loadRunner(undefined, keys("alt+ctrl+x", "ctrl+shift+p", "alt+h"), noop);
 
 		// Another spelling of ext-0's chord; the owner itself sees no conflict.
 		expect(second!.getShortcutConflict("ctrl+alt+x")).toEqual({ kind: "extension", extensionPath: "ext-0" });
@@ -121,14 +88,7 @@ describe("extension shortcuts", () => {
 		const {
 			runner,
 			apis: [, second],
-		} = await loadRunner(
-			undefined,
-			pi => {
-				pi.registerShortcut("ctrl+C" as KeyId, { handler: noop });
-				pi.registerShortcut("alt+X" as KeyId, { handler: noop });
-			},
-			noop,
-		);
+		} = await loadRunner(undefined, keys("ctrl+C", "alt+X"), noop);
 		expect([...runner.getShortcuts().keys()]).toEqual(["alt+x"]);
 		expect(second!.getShortcutConflict("alt+x")).toEqual({ kind: "extension", extensionPath: "ext-0" });
 	});
@@ -137,15 +97,7 @@ describe("extension shortcuts", () => {
 		const {
 			runner,
 			apis: [first, , third],
-		} = await loadRunner(
-			undefined,
-			pi => pi.registerShortcut("alt+ctrl+x", { handler: noop }),
-			pi => {
-				pi.registerShortcut("ctrl+alt+x", { handler: noop });
-				pi.registerShortcut("?", { handler: noop });
-			},
-			pi => pi.registerShortcut("shift+?", { handler: noop }),
-		);
+		} = await loadRunner(undefined, keys("alt+ctrl+x"), keys("ctrl+alt+x", "?"), keys("shift+?"));
 		// One editor handler per chord, so the reported holder is the one that fires.
 		const bound = [...runner.getShortcuts()].map(([key, shortcut]) => [key, shortcut.extensionPath]);
 		expect(bound).toEqual([
@@ -160,11 +112,9 @@ describe("extension shortcuts", () => {
 		// An interactive session loads the user's remap, which also becomes the process-global keymap.
 		const remapped = KeybindingsManager.inMemory({ "app.ask.hide": "alt+u" });
 		setKeybindings(remapped);
-		const interactive = (await loadRunner(remapped, pi => pi.registerShortcut("alt+h", { handler: noop }), noop))
-			.apis[1]!;
+		const interactive = (await loadRunner(remapped, keys("alt+h"), noop)).apis[1]!;
 		// An RPC or SDK session in the same process has no keymap of its own.
-		const headless = (await loadRunner(undefined, pi => pi.registerShortcut("alt+h", { handler: noop }), noop))
-			.apis[1]!;
+		const headless = (await loadRunner(undefined, keys("alt+h"), noop)).apis[1]!;
 
 		expect(interactive.getShortcutConflict("alt+u")).toEqual({ kind: "keybinding", keybindings: ["app.ask.hide"] });
 		expect(interactive.getShortcutConflict("alt+h")).toEqual({ kind: "extension", extensionPath: "ext-0" });
@@ -195,7 +145,7 @@ describe("extension shortcuts", () => {
 		const shifted = (await loadRunner(KeybindingsManager.inMemory({ "app.ask.hide": "shift+?" }), noop)).apis[0]!;
 		expect(shifted.getShortcutConflict("?")).toEqual({ kind: "keybinding", keybindings: ["app.ask.hide"] });
 
-		const second = (await loadRunner(undefined, pi => pi.registerShortcut("?", { handler: noop }), noop)).apis[1]!;
+		const second = (await loadRunner(undefined, keys("?"), noop)).apis[1]!;
 		expect(second.getShortcutConflict("shift+?")).toEqual({ kind: "extension", extensionPath: "ext-0" });
 	});
 });

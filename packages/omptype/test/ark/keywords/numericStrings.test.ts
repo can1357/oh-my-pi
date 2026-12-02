@@ -1,28 +1,21 @@
-import { expect, it } from "bun:test";
-import { type } from "@oh-my-pi/omptype/ark";
+import { it } from "bun:test";
+import { err, expectOutcome } from "../../helpers/tomptype1";
 
-it("string.numeric", () => {
-	const NumericString = type("string.numeric");
-	expect(NumericString("5")).toEqual("5");
-	expect(NumericString("5.5")).toEqual("5.5");
-	expect(String(NumericString("five"))).toBe('must be a well-formed numeric string (was "five")');
-});
-
-it("string.integer", () => {
-	const IntegerString = type("string.integer");
-	expect(IntegerString("5")).toEqual("5");
-	expect(String(IntegerString("5.5"))).toBe('must be a well-formed integer string (was "5.5")');
-	expect(String(IntegerString("five"))).toBe('must be a well-formed integer string (was "five")');
-	expect(String(IntegerString(5))).toBe("must be a string (was a number)");
+it.each([
+	["string.numeric", "5.5", "5.5"],
+	["string.numeric", "five", err('must be a well-formed numeric string (was "five")')],
+	["string.numeric.parse", "5", 5],
+	["string.numeric.parse", ".5", 0.5],
+	["string.numeric.parse", "5.5", 5.5],
+	["string.numeric.parse", "five", err('must be a well-formed numeric string (was "five")')],
+	["string.integer", "5", "5"],
 	// unsafe integers are allowed within strings as long as they are not parsed
-	expect(IntegerString("9007199254740992")).toEqual("9007199254740992");
-});
-
-it("string.integer.parse", () => {
-	const parseIntType = type("string.integer.parse");
-	expect(parseIntType("5", 10)).toEqual(5);
-	expect(String(parseIntType("5.5", 10))).toBe('must be a well-formed integer string (was "5.5")');
-	expect(String(parseIntType("five", 10))).toBe('must be a well-formed integer string (was "five")');
-	expect(String(parseIntType(5, 10))).toBe("must be a string (was a number)");
-	expect(String(parseIntType("9007199254740992", 10))).toBe('must be a safe integer string (was "9007199254740992")');
-});
+	["string.integer", "9007199254740992", "9007199254740992"],
+	["string.integer.parse", "5", 5],
+	["string.integer.parse", "9007199254740992", err('must be a safe integer string (was "9007199254740992")')],
+	...["string.integer", "string.integer.parse"].flatMap(def => [
+		[def, "5.5", err('must be a well-formed integer string (was "5.5")')] as const,
+		[def, "five", err('must be a well-formed integer string (was "five")')] as const,
+		[def, 5, err("must be a string (was a number)")] as const,
+	]),
+] as const)("%s(%p)", expectOutcome);

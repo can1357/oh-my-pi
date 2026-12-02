@@ -16,9 +16,7 @@ import {
 	DAEMON_PROTOCOL_VERSION,
 	type DaemonClient,
 	type DaemonHello,
-	type DaemonWelcome,
 	GLOBAL_SCOPE,
-	type ProcSpec,
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
@@ -36,88 +34,93 @@ afterEach(async () => {
 	await harness.dispose();
 }, 30_000);
 
-function parentEnv(): Record<string, string> {
+/** A persistent `/bin/sh -c script` unit with the parent's env, tracked for cleanup. */
+async function openUnit(
+	client: DaemonClient,
+	key: string,
+	script: string,
+	pty: boolean,
+	survive: "exec" | "none" = "exec",
+): Promise<UnitSnapshot> {
 	const env: Record<string, string> = {};
 	for (const name in process.env) {
 		const value = process.env[name];
 		if (value !== undefined) env[name] = value;
 	}
-	return env;
+	const proc = { application: "/bin/sh", args: ["-c", script], env, cwd: harness.dir, pty };
+	const { unit } = await client.open({
+		kind: "proc",
+		scope: GLOBAL_SCOPE,
+		key,
+		proc,
+		policy: { hold: "persist", survive },
+	});
+	harness.track(...unit.pids);
+	return unit;
 }
 
-function shProc(script: string, pty: boolean): ProcSpec {
-	return { application: "/bin/sh", args: ["-c", script], env: parentEnv(), cwd: harness.dir, pty };
-}
+type WireResponse = { id?: string; ok?: boolean; result?: unknown; error?: string };
 
 /** A control connection that presents `build` in its hello. */
-class WireClient {
-	readonly welcome: DaemonWelcome;
-	readonly closed: Promise<void>;
-	readonly #conn: IpcConnection;
-	readonly #responses: Map<string, { ok: boolean; result?: unknown; error?: string }>;
+async function wireClient(build: string) {
+	const token = (await fs.readFile(daemonTokenPath(), "utf8")).trim();
+	const conn = await IpcConnection.connect(daemonEndpoint(), { framing: "lines", timeoutMs: 2_000 });
+	const responses = new Map<string, WireResponse>();
+	const welcome = Promise.withResolvers<void>();
+	const closed = Promise.withResolvers<void>();
+	let welcomed = false;
+	conn.start(
+		line => {
+			const message = JSON.parse(line) as WireResponse;
+			if (welcomed) {
+				if (typeof message.id === "string") responses.set(message.id, message);
+			} else {
+				welcomed = true;
+				if ("error" in message) welcome.reject(new Error(String(message.error)));
+				else welcome.resolve();
+			}
+		},
+		() => {
+			if (!welcomed) welcome.reject(new Error("closed during hello"));
+			closed.resolve();
+		},
+	);
+	const hello: DaemonHello = {
+		v: DAEMON_PROTOCOL_VERSION,
+		token,
+		client: { pid: process.pid, build, exe: resolveCliEntryCmd() },
+	};
+	conn.send(JSON.stringify(hello));
+	await welcome.promise;
+	return {
+		closed: closed.promise,
+		close: () => conn.destroy(),
+		async request(op: Record<string, unknown>): Promise<unknown> {
+			const id = crypto.randomUUID();
+			conn.send(JSON.stringify({ id, ...op }));
+			const response = await waitFor(() => responses.get(id), `${String(op.op)} response`);
+			if (!response.ok) throw new Error(response.error);
+			return response.result;
+		},
+	};
+}
 
-	private constructor(
-		conn: IpcConnection,
-		welcome: DaemonWelcome,
-		closed: Promise<void>,
-		responses: Map<string, { ok: boolean; result?: unknown; error?: string }>,
-	) {
-		this.#conn = conn;
-		this.welcome = welcome;
-		this.closed = closed;
-		this.#responses = responses;
+/** Have a newer-build client trigger the re-exec, then return a client of the re-exec'd daemon. */
+async function upgradeToNewer(): Promise<DaemonClient> {
+	// The shared client must not race the re-exec gap by spawning a second daemon.
+	await closeDaemonClient();
+	const newer = await wireClient("999.0.0+1");
+	try {
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+		await newer.closed;
+	} finally {
+		newer.close();
 	}
-
-	static async connect(build: string): Promise<WireClient> {
-		const token = (await fs.readFile(daemonTokenPath(), "utf8")).trim();
-		const conn = await IpcConnection.connect(daemonEndpoint(), { framing: "lines", timeoutMs: 2_000 });
-		const responses = new Map<string, { ok: boolean; result?: unknown; error?: string }>();
-		const welcome = Promise.withResolvers<DaemonWelcome>();
-		const closed = Promise.withResolvers<void>();
-		let welcomed = false;
-		conn.start(
-			line => {
-				const message = JSON.parse(line) as Record<string, unknown>;
-				if (!welcomed) {
-					welcomed = true;
-					if ("error" in message) welcome.reject(new Error(String(message.error)));
-					else welcome.resolve(message as unknown as DaemonWelcome);
-					return;
-				}
-				if (typeof message.id === "string") {
-					responses.set(message.id, message as { ok: boolean; result?: unknown; error?: string });
-				}
-			},
-			() => {
-				if (!welcomed) welcome.reject(new Error("closed during hello"));
-				closed.resolve();
-			},
-		);
-		const hello: DaemonHello = {
-			v: DAEMON_PROTOCOL_VERSION,
-			token,
-			client: { pid: process.pid, build, exe: resolveCliEntryCmd() },
-		};
-		conn.send(JSON.stringify(hello));
-		return new WireClient(conn, await welcome.promise, closed.promise, responses);
-	}
-
-	async request<T>(op: Record<string, unknown>): Promise<T> {
-		const id = crypto.randomUUID();
-		this.#conn.send(JSON.stringify({ id, ...op }));
-		const response = await waitFor(() => this.#responses.get(id), `${String(op.op)} response`);
-		if (!response.ok) throw new Error(response.error);
-		return response.result as T;
-	}
-
-	close(): void {
-		this.#conn.destroy();
-	}
+	return waitFor(() => probeDaemon(), "the re-exec'd daemon to answer");
 }
 
 async function logText(client: DaemonClient, id: string): Promise<string> {
-	const logs = await client.request({ op: "logs", unit: id, lines: 1_000, head: false, follow: false, timeoutMs: 0 });
-	return logs.text;
+	return (await client.request({ op: "logs", unit: id, lines: 1_000, head: false, follow: false, timeoutMs: 0 })).text;
 }
 
 async function waitForLog(client: DaemonClient, id: string, needle: string): Promise<void> {
@@ -130,12 +133,7 @@ async function byId(client: DaemonClient, id: string): Promise<UnitSnapshot> {
 
 /** Counter values of the `tick:N` lines in `text`, in log order. */
 function ticks(text: string): number[] {
-	const values: number[] = [];
-	for (const line of text.split("\n")) {
-		const match = /^tick:(\d+)\r?$/.exec(line);
-		if (match) values.push(Number(match[1]));
-	}
-	return values;
+	return Array.from(text.matchAll(/^tick:(\d+)\r?$/gm), match => Number(match[1]));
 }
 
 async function lastTick(client: DaemonClient, id: string): Promise<number> {
@@ -143,68 +141,43 @@ async function lastTick(client: DaemonClient, id: string): Promise<number> {
 }
 
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
-	it("keeps exec-surviving units, their state and logs across an upgrade, and never downgrades", async () => {
+	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {
 		const client = await daemonClient();
 		const daemonPid = client.welcome.daemon.pid;
 		const firstStartedAt = client.welcome.daemon.startedAt;
 		harness.track(daemonPid);
 
-		const persist = { hold: "persist" as const };
-		const counter = (
-			await client.open({
-				kind: "proc",
-				scope: GLOBAL_SCOPE,
-				key: "counter",
-				proc: shProc('n=0; while read line; do n=$((n+1)); echo "$n:$line"; done', false),
-				policy: { ...persist, survive: "exec" },
-			})
-		).unit;
-		const pty = (
-			await client.open({
-				kind: "proc",
-				scope: GLOBAL_SCOPE,
-				key: "pty",
-				proc: shProc('while read line; do echo "pty:$line"; done', true),
-				policy: { ...persist, survive: "exec" },
-			})
-		).unit;
-		const doomed = (
-			await client.open({
-				kind: "proc",
-				scope: GLOBAL_SCOPE,
-				key: "doomed",
-				proc: shProc("exec sleep 600", false),
-				policy: { ...persist, survive: "none" },
-			})
-		).unit;
-		harness.track(...counter.pids, ...pty.pids, ...doomed.pids);
+		const counter = await openUnit(
+			client,
+			"counter",
+			'n=0; while read line; do n=$((n+1)); echo "$n:$line"; done',
+			false,
+		);
+		const pty = await openUnit(client, "pty", 'while read line; do echo "pty:$line"; done', true);
+		const doomed = await openUnit(client, "doomed", "exec sleep 600", false, "none");
+		const ticker = 'n=0; while :; do n=$((n+1)); echo "tick:$n"; sleep 0.002; done';
+		const tickers = [
+			await openUnit(client, "ticker-pipe", ticker, false),
+			await openUnit(client, "ticker-pty", ticker, true),
+		];
 
 		await client.request({ op: "send", unit: counter.id, data: "a\n" });
 		await waitForLog(client, counter.id, "1:a");
 		await client.request({ op: "send", unit: pty.id, data: "before\n" });
 		await waitForLog(client, pty.id, "pty:before");
+		for (const unit of tickers) await waitFor(async () => (await lastTick(client, unit.id)) >= 20, "ticks before");
 		const counterLog = path.join(unitLogDir(counter.id), "output.log");
 		const logInode = (await fs.stat(counterLog)).ino;
-		// The shared client must not race the re-exec gap by spawning a second daemon.
-		await closeDaemonClient();
 
-		const newer = await WireClient.connect("999.0.0+1");
-		try {
-			expect(await newer.request<{ reexec: boolean }>({ op: "upgrade" })).toEqual({ reexec: true });
-			await newer.closed;
-		} finally {
-			newer.close();
-		}
-
-		const after = await waitFor(() => probeDaemon(), "the re-exec'd daemon to answer");
+		// Upgrade while the tickers keep printing.
+		const after = await upgradeToNewer();
 		try {
 			expect(after.welcome.daemon.pid).toBe(daemonPid);
 			// A new image answered, not the old one.
 			expect(after.welcome.daemon.startedAt).not.toBe(firstStartedAt);
 
 			for (const before of [counter, pty]) {
-				const unit = await byId(after, before.id);
-				expect({ state: unit.state, pids: unit.pids, generation: unit.generation }).toEqual({
+				expect(await byId(after, before.id)).toMatchObject({
 					state: "running",
 					pids: before.pids,
 					generation: before.generation,
@@ -224,12 +197,25 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 			await after.request({ op: "send", unit: pty.id, data: "after\n" });
 			await waitForLog(after, pty.id, "pty:after");
 
-			const older = await WireClient.connect("0.0.1+1");
+			for (const unit of tickers) {
+				const resumedAt = await lastTick(after, unit.id);
+				// Output printed after the exec reaches the log too.
+				await waitFor(async () => (await lastTick(after, unit.id)) >= resumedAt + 20, "ticks after");
+				await after.request({ op: "stop", unit: unit.id, timeoutMs: 5_000 });
+				await waitFor(
+					async () => ["exited", "failed"].includes((await byId(after, unit.id)).state),
+					"the unit to stop",
+				);
+				const values = ticks(await fs.readFile(path.join(unitLogDir(unit.id), "output.log"), "utf8"));
+				expect(values.length).toBeGreaterThan(40);
+				expect(values).toEqual(Array.from({ length: values.length }, (_, index) => index + 1));
+			}
+
+			const older = await wireClient("0.0.1+1");
 			try {
-				expect(await older.request<{ reexec: boolean }>({ op: "upgrade" })).toEqual({ reexec: false });
+				expect(await older.request({ op: "upgrade" })).toEqual({ reexec: false });
 				// Still the same image, still serving the older client.
-				const ping = await older.request<{ pid: number; build: string }>({ op: "ping" });
-				expect(ping.pid).toBe(daemonPid);
+				expect(await older.request({ op: "ping" })).toMatchObject({ pid: daemonPid });
 			} finally {
 				older.close();
 			}
@@ -238,59 +224,6 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 				expect(still?.welcome.daemon.startedAt).toBe(after.welcome.daemon.startedAt);
 			} finally {
 				still?.close();
-			}
-		} finally {
-			after.close();
-		}
-	}, 90_000);
-
-	it("loses and repeats no output of a streaming unit across the exec", async () => {
-		const client = await daemonClient();
-		harness.track(client.welcome.daemon.pid);
-		const policy = { hold: "persist" as const, survive: "exec" as const };
-		const script = 'n=0; while :; do n=$((n+1)); echo "tick:$n"; sleep 0.002; done';
-		const units: UnitSnapshot[] = [];
-		for (const pty of [false, true]) {
-			const { unit } = await client.open({
-				kind: "proc",
-				scope: GLOBAL_SCOPE,
-				key: pty ? "ticker-pty" : "ticker-pipe",
-				proc: shProc(script, pty),
-				policy,
-			});
-			harness.track(...unit.pids);
-			units.push(unit);
-		}
-		for (const unit of units) await waitFor(async () => (await lastTick(client, unit.id)) >= 20, "ticks before");
-		await closeDaemonClient();
-
-		// Upgrade while both units keep printing.
-		const newer = await WireClient.connect("999.0.0+1");
-		try {
-			expect(await newer.request<{ reexec: boolean }>({ op: "upgrade" })).toEqual({ reexec: true });
-			await newer.closed;
-		} finally {
-			newer.close();
-		}
-
-		const after = await waitFor(() => probeDaemon(), "the re-exec'd daemon to answer");
-		try {
-			for (const unit of units) {
-				const resumedAt = await lastTick(after, unit.id);
-				// Output printed after the exec reaches the log too.
-				await waitFor(async () => (await lastTick(after, unit.id)) >= resumedAt + 20, "ticks after");
-			}
-			for (const unit of units) {
-				await after.request({ op: "stop", unit: unit.id, timeoutMs: 5_000 });
-				await waitFor(
-					async () => ["exited", "failed"].includes((await byId(after, unit.id)).state),
-					"the unit to stop",
-				);
-			}
-			for (const unit of units) {
-				const values = ticks(await fs.readFile(path.join(unitLogDir(unit.id), "output.log"), "utf8"));
-				expect(values.length).toBeGreaterThan(40);
-				expect(values).toEqual(Array.from({ length: values.length }, (_, index) => index + 1));
 			}
 		} finally {
 			after.close();

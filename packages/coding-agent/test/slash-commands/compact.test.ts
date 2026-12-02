@@ -1,160 +1,90 @@
 import { describe, expect, it, vi } from "bun:test";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { CompactMode } from "@oh-my-pi/pi-coding-agent/session/compact-modes";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
-import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
 
-function acpRuntime() {
+const acp = () => {
 	const compact = vi.fn(async (_instructions?: string, _options?: CompactOptions) => {});
-	const getContextUsage = vi.fn(() => undefined);
-	const output = vi.fn();
-	const runtime = { session: { compact, getContextUsage }, output } as unknown as SlashCommandRuntime;
-	return { compact, output, runtime };
-}
-
-function tuiRuntime() {
-	const handleCompactCommand = vi.fn(async () => "ok" as const);
-	const setText = vi.fn();
-	const showWarning = vi.fn();
-	const runtime = {
-		ctx: {
-			editor: { setText } as unknown as InteractiveModeContext["editor"],
-			handleCompactCommand,
-			showWarning,
-		} as unknown as InteractiveModeContext,
-	};
-	return { handleCompactCommand, setText, showWarning, runtime };
-}
+	const backgroundTasks: Promise<void>[] = [];
+	const h = acpSlash({ compact, getContextUsage: () => undefined });
+	return { compact, backgroundTasks, ...h };
+};
 
 describe("/compact dispatch (ACP)", () => {
-	it("compacts with the configured strategy and no mode for a bare invocation", async () => {
-		const h = acpRuntime();
-		await executeAcpBuiltinSlashCommand("/compact", h.runtime);
-		expect(h.compact).toHaveBeenCalledWith(undefined, undefined);
-	});
-
-	it("threads each mode subcommand into compact()", async () => {
-		for (const mode of ["soft", "remote", "snapcompact"] as const satisfies readonly CompactMode[]) {
-			const h = acpRuntime();
-			await executeAcpBuiltinSlashCommand(`/compact ${mode}`, h.runtime);
-			expect(h.compact).toHaveBeenCalledWith(undefined, { mode });
-		}
-	});
-
-	it("treats mode names in /handoff arguments as focus rather than as a different compaction mode", async () => {
-		const h = acpRuntime();
-		await executeAcpBuiltinSlashCommand("/handoff soft failure", h.runtime);
-		await executeAcpBuiltinSlashCommand("/compact handoff soft failure", h.runtime);
-		expect(h.compact.mock.calls).toEqual([
-			["soft failure", { mode: "handoff" }],
-			["soft failure", { mode: "handoff" }],
-		]);
-	});
-
-	it("splits a mode from its focus instructions", async () => {
-		const h = acpRuntime();
-		await executeAcpBuiltinSlashCommand("/compact soft focus on the parser", h.runtime);
-		expect(h.compact).toHaveBeenCalledWith("focus on the parser", { mode: "soft" });
-	});
-
-	it("treats a non-mode argument as plain focus instructions (backward compatible)", async () => {
-		const h = acpRuntime();
-		await executeAcpBuiltinSlashCommand("/compact summarize the auth flow", h.runtime);
-		expect(h.compact).toHaveBeenCalledWith("summarize the auth flow", undefined);
+	it.each([
+		["/compact", undefined, undefined],
+		["/compact soft", undefined, { mode: "soft" }],
+		["/compact remote", undefined, { mode: "remote" }],
+		["/compact snapcompact", undefined, { mode: "snapcompact" }],
+		["/compact soft focus on the parser", "focus on the parser", { mode: "soft" }],
+		// A non-mode argument stays plain focus instructions, as before modes existed.
+		["/compact summarize the auth flow", "summarize the auth flow", undefined],
+		// Mode names inside /handoff arguments are focus, not a different compaction mode.
+		["/handoff soft failure", "soft failure", { mode: "handoff" }],
+		["/compact handoff soft failure", "soft failure", { mode: "handoff" }],
+	] as const)("compacts %j with focus %p and options %p", async (input, focus, options) => {
+		const h = acp();
+		await h.run(input);
+		expect(h.compact.mock.calls).toEqual([[focus, options]]);
 	});
 
 	it("rejects focus text on snapcompact without compacting", async () => {
-		const h = acpRuntime();
-		const result = await executeAcpBuiltinSlashCommand("/compact snapcompact keep the diffs", h.runtime);
+		const h = acp();
+		expect(await h.run("/compact snapcompact keep the diffs")).toEqual({ consumed: true, failed: true });
 		expect(h.compact).not.toHaveBeenCalled();
-		expect(result).toEqual({ consumed: true, failed: true });
-		expect((h.output.mock.calls[0]?.[0] as string) ?? "").toContain("snapcompact");
+		expect(h.printed()).toContain("snapcompact");
 	});
 
 	it("leaves the RPC command queue free while compaction runs", async () => {
-		const compactStarted = Promise.withResolvers<void>();
 		const compactFinished = Promise.withResolvers<void>();
-		const h = acpRuntime();
-		h.compact.mockImplementation(async () => {
-			compactStarted.resolve();
-			await compactFinished.promise;
-		});
-		const backgroundTasks: Promise<void>[] = [];
+		const h = acp();
+		h.compact.mockImplementation(() => compactFinished.promise);
 		h.runtime.runCommandInBackground = task => {
-			backgroundTasks.push(task());
+			h.backgroundTasks.push(task());
 		};
-
-		// The dispatcher must resolve before compaction finishes so the RPC
-		// serialized queue can dequeue a follow-up abort.
-		const result = await executeAcpBuiltinSlashCommand("/compact", h.runtime);
-		await compactStarted.promise;
-		expect(result).toEqual({ consumed: true });
+		// The dispatcher must resolve before compaction finishes so the queue can dequeue a follow-up abort.
+		expect(await h.run("/compact")).toEqual({ consumed: true });
+		expect(h.compact).toHaveBeenCalledTimes(1);
 		expect(h.output).not.toHaveBeenCalled();
 
 		compactFinished.resolve();
-		await Promise.all(backgroundTasks);
+		await Promise.all(h.backgroundTasks);
 		expect(h.output).toHaveBeenCalledWith("Compaction complete.");
 	});
 
-	it("stays silent when compaction is cancelled by a user interrupt", async () => {
-		const h = acpRuntime();
-		h.compact.mockImplementation(async () => {
-			throw new CompactionCancelledError(undefined, { cause: USER_INTERRUPT_LABEL });
-		});
-		const backgroundTasks: Promise<void>[] = [];
-		h.runtime.runCommandInBackground = task => {
-			backgroundTasks.push(task());
-		};
-
-		const result = await executeAcpBuiltinSlashCommand("/compact", h.runtime);
-		expect(result).toEqual({ consumed: true });
-		await Promise.all(backgroundTasks);
-		expect(h.output).not.toHaveBeenCalled();
-	});
-
-	it("surfaces extension cancellation instead of treating it as a user interrupt", async () => {
-		const h = acpRuntime();
-		h.compact.mockImplementation(async () => {
-			throw new CompactionCancelledError();
-		});
-
-		await executeAcpBuiltinSlashCommand("/compact", h.runtime);
-		expect(h.output).toHaveBeenCalledWith("Compaction failed: Compaction cancelled");
-	});
-
-	it("surfaces other failures behind the Compaction failed prefix", async () => {
-		const h = acpRuntime();
-		h.compact.mockImplementation(async () => {
-			throw new Error("no model selected");
-		});
-
-		await executeAcpBuiltinSlashCommand("/compact", h.runtime);
-		expect(h.output).toHaveBeenCalledWith("Compaction failed: no model selected");
+	it.each([
+		[
+			"a user interrupt stays silent",
+			new CompactionCancelledError(undefined, { cause: USER_INTERRUPT_LABEL }),
+			undefined,
+		],
+		["an extension cancellation surfaces", new CompactionCancelledError(), "Compaction failed: Compaction cancelled"],
+		["another failure surfaces", new Error("no model selected"), "Compaction failed: no model selected"],
+	])("%s", async (_case, error, message) => {
+		const h = acp();
+		h.compact.mockRejectedValue(error);
+		await h.run("/compact");
+		expect(h.output.mock.calls).toEqual(message ? [[message]] : []);
 	});
 });
 
 describe("/compact dispatch (TUI)", () => {
-	it("routes mode + focus to handleCompactCommand and clears the editor", async () => {
-		const h = tuiRuntime();
-		const handled = await executeBuiltinSlashCommand("/compact soft fix the bug", h.runtime);
-		expect(handled).toBe(true);
-		expect(h.setText).toHaveBeenCalledWith("");
-		expect(h.handleCompactCommand).toHaveBeenCalledWith("fix the bug", "soft");
-	});
+	const tui = () => tuiSlash({ handleCompactCommand: vi.fn(async () => "ok" as const) });
 
-	it("passes no mode for a bare /compact", async () => {
-		const h = tuiRuntime();
-		await executeBuiltinSlashCommand("/compact", h.runtime);
-		expect(h.handleCompactCommand).toHaveBeenCalledWith(undefined, undefined);
+	it.each([
+		["/compact soft fix the bug", "fix the bug", "soft"],
+		["/compact", undefined, undefined],
+	])("routes %j to handleCompactCommand and clears the editor", async (input, focus, mode) => {
+		const h = tui();
+		expect(await h.run(input)).toBe(true);
+		expect(h.composer.setText).toHaveBeenCalledWith("");
+		expect(h.handleCompactCommand).toHaveBeenCalledWith(focus, mode);
 	});
 
 	it("warns on snapcompact + focus text and does not compact", async () => {
-		const h = tuiRuntime();
-		await executeBuiltinSlashCommand("/compact snapcompact keep diffs", h.runtime);
+		const h = tui();
+		await h.run("/compact snapcompact keep diffs");
 		expect(h.handleCompactCommand).not.toHaveBeenCalled();
 		expect(h.showWarning).toHaveBeenCalled();
 	});

@@ -3,20 +3,21 @@
 //! Port of `packages/coding-agent/src/edit/sloppy.ts` lines 1–1650.
 
 use std::{
+	borrow::Cow,
 	collections::{HashMap, HashSet},
-	sync::LazyLock,
+	fmt::Write as _,
 };
 
-use regex::Regex;
+use xutf::{GeneralCategoryGroup, Ucd};
 
 use super::{
 	apply::{
-		closest_desired_block, diff_shaped_candidates, is_diff_shaped, locate, normalize_text,
-		parse_pattern,
+		Haystack, closest_desired_block, diff_shaped_candidates, is_diff_shaped, locate,
+		normalize_text, opener_rows, parse_pattern,
 	},
 	types::{InlineSloppyRegion, Operation, OperationRewrite, Placement, SloppySection, markers},
 };
-use crate::error::EditError;
+use crate::{error::EditError, scan};
 
 const OPENER: &str = markers::OPEN;
 const REWRITE_HEADER: &str = markers::PUT;
@@ -24,6 +25,28 @@ const REWRITE_HEADER: &str = markers::PUT;
 // parsing.
 const AFTER_HEADER: &str = "\0AFTER ";
 const BEFORE_HEADER: &str = "\0BEFORE ";
+// A legacy marked Find is already a complete edit. Keep its pattern opaque
+// on the second normalization pass so none of its rows can open another op.
+const EMBEDDED_HEADER: &str = "\0EMBEDDED ";
+// A Block selector is one literal row on its opener. Replace, like Insert,
+// carries a JSON body so literal block edits never enter legacy recovery.
+const BLOCK_HEADER: &str = "\0BLOCK ";
+const BLOCK_REPLACE_HEADER: &str = "\0LITERAL REPLACE ";
+// Leads a block selector that continues past its opening line: the rest is the
+// JSON-encoded selector, one row per line the file must show from the opener
+// on.
+const BLOCK_ROWS: &str = "\0";
+// Leads the IR of a section compiled from `*** Find` headers. Its `«`/`»` rows
+// are the compiler's own, so the legacy bracket recoveries, which read
+// hand-typed rows, never reinterpret them.
+const HEADERS_LINE: &str = "\0HEADERS";
+// Closes a REWRITE whose Find and Replace differ only in their trailing blank
+// lines: `\0BLANKS <find> <replace>` counts them, so the edit keeps them.
+const TRAILING_BLANKS: &str = "\0BLANKS ";
+// Body-less actions closing a `*** Find`.
+const CUT_LINE: &str = "\0CUT";
+const PASTE_AFTER_LINE: &str = "\0PASTE AFTER";
+const PASTE_BEFORE_LINE: &str = "\0PASTE BEFORE";
 const SELECT_OPEN: &str = markers::SELECT_OPEN;
 const SELECT_CLOSE: &str = markers::SELECT_CLOSE;
 const SELECT_DIVIDER: &str = markers::SELECT_DIVIDER;
@@ -35,79 +58,87 @@ const LITERAL_OPEN: &str = "\0V8LITOPEN\0";
 const LITERAL_CLOSE: &str = "\0V8LITCLOSE\0";
 const LITERAL_DIVIDER: &str = "\0V8LITDIV\0";
 
-macro_rules! regex {
-	($name:ident, $pattern:literal) => {
-		static $name: LazyLock<Regex> = LazyLock::new(|| {
-			Regex::new($pattern).expect(concat!("valid ", stringify!($name), " regex"))
-		});
-	};
+#[derive(Debug)]
+enum Header<'a> {
+	Edit {
+		path: Option<String>,
+		all:  bool,
+	},
+	/// `*** Find`, or `*** Find all` to change every match of this operation.
+	Find {
+		all: bool,
+	},
+	Action(Action),
+	Block(BlockAction, &'a str),
+	InvalidBlock(&'static str),
 }
 
-regex!(
-	HEADER_RE,
-	r"(?iu)^\*{3}[ \t]+(Edit[ \t]+File|Find|Replace|Insert[ \t]+After|Insert[ \t]+Before)(?::|[ \t]|$)[ \t]*(.*)$"
-);
-regex!(ENVELOPE_WORDS_RE, r"(?iu)^\s*(?:Begin|End)(?:\s+of)?\s+(?:patch|edits?|file)\b");
-regex!(
-	ENVELOPE_LINE_RE,
-	r"(?iu)^\*{3}\s*(?:(?:Begin|End)(?:\s+of)?\s+(?:patch|edits?|file)|Abort|Update File:|Add File:|Delete File:)"
-);
-regex!(ENVELOPE_END_RE, r"(?iu)^\*{3}\s*End\b");
-regex!(FENCE_LINE_RE, r"^\s*(?:```|~~~)");
-regex!(ORDINAL_OPENER_RE, r"^«[1-9]\d*$");
-regex!(OUTER_FENCE_RE, r"(?iu)^```(?:text|xml|html|typescript|ts|tsx|javascript|js)?\s*$");
-regex!(GLUED_CONTROL_RE, r"^[ \t]*(«\*?|»)([ \t]+\S.*)$");
-regex!(SHOWING_LINES_RE, r"(?iu)^\[(?:Showing lines\b|(?:…|\.\.\.)\d+ln elided\b).*\]$");
-regex!(ELIDED_LINE_RE, r"^\d+(?:-\d+)?:\s*(?:…|\.\.\.)\s*$");
-regex!(
-	READ_MORE_NOTICE_RE,
-	r"(?iu)^\[\s*(?:\d+\s+)?more\s+lines?\s+in\s+.+\.\s+use\s+.+\s+to\s+continue\]$"
-);
-regex!(NUMBERED_LINE_RE, r"^\s*\d+\s*[:|]");
-regex!(NUMBERED_LITERAL_RE, r#"^\s*\d+\s*[:|]\s*(?:\d|[\"'`])"#);
-regex!(SELECTION_ONLY_RE, r"^\x{27EA}([^\x{27EA}\x{27EB}]*)\x{27EB}$");
-regex!(REFERENCE_RE, r"^»([1-9]\d*)$");
-regex!(BARE_DESIRED_RE, r"\x{27EA}[^\x{27EA}\x{27EB}\x{2502}\n…]+\x{27EB}");
-regex!(BARE_DESIRED_CAPTURE_RE, r"\x{27EA}([^\x{27EA}\x{27EB}\x{2502}\n…]+)\x{27EB}");
-regex!(UNICODE_TOKEN_RE, r"[\p{L}\p{N}_$]+");
-regex!(
-	STRAY_DIVIDER_RE,
-	r"\x{27EA}([^\x{27EA}\x{27EB}\x{2502}\n]*)\x{27EB}([^\x{27EA}\x{27EB}\x{2502}\n]*)\x{27EB}"
-);
-regex!(
-	DIRECTIVE_RE,
-	r"^\x{27EA}([^\x{27EA}\x{27EB}\x{2502}]+)\x{2502}([^\x{27EA}\x{27EB}\x{2502}]*)\x{27EB}$"
-);
-regex!(EMPTY_SELECTION_TAIL_RE, r"(?:^|\n)[ \t]*\x{27EA}\x{27EB}[ \t]*$");
+#[derive(Debug, Clone, Copy)]
+enum BlockAction {
+	Cut,
+	Paste(Placement),
+	Delete,
+	Replace,
+	/// Insert the body before the block's first line or after its last.
+	Insert(Placement),
+}
 
-#[derive(Debug)]
-enum Header {
-	Edit { path: Option<String>, all: bool },
-	Find,
+impl BlockAction {
+	const fn header(self) -> &'static str {
+		match self {
+			Self::Cut => "*** Cut Block",
+			Self::Paste(Placement::Before) => "*** Paste Before Block",
+			Self::Paste(Placement::After) => "*** Paste After Block",
+			Self::Delete => "*** Delete Block",
+			Self::Replace => "*** Replace Block",
+			Self::Insert(Placement::Before) => "*** Insert Before Block",
+			Self::Insert(Placement::After) => "*** Insert After Block",
+		}
+	}
+
+	/// The block action an IR block selector closed by `action` stands for;
+	/// an empty replacement deletes the block.
+	const fn selected_by(action: Action) -> Self {
+		match action {
+			Action::Cut => Self::Cut,
+			Action::Paste(at) => Self::Paste(at),
+			Action::Insert(at) => Self::Insert(at),
+			Action::Replace => Self::Delete,
+		}
+	}
+}
+
+/// What a `*** Find` is followed by.
+#[derive(Debug, Clone, Copy)]
+enum Action {
 	Replace,
 	Insert(Placement),
+	Cut,
+	Paste(Placement),
+}
+
+impl Action {
+	/// The `*** ` header naming this action.
+	const fn header(self) -> &'static str {
+		match self {
+			Self::Replace => "*** Replace",
+			Self::Insert(at) => at.header(),
+			Self::Cut => "*** Cut",
+			Self::Paste(at) => at.paste_header(),
+		}
+	}
 }
 
 struct RewriteBody {
 	lines:  Vec<String>,
-	insert: Option<Placement>,
-}
-
-impl RewriteBody {
-	/// The `*** ` operator header this body was staged under.
-	const fn operator(&self) -> &'static str {
-		match self.insert {
-			None => "*** Replace",
-			Some(at) => at.header(),
-		}
-	}
+	action: Action,
 }
 
 /// The grammar allows one operator per `*** Find`; a second one can only
 /// discard the staged body, so refuse the payload instead of silently
 /// dropping it.
 ///
-/// The lead phrase is shared with [`is_conflicting_operators_error`] so region
+/// The lead phrase is shared with [`is_header_pair_error`] so region
 /// extraction can recognize a payload the edit pipeline must report. The full
 /// message stays byte-identical: models are trained on these strings.
 const CONFLICTING_OPERATORS_LEAD: &str = "*** Find is followed by both";
@@ -118,11 +149,97 @@ fn conflicting_operators(staged: &str, incoming: &str) -> EditError {
 	))
 }
 
-/// Whether this rejection is the conflicting-operators signal. Region
-/// extraction preserves such payloads so the pipeline reports the parser
-/// error instead of completing the turn with no tool call.
-fn is_conflicting_operators_error(error: &EditError) -> bool {
-	matches!(error, EditError::Parse { message, .. } if message.starts_with(CONFLICTING_OPERATORS_LEAD))
+const MISSING_ACTION: &str = "Incomplete edit has *** Find but no *** Replace or other action. \
+                              Send one complete pair: *** Find with current text, then *** \
+                              Replace with new text.";
+
+/// [`MISSING_ACTION`] naming the incomplete Find by its position among the
+/// payload's `*** Find` headers, so a many-operation edit says which one to
+/// fix. Never quotes the Find's text.
+fn missing_action(lines: &[String], ordinal: usize) -> EditError {
+	let total = find_count(lines);
+	parse_error(format!(
+		"{MISSING_ACTION} The one missing its action is *** Find {ordinal} of {total} in this edit."
+	))
+}
+
+/// The payload's `*** Find` headers.
+fn find_count(lines: &[String]) -> usize {
+	lines
+		.iter()
+		.filter(|line| matches!(parse_header(line), Some(Header::Find { .. })))
+		.count()
+}
+
+const IGNORED_CLOSED_FIND: &str = "Ignored the last *** Find: the patch ended before its *** \
+                                   Replace or other action. The other operations were applied; to \
+                                   also change that text, send its *** Find again with an action.";
+
+/// Note for a `*** Replace Block` whose body quoted the old text before a
+/// `*** Replace`; the parser reads that text as a `*** Find`.
+const QUOTED_BLOCK_BODY: &str = "Matched the text between *** Replace Block and *** Replace as a \
+                                 *** Find. A *** Replace Block body is the new block alone; quote \
+                                 old text only under *** Find.";
+
+/// How a payload ends, which decides what a final `*** Find` without an
+/// action or a final empty `*** Replace Block:` means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tail {
+	/// Still streaming: the action or body may be on its way.
+	Streaming,
+	/// An end marker (`*** End Patch`, …) directly follows the final Find or
+	/// Replace Block body: the model closed the patch, so that Find is a stray
+	/// and an empty Replace Block deletes its block.
+	Closed,
+	/// Complete: a final Find without an action or an empty Replace Block may
+	/// be truncated output, so the edit fails.
+	Final,
+}
+
+impl Tail {
+	fn of(input: &str, streaming: bool) -> Self {
+		if streaming {
+			return Self::Streaming;
+		}
+		let mut rows = input
+			.lines()
+			.rev()
+			.filter(|row| !row.trim().is_empty() && !is_fence_line(row));
+		if rows.next().is_some_and(|row| is_envelope_end(row.trim()))
+			&& matches!(
+				rows.find_map(parse_header),
+				Some(Header::Find { .. } | Header::Block(BlockAction::Replace, _))
+			) {
+			Self::Closed
+		} else {
+			Self::Final
+		}
+	}
+}
+
+const OLD_BLOCK_ERROR: &str = "Invalid block edit: standalone *** Block is not supported. Put the \
+                               action and opening-line prefix together, e.g. *** Delete Block: \
+                               <opening-line prefix>.";
+const BLOCK_SELECTOR_ERROR: &str =
+	"Invalid block edit: follow the action with a colon and a nonblank opening-line prefix.";
+const BLOCK_REPLACE_EMPTY: &str = "Invalid block edit: *** Replace Block needs a nonempty \
+                                   replacement body. To delete the block, use *** Delete Block: \
+                                   <opening-line prefix>.";
+const BLOCK_ALL_ERROR: &str = "Invalid block edit: a block selects one unique opener; drop all.";
+
+/// A body under a block action that takes none.
+fn block_body_error(action: BlockAction) -> EditError {
+	parse_error(format!(
+		"Invalid block edit: {} takes no body. Start the next operation with a new header.",
+		action.header()
+	))
+}
+
+/// Region extraction preserves recognizable header errors for the pipeline
+/// to report instead of completing the turn with no tool call.
+fn is_header_pair_error(error: &EditError) -> bool {
+	matches!(error, EditError::Parse { message, .. } if message.starts_with(MISSING_ACTION)
+		|| message.starts_with("Invalid block edit:") || message.starts_with(CONFLICTING_OPERATORS_LEAD))
 }
 
 /// Internal op-stream prefix carrying a JSON-encoded insertion body.
@@ -130,6 +247,24 @@ const fn insert_header(at: Placement) -> &'static str {
 	match at {
 		Placement::Before => BEFORE_HEADER,
 		Placement::After => AFTER_HEADER,
+	}
+}
+
+/// Internal op-stream line for a paste at `at`.
+const fn paste_line(at: Placement) -> &'static str {
+	match at {
+		Placement::Before => PASTE_BEFORE_LINE,
+		Placement::After => PASTE_AFTER_LINE,
+	}
+}
+
+/// The body-less action an internal op-stream line stands for.
+fn bodyless_action(line: &str) -> Option<Action> {
+	match line {
+		CUT_LINE => Some(Action::Cut),
+		PASTE_BEFORE_LINE => Some(Action::Paste(Placement::Before)),
+		PASTE_AFTER_LINE => Some(Action::Paste(Placement::After)),
+		_ => None,
 	}
 }
 
@@ -145,10 +280,31 @@ fn strip_insert_header(line: &str) -> Option<(Placement, &str)> {
 		})
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CompiledSection {
-	path: String,
-	ir:   Vec<String>,
+	path:     String,
+	ir:       Vec<String>,
+	warnings: Vec<String>,
+	/// A `*** Find` header authored an operation of this section.
+	headers:  bool,
+}
+
+impl CompiledSection {
+	/// The section's IR, led by [`HEADERS_LINE`] when headers authored it.
+	fn into_ir(mut self) -> Vec<String> {
+		if self.headers && !self.ir.is_empty() {
+			self.ir.insert(0, HEADERS_LINE.to_owned());
+		}
+		self.ir
+	}
+}
+
+/// A section body as matchers see it: the IR without its internal
+/// [`HEADERS_LINE`] marker, which only steers the applier.
+pub(super) fn digest_body(body: &str) -> &str {
+	body
+		.strip_prefix(HEADERS_LINE)
+		.map_or(body, |rest| rest.strip_prefix('\n').unwrap_or(rest))
 }
 
 fn parse_error(message: impl Into<String>) -> EditError {
@@ -159,15 +315,44 @@ fn js_len(text: &str) -> usize {
 	text.encode_utf16().count()
 }
 
-fn parse_header(line: &str) -> Option<Header> {
-	let trimmed = line.trim();
-	if !trimmed.starts_with("***") {
+/// Whether `c` separates the words of an edit header.
+const fn header_space(c: char) -> bool {
+	matches!(c, ' ' | '\t')
+}
+
+/// Consumes a header keyword only if it ends before a delimiter or EOF.
+fn header_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+	let rest = scan::keyword(text, word)?;
+	(rest.is_empty() || rest.starts_with([':', ' ', '\t'])).then_some(rest)
+}
+
+/// Consumes a required run of header spaces and tabs.
+fn header_gap(text: &str) -> Option<&str> {
+	let rest = text.trim_start_matches(header_space);
+	(rest.len() < text.len()).then_some(rest)
+}
+
+/// Reads the placement in `Insert Before` or `Paste After`.
+fn header_placement(text: &str) -> Option<(Placement, &str)> {
+	let text = header_gap(text)?;
+	header_word(text, "Before")
+		.map(|rest| (Placement::Before, rest))
+		.or_else(|| header_word(text, "After").map(|rest| (Placement::After, rest)))
+}
+
+/// Parses `*** Edit File`, `*** Find` or an action or block header.
+fn parse_header(line: &str) -> Option<Header<'_>> {
+	let trimmed = line.trim_start();
+	let text = trimmed.strip_prefix("***")?;
+	let text = text.trim_end();
+	let trailing = trimmed.len() - "***".len() - text.len();
+	let text = header_gap(text)?;
+	if text.contains('\n') {
 		return None;
 	}
-	let captures = HEADER_RE.captures(trimmed)?;
-	let name = captures.get(1)?.as_str().to_ascii_lowercase();
-	let rest = captures.get(2).map_or("", |value| value.as_str()).trim();
-	if name.starts_with("edit") {
+	if let Some(file) = header_word(text, "Edit") {
+		let tail = header_word(header_gap(file)?, "File")?;
+		let rest = tail.strip_prefix(':').unwrap_or(tail).trim();
 		let (path, all) = if rest.eq_ignore_ascii_case("all") {
 			("", true)
 		} else if let Some((path, flag)) = rest.rsplit_once(char::is_whitespace)
@@ -186,26 +371,135 @@ fn parse_header(line: &str) -> Option<Header> {
 		};
 		return Some(Header::Edit { path, all });
 	}
-	if !rest.is_empty() {
-		return None;
+	if let Some(tail) = header_word(text, "Find") {
+		let rest = tail.strip_prefix(':').unwrap_or(tail).trim();
+		return if rest.eq_ignore_ascii_case("all") {
+			Some(Header::Find { all: true })
+		} else {
+			rest.is_empty().then_some(Header::Find { all: false })
+		};
 	}
-	Some(if name == "find" {
-		Header::Find
-	} else if name == "replace" {
-		Header::Replace
-	} else if name.ends_with("before") {
-		Header::Insert(Placement::Before)
+	if header_word(text, "Block").is_some() {
+		return Some(Header::InvalidBlock(OLD_BLOCK_ERROR));
+	}
+	let (action, block, tail) = if let Some(tail) = header_word(text, "Replace") {
+		(Some(Action::Replace), Ok(BlockAction::Replace), tail)
+	} else if let Some(tail) = header_word(text, "Cut") {
+		(Some(Action::Cut), Ok(BlockAction::Cut), tail)
+	} else if let Some(tail) = header_word(text, "Delete") {
+		(None, Ok(BlockAction::Delete), tail)
+	} else if let Some(tail) = header_word(text, "Paste") {
+		let (at, tail) = header_placement(tail)?;
+		(Some(Action::Paste(at)), Ok(BlockAction::Paste(at)), tail)
 	} else {
-		Header::Insert(Placement::After)
+		let tail = header_word(text, "Insert")?;
+		match header_placement(tail) {
+			Some((at, tail)) => (Some(Action::Insert(at)), Ok(BlockAction::Insert(at)), tail),
+			None => (
+				None,
+				Err(
+					"Invalid block edit: for insertion use *** Find followed by *** Insert Before or \
+					 *** Insert After, or *** Insert Before Block: <opening-line prefix>.",
+				),
+				tail,
+			),
+		}
+	};
+	if let Some(tail) = header_gap(tail).and_then(|rest| header_word(rest, "Block")) {
+		let action = match block {
+			Ok(action) => action,
+			Err(message) => return Some(Header::InvalidBlock(message)),
+		};
+		if let Some(selector) = tail.strip_prefix(':')
+			&& !selector.trim().is_empty()
+		{
+			// One optional space belongs to the header; the rest, including
+			// indentation and trailing spaces, is literal.
+			let selector = &trimmed[trimmed.len() - trailing - selector.len()..];
+			return Some(Header::Block(action, selector.strip_prefix(' ').unwrap_or(selector)));
+		}
+		return Some(Header::InvalidBlock(BLOCK_SELECTOR_ERROR));
+	}
+	tail
+		.strip_prefix(':')
+		.unwrap_or(tail)
+		.trim()
+		.is_empty()
+		.then_some(Header::Action(action?))
+}
+
+/// Consumes the words `Begin [of] Patch`, `End Edit`, or `End File`.
+fn envelope_label(text: &str) -> Option<&str> {
+	let rest = scan::keyword(text, "Begin").or_else(|| scan::keyword(text, "End"))?;
+	let rest = scan::space(rest)?;
+	let rest = scan::keyword(rest, "of")
+		.and_then(scan::space)
+		.unwrap_or(rest);
+	["patch", "edits", "edit", "file"]
+		.into_iter()
+		.find_map(|word| scan::keyword(rest, word))
+}
+
+/// Whether a standalone envelope label follows a bare `***` row.
+fn envelope_words(line: &str) -> bool {
+	envelope_label(line.trim_start()).is_some_and(scan::ends_word)
+}
+
+/// Whether `line` starts with a foreign patch envelope or action prefix.
+fn is_envelope_prefix(line: &str) -> bool {
+	line.strip_prefix("***").is_some_and(|rest| {
+		let rest = rest.trim_start();
+		envelope_label(rest).is_some()
+			|| ["Abort", "Update File:", "Add File:", "Delete File:"]
+				.into_iter()
+				.any(|word| scan::keyword(rest, word).is_some())
 	})
 }
 
-fn envelope_words(line: &str) -> bool {
-	ENVELOPE_WORDS_RE.is_match(line)
+/// Whether `line` starts with `*** End` as a word.
+fn is_envelope_end(line: &str) -> bool {
+	line
+		.strip_prefix("***")
+		.and_then(|rest| scan::keyword(rest.trim_start(), "End"))
+		.is_some_and(scan::ends_word)
+}
+
+/// Whether `line` begins a backtick or tilde fence.
+fn is_fence_line(line: &str) -> bool {
+	let rest = line.trim_start();
+	rest.starts_with("```") || rest.starts_with("~~~")
+}
+
+/// These spellings are ambiguous with source text. Never teach them to
+/// `parse_header`, which also runs on inline prose and compiled file bodies.
+fn file_alias(line: &str) -> Option<&str> {
+	let line = line.trim();
+	if !line.starts_with("*** ") {
+		return None;
+	}
+	[
+		"*** Update File:",
+		"*** Begin Edit File:",
+		"*** Begin File:",
+		"*** Input - File:",
+		"*** Patch File:",
+	]
+	.iter()
+	.find_map(|prefix| line.strip_prefix(prefix))
+	.map(str::trim)
+}
+
+fn foreign_action(line: &str) -> bool {
+	let line = line.trim();
+	["*** Add File:", "*** Delete File:", "*** Move to:"]
+		.iter()
+		.any(|prefix| line.starts_with(prefix))
 }
 
 fn envelope_line(line: &str) -> bool {
-	ENVELOPE_LINE_RE.is_match(line)
+	// File instructions aren't noise. An unaccompanied one in a Find or
+	// replacement can itself be the line being edited.
+	is_envelope_prefix(line) && file_alias(line).is_none() && !foreign_action(line)
 }
 
 /// Remove foreign patch envelopes and the noise following end sentinels.
@@ -217,21 +511,30 @@ fn envelope_line(line: &str) -> bool {
 /// after it still apply. Find bodies keep such lines, so a stray one can be
 /// matched and removed.
 pub fn strip_envelope_noise(lines: Vec<&str>) -> Vec<String> {
-	let mut result = Vec::new();
+	clean_envelope(lines.into_iter().map(str::to_owned).collect())
+}
+
+fn clean_envelope(mut lines: Vec<String>) -> Vec<String> {
+	let mut result = Vec::with_capacity(lines.len());
 	let mut skipping = false;
 	let mut inserting = false;
 	let mut writing = false;
 	let mut index = 0;
 	while index < lines.len() {
-		let mut line = lines[index].to_owned();
+		let mut line = std::mem::take(&mut lines[index]);
 		let header = parse_header(&line);
 		if let Some(header) = &header {
-			inserting = !skipping && matches!(header, Header::Insert(_));
-			writing = !skipping && matches!(header, Header::Replace | Header::Insert(_));
-		} else if writing && ENVELOPE_END_RE.is_match(line.trim()) {
+			inserting = !skipping
+				&& matches!(
+					header,
+					Header::Action(Action::Insert(_))
+						| Header::Block(BlockAction::Replace | BlockAction::Insert(_), _)
+				);
+			writing = inserting || !skipping && matches!(header, Header::Action(Action::Replace));
+		} else if writing && is_envelope_end(line.trim()) {
 			match lines[index + 1..]
 				.iter()
-				.find(|rest| !rest.trim().is_empty() && !FENCE_LINE_RE.is_match(rest))
+				.find(|rest| !rest.trim().is_empty() && !is_fence_line(rest))
 			{
 				None => break,
 				Some(next) if parse_header(next).is_some() || envelope_line(next.trim()) => {
@@ -246,12 +549,12 @@ pub fn strip_envelope_noise(lines: Vec<&str>) -> Vec<String> {
 			index += 1;
 			continue;
 		}
-		if line.trim() == "***" && index + 1 < lines.len() && envelope_words(lines[index + 1]) {
+		if line.trim() == "***" && index + 1 < lines.len() && envelope_words(&lines[index + 1]) {
 			line = format!("*** {}", lines[index + 1].trim());
 			index += 1;
 		}
 		if envelope_line(line.trim()) {
-			skipping = ENVELOPE_END_RE.is_match(line.trim());
+			skipping = is_envelope_end(line.trim());
 			index += 1;
 			continue;
 		}
@@ -281,73 +584,229 @@ fn trim_blank(buffer: &[String]) -> Vec<String> {
 	buffer[start..end].to_vec()
 }
 
+/// Check a header-authored Find before it loses its provenance in the IR.
+///
+/// Returns false for a Find with no action that is no longer streaming.
+fn finish_find(lines: &mut Vec<String>, streaming: bool) -> bool {
+	if lines.iter().any(|line| line.contains(['⟪', '＋', '－'])) {
+		let start = lines
+			.iter()
+			.position(|line| !line.trim().is_empty())
+			.unwrap_or(0);
+		let source = normalize_block(&lines[start..], Side::Find);
+		if has_inline_selection(&source) || has_marker_lines(&source) {
+			let encoded = serde_json::to_string(&source).expect("string serialization");
+			lines.clear();
+			lines.push(format!("{EMBEDDED_HEADER}{encoded}"));
+			return true;
+		}
+	}
+	if streaming {
+		lines.clear();
+	}
+	streaming
+}
+
+/// The section being compiled; a pathless one before any `*** Edit File:`.
+fn current_section(sections: &mut Vec<CompiledSection>) -> &mut CompiledSection {
+	if sections.is_empty() {
+		sections.push(CompiledSection::default());
+	}
+	sections.last_mut().expect("section exists")
+}
+
+fn section_ir(sections: &mut Vec<CompiledSection>) -> &mut Vec<String> {
+	&mut current_section(sections).ir
+}
+
+/// Blank lines ending `lines`.
+fn trailing_blank_count(lines: &[String]) -> usize {
+	lines
+		.iter()
+		.rev()
+		.take_while(|line| line.trim().is_empty())
+		.count()
+}
+
+/// Compile one block operation into the current section's IR.
+///
+/// `end` is [`Tail::Closed`] when the next header or an end marker closed the
+/// body; otherwise the body runs to the payload end. An empty Replace Block
+/// body that was closed deletes the block, like `*** Delete Block:`. Unclosed,
+/// it may be truncated output: a streaming preview skips it and a final
+/// payload fails rather than delete.
+///
+/// An Insert Block body is the text to insert. The body of a body-less action
+/// (Delete, Cut, Paste) continues its selector: the lines the file shows
+/// under the opening line, which the parser checks against the file.
+fn compile_block(
+	sections: &mut Vec<CompiledSection>,
+	action: BlockAction,
+	selector: &str,
+	body: &[String],
+	end: Tail,
+) -> Result<(), EditError> {
+	let instruction = match action {
+		BlockAction::Delete => format!("{BLOCK_REPLACE_HEADER}\"\""),
+		BlockAction::Cut => CUT_LINE.to_owned(),
+		BlockAction::Paste(at) => paste_line(at).to_owned(),
+		BlockAction::Insert(at) => {
+			if end == Tail::Streaming && body.iter().all(|line| line.trim().is_empty()) {
+				return Ok(());
+			}
+			insert_line(at, body)
+		},
+		BlockAction::Replace => {
+			let text = body.join("\n");
+			if text.is_empty() {
+				match end {
+					Tail::Streaming => return Ok(()),
+					Tail::Final => return Err(parse_error(BLOCK_REPLACE_EMPTY)),
+					Tail::Closed => {},
+				}
+			}
+			let encoded = serde_json::to_string(&text).expect("string serialization");
+			format!("{BLOCK_REPLACE_HEADER}{encoded}")
+		},
+	};
+	// A body-less action's body continues its selector; the parser holds it to
+	// the file.
+	let rows = match action {
+		BlockAction::Replace | BlockAction::Insert(_) => Vec::new(),
+		BlockAction::Delete | BlockAction::Cut | BlockAction::Paste(_) => trim_blank(body),
+	};
+	let selector = if rows.is_empty() {
+		Cow::Borrowed(selector)
+	} else {
+		let rows = format!("{selector}\n{}", rows.join("\n"));
+		Cow::Owned(format!(
+			"{BLOCK_ROWS}{}",
+			serde_json::to_string(&rows).expect("string serialization")
+		))
+	};
+	let ir = section_ir(sections);
+	ir.push(format!("{BLOCK_HEADER}{selector}"));
+	ir.push(instruction);
+	Ok(())
+}
+
+/// The block selector an IR `BLOCK_HEADER` row carries, rows joined by `\n`.
+fn block_selector(encoded: &str) -> Result<Cow<'_, str>, EditError> {
+	match encoded.strip_prefix(BLOCK_ROWS) {
+		Some(rows) => serde_json::from_str::<String>(rows)
+			.map(Cow::Owned)
+			.map_err(|error| parse_error(format!("Invalid block selector: {error}"))),
+		None => Ok(Cow::Borrowed(encoded)),
+	}
+}
+
+/// Internal op-stream line inserting the literal `lines` at `at`.
+fn insert_line(at: Placement, lines: &[String]) -> String {
+	let mut text = lines.join("\n");
+	if !lines.is_empty() {
+		text.push('\n');
+	}
+	format!("{}{}", insert_header(at), serde_json::to_string(&text).expect("string serialization"))
+}
+
 fn flush_compiled(
 	sections: &mut Vec<CompiledSection>,
 	all: bool,
 	find_lines: &mut Vec<String>,
 	put_lines: &mut Option<RewriteBody>,
 ) {
+	let find_blanks = trailing_blank_count(find_lines);
 	let find = trim_blank(find_lines);
 	let put = put_lines.take();
 	find_lines.clear();
 	if find.is_empty()
 		&& put.as_ref().is_none_or(|rewrite| {
-			rewrite.insert.is_none() && rewrite.lines.iter().all(|line| line.trim().is_empty())
+			matches!(rewrite.action, Action::Replace)
+				&& rewrite.lines.iter().all(|line| line.trim().is_empty())
 		}) {
 		return;
 	}
-	let ir = match sections.last_mut() {
-		Some(section) => &mut section.ir,
-		None => {
-			&mut sections
-				.push_mut(CompiledSection { path: String::new(), ir: Vec::new() })
-				.ir
-		},
-	};
+	let ir = section_ir(sections);
 	ir.push(format!("{OPENER}{}", if all { "*" } else { "" }));
-	if let Some(RewriteBody { lines, insert: Some(at) }) = &put {
-		ir.extend(find);
-		let mut text = lines.join("\n");
-		if !lines.is_empty() {
-			text.push('\n');
-		}
-		ir.push(format!(
-			"{}{}",
-			insert_header(*at),
-			serde_json::to_string(&text).expect("string serialization")
-		));
-		return;
+	match &put {
+		Some(RewriteBody { lines, action: Action::Insert(at) }) => {
+			ir.extend(find);
+			ir.push(insert_line(*at, lines));
+			return;
+		},
+		Some(RewriteBody { action: Action::Cut, .. }) => {
+			ir.extend(find);
+			ir.push(CUT_LINE.to_owned());
+			return;
+		},
+		Some(RewriteBody { action: Action::Paste(at), .. }) => {
+			ir.extend(find);
+			ir.push(paste_line(*at).to_owned());
+			return;
+		},
+		Some(RewriteBody { action: Action::Replace, .. }) | None => {},
 	}
-	let put = put.map(|rewrite| trim_blank(&rewrite.lines));
+	let put = put.map(|rewrite| (trim_blank(&rewrite.lines), trailing_blank_count(&rewrite.lines)));
 	if find.is_empty() {
-		if let Some(put) = put {
+		if let Some((put, _)) = put {
 			ir.extend(put);
 		}
 		return;
 	}
+	// Find and Replace that differ only in their trailing blank lines change
+	// those lines; trimmed alike they would restate each other.
+	let blanks = put
+		.as_ref()
+		.filter(|(put, put_blanks)| *put == find && *put_blanks != find_blanks)
+		.map(|(_, put_blanks)| format!("{TRAILING_BLANKS}{find_blanks} {put_blanks}"));
 	ir.extend(find);
-	if let Some(put) = put {
+	if let Some((put, _)) = put {
 		ir.push(REWRITE_HEADER.to_owned());
 		ir.extend(put);
+		ir.extend(blanks);
 	}
 }
 
 /// Compile payload lines into per-file internal op streams.
-fn compile_sections(lines: &[String]) -> Result<Vec<CompiledSection>, EditError> {
+fn compile_sections(
+	lines: &[String],
+	tail: Tail,
+	recovered: bool,
+) -> Result<Vec<CompiledSection>, EditError> {
 	#[derive(Clone, Copy)]
-	enum State {
+	enum State<'a> {
 		Idle,
+		Legacy,
 		Find,
 		Put,
+		/// The lines under a `*** Cut` that had no `*** Find`: the text it cuts.
+		Cut,
+		Block {
+			action:     BlockAction,
+			selector:   &'a str,
+			body_start: usize,
+			/// A `*** Replace` under a body-less `*** Replace Block` restated its
+			/// action; another one is an error.
+			restated:   bool,
+		},
 	}
+	let cut = || Some(RewriteBody { lines: Vec::new(), action: Action::Cut });
 
 	let mut sections = Vec::new();
+	// `all` holds for the file section (`*** Edit File: path all`), `find_all`
+	// for the operation being collected (`*** Find all`).
 	let mut all = false;
+	let mut find_all = false;
 	let mut state = State::Idle;
 	let mut find_lines = Vec::new();
 	let mut put_lines: Option<RewriteBody> = None;
+	// `*** Find` headers seen so far, to name an incomplete one.
+	let mut finds = 0;
+	// Finds without an action, dropped alone if their file has other
+	// operations: (section index, Find ordinal).
+	let mut dropped = Vec::new();
 
-	for line in lines {
+	for (index, line) in lines.iter().enumerate() {
 		let Some(header) = parse_header(line) else {
 			match state {
 				State::Put => put_lines
@@ -355,46 +814,353 @@ fn compile_sections(lines: &[String]) -> Result<Vec<CompiledSection>, EditError>
 					.expect("put buffer exists")
 					.lines
 					.push(line.clone()),
-				State::Find => find_lines.push(line.clone()),
+				State::Find | State::Legacy | State::Cut => find_lines.push(line.clone()),
 				State::Idle if !line.trim().is_empty() => {
-					state = State::Find;
+					if recovered {
+						return Err(parse_error(
+							"Expected a *** Find or block selector before edit text.",
+						));
+					}
+					state = State::Legacy;
 					find_lines.push(line.clone());
 				},
-				State::Idle => {},
+				State::Idle | State::Block { .. } => {},
 			}
 			continue;
 		};
-		match header {
+		if matches!(state, State::Cut) {
+			put_lines = cut();
+			flush_compiled(&mut sections, all || find_all, &mut find_lines, &mut put_lines);
+			state = State::Idle;
+			find_all = false;
+		}
+		if let State::Block { action, selector, body_start, restated } = state {
+			let body = &lines[body_start..index];
+			let replace = !restated
+				&& matches!((action, &header), (BlockAction::Replace, Header::Action(Action::Replace)));
+			if replace && body.iter().all(|row| row.trim().is_empty()) {
+				// `*** Replace` restates the block's action; the replacement
+				// follows it.
+				state = State::Block { action, selector, body_start: index + 1, restated: true };
+				continue;
+			}
+			if replace {
+				// The rows before `*** Replace` quote the old text from the opening
+				// line on, so header and rows are a `*** Find` of that text.
+				let section = current_section(&mut sections);
+				section.headers = true;
+				section.warnings.push(QUOTED_BLOCK_BODY.to_owned());
+				find_lines.push(selector.to_owned());
+				find_lines.extend_from_slice(body);
+				state = State::Find;
+			} else {
+				compile_block(&mut sections, action, selector, body, Tail::Closed)?;
+				if let Header::Action(next) = header {
+					return Err(parse_error(format!(
+						"Invalid block edit: {} already names its action. Start a new selector before \
+						 {}.",
+						action.header(),
+						next.header()
+					)));
+				}
+			}
+		} else if !matches!(header, Header::Action(_)) {
+			if matches!(state, State::Find) && !finish_find(&mut find_lines, false) {
+				if sections.is_empty() {
+					return Err(missing_action(lines, finds));
+				}
+				find_lines.clear();
+				dropped.push((sections.len() - 1, finds));
+			}
+			flush_compiled(&mut sections, all || find_all, &mut find_lines, &mut put_lines);
+		}
+		let action = match header {
 			Header::Edit { path, all: next_all } => {
-				flush_compiled(&mut sections, all, &mut find_lines, &mut put_lines);
 				state = State::Idle;
 				if let Some(path) = path {
-					sections.push(CompiledSection { path, ir: Vec::new() });
+					sections.push(CompiledSection { path, ..CompiledSection::default() });
 				}
 				all = next_all;
+				find_all = false;
+				continue;
 			},
-			Header::Find => {
-				flush_compiled(&mut sections, all, &mut find_lines, &mut put_lines);
+			Header::Find { all: next_all } => {
+				finds += 1;
+				current_section(&mut sections).headers = true;
 				state = State::Find;
+				find_all = next_all;
+				continue;
 			},
-			Header::Replace => {
-				if let Some(staged) = put_lines.as_ref() {
-					return Err(conflicting_operators(staged.operator(), "*** Replace"));
+			Header::Block(action, selector) => {
+				if all {
+					return Err(parse_error(BLOCK_ALL_ERROR));
 				}
-				put_lines = Some(RewriteBody { lines: Vec::new(), insert: None });
-				state = State::Put;
+				state = State::Block { action, selector, body_start: index + 1, restated: false };
+				find_all = false;
+				continue;
 			},
-			Header::Insert(at) => {
-				if let Some(staged) = put_lines.as_ref() {
-					return Err(conflicting_operators(staged.operator(), at.header()));
-				}
-				put_lines = Some(RewriteBody { lines: Vec::new(), insert: Some(at) });
-				state = State::Put;
-			},
+			Header::InvalidBlock(message) => return Err(parse_error(message)),
+			Header::Action(action) => action,
+		};
+		let rest = &lines[index + 1..];
+		if matches!(action, Action::Cut)
+			&& rest
+				.iter()
+				.find(|row| !row.trim().is_empty())
+				.is_some_and(|row| parse_header(row).is_none())
+			&& (matches!(state, State::Idle | State::Put)
+				|| matches!(state, State::Find) && find_lines.iter().all(|row| row.trim().is_empty()))
+		{
+			// `*** Cut` above the lines it cuts reads as `*** Find`, those lines,
+			// and `*** Cut`. It closes the operation before it.
+			flush_compiled(&mut sections, all || find_all, &mut find_lines, &mut put_lines);
+			current_section(&mut sections).headers = true;
+			state = State::Cut;
+			continue;
+		}
+		if let Some((staged, complete)) = put_lines
+			.as_ref()
+			.map(|staged| (staged.action, staged.lines.iter().any(|row| !row.trim().is_empty())))
+		{
+			match (staged, action) {
+				// `*** Insert Before` and `*** Insert After` under one `*** Find`
+				// wrap it: two insertions at the same anchor.
+				(Action::Insert(first), Action::Insert(second)) if first != second => {
+					let anchor = find_lines.clone();
+					flush_compiled(&mut sections, all || find_all, &mut find_lines, &mut put_lines);
+					find_lines = anchor;
+					state = State::Find;
+				},
+				// A bare action header ending the payload after a complete
+				// operation adds nothing to it.
+				(_, Action::Replace | Action::Insert(_))
+					if complete
+						&& rest
+							.iter()
+							.all(|row| row.trim().is_empty() || is_envelope_end(row.trim())) =>
+				{
+					current_section(&mut sections).warnings.push(format!(
+						"Ignored the {} ending the payload: it had no text, and the operation before it \
+						 already had its action.",
+						action.header()
+					));
+					break;
+				},
+				_ => return Err(conflicting_operators(staged.header(), action.header())),
+			}
+		}
+		if recovered
+			&& (!matches!(state, State::Find) || find_lines.iter().all(|row| row.trim().is_empty()))
+		{
+			return Err(parse_error("An edit action needs its own nonempty *** Find selector."));
+		}
+		put_lines = Some(RewriteBody { lines: Vec::new(), action });
+		if matches!(action, Action::Cut | Action::Paste(_)) {
+			// Body-less: the operation is complete at its header.
+			flush_compiled(&mut sections, all || find_all, &mut find_lines, &mut put_lines);
+			state = State::Idle;
+			find_all = false;
+		} else {
+			state = State::Put;
 		}
 	}
-	flush_compiled(&mut sections, all, &mut find_lines, &mut put_lines);
+	let streaming = tail == Tail::Streaming;
+	if matches!(state, State::Cut) {
+		put_lines = cut();
+	}
+	if let State::Block { action, selector, body_start, .. } = state {
+		compile_block(&mut sections, action, selector, &lines[body_start..], tail)?;
+	} else {
+		if matches!(state, State::Find) && !finish_find(&mut find_lines, streaming) {
+			if tail != Tail::Closed || !ignore_stray_find(&mut sections) {
+				if sections.is_empty() {
+					return Err(missing_action(lines, finds));
+				}
+				dropped.push((sections.len() - 1, finds));
+			}
+			find_lines.clear();
+		}
+		flush_compiled(&mut sections, all || find_all, &mut find_lines, &mut put_lines);
+	}
+	// A Find without an action is dropped alone while its file has another
+	// operation to apply; otherwise the payload fails on it.
+	for (section, ordinal) in dropped {
+		if !file_applies(&sections, section) {
+			return Err(missing_action(lines, ordinal));
+		}
+		let total = find_count(lines);
+		sections[section].warnings.push(format!(
+			"Ignored *** Find {ordinal} of {total}: it has no *** Replace or other action. The other \
+			 operations were applied; to also change that text, send its *** Find again with an \
+			 action."
+		));
+	}
 	Ok(sections)
+}
+
+/// Whether the file of `sections[section]` has an operation in any of its
+/// sections.
+fn file_applies(sections: &[CompiledSection], section: usize) -> bool {
+	let path = &sections[section].path;
+	sections
+		.iter()
+		.any(|other| other.path == *path && !other.ir.is_empty())
+}
+
+/// Warns on the current file that its stray final Find is ignored, unless
+/// that file has no other operation to apply.
+fn ignore_stray_find(sections: &mut [CompiledSection]) -> bool {
+	let Some(current) = sections.len().checked_sub(1) else {
+		return false;
+	};
+	let applies = file_applies(sections, current);
+	if applies {
+		sections[current]
+			.warnings
+			.push(IGNORED_CLOSED_FIND.to_owned());
+	}
+	applies
+}
+
+/// Only an explicit tool payload starting in the recovered dialect opts
+/// into its aliases. A canonical file's Find/Replace/Insert bodies are
+/// source text, not places to discover new targets.
+fn tool_lines(input: &str, partial: bool) -> Result<(Vec<String>, bool), EditError> {
+	let mut lines: Vec<_> = input.lines().map(str::to_owned).collect();
+	let Some(first) = lines.iter().position(|row| !row.trim().is_empty()) else {
+		return Ok((lines, false));
+	};
+	if !lines[first].trim_start().starts_with("***") {
+		return Ok((lines, false));
+	}
+	let wrapper = matches!(lines[first].trim(), "*** Begin" | "*** Input" | "*** Start Patch");
+	let start = if wrapper || lines[first].trim() == "*** Begin Patch" {
+		(first + 1..lines.len())
+			.find(|&index| !lines[index].trim().is_empty())
+			.unwrap_or(lines.len())
+	} else {
+		first
+	};
+	let recovered = wrapper
+		|| lines
+			.get(start)
+			.is_some_and(|line| file_alias(line).is_some());
+	let invalid = || {
+		parse_error(
+			"Expected an explicit file target followed by a sloppy selector. Use *** Edit File: path \
+			 and *** Find.",
+		)
+	};
+	let mixed =
+		|| parse_error("Do not mix sloppy selectors and patch hunks or file actions in one edit.");
+	if recovered {
+		if !lines.get(start).is_some_and(|line| {
+			file_alias(line).is_some()
+				|| matches!(parse_header(line), Some(Header::Edit { path: Some(_), .. }))
+		}) {
+			return Err(invalid());
+		}
+		if start != first {
+			lines[first].clear();
+		}
+		if let Some(end) = lines.iter().rposition(|row| !row.trim().is_empty())
+			&& matches!(lines[end].trim(), "*** End" | "*** End Patch")
+		{
+			lines.truncate(end);
+		}
+	}
+
+	let mut body_closers = false;
+	let mut literal_body = false;
+	for index in start..lines.len() {
+		let line = lines[index].trim();
+		if recovered && line.starts_with("@@") {
+			return Err(mixed());
+		}
+		if !line.starts_with("***") {
+			continue;
+		}
+		if !recovered && let Some(header) = parse_header(line) {
+			literal_body = matches!(
+				header,
+				Header::Action(Action::Insert(_))
+					| Header::Block(BlockAction::Replace | BlockAction::Insert(_), _)
+			);
+			continue;
+		}
+		if recovered && matches!(line, "*** Begin" | "*** Input" | "*** Start Patch") {
+			return Err(invalid());
+		}
+		let next = lines[index + 1..]
+			.iter()
+			.map(|row| row.trim())
+			.find(|row| !row.is_empty());
+		let selector =
+			|| matches!(next.and_then(parse_header), Some(Header::Find { .. } | Header::Block(..)));
+		if foreign_action(line) {
+			if recovered
+				|| selector()
+				|| !literal_body && next.is_some_and(|row| row.starts_with(['+', '@']))
+			{
+				return Err(mixed());
+			}
+			continue;
+		}
+		let alias = file_alias(line);
+		if !recovered {
+			if alias.is_some()
+				&& (selector() || !literal_body && next.is_some_and(|row| row.starts_with("@@")))
+			{
+				// Could be a second target, not a literal row. Never apply
+				// its selector to the preceding canonical file instead.
+				return Err(mixed());
+			}
+			continue;
+		}
+		if let Some(path) = alias {
+			// Don't turn a trailing " all" in an Update File path into an
+			// all-matches instruction for a different file.
+			let path = if path.starts_with('"') {
+				Cow::Owned(serde_json::from_str::<String>(path).map_err(|_| invalid())?)
+			} else {
+				Cow::Borrowed(path)
+			};
+			if path.is_empty() || !partial && !selector() {
+				return Err(invalid());
+			}
+			lines[index] = format!("*** Edit File: {}", header_path(&path));
+		} else if let Some(Header::Edit { path, .. }) = parse_header(line) {
+			if path.is_none() || !partial && !selector() {
+				return Err(invalid());
+			}
+		} else if matches!(line, "*** End" | "*** End Patch")
+			&& selector()
+			&& matches!(
+				lines[..index]
+					.iter()
+					.rev()
+					.find_map(|row| parse_header(row)),
+				Some(
+					Header::Action(Action::Replace | Action::Insert(_))
+						| Header::Block(BlockAction::Replace, _)
+				)
+			) {
+			// The model closed each replacement, not the file. Let the same
+			// envelope pass as canonical input remove the intervening marker.
+			body_closers = true;
+		} else if envelope_line(line) || is_envelope_end(line) {
+			return Err(mixed());
+		}
+	}
+
+	Ok((
+		if recovered && !body_closers {
+			lines
+		} else {
+			clean_envelope(lines)
+		},
+		recovered,
+	))
 }
 
 /// Split a sloppy payload into ordered, same-path-coalesced file sections.
@@ -402,7 +1168,24 @@ fn compile_sections(lines: &[String]) -> Result<Vec<CompiledSection>, EditError>
 /// Fails when one `*** Find` carries more than one operator: the second
 /// operator can only discard the body the first one staged.
 pub fn split_sloppy_sections(input: &str) -> Result<Vec<SloppySection>, EditError> {
-	let mut lines = strip_envelope_noise(input.lines().collect());
+	split_sloppy_sections_for_preview(input, false)
+}
+
+/// A preview may omit a trailing Find without its action or Replace Block
+/// without its body.
+pub(super) fn split_sloppy_sections_for_preview(
+	input: &str,
+	streaming: bool,
+) -> Result<Vec<SloppySection>, EditError> {
+	let mut sections = all_sections(input, streaming)?;
+	sections.retain(|section| !section.body.is_empty());
+	Ok(sections)
+}
+
+/// Includes declared targets without operations so inspection can report a
+/// streaming file header without compiling the entire payload a second time.
+pub(super) fn all_sections(input: &str, streaming: bool) -> Result<Vec<SloppySection>, EditError> {
+	let (mut lines, recovered) = tool_lines(input, streaming)?;
 	while lines.first().is_some_and(|line| line.trim().is_empty()) {
 		lines.remove(0);
 	}
@@ -412,22 +1195,58 @@ pub fn split_sloppy_sections(input: &str) -> Result<Vec<SloppySection>, EditErro
 	) {
 		return Ok(Vec::new());
 	}
-	let sections = compile_sections(&lines)?;
-	let mut bodies: HashMap<String, Vec<String>> = HashMap::new();
-	let mut paths = Vec::new();
+	let sections = compile_sections(&lines, Tail::of(input, streaming), recovered)?;
+	let mut merged: Vec<CompiledSection> = Vec::with_capacity(sections.len());
+	let mut slots: HashMap<String, usize> = HashMap::new();
 	for section in sections {
-		if section.path.is_empty() || section.ir.is_empty() {
+		if section.path.is_empty() {
 			continue;
 		}
-		if !bodies.contains_key(&section.path) {
-			paths.push(section.path.clone());
+		if let Some(&slot) = slots.get(&section.path) {
+			merged[slot].ir.extend(section.ir);
+			merged[slot].warnings.extend(section.warnings);
+			merged[slot].headers |= section.headers;
+		} else {
+			slots.insert(section.path.clone(), merged.len());
+			merged.push(section);
 		}
-		bodies.entry(section.path).or_default().extend(section.ir);
 	}
-	Ok(paths
+	Ok(merged
 		.into_iter()
-		.map(|path| SloppySection { body: bodies.remove(&path).unwrap_or_default().join("\n"), path })
+		.map(|mut section| SloppySection {
+			path:     std::mem::take(&mut section.path),
+			warnings: std::mem::take(&mut section.warnings),
+			body:     section.into_ir().join("\n"),
+		})
 		.collect())
+}
+
+/// File targets visible to the approval gate and renderer before their
+/// selectors have actions. A path is not evidence of an executable edit.
+pub(super) fn declared_paths(input: &str) -> Vec<String> {
+	let mut paths = Vec::new();
+	let mut seen = HashSet::new();
+	let Ok((lines, _)) = tool_lines(input, true) else {
+		return paths;
+	};
+	let mut headers = lines
+		.iter()
+		.skip_while(|line| line.trim().is_empty())
+		.peekable();
+	if !matches!(
+		headers.peek().and_then(|line| parse_header(line)),
+		Some(Header::Edit { path: Some(_), .. })
+	) {
+		return paths;
+	}
+	for line in headers {
+		if let Some(Header::Edit { path: Some(path), .. }) = parse_header(line)
+			&& seen.insert(path.clone())
+		{
+			paths.push(path);
+		}
+	}
+	paths
 }
 
 /// Extract pathful sloppy payloads embedded in prose, using UTF-16 offsets.
@@ -450,7 +1269,7 @@ pub fn extract_inline_sloppy_regions(text: &str) -> Vec<InlineSloppyRegion> {
 	let mut index = 0;
 	while index < lines.len() {
 		let line = lines[index];
-		if FENCE_LINE_RE.is_match(line) {
+		if is_fence_line(line) {
 			in_fence = !in_fence;
 			index += 1;
 			continue;
@@ -460,21 +1279,15 @@ pub fn extract_inline_sloppy_regions(text: &str) -> Vec<InlineSloppyRegion> {
 			index += 1;
 			continue;
 		}
-		#[derive(Clone, Copy)]
-		enum Block {
-			Outside,
-			Find,
-			Put,
-		}
 		let mut last = index;
-		let mut block = Block::Outside;
+		let mut collecting_body = false;
 		let mut scan = index + 1;
 		while scan < lines.len() {
-			if ENVELOPE_END_RE.is_match(lines[scan].trim()) {
+			if is_envelope_end(lines[scan].trim()) {
 				break;
 			}
 			let Some(header) = parse_header(lines[scan]) else {
-				if matches!(block, Block::Outside) {
+				if !collecting_body {
 					if lines[scan].trim().is_empty() {
 						scan += 1;
 						continue;
@@ -485,21 +1298,25 @@ pub fn extract_inline_sloppy_regions(text: &str) -> Vec<InlineSloppyRegion> {
 				scan += 1;
 				continue;
 			};
-			block = match header {
-				Header::Find => Block::Find,
-				Header::Replace | Header::Insert(_) => Block::Put,
-				Header::Edit { .. } => Block::Outside,
-			};
+			// Keep stray body rows on a structural action: the pipeline must
+			// report them rather than applying a truncated deletion or move. The
+			// lines under a `*** Cut` are the text it cuts.
+			collecting_body =
+				!matches!(header, Header::Edit { .. } | Header::Action(Action::Paste(_)));
 			last = scan;
 			scan += 1;
 		}
-		let payload = lines[index..=last].join("\n");
+		let mut payload = lines[index..=last].join("\n");
+		// A literal blank body row immediately before an envelope still has
+		// a terminator; without it `str::lines` would drop that row at EOF.
+		if collecting_body && last + 1 < lines.len() && matches!(lines[last], "" | "\r") {
+			payload.push('\n');
+		}
 		// A payload the sloppy parser rejects is not an inline sloppy region —
-		// except a conflicting-operators payload, which the edit pipeline must
-		// report rather than silently skip.
+		// except recognizable header errors, which the pipeline must report.
 		let recognized = match split_sloppy_sections(&payload) {
 			Ok(sections) => !sections.is_empty(),
-			Err(error) => is_conflicting_operators_error(&error),
+			Err(error) => is_header_pair_error(&error),
 		};
 		if recognized {
 			regions.push(InlineSloppyRegion { start: starts[index], end: line_end(last), payload });
@@ -513,9 +1330,13 @@ pub fn extract_inline_sloppy_regions(text: &str) -> Vec<InlineSloppyRegion> {
 enum OpenerKind {
 	Single,
 	All,
+	Block,
 }
 
 fn parse_opener(line: &str) -> Option<OpenerKind> {
+	if line.starts_with(BLOCK_HEADER) {
+		return Some(OpenerKind::Block);
+	}
 	match line.trim() {
 		"«" => Some(OpenerKind::Single),
 		"«*" => Some(OpenerKind::All),
@@ -523,19 +1344,61 @@ fn parse_opener(line: &str) -> Option<OpenerKind> {
 	}
 }
 
+/// Extracts a positive decimal ordinal after an internal control marker.
+fn control_ordinal<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+	let ordinal = line.strip_prefix(marker)?;
+	matches!(ordinal.as_bytes(), [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit))
+		.then_some(ordinal)
+}
+
+/// Whether the trimmed line is an ordinal opener such as `«2`.
 fn is_ordinal_opener(line: &str) -> bool {
-	ORDINAL_OPENER_RE.is_match(line.trim())
+	control_ordinal(line.trim(), OPENER).is_some()
+}
+
+/// Whether `line` opens a plain-text or recognized code fence.
+fn is_outer_fence(line: &str) -> bool {
+	let Some(label) = line.strip_prefix("```") else {
+		return false;
+	};
+	let label = label.trim_end();
+	label.is_empty()
+		|| ["text", "xml", "html", "typescript", "ts", "tsx", "javascript", "js"]
+			.into_iter()
+			.any(|tag| label.eq_ignore_ascii_case(tag))
+}
+
+/// Splits a glued control such as `«*   source` into its marker and body.
+fn glued_control(line: &str) -> Option<(&'static str, &str)> {
+	let line = line.trim_start_matches(header_space);
+	let marker = if line.starts_with("«*") {
+		"«*"
+	} else if line.starts_with(OPENER) {
+		OPENER
+	} else if line.starts_with(REWRITE_HEADER) {
+		REWRITE_HEADER
+	} else {
+		return None;
+	};
+	let body = &line[marker.len()..];
+	let text = header_gap(body)?;
+	(!text.starts_with(char::is_whitespace) && !text.is_empty() && !text.contains('\n'))
+		.then_some((marker, body))
 }
 
 /// Normalize section headers or internal IR into a canonical op stream.
 pub fn normalize_input(input: &str) -> Result<String, EditError> {
-	let mut lines = strip_envelope_noise(input.lines().collect());
+	normalize_section(input, false)
+}
+
+fn normalize_section(input: &str, streaming: bool) -> Result<String, EditError> {
+	let mut lines = clean_envelope(input.lines().map(str::to_owned).collect());
 	while lines.first().is_some_and(|line| line.trim().is_empty()) {
 		lines.remove(0);
 	}
 	if lines
 		.first()
-		.is_some_and(|line| OUTER_FENCE_RE.is_match(line.trim()))
+		.is_some_and(|line| is_outer_fence(line.trim()))
 	{
 		lines.remove(0);
 		while lines.last().is_some_and(|line| line.trim().is_empty()) {
@@ -544,20 +1407,27 @@ pub fn normalize_input(input: &str) -> Result<String, EditError> {
 		lines.pop_if(|line| line.trim() == "```");
 	}
 	if lines.iter().any(|line| parse_header(line).is_some()) {
-		lines = compile_sections(&lines)?
+		// Section warnings have no way out of this pass, so no Find is ignored.
+		let tail = if streaming {
+			Tail::Streaming
+		} else {
+			Tail::Final
+		};
+		lines = compile_sections(&lines, tail, false)?
 			.into_iter()
-			.flat_map(|section| section.ir)
+			.flat_map(CompiledSection::into_ir)
 			.collect();
 	} else {
-		lines = lines
-			.into_iter()
-			.flat_map(|line| {
-				GLUED_CONTROL_RE.captures(&line).map_or_else(
-					|| vec![line.clone()],
-					|captures| vec![captures[1].to_owned(), captures[2].to_owned()],
-				)
-			})
-			.collect();
+		let mut split = Vec::with_capacity(lines.len());
+		for mut line in lines {
+			if let Some((marker, body)) = glued_control(&line) {
+				let prefix = line.len() - body.len();
+				line.replace_range(..prefix, "");
+				split.push(marker.to_owned());
+			}
+			split.push(line);
+		}
+		lines = split;
 	}
 	while lines.first().is_some_and(|line| line.trim().is_empty()) {
 		lines.remove(0);
@@ -568,15 +1438,135 @@ pub fn normalize_input(input: &str) -> Result<String, EditError> {
 	Ok(lines.join("\n"))
 }
 
-fn normalize_block(lines: &[String], rewrite: bool) -> String {
+/// Which side of an operation a body is, for [`normalize_block`].
+#[derive(Clone, Copy)]
+enum Side {
+	Find,
+	/// `numbered_find`: the operation's Find was a [`numbered_copy`], so a
+	/// numbered Replace is one too. Without that, a Replace that starts with
+	/// digits and `|` or `:` is code (`0 || fallback`), not line numbers.
+	Replace {
+		numbered_find: bool,
+	},
+}
+
+/// Splits a numbered output row such as ` 12:source` into number and body.
+fn numbered_line(line: &str) -> Option<(&str, &str)> {
+	let (number, rest) = scan::digits(line.trim_start())?;
+	Some((number, rest.trim_start().strip_prefix([':', '|'])?))
+}
+
+/// Whether the body of a numbered row begins with a number or quote.
+fn is_numbered_literal(line: &str) -> bool {
+	numbered_line(line).is_some_and(|(_, body)| {
+		body
+			.trim_start()
+			.as_bytes()
+			.first()
+			.is_some_and(|&unit| unit.is_ascii_digit() || matches!(unit, b'"' | b'\'' | b'`'))
+	})
+}
+
+/// Line number of a row copied from numbered tool output (`12:text`,
+/// `12|text`); `None` when the row is code that merely starts with a number
+/// (`0 || x`, `1 |= mask`, `a ? 1 :: b`).
+fn copied_line_number(line: &str) -> Option<usize> {
+	let (number, body) = numbered_line(line)?;
+	if body.starts_with([':', '|', '=']) {
+		return None;
+	}
+	number.parse().ok().filter(|number| *number > 0)
+}
+
+/// Whether `line` is a `[Showing lines …]` or `[…10ln elided]` notice.
+fn is_showing_lines(line: &str) -> bool {
+	let Some(body) = line
+		.strip_prefix('[')
+		.and_then(|rest| rest.strip_suffix(']'))
+	else {
+		return false;
+	};
+	let rest = scan::keyword(body, "Showing lines").or_else(|| {
+		let count = body
+			.strip_prefix(GAP)
+			.or_else(|| body.strip_prefix("..."))?;
+		let (_, rest) = scan::digits(count)?;
+		scan::keyword(rest, "ln elided")
+	});
+	rest.is_some_and(|rest| scan::ends_word(rest) && !rest.contains('\n'))
+}
+
+/// Whether `line` is an omitted row range such as `12-17: …`.
+fn is_elided_line(line: &str) -> bool {
+	(|| {
+		let (_, mut rest) = scan::digits(line)?;
+		if let Some(last) = rest.strip_prefix('-') {
+			rest = scan::digits(last)?.1;
+		}
+		let marker = rest.strip_prefix(':')?.trim();
+		Some(matches!(marker, GAP | "..."))
+	})()
+	.unwrap_or(false)
+}
+
+/// Strips the trailing notice word and one required whitespace separator.
+fn notice_tail<'a>(line: &'a str, word: &str) -> Option<&'a str> {
+	let (rest, tail) = line.split_at_checked(line.len().checked_sub(word.len())?)?;
+	if !tail.eq_ignore_ascii_case(word) {
+		return None;
+	}
+	rest.strip_suffix(char::is_whitespace)
+}
+
+/// Recognizes the `[more lines in file. use … to continue]` notice.
+fn is_read_more_notice(line: &str) -> bool {
+	let parse = || {
+		let mut rest = line.strip_prefix('[')?.trim_start();
+		if let Some((_, after)) = scan::digits(rest) {
+			rest = scan::space(after)?;
+		}
+		rest = scan::space(scan::keyword(rest, "more")?)?;
+		rest = scan::keyword(rest, "line")?;
+		rest = scan::space(scan::keyword(rest, "s").unwrap_or(rest))?;
+		rest = scan::keyword(rest, "in")?;
+		// Consume just one separator: a nonempty operand may itself be
+		// whitespace.
+		let after_in = rest.strip_prefix(char::is_whitespace)?;
+		let before_continue = notice_tail(after_in, "continue]")?.trim_end();
+		let before_to = notice_tail(before_continue, "to")?;
+		Some(before_to.match_indices('.').any(|(at, _)| {
+			at > 0
+				&& scan::space(&before_to[at + 1..])
+					.and_then(|rest| scan::keyword(rest, "use"))
+					.and_then(|rest| rest.strip_prefix(char::is_whitespace))
+					.is_some_and(|operand| !operand.is_empty())
+		}))
+	};
+	parse().unwrap_or(false)
+}
+
+/// Whether `line` is a notice or fold row of tool output, never file text.
+fn is_read_notice(line: &str) -> bool {
+	let trimmed = line.trim();
+	is_showing_lines(trimmed) || is_read_more_notice(trimmed) || is_elided_line(trimmed)
+}
+
+/// Whether every row of file text carries an ascending line-number prefix,
+/// as rows copied from a file read or an edit result do.
+fn numbered_copy(lines: &[String]) -> bool {
+	let numbers = lines
+		.iter()
+		.filter(|line| !line.trim().is_empty() && !is_read_notice(line))
+		.map(|line| copied_line_number(line))
+		.collect::<Option<Vec<_>>>();
+	numbers.is_some_and(|numbers| !numbers.is_empty() && numbers.is_sorted_by(|a, b| a < b))
+}
+
+fn normalize_block(lines: &[String], side: Side) -> String {
+	let rewrite = matches!(side, Side::Replace { .. });
 	let mut cleaned: Vec<String> = lines
 		.iter()
-		.filter(|line| {
-			let trimmed = line.trim();
-			!SHOWING_LINES_RE.is_match(trimmed)
-				&& !READ_MORE_NOTICE_RE.is_match(trimmed)
-				&& !ELIDED_LINE_RE.is_match(trimmed)
-		})
+		.filter(|line| !is_read_notice(line))
 		.cloned()
 		.collect();
 	if !rewrite {
@@ -590,16 +1580,13 @@ fn normalize_block(lines: &[String], rewrite: bool) -> String {
 		cleaned.pop();
 	}
 	let has_non_blank = cleaned.iter().any(|line| !line.trim().is_empty());
-	let numbered_lines = has_non_blank
-		&& cleaned
-			.iter()
-			.filter(|line| !line.trim().is_empty())
-			.all(|line| NUMBERED_LINE_RE.is_match(line));
+	let numbered_lines =
+		!matches!(side, Side::Replace { numbered_find: false }) && numbered_copy(&cleaned);
 	let numbered_literals = has_non_blank
 		&& cleaned
 			.iter()
 			.filter(|line| !line.trim().is_empty())
-			.all(|line| NUMBERED_LITERAL_RE.is_match(line));
+			.all(|line| is_numbered_literal(line));
 	let all_non_blank_plus = has_non_blank
 		&& cleaned
 			.iter()
@@ -607,7 +1594,10 @@ fn normalize_block(lines: &[String], rewrite: bool) -> String {
 			.all(|line| line.starts_with('+'));
 	if numbered_lines && !numbered_literals {
 		for line in &mut cleaned {
-			*line = NUMBERED_LINE_RE.replace(line, "").into_owned();
+			if let Some((_, body)) = numbered_line(line) {
+				let prefix = line.len() - body.len();
+				line.replace_range(..prefix, "");
+			}
 		}
 	}
 	if rewrite {
@@ -669,8 +1659,10 @@ fn recover_missing_separator(lines: &[String], content: &str) -> Option<(String,
 		if remainder_start >= lines.len() {
 			continue;
 		}
-		let pattern = normalize_block(&lines[..split], false);
-		let rewrite = normalize_block(&lines[remainder_start..], true);
+		let pattern = normalize_block(&lines[..split], Side::Find);
+		let rewrite = normalize_block(&lines[remainder_start..], Side::Replace {
+			numbered_find: numbered_copy(&lines[..split]),
+		});
 		if js_len(&pattern) < 4 || rewrite.replace(GAP, "").trim().is_empty() {
 			continue;
 		}
@@ -684,7 +1676,7 @@ fn recover_missing_separator(lines: &[String], content: &str) -> Option<(String,
 		if occurrences.len() != 1 {
 			continue;
 		}
-		let through_first_rewrite = normalize_block(&lines[..=remainder_start], false);
+		let through_first_rewrite = normalize_block(&lines[..=remainder_start], Side::Find);
 		if content[occurrences[0]..].starts_with(&through_first_rewrite) {
 			continue;
 		}
@@ -718,8 +1710,11 @@ fn recover_alternating_separators(lines: &[String], content: &str) -> Option<Vec
 		let next = headers.get(pair + 2).copied().unwrap_or(lines.len());
 		let match_lines = &lines[match_start + 1..rewrite_start];
 		let rewrite_lines = &lines[rewrite_start + 1..next];
-		let normalized_match = normalize_text(&normalize_block(match_lines, false)).text;
-		let normalized_rewrite = normalize_text(&normalize_block(rewrite_lines, true)).text;
+		let normalized_match = normalize_text(&normalize_block(match_lines, Side::Find)).text;
+		let normalized_rewrite = normalize_text(&normalize_block(rewrite_lines, Side::Replace {
+			numbered_find: numbered_copy(match_lines),
+		}))
+		.text;
 		if normalized_match.is_empty()
 			|| normalized_rewrite.is_empty()
 			|| rewrite_lines.iter().any(|line| line.contains(SELECT_OPEN))
@@ -763,8 +1758,11 @@ fn recover_bracket_pairs(lines: &[String], content: &str) -> Option<Vec<String>>
 		let second = items[pair + 1];
 		let match_lines = &lines[first.0 + 1..first.1];
 		let rewrite_lines = &lines[second.0 + 1..second.1];
-		let normalized_match = normalize_text(&normalize_block(match_lines, false)).text;
-		let normalized_rewrite = normalize_text(&normalize_block(rewrite_lines, true)).text;
+		let normalized_match = normalize_text(&normalize_block(match_lines, Side::Find)).text;
+		let normalized_rewrite = normalize_text(&normalize_block(rewrite_lines, Side::Replace {
+			numbered_find: numbered_copy(match_lines),
+		}))
+		.text;
 		if normalized_match.is_empty()
 			|| normalized_rewrite.is_empty()
 			|| rewrite_lines.iter().any(|line| line.contains(SELECT_OPEN))
@@ -782,16 +1780,12 @@ fn recover_bracket_pairs(lines: &[String], content: &str) -> Option<Vec<String>>
 }
 
 fn has_inline_selection(pattern: &str) -> bool {
-	let mut selected = false;
-	for character in pattern.chars() {
-		match character.to_string().as_str() {
-			SELECT_OPEN => selected = true,
-			SELECT_CLOSE => selected = false,
-			SELECT_DIVIDER if selected => return true,
-			_ => {},
-		}
-	}
-	false
+	pattern.split(SELECT_OPEN).skip(1).any(|tail| {
+		tail
+			.split_once(SELECT_CLOSE)
+			.map_or(tail, |(selection, _)| selection)
+			.contains(SELECT_DIVIDER)
+	})
 }
 
 fn validate_selection_markers(pattern: &str, operation_number: usize) -> Result<(), EditError> {
@@ -925,12 +1919,18 @@ fn parse_inline_pattern(
 	Ok((pattern_text, replacements, notes))
 }
 
+/// Extracts the contents of a single `⟪selection⟫` spanning the whole line.
+fn selection_only(line: &str) -> Option<&str> {
+	let body = line.strip_prefix(SELECT_OPEN)?.strip_suffix(SELECT_CLOSE)?;
+	(!body.contains(['⟪', '⟫'])).then_some(body)
+}
+
 fn relocate_selection_lines(pattern_text: &str) -> String {
 	let mut lines: Vec<String> = pattern_text.split('\n').map(str::to_owned).collect();
 	let mut index = 1;
 	while index < lines.len() {
 		let previous = lines[index - 1].clone();
-		let Some(captures) = SELECTION_ONLY_RE.captures(lines[index].trim()) else {
+		let Some(selection) = selection_only(lines[index].trim()) else {
 			index += 1;
 			continue;
 		};
@@ -938,7 +1938,7 @@ fn relocate_selection_lines(pattern_text: &str) -> String {
 			index += 1;
 			continue;
 		}
-		let old = normalize_text(captures.get(1).map_or("", |value| value.as_str())).text;
+		let old = normalize_text(selection).text;
 		if old.is_empty() {
 			index += 1;
 			continue;
@@ -966,22 +1966,54 @@ fn relocate_selection_lines(pattern_text: &str) -> String {
 	lines.join("\n")
 }
 
+/// Extracts the operation ordinal from a `»2` reference.
+fn register_reference(line: &str) -> Option<&str> {
+	control_ordinal(line, REWRITE_HEADER)
+}
+
 fn pattern_reference(pattern: &str) -> Option<String> {
-	pattern.split('\n').find_map(|line| {
-		REFERENCE_RE
-			.captures(line.trim())
-			.map(|captures| captures[1].to_owned())
+	pattern
+		.split('\n')
+		.find_map(|line| register_reference(line.trim()).map(str::to_owned))
+}
+
+/// Finds the start of bare selected text, excluding gaps, dividers and line
+/// breaks.
+fn bare_desired_starts(text: &str) -> impl Iterator<Item = usize> {
+	text.match_indices(SELECT_OPEN).filter_map(|(at, _)| {
+		let start = at + SELECT_OPEN.len();
+		let content = &text[start..];
+		let end = content.find(['⟪', '⟫', '│', '\n', '…'])?;
+		(end > 0 && content[end..].starts_with(SELECT_CLOSE)).then_some(start)
 	})
 }
 
-fn has_bare_desired(pattern_text: &str) -> bool {
-	BARE_DESIRED_RE.is_match(pattern_text)
+/// Whether `text` has the leading byte of a selection opener.
+fn has_selection_lead(text: &str) -> bool {
+	text.as_bytes().contains(&SELECT_OPEN.as_bytes()[0])
 }
 
+/// Whether a pattern contains a bare desired-text selection.
+fn has_bare_desired(pattern_text: &str) -> bool {
+	has_selection_lead(pattern_text) && bare_desired_starts(pattern_text).next().is_some()
+}
+
+/// Rewrites bare selected text as `⟪…│desired⟫`.
 fn embed_bare_desired(pattern_text: &str) -> String {
-	BARE_DESIRED_CAPTURE_RE
-		.replace_all(pattern_text, "⟪…│$1⟫")
-		.into_owned()
+	let mut starts = bare_desired_starts(pattern_text);
+	let Some(first) = starts.next() else {
+		return pattern_text.to_owned();
+	};
+	let mut out = String::with_capacity(pattern_text.len() + GAP.len() + SELECT_DIVIDER.len());
+	let mut from = 0;
+	for start in std::iter::once(first).chain(starts) {
+		out.push_str(&pattern_text[from..start]);
+		out.push_str(GAP);
+		out.push_str(SELECT_DIVIDER);
+		from = start;
+	}
+	out.push_str(&pattern_text[from..]);
+	out
 }
 
 fn expand_echoed_line_selection(pattern_text: &str, rewrite_text: &str) -> Option<String> {
@@ -1072,6 +2104,24 @@ pub(crate) fn missing_unmarked_lines(content: &str, source_pattern_text: &str) -
 	missing
 }
 
+/// Whether a non-ASCII scalar is a letter or number in a source token.
+#[cold]
+fn wide_token_char(c: char) -> bool {
+	matches!(c.general_category_group(), GeneralCategoryGroup::Letter | GeneralCategoryGroup::Number)
+}
+
+/// Whether a scalar can occur in a source token, including `$` and `_`.
+fn is_token_char(c: char) -> bool {
+	c.is_ascii_alphanumeric() || matches!(c, '$' | '_') || !c.is_ascii() && wide_token_char(c)
+}
+
+/// Finds maximal source tokens made of letters, numbers, `$` and `_`.
+fn source_tokens(line: &str) -> impl Iterator<Item = &str> {
+	line
+		.split(|c| !is_token_char(c))
+		.filter(|token| !token.is_empty())
+}
+
 fn is_near_variant(anchor: &str, added: &str) -> bool {
 	if anchor.contains(SELECT_OPEN) || anchor.trim().is_empty() {
 		return false;
@@ -1082,13 +2132,14 @@ fn is_near_variant(anchor: &str, added: &str) -> bool {
 		return false;
 	}
 
-	let tokens = |line: &str| {
+	/// Counts the occurrences of each source token.
+	fn tokens(line: &str) -> HashMap<&str, usize> {
 		let mut counts = HashMap::new();
-		for token in UNICODE_TOKEN_RE.find_iter(line).map(|item| item.as_str()) {
-			*counts.entry(token.to_owned()).or_insert(0usize) += 1;
+		for token in source_tokens(line) {
+			*counts.entry(token).or_insert(0) += 1;
 		}
 		counts
-	};
+	}
 	let left_tokens = tokens(left);
 	let right_tokens = tokens(right);
 	let left_total: usize = left_tokens.values().sum();
@@ -1207,23 +2258,51 @@ fn embed_marker_lines(pattern_text: &str) -> String {
 	out.join("\n")
 }
 
+/// Repairs `⟪old⟫new⟫` when the stray closes explain all unbalanced markers.
 fn recover_stray_close_divider(pattern_text: &str) -> Option<String> {
+	if !has_selection_lead(pattern_text) {
+		return None;
+	}
 	let opens = pattern_text.matches(SELECT_OPEN).count();
 	let closes = pattern_text.matches(SELECT_CLOSE).count();
-	if closes <= opens {
+	if closes <= opens || opens == 0 {
 		return None;
 	}
 
-	let repaired = STRAY_DIVIDER_RE
-		.replace_all(pattern_text, "⟪$1│$2⟫")
-		.into_owned();
-	if repaired == pattern_text
-		|| repaired.matches(SELECT_OPEN).count() != repaired.matches(SELECT_CLOSE).count()
-	{
-		None
-	} else {
-		Some(repaired)
+	let mut surplus = closes - opens;
+	let mut repaired = String::with_capacity(pattern_text.len());
+	let mut from = 0;
+	for (at, _) in pattern_text.match_indices(SELECT_OPEN) {
+		let content_at = at + SELECT_OPEN.len();
+		let content = &pattern_text[content_at..];
+		let Some(first) = content.find(['⟪', '⟫', '│', '\n']) else {
+			break;
+		};
+		let Some(after) = content[first..].strip_prefix(SELECT_CLOSE) else {
+			continue;
+		};
+		let Some(second) = after.find(['⟪', '⟫', '│', '\n']) else {
+			break;
+		};
+		if after[second..].starts_with(SELECT_CLOSE) {
+			surplus = surplus.checked_sub(1)?;
+			repaired.push_str(&pattern_text[from..content_at + first]);
+			repaired.push_str(SELECT_DIVIDER);
+			from = content_at + first + SELECT_CLOSE.len();
+		}
 	}
+	if surplus != 0 {
+		return None;
+	}
+	repaired.push_str(&pattern_text[from..]);
+	Some(repaired)
+}
+
+/// Splits an inline `⟪old│new⟫` directive into its two literal operands.
+fn rewrite_directive(line: &str) -> Option<(&str, &str)> {
+	let content = selection_only(line)?;
+	let (old, new) = content.split_once(SELECT_DIVIDER)?;
+	(!old.is_empty() && !new.contains(SELECT_DIVIDER)).then_some((old, new))
 }
 
 fn recover_directive_rewrite(
@@ -1240,17 +2319,17 @@ fn recover_directive_rewrite(
 	if lines.is_empty() {
 		return Ok(None);
 	}
-	let mut unique = Vec::<(String, String)>::new();
+	let mut unique = Vec::new();
 	let mut seen = HashSet::new();
 	for line in lines {
-		let Some(directive) = DIRECTIVE_RE.captures(line) else {
+		let Some((old, new)) = rewrite_directive(line) else {
 			return Ok(None);
 		};
-		if seen.insert(directive[1].to_owned()) {
-			unique.push((directive[1].to_owned(), directive[2].to_owned()));
+		if seen.insert(old) {
+			unique.push((old, new));
 		}
 	}
-	unique.sort_by_key(|entry| std::cmp::Reverse(js_len(&entry.0)));
+	unique.sort_by_key(|entry| std::cmp::Reverse(js_len(entry.0)));
 	let mut segments = vec![(pattern_text.to_owned(), false)];
 	let mut matched_any = false;
 	for (old, next) in unique {
@@ -1261,7 +2340,7 @@ fn recover_directive_rewrite(
 				continue;
 			}
 			let mut from = 0;
-			while let Some(relative) = segment[from..].find(&old) {
+			while let Some(relative) = segment[from..].find(old) {
 				let at = from + relative;
 				if at > from {
 					rewritten.push((segment[from..at].to_owned(), false));
@@ -1370,6 +2449,12 @@ fn recover_mixed_rewrite_forms(
 	}
 }
 
+/// Returns the text before an empty `⟪⟫` selection on the final row.
+fn before_empty_selection_tail(text: &str) -> Option<&str> {
+	let (before, line) = text.rsplit_once('\n').unwrap_or((&text[..0], text));
+	(line.trim_matches(header_space) == "⟪⟫").then_some(before)
+}
+
 fn create_operation_text(
 	source_pattern_text: &str,
 	rewrite_text: &str,
@@ -1417,21 +2502,20 @@ fn create_operation_text(
 			parse_inline_pattern(&embedded, operation_number)?;
 		if replacements.len() == 1
 			&& replacements[0].is_empty()
-			&& let Some(tail) = EMPTY_SELECTION_TAIL_RE.find(&inline_pattern)
+			&& let Some(remainder) = before_empty_selection_tail(&inline_pattern)
+			&& !normalize_text(remainder).text.is_empty()
 		{
-			let remainder = &inline_pattern[..tail.start()];
-			if !normalize_text(remainder).text.is_empty() {
-				return Ok(Operation {
-					pattern_text: remainder.to_owned(),
-					source_pattern_text: source_pattern_text.to_owned(),
-					rewrite: OperationRewrite::Explicit { text: String::new() },
-					all,
-					assumed_deletion: false,
-					desired_state: false,
-					recovery_note: (!notes.is_empty()).then(|| notes.join("\n")),
-					whitespace_matched: false,
-				});
-			}
+			return Ok(Operation {
+				pattern_text: remainder.to_owned(),
+				source_pattern_text: source_pattern_text.to_owned(),
+				rewrite: OperationRewrite::Explicit { text: String::new() },
+				all,
+				block: false,
+				assumed_deletion: false,
+				desired_state: false,
+				recovery_note: (!notes.is_empty()).then(|| notes.join("\n")),
+				whitespace_matched: false,
+			});
 		}
 		if let Some(reference) = pattern_reference(&inline_pattern) {
 			return Err(parse_error(format!(
@@ -1444,6 +2528,7 @@ fn create_operation_text(
 			source_pattern_text: source_pattern_text.to_owned(),
 			rewrite: OperationRewrite::Inline { replacements },
 			all,
+			block: false,
 			assumed_deletion: false,
 			desired_state: false,
 			recovery_note: (!notes.is_empty()).then(|| notes.join("\n")),
@@ -1463,6 +2548,7 @@ fn create_operation_text(
 			source_pattern_text: source_pattern_text.to_owned(),
 			rewrite: OperationRewrite::Explicit { text: rewrite_text.to_owned() },
 			all,
+			block: false,
 			assumed_deletion: false,
 			desired_state: false,
 			recovery_note: Some(format!(
@@ -1478,6 +2564,7 @@ fn create_operation_text(
 		source_pattern_text: source_pattern_text.to_owned(),
 		rewrite: OperationRewrite::Explicit { text: rewrite_text.to_owned() },
 		all,
+		block: false,
 		assumed_deletion: false,
 		desired_state: false,
 		recovery_note: None,
@@ -1497,20 +2584,77 @@ pub fn create_operation(
 		OperationRewrite::Explicit { text } => {
 			create_operation_text(source_pattern_text, &text, all, operation_number, true)
 		},
-		OperationRewrite::Insert { ref text, at } if text.is_empty() => Err(parse_error(format!(
-			"Operation {operation_number} has an empty {}; include the new lines to insert.",
+		rewrite => {
+			literal_operation(source_pattern_text.to_owned(), rewrite, all, false, operation_number)
+		},
+	}
+}
+
+fn literal_operation(
+	source: String,
+	rewrite: OperationRewrite,
+	all: bool,
+	block: bool,
+	number: usize,
+) -> Result<Operation, EditError> {
+	if let OperationRewrite::Insert { text, at } = &rewrite
+		&& text.is_empty()
+	{
+		return Err(parse_error(format!(
+			"Operation {number} has an empty {}; include the new lines to insert.",
 			at.header()
-		))),
-		OperationRewrite::Insert { .. } | OperationRewrite::Inline { .. } => Ok(Operation {
-			pattern_text: source_pattern_text.to_owned(),
-			source_pattern_text: source_pattern_text.to_owned(),
-			rewrite,
-			all,
-			assumed_deletion: false,
-			desired_state: false,
-			recovery_note: None,
-			whitespace_matched: false,
-		}),
+		)));
+	}
+	Ok(Operation {
+		pattern_text: source.clone(),
+		source_pattern_text: source,
+		rewrite,
+		all,
+		block,
+		assumed_deletion: false,
+		desired_state: false,
+		recovery_note: None,
+		whitespace_matched: false,
+	})
+}
+
+/// Re-attach the trailing blank lines (`blanks`: MATCH's, REWRITE's) the
+/// header compiler trimmed from the operation just pushed, when they are its
+/// whole edit: it restates its Find otherwise, and the file shows that Find,
+/// whole lines from a line start, followed by those blank lines.
+fn keep_trailing_blanks(
+	operations: &mut [Operation],
+	blanks: Option<(usize, usize)>,
+	content: &str,
+) {
+	let Some((find_blanks, rewrite_blanks)) = blanks else {
+		return;
+	};
+	let Some(operation) = operations.last_mut() else {
+		return;
+	};
+	let OperationRewrite::Explicit { text } = &mut operation.rewrite else {
+		return;
+	};
+	if operation.all
+		|| *text != operation.pattern_text
+		|| operation.pattern_text != operation.source_pattern_text
+	{
+		return;
+	}
+	let padded = format!("{}{}", operation.pattern_text, "\n".repeat(find_blanks));
+	let whole_lines = content.match_indices(&padded).any(|(at, _)| {
+		let after = &content[at + padded.len()..];
+		content[..at]
+			.rsplit('\n')
+			.next()
+			.is_none_or(|head| head.trim().is_empty())
+			&& (find_blanks > 0 || after.is_empty() || after.starts_with('\n'))
+	});
+	if whole_lines {
+		text.push_str(&"\n".repeat(rewrite_blanks));
+		operation.source_pattern_text.clone_from(&padded);
+		operation.pattern_text = padded;
 	}
 }
 
@@ -1524,8 +2668,9 @@ fn finish_operation(
 	all: bool,
 	operations: &mut Vec<Operation>,
 ) -> Result<(), EditError> {
-	let source = normalize_block(pattern_lines, false);
-	let rewrite = normalize_block(rewrite_lines, true);
+	let source = normalize_block(pattern_lines, Side::Find);
+	let rewrite =
+		normalize_block(rewrite_lines, Side::Replace { numbered_find: numbered_copy(pattern_lines) });
 	if let Some(reference) = reference_separator.filter(|_| rewrite.trim().is_empty()) {
 		if !has_inline_selection(&source) {
 			let mut corrected = lines.to_vec();
@@ -1609,7 +2754,7 @@ fn finish_pattern(
 	operations: &mut Vec<Operation>,
 	pending: &mut Vec<(usize, String)>,
 ) -> Result<(), EditError> {
-	let source = normalize_block(pattern_lines, false);
+	let source = normalize_block(pattern_lines, Side::Find);
 	let number = operations.len() + 1;
 	if has_inline_selection(&source) || has_marker_lines(&source) || has_bare_desired(&source) {
 		operations.push(create_operation_text(&source, "", all, number, false)?);
@@ -1624,6 +2769,7 @@ fn finish_pattern(
 		operations.push(create_operation_text(&pattern, &rewrite, all, number, true)?);
 		return Ok(());
 	}
+	let haystack = Haystack::new(content, false);
 	let mut diff_fallback = None;
 	for candidate in diff_shaped_candidates(&source) {
 		let Ok(mut operation) = create_operation_text(&candidate, "", all, number, false) else {
@@ -1634,7 +2780,7 @@ fn finish_pattern(
 			 changes; state edits as *** Find / *** Replace pairs instead."
 		));
 		let located = parse_pattern(&operation.pattern_text, number)
-			.and_then(|pattern| locate(content, &pattern, &operation, number, "", &[]));
+			.and_then(|pattern| locate(&haystack, &pattern, &operation, number, "", &[]));
 		if located.is_ok() {
 			operations.push(operation);
 			return Ok(());
@@ -1645,11 +2791,14 @@ fn finish_pattern(
 		operations.push(operation);
 		return Ok(());
 	}
+	let normalized_pattern = normalize_text(&source).text;
+	let in_file =
+		!normalized_pattern.is_empty() && haystack.normalized().text.contains(&normalized_pattern);
 	if !source.contains(GAP) {
 		let mut desired = create_operation_text(&source, &source, all, number, true)?;
 		desired.desired_state = true;
 		if let Ok(pattern) = parse_pattern(&desired.pattern_text, number) {
-			match locate(content, &pattern, &desired, number, "", &[]) {
+			match locate(&haystack, &pattern, &desired, number, "", &[]) {
 				Ok(located) => {
 					if let Some(matched) = located.first() {
 						let matched_normalized =
@@ -1688,7 +2837,7 @@ fn finish_pattern(
 				Err(ambiguity) if ambiguity.to_string().contains(" is ambiguous: ") => {
 					let mut every = desired.clone();
 					every.all = true;
-					if let Ok(mut matches) = locate(content, &pattern, &every, number, "", &[])
+					if let Ok(mut matches) = locate(&haystack, &pattern, &every, number, "", &[])
 						&& matches.len() == 2
 					{
 						matches.sort_by_key(|candidate| candidate.match_start);
@@ -1720,12 +2869,16 @@ fn finish_pattern(
 				Err(_) => {},
 			}
 		}
-		if let Some(closest) = closest_desired_block(content, &source) {
+		// Text the file already holds is a Find that lost its action, not a
+		// statement of desired text: rewriting the nearest other block with it
+		// would corrupt the file.
+		if !in_file && let Some(closest) = closest_desired_block(content, &source) {
 			operations.push(Operation {
 				pattern_text:        closest,
 				source_pattern_text: source.clone(),
 				rewrite:             OperationRewrite::Explicit { text: source.clone() },
 				all:                 false,
+				block:               false,
 				assumed_deletion:    false,
 				desired_state:       false,
 				recovery_note:       Some(format!(
@@ -1738,10 +2891,7 @@ fn finish_pattern(
 			return Ok(());
 		}
 	}
-	let normalized_pattern = normalize_text(&source).text;
-	let context_echo = if !normalized_pattern.is_empty()
-		&& normalize_text(content).text.contains(&normalized_pattern)
-	{
+	let context_echo = if in_file {
 		"\nIts lines already exist in the file unchanged — if this operation only restated context, \
 		 delete it; anchors belong inside the operation that edits them."
 	} else {
@@ -1796,36 +2946,169 @@ impl Rows {
 		self.opens == self.closes
 	}
 }
-
 /// Parse a canonical or taught sloppy payload into operations. `path` is the
 /// authored target, echoed in copy-ready payloads inside parse errors.
+///
+/// Strict: any operation that does not parse fails the payload with the first
+/// such failure. Applying is lenient instead (see [`ParsedSection`]).
 pub fn parse_operations(
 	input: &str,
 	content: &str,
 	path: &str,
 ) -> Result<Vec<Operation>, EditError> {
-	parse_section(input, content, path, false)
+	let mut parsed = parse_section(input, content, path, false)?;
+	if parsed.rejected.is_empty() {
+		Ok(parsed.operations)
+	} else {
+		Err(parsed.rejected.swap_remove(0).1)
+	}
 }
 
-/// [`parse_operations`] for one section; while `streaming`, a trailing
-/// `*** Find` without its `*** Replace` is dropped instead of recovered.
+/// One section's operations, parsed leniently.
+///
+/// An operation that does not parse is rejected alone: a placeholder keeps
+/// its slot in `operations`, so operation numbers (and `*** Cut`/`»N`
+/// references) stay the ones the payload authored, and its failure is listed
+/// in `rejected`. Only a section where no operation parses, or whose
+/// structure cannot be read at all, fails to parse.
+pub(super) struct ParsedSection {
+	pub operations: Vec<Operation>,
+	/// Failures of the operations that did not parse, by operation number, in
+	/// the order the parser met them.
+	pub rejected:   Vec<(usize, EditError)>,
+	/// Advisories about input the parser skipped.
+	pub notes:      Vec<String>,
+}
+
+/// Operations collected so far, plus those rejected on the way.
+#[derive(Default)]
+struct Collected {
+	operations: Vec<Operation>,
+	rejected:   Vec<(usize, EditError)>,
+	/// The operation being collected has already failed; it is rejected with
+	/// this error once it ends.
+	poisoned:   Option<EditError>,
+}
+
+impl Collected {
+	/// The slot a rejected operation holds. Never planned.
+	const fn placeholder() -> Operation {
+		Operation {
+			block:               false,
+			pattern_text:        String::new(),
+			source_pattern_text: String::new(),
+			rewrite:             OperationRewrite::Explicit { text: String::new() },
+			all:                 false,
+			assumed_deletion:    false,
+			desired_state:       false,
+			recovery_note:       None,
+			whitespace_matched:  false,
+		}
+	}
+
+	/// Reject the next operation number with `error`.
+	fn reject(&mut self, error: EditError) {
+		self.operations.push(Self::placeholder());
+		self.rejected.push((self.operations.len(), error));
+	}
+
+	/// Replace the already parsed operation `number` by a rejection.
+	fn revoke(&mut self, number: usize, error: EditError) {
+		self.operations[number - 1] = Self::placeholder();
+		self.rejected.push((number, error));
+	}
+
+	/// Mark the operation being collected as failed, keeping the first
+	/// failure.
+	fn poison(&mut self, error: EditError) {
+		self.poisoned.get_or_insert(error);
+	}
+
+	/// End the operation being collected: `finish` pushes it. A failure, or
+	/// an earlier [`Self::poison`], rejects that operation alone.
+	fn settle(&mut self, finish: impl FnOnce(&mut Vec<Operation>) -> Result<(), EditError>) {
+		if let Some(error) = self.poisoned.take() {
+			self.reject(error);
+			return;
+		}
+		let before = self.operations.len();
+		if let Err(error) = finish(&mut self.operations) {
+			self.operations.truncate(before);
+			self.reject(error);
+		}
+	}
+}
+
+/// [`parse_operations`] for one section, lenient (see [`ParsedSection`]);
+/// while `streaming`, a trailing `*** Find` without its `*** Replace` is
+/// dropped instead of recovered.
 pub(super) fn parse_section(
 	input: &str,
 	content: &str,
 	path: &str,
 	streaming: bool,
-) -> Result<Vec<Operation>, EditError> {
-	let payload = normalize_input(input)?;
+) -> Result<ParsedSection, EditError> {
+	let mut collected = Collected::default();
+	let outcome = collect_section(input, content, path, streaming, &mut collected);
+	let Collected { operations, mut rejected, .. } = collected;
+	// A structural failure, or every operation failing, fails the section
+	// with the first failure in payload order.
+	let notes = match outcome {
+		Ok(notes) if rejected.len() < operations.len() => notes,
+		Ok(_) if operations.is_empty() => {
+			return Err(parse_error(
+				"Empty patch. Provide *** Find followed by *** Replace, *** Insert Before, or *** \
+				 Insert After.",
+			));
+		},
+		Ok(_) => return Err(rejected.swap_remove(0).1),
+		Err(error) if rejected.is_empty() => return Err(error),
+		Err(_) => return Err(rejected.swap_remove(0).1),
+	};
+	Ok(ParsedSection { operations, rejected, notes })
+}
+
+/// Collect one section's operations into `collected`, rejecting the ones
+/// that do not parse; returns the advisories about skipped input.
+///
+/// # Errors
+/// The section's structure cannot be read (an unknown control line, an
+/// internal instruction out of place, an undecodable body).
+fn collect_section(
+	input: &str,
+	content: &str,
+	path: &str,
+	streaming: bool,
+	collected: &mut Collected,
+) -> Result<Vec<String>, EditError> {
+	let payload = normalize_section(input, streaming)?;
 	let mut lines: Vec<String> = payload.split('\n').map(str::to_owned).collect();
-	if parse_opener(lines.first().map_or("", String::as_str)).is_none()
-		&& (lines.iter().any(|line| line.trim() == REWRITE_HEADER)
-			|| payload.contains(SELECT_OPEN)
-			|| payload.contains(SELECT_CLOSE)
-			|| has_marker_lines(&payload))
+	let headers = lines.iter().any(|line| line == HEADERS_LINE);
+	if headers {
+		lines.retain(|line| line != HEADERS_LINE);
+	}
+	// Text before the first opener is a Find that lost its header only if it
+	// already reads as one (a REWRITE separator or markers follow it before
+	// any opener); otherwise it is prose, skipped below.
+	let head = &lines[..lines
+		.iter()
+		.position(|line| parse_opener(line).is_some())
+		.unwrap_or(lines.len())];
+	if !head.is_empty()
+		&& (head.iter().any(|line| line.trim() == REWRITE_HEADER)
+			|| head
+				.iter()
+				.any(|line| line.contains(SELECT_OPEN) || line.contains(SELECT_CLOSE))
+			|| has_marker_lines(&head.join("\n")))
 	{
 		lines.insert(0, OPENER.to_owned());
 	}
-	if !lines.iter().any(|line| strip_insert_header(line).is_some()) {
+	if !headers
+		&& !lines.iter().any(|line| {
+			line.starts_with(BLOCK_HEADER)
+				|| line.starts_with(EMBEDDED_HEADER)
+				|| strip_insert_header(line).is_some()
+		}) {
 		lines = recover_alternating_separators(&lines, content).unwrap_or(lines);
 		lines = recover_bracket_pairs(&lines, content).unwrap_or(lines);
 	}
@@ -1835,36 +3118,165 @@ pub(super) fn parse_section(
 		Pattern,
 		Rewrite,
 	}
-	let mut operations = Vec::new();
 	let mut state = State::Outside;
 	let mut all = false;
 	let mut pattern = Rows::default();
 	let mut rewrite = Rows::default();
 	let mut reference_separator: Option<String> = None;
 	let mut pending = Vec::new();
+	// The planner uses the cut's index to resolve its original selector.
+	let mut cut: Option<(usize, bool)> = None;
+	let mut block: Option<Cow<'_, str>> = None;
+	// The trailing blank lines of the REWRITE being collected and its MATCH.
+	let mut blanks: Option<(usize, usize)> = None;
+	// Text outside any operation: (first input line, its text, line count).
+	let mut stray: Option<(usize, String, usize)> = None;
 
 	for index in 0..lines.len() {
 		let line = &lines[index];
+		let selector = block.take();
+		block = line
+			.strip_prefix(BLOCK_HEADER)
+			.map(block_selector)
+			.transpose()?;
+		if let Some(counts) = line.strip_prefix(TRAILING_BLANKS) {
+			if state == State::Rewrite {
+				blanks = counts
+					.split_once(' ')
+					.and_then(|(find, rewrite)| Some((find.parse().ok()?, rewrite.parse().ok()?)));
+			}
+			continue;
+		}
 		let parsed_opener = parse_opener(line);
 		let trimmed = line.trim();
-		let register_reference = REFERENCE_RE.captures(trimmed);
-		if let Some((at, encoded)) = strip_insert_header(line) {
-			let number = operations.len() + 1;
-			let header = at.header();
-			if state != State::Pattern || !pattern.has_content {
-				return Err(parse_error(format!(
+		let has_reference = register_reference(trimmed).is_some();
+		let literal_action = strip_insert_header(line)
+			.map(|(at, body)| (Action::Insert(at), body))
+			.or_else(|| {
+				line
+					.strip_prefix(BLOCK_REPLACE_HEADER)
+					.map(|body| (Action::Replace, body))
+			})
+			.or_else(|| bodyless_action(line).map(|action| (action, "")));
+		if let Some((action, encoded)) = literal_action {
+			let header = action.header();
+			if state == State::Rewrite {
+				// The operation before this action is complete; only the
+				// action lacks its own *** Find.
+				let blanks = blanks.take();
+				collected.settle(|operations| {
+					finish_operation(
+						&lines,
+						index,
+						path,
+						&pattern.lines,
+						&rewrite.lines,
+						reference_separator.as_deref(),
+						all,
+						operations,
+					)?;
+					keep_trailing_blanks(operations, blanks, content);
+					Ok(())
+				});
+			}
+			if state != State::Pattern || selector.is_none() && !pattern.has_content {
+				let number = collected.operations.len() + 1;
+				collected.poisoned = None;
+				collected.reject(parse_error(format!(
 					"Operation {number} needs a non-empty *** Find before {header}."
 				)));
+				state = State::Outside;
+				continue;
 			}
-			let text = serde_json::from_str(encoded)
-				.map_err(|error| parse_error(format!("Invalid {header} body: {error}")))?;
-			operations.push(create_operation(
-				&normalize_block(&pattern.lines, false),
-				OperationRewrite::Insert { text, at },
-				all,
-				content,
-				number,
-			)?);
+			// A selector that continues past its opening line holds only where
+			// the file shows those lines under it; otherwise they were a body.
+			if selector
+				.as_deref()
+				.is_some_and(|rows| rows.contains('\n') && opener_rows(content, rows).is_empty())
+			{
+				collected.reject(block_body_error(BlockAction::selected_by(action)));
+				state = State::Outside;
+				continue;
+			}
+			let number = collected.operations.len() + 1;
+			let rewrite = match action {
+				Action::Replace | Action::Insert(_) => {
+					let text = serde_json::from_str(encoded)
+						.map_err(|error| parse_error(format!("Invalid {header} body: {error}")))?;
+					if let Action::Insert(at) = action {
+						Some(OperationRewrite::Insert { text, at })
+					} else if selector.is_some() {
+						Some(OperationRewrite::Explicit { text })
+					} else {
+						return Err(parse_error("Unexpected literal block replacement."));
+					}
+				},
+				Action::Cut | Action::Paste(_) if all => {
+					collected.reject(parse_error(format!(
+						"Operation {number}: {header} moves one block; drop all."
+					)));
+					None
+				},
+				Action::Cut => {
+					if let Some((unpasted, structural)) = cut.replace((number, selector.is_some())) {
+						collected.revoke(unpasted, unpasted_cut(unpasted, structural));
+					}
+					Some(OperationRewrite::Cut)
+				},
+				Action::Paste(at) => {
+					if let Some((cut, _)) = cut.take() {
+						Some(OperationRewrite::Paste { cut, at })
+					} else {
+						collected.reject(if selector.is_some() {
+							parse_error(format!(
+								"Operation {number} has {} but nothing is cut. Use *** Cut Block: \
+								 <opening-line prefix> first; each cut pastes once.",
+								BlockAction::Paste(at).header()
+							))
+						} else {
+							parse_error(format!(
+								"Operation {number} has {header} but nothing is cut. Quote the block to \
+								 move in a *** Find followed by *** Cut first; each *** Cut pastes once."
+							))
+						});
+						None
+					}
+				},
+			};
+			state = State::Outside;
+			let Some(rewrite) = rewrite else {
+				continue;
+			};
+			if selector
+				.as_deref()
+				.is_some_and(|opener| opener.trim().is_empty())
+			{
+				collected.reject(parse_error(BLOCK_SELECTOR_ERROR));
+				continue;
+			}
+			let block = selector.is_some();
+			let source =
+				selector.map_or_else(|| normalize_block(&pattern.lines, Side::Find), Cow::into_owned);
+			collected.settle(|operations| {
+				operations.push(literal_operation(source, rewrite, all, block, number)?);
+				Ok(())
+			});
+			continue;
+		}
+		if selector.is_some() {
+			return Err(parse_error("Invalid internal block instruction."));
+		}
+		if let Some(encoded) = line.strip_prefix(EMBEDDED_HEADER) {
+			if state != State::Pattern || pattern.has_content {
+				return Err(parse_error("Unexpected embedded edit."));
+			}
+			let source: String = serde_json::from_str(encoded)
+				.map_err(|error| parse_error(format!("Invalid embedded edit: {error}")))?;
+			collected.settle(|operations| {
+				let number = operations.len() + 1;
+				operations.push(create_operation_text(&source, "", all, number, false)?);
+				Ok(())
+			});
 			state = State::Outside;
 			continue;
 		}
@@ -1882,9 +3294,7 @@ pub(super) fn parse_section(
 		}
 		if parsed_opener.is_none()
 			&& (trimmed.starts_with(OPENER)
-				|| (trimmed.starts_with(REWRITE_HEADER)
-					&& trimmed != REWRITE_HEADER
-					&& register_reference.is_none()))
+				|| (trimmed.starts_with(REWRITE_HEADER) && trimmed != REWRITE_HEADER && !has_reference))
 		{
 			let json = serde_json::to_string(trimmed).expect("string serialization cannot fail");
 			return Err(parse_error(format!(
@@ -1900,10 +3310,12 @@ pub(super) fn parse_section(
 				reference_separator = None;
 				state = State::Pattern;
 			} else if !trimmed.is_empty() {
-				return Err(parse_error(format!(
-					"Expected a *** Edit File: or *** Find header on input line {}.",
-					index + 1
-				)));
+				// Prose or a stray line between operations: skip it, the
+				// operations around it still apply.
+				match &mut stray {
+					Some((_, _, count)) => *count += 1,
+					None => stray = Some((index + 1, trimmed.to_owned(), 1)),
+				}
 			}
 			continue;
 		}
@@ -1914,27 +3326,28 @@ pub(super) fn parse_section(
 				|| (trimmed == SELECT_CLOSE && balanced && pattern.has_content)
 			{
 				state = State::Rewrite;
-			} else if register_reference.is_some() && balanced {
+			} else if has_reference && balanced {
 				if !pattern.has_content {
-					return Err(parse_error(format!(
-						"{trimmed} is valid only in REWRITE, never MATCH."
-					)));
+					collected
+						.poison(parse_error(format!("{trimmed} is valid only in REWRITE, never MATCH.")));
 				}
 				state = State::Rewrite;
 				reference_separator = Some(trimmed.to_owned());
 			} else if let Some(opener) = parsed_opener {
 				if pattern.has_content {
-					finish_pattern(
-						&lines,
-						index,
-						content,
-						path,
-						&pattern.lines,
-						all,
-						false,
-						&mut operations,
-						&mut pending,
-					)?;
+					collected.settle(|operations| {
+						finish_pattern(
+							&lines,
+							index,
+							content,
+							path,
+							&pattern.lines,
+							all,
+							false,
+							operations,
+							&mut pending,
+						)
+					});
 				}
 				all = opener == OpenerKind::All;
 				pattern.clear();
@@ -1946,16 +3359,21 @@ pub(super) fn parse_section(
 			continue;
 		}
 		if let Some(opener) = parsed_opener {
-			finish_operation(
-				&lines,
-				index,
-				path,
-				&pattern.lines,
-				&rewrite.lines,
-				reference_separator.as_deref(),
-				all,
-				&mut operations,
-			)?;
+			let blanks = blanks.take();
+			collected.settle(|operations| {
+				finish_operation(
+					&lines,
+					index,
+					path,
+					&pattern.lines,
+					&rewrite.lines,
+					reference_separator.as_deref(),
+					all,
+					operations,
+				)?;
+				keep_trailing_blanks(operations, blanks, content);
+				Ok(())
+			});
 			all = opener == OpenerKind::All;
 			pattern.clear();
 			rewrite.clear();
@@ -1967,9 +3385,9 @@ pub(super) fn parse_section(
 				.iter()
 				.find(|entry| !entry.trim().is_empty());
 			if next_content.is_some_and(|next| parse_opener(next).is_none()) {
-				return Err(parse_error(format!(
+				collected.poison(parse_error(format!(
 					"Operation {} has a second {REWRITE_HEADER} line.",
-					operations.len() + 1
+					collected.operations.len() + 1
 				)));
 			}
 		} else if trimmed == SELECT_CLOSE && rewrite.balanced() {
@@ -1978,59 +3396,84 @@ pub(super) fn parse_section(
 		}
 	}
 	match state {
-		State::Rewrite => finish_operation(
-			&lines,
-			lines.len(),
-			path,
-			&pattern.lines,
-			&rewrite.lines,
-			reference_separator.as_deref(),
-			all,
-			&mut operations,
-		)?,
-		State::Pattern => finish_pattern(
-			&lines,
-			lines.len(),
-			content,
-			path,
-			&pattern.lines,
-			all,
-			streaming,
-			&mut operations,
-			&mut pending,
-		)?,
+		State::Rewrite => collected.settle(|operations| {
+			finish_operation(
+				&lines,
+				lines.len(),
+				path,
+				&pattern.lines,
+				&rewrite.lines,
+				reference_separator.as_deref(),
+				all,
+				operations,
+			)?;
+			keep_trailing_blanks(operations, blanks, content);
+			Ok(())
+		}),
+		State::Pattern => collected.settle(|operations| {
+			finish_pattern(
+				&lines,
+				lines.len(),
+				content,
+				path,
+				&pattern.lines,
+				all,
+				streaming,
+				operations,
+				&mut pending,
+			)
+		}),
 		State::Outside => {},
 	}
-	if operations.is_empty() {
-		return Err(parse_error(
-			"Empty patch. Provide *** Find followed by *** Replace, *** Insert Before, or *** Insert \
-			 After.",
-		));
+	if block.is_some() {
+		return Err(parse_error("Invalid internal block instruction."));
 	}
-	for (index, operation) in operations.iter().enumerate() {
+	// While streaming, the paste may simply not have arrived yet.
+	if let Some((unpasted, structural)) = cut
+		&& !streaming
+	{
+		collected.revoke(unpasted, unpasted_cut(unpasted, structural));
+	}
+	let mut forward = Vec::new();
+	for (index, operation) in collected.operations.iter().enumerate() {
+		if operation.block {
+			continue;
+		}
 		let rewrites: Vec<&str> = match &operation.rewrite {
 			OperationRewrite::Explicit { text } => vec![text],
-			OperationRewrite::Insert { .. } => continue,
+			OperationRewrite::Insert { .. }
+			| OperationRewrite::Cut
+			| OperationRewrite::Paste { .. } => continue,
 			OperationRewrite::Inline { replacements } => {
 				replacements.iter().map(String::as_str).collect()
 			},
 		};
-		for rewrite in rewrites {
-			for line in rewrite.split('\n') {
-				if let Some(reference) = REFERENCE_RE.captures(line.trim())
-					&& reference[1]
-						.parse::<usize>()
-						.is_ok_and(|number| number > index)
-				{
-					return Err(parse_error(format!(
-						"{REWRITE_HEADER}{} must reference an earlier operation, not self/forward.",
-						&reference[1]
-					)));
-				}
-			}
+		let reference = rewrites.iter().find_map(|rewrite| {
+			rewrite.split('\n').find_map(|line| {
+				register_reference(line.trim())
+					.filter(|reference| {
+						reference
+							.parse::<usize>()
+							.is_ok_and(|number| number > index)
+					})
+					.map(str::to_owned)
+			})
+		});
+		if let Some(reference) = reference {
+			forward.push((
+				index + 1,
+				parse_error(format!(
+					"{REWRITE_HEADER}{reference} must reference an earlier operation, not self/forward."
+				)),
+			));
 		}
 	}
+	for (number, error) in forward {
+		collected.revoke(number, error);
+	}
+	let mut unjustified = Vec::new();
 	for (index, message) in pending {
+		let operations = &collected.operations;
 		let normalized_pattern = normalize_text(&operations[index].pattern_text).text;
 		let justified = operations.iter().enumerate().any(|(other_index, other)| {
 			if other_index == index {
@@ -2043,6 +3486,7 @@ pub(super) fn parse_section(
 				OperationRewrite::Inline { replacements } => {
 					replacements.iter().map(String::as_str).collect()
 				},
+				OperationRewrite::Cut | OperationRewrite::Paste { .. } => Vec::new(),
 			};
 			rewrites.iter().any(|rewrite| {
 				normalize_text(rewrite).text.contains(&normalized_pattern)
@@ -2052,10 +3496,33 @@ pub(super) fn parse_section(
 			})
 		});
 		if !justified {
-			return Err(parse_error(message));
+			unjustified.push((index + 1, parse_error(message)));
 		}
 	}
-	Ok(operations)
+	for (number, error) in unjustified {
+		collected.revoke(number, error);
+	}
+	Ok(stray.map_or_default(|(line, text, count)| {
+		let more = if count > 1 {
+			format!(" and {} more line(s)", count - 1)
+		} else {
+			String::new()
+		};
+		vec![format!(
+			"Note: ignored text outside any operation (input line {line}: {}{more}). Start every \
+			 edit with *** Find.",
+			display_snippet(&text)
+		)]
+	}))
+}
+
+/// `text` quoted for an advisory, cut at 60 characters.
+fn display_snippet(text: &str) -> String {
+	let mut snippet: String = text.chars().take(60).collect();
+	if snippet.len() < text.len() {
+		snippet.push('…');
+	}
+	serde_json::to_string(&snippet).expect("string serialization cannot fail")
 }
 
 fn render_inline_pattern(pattern_text: &str, replacements: &[String]) -> String {
@@ -2086,39 +3553,122 @@ fn render_inline_pattern(pattern_text: &str, replacements: &[String]) -> String 
 	rendered
 }
 
-fn operation_pattern(operation: &Operation, pattern_text: Option<&str>) -> String {
+fn operation_pattern<'a>(operation: &'a Operation, pattern_text: Option<&'a str>) -> Cow<'a, str> {
+	if operation.block {
+		return Cow::Borrowed(&operation.source_pattern_text);
+	}
 	let pattern = pattern_text.unwrap_or(&operation.pattern_text);
 	match &operation.rewrite {
 		OperationRewrite::Inline { replacements } if pattern != operation.pattern_text => {
-			render_inline_pattern(pattern, replacements)
+			Cow::Owned(render_inline_pattern(pattern, replacements))
 		},
-		OperationRewrite::Inline { .. } => operation.source_pattern_text.clone(),
-		OperationRewrite::Explicit { .. } | OperationRewrite::Insert { .. } => pattern.to_owned(),
+		OperationRewrite::Inline { .. } => Cow::Borrowed(&operation.source_pattern_text),
+		OperationRewrite::Explicit { .. }
+		| OperationRewrite::Insert { .. }
+		| OperationRewrite::Cut
+		| OperationRewrite::Paste { .. } => Cow::Borrowed(pattern),
 	}
 }
 
-/// File header for a copy-ready payload, quoting paths ambiguous with `all`.
-pub(crate) fn edit_header(path: &str, all: bool) -> String {
-	let quoted = (path.trim() != path
+/// A `*** Cut` whose block no later operation pastes.
+fn unpasted_cut(number: usize, structural: bool) -> EditError {
+	if structural {
+		return parse_error(format!(
+			"Operation {number} has *** Cut Block but no paste follows it. Add *** Paste Before \
+			 Block: <opening-line prefix> or *** Paste After Block: <opening-line prefix>. To delete \
+			 the block instead, use *** Delete Block: <opening-line prefix>."
+		));
+	}
+	parse_error(format!(
+		"Operation {number} has *** Cut but no *** Paste Before or *** Paste After follows it. To \
+		 delete the block instead, use an empty *** Replace."
+	))
+}
+
+/// File and `*** Find` headers opening a copy-ready operation; `all` selects
+/// every match. Paths ambiguous with the file header's own `all` are quoted.
+pub(crate) fn find_opener(path: &str, all: bool) -> String {
+	format!("*** Edit File: {}\n*** Find{}", header_path(path), if all { " all" } else { "" })
+}
+
+fn header_path(path: &str) -> Cow<'_, str> {
+	if path.trim() != path
 		|| path.starts_with('"')
 		|| path.contains(['\n', '\r'])
 		|| path.eq_ignore_ascii_case("all")
 		|| path
 			.rsplit_once(char::is_whitespace)
-			.is_some_and(|(_, flag)| flag.eq_ignore_ascii_case("all")))
-	.then(|| serde_json::to_string(path).expect("path serialization"));
-	format!("*** Edit File: {}{}", quoted.as_deref().unwrap_or(path), if all { " all" } else { "" })
+			.is_some_and(|(_, flag)| flag.eq_ignore_ascii_case("all"))
+	{
+		Cow::Owned(serde_json::to_string(path).expect("path serialization"))
+	} else {
+		Cow::Borrowed(path)
+	}
+}
+
+fn render_block(out: &mut String, path: &str, selector: &str, action: BlockAction, text: &str) {
+	writeln!(out, "*** Edit File: {}\n{}: {selector}", header_path(path), action.header())
+		.expect("writing to string");
+	if !text.is_empty() {
+		out.push_str(text);
+		out.push('\n');
+	}
 }
 
 /// Render internal operations as copy-ready section-delimited edits.
 pub fn ir_to_payload(lines: &[&str], path: &str) -> String {
 	let mut out = String::new();
 	let mut in_find = false;
-	for line in lines {
-		if let Some(opener) = parse_opener(line) {
-			out.push_str(&edit_header(path, opener == OpenerKind::All));
-			out.push_str("\n*** Find\n");
+	let mut rows = lines.iter().copied();
+	while let Some(line) = rows.next() {
+		if line == HEADERS_LINE {
+			continue;
+		}
+		if let Some(selector) = line.strip_prefix(BLOCK_HEADER) {
+			let Ok(selector) = block_selector(selector) else {
+				continue;
+			};
+			let instruction = rows.next().unwrap_or_default();
+			if let Some((at, text)) = strip_insert_header(instruction)
+				.and_then(|(at, encoded)| Some((at, serde_json::from_str::<String>(encoded).ok()?)))
+			{
+				let text = text.strip_suffix('\n').unwrap_or(&text);
+				render_block(&mut out, path, &selector, BlockAction::Insert(at), text);
+			} else if let Some(text) = instruction
+				.strip_prefix(BLOCK_REPLACE_HEADER)
+				.and_then(|encoded| serde_json::from_str::<String>(encoded).ok())
+			{
+				let action = if text.is_empty() {
+					BlockAction::Delete
+				} else {
+					BlockAction::Replace
+				};
+				render_block(&mut out, path, &selector, action, &text);
+			} else {
+				let action = match bodyless_action(instruction) {
+					Some(Action::Cut) => BlockAction::Cut,
+					Some(Action::Paste(at)) => BlockAction::Paste(at),
+					_ => continue,
+				};
+				render_block(&mut out, path, &selector, action, "");
+			}
+			in_find = false;
+		} else if let Some(opener) = parse_opener(line) {
+			out.push_str(&find_opener(path, opener == OpenerKind::All));
+			out.push('\n');
 			in_find = true;
+		} else if let Some(pattern) = line
+			.strip_prefix(EMBEDDED_HEADER)
+			.and_then(|encoded| serde_json::from_str::<String>(encoded).ok())
+			.filter(|_| in_find)
+		{
+			out.push_str(&pattern);
+			out.push('\n');
+			in_find = false;
+		} else if let Some(action) = bodyless_action(line).filter(|_| in_find) {
+			out.push_str(action.header());
+			out.push('\n');
+			in_find = false;
 		} else if let Some((at, text)) = strip_insert_header(line)
 			.and_then(|(at, encoded)| Some((at, serde_json::from_str::<String>(encoded).ok()?)))
 			.filter(|_| in_find)
@@ -2145,16 +3695,33 @@ pub fn operation_payload(
 	all: bool,
 	pattern_text: Option<&str>,
 ) -> String {
-	let open = edit_header(path, all);
 	let pattern = operation_pattern(operation, pattern_text);
+	if operation.block {
+		let (action, text) = match &operation.rewrite {
+			OperationRewrite::Cut => (BlockAction::Cut, ""),
+			OperationRewrite::Paste { at, .. } => (BlockAction::Paste(*at), ""),
+			OperationRewrite::Explicit { text } if text.is_empty() => (BlockAction::Delete, ""),
+			OperationRewrite::Explicit { text } => (BlockAction::Replace, text.as_str()),
+			OperationRewrite::Insert { text, at } => {
+				(BlockAction::Insert(*at), text.strip_suffix('\n').unwrap_or(text))
+			},
+			OperationRewrite::Inline { .. } => unreachable!("unsupported structural action"),
+		};
+		let mut out = String::new();
+		render_block(&mut out, path, &pattern, action, text);
+		return out;
+	}
+	let open = find_opener(path, all);
 	match &operation.rewrite {
-		OperationRewrite::Inline { .. } => format!("{open}\n*** Find\n{pattern}\n"),
+		OperationRewrite::Inline { .. } => format!("{open}\n{pattern}\n"),
 		OperationRewrite::Insert { text, at } => {
-			format!("{open}\n*** Find\n{pattern}\n{}\n{text}", at.header())
+			format!("{open}\n{pattern}\n{}\n{text}", at.header())
 		},
 		OperationRewrite::Explicit { text } => {
-			format!("{open}\n*** Find\n{pattern}\n*** Replace\n{text}")
+			format!("{open}\n{pattern}\n*** Replace\n{text}")
 		},
+		OperationRewrite::Cut => format!("{open}\n{pattern}\n*** Cut\n"),
+		OperationRewrite::Paste { at, .. } => format!("{open}\n{pattern}\n{}\n", at.paste_header()),
 	}
 }
 

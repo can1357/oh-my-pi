@@ -1,10 +1,4 @@
-/**
- * A call on a tab that is still running another call fails at once. Tabs are shared by name across agents, so the
- * error must say whether the running call is the caller's own (it ran calls together) or another agent's (its own
- * calls were sequential, and the advice to await them would send it in circles).
- */
-import { afterEach, describe, expect, it } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterEach, expect, it } from "bun:test";
 import { acquireBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import {
 	acquireTab,
@@ -16,19 +10,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const TAB = "shared-busy";
 const TERN_TAB = "tern-redirected";
 let daemon: FakeDaemon | undefined;
 
 function sessionOf(owner: string): ToolSession {
-	return {
-		cwd: "/tmp/omp-busy-tab",
-		hasUI: false,
-		settings: Settings.isolated(),
-		getSessionFile: () => null,
-		getEvalKernelOwnerId: () => owner,
-	} as unknown as ToolSession;
+	return toolSession("/tmp/omp-busy-tab", { getEvalKernelOwnerId: () => owner });
 }
 
 /** A live tab with one call of `owner` in flight. */
@@ -50,10 +39,7 @@ interface RedirectingWindow {
 	evaluation: Promise<number>;
 }
 
-/**
- * A Tern window whose page answers no `tab.evaluate` once called: like a Laravel page whose unauthenticated request
- * 302s to /login, the evaluation's document is replaced and its answer never comes. Block 9 is the tab's own.
- */
+/** A navigation replaces the document while its evaluation is still pending. */
 async function startRedirectingWindow(): Promise<RedirectingWindow> {
 	let seq = 0;
 	let redirected = false;
@@ -96,16 +82,6 @@ async function startRedirectingWindow(): Promise<RedirectingWindow> {
 	return { fake, evaluation: evaluation.promise };
 }
 
-function ternSession(): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => null,
-		settings: Settings.isolated(),
-	};
-}
-
 async function openRedirectingTab(): Promise<RedirectingWindow> {
 	const opened = await startRedirectingWindow();
 	const browser = await acquireBrowser({ kind: "tern", socketPath: opened.fake.socketPath, pane: 3 }, { cwd: "/tmp" });
@@ -113,47 +89,38 @@ async function openRedirectingTab(): Promise<RedirectingWindow> {
 	return opened;
 }
 
-const NEVER_ANSWERED = "return await tab.evaluate(() => document.title);";
-
-describe("busy tab", () => {
-	it("tells an agent whose call collides with another agent's to wait for it or open its own tab", async () => {
-		getTabsMapForTest().set(TAB, busyTab("parent"));
-		const call = runInTab(TAB, { code: "", timeoutMs: 1_000, session: sessionOf("subagent") });
-		await expect(call).rejects.toThrow(/another agent is driving it/);
-		await expect(call).rejects.not.toThrow(/Promise\.all/);
-	});
-
-	it("tells an agent whose own calls overlap to await each one", async () => {
-		getTabsMapForTest().set(TAB, busyTab("parent"));
-		await expect(runInTab(TAB, { code: "", timeoutMs: 1_000, session: sessionOf("parent") })).rejects.toThrow(
-			/Await each call before starting the next/,
-		);
-	});
-
-	it("takes the next call after an evaluation a navigation left unanswered times out", async () => {
-		const { fake, evaluation } = await openRedirectingTab();
-		const session = ternSession();
-		// A real (short) run budget: the timers under test end the run, and the fake answers over a real socket.
-		await expect(runInTab(TERN_TAB, { code: NEVER_ANSWERED, timeoutMs: 1_500, session })).rejects.toThrow();
-		// The engine's answer for the replaced document arrives after the call gave up.
-		fake.answer(await evaluation, {
-			error: { kind: "failed", message: "eval: the page navigated away before the function returned" },
-		});
-		expect(getTabsMapForTest().get(TERN_TAB)?.pending.size).toBe(0);
-		const next = await runInTab(TERN_TAB, { code: "return 1;", timeoutMs: 5_000, session });
-		expect(next.returnValue).toBe(1);
-	});
-
-	it("takes the next call after a cancelled call whose evaluation a navigation left unanswered", async () => {
-		const { evaluation } = await openRedirectingTab();
-		const session = ternSession();
-		const cancel = new AbortController();
-		const call = runInTab(TERN_TAB, { code: NEVER_ANSWERED, timeoutMs: 60_000, signal: cancel.signal, session });
-		await evaluation;
-		cancel.abort();
-		await expect(call).rejects.toThrow();
-		expect(getTabsMapForTest().get(TERN_TAB)?.pending.size).toBe(0);
-		const next = await runInTab(TERN_TAB, { code: "return 1;", timeoutMs: 5_000, session });
-		expect(next.returnValue).toBe(1);
-	});
+it.each([
+	["parent", /Await each call before starting the next/],
+	["subagent", /another agent is driving it/],
+] as const)("shows %s how to resolve a busy tab", async (owner, message) => {
+	getTabsMapForTest().set(TAB, busyTab("parent"));
+	const call = runInTab(TAB, { code: "", timeoutMs: 1_000, session: sessionOf(owner) });
+	await expect(call).rejects.toThrow(message);
+	if (owner !== "parent") await expect(call).rejects.not.toThrow(/Promise\.all/);
 });
+
+it.each(["timeout", "abort"] as const)(
+	"accepts the next call after a navigation strands an evaluation (%s)",
+	async mode => {
+		const { fake, evaluation } = await openRedirectingTab();
+		const session = toolSession("/tmp");
+		const cancel = new AbortController();
+		const call = runInTab(TERN_TAB, {
+			code: "return await tab.evaluate(() => document.title);",
+			timeoutMs: mode === "timeout" ? 1_500 : 60_000,
+			signal: cancel.signal,
+			session,
+		});
+		const id = await evaluation;
+		if (mode === "abort") cancel.abort();
+		await expect(call).rejects.toThrow();
+		if (mode === "timeout") {
+			fake.answer(id, {
+				error: { kind: "failed", message: "eval: the page navigated away before the function returned" },
+			});
+		}
+		expect(getTabsMapForTest().get(TERN_TAB)?.pending.size).toBe(0);
+		const next = await runInTab(TERN_TAB, { code: "return 1;", timeoutMs: 5_000, session });
+		expect(next.returnValue).toBe(1);
+	},
+);

@@ -10,13 +10,11 @@ import {
 } from "../security/cloud";
 import { createSecurityEvidenceId, type SecurityEvidence, type SecurityValidationStatus } from "../security/contracts";
 import type { SecurityOperationSnapshot } from "../security/coordinator";
-import { getSecurityCoordinator } from "../security/coordinator";
 import type { SecurityTargetRequest } from "../security/preflight";
 import { SecurityStore } from "../security/store";
 import type { ToolSession } from "./index";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-
 import { cfgSecurityEnabled } from "./settings";
+import { ToolError } from "./tool-errors";
 
 const securityScanSchema = type({
 	action:
@@ -59,28 +57,22 @@ export interface SecurityScanToolDetails {
 }
 
 function targetFromParams(params: SecurityScanParams): SecurityTargetRequest {
-	const common = { includePaths: params.include_paths, excludePaths: params.exclude_paths };
-	switch (params.target_kind ?? "repository") {
-		case "scoped_path": {
-			if (!params.include_paths?.some(value => value.trim().length > 0)) {
+	const { include_paths: includePaths, exclude_paths: excludePaths } = params;
+	switch (params.target_kind) {
+		case "scoped_path":
+			if (!includePaths?.some(value => value.trim().length > 0)) {
 				throw new ToolError("scoped_path security scans require at least one include path");
 			}
-			return { kind: "scoped_path", includePaths: params.include_paths, excludePaths: params.exclude_paths };
-		}
-		case "working_tree":
-			return { kind: "working_tree", ...common };
-		case "ref_diff":
-			if (!params.base_revision || !params.head_revision) {
+			return { kind: "scoped_path", includePaths, excludePaths };
+		case "ref_diff": {
+			const { base_revision: baseRevision, head_revision: headRevision } = params;
+			if (!baseRevision || !headRevision) {
 				throw new ToolError("ref_diff preflight requires base_revision and head_revision");
 			}
-			return {
-				kind: "ref_diff",
-				baseRevision: params.base_revision,
-				headRevision: params.head_revision,
-				...common,
-			};
+			return { kind: "ref_diff", baseRevision, headRevision, includePaths, excludePaths };
+		}
 		default:
-			return { kind: "repository", ...common };
+			return { kind: params.target_kind ?? "repository", includePaths, excludePaths };
 	}
 }
 
@@ -89,20 +81,7 @@ function requireValue(value: string | undefined, label: string): string {
 	return value.trim();
 }
 
-function cloudClientForSession(session: ToolSession, credentialId?: number): CodexSecurityCloudClient {
-	if (!session.authStorage) throw new ToolError("Codex Security cloud requires the authentication registry");
-	const account = selectSecurityOAuthAccount(
-		session.authStorage,
-		"openai-codex",
-		credentialId,
-		session.getSessionId?.() ?? undefined,
-	);
-	return new CodexSecurityCloudClient({ authStorage: session.authStorage, account });
-}
-
-function textResult(text: string, details: SecurityScanToolDetails): AgentToolResult<SecurityScanToolDetails> {
-	return { content: [{ type: "text", text }], details };
-}
+type ScanOutcome = [text: string, details: Omit<SecurityScanToolDetails, "action">];
 
 export class SecurityScanTool implements AgentTool<typeof securityScanSchema, SecurityScanToolDetails> {
 	readonly name = "security_scan";
@@ -124,25 +103,43 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 		if (!cfgSecurityEnabled.get(this.session.settings)) {
 			throw new ToolError("Security is disabled. Enable security.enabled before using security_scan.");
 		}
-		const coordinatorForSession = () => {
-			if (!this.session.modelRegistry || !this.session.authStorage) {
-				throw new ToolError("Security scan requires the session model and authentication registries");
-			}
-			return getSecurityCoordinator({
-				cwd: this.session.cwd,
-				settings: this.session.settings,
-				authStorage: this.session.authStorage,
-				modelRegistry: this.session.modelRegistry,
-				activeModel: this.session.getActiveModel?.(),
-				sessionId: this.session.getSessionId?.() ?? undefined,
-				agentId: this.session.getAgentId?.() ?? undefined,
-				asyncJobManager: this.session.asyncJobManager,
-			});
-		};
+		const [text, details] = await this.#run(params, signal);
+		return { content: [{ type: "text", text }], details: { action: params.action, ...details } };
+	}
+
+	async #coordinator() {
+		const { modelRegistry, authStorage } = this.session;
+		if (!modelRegistry || !authStorage) {
+			throw new ToolError("Security scan requires the session model and authentication registries");
+		}
+		// Only local operation actions need the coordinator and its scan runtime.
+		const { getSecurityCoordinator } = await import("../security/coordinator");
+		return getSecurityCoordinator({
+			cwd: this.session.cwd,
+			settings: this.session.settings,
+			authStorage,
+			modelRegistry,
+			activeModel: this.session.getActiveModel?.(),
+			sessionId: this.session.getSessionId?.() ?? undefined,
+			agentId: this.session.getAgentId?.() ?? undefined,
+			asyncJobManager: this.session.asyncJobManager,
+		});
+	}
+
+	#cloudClient(credentialId?: number): CodexSecurityCloudClient {
+		const { authStorage } = this.session;
+		if (!authStorage) throw new ToolError("Codex Security cloud requires the authentication registry");
+		const sessionId = this.session.getSessionId?.() ?? undefined;
+		const account = selectSecurityOAuthAccount(authStorage, "openai-codex", credentialId, sessionId);
+		return new CodexSecurityCloudClient({ authStorage, account });
+	}
+
+	async #run(params: SecurityScanParams, signal?: AbortSignal): Promise<ScanOutcome> {
 		switch (params.action) {
 			case "preflight": {
 				const model = this.session.getActiveModel?.();
-				const plan = await coordinatorForSession().preflight({
+				const coordinator = await this.#coordinator();
+				const plan = await coordinator.preflight({
 					target: targetFromParams(params),
 					knowledgeBasePaths: params.knowledge_base_paths,
 					outputRoot: params.output_root,
@@ -151,103 +148,80 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 					model,
 					signal,
 				});
-				return textResult(
-					[
-						`Security plan ${plan.id} is ready.`,
-						`Fingerprint: ${plan.fingerprint}.`,
-						`Start it with action=start and plan_id=${plan.id}.`,
-					].join(" "),
-					{ action: params.action, plan: { id: plan.id, fingerprint: plan.fingerprint } },
-				);
+				return [
+					`Security plan ${plan.id} is ready. Fingerprint: ${plan.fingerprint}. Start it with action=start and plan_id=${plan.id}.`,
+					{ plan: { id: plan.id, fingerprint: plan.fingerprint } },
+				];
 			}
 			case "start": {
-				const operation = await coordinatorForSession().start({
-					planId: requireValue(params.plan_id, "plan_id"),
-				});
-				return textResult(`Security scan ${operation.scanId} started as ${operation.operationId}.`, {
-					action: params.action,
-					operation,
-				});
+				const coordinator = await this.#coordinator();
+				const operation = await coordinator.start({ planId: requireValue(params.plan_id, "plan_id") });
+				return [`Security scan ${operation.scanId} started as ${operation.operationId}.`, { operation }];
 			}
 			case "status": {
 				const operationId = requireValue(params.operation_id, "operation_id");
-				const operation = await coordinatorForSession().status(operationId);
+				const operation = await (await this.#coordinator()).status(operationId);
 				if (!operation) throw new ToolError(`Unknown security operation: ${operationId}`);
-				return textResult(
+				return [
 					`Security scan ${operation.scanId}: ${operation.phase}; ${operation.findingCount} finding(s).`,
-					{ action: params.action, operation },
-				);
+					{ operation },
+				];
 			}
 			case "cancel": {
 				const operationId = requireValue(params.operation_id, "operation_id");
-				const cancelled = await coordinatorForSession().cancel(operationId);
-				return textResult(
+				const coordinator = await this.#coordinator();
+				const cancelled = await coordinator.cancel(operationId);
+				return [
 					cancelled ? `Cancellation requested for ${operationId}.` : `No running operation ${operationId}.`,
-					{
-						action: params.action,
-						cancelled,
-						operation: (await coordinatorForSession().status(operationId)) ?? undefined,
-					},
-				);
+					{ cancelled, operation: (await coordinator.status(operationId)) ?? undefined },
+				];
 			}
 			case "cloud_scans": {
-				const configurations = await cloudClientForSession(
-					this.session,
-					params.credential_id,
-				).listAllConfigurations(signal);
-				return textResult(
-					configurations.length === 0
-						? "No Codex Security cloud scan configurations are available."
-						: configurations
-								.map(
-									item =>
-										`${item.id} ${item.currentStep ?? "unknown"} repo=${item.repositoryId} environment=${item.environmentId} ${item.repositoryUrl}`,
-								)
-								.join("\n"),
-					{ action: params.action, cloudConfigurations: configurations },
+				const configurations = await this.#cloudClient(params.credential_id).listAllConfigurations(signal);
+				const lines = configurations.map(
+					item =>
+						`${item.id} ${item.currentStep ?? "unknown"} repo=${item.repositoryId} environment=${item.environmentId} ${item.repositoryUrl}`,
 				);
+				return [
+					lines.length === 0 ? "No Codex Security cloud scan configurations are available." : lines.join("\n"),
+					{ cloudConfigurations: configurations },
+				];
 			}
 			case "cloud_start": {
-				const configuration = await cloudClientForSession(this.session, params.credential_id).startScan({
+				const { id, repositoryUrl } = await this.#cloudClient(params.credential_id).startScan({
 					repositoryId: requireValue(params.repository_id, "repository_id"),
 					repositoryUrl: requireValue(params.repository_url, "repository_url"),
 					environmentId: requireValue(params.environment_id, "environment_id"),
 					lookbackDays: params.lookback_days,
 					signal,
 				});
-				return textResult(
-					`Codex Security cloud scan ${configuration.id} started for ${configuration.repositoryUrl}. This consumes cloud scan allowance.`,
-					{
-						action: params.action,
-						cloudScan: { id: configuration.id, repositoryUrl: configuration.repositoryUrl },
-					},
-				);
+				return [
+					`Codex Security cloud scan ${id} started for ${repositoryUrl}. This consumes cloud scan allowance.`,
+					{ cloudScan: { id, repositoryUrl } },
+				];
 			}
 			case "cloud_status": {
-				const stats = await cloudClientForSession(this.session, params.credential_id).getStats(
+				const stats = await this.#cloudClient(params.credential_id).getStats(
 					requireValue(params.cloud_configuration_id, "cloud_configuration_id"),
 					signal,
 				);
-				return textResult(
+				return [
 					`Codex Security cloud scan ${stats.configurationId}: ${stats.currentStep ?? "unknown"}; ${stats.finishedCommits} finished commit(s), ${stats.pendingCommits} pending.`,
-					{ action: params.action, cloudStats: stats },
-				);
+					{ cloudStats: stats },
+				];
 			}
 			case "cloud_pull": {
 				const store = await SecurityStore.openForCwd(this.session.cwd, { signal });
-				const bundle = await pullCodexSecurityCloudResults({
-					client: cloudClientForSession(this.session, params.credential_id),
+				const { scan, findings } = await pullCodexSecurityCloudResults({
+					client: this.#cloudClient(params.credential_id),
 					configurationId: requireValue(params.cloud_configuration_id, "cloud_configuration_id"),
 					store,
 					signal,
 				});
-				return textResult(
-					`Imported ${bundle.findings.length} Codex Security cloud finding(s) as security scan ${bundle.scan.id}.`,
-					{
-						action: params.action,
-						importedScan: { id: bundle.scan.id, findingCount: bundle.findings.length },
-					},
-				);
+				return [
+					`Imported ${findings.length} Codex Security cloud finding(s) as security scan ${scan.id}.`,
+					{ importedScan: { id: scan.id, findingCount: findings.length } },
+				];
 			}
 			case "validate": {
 				const scanId = requireValue(params.scan_id, "scan_id");
@@ -258,31 +232,20 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 				const store = await SecurityStore.openForCwd(this.session.cwd, { signal });
 				const finding = await store.getFinding(scanId, findingId);
 				if (!finding) throw new ToolError(`Unknown security finding: ${findingId}`);
-				const evidence: SecurityEvidence[] = (params.validation_evidence ?? []).map((item, index) => ({
-					id: createSecurityEvidenceId(
-						finding.fingerprint,
-						`validation:${item.label}`,
-						finding.evidence.length + index,
-					),
+				const evidenceBase = finding.evidence.length;
+				const evidence = (params.validation_evidence ?? []).map(({ label, explanation }, i): SecurityEvidence => ({
+					id: createSecurityEvidenceId(finding.fingerprint, `validation:${label}`, evidenceBase + i),
 					kind: "validation",
-					label: item.label,
-					explanation: item.explanation,
+					label,
+					explanation,
 				}));
-				const updated = await store.updateValidation(
-					scanId,
-					findingId,
-					{
-						status,
-						summary,
-						evidenceIds: evidence.map(item => item.id),
-						validatedAt: new Date().toISOString(),
-					},
-					evidence,
-				);
-				return textResult(`Finding ${updated.id} validation is now ${updated.validation.status}.`, {
-					action: params.action,
-					finding: { id: updated.id, validationStatus: updated.validation.status },
-				});
+				const evidenceIds = evidence.map(item => item.id);
+				const validation = { status, summary, evidenceIds, validatedAt: new Date().toISOString() };
+				const updated = await store.updateValidation(scanId, findingId, validation, evidence);
+				return [
+					`Finding ${updated.id} validation is now ${updated.validation.status}.`,
+					{ finding: { id: updated.id, validationStatus: updated.validation.status } },
+				];
 			}
 		}
 	}

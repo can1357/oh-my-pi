@@ -1,18 +1,20 @@
-import { isEnoent, logger } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { errorMessage, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { CwdLookupMemo } from "../utils/forge-cli";
 import { gitlab } from "../utils/gitlab";
 import { type PrDiffPayload, parsePrUnifiedDiff } from "./gh-pr-diff";
 import type { ViewLookupResult } from "./gh-view";
-import { GITLAB_TOKEN_ENV_VARS, getGlabConfigPath, getOrFetchView, resolveGitlabCacheAuthKey } from "./github-cache";
-import { ToolAbortError } from "./tool-errors";
+import type { GlMrApi } from "./gl-types";
+import {
+	type FreshResult,
+	GITLAB_TOKEN_ENV_VARS,
+	getGlabConfigPath,
+	getOrFetchView,
+	resolveGitlabCacheAuthKey,
+} from "./github-cache";
+import { ToolAbortError, ToolError } from "./tool-errors";
 
-/**
- * GitLab project refs are `<host>/<namespace…>/<project>` (host lowercased).
- * glab's `-R` accepts a full URL, which disambiguates nested groups and
- * self-managed hosts.
- */
+/** glab `-R` for a `<host>/<namespace…>/<project>` ref: a full URL disambiguates nested groups and self-managed hosts. */
 export function formatGitlabProjectArg(project: string): string {
 	return `https://${project}`;
 }
@@ -21,6 +23,11 @@ export function formatGitlabProjectArg(project: string): string {
 export const GITLAB_PATH_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]+$/;
 /** A GitLab host with optional port; rejects userinfo, paths, and control characters. */
 export const GITLAB_HOST_PATTERN = /^[A-Za-z0-9.-]+(?::\d+)?$/;
+
+/** Whether the first segment of a `[host/]group/project` ref names a host (dotted, ported, or `localhost`). */
+export function isGitlabHostSegment(segment: string): boolean {
+	return segment.includes(".") || segment.includes(":") || segment === "localhost";
+}
 
 /** Parse a GitLab project web URL into a `<host>/<namespace…>/<project>` ref. */
 export function parseGitlabProjectWebUrl(webUrl: string): string | undefined {
@@ -37,17 +44,17 @@ export function parseGitlabProjectWebUrl(webUrl: string): string | undefined {
 }
 
 /**
- * glab sends `GITLAB_TOKEN`/`GITLAB_ACCESS_TOKEN`/`OAUTH_TOKEN` to whatever
- * host it talks to, while stored config.yml tokens are per host. When an env
- * token is set, MR URLs (pasted, detected in conversation, or model-chosen)
- * may only reach hosts the user already trusts with credentials: gitlab.com,
- * the configured default host, a host in glab's config, or the host of the
- * checkout's own GitLab remote.
+ * glab sends env tokens (`GITLAB_TOKEN`, …) to whatever host it talks to, so while one is set MR hosts must
+ * already be trusted: gitlab.com, the default host, a host in glab's config, or the checkout's own GitLab host.
  */
-async function assertGitlabHostTrustedForEnvToken(host: string, cwd: string, signal?: AbortSignal): Promise<void> {
+export async function assertGitlabHostTrustedForEnvToken(
+	host: string,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<void> {
 	if (!GITLAB_TOKEN_ENV_VARS.some(name => process.env[name])) return;
 	const trusted = new Set(["gitlab.com"]);
-	for (const name of ["GITLAB_HOST", "GITLAB_URI", "GL_HOST"]) {
+	for (const name of ["GITLAB_HOST", "GITLAB_URI", "GITLAB_URL", "GL_HOST"]) {
 		const value = process.env[name]?.trim();
 		if (!value) continue;
 		try {
@@ -59,9 +66,8 @@ async function assertGitlabHostTrustedForEnvToken(host: string, cwd: string, sig
 	if (trusted.has(host)) return;
 	try {
 		const config = Bun.YAML.parse(await Bun.file(getGlabConfigPath()).text()) as { hosts?: unknown } | null;
-		if (config && typeof config.hosts === "object" && config.hosts !== null) {
-			for (const name of Object.keys(config.hosts)) trusted.add(name.toLowerCase());
-		}
+		const hosts = config?.hosts;
+		if (typeof hosts === "object" && hosts !== null) for (const name in hosts) trusted.add(name.toLowerCase());
 	} catch (err) {
 		if (!isEnoent(err)) logger.debug("glab: failed to read config hosts", { err: String(err) });
 	}
@@ -84,8 +90,8 @@ const defaultProjectMemo = new CwdLookupMemo(resolveGitlabProjectFromCwd);
 async function resolveGitlabProjectFromCwd(cwd: string): Promise<string> {
 	const view = await gitlab.json<{ web_url?: string; http_url_to_repo?: string }>(cwd, ["repo", "view", "-F", "json"]);
 	const project =
-		(view.web_url ? parseGitlabProjectWebUrl(view.web_url) : undefined) ??
-		(view.http_url_to_repo ? parseGitlabProjectWebUrl(view.http_url_to_repo.replace(/\.git$/, "")) : undefined);
+		parseGitlabProjectWebUrl(view.web_url ?? "") ??
+		parseGitlabProjectWebUrl(view.http_url_to_repo?.replace(/\.git$/, "") ?? "");
 	if (!project) throw new ToolError(`GitLab CLI returned an unrecognized project URL: ${String(view.web_url)}`);
 	return project;
 }
@@ -99,25 +105,23 @@ export function resetDefaultGitlabProjectMemoForTests(): void {
 	defaultProjectMemo.clear();
 }
 
-export async function fetchMrDiffFresh(
-	cwd: string,
-	project: string,
-	iid: number,
-	signal: AbortSignal | undefined,
-): Promise<{ rendered: string; sourceUrl: string | undefined; payload: PrDiffPayload }> {
+async function fetchMrDiffFresh({
+	cwd,
+	project,
+	iid,
+	signal,
+}: MrDiffLookupOptions): Promise<FreshResult<PrDiffPayload>> {
 	const baseArgs = ["mr", "diff", String(iid), "-R", formatGitlabProjectArg(project)];
 	let text: string;
 	try {
 		text = await gitlab.text(cwd, [...baseArgs, "--raw", "--color", "never"], signal, { trimOutput: false });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		// glab releases without `--raw` print bare `---`/`+++` headers for every
-		// diff version, which no parser here can split into one file list.
+		const message = errorMessage(err);
+		// Without `--raw`, old glab prints bare `---`/`+++` headers per diff version that no parser can split.
 		if (message.includes("unknown flag: --raw")) {
 			throw new ToolError("GitLab CLI is too old for `glab mr diff --raw`; upgrade glab.");
 		}
-		// Instances without the `raw_diffs` endpoint: glab's rendered diff of the
-		// latest version still carries `diff --git` headers.
+		// Instances without `raw_diffs`: the rendered latest-version diff still carries `diff --git` headers.
 		if (!(message.includes("could not obtain raw diff") && message.includes("404"))) throw err;
 		logger.debug("GitLab raw_diffs endpoint unavailable; retrying without --raw", { project, iid, err: message });
 		text = await gitlab.text(cwd, [...baseArgs, "--color", "never"], signal, { trimOutput: false });
@@ -126,9 +130,22 @@ export async function fetchMrDiffFresh(
 	if (payload.files.length === 0 && text.trim()) {
 		throw new ToolError("GitLab CLI returned a diff without `diff --git` file headers; upgrade glab.");
 	}
-	// `rendered` carries the verbatim diff; blank the payload copy so the cache
-	// row stores it once. `getOrFetchMrDiff` rehydrates `unified` from `rendered`.
+	// The cache row stores the verbatim diff once, in `rendered`; `getOrFetchMrDiff` rehydrates `unified`.
 	return { rendered: text, sourceUrl: undefined, payload: { unified: "", files: payload.files } };
+}
+
+async function fetchMrDiffRevision({ cwd, project, iid, signal }: MrDiffLookupOptions): Promise<string | undefined> {
+	const [host, ...projectPath] = project.split("/");
+	if (!host || projectPath.length < 2) throw new ToolError(`Invalid GitLab project reference '${project}'.`);
+	const mr = await gitlab.json<Pick<GlMrApi, "sha" | "diff_refs">>(
+		cwd,
+		["api", "--hostname", host, `projects/${encodeURIComponent(projectPath.join("/"))}/merge_requests/${iid}`],
+		signal,
+	);
+	const refs = mr.diff_refs;
+	if (!refs?.base_sha || !refs.head_sha) return undefined;
+	if (mr.sha && mr.sha !== refs.head_sha) throw new ToolError("GitLab MR diff is still being prepared; try again.");
+	return JSON.stringify([refs.base_sha, refs.head_sha, refs.start_sha ?? null]);
 }
 
 export interface MrDiffLookupOptions {
@@ -142,10 +159,7 @@ export interface MrDiffLookupOptions {
 	cacheAuthKey?: string | null;
 }
 
-/**
- * Cache-aware MR diff fetcher; one `mr-diff` cache row backs the listing,
- * full-diff, and per-file slice variants of `mr://…/diff`.
- */
+/** Cache-aware MR diff fetcher; one `mr-diff` cache row backs every variant of `mr://…/diff`. */
 export async function getOrFetchMrDiff(options: MrDiffLookupOptions): Promise<ViewLookupResult<PrDiffPayload>> {
 	const host = options.project.split("/")[0]!;
 	await assertGitlabHostTrustedForEnvToken(host, options.cwd, options.signal);
@@ -158,13 +172,8 @@ export async function getOrFetchMrDiff(options: MrDiffLookupOptions): Promise<Vi
 		includeComments: false,
 		settings: options.settings,
 		authKey,
-		fetchFresh: () => fetchMrDiffFresh(options.cwd, options.project, options.iid, options.signal),
+		fetchRevision: () => fetchMrDiffRevision(options),
+		fetchFresh: () => fetchMrDiffFresh(options),
 	});
-	return {
-		rendered: lookup.rendered,
-		sourceUrl: lookup.sourceUrl,
-		payload: { unified: lookup.rendered, files: lookup.payload.files },
-		status: lookup.status,
-		fetchedAt: lookup.fetchedAt,
-	};
+	return { ...lookup, payload: { unified: lookup.rendered, files: lookup.payload.files } };
 }

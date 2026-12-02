@@ -3,9 +3,11 @@ import { createRequire } from "node:module";
 import * as path from "node:path";
 import {
 	ensureRuntimeInstalled,
+	errorMessage,
 	getTinyModelsCacheDir,
 	installRuntimeModuleResolver,
 	resolveRuntimeModule,
+	runAsBun,
 } from "@oh-my-pi/pi-utils";
 import type { ProgressInfo } from "./transformers-types";
 
@@ -26,7 +28,7 @@ import type { ProgressInfo } from "./transformers-types";
 
 export const TRANSFORMERS_PACKAGE = "@huggingface/transformers";
 /** Exact Transformers.js version installed on first use by the speech and tiny workers. */
-export const TRANSFORMERS_VERSION = "4.3.0";
+export const TRANSFORMERS_VERSION = "4.3.2";
 const ONNX_RUNTIME_NODE_PACKAGE = "onnxruntime-node";
 const ONNX_RUNTIME_CUDA_INSTALL = "cuda12";
 const ONNX_RUNTIME_CUDA_PROVIDER_FILES = [
@@ -40,10 +42,6 @@ const LINUX_X64_ONNX_RUNTIME_CUDA_PROVIDER_DIR = path.join("bin", "napi-v6", "li
 
 export function errorText(error: unknown): string {
 	return error instanceof Error ? (error.stack ?? error.message) : String(error);
-}
-
-export function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
 }
 
 // ── Structured logging ──────────────────────────────────────────────
@@ -190,11 +188,6 @@ async function missingOnnxRuntimeCudaProviderFiles(binDir: string): Promise<stri
 	return missing;
 }
 
-async function readPipe(stream: ReadableStream<Uint8Array> | null): Promise<string> {
-	if (!stream) return "";
-	return new Response(stream).text();
-}
-
 async function installOnnxRuntimeCudaProviders(packageDir: string, runtimeDir: string, binDir: string): Promise<void> {
 	const script = path.join(packageDir, "script", "install.js");
 	try {
@@ -205,19 +198,11 @@ async function installOnnxRuntimeCudaProviders(packageDir: string, runtimeDir: s
 		);
 	}
 
-	const proc = Bun.spawn([process.execPath, script], {
+	const { exitCode, output } = await runAsBun([script], {
 		cwd: runtimeDir,
-		env: { ...Bun.env, BUN_BE_BUN: "1", ONNXRUNTIME_NODE_INSTALL: ONNX_RUNTIME_CUDA_INSTALL },
-		stdout: "pipe",
-		stderr: "pipe",
+		env: { ONNXRUNTIME_NODE_INSTALL: ONNX_RUNTIME_CUDA_INSTALL },
 	});
-	const [stdout, stderr, exitCode] = await Promise.all([
-		readPipe(proc.stdout as ReadableStream<Uint8Array> | null),
-		readPipe(proc.stderr as ReadableStream<Uint8Array> | null),
-		proc.exited,
-	]);
 	if (exitCode !== 0) {
-		const output = `${stdout}\n${stderr}`.trim();
 		throw new Error(
 			`Failed to install ONNX Runtime CUDA provider binaries into ${binDir} with ${process.execPath} ${script} (exit ${exitCode}). Remove the tiny-model side runtime cache at ${runtimeDir} and retry with network access. ${output}`,
 		);

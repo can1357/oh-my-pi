@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { conversationDumpRelativePath } from "../adapters/edit/dump-path";
+import type { ScopeResult } from "../adapters/scope/result";
 import { aggregate, readJobResult, readTrials } from "./runner";
 import type { BenchmarkKind } from "./store";
 
@@ -43,6 +44,19 @@ export const BENCHMARK_DEFINITIONS: BenchmarkDefinition[] = [
 			{ key: "exact_match", label: "Exact match", format: "percent", higherIsBetter: true },
 		],
 	},
+	{
+		kind: "scope",
+		label: "Scope & speed",
+		metrics: [
+			{ key: "pass_rate", label: "Pass", format: "percent", higherIsBetter: true },
+			{ key: "median_wall_s", label: "Median wall s", format: "number", higherIsBetter: false },
+			{ key: "verified_rate", label: "Changes verified before yield", format: "percent", higherIsBetter: true },
+			{ key: "checks_during", label: "Checks during work/run", format: "number", higherIsBetter: false },
+			{ key: "checks_before", label: "Checks before first edit/run", format: "number", higherIsBetter: false },
+			{ key: "check_seconds", label: "Check seconds/run", format: "number", higherIsBetter: false },
+			{ key: "scope_creep_rate", label: "Scope creep", format: "percent", higherIsBetter: false },
+		],
+	},
 ];
 
 /** A normalized trace emitted by any benchmark adapter. */
@@ -57,10 +71,8 @@ export interface BenchmarkTrace {
 	tracePath: string | null;
 }
 
-/** Uniform aggregate and traces read from benchmark-native artifacts. */
-export interface BenchmarkSnapshot {
-	traces: BenchmarkTrace[];
-	total: number;
+/** Progress, outcome, cost and token totals of a benchmark job; snapshots carry them and stored runs persist them. */
+export interface BenchmarkAggregate {
 	done: number;
 	pass: number;
 	fail: number;
@@ -70,8 +82,16 @@ export interface BenchmarkSnapshot {
 	tokIn: number;
 	tokOut: number;
 	tokCache: number;
+	/** Benchmark-native aggregate score, when the benchmark exposes one. */
 	score: number | null;
+	/** Values keyed by the adapter's metric definitions. */
 	metrics: Record<string, number | null>;
+}
+
+/** Uniform aggregate and traces read from benchmark-native artifacts. */
+export interface BenchmarkSnapshot extends BenchmarkAggregate {
+	traces: BenchmarkTrace[];
+	total: number;
 }
 
 interface EditRun {
@@ -144,10 +164,16 @@ function emptySnapshot(): BenchmarkSnapshot {
 	};
 }
 
-function readEditSnapshot(jobDir: string): BenchmarkSnapshot {
+/** A job directory's parsed `result.json`, or undefined before the adapter writes it. */
+function readResultFile<T>(jobDir: string): T | undefined {
 	const file = path.join(jobDir, "result.json");
-	if (!fs.existsSync(file)) return emptySnapshot();
-	const result: EditResult = JSON.parse(fs.readFileSync(file, "utf8"));
+	if (!fs.existsSync(file)) return undefined;
+	return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function readEditSnapshot(jobDir: string): BenchmarkSnapshot {
+	const result = readResultFile<EditResult>(jobDir);
+	if (result === undefined) return emptySnapshot();
 	const traces: BenchmarkTrace[] = [];
 	let tokIn = 0;
 	let tokOut = 0;
@@ -238,10 +264,60 @@ function readSnapcompactSnapshot(jobDir: string): BenchmarkSnapshot {
 	};
 }
 
+function readScopeSnapshot(jobDir: string): BenchmarkSnapshot {
+	const result = readResultFile<ScopeResult>(jobDir);
+	if (result === undefined) return emptySnapshot();
+	const traces = result.runs.map((run): BenchmarkTrace => ({
+		name: `${run.task}__${run.attempt}`,
+		task: run.task,
+		status: run.error ? "error" : run.pass ? "pass" : "fail",
+		reward: run.pass ? 1 : 0,
+		costUsd: run.costUsd,
+		durationMs: run.wallMs,
+		detail: JSON.stringify({
+			error: run.error,
+			failures: run.failures,
+			turns: run.turns,
+			toolCalls: run.toolCalls,
+			verified: run.verified,
+			checksDuringWork: run.checks.filter(check => check.phase === "during").map(check => check.command),
+			postEditReads: run.postEditReads,
+			outOfScope: run.outOfScope,
+		}),
+		tracePath: run.trace,
+	}));
+	const { summary } = result;
+	const pass = traces.filter(trace => trace.status === "pass").length;
+	return {
+		traces,
+		total: result.total,
+		done: traces.length,
+		pass,
+		fail: traces.length - pass,
+		error: traces.filter(trace => trace.status === "error").length,
+		running: result.finishedAt ? 0 : Math.max(0, result.total - traces.length),
+		costUsd: summary.costUsd,
+		tokIn: summary.tokIn,
+		tokOut: summary.tokOut,
+		tokCache: result.runs.reduce((total, run) => total + run.tokens.cacheRead, 0),
+		score: summary.passRate,
+		metrics: {
+			pass_rate: summary.passRate,
+			median_wall_s: summary.medianWallS,
+			verified_rate: summary.verifiedRate,
+			checks_during: summary.checksDuringPerRun,
+			checks_before: summary.checksBeforePerRun,
+			check_seconds: summary.checkSecondsPerRun,
+			scope_creep_rate: summary.scopeCreepRate,
+		},
+	};
+}
+
 /** Read and normalize the latest artifacts for a benchmark run. */
 export function readBenchmarkSnapshot(benchmark: BenchmarkKind, jobDir: string): BenchmarkSnapshot {
 	if (benchmark === "edit") return readEditSnapshot(jobDir);
 	if (benchmark === "snapcompact") return readSnapcompactSnapshot(jobDir);
+	if (benchmark === "scope") return readScopeSnapshot(jobDir);
 	const trials = readTrials(jobDir);
 	const job = readJobResult(jobDir);
 	const totals = aggregate(trials, job, job?.nTotal ?? trials.length);

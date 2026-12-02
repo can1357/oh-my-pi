@@ -6,71 +6,24 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-
-function createContext(approvalOwnsComposer: boolean) {
-	const mainPrompt = vi.fn(async () => true);
-	const focusedPrompt = vi.fn(async () => true);
-	const editor = {
-		pendingImages: [],
-		pendingImageLinks: [],
-		imageLinks: undefined,
-		addToHistory: vi.fn(),
-		setText: vi.fn(),
-		getText: () => "",
-		getExpandedText: () => "",
-		clearDraft: vi.fn(),
-		setCollapsedText: vi.fn(),
-		composerChips: () => [],
-	} as unknown as InteractiveModeContext["editor"];
-	const ctx = {
-		editor,
-		ui: { requestRender: vi.fn() },
-		session: {
-			isStreaming: true,
-			isCompacting: false,
-			isBashRunning: false,
-			isEvalRunning: false,
-			queuedMessageCount: 0,
-			extensionRunner: undefined,
-			customCommands: [],
-			promptTemplates: [],
-			prompt: mainPrompt,
-		},
-		viewSession: { isStreaming: true, queuedMessageCount: 0, prompt: focusedPrompt, abort: vi.fn(async () => {}) },
-		focusedAgentId: "Worker",
-		approvalOwnsComposer,
-		sessionManager: { putBlob: vi.fn() },
-		loopModeEnabled: false,
-		flushPendingBashComponents: vi.fn(),
-		startPendingSubmission: vi.fn((input: { text: string }) => ({ ...input, cancelled: false, started: false })),
-		withLocalSubmission: async (_text: string, fn: () => unknown) => fn(),
-		updatePendingMessagesDisplay: vi.fn(),
-		updateEditorBorderColor: vi.fn(),
-		showError: vi.fn(),
-		handleBashCommand: vi.fn(),
-		queueCompactionMessage: vi.fn(),
-		skillCommands: new Map(),
-		fileSlashCommands: new Set<string>(),
-		isBashMode: false,
-		isPythonMode: false,
-		compactionQueuedMessages: [],
-		locallySubmittedUserSignatures: new Set<string>(),
-	} as unknown as InteractiveModeContext;
-	return { ctx, mainPrompt, focusedPrompt };
-}
+import { createInputContext } from "./helpers/tcodingagen16";
 
 describe("approval composer routing from a focused view", () => {
 	it("steers the main session while its approval owns the composer, else the focused agent", async () => {
-		for (const owned of [true, false]) {
-			const { ctx, mainPrompt, focusedPrompt } = createContext(owned);
-			const controller = new InputController(ctx);
+		for (const approvalOwnsComposer of [true, false]) {
+			const focusedPrompt = vi.fn(async () => true);
+			const viewSession = { isStreaming: true, queuedMessageCount: 0, prompt: focusedPrompt, abort: vi.fn() };
+			const t = createInputContext({
+				ctx: { viewSession, focusedAgentId: "Worker", approvalOwnsComposer },
+				session: { isStreaming: true },
+			});
+			const controller = new InputController(t.ctx);
 			controller.setupEditorSubmitHandler();
+			t.editor.onSubmit?.("keep the build dir");
+			await controller.waitForSubmissionDispatches();
 
-			await ctx.editor.onSubmit?.("keep the build dir");
-
-			expect(mainPrompt).toHaveBeenCalledTimes(owned ? 1 : 0);
-			expect(focusedPrompt).toHaveBeenCalledTimes(owned ? 0 : 1);
+			expect(t.session.prompt).toHaveBeenCalledTimes(approvalOwnsComposer ? 1 : 0);
+			expect(focusedPrompt).toHaveBeenCalledTimes(approvalOwnsComposer ? 0 : 1);
 		}
 	});
 });

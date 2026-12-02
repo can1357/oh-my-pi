@@ -1,4 +1,5 @@
-import { ArchiveError } from "../error";
+import { ArchiveError, toArchiveError } from "../error";
+import { BoundedOutput } from "./bounded-output";
 
 const BLOCK_MAGIC = [0x31, 0x41, 0x59, 0x26, 0x53, 0x59] as const;
 const STREAM_END_MAGIC = [0x17, 0x72, 0x45, 0x38, 0x50, 0x90] as const;
@@ -102,49 +103,6 @@ class BitReader {
 				throw new ArchiveError("Invalid non-zero bzip2 stream padding");
 			}
 		}
-	}
-}
-
-class BoundedOutput {
-	readonly #limit: number;
-	#bytes: Uint8Array;
-	#length = 0;
-
-	constructor(limit: number, inputSize: number) {
-		this.#limit = limit;
-		this.#bytes = new Uint8Array(Math.min(limit, Math.max(64, Math.min(inputSize * 2, 64 * 1024))));
-	}
-
-	push(byte: number): void {
-		this.#ensure(1);
-		this.#bytes[this.#length++] = byte;
-	}
-
-	pushRepeated(byte: number, count: number): void {
-		this.#ensure(count);
-		this.#bytes.fill(byte, this.#length, this.#length + count);
-		this.#length += count;
-	}
-
-	finish(): Uint8Array {
-		return this.#bytes.slice(0, this.#length);
-	}
-
-	#ensure(additional: number): void {
-		const needed = this.#length + additional;
-		if (!Number.isSafeInteger(needed) || needed > this.#limit) {
-			throw new ArchiveError(`Bzip2 output exceeds the ${this.#limit}-byte limit`);
-		}
-		if (needed <= this.#bytes.byteLength) {
-			return;
-		}
-		let capacity = Math.max(needed, Math.min(this.#limit, Math.max(64, this.#bytes.byteLength * 2)));
-		if (capacity > this.#limit) {
-			capacity = this.#limit;
-		}
-		const grown = new Uint8Array(capacity);
-		grown.set(this.#bytes.subarray(0, this.#length));
-		this.#bytes = grown;
 	}
 }
 
@@ -410,7 +368,7 @@ function decode(bytes: Uint8Array, maxOutput: number): Uint8Array {
 		throw new ArchiveError("Invalid bzip2 output limit");
 	}
 	const reader = new BitReader(bytes);
-	const output = new BoundedOutput(maxOutput, bytes.byteLength);
+	const output = new BoundedOutput(maxOutput, bytes.byteLength, "Bzip2");
 
 	for (;;) {
 		const blockSizeLimit = readStreamHeader(reader);
@@ -481,9 +439,6 @@ export async function bzip2Decompress(bytes: Uint8Array, maxOutput: number): Pro
 	try {
 		return decode(bytes, maxOutput);
 	} catch (error) {
-		if (error instanceof ArchiveError) {
-			throw error;
-		}
-		throw new ArchiveError(error instanceof Error ? error.message : String(error));
+		throw toArchiveError(error);
 	}
 }

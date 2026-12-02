@@ -9,7 +9,6 @@ import { YAML } from "bun";
 import { getManagedSkillsDir, MANAGED_SKILLS_PROVIDER_ID } from "../autolearn/managed-skills";
 import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
-import { type Extension, type ExtensionManifest, extensionCapability } from "../capability/extension";
 import { type ExtensionModule, extensionModuleCapability } from "../capability/extension-module";
 import { readDirEntries, readFile } from "../capability/fs";
 import { type Hook, hookCapability } from "../capability/hook";
@@ -27,6 +26,8 @@ import { expandTilde } from "../tools/path-utils";
 import {
 	discoverRuleFromMarkdown,
 	createSourceMeta,
+	CUSTOM_TOOL_EXTENSIONS,
+	customToolFromFile,
 	discoverExtensionModulePaths,
 	expandEnvVarsDeep,
 	getExtensionNameFromPath,
@@ -34,6 +35,7 @@ import {
 	isForeignUserConfigRoot,
 	isUserConfigRoot,
 	loadFilesFromDir,
+	mergeLoadResults,
 	parseRequestIdFormat,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
@@ -330,10 +332,7 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	});
 
 	const results = await Promise.all([...projectScans, userScan]);
-	return {
-		items: results.flatMap(r => r.items),
-		warnings: results.flatMap(r => r.warnings ?? []),
-	};
+	return mergeLoadResults(results);
 }
 
 // Managed skills (auto-learn) are a SEPARATE provider at the lowest skill
@@ -599,75 +598,6 @@ registerProvider<ExtensionModule>(extensionModuleCapability.id, {
 	load: loadExtensionModules,
 });
 
-// Extensions
-async function loadExtensions(ctx: LoadContext): Promise<LoadResult<Extension>> {
-	const items: Extension[] = [];
-	const warnings: string[] = [];
-
-	const configDirs = await getConfigDirs(ctx);
-	const entriesResults = await Promise.all(configDirs.map(({ dir }) => readDirEntries(path.join(dir, "extensions"))));
-
-	const manifestCandidates: Array<{
-		extDir: string;
-		manifestPath: string;
-		entryName: string;
-		level: "user" | "project";
-	}> = [];
-
-	for (let i = 0; i < configDirs.length; i++) {
-		const { dir, level } = configDirs[i];
-		const entries = entriesResults[i];
-		const extensionsDir = path.join(dir, "extensions");
-
-		for (const entry of entries) {
-			if (entry.name.startsWith(".")) continue;
-			// A linked extension package reports as a link, not a directory; the manifest
-			// probe below narrows it back to a real directory.
-			if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-
-			const extDir = path.join(extensionsDir, entry.name);
-			manifestCandidates.push({
-				extDir,
-				manifestPath: path.join(extDir, "gemini-extension.json"),
-				entryName: entry.name,
-				level,
-			});
-		}
-	}
-
-	const manifestContents = await Promise.all(manifestCandidates.map(({ manifestPath }) => readFile(manifestPath)));
-
-	for (let i = 0; i < manifestCandidates.length; i++) {
-		const content = manifestContents[i];
-		if (!content) continue;
-
-		const { extDir, manifestPath, entryName, level } = manifestCandidates[i];
-		const manifest = tryParseJson<ExtensionManifest>(content);
-		if (!manifest) {
-			warnings.push(`Failed to parse ${manifestPath}`);
-			continue;
-		}
-
-		items.push({
-			name: manifest.name || entryName,
-			path: extDir,
-			manifest,
-			level,
-			_source: createSourceMeta(PROVIDER_ID, manifestPath, level),
-		});
-	}
-
-	return { items, warnings };
-}
-
-registerProvider<Extension>(extensionCapability.id, {
-	id: PROVIDER_ID,
-	displayName: DISPLAY_NAME,
-	description: DESCRIPTION,
-	priority: PRIORITY,
-	load: loadExtensions,
-});
-
 // Instructions
 async function loadInstructions(ctx: LoadContext): Promise<LoadResult<Instruction>> {
 	const items: Instruction[] = [];
@@ -789,48 +719,8 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 
 		fileLoadPromises.push(
 			loadFilesFromDir<CustomTool>(ctx, toolsDir, PROVIDER_ID, level, {
-				extensions: ["json", "md", "ts", "js", "sh", "bash", "py"],
-				transform: (name, content, path, source) => {
-					if (name.endsWith(".json")) {
-						const data = tryParseJson<{ name?: string; description?: string }>(content);
-						const toolName = data?.name || name.replace(/\.json$/, "");
-						const description =
-							typeof data?.description === "string" && data.description.trim()
-								? data.description
-								: `${toolName} custom tool`;
-						return {
-							name: toolName,
-							path,
-							description,
-							level,
-							_source: source,
-						};
-					}
-					if (name.endsWith(".md")) {
-						const { frontmatter } = parseFrontmatter(content, { source: path });
-						const toolName = (frontmatter.name as string) || name.replace(/\.md$/, "");
-						const description =
-							typeof frontmatter.description === "string" && frontmatter.description.trim()
-								? String(frontmatter.description)
-								: `${toolName} custom tool`;
-						return {
-							name: toolName,
-							path,
-							description,
-							level,
-							_source: source,
-						};
-					}
-					// Executable tool files (.ts, .js, .sh, .bash, .py)
-					const toolName = name.replace(/\.(ts|js|sh|bash|py)$/, "");
-					return {
-						name: toolName,
-						path,
-						description: `${toolName} custom tool`,
-						level,
-						_source: source,
-					};
-				},
+				extensions: CUSTOM_TOOL_EXTENSIONS,
+				transform: (name, content, filePath, source) => customToolFromFile(name, content, filePath, source, level),
 			}),
 		);
 

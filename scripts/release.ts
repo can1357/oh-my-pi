@@ -395,9 +395,9 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	await $`bun install`;
 	await $`cargo update --workspace`;
 	await generateNixBunDeps(nixBunDepsGenerator);
-	// bazel/clippy.bazelrc mirrors [workspace.lints] in Cargo.toml; regenerate
-	// it here (like the lockfiles) so the bazel clippy policy can never drift.
-	// The release_gate CI job runs the matching `--check`.
+	// bazel/clippy.bazelrc and bazel/lints/BUILD.bazel mirror [workspace.lints]
+	// in Cargo.toml; regenerate them here (like the lockfiles) so the bazel
+	// clippy policy can never drift. The release_gate CI job runs the matching `--check`.
 	await $`bun scripts/gen-clippy-bazelrc.ts`;
 	// MODULE.bazel.lock caches the crate_universe extension result keyed by
 	// Cargo.toml/Cargo.lock hashes, which the bump just rewrote. Unrefreshed,
@@ -455,9 +455,7 @@ async function cmdRelease(versionOrBump: string): Promise<void> {
 	// pushing the HEAD commit object id straight into the remote tag ref
 	// (`<sha>:refs/tags/v…`): the push has no dependency on a local tag, and the
 	// commit is reachable from main so maintenance cannot prune it. The local
-	// tag we still create is only for `git describe`; losing it is harmless. The
-	// default Git LFS pre-push hook uploads the branch's LFS objects as part of
-	// this same atomic push — no separate `git lfs push` is needed.
+	// tag we still create is only for `git describe`; losing it is harmless.
 	console.log("Tagging and pushing to remote...");
 	const tagRef = `v${version}`;
 	const sha = (await git(["rev-parse", "HEAD"]).text()).trim();

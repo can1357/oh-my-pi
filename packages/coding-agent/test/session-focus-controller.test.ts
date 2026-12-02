@@ -1,5 +1,4 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { Container } from "@oh-my-pi/pi-tui";
+import { describe, expect, it } from "bun:test";
 import {
 	pickRecentFocusableAgentId,
 	SessionFocusController,
@@ -8,167 +7,135 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID, type AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 
-interface SessionStub {
-	session: AgentSession;
-	/** Emit an event through the listener captured by the last subscribe(). */
-	emit: (event: unknown) => Promise<void>;
-	unsubscribeCalls: () => number;
-	setStreaming: (streaming: boolean) => void;
-	/** Open (a start time) or close (`undefined`) the session's run. */
-	setRunStartedAt: (startedAt: number | undefined) => void;
-	/** Seed the steering/follow-up queue that getQueuedMessages() returns. */
-	setQueue: (queue: { steering?: string[]; followUp?: string[] }) => void;
-}
+type Listener = (event: AgentSessionEvent) => Promise<void> | void;
+type StubOptions = { isStreaming?: boolean; sessionId?: string; steering?: string[] };
 
-function makeSessionStub(opts: { isStreaming?: boolean } = {}): SessionStub {
-	let listener: ((event: AgentSessionEvent) => Promise<void> | void) | undefined;
-	let unsubscribeCalls = 0;
-	let queue: { steering: string[]; followUp: string[] } = { steering: [], followUp: [] };
+function makeSessionStub(opts: StubOptions = {}) {
+	let listener: Listener | undefined;
 	const stub = {
+		sessionId: "provider-session",
+		sessionManager: { getSessionId: () => opts.sessionId ?? "session" },
 		isStreaming: opts.isStreaming ?? false,
 		runStartedAt: undefined as number | undefined,
 		agent: { state: { streamMessage: null } },
-		subscribe(fn: (event: AgentSessionEvent) => Promise<void> | void) {
+		subscribe(fn: Listener) {
 			listener = fn;
 			return () => {
 				if (listener === fn) listener = undefined;
-				unsubscribeCalls++;
 			};
 		},
 		async settleInFlightMessagePersistence() {},
 		activeToolExecutionUpdates: () => [],
-		getQueuedMessages: () => queue,
+		getQueuedMessages: () => ({ steering: opts.steering ?? [], followUp: [] }),
 	};
 	return {
+		stub,
 		session: stub as unknown as AgentSession,
-		emit: async event => {
+		/** Emit through the listener captured by the last subscribe(). */
+		emit: async (event: unknown) => {
 			if (!listener) throw new Error("no listener captured: subscribe() was never called");
 			await listener(event as AgentSessionEvent);
 		},
-		unsubscribeCalls: () => unsubscribeCalls,
-		setStreaming: streaming => {
-			stub.isStreaming = streaming;
-		},
-		setRunStartedAt: startedAt => {
-			stub.runStartedAt = startedAt;
-		},
-		setQueue: next => {
-			queue = { steering: next.steering ?? [], followUp: next.followUp ?? [] };
-		},
 	};
 }
 
-interface Harness {
-	ctx: InteractiveModeContext;
-	controller: SessionFocusController;
-	registry: AgentRegistry;
-	main: SessionStub;
-	handledEvents: unknown[];
-	/** Views the awaiting row was offered for, by `showAsyncWait()`. */
-	asyncWaitShows: () => number;
-	setSessionCalls: Array<[AgentSession, string | undefined]>;
-	reloadTodoSessions: AgentSession[];
-	pendingMessagesContainer: Container;
-	counts: {
-		clearTransientSessionUi: () => number;
-		resetTranscriptAnchors: () => number;
-		renderInitialMessages: () => number;
-		mainUnsubscribe: () => number;
+function makeHarness(
+	options: {
+		/** Called on every `renderInitialMessages()` with its 1-based call number. */
+		render?: (call: number) => void | Promise<void>;
+		/** Replaces the real lifecycle's `ensureLive` (agent revive). */
+		ensureLive?: (id: string) => Promise<AgentSession>;
+		mainSteering?: string[];
+	} = {},
+) {
+	const main = makeSessionStub({ sessionId: "main-session", steering: options.mainSteering });
+	const log = {
+		handled: [] as unknown[],
+		setSession: [] as Array<[AgentSession, string | undefined]>,
+		reloadTodos: [] as AgentSession[],
+		/** The steering queue the pending bar showed, per `updatePendingMessagesDisplay()`. */
+		pending: [] as string[][],
+		extension: [] as unknown[],
 	};
-}
-
-function makeHarness(options: { renderInitialMessages?: () => void | Promise<void> } = {}): Harness {
-	const main = makeSessionStub();
-	const handledEvents: unknown[] = [];
-	const setSessionCalls: Array<[AgentSession, string | undefined]> = [];
-	const reloadTodoSessions: AgentSession[] = [];
-	const pendingMessagesContainer = new Container();
-	let clearTransientSessionUi = 0;
-	let resetTranscriptAnchors = 0;
-	let renderInitialMessages = 0;
-	let mainUnsubscribe = 0;
-	let asyncWaitShows = 0;
+	const counts = { clearUi: 0, resetAnchors: 0, render: 0, unsubscribe: 0, asyncWait: 0 };
+	let extensionListener: (() => void) | undefined;
+	Object.assign(main.session, {
+		extensionRunner: {
+			emit: async (event: unknown) => {
+				log.extension.push(event);
+				extensionListener?.();
+				extensionListener = undefined;
+			},
+		},
+	});
 
 	const ctx = {
 		session: main.session,
 		get viewSession() {
 			return controller.target ?? main.session;
 		},
-		pendingMessagesContainer,
 		compactionQueuedMessages: [],
-		keybindings: { getKeys: () => ["alt+up"] },
-		unsubscribe: () => {
-			mainUnsubscribe++;
-		},
+		unsubscribe: () => counts.unsubscribe++,
 		eventController: {
-			handleEvent: async (event: unknown) => {
-				handledEvents.push(event);
-			},
-			resetTranscriptAnchors: () => {
-				resetTranscriptAnchors++;
-			},
+			handleEvent: async (event: unknown) => log.handled.push(event),
+			resetTranscriptAnchors: () => counts.resetAnchors++,
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
-			showAsyncWait() {
-				asyncWaitShows++;
-			},
+			showAsyncWait: () => counts.asyncWait++,
 		},
 		statusLine: {
-			setSession: (session: AgentSession, focusedAgentId?: string) => {
-				setSessionCalls.push([session, focusedAgentId]);
-			},
-			invalidate() {},
+			setSession: (session: AgentSession, focusedAgentId?: string) => log.setSession.push([session, focusedAgentId]),
+			refresh() {},
 		},
-		clearTransientSessionUi: () => {
-			clearTransientSessionUi++;
-			// Mirror interactive-mode.ts: focus teardown disposes the pending block.
-			pendingMessagesContainer.disposeChildren();
-		},
+		clearTransientSessionUi: () => counts.clearUi++,
 		renderInitialMessages: async () => {
-			renderInitialMessages++;
-			await options.renderInitialMessages?.();
+			counts.render++;
+			await options.render?.(counts.render);
 		},
-		reloadTodos: async (source?: AgentSession) => {
-			reloadTodoSessions.push(source ?? main.session);
-		},
-		updatePendingMessagesDisplay: () => uiHelpers.updatePendingMessagesDisplay(),
+		reloadTodos: async (source?: AgentSession) => log.reloadTodos.push(source ?? main.session),
+		updatePendingMessagesDisplay: () => log.pending.push([...ctx.viewSession.getQueuedMessages().steering]),
 		updateEditorBorderColor() {},
 		syncIdleMaintenanceView() {},
-		ui: { requestRender() {}, requestComponentRender() {} },
 		showStatus() {},
 		collabGuest: undefined,
 	} as unknown as InteractiveModeContext;
 
 	const registry = new AgentRegistry();
-	const lifecycle = new AgentLifecycleManager(registry);
+	const lifecycle = options.ensureLive
+		? ({ ensureLive: options.ensureLive } as unknown as AgentLifecycleManager)
+		: new AgentLifecycleManager(registry);
 	const controller = new SessionFocusController(ctx, registry, () => lifecycle);
-	const uiHelpers = new UiHelpers(ctx);
-
-	return {
-		ctx,
-		controller,
-		registry,
-		main,
-		handledEvents,
-		asyncWaitShows: () => asyncWaitShows,
-		setSessionCalls,
-		reloadTodoSessions,
-		pendingMessagesContainer,
-		counts: {
-			clearTransientSessionUi: () => clearTransientSessionUi,
-			resetTranscriptAnchors: () => resetTranscriptAnchors,
-			renderInitialMessages: () => renderInitialMessages,
-			mainUnsubscribe: () => mainUnsubscribe,
-		},
+	/** Register a running subagent with a fresh session stub. */
+	const sub = (id: string, opts: StubOptions = {}, parentId = MAIN_AGENT_ID) => {
+		const agent = makeSessionStub(opts);
+		registry.register({ id, displayName: id, kind: "sub", parentId, session: agent.session, status: "running" });
+		return agent;
 	};
+	/** Call `listener` on the next event the main session's extension runner receives. */
+	const onExtensionEvent = (listener: () => void) => {
+		extensionListener = listener;
+	};
+	return { ctx, controller, registry, main, log, counts, sub, onExtensionEvent };
 }
 
-function registerSub(registry: AgentRegistry, id: string, session: AgentSession, parentId?: string) {
-	return registry.register({ id, displayName: id, kind: "sub", parentId, session, status: "running" });
+/** A render hold: `hold()` marks it started and returns a promise settled by `release`/`fail`. */
+interface RenderGate {
+	started: Promise<void>;
+	release(): void;
+	fail(error: Error): void;
+	hold(): Promise<void>;
+}
+
+function renderGate(): RenderGate {
+	const started = Promise.withResolvers<void>();
+	const done = Promise.withResolvers<void>();
+	const hold = () => {
+		started.resolve();
+		return done.promise;
+	};
+	return { started: started.promise, release: done.resolve, fail: done.reject, hold };
 }
 
 /** Settle the async unfocus chain (registry event → void unfocus() → #attach). */
@@ -177,147 +144,79 @@ async function flushAsync(): Promise<void> {
 }
 
 describe("SessionFocusController", () => {
-	beforeAll(async () => {
-		// updatePendingMessagesDisplay renders through the global theme singleton.
-		await initTheme(false);
-	});
-
-	it("focusAgent retargets subscription, transcript anchors, and status line onto the worker session", async () => {
-		const h = makeHarness();
-		const worker = makeSessionStub();
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+	it("focus and unfocus retarget subscription, status line, todo HUD (#9571), and pending steering (#11379)", async () => {
+		const h = makeHarness({ mainSteering: ["main steer alpha"] });
+		const worker = h.sub("Worker", { steering: ["worker steer beta"] });
 
 		await h.controller.focusAgent("Worker");
-
 		expect(h.controller.focusedAgentId).toBe("Worker");
 		expect(h.controller.target).toBe(worker.session);
-		expect(h.counts.mainUnsubscribe()).toBe(1);
-		expect(h.counts.clearTransientSessionUi()).toBe(1);
-		expect(h.counts.resetTranscriptAnchors()).toBe(1);
-		expect(h.counts.renderInitialMessages()).toBe(1);
-		expect(h.reloadTodoSessions).toEqual([worker.session]);
-		expect(h.setSessionCalls).toEqual([[worker.session, "Worker"]]);
-
+		expect(h.counts).toMatchObject({ unsubscribe: 1, clearUi: 1, resetAnchors: 1, render: 1 });
+		expect(h.log.reloadTodos).toEqual([worker.session]);
+		expect(h.log.setSession).toEqual([[worker.session, "Worker"]]);
+		expect(h.log.pending.at(-1)).toEqual(["worker steer beta"]);
 		const event = { type: "message_start", message: { role: "user" } };
 		await worker.emit(event);
-		expect(h.handledEvents).toEqual([event]);
+		expect(h.log.handled).toEqual([event]);
+
+		// Main's todo completions never reached the HUD while focused away; returning must reload it,
+		// and repaint main's steering block that the attach cleared.
+		await h.controller.unfocus();
+		expect(h.controller.focusedAgentId).toBeUndefined();
+		expect(h.log.setSession.at(-1)).toEqual([h.main.session, undefined]);
+		expect(h.log.reloadTodos).toEqual([worker.session, h.main.session]);
+		expect(h.log.pending.at(-1)).toEqual(["main steer alpha"]);
 	});
 
 	it("returning to a main session whose run awaits outside work keeps it running, not idle", async () => {
 		const h = makeHarness();
-		const worker = makeSessionStub();
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		h.sub("Worker");
 		await h.controller.focusAgent("Worker");
-		h.handledEvents.length = 0;
+		h.log.handled.length = 0;
 
 		// Main's loop stopped but its run waits on a background job or child agent.
-		h.main.setRunStartedAt(1);
-		h.main.setStreaming(false);
+		h.main.stub.runStartedAt = 1;
 		await h.controller.unfocus();
-
-		expect(h.handledEvents).toContainEqual({ type: "agent_start" });
-		expect(h.asyncWaitShows()).toBe(1);
-	});
-
-	it("re-attaching the main session refreshes the todo HUD so it can't freeze at the pre-focus snapshot (#9571)", async () => {
-		// While a subagent is focused the main session's `todo` completions never
-		// reach the HUD (the event subscription points at the subagent). Returning
-		// to the main session rebuilds the transcript from committed messages but
-		// must also reload the HUD, or it stays stuck on the pre-focus snapshot
-		// (e.g. a `todo init` 0/N) while the transcript shows current progress.
-		const h = makeHarness();
-		const worker = makeSessionStub();
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
-
-		await h.controller.focusAgent("Worker");
-		expect(h.reloadTodoSessions).toEqual([worker.session]);
-
-		await h.controller.unfocus();
-		expect(h.controller.focusedAgentId).toBeUndefined();
-		expect(h.setSessionCalls.at(-1)).toEqual([h.main.session, undefined]);
-		expect(h.reloadTodoSessions).toEqual([worker.session, h.main.session]);
-	});
-
-	it("re-renders the pending steering block against the attached session's real queue on both focus directions (#11379)", async () => {
-		// clearTransientSessionUi() disposes pendingMessagesContainer on every attach.
-		// The queue survives, but nothing repainted it, so returning from a focused
-		// agent left the steering block permanently blank. #attach() must rebuild the
-		// real container from viewSession's queue in both directions: the subagent's
-		// own queue on focus, main's queue on unfocus.
-		const h = makeHarness();
-		const worker = makeSessionStub();
-		h.main.setQueue({ steering: ["main steer alpha"] });
-		worker.setQueue({ steering: ["worker steer beta"] });
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
-
-		const rendered = () => h.pendingMessagesContainer.render(80).join("\n");
-
-		await h.controller.focusAgent("Worker");
-		expect(rendered()).toContain("worker steer beta");
-		expect(rendered()).not.toContain("main steer alpha");
-
-		await h.controller.unfocus();
-		expect(rendered()).toContain("main steer alpha");
-		expect(rendered()).not.toContain("worker steer beta");
+		expect(h.log.handled).toContainEqual({ type: "agent_start" });
+		expect(h.counts.asyncWait).toBe(1);
 	});
 
 	it("does not let a superseded focus attachment restore the worker todo HUD after unfocusing", async () => {
-		let releaseWorkerRender: (() => void) | undefined;
-		let markWorkerRenderStarted: (() => void) | undefined;
-		const workerRender = new Promise<void>(resolve => {
-			releaseWorkerRender = resolve;
-		});
-		const workerRenderStarted = new Promise<void>(resolve => {
-			markWorkerRenderStarted = resolve;
-		});
-		let renderCalls = 0;
-		const h = makeHarness({
-			renderInitialMessages: () => {
-				renderCalls++;
-				if (renderCalls !== 1) return;
-				markWorkerRenderStarted?.();
-				return workerRender;
-			},
-		});
-		const worker = makeSessionStub();
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		const gate = renderGate();
+		const h = makeHarness({ render: n => (n === 1 ? gate.hold() : undefined) });
+		h.sub("Worker");
 
 		const focus = h.controller.focusAgent("Worker");
-		await workerRenderStarted;
+		await gate.started;
 		await h.controller.unfocus();
-		expect(h.reloadTodoSessions).toEqual([h.main.session]);
-
-		releaseWorkerRender?.();
+		expect(h.log.reloadTodos).toEqual([h.main.session]);
+		gate.release();
 		await focus;
 		expect(h.controller.focusedAgentId).toBeUndefined();
-		expect(h.setSessionCalls.at(-1)).toEqual([h.main.session, undefined]);
-		expect(h.reloadTodoSessions).toEqual([h.main.session]);
+		expect(h.log.setSession.at(-1)).toEqual([h.main.session, undefined]);
+		expect(h.log.reloadTodos).toEqual([h.main.session]);
 	});
 
 	it("mid-turn attach synthesizes agent_start, and an orphaned assistant message_update gets a synthesized message_start", async () => {
 		const h = makeHarness();
-		const worker = makeSessionStub({ isStreaming: true });
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		const worker = h.sub("Worker", { isStreaming: true });
 
 		await h.controller.focusAgent("Worker");
-		expect(h.handledEvents).toEqual([{ type: "agent_start" }]);
-
+		expect(h.log.handled).toEqual([{ type: "agent_start" }]);
 		const message = { role: "assistant", content: "partial" };
 		await worker.emit({ type: "message_update", message });
-		expect(h.handledEvents.slice(1)).toEqual([
+		// Guard fires once: the second update passes through unsynthesized.
+		await worker.emit({ type: "message_update", message });
+		expect(h.log.handled.slice(1)).toEqual([
 			{ type: "message_start", message },
 			{ type: "message_update", message },
+			{ type: "message_update", message },
 		]);
-
-		// Guard fires once: subsequent updates pass through unsynthesized.
-		await worker.emit({ type: "message_update", message });
-		expect(h.handledEvents.slice(3)).toEqual([{ type: "message_update", message }]);
 	});
 
 	it("does not restart the next assistant when an older message end finishes rendering", async () => {
 		const h = makeHarness();
-		const worker = makeSessionStub({ isStreaming: true });
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		const worker = h.sub("Worker", { isStreaming: true });
 		await h.controller.focusAgent("Worker");
 		const endGate = Promise.withResolvers<void>();
 		const endStarted = Promise.withResolvers<void>();
@@ -337,546 +236,305 @@ describe("SessionFocusController", () => {
 		await worker.emit({ type: "message_start", message: next });
 		endGate.resolve();
 		await ending;
-		h.handledEvents.length = 0;
+		h.log.handled.length = 0;
 		const update = { type: "message_update", message: next };
 		await worker.emit(update);
-		expect(h.handledEvents).toEqual([update]);
+		expect(h.log.handled).toEqual([update]);
 	});
 
 	it("focusParent walks parentId to a registered non-main agent, then re-attaches the main session", async () => {
 		const h = makeHarness();
-		const parent = makeSessionStub();
-		const worker = makeSessionStub();
-		registerSub(h.registry, "Parent", parent.session, MAIN_AGENT_ID);
-		registerSub(h.registry, "Worker", worker.session, "Parent");
+		const parent = h.sub("Parent");
+		const worker = h.sub("Worker", {}, "Parent");
 
 		await h.controller.focusAgent("Worker");
 		await h.controller.focusParent();
 		expect(h.controller.focusedAgentId).toBe("Parent");
-		expect(h.setSessionCalls).toEqual([
-			[worker.session, "Worker"],
-			[parent.session, "Parent"],
-		]);
-
 		// Parent's parent is Main → unfocus back to ctx.session.
 		await h.controller.focusParent();
 		expect(h.controller.focusedAgentId).toBeUndefined();
 		expect(h.controller.target).toBeUndefined();
-		expect(h.setSessionCalls).toEqual([
+		expect(h.log.setSession).toEqual([
 			[worker.session, "Worker"],
 			[parent.session, "Parent"],
 			[h.main.session, undefined],
 		]);
 	});
 
-	it("parking the focused agent auto-unfocuses back to the main session", async () => {
+	it("reports each attached view change to extensions, and parking the focused agent returns to main (#16546)", async () => {
 		const h = makeHarness();
-		const worker = makeSessionStub();
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		h.sub("Parent", { sessionId: "parent-session" });
+		h.sub("Worker", { sessionId: "worker-session" }, "Parent");
 
 		await h.controller.focusAgent("Worker");
-		expect(h.controller.focusedAgentId).toBe("Worker");
-
+		await h.controller.focusAgent("Worker");
+		await h.controller.focusParent();
+		await h.controller.unfocus();
+		await h.controller.unfocus();
+		await h.controller.focusAgent("Worker");
+		// The reactive return is fire-and-forget: wait for the report it ends with.
+		const returned = Promise.withResolvers<void>();
+		h.onExtensionEvent(returned.resolve);
 		h.registry.setStatus("Worker", "parked");
+		await returned.promise;
 		await flushAsync();
 
-		expect(h.controller.focusedAgentId).toBeUndefined();
-		expect(h.setSessionCalls).toEqual([
-			[worker.session, "Worker"],
-			[h.main.session, undefined],
+		const change = (agentId: string | undefined, previousAgentId: string | undefined, sessionId: string) => ({
+			type: "agent_view_changed",
+			agentId,
+			previousAgentId,
+			sessionId,
+		});
+		expect(h.log.extension).toEqual([
+			change("Worker", undefined, "worker-session"),
+			change("Parent", "Worker", "parent-session"),
+			change(undefined, "Parent", "main-session"),
+			change("Worker", undefined, "worker-session"),
+			change(undefined, "Worker", "main-session"),
 		]);
+		expect(h.controller.focusedAgentId).toBeUndefined();
+		expect(h.log.setSession.at(-1)).toEqual([h.main.session, undefined]);
 	});
 
-	it("drops a slower focus that resolves after a newer request", async () => {
-		const h = makeHarness();
-		const slow = makeSessionStub();
-		const fast = makeSessionStub();
-		const { promise: slowGate, resolve: releaseSlow } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (id: string) => (id === "Slow" ? slowGate : Promise.resolve(fast.session)),
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
+	type Interrupt = (c: SessionFocusController) => unknown;
+	const focusFast: Interrupt = c => c.focusAgent("Fast");
+	it.each([
+		{ name: "a newer focus wins over a slower revive", interrupt: focusFast, expected: "Fast" },
+		{
+			name: "a newer focus drops the failure of a slower revive",
+			interrupt: focusFast,
+			fail: true,
+			expected: "Fast",
+		},
+		{ name: "returning to main drops a pending revive", interrupt: c => c.unfocus(), expected: undefined },
+		{ name: "dispose drops a pending revive", interrupt: c => c.dispose(), expected: undefined },
+		{ name: "reaffirming the view drops a pending revive", before: true, interrupt: c => c.invalidatePendingFocus() },
+		{ name: "refocusing the attached session drops a pending revive", before: true, interrupt: focusFast },
+	] as Array<{ name: string; before?: boolean; interrupt: Interrupt; fail?: boolean; expected?: string }>)(
+		"$name",
+		async ({ before, interrupt, fail, expected = before ? "Fast" : undefined }) => {
+			const fast = makeSessionStub();
+			const slow = Promise.withResolvers<AgentSession>();
+			const h = makeHarness({ ensureLive: id => (id === "Slow" ? slow.promise : Promise.resolve(fast.session)) });
+			if (before) await h.controller.focusAgent("Fast");
 
-		const slowFocus = controller.focusAgent("Slow");
-		await controller.focusAgent("Fast");
-		expect(controller.focusedAgentId).toBe("Fast");
+			const slowFocus = h.controller.focusAgent("Slow");
+			await interrupt(h.controller);
+			if (fail) slow.reject(new Error("revive failed"));
+			else slow.resolve(makeSessionStub().session);
+			await slowFocus;
+			expect(h.controller.focusedAgentId).toBe(expected);
+			expect(h.controller.target).toBe(expected ? fast.session : undefined);
+		},
+	);
 
-		releaseSlow(slow.session);
-		await slowFocus;
-		expect(controller.focusedAgentId).toBe("Fast");
-		expect(controller.target).toBe(fast.session);
-	});
-
-	it("drops a pending focus when returning to main first", async () => {
-		const h = makeHarness();
-		const slow = makeSessionStub();
-		const { promise: slowGate, resolve: releaseSlow } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (_id: string) => slowGate,
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-
-		const slowFocus = controller.focusAgent("Slow");
-		await controller.unfocus();
-		releaseSlow(slow.session);
-		await slowFocus;
-		expect(controller.focusedAgentId).toBeUndefined();
-		expect(controller.target).toBeUndefined();
-	});
-
-	it("drops the failure of a superseded focus request", async () => {
-		const h = makeHarness();
-		const fast = makeSessionStub();
-		const { promise: slowGate, reject: failSlow } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (id: string) => (id === "Slow" ? slowGate : Promise.resolve(fast.session)),
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-
-		const slowFocus = controller.focusAgent("Slow");
-		await controller.focusAgent("Fast");
-		expect(controller.focusedAgentId).toBe("Fast");
-
-		failSlow(new Error("revive failed"));
-		await slowFocus;
-		expect(controller.focusedAgentId).toBe("Fast");
-		expect(controller.target).toBe(fast.session);
-	});
-
-	it("drops a pending focus when disposed first", async () => {
-		const h = makeHarness();
-		const slow = makeSessionStub();
-		const { promise: slowGate, resolve: releaseSlow } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (_id: string) => slowGate,
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-
-		const slowFocus = controller.focusAgent("Slow");
-		controller.dispose();
-		releaseSlow(slow.session);
-		await slowFocus;
-		expect(controller.focusedAgentId).toBeUndefined();
-		expect(controller.target).toBeUndefined();
-	});
+	/** Focus `A` and hold its replay; `B`'s revive waits on `reviveB`. */
+	async function raceAgainstHeldReplay() {
+		const a = makeSessionStub();
+		const gate = renderGate();
+		const reviveB = Promise.withResolvers<AgentSession>();
+		const h = makeHarness({
+			render: () => gate.hold(),
+			ensureLive: id => (id === "A" ? Promise.resolve(a.session) : reviveB.promise),
+		});
+		const focusA = h.controller.focusAgent("A");
+		await gate.started;
+		return { h, a, gate, reviveB, focusA };
+	}
 
 	it("drops a superseded attachment once the newer request attaches", async () => {
-		const slowA = makeSessionStub();
-		const slowB = makeSessionStub();
-		const { promise: renderGate, resolve: releaseRender } = Promise.withResolvers<void>();
-		let renderCalls = 0;
-		const h = makeHarness({
-			renderInitialMessages: () => {
-				renderCalls++;
-				return renderGate;
-			},
-		});
-		const { promise: reviveB, resolve: releaseReviveB } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (id: string) => (id === "A" ? Promise.resolve(slowA.session) : reviveB),
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-
-		const focusA = controller.focusAgent("A");
-		for (let i = 0; i < 50 && renderCalls === 0; i++) await Promise.resolve();
-		expect(renderCalls).toBe(1);
-
-		const focusB = controller.focusAgent("B");
-		releaseReviveB(slowB.session);
-		// B's attach starts first and dooms A's; releasing the shared render
-		// gate lets A bail out while B runs to completion.
-		for (let i = 0; i < 50 && renderCalls < 2; i++) await Promise.resolve();
-		releaseRender();
+		const { h, gate, reviveB, focusA } = await raceAgainstHeldReplay();
+		const b = makeSessionStub();
+		const focusB = h.controller.focusAgent("B");
+		reviveB.resolve(b.session);
+		// B's attach starts first and dooms A's; releasing the shared render gate lets A bail out.
+		for (let i = 0; i < 50 && h.counts.render < 2; i++) await Promise.resolve();
+		gate.release();
 		await focusA;
 		await focusB;
-		expect(controller.focusedAgentId).toBe("B");
-		expect(h.reloadTodoSessions).toEqual([slowB.session]);
+		expect(h.controller.focusedAgentId).toBe("B");
+		expect(h.log.reloadTodos).toEqual([b.session]);
 	});
 
 	it("keeps the current attachment when a newer revive fails", async () => {
-		const slowA = makeSessionStub();
-		const { promise: renderGate, resolve: releaseRender } = Promise.withResolvers<void>();
-		let renderCalls = 0;
-		const h = makeHarness({
-			renderInitialMessages: () => {
-				renderCalls++;
-				return renderGate;
-			},
-		});
-		const { promise: reviveB, reject: failReviveB } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (id: string) => (id === "A" ? Promise.resolve(slowA.session) : reviveB),
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-
-		const focusA = controller.focusAgent("A");
-		for (let i = 0; i < 50 && renderCalls === 0; i++) await Promise.resolve();
-		expect(renderCalls).toBe(1);
-
-		const focusB = controller.focusAgent("B");
-		releaseRender();
+		const { h, a, gate, reviveB, focusA } = await raceAgainstHeldReplay();
+		const focusB = h.controller.focusAgent("B");
+		gate.release();
 		await focusA;
-		expect(controller.focusedAgentId).toBe("A");
-		expect(h.reloadTodoSessions).toEqual([slowA.session]);
+		expect(h.controller.focusedAgentId).toBe("A");
+		expect(h.log.reloadTodos).toEqual([a.session]);
 
 		const failure = new Error("revive failed");
-		failReviveB(failure);
+		reviveB.reject(failure);
 		await expect(focusB).rejects.toBe(failure);
-		expect(controller.focusedAgentId).toBe("A");
-		expect(controller.target).toBe(slowA.session);
+		expect(h.controller.focusedAgentId).toBe("A");
+		expect(h.controller.target).toBe(a.session);
 	});
 
 	it("drops a running attachment on dispose", async () => {
-		const slow = makeSessionStub();
-		const { promise: renderGate, resolve: releaseRender } = Promise.withResolvers<void>();
-		let renderCalls = 0;
-		const h = makeHarness({
-			renderInitialMessages: () => {
-				renderCalls++;
-				return renderGate;
-			},
-		});
-		const lifecycle = {
-			ensureLive: (_id: string) => Promise.resolve(slow.session),
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-
-		const focusA = controller.focusAgent("A");
-		for (let i = 0; i < 50 && renderCalls === 0; i++) await Promise.resolve();
-		expect(renderCalls).toBe(1);
-
-		controller.dispose();
-		releaseRender();
+		const { h, gate, focusA } = await raceAgainstHeldReplay();
+		h.controller.dispose();
+		gate.release();
 		await focusA;
-		expect(h.reloadTodoSessions).toEqual([]);
+		expect(h.log.reloadTodos).toEqual([]);
 	});
 
-	it("does not orphan an in-flight attach when the same session is focused again", async () => {
-		const renderStarted = Promise.withResolvers<void>();
-		const { promise: renderGate, resolve: releaseRender } = Promise.withResolvers<void>();
-		const h = makeHarness({
-			renderInitialMessages: () => {
-				renderStarted.resolve();
-				return renderGate;
-			},
-		});
-		const worker = makeSessionStub();
-		worker.setQueue({ steering: ["queued worker input"] });
-		const lifecycle = {
-			ensureLive: (_id: string) => Promise.resolve(worker.session),
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-		Object.defineProperty(h.ctx, "viewSession", { get: () => controller.target ?? h.main.session });
+	it.each([false, true])(
+		"a repeated same-session focus shares the in-flight attach outcome (fails: %p)",
+		async fail => {
+			const gate = renderGate();
+			const failure = new Error("worker replay failed");
+			const h = makeHarness({ render: n => (n === 1 ? gate.hold() : undefined) });
+			const worker = h.sub("Worker", { steering: ["queued worker input"] });
 
-		const first = controller.focusAgent("Worker");
-		await renderStarted.promise;
-
-		const second = controller.focusAgent("Worker");
-		releaseRender();
-		await first;
-		await second;
-		expect(controller.focusedAgentId).toBe("Worker");
-		expect(controller.target).toBe(worker.session);
-		expect(h.pendingMessagesContainer.render(80).join("\n")).toContain("queued worker input");
-	});
-
-	it("reports attachment failure to a repeated same-session focus request", async () => {
-		const renderStarted = Promise.withResolvers<void>();
-		const renderGate = Promise.withResolvers<void>();
-		const failure = new Error("worker replay failed");
-		let firstReplay = true;
-		const h = makeHarness({
-			renderInitialMessages: async () => {
-				if (!firstReplay) return;
-				firstReplay = false;
-				renderStarted.resolve();
-				await renderGate.promise;
-				throw failure;
-			},
-		});
-		const worker = makeSessionStub();
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
-		const first = h.controller.focusAgent("Worker");
-		await renderStarted.promise;
-		const second = h.controller.focusAgent("Worker").then(
-			() => undefined,
-			error => error,
-		);
-		await flushAsync();
-		renderGate.resolve();
-		await first;
-		expect(await second).toBe(failure);
-		expect(h.controller.focusedAgentId).toBeUndefined();
-	});
+			const first = h.controller.focusAgent("Worker");
+			await gate.started;
+			const second = h.controller.focusAgent("Worker").then(
+				() => undefined,
+				error => error,
+			);
+			await flushAsync();
+			if (fail) gate.fail(failure);
+			else gate.release();
+			await first;
+			if (fail) {
+				expect(await second).toBe(failure);
+				expect(h.controller.focusedAgentId).toBeUndefined();
+			} else {
+				expect(await second).toBeUndefined();
+				expect(h.controller.target).toBe(worker.session);
+				expect(h.log.pending.at(-1)).toContain("queued worker input");
+			}
+		},
+	);
 
 	it("attaches once when a second same-session request arrives before revive completes", async () => {
-		const h = makeHarness();
 		const worker = makeSessionStub();
-		const { promise: revive, resolve: releaseRevive } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (_id: string) => revive,
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
+		const revive = Promise.withResolvers<AgentSession>();
+		const h = makeHarness({ ensureLive: () => revive.promise });
 
-		const first = controller.focusAgent("Worker");
-		const second = controller.focusAgent("Worker");
-		expect(controller.focusedAgentId).toBeUndefined();
-
-		releaseRevive(worker.session);
+		const first = h.controller.focusAgent("Worker");
+		const second = h.controller.focusAgent("Worker");
+		expect(h.controller.focusedAgentId).toBeUndefined();
+		revive.resolve(worker.session);
 		await first;
 		await second;
-		expect(controller.focusedAgentId).toBe("Worker");
-		expect(controller.target).toBe(worker.session);
+		expect(h.controller.focusedAgentId).toBe("Worker");
+		expect(h.controller.target).toBe(worker.session);
+		expect(h.counts.render).toBe(1);
 	});
 
-	it("drops a pending revive when the current view is reaffirmed", async () => {
-		const h = makeHarness();
-		const focused = makeSessionStub();
-		const slow = makeSessionStub();
-		const { promise: slowGate, resolve: releaseSlow } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (id: string) => (id === "Slow" ? slowGate : Promise.resolve(focused.session)),
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-
-		await controller.focusAgent("Focused");
-		expect(controller.focusedAgentId).toBe("Focused");
-
-		const slowFocus = controller.focusAgent("Slow");
-		controller.invalidatePendingFocus();
-		releaseSlow(slow.session);
-		await slowFocus;
-		expect(controller.focusedAgentId).toBe("Focused");
-		expect(controller.target).toBe(focused.session);
-	});
-
-	it("drops a pending revive when the already-attached session is focused again", async () => {
-		const h = makeHarness();
-		const focused = makeSessionStub();
-		const slow = makeSessionStub();
-		const { promise: slowGate, resolve: releaseSlow } = Promise.withResolvers<AgentSession>();
-		const lifecycle = {
-			ensureLive: (id: string) => (id === "Slow" ? slowGate : Promise.resolve(focused.session)),
-		};
-		const controller = new SessionFocusController(
-			h.ctx,
-			h.registry,
-			() => lifecycle as unknown as AgentLifecycleManager,
-		);
-
-		await controller.focusAgent("Focused");
-
-		const slowFocus = controller.focusAgent("Slow");
-		await controller.focusAgent("Focused");
-		releaseSlow(slow.session);
-		await slowFocus;
-		expect(controller.focusedAgentId).toBe("Focused");
-		expect(controller.target).toBe(focused.session);
-	});
-
-	it("retries the same worker after an attachment failure", async () => {
-		let failReplay = true;
+	it("an unreported failed focus restores main delivery and the same worker can be retried (#16546)", async () => {
 		const h = makeHarness({
-			renderInitialMessages: () => {
-				if (failReplay) {
-					failReplay = false;
-					throw new Error("replay failed");
-				}
+			mainSteering: ["main input after recovery"],
+			render: n => {
+				if (n === 1) throw new Error("replay failed");
 			},
 		});
-		h.main.setQueue({ steering: ["main input after recovery"] });
-		const worker = makeSessionStub();
-		worker.setQueue({ steering: ["worker input after retry"] });
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		const worker = h.sub("Worker", { steering: ["worker input after retry"] });
+
 		await expect(h.controller.focusAgent("Worker")).rejects.toThrow("replay failed");
+		expect(h.log.extension).toEqual([]);
 		expect(h.controller.focusedAgentId).toBeUndefined();
-		expect(h.pendingMessagesContainer.render(80).join("\n")).toContain("main input after recovery");
+		expect(h.log.pending.at(-1)).toContain("main input after recovery");
 		const mainEvent = {
 			type: "message_start",
 			message: { role: "user", content: "MAIN_AFTER_FAILURE", timestamp: 1 },
 		};
 		await h.main.emit(mainEvent);
-		expect(h.handledEvents).toContainEqual(mainEvent);
-		await h.controller.focusAgent("Worker");
-		expect(h.pendingMessagesContainer.render(80).join("\n")).toContain("worker input after retry");
-		expect(h.controller.target).toBe(worker.session);
-	});
+		expect(h.log.handled).toContainEqual(mainEvent);
 
-	it("does not clear a newer focused view when an older attachment fails", async () => {
-		const replayStarted = Promise.withResolvers<void>();
-		const oldReplay = Promise.withResolvers<void>();
-		let firstReplay = true;
-		const h = makeHarness({
-			renderInitialMessages: () => {
-				if (!firstReplay) return;
-				firstReplay = false;
-				replayStarted.resolve();
-				return oldReplay.promise;
-			},
-		});
-		const first = makeSessionStub();
-		const second = makeSessionStub();
-		second.setQueue({ steering: ["newer worker input"] });
-		registerSub(h.registry, "First", first.session, MAIN_AGENT_ID);
-		registerSub(h.registry, "Second", second.session, MAIN_AGENT_ID);
-		const oldFocus = h.controller.focusAgent("First");
-		await replayStarted.promise;
-		await h.controller.focusAgent("Second");
-		oldReplay.reject(new Error("old replay failed"));
-		await oldFocus;
-		expect(h.controller.target).toBe(second.session);
-		expect(h.pendingMessagesContainer.render(80).join("\n")).toContain("newer worker input");
+		await h.controller.focusAgent("Worker");
+		expect(h.log.pending.at(-1)).toContain("worker input after retry");
+		expect(h.controller.target).toBe(worker.session);
 	});
 
 	it("retains main event delivery if its recovery replay also fails", async () => {
 		const workerFailure = new Error("worker replay failed");
 		const mainFailure = new Error("main replay failed");
-		let firstReplay = true;
 		const h = makeHarness({
-			renderInitialMessages: () => {
-				if (firstReplay) {
-					firstReplay = false;
-					throw workerFailure;
-				}
-				throw mainFailure;
+			render: n => {
+				throw n === 1 ? workerFailure : mainFailure;
 			},
 		});
-		const worker = makeSessionStub();
-		registerSub(h.registry, "Worker", worker.session, MAIN_AGENT_ID);
+		h.sub("Worker");
+
 		const failure = await h.controller.focusAgent("Worker").catch((error: unknown) => error);
 		if (!(failure instanceof AggregateError)) throw new Error("Expected both attachment errors");
 		expect(failure.errors).toEqual([workerFailure, mainFailure]);
 		const mainEvent = {
 			type: "message_start",
-			message: { role: "user", content: "MAIN_AFTER_DOUBLE_FAILURE", timestamp: 1 },
+			message: { role: "user", content: "MAIN_AFTER_DOUBLE", timestamp: 1 },
 		};
 		await h.main.emit(mainEvent);
-		expect(h.handledEvents).toContainEqual(mainEvent);
+		expect(h.log.handled).toContainEqual(mainEvent);
 		expect(h.controller.focusedAgentId).toBeUndefined();
 	});
 
-	it("does not overwrite a newer focus while recovering the main attachment", async () => {
-		const recoveryStarted = Promise.withResolvers<void>();
-		const recoveryReplay = Promise.withResolvers<void>();
-		let replay = 0;
-		const h = makeHarness({
-			renderInitialMessages: () => {
-				replay++;
-				if (replay === 1) throw new Error("worker replay failed");
-				if (replay === 2) {
-					recoveryStarted.resolve();
-					return recoveryReplay.promise;
-				}
+	it.each([
+		{
+			name: "an older attachment failing",
+			render: (n: number, gate: RenderGate) => (n === 1 ? gate.hold() : undefined),
+			settle: (gate: RenderGate) => gate.fail(new Error("old replay failed")),
+		},
+		{
+			name: "recovering main after an older attachment failed",
+			render: (n: number, gate: RenderGate) => {
+				if (n === 1) throw new Error("worker replay failed");
+				return n === 2 ? gate.hold() : undefined;
 			},
-		});
-		const first = makeSessionStub();
-		const newer = makeSessionStub();
-		newer.setQueue({ steering: ["newer view stays active"] });
-		registerSub(h.registry, "First", first.session, MAIN_AGENT_ID);
-		registerSub(h.registry, "Newer", newer.session, MAIN_AGENT_ID);
+			settle: (gate: RenderGate) => gate.release(),
+		},
+	])("does not clear a newer focused view by $name", async ({ render, settle }) => {
+		const gate = renderGate();
+		const h = makeHarness({ render: n => render(n, gate) });
+		h.sub("First");
+		const newer = h.sub("Newer", { steering: ["newer view stays active"] });
+
 		const firstFocus = h.controller.focusAgent("First");
-		await Promise.race([recoveryStarted.promise, firstFocus]);
+		await Promise.race([gate.started, firstFocus]);
 		await h.controller.focusAgent("Newer");
-		recoveryReplay.resolve();
+		settle(gate);
 		await firstFocus;
 		expect(h.controller.target).toBe(newer.session);
-		expect(h.pendingMessagesContainer.render(80).join("\n")).toContain("newer view stays active");
+		expect(h.log.pending.at(-1)).toContain("newer view stays active");
 	});
 });
 
 describe("pickRecentFocusableAgentId", () => {
-	function ref(id: string, overrides: Partial<AgentRef> = {}): AgentRef {
-		return {
-			id,
-			displayName: id,
-			kind: "sub",
-			status: "running",
-			session: null,
-			sessionFile: `${id}.jsonl`,
-			generation: 0,
-			createdAt: 1000,
-			lastActivity: 1000,
-			...overrides,
-		};
-	}
+	const ref = (id: string, overrides: Partial<AgentRef> = {}): AgentRef => ({
+		id,
+		displayName: id,
+		kind: "sub",
+		status: "running",
+		session: null,
+		sessionFile: `${id}.jsonl`,
+		generation: 0,
+		createdAt: 1000,
+		lastActivity: 1000,
+		...overrides,
+	});
 
-	it("picks the most recently active agent and keeps parked agents eligible for revive", () => {
+	it("picks the most recent focusable agent, skipping main, advisors, and aborted agents but keeping parked ones", () => {
+		const ineligible = [
+			ref(MAIN_AGENT_ID, { kind: "main", lastActivity: 9000 }),
+			ref("Advisor", { kind: "advisor", lastActivity: 8000 }),
+			ref("Dead", { status: "aborted", lastActivity: 7000 }),
+		];
 		const refs = [
+			...ineligible,
 			ref("Old", { status: "idle", lastActivity: 1000 }),
 			ref("Parked", { status: "parked", lastActivity: 2000 }),
 			ref("Live", { status: "running", lastActivity: 3000 }),
 		];
 		expect(pickRecentFocusableAgentId(refs)).toBe("Live");
 		expect(pickRecentFocusableAgentId(refs.filter(r => r.id !== "Live"))).toBe("Parked");
-	});
-
-	it("skips the main session, advisors, and aborted agents", () => {
-		const refs = [
-			ref(MAIN_AGENT_ID, { kind: "main", lastActivity: 9000 }),
-			ref("Advisor", { kind: "advisor", lastActivity: 8000 }),
-			ref("Dead", { status: "aborted", lastActivity: 7000 }),
-			ref("Worker", { status: "idle", lastActivity: 1000 }),
-		];
-		expect(pickRecentFocusableAgentId(refs)).toBe("Worker");
-	});
-
-	it("returns undefined when no agent has a focusable session state", () => {
 		expect(pickRecentFocusableAgentId([])).toBeUndefined();
-		expect(
-			pickRecentFocusableAgentId([
-				ref(MAIN_AGENT_ID, { kind: "main" }),
-				ref("Advisor", { kind: "advisor" }),
-				ref("Dead", { status: "aborted" }),
-			]),
-		).toBeUndefined();
+		expect(pickRecentFocusableAgentId(ineligible)).toBeUndefined();
 	});
 
 	it("cycles to the next-most-recent agent from the focused one, wrapping at the end", () => {
-		const refs = [
-			ref("Newest", { lastActivity: 3000 }),
-			ref("Middle", { lastActivity: 2000 }),
-			ref("Oldest", { lastActivity: 1000 }),
-		];
+		const refs = ["Newest", "Middle", "Oldest"].map((id, i) => ref(id, { lastActivity: 3000 - i * 1000 }));
 		expect(pickRecentFocusableAgentId(refs, "Newest")).toBe("Middle");
 		expect(pickRecentFocusableAgentId(refs, "Oldest")).toBe("Newest");
 		expect(pickRecentFocusableAgentId(refs, "Gone")).toBe("Newest");

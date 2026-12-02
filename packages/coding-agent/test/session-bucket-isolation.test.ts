@@ -12,8 +12,8 @@ import {
 
 const SESSION_ID = "0198aaaa-0000-7000-8000-000000000001";
 const SESSION_NAME = `2026-10-15T00-00-00-000Z_${SESSION_ID}.jsonl`;
-
 const modeBitsUnavailable = process.platform === "win32" || process.getuid?.() === 0;
+const ioError = (code: string) => Object.assign(new Error("I/O failure"), { code });
 
 describe("cross-project session bucket isolation", () => {
 	let sessionsRoot = "";
@@ -21,48 +21,37 @@ describe("cross-project session bucket isolation", () => {
 	let sessionFile = "";
 	const restoreModes: string[] = [];
 
+	async function lock(dir: string) {
+		await fs.promises.chmod(dir, 0o000);
+		restoreModes.push(dir);
+	}
+
 	beforeEach(async () => {
 		sessionsRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-session-buckets-"));
 		blockedBucket = path.join(sessionsRoot, "z-unavailable");
 		await fs.promises.mkdir(blockedBucket);
 		sessionFile = path.join(sessionsRoot, "a-readable", SESSION_NAME);
+		const timestamp = "2026-10-15T00:00:00.000Z";
 		await Bun.write(
 			sessionFile,
-			[
-				JSON.stringify({
-					type: "session",
-					version: CURRENT_SESSION_VERSION,
-					id: SESSION_ID,
-					timestamp: "2026-10-15T00:00:00.000Z",
-					cwd: "/tmp/project",
-					title: "Readable session",
-				}),
-				JSON.stringify({
-					type: "message",
-					id: "user-1",
-					timestamp: "2026-10-15T00:00:00.000Z",
-					message: { role: "user", content: "ping", timestamp: 0 },
-				}),
-			].join("\n") + "\n",
+			`${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: SESSION_ID, timestamp, cwd: "/tmp/project", title: "t" })}\n${JSON.stringify({ type: "message", id: "user-1", timestamp, message: { role: "user", content: "ping", timestamp: 0 } })}\n`,
 		);
 	});
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		for (const dir of restoreModes.splice(0)) await fs.promises.chmod(dir, 0o700);
-		if (sessionsRoot) await fs.promises.rm(sessionsRoot, { recursive: true, force: true });
+		await fs.promises.rm(sessionsRoot, { recursive: true, force: true });
 	});
 
 	it.skipIf(modeBitsUnavailable)("keeps an exact session match when an unrelated bucket is unreadable", async () => {
-		expect(await findSessionFiles(SESSION_ID, sessionsRoot)).toEqual([sessionFile]);
-		await fs.promises.chmod(blockedBucket, 0o000);
-		restoreModes.push(blockedBucket);
+		await lock(blockedBucket);
 		await expect(fs.promises.readdir(blockedBucket)).rejects.toMatchObject({ code: "EACCES" });
 
 		expect(await findSessionFiles(SESSION_ID, sessionsRoot)).toEqual([sessionFile]);
-		expect((await listAllSessions(undefined, sessionsRoot)).map(session => session.id)).toEqual([SESSION_ID]);
-		expect((await listRecentSessions({ limit: 10, sessionsRoot })).map(session => session.id)).toEqual([SESSION_ID]);
-		expect((await listRecentProjects(10, sessionsRoot)).map(project => project.latest.id)).toEqual([SESSION_ID]);
+		expect((await listAllSessions(undefined, sessionsRoot)).map(s => s.id)).toEqual([SESSION_ID]);
+		expect((await listRecentSessions({ limit: 10, sessionsRoot })).map(s => s.id)).toEqual([SESSION_ID]);
+		expect((await listRecentProjects(10, { sessionsRoot })).map(p => p.latest.id)).toEqual([SESSION_ID]);
 	});
 
 	it.each(["EACCES", "EPERM", "ENOENT", "ENOTDIR"])("discards a bucket's partial matches on %s", async code => {
@@ -71,7 +60,7 @@ describe("cross-project session bucket isolation", () => {
 		vi.spyOn(Bun.Glob.prototype, "scan").mockImplementation(async function* (this: Bun.Glob, options) {
 			if (typeof options === "object" && options.cwd === blockedBucket) {
 				yield SESSION_NAME;
-				throw Object.assign(new Error("bucket unavailable"), { code });
+				throw ioError(code);
 			}
 			yield* scan.call(this, options);
 		});
@@ -79,26 +68,21 @@ describe("cross-project session bucket isolation", () => {
 		expect(await findSessionFiles(SESSION_ID, sessionsRoot)).toEqual([sessionFile]);
 	});
 
-	it("surfaces an unexpected bucket enumeration failure during exact-id lookup", async () => {
-		const failure = Object.assign(new Error("bucket I/O failure"), { code: "EIO" });
+	it("surfaces unexpected bucket and root enumeration failures during exact-id lookup", async () => {
+		const bucketFailure = ioError("EIO");
 		vi.spyOn(Bun.Glob.prototype, "scan").mockImplementationOnce(async function* () {
 			yield SESSION_NAME;
-			throw failure;
+			throw bucketFailure;
 		});
+		await expect(findSessionFiles(SESSION_ID, sessionsRoot)).rejects.toBe(bucketFailure);
 
-		await expect(findSessionFiles(SESSION_ID, sessionsRoot)).rejects.toBe(failure);
-	});
-
-	it("surfaces an unexpected root enumeration failure during exact-id lookup", async () => {
-		const failure = Object.assign(new Error("root I/O failure"), { code: "EIO" });
-		vi.spyOn(fs.promises, "readdir").mockRejectedValueOnce(failure);
-
-		await expect(findSessionFiles(SESSION_ID, sessionsRoot)).rejects.toBe(failure);
+		const rootFailure = ioError("EIO");
+		vi.spyOn(fs.promises, "readdir").mockRejectedValueOnce(rootFailure);
+		await expect(findSessionFiles(SESSION_ID, sessionsRoot)).rejects.toBe(rootFailure);
 	});
 
 	it.skipIf(modeBitsUnavailable)("surfaces an unreadable sessions root instead of claiming it is empty", async () => {
-		await fs.promises.chmod(sessionsRoot, 0o000);
-		restoreModes.push(sessionsRoot);
+		await lock(sessionsRoot);
 		await expect(findSessionFiles(SESSION_ID, sessionsRoot)).rejects.toMatchObject({ code: "EACCES" });
 	});
 

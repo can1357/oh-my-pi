@@ -52,6 +52,8 @@ export default {
 			onChunk: opts.onChunk,
 			onStatus: opts.onStatus,
 			onReply: opts.onReply,
+			onFileChange: opts.onFileChange,
+			parentToolCallId: opts.parentToolCallId,
 			session: opts.session,
 			localRoots: resolveEvalUrlRoots(opts.session),
 		});
