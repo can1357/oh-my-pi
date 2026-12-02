@@ -3,9 +3,10 @@
  * Messages queued while the agent works (`pendingMessages` slot): steering
  * messages (Enter) and those waiting for the turn to yield (Ctrl+Q).
  *
- * - Natively (role `omp.queue`): a stack of pills, one per message: a
- *   `corner-down-right` icon, the text on one line, the total (`2 queued`)
- *   in the first pill when several wait, and an Edit control
+ * - Natively (role `omp.queue`): a stack of pills, one per message: a `send`
+ *   icon for a steering message or a `clock` icon for one waiting for the
+ *   yield (role `omp.queue.icon.<kind>`), the text on one line, the total
+ *   (`2 queued`) in the first pill when several wait, and an Edit control
  *   (`omp.queue.edit`) whose click sends `queue.edit` — answered like the
  *   dequeue key (the messages go back into the editor).
  * - In a text terminal (`src/ui/styles/dock/queue.ts`): a blank row, then per
@@ -20,10 +21,16 @@ import { formatTooltipKey } from "../keys/hints";
 
 /** Queued messages under one heading. */
 export interface QueuedMessageGroup {
-	/** `Steering`, `After yield`. */
-	readonly label: string;
+	/** Which queue the messages wait in; picks the heading and the native icon. */
+	readonly kind: "steering" | "follow-up";
 	readonly messages: readonly string[];
 }
+
+/** The heading of each kind of group. */
+export const QUEUE_LABEL: Readonly<Record<QueuedMessageGroup["kind"], string>> = {
+	steering: "Steering",
+	"follow-up": "After yield",
+};
 
 /** What the band shows; the controller feeds it from the session queue. */
 export class QueueModel {
@@ -52,12 +59,17 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 		let first = true;
 		const pills: JSXNode[] = [];
 		for (const group of groups) {
+			const label = QUEUE_LABEL[group.kind];
 			group.messages.forEach((message, index) => {
 				const lead = first && count > 1;
 				first = false;
 				pills.push(
-					<row key={`${group.label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={group.label}>
-						<icon key="icon" name="corner-down-right" />
+					<row key={`${label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={label}>
+						<icon
+							key="icon"
+							name={group.kind === "steering" ? "send" : "clock"}
+							role={`omp.queue.icon.${group.kind}`}
+						/>
 						<text key="text" text={queuedLine(message)} wrap="none" truncate="end" grow={1} />
 						{lead && (
 							<badge
