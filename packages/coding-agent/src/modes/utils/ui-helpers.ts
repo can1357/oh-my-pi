@@ -1141,8 +1141,8 @@ export class UiHelpers {
 		queue.onEdit = () => this.ctx.handleDequeue();
 		queue.groups.set(
 			[
-				{ label: "Steering", messages: steeringMessages },
-				{ label: "After yield", messages: followUpMessages },
+				{ kind: "steering" as const, label: "Steering", messages: steeringMessages },
+				{ kind: "follow-up" as const, label: "After yield", messages: followUpMessages },
 			].filter(group => group.messages.length > 0),
 		);
 	}
