@@ -1,17 +1,28 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import type { ServerWebSocket } from "bun";
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { type as schemaType } from "@oh-my-pi/omptype";
 import { streamOpenAIResponses, type OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type {
+	AssistantMessage,
+	AssistantMessageEventStream,
 	Context,
 	Model,
 	ProviderResponseMetadata,
 	ProviderSessionState,
 	SimpleStreamOptions,
+	Tool,
 } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { endpoint as createEndpoint, send, sse, textEvents } from "./fixtures/openai-responses-server";
+import {
+	endpoint as createEndpoint,
+	type EndpointBehavior,
+	type EndpointSetup,
+	type ResponsesSocket,
+	type ResponsesWireEvent,
+	send,
+	sse,
+	textEvents,
+} from "./fixtures/openai-responses-server";
 
 const EventedWebSocket = require("ws") as { prototype: WebSocket };
 
@@ -20,13 +31,20 @@ afterEach(async () => {
 	for (const dispose of resources.splice(0)) await dispose();
 });
 
-function endpoint(
-	behavior?: (socket: ServerWebSocket<{ id: number }>, body: Record<string, unknown>, index: number) => void,
-	setup?: {
-		rejectUpgrade?: (request: Request) => Response | undefined | Promise<Response | undefined>;
-		httpResponse?: (body: Record<string, unknown>) => Response | undefined;
-	},
-) {
+type Answer = string | ResponsesWireEvent[] | ((socket: ResponsesSocket) => void);
+
+/** Answers WS request N with the Nth answer (the last repeats): text reply `resp_N`, raw frames, or a socket action. */
+function script(...answers: Answer[]): EndpointBehavior {
+	return (socket, _body, index) => {
+		const answer = answers[Math.min(index, answers.length) - 1];
+		if (typeof answer === "string") send(socket, textEvents(answer, `resp_${index}`));
+		else if (Array.isArray(answer)) send(socket, answer);
+		else answer?.(socket);
+	};
+}
+
+/** Loopback endpoint plus a provider session and WS-preferring call helpers. */
+function endpoint(behavior?: EndpointBehavior, setup?: EndpointSetup) {
 	const wire = createEndpoint(behavior, setup);
 	const providerSessionState = new Map<string, ProviderSessionState>();
 	const model: Model<"openai-responses"> = {
@@ -41,646 +59,474 @@ function endpoint(
 		streamFirstEventTimeoutMs: 1000,
 		streamIdleTimeoutMs: 1000,
 	};
-	resources.push(async () => {
+	const ws = { ...options, preferWebsockets: true };
+	const closeAll = () => {
 		for (const state of providerSessionState.values()) state.close();
+	};
+	resources.push(async () => {
+		closeAll();
 		await wire.server.stop(true);
 	});
-	return { ...wire, model, context, options, providerSessionState };
+	const simple = (extra: SimpleStreamOptions = {}, ctx = context, mdl: Model = model) =>
+		streamSimple(mdl, ctx, { ...ws, ...extra }).result();
+	return {
+		...wire,
+		model,
+		context,
+		options,
+		ws,
+		providerSessionState,
+		closeAll,
+		simple,
+		run: (extra: OpenAIResponsesOptions = {}, ctx = context, mdl = model) =>
+			streamOpenAIResponses(mdl, ctx, { ...ws, ...extra }).result(),
+		release: (sessionId: string) => {
+			for (const state of providerSessionState.values()) state.releaseSession?.(sessionId);
+		},
+		/** Context continuing `base` after `prev` with a new user turn. */
+		next: (prev: AssistantMessage, text = "Next", base = context): Context => ({
+			messages: [...base.messages, prev, { role: "user", content: text, timestamp: 2 }],
+		}),
+		counts: () => ({ ws: wire.requests.length, upgrades: wire.upgrades.length, http: wire.httpRequests.length }),
+		/** `<previous_response_id or "full">:<input length>` for each WS request. */
+		chain: () =>
+			wire.requests.map(({ body }) => `${body.previous_response_id ?? "full"}:${(body.input as unknown[]).length}`),
+		/** Runs `turns` SDK turns ("Hello", "Next 2", …), each expected to stop, on one growing context. */
+		async converse(turns: number, perTurn?: (turn: number, ctx: Context) => SimpleStreamOptions, mdl: Model = model) {
+			const ctx: Context = { messages: [...context.messages] };
+			const results: AssistantMessage[] = [];
+			for (let turn = 1; turn <= turns; turn++) {
+				if (turn > 1) ctx.messages.push({ role: "user", content: `Next ${turn}`, timestamp: turn });
+				const result = await simple(perTurn?.(turn, ctx), ctx, mdl);
+				expect(result.stopReason).toBe("stop");
+				ctx.messages.push(result);
+				results.push(result);
+			}
+			return results;
+		},
+	};
 }
+
+const errorFrame = (code: string | undefined, message: string, extra = {}, status?: number) => ({
+	type: "error",
+	...(status === undefined ? {} : { status }),
+	error: { ...extra, code, message },
+});
+const STALE = errorFrame("previous_response_not_found", "previous_response_id not found");
+const INVALID = { type: "invalid_request_error" };
+const STRICT_SCHEMA = "Invalid schema for function: strict tool parameters schema";
+
+const failedFrame = (error: Record<string, unknown>, outputTokens = 0, output: unknown[] = []) => ({
+	type: "response.failed",
+	response: {
+		id: "resp_failed",
+		status: "failed",
+		error,
+		usage: { input_tokens: 0, output_tokens: outputTokens },
+		output,
+	},
+});
+
+const emptyCompleted = (id: string) => ({
+	type: "response.completed",
+	response: { id, status: "completed", output: [], usage: { input_tokens: 0, output_tokens: 0 } },
+});
+
+const textResult = (text: string) => ({ stopReason: "stop", content: [{ type: "text", text }] });
+
+function expectText(result: AssistantMessage | undefined, text: string): void {
+	expect(result).toMatchObject(textResult(text));
+}
+
+function withLookup(context: Context, extra: Partial<Tool> = {}): Context {
+	const tool = { name: "lookup", description: "Look up", parameters: schemaType({ query: "string" }), ...extra };
+	return { ...context, messages: [...context.messages], tools: [tool] };
+}
+
+async function collect(stream: AssistantMessageEventStream) {
+	let deltas = "";
+	for await (const event of stream) if (event.type === "text_delta") deltas += event.delta;
+	return { deltas, result: await stream.result() };
+}
+
+/** Real time plus an adjustable offset, restored after the test. */
+function shiftClock() {
+	const real = Date.now.bind(Date);
+	const state = { offset: 0 };
+	const clock = spyOn(Date, "now").mockImplementation(() => real() + state.offset);
+	resources.push(async () => {
+		clock.mockRestore();
+	});
+	return state;
+}
+
+const PATCH = "*** Begin Patch\n*** End Patch\n";
+const toolKinds = {
+	function: { name: "lookup", value: '{"query":"hello"}', args: { query: "hello" }, callType: "function_call" },
+	custom: { name: "apply_patch", value: PATCH, args: { input: PATCH }, callType: "custom_tool_call" },
+} as const;
+
+/** A streamed function or custom tool call `call_<n>` completing response `resp_tool_<n>`. */
+function callEvents(kind: keyof typeof toolKinds, value: string, n: number): ResponsesWireEvent[] {
+	const { name, callType } = toolKinds[kind];
+	const id = `resp_tool_${n}`;
+	const field = kind === "function" ? "arguments" : "input";
+	const deltaType =
+		kind === "function" ? "response.function_call_arguments.delta" : "response.custom_tool_call_input.delta";
+	const item = { type: callType, id: `item_${n}`, call_id: `call_${n}`, name, [field]: value, status: "completed" };
+	return [
+		{ type: "response.created", response: { id } },
+		{ type: "response.output_item.added", output_index: 0, item: { ...item, [field]: "", status: "in_progress" } },
+		{ type: deltaType, output_index: 0, item_id: item.id, delta: value },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{ type: "response.completed", response: { id, status: "completed", output: [item] } },
+	];
+}
+
+/** Answers each tool call with `result <turn>`; the last of `turns` must stop, earlier ones use tools. */
+async function toolTurns(call: (context: Context) => Promise<AssistantMessage>, context: Context, turns = 3) {
+	const results: AssistantMessage[] = [];
+	for (let turn = 1; turn <= turns; turn++) {
+		const result = await call(context);
+		expect(result.stopReason).toBe(turn === turns ? "stop" : "toolUse");
+		context.messages.push(result);
+		results.push(result);
+		const toolCall = result.content.find(block => block.type === "toolCall");
+		if (toolCall?.type !== "toolCall") continue;
+		context.messages.push({
+			role: "toolResult",
+			toolCallId: toolCall.id,
+			toolName: toolCall.name,
+			content: [{ type: "text", text: `result ${turn}` }],
+			isError: false,
+			timestamp: turn + 1,
+		});
+	}
+	return results;
+}
+
+const denyPayload = () => {
+	throw new Error("payload denied by caller");
+};
+const injectAnchor = (payload: unknown) => ({ ...(payload as object), previous_response_id: "resp_foreign" });
+/** [name, options, stop reason, error message, upgrades]; the payload hook still runs exactly once. */
+const localRejections: Array<[string, OpenAIResponsesOptions, string, string, number]> = [
+	["an already-aborted signal", { signal: AbortSignal.abort() }, "aborted", "aborted", 0],
+	["a throwing payload hook", { onPayload: denyPayload }, "error", "payload denied by caller", 0],
+	["a hook-injected previous_response_id", { onPayload: injectAnchor }, "error", "previous_response_id", 1],
+	["background mode", { extraBody: { background: true } }, "error", "background: true", 1],
+];
+
+const close: Answer = socket => socket.close(1011, "dropped");
+const closeAfterOutput: Answer = socket => {
+	send(socket, textEvents("PARTIAL", "resp_partial").slice(0, 4));
+	close(socket);
+};
+const noCache = { cacheRetention: "none" } as const;
+/** [name, first answer, visible deltas, next reply text, first-call options, next-call options] */
+const wireFailures: Array<[string, Answer, string, string, OpenAIResponsesOptions, OpenAIResponsesOptions]> = [
+	["an error frame", [errorFrame("rate_limit_exceeded", "Deliberate rejection")], "", "AFTER", {}, {}],
+	["a malformed frame", socket => socket.send("not JSON"), "", "AFTER", {}, {}],
+	["a close", close, "", "HTTP", {}, {}],
+	["a close without a logical sessionId", close, "", "AFTER", { sessionId: undefined }, { sessionId: undefined }],
+	["a close, cache off, before an auth change", close, "", "HTTP", noCache, { ...noCache, apiKey: "new-key" }],
+	["a close after visible output", closeAfterOutput, "PARTIAL", "HTTP", {}, {}],
+];
+
+const REASONING_ITEM = { type: "reasoning", id: "item", summary: [] };
+const STALE_ERROR = { code: "previous_response_not_found", type: "invalid_request_error", message: "not found" };
+/** [name, frames answering the anchored turn, visible deltas, generated output tokens] */
+const anchorFailures: Array<[string, ResponsesWireEvent[], string, number]> = [
+	["an unknown error", [errorFrame("invalid_request_error", "Unknown request failure")], "", 0],
+	["a generation failure", [failedFrame({ code: "server_error", message: "Generation failed" })], "", 0],
+	["a stale error after response.created", [{ type: "response.created", response: { id: "started" } }, STALE], "", 0],
+	["a stale error after output", [...textEvents("PARTIAL", "resp_partial").slice(0, 4), STALE], "PARTIAL", 0],
+	["a stale failure with generated usage", [failedFrame(STALE_ERROR, 3)], "", 3],
+	["a stale failure with generated output", [failedFrame(STALE_ERROR, 0, [REASONING_ITEM])], "", 0],
+];
+
+/** An upgrade response that stays pending until test cleanup. */
+function stalledUpgrade() {
+	const upgrade = Promise.withResolvers<Response>();
+	resources.unshift(async () => {
+		upgrade.resolve(new Response("Late upgrade rejection", { status: 426 }));
+	});
+	return upgrade.promise;
+}
+
+const marked = (text: string) => [{ type: "input_text", text, prompt_cache_breakpoint: { mode: "explicit" } }];
 
 // These tests exercise the public provider stream against real Bun HTTP/WS endpoints.
 describe("standard OpenAI Responses WebSocket opt-in", () => {
-	it("keeps a gateway on HTTP/SSE without explicit opt-in", async () => {
-		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, fixture.options).result();
-		expect(result.stopReason).toBe("stop");
-		expect(result.content).toMatchObject([{ type: "text", text: "HTTP" }]);
-		expect(fixture.httpRequests).toHaveLength(1);
-		expect(fixture.upgrades).toHaveLength(0);
-	});
-
-	it("runs an explicit WS payload hook for an already-aborted request without connecting", async () => {
-		const fixture = endpoint();
+	it.each(localRejections)("settles %s locally", async (_name, extra, stopReason, message, upgrades) => {
+		const f = endpoint();
 		let payloadCalls = 0;
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-			signal: AbortSignal.abort(),
-			onPayload: () => {
-				payloadCalls++;
-			},
-		}).result();
-		expect(result.stopReason).toBe("aborted");
+		const onPayload: OpenAIResponsesOptions["onPayload"] = (payload, model) => {
+			payloadCalls++;
+			return extra.onPayload?.(payload, model);
+		};
+		const result = await f.run({ ...extra, onPayload });
+		expect(result).toMatchObject({ stopReason, errorMessage: expect.stringContaining(message) });
 		expect(payloadCalls).toBe(1);
-		expect(fixture.upgrades).toHaveLength(0);
-		expect(fixture.httpRequests).toHaveLength(0);
-	});
-
-	it("does not connect when a payload hook rejects the candidate", async () => {
-		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-			onPayload: () => {
-				throw new Error("payload denied by caller");
-			},
-		}).result();
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("payload denied by caller");
-		expect(fixture.upgrades).toHaveLength(0);
-		expect(fixture.requests).toHaveLength(0);
+		expect(f.counts()).toEqual({ ws: 0, upgrades, http: 0 });
 	});
 
 	it("rebuilds HTTP storage controls and reapplies payload replacement after a rejected upgrade", async () => {
-		const fixture = endpoint(undefined, { rejectUpgrade: () => new Response("SSE only", { status: 404 }) });
+		const f = endpoint(undefined, { rejectUpgrade: () => new Response("SSE only", { status: 404 }) });
 		const stores: unknown[] = [];
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
+		const result = await f.run({
 			statefulResponses: true,
 			onPayload: payload => {
 				const body = payload as Record<string, unknown>;
 				stores.push(body.store);
 				return { ...body, metadata: { candidate: body.store ? "http" : "ws" } };
 			},
-		}).result();
-		expect(result.content).toMatchObject([{ type: "text", text: "HTTP" }]);
+		});
+		expectText(result, "HTTP");
 		expect(stores).toEqual([false, true]);
-		expect(fixture.httpRequests[0]).toMatchObject({ store: true, metadata: { candidate: "http" } });
-		expect(fixture.httpRequests[0]?.previous_response_id).toBeUndefined();
-		expect(fixture.requests).toHaveLength(0);
+		expect(f.httpRequests[0]).toMatchObject({ store: true, metadata: { candidate: "http" } });
+		expect(f.httpRequests[0]).not.toHaveProperty("previous_response_id");
+		expect(f.requests).toHaveLength(0);
 	});
 
-	it("reports the physical handshake once instead of stale headers for each reused-socket generation", async () => {
-		const fixture = endpoint();
-		const responses: ProviderResponseMetadata[] = [];
-		const options = {
-			...fixture.options,
-			preferWebsockets: true,
-			onResponse: (response: ProviderResponseMetadata) => {
-				responses.push(response);
-			},
-		};
-		for (let turn = 0; turn < 2; turn++) {
-			expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe(
-				"stop",
-			);
-		}
-		expect(fixture.requests).toHaveLength(2);
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(responses).toHaveLength(1);
-		expect(responses[0]?.metadata).toEqual({ transport: "websocket", phase: "handshake" });
-		expect(responses[0]?.requestId).toBeUndefined();
+	it("does not retry a forbidden upgrade or fall back to HTTP", async () => {
+		const f = endpoint(undefined, { rejectUpgrade: () => new Response("WebSocket unavailable", { status: 403 }) });
+		expect((await f.run()).stopReason).toBe("error");
+		expect(f.counts()).toEqual({ ws: 0, upgrades: 1, http: 0 });
 	});
 
 	it("finishes response.done even when local handling crosses the first-event deadline", async () => {
-		let now = Date.now();
-		const clock = spyOn(Date, "now").mockImplementation(() => now);
-		try {
-			const fixture = endpoint(socket => {
-				send(socket, [{ ...textEvents("WS", "resp_done").at(-1)!, type: "response.done" }]);
-			});
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-				...fixture.options,
-				preferWebsockets: true,
-				streamIdleTimeoutMs: 5000,
-				onSseEvent: event => {
-					if (event.event === "response.done") now += 2000;
-				},
-			}).result();
-			expect(result.stopReason).toBe("stop");
-			expect(result.responseId).toBe("resp_done");
-			expect(result.usage.input).toBe(5);
-			expect(fixture.requests).toHaveLength(1);
-		} finally {
-			clock.mockRestore();
-		}
+		const clock = shiftClock();
+		const f = endpoint(script([{ ...textEvents("WS", "resp_done").at(-1), type: "response.done" }]));
+		const result = await f.run({
+			streamIdleTimeoutMs: 5000,
+			onSseEvent: event => {
+				if (event.event === "response.done") clock.offset += 2000;
+			},
+		});
+		expect(result).toMatchObject({ stopReason: "stop", responseId: "resp_done", usage: { input: 5 } });
+		expect(f.requests).toHaveLength(1);
 	});
 
-	it("uses response.create on the standard path with unchanged auth and custom headers", async () => {
-		const fixture = endpoint();
+	it("sends response.create with unchanged headers on one socket, reporting one handshake despite a throwing observer", async () => {
+		const f = endpoint(script("TURN 1", "TURN 2"));
+		const responses: ProviderResponseMetadata[] = [];
 		const observed: string[] = [];
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
+		const options: OpenAIResponsesOptions = {
 			headers: { "X-Test-Header": "preserved", "OpenAI-Organization": "test-org" },
+			onResponse: response => {
+				responses.push(response);
+			},
 			onSseEvent: event => {
 				if (event.event) observed.push(event.event);
+				if (event.event === "response.output_text.delta") throw new Error("Diagnostic observer failed");
 			},
-		}).result();
-		expect(result.stopReason).toBe("stop");
-		expect(result.content).toMatchObject([{ type: "text", text: "WS" }]);
-		expect(result.usage.input).toBe(5);
-		expect(result.usage.output).toBe(3);
-		expect(fixture.upgrades[0]?.path).toBe("/v1/responses");
-		expect(fixture.upgrades[0]?.headers.get("authorization")).toBe("Bearer test-key");
-		expect(fixture.upgrades[0]?.headers.get("x-test-header")).toBe("preserved");
-		expect(fixture.upgrades[0]?.headers.get("openai-organization")).toBe("test-org");
-		expect(fixture.upgrades[0]?.headers.get("openai-beta")).toBeNull();
-		expect(fixture.requests[0]?.body).toMatchObject({ type: "response.create", model: fixture.model.id });
-		expect(fixture.requests[0]?.body.stream).toBeUndefined();
-		expect(fixture.requests[0]?.body.background).toBeUndefined();
-		expect(fixture.httpRequests).toHaveLength(0);
-		expect(observed).toContain("response.output_text.delta");
+		};
+		for (const turn of [1, 2])
+			expect(await f.run(options)).toMatchObject({ ...textResult(`TURN ${turn}`), usage: { input: 5, output: 3 } });
+		expect(observed.filter(event => event === "response.output_text.delta")).toHaveLength(2);
+		expect(responses.map(response => response.metadata)).toEqual([{ transport: "websocket", phase: "handshake" }]);
+		expect(responses[0]?.requestId).toBeUndefined();
+		const upgrade = f.upgrades[0];
+		expect(upgrade?.path).toBe("/v1/responses");
+		expect(upgrade?.headers.get("authorization")).toBe("Bearer test-key");
+		expect(upgrade?.headers.get("x-test-header")).toBe("preserved");
+		expect(upgrade?.headers.get("openai-organization")).toBe("test-org");
+		expect(upgrade?.headers.get("openai-beta")).toBeNull();
+		expect(f.requests[0]?.body).toMatchObject({ type: "response.create", model: f.model.id });
+		expect(f.requests[0]?.body).not.toHaveProperty("stream");
+		expect(f.requests[0]?.body).not.toHaveProperty("background");
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
 	});
 
-	it("honors explicit transport preferences over an injected fetch", async () => {
-		const fixture = endpoint();
-		let fetchCalls = 0;
-		const customFetch = Object.assign(
-			(...args: Parameters<typeof fetch>) => {
-				fetchCalls++;
-				return fetch(...args);
-			},
-			{ preconnect: fetch.preconnect },
-		);
-		const model = { ...fixture.model, preferWebsockets: true };
-		const options = { ...fixture.options, fetch: customFetch };
-		const modelOptIn = await streamOpenAIResponses(model, fixture.context, options).result();
-		expect(modelOptIn.content).toMatchObject([{ type: "text", text: "WS" }]);
-		expect(fetchCalls).toBe(0);
-
-		const requestOptOut = await streamOpenAIResponses(model, fixture.context, {
-			...options,
-			preferWebsockets: false,
-		}).result();
-		expect(requestOptOut.content).toMatchObject([{ type: "text", text: "HTTP" }]);
-		expect(fetchCalls).toBe(1);
-
-		const modelOptOut = await streamOpenAIResponses({ ...model, preferWebsockets: false }, fixture.context, {
-			...options,
-			preferWebsockets: true,
-		}).result();
-		expect(modelOptOut.content).toMatchObject([{ type: "text", text: "HTTP" }]);
-		expect(fetchCalls).toBe(2);
-		expect(fixture.requests).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(2);
+	it("stays on HTTP/SSE without opt-in and honors explicit transport preferences over an injected fetch", async () => {
+		const f = endpoint();
+		const fetchMock = mock((input: string | URL | Request, init?: RequestInit) => fetch(input, init));
+		const options = { ...f.options, fetch: Object.assign(fetchMock, { preconnect: fetch.preconnect }) };
+		const call = (preferWebsockets?: boolean, extra: OpenAIResponsesOptions = {}) =>
+			streamOpenAIResponses({ ...f.model, preferWebsockets }, f.context, { ...options, ...extra }).result();
+		expectText(await call(undefined), "HTTP");
+		expectText(await call(true), "WS");
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expectText(await call(true, { preferWebsockets: false }), "HTTP");
+		expectText(await call(false, { preferWebsockets: true }), "HTTP");
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 3 });
 	});
 
 	it("omits SSE-only WS options while preserving HTTP and payload hooks", async () => {
-		const fixture = endpoint(
-			(socket, body) => {
-				const metadata = body.metadata as { source?: string } | undefined;
-				if (
-					"stream" in body ||
-					"stream_options" in body ||
-					body.custom_gateway_field !== "same" ||
-					metadata?.source !== "hook"
-				) {
-					socket.send(
-						JSON.stringify({
-							type: "error",
-							error: { code: "invalid_parameter", message: "Invalid response.create fields" },
-						}),
-					);
-					return;
-				}
-				send(socket, textEvents("WS accepted", "resp_valid_ws"));
-			},
-			{
-				httpResponse: body => {
-					const streamOptions = body.stream_options as { include_obfuscation?: boolean } | undefined;
-					return body.stream === true && streamOptions?.include_obfuscation === false
-						? undefined
-						: Response.json({ error: { message: "Missing SSE obfuscation options" } }, { status: 400 });
-				},
-			},
-		);
-		const model: Model<"openai-responses"> = {
-			...fixture.model,
-			compat: { ...fixture.model.compat, supportsObfuscationOptOut: true },
-		};
-		const options: OpenAIResponsesOptions = {
-			...fixture.options,
+		const f = endpoint();
+		const model = { ...f.model, compat: { ...f.model.compat, supportsObfuscationOptOut: true } };
+		const hooks: OpenAIResponsesOptions = {
 			extraBody: { custom_gateway_field: "same" },
 			onPayload: payload => ({ ...(payload as object), metadata: { source: "hook" } }),
 		};
-		const http = await streamOpenAIResponses(model, fixture.context, options).result();
-		expect(http.stopReason).toBe("stop");
-		expect(http.content).toContainEqual(expect.objectContaining({ type: "text", text: "HTTP" }));
-		const ws = await streamOpenAIResponses(model, fixture.context, { ...options, preferWebsockets: true }).result();
-		expect(ws.stopReason).toBe("stop");
-		expect(ws.content).toContainEqual(expect.objectContaining({ type: "text", text: "WS accepted" }));
-		expect(fixture.httpRequests).toHaveLength(1);
-		expect(fixture.requests).toHaveLength(1);
+		expectText(await f.run({ ...hooks, preferWebsockets: false }, f.context, model), "HTTP");
+		expectText(await f.run(hooks, f.context, model), "WS");
+		const shared = { custom_gateway_field: "same", metadata: { source: "hook" } };
+		expect(f.httpRequests[0]).toMatchObject({ ...shared, stream: true });
+		expect(f.httpRequests[0]?.stream_options).toMatchObject({ include_obfuscation: false });
+		expect(f.requests[0]?.body).toMatchObject(shared);
+		expect(f.requests[0]?.body).not.toHaveProperty("stream");
+		expect(f.requests[0]?.body).not.toHaveProperty("stream_options");
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 1 });
 	});
 
 	it("continues three SDK turns from the complete local transcript with store:false on one socket", async () => {
-		const fixture = endpoint((socket, body, index) => {
-			const input = body.input as Array<{ role?: string; content?: Array<{ text?: string }> }>;
-			const expectedText = index === 1 ? "Hello" : `Turn ${index}`;
-			if (
-				body.store !== false ||
-				body.previous_response_id !== (index === 1 ? undefined : `resp_${index - 1}`) ||
-				input.length !== 1 ||
-				input[0]?.role !== "user" ||
-				input[0]?.content?.[0]?.text !== expectedText
-			) {
-				send(socket, [
-					{ type: "error", error: { code: "invalid_request", message: "Invalid conversation continuation" } },
-				]);
-				return;
-			}
-			send(socket, textEvents(`Accepted ${expectedText}`, `resp_${index}`));
-		});
-		const options = { ...fixture.options, preferWebsockets: true, storeResponses: false };
-		const context: Context = { messages: [...fixture.context.messages] };
-		for (const turn of [1, 2, 3]) {
-			if (turn > 1) context.messages.push({ role: "user", content: `Turn ${turn}`, timestamp: turn });
-			const result = await streamSimple(fixture.model, context, options).result();
-			expect(result.stopReason).toBe("stop");
-			expect(result.content).toMatchObject([
-				{ type: "text", text: `Accepted ${turn === 1 ? "Hello" : `Turn ${turn}`}` },
-			]);
-			context.messages.push(result);
-		}
-		expect(fixture.requests).toHaveLength(3);
-		expect(fixture.requests.map(request => request.connection)).toEqual([1, 1, 1]);
-		expect(fixture.requests.map(request => request.body.previous_response_id)).toEqual([
-			undefined,
-			"resp_1",
-			"resp_2",
-		]);
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
+		const f = endpoint();
+		await f.converse(3, () => ({ storeResponses: false }));
+		expect(f.requests.map(request => request.body.store)).toEqual([false, false, false]);
+		expect(f.requests.map(request => request.connection)).toEqual([1, 1, 1]);
+		expect(f.chain()).toEqual(["full:1", "resp_1:1", "resp_2:1"]);
+		expect(f.requests.map(request => request.body.input)).toMatchObject(
+			["Hello", "Next 2", "Next 3"].map(text => [{ role: "user", content: [{ text }] }]),
+		);
+		expect(f.counts()).toEqual({ ws: 3, upgrades: 1, http: 0 });
 	});
 
-	it("continues streamed function and custom tools using only each new result across three SDK turns", async () => {
-		for (const kind of ["function", "custom"] as const) {
-			const name = kind === "function" ? "lookup" : "apply_patch";
-			const callType = kind === "function" ? "function_call" : "custom_tool_call";
-			const fixture = endpoint((socket, body, index) => {
-				const input = body.input as Array<{ type?: string; call_id?: string; output?: string; role?: string }>;
-				const valid =
-					index === 1
-						? body.previous_response_id === undefined && input.length === 1 && input[0]?.role === "user"
-						: body.previous_response_id === `resp_tool_${index - 1}` &&
-							input.length === 1 &&
-							input[0]?.type === `${callType}_output` &&
-							input[0]?.call_id === `call_${index - 1}` &&
-							input[0]?.output === `result ${index - 1}`;
-				if (!valid) {
-					send(socket, [
-						{ type: "error", error: { code: "invalid_request", message: "Missing anchored tool result" } },
-					]);
-					return;
-				}
-				if (index === 3) {
-					send(socket, textEvents("Both results accepted", "resp_done"));
-					return;
-				}
-				const value = kind === "function" ? '{"query":"hello"}' : "*** Begin Patch\n*** End Patch\n";
-				const field = kind === "function" ? "arguments" : "input";
-				const item = {
-					type: callType,
-					id: `${kind === "function" ? "fc" : "ctc"}_${index}`,
-					call_id: `call_${index}`,
-					name,
-					[field]: value,
-					status: "completed",
-				};
-				send(socket, [
-					{ type: "response.created", response: { id: `resp_tool_${index}` } },
-					{
-						type: "response.output_item.added",
-						output_index: 0,
-						item: { ...item, [field]: "", status: "in_progress" },
-					},
-					{
-						type:
-							kind === "function"
-								? "response.function_call_arguments.delta"
-								: "response.custom_tool_call_input.delta",
-						output_index: 0,
-						item_id: item.id,
-						delta: value,
-					},
-					{ type: "response.output_item.done", output_index: 0, item },
-					{
-						type: "response.completed",
-						response: { id: `resp_tool_${index}`, status: "completed", output: [item] },
-					},
-				]);
-			});
-			const model = { ...fixture.model, ...(kind === "custom" ? { applyPatchToolType: "freeform" as const } : {}) };
-			const context: Context = {
-				...fixture.context,
-				messages: [...fixture.context.messages],
-				tools: [{ name, description: "Use the tool", parameters: schemaType({ query: "string" }) }],
-			};
-			const options = { ...fixture.options, preferWebsockets: true };
-			for (const turn of [1, 2, 3]) {
-				const result = await streamSimple(model, context, options).result();
-				expect(result.stopReason).toBe(turn === 3 ? "stop" : "toolUse");
-				context.messages.push(result);
-				if (turn === 3) {
-					expect(result.content).toMatchObject([{ type: "text", text: "Both results accepted" }]);
-					continue;
-				}
-				const toolCall = result.content.find(block => block.type === "toolCall");
-				if (toolCall?.type !== "toolCall") throw new Error("Expected streamed tool call");
-				expect(toolCall.arguments).toEqual(
-					kind === "function" ? { query: "hello" } : { input: "*** Begin Patch\n*** End Patch\n" },
-				);
-				context.messages.push({
-					role: "toolResult",
-					toolCallId: toolCall.id,
-					toolName: toolCall.name,
-					content: [{ type: "text", text: `result ${turn}` }],
-					isError: false,
-					timestamp: turn + 1,
-				});
-			}
-			expect(fixture.requests).toHaveLength(3);
-			expect(fixture.requests.map(request => request.connection)).toEqual([1, 1, 1]);
-			expect(fixture.upgrades).toHaveLength(1);
-			expect(fixture.httpRequests).toHaveLength(0);
-		}
+	it.each([
+		["function", false],
+		["custom", false],
+		["function", true],
+	] as const)("continues %s tool calls with only each new result (explicit cache: %s)", async (kind, explicit) => {
+		const { name, value, args, callType } = toolKinds[kind];
+		const f = endpoint(script(callEvents(kind, value, 1), callEvents(kind, value, 2), "Done"));
+		const base = explicit ? getBundledModel("openai", "gpt-5.6") : f.model;
+		const freeform = kind === "custom" ? { applyPatchToolType: "freeform" as const } : {};
+		const model = { ...base, baseUrl: f.model.baseUrl, ...freeform };
+		const context = withLookup(f.context, { name });
+		const options: SimpleStreamOptions = explicit ? { promptCache: { mode: "explicit" } } : {};
+		const results = await toolTurns(ctx => f.simple(options, ctx, model), context);
+		expectText(results[2], "Done");
+		for (const result of results.slice(0, 2))
+			expect(result.content).toContainEqual(expect.objectContaining({ type: "toolCall", arguments: args }));
+		expect(f.chain()).toEqual(["full:1", "resp_tool_1:1", "resp_tool_2:1"]);
+		expect(f.requests[0]?.body.input).toMatchObject([{ role: "user" }]);
+		expect(JSON.stringify(f.requests[0]?.body.input).includes("prompt_cache_breakpoint")).toBe(explicit);
+		const output = (n: number) => (explicit ? marked(`result ${n}`) : `result ${n}`);
+		expect(f.requests.slice(1).map(request => request.body.input)).toEqual(
+			[1, 2].map(n => [
+				expect.objectContaining({ type: `${callType}_output`, call_id: `call_${n}`, output: output(n) }),
+			]),
+		);
+		expect(f.requests.map(request => request.connection)).toEqual([1, 1, 1]);
+		expect(f.counts()).toEqual({ ws: 3, upgrades: 1, http: 0 });
 	});
 
 	it("replays complete history after history, tool, option, or post-hook payload changes", async () => {
-		const fixture = endpoint((socket, body, index) => {
-			if (
-				body.previous_response_id !== undefined ||
-				!Array.isArray(body.input) ||
-				body.input.length !== index * 2 - 1
-			) {
-				send(socket, [
-					{ type: "error", error: { code: "invalid_request", message: "Expected complete changed transcript" } },
-				]);
-				return;
-			}
-			send(socket, textEvents(`TURN ${index}`, `resp_${index}`));
-		});
-		let hookRevision = 0;
-		const options: SimpleStreamOptions = {
-			...fixture.options,
-			preferWebsockets: true,
-			onPayload: payload => ({ ...(payload as object), metadata: { revision: String(hookRevision) } }),
-		};
-		const context: Context = { messages: [...fixture.context.messages] };
-		for (const turn of [1, 2, 3, 4, 5]) {
-			if (turn > 1) context.messages.push({ role: "user", content: `Next ${turn}`, timestamp: turn });
+		const f = endpoint();
+		let revision = "0";
+		const onPayload = (payload: unknown) => ({ ...(payload as object), metadata: { revision } });
+		await f.converse(5, (turn, context) => {
 			if (turn === 2) context.messages[0] = { role: "user", content: "Edited Hello", timestamp: 1 };
 			if (turn === 3) context.tools = [{ name: "lookup", description: "Search", parameters: schemaType({}) }];
-			// GPT-5 Mini drops sampling options in streamSimple; change an option
-			// that actually survives SDK policy and reaches response.create.
-			if (turn === 4) options.maxTokens = 1024;
-			if (turn === 5) hookRevision++;
-			const result = await streamSimple(fixture.model, context, options).result();
-			expect(result.stopReason).toBe("stop");
-			context.messages.push(result);
-		}
-		expect(fixture.requests[4]?.body.metadata).toEqual({ revision: "1" });
-		expect(fixture.requests[3]?.body.max_output_tokens).toBe(1024);
-		expect(fixture.requests[2]?.body.tools).toHaveLength(1);
-		expect(JSON.stringify(fixture.requests[1]?.body.input)).toContain("Edited Hello");
-		expect(fixture.requests).toHaveLength(5);
-		expect(fixture.upgrades).toHaveLength(1);
+			if (turn === 5) revision = "1";
+			// GPT-5 Mini drops sampling options in streamSimple; maxTokens survives SDK policy and reaches response.create.
+			return { onPayload, ...(turn >= 4 ? { maxTokens: 1024 } : {}) };
+		});
+		expect(f.chain()).toEqual(["full:1", "full:3", "full:5", "full:7", "full:9"]);
+		expect(JSON.stringify(f.requests[1]?.body.input)).toContain("Edited Hello");
+		expect(f.requests[2]?.body.tools).toHaveLength(1);
+		expect(f.requests[3]?.body.max_output_tokens).toBe(1024);
+		expect(f.requests[4]?.body.metadata).toEqual({ revision: "1" });
+		expect(f.upgrades).toHaveLength(1);
 	});
 
 	it("lets statefulResponses:false opt out per request without forcing response storage", async () => {
-		const fixture = endpoint();
-		const options = { ...fixture.options, preferWebsockets: true, storeResponses: false };
-		const context: Context = { messages: [...fixture.context.messages] };
-		for (const turn of [1, 2, 3]) {
-			if (turn > 1) context.messages.push({ role: "user", content: `Next ${turn}`, timestamp: turn });
-			const result = await streamSimple(fixture.model, context, {
-				...options,
-				...(turn === 2 ? { statefulResponses: false } : {}),
-			}).result();
-			expect(result.stopReason).toBe("stop");
-			context.messages.push(result);
-		}
-		expect(fixture.requests[1]?.body.previous_response_id).toBeUndefined();
-		expect(fixture.requests[1]?.body.input).toHaveLength(3);
-		expect(fixture.requests[2]?.body.previous_response_id).toBe("resp_2");
-		expect(fixture.requests[2]?.body.input).toHaveLength(1);
-		expect(fixture.requests.map(request => request.body.store)).toEqual([false, false, false]);
-		expect(fixture.upgrades).toHaveLength(1);
+		const f = endpoint();
+		await f.converse(3, turn => ({ storeResponses: false, ...(turn === 2 ? { statefulResponses: false } : {}) }));
+		expect(f.chain()).toEqual(["full:1", "full:3", "resp_2:1"]);
+		expect(f.requests.map(request => request.body.store)).toEqual([false, false, false]);
+		expect(f.upgrades).toHaveLength(1);
+	});
+
+	it("honors a compat statefulResponses:false opt-out for socket-local continuation", async () => {
+		const f = endpoint();
+		await f.converse(2, undefined, { ...f.model, compat: { ...f.model.compat, statefulResponses: false } });
+		expect(f.chain()).toEqual(["full:1", "full:3"]);
+		expect(f.upgrades).toHaveLength(1);
 	});
 
 	it("clears the old anchor when a successful terminal response has no id", async () => {
-		const fixture = endpoint((socket, body, index) => {
-			const expectedAnchor = index === 2 ? "resp_1" : index === 4 ? "resp_3" : undefined;
-			const expectedLength = index === 3 ? 5 : 1;
-			if (
-				body.previous_response_id !== expectedAnchor ||
-				!Array.isArray(body.input) ||
-				body.input.length !== expectedLength
-			) {
-				send(socket, [
-					{
-						type: "error",
-						error: { code: "invalid_request", message: "Missing response id must break the anchor chain" },
-					},
-				]);
-				return;
-			}
+		const f = endpoint((socket, _body, index) => {
 			const events = textEvents(`TURN ${index}`, `resp_${index}`);
-			if (index === 2) {
-				// The locally constructed response keeps its created id, but not its terminal id.
-				const completed = events[events.length - 1]?.response as Record<string, unknown>;
-				delete completed.id;
-			}
+			// The locally constructed response keeps its created id, but not its terminal id.
+			if (index === 2) delete (events.at(-1)!.response as Record<string, unknown>).id;
 			send(socket, events);
 		});
-		const options = { ...fixture.options, preferWebsockets: true };
-		const context: Context = { messages: [...fixture.context.messages] };
-		for (const turn of [1, 2, 3, 4]) {
-			if (turn > 1) context.messages.push({ role: "user", content: `Next ${turn}`, timestamp: turn });
-			const result = await streamSimple(fixture.model, context, options).result();
-			expect(result.stopReason).toBe("stop");
-			expect(result.content).toMatchObject([{ type: "text", text: `TURN ${turn}` }]);
-			context.messages.push(result);
-		}
-		expect(fixture.requests).toHaveLength(4);
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
+		expect(await f.converse(4)).toMatchObject([1, 2, 3, 4].map(turn => textResult(`TURN ${turn}`)));
+		expect(f.chain()).toEqual(["full:1", "resp_1:1", "full:5", "resp_3:1"]);
+		expect(f.counts()).toEqual({ ws: 4, upgrades: 1, http: 0 });
 	});
 
-	it("retries explicit first-frame stale anchors once on the same socket with complete history", async () => {
-		for (const rejection of [
-			{ code: "previous_response_not_found", message: "Response expired", recover: true },
-			{ code: "invalid_request_error", message: "Invalid previous_response_id", recover: true },
-			{ code: "invalid_request_error", message: "previous_response_id unsupported", recover: false },
-		]) {
-			const fixture = endpoint((socket, body, index) => {
-				const input = body.input as Array<{ role?: string; content?: Array<{ text?: string }> }>;
-				if (index === 1) {
-					send(socket, textEvents("FIRST", "resp_first"));
-					return;
-				}
-				if (index === 2) {
-					if (
-						body.previous_response_id !== "resp_first" ||
-						input.length !== 1 ||
-						input[0]?.content?.[0]?.text !== "Next"
-					) {
-						send(socket, [
-							{ type: "error", error: { code: "invalid_request", message: "Expected anchored new user" } },
-						]);
-						return;
-					}
-					send(socket, [{ type: "error", error: { code: rejection.code, message: rejection.message } }]);
-					return;
-				}
-				if (index === 3) {
-					if (
-						body.previous_response_id !== undefined ||
-						input.length !== 3 ||
-						input[0]?.content?.[0]?.text !== "Hello" ||
-						input[1]?.role !== "assistant" ||
-						input[1]?.content?.[0]?.text !== "FIRST" ||
-						input[2]?.content?.[0]?.text !== "Next"
-					) {
-						send(socket, [
-							{ type: "error", error: { code: "invalid_request", message: "Expected complete stale recovery" } },
-						]);
-						return;
-					}
-					if (rejection.recover) send(socket, textEvents("RECOVERED", "resp_recovered"));
-					else send(socket, [{ type: "error", error: { code: rejection.code, message: rejection.message } }]);
-					return;
-				}
-				if (
-					body.previous_response_id === "resp_recovered" &&
-					input.length === 1 &&
-					input[0]?.content?.[0]?.text === "Again"
-				) {
-					send(socket, textEvents("CONTINUED", "resp_continued"));
-				} else {
-					send(socket, [
-						{ type: "error", error: { code: "invalid_request", message: "Invalid recovered baseline" } },
-					]);
-				}
-			});
-			const options = { ...fixture.options, preferWebsockets: true };
-			const first = await streamSimple(fixture.model, fixture.context, options).result();
-			expect(first.stopReason).toBe("stop");
-			const context: Context = {
-				messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
-			};
-			const second = await streamSimple(fixture.model, context, options).result();
-			expect(second.stopReason).toBe(rejection.recover ? "stop" : "error");
-			expect(fixture.requests).toHaveLength(3);
-			expect(fixture.requests.map(request => request.connection)).toEqual([1, 1, 1]);
-			if (rejection.recover) {
-				expect(second.content).toMatchObject([{ type: "text", text: "RECOVERED" }]);
-				context.messages.push(second, { role: "user", content: "Again", timestamp: 3 });
-				const third = await streamSimple(fixture.model, context, options).result();
-				expect(third.stopReason).toBe("stop");
-				expect(third.content).toMatchObject([{ type: "text", text: "CONTINUED" }]);
-				expect(fixture.requests).toHaveLength(4);
-			} else {
-				await fixture.waitForClosed(1);
-			}
-			expect(fixture.upgrades).toHaveLength(1);
-			expect(fixture.httpRequests).toHaveLength(0);
+	it.each([
+		["previous_response_not_found", "Response expired", true],
+		["invalid_request_error", "Invalid previous_response_id", true],
+		["invalid_request_error", "previous_response_id unsupported", false],
+	] as const)("retries a first-frame %s (%s) once on the same socket", async (code, message, recover) => {
+		const rejection = [errorFrame(code, message)];
+		const f = endpoint(script("FIRST", rejection, recover ? "RECOVERED" : rejection, "CONTINUED"));
+		const context = f.next(await f.simple());
+		const second = await f.simple({}, context);
+		expect(second.stopReason).toBe(recover ? "stop" : "error");
+		expect(f.requests.map(request => request.connection)).toEqual([1, 1, 1]);
+		expect(f.chain()).toEqual(["full:1", "resp_1:1", "full:3"]);
+		expect(f.requests[2]?.body.input).toMatchObject([
+			{ content: [{ text: "Hello" }] },
+			{ role: "assistant", content: [{ text: "FIRST" }] },
+			{ content: [{ text: "Next" }] },
+		]);
+		if (recover) {
+			expectText(second, "RECOVERED");
+			expectText(await f.simple({}, f.next(second, "Again", context)), "CONTINUED");
+			expect(f.chain()[3]).toBe("resp_3:1");
+		} else {
+			await f.waitForClosed(1);
 		}
+		expect(f.counts()).toEqual({ ws: recover ? 4 : 3, upgrades: 1, http: 0 });
 	});
 
-	it("never replays unknown, generation, or post-progress anchor failures and retires their connection", async () => {
-		for (const failure of ["unknown", "generation", "created", "output"] as const) {
-			const fixture = endpoint((socket, body, index) => {
-				if (index === 1) {
-					send(socket, textEvents("FIRST", "resp_first"));
-					return;
-				}
-				if (index > 2) {
-					if (body.previous_response_id !== undefined || !Array.isArray(body.input) || body.input.length !== 3) {
-						send(socket, [
-							{
-								type: "error",
-								error: { code: "invalid_request", message: "Expected full history on replacement socket" },
-							},
-						]);
-						return;
-					}
-					send(socket, textEvents("NEW CONNECTION", "resp_new"));
-					return;
-				}
-				if (failure === "generation") {
-					send(socket, [
-						{
-							type: "response.failed",
-							response: {
-								id: "resp_failed",
-								status: "failed",
-								error: { code: "server_error", message: "Generation failed" },
-							},
-						},
-					]);
-					return;
-				}
-				if (failure === "created") send(socket, [{ type: "response.created", response: { id: "resp_started" } }]);
-				if (failure === "output") send(socket, textEvents("PARTIAL", "resp_partial").slice(0, 4));
-				send(socket, [
-					{
-						type: "error",
-						error:
-							failure === "unknown"
-								? { code: "invalid_request_error", message: "Unknown request failure" }
-								: { code: "previous_response_not_found", message: "previous_response_id not found" },
-					},
-				]);
-			});
-			const options = { ...fixture.options, preferWebsockets: true };
-			const first = await streamSimple(fixture.model, fixture.context, options).result();
-			const context: Context = {
-				messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
-			};
-			const stream = streamSimple(fixture.model, context, options);
-			const deltas: string[] = [];
-			for await (const event of stream) if (event.type === "text_delta") deltas.push(event.delta);
-			const result = await stream.result();
-			expect(result.stopReason).toBe("error");
-			expect(deltas.join("")).toBe(failure === "output" ? "PARTIAL" : "");
-			expect(fixture.requests).toHaveLength(2);
-			expect(fixture.requests[1]?.body.previous_response_id).toBe("resp_first");
-			await fixture.waitForClosed(1);
-			expect((await streamSimple(fixture.model, context, options).result()).stopReason).toBe("stop");
-			expect(fixture.requests).toHaveLength(3);
-			expect(fixture.requests[2]?.connection).not.toBe(fixture.requests[0]?.connection);
-			expect(fixture.upgrades).toHaveLength(2);
-			expect(fixture.httpRequests).toHaveLength(0);
-		}
+	it.each(anchorFailures)("never replays %s and retires its connection", async (_name, frames, visible, generated) => {
+		const f = endpoint(script("FIRST", frames, "NEW CONNECTION"));
+		const context = f.next(await f.simple());
+		const { deltas, result } = await collect(streamSimple(f.model, context, f.ws));
+		expect(result.stopReason).toBe("error");
+		expect(deltas).toBe(visible);
+		expect(result.usage.output).toBe(generated);
+		await f.waitForClosed(1);
+		expect((await f.simple({}, context)).stopReason).toBe("stop");
+		expect(f.chain()).toEqual(["full:1", "resp_1:1", "full:3"]);
+		expect(f.requests[2]?.connection).not.toBe(f.requests[0]?.connection);
+		expect(f.counts()).toEqual({ ws: 3, upgrades: 2, http: 0 });
 	});
 
-	it("replaces an OPEN socket whose inbound reuse window expired before sending", async () => {
-		const actualNow = Date.now.bind(Date);
-		let clockOffset = 0;
-		const clock = spyOn(Date, "now").mockImplementation(() => actualNow() + clockOffset);
-		resources.push(async () => {
-			clock.mockRestore();
-		});
-		const fixture = endpoint();
-		const options = { ...fixture.options, preferWebsockets: true };
-		const first = await streamSimple(fixture.model, fixture.context, options).result();
-		expect(first.stopReason).toBe("stop");
-		clockOffset += 30_001;
-		expect(fixture.sockets.size).toBe(1);
-		const result = await streamSimple(
-			fixture.model,
-			{
-				messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
-			},
-			{
-				...options,
-				streamFirstEventTimeoutMs: 250,
-			},
-		).result();
-		expect(result.stopReason).toBe("stop");
-		expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "WS" }));
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.requests).toHaveLength(2);
-		expect(fixture.requests[1]?.body.previous_response_id).toBeUndefined();
-		expect(fixture.requests[1]?.body.input).toHaveLength(3);
-		expect(fixture.httpRequests).toHaveLength(0);
+	it("stops sending continuation anchors after three consecutive stale rejections", async () => {
+		const f = endpoint((socket, body, index) =>
+			send(socket, body.previous_response_id === undefined ? textEvents("FULL", `resp_${index}`) : [STALE]),
+		);
+		await f.converse(5);
+		// Each anchored turn costs exactly one rejected frame; turn 5 goes straight to full history.
+		expect(f.chain()).toEqual(["full:1", "resp_1:1", "full:3", "resp_3:1", "full:5", "resp_5:1", "full:7", "full:9"]);
+		expect(f.upgrades).toHaveLength(1);
+	});
+
+	it.each([
+		["an expired inbound reuse window", 30_001, { streamFirstEventTimeoutMs: 250 }, "test-key"],
+		["a credential change", 0, { apiKey: "replacement-key" }, "replacement-key"],
+	] as const)("replaces an idle OPEN socket after %s without anchoring", async (_name, elapsed, extra, key) => {
+		const clock = shiftClock();
+		const f = endpoint();
+		const first = await f.simple();
+		clock.offset += elapsed;
+		expect(f.sockets.size).toBe(1);
+		expectText(await f.simple(extra, f.next(first)), "WS");
+		expect(f.upgrades[1]?.headers.get("authorization")).toBe(`Bearer ${key}`);
+		expect(f.chain()).toEqual(["full:1", "full:3"]);
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 2, http: 0 });
 	});
 
 	it("reconnects after server close without sending a cross-connection response anchor", async () => {
-		const fixture = endpoint((socket, _body, index) => {
+		const f = endpoint((socket, _body, index) => {
 			send(socket, textEvents("WS", `resp_${index}`));
 			if (index === 1) socket.close(1000, "retire");
 		});
@@ -692,666 +538,215 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		Object.defineProperty(EventedWebSocket.prototype, "onclose", {
 			...descriptor,
 			set(this: WebSocket, handler: WebSocket["onclose"]) {
-				descriptor.set?.call(
-					this,
-					handler
-						? (event: CloseEvent) => {
-								handler.call(this, event);
-								clientClosed.resolve();
-							}
-						: handler,
-				);
+				const wrapped = (event: CloseEvent) => {
+					handler?.call(this, event);
+					clientClosed.resolve();
+				};
+				descriptor.set?.call(this, handler ? wrapped : handler);
 			},
 		});
-		const options = { ...fixture.options, preferWebsockets: true, statefulResponses: true };
-		const first = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const options = { statefulResponses: true };
+		const first = await f.run(options);
 		expect(first.stopReason).toBe("stop");
-		await fixture.waitForClosed(1);
+		await f.waitForClosed(1);
 		// Bun's server close callback can run before the client even receives completed.
 		// Wait for the peer close to be observable rather than racing a still-OPEN client.
 		await clientClosed.promise;
-		const second = await streamOpenAIResponses(
-			fixture.model,
-			{
-				messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
-			},
-			options,
-		).result();
-		expect(second.stopReason).toBe("stop");
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.requests[1]?.body.previous_response_id).toBeUndefined();
-		expect(fixture.requests[1]?.body.input).toHaveLength(3);
-	});
-
-	it("keeps generation and socket reuse intact when the diagnostic observer throws", async () => {
-		const fixture = endpoint((socket, _body, index) => {
-			send(socket, textEvents(`TURN ${index}`, `resp_${index}`));
-		});
-		let observedDeltas = 0;
-		const options: OpenAIResponsesOptions = {
-			...fixture.options,
-			preferWebsockets: true,
-			onSseEvent: event => {
-				if (event.event !== "response.output_text.delta") return;
-				observedDeltas++;
-				throw new Error("Diagnostic observer failed");
-			},
-		};
-		for (const turn of [1, 2]) {
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-			expect(result.stopReason).toBe("stop");
-			expect(result.content).toMatchObject([{ type: "text", text: `TURN ${turn}` }]);
-		}
-		expect(observedDeltas).toBe(2);
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(fixture.requests).toHaveLength(2);
-		expect(fixture.httpRequests).toHaveLength(0);
-	});
-
-	it("rejects previous_response_id injected by onPayload rather than silently changing it", async () => {
-		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-			onPayload: payload => ({ ...(payload as object), previous_response_id: "resp_foreign" }),
-		}).result();
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("previous_response_id");
-		expect(fixture.requests).toHaveLength(0);
-		expect(fixture.httpRequests).toHaveLength(0);
-	});
-
-	it("rejects background requests locally", async () => {
-		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-			extraBody: { background: true },
-		}).result();
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("background: true");
-		expect(fixture.requests).toHaveLength(0);
-		expect(fixture.httpRequests).toHaveLength(0);
+		expect((await f.run(options, f.next(first))).stopReason).toBe("stop");
+		expect(f.upgrades).toHaveLength(2);
+		expect(f.chain()).toEqual(["full:1", "full:3"]);
 	});
 
 	it("isolates a concurrent temporary socket from the busy session's continuation anchor", async () => {
-		const firstSeen = Promise.withResolvers<void>();
-		let firstSocket: ServerWebSocket<{ id: number }> | undefined;
-		const fixture = endpoint((socket, body, index) => {
-			if (index === 1) {
-				send(socket, textEvents("SEED", "resp_seed"));
-				return;
-			}
-			if (index === 2) {
-				firstSocket = socket;
-				firstSeen.resolve();
-			}
-			const expectedAnchor = index === 2 ? "resp_seed" : index === 3 ? undefined : "resp_first";
-			if (
-				body.previous_response_id !== expectedAnchor ||
-				!Array.isArray(body.input) ||
-				body.input.length !== (index === 3 ? 3 : 1)
-			) {
-				send(socket, [
-					{ type: "error", error: { code: "invalid_request", message: "Cross-connection continuation" } },
-				]);
-				return;
-			}
-			if (index !== 2) send(socket, textEvents(index === 3 ? "SECOND" : "AFTER", `resp_${index}`));
-		});
-		const options = { ...fixture.options, preferWebsockets: true };
-		const seed = await streamSimple(fixture.model, fixture.context, options).result();
-		expect(seed.stopReason).toBe("stop");
-		const context: Context = {
-			messages: [...fixture.context.messages, seed, { role: "user", content: "Primary", timestamp: 2 }],
-		};
-		const first = streamSimple(fixture.model, context, options).result();
-		await firstSeen.promise;
-		const second = await streamSimple(fixture.model, context, options).result();
-		expect(second.content).toMatchObject([{ type: "text", text: "SECOND" }]);
-		if (!firstSocket) throw new Error("Expected first socket");
+		const held = Promise.withResolvers<ResponsesSocket>();
+		const f = endpoint(script("SEED", held.resolve, "SECOND", "AFTER"));
+		const context = f.next(await f.simple(), "Primary");
+		const first = f.simple({}, context);
+		const firstSocket = await held.promise;
+		expectText(await f.simple({}, context), "SECOND");
 		send(firstSocket, textEvents("FIRST", "resp_first"));
 		const primary = await first;
-		expect(primary.content).toMatchObject([{ type: "text", text: "FIRST" }]);
-		const after = await streamSimple(
-			fixture.model,
-			{
-				messages: [...context.messages, primary, { role: "user", content: "After", timestamp: 3 }],
-			},
-			options,
-		).result();
-		expect(after.content).toMatchObject([{ type: "text", text: "AFTER" }]);
-		expect(fixture.requests.map(request => request.connection)).toEqual([1, 1, 2, 1]);
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.httpRequests).toHaveLength(0);
+		expectText(primary, "FIRST");
+		expectText(await f.simple({}, f.next(primary, "After", context)), "AFTER");
+		expect(f.chain()).toEqual(["full:1", "resp_1:1", "full:3", "resp_first:1"]);
+		expect(f.requests.map(request => request.connection)).toEqual([1, 1, 2, 1]);
+		expect(f.counts()).toEqual({ ws: 4, upgrades: 2, http: 0 });
 	});
 
 	it("cancels only its own concurrent request and retires the cancelled socket", async () => {
-		const firstSeen = Promise.withResolvers<void>();
-		const secondSeen = Promise.withResolvers<void>();
-		let secondSocket: ServerWebSocket<{ id: number }> | undefined;
-		const fixture = endpoint((socket, _body, index) => {
-			if (index === 1) firstSeen.resolve();
-			else {
-				secondSocket = socket;
-				secondSeen.resolve();
-			}
-		});
+		const firstSeen = Promise.withResolvers<ResponsesSocket>();
+		const secondSeen = Promise.withResolvers<ResponsesSocket>();
+		const f = endpoint(script(firstSeen.resolve, secondSeen.resolve));
 		const controller = new AbortController();
-		const options = { ...fixture.options, preferWebsockets: true };
-		const first = streamOpenAIResponses(fixture.model, fixture.context, {
-			...options,
-			signal: controller.signal,
-		}).result();
+		const first = f.run({ signal: controller.signal });
 		await firstSeen.promise;
-		const second = streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		await secondSeen.promise;
+		const second = f.run();
+		const secondSocket = await secondSeen.promise;
 		controller.abort();
 		expect((await first).stopReason).toBe("aborted");
-		await fixture.waitForClosed(1);
-		if (!secondSocket) throw new Error("Expected concurrent socket");
+		await f.waitForClosed(1);
 		send(secondSocket, textEvents("SURVIVED", "resp_survived"));
-		expect((await second).content).toMatchObject([{ type: "text", text: "SURVIVED" }]);
-		expect(fixture.requests).toHaveLength(2);
+		expectText(await second, "SURVIVED");
+		expect(f.requests).toHaveLength(2);
 	});
 
-	for (const failure of ["error", "close", "malformed"] as const) {
-		it(`surfaces ${failure} before output without replay or HTTP fallback`, async () => {
-			const fixture = endpoint(socket => {
-				if (failure === "error")
-					socket.send(
-						JSON.stringify({
-							type: "error",
-							error: { code: "rate_limit_exceeded", message: "Deliberate rejection" },
-						}),
-					);
-				else if (failure === "malformed") socket.send("not JSON");
-				else socket.close(1011, "dropped");
-			});
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-				...fixture.options,
-				preferWebsockets: true,
-			}).result();
-			expect(result.stopReason).toBe("error");
-			expect(fixture.requests).toHaveLength(1);
-			expect(fixture.upgrades).toHaveLength(1);
-			expect(fixture.httpRequests).toHaveLength(0);
-			await fixture.waitForClosed(1);
-		});
-	}
-
-	it("preserves already-visible deltas on interruption without resubmitting", async () => {
-		const fixture = endpoint(socket => {
-			send(socket, textEvents("PARTIAL", "resp_partial").slice(0, 4));
-			socket.close(1011, "dropped after output");
-		});
-		const stream = streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-		});
-		const deltas: string[] = [];
-		for await (const event of stream) if (event.type === "text_delta") deltas.push(event.delta);
-		const result = await stream.result();
-		expect(deltas.join("")).toBe("PARTIAL");
+	it.each(wireFailures)("surfaces %s, then replies %s", async (_, answer, visible, reply, first, next) => {
+		const f = endpoint(script(answer, "AFTER"));
+		const { deltas, result } = await collect(streamOpenAIResponses(f.model, f.context, { ...f.ws, ...first }));
 		expect(result.stopReason).toBe("error");
-		expect(fixture.requests).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
-	});
-
-	it("closes sockets without provider session state instead of retaining an unreachable pool", async () => {
-		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-			providerSessionState: undefined,
-		}).result();
-		expect(result.stopReason).toBe("stop");
-		await fixture.waitForClosed(1);
-		expect(fixture.sockets.size).toBe(0);
-	});
-
-	it("releaseSession closes only that conversation and close cleans the remainder", async () => {
-		const fixture = endpoint();
-		const options = { ...fixture.options, preferWebsockets: true };
-		await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		await streamOpenAIResponses(fixture.model, fixture.context, { ...options, sessionId: "other" }).result();
-		for (const state of fixture.providerSessionState.values()) state.releaseSession?.("main");
-		await fixture.waitForClosed(1);
-		expect(fixture.sockets.size).toBe(1);
-		await streamOpenAIResponses(fixture.model, fixture.context, { ...options, sessionId: "other" }).result();
-		expect(fixture.upgrades).toHaveLength(2);
-		for (const state of fixture.providerSessionState.values()) state.close();
-		await fixture.waitForClosed(2);
-		expect(fixture.sockets.size).toBe(0);
-	});
-
-	it("replaces an idle socket on credential change without reusing its authentication", async () => {
-		const fixture = endpoint();
-		const options = { ...fixture.options, preferWebsockets: true };
-		const first = await streamSimple(fixture.model, fixture.context, options).result();
-		const context: Context = {
-			messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
-		};
-		const second = await streamSimple(fixture.model, context, { ...options, apiKey: "replacement-key" }).result();
-		expect(second.stopReason).toBe("stop");
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.upgrades[1]?.headers.get("authorization")).toBe("Bearer replacement-key");
-		expect(fixture.requests[1]?.body.previous_response_id).toBeUndefined();
-		expect(fixture.requests[1]?.body.input).toHaveLength(3);
-	});
-	it("does not retry a rejected upgrade or fall back to HTTP", async () => {
-		let upgradeAttempts = 0;
-		let postAttempts = 0;
-		const server = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			fetch(request) {
-				if (request.headers.has("upgrade")) upgradeAttempts++;
-				if (request.method === "POST") postAttempts++;
-				return new Response("WebSocket unavailable", { status: 403 });
-			},
-		});
-		resources.push(async () => {
-			await server.stop(true);
-		});
-		const fixture = endpoint();
-		const result = await streamOpenAIResponses(
-			{
-				...fixture.model,
-				baseUrl: `http://127.0.0.1:${server.port}/v1`,
-			},
-			fixture.context,
-			{ ...fixture.options, preferWebsockets: true },
-		).result();
-		expect(result.stopReason).toBe("error");
-		expect(upgradeAttempts).toBe(1);
-		expect(postAttempts).toBe(0);
-	});
-
-	it("handles a signal aborted before the handshake without opening a socket", async () => {
-		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-			signal: AbortSignal.abort(),
-		}).result();
-		expect(result.stopReason).toBe("aborted");
-		expect(fixture.upgrades).toHaveLength(0);
-		expect(fixture.httpRequests).toHaveLength(0);
+		expect(deltas).toBe(visible);
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 0 });
+		await f.waitForClosed(1);
+		expectText(await f.run(next), reply);
+		expect(f.counts()).toEqual(reply === "HTTP" ? { ws: 1, upgrades: 1, http: 1 } : { ws: 2, upgrades: 2, http: 0 });
 	});
 
 	it("times out a stalled response without replay and closes its socket", async () => {
-		const fixture = endpoint(() => {});
+		const f = endpoint(() => {});
 		// The fixture's 1 s first-event deadline: a shorter one can expire during the
 		// WebSocket handshake on a loaded machine, which falls back to HTTP instead.
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-		}).result();
+		const result = await f.run();
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("timed out");
-		expect(fixture.requests).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
-		await fixture.waitForClosed(1);
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 0 });
+		await f.waitForClosed(1);
 	});
 
-	it("can close an active provider session and reconnect on its next request", async () => {
-		const firstSeen = Promise.withResolvers<void>();
-		const fixture = endpoint((socket, _body, index) => {
-			if (index === 1) firstSeen.resolve();
-			else send(socket, textEvents("AFTER CLOSE", "resp_after_close"));
-		});
-		const options = { ...fixture.options, preferWebsockets: true };
-		const first = streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		await firstSeen.promise;
-		for (const state of fixture.providerSessionState.values()) state.close();
-		expect((await first).stopReason).toBe("error");
-		await fixture.waitForClosed(1);
-		const second = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		expect(second.stopReason).toBe("stop");
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.requests[1]?.body.previous_response_id).toBeUndefined();
+	it("releaseSession closes only that conversation, close cleans the remainder, and stateless calls keep no socket", async () => {
+		const f = endpoint();
+		await f.run();
+		await f.run({ sessionId: "other" });
+		f.release("main");
+		await f.waitForClosed(1);
+		expect(f.sockets.size).toBe(1);
+		await f.run({ sessionId: "other" });
+		expect(f.upgrades).toHaveLength(2);
+		f.closeAll();
+		await f.waitForClosed(2);
+		expect(f.sockets.size).toBe(0);
+		expect((await f.run({ providerSessionState: undefined })).stopReason).toBe("stop");
+		await f.waitForClosed(3);
+		expect(f.sockets.size).toBe(0);
+	});
+
+	it.each(["close", "releaseSession"] as const)("retires the active request on %s only", async action => {
+		const arrived = Promise.withResolvers<ResponsesSocket>();
+		const f = endpoint(script(arrived.resolve, "REPLACEMENT"));
+		const old = f.run();
+		await arrived.promise;
+		if (action === "close") f.closeAll();
+		else f.release("main");
+		const replacement = f.run();
+		expect((await old).stopReason).toBe("error");
+		expectText(await replacement, "REPLACEMENT");
+		expect((await f.run()).stopReason).toBe("stop");
+		expect(f.requests[1]?.body.previous_response_id).toBeUndefined();
+		expect(f.requests[2]?.connection).toBe(f.requests[1]?.connection);
+		expect(f.counts()).toEqual({ ws: 3, upgrades: 2, http: 0 });
 	});
 
 	it("does not create a second WS generation for a successful empty completion", async () => {
-		const fixture = endpoint(socket =>
-			send(socket, [
-				{
-					type: "response.completed",
-					response: { id: "empty", status: "completed", output: [], usage: { input_tokens: 0, output_tokens: 0 } },
-				},
-			]),
-		);
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			preferWebsockets: true,
-		}).result();
-		expect(result.stopReason).toBe("stop");
-		expect(result.content).toEqual([]);
-		expect(fixture.requests).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
+		const f = endpoint(script([emptyCompleted("empty")]));
+		expect(await f.run()).toMatchObject({ stopReason: "stop", content: [] });
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 0 });
 	});
 
 	it("keeps a no-state handshake fallback on SSE across the original empty-completion retry", async () => {
-		let http = 0;
-		const fixture = endpoint(undefined, {
+		const f = endpoint(undefined, {
 			rejectUpgrade: () => new Response(null, { status: 426 }),
-			httpResponse: () =>
-				++http === 1
-					? sse([
-							{
-								type: "response.completed",
-								response: {
-									id: "empty_http",
-									status: "completed",
-									output: [],
-									usage: { input_tokens: 0, output_tokens: 0 },
-								},
-							},
-						])
-					: sse(textEvents("HTTP RETRIED", "retried")),
+			httpResponse: (_body, index) =>
+				sse(index === 1 ? [emptyCompleted("empty_http")] : textEvents("HTTP RETRIED", "retried")),
 		});
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...fixture.options,
-			providerSessionState: undefined,
-			preferWebsockets: true,
-			providerRetryWait: async () => {},
-		}).result();
-		expect(result.content).toMatchObject([{ type: "text", text: "HTTP RETRIED" }]);
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(fixture.requests).toHaveLength(0);
-		expect(fixture.httpRequests).toHaveLength(2);
+		expectText(await f.run({ providerSessionState: undefined, providerRetryWait: async () => {} }), "HTTP RETRIED");
+		expect(f.counts()).toEqual({ ws: 0, upgrades: 1, http: 2 });
 	});
 
-	it("does not share sticky SSE between independent calls without a logical sessionId", async () => {
-		const fixture = endpoint((socket, _body, index) => {
-			if (index === 1) socket.close(1011, "drop");
-			else send(socket, textEvents("INDEPENDENT", "independent"));
-		});
-		const options = { ...fixture.options, sessionId: undefined, preferWebsockets: true };
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe("error");
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).content).toMatchObject([
-			{ type: "text", text: "INDEPENDENT" },
-		]);
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.httpRequests).toHaveLength(0);
-	});
-
-	it("keeps logical-session SSE fallback when cache retention is off and auth changes", async () => {
-		const fixture = endpoint(socket => socket.close(1011, "drop"));
-		const options: OpenAIResponsesOptions = {
-			...fixture.options,
-			cacheRetention: "none",
-			preferWebsockets: true,
-		};
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe("error");
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...options,
-			apiKey: "new-test-key",
-		}).result();
-		expect(result.content).toMatchObject([{ type: "text", text: "HTTP" }]);
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(1);
-	});
-
-	it("does not let a released lease mark a replacement session SSE-only", async () => {
-		const arrived = Promise.withResolvers<void>();
-		const fixture = endpoint((socket, _body, index) => {
-			if (index === 1) arrived.resolve();
-			else send(socket, textEvents("REPLACEMENT", `replacement_${index}`));
-		});
-		const options = { ...fixture.options, preferWebsockets: true };
-		const old = streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		await arrived.promise;
-		for (const state of fixture.providerSessionState.values()) state.releaseSession?.("main");
-		const replacement = streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		expect((await old).stopReason).toBe("error");
-		expect((await replacement).stopReason).toBe("stop");
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe("stop");
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.requests[2]?.connection).toBe(fixture.requests[1]?.connection);
-		expect(fixture.httpRequests).toHaveLength(0);
-	});
-
-	it("retries a strict-tools validation rejection on the same healthy leased connection", async () => {
-		const fixture = endpoint((socket, body) => {
-			const strict = (body.tools as Array<{ strict?: boolean }>)[0]?.strict;
-			if (strict === true)
-				send(socket, [
-					{
-						type: "error",
-						status: 400,
-						error: {
-							type: "invalid_request_error",
-							code: "invalid_function_parameters",
-							param: "tools",
-							message: "Invalid schema for function: strict tool parameters schema",
-						},
-					},
-				]);
-			else send(socket, textEvents("STRICT RECOVERED", "strict_recovered"));
-		});
-		const result = await streamOpenAIResponses(
-			fixture.model,
-			{
-				...fixture.context,
-				tools: [
-					{
-						name: "lookup",
-						description: "Look up a value",
-						strict: true,
-						parameters: schemaType({ query: "string" }),
-					},
-				],
+	it("does not recreate a provider session the host retired while retrying an empty completion", async () => {
+		const f = endpoint(undefined, {
+			httpResponse: (_body, index) => {
+				if (index > 1) return sse(textEvents("HTTP RETRIED", "retried"));
+				// The host retires the session mid-request (a model switch); the retry must not re-create it.
+				f.providerSessionState.clear();
+				return sse([emptyCompleted("empty_http")]);
 			},
-			{ ...fixture.options, preferWebsockets: true },
-		).result();
-		expect(result.content).toMatchObject([{ type: "text", text: "STRICT RECOVERED" }]);
-		expect(fixture.requests).toHaveLength(2);
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
+		});
+		expectText(await f.run({ preferWebsockets: false, providerRetryWait: async () => {} }), "HTTP RETRIED");
+		expect(f.httpRequests).toHaveLength(2);
+		expect(f.providerSessionState.size).toBe(0);
+	});
+
+	it("retries a strict-tools validation rejection without strict on the same healthy leased connection", async () => {
+		const rejection = errorFrame("invalid_function_parameters", STRICT_SCHEMA, { param: "tools", ...INVALID }, 400);
+		const f = endpoint(script([rejection], "STRICT RECOVERED"));
+		expectText(await f.run({}, withLookup(f.context, { strict: true })), "STRICT RECOVERED");
+		const strict = f.requests.map(request => (request.body.tools as Array<{ strict?: boolean }>)[0]?.strict);
+		expect(strict).toEqual([true, undefined]);
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
 	});
 
 	it("negotiates a statusless explicit effort rejection before publishing the stream", async () => {
-		const fixture = endpoint((socket, _body, index) => {
-			if (index === 1)
-				send(socket, [
-					{
-						type: "error",
-						error: {
-							type: "invalid_request_error",
-							code: "unsupported_value",
-							param: "reasoning.effort",
-							message: "reasoning.effort high is not supported. Supported values are: low, medium",
-						},
-					},
-				]);
-			else send(socket, textEvents("EFFORT RECOVERED", `effort_${index}`));
-		});
-		const options: OpenAIResponsesOptions = { ...fixture.options, preferWebsockets: true, reasoning: "high" };
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).content).toMatchObject([
-			{ type: "text", text: "EFFORT RECOVERED" },
-		]);
-		expect(fixture.requests[0]?.body.reasoning).toMatchObject({ effort: "high" });
-		expect(fixture.requests[1]?.body.reasoning).toMatchObject({ effort: "medium" });
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe("stop");
-		expect(fixture.requests[2]?.body.reasoning).toMatchObject({ effort: "medium" });
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
+		const message = "reasoning.effort high is not supported. Supported values are: low, medium";
+		const rejection = errorFrame("unsupported_value", message, { ...INVALID, param: "reasoning.effort" });
+		const f = endpoint(script([rejection], "EFFORT RECOVERED"));
+		expectText(await f.run({ reasoning: "high" }), "EFFORT RECOVERED");
+		expect((await f.run({ reasoning: "high" })).stopReason).toBe("stop");
+		const efforts = f.requests.map(request => (request.body.reasoning as { effort?: string }).effort);
+		expect(efforts).toEqual(["high", "medium", "medium"]);
+		expect(f.counts()).toEqual({ ws: 3, upgrades: 1, http: 0 });
 	});
 
 	it("does not re-handshake after parameter rejection loses its connection; the next call uses SSE", async () => {
-		const fixture = endpoint(socket => {
-			send(socket, [
-				{
-					type: "error",
-					status: 400,
-					error: {
-						type: "invalid_request_error",
-						message: "Invalid schema for function: strict tool parameters schema",
-					},
-				},
-			]);
-			socket.close(1011, "cannot retry this connection");
-		});
-		const context: Context = {
-			...fixture.context,
-			tools: [{ name: "lookup", description: "Look up", parameters: schemaType({ query: "string" }) }],
-		};
-		const options = { ...fixture.options, preferWebsockets: true };
-		expect((await streamOpenAIResponses(fixture.model, context, options).result()).stopReason).toBe("error");
-		expect(fixture.upgrades).toHaveLength(1);
-		expect(fixture.requests).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
-		expect((await streamOpenAIResponses(fixture.model, context, options).result()).content).toMatchObject([
-			{ type: "text", text: "HTTP" },
-		]);
-		expect(fixture.httpRequests).toHaveLength(1);
+		const f = endpoint(
+			script(socket => {
+				send(socket, [errorFrame(undefined, STRICT_SCHEMA, INVALID, 400)]);
+				socket.close(1011, "cannot retry this connection");
+			}),
+		);
+		const context = withLookup(f.context);
+		expect((await f.run({}, context)).stopReason).toBe("error");
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 0 });
+		expectText(await f.run({}, context), "HTTP");
+		expect(f.httpRequests).toHaveLength(1);
 	});
 
 	it("does not mistake an in-band rate limit for strict validation or WS incompatibility", async () => {
-		const fixture = endpoint((socket, _body, index) => {
-			if (index === 1)
-				send(socket, [
-					{
-						type: "error",
-						status: 429,
-						error: {
-							type: "invalid_request_error",
-							code: "rate_limit_exceeded",
-							message: "strict tools temporarily unavailable: rate limit",
-						},
-					},
-				]);
-			else send(socket, textEvents("RATE RECOVERED", "rate_recovered"));
-		});
-		const options = { ...fixture.options, preferWebsockets: true };
-		const context: Context = {
-			...fixture.context,
-			tools: [{ name: "lookup", description: "Look up", parameters: schemaType({ query: "string" }) }],
-		};
-		const failure = await streamOpenAIResponses(fixture.model, context, options).result();
-		expect(failure.stopReason).toBe("error");
-		expect(failure.errorStatus).toBe(429);
-		expect(fixture.requests).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
-		expect((await streamOpenAIResponses(fixture.model, context, options).result()).stopReason).toBe("stop");
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.httpRequests).toHaveLength(0);
+		const message = "strict tools temporarily unavailable: rate limit";
+		const rateLimit = errorFrame("rate_limit_exceeded", message, INVALID, 429);
+		const f = endpoint(script([rateLimit], "RATE RECOVERED"));
+		const context = withLookup(f.context);
+		expect(await f.run({}, context)).toMatchObject({ stopReason: "error", errorStatus: 429 });
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 1, http: 0 });
+		expect((await f.run({}, context)).stopReason).toBe("stop");
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 2, http: 0 });
 	});
-
-	for (const evidence of ["usage", "output"] as const) {
-		it(`does not replay a first-frame stale rejection carrying generated ${evidence}`, async () => {
-			const fixture = endpoint((socket, _body, index) => {
-				if (index === 1) send(socket, textEvents("FIRST", "first_evidence"));
-				else
-					send(socket, [
-						{
-							type: "response.failed",
-							response: {
-								id: "generated_failure",
-								status: "failed",
-								error: {
-									code: "previous_response_not_found",
-									type: "invalid_request_error",
-									message: "previous_response_id not found",
-								},
-								usage: { input_tokens: 0, output_tokens: evidence === "usage" ? 3 : 0 },
-								output: evidence === "output" ? [{ type: "reasoning", id: "generated_item", summary: [] }] : [],
-							},
-						},
-					]);
-			});
-			const options = { ...fixture.options, preferWebsockets: true };
-			const first = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-			const failed = await streamOpenAIResponses(
-				fixture.model,
-				{
-					messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
-				},
-				options,
-			).result();
-			expect(failed.stopReason).toBe("error");
-			expect(fixture.requests).toHaveLength(2);
-			expect(fixture.httpRequests).toHaveLength(0);
-			if (evidence === "usage") expect(failed.usage.output).toBe(3);
-		});
-	}
 
 	it("bounds a pending handshake by the shorter first-event timeout and sticks to SSE after a repeat", async () => {
 		// Real Bun socket setup exercises the platform deadline; fake timers cannot drive the handshake.
-		const pendingUpgrade = Promise.withResolvers<Response>();
-		resources.push(async () => {
-			pendingUpgrade.resolve(new Response("Late upgrade rejection", { status: 426 }));
-		});
-		const fixture = endpoint(undefined, { rejectUpgrade: () => pendingUpgrade.promise });
-		const options = { ...fixture.options, preferWebsockets: true, streamFirstEventTimeoutMs: 100 };
-		for (let call = 0; call < 3; call++) {
-			expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe(
-				"stop",
-			);
-		}
+		const stalled = stalledUpgrade();
+		const f = endpoint(undefined, { rejectUpgrade: () => stalled });
+		for (let call = 0; call < 3; call++)
+			expect((await f.run({ streamFirstEventTimeoutMs: 100 })).stopReason).toBe("stop");
 		// One timeout falls back for its own request only; the second consecutive one sticks.
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.requests).toHaveLength(0);
-		expect(fixture.httpRequests).toHaveLength(3);
+		expect(f.counts()).toEqual({ ws: 0, upgrades: 2, http: 3 });
 	}, 2_000);
 
 	it("keeps WS after a single handshake timeout once a later exchange completes", async () => {
-		const pending: Array<PromiseWithResolvers<Response>> = [];
-		resources.push(async () => {
-			for (const upgrade of pending) upgrade.resolve(new Response("Late upgrade rejection", { status: 426 }));
+		const f = endpoint(undefined, {
+			rejectUpgrade: () => (f.upgrades.length % 2 === 1 ? stalledUpgrade() : undefined),
 		});
-		let upgradeIndex = 0;
-		const fixture = endpoint((socket, _body, index) => send(socket, textEvents("WS", `resp_${index}`)), {
-			rejectUpgrade: () => {
-				upgradeIndex++;
-				if (upgradeIndex !== 1 && upgradeIndex !== 3) return undefined;
-				const upgrade = Promise.withResolvers<Response>();
-				pending.push(upgrade);
-				return upgrade.promise;
-			},
-		});
-		const options = {
-			...fixture.options,
-			preferWebsockets: true,
-			streamFirstEventTimeoutMs: 100,
-			cacheRetention: "none" as const,
-		};
-		const texts: string[] = [];
-		for (let call = 0; call < 4; call++) {
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-			expect(result.stopReason).toBe("stop");
-			texts.push(result.content.map(block => (block.type === "text" ? block.text : "")).join(""));
-		}
+		const results: AssistantMessage[] = [];
+		for (let call = 0; call < 4; call++)
+			results.push(await f.run({ streamFirstEventTimeoutMs: 100, cacheRetention: "none" }));
 		// Timeout, WS success (resets the count), timeout, WS again: no sticky downgrade.
-		expect(texts).toEqual(["HTTP", "WS", "HTTP", "WS"]);
-		expect(fixture.upgrades).toHaveLength(4);
-		expect(fixture.httpRequests).toHaveLength(2);
+		expect(results).toMatchObject(["HTTP", "WS", "HTTP", "WS"].map(textResult));
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 4, http: 2 });
 	}, 3_000);
 
-	it("does not turn a malformed WS frame into an HTTP replay or sticky downgrade", async () => {
-		const fixture = endpoint((socket, _body, index) => {
-			if (index === 1) socket.send("{");
-			else send(socket, textEvents("AFTER_PROTOCOL_ERROR", "after_protocol_error"));
-		});
-		const options = { ...fixture.options, preferWebsockets: true };
-		const failed = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		const next = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		expect(failed.stopReason).toBe("error");
-		expect(next.content).toMatchObject([{ type: "text", text: "AFTER_PROTOCOL_ERROR" }]);
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.requests).toHaveLength(2);
-		expect(fixture.httpRequests).toHaveLength(0);
-	});
-
 	it("does not turn pre-exchange queue overflow into session-wide SSE downgrade", async () => {
-		const fixture = endpoint();
-		const options = { ...fixture.options, preferWebsockets: true };
-		const failed = await streamOpenAIResponses(fixture.model, fixture.context, {
-			...options,
+		const f = endpoint();
+		const failed = await f.run({
 			onResponse: async () => {
-				const socket = fixture.sockets.get(1)!;
+				const socket = f.sockets.get(1)!;
 				const frame = JSON.stringify({ type: "response.created", response: { id: "overflow" } });
 				// Fill the actual 4096-frame channel before a reader owns the exchange. Cork the burst so the
 				// 4097 frames go out in a few large writes: under gVisor, 4097 separate small writes on loopback
@@ -1359,90 +754,42 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 				socket.cork(() => {
 					for (let index = 0; index <= 4096; index++) socket.send(frame);
 				});
-				await fixture.waitForClosed(1);
+				await f.waitForClosed(1);
 			},
-		}).result();
-		const next = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		});
 		expect(failed.stopReason).toBe("error");
-		expect(next.content).toMatchObject([{ type: "text", text: "WS" }]);
 		expect(failed.errorMessage).toContain("queue");
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.requests).toHaveLength(1);
-		expect(fixture.httpRequests).toHaveLength(0);
+		expectText(await f.run(), "WS");
+		expect(f.counts()).toEqual({ ws: 1, upgrades: 2, http: 0 });
 	});
 
 	it("keeps a concurrent lease's network downgrade after its temporary sibling completes", async () => {
-		const firstSocket = Promise.withResolvers<ServerWebSocket<{ id: number }>>();
-		const secondSocket = Promise.withResolvers<ServerWebSocket<{ id: number }>>();
-		const fixture = endpoint((socket, _body, index) => {
-			if (index === 1) firstSocket.resolve(socket);
-			else if (index === 2) secondSocket.resolve(socket);
-			else send(socket, textEvents("UNEXPECTED_WS", "unexpected_ws"));
-		});
-		const options: OpenAIResponsesOptions = {
-			...fixture.options,
-			preferWebsockets: true,
-			cacheRetention: "none",
-		};
-		const first = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const firstSocket = Promise.withResolvers<ResponsesSocket>();
+		const secondSocket = Promise.withResolvers<ResponsesSocket>();
+		const f = endpoint(script(firstSocket.resolve, secondSocket.resolve, "UNEXPECTED_WS"));
+		const options: OpenAIResponsesOptions = { cacheRetention: "none" };
+		const first = f.run(options);
 		const firstPeer = await firstSocket.promise;
-		const second = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const second = f.run(options);
 		const secondPeer = await secondSocket.promise;
 		send(firstPeer, textEvents("COMPLETED_SIBLING", "completed_sibling"));
 		expect((await first).stopReason).toBe("stop");
-		await fixture.waitForClosed(1);
+		await f.waitForClosed(1);
 		secondPeer.terminate();
 		expect((await second).stopReason).toBe("error");
-		const next = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		expect(next.content).toMatchObject([{ type: "text", text: "HTTP" }]);
-		expect(fixture.upgrades).toHaveLength(2);
-		expect(fixture.requests).toHaveLength(2);
-		expect(fixture.httpRequests).toHaveLength(1);
+		expectText(await f.run(options), "HTTP");
+		expect(f.counts()).toEqual({ ws: 2, upgrades: 2, http: 1 });
 	});
 
-	it("honors a compat statefulResponses:false opt-out for socket-local continuation", async () => {
-		const fixture = endpoint();
-		const model: Model<"openai-responses"> = {
-			...fixture.model,
-			compat: { ...fixture.model.compat, statefulResponses: false },
-		};
-		const options = { ...fixture.options, preferWebsockets: true };
-		const context: Context = { messages: [...fixture.context.messages] };
-		for (const turn of [1, 2]) {
-			if (turn > 1) context.messages.push({ role: "user", content: `Next ${turn}`, timestamp: turn });
-			const result = await streamSimple(model, context, options).result();
-			expect(result.stopReason).toBe("stop");
-			context.messages.push(result);
-		}
-		expect(fixture.requests).toHaveLength(2);
-		expect(fixture.requests[1]?.body.previous_response_id).toBeUndefined();
-		expect(fixture.requests[1]?.body.input).toHaveLength(3);
-		expect(fixture.upgrades).toHaveLength(1);
-	});
-
-	it("stops sending continuation anchors after three consecutive stale rejections", async () => {
-		const fixture = endpoint((socket, body, index) => {
-			if (body.previous_response_id !== undefined) {
-				send(socket, [
-					{ type: "error", error: { code: "previous_response_not_found", message: "Response expired" } },
-				]);
-				return;
-			}
-			send(socket, textEvents(`FULL ${index}`, `resp_${index}`));
-		});
-		const options = { ...fixture.options, preferWebsockets: true };
-		const context: Context = { messages: [...fixture.context.messages] };
-		for (const turn of [1, 2, 3, 4, 5]) {
-			if (turn > 1) context.messages.push({ role: "user", content: `Next ${turn}`, timestamp: turn });
-			const result = await streamSimple(fixture.model, context, options).result();
-			expect(result.stopReason).toBe("stop");
-			context.messages.push(result);
-		}
-		const anchored = fixture.requests.filter(request => request.body.previous_response_id !== undefined);
-		expect(anchored).toHaveLength(3);
-		// Turn 5 goes straight to full history; every anchored turn cost exactly one rejected frame.
-		expect(fixture.requests).toHaveLength(8);
-		expect(fixture.requests.at(-1)?.body.previous_response_id).toBeUndefined();
-		expect(fixture.upgrades).toHaveLength(1);
+	it("marks a full replay when explicit caching starts mid-session, then appends marked user turns", async () => {
+		const f = endpoint();
+		const model = { ...getBundledModel("openai", "gpt-5.6"), baseUrl: f.model.baseUrl };
+		await f.converse(4, turn => (turn > 1 ? { promptCache: { mode: "explicit" } } : {}), model);
+		expect(f.chain()).toEqual(["full:1", "full:3", "resp_2:1", "resp_3:1"]);
+		expect(JSON.stringify(f.requests[1]?.body.input)).toContain("prompt_cache_breakpoint");
+		expect(f.requests.slice(2).map(request => request.body.input)).toEqual(
+			[3, 4].map(turn => [{ role: "user", content: marked(`Next ${turn}`) }]),
+		);
+		expect(f.counts()).toEqual({ ws: 4, upgrades: 1, http: 0 });
 	});
 });

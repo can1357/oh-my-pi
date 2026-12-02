@@ -72,13 +72,22 @@ fn nested_script_resolves_its_own_directory() {
 	);
 }
 
-/// The nested shell's exit status (after its EXIT trap) is the command's.
+/// The nested shell's exit status (after its EXIT trap) is the command's;
+/// the trap runs on `exit`, `set -e` and at the end of its input alike.
 #[test]
 fn exit_status_and_exit_trap() {
 	let (out, ..) = run("bash -c 'trap \"echo bye\" EXIT; exit 3'; echo $?");
 	assert_eq!(out, "bye\n3\n");
 	let (out, ..) = run("bash -e -c 'false; echo no'; echo $?");
 	assert_eq!(out, "1\n");
+	let (out, ..) = run("bash -c 'trap \"echo bye; exit 4\" EXIT; echo hi'; echo $?");
+	assert_eq!(out, "hi\nbye\n4\n");
+	let (out, ..) = run("echo 'trap \"echo bye\" EXIT; echo hi; false' | sh; echo $?");
+	assert_eq!(out, "hi\nbye\n1\n");
+	let fs = MemFs::new();
+	fs.add_file("/t.sh", b"trap 'echo bye' EXIT\necho hi\n", 0o644);
+	let out = run_script(FakeHost::new().with_fs(fs), b"bash /t.sh; echo $?", &[], Fault::None);
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\nbye\n0\n");
 }
 
 /// Invocation flags: set flags, inherited `SHELLOPTS`, `sh` is posix mode.
@@ -168,4 +177,15 @@ fn a_script_without_shebang_starts_from_the_command_environment() {
 		"/work/plain: line 1: type: f: not found\n/work/plain: line 1: type: a: not \
 		 found\n/work/plain: line 2: nosuch: command not found\n"
 	);
+}
+
+/// On a filesystem that gives no file an inode (`MemFs`; on Windows every
+/// file has inode 0), a new shell still keeps an inherited `$PWD` only where
+/// it names the working directory, as bash 5.2.37 does: `/tmp/` in `/tmp`
+/// stays, `/` gives way.
+#[test]
+fn an_inherited_pwd_without_inodes_stays_only_for_the_working_directory() {
+	let (out, ..) =
+		run("cd /tmp && PWD=/ bash -c 'echo \"$PWD\"' && PWD=/tmp/ bash -c 'echo \"$PWD\"'");
+	assert_eq!(out, "/tmp\n/tmp/\n");
 }

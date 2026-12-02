@@ -18,9 +18,9 @@ import {
 } from "../usage";
 import { isRecord } from "../utils";
 import { waitForRetry } from "../utils/retry-wait";
-import { buildClaudeOAuthHeaders, claudeOAuthBaseUrls } from "./claude-api";
+import { buildClaudeOAuthHeaders, claudeApiUrl, claudeOAuthBaseUrls } from "./claude-api";
 import { listClaudeResetCredits, parseClaudeResetCreditsFromUsagePayload } from "./claude-reset";
-import { HOUR_MS, parseIsoTimestamp, usageStatus, WEEK_MS } from "./shared";
+import { HOUR_MS, parseIsoTimestamp, percentUsageAmount, usageStatus, WEEK_MS } from "./shared";
 
 const MAX_ATTEMPTS = 3;
 const BASE_RETRY_DELAY_MS = 500;
@@ -37,6 +37,10 @@ const CLAUDE_SHARED_GATES = {
 const CLAUDE_SHARED_GATE_WINDOW_IDS = Object.keys(CLAUDE_SHARED_GATES) as (keyof typeof CLAUDE_SHARED_GATES)[];
 /** Report metadata key listing shared gates the live payload declared inactive. */
 const INACTIVE_SHARED_GATES_KEY = "inactiveSharedGates";
+/** Report metadata key holding Claude's own answer to "may this account use fast mode". */
+const FAST_MODE_KEY = "fastMode";
+/** Usage-credit ("extra usage") spend row; fast mode bills against nothing else. */
+const EXTRA_USAGE_LIMIT_ID = "anthropic:extra";
 
 /**
  * Shared gates the payload positively declares inactive: the bucket field is
@@ -427,17 +431,23 @@ const CLAUDE_ORGANIZATION_PLANS: Readonly<Record<string, string>> = {
 };
 
 /**
- * Subscription plan label for a `/profile` response: "Max 5x" / "Max 20x" from
- * the rate-limit tier (the $100 and $200 Max plans), else the organization
- * type ("Max", "Pro", "Team", "Enterprise"). Undefined when the profile names
- * no recognised plan.
+ * Subscription plan label for a `/profile` response: the organization type
+ * ("Max", "Pro", "Team", "Enterprise") followed by the rate-limit tier's
+ * multiplier when it has one ("Max 5x", "Max 20x", and "Team 5x" for a Team
+ * premium seat, which shares the Max tier). A multiplier with an unrecognised
+ * organization type reads as Max. Undefined when the profile names no
+ * recognised plan.
  */
 export function claudeProfilePlan(profile: unknown): string | undefined {
 	if (!isRecord(profile) || !isRecord(profile.organization)) return undefined;
 	const { rate_limit_tier: tier, organization_type: type } = profile.organization;
-	const maxMultiplier = typeof tier === "string" ? /max_(\d+x)/i.exec(tier)?.[1] : undefined;
-	if (maxMultiplier) return `Max ${maxMultiplier.toLowerCase()}`;
-	return typeof type === "string" ? CLAUDE_ORGANIZATION_PLANS[type.toLowerCase()] : undefined;
+	const multiplier = typeof tier === "string" ? /max_(\d+x)/i.exec(tier)?.[1]?.toLowerCase() : undefined;
+	const key = typeof type === "string" ? type.toLowerCase() : undefined;
+	const plan =
+		(key && Object.hasOwn(CLAUDE_ORGANIZATION_PLANS, key) ? CLAUDE_ORGANIZATION_PLANS[key] : undefined) ??
+		(multiplier ? "Max" : undefined);
+	if (!plan) return undefined;
+	return multiplier ? `${plan} ${multiplier}` : plan;
 }
 
 function extractProfileIdentity(profile: ClaudeProfile | null): { accountId?: string; email?: string } {
@@ -451,6 +461,49 @@ function extractProfileIdentity(profile: ClaudeProfile | null): { accountId?: st
 			(typeof profile.email === "string" && profile.email.trim() ? profile.email.trim() : undefined) ??
 			(typeof account?.email === "string" && account.email.trim() ? account.email.trim() : undefined),
 	};
+}
+
+/**
+ * Ask Claude whether this account may use fast mode (`speed: "fast"`). The
+ * account API owns the answer, since it folds in everything a request would be
+ * refused for: a plan without usage credits turned on, or a Team/Enterprise
+ * organization whose owner has not enabled fast mode. Claude Code makes the
+ * same check before offering `/fast`. `undefined` when the check does not
+ * answer, so the previous answer stands.
+ */
+async function fetchFastModeEnabled(
+	baseUrl: string,
+	accessToken: string,
+	ctx: UsageFetchContext,
+	signal?: AbortSignal,
+): Promise<boolean | undefined> {
+	if (signal?.aborted) return undefined;
+	try {
+		const response = await ctx.fetch(claudeApiUrl(baseUrl, "/api/claude_code_penguin_mode"), {
+			headers: buildClaudeOAuthHeaders(accessToken),
+			signal,
+		});
+		if (!response.ok) return undefined;
+		const payload = (await response.json()) as unknown;
+		return isRecord(payload) && typeof payload.enabled === "boolean" ? payload.enabled : undefined;
+	} catch (error) {
+		if (!isAbortError(error, signal)) {
+			ctx.logger?.debug("Claude fast mode availability check failed", { error: String(error) });
+		}
+		return undefined;
+	}
+}
+
+/**
+ * Whether the account behind a report may use fast mode: Claude's own
+ * availability answer, withdrawn while the usage-credit cap is spent because
+ * fast mode never draws on the plan's included usage. `undefined` until the
+ * availability check has answered.
+ */
+function claudeFastModeGate(report: UsageReport | null): boolean | undefined {
+	const enabled = report?.metadata?.[FAST_MODE_KEY];
+	if (typeof enabled !== "boolean") return undefined;
+	return enabled && !report?.limits.some(limit => limit.id === EXTRA_USAGE_LIMIT_ID && limit.status === "exhausted");
 }
 
 async function fetchProfile(
@@ -471,20 +524,6 @@ async function fetchProfile(
 		ctx.logger?.debug("Claude profile fetch error", { error: String(error) });
 		return null;
 	}
-}
-
-function buildUsageAmount(utilization: number | undefined): UsageAmount | undefined {
-	if (utilization === undefined) return undefined;
-	const clamped = Math.min(Math.max(utilization, 0), 100);
-	const usedFraction = clamped / 100;
-	return {
-		used: clamped,
-		limit: 100,
-		remaining: Math.max(0, 100 - clamped),
-		usedFraction,
-		remainingFraction: Math.max(0, 1 - usedFraction),
-		unit: "percent",
-	};
 }
 
 function parseDollarAmount(
@@ -572,7 +611,7 @@ function buildClaudeExtraUsageLimit(payload: ClaudeUsageResponse): UsageLimit | 
 				? "exhausted"
 				: usageStatus(amount.usedFraction);
 	return {
-		id: "anthropic:extra",
+		id: EXTRA_USAGE_LIMIT_ID,
 		label: "Claude Extra Usage",
 		scope: {
 			provider: "anthropic",
@@ -594,9 +633,8 @@ function buildUsageLimit(args: {
 	tier?: string;
 	shared?: boolean;
 }): UsageLimit | null {
-	if (!args.bucket) return null;
-	const amount = buildUsageAmount(args.bucket.utilization);
-	if (!amount) return null;
+	if (args.bucket?.utilization === undefined) return null;
+	const amount = percentUsageAmount(args.bucket.utilization);
 	const window: UsageWindow = {
 		id: args.windowId,
 		label: args.windowLabel,
@@ -618,42 +656,12 @@ function buildUsageLimit(args: {
 	};
 }
 
-/**
- * Scoped weekly rows are not account-wide windows. They deliberately leave
- * `scope.shared` unset so credential-wide exhaustion gating only considers the
- * shared umbrella windows; a scoped cap must not block Opus or Sonnet requests
- * on the same credential. Fable and Mythos are the exception: one such row
- * meters both families (see `isScopedWeeklyRow`), so their requests judge
- * themselves by it.
- */
-function buildScopedWeeklyUsageLimits(entries: readonly ParsedApiLimitEntry[]): UsageLimit[] {
-	const seenSlugs = new Set<string>();
-	const limits: UsageLimit[] = [];
-	for (const entry of entries) {
-		if (entry.kind !== "weekly_scoped" || !entry.displayName) continue;
-		const slug = slugify(entry.displayName);
-		if (!slug || seenSlugs.has(slug)) continue;
-		seenSlugs.add(slug);
-		const limit = buildUsageLimit({
-			id: `anthropic:7d:${slug}`,
-			label: `Claude 7 Day (${entry.displayName})`,
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: entry.bucket,
-			provider: "anthropic",
-			tier: slug,
-		});
-		if (limit) limits.push(limit);
-	}
-	return limits;
-}
-
-export function parseClaudeRateLimitHeaders(headers: Record<string, string>, now = Date.now()): UsageReport | null {
-	const fiveHour = parseUnifiedWindow(headers, "5h");
-	const sevenDay = parseUnifiedWindow(headers, "7d");
-	const modelScopedSevenDay = parseUnifiedWindow(headers, "7d_oi");
-	const limits = [
+/** The account-wide Claude 5-hour and 7-day windows; the usage endpoint and the rate-limit headers report the same pair. */
+function buildSharedClaudeLimits(
+	fiveHour: ParsedUsageBucket | undefined,
+	sevenDay: ParsedUsageBucket | undefined,
+): (UsageLimit | null)[] {
+	return [
 		buildUsageLimit({
 			id: "anthropic:5h",
 			label: "Claude 5 Hour",
@@ -674,16 +682,56 @@ export function parseClaudeRateLimitHeaders(headers: Record<string, string>, now
 			provider: "anthropic",
 			shared: true,
 		}),
-		buildUsageLimit({
-			id: "anthropic:7d:fable",
-			label: "Claude 7 Day (Fable)",
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: modelScopedSevenDay,
-			provider: "anthropic",
-			tier: "fable",
-		}),
+	];
+}
+
+/** A model-scoped Claude 7-day window (`anthropic:7d:<tier>`), left unshared so it only gates its own tier. */
+function buildClaudeWeeklyTierLimit(
+	tier: string,
+	displayName: string,
+	bucket: ParsedUsageBucket | undefined,
+): UsageLimit | null {
+	return buildUsageLimit({
+		id: `anthropic:7d:${tier}`,
+		label: `Claude 7 Day (${displayName})`,
+		windowId: "7d",
+		windowLabel: "7 Day",
+		durationMs: WEEK_MS,
+		bucket,
+		provider: "anthropic",
+		tier,
+	});
+}
+
+/**
+ * Scoped weekly rows are not account-wide windows. They deliberately leave
+ * `scope.shared` unset so credential-wide exhaustion gating only considers the
+ * shared umbrella windows; a scoped cap must not block Opus or Sonnet requests
+ * on the same credential. Fable and Mythos are the exception: one such row
+ * meters both families (see `isScopedWeeklyRow`), so their requests judge
+ * themselves by it.
+ */
+function buildScopedWeeklyUsageLimits(entries: readonly ParsedApiLimitEntry[]): UsageLimit[] {
+	const seenSlugs = new Set<string>();
+	const limits: UsageLimit[] = [];
+	for (const entry of entries) {
+		if (entry.kind !== "weekly_scoped" || !entry.displayName) continue;
+		const slug = slugify(entry.displayName);
+		if (!slug || seenSlugs.has(slug)) continue;
+		seenSlugs.add(slug);
+		const limit = buildClaudeWeeklyTierLimit(slug, entry.displayName, entry.bucket);
+		if (limit) limits.push(limit);
+	}
+	return limits;
+}
+
+export function parseClaudeRateLimitHeaders(headers: Record<string, string>, now = Date.now()): UsageReport | null {
+	const fiveHour = parseUnifiedWindow(headers, "5h");
+	const sevenDay = parseUnifiedWindow(headers, "7d");
+	const modelScopedSevenDay = parseUnifiedWindow(headers, "7d_oi");
+	const limits = [
+		...buildSharedClaudeLimits(fiveHour, sevenDay),
+		buildClaudeWeeklyTierLimit("fable", "Fable", modelScopedSevenDay),
 	].filter((limit): limit is UsageLimit => limit !== null);
 
 	if (limits.length === 0) return null;
@@ -762,8 +810,12 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 	// Fetched every time: the plan can change under a long-lived credential
 	// (upgrade, downgrade), and `/usage` never reports it. A failed probe keeps
 	// the plan the previous report carried.
-	const profile = await fetchProfile(baseUrl, headers, ctx, params.signal);
+	const [profile, fastModeEnabled] = await Promise.all([
+		fetchProfile(baseUrl, headers, ctx, params.signal),
+		fetchFastModeEnabled(baseUrl, accessToken, ctx, params.signal),
+	]);
 	const plan = claudeProfilePlan(profile) ?? usageSubscriptionPlan(ctx.previousReport);
+	const fastMode = fastModeEnabled ?? ctx.previousReport?.metadata?.[FAST_MODE_KEY];
 	if (!accountId || !email) {
 		const profileIdentity = extractProfileIdentity(profile);
 		accountId ??= profileIdentity.accountId;
@@ -785,6 +837,7 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 		...(email ? { email } : {}),
 		...(credential.orgId ? { orgId: credential.orgId } : {}),
 		...(plan ? { subscriptionPlan: plan } : {}),
+		...(typeof fastMode === "boolean" ? { [FAST_MODE_KEY]: fastMode } : {}),
 	};
 	return result;
 }
@@ -806,46 +859,9 @@ export function parseClaudeUsagePayload(
 	const sevenDaySonnet = parseBucket(payload.seven_day_sonnet);
 
 	const limits = [
-		buildUsageLimit({
-			id: "anthropic:5h",
-			label: "Claude 5 Hour",
-			windowId: "5h",
-			windowLabel: "5 Hour",
-			durationMs: 5 * HOUR_MS,
-			bucket: fiveHour,
-			provider: "anthropic",
-			shared: true,
-		}),
-		buildUsageLimit({
-			id: "anthropic:7d",
-			label: "Claude 7 Day",
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: sevenDay,
-			provider: "anthropic",
-			shared: true,
-		}),
-		buildUsageLimit({
-			id: "anthropic:7d:opus",
-			label: "Claude 7 Day (Opus)",
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: sevenDayOpus,
-			provider: "anthropic",
-			tier: "opus",
-		}),
-		buildUsageLimit({
-			id: "anthropic:7d:sonnet",
-			label: "Claude 7 Day (Sonnet)",
-			windowId: "7d",
-			windowLabel: "7 Day",
-			durationMs: WEEK_MS,
-			bucket: sevenDaySonnet,
-			provider: "anthropic",
-			tier: "sonnet",
-		}),
+		...buildSharedClaudeLimits(fiveHour, sevenDay),
+		buildClaudeWeeklyTierLimit("opus", "Opus", sevenDayOpus),
+		buildClaudeWeeklyTierLimit("sonnet", "Sonnet", sevenDaySonnet),
 		...buildScopedWeeklyUsageLimits(apiLimitEntries),
 		buildClaudeExtraUsageLimit(payload),
 	].filter((limit): limit is UsageLimit => limit !== null);
@@ -937,15 +953,21 @@ function scopedWeeklyGates(report: UsageReport, kind: ClaudeModelKind | undefine
  * preventing a scoped cap from suppressing unrelated traffic. Feeds ranking
  * pressure and the opt-in reserve-health scope (`scopeLimitsForReserve`);
  * credential-wide hard blocks use {@link scopeClaudeLimitsForModelHardBlock}.
+ * `trustGate`, when given, keeps only the scoped weekly gates it accepts.
  */
-function scopeClaudeLimitsForModel(report: UsageReport, context: CredentialRankingContext | undefined): UsageLimit[] {
+function scopeClaudeLimitsForModel(
+	report: UsageReport,
+	context: CredentialRankingContext | undefined,
+	trustGate?: (limit: UsageLimit) => boolean,
+): UsageLimit[] {
 	const kind = getClaudeModelKind(context);
 	if (!isScopedWeeklyKind(kind)) {
 		return report.limits.filter(
 			limit => limit.scope.shared === true || (kind !== undefined && limit.scope.tier === kind),
 		);
 	}
-	const gates = new Set(scopedWeeklyGates(report, kind));
+	const gateRows = scopedWeeklyGates(report, kind);
+	const gates = new Set(trustGate ? gateRows.filter(trustGate) : gateRows);
 	return report.limits.filter(limit => limit.scope.shared === true || gates.has(limit));
 }
 
@@ -978,15 +1000,8 @@ function scopeClaudeLimitsForModelHardBlock(
 	report: UsageReport,
 	context: CredentialRankingContext | undefined,
 ): UsageLimit[] {
-	const kind = getClaudeModelKind(context);
-	if (!isScopedWeeklyKind(kind)) {
-		return report.limits.filter(
-			limit => limit.scope.shared === true || (kind !== undefined && limit.scope.tier === kind),
-		);
-	}
 	const nowMs = Date.now();
-	const gates = new Set(scopedWeeklyGates(report, kind).filter(limit => isConfirmedExhaustedTierRow(limit, nowMs)));
-	return report.limits.filter(limit => limit.scope.shared === true || gates.has(limit));
+	return scopeClaudeLimitsForModel(report, context, limit => isConfirmedExhaustedTierRow(limit, nowMs));
 }
 
 function rankingUsedFraction(limit: UsageLimit): number {
@@ -1044,6 +1059,10 @@ export const claudeRankingStrategy: CredentialRankingStrategy = {
 	 * own cache lifetimes are verified.
 	 */
 	stickyWarmMs: 60 * 60_000,
+	// Anthropic realizes `priority` as fast mode, which is an account entitlement.
+	tierGate(context) {
+		return context.serviceTier === "priority" ? claudeFastModeGate : undefined;
+	},
 	findWindowLimits(report, context) {
 		const primary = report.limits.find(limit => limit.id === "anthropic:5h");
 		const secondary = findClaudeSecondaryLimit(report, context);
@@ -1056,8 +1075,7 @@ export const claudeRankingStrategy: CredentialRankingStrategy = {
 	// a healthy candidate rather than serve until 100%.
 	scopeLimitsForReserve: scopeClaudeLimitsForModel,
 	/**
-	 * Fable/Mythos usage-limit errors map to a per-family tier scope, mirroring
-	 * the per-counter precedent in packages/ai/src/usage/google-antigravity.ts:466-497.
+	 * Fable/Mythos usage-limit errors map to a per-family tier scope.
 	 * The two scopes address one metered counter, which is why healing judges
 	 * both by the same scoped weekly row.
 	 */

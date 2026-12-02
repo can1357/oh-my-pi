@@ -20,13 +20,16 @@ export interface SubagentProgressPayload {
 	detached?: boolean;
 }
 
+/** How a subagent run ended, as its settled lifecycle frame reports it. */
+export type SubagentRunEnd = "completed" | "failed" | "aborted";
+
 /** Payload emitted on TASK_SUBAGENT_LIFECYCLE_CHANNEL */
 export interface SubagentLifecyclePayload {
 	id: string;
 	agent: string;
 	agentSource: AgentSource;
 	description?: string;
-	status: "started" | "completed" | "failed" | "aborted";
+	status: "started" | SubagentRunEnd;
 	sessionFile?: string;
 	parentToolCallId?: string;
 	index: number;
@@ -77,6 +80,26 @@ const STATUS_MAP: Record<string, ObservableSession["status"]> = {
 	failed: "failed",
 	aborted: "aborted",
 };
+
+/**
+ * The progress a row keeps once its run has ended: a copy without the executor's `extractedToolData` (every `yield`
+ * payload and nested `task` result of the run), `currentToolArgs`, and `inflightTaskDetails`, the live snapshot of a
+ * nested `task` call (its subagents' progress and results), which stays set when the call's end never reaches the
+ * run monitor, as when a run's abort cleanup outruns its grace. No reader of an ended row shows any of them. It keeps
+ * one copy of the prompt: a run with an `assignment` drops `task`, that assignment rendered into the subagent prompt
+ * template, so readers take `assignment ?? task`; a wake or follow-up turn's `task` is its only copy and stays.
+ */
+function endedProgress(progress: AgentProgress): AgentProgress {
+	const {
+		extractedToolData: _extractedToolData,
+		currentToolArgs: _currentToolArgs,
+		inflightTaskDetails: _inflightTaskDetails,
+		...kept
+	} = progress;
+	// `task` is required on the wire type, so the dropped copy is emptied, not deleted.
+	if (kept.assignment !== undefined) kept.task = "";
+	return kept;
+}
 
 export class SessionObserverRegistry {
 	#sessions = new Map<string, ObservableSession>();
@@ -230,6 +253,8 @@ export class SessionObserverRegistry {
 							// A kept-alive or parked agent's next turn restarts its clock; the prior turn's
 							// snapshot must not be aged across the idle gap before the new turn's first frame.
 							if (payload.status === "started") existing.progressAt = undefined;
+							// An ended run lets go of its run data.
+							else if (existing.progress) existing.progress = endedProgress(existing.progress);
 						} else {
 							this.#sessions.set(payload.id, {
 								id: payload.id,
@@ -258,6 +283,13 @@ export class SessionObserverRegistry {
 						const progress = payload.progress;
 						const id = progress.id;
 						const existing = this.#sessions.get(id);
+						// Progress never revives a settled agent: a straggler frame (a coalesced flush or
+						// heartbeat racing the terminal lifecycle frame) would otherwise leave a ghost row.
+						// Only a `started` lifecycle frame reopens a finished agent for its next turn; the
+						// settled snapshot itself still lands, since it carries the run's final totals.
+						const status = progress.status;
+						const progressActive = status === "pending" || status === "running";
+						if (existing && existing.status !== "active" && progressActive) return;
 
 						const sortOrder = this.#ensureSortOrder(id);
 						this.#ensureParentSortOrder(payload.parentToolCallId, sortOrder);
@@ -267,24 +299,27 @@ export class SessionObserverRegistry {
 							existing.index = payload.index;
 							existing.parentToolCallId = payload.parentToolCallId ?? existing.parentToolCallId;
 							existing.detached = payload.detached ?? existing.detached;
-							existing.progress = progress;
+							existing.progress = existing.status === "active" ? progress : endedProgress(progress);
 							existing.progressAt = now;
 							if (progress.description) existing.description = progress.description;
 							if (payload.sessionFile) existing.sessionFile = payload.sessionFile;
 						} else {
+							// An agent first seen through progress (its `started` frame not yet emitted,
+							// or emitted before this observer joined: a collab guest, a session reset)
+							// takes its status from the snapshot, so a settled snapshot never reads as active.
 							this.#sessions.set(id, {
 								id,
 								kind: "subagent",
 								label: progress.description ?? `Subagent #${payload.index}`,
 								agent: payload.agent,
 								description: progress.description,
-								status: "active",
+								status: progressActive ? "active" : status,
 								sessionFile: payload.sessionFile,
 								parentToolCallId: payload.parentToolCallId,
 								detached: payload.detached,
 								index: payload.index,
 								lastUpdate: now,
-								progress,
+								progress: progressActive ? progress : endedProgress(progress),
 								progressAt: now,
 							});
 						}

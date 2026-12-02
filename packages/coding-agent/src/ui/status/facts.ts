@@ -4,10 +4,14 @@
  * hands it to the screens through an accessor. The screens never read
  * sessions or settings themselves.
  */
+import type { Model } from "@oh-my-pi/pi-ai";
+import type { FastServiceTier } from "../../config/service-tier";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../../modes/view-model/status-line/loop";
 import type { PromptCacheStatus, SessionTreePosition } from "../../modes/view-model/status-line/host";
+import type { AiuTotals } from "../../session/aiu-billing";
+import type { SessionSpend } from "../../session/session-entries";
 
 export type { StatusLineSettings };
 
@@ -23,9 +27,22 @@ export interface StatusModel {
 	readonly id: string;
 	/** Display name (`Claude Opus`); the id stands in when absent. */
 	readonly name?: string;
+	/** Provider id, shown before the model under `segmentOptions.model.showProvider`. */
+	readonly provider?: string;
 	/** The model accepts a thinking level. */
 	readonly thinking: boolean;
 	readonly contextWindow?: number;
+}
+
+/** `model` as the bar names it; shared by the live bar and the next launch's prediction. */
+export function statusModel(model: Model): StatusModel {
+	return {
+		id: model.id,
+		...(model.name ? { name: model.name } : {}),
+		...(model.provider ? { provider: model.provider } : {}),
+		thinking: model.thinking !== undefined,
+		...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+	};
 }
 
 /** Cumulative session usage. */
@@ -41,6 +58,8 @@ export interface StatusUsage {
 	readonly cost: number;
 	/** Part of `cost` carried by completed subagent task results. */
 	readonly subagentCost?: number;
+	/** Server-reported AI credits of the session and its subagent tree; undefined while no call reported or missed one. */
+	readonly aiu?: AiuTotals;
 }
 
 /** Context-window occupancy. */
@@ -50,6 +69,8 @@ export interface StatusContext {
 	readonly window: number;
 	/** Null while unknown (right after compaction). */
 	readonly percent: number | null;
+	/** Times the active branch's context was compacted; absent before the first. */
+	readonly compactions?: number;
 }
 
 /** Subscription quota windows of the active account (the `usage` segment). */
@@ -84,7 +105,8 @@ export interface StatusFacts {
 	readonly autoThinking?: boolean;
 	/** The level auto thinking resolved for the turn, once classified. */
 	readonly autoResolvedLevel?: string;
-	readonly fastMode?: boolean;
+	/** The fast tier the active model can serve at, if any. */
+	readonly fastTier?: FastServiceTier;
 	/** Anthropic usage-limit stage label (wrap-up allowance, low priority). */
 	readonly slowModeLabel?: string;
 	readonly advisor?: StatusAdvisor;
@@ -100,6 +122,8 @@ export interface StatusFacts {
 	readonly usingSubscription: boolean;
 	/** Spend of the whole subagent tree (Agent Hub). */
 	readonly subagentTreeCost?: number;
+	/** Spend the session held when it was forked: the cost segment counts from zero above it. */
+	readonly forkBaseline?: SessionSpend;
 	readonly advisorCost?: { readonly cost: number; readonly usingSubscription: boolean };
 	readonly pricingPeriod?: "peak" | "off-peak";
 	readonly tokensPerSecond?: number | null;

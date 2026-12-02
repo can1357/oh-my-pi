@@ -72,4 +72,30 @@ describe("session selector complete listing", () => {
 			picker.term.dispose();
 		}
 	});
+
+	it("updates a row's folder when the complete listing reveals it", async () => {
+		const complete = Promise.withResolvers<SessionSelectorEntry[]>();
+		const cwd = "/work/far-project";
+		const scanned = sessionEntry("far", "Far", "2024-01-03T00:00:00Z", { path: "/sessions/far.jsonl", cwd });
+		const picker = mountSessionSelector({
+			sessions: [],
+			// history.db rows carry no cwd until the full scan lands.
+			loadAllSessions: async () => ({ sessions: [{ ...scanned, cwd: "" }], complete: complete.promise }),
+		});
+		try {
+			picker.press("tab");
+			for (let i = 0; i < 5; i++) await Promise.resolve();
+			expect(picker.screen()).toContain("/sessions");
+			expect(picker.screen()).not.toContain("Unknown project");
+
+			complete.resolve([scanned]);
+			await complete.promise;
+
+			expect(picker.screen()).toContain("far-project");
+			picker.press(..."far-project");
+			expect(picker.enter()?.id).toBe("far");
+		} finally {
+			picker.term.dispose();
+		}
+	});
 });

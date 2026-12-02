@@ -30,6 +30,7 @@ import {
 	resolveLineRow,
 	sectionAt,
 } from "./plan-review-frame";
+import { applyEdit, isDownKey, isUpKey, stepChooser } from "./common";
 import { joinPlanSections, type PlanSection, parsePlanSections, sectionDeletionSpan } from "./plan-sections";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 
@@ -164,6 +165,8 @@ export class PlanReviewModel {
 	hovered: number | undefined;
 	committed = false;
 	committedLabel: string | undefined;
+	/** The last successful local export, shown above the terminal review's key hints. */
+	saveNotice: string | undefined;
 	/** The note editor (open while annotating). */
 	annotating = false;
 	draft = { text: "", cursor: 0 };
@@ -207,6 +210,12 @@ export class PlanReviewModel {
 	/** Redraw both faces. */
 	touch(): void {
 		this.rev.set(++this.#rev);
+	}
+
+	/** Report a completed export while the terminal review obscures the transcript. */
+	setSaveNotice(message: string): void {
+		this.saveNotice = message;
+		this.touch();
 	}
 
 	// ─── Geometry ───────────────────────────────────────────────────────────
@@ -853,14 +862,6 @@ export class PlanReviewModel {
 		return true;
 	}
 
-	#isUp(id: string, text: string | undefined): boolean {
-		return id === "up" || text === "k";
-	}
-
-	#isDown(id: string, text: string | undefined): boolean {
-		return id === "down" || text === "j";
-	}
-
 	/** Keys under the native dock: Enter runs the main button, ←/→ the model, ↑/↓/d the Contents, u undoes. */
 	#dockKey(id: string, text: string | undefined, raw: string): void {
 		if (id === "enter" || raw === "\n") return this.#runMain();
@@ -869,8 +870,8 @@ export class PlanReviewModel {
 		if (text === "u") return this.#undoLast();
 		if (!this.sidebarShown()) return;
 		this.#enterToc();
-		if (this.#isUp(id, text)) this.#moveToc(-1);
-		else if (this.#isDown(id, text)) this.#moveToc(1);
+		if (isUpKey(id, text)) this.#moveToc(-1);
+		else if (isDownKey(id, text)) this.#moveToc(1);
 		else if (text === "d" || id === "delete") this.#deleteSection();
 		else if (!this.nativeDoc && text === "a") this.#annotateSection();
 		else if (!this.nativeDoc && text === "e") this.#editNote();
@@ -899,12 +900,12 @@ export class PlanReviewModel {
 		const right = id === "right" || (this.slider !== undefined && text === "l");
 		if (left) return this.#moveSlider(-1);
 		if (right) return this.#moveSlider(1);
-		if (this.#isUp(id, text)) {
+		if (isUpKey(id, text)) {
 			if (this.selected === this.#firstEnabled()) this.#setFocus("body");
 			else this.#moveSelection(-1);
 			return;
 		}
-		if (this.#isDown(id, text)) return this.#moveSelection(1);
+		if (isDownKey(id, text)) return this.#moveSelection(1);
 		if (id === "enter") return this.#runEntry(this.selected);
 		this.#scrollKey(id, text);
 	}
@@ -916,13 +917,13 @@ export class PlanReviewModel {
 			return;
 		}
 		if (id === "right" || text === "l" || id === "enter") return this.#setFocus("actions");
-		if (this.#isUp(id, text)) {
+		if (isUpKey(id, text)) {
 			const frame = this.reference();
 			if (this.offsetIn(frame) <= 0 && this.sidebarShown()) this.#setFocus("toc");
 			else this.#scrollTo(frame, this.offsetIn(frame) - 1);
 			return;
 		}
-		if (this.#isDown(id, text)) {
+		if (isDownKey(id, text)) {
 			const frame = this.reference();
 			if (this.offsetIn(frame) >= frame.maxOffset) this.#setFocus("actions");
 			else this.#scrollTo(frame, this.offsetIn(frame) + 1);
@@ -960,8 +961,8 @@ export class PlanReviewModel {
 	}
 
 	#tocKey(id: string, text: string | undefined): void {
-		if (this.#isUp(id, text)) return this.#moveToc(-1);
-		if (this.#isDown(id, text)) {
+		if (isUpKey(id, text)) return this.#moveToc(-1);
+		if (isDownKey(id, text)) {
 			if (this.tocCursor >= this.toc.length - 1) this.#setFocus("actions");
 			else this.#moveToc(1);
 			return;
@@ -1001,6 +1002,11 @@ export class PlanReviewModel {
 		}
 		for (let i = span.length - 1; i >= 0; i--) this.sections.splice(span[i]!, 1);
 		this.#rebuildToc();
+		this.#planEdited();
+	}
+
+	/** After a structural edit: clamp the Contents cursor, report the new plan, refresh feedback, rescrub the view. */
+	#planEdited(): void {
 		this.tocCursor = Math.min(this.tocCursor, Math.max(0, this.toc.length - 1));
 		this.callbacks.onPlanEdited?.(this.content());
 		this.#feedbackChanged();
@@ -1015,10 +1021,7 @@ export class PlanReviewModel {
 			section.annotations = entry.annotations[i]?.map(annotation => ({ ...annotation })) ?? [];
 		});
 		this.deleted = [...entry.deleted];
-		this.tocCursor = Math.min(this.tocCursor, Math.max(0, this.toc.length - 1));
-		this.callbacks.onPlanEdited?.(this.content());
-		this.#feedbackChanged();
-		this.#pendingScrub = true;
+		this.#planEdited();
 	}
 
 	// ─── Note editor ────────────────────────────────────────────────────────
@@ -1077,11 +1080,9 @@ export class PlanReviewModel {
 
 	/** An edit of the note draft. */
 	editDraft(edit: TextEdit): void {
-		if (!this.annotating || edit.len !== this.draft.text.length) return;
-		this.draft = {
-			text: `${this.draft.text.slice(0, edit.from)}${edit.text}${this.draft.text.slice(edit.to)}`,
-			cursor: edit.cursor,
-		};
+		const draft = this.annotating ? applyEdit(this.draft, edit) : undefined;
+		if (!draft) return;
+		this.draft = draft;
 		this.touch();
 	}
 
@@ -1168,10 +1169,7 @@ export class PlanReviewModel {
 	#chooserKey(id: string, text: string | undefined): void {
 		const chooser = this.chooser!;
 		if (id === this.cancelKey) this.chooser = undefined;
-		else if (this.#isUp(id, text))
-			chooser.selected = (chooser.selected - 1 + chooser.entries.length) % chooser.entries.length;
-		else if (this.#isDown(id, text)) chooser.selected = (chooser.selected + 1) % chooser.entries.length;
-		else if (id === "enter") {
+		else if (!stepChooser(chooser, id, text) && id === "enter") {
 			const ref = chooser.entries[chooser.selected];
 			this.chooser = undefined;
 			if (ref) this.#openNote(ref);

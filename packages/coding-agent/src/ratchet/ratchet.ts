@@ -14,7 +14,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost, Usage } from "@oh-my-pi/pi-catalog/types";
-import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, pathExists } from "@oh-my-pi/pi-utils";
+import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 
 export const RATCHET_ROOT = path.join(".omp", "ratchet");
 export const RATCHET_STAGES = ["inputs", "grader", "plan"] as const;
@@ -162,16 +163,6 @@ function normalizeRepoPath(cwd: string, value: string): string {
 	return toPosix(relative);
 }
 
-async function pathExists(absolute: string): Promise<boolean> {
-	try {
-		await fs.stat(absolute);
-		return true;
-	} catch (err) {
-		if (isEnoent(err)) return false;
-		throw err;
-	}
-}
-
 export async function loadState(cwd: string, flow: string): Promise<RatchetState | undefined> {
 	try {
 		return (await Bun.file(path.join(flowDir(cwd, flow), "_state.json")).json()) as RatchetState;
@@ -291,18 +282,6 @@ export function applyPlan(state: RatchetState, options: PlanOptions): void {
 	}
 	if (options.command !== undefined) state.command = options.command;
 	if (options.prices) state.prices = { ...state.prices, ...options.prices };
-}
-
-/** Seeded PRNG (mulberry32) so a recorded seed reproduces the split. */
-function seededRandom(seed: number): () => number {
-	let value = seed >>> 0;
-	return () => {
-		value = (value + 0x6d2b79f5) >>> 0;
-		let t = value;
-		t = Math.imul(t ^ (t >>> 15), t | 1);
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
 }
 
 /** Random train/test split stratified by primary tag; frozen once a baseline exists. */

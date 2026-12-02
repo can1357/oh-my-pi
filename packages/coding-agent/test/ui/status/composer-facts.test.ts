@@ -14,6 +14,7 @@ import {
 	describeTree,
 	stageNative,
 } from "@oh-my-pi/pi-tui/testing/corpus";
+import type { StatusLineSegmentOptions } from "../../../src/modes/view-model/status-line/types";
 import { composerFacts } from "../../../src/ui/status/composer-facts";
 import type { StatusFacts } from "../../../src/ui/status/facts";
 import { corpusStatusFacts } from "./fixture";
@@ -51,56 +52,71 @@ test("the native composer cache fact describes the next message only when cache 
 			const native = () => describeTree(extras, env);
 			expect(native()).not.toHaveProperty("c");
 
-			const entry = { inferred: true, touchedAt: base.now, cachedTokens: 42, nextTokens: 60 };
-			facts.set({ ...base, promptCache: { ...entry, state: "warm", tier: "short" } });
-			expect(native()).toMatchObject({
+			const cache = {
+				inferred: true,
+				touchedAt: base.now,
+				cachedTokens: 42,
+				nextTokens: 60,
+				tier: "short",
+			} as const;
+			facts.set({ ...base, promptCache: { ...cache, state: "warm" } });
+			const warm = (native() as NativeNode).c?.[0];
+			expect(warm).toMatchObject({
+				k: "seg",
+				key: "cache",
+				p: {
+					role: "omp.composer.cache",
+					side: "right",
+					aria: "Likely cached, no expiry",
+					actions: { click: "status.cache" },
+				},
+			});
+			expect(warm?.p?.hovercard).toMatchObject({
+				k: "col",
+				p: { role: "omp.composer.cache.card" },
 				c: [
-					{
-						k: "seg",
-						key: "cache",
-						p: {
-							role: "omp.composer.cache",
-							side: "right",
-							aria: "Likely cached, no expiry",
-							actions: { click: "status.cache" },
-							hovercard: {
-								k: "col",
-								p: { role: "omp.composer.cache.card" },
-								c: [
-									{ k: "text", p: { text: "Likely cached, no expiry" } },
-									{ k: "text", p: { spans: [{ t: "Next message reads ~42 from cache", s: "muted" }] } },
-								],
-							},
-						},
-					},
+					{ k: "text", p: { text: "Likely cached, no expiry" } },
+					{ k: "text", p: { spans: [{ t: "Next message reads ~42 from cache", s: "muted" }] } },
 				],
 			});
 
-			facts.set({
-				...base,
-				promptCache: { ...entry, state: "cold", tier: "short", reason: { kind: "expired", at: base.now } },
-			});
-			expect(native()).toMatchObject({
+			facts.set({ ...base, promptCache: { ...cache, state: "cold", reason: { kind: "expired", at: base.now } } });
+			const cold = (native() as NativeNode).c?.[0];
+			expect(cold?.p?.title).toBe("Not cached — expired\nNext message re-sends ~60");
+			expect(cold?.p?.hovercard).toMatchObject({
+				k: "col",
+				p: { role: "omp.composer.cache.card" },
 				c: [
-					{
-						k: "seg",
-						key: "cache",
-						p: {
-							title: "Not cached — expired\nNext message re-sends ~60",
-							hovercard: {
-								k: "col",
-								p: { role: "omp.composer.cache.card" },
-								c: [
-									{ k: "text", p: { spans: [{ t: "Not cached — expired", s: "warning" }] } },
-									{ k: "text", p: { spans: [{ t: "Next message re-sends ~60", s: "muted" }] } },
-								],
-							},
-						},
-					},
+					{ k: "text", p: { spans: [{ t: "Not cached — expired", s: "warning" }] } },
+					{ k: "text", p: { spans: [{ t: "Next message re-sends ~60", s: "muted" }] } },
 				],
 			});
 			facts.set(base);
 			expect(native()).not.toHaveProperty("c");
+		} finally {
+			dispose();
+		}
+	});
+});
+
+test("the composer model chip keeps the user's model display options", () => {
+	createRoot(dispose => {
+		try {
+			const facts = signal<StatusFacts>({
+				...corpusStatusFacts(),
+				model: { id: "claude-opus-4-8", name: "Claude Opus 4.8", provider: "anthropic", thinking: true },
+			});
+			const label = (model: StatusLineSegmentOptions["model"]) =>
+				composerFacts({
+					settings: () => ({ preset: "default", segmentOptions: { model } }),
+					facts,
+					click: action => ({ click: action }),
+				})
+					.model()
+					.map(span => span.t)
+					.join("");
+			expect(label({ showProvider: true })).toBe("anthropic/Opus 4.8");
+			expect(label({ showProvider: true, display: "id" })).toBe("anthropic/claude-opus-4-8");
 		} finally {
 			dispose();
 		}

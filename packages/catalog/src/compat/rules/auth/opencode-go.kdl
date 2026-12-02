@@ -1,5 +1,6 @@
 auth "opencode-go" {
 	name "OpenCode Go"
+	logo "opencode"
 	login "api-key" {
 		// Go keys are minted from the same Zen console after subscribing to Go,
 		// so the URL is identical for both OpenCode subscription providers.

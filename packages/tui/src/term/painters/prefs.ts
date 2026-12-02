@@ -8,12 +8,14 @@
  * (choice menu, text field, multi-select) replaces the rows; editors the
  * page has no control for arrive as `omp.prefs.editor` children and are
  * drawn in their place. While the program searches (`query`), the strip
- * lists the pages with matches first and the rows are the results.
+ * lists the pages with matches first and the rows are the results, under a
+ * banner showing the `omp.prefs.search` child's text and caret.
  *
  * Screens that need a different window give the node a `role` and register
  * a role painter; such nodes are theirs to draw and drive (the widget leaves
  * them alone).
  */
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { TspPrefsControl, TspPrefsProps, TspPrefsRow } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
@@ -21,8 +23,9 @@ import { sliceCells, spaces, truncate, visibleWidth, wrap } from "../../text/wid
 import { type Block, definePainter, type Hit, type PaintContext } from "../paint";
 import { type WidgetAction, widgetKeys } from "../keymap";
 import "../widgets/prefs";
-import { nodeState } from "./state";
+import { nodeState } from "../widgets";
 import {
+	findPrefsRow,
 	isSearching,
 	menuOptions,
 	PREFS_HOVER,
@@ -40,7 +43,7 @@ import {
 	selectedRow,
 } from "./prefs-model";
 import { styledText } from "./layout";
-import { keyCaps } from "./picker";
+import { keyCapsFor } from "./picker";
 import { type TabStripItem, tabBar } from "./tabs";
 
 /** Role of the child previewing the status line (drawn under the Appearance rows). */
@@ -49,6 +52,11 @@ export const PREFS_PREVIEW_ROLE = "omp.prefs.preview.status";
 export const PREFS_EDITOR_ROLE = "omp.prefs.editor";
 /** A child drawn under an open choice menu (a preview of the highlighted option). */
 export const PREFS_MENU_FOOTER_ROLE = "omp.prefs.menu.footer";
+/**
+ * The search field: an `input` child holding the query as typed and its caret. Tern draws it in
+ * the nav's search pill and edits it natively; the terminal draws its caret in the search banner.
+ */
+export const PREFS_SEARCH_ROLE = "omp.prefs.search";
 
 /** Fallback window height when the parent does not fix one. */
 const DEFAULT_HEIGHT = 40;
@@ -242,7 +250,7 @@ export function inputLine(text: string, cursor: number, width: number, prompt = 
 	const atEnd = at >= text.length;
 	const shown = atEnd ? `${text} ` : text;
 	// Keep the caret inside the window: drop leading cells until it fits.
-	const graphemes = [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(shown)];
+	const graphemes = [...segmentGraphemes(shown)];
 	let caret = graphemes.findIndex(g => g.index >= at);
 	if (caret < 0) caret = graphemes.length - 1;
 	let start = 0;
@@ -539,7 +547,7 @@ function choiceEditor(
 		description: row.hint,
 		preview,
 		control: list.rows,
-		hint: `  ${caps("select.confirm")} to select · ${caps("select.cancel")} to go back`,
+		hint: `  ${caps(theme, "select.confirm")} to select · ${caps(theme, "select.cancel")} to go back`,
 	});
 	return {
 		rows: field.rows,
@@ -573,10 +581,10 @@ function multiEditor(
 		control.options.findIndex(candidate => candidate.value === option),
 	);
 	const list = selectList(theme, options, selected, width, MULTI_ROWS, hover);
-	const back = `${caps("select.cancel")} to go back`;
+	const back = `${caps(theme, "select.cancel")} to go back`;
 	const hint = ordered
-		? `  Click to toggle · drag selected items to reorder · ←/→ move · 1-9 place · ${back}`
-		: `  Click/${caps("select.confirm")}/␣ to toggle · ${back}`;
+		? `  Click to toggle · drag selected items to reorder · ${keyCapsFor(theme, ["left", "right"])} move · 1-9 place · ${back}`
+		: `  ${["Click", caps(theme, "select.confirm"), keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/")} to toggle · ${back}`;
 	const field = formField(theme, width, { label: row.label, description: row.hint, control: list.rows, hint });
 	return {
 		rows: field.rows,
@@ -599,30 +607,47 @@ function textEditor(
 		description: row.hint,
 		control: [inputLine(draft, cursor ?? draft.length, width)],
 		error,
-		hint: `  ${caps("select.confirm")} to save · ${caps("select.cancel")} to cancel · Clear field to unset`,
+		hint: `  ${caps(theme, "select.confirm")} to save · ${caps(theme, "select.cancel")} to cancel · Clear field to unset`,
 	});
 	return { rows: field.rows };
 }
 
 // ─── Footer ─────────────────────────────────────────────────────────────────
 
-/** The primary key of a widget action as keycaps (`⎋`), as the keymap binds it. */
-function caps(action: WidgetAction): string {
+/** The primary key of a widget action as `theme`'s keycaps (`⎋`, `Esc` in ascii), as the keymap binds it. */
+function caps(theme: Theme, action: WidgetAction): string {
 	const [key] = widgetKeys(action);
-	if (key === undefined) return "";
-	return keyCaps(key.endsWith("+") ? [...key.slice(0, -1).split("+").slice(0, -1), "+"] : key.split("+"));
+	return key === undefined ? "" : keyCapsFor(theme, [key]);
 }
 
-function footerHint(props: TspPrefsProps, term: PrefsTerm | undefined, runs: readonly PrefsRun[]): string {
+function footerHint(
+	theme: Theme,
+	props: TspPrefsProps,
+	term: PrefsTerm | undefined,
+	runs: readonly PrefsRun[],
+): string {
 	if (term?.hint !== undefined) return term.hint;
-	const confirm = caps("select.confirm");
-	const close = `${caps("select.cancel")} to close`;
-	if (isSearching(props)) return `${confirm} to change · ⇥ to jump tabs · ${caps("select.cancel")} to exit search`;
-	if (term?.body) return `⇥ to switch tabs · ${close}`;
-	if (term?.sectionFocus)
-		return `${caps("select.up")}/${caps("select.down")} to jump sections · ⇥/${confirm} to settings · ←/→ to switch tabs · ${close}`;
-	const nav = runs.length >= 2 ? "⇥ to jump sections · ←/→ to switch tabs" : "⇥ to switch tabs";
-	return `${confirm}/␣ to change · ${nav} · Type to search · ${close}`;
+	const confirm = caps(theme, "select.confirm");
+	const cancel = caps(theme, "select.cancel");
+	const tab = keyCapsFor(theme, ["tab"]);
+	const switchTabs = `${keyCapsFor(theme, ["left", "right"])} to switch tabs`;
+	const close = `${cancel} to close`;
+	if (isSearching(props)) return `${confirm} to change · ${tab} to jump tabs · ${cancel} to exit search`;
+	if (term?.body) return `${tab} to switch tabs · ${close}`;
+	if (term?.sectionFocus) {
+		const jump = [caps(theme, "select.up"), caps(theme, "select.down")].filter(part => part !== "").join("/");
+		const settings = [tab, confirm].filter(part => part !== "").join("/");
+		const phrases = [
+			jump === "" ? "" : `${jump} to jump sections`,
+			settings === "" ? "" : `${settings} to settings`,
+			switchTabs,
+			close,
+		];
+		return phrases.filter(part => part !== "").join(" · ");
+	}
+	const nav = runs.length >= 2 ? `${tab} to jump sections · ${switchTabs}` : `${tab} to switch tabs`;
+	const changeKeys = [confirm, keyCapsFor(theme, ["space"])].filter(part => part !== "").join("/");
+	return `${changeKeys} to change · ${nav} · Type to search · ${close}`;
 }
 
 // ─── Page strip ─────────────────────────────────────────────────────────────
@@ -653,7 +678,7 @@ function stripTabs(props: TspPrefsProps, theme: Theme): TabStripItem[] {
 
 // ─── The window ─────────────────────────────────────────────────────────────
 
-function searchBanner(theme: Theme, props: TspPrefsProps, width: number): string {
+function searchBanner(theme: Theme, props: TspPrefsProps, cursor: number | undefined, width: number): string {
 	let count = 0;
 	for (const section of props.sections) count += section.rows.length;
 	const icon = theme.symbols.icon("search");
@@ -661,7 +686,7 @@ function searchBanner(theme: Theme, props: TspPrefsProps, width: number): string
 	const prefix = ` ${theme.fg("accent", icon)} `;
 	const inputWidth = Math.max(4, width - visibleWidth(prefix) - (visibleWidth(countText) + 1) - 1);
 	const query = props.query ?? "";
-	const field = inputLine(query, props.cursor ?? query.length, inputWidth, "");
+	const field = inputLine(query, cursor ?? query.length, inputWidth, "");
 	return truncate(
 		`${prefix}${theme.style("strong", field)} ${theme.fg(count > 0 ? "dim" : "warning", countText)} `,
 		width,
@@ -679,6 +704,7 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	const children = node.children();
 	const previewNode = children.find(child => (child.props() as { role?: string }).role === PREFS_PREVIEW_ROLE);
 	const editorNode = children.find(child => (child.props() as { role?: string }).role === PREFS_EDITOR_ROLE);
+	const searchNode = children.find(child => (child.props() as { role?: string }).role === PREFS_SEARCH_ROLE);
 
 	const strip = tabBar(
 		theme,
@@ -702,7 +728,7 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 	const contentTop = 1 + strip.rows.length + 1 + (searching ? 1 : 0);
 	let content: string[];
 	const optionHover = nodeState(node, PREFS_OPTION_HOVER, () => undefined as number | undefined)();
-	const editingRow = editing ? findRow(props, editing.row) : undefined;
+	const editingRow = editing ? findPrefsRow(props, editing.row) : undefined;
 	if (editorNode) {
 		content = [...cx.paint(editorNode, inner).rows];
 		hits.push({ row: contentTop, col: 2, width: inner, height: contentRows, node, item: "editor" });
@@ -784,18 +810,17 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 			item: `tab:${zone.id}`,
 		});
 	rows.push(frameRule(theme, width, theme.symbols.box.teeRight, theme.symbols.box.teeLeft));
-	if (searching) rows.push(frameRow(theme, searchBanner(theme, props, inner), width));
+	if (searching) {
+		const field = searchNode?.props();
+		const cursor = field && "cursor" in field && typeof field.cursor === "number" ? field.cursor : undefined;
+		rows.push(frameRow(theme, searchBanner(theme, props, cursor, inner), width));
+	}
 	for (let i = 0; i < contentRows; i++) rows.push(frameRow(theme, content[i] ?? "", width));
 	for (const line of previewRows) rows.push(frameRow(theme, line, width));
 	rows.push(frameRule(theme, width, theme.symbols.box.teeRight, theme.symbols.box.teeLeft));
-	rows.push(frameRow(theme, theme.fg("dim", footerHint(props, term, runs)), width));
+	rows.push(frameRow(theme, theme.fg("dim", footerHint(theme, props, term, runs)), width));
 	rows.push(frameRule(theme, width, theme.symbols.box.bottomLeft, theme.symbols.box.bottomRight));
 	return { rows, hits };
-}
-
-function findRow(props: TspPrefsProps, id: string): TspPrefsRow | undefined {
-	for (const section of props.sections) for (const row of section.rows) if (row.id === id) return row;
-	return undefined;
 }
 
 /** While searching, the strip highlights the page of the selected result. */

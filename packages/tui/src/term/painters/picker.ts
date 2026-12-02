@@ -14,9 +14,10 @@
  * ({@link pickerWindow}, {@link scrollWindow}, {@link scrollbar}), frame rows ({@link boxTop},
  * {@link boxRow}, {@link boxRule}, {@link boxBottom}), list rows
  * ({@link selectRow}, {@link inlineRow}), the search row ({@link queryRow})
- * and the hint bar ({@link actionHint}, {@link keyCaps}). The `picker`
+ * and the hint bar ({@link actionHintFor}, {@link keyCapsFor}). The `picker`
  * widget (`../widgets/picker`) navigates through {@link pickerNavIds} and
  * {@link pickerPage}, so it works whichever painter draws the node.
+ * Custom looks can use {@link actionHint} and {@link keyCaps} for legacy Unicode hints.
  */
 import type {
 	TspPickerAction,
@@ -26,12 +27,13 @@ import type {
 	TspSpan,
 	TspText,
 } from "@oh-my-pi/pi-wire";
+import { flattenLine } from "../../text/sanitize";
 import type { UiNode } from "../../node";
-import { type Signal, signal } from "../../reactive";
 import type { Theme } from "../../theme/contract";
+import { formatKeyCaps, keyHintPlatform, keyStyleOf } from "../../theme/keys";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit, type PaintContext, type Painter } from "../paint";
-import { widgetState } from "../widgets";
+import { nodeState } from "../widgets";
 import { stack, styledText } from "./layout";
 
 // ─── Term facts ─────────────────────────────────────────────────────────────
@@ -129,21 +131,6 @@ export function pickerPage(node: UiNode): number {
 	return Math.max(1, pickerTerm(node).maxRows ?? PICKER_MAX_ROWS);
 }
 
-/**
- * A per-node terminal state signal shared by the `picker` widget and looks
- * (the hovered row): created on first use, so a painter reading it repaints
- * when the widget sets it.
- */
-export function pickerState<T>(node: UiNode, name: string, init: () => T): Signal<T> {
-	const map = widgetState(node);
-	let value = map.get(name) as Signal<T> | undefined;
-	if (!value) {
-		value = signal(init());
-		map.set(name, value as Signal<unknown>);
-	}
-	return value;
-}
-
 /** The item id under the pointer (set by the widget on pointer motion). */
 export const PICKER_HOVER = "hover";
 
@@ -193,7 +180,7 @@ export function pickerWindow(
 	visible: number,
 	key: string | undefined = (node.props() as TspPickerProps).query ?? undefined,
 ): { start: number; end: number } {
-	const state = pickerState<{ start: number; key: string | undefined } | null>(node, PICKER_WINDOW, () => null);
+	const state = nodeState<{ start: number; key: string | undefined } | null>(node, PICKER_WINDOW, () => null);
 	const last = state.peek();
 	const window = scrollWindow(total, index, visible, last !== null && last.key === key ? last.start : undefined);
 	if (last === null || last.start !== window.start || last.key !== key) state.set({ start: window.start, key });
@@ -248,11 +235,6 @@ export function boxBottom(theme: Theme, width: number): string {
 
 // ─── Rows ───────────────────────────────────────────────────────────────────
 
-/** Single-line plain text: tabs and line breaks to spaces, runs of whitespace collapsed. */
-export function oneLine(text: string): string {
-	return text.replace(/\s+/g, " ").trim();
-}
-
 /** Plain text of a TSP text value. */
 export function plainText(content: TspText | undefined): string {
 	if (content === undefined) return "";
@@ -291,8 +273,8 @@ export function selectRow(
 	const { width, selected } = options;
 	const lead = pointer(theme, selected);
 	const leadWidth = visibleWidth(lead);
-	const detail = options.detail ? oneLine(options.detail) : "";
-	const label = oneLine(options.label);
+	const detail = options.detail ? flattenLine(options.detail) : "";
+	const label = flattenLine(options.label);
 	if (detail && width > 40) {
 		const column = Math.max(1, Math.min(options.labelWidth ?? 32, width - leadWidth - 4));
 		const shown = truncate(label, Math.max(1, column - 2), "");
@@ -327,6 +309,7 @@ export function queryRow(theme: Theme, query: string, width: number, placeholder
 
 // ─── Hints ──────────────────────────────────────────────────────────────────
 
+// Preserve the published Unicode output through the current major.
 const KEY_CAPS: Readonly<Record<string, string>> = {
 	enter: "⏎",
 	return: "⏎",
@@ -350,17 +333,40 @@ const KEY_CAPS: Readonly<Record<string, string>> = {
 	end: "End",
 };
 
-/** Keycaps of a key chord (`["alt","enter"]` → `⌥⏎`). */
+/**
+ * Keycaps of a key chord (`["alt","enter"]` → `⌥⏎`).
+ * @deprecated Use {@link keyCapsFor} to honor the theme's symbol preset.
+ */
 export function keyCaps(keys: readonly string[]): string {
 	return keys.map(key => KEY_CAPS[key.toLowerCase()] ?? (key.length === 1 ? key.toUpperCase() : key)).join("");
 }
 
-/** The hint row of `actions`: `⏎ select · ⎋ close` (actions without keys are skipped). */
+/**
+ * The hint row of `actions`: `⏎ select · ⎋ close` (actions without keys are skipped).
+ * @deprecated Use {@link actionHintFor} to honor the theme's symbol preset.
+ */
 export function actionHint(actions: readonly TspPickerAction[] | undefined): string {
 	const parts: string[] = [];
 	for (const action of actions ?? []) {
 		if (!action.keys || action.keys.length === 0 || action.disabled) continue;
 		parts.push(`${keyCaps(action.keys)} ${action.label.toLowerCase()}`);
+	}
+	return parts.join(" · ");
+}
+
+/** Draw keycaps in the theme's glyphs, preserving chords and alternative keys. */
+export function keyCapsFor(theme: Theme, keys: readonly string[]): string {
+	return formatKeyCaps(keys, keyStyleOf(theme.symbols, keyHintPlatform()));
+}
+
+/** Draw enabled picker action hints with keycaps in the theme's glyphs. */
+export function actionHintFor(theme: Theme, actions: readonly TspPickerAction[] | undefined): string {
+	const parts: string[] = [];
+	for (const action of actions ?? []) {
+		if (!action.keys || action.keys.length === 0 || action.disabled) continue;
+		const keycaps = keyCapsFor(theme, action.keys);
+		const label = action.label.toLowerCase();
+		parts.push(keycaps === "" ? label : `${keycaps} ${label}`);
 	}
 	return parts.join(" · ");
 }
@@ -400,9 +406,9 @@ export function paintPickerList(node: UiNode, theme: Theme, width: number): { ro
 			if (text !== undefined) row = inlineRow(theme, { text, selected, width: rowWidth });
 			else if (term.layout === "inline") {
 				const label = plainText(item.label);
-				const parts: TspSpan[] = [{ t: oneLine(label), ...(item.disabled ? { s: "dim" } : {}) }];
+				const parts: TspSpan[] = [{ t: flattenLine(label), ...(item.disabled ? { s: "dim" } : {}) }];
 				if (current.has(item.id)) parts.push({ t: " (current)", s: "muted" });
-				if (item.detail) parts.push({ t: `  ${oneLine(plainText(item.detail))}`, s: "dim" });
+				if (item.detail) parts.push({ t: `  ${flattenLine(plainText(item.detail))}`, s: "dim" });
 				row = inlineRow(theme, { text: parts, selected, width: rowWidth });
 			} else {
 				const own = term.labels?.[item.id];
@@ -426,7 +432,7 @@ export function paintPickerFooter(node: UiNode, theme: Theme, width: number): st
 	const props = node.props() as TspPickerProps;
 	const term = pickerTerm(node);
 	const rows: string[] = [];
-	const hint = term.hint === undefined ? actionHint(props.actions) : term.hint;
+	const hint = term.hint === undefined ? actionHintFor(theme, props.actions) : term.hint;
 	if (hint !== null && plainText(hint).length > 0) {
 		// A plain hint is muted; spans carry their own styles (a warning in its place).
 		const text = typeof hint === "string" ? theme.style("muted", hint) : styledText(theme, hint);
@@ -448,6 +454,19 @@ export function paintPickerFooter(node: UiNode, theme: Theme, width: number): st
  */
 export function sheetHit(node: UiNode, width: number, height: number): Hit {
 	return { row: 0, col: 0, width, height, node };
+}
+
+/** `body` framed in a box under `title`, with the {@link sheetHit} before `hits`: the sheet block of the default sheet and of looks that draw their own body. */
+export function boxedSheet(
+	node: UiNode,
+	theme: Theme,
+	width: number,
+	title: string | null | undefined,
+	body: readonly string[],
+	hits: readonly Hit[],
+): Block {
+	const rows = [boxTop(theme, width, title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
+	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
 }
 
 /** The default sheet: frame, head rows, search, list, preview, hint and notes. */
@@ -477,8 +496,7 @@ export function paintPickerSheet(node: UiNode, cx: PaintContext): Block {
 	}
 	body.push(...paintPickerFooter(node, theme, inner));
 	const title = term.title === undefined ? props.title : term.title;
-	const rows = [boxTop(theme, width, title), ...body.map(row => boxRow(theme, width, row)), boxBottom(theme, width)];
-	return { rows, hits: [sheetHit(node, width, rows.length), ...hits] };
+	return boxedSheet(node, theme, width, title, body, hits);
 }
 
 const looks = new Map<string, Painter>();

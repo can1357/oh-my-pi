@@ -3,20 +3,13 @@
  * job widget, the cost repaints at a time-based tariff change while idle, and active time is metered
  * per viewed session (a session file swapped in place starts over).
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { StatusLineSettings } from "../src/modes/view-model/status-line/types";
 import type { JobWidgetView } from "../src/tools/details/job-widget";
 import { disposeStatusLines, statusFacts, statusLine, statusSession, statusText } from "./helpers/session-status-line";
+import { useInMemorySettings } from "./helpers/ucodingagen13";
 
-beforeAll(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-});
-
-afterAll(() => {
-	resetSettingsForTest();
-});
+useInMemorySettings();
 
 afterEach(() => {
 	disposeStatusLines();
@@ -74,22 +67,15 @@ describe("tariff boundary", () => {
 		vi.useFakeTimers();
 		const start = Date.UTC(2026, 0, 5, 7, 59, 0); // a Monday, a minute before the peak window opens
 		setSystemTime(start);
-		const model = {
-			id: "m",
-			provider: "p",
-			input: ["text"],
-			contextWindow: 1000,
-			cost: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				timeBased: {
-					offPeakMultiplier: 0.5,
-					peakWindows: [{ weekdays: [1], startMinute: 8 * 60, endMinute: 17 * 60 }],
-				},
-			},
+		const peakWindows = [{ weekdays: [1], startMinute: 8 * 60, endMinute: 17 * 60 }];
+		const cost = {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			timeBased: { offPeakMultiplier: 0.5, peakWindows },
 		};
+		const model = { id: "m", provider: "p", input: ["text"], contextWindow: 1000, cost };
 		const line = statusLine(statusSession({ state: { messages: [], model }, model }), {
 			...BARE,
 			leftSegments: ["cost"],
@@ -120,5 +106,40 @@ describe("active time per session", () => {
 		expect(line.activeMs()).toBe(3_000);
 		(main as unknown as { sessionFile: string }).sessionFile = "/s/resumed.jsonl";
 		expect(line.activeMs()).toBe(0);
+	});
+
+	it("carries an open window over the file change only while the session's run goes on", () => {
+		vi.useFakeTimers();
+		setSystemTime(2_000_000);
+		// `/fork` or `/wt` while the run waits on background work: same session, new file, run still open.
+		const forked = statusSession({ sessionFile: "/s/main.jsonl", runStartedAt: 2_000_000 });
+		const forkedLine = statusLine(forked, BARE);
+		forkedLine.markActivityStart();
+		setSystemTime(2_005_000);
+		Object.assign(forked, { sessionFile: "/s/forked.jsonl" });
+		forkedLine.refresh();
+		expect(forkedLine.facts().turnStartedAt).toBe(2_005_000);
+		setSystemTime(2_007_000);
+		expect(forkedLine.activeMs()).toBe(2_000);
+
+		// `/resume` after a run that closed without `agent_end`: its window was left open, the run is over.
+		const resumed = statusSession({ sessionFile: "/s/main.jsonl" });
+		const resumedLine = statusLine(resumed, BARE);
+		resumedLine.markActivityStart();
+		Object.assign(resumed, { sessionFile: "/s/resumed.jsonl" });
+		resumedLine.refresh();
+		expect(resumedLine.facts().turnStartedAt).toBeUndefined();
+	});
+
+	it("ticks a run that starts on the new file before the status line reads it", () => {
+		vi.useFakeTimers({ now: 3_000_000 });
+		const session = statusSession({ sessionFile: "/s/main.jsonl" });
+		const line = statusLine(session, { ...BARE, leftSegments: ["time_spent"] });
+		expect(line.facts().activeMs).toBe(0);
+		// An idle `/fork` whose `session_switch` hook starts a turn: the file changes, then the run starts.
+		Object.assign(session, { sessionFile: "/s/forked.jsonl", runStartedAt: 3_000_000 });
+		line.markActivityStart();
+		vi.advanceTimersByTime(3_000);
+		expect(line.facts().activeMs).toBe(3_000);
 	});
 });
