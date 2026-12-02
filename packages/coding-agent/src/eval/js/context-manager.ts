@@ -45,6 +45,7 @@ import {
 } from "../types";
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
 import { callSessionTool, type JsStatusEvent } from "./tool-bridge";
+import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
 import {
@@ -52,6 +53,7 @@ import {
 	errorFromRunPayload,
 	type JsToolRequest,
 	type RunErrorPayload,
+	type RunTouchLog,
 	evalErrorPayload,
 	type SessionSnapshot,
 	type WorkerInbound,
@@ -68,6 +70,10 @@ export interface VmRunState {
 	onDisplay?: (output: EvalDisplayOutput) => void;
 	/** Shows the user `out://` replies of the run's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the run's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
+	/** Journal the run's own file I/O so far ({@link EvalPreludeContext.syncFileChanges}). */
+	syncFileChanges?: () => Promise<void>;
 }
 
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
@@ -196,6 +202,8 @@ export async function executeInVmContext(options: {
 	code: string;
 	filename: string;
 	timeoutMs?: number;
+	/** Where the run logs what it changes (`shared/file-tracking.ts`). */
+	touchLog?: RunTouchLog;
 	runState: VmRunState;
 }): Promise<{ value: unknown }> {
 	const { sessionKey } = options;
@@ -470,6 +478,7 @@ async function runOnce(
 		code: string;
 		filename: string;
 		timeoutMs?: number;
+		touchLog?: RunTouchLog;
 		runState: VmRunState;
 	},
 ): Promise<{ value: unknown }> {
@@ -527,7 +536,14 @@ async function runOnce(
 			packageRoot: session.packageRoot,
 			packageEnvironment: session.packageEnvironment,
 		};
-		session.worker.send({ type: "run", runId, code: options.code, filename: options.filename, snapshot });
+		session.worker.send({
+			type: "run",
+			runId,
+			code: options.code,
+			filename: options.filename,
+			snapshot,
+			touchLog: options.touchLog,
+		});
 		return await promise;
 	} finally {
 		options.runState.signal?.removeEventListener("abort", onAbort);
@@ -754,6 +770,8 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
 			onReply: pending.runState.onReply,
+			onFileChange: pending.runState.onFileChange,
+			syncFileChanges: pending.runState.syncFileChanges,
 			emitStatus: (event: JsStatusEvent) => {
 				trackDeferPhase(pending, event);
 				pending.runState.onDisplay?.({ type: "status", event });

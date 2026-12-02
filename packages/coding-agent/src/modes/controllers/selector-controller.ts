@@ -30,7 +30,7 @@ import {
 	roleModelCandidates,
 	saveModelPreset,
 } from "../../config/model-presets";
-import { resolveAdvisorRoleSelection, resolveModelRoleValue } from "../../config/model-resolver";
+import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
@@ -621,6 +621,8 @@ export class SelectorController {
 			const defaultAdvisorModel = advisorRoleSel?.model;
 			const deps: AdvisorConfigDeps = {
 				getAvailableModels: () => this.ctx.session.modelRegistry.getAvailable(),
+				resolveModel: selector =>
+					resolveModelOverride([selector], this.ctx.session.modelRegistry, this.ctx.settings).model,
 				mruOrder: createModelBrowserSource(this.ctx.settings).mruOrder,
 				defaultToolNames: ADVISOR_DEFAULT_TOOL_NAMES,
 				externalEditor: text => {
@@ -2190,6 +2192,7 @@ export class SelectorController {
 						locked,
 						terminalRows: () => this.ctx.shell.size().rows,
 						fillHeight: true,
+						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 						onSelect: session => {
 							if (locked.peek()) return;
 							locked.set(true);

@@ -40,6 +40,9 @@ import {
 	PythonKernel,
 	type PythonPreludeSource,
 } from "./kernel";
+import type { TouchScopeVars } from "../touch-hook/env";
+import { openCellTouchLog } from "../touch-log";
+import type { FileChange } from "../../tools/file-changes";
 import { resolveExplicitPythonRuntime } from "./runtime";
 import { ensurePyToolBridge, registerPyToolBridge } from "./tool-bridge";
 
@@ -129,10 +132,18 @@ export interface PythonExecutorOptions {
 	onStatus?: (event: JsStatusEvent) => void;
 	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the cell changed: its own file I/O and Python it started, `sh()` and `write()`. */
+	onFileChange?: (change: FileChange) => void;
 	/** @internal Bridge session id, set by `executePython` before delegating. */
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */
 	bridge?: { url: string; token: string };
+	/** @internal The cell's touch channel (`PI_TOUCH_SOCK`), set by `executePython`. */
+	touchSock?: string;
+	/** @internal The cell's touch log worktree scope (`PI_TOUCH_ROOTS` / `PI_TOUCH_SKIP`), set by `executePython`. */
+	touchScope?: TouchScopeVars | null;
+	/** @internal Journals what the cell's Python changed so far (`CellTouchLog.sync`), set by `executePython`. */
+	syncFileChanges?: () => Promise<void>;
 }
 
 export interface PythonKernelExecutor {
@@ -566,10 +577,15 @@ export async function executePythonWithKernel(
 export async function executePython(code: string, options?: PythonExecutorOptions): Promise<PythonResult> {
 	const cwd = normalizeKernelSessionCwd(options?.cwd ?? getProjectDir());
 	const deadlineMs = getExecutionDeadlineMs(options);
+	// What the cell's Python writes is recorded as the agent's edits.
+	const touchLog = await openCellTouchLog(options?.toolSession, options?.onFileChange, cwd);
 	const executionOptions: PythonExecutorOptions = {
 		...options,
 		cwd,
 		deadlineMs,
+		touchSock: touchLog?.sock,
+		touchScope: touchLog?.scope,
+		syncFileChanges: touchLog?.sync,
 	};
 
 	try {
@@ -600,5 +616,7 @@ export async function executePython(code: string, options?: PythonExecutorOption
 			return createCancelledKernelResult(timedOut ? `[${formatTimeoutAnnotation(executionOptions.timeoutMs)}]` : "");
 		}
 		throw err;
+	} finally {
+		await touchLog?.record();
 	}
 }

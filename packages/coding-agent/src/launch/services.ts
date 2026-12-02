@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { TERMINAL_STATES } from "../cli/ps-model";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { compileNotifyPattern } from "../async/notify";
 import { canonicalProjectDir, DaemonTimeoutError, daemonClient } from "../daemon/client";
 import { daemonDir, unitLogDir } from "../daemon/paths";
@@ -208,7 +208,8 @@ async function request<O extends DaemonOp>(
 	operation: O,
 	signal?: AbortSignal,
 ): Promise<DaemonResult<O["op"]>> {
-	const client = await daemonClient();
+	// The first connect (and daemon spawn) is shared: a caller's abort leaves it running for the others.
+	const client = await untilAborted(signal, daemonClient);
 	subscribe(session, client);
 	return client.request(operation, signal);
 }

@@ -55,6 +55,21 @@ mod tests {
 		assert_eq!(prefix, 1);
 	}
 
+	/// `pkill -f bun test` must mean `'bun test'`: read as the alternatives
+	/// `bun` or `test`, it signals every process mentioning either word.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn operands_join_into_one_pattern() {
+		let mut child = matching_process();
+		let pid = child.id().to_string();
+		let (phrase, output) = execute(&["-f", "-p", &pid, "sleep", "30"]).await;
+		let (one_word, _) = execute(&["-f", "-p", &pid, "sleep", "31"]).await;
+		child.kill().expect("kill matching process");
+		child.wait().expect("reap matching process");
+		assert_eq!((phrase, output), (0, format!("{pid}\n")));
+		assert_eq!(one_word, 1);
+	}
+
 	#[tokio::test]
 	async fn exits_one_when_no_process_matches() {
 		let (code, output) = execute(&["-p", &i32::MAX.to_string()]).await;

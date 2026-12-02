@@ -50,6 +50,20 @@ use parking_lot::Mutex;
 #[cfg(windows)]
 pub(crate) use windows::{break_console_groups, has_console_groups};
 
+/// Whether spawns can track the file changes of their process tree
+/// (Linux `seccomp_unotify`).
+#[allow(clippy::missing_const_for_fn, reason = "probes the kernel at runtime on Linux")]
+pub fn has_seccomp_tracking() -> bool {
+	#[cfg(unix)]
+	{
+		imp::has_seccomp_tracking()
+	}
+	#[cfg(not(unix))]
+	{
+		false
+	}
+}
+
 #[cfg(unix)]
 use self::unix as imp;
 #[cfg(windows)]
@@ -305,12 +319,30 @@ impl NativeSpawner {
 	/// non-UTF-8 on Windows). On Windows an extra fd reaches the child only
 	/// as the named pipe its `/dev/fd/N` argument becomes.
 	pub fn spawn(&self, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+		self.spawn_tracked(spec, None)
+	}
+
+	/// [`Self::spawn`], reporting the files the process tree changes to
+	/// `collector` where seccomp tracking is available
+	/// ([`has_seccomp_tracking`]); flushed when the process exits.
+	///
+	/// # Errors
+	///
+	/// As [`Self::spawn`].
+	pub fn spawn_tracked(
+		&self,
+		spec: SpawnSpec<'_>,
+		collector: Option<omp_vfs::ChangeCollector>,
+	) -> io::Result<Box<dyn ExtProc>> {
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, false)
+			imp::spawn(&self.shared, spec, false, collector)
 		}
 		#[cfg(windows)]
-		imp::spawn(&self.shared, spec)
+		{
+			drop(collector);
+			imp::spawn(&self.shared, spec)
+		}
 	}
 
 	/// [`Self::spawn`] for a program whose resource usage is reported
@@ -326,12 +358,28 @@ impl NativeSpawner {
 	///
 	/// As [`Self::spawn`].
 	pub fn spawn_measured(&self, spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+		self.spawn_measured_tracked(spec, None)
+	}
+
+	/// [`Self::spawn_measured`] with [`Self::spawn_tracked`]'s tracking.
+	///
+	/// # Errors
+	///
+	/// As [`Self::spawn`].
+	pub fn spawn_measured_tracked(
+		&self,
+		spec: SpawnSpec<'_>,
+		collector: Option<omp_vfs::ChangeCollector>,
+	) -> io::Result<Box<dyn ExtProc>> {
 		#[cfg(unix)]
 		{
-			imp::spawn(&self.shared, spec, true)
+			imp::spawn(&self.shared, spec, true, collector)
 		}
 		#[cfg(windows)]
-		imp::spawn(&self.shared, spec)
+		{
+			drop(collector);
+			imp::spawn(&self.shared, spec)
+		}
 	}
 
 	/// Processes still alive in the groups, sessions (Unix) or jobs
