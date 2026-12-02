@@ -939,6 +939,20 @@ export const cfgRetryUsageAwareFallback = register({
 	},
 });
 
+export const cfgUsageFetch = register({
+	id: "usage.fetch",
+	type: "boolean",
+	default: true,
+	env: "PI_USAGE_FETCH",
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Fetch Provider Usage",
+		description:
+			"Poll provider usage endpoints (startup prefetch and cache refresh) for quota reports. Disable when another tool on this host already reads the same accounts' usage; usage then reads as unknown for ranking, reserve checks, the status line and `omp usage`. Applies from the next launch.",
+	},
+});
+
 export const cfgRetryUsageReservePct = register({
 	id: "retry.usageReservePct",
 	type: "number",

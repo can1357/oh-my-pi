@@ -47,7 +47,7 @@ import { Settings } from "../config/settings";
 import type { AuthStorage } from "./auth-storage";
 
 import { cfgAuthAccountPolicies, cfgOperatorUnpausedProviders } from "../config/model-settings";
-import { cfgRetryUsageReservePct } from "./settings";
+import { cfgRetryUsageReservePct, cfgUsageFetch } from "./settings";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
 
@@ -396,6 +396,10 @@ export async function discoverSessionAuthStorage(
 			...discoveryOptions.authStorageOptions,
 			defaultReservePct:
 				discoveryOptions.authStorageOptions?.defaultReservePct ?? cfgRetryUsageReservePct.get(effective),
+			// `usage.fetch: false` leaves every provider without a usage endpoint (unknown usage).
+			usageProviderResolver:
+				discoveryOptions.authStorageOptions?.usageProviderResolver ??
+				(cfgUsageFetch.get(effective) ? undefined : () => undefined),
 		},
 	});
 }
