@@ -356,6 +356,48 @@ describe("AgentSession advisor toggle", () => {
 		session.agent.state.isStreaming = false;
 	});
 
+	it.each([false, true])("names the unavailable WATCHDOG model in /advisor status (multi=%s)", async multi => {
+		const cwd = tempDir.path();
+		const selector = "missing-provider/missing-model:high";
+		const config = path.join(cwd, "WATCHDOG.yml");
+		await Bun.write(
+			config,
+			`advisors:\n  - name: Reviewer\n    model: ${selector}\n${multi ? "  - name: Default\n" : ""}`,
+		);
+		const settings = Settings.isolated({ "advisor.enabled": true, "async.enabled": false });
+		settings.setModelRole("advisor", advisorRole);
+		const { session: target } = await createAgentSession({
+			cwd,
+			agentDir: tempDir.join("agent"),
+			sessionManager: SessionManager.inMemory(cwd),
+			authStorage,
+			modelRegistry,
+			settings,
+			model,
+			disableExtensionDiscovery: true,
+			contextFiles: [],
+			skills: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		extraSessions.push(target);
+		const output: string[] = [];
+		await executeAcpBuiltinSlashCommand("/advisor status", {
+			session: target,
+			sessionManager: target.sessionManager,
+			settings,
+			cwd,
+			output: text => {
+				output.push(text);
+			},
+			refreshCommands: () => {},
+			reloadPlugins: async () => {},
+		});
+		const status = output.join("\n");
+		expect(status).toMatch(new RegExp(`Reviewer[^\\n]*${selector}[^\\n]*unavailable`));
+		expect(status).not.toContain("no model is assigned");
+	});
+
 	it("activates the default advisor when discovery starts after session construction", async () => {
 		const settings = Settings.isolated({ "compaction.enabled": false, "advisor.enabled": true });
 		settings.setModelRole("advisor", replacementRole);
