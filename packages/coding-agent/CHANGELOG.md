@@ -16,6 +16,7 @@
 - In ACP plan mode, `propose` now waits for the plan approval as long as the user takes instead of being backgrounded after 60 s, which made the agent propose again every minute and pile up approval dialogs ([#21296](https://github.com/can1357/oh-my-pi/issues/21296))
 - Home and End in `/resume` jump to the first and last session
 - `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
+- The bash tool schema now names the configured `tools.maxTimeout` ceiling and its effective clamp before the model calls the tool, so timeouts stay attainable ([#21381](https://github.com/can1357/oh-my-pi/pull/21381))
 
 ### Changed
 
