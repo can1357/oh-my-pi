@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- Fixed shell commands like `grep omp local://out.txt` skipping URL rewriting when `omp` appears as an argument or option value instead of the invoked program ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
+- Fixed commands that run omp from a path containing spaces, and commands that continue omp onto the next line, so the URLs omp reads stay as written instead of being rewritten to host paths ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
+- Fixed commands that run omp after an env option or `env -S` command line, uv's global or `run` options, `bun x`, npx's `--script-shell`, an `exec -a` name, or as a coprocess, so the URLs omp reads stay as written ([#20640](https://github.com/can1357/oh-my-pi/pull/20640) by [@eggpeat](https://github.com/eggpeat))
 - "Approve and compact context" on a plan session too small to compact now executes on the selected (or pre-plan) model instead of staying on the plan model; `/compact` and the model picker's compact-first switch report "Nothing to compact" as a warning instead of "Compaction failed" ([#21409](https://github.com/can1357/oh-my-pi/issues/21409))
 - `omp models` / `omp models find` no longer run `!command` API keys or headers from models.yml while listing; only `omp models refresh` runs them ([#21217](https://github.com/can1357/oh-my-pi/pull/21217) by [@dev-dami](https://github.com/dev-dami))
 - A mounted tool command's output over the artifact spill threshold now reaches a pipe or redirect whole (`tool > out.json`, `tool | jq`), instead of the shortened display view with an elision marker and artifact notice ([#21396](https://github.com/can1357/oh-my-pi/issues/21396))

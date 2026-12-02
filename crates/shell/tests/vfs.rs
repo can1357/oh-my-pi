@@ -607,6 +607,170 @@ async fn omp_receives_its_url_arguments_as_written() {
 	assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
 }
 
+/// Only a command actually invoking `omp` (directly or behind a wrapper's
+/// options) skips URL rewriting; non-`omp` commands that merely take `omp` as
+/// an argument or option value still receive host paths for their URLs.
+#[cfg(unix)]
+#[tokio::test]
+async fn non_omp_commands_naming_omp_receive_host_paths_for_url_arguments() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let directory = tempfile::tempdir().expect("isolated provider filesystem");
+	let docs = directory.path().join("docs");
+	fs::create_dir(&docs).expect("provider directory");
+	fs::write(docs.join("a.txt"), b"alpha\n").expect("document");
+	let bin = tempfile::tempdir().expect("program directory");
+	let omp = bin.path().join("omp");
+	fs::write(&omp, b"#!/bin/sh\nprintf 'omp:%s\\n' \"$*\"\n").expect("stand-in omp");
+	fs::set_permissions(&omp, fs::Permissions::from_mode(0o755)).expect("executable stand-in");
+	let probe_bin = bin.path().join("probe");
+	fs::write(&probe_bin, b"#!/bin/sh\nfor arg; do printf 'probe:%s\\n' \"$arg\"; done\n")
+		.expect("stand-in probe");
+	fs::set_permissions(&probe_bin, fs::Permissions::from_mode(0o755)).expect("executable probe");
+	let script = format!(
+		"PATH='{bin}':$PATH; probe omp virtual://docs/a.txt; probe ./omp virtual://docs/a.txt; nice \
+		 -n 5 probe omp virtual://docs/a.txt; env -u omp probe virtual://docs/a.txt; env -- \
+		 -flag=/opt/omp probe omp virtual://docs/a.txt; nice -n 5 omp read virtual://docs/a.txt; \
+		 /usr/bin/env - '{omp}' read virtual://docs/a.txt",
+		bin = bin.path().display(),
+		omp = omp.display(),
+	);
+	let run = run_virtual(directory.path(), &script).await;
+	assert_eq!(run.status, Some(0), "{}", run.stderr);
+	let file = docs.join("a.txt").display().to_string();
+	let expected = [
+		"probe:omp".to_owned(),
+		format!("probe:{file}"),
+		"probe:./omp".to_owned(),
+		format!("probe:{file}"),
+		"probe:omp".to_owned(),
+		format!("probe:{file}"),
+		format!("probe:{file}"),
+		"probe:omp".to_owned(),
+		format!("probe:{file}"),
+		"omp:read virtual://docs/a.txt".to_owned(),
+		"omp:read virtual://docs/a.txt".to_owned(),
+	];
+	assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+}
+
+/// The command `env` runs is what the URL walk sees: `omp` behind a split
+/// `-S`/`--split-string` command line, or behind an option's value spelled as
+/// an unambiguous prefix (`--un` of `--unset`), receives its URLs as written;
+/// other commands receive host paths.
+#[cfg(unix)]
+#[tokio::test]
+async fn env_runs_the_command_past_its_option_values() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let directory = tempfile::tempdir().expect("isolated provider filesystem");
+	let docs = directory.path().join("docs");
+	fs::create_dir(&docs).expect("provider directory");
+	fs::write(docs.join("a.txt"), b"alpha\n").expect("document");
+	let bin = tempfile::tempdir().expect("program directory");
+	let omp = bin.path().join("omp");
+	fs::write(&omp, b"#!/bin/sh\nprintf 'omp:%s\\n' \"$*\"\n").expect("stand-in omp");
+	fs::set_permissions(&omp, fs::Permissions::from_mode(0o755)).expect("executable stand-in");
+	let probe_bin = bin.path().join("probe");
+	fs::write(&probe_bin, b"#!/bin/sh\nfor arg; do printf 'probe:%s\\n' \"$arg\"; done\n")
+		.expect("stand-in probe");
+	fs::set_permissions(&probe_bin, fs::Permissions::from_mode(0o755)).expect("executable probe");
+	let script = format!(
+		"PATH='{bin}':$PATH; env -S omp read virtual://docs/a.txt; env --split-string omp read \
+		 virtual://docs/a.txt; env -Somp read virtual://docs/a.txt; env -S probe \
+		 virtual://docs/a.txt; env --un FOO omp read virtual://docs/a.txt; env --un FOO probe \
+		 virtual://docs/a.txt",
+		bin = bin.path().display(),
+	);
+	let run = run_virtual(directory.path(), &script).await;
+	assert_eq!(run.status, Some(0), "{}", run.stderr);
+	let file = docs.join("a.txt").display().to_string();
+	let expected = [
+		"omp:read virtual://docs/a.txt".to_owned(),
+		"omp:read virtual://docs/a.txt".to_owned(),
+		"omp:read virtual://docs/a.txt".to_owned(),
+		format!("probe:{file}"),
+		"omp:read virtual://docs/a.txt".to_owned(),
+		format!("probe:{file}"),
+	];
+	assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+}
+
+/// Wrapper-owned option URLs and wrapper environment URLs ahead of `omp` still
+/// resolve to host paths while `omp`'s own operands remain literal.
+#[cfg(unix)]
+#[tokio::test]
+async fn launcher_option_urls_before_omp_still_resolve_to_host_paths() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let directory = tempfile::tempdir().expect("isolated provider filesystem");
+	let docs = directory.path().join("docs");
+	fs::create_dir(&docs).expect("provider directory");
+	fs::write(docs.join("a.txt"), b"alpha\n").expect("document");
+	let bin = tempfile::tempdir().expect("program directory");
+	let env_bin = bin.path().join("env");
+	fs::write(
+		&env_bin,
+		b"#!/bin/sh\nprintf 'ref=%s\\n' \"$REF\"\nfor arg; do printf 'arg:%s\\n' \"$arg\"; done\n",
+	)
+	.expect("stand-in env");
+	fs::set_permissions(&env_bin, fs::Permissions::from_mode(0o755)).expect("executable env");
+	let script = format!(
+		"REF=virtual://docs/a.txt '{env_bin}' -C virtual://docs omp read virtual://docs/a.txt",
+		env_bin = env_bin.display(),
+	);
+	let run = run_virtual(directory.path(), &script).await;
+	assert_eq!(run.status, Some(0), "{}", run.stderr);
+	let docs_path = docs.display().to_string();
+	let file_path = docs.join("a.txt").display().to_string();
+	let expected = [
+		format!("ref={file_path}"),
+		"arg:-C".to_owned(),
+		format!("arg:{docs_path}"),
+		"arg:omp".to_owned(),
+		"arg:read".to_owned(),
+		"arg:virtual://docs/a.txt".to_owned(),
+	];
+	assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+}
+
+/// An `omp` whose path contains spaces is still the command that runs, so its
+/// URL operands stay literal. A file-backed copy of that path is resolved to
+/// the host file so the program can start; the spaces are not a packed command
+/// line.
+#[cfg(unix)]
+#[tokio::test]
+async fn omp_path_with_spaces_keeps_url_operands_and_still_resolves() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let directory = tempfile::tempdir().expect("isolated provider filesystem");
+	let docs = directory.path().join("docs");
+	fs::create_dir(&docs).expect("provider directory");
+	fs::write(docs.join("a.txt"), b"alpha\n").expect("document");
+	let bin = tempfile::tempdir().expect("program directory");
+	let spaced = bin.path().join("My Tools");
+	fs::create_dir(&spaced).expect("spaced program directory");
+	let omp = spaced.join("omp");
+	fs::write(&omp, b"#!/bin/sh\nprintf 'host:%s\\n' \"$*\"\n").expect("stand-in omp");
+	fs::set_permissions(&omp, fs::Permissions::from_mode(0o755)).expect("executable stand-in");
+	let virtual_dir = directory.path().join("My Tools");
+	fs::create_dir(&virtual_dir).expect("virtual program directory");
+	let virtual_omp = virtual_dir.join("omp");
+	fs::write(&virtual_omp, b"#!/bin/sh\nprintf 'url:%s\\n' \"$*\"\n").expect("virtual stand-in");
+	fs::set_permissions(&virtual_omp, fs::Permissions::from_mode(0o755))
+		.expect("executable virtual stand-in");
+	let script = format!(
+		"nice -n 5 '{omp}' read virtual://docs/a.txt; nice -n 5 'virtual://My Tools/omp' read \
+		 virtual://docs/a.txt",
+		omp = omp.display(),
+	);
+	let run = run_virtual(directory.path(), &script).await;
+	assert_eq!(run.status, Some(0), "{}", run.stderr);
+	let expected =
+		["host:read virtual://docs/a.txt".to_owned(), "url:read virtual://docs/a.txt".to_owned()];
+	assert_eq!(run.stdout.lines().collect::<Vec<_>>(), expected);
+}
+
 /// A provider directory that aliases a real one is a usable working directory
 /// for a child process, and the `PWD` the child inherits names that same host
 /// directory rather than the URL it cannot open; one that aliases nothing is
