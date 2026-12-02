@@ -1,5 +1,4 @@
-//! Touch channels: what the Python, Node and Bun in a launched program's
-//! process tree change.
+//! Touch channels: what a launched program or a daemon acting for it changes.
 //!
 //! The filesystem reports what the shell's own builtins and redirections
 //! change ([`omp_vfs::Fs::begin_changes`]); a launched program writes on its
@@ -9,7 +8,8 @@
 //! and `BUN_OPTIONS`) and names the run's touch channel in [`SOCK`]: a
 //! Unix-domain socket, or a named pipe on Windows. Every Python, Node or Bun
 //! in a launched program's process tree inherits them, sends each path it is
-//! about to change, and waits for the host to snapshot it.
+//! about to change, and waits for the host to snapshot it. ovnfs forwards the
+//! channel to the daemon performing the requested merge.
 //!
 //! The host binds the channel ([`omp_vfs::TouchServer`]) when the first
 //! external of the run launches. The server outlives each external, so a run
@@ -29,10 +29,9 @@
 //! The coding agent's eval kernels apply the same contract
 //! (`src/eval/touch-hook/env.ts`); keep them in step.
 //!
-//! Not seen: what native code writes through its own `fopen`, an interpreter
-//! that drops the environment (`python -E`, a cleared `NODE_OPTIONS`), and
-//! what a process still running after the last external under the channel
-//! exits writes later.
+//! Outside Linux syscall tracking, not seen: native writes that do not report
+//! over the channel, interpreters that drop the hook environment, and writes
+//! made after the last external under the channel exits.
 
 use std::{
 	collections::HashMap,
@@ -154,6 +153,19 @@ fn retire(sockets: &mut HashMap<PathBuf, SocketSlot>) -> Vec<SocketSlot> {
 		.collect()
 }
 
+/// Whether this external is the ovnfs CLI, which may auto-start a daemon.
+pub(super) fn starts_ovnfs(spec: &SpawnSpec<'_>) -> bool {
+	let basename = spec.path.rsplit(|&c| c == b'/').next().unwrap_or(spec.path);
+	basename == b"ovnfs"
+		|| spec.env.get(b"PI_TOUCH_OVNFS").is_some_and(|command| {
+			if command.contains(&b'/') {
+				command == spec.path
+			} else {
+				command == basename
+			}
+		})
+}
+
 /// One running external under a touch channel; the last one under it to
 /// drop reports what its writers changed.
 pub(super) struct TouchLog {
@@ -189,6 +201,12 @@ impl TouchLog {
 			})
 			.map(|_| untracked(spec.env));
 		Some((Self { sock: sock.to_owned(), active: Arc::clone(active) }, env))
+	}
+
+	/// The collector installed for this socket, also used by Linux syscall
+	/// tracking.
+	pub(super) fn collector(&self) -> omp_vfs::ChangeCollector {
+		self.active.sockets.lock()[&self.sock].collector.clone()
 	}
 
 	/// `child`, reporting this log once it exits.
