@@ -20,7 +20,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getAgentDir, logger } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getTaskAgentsCachePath, logger } from "@oh-my-pi/pi-utils";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -137,7 +137,7 @@ export async function discoverAgents(
 	const resolvedCwd = path.resolve(cwd);
 
 	const agentDir = getAgentDir();
-	const cache = createAgentFileCache(isBunTestRuntime() ? undefined : path.join(agentDir, "cache", "task-agents.bin"));
+	const cache = createAgentFileCache(isBunTestRuntime() ? undefined : getTaskAgentsCachePath(agentDir));
 
 	const project = findAllNearestProjectConfigDirs("agents", resolvedCwd)[0];
 	const nativeDirs: AgentDirectory[] = [];

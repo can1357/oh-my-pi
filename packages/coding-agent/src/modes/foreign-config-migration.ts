@@ -5,8 +5,9 @@
  * and Copilot once `enabledProviders` (or a legacy `skills|commands.enable*User` toggle, or
  * `CLAUDE_CONFIG_DIR`) opted in; it reads only their project-level config now. On the first
  * interactive launch after that change, a user who had opted in sees, per tool, what they
- * were inheriting and may symlink or copy it into the agent dir. A marker file in the agent
- * dir records that the offer ran; users who never opted in never see it.
+ * were inheriting and may symlink or copy it into the agent dir. A marker file in omp's state
+ * dir (the agent dir unless XDG relocates it) records that the offer ran; users who never
+ * opted in never see it.
  *
  * @example
  * const tools = await pendingForeignConfigMigration([settings.getGlobalSettings(), settings.getProjectSettings()]);
@@ -15,7 +16,15 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { errorMessage, getAgentDir, getMCPConfigPath, isEnoent, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	getAgentDir,
+	getForeignConfigReviewedPath,
+	getMCPConfigPath,
+	isEnoent,
+	isRecord,
+	sanitizeText,
+} from "@oh-my-pi/pi-utils";
 import { JSONC } from "bun";
 import { resolveClaudePaths } from "../config/claude-paths";
 import type { RawSettings } from "../config/settings";
@@ -24,9 +33,6 @@ import type { MCPServerConfig } from "../mcp/types";
 import { shortenPath } from "../utils/render-utils";
 import { replaceTabs } from "../utils/text-width";
 import type { InteractiveModeContext } from "./types";
-
-/** Agent-dir marker: the offer ran, whatever the answers were. */
-const MARKER_FILE = "foreign-config-reviewed";
 
 /** Provider ids whose `~/` config `enabledProviders` opted into; `*` and `all` meant every one. */
 const FOREIGN_PROVIDERS = ["claude", "claude-plugins", "codex", "opencode", "cursor", "windsurf", "github"];
@@ -222,7 +228,9 @@ function providerIds(value: unknown): string[] {
 /**
  * The foreign tools whose `~/` config these settings layers had omp read, limited to the
  * sources they admitted; empty once the offer ran (marker present) or when nothing was
- * opted into. Called at interactive startup with the raw global and project layers.
+ * opted into. Resolving the marker copies a pre-XDG agent-dir marker into XDG state, so
+ * a finished review survives enabling XDG. Called at interactive startup with the raw
+ * global and project layers.
  */
 export async function pendingForeignConfigMigration(
 	layers: readonly RawSettings[],
@@ -253,7 +261,7 @@ export async function pendingForeignConfigMigration(
 		if (sources.length > 0) tools.push({ label: layout.label, root: layout.root, sources });
 	}
 	if (tools.length === 0) return tools;
-	return (await Bun.file(path.join(where.agentDir ?? getAgentDir(), MARKER_FILE)).exists()) ? [] : tools;
+	return (await Bun.file(getForeignConfigReviewedPath(where.agentDir)).exists()) ? [] : tools;
 }
 
 async function isFile(filePath: string): Promise<boolean> {
@@ -496,6 +504,6 @@ export async function offerForeignConfigMigration(
 			ctx.showWarning(`Not kept from ${found.tool.label}:\n${result.skipped.map(display).join("\n")}`);
 		}
 	}
-	await Bun.write(path.join(agentDir, MARKER_FILE), `${new Date().toISOString()}\n`);
+	await Bun.write(getForeignConfigReviewedPath(agentDir), `${new Date().toISOString()}\n`);
 	if (keptFiles) await ctx.session.refreshSkillsAndCommands();
 }
