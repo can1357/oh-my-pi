@@ -27,6 +27,7 @@ const KEYS: KeybindingsConfig = {
 	"app.local.open": "alt+g",
 	"app.model.selectTemporary": "ctrl+y",
 	"app.model.select": "alt+m",
+	"app.settings.open": "alt+s",
 	"app.retry": "alt+r",
 	"app.clipboard.pasteImage": "ctrl+v",
 	"app.tools.toggleVisibility": "ctrl+shift+o",
@@ -115,13 +116,15 @@ describe("InputController keybinding setup", () => {
 		}
 	});
 
-	it("routes model selector and display reset keys to separate actions", () => {
+	it("routes model selector, settings and display reset keys to separate actions", () => {
 		const { fn, press } = wired();
 		expect(press("alt+l")).toBe("composer");
 		expect(press("ctrl+y")).toBe("composer");
 		expect(press("alt+m")).toBe("composer");
+		expect(press("alt+s")).toBe("composer");
 		expect(fn.showModelSelector).toHaveBeenNthCalledWith(1, { temporaryOnly: true });
 		expect(fn.showModelSelector).toHaveBeenNthCalledWith(2);
+		expect(fn.showSettingsSelector).toHaveBeenCalledTimes(1);
 		expect(fn.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
 	});
 

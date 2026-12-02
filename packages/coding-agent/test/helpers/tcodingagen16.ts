@@ -198,6 +198,7 @@ export function createInputContext<C extends object = object, S extends object =
 		showError: vi.fn((_message: string) => {}),
 		showWarning: vi.fn((_message: string) => {}),
 		showModelSelector: vi.fn(),
+		showSettingsSelector: vi.fn(),
 		showDebugSelector: vi.fn(),
 		showHistorySearch: vi.fn(),
 		showTreeSelector: vi.fn(),

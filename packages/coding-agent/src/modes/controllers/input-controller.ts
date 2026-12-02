@@ -559,6 +559,10 @@ export class InputController {
 			this.ctx.resetDisplayAfterAppearanceRefresh();
 			return true;
 		}
+		if (km.matches(key, "app.settings.open")) {
+			this.ctx.showSettingsSelector();
+			return true;
+		}
 		if (km.matches(key, "app.suspend")) {
 			this.handleCtrlZ();
 			return true;
