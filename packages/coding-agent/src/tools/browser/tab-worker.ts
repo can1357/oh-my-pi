@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { formatBytes, isRecord, postmortem, Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
 import type {
-	Accessibility,
 	Browser,
 	CDPSession,
 	ElementHandle,

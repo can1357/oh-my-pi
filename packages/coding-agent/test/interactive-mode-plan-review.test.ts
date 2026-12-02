@@ -1384,6 +1384,26 @@ describe("InteractiveMode plan review rendering", () => {
 		},
 	);
 
+	it("executes on the pre-plan model when approve-and-compact finds nothing to compact", async () => {
+		await enterPlanMode({ default: SONNET, plan: OPUS });
+		// Two short messages pass the command's gate but fit the kept tail: session.compact() rejects as a no-op.
+		session.sessionManager.appendMessage({ role: "user", content: "seed one", timestamp: Date.now() - 2 });
+		session.sessionManager.appendMessage({ role: "user", content: "seed two", timestamp: Date.now() - 1 });
+		pick("compact");
+		let executedOn: string | undefined;
+		vi.spyOn(session, "prompt").mockImplementation(async () => {
+			executedOn = session.model?.id;
+			return undefined as never;
+		});
+		const error = vi.spyOn(mode, "showError");
+
+		await approve();
+
+		expect(error).not.toHaveBeenCalled();
+		expect(executedOn).toBe(SONNET_ID);
+		expect(session.model?.id).toBe(SONNET_ID);
+	});
+
 	it("surfaces a compaction throw and still clears the internal-abort flag", async () => {
 		await planReady();
 		pick("compact");

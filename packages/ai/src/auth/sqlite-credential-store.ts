@@ -173,6 +173,23 @@ export function serializeCredential(provider: string, credential: AuthCredential
 	return null;
 }
 
+/**
+ * Whether `credential` serializes to the same stored `data` as `expectedData`, the
+ * compare-and-set guard of `tryDisableAuthCredentialIfMatches`/`tryUpdateAuthCredentialIfMatches`.
+ * Re-serializing drops fields kept in columns (`type`) and fixes spacing; the parsed
+ * comparison then ignores key order.
+ */
+export function credentialDataMatches(provider: string, credential: AuthCredential, expectedData: string): boolean {
+	const canonical = serializeCredential(provider, credential)?.data;
+	if (!canonical) return false;
+	if (canonical === expectedData) return true;
+	try {
+		return Bun.deepEquals(JSON.parse(canonical), JSON.parse(expectedData));
+	} catch {
+		return false;
+	}
+}
+
 function deserializeCredential(row: AuthRow): AuthCredential | null {
 	let parsed: unknown;
 	try {
@@ -1897,17 +1914,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 */
 	#rowDataMatches(id: number, row: CredentialStateRow, expectedData: string): boolean {
 		if (row.data === expectedData) return true;
-		// Re-serialize the stored credential: that drops fields serialization keeps in columns (`type`) and fixes
-		// spacing; the parsed comparison then ignores key order.
 		const credential = deserializeCredential({ id, ...row });
-		const canonical = credential && serializeCredential(row.provider, credential)?.data;
-		if (!canonical) return false;
-		if (canonical === expectedData) return true;
-		try {
-			return Bun.deepEquals(JSON.parse(canonical), JSON.parse(expectedData));
-		} catch {
-			return false;
-		}
+		return credential !== null && credentialDataMatches(row.provider, credential, expectedData);
 	}
 
 	tryUpdateAuthCredentialIfMatches(

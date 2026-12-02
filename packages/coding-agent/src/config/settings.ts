@@ -3551,6 +3551,12 @@ export class Settings {
 			delete raw["power.preventDisplaySleep"];
 		}
 
+		// `images.autoResize` became the opt-out `images.noAutoResize`. An old value is dropped, not carried
+		// over: full-size images are an explicit opt-in under the new key.
+		const images = raw.images;
+		if (isRecord(images)) delete images.autoResize;
+		delete raw["images.autoResize"];
+
 		// Migration for renamed settings grep.* from search.*. (`find.*` is no
 		// longer migrated to `glob.*`: `find` is the semantic search tool now.)
 		// 1. Nested settings: search -> grep (per-property merge to avoid clobbering)

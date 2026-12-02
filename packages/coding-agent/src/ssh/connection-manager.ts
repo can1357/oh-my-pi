@@ -436,15 +436,6 @@ function hostInfoLoadFailed(hostName: string, err: unknown): undefined {
 	return undefined;
 }
 
-/** The cached host info for `host` with its compat override applied, re-cached when the override changed it. */
-function cachedHostInfo(host: SSHConnectionTarget): SSHHostInfo | undefined {
-	const cached = hostInfoCache.get(host.name);
-	if (!cached) return undefined;
-	const resolved = applyCompatOverride(host, cached);
-	if (resolved !== cached) hostInfoCache.set(host.name, resolved);
-	return resolved;
-}
-
 async function loadHostInfoFromDisk(host: SSHConnectionTarget): Promise<SSHHostInfo | undefined> {
 	try {
 		return cachePersistedHostInfo(host, await fs.promises.readFile(getHostInfoPath(host.name), "utf-8"));
@@ -663,27 +654,6 @@ export async function getHostInfo(hostName: string): Promise<SSHHostInfo | undef
 	return loadHostInfoFromDiskByName(hostName);
 }
 
-export async function getHostInfoForHost(host: SSHConnectionTarget): Promise<SSHHostInfo | undefined> {
-	return cachedHostInfo(host) ?? (await loadHostInfoFromDisk(host));
-}
-
-/**
- * Synchronous, probe-free host info lookup for startup paths.
- *
- * Checks the in-memory cache, then falls back to a synchronous read of the
- * persisted host-info cache file. Never opens a connection or probes the
- * remote host — callers get `undefined` when nothing is cached yet.
- */
-export function getCachedHostInfoSync(host: SSHConnectionTarget): SSHHostInfo | undefined {
-	const cached = cachedHostInfo(host);
-	if (cached) return cached;
-	try {
-		return cachePersistedHostInfo(host, fs.readFileSync(getHostInfoPath(host.name), "utf-8"));
-	} catch (err) {
-		return hostInfoLoadFailed(host.name, err);
-	}
-}
-
 export async function ensureHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	const cached = hostInfoCache.get(host.name);
 	if (cached) {
@@ -845,8 +815,4 @@ export async function closeAllConnections(): Promise<void> {
 
 export function getControlPathTemplate(): string {
 	return CONTROL_PATH;
-}
-
-export function getControlDir(): string {
-	return CONTROL_DIR;
 }

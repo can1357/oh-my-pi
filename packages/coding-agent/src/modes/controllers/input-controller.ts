@@ -79,7 +79,7 @@ import {
 	cfgDisplayToolActivity,
 	cfgDoubleEscapeAction,
 	cfgEmojiAutocomplete,
-	cfgImagesAutoResize,
+	cfgImagesNoAutoResize,
 	cfgMotionResolved,
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
@@ -2657,7 +2657,7 @@ export class InputController {
 			return null;
 		}
 		progress?.(0.3);
-		if (cfgImagesAutoResize.get(settings)) {
+		if (!cfgImagesNoAutoResize.get(settings)) {
 			try {
 				const resized = await resizeImage({ type: "image", data: imageData.data, mimeType: imageData.mimeType });
 				imageData = { type: "image", data: resized.data, mimeType: resized.mimeType };

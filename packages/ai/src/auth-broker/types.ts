@@ -87,6 +87,16 @@ export interface CredentialDisableResponse {
 	ok: boolean;
 }
 
+/**
+ * POST /v1/credential/:id/disable-if-matches request body. `expectedData` is
+ * the serialized credential the client mirrors (wire-redacted); the broker
+ * answers 409 when its row no longer matches. Response is {@link CredentialDisableResponse}.
+ */
+export interface CredentialDisableIfMatchesRequest {
+	cause?: string;
+	expectedData: string;
+}
+
 /** GET /v1/credentials/disabled response body — tombstones of auto-disabled rows. */
 export interface DisabledCredentialsResponse {
 	generatedAt: number;

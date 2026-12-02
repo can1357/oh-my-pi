@@ -3,6 +3,7 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
@@ -13,6 +14,7 @@ const storages: Array<{ close(): void }> = [];
 
 afterEach(() => {
 	for (const storage of storages.splice(0)) storage.close();
+	resetSettingsForTest();
 });
 
 interface ModelOptions {
@@ -124,6 +126,18 @@ describe("OpenAI API-billed Responses web search", () => {
 		const result = await searchOpenAIResponses(params);
 		expect(seen.body).toMatchObject({ tools: [{ type: "web_search" }], tool_choice: "required" });
 		expect(result).toMatchObject({ answer: "Found it.", sources: [source], usage: { searchRequests: 1 } });
+	});
+
+	it.each([
+		{ live: true, tool: { type: "web_search" } },
+		{ live: false, tool: { type: "web_search", external_web_access: false } },
+	])("sends $tool for providers.openaiExternalWebAccess=$live", async ({ live, tool }) => {
+		await Settings.init({ inMemory: true, overrides: { "providers.openaiExternalWebAccess": live } });
+		const { params, seen } = setup({
+			output: [searchCall({ type: "search", query: "lookup" }), answer("Found it.")],
+		});
+		await searchOpenAIResponses(params);
+		expect(seen.body?.tools).toEqual([tool]);
 	});
 
 	it("labels a LiteLLM search with the conversation session header", async () => {
