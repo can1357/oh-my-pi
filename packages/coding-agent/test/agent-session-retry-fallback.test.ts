@@ -610,131 +610,52 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it("walks past a chain entry whose usage reports it depleted under usage-aware fallback", async () => {
-		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const depletedModel = getBundledModel("openai", "gpt-4o-mini");
-		const fallbackModel = getBundledModel("openai", "gpt-4o");
-		if (!primaryModel || !depletedModel || !fallbackModel) {
-			throw new Error("Expected bundled test models to exist");
-		}
-		const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
-		const depletedSelector = `${depletedModel.provider}/${depletedModel.id}`;
-		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
-
-		const fetched: string[] = [];
-		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
-			fetched.push(options.modelId ?? "");
-			return { state: options.modelId === depletedModel.id ? "depleted" : "healthy", accounts: [] };
-		});
-		const requestedModels: string[] = [];
-		const mock = createMockModel();
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				if (model.id === primaryModel.id) mock.push({ throw: "overloaded_error: provider returned error 503" });
-				else mock.push({ content: ["Recovered"] });
-				return mock.stream(model, context, options);
-			},
-		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.usageAwareFallback": true,
-			"retry.fallbackChains": { default: [depletedSelector, fallbackSelector] },
-		});
-		settings.setModelRole("default", primarySelector);
-		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
-		const hops: string[] = [];
-		session.subscribe(event => {
-			if (event.type === "retry_fallback_applied") hops.push(`${event.from} -> ${event.to}`);
+		const checks = depleteUsageOf(h, "gpt-4o-mini");
+		const { session, requested, events } = h.fallback({
+			chains: [MINI, GPT4O],
+			settings: USAGE_AWARE,
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
 		});
 
-		await session.prompt("Recover past the entry its usage reports exhausted");
-		await session.waitForIdle();
+		await turn(session, "Recover past the entry its usage reports exhausted");
 
-		expect(fetched).toContain(depletedModel.id);
+		expect(checks).toContain("gpt-4o-mini");
 		// The walk itself skips the depleted entry: its only hop lands on the next one.
-		expect(hops).toEqual([`${primarySelector} -> ${fallbackSelector}`]);
-		expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
-		expect(session.model?.id).toBe(fallbackModel.id);
+		expect(events("retry_fallback_applied").map(event => `${event.from} -> ${event.to}`)).toEqual([
+			`${SONNET} -> ${GPT4O}`,
+		]);
+		expect(requested).toEqual([SONNET, GPT4O]);
+		expect(sel(session.model!)).toBe(GPT4O);
 	});
 
 	it("walks a fallback chain without probing usage when usage-aware fallback is off", async () => {
-		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const firstModel = getBundledModel("openai", "gpt-4o-mini");
-		const secondModel = getBundledModel("openai", "gpt-4o");
-		if (!primaryModel || !firstModel || !secondModel) {
-			throw new Error("Expected bundled test models to exist");
-		}
-		const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
-		const firstSelector = `${firstModel.provider}/${firstModel.id}`;
-
 		const usageHealth = vi
-			.spyOn(modelRegistry.authStorage.health, "model")
+			.spyOn(h.registry.authStorage.health, "model")
 			.mockResolvedValue({ state: "depleted", accounts: [] });
-		const requestedModels: string[] = [];
-		const mock = createMockModel();
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				if (model.id === primaryModel.id) mock.push({ throw: "overloaded_error: provider returned error 503" });
-				else mock.push({ content: ["Recovered"] });
-				return mock.stream(model, context, options);
-			},
+		const { session, requested } = h.fallback({
+			chains: [MINI, GPT4O],
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
 		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.fallbackChains": { default: [firstSelector, `${secondModel.provider}/${secondModel.id}`] },
-		});
-		settings.setModelRole("default", primarySelector);
-		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
 
-		await session.prompt("Recover on the first chain entry");
-		await session.waitForIdle();
+		await turn(session, "Recover on the first chain entry");
 
 		expect(usageHealth).not.toHaveBeenCalled();
-		expect(requestedModels).toEqual([primarySelector, firstSelector]);
+		expect(requested).toEqual([SONNET, MINI]);
 	});
 
 	it("sends no fallback request when the retry is aborted while a chain entry's usage probe is pending", async () => {
-		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		const fallbackModel = getBundledModel("openai", "gpt-4o");
-		if (!primaryModel || !fallbackModel) {
-			throw new Error("Expected bundled test models to exist");
-		}
-		const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
-
 		const probeStarted = Promise.withResolvers<void>();
 		const probe = Promise.withResolvers<ModelUsageHealth>();
-		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
-			if (options.modelId !== fallbackModel.id) return { state: "healthy", accounts: [] };
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+			if (options.modelId !== "gpt-4o") return { state: "healthy", accounts: [] };
 			probeStarted.resolve();
 			return probe.promise;
 		});
-		const requestedModels: string[] = [];
-		const mock = createMockModel();
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				if (model.id === primaryModel.id) mock.push({ throw: "overloaded_error: provider returned error 503" });
-				else mock.push({ content: ["Recovered"] });
-				return mock.stream(model, context, options);
-			},
+		const { session, requested } = h.fallback({
+			chains: [GPT4O],
+			settings: USAGE_AWARE,
+			respond: { [SONNET]: { throw: OVERLOADED_503 } },
 		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.usageAwareFallback": true,
-			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-		});
-		settings.setModelRole("default", primarySelector);
-		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
 
 		const run = session.prompt("Cancel the retry while the fallback's usage loads");
 		try {
@@ -747,8 +668,8 @@ describe("AgentSession retry fallback", () => {
 			probe.resolve({ state: "unknown", accounts: [] });
 		}
 
-		expect(requestedModels).toEqual([primarySelector]);
-		expect(session.model?.id).toBe(primaryModel.id);
+		expect(requested).toEqual([SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
 	});
 
 	const SOFT_TOOL_ABORT =
