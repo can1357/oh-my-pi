@@ -5,6 +5,7 @@
 ### Fixed
 
 - Kiro GPT models no longer fail with `400 ValidationException: property 'mode' is not defined in the schema`; requests now send only the reasoning effort ([#21332](https://github.com/can1357/oh-my-pi/issues/21332)).
+- Fixed `/usage` showing nothing for a provider whose only API key is its `models.yml` `apiKey` ([#16081](https://github.com/can1357/oh-my-pi/issues/16081), [#19943](https://github.com/can1357/oh-my-pi/pull/19943) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.1] - 2026-12-01
 
@@ -13,7 +14,6 @@
 - Thinking blocks in streamed replies now include a `duration` field giving the model's thinking time in milliseconds. Saved replies keep this value.
 
 ### Fixed
-- Fixed `/usage` showing nothing for a provider whose only API key is its `models.yml` `apiKey` ([#16081](https://github.com/can1357/oh-my-pi/issues/16081), [#19943](https://github.com/can1357/oh-my-pi/pull/19943) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 - The auth-gateway now passes structured `response_format` (`json_schema`/`json_object`) through to Chat Completions upstreams. If an upstream can't honor it, the gateway returns a 400 error instead of silently returning free text ([#20815](https://github.com/can1357/oh-my-pi/issues/20815)).
 - `omp usage` now reports quota for the key that requests actually use. Before, it checked the stored login key even when a `models.yml` key or `--api-key` overrode it ([#16084](https://github.com/can1357/oh-my-pi/pull/16084)).
