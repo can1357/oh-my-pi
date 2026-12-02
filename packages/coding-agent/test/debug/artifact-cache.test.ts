@@ -268,4 +268,48 @@ describe("artifact cache", () => {
 		expect(await exists(spill)).toBe(false);
 		expect(result).toEqual({ removed: 1 });
 	});
+
+	/** A folder named `local` beside a matching transcript is both the root's `local/` and a clone's spill root, ignoring case. */
+	it("treats a folder that is both a local root and a clone root as both, in any case", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const project = path.join(root, "-project");
+		const stale = path.join(project, "stale");
+		const transcript = `${stale}.jsonl`;
+		const spills = ["Local/2.log", "Local/local/3.log", "local/1.log", "local/local/4.log"];
+		const keptFiles = Object.entries({
+			"Local.jsonl": '{"id":"Local"}\n',
+			"Local/notes.txt": "Notes",
+			"local/notes.txt": "Notes",
+		});
+
+		await Bun.write(transcript, '{"id":"stale"}\n');
+		for (const name of spills) {
+			await Bun.write(path.join(stale, name), "Tool output");
+		}
+		for (const [name, content] of keptFiles) {
+			await Bun.write(path.join(stale, name), content);
+		}
+
+		for (const name of spills) {
+			await age(path.join(stale, name), 60);
+		}
+		for (const [name] of keptFiles) {
+			await age(path.join(stale, name), 60);
+		}
+		for (const directory of ["Local/local", "local/local", "Local", "local"]) {
+			await age(path.join(stale, directory), 60);
+		}
+		await age(project, 60);
+		await age(root, 60);
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 4 });
+		for (const name of spills) {
+			expect(await exists(path.join(stale, name)), name).toBe(false);
+		}
+		for (const [name, content] of keptFiles) {
+			expect(await Bun.file(path.join(stale, name)).text(), name).toBe(content);
+		}
+	});
 });
