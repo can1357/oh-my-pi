@@ -62,19 +62,20 @@ export function getCachedPluginPath(
  */
 export const DEPENDENCY_INSTALL_ARGS = ["install", "--production", "--ignore-scripts"] as const;
 
-/**
- * Install the dependencies that `dir/package.json` declares. A plugin with no package.json or no
- * dependencies needs no install.
- */
-async function installDeclaredDependencies(dir: string, pluginName: string): Promise<void> {
-	let manifest: { dependencies?: Record<string, string> };
+/** Names of the runtime dependencies `dir/package.json` declares; none without a package.json. */
+export async function readDeclaredDependencies(dir: string): Promise<string[]> {
 	try {
-		manifest = await Bun.file(path.join(dir, "package.json")).json();
+		const manifest: { dependencies?: Record<string, string> } = await Bun.file(path.join(dir, "package.json")).json();
+		return Object.keys(manifest.dependencies ?? {});
 	} catch (err) {
-		if (isEnoent(err)) return;
+		if (isEnoent(err)) return [];
 		throw err;
 	}
-	if (Object.keys(manifest.dependencies ?? {}).length === 0) return;
+}
+
+/** Install the dependencies that `dir/package.json` declares, when it declares any. */
+async function installDeclaredDependencies(dir: string, pluginName: string): Promise<void> {
+	if ((await readDeclaredDependencies(dir)).length === 0) return;
 	const { exitCode, stderr } = await runBunCli(DEPENDENCY_INSTALL_ARGS, dir);
 	if (exitCode !== 0) {
 		throw new Error(`Failed to install dependencies for ${pluginName}: ${stderr}`);
