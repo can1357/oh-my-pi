@@ -1206,22 +1206,52 @@ mod tests {
 			.expect("lock file")
 	}
 
-	/// Whether an exclusive `flock`-style lock on `file`'s file is free:
-	/// takes and drops one through `file`.
-	fn free(file: &File) -> bool {
-		match sys::try_lock(file, Operation::Exclusive, Api::Flock) {
-			Ok(free) => {
-				if free {
-					sys::try_lock(file, Operation::Unlock, Api::Flock).expect("unlock");
-				}
-				free
-			},
-			Err(error) => panic!("probe: {error}"),
+	/// Waits until `done` says so, for at most [`LIMIT`]. A lock belongs to
+	/// its open file description, and a child another thread of this test
+	/// process is spawning holds a copy of every descriptor, close-on-exec ones
+	/// included, until it execs. So a lock can stay held for a moment after
+	/// its last descriptor here was closed: a lock that should be free is
+	/// waited for, and one that should be held is probed at once, as such a
+	/// copy can keep a lock but never take one.
+	fn eventually(mut done: impl FnMut() -> bool) -> bool {
+		let deadline = Instant::now() + LIMIT;
+		loop {
+			if done() {
+				return true;
+			}
+			if Instant::now() >= deadline {
+				return false;
+			}
+			std::thread::sleep(Duration::from_millis(1));
 		}
 	}
 
+	/// Whether a lock that conflicts with an exclusive `api` lock through
+	/// `file` is held now; one it takes, it drops at once.
+	fn held_with(file: &File, api: Api) -> bool {
+		let taken = sys::try_lock(file, Operation::Exclusive, api).expect("probe");
+		if taken {
+			sys::try_lock(file, Operation::Unlock, api).expect("unlock");
+		}
+		!taken
+	}
+
+	/// Whether an exclusive `flock`-style lock on `file`'s file is held
+	/// elsewhere now.
+	fn held(file: &File) -> bool {
+		held_with(file, Api::Flock)
+	}
+
+	/// Whether that lock is free, or comes free within [`LIMIT`].
+	fn free(file: &File) -> bool {
+		eventually(|| !held(file))
+	}
+
 	fn hold(file: &File, operation: Operation) {
-		assert!(sys::try_lock(file, operation, Api::Flock).expect("lock"), "lock was free");
+		assert!(
+			eventually(|| sys::try_lock(file, operation, Api::Flock).expect("lock")),
+			"the lock stayed held elsewhere"
+		);
 	}
 
 	#[test]
@@ -1547,7 +1577,7 @@ mod tests {
 
 		let run = flock_with(&["-n", "9"], dir.path(), fds(), None).await;
 		assert_eq!((run.code, run.out.as_str(), run.err.as_str()), (0, "", ""));
-		assert!(!free(&other), "the lock went away with flock");
+		assert!(held(&other), "the lock went away with flock");
 		// Asking again through the same open file is no conflict.
 		assert_eq!(flock_with(&["-n", "-s", "9"], dir.path(), fds(), None).await.code, 0);
 		assert_eq!(flock(&["-n", "lock", "true"], dir.path()).await.code, 1);
@@ -1559,7 +1589,7 @@ mod tests {
 		// `--fd` wraps a command, and the shell's file keeps the lock.
 		let run = flock_with(&["--fd", "9", "echo", "in"], dir.path(), fds(), None).await;
 		assert_eq!((run.code, run.out.as_str()), (0, "in\n"));
-		assert!(!free(&other));
+		assert!(held(&other));
 		drop(shell_fd);
 		assert!(free(&other), "closing the file left the lock");
 	}
@@ -1579,7 +1609,7 @@ mod tests {
 		});
 		assert_eq!(flock_with(&["3"], dir.path(), fds(), None).await.code, 0);
 		release.await.expect("release");
-		assert!(!free(&other_handle(dir.path())));
+		assert!(held(&other_handle(dir.path())));
 	}
 
 	#[tokio::test]
@@ -1628,12 +1658,19 @@ mod tests {
 
 		// Bytes outside a locked range are free.
 		assert_eq!(flock_with(&["--length", "10", "9"], dir.path(), fds(), None).await.code, 0);
+		// The whole-file lock `--fcntl -n lock true` took above can outlive
+		// that `flock` for a moment ([`eventually`]): wait for bytes 10 on.
+		let probe = other_handle(dir.path());
+		let free_from =
+			|start: u64| eventually(|| !held_with(&probe, Api::Ofd(Range { start, length: 0 })));
+		assert!(free_from(10));
 		assert_eq!(flock(&["--start", "10", "-n", "lock", "true"], dir.path()).await.code, 0);
 		assert_eq!(flock(&["--start", "5", "-n", "lock", "true"], dir.path()).await.code, 1);
 		assert_eq!(
 			flock_with(&["-u", "--length", "10", "9"], dir.path(), fds(), None).await.code,
 			0
 		);
+		assert!(free_from(5));
 		assert_eq!(flock(&["--start", "5", "-n", "lock", "true"], dir.path()).await.code, 0);
 	}
 
@@ -1644,7 +1681,7 @@ mod tests {
 		let dir = tempfile::tempdir().expect("tempdir");
 		let (a, b) = (other_handle(dir.path()), other_handle(dir.path()));
 		hold(&a, Operation::Exclusive);
-		assert!(!free(&b));
+		assert!(held(&b));
 		assert!(!sys::try_lock(&b, Operation::Shared, Api::Flock).expect("shared"));
 		hold(&a, Operation::Shared);
 		assert!(sys::try_lock(&b, Operation::Shared, Api::Flock).expect("shared"));

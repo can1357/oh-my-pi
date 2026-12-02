@@ -25,18 +25,13 @@ async function workbook(sharedStrings: string[], rows: string[]): Promise<Buffer
 
 describe("XlsxConverter", () => {
 	it("keeps numeric-looking text cells verbatim (issue #16831)", async () => {
-		const input = await workbook(
-			["id", "12345678901234567890", "12345678901234567891", "00123"],
-			[
-				`<c t="s"><v>0</v></c>`,
-				`<c t="s"><v>1</v></c>`,
-				`<c t="s"><v>2</v></c>`,
-				`<c t="s"><v>3</v></c>`,
-				`<c t="inlineStr"><is><t>0x1A</t></is></c>`,
-				`<c><v>42.5</v></c>`,
-				`<c t="b"><v>1</v></c>`,
-			],
-		);
+		const storedAsText = ["id", "12345678901234567890", "12345678901234567891", "00123"];
+		const input = await workbook(storedAsText, [
+			...storedAsText.map((_, i) => `<c t="s"><v>${i}</v></c>`),
+			`<c t="inlineStr"><is><t>0x1A</t></is></c>`,
+			`<c><v>42.5</v></c>`,
+			`<c t="b"><v>1</v></c>`,
+		]);
 
 		const { markdown } = await new XlsxConverter().convert(input, { extension: ".xlsx" });
 
@@ -46,12 +41,7 @@ describe("XlsxConverter", () => {
 				"",
 				"| id |",
 				"| --- |",
-				"| 12345678901234567890 |",
-				"| 12345678901234567891 |",
-				"| 00123 |",
-				"| 0x1A |",
-				"| 42.5 |",
-				"| TRUE |",
+				...[...storedAsText.slice(1), "0x1A", "42.5", "TRUE"].map(cell => `| ${cell} |`),
 			].join("\n"),
 		);
 	});

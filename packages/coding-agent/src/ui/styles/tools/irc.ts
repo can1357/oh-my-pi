@@ -1,8 +1,4 @@
-/**
- * `omp.irc.*` cards: `✉ IRC Anna ➤ Ben reply · 1m ago`, then the message's
- * non-blank lines behind a dim quote rail — three (cut to the row) and an
- * expand hint while collapsed, every line wrapped once expanded.
- */
+/** `omp.irc.*` cards: a head line, then the message lines behind a dim quote rail, capped while collapsed. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { elapsedAt } from "@oh-my-pi/pi-tui/term/painters/elapsed";

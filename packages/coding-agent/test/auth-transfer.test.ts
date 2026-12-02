@@ -1,5 +1,4 @@
-import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
+import { expect, it } from "bun:test";
 import { type AuthCredential, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
 	AuthTransferError,
@@ -9,81 +8,53 @@ import {
 } from "@oh-my-pi/pi-coding-agent/commands/auth";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const API_KEY: AuthCredential = { type: "api_key", key: "sk-laptop" };
-const OAUTH: OAuthCredential = {
+const apiKey: AuthCredential = { type: "api_key", key: "test-laptop-key" };
+const login: OAuthCredential = {
 	type: "oauth",
-	access: "access-laptop",
-	refresh: "refresh-laptop",
+	access: "test-access",
+	refresh: "test-refresh",
 	expires: 1_900_000_000_000,
 	email: "dev@example.com",
 	accountId: "acct-1",
 };
+const other = { ...login, email: "other@example.com", accountId: "acct-2" };
 
-function stored(store: SqliteAuthCredentialStore, provider: string): AuthCredential[] {
-	return store.listAuthCredentials(provider).map(row => row.credential);
-}
-
-describe("omp auth export/import", () => {
-	it("round-trips an API key and an OAuth login, refresh token included, into an empty store", async () => {
+it.each([[false], [true]])(
+	"round-trips refreshable credentials and replaces matching accounts (seeded: %s)",
+	async seeded => {
 		using dir = TempDir.createSync("@omp-auth-transfer-");
-		const laptop = await SqliteAuthCredentialStore.open(path.join(dir.path(), "laptop.db"));
-		const cloud = await SqliteAuthCredentialStore.open(path.join(dir.path(), "cloud.db"));
+		const laptop = await SqliteAuthCredentialStore.open(dir.join("laptop.db"));
+		const cloud = await SqliteAuthCredentialStore.open(dir.join("cloud.db"));
 		try {
-			await laptop.upsertAuthCredential("openai", API_KEY);
-			await laptop.upsertAuthCredential("anthropic", OAUTH);
-
-			const document = JSON.stringify(exportAuthCredentials(laptop));
-			const summary = await importAuthCredentials(cloud, parseAuthExport(document));
-
-			expect(summary.imported).toBe(2);
-			expect(stored(cloud, "openai")).toEqual([API_KEY]);
-			expect(stored(cloud, "anthropic")).toEqual([OAUTH]);
+			await laptop.upsertAuthCredential("openai", apiKey);
+			await laptop.upsertAuthCredential("anthropic", login);
+			if (seeded) {
+				await cloud.upsertAuthCredential("openai", { type: "api_key", key: "old-key" });
+				await cloud.upsertAuthCredential("anthropic", {
+					...login,
+					access: "stale-access",
+					refresh: "stale-refresh",
+				});
+				await cloud.upsertAuthCredential("anthropic", other);
+			}
+			const doc = parseAuthExport(JSON.stringify(exportAuthCredentials(laptop)));
+			expect((await importAuthCredentials(cloud, doc)).imported).toBe(2);
+			const stored = (provider: string) => cloud.listAuthCredentials(provider).map(row => row.credential);
+			expect(stored("openai")).toEqual([apiKey]);
+			expect(stored("anthropic")).toEqual(seeded ? expect.arrayContaining([login, other]) : [login]);
+			expect(stored("anthropic")).toHaveLength(seeded ? 2 : 1);
 		} finally {
 			laptop.close();
 			cloud.close();
 		}
+	},
+);
+
+it("rejects a credential with a broker-owned refresh token", () => {
+	const doc = JSON.stringify({
+		version: 1,
+		credentials: [{ provider: "anthropic", credential: { ...login, refresh: "__remote__" } }],
 	});
-
-	it("replaces the same account and the provider API key, keeping other accounts", async () => {
-		using dir = TempDir.createSync("@omp-auth-transfer-");
-		const store = await SqliteAuthCredentialStore.open(path.join(dir.path(), "agent.db"));
-		try {
-			const otherAccount: OAuthCredential = {
-				type: "oauth",
-				access: "access-other",
-				refresh: "refresh-other",
-				expires: 1_900_000_000_000,
-				email: "other@example.com",
-				accountId: "acct-2",
-			};
-			await store.upsertAuthCredential("anthropic", { ...OAUTH, access: "stale", refresh: "stale" });
-			await store.upsertAuthCredential("anthropic", otherAccount);
-			await store.upsertAuthCredential("openai", { type: "api_key", key: "sk-old" });
-
-			await importAuthCredentials(store, {
-				version: 1,
-				credentials: [
-					{ provider: "anthropic", credential: OAUTH },
-					{ provider: "openai", credential: API_KEY },
-				],
-			});
-
-			const anthropic = stored(store, "anthropic");
-			expect(anthropic).toHaveLength(2);
-			expect(anthropic).toContainEqual(OAUTH);
-			expect(anthropic).toContainEqual(otherAccount);
-			expect(stored(store, "openai")).toEqual([API_KEY]);
-		} finally {
-			store.close();
-		}
-	});
-
-	it("rejects an OAuth entry whose refresh token stayed on an auth broker", () => {
-		const document = JSON.stringify({
-			version: 1,
-			credentials: [{ provider: "anthropic", credential: { ...OAUTH, refresh: "__remote__" } }],
-		});
-		expect(() => parseAuthExport(document)).toThrow(AuthTransferError);
-		expect(() => parseAuthExport(document)).toThrow(/credentials\[0\] \(anthropic\).*refresh token/);
-	});
+	expect(() => parseAuthExport(doc)).toThrow(AuthTransferError);
+	expect(() => parseAuthExport(doc)).toThrow(/credentials\[0\] \(anthropic\).*refresh token/);
 });

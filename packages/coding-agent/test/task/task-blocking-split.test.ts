@@ -1,155 +1,73 @@
-/**
- * Contracts: per-item blocking split in `task` spawns.
- *
- * An item whose agent type declares `blocking: true` runs inline (the call
- * waits on its result); non-blocking items in the same call still spawn as
- * background jobs. Previously blocking was all-or-nothing per call: one scout
- * in a batch silently dragged every sibling down the sync path — no job ids
- * despite the tool description promising them, the whole turn blocked on the
- * slowest worker, and every spawn died with the turn signal.
- *
- * 1. A mixed batch splits: the blocking item's result returns inline, the
- *    non-blocking item registers a job that keeps running past the return.
- * 2. Returned details reflect settled jobs (async.state converges), and
- *    post-return job updates keep the inline results — they never regress to
- *    an empty-results skeleton.
- * 3. An all-blocking batch stays fully synchronous (no jobs).
- * 4. Async schedule failure in a mixed call still returns the inline results
- *    and reports the failed spawn.
- */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { describe, expect, it, vi } from "bun:test";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
-import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { mockDiscovery, taskResult, taskSession, taskText, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
 
-const taskAgent: AgentDefinition = {
-	name: "task",
-	description: "General-purpose task agent",
-	systemPrompt: "You are a task agent.",
-	source: "bundled",
-};
+const agents = [testAgent(), { ...testAgent("scout"), blocking: true }];
 
-const scoutAgent: AgentDefinition = {
-	name: "scout",
-	description: "Read-only scout",
-	systemPrompt: "You are a scout.",
-	source: "bundled",
-	blocking: true,
-};
-
-function createSession(options: { manager?: AsyncJobManager; settings?: Record<string, unknown> } = {}): ToolSession {
+function batchItems(scout: string, sibling: string, siblingAgent = "task") {
 	return {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated(options.settings ?? { "async.enabled": true, "task.batch": true }),
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getAgentId: () => null,
-		asyncJobManager: options.manager,
-	} as unknown as ToolSession;
-}
-
-function makeResult(id: string, agent: string, overrides: Partial<SingleResult> = {}): SingleResult {
-	return {
-		index: 0,
-		id,
-		agent,
-		agentSource: "bundled",
-		task: "task prompt",
-		assignment: "Do the thing.",
-		exitCode: 0,
-		output: `${id} output.`,
-		stderr: "",
-		truncated: false,
-		durationMs: 5,
-		tokens: 0,
-		requests: 1,
-		...overrides,
+		context: "ctx",
+		tasks: [
+			{ name: scout, agent: "scout", task: "Research." },
+			{ name: sibling, agent: siblingAgent, task: "Build." },
+		],
 	};
 }
 
-function mockDiscovery(): void {
-	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({
-		agents: [taskAgent, scoutAgent],
-		projectAgentsDir: null,
-	});
-}
-
-function firstText(result: { content: Array<{ type: string; text?: string }> }): string {
-	const content = result.content.find(part => part.type === "text");
-	return content?.type === "text" ? (content.text ?? "") : "";
-}
-
 describe("task per-item blocking split", () => {
-	const managers: AsyncJobManager[] = [];
+	const createManager = useJobManagers();
+	const createTool = (manager: AsyncJobManager) =>
+		TaskTool.create(
+			taskSession(
+				{ "async.enabled": true, "task.batch": true },
+				{
+					asyncJobManager: manager,
+					getAgentId: () => null,
+				},
+			),
+		);
 
-	function createManager(): AsyncJobManager {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		managers.push(manager);
-		return manager;
+	function gateSpawns(...ids: string[]) {
+		const gates = new Map(
+			ids.map(id => [id, { started: Promise.withResolvers<void>(), finished: Promise.withResolvers<void>() }]),
+		);
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async ({ id, agent }) => {
+			const gate = gates.get(id);
+			if (!gate) throw new Error(`Unexpected spawn: ${id}`);
+			gate.started.resolve();
+			await gate.finished.promise;
+			return taskResult(id, agent.name);
+		});
+		return {
+			started: () => Promise.all([...gates.values()].map(gate => gate.started.promise)),
+			finish: (id: string) => gates.get(id)!.finished.resolve(),
+		};
 	}
 
-	beforeEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		AgentLifecycleManager.resetGlobalForTests();
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		for (const manager of managers.splice(0)) {
-			await manager.dispose({ timeoutMs: 1000 });
-		}
-		AgentLifecycleManager.resetGlobalForTests();
-		AgentRegistry.resetGlobalForTests();
-	});
-
 	it("runs blocking items inline while non-blocking siblings spawn as jobs", async () => {
-		mockDiscovery();
-		const gates = new Map<string, PromiseWithResolvers<void>>();
-		const started: string[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			const id = options.id ?? "?";
-			started.push(id);
-			const gate = Promise.withResolvers<void>();
-			gates.set(id, gate);
-			await gate.promise;
-			return makeResult(id, options.agent.name);
-		});
+		mockDiscovery(agents);
+		const gates = gateSpawns("ScoutOne", "WorkerOne");
 
 		const manager = createManager();
-		const tool = await TaskTool.create(createSession({ manager }));
+		const tool = await createTool(manager);
 
-		const executePromise = tool.execute("tc-mixed", {
-			context: "ctx",
-			tasks: [
-				{ name: "ScoutOne", agent: "scout", task: "Research A." },
-				{ name: "WorkerOne", agent: "task", task: "Build B." },
-			],
-		} as TaskParams);
+		const executePromise = tool.execute("tc-mixed", batchItems("ScoutOne", "WorkerOne"));
 
 		// Both spawns run concurrently: the async job is registered immediately,
 		// the blocking scout gates the call's return.
-		const deadline = Date.now() + 2_000;
-		while (started.length < 2) {
-			if (Date.now() > deadline) throw new Error(`spawns never started: ${JSON.stringify(started)}`);
-			await Bun.sleep(5);
-		}
+		await gates.started();
 		const workerJob = manager.getJob("WorkerOne");
 		expect(workerJob).toBeDefined();
 		expect(workerJob!.status).toBe("running");
 
 		// Releasing only the scout settles the call; the worker keeps running.
-		gates.get("ScoutOne")!.resolve();
+		gates.finish("ScoutOne");
 		const result = await executePromise;
 
-		const text = firstText(result);
+		const text = taskText(result);
 		expect(text).toContain('id="ScoutOne"');
 		expect(text).toContain("ScoutOne output.");
 		expect(text).toContain("Spawned 1 background agent");
@@ -163,54 +81,30 @@ describe("task per-item blocking split", () => {
 		expect(progressById.get("WorkerOne")).toBe("running");
 		expect(manager.getJob("WorkerOne")!.status).toBe("running");
 
-		gates.get("WorkerOne")!.resolve();
+		gates.finish("WorkerOne");
 		await manager.getJob("WorkerOne")!.promise;
 		expect(manager.getJob("WorkerOne")!.status).toBe("completed");
 	});
 
 	it("keeps inline results in post-return job updates and converges async state", async () => {
-		mockDiscovery();
-		const gates = new Map<string, PromiseWithResolvers<void>>();
-		const started: string[] = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			const id = options.id ?? "?";
-			started.push(id);
-			const gate = Promise.withResolvers<void>();
-			gates.set(id, gate);
-			await gate.promise;
-			return makeResult(id, options.agent.name);
-		});
+		mockDiscovery(agents);
+		const gates = gateSpawns("ScoutTwo", "WorkerTwo");
 
 		const manager = createManager();
-		const tool = await TaskTool.create(createSession({ manager }));
+		const tool = await createTool(manager);
 
 		const updates: Array<{ text: string; details: TaskToolDetails }> = [];
-		const executePromise = tool.execute(
-			"tc-mixed-settle",
-			{
-				context: "ctx",
-				tasks: [
-					{ name: "ScoutTwo", agent: "scout", task: "Research." },
-					{ name: "WorkerTwo", agent: "task", task: "Build." },
-				],
-			} as TaskParams,
-			undefined,
-			update => {
-				if (update.details) updates.push({ text: firstText(update), details: update.details });
-			},
-		);
+		const executePromise = tool.execute("tc-mixed-settle", batchItems("ScoutTwo", "WorkerTwo"), undefined, update => {
+			if (update.details) updates.push({ text: taskText(update), details: update.details });
+		});
 
-		const deadline = Date.now() + 2_000;
-		while (started.length < 2) {
-			if (Date.now() > deadline) throw new Error(`spawns never started: ${JSON.stringify(started)}`);
-			await Bun.sleep(5);
-		}
+		await gates.started();
 
 		// The async job settles BEFORE the blocking subset: the returned result
 		// must already report the converged async state, not a stale "running".
-		gates.get("WorkerTwo")!.resolve();
+		gates.finish("WorkerTwo");
 		await manager.getJob("WorkerTwo")!.promise;
-		gates.get("ScoutTwo")!.resolve();
+		gates.finish("ScoutTwo");
 		const result = await executePromise;
 
 		expect(result.details?.async?.state).toBe("completed");
@@ -223,23 +117,17 @@ describe("task per-item blocking split", () => {
 	});
 
 	it("keeps an all-blocking batch fully synchronous", async () => {
-		mockDiscovery();
+		mockDiscovery(agents);
 		const executed: string[] = [];
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			executed.push(options.id ?? "?");
-			return makeResult(options.id ?? "?", options.agent.name);
+			return taskResult(options.id ?? "?", options.agent.name);
 		});
 
 		const manager = createManager();
-		const tool = await TaskTool.create(createSession({ manager }));
+		const tool = await createTool(manager);
 
-		const result = await tool.execute("tc-all-blocking", {
-			context: "ctx",
-			tasks: [
-				{ name: "ScoutA", agent: "scout", task: "Research A." },
-				{ name: "ScoutB", agent: "scout", task: "Research B." },
-			],
-		} as TaskParams);
+		const result = await tool.execute("tc-all-blocking", batchItems("ScoutA", "ScoutB", "scout"));
 
 		expect(executed.sort()).toEqual(["ScoutA", "ScoutB"]);
 		expect(result.details?.async).toBeUndefined();
@@ -248,29 +136,22 @@ describe("task per-item blocking split", () => {
 	});
 
 	it("returns inline results and reports the failure when async scheduling fails", async () => {
-		mockDiscovery();
+		mockDiscovery(agents);
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options =>
-			makeResult(options.id ?? "?", options.agent.name),
+			taskResult(options.id ?? "?", options.agent.name),
 		);
 
 		// A running non-queued filler job exhausts maxRunningJobs, so the
 		// worker spawn's registration throws while the scout still runs inline.
 		const filler = Promise.withResolvers<string>();
-		const manager = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: () => {} });
-		managers.push(manager);
+		const manager = createManager(1);
 		manager.register("bash", "filler", () => filler.promise, { id: "filler" });
 
-		const tool = await TaskTool.create(createSession({ manager }));
-		const result = await tool.execute("tc-mixed-schedfail", {
-			context: "ctx",
-			tasks: [
-				{ name: "ScoutThree", agent: "scout", task: "Research." },
-				{ name: "WorkerThree", agent: "task", task: "Build." },
-			],
-		} as TaskParams);
+		const tool = await createTool(manager);
+		const result = await tool.execute("tc-mixed-schedfail", batchItems("ScoutThree", "WorkerThree"));
 		filler.resolve("done");
 
-		const text = firstText(result);
+		const text = taskText(result);
 		expect(text).toContain('id="ScoutThree"');
 		expect(text).toContain("Failed to schedule 1 spawn");
 		expect(text).toContain("WorkerThree");

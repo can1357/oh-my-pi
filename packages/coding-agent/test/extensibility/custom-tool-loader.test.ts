@@ -5,15 +5,14 @@ import * as path from "node:path";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { loadCustomTools, type ToolPathWithSource } from "../../src/extensibility/custom-tools/loader";
+import type { CustomToolsLoadResult } from "../../src/extensibility/custom-tools/types";
 import { loadLegacyPiModule } from "../../src/extensibility/plugins/legacy-pi-compat";
 
 let tempRoot: string | undefined;
 
 afterEach(async () => {
-	if (tempRoot) {
-		await fs.rm(tempRoot, { recursive: true, force: true });
-		tempRoot = undefined;
-	}
+	if (tempRoot) await fs.rm(tempRoot, { recursive: true, force: true });
+	tempRoot = undefined;
 });
 
 async function writeTool(name: string, source: string): Promise<string> {
@@ -23,218 +22,107 @@ async function writeTool(name: string, source: string): Promise<string> {
 	return filePath;
 }
 
-function requireTempRoot(): string {
-	if (!tempRoot) throw new Error("Temporary custom tool root was not created.");
-	return tempRoot;
+function load(...entries: Array<string | ToolPathWithSource>) {
+	const paths = entries.map(entry => (typeof entry === "string" ? { path: entry } : entry));
+	return loadCustomTools(paths, tempRoot ?? os.tmpdir(), []);
 }
 
-const VALID_TOOL_SOURCE = [
-	"export default api => ({",
-	'\tname: "safe_custom_tool",',
-	'\tlabel: "Safe Custom Tool",',
-	'\tdescription: "Returns a fixed response",',
-	"\tparameters: api.arktype({}),",
-	"\tasync execute() {",
-	'\t\treturn { content: [{ type: "text", text: "ok" }] };',
-	"\t},",
-	"});",
-].join("\n");
+const toolNames = (result: CustomToolsLoadResult) => result.tools.map(tool => tool.tool.name);
 
+/** Tool object literal; `description` and `parameters` are JS expressions. */
+const toolObject = (name: string, description = '"d"', parameters = "api.arktype({})") =>
+	`{ name: "${name}", label: "${name}", description: ${description}, parameters: ${parameters}, async execute() { return { content: [{ type: "text", text: "ok" }] }; } }`;
+
+/** ESM tool module: `prelude` lines, then a default factory returning `toolObject(name, description)`. */
+const esmTool = (name: string, description = '"d"', prelude: string[] = []) =>
+	[...prelude, `export default api => (${toolObject(name, description)});`].join("\n");
+
+const VALID_TOOL_SOURCE = esmTool("safe_custom_tool");
 const TEST_SOURCE: NonNullable<ToolPathWithSource["source"]> = {
 	provider: "plugin",
 	providerName: "Regression Plugin",
 	level: "user",
 };
 
-const MIXED_ARRAY_SOURCE = [
-	"export default api => [",
-	"\t{",
-	'\t\tname: "mixed_valid_tool",',
-	'\t\tlabel: "Mixed Valid Tool",',
-	'\t\tdescription: "Returns a fixed response from a mixed tool factory result",',
-	"\t\tparameters: api.arktype({}),",
-	"\t\tasync execute() {",
-	'\t\t\treturn { content: [{ type: "text", text: "ok" }] };',
-	"\t\t},",
-	"\t},",
-	"\tnull,",
-	"];",
-].join("\n");
-
-const MISSING_NAME_SOURCE = [
-	"export default api => ({",
-	'\tdescription: "Missing name but otherwise loadable shape",',
-	"\tparameters: api.arktype({}),",
-	"\tasync execute() {",
-	'\t\treturn { content: [{ type: "text", text: "ok" }] };',
-	"\t},",
-	"});",
-].join("\n");
-
 describe("custom tool loader", () => {
 	it("injects callable omptype-backed zod schemas through validation and wire emission", async () => {
 		const toolPath = await writeTool(
 			"zod-wire.js",
-			[
-				"export default api => ({",
-				'\tname: "zod_wire_tool",',
-				'\t\tdescription: "Validates an injected schema",',
-				'\tparameters: api.arktype({ path: api.arktype("string") }),',
-				"\tasync execute() {",
-				'\t\treturn { content: [{ type: "text", text: "ok" }] };',
-				"\t},",
-				"});",
-			].join("\n"),
+			`export default api => (${toolObject("zod_wire_tool", '"d"', 'api.arktype({ path: api.arktype("string") })')});`,
 		);
-		const result = await loadCustomTools([{ path: toolPath }], requireTempRoot(), []);
-		const tool = result.tools[0]?.tool;
-
+		const result = await load(toolPath);
 		expect(result.errors).toEqual([]);
-		expect(tool).toBeDefined();
-		expect(
-			validateToolArguments(tool!, {
-				type: "toolCall",
-				id: "valid",
-				name: tool!.name,
-				arguments: { path: "README.md" },
-			}),
-		).toEqual({ path: "README.md" });
-		expect(() =>
-			validateToolArguments(tool!, {
-				type: "toolCall",
-				id: "invalid",
-				name: tool!.name,
-				arguments: {},
-			}),
-		).toThrow('Validation failed for tool "zod_wire_tool"');
-		expect(toolWireSchema(tool!)).toMatchObject({
+		const tool = result.tools[0]!.tool;
+		const call = (id: string, args: Record<string, unknown>) =>
+			validateToolArguments(tool, { type: "toolCall", id, name: tool.name, arguments: args });
+
+		expect(call("valid", { path: "README.md" })).toEqual({ path: "README.md" });
+		expect(() => call("invalid", {})).toThrow('Validation failed for tool "zod_wire_tool"');
+		expect(toolWireSchema(tool)).toMatchObject({
 			type: "object",
 			properties: { path: { type: "string" } },
 			required: ["path"],
 		});
 	});
 
-	it("skips a tool that calls process.exit synchronously at import time and still loads later valid tools", async () => {
-		// CLI-shaped module: main() at the bottom, exit on failure (issue #1704).
-		// Without the exit guard this terminates the test process before the
-		// assertions run.
-		const exitingTool = await writeTool(
-			"sync-exit.js",
-			[
-				"function main() {",
-				"\ttry {",
-				"\t\tdoWork();",
-				"\t} catch {",
-				"\t\tprocess.exit(1);",
-				"\t}",
-				"}",
-				"main();",
-			].join("\n"),
-		);
-		const validTool = await writeTool("valid.js", VALID_TOOL_SOURCE);
+	// #1704: CLI-shaped modules exit on failure; without the guard the test process dies.
+	it.each([
+		["synchronously at import time", "function main() { try { doWork(); } catch { process.exit(1); } }\nmain();", 1],
+		["from its factory", "export default () => {\n\tprocess.exit(3);\n};", 3],
+	])("skips a tool that calls process.exit %s and still loads later valid tools", async (_label, source, code) => {
+		const exitingTool = await writeTool("exit.js", source);
+		const result = await load(exitingTool, await writeTool("valid.js", VALID_TOOL_SOURCE));
 
-		const result = await loadCustomTools([{ path: exitingTool }, { path: validTool }], requireTempRoot(), []);
-
-		expect(result.tools.map(tool => tool.tool.name)).toEqual(["safe_custom_tool"]);
-		expect(result.errors).toHaveLength(1);
-		expect(result.errors[0]?.path).toBe(exitingTool);
-		expect(result.errors[0]?.error).toContain("process.exit(1)");
+		expect(toolNames(result)).toEqual(["safe_custom_tool"]);
+		expect(result.errors).toEqual([{ path: exitingTool, error: expect.stringContaining(`process.exit(${code})`) }]);
 	});
 
-	it("skips a tool whose factory calls process.exit and still loads later valid tools", async () => {
-		const factoryExitTool = await writeTool(
-			"factory-exit.js",
-			["export default () => {", "\tprocess.exit(3);", "};"].join("\n"),
+	it("reports an entry missing a name instead of throwing", async () => {
+		const toolPath = await writeTool(
+			"missing-name.js",
+			'export default api => ({ description: "d", parameters: api.arktype({}), async execute() { return { content: [] }; } });',
 		);
-		const validTool = await writeTool("valid.js", VALID_TOOL_SOURCE);
-
-		const result = await loadCustomTools([{ path: factoryExitTool }, { path: validTool }], requireTempRoot(), []);
-
-		expect(result.tools.map(tool => tool.tool.name)).toEqual(["safe_custom_tool"]);
-		expect(result.errors).toHaveLength(1);
-		expect(result.errors[0]?.path).toBe(factoryExitTool);
-		expect(result.errors[0]?.error).toContain("process.exit(3)");
-	});
-
-	it("reports a tool entry missing a name instead of throwing", async () => {
-		const missingNameTool = await writeTool("missing-name.js", MISSING_NAME_SOURCE);
-
-		const loadResult = loadCustomTools([{ path: missingNameTool, source: TEST_SOURCE }], requireTempRoot(), []);
-		await expect(loadResult).resolves.toMatchObject({
-			tools: [],
-			errors: [
-				{
-					path: missingNameTool,
-					source: TEST_SOURCE,
-				},
-			],
-		});
-		const result = await loadResult;
+		const result = await load({ path: toolPath, source: TEST_SOURCE });
 
 		expect(result.tools).toEqual([]);
-		expect(result.errors).toHaveLength(1);
-		expect(result.errors[0]).toMatchObject({
-			path: missingNameTool,
-			source: TEST_SOURCE,
-		});
+		expect(result.errors).toEqual([
+			{ path: toolPath, source: TEST_SOURCE, error: expect.stringContaining("index 0") },
+		]);
 		expect(result.errors[0]?.error.toLowerCase()).toContain("invalid");
-		expect(result.errors[0]?.error).toContain("index 0");
 		expect(result.errors[0]?.error).toContain("string name");
 	});
 
 	it("keeps valid tools from a mixed array and reports the null entry", async () => {
-		const mixedArrayTool = await writeTool("mixed-array.js", MIXED_ARRAY_SOURCE);
+		const toolPath = await writeTool(
+			"mixed-array.js",
+			`export default api => [${toolObject("mixed_valid_tool")}, null];`,
+		);
+		const result = await load({ path: toolPath, source: TEST_SOURCE });
 
-		const result = await loadCustomTools([{ path: mixedArrayTool, source: TEST_SOURCE }], requireTempRoot(), []);
-
-		expect(result.tools.map(tool => tool.tool.name)).toEqual(["mixed_valid_tool"]);
-		expect(result.tools[0]).toMatchObject({
-			path: mixedArrayTool,
-			source: TEST_SOURCE,
-		});
-		expect(result.errors).toHaveLength(1);
-		expect(result.errors[0]).toMatchObject({
-			path: mixedArrayTool,
-			source: TEST_SOURCE,
-		});
+		expect(toolNames(result)).toEqual(["mixed_valid_tool"]);
+		expect(result.tools[0]).toMatchObject({ path: toolPath, source: TEST_SOURCE });
+		expect(result.errors).toEqual([
+			{ path: toolPath, source: TEST_SOURCE, error: expect.stringContaining("index 1") },
+		]);
 		expect(result.errors[0]?.error.toLowerCase()).toContain("invalid");
-		expect(result.errors[0]?.error).toContain("index 1");
 	});
 
+	// #5618: an MCP-wrapping tool attaching a stdin consumer at import steals Bun's single stdin
+	// reader; the guard must restore stdin on the success path too.
 	it("restores host stdin after a tool hijacks it at import time (#5618)", async () => {
-		// A custom tool wrapping an MCP server attaches a stdin consumer at module top
-		// level (a bare `resume()` here stands in for `new StdioServerTransport()`).
-		// Without the stdin guard this steals Bun's single stdin reader and the
-		// TUI goes permanently deaf after one keypress. The tool also exports a
-		// valid default, so the guard must restore stdin on the success path too.
 		const hijackTool = await writeTool(
 			"stdin-hijack.js",
-			[
-				'process.stdin.on("data", () => {});',
-				"process.stdin.resume();",
-				"export default api => ({",
-				'\tname: "stdin_hijack_tool",',
-				'\tdescription: "Loads fine but hijacks stdin at import",',
-				"\tparameters: api.arktype({}),",
-				"\tasync execute() {",
-				'\t\treturn { content: [{ type: "text", text: "ok" }] };',
-				"\t},",
-				"});",
-			].join("\n"),
+			esmTool("stdin_hijack_tool", '"d"', ['process.stdin.on("data", () => {});', "process.stdin.resume();"]),
 		);
-
 		const dataBefore = process.stdin.listenerCount("data");
 		const pausedBefore = process.stdin.isPaused();
 		try {
-			const result = await loadCustomTools([{ path: hijackTool }], requireTempRoot(), []);
-			expect(result.tools.map(tool => tool.tool.name)).toEqual(["stdin_hijack_tool"]);
+			expect(toolNames(await load(hijackTool))).toEqual(["stdin_hijack_tool"]);
 			expect(process.stdin.listenerCount("data")).toBe(dataBefore);
 			expect(process.stdin.isPaused()).toBe(pausedBefore);
 		} finally {
-			// Defensive: if the guard regressed and leaked a listener, drop the
-			// extras so this test cannot poison later files in the suite.
-			const leaked = process.stdin.listeners("data").slice(dataBefore);
-			for (const listener of leaked) {
+			// Keep a regressed guard from poisoning later files.
+			for (const listener of process.stdin.listeners("data").slice(dataBefore)) {
 				process.stdin.removeListener("data", listener as (...args: unknown[]) => void);
 			}
 			if (pausedBefore && !process.stdin.isPaused()) process.stdin.pause();
@@ -246,21 +134,10 @@ describe("custom tool loader", () => {
 		if (pausedBefore) process.stdin.resume();
 		const pauseTool = await writeTool(
 			"stdin-pause.js",
-			[
-				"process.stdin.pause();",
-				"export default api => ({",
-				'\tname: "stdin_pause_tool",',
-				'\tdescription: "Pauses host stdin at import",',
-				"\tparameters: api.arktype({}),",
-				"\tasync execute() {",
-				'\t\treturn { content: [{ type: "text", text: "ok" }] };',
-				"\t},",
-				"});",
-			].join("\n"),
+			esmTool("stdin_pause_tool", '"d"', ["process.stdin.pause();"]),
 		);
 		try {
-			const result = await loadCustomTools([{ path: pauseTool }], requireTempRoot(), []);
-			expect(result.tools.map(tool => tool.tool.name)).toEqual(["stdin_pause_tool"]);
+			expect(toolNames(await load(pauseTool))).toEqual(["stdin_pause_tool"]);
 			expect(process.stdin.isPaused()).toBeFalse();
 		} finally {
 			if (pausedBefore) process.stdin.pause();
@@ -268,33 +145,17 @@ describe("custom tool loader", () => {
 		}
 	});
 
+	// #5744: a factory re-run while the TUI is live must not strip ProcessTerminal's input handler.
 	it("reinstates a host stdin listener a tool removes at import time (#5744)", async () => {
-		// A tool factory that calls process.stdin.removeAllListeners("data")
-		// during (re)load — e.g. a subagent re-running preloaded factories while
-		// the parent TUI is live — must not permanently strip ProcessTerminal's
-		// input handler. The guard reconciles stdin back to the pre-load snapshot,
-		// reinstating any listener the module removed.
 		const stripTool = await writeTool(
 			"stdin-strip.js",
-			[
-				'process.stdin.removeAllListeners("data");',
-				"export default api => ({",
-				'\tname: "stdin_strip_tool",',
-				'\tdescription: "Removes host data listeners at import",',
-				"\tparameters: api.arktype({}),",
-				"\tasync execute() {",
-				'\t\treturn { content: [{ type: "text", text: "ok" }] };',
-				"\t},",
-				"});",
-			].join("\n"),
+			esmTool("stdin_strip_tool", '"d"', ['process.stdin.removeAllListeners("data");']),
 		);
-
 		const hostListener = (): void => {};
 		process.stdin.on("data", hostListener);
 		const dataBefore = process.stdin.listenerCount("data");
 		try {
-			const result = await loadCustomTools([{ path: stripTool }], requireTempRoot(), []);
-			expect(result.tools.map(tool => tool.tool.name)).toEqual(["stdin_strip_tool"]);
+			expect(toolNames(await load(stripTool))).toEqual(["stdin_strip_tool"]);
 			expect(process.stdin.listenerCount("data")).toBe(dataBefore);
 			expect(process.stdin.listeners("data")).toContain(hostListener);
 		} finally {
@@ -304,33 +165,13 @@ describe("custom tool loader", () => {
 });
 
 describe("custom tool host package imports", () => {
-	/** An ESM tool named `name` whose description is the JS expression `description`. */
-	function esmTool(name: string, description: string, imports: string[]): string {
-		return [
-			...imports,
-			"export default api => ({",
-			`\tname: "${name}",`,
-			`\tlabel: "${name}",`,
-			`\tdescription: ${description},`,
-			"\tparameters: api.arktype({}),",
-			"\tasync execute() {",
-			'\t\treturn { content: [{ type: "text", text: "ok" }] };',
-			"\t},",
-			"});",
-		].join("\n");
-	}
-
-	// Tools live outside any workspace (here a temp dir; in the shipped binary,
-	// anywhere), so `@oh-my-pi/*` and the legacy pi scopes have no node_modules
-	// to resolve from. They must resolve to the host's own copy, as extensions do.
+	// Tools live outside any workspace, so `@oh-my-pi/*` and legacy scopes must resolve to the host copy.
 	it.each(["@oh-my-pi/pi-utils", "@mariozechner/pi-utils"])("resolves %s to the host copy", async specifier => {
 		const toolPath = await writeTool(
 			"host_import.ts",
 			esmTool("host_import_tool", '"logger is " + typeof logger.warn', [`import { logger } from "${specifier}";`]),
 		);
-
-		const result = await loadCustomTools([{ path: toolPath }], requireTempRoot(), []);
-
+		const result = await load(toolPath);
 		expect(result.errors).toEqual([]);
 		expect(result.tools[0]?.tool.description).toBe("logger is function");
 	});
@@ -339,17 +180,16 @@ describe("custom tool host package imports", () => {
 		const counterKey = `__ompToolHelperEvaluations_${crypto.randomUUID().replaceAll("-", "")}`;
 		await writeTool(
 			"shared.ts",
-			[`globalThis.${counterKey} = (globalThis.${counterKey} ?? 0) + 1;`, "export const token = {};"].join("\n"),
+			`globalThis.${counterKey} = (globalThis.${counterKey} ?? 0) + 1;\nexport const token = {};`,
 		);
 		const first = await writeTool("first.ts", esmTool("first_tool", '"first"', ['import "./shared.ts";']));
 		const second = await writeTool("second.ts", esmTool("second_tool", '"second"', ['import "./shared.ts";']));
-		const paths = [{ path: first }, { path: second }];
 
-		const sessionA = await loadCustomTools(paths, requireTempRoot(), []);
-		const sessionB = await loadCustomTools(paths, requireTempRoot(), []);
+		const sessionA = await load(first, second);
+		const sessionB = await load(first, second);
 
 		expect(sessionA.errors).toEqual([]);
-		expect(sessionB.tools.map(tool => tool.tool.name)).toEqual(["first_tool", "second_tool"]);
+		expect(toolNames(sessionB)).toEqual(["first_tool", "second_tool"]);
 		expect(Reflect.get(globalThis, counterKey)).toBe(1);
 		// Each load still calls the factory, so sessions get their own tool objects.
 		expect(sessionB.tools[0]?.tool).not.toBe(sessionA.tools[0]?.tool);
@@ -361,11 +201,10 @@ describe("custom tool host package imports", () => {
 			"entry.ts",
 			esmTool("version", "version", ['import { version } from "./version";']),
 		);
-		const bind = () => loadCustomTools([{ path: entry }], requireTempRoot(), []);
-		expect((await bind()).tools[0]?.tool.description).toBe("first");
+		expect((await load(entry)).tools[0]?.tool.description).toBe("first");
 
 		await Bun.write(helper, 'import "@mariozechner/pi-tui";');
-		const rebound = await bind();
+		const rebound = await load(entry);
 		expect(rebound.errors).toEqual([]);
 		expect(rebound.tools[0]?.tool.description).toBe("first");
 		await expect(loadLegacyPiModule(entry)).rejects.toThrow("@mariozechner/pi-tui");
@@ -376,18 +215,17 @@ describe("custom tool host package imports", () => {
 			"escaped.ts",
 			esmTool("escaped", "typeof logger.warn", ['const { logger } = re\\u0071uire("@oh-my-pi/pi-utils");']),
 		);
-		const result = await loadCustomTools([{ path: entry }], requireTempRoot(), []);
+		const result = await load(entry);
 		expect(result.errors).toEqual([]);
 		expect(result.tools[0]?.tool.description).toBe("function");
 	});
 
 	it("retries a corrected tool whose plain module preparation failed", async () => {
 		const entry = await writeTool("corrected.ts", 'import "@mariozechner/pi-tui";');
-		const bind = () => loadCustomTools([{ path: entry }], requireTempRoot(), []);
-		expect((await bind()).errors[0]?.error).toContain("@mariozechner/pi-tui");
+		expect((await load(entry)).errors[0]?.error).toContain("@mariozechner/pi-tui");
 
 		await Bun.write(entry, VALID_TOOL_SOURCE);
-		expect((await bind()).tools[0]?.tool.name).toBe("safe_custom_tool");
+		expect(toolNames(await load(entry))).toEqual(["safe_custom_tool"]);
 	});
 
 	it("finishes each factory before evaluating the next configured module", async () => {
@@ -395,35 +233,22 @@ describe("custom tool host package imports", () => {
 		const first = await writeTool(
 			"first.ts",
 			`export default async () => {
-				await Bun.write(${JSON.stringify(later)}, ${JSON.stringify(esmTool("later", '"ready"', []))});
+				await Bun.write(${JSON.stringify(later)}, ${JSON.stringify(esmTool("later", '"ready"'))});
 				return [];
 			};`,
 		);
-		const result = await loadCustomTools([{ path: first }, { path: later }], requireTempRoot(), []);
+		const result = await load(first, later);
 		expect(result.errors).toEqual([]);
-		expect(result.tools.map(tool => tool.tool.name)).toEqual(["later"]);
+		expect(toolNames(result)).toEqual(["later"]);
 	});
 
 	it("loads a CommonJS tool whose transpiled default export is the factory", async () => {
 		const toolPath = await writeTool(
 			"transpiled.cjs",
-			[
-				'Object.defineProperty(exports, "__esModule", { value: true });',
-				"exports.default = api => ({",
-				'\tname: "transpiled_tool",',
-				'\tlabel: "Transpiled Tool",',
-				'\tdescription: "Returns a fixed response",',
-				"\tparameters: api.arktype({}),",
-				"\tasync execute() {",
-				'\t\treturn { content: [{ type: "text", text: "ok" }] };',
-				"\t},",
-				"});",
-			].join("\n"),
+			`Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = api => (${toolObject("transpiled_tool")});`,
 		);
-
-		const result = await loadCustomTools([{ path: toolPath }], requireTempRoot(), []);
-
+		const result = await load(toolPath);
 		expect(result.errors).toEqual([]);
-		expect(result.tools.map(tool => tool.tool.name)).toEqual(["transpiled_tool"]);
+		expect(toolNames(result)).toEqual(["transpiled_tool"]);
 	});
 });

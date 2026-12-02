@@ -12,31 +12,10 @@ export interface CmuxKind {
 	surface?: string;
 }
 
-export interface CmuxOpenSplitResult {
-	surface_id?: unknown;
-	url?: unknown;
-	workspace_id?: unknown;
-	created_split?: unknown;
-	placement_strategy?: unknown;
-}
-
-export interface CmuxSnapshotRef {
-	role?: unknown;
-	name?: unknown;
-}
-
-export interface CmuxSnapshotPage {
-	title?: unknown;
-	url?: unknown;
-	ready_state?: unknown;
-	text?: unknown;
-	html?: unknown;
-}
-
 export interface CmuxSnapshotResult {
 	snapshot?: unknown;
-	refs?: Record<string, CmuxSnapshotRef>;
-	page?: CmuxSnapshotPage;
+	refs?: Record<string, { role?: unknown; name?: unknown }>;
+	page?: { title?: unknown; url?: unknown; ready_state?: unknown; text?: unknown; html?: unknown };
 	url?: unknown;
 	title?: unknown;
 	ready_state?: unknown;
@@ -77,31 +56,26 @@ export interface CmuxGeometry {
 export const GEOMETRY_SCRIPT =
 	"(() => ({ innerWidth: window.innerWidth, innerHeight: window.innerHeight, dpr: window.devicePixelRatio||1, scrollX: window.scrollX, scrollY: window.scrollY, scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight }))()";
 
+/** `value` when it is a non-empty string. */
+function nonEmpty(value: unknown): string | undefined {
+	return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 export function cmuxSnapshotToObservation(
 	result: CmuxSnapshotResult,
 	viewport: Observation["viewport"],
 	geometry: CmuxGeometry,
 ): Observation {
 	const elements: ObservationEntry[] = [];
-	const refs = result.refs ?? {};
-	for (const ref in refs) {
-		const value = refs[ref];
+	for (const [ref, value] of Object.entries(result.refs ?? {})) {
 		if (!value) continue;
 		const id = Number.parseInt(ref.replace(/^@?e/, ""), 10);
 		if (Number.isNaN(id)) continue;
-		const role = typeof value.role === "string" && value.role.length > 0 ? value.role : "generic";
-		const name = typeof value.name === "string" && value.name.length > 0 ? value.name : undefined;
-		elements.push({ id, role, name, states: [] });
+		elements.push({ id, role: nonEmpty(value.role) ?? "generic", name: nonEmpty(value.name), states: [] });
 	}
 	elements.sort((a, b) => a.id - b.id);
-
-	const url =
-		(typeof result.url === "string" && result.url.length > 0 ? result.url : undefined) ??
-		(typeof result.page?.url === "string" && result.page.url.length > 0 ? result.page.url : undefined) ??
-		"about:blank";
-	const title =
-		(typeof result.title === "string" && result.title.length > 0 ? result.title : undefined) ??
-		(typeof result.page?.title === "string" && result.page.title.length > 0 ? result.page.title : undefined);
+	const url = nonEmpty(result.url) ?? nonEmpty(result.page?.url) ?? "about:blank";
+	const title = nonEmpty(result.title) ?? nonEmpty(result.page?.title);
 	return {
 		url,
 		title,
@@ -119,23 +93,15 @@ export function cmuxSnapshotToObservation(
 }
 
 export function serializeEval(fn: string | ((...args: unknown[]) => unknown), args: unknown[]): string {
-	if (typeof fn === "string") {
-		return fn;
-	}
+	if (typeof fn === "string") return fn;
 	return `(${fn.toString()})(${args.map(arg => JSON.stringify(arg)).join(",")})`;
 }
 
 /**
- * Like {@link serializeEval}, but wraps the expression in a page-side
- * try/catch envelope so a throwing script surfaces its message + stack
- * instead of the daemon's opaque `js_error: A JavaScript exception occurred`,
- * and a Promise return (which the daemon cannot serialize) is flagged
- * explicitly rather than failing as "unsupported type".
- *
- * String scripts run through indirect eval to keep global-scope semantics;
- * function sources are already expressions and are invoked directly.
- * `undefined` results come back as `null` (JSON cannot carry `undefined`).
- * Decode with {@link unwrapEvalEnvelope}.
+ * Like {@link serializeEval}, but wraps the expression in a page-side try/catch envelope so a throwing script surfaces
+ * its message + stack instead of the daemon's opaque `js_error`, and a Promise return (which the daemon cannot
+ * serialize) is flagged explicitly. String scripts run through indirect eval to keep global-scope semantics;
+ * `undefined` comes back as `null`. Decode with {@link unwrapEvalEnvelope}.
  */
 export function serializeEvalWithEnvelope(fn: string | ((...args: unknown[]) => unknown), args: unknown[]): string {
 	const inner = serializeEval(fn, args);
@@ -152,10 +118,8 @@ export function serializeEvalWithEnvelope(fn: string | ((...args: unknown[]) => 
 }
 
 /**
- * Decode a {@link serializeEvalWithEnvelope} result: rethrow page-side
- * exceptions as rich {@link ToolError}s, reject unserializable Promise
- * returns with an actionable message, and pass through values from daemons
- * that did not run the wrapper.
+ * Decode a {@link serializeEvalWithEnvelope} result: rethrow page-side exceptions as {@link ToolError}s, reject Promise
+ * returns, and pass through values from daemons that did not run the wrapper.
  */
 export function unwrapEvalEnvelope<R>(value: unknown, label: string): R {
 	if (value && typeof value === "object") {
@@ -167,9 +131,7 @@ export function unwrapEvalEnvelope<R>(value: unknown, label: string): R {
 				`${label} returned a Promise, but this surface evaluates synchronously and cannot await it — return a plain value (poll with waitForFunction for async state instead)`,
 			);
 		}
-		if ("__ompOk" in value) {
-			return value.__ompOk as R;
-		}
+		if ("__ompOk" in value) return value.__ompOk as R;
 	}
 	return value as R;
 }
@@ -178,26 +140,11 @@ export function mapWaitUntil(waitUntil: string | undefined): "interactive" | "co
 	return waitUntil === "domcontentloaded" ? "interactive" : "complete";
 }
 
-export interface ResolveCmuxKindOptions {
-	surface?: string;
-	settingEnabled?: boolean;
-}
-
 export function resolveCmuxKind(
-	options?: ResolveCmuxKindOptions | null,
+	options?: { surface?: string; settingEnabled?: boolean } | null,
 	env: Record<string, string | undefined> = process.env,
 ): CmuxKind | null {
-	if (!parseFlag(env.PI_BROWSER_CMUX, options?.settingEnabled ?? true)) {
-		return null;
-	}
 	const socketPath = env.CMUX_SOCKET_PATH;
-	if (!socketPath) {
-		return null;
-	}
-	return {
-		kind: "cmux",
-		socketPath,
-		password: env.CMUX_SOCKET_PASSWORD || undefined,
-		surface: options?.surface,
-	};
+	if (!parseFlag(env.PI_BROWSER_CMUX, options?.settingEnabled ?? true) || !socketPath) return null;
+	return { kind: "cmux", socketPath, password: env.CMUX_SOCKET_PASSWORD || undefined, surface: options?.surface };
 }
