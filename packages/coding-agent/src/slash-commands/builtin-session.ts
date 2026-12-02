@@ -531,7 +531,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			return `Context: ${Math.round(usage.percent)}% (${usage.tokens.toLocaleString()}/${usage.contextWindow.toLocaleString()})`;
 		},
 		handle: async (_command, runtime) => {
-			await runtime.output(buildContextReportText(runtime));
+			await runtime.output(await buildContextReportText(runtime));
 		},
 		handleTui: thenClear(ctx => ctx.handleContextCommand()),
 	},

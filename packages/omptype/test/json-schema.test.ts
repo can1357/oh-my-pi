@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import type { EmbeddableSchema, IR } from "../src/ir";
 import { IR_BRAND, parseDef } from "../src/ir";
 import { irToJsonSchema } from "../src/json-schema";
+import { type } from "../src/type";
 
 it("emits nested array items, optional bounds, and the reject policy", () => {
 	const ir = parseDef({ items: [{ id: "string", "limit?": "1 <= number.integer <= 10", "+": "reject" }, "[]"] });
@@ -172,6 +173,27 @@ it("falls back through sub nodes and merges the embedded description", () => {
 		items: { type: "integer" },
 		minItems: 1,
 		description: "Non-empty identifiers",
+	});
+});
+
+it("preserves draft-07 property names that match schema keywords while converting nested tuple schemas", () => {
+	const schema = type({ prefixItems: "string", items: "number", tuple: ["string", "number"] });
+	expect(schema.toJsonSchema({ target: "draft-07" })).toEqual({
+		$schema: "http://json-schema.org/draft-07/schema#",
+		type: "object",
+		properties: {
+			prefixItems: { type: "string" },
+			items: { type: "number" },
+			tuple: { type: "array", items: [{ type: "string" }, { type: "number" }], additionalItems: false, minItems: 2 },
+		},
+		required: ["prefixItems", "items", "tuple"],
+	});
+});
+
+it("leaves schema-like keys in JSON defaults untouched during draft-07 export", () => {
+	const schema = type({ value: ["unknown", "=", () => ({ prefixItems: ["keep"], items: false })] });
+	expect(schema.toJsonSchema({ target: "draft-07" }).properties).toEqual({
+		value: { default: { prefixItems: ["keep"], items: false } },
 	});
 });
 
