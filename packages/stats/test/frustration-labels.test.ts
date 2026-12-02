@@ -19,6 +19,11 @@ describe("judge panel model grouping", () => {
 		expect(merged).toHaveLength(2);
 	});
 
+	it("keeps a routing prefix from choosing the GPT tier", () => {
+		const merged = mergeFrustrationRows([row("team-sol/gpt-5.6-luna"), row("team-sol/gpt-5.6-sol")]);
+		expect(merged.map(stats => stats.label).sort()).toEqual(["gpt luna 5.6", "gpt sol 5.6"]);
+	});
+
 	it("keeps GPT 6 Astra, Luna and Sol separate", () => {
 		const merged = mergeFrustrationRows([row("gpt-6-astra"), row("gpt-6-luna"), row("gpt-6-sol")]);
 		expect(merged).toHaveLength(3);
