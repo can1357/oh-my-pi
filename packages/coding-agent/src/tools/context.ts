@@ -1,6 +1,7 @@
 import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
+import type { ApprovalBroker } from "./approval";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
 
@@ -32,11 +33,13 @@ declare module "@oh-my-pi/pi-agent-core" {
 		parentToolCallId?: string;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
 		spotlightShape?: CalledToolShaper;
+		/** The session's open approvals, so a tool's own prompt (an eval prelude's) can be answered by an extension. */
+		approvalBroker?: ApprovalBroker;
 	}
 }
 
 /** What every tool context of a session starts from: the custom-tool context and the session-wide hooks. */
-export type ToolBaseContext = CustomToolContext & Pick<AgentToolContext, "spotlightShape">;
+export type ToolBaseContext = CustomToolContext & Pick<AgentToolContext, "spotlightShape" | "approvalBroker">;
 
 export class ToolContextStore {
 	#uiContext: ExtensionUIContext | undefined;

@@ -1,5 +1,5 @@
 import { logger } from "@oh-my-pi/pi-utils";
-import type { ApprovalMode } from "../tools/approval";
+import type { ApprovalAnswerer, ApprovalMode } from "../tools/approval";
 import type { SessionManager } from "./session-manager";
 
 const TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE = "tool_approval_requested";
@@ -22,6 +22,8 @@ export interface ToolApprovalResolvedData {
 	toolName: string;
 	approved: boolean;
 	reason?: string;
+	/** `extension` when an extension answered through `ctx.resolveToolApproval`; `local` otherwise. */
+	by: ApprovalAnswerer;
 	resolvedAt: string;
 }
 

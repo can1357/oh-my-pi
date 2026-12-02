@@ -4,6 +4,7 @@ import type { ToolSession } from "../tools";
 import {
 	approvalRestrictions,
 	denyError,
+	extensionAnswerable,
 	requestApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
@@ -185,8 +186,28 @@ async function approvePreludeInvocation(
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
+	// Through the session's broker an extension may answer it too, as `ctx.getPendingToolApprovals()` lists it.
+	const broker = context.context?.approvalBroker;
 	const answer = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, { reason: resolved.reason, signal: context.signal }),
+		requestApproval(ui, subject, parameters, {
+			reason: resolved.reason,
+			signal: context.signal,
+			...(broker && {
+				broker: {
+					broker,
+					subject: {
+						sessionId: context.session.getSessionId?.() ?? "",
+						approvalId: crypto.randomUUID(),
+						toolCallId: context.toolCallId,
+						toolName: definition.name,
+						...(resolved.reason ? { reason: resolved.reason } : {}),
+						approvalMode: mode,
+						safetyChecks: false,
+					},
+					answerable: extensionAnswerable(resolved, { hasUI: true, safetyChecks: false }),
+				},
+			}),
+		}),
 	);
 	if (answer === "deny") throw new Error(`Eval prelude call denied by user: ${definition.name}`);
 }
