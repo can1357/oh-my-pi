@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- JSON Schema emission collapses the undescribed literal members of any union, mixed or all-literal, into one `enum` branch (`'a' | 'b' | number` emits `anyOf: [{ enum: ["a", "b"] }, { type: "number" }]`), while a literal with its own description keeps its `const` branch ([#21311](https://github.com/can1357/oh-my-pi/pull/21311) by [@Xytronix](https://github.com/Xytronix))
+
 ## [18.17.0] - 2026-11-06
 
 ### Breaking Changes
