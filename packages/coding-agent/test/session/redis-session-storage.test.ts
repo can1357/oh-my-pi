@@ -721,4 +721,28 @@ describe.skipIf(!process.env.OMP_TEST_REDIS_URL)("RedisSessionStorage on a Redis
 			restoreSettingsTestState(settings);
 		}
 	});
+
+	it("keeps a U+FEFF that a read from an offset starts at, and ends a cut character in one U+FFFD", async () => {
+		const { storage } = await open();
+		const header = JSON.stringify({ type: "session", version: 3, id: "bom", timestamp: "t0", cwd: "/cwd" });
+		const record = JSON.stringify({
+			type: "custom",
+			customType: "pad",
+			id: "pad",
+			parentId: null,
+			data: "\uFEFFp€q",
+		});
+		const body = `${header}\n${record}\n`;
+		const size = Buffer.byteLength(body);
+		const rest = body.slice(body.indexOf("\uFEFF"));
+		const euro = Buffer.byteLength(body.slice(0, body.indexOf("€")));
+		await storage.writeText("/s/bom.jsonl", body);
+
+		expect({
+			from: await storage.readTextFrom("/s/bom.jsonl", size - Buffer.byteLength(rest)),
+			tail: (await storage.readTextSlices("/s/bom.jsonl", 0, Buffer.byteLength(rest)))[1],
+			// The roster's window read takes a trailing U+FFFD for a cut character and reads that character again.
+			cut: await storage.readTextFrom("/s/bom.jsonl", euro, 2),
+		}).toEqual({ from: { text: rest, size }, tail: rest, cut: { text: "\uFFFD", size } });
+	});
 });

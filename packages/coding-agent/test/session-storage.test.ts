@@ -927,6 +927,33 @@ describe("FileSessionStorage.updateSessionTitle", () => {
 	});
 });
 
+describe("FileSessionStorage reads from an offset", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-session-storage-bom-"));
+	});
+
+	afterEach(async () => {
+		await fsp.rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("keeps a U+FEFF that a read from an offset starts at", async () => {
+		const storage = new FileSessionStorage();
+		const header = JSON.stringify({ type: "session", id: "s", timestamp: "t", cwd: tempDir });
+		const record = JSON.stringify({ type: "custom", customType: "pad", id: "pad", parentId: null, data: "\uFEFFp" });
+		const body = `${header}\n${record}\n`;
+		const rest = body.slice(body.indexOf("\uFEFF"));
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		await Bun.write(sessionPath, body);
+
+		expect({
+			from: await storage.readTextFrom(sessionPath, Buffer.byteLength(body) - Buffer.byteLength(rest)),
+			tail: (await storage.readTextSlices(sessionPath, 0, Buffer.byteLength(rest)))[1],
+		}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, tail: rest });
+	});
+});
+
 describe("IndexedSessionStorage.updateSessionTitle", () => {
 	it("does not roll a newer optimistic title back when an older backend write fails", async () => {
 		const sessionPath = "/sessions/session.jsonl";

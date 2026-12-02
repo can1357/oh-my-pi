@@ -235,6 +235,8 @@ const READ_ONLY_REFUSAL =
 	"that a database, role, server or connection-start setting gives it; the store overrides only " +
 	"a read-only value that a session set over a default that is off, so nothing was written.";
 const utf8Decoder = new TextDecoder("utf-8");
+/** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
+const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 /**
  * Most bytes one `readFrom` piece asks for: PostgreSQL's substr takes integer
  * lengths, and no stored value reaches it (a value is at most 1 GB there).
@@ -1174,7 +1176,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!session) throw enoent(path);
 		return [
 			utf8Decoder.decode(joinSliceBytes(session.head, headParts)),
-			utf8Decoder.decode(joinSliceBytes(session.tail, tailParts)),
+			utf8DecoderKeepingBom.decode(joinSliceBytes(session.tail, tailParts)),
 		];
 	}
 
@@ -1214,7 +1216,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (size === undefined) return null;
 		const bytes = joinSliceBytes(head, pieces);
 		// Each piece is capped on its own; the window is capped as a whole.
-		return { text: utf8Decoder.decode(maxBytes === undefined ? bytes : bytes.subarray(0, take)), size };
+		return { text: utf8DecoderKeepingBom.decode(maxBytes === undefined ? bytes : bytes.subarray(0, take)), size };
 	}
 
 	async writeFull(

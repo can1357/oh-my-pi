@@ -126,6 +126,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * live in.
 	 */
 	storage?: SessionStorage;
+	/** The transcript's bytes, read instead of `filePath` (e.g. a bounded prefix of it). */
+	chunks?: AsyncIterable<Uint8Array>;
 }
 
 /** Controls how a missing session file is handled. */
@@ -395,7 +397,8 @@ export async function visitEntriesFromFileStream(
 		// delivering its bytes (macOS) or ignores the bound and streams the whole
 		// file (Windows).
 		let unread = maxBytes;
-		for await (const streamed of transcriptByteChunks(filePath, options.storage ?? defaultSessionStorage())) {
+		const chunks = options.chunks ?? transcriptByteChunks(filePath, options.storage ?? defaultSessionStorage());
+		for await (const streamed of chunks) {
 			if (stopped) break;
 			const chunk = streamed.byteLength > unread ? streamed.subarray(0, unread) : streamed;
 			unread -= chunk.byteLength;
@@ -440,6 +443,8 @@ export async function visitEntriesFromFileStream(
 			// parseChunk can leave a value unfinished even after a newline; the
 			// sink keeps that remainder for the next chunk.
 			await drain();
+			// Stop before the loop pulls another chunk: a stopped visitor reads no further.
+			if (stopped) break;
 			await yieldToMacrotask();
 			if (unread === 0) break;
 		}

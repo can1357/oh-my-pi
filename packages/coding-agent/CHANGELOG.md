@@ -92,6 +92,7 @@
 
 ### Fixed
 
+- Under `session.storage: sql`, building the roster of parked subagents (for `read history://`, an `agent://` message, a resume or a new subagent) reads each subagent transcript's opening records and only an advisor transcript's header, instead of the whole transcript, so it uses far less memory
 - SQL session storage on MariaDB 11.6.2 or later no longer fails a write that meets a row another transaction changed after it began (error 1020, `Record has changed since last read`, raised under MariaDB's default `innodb_snapshot_isolation`): MariaDB rolls such a transaction back as it does a deadlock victim, and the store now runs it again the same way, up to five attempts.
 - Edit results now show the edited branch and the session branch when a file is changed in another linked Git worktree ([#20801](https://github.com/can1357/oh-my-pi/pull/20801) by [@Quantum-Quasar](https://github.com/Quantum-Quasar)).
 - Spotlight no longer cuts tool results in sessions without the `read` tool (such as an RPC host's own tools under `--no-tools`), where the agent could not read the hidden lines back
