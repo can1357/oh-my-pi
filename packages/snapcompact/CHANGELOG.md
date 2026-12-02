@@ -2,12 +2,13 @@
 
 ## [Unreleased]
 
-### Added
-
-- `stripProviderCompactionPreserveData()` is exported; it removes the provider-native `openaiRemoteCompaction` and `anthropicCompaction` payloads from a `preserveData` object and returns `undefined` when no other keys are left ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Breaking Changes
 
 - `scanRenderability()`, `resolveShapeAndScan()`, and `frames()` return promises: the installed-font lookup runs on a native worker instead of blocking the event loop ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
+
+### Added
+
+- `stripProviderCompactionPreserveData()` is exported; it removes the provider-native `openaiRemoteCompaction` and `anthropicCompaction` payloads from a `preserveData` object and returns `undefined` when no other keys are left ([#20004](https://github.com/can1357/oh-my-pi/issues/20004), [#20398](https://github.com/can1357/oh-my-pi/pull/20398) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.0] - 2026-11-30
 
