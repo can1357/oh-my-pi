@@ -434,47 +434,6 @@ export async function collectModuleSourceSpecifiers(code: string): Promise<strin
 	return sources;
 }
 
-export async function rewriteModuleSourceSpecifiers(
-	code: string,
-	replacer: (source: string) => string,
-): Promise<string> {
-	const ast = await parseProgram(code);
-	if (!ast) return code;
-
-	const edits: SourceEdit[] = [];
-
-	for (const node of ast.program.body) {
-		if (
-			node.type !== "ImportDeclaration" &&
-			node.type !== "ExportNamedDeclaration" &&
-			node.type !== "ExportAllDeclaration"
-		) {
-			continue;
-		}
-		const source = (node as BabelModuleSourceDeclaration).source;
-		if (!source || typeof source.value !== "string") continue;
-		const next = replacer(source.value);
-		if (next === source.value) continue;
-		edits.push({ start: source.start, end: source.end, text: JSON.stringify(next) });
-	}
-
-	return applySourceEdits(code, edits);
-}
-
-export async function rewriteDynamicImports(code: string, callee = "__omp_import__"): Promise<string> {
-	if (!code.includes("import")) return code;
-	const ast = await parseProgram(code);
-	if (!ast) return code;
-
-	const edits: SourceEdit[] = [];
-	walkNodes(ast, node => {
-		const keyword = dynamicImportKeywordRange(node);
-		if (keyword) edits.push({ ...keyword, text: callee });
-	});
-
-	return applySourceEdits(code, edits);
-}
-
 function collectBindingNames(pattern: unknown, names: string[]): void {
 	if (!pattern || typeof pattern !== "object") return;
 	const node = pattern as BabelBindingPattern & { parameter?: unknown };

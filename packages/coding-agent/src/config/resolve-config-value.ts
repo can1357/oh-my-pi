@@ -211,9 +211,3 @@ export function createConfigHeaderResolver(
 		return hasResolved ? resolved : undefined;
 	};
 }
-
-/** Clear all command state. Exported for focused resolver tests. */
-export function clearConfigValueCache(): void {
-	invalidateAllCommandConfigs();
-	commandInFlight.clear();
-}

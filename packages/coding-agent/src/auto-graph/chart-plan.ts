@@ -3160,7 +3160,6 @@ function chartFacts(spec: ChartSpec): Fact[] {
 				continue;
 			}
 			const consensus = consensusMove(
-				spec,
 				entry.points.map(point => point?.value),
 				entry.points.map((_, at) => spec.categoryPolarity?.[at] ?? entry.polarity),
 				`every ${rowNoun(spec)}`,
@@ -3195,13 +3194,8 @@ function chartFacts(spec: ChartSpec): Fact[] {
 			const polarity = after.polarity ?? before.polarity;
 			const polarities = factors.map(() => polarity);
 			const consensus =
-				consensusMove(
-					spec,
-					factors,
-					polarities,
-					`every ${rowNoun(spec)}`,
-					` from ${before.name} to ${after.name}`,
-				) ?? splitMove(spec, factors, polarities, at => `${before.points[at]!.text} → ${after.points[at]!.text}`);
+				consensusMove(factors, polarities, `every ${rowNoun(spec)}`, ` from ${before.name} to ${after.name}`) ??
+				splitMove(spec, factors, polarities, at => `${before.points[at]!.text} → ${after.points[at]!.text}`);
 			if (consensus) facts.push(consensus);
 		} else facts.push(...peerFacts(spec, before, after));
 	} else if (spec.kind === "line") {
@@ -3483,7 +3477,7 @@ function slopeFacts(spec: ChartSpec): Fact[] {
 	});
 	const polarities = factors.map(() => polarity);
 	const moves =
-		consensusMove(spec, factors, polarities, `every ${rowNoun(spec)}`, ` from ${first.name} to ${last.name}`) ??
+		consensusMove(factors, polarities, `every ${rowNoun(spec)}`, ` from ${first.name} to ${last.name}`) ??
 		splitMove(spec, factors, polarities, at => `${first.points[at]!.text} → ${last.points[at]!.text}`);
 	// Rows whose last step undoes the one before it: down then back up (or up then down).
 	const turns = categories.flatMap((_, at) => {
@@ -3556,7 +3550,6 @@ function ladderFacts(spec: ChartSpec): Fact[] {
 			return point && end && point.value > 0 ? end.value / point.value : undefined;
 		});
 		const move = consensusMove(
-			spec,
 			factors,
 			factors.map(() => moved.polarity ?? middle.polarity),
 			`every ${rowNoun(spec)}'s ${middle.name}`,
@@ -3867,7 +3860,6 @@ function movedFactors(factors: readonly (number | undefined)[]): { at: number; f
  * moving together is what a before/after is usually written to show.
  */
 function consensusMove(
-	spec: ChartSpec,
 	factors: readonly (number | undefined)[],
 	polarities: readonly (Polarity | undefined)[] | undefined,
 	subject: string,
@@ -4032,7 +4024,6 @@ function referenceMoves(spec: ChartSpec): Fact[] {
 	}
 	const moves = spec.series.slice(0, TAKEAWAY_SERIES).flatMap(entry => {
 		const fact = consensusMove(
-			spec,
 			referenceFactors(spec, entry),
 			spec.categories.map(() => entry.polarity),
 			// Rows named `Model · Arm` are arms within each model: the innermost part names them.

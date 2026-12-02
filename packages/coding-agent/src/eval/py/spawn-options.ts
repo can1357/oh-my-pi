@@ -107,11 +107,6 @@ function probeWindowsConsoleWindow(): ConsoleProbeResult {
 	return value;
 }
 
-/** Reset the cached Win32 probe result. Test-only; not part of the public surface. */
-export function __resetWindowsConsoleProbeCache(): void {
-	cachedWindowsConsoleProbe = undefined;
-}
-
 /**
  * Whether the host process owns a console its children can inherit.
  *

@@ -1,4 +1,3 @@
-/** Registers the status line and footer looks. */
+/** Registers the status line looks. */
 import "./status-line";
-import "./footer";
 import "./top";

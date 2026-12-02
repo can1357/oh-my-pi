@@ -349,7 +349,7 @@ export function readingQuestions(request: TableChartRequest): Questions {
 		questions[`n${column.index}`] = renderQuestion(QUESTIONS.name, { column: column.header, label: label?.header });
 	for (const column of groupers)
 		questions[`g${column.index}`] = renderQuestion(QUESTIONS.group, { column: column.header });
-	if (heatCapable(table, guess, measures)) questions.shading = QUESTIONS.shading;
+	if (heatCapable(guess, measures)) questions.shading = QUESTIONS.shading;
 	const lead = rankable(table, guess);
 	if (lead) questions.order = renderQuestion(QUESTIONS.order, { column: lead.header });
 	const reference = referenceCandidates(table, guess);
@@ -994,7 +994,7 @@ function judgedMeaning(request: TableChartRequest, answers: Answers, plan: Chart
  * {@link MIN_HEAT_COLUMNS} same-unit measures — so the shading answer can
  * change a chart.
  */
-function heatCapable(table: TableAnalysis, guess: ChartPlan, measures: readonly TableColumn[]): boolean {
+function heatCapable(guess: ChartPlan, measures: readonly TableColumn[]): boolean {
 	if (guess.kind === "heatmap") return true;
 	const sizes = new Map<string, number>();
 	for (const column of measures) {

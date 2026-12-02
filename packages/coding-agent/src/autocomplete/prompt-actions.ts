@@ -37,13 +37,6 @@ import {
 } from "./mentions";
 import { getPromptActionPrefix } from "./tokens";
 
-let emojiAutocompleteEnabled = true;
-
-/** Default for standalone providers; an interactive session reads its own live setting. */
-export function setEmojiAutocompleteEnabled(enabled: boolean): void {
-	emojiAutocompleteEnabled = enabled;
-}
-
 interface PromptActionDefinition {
 	id: string;
 	label: string;
@@ -137,7 +130,7 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		commandUsage?: (name: string) => number,
 		internalUrlCaller?: () => InternalUrlCallerContext,
 		modelMentions?: ModelMentionCandidateSource,
-		emojiAutocomplete: () => boolean = () => emojiAutocompleteEnabled,
+		emojiAutocomplete: () => boolean = () => true,
 		mentionOptions?: {
 			mentionModels?: ModelsMentionHost;
 			recentFiles?: () => readonly string[];
