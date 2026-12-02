@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- A symlinked skills or commands directory, a symlinked skill inside a skills directory, a symlinked `.mcp.json`, or a skills, commands or MCP config path declared in the plugin manifest, that resolves outside the plugin root no longer loads. The check covers the directories a plugin declares or conventionally uses, each `SKILL.md` before it loads, and the MCP config a manifest declares or the conventional `.mcp.json`. This is entry-point validation, not containment for every file a scan reads: a target replaced after its check can still be read, a known limit ([#20405](https://github.com/can1357/oh-my-pi/pull/20405) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Added
 
 - MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
@@ -13,6 +10,7 @@
 
 - Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
 - Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
+- A symlinked skills or commands directory, a symlinked skill inside a skills directory, a symlinked `.mcp.json`, or a skills, commands or MCP config path declared in the plugin manifest, that resolves outside the plugin root no longer loads. The check covers the directories a plugin declares or conventionally uses, each `SKILL.md` before it loads, and the MCP config a manifest declares or the conventional `.mcp.json`. This is entry-point validation, not containment for every file a scan reads: a target replaced after its check can still be read, a known limit ([#20405](https://github.com/can1357/oh-my-pi/pull/20405) by [@JamieJ5926](https://github.com/JamieJ5926))
 - `browser.open` no longer fails with "did not answer on its DevTools endpoint" when a freshly started shared Chromium is slow to serve its DevTools endpoint, and reports a Chrome that exited after printing that endpoint as an exit ([#21292](https://github.com/can1357/oh-my-pi/issues/21292))
 - An extension that keeps the base system prompt in `before_agent_start` (appending to it or changing its later blocks) no longer makes the first request repeat every MCP and extension tool command in a "Tool command inventory changed" notice ([#21168](https://github.com/can1357/oh-my-pi/issues/21168))
 - ACP clients now see a background `task` agent's new run after it is messaged once its first run ended: the run reports progress and its result on the original `task` call ([#21169](https://github.com/can1357/oh-my-pi/issues/21169))
