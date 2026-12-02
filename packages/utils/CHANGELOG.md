@@ -6,6 +6,10 @@
 
 - Added `getForeignConfigReviewedPath` and `getTaskAgentsCachePath` to locate the migration review marker and task-agent cache in their XDG directories ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
 
+### Fixed
+
+- A rate limit stated as hours and minutes ("will reset in 9 hours 45 minutes", as Devin words its per-model limits) is now waited out and blocked in full, instead of retried up to 59 minutes early
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed
