@@ -5,6 +5,7 @@
 ### Fixed
 
 - The built-in `kill` and `pkill` now refuse to send a signal while they cannot read one of the shell's ancestor processes, for example when no file descriptor is left, instead of letting it reach the ancestors above that process. When `/proc` hides another user's ancestor (`hidepid`), as when the shell runs under `sudo`, they also refuse to signal each process that has a hidden child, such as the shell that ran `sudo`, and that process's ancestors, or every process when the kernel does not list children. A process whose name is not valid UTF-8 is now read like any other, so it no longer ends that check early, nor the desktop's walk from an application's process up to the terminal window it runs in ([#21309](https://github.com/can1357/oh-my-pi/pull/21309) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `ps -L` and `top -H` now list a thread whose name is not valid UTF-8, which they left out ([#21309](https://github.com/can1357/oh-my-pi/pull/21309) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.0] - 2026-11-30
 
