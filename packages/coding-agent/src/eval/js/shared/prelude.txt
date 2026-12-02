@@ -98,9 +98,13 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		} else {
 			throw new TypeError('sh() expects a command string or a template literal: sh("ls -la") or sh`ls ${dir}`');
 		}
-		const { output, exitCode, timedOut } = await globalThis.__omp_call_tool__("__shell__", args);
+		const { output, exitCode, timedOut, settleTimeout } = await globalThis.__omp_call_tool__("__shell__", args);
 		if (exitCode === 0) return output;
-		const status = timedOut ? `timed out after ${args.timeout}s` : `exited with code ${exitCode}`;
+		const status = settleTimeout
+			? "finished but did not settle"
+			: timedOut
+				? `timed out after ${args.timeout}s`
+				: `exited with code ${exitCode}`;
 		const error = new Error(`$ ${args.command}: ${status}${output ? `\n${output.trimEnd()}` : ""}`);
 		error.name = "ShellError";
 		error.exitCode = exitCode;

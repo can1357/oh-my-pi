@@ -146,6 +146,11 @@ export interface BashResult extends OutputSummary {
 	cancelled: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
+	/**
+	 * True when the command's processes had all exited at the deadline but the native run never settled;
+	 * the captured output is the command's final output.
+	 */
+	settleTimeout?: boolean;
 	/** The final trace snapshot of an embedded-shell run started with `onTrace`. */
 	trace?: ShellTrace;
 	/** The native minimizer's rewrite, set when its output replaced the raw stream. */
@@ -305,12 +310,13 @@ const RETAIN_REAP_INTERVAL_MS = 5_000;
 // Native cancellation may spend two seconds unwinding the shell before its
 // N-API chunk bridge drains. The JS watchdog must not race that teardown.
 const NATIVE_TIMEOUT_FALLBACK_GRACE_MS = 5_000;
-// Upper bound on how long a cancelled run that returned before its native run
-// settled keeps the persistent session busy. Native cancellation normally
-// settles `runPromise` in ~2s, but a wedged native run (e.g. a grandchild
-// holding the stdout pipe) could otherwise leave it pending for the life of the
-// process, holding the session key in use (#10308); past this bound the session
-// is dropped. The backing timer is unref'd so it never keeps the process alive.
+// Upper bound on how long a run that returned before its native run settled
+// keeps the persistent session busy: a cancelled run, and a deadline whose
+// command had already exited. Native cancellation normally settles `runPromise`
+// in ~2s, but a wedged native run (e.g. a grandchild holding the stdout pipe)
+// could otherwise leave it pending for the life of the process, holding the
+// session key in use (#10308); past this bound the session is dropped. The
+// backing timer is unref'd so it never keeps the process alive.
 const CANCELLED_RUN_SETTLE_TIMEOUT_MS = 30_000;
 // Native cancellation drops externals with TERM, then sends KILL from a
 // background thread after the one-second grace. Keep a shutdown barrier even
@@ -993,25 +999,45 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 		if (winner.kind === "timeout" || winner.kind === "abort") {
 			acceptingChunks = false;
+			// Read live children before abort: abort may clear pids, and a deadline
+			// with none left is a finished command whose native run never settled.
+			const stillRunning = winner.kind === "timeout" && executionShell.pids().length > 0;
 			const cleanupPromise = abortShell();
 			if (shellSession) {
 				unsettled = { run: runPromise, cleanup: cleanupPromise };
 			} else {
-				void Promise.allSettled([runPromise, cleanupPromise]).then(settleFork);
+				void Promise.race([
+					Promise.allSettled([runPromise, cleanupPromise]),
+					cancelledRunSettleDeadline(),
+				]).then(settleFork);
 			}
 			if (winner.kind === "abort") {
 				trackAbortedShell(options?.sessionKey, runPromise, cleanupPromise);
 			}
 			let notice = "Command cancelled";
+			const settleFailed = winner.kind === "timeout" && !stillRunning && nativeOwnsTimeout;
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
 				const seconds = Math.round(deadlineTimeoutMs / 1000);
 				// With an explicit timeout the native shell owns enforcement and
-				// this JS timer is only a backstop. If it still wins, the native
-				// run never returned — any output is stuck in the undrained pipe,
-				// so this is not a confirmed empty run (#10308).
-				notice = nativeOwnsTimeout
-					? `Command timed out after ${seconds} seconds; the shell backend did not respond, so any output above may be incomplete`
-					: `Command timed out after ${seconds} seconds`;
+				// this JS timer is only a backstop. If it still wins while a child
+				// is live, the native run never returned — any output is stuck in
+				// the undrained pipe, so this is not a confirmed empty run (#10308).
+				// No live child means the command finished and the backend never
+				// reported completion; the captured output is final.
+				notice = !nativeOwnsTimeout
+					? `Command timed out after ${seconds} seconds`
+					: settleFailed
+						? `Command finished but the shell backend did not report completion within ${seconds} seconds; output above is the command's final output`
+						: `Command timed out after ${seconds} seconds; the shell backend did not respond, so any output above may be incomplete`;
+			}
+			if (settleFailed) {
+				return {
+					exitCode: undefined,
+					cancelled: false,
+					settleTimeout: true,
+					...settleTrace(),
+					...(await dump(notice)),
+				};
 			}
 			return {
 				exitCode: undefined,

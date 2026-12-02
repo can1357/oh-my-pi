@@ -114,6 +114,12 @@ export async function evaluateLoopCondition(
 
 	// Timeout before abort: a timed-out run also reports `cancelled`, and the
 	// distinction matters — a deadline is a broken condition, Esc is not.
+	if (result.settleTimeout) {
+		return {
+			kind: "error",
+			message: `Loop condition ${quoteCommand(condition.command)} finished but did not settle. Loop mode disabled.`,
+		};
+	}
 	if (result.timedOut) {
 		return {
 			kind: "error",

@@ -1103,7 +1103,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				timeoutSec === undefined ? "Command timed out" : `Command timed out after ${timeoutSec} seconds`;
 			throw new ToolError(`${out ? `${out}\n\n[${message}]` : message}${captureNotice}`);
 		}
-		if (result.exitCode === undefined) {
+		if (result.exitCode === undefined && !("settleTimeout" in result && result.settleTimeout === true)) {
 			throw new ToolError(`${outputText}\n\nCommand failed: missing exit status${captureNotice}`);
 		}
 	}
@@ -1156,6 +1156,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// non-interactive results carry an explicit `timedOut` field from the
 		// executor/PTY layer.
 		const isTimeout = result.timedOut === true;
+		const settleTimeout = "settleTimeout" in result && result.settleTimeout === true;
 
 		const details: BashToolDetails = { wallTimeNoticeEmitted };
 		if (timeoutSec === undefined) {
@@ -1192,6 +1193,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				: (full: string) => result.artifactId ?? saveBashOriginalArtifact(this.session, full),
 		};
 
+		if (settleTimeout) details.settleTimeout = true;
 		if (isTimeout) {
 			details.timedOut = true;
 			const message =

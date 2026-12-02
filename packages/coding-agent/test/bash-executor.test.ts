@@ -1059,6 +1059,7 @@ exit 64
 			return Promise.withResolvers<never>().promise;
 		});
 		const abortSpy = vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
+		vi.spyOn(piNatives.Shell.prototype, "pids").mockReturnValue([4242]);
 
 		const result = await executeBash("sleep 10", {
 			cwd: tempDir,
@@ -1067,6 +1068,8 @@ exit 64
 		});
 
 		expect(result.cancelled).toBe(true);
+		expect(result.timedOut).toBe(true);
+		expect(result.settleTimeout).toBeUndefined();
 		expect(result.output).toContain("streamed-before-timeout");
 		expect(result.output).toContain("Command timed out after 1 seconds");
 		// Watchdog-win path: native never returned, so the result must be
@@ -1074,6 +1077,33 @@ exit 64
 		expect(result.output).toContain("the shell backend did not respond");
 		expect(nativeSignal?.aborted).toBe(false);
 		expect(abortSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports a finished run that never settled as settleTimeout, not timedOut", async () => {
+		const realSetTimeout = globalThis.setTimeout;
+		vi.spyOn(globalThis, "setTimeout").mockImplementation(((handler: () => void, ms?: number, ...rest: unknown[]) =>
+			realSetTimeout(handler, typeof ms === "number" && ms >= 1000 ? 5 : ms, ...rest)) as typeof globalThis.setTimeout);
+		let clock = 0;
+		vi.spyOn(performance, "now").mockImplementation(() => (clock += 10_000));
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+			onChunk?.(null, "final-output\n");
+			return Promise.withResolvers<never>().promise;
+		});
+		vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
+		vi.spyOn(piNatives.Shell.prototype, "pids").mockReturnValue([]);
+
+		const result = await executeBash("echo done", {
+			cwd: tempDir,
+			timeout: 1000,
+			sessionKey: "finished-run-never-settled",
+		});
+
+		expect(result.settleTimeout).toBe(true);
+		expect(result.timedOut).toBeUndefined();
+		expect(result.cancelled).toBe(false);
+		expect(result.output).toContain("final-output");
+		expect(result.output).toContain("did not report completion");
+		expect(result.output).not.toContain("Command timed out");
 	});
 
 	it("explicitly aborts an overlapping one-shot shell when timeout cleanup stalls", async () => {
@@ -1101,6 +1131,7 @@ exit 64
 			return isolatedResult.promise;
 		});
 		const abortSpy = vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
+		vi.spyOn(piNatives.Shell.prototype, "pids").mockReturnValue([4242]);
 
 		const owner = executeBash("owner", {
 			cwd: tempDir,

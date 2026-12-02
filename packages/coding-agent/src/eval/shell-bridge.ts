@@ -37,9 +37,11 @@ export interface EvalShellBridgeOptions {
 export interface EvalShellResult {
 	/** Combined stdout and stderr, ANSI-stripped. */
 	output: string;
-	/** Undefined when the command hit its `timeout`. */
+	/** Undefined when the command hit its `timeout` or finished without the backend settling. */
 	exitCode?: number;
 	timedOut?: boolean;
+	/** True when the command finished but its native run never settled. */
+	settleTimeout?: boolean;
 }
 
 /**
@@ -93,6 +95,16 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	});
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
 	const output = chunks.join("");
+	if (result.settleTimeout) {
+		options.emitStatus?.({
+			op: "run",
+			cmd: command,
+			output: output.slice(0, 500),
+			hasError: true,
+			error: "finished but did not settle",
+		});
+		return { output, settleTimeout: true };
+	}
 	if (result.timedOut) {
 		options.emitStatus?.({
 			op: "run",
