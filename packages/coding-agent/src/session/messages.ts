@@ -1298,7 +1298,7 @@ interface VoiceScope {
 }
 
 /** A prompt the user wrote: typed, a `/skill:` invocation, or a collab peer's prompt; never agent-sent or synthetic. */
-function isUserWrittenPrompt(m: AgentMessage): boolean {
+export function isUserWrittenPrompt(m: AgentMessage): boolean {
 	if (m.role === "user") return m.attribution !== "agent" && m.synthetic !== true;
 	return m.role === "custom" && !m.excludeFromContext && isUserTurnInitiator(m);
 }

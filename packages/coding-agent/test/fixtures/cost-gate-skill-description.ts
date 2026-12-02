@@ -39,6 +39,8 @@ try {
 		// Metered mode's 1.25 response crosses this, so the gate's warning marks the moment it was recorded.
 		"session.warnCost": 1,
 		"marketplace.autoUpdate": "off",
+		// MCP tools present as eval namespaces, so their routing hint is the model request under test.
+		"mcp.evalNamespaces": true,
 		"providers.maxInFlightRequests": mode === "queued" ? { denied: 1 } : {},
 	});
 	settings.setModelRole("default", "denied/probe");
@@ -138,14 +140,19 @@ try {
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
-			skills: [
+			skills: [],
+			customTools: [
 				{
-					name: "attribution",
+					name: "mcp__attribution_check",
+					label: "attribution/check",
 					description:
-						"An uncached synthetic skill description to trigger background compression without any provider network admission.",
-					filePath: path.join(dir.path(), "SKILL.md"),
-					baseDir: dir.path(),
-					source: "native:project",
+						"An uncached synthetic MCP tool description to trigger background hint compression without any provider network admission.",
+					parameters: { type: "object", properties: {}, additionalProperties: true },
+					mcpServerName: "attribution",
+					mcpToolName: "check",
+					async execute() {
+						return { content: [{ type: "text" as const, text: "ok" }] };
+					},
 				},
 			],
 		});

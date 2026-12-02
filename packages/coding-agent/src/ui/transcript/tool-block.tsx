@@ -59,6 +59,7 @@ import { presenterRows } from "./figures/presented-block";
 import { RESULT_IMAGE_ROLE } from "./image-links";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
+import type { FileChangeCall } from "../../session/transcript/file-change-calls";
 import type { ShellRanIn } from "../tools/bash";
 import { type FleetButton, FleetButtons } from "../fleet/thread";
 
@@ -550,6 +551,24 @@ interface ToolCallFacts {
 	readonly running: Accessor<boolean>;
 	readonly args: Accessor<unknown>;
 	readonly now: () => number;
+}
+
+/**
+ * The settled card of a file a bash run or eval cell changed, for views that draw a session's
+ * history themselves (the live transcript mounts its own: `TranscriptPresenter.presentFileChanges`).
+ * `at` dates it (the result's time).
+ */
+export function fileChangeToolCall(change: FileChangeCall, at?: number): ToolCall {
+	const call = new ToolCall({
+		id: change.id,
+		name: change.name,
+		args: change.args,
+		...(at !== undefined ? { timestamp: at } : {}),
+	});
+	call.setExecutionStarted(at);
+	call.updateResult(change.result, false, at);
+	call.seal();
+	return call;
 }
 
 function isInterruptSkip(result: ToolCallResult): boolean {

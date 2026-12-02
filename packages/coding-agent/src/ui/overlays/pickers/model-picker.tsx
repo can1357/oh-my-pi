@@ -110,8 +110,8 @@ function pickerBrowser(
 	emptyText?: () => string | undefined,
 ): ModelBrowserState {
 	const browser = new ModelBrowserState(source, { currentContextTokens, markOverContext: true, emptyText });
-	// The rail's logos name each row's provider: picker rows show the model id alone.
-	browser.setPickerProvider(false);
+	// The rail's logos name each row's provider and the thinking chip the highlighted one's ID: rows show names.
+	browser.setPickerNames(true);
 	return browser;
 }
 
@@ -409,13 +409,13 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const level = (): TspPickerLevel | null => {
 		const shown = slider();
 		if (!shown) return null;
-		// The rows leave their provider out: the chip names the highlighted one's.
-		const provider = browser.selected()?.model.provider ?? "";
+		// The rows show names: the chip names the highlighted one's `provider/id`.
+		const selector = browser.selected()?.selector;
 		return {
 			label: "Thinking",
 			steps: shown.steps.map(id => ({ id, label: STEP_LABELS[id] ?? id })),
 			value: shown.value,
-			...(provider ? { detail: provider } : {}),
+			...(selector ? { detail: selector } : {}),
 			icon: "brain",
 			keys: ["left", "right"],
 			...(shown.disabled ? { disabled: shown.disabled } : {}),

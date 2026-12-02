@@ -1,9 +1,9 @@
 /**
  * The session picker's terminal look (`term.look = "omp.sessions"`; the
- * rename card `omp.overlay.sessions` too): compact titles with a trailing age
- * and an optional search excerpt. In project scope the visible items nest
- * under their folder headings. A delete question or rename form replaces the
- * list; the fullscreen picker keeps its key hints on the last rows.
+ * rename card `omp.overlay.sessions` too): compact titles with a trailing
+ * age, size and model and a detail line: the session's folder across projects,
+ * then any search excerpt. A delete question or rename form replaces the list;
+ * the fullscreen picker keeps its key hints on the last rows.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { SessionSelectorEntry } from "../../../modes/view-model/overlays/session-selector";
@@ -32,6 +32,8 @@ export type SessionsLookRow = {
 	readonly detailHits: readonly (readonly [number, number])[];
 	readonly age: string;
 	readonly size: string;
+	/** `provider/model` of the session's last assistant reply; empty when it is not known. */
+	readonly model: string;
 	readonly current: boolean;
 	readonly pinned: boolean;
 	readonly status?: string;
@@ -45,8 +47,6 @@ export type SessionsLookTerm = PickerTerm & {
 	readonly field: { readonly text: string; readonly cursor: number };
 	readonly sessions: readonly SessionSelectorEntry[];
 	readonly tokens: readonly string[];
-	/** The first path in each project and the heading to draw above it. */
-	readonly groups?: ReadonlyMap<string, string>;
 	/** Format only the rows the terminal actually paints, never every search result. */
 	describe(session: SessionSelectorEntry): SessionsLookRow;
 	readonly message?: { readonly kind: "loading" | "error"; readonly text: string };
@@ -65,6 +65,9 @@ export type SessionsLookTerm = PickerTerm & {
 };
 
 type SessionStatusLook = readonly [tone: string, symbol: string, label: string];
+/** Title columns a session row keeps before its model label takes any room. */
+const MIN_TITLE_BESIDE_MODEL = 24;
+
 const STATUS: Readonly<Record<string, SessionStatusLook>> = {
 	interrupted: ["warning", "status.warning", "interrupted"],
 	aborted: ["muted", "status.aborted", "aborted"],
@@ -83,7 +86,6 @@ function sessionWindow(
 	budget: number,
 	from: number | undefined,
 	height: (index: number) => number,
-	sticky: (index: number) => number,
 ): { start: number; end: number } {
 	let start = selected;
 	let end = selected + 1;
@@ -91,17 +93,17 @@ function sessionWindow(
 	const extendAbove = (limit: number, stop: number): void => {
 		while (start > stop) {
 			const next = height(start - 1);
-			if (used + next + sticky(start - 1) > limit) break;
+			if (used + next > limit) break;
 			used += next;
 			start--;
 		}
 	};
 	// Work outward from the selection, even for a jump across thousands of results.
-	if (from === undefined) extendAbove(Math.floor((budget + used + sticky(start)) / 2), 0);
+	if (from === undefined) extendAbove(Math.floor((budget + used) / 2), 0);
 	else extendAbove(budget, from);
 	while (end < count) {
 		const next = height(end);
-		if (used + next + sticky(start) > budget) break;
+		if (used + next > budget) break;
 		used += next;
 		end++;
 	}
@@ -139,18 +141,13 @@ function listRows(
 	const rows: string[] = [];
 	const ids: (string | undefined)[] = [];
 	const sessions = term.sessions;
-	const groups = budget >= 2 ? term.groups : undefined;
-	const showDetails = budget >= (groups ? 3 : 2);
+	const showDetails = budget >= 2;
 	const selectedIndex = Math.max(
 		0,
 		sessions.findIndex(row => row.path === selectedId),
 	);
-	const key = `${term.title}\0${term.field.text}\0${Boolean(groups)}`;
-	const state = nodeState<{ start: number; firstGroup: number; groups?: typeof groups; key: string } | null>(
-		node,
-		PICKER_WINDOW,
-		() => null,
-	);
+	const key = `${term.title}\0${term.field.text}`;
+	const state = nodeState<{ start: number; key: string } | null>(node, PICKER_WINDOW, () => null);
 	const last = state.peek();
 	const cache = new Map<number, SessionsLookRow>();
 	const at = (index: number): SessionsLookRow => {
@@ -161,34 +158,17 @@ function listRows(
 		}
 		return row;
 	};
-	const heading = (index: number) => groups?.get(sessions[index]!.path);
-	const sticky = (index: number) => (groups && heading(index) === undefined ? 1 : 0);
 	const { start, end } = sessionWindow(
 		sessions.length,
 		selectedIndex,
 		budget,
 		last?.key === key ? last.start : undefined,
-		i => 1 + Number(showDetails && Boolean(at(i).detail)) + Number(heading(i) !== undefined),
-		sticky,
+		i => 1 + Number(showDetails && Boolean(at(i).detail)),
 	);
-	// Keep the project name in view even when its first few sessions scroll off.
-	let firstGroup = start;
-	if (groups) {
-		while (firstGroup > 0 && heading(firstGroup) === undefined) {
-			if (last?.groups === groups && firstGroup >= last.firstGroup && firstGroup <= last.start) {
-				firstGroup = last.firstGroup;
-				break;
-			}
-			firstGroup--;
-		}
-	}
-	if (last?.start !== start || last.key !== key || last.groups !== groups || last.firstGroup !== firstGroup) {
-		state.set({ start, firstGroup, key, groups });
-	}
+	if (last?.start !== start || last.key !== key) state.set({ start, key });
 	const overflow = start > 0 || end < sessions.length;
 	const rowWidth = Math.max(0, width - Number(overflow));
-	const indent = groups ? "  " : "";
-	const gutter = indent.length + 2;
+	const gutter = 2;
 	const dim = (text: string): string => theme.style("dim", text);
 	// Narrow sheets must still show the hit that explains a result, even if its context gets cut.
 	const mark = (text: string, room: number, hits: readonly (readonly [number, number])[]): string => {
@@ -205,11 +185,6 @@ function listRows(
 		return truncate(marked, room);
 	};
 	for (let i = start; i < end; i++) {
-		const group = heading(i === start ? firstGroup : i);
-		if (group !== undefined) {
-			rows.push(theme.style("strong muted", truncate(group, rowWidth)));
-			ids.push(undefined);
-		}
 		const row = at(i);
 		const lead = i === selectedIndex ? theme.style("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  ";
 		const pin = row.pinned ? `${theme.style("accent", theme.symbols.symbol("icon.pin"))} ` : "";
@@ -218,16 +193,27 @@ function listRows(
 		const status = row.status ? STATUS[row.status] : undefined;
 		if (status) badges += ` ${theme.style(status[0], `${theme.symbols.symbol(status[1])} ${status[2]}`)}`;
 		const metadata = `${row.age}  ${row.size}`;
-		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? metadata : row.size;
+		// The model joins the trailing metadata only with what the title can spare beyond a
+		// readable minimum; it truncates on its own. 3 = the space before the trail and the model's separator.
+		const modelRoom =
+			rowWidth -
+			gutter -
+			visibleWidth(pin) -
+			visibleWidth(badges) -
+			MIN_TITLE_BESIDE_MODEL -
+			visibleWidth(metadata) -
+			3;
+		const model = row.model && modelRoom > 3 ? `  ${truncate(row.model, modelRoom)}` : "";
+		const trail = visibleWidth(metadata) + gutter + 8 <= rowWidth ? `${metadata}${model}` : row.size;
 		const withFacts = visibleWidth(trail) + gutter + 4 <= rowWidth;
 		const mainWidth = rowWidth - (withFacts ? visibleWidth(trail) + 1 : 0);
 		const titleWidth = Math.max(4, mainWidth - gutter - visibleWidth(pin) - visibleWidth(badges));
 		const title = theme.style("strong", mark(row.title, titleWidth, tokenHits(row.title, term.tokens)));
-		const main = `${indent}${lead}${pin}${title}${badges}`;
+		const main = `${lead}${pin}${title}${badges}`;
 		rows.push(withFacts ? `${truncate(main, mainWidth, "", true)} ${dim(trail)}` : truncate(main, rowWidth));
 		ids.push(row.id);
 		if (showDetails && row.detail) {
-			rows.push(`${indent}  ${dim(mark(row.detail, rowWidth - gutter, row.detailHits))}`);
+			rows.push(`  ${dim(mark(row.detail, rowWidth - gutter, row.detailHits))}`);
 			ids.push(row.id);
 		}
 	}
