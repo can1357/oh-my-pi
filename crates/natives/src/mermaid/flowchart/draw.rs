@@ -10,10 +10,13 @@ use super::{
 	routing::{RANK_PITCH, determine_direction, edge_label_size},
 	shapes::{LabelArea, ShapeDimensions, corners::corners, shape_attachment_point},
 };
-use crate::mermaid::{
-	ansi::CharRole,
-	canvas::{Canvas, Cell, CellSurface, DrawingCoord, Layer, RoleCanvas, to_cells},
-	text::{LABEL_SPACE, display_width, grapheme_width, split_lines},
+use crate::{
+	mermaid::{
+		ansi::CharRole,
+		canvas::{Canvas, Cell, CellSurface, DrawingCoord, Layer, RoleCanvas, to_cells},
+		text::{LABEL_SPACE, display_width, grapheme_width, split_lines},
+	},
+	utils::Fx,
 };
 
 /// Draw a node in the dimensions allocated to its grid cell.
@@ -1300,6 +1303,29 @@ impl CellFlags {
 	}
 }
 
+/// Cells label text holds: a grid over the canvas, and a set for text the far
+/// search puts past it.
+struct Occupied {
+	grid: CellFlags,
+	past: HashSet<(i32, i32), Fx>,
+}
+
+impl Occupied {
+	fn contains(&self, x: i32, y: i32) -> bool {
+		self
+			.grid
+			.index(x, y)
+			.map_or_else(|| self.past.contains(&(x, y)), |i| self.grid.cells[i] != 0)
+	}
+
+	fn insert(&mut self, x: i32, y: i32) {
+		match self.grid.index(x, y) {
+			Some(i) => self.grid.cells[i] = 1,
+			None => _ = self.past.insert((x, y)),
+		}
+	}
+}
+
 enum CoverStroke {
 	None,
 	/// The run's cells that no other route strokes along the same axis.
@@ -1402,7 +1428,7 @@ fn draw_labels(
 				.get(x, y)
 				.is_some_and(|wall| *wall == if horizontal(stroke) { down } else { across })
 	};
-	let place = |label: &EdgeLabel<'_>, occupied: &HashSet<(i32, i32)>, search: Search| {
+	let place = |label: &EdgeLabel<'_>, occupied: &Occupied, search: Search| {
 		let own_line = &lines[label.layer];
 		let height = graph.canvas.height().max(label.lines.len() as i32);
 		let clear = |spot, cover| {
@@ -1432,7 +1458,7 @@ fn draw_labels(
 									&& own_line.cell(x, row).is_some_and(|v| !v.is_space()))
 					})
 					// Leave a separating cell on each side of the label.
-					&& (left - 1..=left + width).all(|x| !occupied.contains(&(x, row)))
+					&& (left - 1..=left + width).all(|x| !occupied.contains(x, row))
 			}) && !label.overlaps_node(graph, spot)
 		};
 		let touching = |reach| {
@@ -1498,13 +1524,16 @@ fn draw_labels(
 					})
 			})
 	};
-	let mut occupied = HashSet::new();
+	let mut occupied = Occupied {
+		grid: CellFlags::new((graph.canvas.width(), graph.canvas.height())),
+		past: HashSet::default(),
+	};
 	let mut placed: Vec<(&EdgeLabel<'_>, _)> = Vec::with_capacity(labels.len());
 	let mut far = Vec::new();
-	let mut draw = |label, spot, occupied: &mut HashSet<_>| {
+	let mut draw = |label, spot, occupied: &mut Occupied| {
 		placed.push((label, spot));
 		for (left, row, width) in label.spans(spot) {
-			occupied.extend((left..left + width).map(|x| (x, row)));
+			(left..left + width).for_each(|x| occupied.insert(x, row));
 		}
 	};
 	for label in &labels {
