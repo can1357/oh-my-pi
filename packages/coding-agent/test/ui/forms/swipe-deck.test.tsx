@@ -4,12 +4,14 @@
  * drawn in the terminal.
  */
 import { describe, expect, it, vi } from "bun:test";
-import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
-import type { HtmlFormData } from "../../../src/tools/html-form/data";
+import type { HtmlFormData, OptionNote } from "../../../src/tools/html-form/data";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
+import type { DialogVim } from "../../../src/ui/composer/vim-editor";
 import { SwipeDeckDialog, SwipeDeckModel } from "../../../src/ui/forms/html-form";
 import "../../../src/ui/styles/panels/ask-dialog";
 import { keyEvent } from "../../helpers/input-harness";
@@ -25,13 +27,14 @@ const DECK = `<form>
   </booldeck>
 </form>`;
 
-function deck() {
-	const onSubmit = vi.fn<(data: HtmlFormData) => void>();
-	const model = new SwipeDeckModel(parseHtmlForm(DECK), { onSubmit, onCancel: () => {} });
+function deck(vim?: DialogVim) {
+	const onSubmit = vi.fn<(data: HtmlFormData, notes: OptionNote[]) => void>();
+	const onTimeout = vi.fn<(data: HtmlFormData, notes: OptionNote[]) => void>();
+	const model = new SwipeDeckModel(parseHtmlForm(DECK), { onSubmit, onTimeout, onCancel: () => {} }, { vim });
 	const press = (...keys: string[]) => {
 		for (const key of keys) model.key(keyEvent(key));
 	};
-	return { model, press, onSubmit };
+	return { model, press, onSubmit, onTimeout };
 }
 
 describe("swipe deck model", () => {
@@ -40,7 +43,7 @@ describe("swipe deck model", () => {
 		press("right", "enter");
 		expect(onSubmit).not.toHaveBeenCalled();
 		press("n", "backspace", "left", "up", "enter");
-		expect(onSubmit).toHaveBeenCalledWith({ run: "r7", n_plus_one: true, stale_badge: false });
+		expect(onSubmit).toHaveBeenCalledWith({ run: "r7", n_plus_one: true, stale_badge: false }, []);
 		expect(model.tally()).toEqual({ yes: 1, no: 1, skip: 1 });
 	});
 
@@ -60,6 +63,87 @@ describe("swipe deck model", () => {
 		expect(model.leaving()).toBeUndefined();
 		model.action("yes", "body/deck/k1");
 		expect(model.verdicts()).toEqual(["no", "yes"]);
+	});
+
+	it("keeps a saved note on timeout without turning an undecided card into an answer", () => {
+		const { model, press, onTimeout } = deck();
+		press("alt+n", "n", "enter", "alt+n");
+		model.paste(" unsaved");
+		model.timeout();
+		expect(onTimeout).toHaveBeenCalledWith({ run: "r7" }, [
+			{ name: "n_plus_one", question: "N+1 queries in /orders", option: "Undecided", value: "", text: "n" },
+		]);
+	});
+
+	it("keeps compacted images on the skipped card and ignores deliveries from its previous draft", () => {
+		const { model, press } = deck();
+		const first: ImageContent = { type: "image", data: "Zmlyc3Q=", mimeType: "image/png" };
+		const second: ImageContent = { type: "image", data: "c2Vjb25k", mimeType: "image/png" };
+		const saved = "[Image #1, 4x2] without the first image";
+		press("alt+n");
+		const original = model.note()!.target;
+		model.noteEditor.attachImage(original, first);
+		model.noteEditor.attachImage(original, second, { width: 4, height: 2 });
+		model.noteEditor.setText(original, "[Image #2, 4x2] without the first image");
+		model.action("skip", "body/deck/k0");
+		expect(model.notes()).toEqual([
+			{
+				name: "n_plus_one",
+				question: "N+1 queries in /orders",
+				option: "Skipped",
+				value: "",
+				text: saved,
+				images: [second],
+			},
+		]);
+		press("backspace", "alt+n");
+		model.noteEditor.attachImage(original, first);
+		model.noteEditor.setText(original, "late history");
+		model.noteEditor.edit(original, { from: 0, to: 0, len: saved.length, text: "late edit", cursor: 9 });
+		model.action("no", "body/buttons/no");
+		expect(model.notes()).toMatchObject([{ option: "Ignore", value: "false", text: saved, images: [second] }]);
+	});
+
+	it("keeps Vim editing and history undo inside the card draft", () => {
+		const { model, press } = deck({});
+		press("alt+n", "y", "escape");
+		expect(model.current()).toBe(0);
+		model.noteEditor.setText(model.note()!.target, "history");
+		press("u", "enter");
+		expect(model.notes()).toMatchObject([{ text: "y" }]);
+		press("right", "alt+n", "escape", "u", "enter");
+		expect(model.notes()).toMatchObject([{ name: "n_plus_one", text: "y" }]);
+	});
+
+	it("does not apply a delayed Vim clipboard insertion after reopening the same card", async () => {
+		const clipboard = Promise.withResolvers<string>();
+		const { model, press } = deck({ startMode: () => "normal", readClipboard: () => clipboard.promise });
+		press("alt+n", '"', "+", "p");
+		model.action("keep-note", "actions/keep-note");
+		press("alt+n");
+		clipboard.resolve("old draft");
+		await Bun.sleep(0);
+		press("enter");
+		expect(model.notes()).toEqual([]);
+	});
+
+	it("restarts the countdown after a history edit without submitting the unsaved text", () => {
+		const { model, press, onTimeout } = deck();
+		const now = signal(0);
+		createRoot(dispose => {
+			try {
+				resolveChildren(<SwipeDeckDialog model={model} now={now} timeout={100} />)();
+				press("alt+n", "s", "enter", "alt+n");
+				now.set(90);
+				model.noteEditor.setText(model.note()!.target, "history");
+				now.set(101);
+				expect(onTimeout).not.toHaveBeenCalled();
+				now.set(191);
+				expect(onTimeout).toHaveBeenCalledWith({ run: "r7" }, [expect.objectContaining({ text: "s" })]);
+			} finally {
+				dispose();
+			}
+		});
 	});
 });
 
@@ -85,7 +169,39 @@ describe("swipe deck in Tern", () => {
 		ui.click("button", "skip");
 		expect(ui.node("col", "done").p.role).toBe("omp.swipe.done");
 		ui.click("button", "submit");
-		expect(onSubmit).toHaveBeenCalledWith({ run: "r7", n_plus_one: true, stale_badge: false });
+		expect(onSubmit).toHaveBeenCalledWith({ run: "r7", n_plus_one: true, stale_badge: false }, []);
+	});
+
+	it("saves a note with a swipe, restores it on undo, and submits it with the revised verdict", async () => {
+		await using ui = await nativeShell();
+		const { model, onSubmit } = deck();
+		ui.shell.dock.slot("ask").set(() => SwipeDeckDialog({ model }));
+		ui.click("button", "note");
+		const editor = ui.node("editor", "note-input-0");
+		const text = "Batch only after filtering";
+		ui.send({ ev: "edit", sf: ui.sf, id: editor.id, from: 0, to: 0, len: 0, text, cursor: text.length });
+		const top = ui.node("col", "k0");
+		ui.send({ ev: "action", sf: ui.sf, id: top.id, act: "yes" });
+		ui.click("button", "undo");
+		ui.click("button", "note");
+		const reopened = ui.node("editor", "note-input-0");
+		expect(reopened.p.text).toBe(text);
+		ui.send({
+			ev: "edit",
+			sf: ui.sf,
+			id: reopened.id,
+			from: 0,
+			to: text.length,
+			len: text.length,
+			text: "",
+			cursor: 0,
+		});
+		ui.click("button", "keep-note");
+		ui.click("button", "skip");
+		ui.click("button", "submit");
+		expect(onSubmit).toHaveBeenCalledWith({ run: "r7" }, [
+			{ name: "n_plus_one", question: "N+1 queries in /orders", option: "Skipped", value: "", text },
+		]);
 	});
 });
 
@@ -105,6 +221,36 @@ function painter(model: SwipeDeckModel, options: { readonly reduceMotion?: boole
 }
 
 describe("swipe deck in the terminal", () => {
+	it("shows a saved note beneath its terminal card and removes it when saved blank", () => {
+		const { model, press, onSubmit } = deck();
+		const { rows } = painter(model, { reduceMotion: true });
+		press("alt+n");
+		model.paste("  Use a join");
+		expect(rows(76).some(row => row.includes("Use a join"))).toBe(true);
+		press("enter");
+		expect(rows(76).some(row => row.includes("✎ Use a join"))).toBe(true);
+		press("alt+n");
+		model.noteEditor.setText(model.note()!.target, " ");
+		press("enter", "n", "up", "up", "enter");
+		expect(onSubmit).toHaveBeenCalledWith({ run: "r7", n_plus_one: false }, []);
+	});
+
+	it("marks where a long note continues and keeps its tail visible after a narrow resize", () => {
+		const { model, press } = deck();
+		const { rows } = painter(model, { reduceMotion: true });
+		const text = `START ${"x".repeat(5000)} MIDDLE ${"y".repeat(5000)} TAIL`;
+		press("alt+n");
+		model.paste(text);
+		expect(rows(32)[0]).toContain("‹ Ask");
+		expect(rows(32).some(row => row.includes("TAIL"))).toBe(true);
+		press("home");
+		expect(rows(50)[0]).toContain("› Ask");
+		press("ctrl+right", "ctrl+right");
+		expect(rows(50)[0]).toContain("‹› Ask");
+		press("enter");
+		expect(model.notes()).toMatchObject([{ text }]);
+	});
+
 	it("draws the top card's question on its face, what the last card got, and the tally once done", () => {
 		const { model, press } = deck();
 		const { rows } = painter(model, { reduceMotion: true });

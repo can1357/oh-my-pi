@@ -535,13 +535,13 @@ export interface InteractiveModeContext {
 	/** The mounted dialog that currently hands typing to the composer, if any. */
 	composerOwner?: ComposerOwner;
 	/**
-	 * An image-accepting prompt in the composer's place (an extension editor that takes images):
-	 * image pastes attach there instead of being refused. Set by whoever mounts it.
+	 * A prompt in the composer's place that can recall history; it may also take pasted images.
+	 * Set by whoever mounts it.
 	 */
 	promptPasteTarget?: {
 		readonly node: UiNode;
 		/** `dims`: the pasted image's size, for its `[Image #N, WxH]` marker. */
-		attachImage(image: ImageContent, dims?: { readonly width: number; readonly height: number }): void;
+		attachImage?(image: ImageContent, dims?: { readonly width: number; readonly height: number }): void;
 		setText(text: string): void;
 	};
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */

@@ -140,6 +140,15 @@ describe("html form model", () => {
 			}
 		});
 
+		it("does not put a delayed clipboard read into a reopened option note", async () => {
+			const { model, press, settle } = clipboardDialog(DB_FORM);
+			press("n", "ctrl+v", "escape", "n");
+			await settle("previous draft");
+			model.paste("new draft");
+			press("enter");
+			expect(model.notes()).toMatchObject([{ text: "new draft" }]);
+		});
+
 		it.each(["clipboard", undefined])("holds submit pending paste result %p", async text => {
 			const { press, settle, onSubmit } = clipboardDialog();
 			press("ctrl+v", "enter");
@@ -191,7 +200,7 @@ describe("html form model", () => {
 		it("Esc in an option note leaves Insert, so Enter still saves it; a reopened note types again", () => {
 			const { model, press } = dialog(DB_FORM, {}, VIM);
 			press("down", "n", '"why postgres"', "escape");
-			expect(model.note.peek()).toMatchObject({ field: 0, option: 1 });
+			expect(model.note()?.target).toEqual({ field: 0, option: 1 });
 			press("enter");
 			expect(model.answer(0).notes.get(1)).toBe("why postgres");
 			// Closed from Normal mode, the note still reopens in Insert mode.

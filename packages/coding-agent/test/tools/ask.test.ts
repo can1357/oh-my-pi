@@ -137,6 +137,23 @@ describe("AskTool form dialog", () => {
 		});
 	});
 
+	it("labels card notes without inventing an answer for a skipped card", async () => {
+		const html = `<form><booldeck>
+			<card name="cache"><p>Use a cache?</p></card>
+			<card name="queue"><p>Use a queue?</p></card>
+		</booldeck></form>`;
+		const data = { cache: false };
+		const notes = [
+			{ name: "cache", question: "Use a cache?", option: "No", value: "false", text: "Only for reads." },
+			{ name: "queue", question: "Use a queue?", option: "Skipped", value: "", text: "Revisit later." },
+		];
+		const result = await ask({ formDialog: async () => ({ data, notes }) }, html);
+		expect(text(result)).toContain(
+			`${JSON.stringify(data, null, 2)}\nCard notes:\n- Use a cache?: No [cache=false] — Only for reads.\n- Use a queue?: Skipped [queue] — Revisit later.`,
+		);
+		expect(result.details?.notes).toEqual(notes);
+	});
+
 	it("passes the configured timeout, except in plan mode", async () => {
 		const timeouts: (number | undefined)[] = [];
 		const formDialog: FormDialog = async (_html, options) => {

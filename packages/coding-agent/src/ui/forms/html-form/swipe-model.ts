@@ -1,13 +1,16 @@
 /**
  * State of the swipe deck: an ask whose form is a `<booldeck>` deck, answered card by card. The top card is
- * swiped right (yes), left (no) or up (skip); undo brings the last one back. Once every card is decided the
- * deck shows its tally and Enter sends it.
+ * swiped right (yes), left (no) or up (skip); undo brings the last one back. A note on the top card says what to
+ * do differently about it, or what to know; it goes along with the card's verdict. Once every card is decided
+ * the deck shows its tally and Enter sends it.
  */
 import { batch, type KeyEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { listKeyId, matchesSelectCancel } from "../../../config/keybindings/matchers";
-import { cardQuestion, defaultFormData, type HtmlFormData } from "../../../tools/html-form/data";
+import { cardQuestion, defaultFormData, type HtmlFormData, type OptionNote } from "../../../tools/html-form/data";
 import type { HtmlForm, SwipeCard } from "../../../tools/html-form/parse";
+import type { DialogVim } from "../../composer/vim-editor";
+import { NoteEditor, type NotePasteCallbacks, type SavedNote } from "./note-editor";
 
 /** What the user did with a card: swiped it right, left, or up past it. */
 export type Verdict = "yes" | "no" | "skip";
@@ -28,19 +31,32 @@ const KEY_VERDICTS: Readonly<Record<string, Verdict>> = {
 /** Keys that bring the last decided card back. */
 const UNDO_KEYS: Readonly<Record<string, true>> = { down: true, j: true, backspace: true, u: true };
 
+/** The keys of `app.ask.note` the deck leaves to notes: those it does not take to decide or undo (`n` says no). */
+export function deckNoteKeys(): string[] {
+	return getKeybindings()
+		.keysFor("app.ask.note")
+		.filter(key => !KEY_VERDICTS[key] && !UNDO_KEYS[key]);
+}
+
 /** The top card's node key in the native deck: a throw from it names its card. */
 const THROWN_CARD = /(?:^|\/)k(\d+)$/;
 
 /** How the host hears from the deck. */
-export interface SwipeDeckCallbacks {
-	onSubmit(data: HtmlFormData): void;
+export interface SwipeDeckCallbacks extends NotePasteCallbacks {
+	onSubmit(data: HtmlFormData, notes: OptionNote[]): void;
 	onCancel(): void;
-	/** The countdown ran out: the verdicts so far are sent. */
-	onTimeout?(data: HtmlFormData): void;
+	/** The countdown ran out: the verdicts and notes so far are sent. */
+	onTimeout?(data: HtmlFormData, notes: OptionNote[]): void;
 	/** The deck gives keys back to the composer (Escape, Tab). */
 	releaseKeys?(): void;
 	/** A pointer action in the deck: it takes keys again. */
 	claimKeys?(): void;
+	/** The text-only clipboard fallback when the deck does not accept images. */
+	onPasteClipboard?(): void;
+}
+
+interface CardNoteTarget {
+	readonly card: number;
 }
 
 /** A card and the verdict it got. */
@@ -61,6 +77,12 @@ export class SwipeDeckModel {
 	/** The card an undo just brought back, with the verdict it had: the terminal flies it back in. */
 	readonly undone = signal<Decision | undefined>(undefined);
 	readonly hidden = signal(false);
+	/** Saved notes by card index. */
+	readonly savedNotes = signal<ReadonlyMap<number, SavedNote>>(new Map());
+	/** The note being written on the top card; undefined while none is open. */
+	readonly note: NoteEditor<CardNoteTarget>["draft"];
+	/** The shared note editor; its draft supplies the view and the host paste target. */
+	readonly noteEditor: NoteEditor<CardNoteTarget>;
 	readonly focused: Signal<boolean>;
 	/** Whether Tern draws the deck: it sits in the transcript there, hiding nothing, so it never hides. */
 	readonly #native: () => boolean;
@@ -72,6 +94,7 @@ export class SwipeDeckModel {
 		callbacks: SwipeDeckCallbacks,
 		options: {
 			focused?: boolean;
+			vim?: DialogVim;
 			/** Whether Tern draws the deck (reactive); a plain terminal when omitted. */
 			native?: () => boolean;
 		} = {},
@@ -82,6 +105,8 @@ export class SwipeDeckModel {
 		this.#callbacks = callbacks;
 		this.#native = options.native ?? (() => false);
 		this.focused = signal(options.focused ?? true);
+		this.noteEditor = new NoteEditor(callbacks, options.vim);
+		this.note = this.noteEditor.draft;
 	}
 
 	/** Index of the top card; `cards.length` once every card is decided. */
@@ -116,8 +141,14 @@ export class SwipeDeckModel {
 		return counts;
 	}
 
+	/** The note saved on card `index`. */
+	noteOf(index: number): string | undefined {
+		return this.savedNotes().get(index)?.text;
+	}
+
 	/** Give the top card `verdict`; a pointer `thrown` card already flew off, so it does not leave again. */
 	decide(verdict: Verdict, options: { thrown?: boolean } = {}): void {
+		if (this.#done || untrack(this.note)) return;
 		const verdicts = untrack(this.verdicts);
 		const card = verdicts.length;
 		if (card >= this.cards.length) return;
@@ -130,6 +161,7 @@ export class SwipeDeckModel {
 
 	/** Bring the last decided card back to the top, undecided. */
 	undo(): void {
+		if (this.#done || untrack(this.note)) return;
 		const verdicts = untrack(this.verdicts);
 		if (verdicts.length === 0) return;
 		batch(() => {
@@ -149,20 +181,81 @@ export class SwipeDeckModel {
 		return data;
 	}
 
+	/**
+	 * The saved notes in card order, each with what its card got: the side it went to (`true`/`false` in the
+	 * data), else `Skipped` or `Undecided` with no value.
+	 */
+	notes(): OptionNote[] {
+		const saved = untrack(this.savedNotes);
+		const verdicts = untrack(this.verdicts);
+		const notes: OptionNote[] = [];
+		this.cards.forEach((card, index) => {
+			const note = saved.get(index);
+			if (!note || !card.name) return;
+			const verdict = verdicts[index];
+			const decided = verdict === "yes" || verdict === "no";
+			notes.push({
+				name: card.name,
+				question: this.questions[index]!,
+				option: decided ? (verdict === "yes" ? card.yes : card.no) : verdict === "skip" ? "Skipped" : "Undecided",
+				value: decided ? String(verdict === "yes") : "",
+				text: note.text,
+				...(note.images ? { images: [...note.images] } : {}),
+			});
+		});
+		return notes;
+	}
+
 	submit(): void {
-		if (this.#done) return;
-		this.#done = true;
-		this.#callbacks.onSubmit(this.data());
+		if (!this.#end()) return;
+		this.#callbacks.onSubmit(this.data(), this.notes());
 	}
 
 	cancel(): void {
+		if (!this.#end()) return;
 		this.#callbacks.onCancel();
 	}
 
 	timeout(): void {
-		if (this.#done) return;
+		if (!this.#end()) return;
+		this.#callbacks.onTimeout?.(this.data(), this.notes());
+	}
+
+	#end(): boolean {
+		if (this.#done) return false;
 		this.#done = true;
-		this.#callbacks.onTimeout?.(this.data());
+		this.noteEditor.keep();
+		return true;
+	}
+
+	// ─── Notes ──────────────────────────────────────────────────────────────
+
+	/** Open a note on the top card, holding what was saved on it. */
+	startNote(): void {
+		const card = untrack(this.verdicts).length;
+		if (this.#done || card >= this.cards.length || untrack(this.note)) return;
+		const note = untrack(this.savedNotes).get(card);
+		this.noteEditor.open({ card }, note?.text ?? "", note?.images);
+	}
+
+	/** Save the open note on its card (blank removes it). */
+	saveNote(): void {
+		this.noteEditor.save(({ card }, note) => {
+			const saved = new Map(untrack(this.savedNotes));
+			if (note) saved.set(card, note);
+			else saved.delete(card);
+			this.savedNotes.set(saved);
+		});
+	}
+
+	/** Close the open note, keeping what was saved on its card. */
+	keepNote(): void {
+		this.noteEditor.keep();
+	}
+
+	/** A paste into the open note, on one line; false without one. */
+	paste(text: string): boolean {
+		return !untrack(this.hidden) && this.noteEditor.paste(text);
 	}
 
 	/**
@@ -176,6 +269,12 @@ export class SwipeDeckModel {
 			if (!this.#native()) this.hidden.set(!untrack(this.hidden));
 			return true;
 		}
+		// An open note takes the keys: Enter saves it, Esc closes it, the rest type.
+		if (!untrack(this.hidden) && untrack(this.note))
+			return this.noteEditor.key(key, {
+				save: () => this.saveNote(),
+				pasteClipboard: () => this.#callbacks.onPasteClipboard?.(),
+			});
 		// Esc hands the keys to the composer, where Esc cancels the ask (by interrupting the turn, when one runs).
 		if (matchesSelectCancel(key)) {
 			this.#callbacks.releaseKeys?.();
@@ -201,14 +300,22 @@ export class SwipeDeckModel {
 			if (key.kind === "press") this.decide(verdict);
 			return true;
 		}
-		if (!UNDO_KEYS[id]) return false;
-		if (key.kind === "press") this.undo();
+		if (UNDO_KEYS[id]) {
+			if (key.kind === "press") this.undo();
+			return true;
+		}
+		if (!keybindings.matches(key, "app.ask.note")) return false;
+		if (key.kind === "press") this.startNote();
 		return true;
 	}
 
-	/** A pointer action from node `key` (a key path): a button, or the top card thrown by the pointer. */
+	/**
+	 * A pointer action from node `key` (a key path): a button, or the top card thrown by the pointer. While a
+	 * note is open, deciding its card saves it first; undo and submit wait for it to close.
+	 */
 	action(act: string, key: string): void {
 		this.#callbacks.claimKeys?.();
+		const writing = untrack(this.note) !== undefined;
 		switch (act) {
 			case "yes":
 			case "no":
@@ -216,15 +323,28 @@ export class SwipeDeckModel {
 				// A throw meant for a card keys have decided since is stale.
 				const thrown = THROWN_CARD.exec(key);
 				if (thrown && Number(thrown[1]) !== untrack(this.verdicts).length) return;
-				this.decide(act, { thrown: thrown !== null });
+				batch(() => {
+					this.saveNote();
+					this.decide(act, { thrown: thrown !== null });
+				});
 				return;
 			}
+			case "note":
+				if (!writing) this.startNote();
+				return;
+			case "save-note":
+				return this.saveNote();
 			case "undo":
-				return this.undo();
+				if (!writing) this.undo();
+				return;
 			case "submit":
-				return this.submit();
+				if (!writing) this.submit();
+				return;
+			case "keep-note":
+				return this.keepNote();
 			case "cancel":
-				return this.cancel();
+				if (!writing) this.cancel();
+				return;
 		}
 	}
 }

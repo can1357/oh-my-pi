@@ -16,7 +16,12 @@ export interface IdleCountdown {
  * Count `timeout` ms down on the clock `now`; `expire` runs once when it reaches zero. Without a timeout it
  * never runs out. Call inside a reactive owner: the expiry watch lives as long as it.
  */
-export function idleCountdown(timeout: number | undefined, now: () => number, expire: () => void): IdleCountdown {
+export function idleCountdown(
+	timeout: number | undefined,
+	now: () => number,
+	expire: () => void,
+	noteActivity: () => unknown,
+): IdleCountdown {
 	const deadline = signal(timeout === undefined ? undefined : untrack(now) + timeout);
 	const expired = signal(false);
 	const remaining = (): number | undefined => {
@@ -31,10 +36,14 @@ export function idleCountdown(timeout: number | undefined, now: () => number, ex
 				expire();
 			});
 	});
-	return {
-		remaining,
-		restart: () => {
-			if (timeout !== undefined && !untrack(expired)) deadline.set(untrack(now) + timeout);
-		},
+	const restart = (): void => {
+		if (timeout !== undefined && !untrack(expired)) deadline.set(untrack(now) + timeout);
 	};
+	// A native edit, image attachment or history pick can arrive without a key or pointer event.
+	if (timeout !== undefined)
+		effect(() => {
+			noteActivity();
+			restart();
+		});
+	return { remaining, restart };
 }

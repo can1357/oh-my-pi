@@ -1,5 +1,14 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { createRoot, effect, type JSXNode, onCleanup, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import {
+	computed,
+	createRoot,
+	effect,
+	type JSXNode,
+	onCleanup,
+	type Signal,
+	signal,
+	type UiNode,
+} from "@oh-my-pi/pi-tui";
 import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
@@ -68,6 +77,7 @@ import {
 	SwipeDeckDialog,
 	SwipeDeckModel,
 } from "../../ui/forms/html-form";
+import type { NoteEditor, NotePasteCallbacks } from "../../ui/forms/html-form/note-editor";
 import { htmlFormKeyHints } from "../../ui/styles/forms/html-form";
 import { swipeDeckKeyHints } from "../../ui/styles/forms/swipe-deck";
 import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
@@ -861,9 +871,52 @@ export class ExtensionUiController {
 		};
 	}
 
-	/** Image pastes stop going to the prompt at `node` (it closed). */
+	/** Clipboard and history results stop going to the prompt at `node` (it closed). */
 	#releasePromptPasteTarget(node: UiNode): void {
 		if (this.ctx.promptPasteTarget?.node === node) this.ctx.promptPasteTarget = undefined;
+	}
+
+	#noteClipboard(options: ExtensionUIDialogOptions): NotePasteCallbacks & { onPasteClipboard(): Promise<boolean> } {
+		return {
+			onPasteClipboard: () => this.ctx.handleImagePaste(),
+			...(options.acceptImages
+				? {
+						onPasteImage: () => void this.ctx.handleImagePaste(),
+						onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
+					}
+				: {}),
+		};
+	}
+
+	/** Give each note opening its own clipboard and Ctrl+R destination. */
+	#bindAskNotePaste<T extends object>(
+		editor: NoteEditor<T>,
+		options: { readonly acceptImages?: boolean; readonly hidden: () => boolean },
+	): (() => void) | undefined {
+		const node = this.#ask.peek()?.node;
+		if (!node) return;
+		return createRoot(dispose => {
+			const opening = computed(() => (options.hidden() ? undefined : editor.draft()?.target));
+			effect(() => {
+				const target = opening();
+				if (!target) {
+					this.#releasePromptPasteTarget(node);
+					return;
+				}
+				const destination: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
+					node,
+					attachImage: options.acceptImages ? (image, dims) => editor.attachImage(target, image, dims) : undefined,
+					setText: text => {
+						if (this.ctx.promptPasteTarget === destination) editor.setText(target, text);
+					},
+				};
+				this.ctx.promptPasteTarget = destination;
+			});
+			return () => {
+				dispose();
+				this.#releasePromptPasteTarget(node);
+			};
+		});
 	}
 
 	/** Registers `node` as the composer's owner; the returned release clears it only if it is still registered. */
@@ -899,14 +952,7 @@ export class ExtensionUiController {
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
-					// Clipboard text lands in the focused box through the dialog's paste; images are refused there.
-					onPasteClipboard: () => this.ctx.handleImagePaste(),
-					...(dialogOptions.acceptImages
-						? {
-								onPasteImage: () => void this.ctx.handleImagePaste(),
-								onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
-							}
-						: {}),
+					...this.#noteClipboard(dialogOptions),
 				},
 				{
 					focused: false,
@@ -933,26 +979,10 @@ export class ExtensionUiController {
 				focused => model.focused.set(focused),
 				() => htmlFormKeyHints(model),
 			);
-			// Option notes take pasted images while one is being written.
-			const askNode = this.#ask.peek()?.node;
-			const stopNotePaste =
-				dialogOptions.acceptImages && askNode
-					? createRoot(dispose => {
-							effect(() => {
-								if (model.note())
-									this.ctx.promptPasteTarget = {
-										node: askNode,
-										attachImage: (image, dims) => void model.attachNoteImage(image, dims),
-										setText: text => void model.setNoteText(text),
-									};
-								else this.#releasePromptPasteTarget(askNode);
-							});
-							return () => {
-								dispose();
-								this.#releasePromptPasteTarget(askNode);
-							};
-						})
-					: undefined;
+			const stopNotePaste = this.#bindAskNotePaste(model.noteEditor, {
+				acceptImages: dialogOptions.acceptImages,
+				hidden: model.hidden,
+			});
 			return () => {
 				stopNotePaste?.();
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
@@ -979,16 +1009,17 @@ export class ExtensionUiController {
 			const model = new SwipeDeckModel(
 				form,
 				{
-					onSubmit: data => settle({ data }),
+					onSubmit: (data, notes) => settle(withNotes(data, notes)),
 					onCancel: () => settle(undefined),
-					onTimeout: data => {
+					onTimeout: (data, notes) => {
 						dialogOptions.onTimeout?.();
-						settle({ data, timedOut: true });
+						settle({ ...withNotes(data, notes), timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
+					...this.#noteClipboard(dialogOptions),
 				},
-				{ focused: false, native: () => this.ctx.shell.native() },
+				{ focused: false, vim: this.ctx.dialogVim(), native: () => this.ctx.shell.native() },
 			);
 			const media = formMedia(form, this.ctx.sessionManager.getCwd());
 			const timeout = dialogOptions.timeout;
@@ -1001,15 +1032,21 @@ export class ExtensionUiController {
 						timeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
+						terminalCursor: () => this.ctx.composer.caret() === "terminal",
 					}),
 				() => settle(undefined),
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
 			);
+			const stopNotePaste = this.#bindAskNotePaste(model.noteEditor, {
+				acceptImages: dialogOptions.acceptImages,
+				hidden: model.hidden,
+			});
 			return () => {
-				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
+				stopNotePaste?.();
+				// Closed by its signal: the verdicts and saved notes so far go along.
 				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), []);
+					const given = givenFormAnswers(form, model.data(), model.notes());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
 				unmount();

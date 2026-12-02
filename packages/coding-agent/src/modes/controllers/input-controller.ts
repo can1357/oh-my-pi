@@ -2635,7 +2635,7 @@ export class InputController {
 		const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath);
 		if (!prepared) return false;
 		const dims = await this.#imageDimensions(prepared.image);
-		if (this.#focusedPromptPasteTarget() !== target) return false;
+		if (!target.attachImage || this.#focusedPromptPasteTarget() !== target) return false;
 		target.attachImage(
 			prepared.source
 				? tagImageAttachmentSource(prepared.image, prepared.source.path, prepared.source.kind)
@@ -2817,11 +2817,16 @@ export class InputController {
 		return owner !== undefined && containsNode(owner.node, focused) && owner.owns();
 	}
 
-	/** The image-accepting prompt holding focus, if any. */
-	#focusedPromptPasteTarget(): InteractiveModeContext["promptPasteTarget"] {
+	/** The editable prompt holding focus, if any. */
+	#focusedPromptEditTarget(): InteractiveModeContext["promptPasteTarget"] {
 		const target = this.ctx.promptPasteTarget;
 		const focused = this.ctx.shell.focused();
 		return target && focused && containsNode(target.node, focused) ? target : undefined;
+	}
+
+	#focusedPromptPasteTarget(): InteractiveModeContext["promptPasteTarget"] {
+		const target = this.#focusedPromptEditTarget();
+		return target?.attachImage ? target : undefined;
 	}
 
 	/** Route an image paste to the focused destination; a dialog that can't take the image refuses it (#6057). */
@@ -2987,8 +2992,8 @@ export class InputController {
 			// unsupported-status instead (#6057). A prompt that opted into images gets the main
 			// editor's full image flow instead.
 			const modalFocus = this.#composerTakesPaste() ? null : this.ctx.shell.focused();
-			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
-			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
+			const promptTarget = modalFocus ? this.#focusedPromptEditTarget() : undefined;
+			if (promptTarget?.attachImage) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
 			const sink = promptPaste?.sink ?? this.#editorImageSink(hold);
 			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
@@ -3068,6 +3073,7 @@ export class InputController {
 			}
 			// Keep the initiating prompt as the only possible modal destination.
 			if (modalFocus && this.ctx.shell.focused() !== modalFocus) return false;
+			if (promptTarget && this.#focusedPromptEditTarget() !== promptTarget) return false;
 			if (textOnlyFocus) return this.ctx.shell.paste(text);
 			sink.pasteText(text);
 			return true;

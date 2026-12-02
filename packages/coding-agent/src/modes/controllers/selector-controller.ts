@@ -683,7 +683,7 @@ export class SelectorController {
 		if (!historyStorage) return;
 		// The search takes the composer's place, which would close the dialog holding it.
 		if (this.ctx.editorAreaDialogOpen()) return;
-		// A dock form note can hold focus; the pick belongs to it, not the composer.
+		// A dock note can hold focus; the pick belongs to it, not the composer.
 		const prompt = this.ctx.promptPasteTarget;
 		const focused = this.ctx.shell.focused();
 		const target =
