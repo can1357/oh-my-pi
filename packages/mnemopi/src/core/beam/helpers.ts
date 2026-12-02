@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { generateId as generateTimedId, sha256Hex16, stableMemoryId } from "../../util/ids";
 import { cjkFtsTerms, containsSpacelessCjk, ftsQueryTerms, hasCjk, isCjkChar, recallTokens } from "../../util/regex";
@@ -771,6 +771,24 @@ export function insertLiveEmbeddings(db: Database, rows: readonly StagedEmbeddin
 	return committed;
 }
 
+/** Digest of an embedded text: `embedding_refusals` keys a refusal to it without keeping a copy of the memory. */
+export function embeddedTextDigest(text: string): string {
+	return Bun.hash(text).toString(36);
+}
+
+/**
+ * Remember that the embedding provider refused these texts under `model` (a `null` row from
+ * `embed()`), so the store-open resume in `reconcileEmbeddingModel` stops re-sending them. Keyed to
+ * the digest of the text embedded: an edited memory, or another model, is tried again.
+ */
+export function recordRefusedEmbeddings(db: Database, items: readonly EmbedItem[], model: string): void {
+	if (items.length === 0) return;
+	using statement = db.prepare(
+		"INSERT OR REPLACE INTO embedding_refusals(memory_id, model, content_digest) VALUES (?, ?, ?)",
+	);
+	for (const item of items) statement.run(item.memoryId, model, embeddedTextDigest(item.content));
+}
+
 async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {
 	try {
 		const matrix = await embed(items.map(item => item.content));
@@ -780,20 +798,25 @@ async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]):
 		withLoopPhase("mnemopi.embed-persist", () => {
 			const model = currentEmbeddingModel();
 			const staged: StagedEmbedding[] = [];
+			const refused: EmbedItem[] = [];
 			for (let i = 0; i < items.length; i += 1) {
 				const vector = matrix[i];
 				const item = items[i];
 				if (vector === undefined || item === undefined) continue;
+				if (vector === null) {
+					refused.push(item);
+					continue;
+				}
 				staged.push({
 					memoryId: item.memoryId,
 					content: item.content,
 					json: JSON.stringify(Array.from(vector)),
 				});
 			}
-			const insertMany = beam.db.transaction((rows: readonly StagedEmbedding[]) =>
-				insertLiveEmbeddings(beam.db, rows, model),
-			);
-			const committed = insertMany(staged);
+			const committed = beam.db.transaction(() => {
+				recordRefusedEmbeddings(beam.db, refused, model);
+				return insertLiveEmbeddings(beam.db, staged, model);
+			})();
 			// A recall taken while these vectors were still generating cached an FTS-only ranking, and
 			// committing vectors changes what recall returns -- so that cache must be dropped, or the
 			// pre-embedding order keeps being served for the whole cache TTL. Gated on `committed`: a
@@ -838,4 +861,27 @@ export function scheduleEmbedding(beam: BeamMemoryState, items: readonly EmbedIt
 		pending.add(task);
 		void task.finally(() => pending.delete(task));
 	}
+}
+
+/** `WHERE` clause and bindings filtering memory rows by author id, author type and channel; empty when none is set. */
+export function authorFilter(
+	authorId: string | null,
+	authorType: string | null,
+	channelId: string | null,
+): { where: string; params: SQLQueryBindings[] } {
+	const clauses: string[] = [];
+	const params: SQLQueryBindings[] = [];
+	if (authorId) {
+		clauses.push("author_id = ?");
+		params.push(authorId);
+	}
+	if (authorType) {
+		clauses.push("author_type = ?");
+		params.push(authorType);
+	}
+	if (channelId) {
+		clauses.push("channel_id = ?");
+		params.push(channelId);
+	}
+	return { where: clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`, params };
 }

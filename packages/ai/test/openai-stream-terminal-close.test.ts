@@ -1,32 +1,20 @@
-// Regression coverage for providers that deliver a terminal SSE frame but
-// never send `[DONE]` nor close the connection. Before the client-side
-// terminal break (mirroring the Codex websocket loop), the consumer parked on
-// `iterator.next()` until the idle watchdog (120s) converted the
-// already-successful turn into a timeout error.
-//
-// 1. openai-completions: `finish_reason` + trailing usage chunk → resolve
-//    immediately, well before the post-finish grace window, while the
-//    connection stays open long enough to receive a late `[DONE]`.
-// 2. openai-completions: `finish_reason` with no usage chunk ever → end
-//    cleanly when the grace window elapses instead of erroring.
-// 3. openai-responses: `response.completed` → `processResponsesStream`
-//    breaks immediately; no grace window involved.
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { mockFetch } from "./helpers/fetch-mock";
+import { userContext, gpt4oMini, chunk, deltaChunk } from "./helpers/tai8";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
-const completionsModel = {
-	...(getBundledModel("openai", "gpt-4o-mini") as Model<"openai-completions">),
-	api: "openai-completions",
-} satisfies Model<"openai-completions">;
-const responsesModel = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">;
+const responsesModel = getBundledModel<"openai-responses">("openai", "gpt-5-mini");
+const context = userContext("Say hello");
+const update = deltaChunk({ role: "assistant", content: "Hello" });
+const stop = deltaChunk({}, "stop");
+const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+const trailingUsage = chunk({ choices: [], usage });
 
-function baseContext(): Context {
-	return {
-		messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-	};
+function runCompletions(fetch: FetchImpl) {
+	return streamOpenAICompletions(gpt4oMini, context, { apiKey: "test-key", fetch }).result();
 }
 
 /** SSE response that delivers `events` and then holds the connection open forever. */
@@ -48,56 +36,14 @@ function createNeverClosingSseResponse(events: unknown[]): Response {
 	});
 }
 
-function createNeverClosingFetch(events: unknown[]): FetchImpl {
-	async function mockFetch(_input: string | URL | Request, _init?: RequestInit): Promise<Response> {
-		return createNeverClosingSseResponse(events);
-	}
-	return mockFetch as typeof fetch;
-}
-
-function completionChunk(extra: Record<string, unknown>): unknown {
-	return {
-		id: "chatcmpl-terminal",
-		object: "chat.completion.chunk",
-		created: 0,
-		model: completionsModel.id,
-		...extra,
-	};
-}
+const neverClosingFetch = (events: unknown[]) => mockFetch(() => createNeverClosingSseResponse(events));
 
 describe("terminal frame without connection close", () => {
-	it("openai-completions: breaks immediately once finish_reason and usage arrived", async () => {
-		const fetchMock = createNeverClosingFetch([
-			completionChunk({ choices: [{ index: 0, delta: { role: "assistant", content: "Hello" } }] }),
-			completionChunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
-			completionChunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }),
-		]);
-
-		const startedAt = Date.now();
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(result.errorMessage).toBeUndefined();
-		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
-		expect(result.usage.input).toBe(10);
-		expect(result.usage.output).toBe(5);
-		// Immediate break path: must finish well inside the 2.5s post-finish
-		// grace window (the pre-fix behavior was a 120s idle-watchdog error).
-		expect(Date.now() - startedAt).toBeLessThan(2_000);
-	}, 10_000);
-
 	it("openai-completions: resolves before a late [DONE] without cancelling the response", async () => {
 		// Gateways record a request as client-cancelled when the body is torn
 		// down before they relay `[DONE]`, even though the turn completed.
 		const encoder = new TextEncoder();
-		const frames = [
-			completionChunk({ choices: [{ index: 0, delta: { role: "assistant", content: "Hello" } }] }),
-			completionChunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
-			completionChunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }),
-		].map(event => encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+		const frames = [update, stop, trailingUsage].map(event => encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
 		const releaseDone = Promise.withResolvers<void>();
 		const outcome = Promise.withResolvers<"done" | "cancelled">();
 		let cancelled = false;
@@ -124,77 +70,48 @@ describe("terminal frame without connection close", () => {
 			},
 			{ highWaterMark: 0 },
 		);
-		async function mockFetch(_input: string | URL | Request, _init?: RequestInit): Promise<Response> {
-			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
-		}
-
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: mockFetch as typeof fetch,
-		}).result();
-		// The turn resolved on the usage chunk while `[DONE]` is still withheld.
+		const startedAt = Date.now();
+		const result = await runCompletions(
+			mockFetch(() => new Response(body, { headers: { "content-type": "text/event-stream" } })),
+		);
+		// Resolves before the 2.5s grace window, while [DONE] is still withheld.
+		expect(Date.now() - startedAt).toBeLessThan(2_000);
 		expect(result.stopReason).toBe("stop");
-		expect(result.usage.input).toBe(10);
+		expect(result.errorMessage).toBeUndefined();
+		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
+		expect(result.usage).toMatchObject({ input: 10, output: 5 });
 
 		releaseDone.resolve();
 		expect(await outcome.promise).toBe("done");
 	}, 10_000);
 
-	it("openai-completions: ignores zero cache placeholder until trailing positive cache details arrive", async () => {
-		const fetchMock = createNeverClosingFetch([
-			completionChunk({
-				choices: [{ index: 0, delta: { role: "assistant", content: "Hello" }, finish_reason: "stop" }],
-				usage: {
-					prompt_tokens: 10,
-					completion_tokens: 5,
-					total_tokens: 15,
-					prompt_tokens_details: { cached_tokens: 0 },
-				},
-			}),
-			completionChunk({
-				choices: [],
-				usage: {
-					prompt_tokens: 10,
-					completion_tokens: 5,
-					total_tokens: 15,
-					prompt_tokens_details: { cached_tokens: 4 },
-				},
-			}),
-		]);
-
-		const startedAt = Date.now();
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(result.errorMessage).toBeUndefined();
-		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
-		expect(result.usage.input).toBe(6);
-		expect(result.usage.cacheRead).toBe(4);
-		expect(result.usage.output).toBe(5);
-		expect(Date.now() - startedAt).toBeLessThan(2_000);
-	}, 10_000);
-
-	it("openai-completions: ends cleanly via the grace window when no usage chunk ever arrives", async () => {
-		const fetchMock = createNeverClosingFetch([
-			completionChunk({ choices: [{ index: 0, delta: { role: "assistant", content: "Hello" } }] }),
-			completionChunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
-		]);
-
-		const result = await streamOpenAICompletions(completionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(result.errorMessage).toBeUndefined();
-		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
-	}, 10_000);
+	it.each([false, true])(
+		"finishes completions with a late positive cache chunk=%s",
+		async positiveCache => {
+			const events = positiveCache
+				? [
+						{
+							...deltaChunk({ role: "assistant", content: "Hello" }, "stop"),
+							usage: { ...usage, prompt_tokens_details: { cached_tokens: 0 } },
+						},
+						chunk({ choices: [], usage: { ...usage, prompt_tokens_details: { cached_tokens: 4 } } }),
+					]
+				: [update, stop];
+			const startedAt = Date.now();
+			const result = await runCompletions(neverClosingFetch(events));
+			expect(result.stopReason).toBe("stop");
+			expect(result.errorMessage).toBeUndefined();
+			expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
+			if (positiveCache) {
+				expect(result.usage).toMatchObject({ input: 6, cacheRead: 4, output: 5 });
+				expect(Date.now() - startedAt).toBeLessThan(2_000);
+			}
+		},
+		10_000,
+	);
 
 	it("openai-responses: breaks immediately on response.completed", async () => {
-		const fetchMock = createNeverClosingFetch([
+		const fetchMock = neverClosingFetch([
 			{ type: "response.created", response: { id: "resp_terminal" } },
 			{
 				type: "response.output_item.added",
@@ -230,16 +147,14 @@ describe("terminal frame without connection close", () => {
 		]);
 
 		const startedAt = Date.now();
-		const result = await streamOpenAIResponses(responsesModel, baseContext(), {
+		const result = await streamOpenAIResponses(responsesModel, context, {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
-		expect(result.content).toEqual([
-			expect.objectContaining({ type: "text", text: "Hello" }) as unknown as (typeof result.content)[number],
-		]);
+		expect(result.content).toMatchObject([{ type: "text", text: "Hello" }]);
 		expect(result.usage.input).toBe(10);
 		expect(result.usage.output).toBe(5);
 		expect(Date.now() - startedAt).toBeLessThan(2_000);

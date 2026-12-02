@@ -10,7 +10,7 @@ import type {
 } from "../../../../src/cli/git-tui/model/state";
 import { GitApp, GitAppModel } from "../../../../src/ui/apps/git";
 import { presentGitApp } from "../../../../src/cli/git-tui";
-import { setKeyHintPlatform } from "../../../../src/ui/keys/format";
+import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { ensureTheme } from "../../../../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal } from "../../../helpers/mode-terminal";
 import { nativeShell } from "../../../helpers/native-shell";
@@ -50,7 +50,7 @@ function fakeModel(inputs: Pick<AppInputs, "model" | "contents">): GitTuiModel {
 		state[to] = [...state[to], ...moving.map(file => ({ ...file, area: to }))];
 		dirty = true;
 	};
-	return {
+	const model: GitTuiModel = {
 		get cwd() {
 			return state.cwd;
 		},
@@ -103,6 +103,30 @@ function fakeModel(inputs: Pick<AppInputs, "model" | "contents">): GitTuiModel {
 		},
 		applyPatch: async () => {},
 	};
+	return model;
+}
+
+/** A dirty tree with one unstaged file whose diff is `contents`, or a clean tree at `headCommit`. */
+function fixtureModel(contents: AppInputs["contents"], headCommit: GitViewState["headCommit"] = null): GitTuiModel {
+	const unstaged: ChangedFile[] = headCommit ? [] : [{ path: "fixture.txt", kind: "modified", area: "unstaged" }];
+	return fakeModel({
+		model: { cwd: "/fixture", branch: "test", clean: !!headCommit, unstaged, staged: [], headCommit },
+		contents,
+	});
+}
+
+/** A host whose AI features must not run. */
+function offlineHost(model: GitTuiModel): GitTuiHost {
+	return {
+		model,
+		createAvatarSource: () => ({ get: () => null }),
+		aiStage: async () => {
+			throw new Error("unexpected AI stage");
+		},
+		generateCommitMessage: async () => {
+			throw new Error("unexpected commit generation");
+		},
+	};
 }
 
 /** The real fullscreen entry on a memory terminal; no repository operation can reach live Git. */
@@ -112,27 +136,8 @@ async function withGitScreen(run: (term: ModeTerminal, app: GitAppModel, closed:
 	const shell = term.frame.shell;
 	await term.start();
 	shell.setInlineMouse("any");
-	const model = fakeModel({
-		model: {
-			cwd: "/fixture",
-			branch: "test",
-			clean: false,
-			unstaged: [{ path: "fixture.txt", kind: "modified", area: "unstaged" }],
-			staged: [],
-			headCommit: null,
-		},
-		contents: { kind: "asset", old: { kind: "empty" }, new: { kind: "binary", byteLength: 1 } },
-	});
-	const closed = presentGitApp(shell, {
-		model,
-		createAvatarSource: () => ({ get: () => null }),
-		aiStage: async () => {
-			throw new Error("unexpected AI stage");
-		},
-		generateCommitMessage: async () => {
-			throw new Error("unexpected commit generation");
-		},
-	});
+	const model = fixtureModel({ kind: "asset", old: { kind: "empty" }, new: { kind: "binary", byteLength: 1 } });
+	const closed = presentGitApp(shell, offlineHost(model));
 	const view = shell.overlays.top()!.node.children()[0]!;
 	const app = (view.props() as { term: { app: GitAppModel } }).term.app;
 	try {
@@ -226,27 +231,8 @@ it("routes bracketed paste to the active Git field only", () =>
 it("sends Tern the toolbar and sidebar as buttons whose clicks stage and close", async () => {
 	ensureTheme();
 	await using ui = await nativeShell();
-	const model = fakeModel({
-		model: {
-			cwd: "/fixture",
-			branch: "test",
-			clean: false,
-			unstaged: [{ path: "fixture.txt", kind: "modified", area: "unstaged" }],
-			staged: [],
-			headCommit: null,
-		},
-		contents: { kind: "text", oldText: "a\n", newText: "b\n" },
-	});
-	const closed = presentGitApp(ui.shell, {
-		model,
-		createAvatarSource: () => ({ get: () => null }),
-		aiStage: async () => {
-			throw new Error("unexpected AI stage");
-		},
-		generateCommitMessage: async () => {
-			throw new Error("unexpected commit generation");
-		},
-	});
+	const model = fixtureModel({ kind: "text", oldText: "a\n", newText: "b\n" });
+	const closed = presentGitApp(ui.shell, offlineHost(model));
 	await settle();
 	expect(ui.node("button", "prev-hunk").p).toEqual({
 		role: "omp.app.ibtn",
@@ -288,45 +274,29 @@ it("scrolls the focused Git commit diff with arrow and page keys without switchi
 	ensureTheme();
 	await using ui = await nativeShell();
 	ui.send({ ev: "features", features: ["aside", "settle", "scroll"] });
-	const model = fakeModel({
-		model: {
-			cwd: "/fixture",
-			branch: "test",
-			clean: true,
-			unstaged: [],
-			staged: [],
-			headCommit: {
-				sha: "0123456789",
-				shortSha: "0123456",
-				subject: "Change two files",
-				body: "",
-				authorName: "Test",
-				authorEmail: "test@example.com",
-				authorDate: "2026-01-01T00:00:00Z",
-				parents: ["1234567890"],
-				files: [
-					{ path: "a.txt", kind: "added", area: "commit" },
-					{ path: "b.txt", kind: "added", area: "commit" },
-				],
-				filesLoaded: true,
-			},
-		},
-		contents: {
+	const model = fixtureModel(
+		{
 			kind: "text",
 			oldText: "",
 			newText: Array.from({ length: 100 }, (_, line) => `Added line ${line + 1}\n`).join(""),
 		},
-	});
-	const closed = presentGitApp(ui.shell, {
-		model,
-		createAvatarSource: () => ({ get: () => null }),
-		aiStage: async () => {
-			throw new Error("unexpected AI stage");
+		{
+			sha: "0123456789",
+			shortSha: "0123456",
+			subject: "Change two files",
+			body: "",
+			authorName: "Test",
+			authorEmail: "test@example.com",
+			authorDate: "2026-01-01T00:00:00Z",
+			parents: ["1234567890"],
+			files: [
+				{ path: "a.txt", kind: "added", area: "commit" },
+				{ path: "b.txt", kind: "added", area: "commit" },
+			],
+			filesLoaded: true,
 		},
-		generateCommitMessage: async () => {
-			throw new Error("unexpected commit generation");
-		},
-	});
+	);
+	const closed = presentGitApp(ui.shell, offlineHost(model));
 	await settle();
 	const diff = ui.node("diff");
 	expect(diff.p.path).toBe("a.txt");

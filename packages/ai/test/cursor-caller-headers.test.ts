@@ -2,61 +2,29 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	AgentServerMessageSchema,
-	InteractionUpdateSchema,
+	type InteractionUpdate,
 	TextDeltaUpdateSchema,
 	TurnEndedUpdateSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
+import { testModel, userMessage } from "./helpers/uai7";
 
-// Cursor forwards caller headers (including `before_provider_headers` extension
-// edits), and it speaks HTTP/2. These assert the TRANSPORT contract against a
-// real local HTTP/2 server rather than the sanitizer in isolation: if
-// `streamCursor` stopped merging caller headers, or merged the wrong ones, a
-// helper-level test would still pass while the wire lost them.
-//
-// Two classes must never reach `http2.request()`, because node THROWS on them
-// rather than ignoring them, turning a harmless header into a dead request:
-// pseudo-headers and HTTP/1 connection-specific headers. A third class —
-// headers the request sets for itself — must not arrive duplicated, since names
-// are matched case-insensitively on the wire.
-
+// Exercise the actual HTTP/2 wire: leaking connection-specific headers can prevent a request from being sent.
 let server: http2.Http2Server | undefined;
 const sessions = new Set<http2.Http2Session>();
 let received: http2.IncomingHttpHeaders = {};
 
-function frameConnectMessage(data: Uint8Array, flags = 0): Buffer {
-	const frame = Buffer.alloc(5 + data.length);
-	frame[0] = flags;
-	frame.writeUInt32BE(data.length, 1);
-	frame.set(data, 5);
+function frame(update: InteractionUpdate["message"]): Buffer {
+	const message = create(AgentServerMessageSchema, {
+		message: { case: "interactionUpdate", value: { message: update } },
+	});
+	const bytes = toBinary(AgentServerMessageSchema, message);
+	const frame = Buffer.alloc(5 + bytes.length);
+	frame.writeUInt32BE(bytes.length, 1);
+	frame.set(bytes, 5);
 	return frame;
-}
-
-function textDeltaFrame(text: string): Buffer {
-	const message = create(AgentServerMessageSchema, {
-		message: {
-			case: "interactionUpdate",
-			value: create(InteractionUpdateSchema, {
-				message: { case: "textDelta", value: create(TextDeltaUpdateSchema, { text }) },
-			}),
-		},
-	});
-	return frameConnectMessage(toBinary(AgentServerMessageSchema, message));
-}
-
-function turnEndedFrame(): Buffer {
-	const message = create(AgentServerMessageSchema, {
-		message: {
-			case: "interactionUpdate",
-			value: create(InteractionUpdateSchema, {
-				message: { case: "turnEnded", value: create(TurnEndedUpdateSchema, {}) },
-			}),
-		},
-	});
-	return frameConnectMessage(toBinary(AgentServerMessageSchema, message));
 }
 
 /** Records the headers the client actually sent, then replies with a clean turn. */
@@ -70,8 +38,8 @@ async function startServer(): Promise<string> {
 		stream.on("data", () => {});
 		received = headers;
 		stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
-		stream.write(textDeltaFrame("ok"));
-		stream.write(turnEndedFrame());
+		stream.write(frame({ case: "textDelta", value: create(TextDeltaUpdateSchema, { text: "ok" }) }));
+		stream.write(frame({ case: "turnEnded", value: create(TurnEndedUpdateSchema, {}) }));
 		stream.end();
 	});
 
@@ -96,30 +64,23 @@ async function stopServer(): Promise<void> {
 }
 
 function makeModel(baseUrl: string): Model<"cursor-agent"> {
-	return buildModel({
+	return testModel({
 		id: "cursor-caller-headers-fixture",
 		name: "Cursor caller headers fixture",
 		api: "cursor-agent",
 		provider: "cursor",
 		baseUrl,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 1,
 		maxTokens: 1,
 	});
 }
 
-const context: Context = { messages: [{ role: "user", content: "headers", timestamp: 1 }] };
+const context: Context = { messages: [userMessage("headers", 1)] };
 
 /** Drive one request to completion and hand back the headers the server saw. */
 async function send(headers: Record<string, string>): Promise<http2.IncomingHttpHeaders> {
 	const baseUrl = await startServer();
-	const stream = streamCursor(makeModel(baseUrl), context, { apiKey: "test-token", headers });
-	for await (const _event of stream) {
-		// drain
-	}
-	await stream.result();
+	await streamCursor(makeModel(baseUrl), context, { apiKey: "test-token", headers }).result();
 	return received;
 }
 
@@ -129,15 +90,10 @@ afterEach(async () => {
 });
 
 describe("Cursor caller headers reach the wire", () => {
-	it("delivers an ordinary caller header to the server", async () => {
-		const sent = await send({ "x-trace": "abc", "x-waygate-activity": "mode=plan" });
+	it("forwards ordinary caller headers with case normalization", async () => {
+		const sent = await send({ "X-Trace": "abc", "x-waygate-activity": "mode=plan" });
 		expect(sent["x-trace"]).toBe("abc");
 		expect(sent["x-waygate-activity"]).toBe("mode=plan");
-	});
-
-	it("normalizes a caller header name to lower case", async () => {
-		const sent = await send({ "X-Trace": "abc" });
-		expect(sent["x-trace"]).toBe("abc");
 	});
 
 	// The request still has to go out. Node throws on these rather than dropping

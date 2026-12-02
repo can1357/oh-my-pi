@@ -28,6 +28,7 @@ import {
 	SUB_AGENT_RULE_NAME,
 } from "../capability/rule";
 import type { Skill, SkillFrontmatter } from "../capability/skill";
+import type { CustomTool } from "../capability/tool";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
 import type { MCPRequestIdFormat } from "../mcp/types";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -499,6 +500,43 @@ export function expandEnvVarsDeep<T>(obj: T, extraEnv?: Record<string, string>):
 		return result as T;
 	}
 	return obj;
+}
+
+/** File extensions a `tools/` directory may hold: metadata (`.json`, `.md`) or executables. */
+export const CUSTOM_TOOL_EXTENSIONS = ["json", "md", "ts", "js", "sh", "bash", "py"];
+
+/**
+ * Custom tool for one file of a `tools/` directory: `.json`/`.md` files supply name and
+ * description metadata; executables are named after the file. Shared by the native and plugin loaders.
+ */
+export function customToolFromFile(
+	name: string,
+	content: string,
+	filePath: string,
+	source: SourceMeta,
+	level: "user" | "project",
+): CustomTool {
+	if (name.endsWith(".json")) {
+		const data = tryParseJson<{ name?: string; description?: string }>(content);
+		const toolName = data?.name || name.replace(/\.json$/, "");
+		const description =
+			typeof data?.description === "string" && data.description.trim()
+				? data.description
+				: `${toolName} custom tool`;
+		return { name: toolName, path: filePath, description, level, _source: source };
+	}
+	if (name.endsWith(".md")) {
+		const { frontmatter } = parseFrontmatter(content, { source: filePath });
+		const toolName = (frontmatter.name as string) || name.replace(/\.md$/, "");
+		const description =
+			typeof frontmatter.description === "string" && frontmatter.description.trim()
+				? String(frontmatter.description)
+				: `${toolName} custom tool`;
+		return { name: toolName, path: filePath, description, level, _source: source };
+	}
+	// Executable tool files (.ts, .js, .sh, .bash, .py)
+	const toolName = name.replace(/\.(ts|js|sh|bash|py)$/, "");
+	return { name: toolName, path: filePath, description: `${toolName} custom tool`, level, _source: source };
 }
 
 /** Concatenate per-root load results in order; warnings are always an array. */
@@ -1245,6 +1283,46 @@ async function readPluginRoots(home: string, cwd: string | undefined, revalidate
 	}
 }
 
+/**
+ * Append a registry's enabled installs to `into` as OMP plugin roots, warning on malformed IDs and
+ * entries. `scope` pins every root's scope (else each entry's own, default user);
+ * `dedupeInstallPaths` skips an installPath already listed under the same ID.
+ */
+function pushRegistryRoots(
+	registry: ClaudePluginsRegistry,
+	into: ClaudePluginRoot[],
+	warnings: string[],
+	options: { scope?: "project"; dedupeInstallPaths: boolean },
+): void {
+	for (const [pluginId, entries] of Object.entries(registry.plugins)) {
+		if (!Array.isArray(entries) || entries.length === 0) continue;
+		const atIndex = pluginId.lastIndexOf("@");
+		if (atIndex === -1) {
+			warnings.push(`Invalid plugin ID format (missing @marketplace): ${pluginId}`);
+			continue;
+		}
+		const pluginName = pluginId.slice(0, atIndex);
+		const marketplace = pluginId.slice(atIndex + 1);
+		for (const entry of entries) {
+			if (!entry.installPath || typeof entry.installPath !== "string") {
+				warnings.push(`Plugin ${pluginId} entry has no installPath`);
+				continue;
+			}
+			if (entry.enabled === false) continue;
+			if (options.dedupeInstallPaths && into.some(r => r.id === pluginId && r.path === entry.installPath)) continue;
+			into.push({
+				id: pluginId,
+				marketplace,
+				plugin: pluginName,
+				version: entry.version || "unknown",
+				path: entry.installPath,
+				scope: options.scope ?? entry.scope ?? "user",
+				origin: "omp",
+			});
+		}
+	}
+}
+
 async function loadClaudePluginRoots(
 	ompRegistryPath: string,
 	resolvedProjectPath: string | null,
@@ -1262,37 +1340,7 @@ async function loadClaudePluginRoots(
 	if (ompContent) {
 		const ompRegistry = parseClaudePluginsRegistry(ompContent);
 		if (ompRegistry) {
-			for (const [pluginId, entries] of Object.entries(ompRegistry.plugins)) {
-				if (!Array.isArray(entries) || entries.length === 0) continue;
-
-				const atIndex = pluginId.lastIndexOf("@");
-				if (atIndex === -1) {
-					warnings.push(`Invalid plugin ID format (missing @marketplace): ${pluginId}`);
-					continue;
-				}
-				const pluginName = pluginId.slice(0, atIndex);
-				const marketplace = pluginId.slice(atIndex + 1);
-
-				for (const entry of entries) {
-					if (!entry.installPath || typeof entry.installPath !== "string") {
-						warnings.push(`Plugin ${pluginId} entry has no installPath`);
-						continue;
-					}
-					if (entry.enabled === false) continue;
-					// Deduplicate by installPath within same ID
-					if (roots.some(r => r.id === pluginId && r.path === entry.installPath)) continue;
-
-					roots.push({
-						id: pluginId,
-						marketplace,
-						plugin: pluginName,
-						version: entry.version || "unknown",
-						path: entry.installPath,
-						scope: entry.scope ?? "user",
-						origin: "omp",
-					});
-				}
-			}
+			pushRegistryRoots(ompRegistry, roots, warnings, { dedupeInstallPaths: true });
 		} else {
 			warnings.push(`Failed to parse OMP plugin registry: ${ompRegistryPath}`);
 		}
@@ -1306,32 +1354,10 @@ async function loadClaudePluginRoots(
 		if (projectContent) {
 			const projectRegistry = parseClaudePluginsRegistry(projectContent);
 			if (projectRegistry) {
-				for (const [pluginId, entries] of Object.entries(projectRegistry.plugins)) {
-					if (!Array.isArray(entries) || entries.length === 0) continue;
-					const atIndex = pluginId.lastIndexOf("@");
-					if (atIndex === -1) {
-						warnings.push(`Invalid plugin ID format (missing @marketplace): ${pluginId}`);
-						continue;
-					}
-					const pluginName = pluginId.slice(0, atIndex);
-					const marketplace = pluginId.slice(atIndex + 1);
-					for (const entry of entries) {
-						if (!entry.installPath || typeof entry.installPath !== "string") {
-							warnings.push(`Plugin ${pluginId} entry has no installPath`);
-							continue;
-						}
-						if (entry.enabled === false) continue;
-						projectRoots.push({
-							id: pluginId,
-							marketplace,
-							plugin: pluginName,
-							version: entry.version || "unknown",
-							path: entry.installPath,
-							scope: "project",
-							origin: "omp",
-						});
-					}
-				}
+				pushRegistryRoots(projectRegistry, projectRoots, warnings, {
+					scope: "project",
+					dedupeInstallPaths: false,
+				});
 			} else {
 				warnings.push(`Failed to parse project plugin registry: ${resolvedProjectPath}`);
 			}

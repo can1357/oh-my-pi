@@ -1,63 +1,40 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 
-function captureBodies(): unknown[] {
-	const bodies: unknown[] = [];
-	const fetchMock: typeof globalThis.fetch = Object.assign(
-		async (_input: string | URL | Request, init?: RequestInit | BunFetchRequestInit): Promise<Response> => {
-			bodies.push(JSON.parse(String(init?.body ?? "{}")));
-			return new Response("{}", { status: 200 });
-		},
-		{ preconnect: globalThis.fetch.preconnect },
+import { asGlobalFetch } from "./helpers/fetch-mock";
+import { hindsightConfig } from "./helpers/Ucodingagen27";
+
+function retainHarness(timestamp: string) {
+	const items: { content: string; timestamp: string }[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (_url, init) => {
+			const body = JSON.parse(String(init?.body));
+			items.push(...body.items);
+			return Response.json({});
+		}),
 	);
-	vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
-	return bodies;
-}
-
-const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig => ({
-	hindsightApiUrl: "http://localhost:8888",
-	hindsightApiToken: null,
-	bankId: "personal",
-	bankIdPrefix: "",
-	scoping: "per-project-tagged",
-	globalScope: false,
-	bankMission: "",
-	retainMission: null,
-	autoRecall: true,
-	autoRetain: true,
-	retainMode: "full-session",
-	retainEveryNTurns: 3,
-	retainOverlapTurns: 2,
-	retainContext: "omp",
-	recallBudget: "mid",
-	recallMaxTokens: 1024,
-	recallTypes: ["world", "experience"],
-	recallContextTurns: 1,
-	recallMaxQueryChars: 800,
-	recallPromptPreamble: "preamble",
-	debug: false,
-	requestTimeoutMs: 30_000,
-	reflectTimeoutMs: 30_000,
-	recallTimeoutMs: 30_000,
-	retainTimeoutMs: 30_000,
-	mentalModelsEnabled: false,
-	mentalModelAutoSeed: false,
-	mentalModelMaxRenderChars: 16_000,
-	...overrides,
-});
-
-function firstItem(body: unknown): Record<string, unknown> {
-	if (typeof body !== "object" || body === null) throw new Error("missing retain body");
-	const items = (body as { items?: unknown }).items;
-	if (!Array.isArray(items) || items[0] === undefined) throw new Error("missing retain item");
-	const item = items[0];
-	if (typeof item !== "object" || item === null) throw new Error("retain item is not an object");
-	return item as Record<string, unknown>;
+	const sessionId = "sess-ts";
+	const entries = conversationEntries();
+	const state = new HindsightSessionState({
+		sessionId,
+		client: new HindsightApi({ baseUrl: "http://hindsight.local" }),
+		bankId: "personal",
+		config: hindsightConfig({ bankId: "personal", scoping: "per-project-tagged" }),
+		session: {
+			sessionId,
+			sessionManager: {
+				getEntries: () => entries,
+				getHeader: () => ({ type: "session", id: sessionId, timestamp, cwd: "/tmp" }),
+			},
+			getHindsightSessionState: () => state,
+		} as object as AgentSession,
+		banksSet: new Set(["personal"]),
+	});
+	return { items, entries, retain: () => state.retainSession(extractMessages(entries)) };
 }
 
 function expectSameInstant(actual: unknown, isoUtc: string): void {
@@ -150,88 +127,33 @@ describe("Hindsight conversation source timestamps", () => {
 		expect(extracted.some(m => m.content.includes("secret tool output"))).toBe(false);
 	});
 
-	it("uses the session start timestamp on every retain of the same conversation", async () => {
-		const bodies = captureBodies();
-		const client = new HindsightApi({ baseUrl: "http://hindsight.local" });
-		const entries = conversationEntries();
-		const state = new HindsightSessionState({
-			sessionId: "sess-ts",
-			client,
-			bankId: "personal",
-			config: makeConfig(),
-			session: {
-				sessionId: "sess-ts",
-				sessionManager: {
-					getEntries: () => entries,
-					getHeader: () => ({
-						type: "session",
-						id: "sess-ts",
-						timestamp: SESSION_START,
-						cwd: "/tmp",
-					}),
-				},
-				getHindsightSessionState: () => state,
-			} as object as AgentSession,
-			banksSet: new Set(["personal"]),
+	it("uses the same session-start timestamp as the conversation grows", async () => {
+		const { entries, items, retain } = retainHarness(SESSION_START);
+		await retain();
+		const timestamp = "2026-08-21T15:00:00.000Z";
+		entries.push({
+			type: "message",
+			id: "u2",
+			parentId: "a1",
+			timestamp,
+			message: { role: "user", content: "same conversation, later thursday turn", timestamp: Date.parse(timestamp) },
 		});
-
-		const first = extractMessages(entries);
-		await state.retainSession(first);
-		const laterEntries = [
-			...entries,
-			{
-				type: "message",
-				id: "u2",
-				parentId: "a1",
-				timestamp: "2026-08-21T15:00:00.000Z",
-				message: {
-					role: "user",
-					content: "same conversation, later thursday turn",
-					timestamp: Date.parse("2026-08-21T15:00:00.000Z"),
-				},
-			} as SessionEntry,
-		];
-		await state.retainSession(extractMessages(laterEntries));
-
-		expect(bodies).toHaveLength(2);
-		expectSameInstant(firstItem(bodies[0]).timestamp, SESSION_START);
-		expectSameInstant(firstItem(bodies[1]).timestamp, SESSION_START);
-		expect(String(firstItem(bodies[0]).content)).toContain("[timestamp: 2026-08-17T10:00:00.000Z]");
-		expect(String(firstItem(bodies[0]).content)).toContain("[timestamp: 2026-08-17T10:00:05.000Z]");
-		expect(String(firstItem(bodies[1]).content)).toContain("same conversation, later thursday turn");
-		expect(String(firstItem(bodies[1]).content)).not.toContain("internal monologue");
-		expect(String(firstItem(bodies[1]).content)).not.toContain("secret tool output");
-		expect(String(firstItem(bodies[1]).content)).not.toContain("<memories>");
+		await retain();
+		expect(items).toHaveLength(2);
+		for (const item of items) expectSameInstant(item.timestamp, SESSION_START);
+		expect(items[0].content).toContain(`[timestamp: ${USER_TS}]`);
+		expect(items[0].content).toContain(`[timestamp: ${ASSISTANT_TS}]`);
+		expect(items[1].content).toContain("same conversation, later thursday turn");
+		expect(items[1].content).not.toMatch(/internal monologue|secret tool output|<memories>/);
 	});
 
-	it("falls back to retain-time when the session header timestamp is invalid", async () => {
-		const bodies = captureBodies();
-		const client = new HindsightApi({ baseUrl: "http://hindsight.local" });
-		const entries = conversationEntries();
-		const state = new HindsightSessionState({
-			sessionId: "sess-bad-ts",
-			client,
-			bankId: "personal",
-			config: makeConfig(),
-			session: {
-				sessionId: "sess-bad-ts",
-				sessionManager: {
-					getEntries: () => entries,
-					getHeader: () => ({
-						type: "session",
-						id: "sess-bad-ts",
-						timestamp: "not-a-date",
-						cwd: "/tmp",
-					}),
-				},
-				getHindsightSessionState: () => state,
-			} as object as AgentSession,
-			banksSet: new Set(["personal"]),
-		});
-
-		await state.retainSession(extractMessages(entries));
-		expect(bodies).toHaveLength(1);
-		expect(firstItem(bodies[0]).timestamp).not.toBe("not-a-date");
-		expect(Number.isNaN(Date.parse(String(firstItem(bodies[0]).timestamp)))).toBe(false);
+	it("falls back to retain time for an invalid session header timestamp", async () => {
+		const { items, retain } = retainHarness("not-a-date");
+		const before = Date.now();
+		await retain();
+		expect(items).toHaveLength(1);
+		const retainedAt = Date.parse(items[0].timestamp);
+		expect(retainedAt).toBeGreaterThanOrEqual(before - 1_000);
+		expect(retainedAt).toBeLessThanOrEqual(Date.now());
 	});
 });

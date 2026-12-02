@@ -2,6 +2,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { getSkillSlashCommandName, parseSkillInvocation } from "../extensibility/skills";
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
+import type { AgentSession } from "../session/agent-session";
 import type { InteractiveModeContext } from "./types";
 
 type SkillCommandHost = Pick<
@@ -65,19 +66,26 @@ export function isKnownSkillCommand(ctx: SkillCommandHost, text: string): boolea
 	return ctx.skillCommands.has(getSkillSlashCommandName({ name: parsed.name }));
 }
 
-/** Build the user-attributed custom message for a registered `/skill:<name>` command. */
+/**
+ * Build the user-attributed custom message for a registered `/skill:<name>` command. `context` (CLI stdin or
+ * `@file` text) joins the invocation's args so the skill sees it; it never selects the skill.
+ */
 export async function buildSkillCommandPrompt(
-	ctx: SkillCommandHost,
+	ctx: Pick<SkillCommandHost, "skillCommands"> & {
+		session: Pick<SkillCommandHost["session"], "buildUserSkillPrompt">;
+	},
 	text: string,
 	streamingBehavior: "steer" | "followUp",
 	images?: ImageContent[],
+	context?: string,
 ): Promise<BuiltSkillCommandPrompt | undefined> {
 	const parsed = parseSkillInvocation(text);
 	if (!parsed) return undefined;
 	const skill = ctx.skillCommands.get(getSkillSlashCommandName({ name: parsed.name }));
 	if (!skill) return undefined;
 
-	const built = await ctx.session.buildUserSkillPrompt(skill, parsed);
+	const args = context?.trim() ? [context.trim(), parsed.args].filter(Boolean).join("\n") : parsed.args;
+	const built = await ctx.session.buildUserSkillPrompt(skill, { ...parsed, args });
 	const textBlock: TextContent = { type: "text", text: built.message };
 	const promptContent = images && images.length > 0 ? [textBlock, ...images] : built.message;
 
@@ -91,6 +99,30 @@ export async function buildSkillCommandPrompt(
 		},
 		options: { streamingBehavior, queueChipText: text },
 	};
+}
+
+/**
+ * Send a CLI prompt (positional or `-p`): a registered `/skill:<name>` in the positional text, which starts at
+ * `commandStart`, runs that skill with the stdin/`@file` text before it as context. Only positional text selects a
+ * skill; anything else is sent as a plain prompt.
+ */
+export async function submitCliPrompt(
+	ctx: Pick<SkillCommandHost, "skillCommands"> & {
+		session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage">;
+	},
+	text: string,
+	options: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; commandStart?: number } = {},
+): Promise<void> {
+	const { commandStart = 0, ...promptOptions } = options;
+	const built = await buildSkillCommandPrompt(
+		ctx,
+		text.slice(commandStart),
+		options.streamingBehavior ?? "steer",
+		options.images,
+		text.slice(0, commandStart),
+	);
+	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
+	else await ctx.session.prompt(text, promptOptions);
 }
 
 /** Invoke a registered `/skill:<name>` command as a user-attributed custom message. */

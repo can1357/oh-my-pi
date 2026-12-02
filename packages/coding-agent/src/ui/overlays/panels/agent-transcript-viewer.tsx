@@ -53,7 +53,7 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 						timestamp: block.timestamp,
 						hour12: model.deps.hour12,
 						actions: actions !== undefined,
-						onAction: act => actions?.prompt(act, block.text, block.timestamp),
+						onAction: act => actions?.prompt(act, block),
 					}}
 				/>
 			);

@@ -34,7 +34,7 @@ import type {
 } from "../../../modes/view-model/overlays/model-hub";
 import { getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
 import "../../styles/pickers/model-hub";
-import { compactionNotice, type ModelHubTerm } from "../../styles/pickers/model-hub";
+import { compactionNotice, type ModelHubTerm, nameNotice } from "../../styles/pickers/model-hub";
 import { modelPreview } from "./model-browser";
 import {
 	compactionConfirmPending,
@@ -83,22 +83,16 @@ function pickerScopes(hub: ModelHubState): TspPickerScope[] {
 			case "roles":
 				scopes.push({ id: entry.id, label: "Roles", icon: "sparkles", count: hub.visibleRoleIds().length });
 				break;
-			case "all":
-				scopes.push({
-					id: entry.id,
-					label: "All models",
-					icon: "list",
-					count: counts ? hub.searchTotal : hub.availableItems.length,
-				});
+			case "all": {
+				const count = counts ? hub.searchTotal : hub.availableItems.length;
+				scopes.push({ id: entry.id, label: "All models", icon: "list", count });
 				break;
-			case "recent":
-				scopes.push({
-					id: entry.id,
-					label: "Recent",
-					icon: "clock",
-					count: counts ? hub.recentSearchCount : hub.recentItems.length,
-				});
+			}
+			case "recent": {
+				const count = counts ? hub.recentSearchCount : hub.recentItems.length;
+				scopes.push({ id: entry.id, label: "Recent", icon: "clock", count });
 				break;
+			}
 			case "provider": {
 				const providerId = entry.providerId ?? entry.label;
 				const mark = providerMark(providerId);
@@ -134,35 +128,36 @@ function pickerScopes(hub: ModelHubState): TspPickerScope[] {
 	return scopes;
 }
 
+const DISCOVERY_DOTS: Readonly<Record<string, TspPickerScope["dot"]>> = {
+	ok: "success",
+	cached: "warning",
+	empty: "warning",
+	unavailable: "error",
+	unauthenticated: "muted",
+};
+
 /** Discovery state as a scope dot: refreshing, ok, cached/empty, unavailable, signed out. */
 function providerDot(hub: ModelHubState, providerId: string): TspPickerScope["dot"] {
 	if (hub.isRefreshing(providerId)) return "pending";
-	switch (hub.registry.getProviderDiscoveryState(providerId)?.status) {
-		case "ok":
-			return "success";
-		case "cached":
-		case "empty":
-			return "warning";
-		case "unavailable":
-			return "error";
-		case "unauthenticated":
-			return "muted";
-		default:
-			return undefined;
-	}
+	const status = hub.registry.getProviderDiscoveryState(providerId)?.status;
+	return status && Object.hasOwn(DISCOVERY_DOTS, status) ? DISCOVERY_DOTS[status] : undefined;
+}
+
+/** `actions` without the ones the view leaves out. */
+function present(actions: readonly (TspPickerAction | undefined)[]): TspPickerAction[] {
+	return actions.filter((action): action is TspPickerAction => action !== undefined);
 }
 
 /** The action bar for the current view; each button runs the path of the key it shows. */
 function pickerActions(hub: ModelHubState): TspPickerAction[] {
 	const strip = hub.strip;
-	const cancel = (label: string): TspPickerAction => closeAction(label);
 	if (hub.assignmentPending) return [closeAction()];
 	if (hub.nativeRouteForm) {
-		return [
+		return present([
 			pickerAction("nativeRouteSubmit", hub.nativeSubmitLabel(), "enter", { primary: true }),
 			hub.canTestNativeRoute() ? pickerAction("nativeRouteTest", "Test route", "ctrl+t") : undefined,
 			closeAction("Cancel"),
-		].filter((action): action is TspPickerAction => action !== undefined);
+		]);
 	}
 	const route = hub.canEditNativeRoute() ? pickerAction("nativeRoute", "Native route", "ctrl+r") : undefined;
 	const create = hub.canCreateNativeJudge()
@@ -190,14 +185,13 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 						"enter",
 						{ primary: true },
 					);
-		return [apply, route, create, cancel(strip.kind === "thinking" ? "Keep" : "Cancel")].filter(
-			(action): action is TspPickerAction => action !== undefined,
-		);
+		return present([apply, route, create, closeAction(strip.kind === "thinking" ? "Keep" : "Cancel")]);
 	}
 	const entry = hub.activeEntry();
 	const refresh =
 		entry.kind === "provider" && !entry.locked ? pickerAction("refresh", "Refresh provider", "f5") : undefined;
 	const manage = hub.manageUrl() ? pickerAction("manage", "Manage access", "f6") : undefined;
+	const icon = hub.iconProviderId() ? pickerAction("icon", "Set icon", "f7") : undefined;
 	const assigning = hub.assigning;
 	if (assigning !== null) {
 		const label =
@@ -211,13 +205,13 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 			assigning.kind !== "fallbackKey" && assigning.role === "judge" && selected
 				? nativeJudgeRouteError(selected)
 				: undefined;
-		return [
+		return present([
 			pickerAction("assign", label, confirmKbd(), { primary: true, ...(invalid ? { disabled: invalid } : {}) }),
 			route,
 			create,
 			refresh,
-			cancel("Cancel"),
-		].filter((action): action is TspPickerAction => action !== undefined);
+			closeAction("Cancel"),
+		]);
 	}
 	if (hub.rolesView()) {
 		const row = hub.rolesRows[hub.roleIndex];
@@ -272,15 +266,15 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 				actions.push(action("pick", "New role", "enter", true));
 				break;
 		}
-		return [...actions, route, create, closeAction()].filter(
-			(value): value is TspPickerAction => value !== undefined,
-		);
+		return present([...actions, route, create, closeAction()]);
 	}
 	if (hub.lockedView())
-		return entry.oauth
-			? [pickerAction("login", "Log in", confirmKbd(), { primary: true }), closeAction()]
-			: [closeAction()];
-	return [
+		return present([
+			entry.oauth ? pickerAction("login", "Log in", confirmKbd(), { primary: true }) : undefined,
+			icon,
+			closeAction(),
+		]);
+	return present([
 		pickerAction(
 			"assign",
 			"Assign role",
@@ -289,8 +283,9 @@ function pickerActions(hub: ModelHubState): TspPickerAction[] {
 		),
 		refresh,
 		manage,
-		hub.browser.query.length > 0 ? cancel("Clear search") : closeAction(),
-	].filter((value): value is TspPickerAction => value !== undefined);
+		icon,
+		closeAction(hub.browser.query.length > 0 ? "Clear search" : undefined),
+	]);
 }
 
 /** The open Ctrl+R / Ctrl+N step as the picker's strip: its choices as chips, or its field. */
@@ -336,11 +331,13 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 				items: [],
 			};
 		}
+		const notice = nameNotice(strip);
 		return {
 			label: [
 				{ s: "muted", t: strip.purpose === "preset" ? "Preset name " : "New role name " },
 				{ s: "mono", t: strip.field.text },
 				{ s: "accent", t: "▏" },
+				{ s: notice.style, t: `  ${notice.text}` },
 			],
 			items: [],
 		};

@@ -115,6 +115,16 @@ function createHost(session: ShellSpeechSession): { host: ShellSpeechHost; servi
 	return { host: new ShellSpeechHost(session, services), services };
 }
 
+/** A host over settings pinning the speech role to `role` then `chain`, with `provider`'s key stored. */
+async function cloudHost(provider: string, role: string, chain: string[] = []) {
+	await authStorage.credentials.set(provider, [{ type: "api_key", key: `${provider}-test-key` }]);
+	const settings = Settings.isolated({ modelRoles: { speech: role }, "retry.fallbackChains": { speech: chain } });
+	return createHost({
+		settings,
+		modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings }),
+	});
+}
+
 const xai = requireModel("xai", "grok-tts");
 const deepInfra = requireModel("deepinfra", "hexgrad/Kokoro-82M");
 
@@ -217,13 +227,7 @@ describe("say through the session's speech setup", () => {
 	});
 
 	test("plays a configured cloud model's WAV with a voice that model has", async () => {
-		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
-		const settings = Settings.isolated({
-			modelRoles: { speech: `${xai.provider}/${xai.id}` },
-			"retry.fallbackChains": { speech: [] },
-		});
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings });
-		const { host, services } = createHost({ settings, modelRegistry });
+		const { host, services } = await cloudHost("xai", `${xai.provider}/${xai.id}`);
 		services.cloudAnswer = () => ({
 			audio: encodeWav(new Float32Array([0, 0.5, -0.5]), 16_000),
 			mimeType: "audio/wav",
@@ -246,13 +250,9 @@ describe("say through the session's speech setup", () => {
 	});
 
 	test("moves to the next speech candidate when a cloud model has no credentials", async () => {
-		await authStorage.credentials.set("deepinfra", [{ type: "api_key", key: "deepinfra-test-key" }]);
-		const settings = Settings.isolated({
-			modelRoles: { speech: `${deepInfra.provider}/${deepInfra.id}` },
-			"retry.fallbackChains": { speech: ["local/phonon-31m"] },
-		});
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings });
-		const { host, services } = createHost({ settings, modelRegistry });
+		const { host, services } = await cloudHost("deepinfra", `${deepInfra.provider}/${deepInfra.id}`, [
+			"local/phonon-31m",
+		]);
 		services.cloudAnswer = model => {
 			throw new MissingApiKeyError(model.provider);
 		};

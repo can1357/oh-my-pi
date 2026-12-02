@@ -34,6 +34,7 @@ import type { UiNode } from "../../node";
 import { caretCell, caretOf, type EditorProps, graphemes, lastLayout, offsetAt, rowOf } from "../painters/editor";
 import { type WidgetAction, widgetActionOf, widgetKeyMatches } from "../keymap";
 import { defineWidget, type Widget, type WidgetContext } from "../widgets";
+import { stripControl } from "../../text/sanitize";
 
 // ─── Text positions ─────────────────────────────────────────────────────────
 
@@ -455,7 +456,8 @@ export const fieldWidget: Widget = {
 	paste(node, paste: PasteEvent, cx) {
 		const field = openField(node, cx);
 		if (field.props.readonly === true) return false;
-		const normalized = paste.text.replace(/\r\n?/g, "\n");
+		// Controls (escapes included) other than tab and newline would reach the terminal as-is.
+		const normalized = stripControl(paste.text.replace(/\r\n?/g, "\n"));
 		insertText(field, field.multiline ? normalized : normalized.replace(/\n/g, " "), { paste: true });
 		settleField(field, "other");
 		return true;

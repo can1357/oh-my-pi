@@ -35,14 +35,17 @@ import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { MODEL_KINDS, type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
-import { batch, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { batch, type KeyEvent, nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
+import { isValidModelPresetName } from "../../../config/model-presets";
 import { formatModelSelectorValue, parseModelString, splitUpstreamRouting } from "../../../config/model-selector";
+import { configuredProviderIconValue, ternLogo } from "../../../config/provider-icons";
 import { providerAccessOff, providerManageUrl, providerRequiredScope } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../../modes/view-model/chrome/format";
 import {
 	buildSessionModelScope,
+	CHAT_MODEL_ROLE_IDS,
 	ModelSearchIndex,
 	type ModelBrowserItem,
 	type ModelRoleLookup,
@@ -182,7 +185,13 @@ export type StripState =
 			/** The thinking level already committed. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
 	  }
-	| { kind: "name"; purpose: "role" | "preset"; field: LineState }
+	| {
+			kind: "name";
+			purpose: "role" | "preset";
+			field: LineState;
+			/** Why the last submitted name was refused. */
+			error?: string;
+	  }
 	| {
 			kind: "name";
 			purpose: "compaction";
@@ -245,6 +254,8 @@ export const MODEL_KIND_LABELS: Readonly<Record<"all" | ModelKind, string>> = {
 
 /** Accepted compaction-limit input, shown beside the field. */
 export const COMPACTION_INPUT_HINT = "400k base · f400k fixed · 80% · empty resets";
+/** Accepted role/preset names, shown beside the field. */
+export const NAME_INPUT_HINT = "letters, digits, - and _";
 const PROVIDER_REFRESH_DEBOUNCE_MS = 120;
 const RECENT_LIMIT = 15;
 /** Stable key of a Roles-view row (picker item id). */
@@ -833,7 +844,7 @@ export class ModelHubState {
 			case "scope":
 				return [{ s: chip.scope === "project" ? "accent" : "muted", t: chip.label }];
 			case "thinking": {
-				const level = chip.thinkingLevel === undefined ? "" : thinkingGlyph(chip.thinkingLevel);
+				const level = chip.thinkingLevel === undefined ? "" : thinkingGlyph(chip.thinkingLevel, symbol);
 				return level ? [{ s: "accent", t: level }, { t: ` ${chip.label}` }] : [{ t: chip.label }];
 			}
 			default:
@@ -1148,16 +1159,32 @@ export class ModelHubState {
 		}
 	}
 
-	/** The scope's rows; while assigning a role (or a role's fallback) only models the role accepts. */
+	/**
+	 * The scope's rows; while assigning a role (or a role's fallback) only models the role accepts.
+	 * Model-keyed chains (`provider/model-id`, `provider/*`) and brand-new chain keys have no single
+	 * role predicate. They are consumed by chat-section roles (including `tiny`/`memory`, whose
+	 * `accepts` is `acceptsTinyOrChat`), so a model is eligible when any chat-section role accepts
+	 * it — not only `default`. Kind-section models (image, judge, …) stay out. Regression: #20897.
+	 */
 	#setCandidateItems(items: ReadonlyArray<ModelBrowserItem>): void {
 		const assigning = this.#assigning;
 		const role =
 			assigning?.kind === "role" || (assigning?.kind === "fallback" && !assigning.role.includes("/"))
 				? assigning.role
 				: undefined;
+		const chatFallback = assigning?.kind === "fallback" || assigning?.kind === "fallbackKey";
 		this.#candidateItems =
-			role !== undefined ? items.filter(item => this.source.getRoleInfo(role).accepts(item.model)) : [...items];
+			role !== undefined
+				? items.filter(item => this.source.getRoleInfo(role).accepts(item.model))
+				: chatFallback
+					? items.filter(item => this.#acceptedByChatSectionRole(item.model))
+					: [...items];
 		this.#applyModelKind();
+	}
+
+	/** True when any chat-section role accepts `model` (chat or tiny kinds today). */
+	#acceptedByChatSectionRole(model: Model): boolean {
+		return CHAT_MODEL_ROLE_IDS.some(role => this.source.getRoleInfo(role).accepts(model));
 	}
 
 	#applyModelKind(): void {
@@ -1470,11 +1497,18 @@ export class ModelHubState {
 				});
 			}
 		}
-		chips.push(
-			{ label: `fallbacks:${item.model.id}`, action: "fallbackModel" },
-			{ label: `fallbacks:${item.model.provider}/*`, action: "fallbackProvider" },
-		);
-		// `retry-fallback` appends to the default chain: chat-capable models only.
+		// Fallback chains are consumed by chat-section roles, so `fallbacks:*`
+		// (keyed by a model or its whole provider) is only offered when any
+		// chat-section role accepts the model. A kind-section model (image,
+		// judge, …) must never become a chat-section fallback or a chain key.
+		// Regression: #20897.
+		if (this.#acceptedByChatSectionRole(item.model)) {
+			chips.push(
+				{ label: `fallbacks:${item.model.id}`, action: "fallbackModel" },
+				{ label: `fallbacks:${item.model.provider}/*`, action: "fallbackProvider" },
+			);
+		}
+		// `retry-fallback` appends to the default chain: only models `default` accepts.
 		if (this.source.getRoleInfo("default").accepts(item.model)) chips.push({ label: "fallback", action: "fallback" });
 		this.#strip = { kind: "role", item, chips, index: 0, returnToRoles: false };
 	}
@@ -1755,14 +1789,17 @@ export class ModelHubState {
 			return;
 		}
 		const name = strip.field.text.trim();
-		if (!/^[a-zA-Z][\w-]*$/.test(name)) return;
+		const error = nameError(name, strip.purpose === "role" ? this.visibleRoleIds() : []);
+		if (error) {
+			strip.error = error;
+			return;
+		}
 		if (strip.purpose === "preset") {
 			this.#strip = null;
 			this.callbacks.onSavePreset?.(name);
 			this.#sync();
 			return;
 		}
-		if (this.visibleRoleIds().includes(name)) return;
 		this.#strip = null;
 		this.#startAssign(name);
 	}
@@ -2270,6 +2307,10 @@ export class ModelHubState {
 			this.#manageAccess();
 			return;
 		}
+		if (id === "f7") {
+			this.#pickProviderIcon();
+			return;
+		}
 		if (rolesView && (id === "ctrl+left" || id === "ctrl+right")) {
 			this.#switchPreset(id === "ctrl+left" ? -1 : 1);
 			return;
@@ -2367,7 +2408,7 @@ export class ModelHubState {
 			const next = editLine(strip.field, key);
 			if (next) {
 				strip.field = next;
-				if (strip.purpose === "compaction") strip.error = undefined;
+				strip.error = undefined;
 			}
 			return;
 		}
@@ -2595,6 +2636,23 @@ export class ModelHubState {
 	#manageAccess(): void {
 		const url = this.manageUrl();
 		if (url) this.callbacks.onManageAccess?.(url);
+	}
+
+	/**
+	 * The provider whose icon the hub can set now: the open provider scope, in
+	 * Tern only, when Tern has no logo for it (or the user already set one, so
+	 * it can be changed back).
+	 */
+	iconProviderId(): string | undefined {
+		const entry = this.activeEntry();
+		const providerId = entry.kind === "provider" ? entry.providerId : undefined;
+		if (!providerId || !this.callbacks.onPickProviderIcon || !nativeRendering()) return undefined;
+		return ternLogo(providerId) && configuredProviderIconValue(providerId) === undefined ? undefined : providerId;
+	}
+
+	#pickProviderIcon(): void {
+		const providerId = this.iconProviderId();
+		if (providerId) this.callbacks.onPickProviderIcon?.(providerId);
 	}
 
 	#requestLogin(entry: SidebarEntry): void {
@@ -2836,8 +2894,20 @@ export class ModelHubState {
 			case "manage":
 				this.#manageAccess();
 				return;
+			case "icon":
+				this.#pickProviderIcon();
+				return;
 		}
 	}
+}
+
+/** Why `name` can't be used for a new role or preset (`taken` lists names already in use), else `undefined`. */
+function nameError(name: string, taken: readonly string[]): string | undefined {
+	if (name.length === 0) return "Enter a name";
+	if (isValidModelPresetName(name)) return taken.includes(name) ? `Role "${name}" already exists` : undefined;
+	if (/\s/.test(name)) return "No spaces: use - or _ between words";
+	if (!/^[a-zA-Z]/.test(name)) return "Start with a letter";
+	return `Use only ${NAME_INPUT_HINT}`;
 }
 
 /** A browser row for `model`. */

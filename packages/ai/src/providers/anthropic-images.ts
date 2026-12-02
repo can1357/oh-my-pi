@@ -4,7 +4,14 @@
  * (`max-image-dimension` / `max-image-payload-bytes`).
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { Context, ImageContent, Message, Model, TextContent } from "../types";
+import {
+	type Context,
+	type ImageContent,
+	type Message,
+	type Model,
+	messageImageBlocks,
+	type TextContent,
+} from "../types";
 
 const ANTHROPIC_MANY_IMAGE_THRESHOLD = 20;
 const ANTHROPIC_MANY_IMAGE_MAX_DIMENSION = 2000;
@@ -40,13 +47,7 @@ interface AnthropicImageCaps {
 
 function countAnthropicImageBlocks(messages: Message[]): number {
 	let count = 0;
-	for (const message of messages) {
-		if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-		if (!Array.isArray(message.content)) continue;
-		for (const block of message.content) {
-			if (block.type === "image") count++;
-		}
-	}
+	for (const _ of messageImageBlocks(messages)) count++;
 	return count;
 }
 

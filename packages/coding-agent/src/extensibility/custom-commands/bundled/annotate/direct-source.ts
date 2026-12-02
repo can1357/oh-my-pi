@@ -15,7 +15,7 @@ export async function readFileTextReviewSource(
 ): Promise<TextReviewSource> {
 	const filePath = inputPath.trim();
 	if (!filePath) throw new Error("Enter a file path to annotate.");
-	const resolvedPath = resolveReadPath(filePath, cwd);
+	const resolvedPath = await resolveReadPath(filePath, cwd);
 	const file = Bun.file(resolvedPath);
 	const readFailure = (error: unknown) => {
 		const detail = error instanceof Error && error.message ? error.message : String(error);

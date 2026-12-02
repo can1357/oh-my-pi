@@ -19,7 +19,7 @@
  * the disk record and the network refresh; so does running under `bun test`.
  */
 import * as fs from "node:fs";
-import { getCodexClientVersionPath, logger } from "@oh-my-pi/pi-utils";
+import { compareVersions, getCodexClientVersionPath, logger } from "@oh-my-pi/pi-utils";
 import { CODEX_CLIENT_VERSION } from "./codex";
 
 const NPM_LATEST_URL = "https://registry.npmjs.org/@openai/codex/latest";
@@ -36,20 +36,9 @@ let resolvedVersion: string | null = null;
 let refreshStarted = false;
 let refreshInFlight: Promise<void> | null = null;
 
-function compareSemver(a: string, b: string): number {
-	const pa = SEMVER_PATTERN.exec(a);
-	const pb = SEMVER_PATTERN.exec(b);
-	if (!pa || !pb) return 0;
-	for (let i = 1; i <= 3; i++) {
-		const diff = Number(pa[i]) - Number(pb[i]);
-		if (diff !== 0) return diff;
-	}
-	return 0;
-}
-
 function newerOf(candidate: string | undefined): string {
 	if (!candidate || !SEMVER_PATTERN.test(candidate)) return CODEX_CLIENT_VERSION;
-	return compareSemver(candidate, CODEX_CLIENT_VERSION) > 0 ? candidate : CODEX_CLIENT_VERSION;
+	return compareVersions(candidate, CODEX_CLIENT_VERSION) > 0 ? candidate : CODEX_CLIENT_VERSION;
 }
 
 function isDynamicResolutionDisabled(): boolean {

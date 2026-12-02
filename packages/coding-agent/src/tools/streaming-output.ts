@@ -3,6 +3,7 @@ import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel-passthrough";
 import { formatRawOutputNotice } from "./output-meta-format";
+import type { ToolSession } from "./registry";
 
 // =============================================================================
 // Constants
@@ -263,19 +264,7 @@ function truncateBytesWindowed(
 		const windowBytes = Buffer.byteLength(window, "utf-8");
 		if (windowBytes === window.length) return { text: window, bytes: windowBytes };
 
-		const buf = Buffer.from(window, "utf-8");
-
-		if (mode === "head") {
-			const end = findUtf8BoundaryBackward(buf, maxBytes);
-			if (end <= 0) return { text: "", bytes: 0 };
-			const slice = buf.subarray(0, end);
-			return { text: slice.toString("utf-8"), bytes: slice.length };
-		} else {
-			const startAt = Math.max(0, buf.length - maxBytes);
-			const start = findUtf8BoundaryForward(buf, startAt);
-			const slice = buf.subarray(start);
-			return { text: slice.toString("utf-8"), bytes: slice.length };
-		}
+		return sliceUtf8Window(Buffer.from(window, "utf-8"), maxBytes, mode);
 	}
 
 	// --------------------------
@@ -283,18 +272,20 @@ function truncateBytesWindowed(
 	// --------------------------
 	const buf = asBuffer(data);
 	if (buf.length <= maxBytes) return { text: buf.toString("utf-8"), bytes: buf.length };
+	return sliceUtf8Window(buf, maxBytes, mode);
+}
 
+/** The first (`head`) or last (`tail`) at most `maxBytes` of `buf`, cut on a UTF-8 character boundary. */
+function sliceUtf8Window(buf: Buffer, maxBytes: number, mode: "head" | "tail"): ByteTruncationResult {
 	if (mode === "head") {
 		const end = findUtf8BoundaryBackward(buf, maxBytes);
 		if (end <= 0) return { text: "", bytes: 0 };
 		const slice = buf.subarray(0, end);
 		return { text: slice.toString("utf-8"), bytes: slice.length };
-	} else {
-		const startAt = buf.length - maxBytes;
-		const start = findUtf8BoundaryForward(buf, startAt);
-		const slice = buf.subarray(start);
-		return { text: slice.toString("utf-8"), bytes: slice.length };
 	}
+	const start = findUtf8BoundaryForward(buf, Math.max(0, buf.length - maxBytes));
+	const slice = buf.subarray(start);
+	return { text: slice.toString("utf-8"), bytes: slice.length };
 }
 
 /**
@@ -434,30 +425,12 @@ export function truncateHead(content: string, options: TruncationOptions = {}): 
 			break;
 		}
 
-		// Fast reject huge lines without slicing/encoding:
-		// UTF-8 bytes >= UTF-16 code units, so if code units exceed remaining, bytes must exceed too.
+		// Fast reject huge lines without slicing/encoding: UTF-8 bytes >= UTF-16 code units, so code units
+		// over `remaining` already overflow. Otherwise a small slice (bounded by remaining <= maxBytes) gives the
+		// exact UTF-8 byte count.
 		const lineCodeUnits = lineEnd - cursor;
-		if (lineCodeUnits > remaining) {
-			truncatedBy = "bytes";
-			if (includedLines === 0) {
-				return {
-					content: "",
-					truncated: true,
-					truncatedBy: "bytes",
-					totalLines,
-					totalBytes,
-					outputLines: 0,
-					outputBytes: 0,
-					lastLinePartial: false,
-					firstLineExceedsLimit: true,
-				};
-			}
-			break;
-		}
-
-		// Small slice (bounded by remaining <= maxBytes) for exact UTF-8 byte count.
-		const lineText = content.slice(cursor, lineEnd);
-		const lineBytes = Buffer.byteLength(lineText, "utf-8");
+		const lineBytes =
+			lineCodeUnits > remaining ? lineCodeUnits : Buffer.byteLength(content.slice(cursor, lineEnd), "utf-8");
 
 		if (lineBytes > remaining) {
 			truncatedBy = "bytes";
@@ -785,6 +758,18 @@ export async function enforceInlineByteCap(text: string, options: InlineByteCapO
 		composed += `${sep}${formatRawOutputNotice(artifactId)}`;
 	}
 	return composed;
+}
+
+/** Write `text` to a new session output artifact and return its id; undefined when none can be allocated or written. */
+export async function saveOutputArtifact(session: ToolSession, text: string): Promise<string | undefined> {
+	try {
+		const alloc = await session.allocateOutputArtifact?.();
+		if (!alloc?.path || !alloc.id) return undefined;
+		await Bun.write(alloc.path, text);
+		return alloc.id;
+	} catch {
+		return undefined;
+	}
 }
 
 // =============================================================================
