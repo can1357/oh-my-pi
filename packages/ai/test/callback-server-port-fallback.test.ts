@@ -73,4 +73,20 @@ describe("OAuthCallbackFlow port fallback policy", () => {
 			blocker.release();
 		}
 	});
+
+	it("names both ports when the registered fallback port is busy too", async () => {
+		const serveSpy = vi.spyOn(Bun, "serve").mockImplementation(() => {
+			throw new Error("EADDRINUSE");
+		});
+		const flow = new ProbeCallbackFlow(
+			{ onAuth: () => {}, signal: AbortSignal.timeout(1_000) },
+			{ preferredPort: 14581, redirectUri: "http://localhost:14581/callback", fallbackPort: 14583 },
+		);
+
+		const error = await flow.login().catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(ConfigurationError);
+		expect((error as Error).message).toContain("14581");
+		expect((error as Error).message).toContain("14583");
+		expect(serveSpy.mock.calls.map(([opts]) => opts.port)).toEqual([14581, 14583]);
+	});
 });

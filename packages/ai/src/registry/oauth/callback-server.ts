@@ -411,16 +411,20 @@ export abstract class OAuthCallbackFlow {
 			return { server, redirectUri, launchUrl };
 		} catch (cause) {
 			const registered = this.#startOnRegisteredFallbackPort(expectedState);
-			if (registered) return registered;
+			if (typeof registered === "object") return registered;
+			const inUse =
+				registered === undefined
+					? `port ${this.preferredPort} is`
+					: `ports ${this.preferredPort} and ${registered} are`;
 			if (this.redirectUri) {
 				throw new AIError.ConfigurationError(
-					`OAuth callback port ${this.preferredPort} is in use, but oauth.redirectUri (${this.redirectUri}) requires this exact port. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.`,
+					`OAuth callback ${inUse} in use, but oauth.redirectUri (${this.redirectUri}) requires this exact port. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or change oauth.redirectUri to point at an available port.`,
 					{ cause },
 				);
 			}
 			if (!this.allowPortFallback) {
 				throw new AIError.ConfigurationError(
-					`OAuth callback port ${this.preferredPort} is in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.`,
+					`OAuth callback ${inUse} in use. The OAuth provider validates redirect URIs against its registered callback, so falling back to a random port would be rejected. Free port ${this.preferredPort} (e.g. stop the process bound to it) and retry, or set oauth.callbackPort/oauth.redirectUri to a port the provider has registered.`,
 					{ cause },
 				);
 			}
@@ -452,13 +456,13 @@ export abstract class OAuthCallbackFlow {
 	/**
 	 * Bind {@link fallbackPort}, a second port the authorization server has
 	 * also registered for this client, after the preferred port turned out to
-	 * be occupied. Returns `undefined` when no such port is configured or it
-	 * cannot be bound either, so the caller falls through to its regular
-	 * in-use policy and reports the original diagnosis.
+	 * be occupied. Returns `undefined` when no such port is configured, or the
+	 * port number when it cannot be bound either, so the caller falls through
+	 * to its regular in-use policy and names every port it tried.
 	 */
 	#startOnRegisteredFallbackPort(
 		expectedState: string,
-	): { server: CallbackServer; redirectUri: string; launchUrl: string | undefined } | undefined {
+	): { server: CallbackServer; redirectUri: string; launchUrl: string | undefined } | number | undefined {
 		const port = this.fallbackPort;
 		if (port === undefined || port === this.preferredPort) return undefined;
 		const redirectUri = this.#redirectUriForPort(port);
@@ -467,7 +471,7 @@ export abstract class OAuthCallbackFlow {
 		try {
 			server = this.#createServer(port, expectedState);
 		} catch {
-			return undefined;
+			return port;
 		}
 		const actualPort = this.#resolveServerPort(server);
 		this.ctrl.onProgress?.(`Preferred port ${this.preferredPort} unavailable, using registered port ${actualPort}`);
