@@ -57,5 +57,19 @@ describe("stored subscription credentials", () => {
 			expect(override?.billingMode).toBe("metered");
 			expect(override?.credentialId).toBeUndefined();
 		});
+
+		await withEnv({ OPENAI_CODEX_OAUTH_TOKEN: "codex-oauth-tok", COPILOT_GITHUB_TOKEN: "ghu_copilot_tok" }, async () => {
+			expect((await fixture.auth.keys.getWithCredential("openai-codex", "s2"))?.billingMode).toBe("subscription");
+			expect((await fixture.auth.keys.getWithCredential("github-copilot", "s2"))?.billingMode).toBeUndefined();
+		});
+
+		fixture.auth.keys.removeRuntime("anthropic");
+		await fixture.auth.credentials.remove("anthropic");
+		await withEnv({ ANTHROPIC_OAUTH_TOKEN: "anth-oauth-tok", ANTHROPIC_API_KEY: "sk-anth" }, async () => {
+			expect((await fixture.auth.keys.getWithCredential("anthropic", "s3"))?.billingMode).toBe("subscription");
+		});
+		await withEnv({ ANTHROPIC_OAUTH_TOKEN: undefined, ANTHROPIC_API_KEY: "sk-anth" }, async () => {
+			expect((await fixture.auth.keys.getWithCredential("anthropic", "s3"))?.billingMode).toBe("metered");
+		});
 	});
 });

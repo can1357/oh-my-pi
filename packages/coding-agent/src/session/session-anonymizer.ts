@@ -259,6 +259,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"customWireName",
 		"visibility",
 		"errorKind",
+		"billingMode",
 	]),
 	...fields("identity", [
 		"api",

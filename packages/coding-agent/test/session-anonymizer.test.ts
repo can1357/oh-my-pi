@@ -458,4 +458,13 @@ describe("SessionAnonymizer", () => {
 		// Equal stamps stay comparable after anonymization, so build changes remain visible.
 		expect(at(second, "runtime")).toEqual(at(first, "runtime"));
 	});
+
+	test("preserves assistant billingMode through anonymization", () => {
+		const out = json(
+			msg({ role: "assistant", billingMode: "subscription", usage: { input: 10, output: 5 } }),
+			msg({ role: "assistant", billingMode: "metered", usage: { input: 10, output: 5 } }),
+		);
+		expect(out).toContain('"billingMode":"subscription"');
+		expect(out).toContain('"billingMode":"metered"');
+	});
 });
