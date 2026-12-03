@@ -4,6 +4,7 @@
  * 30 cells) and wrap; below one cell per column the raw source is shown.
  */
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../width";
+import { escapeLength } from "../ansi";
 import type { Tokens } from "./lexer";
 
 /** Longest unbroken word a column insists on fitting. */
@@ -44,9 +45,49 @@ function lineWidths(text: string): number[] {
 	return text.split("\n").map(visibleWidth);
 }
 
+/** The href an OSC 8 sequence opens, `undefined` when it closes a link, `null` when it is not OSC 8. */
+function osc8Href(sequence: string): string | null {
+	if (!sequence.startsWith("\x1b]8;")) return null;
+	const body = sequence.slice(4);
+	const end = body.search(/[\x07\x1b]/);
+	const payload = end === -1 ? body : body.slice(0, end);
+	const separator = payload.indexOf(";");
+	return separator === -1 ? null : payload.slice(separator + 1);
+}
+
+const OSC8_CLOSE = "\x1b]8;;\x07";
+
+/**
+ * Keeps an OSC 8 hyperlink alive across the wrapped lines of a cell: a line
+ * that starts inside a link re-opens it, and a line that ends inside one
+ * closes it, so every line carries its own sequence and stays clickable.
+ */
+function relink(lines: readonly string[]): string[] {
+	let open: string | undefined;
+	return lines.map(line => {
+		let out = open === undefined ? "" : `\x1b]8;;${open}\x07`;
+		for (let i = 0; i < line.length; ) {
+			const length = escapeLength(line, i);
+			if (length === 0) {
+				out += line[i]!;
+				i++;
+				continue;
+			}
+			const sequence = line.slice(i, i + length);
+			const href = osc8Href(sequence);
+			if (href === null) out += sequence;
+			else if (href === "") out += OSC8_CLOSE;
+			else out += `\x1b]8;;${href}\x07`;
+			open = href === null ? open : href === "" ? undefined : href;
+			i += length;
+		}
+		return open === undefined ? out : `${out}${OSC8_CLOSE}`;
+	});
+}
+
 function cellLines(text: string, width: number, clamp = true): string[] {
 	const cellWidth = Math.max(1, width);
-	const lines = wrap(text, cellWidth);
+	const lines = relink(wrap(text, cellWidth));
 	while (lines.length > 1 && lines.at(-1) === "") lines.pop();
 	if (lines.length === 0) lines.push("");
 	return lines.map(line => `${clamp && visibleWidth(line) > cellWidth ? truncate(line, cellWidth) : line}${CELL_END}`);

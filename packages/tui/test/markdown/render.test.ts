@@ -393,6 +393,22 @@ describe("hyperlinks", () => {
 		for (const row of linked) expect(row.match(/\x1b\]8;;\x07/g)).toHaveLength(1);
 	});
 
+	it("re-opens a wrapped link on every row of a table cell", () => {
+		const url = "https://example.com/really/long/path/that/wraps/inside/a/narrow/table/cell";
+		const source = `| ID | Profile |\n|----|---------|\n| 3  | [report](${url}) |`;
+		const rows = render(source, 40, { hyperlinks: true }).filter(row =>
+			row.includes(`\x1b]8;;${url}\x07`),
+		);
+		expect(rows.length).toBeGreaterThan(1);
+		for (const row of rows) {
+			const opens = row.match(/\x1b\]8;;[^;\x07]+\x07/g) ?? [];
+			const closes = row.match(/\x1b\]8;;\x07/g) ?? [];
+			expect(opens.length).toBe(closes.length);
+			expect(opens.length).toBeGreaterThan(0);
+			for (const open of opens) expect(open).toBe(`\x1b]8;;${url}\x07`);
+		}
+	});
+
 	it("autolinks only at a word boundary; reference links resolve except prototype-key labels", () => {
 		expect(plain("[a][r] and [b][constructor]\n\n[r]: https://e.com/r", 80)[0]).toBe(
 			"a (https://e.com/r) and [b][constructor]",
