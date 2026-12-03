@@ -251,7 +251,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_session_stats" }`
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
 - `{ id?, type: "export_html", outputPath?: string }`
-- `{ id?, type: "switch_session", sessionPath: string, provider?: string, modelId?: string }`
+- `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
 - `{ id?, type: "branch", entryId: string }`
 - `{ id?, type: "fork", entryId?: string }`
 - `{ id?, type: "navigate_tree", entryId: string, summarize?: boolean, customInstructions?: string }` → `data: { cancelled: boolean, aborted?: true, editorText?: string }`

@@ -3911,10 +3911,13 @@ class WireClient:
             params["outputPath"] = str(output_path)
         return Path(required(expect_object(self._command("export_html", params), "export_html"), "path", decode_str, "export_html"))
 
-    def switch_session(self, session_path: str | Path, *, provider: str | None = None, model_id: str | None = None) -> CancellationResult:
-        """Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session."""
+    def switch_session(self, *, session_path: str | Path | None = None, session_id: str | None = None, provider: str | None = None, model_id: str | None = None) -> CancellationResult:
+        """Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session."""
         params: dict[str, object] = {}
-        params["sessionPath"] = str(session_path)
+        if session_path is not None:
+            params["sessionPath"] = str(session_path)
+        if session_id is not None:
+            params["sessionId"] = session_id
         if provider is not None:
             params["provider"] = provider
         if model_id is not None:
