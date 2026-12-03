@@ -25,7 +25,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
 import "../../styles/panels/approval-dialog";
@@ -56,6 +56,10 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
+	/** Start expanded with full details instead of the compact summary. */
+	readonly expanded?: boolean;
+	/** Terminal size, used to allow expanded details up to half the viewport before scrolling. */
+	readonly terminalSize?: Accessor<{ readonly columns: number; readonly rows: number }>;
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
@@ -115,9 +119,12 @@ function segmentSpans(line: string): TspSpan[] | undefined {
 	return spans;
 }
 
-/** Details rows shown before they scroll. */
+/** Details rows shown in compact mode (or without a terminal height) before they scroll. */
 const DETAIL_ROWS = 8;
-
+/** Fraction of the viewport an expanded prompt's details may use before scrolling. */
+const EXPANDED_HEIGHT_RATIO = 0.5;
+/** Rows reserved for dialog chrome, choices, composer, and status bar when growing taller. */
+const RESERVED_ROWS = 12;
 export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const options = props.options ?? {};
 	const now = options.now ?? Date.now;
@@ -126,7 +133,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	const title = summary[0] ?? "";
 	const full = options.fullPrompt === undefined ? undefined : promptLines(options.fullPrompt).slice(1);
 	const grants = options.grants ?? [];
-	const expanded = signal(false);
+	const expanded = signal(options.expanded === true);
 	const remember = signal(false);
 	const scroll = signal<ScrollRequest>({ by: "start", n: 0 });
 	const ids = [
@@ -182,19 +189,34 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	};
 	/** First details row the terminal shows (it clamps to the details). */
 	const offset = signal(0);
+	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
+	const detailRows = (): number => {
+		if (!expanded()) return DETAIL_ROWS;
+		const rows = options.terminalSize?.().rows;
+		if (rows === undefined || rows <= 0) return DETAIL_ROWS;
+		return Math.max(DETAIL_ROWS, Math.min(Math.floor(rows * EXPANDED_HEIGHT_RATIO), rows - RESERVED_ROWS));
+	};
+	const totalDetailLines = (): number => {
+		const lines = details();
+		const size = options.terminalSize?.();
+		if (!expanded() || !size || size.columns <= 8) return lines.length;
+		const inner = size.columns - 4;
+		const wrapped = lines.reduce((sum, line) => sum + wrap(line, inner).length, 0);
+		if (wrapped <= detailRows()) return wrapped;
+		return lines.reduce((sum, line) => sum + wrap(line, Math.max(1, inner - 1)).length, 0);
+	};
 	const scrollBy = (by: ScrollRequest["by"]) => {
 		scroll.set({ by, n: untrack(scroll).n + 1 });
-		const page = DETAIL_ROWS - 1;
-		offset.set(
-			Math.max(0, Math.min(untrack(offset) + (by === "page-down" ? page : -page), details().length - DETAIL_ROWS)),
-		);
+		const maxRows = detailRows();
+		const page = Math.max(1, maxRows - 1);
+		const maxOffset = Math.max(0, totalDetailLines() - maxRows);
+		offset.set(Math.max(0, Math.min(untrack(offset) + (by === "page-down" ? page : -page), maxOffset)));
 	};
 	const toggle = () => {
 		if (!full) return;
 		expanded.set(!untrack(expanded));
 		offset.set(0);
 	};
-	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
 	// The countdown: restarted by every key, it denies when it runs out.
 	const timeout = options.timeout !== undefined && options.timeout > 0 ? options.timeout : undefined;
 	let timer: Timer | undefined;
@@ -220,15 +242,19 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		<col
 			role="omp.editor.ask.approval"
 			gap="md"
-			term={() => ({
-				title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
-				drafting: drafting(),
-				draftHost: options.draft !== undefined,
-				strict,
-				expandable: full !== undefined,
-				expanded: expanded(),
-				offset: offset(),
-			})}
+			term={() => {
+				const rows = detailRows();
+				return {
+					title: `${title}${options.timeout !== undefined ? ` (${Math.round(options.timeout / 1000)}s)` : ""}`,
+					drafting: drafting(),
+					draftHost: options.draft !== undefined,
+					strict,
+					expandable: full !== undefined,
+					expanded: expanded(),
+					offset: offset(),
+					...(rows !== DETAIL_ROWS ? { detailRows: rows } : {}),
+				};
+			}}
 			onKey={key => {
 				if (key.kind === "release") return false;
 				resetCountdown();
@@ -319,10 +345,10 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 			<text key="title" role="omp.approval.title" tone="accent" text={title} />
 			{() =>
 				details().length > 0 && (
-					<list key="details-scroll" max={{ lines: DETAIL_ROWS }}>
+					<list key="details-scroll" max={() => ({ lines: detailRows() })}>
 						<col key="details" role="omp.approval.details" scroll={scroll}>
 							{() => {
-								const cut = !(expanded() && full);
+								const cut = !expanded();
 								return details().map((line, i) => {
 									const spans = segmentSpans(line);
 									return spans ? (

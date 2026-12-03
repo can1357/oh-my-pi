@@ -17,6 +17,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import { cfgDisplayApprovalDetails, type ToolActivityMode } from "../../../src/modes/settings";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -31,13 +32,20 @@ import { attachTerminal, createInteractiveModeContext } from "../../helpers/inte
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
-function makeHarness() {
+function makeHarness(options?: {
+	settings?: Settings;
+	toolActivity?: ToolActivityMode;
+	columns?: number;
+	rows?: number;
+}) {
 	let uiContext: ExtensionUIContext | undefined;
 	// A real agent-core queue: approvals track and reorder its steering messages.
 	const agent = new Agent();
 	const steeringChips = () =>
 		agent.peekSteeringQueue().map(message => (message.role === "user" ? String(message.content) : ""));
 	const ctx: InteractiveModeContext = createInteractiveModeContext({
+		...(options?.settings ? { settings: options.settings } : {}),
+		...(options?.toolActivity ? { toolActivity: options.toolActivity } : {}),
 		session: {
 			agent,
 			setUsageFallbackConfirmer: vi.fn(),
@@ -53,7 +61,13 @@ function makeHarness() {
 		},
 		addAutocompleteProvider: vi.fn(),
 	});
-	const term = attachTerminal(ctx);
+	const term = attachTerminal(ctx, { columns: options?.columns, rows: options?.rows });
+	if (options?.columns !== undefined || options?.rows !== undefined) {
+		spyOn(ctx.shell, "size").mockReturnValue({
+			columns: options.columns ?? 100,
+			rows: options.rows ?? 40,
+		});
+	}
 	const controller = new ExtensionUiController(ctx);
 	const composer = ctx.composer;
 	const steer = (text: string) => agent.steer({ role: "user", content: text, timestamp: Date.now() });
@@ -744,6 +758,68 @@ describe("ExtensionUiController tool approval", () => {
 		expect(await h.controller.showCollabAwareApproval(prompt, { timeout: 10, onTimeout })).toBe("deny");
 		expect(onTimeout).toHaveBeenCalledTimes(1);
 		expect(h.approvalSlot()).toBe(false);
+	});
+
+	it("opens expanded and taller when toolActivity is concise under approvalDetails auto", async () => {
+		const isolated = Settings.isolated();
+		const h = makeHarness({ settings: isolated, toolActivity: "concise", columns: 80, rows: 40 });
+		const fullLines = Array.from({ length: 14 }, (_, i) => `  line-${i + 1}: argument-detail-${i + 1}`);
+		const pending = h.controller.showCollabAwareApproval({
+			full: ["Allow tool: bash", ...fullLines].join("\n"),
+			compact: "Allow tool: bash\n  line-1: argument-detail-1 …",
+		});
+		const screen = h.screen();
+		expect(screen).toContain("line-1: argument-detail-1");
+		expect(screen).toContain("line-14: argument-detail-14");
+		expect(screen).toContain("less");
+		h.press("escape");
+		expect(await pending).toBe("deny");
+	});
+
+	it("respects display.approvalDetails overrides regardless of toolActivity", async () => {
+		const isolated = Settings.isolated();
+		cfgDisplayApprovalDetails.set(isolated, "compact");
+		const compact = makeHarness({ settings: isolated, toolActivity: "concise", columns: 80, rows: 40 });
+		const compactPending = compact.controller.showCollabAwareApproval({
+			full: "Allow tool: write\nPath: foo.ts\nContent:\nsecret-line-two",
+			compact: "Allow tool: write\nPath: foo.ts · Content: …",
+		});
+		const compactScreen = compact.screen();
+		expect(compactScreen).not.toContain("secret-line-two");
+		expect(compactScreen).toContain("details");
+		compact.press("escape");
+		expect(await compactPending).toBe("deny");
+
+		cfgDisplayApprovalDetails.set(isolated, "full");
+		const full = makeHarness({ settings: isolated, toolActivity: "detailed", columns: 80, rows: 40 });
+		const fullPending = full.controller.showCollabAwareApproval({
+			full: "Allow tool: write\nPath: foo.ts\nContent:\nsecret-line-two",
+			compact: "Allow tool: write\nPath: foo.ts · Content: …",
+		});
+		const fullScreen = full.screen();
+		expect(fullScreen).toContain("secret-line-two");
+		expect(fullScreen).toContain("less");
+		full.press("escape");
+		expect(await fullPending).toBe("deny");
+	});
+
+	it("wraps long single-line details and scrolls when taller than half the viewport", async () => {
+		const isolated = Settings.isolated();
+		const h = makeHarness({ settings: isolated, toolActivity: "concise", columns: 50, rows: 24 });
+		const tailMarker = "TAIL_MARKER_END";
+		const longCmd = `Command: ${Array.from({ length: 40 }, (_, i) => `segment_${i}_payload`).join(" ")} ${tailMarker}`;
+		const pending = h.controller.showCollabAwareApproval({
+			full: `Allow tool: bash\n${longCmd}`,
+			compact: `Allow tool: bash\n${longCmd}`,
+		});
+		const initialScreen = h.screen();
+		expect(initialScreen).toContain("segment_0_payload");
+		expect(initialScreen).not.toContain(tailMarker);
+		h.press("pageDown", "pageDown");
+		const scrolledScreen = h.screen();
+		expect(scrolledScreen).toContain(tailMarker);
+		h.press("escape");
+		expect(await pending).toBe("deny");
 	});
 });
 

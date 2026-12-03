@@ -969,6 +969,49 @@ export const cfgDisplayToolActivity = register({
 /** {@link cfgDisplayToolActivity}'s value. */
 export type ToolActivityMode = (typeof TOOL_ACTIVITY_MODES)[number];
 
+/** How tool-approval prompts show call details on open. */
+export const APPROVAL_DETAILS_MODES = ["auto", "full", "compact"] as const;
+
+export const cfgDisplayApprovalDetails = register({
+	id: "display.approvalDetails",
+	type: "enum",
+	values: APPROVAL_DETAILS_MODES,
+	default: "auto",
+	ui: {
+		tab: "appearance",
+		group: "Display",
+		label: "Approval Prompt Details",
+		description:
+			"Whether tool-approval prompts start with full details or a compact summary (auto shows full details when Tool Activity is concise or hidden)",
+		options: [
+			{
+				value: "auto",
+				label: "Auto",
+				description: "Start with full details when Tool Activity is concise or hidden; compact otherwise",
+			},
+			{
+				value: "full",
+				label: "Full",
+				description: "Always open approval prompts with full tool call details",
+			},
+			{
+				value: "compact",
+				label: "Compact",
+				description: "Open approval prompts summarized to a compact row until expanded",
+			},
+		],
+	},
+});
+
+/** {@link cfgDisplayApprovalDetails}'s value. */
+export type ApprovalDetailsMode = (typeof APPROVAL_DETAILS_MODES)[number];
+
+/** Whether an approval prompt should start expanded for `mode` and `toolActivity`. */
+export function shouldExpandApprovalDetails(mode: ApprovalDetailsMode, toolActivity: ToolActivityMode): boolean {
+	if (mode === "full") return true;
+	if (mode === "compact") return false;
+	return toolActivity !== "detailed";
+}
 export const cfgDisplayShowTokenUsage = register({
 	id: "display.showTokenUsage",
 	type: "boolean",
