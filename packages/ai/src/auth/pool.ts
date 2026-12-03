@@ -150,16 +150,6 @@ export class CredentialPool implements CredentialsApi {
 		this.#options.onReset(provider);
 	}
 
-	/** Re-list one provider and adopt its persisted rows in memory. */
-	reloadProvider(provider: string): StoredAuthCredential[] {
-		const rows = this.#store.listAuthCredentials(provider);
-		this.replace(
-			provider,
-			rows.map(row => ({ id: row.id, credential: row.credential })),
-		);
-		return rows;
-	}
-
 	/** Persist a login-entered API key. */
 	async storeLoginApiKey(provider: string, key: string): Promise<void> {
 		const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };

@@ -458,13 +458,6 @@ export class ModelBrowserState {
 		return count;
 	}
 
-	/** Base rows matching the query, best first (rule dropped); undefined while the query is blank. */
-	get queryMatches(): readonly ModelBrowserItem[] | undefined {
-		if (!this.query.trim()) return undefined;
-		this.#syncCreditClock();
-		return this.#visible().filter((row): row is ModelBrowserItem => !isSeparator(row));
-	}
-
 	/** Whether `item`'s window is smaller than the session (flagged rows; hosts compact before switching). */
 	isOverContext(item: ModelBrowserItem): boolean {
 		if (!this.#markOverContext() || this.#contextTokens <= 0) return false;
