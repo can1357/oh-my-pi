@@ -10,7 +10,8 @@ async function runCliProcess(args: string[], env: Record<string, string>) {
 	const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
-		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir(), ...env },
+		// A lone delimiter names no overlay yet stays set, so `.env` files cannot fill it at startup.
+		env: { ...process.env, NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir(), PI_CONFIG_FILES: path.delimiter, ...env },
 	});
 	const [exitCode, output, error] = await Promise.all([
 		proc.exited,

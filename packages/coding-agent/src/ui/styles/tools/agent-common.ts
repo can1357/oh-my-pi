@@ -98,11 +98,6 @@ export function styledLines(theme: Theme, tokens: string | undefined, text: stri
 	return text.split("\n").map(line => (tokens ? theme.style(tokens, line) : line));
 }
 
-/** A head row cut to the width. */
-export function headRow(text: string, width: number): string {
-	return visibleWidth(text) > width ? truncate(text, width) : text;
-}
-
 /** A row's resolved-model badge ({@link feedModelBadge}) styled: the thinking glyph accent, the rest dim; "" when nothing fits. */
 export function styledModelBadge(theme: Theme, model: FeedModel, width: number): string {
 	const badge = feedModelBadge(key => theme.symbols.symbol(key), model, width);

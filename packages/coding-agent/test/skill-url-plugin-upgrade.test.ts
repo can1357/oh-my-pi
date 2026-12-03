@@ -487,6 +487,18 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		}
 	});
 
+	it("a miss on an unknown skill name does not rebuild the base system prompt for on-disk rule edits", async () => {
+		fs.writeFileSync(path.join(tempDir, "AGENTS.md"), "Project note version one.");
+		const session = await startSession();
+		const basePrompt = session.baseSystemPrompt;
+		expect(basePrompt.join("\n")).toContain("Project note version one.");
+		fs.writeFileSync(path.join(tempDir, "AGENTS.md"), "Project note version two.");
+		writeProjectSkill(tempDir, "skill-added-since-start", "Added after the session started.");
+		expect(await readText(session, "skill://no-such-skill")).toContain("Unknown skill: no-such-skill");
+		expect(await readText(session, "skill://skill-added-since-start")).toContain("Added after the session started.");
+		expect(session.baseSystemPrompt).toEqual(basePrompt);
+	});
+
 	it("a copied list resolves a namespaced skill the holder's current list gained, and bare paths in the older skill", async () => {
 		const skill = (name: string, dir: string): AgentSession["skills"][number] => ({
 			name,
