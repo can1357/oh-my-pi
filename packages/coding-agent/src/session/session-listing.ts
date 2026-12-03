@@ -19,6 +19,7 @@ import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
+	isSessionLeaseHeld,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "./session-storage";
@@ -1963,6 +1964,59 @@ export async function findSessionFiles(
 			: storage.listFilesSync(sessionsRoot, "*/*.jsonl");
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
+}
+
+/** The one form a caller-chosen session id may take: a lowercase UUID. */
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A caller-chosen id for a new session that is not a lowercase UUID, or that a session already carries. */
+export class SessionIdError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionIdError";
+	}
+}
+
+/**
+ * Fail unless `sessionId` is a lowercase UUID. Lookups that may also create the session check it first, so an id
+ * prefix never opens another session.
+ * @throws SessionIdError naming the malformed id.
+ */
+export function assertSessionIdFormat(sessionId: string): void {
+	if (!SESSION_ID_RE.test(sessionId)) {
+		throw new SessionIdError(`Session id ${JSON.stringify(sessionId)} is not a lowercase UUID.`);
+	}
+}
+
+/**
+ * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
+ * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
+ */
+export async function resolveExplicitSessionId(
+	sessionId: string,
+	options: { sessionDir?: string; resume: "never" | "local" | "global" },
+	storage: SessionStorage = defaultSessionStorage(),
+): Promise<"resume" | "create"> {
+	assertSessionIdFormat(sessionId);
+	const { sessionDir, resume } = options;
+	if (sessionDir !== undefined) await storage.refresh?.();
+	// Key-indexed storages match only `*`, `*.ext` and exact names, so list `*.jsonl` and filter by id.
+	const localHit =
+		sessionDir !== undefined &&
+		storage.listFilesSync(sessionDir, "*.jsonl").some(file => sessionIdFromSessionPath(file) === sessionId);
+	if (localHit) {
+		if (resume !== "never") return "resume";
+	} else if (
+		(await findSessionFiles(sessionId, getSessionsDir(), storage)).some(
+			file => sessionIdFromSessionPath(file) === sessionId,
+		)
+	) {
+		if (resume === "global") return "resume";
+	} else if (isSessionLeaseHeld(sessionId) !== true) {
+		return "create";
+	}
+	throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }
 
 /**

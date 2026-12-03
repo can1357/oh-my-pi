@@ -386,6 +386,35 @@ describe("routing hint failure caching and shutdown", () => {
 			stop();
 		}
 	});
+
+	// #13291: a session with no hint to serve (no MCP eval namespace) created skill-descriptions.db at startup.
+	it("creates its database only when a hint is first looked up", async () => {
+		const dbPath = path.join(tempDir, "hints.db");
+		let opened: SkillDescriptionStore | undefined;
+		let opens = 0;
+		const catalog = new RoutingHintCatalog({
+			store: () => {
+				opens++;
+				opened = SkillDescriptionStore.open(dbPath);
+				return opened;
+			},
+			compress: fast(async () => compressed),
+		});
+		try {
+			expect(catalog.hints([])).toEqual([]);
+			catalog.startCompression();
+			await catalog.waitForPending();
+			expect(fs.existsSync(dbPath)).toBe(false);
+
+			catalog.hints([request()]);
+			catalog.hints([request("other")]);
+			await catalog.waitForPending();
+			expect(opens).toBe(1);
+			expect(storedDescriptions(dbPath)).toEqual([compressed, compressed]);
+		} finally {
+			await opened?.close();
+		}
+	});
 });
 
 describe("previewSkillDescription", () => {

@@ -17,7 +17,7 @@ import { resolveResumableSession } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
 import { installSessionStorageForCommand } from "../cli/session-arg";
 
-import { cfgSecretsEnabled } from "../secrets/settings";
+import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "./settings";
 
 export default class Share extends Command {
@@ -63,13 +63,16 @@ export default class Share extends Command {
 		}
 		// Settings resolve against the session's own project so its
 		// share.redactSecrets/secrets.enabled policy governs, not the invoking cwd's.
-		const settings = await Settings.loadReadOnly({ cwd: sm.getCwd() });
-		// Same leak boundary as /share: a share blob leaves the machine, so honor
-		// share.redactSecrets with the full obfuscator built against the session's
-		// own project directory (its secrets.yml, not the invoking cwd's).
+		const cwd = sm.getCwd();
+		const settings = await Settings.loadReadOnly({ cwd });
+		const mode = cfgSecretsEnabled.get(settings);
 		const obfuscator =
-			cfgShareRedactSecrets.get(settings) && cfgSecretsEnabled.get(settings)
-				? await buildSecretObfuscator(sm.getCwd(), getAgentDir())
+			cfgShareRedactSecrets.get(settings) && isSecretsPasteEnabled(mode)
+				? await buildSecretObfuscator({
+						cwd,
+						agentDir: getAgentDir(),
+						includeScanner: isSecretsScannerEnabled(mode),
+					})
 				: undefined;
 
 		const result = await shareSession(sm, {

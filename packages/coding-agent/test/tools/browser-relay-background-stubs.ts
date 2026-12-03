@@ -26,6 +26,8 @@ export const probe = {
 	/** Relay messages the worker sent, decoded from the `relay` frames of every native port. */
 	sent: [] as Array<Record<string, unknown>>,
 	searchCalls: [] as unknown[],
+	/** What `chrome.downloads.search` answers. */
+	searchResult: [] as unknown[],
 	/** `chrome.tabs.sendMessage` calls: tab and message. */
 	tabMessages: [] as Array<{ tabId: number; message: unknown }>,
 	/** `chrome.scripting.executeScript` calls that injected files. */
@@ -208,10 +210,11 @@ globals.chrome = {
 				downloads: {
 					search: async (query: unknown) => {
 						probe.searchCalls.push(query);
-						return [{ id: 7, filename: "/tmp/report.pdf", state: "complete" }];
+						return probe.searchResult;
 					},
 					onCreated: event("downloadsOnCreated"),
 					onChanged: event("downloadsOnChanged"),
+					onDeterminingFilename: event("downloadsOnDeterminingFilename"),
 				},
 			}
 		: {}),

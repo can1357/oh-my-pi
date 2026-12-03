@@ -773,5 +773,47 @@ for (const store of STORES) {
 				TIMEOUT,
 			);
 		}
+
+		for (const timing of ["at once", "after the leaf moved to its parent", "while its write is held"] as const) {
+			it(
+				`moves a sampling_change recorded while a discard is in flight onto the marker (${timing})`,
+				async () => {
+					const s = await open(userLine("m1", null, "a turn"));
+					try {
+						const failed = s.manager.appendMessage(createAssistantMessage("a failed reply"));
+						await s.manager.flush();
+						if (timing === "after the leaf moved to its parent") s.manager.branch("m1");
+						if (timing === "while its write is held") s.gates.write.armed = true;
+						const discard = s.manager.discardEntryDurably(failed);
+						if (timing === "while its write is held") await s.gates.write.reached.promise;
+						s.manager.appendSamplingChange({ temperature: 0.4 });
+						s.gates.write.open.resolve();
+						await discard;
+						await s.manager.flush();
+						expectSameSession(s);
+						const marker =
+							s.manager.getEntries().find(entry => entry.type === "branch_summary")?.id ?? "no marker";
+						const sampling = s.manager.getEntries().find(entry => entry.type === "sampling_change");
+						expect(sampling).toMatchObject({ parentId: marker, activeLeafId: marker });
+						expect(s.manager.getBranch().map(entry => entry.id)).toEqual(["m1", marker]);
+						await s.manager.close();
+						const reopened = await SessionManager.open(s.file, s.dir, await s.connect(), {
+							suppressBreadcrumb: true,
+						});
+						try {
+							const reloadedSampling = reopened.getEntries().find(entry => entry.type === "sampling_change");
+							expect(reloadedSampling).toMatchObject({ parentId: marker, activeLeafId: marker });
+							expect(reopened.getBranch().map(entry => entry.id)).toEqual(["m1", marker]);
+						} finally {
+							await reopened.close();
+						}
+					} finally {
+						s.gates.write.open.resolve();
+						await s.manager.close().catch(() => undefined);
+					}
+				},
+				TIMEOUT,
+			);
+		}
 	});
 }

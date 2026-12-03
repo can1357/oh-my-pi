@@ -109,10 +109,6 @@ export class RpcHostUriBridge {
 		this.#router = router;
 	}
 
-	getSchemes(): string[] {
-		return Array.from(this.#definitions.keys());
-	}
-
 	/**
 	 * Replace the registered set of host URI schemes. Previously registered
 	 * schemes that no longer appear in the new set are unregistered from the
