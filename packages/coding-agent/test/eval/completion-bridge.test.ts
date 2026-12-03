@@ -901,6 +901,30 @@ describe("runEvalCompletion role suffixes, built-in roles and tier names", () =>
 		expect(spy.mock.calls[0]?.[2]?.reasoning).toBe(Effort.Low);
 	});
 
+	it("journals a suffixed role request under the role name, not the suffix", async () => {
+		mockCompletions(0);
+		const sessionManager = SessionManager.inMemory();
+		const base = makeSession({ available: [makeReasoningModel("fast1")] });
+		base.settings.setModelRole("fastrole", "p/fast1");
+		const session = { ...base, sessionManager } as ToolSession;
+
+		await complete(session, { model: "@fastrole:low" });
+
+		const journaled = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+		expect(journaled).toHaveLength(1);
+		expect(journaled[0]).toMatchObject({ role: "fastrole" });
+	});
+
+	it("matches a model-keyed fallback chain at the effort the role configures", async () => {
+		const spy = mockCompletions(1, assistant({ text: "fallback answer" }));
+		const base = makeSession({ available: [makeReasoningModel("fast1"), makeModel("p", "fallback")], chains: { "p/fast1:low": ["p/fallback"] } });
+		base.settings.setModelRole("fastrole", "p/fast1:low");
+		const session = base;
+
+		expect(await complete(session, { model: "@fastrole" })).toMatchObject({ details: { model: "p/fallback" } });
+		expect(calledIds(spy)).toEqual(["fast1", "fallback"]);
+	});
+
 	it("resolves a built-in role with no modelRoles entry, such as @smol", async () => {
 		const spy = mockCompletions(0);
 		const session = makeSession({ roles: {}, available: [makeModel("p", "claude-haiku-5-5")] });

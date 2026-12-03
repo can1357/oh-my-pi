@@ -24,6 +24,7 @@ import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { formatModelSelectorValue, splitThinkingSuffix } from "../config/model-selector";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
@@ -332,7 +333,8 @@ function resolveRoleCandidates(requested: string, role: string, session: ToolSes
 	if (!resolved.model) return [];
 	const candidates: CompletionCandidate[] = [
 		{
-			selector: requested,
+			// The resolved model at its effort, so fallback chains keyed by model and effort still match.
+			selector: formatModelSelectorValue(formatModelString(resolved.model), resolved.thinkingLevel),
 			model: resolved.model,
 			...reasoningForCandidate("default", resolved.model, resolved.thinkingLevel),
 		},
@@ -596,7 +598,7 @@ export async function runEvalCompletion(
 	}
 	const { prompt, model: modelArg, system, schema } = parsed;
 	const requested = modelArg ?? "default";
-	const role = requested.startsWith("@") ? requested.slice(1) : undefined;
+	const role = requested.startsWith("@") ? splitThinkingSuffix(requested, 1).base.slice(1) : undefined;
 	const tier = requestedTier(requested);
 	const candidates = tier
 		? resolveTierCandidates(tier, options.session)
