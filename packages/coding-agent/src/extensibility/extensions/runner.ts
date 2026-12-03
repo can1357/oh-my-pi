@@ -2443,10 +2443,14 @@ export class ExtensionRunner {
 					if (event.type === "session.compacting" && handlerResult) {
 						const next = handlerResult as SessionCompactingResult;
 						const prior = result as SessionCompactingResult | undefined;
-						// prompt/context: last handler that sets each field wins. preserveData: shallow-merged by key.
+						// context: concatenated in handler order. prompt: last handler that sets it wins.
+						// preserveData: shallow-merged by key, later handlers win on a colliding key.
+						const context =
+							prior?.context || next.context ? [...(prior?.context ?? []), ...(next.context ?? [])] : undefined;
 						result = {
 							...prior,
 							...next,
+							...(context ? { context } : {}),
 							...(prior?.preserveData || next.preserveData
 								? { preserveData: { ...prior?.preserveData, ...next.preserveData } }
 								: {}),
