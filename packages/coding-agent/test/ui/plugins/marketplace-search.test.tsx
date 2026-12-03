@@ -113,6 +113,19 @@ describe("/marketplace plugin picker search", () => {
 		expect(paint()).not.toContain("> q");
 	});
 
+	test("a rebound confirm key picks the highlighted plugin instead of landing in the query", () => {
+		setKeybindings(KeybindingsManager.inMemory({ "tui.select.confirm": "q" }));
+		const picked: unknown[][] = [];
+		const { paint, press, typeText } = mount({
+			onSelect: (...args) => picked.push(args),
+			onCancel: () => {},
+		});
+		typeText("plugin-27");
+		press("q");
+		expect(picked).toEqual([["plugin-27", "omp", undefined]]);
+		expect(paint()).not.toContain("plugin-27q");
+	});
+
 	test("a navigation key rebound to a letter is typed into the query", () => {
 		setKeybindings(KeybindingsManager.inMemory({ "tui.select.up": "k" }));
 		const { paint, typeText } = mount();
