@@ -2,19 +2,20 @@
  * Session-scoped manager for agent output IDs.
  *
  * Keeps every subagent output id unique within a session without polluting the
- * common case with bookkeeping. With cross-instance messaging enabled, digit-only
- * names get an `Agent` prefix to distinguish them from PIDs. Repeated names, found
- * without regard to letter case, get a numeric suffix (e.g. "Anna", "anna-2",
- * "Anna-3"). With a parent prefix, ids are nested under it (e.g. "Anna.Bob") so
- * hierarchical outputs stay grouped.
+ * common case with bookkeeping. A requested name is cleaned to `A-Za-z0-9_-`.
+ * With cross-instance messaging enabled, digit-only names get an `Agent` prefix to
+ * distinguish them from PIDs. Repeated names, found without regard to letter case,
+ * get a numeric suffix (e.g. "Anna", "anna-2", "Anna-3"). With a parent prefix, ids
+ * are nested under it (e.g. "Anna.Bob") so hierarchical outputs stay grouped.
  *
  * This enables reliable agent:// URL resolution and prevents artifact
  * collisions across repeated or nested task invocations.
  */
 import * as fs from "node:fs/promises";
-import { ADVISOR_TRANSCRIPT_STEM } from "../advisor/transcript-names";
+import { ADVISOR_TRANSCRIPT_STEM, JSONL_SUFFIX } from "../advisor/transcript-names";
 import type { Settings } from "../config/settings";
 import { RESERVED_AGENT_IDS } from "../session/artifacts-dir-entries";
+import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { cfgTaskCrossInstance } from "./settings";
 /** HUD expander click target reserved by the allocator so it cannot name a subagent. */
 export const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
@@ -23,8 +24,10 @@ export const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
  * Manages agent output ID allocation to ensure uniqueness.
  *
  * Repeated allocations of a name, found without regard to letter case, get a
- * `-2`, `-3`, … suffix. On resume, scans existing output and child-session files
- * so prior state is never overwritten.
+ * `-2`, `-3`, … suffix. The fixed entries of the session folder are taken for an
+ * id without a parent prefix. On resume, scans existing output and child-session
+ * files (a nested manager, the folder of its parent's children) so prior state is
+ * never overwritten.
  */
 export class AgentOutputManager {
 	#initialized = false;
@@ -36,11 +39,22 @@ export class AgentOutputManager {
 	 */
 	readonly #taken = new Set<string>();
 	readonly #getArtifactsDir: () => string | null;
+	readonly #getSessionFile: (() => string | undefined) | undefined;
 	readonly #parentPrefix: string | undefined;
 	readonly #settings: Settings | undefined;
 
-	constructor(getArtifactsDir: () => string | null, options?: { parentPrefix?: string; settings?: Settings }) {
+	/**
+	 * @param getArtifactsDir The session folder, scanned on the first allocation.
+	 * @param options.parentPrefix The id of the agent whose children this manager names.
+	 * @param options.getSessionFile That agent's session file. Its children's transcripts are
+	 *   written in the file's path without `.jsonl`, so a nested manager scans that folder.
+	 */
+	constructor(
+		getArtifactsDir: () => string | null,
+		options?: { parentPrefix?: string; getSessionFile?: () => string | undefined; settings?: Settings },
+	) {
 		this.#getArtifactsDir = getArtifactsDir;
+		this.#getSessionFile = options?.getSessionFile;
 		this.#parentPrefix = options?.parentPrefix;
 		this.#settings = options?.settings;
 		// Reserve the advisor transcript stem: a subagent allocated this id would
@@ -52,8 +66,9 @@ export class AgentOutputManager {
 		this.#taken.add(PINNED_HUD_TOGGLE_ID.toLowerCase());
 		// Reserve each fixed entry of the session folder: an id equal to one would
 		// write into it or take it as its own folder, and a `/tan` clone that fails
-		// to start removes its folder.
-		for (const id of RESERVED_AGENT_IDS) this.#taken.add(id.toLowerCase());
+		// to start removes its folder. A prefixed id `<parent>.<name>` always holds a
+		// dot and is written in its parent's folder, so it cannot name such an entry.
+		if (!this.#parentPrefix) for (const id of RESERVED_AGENT_IDS) this.#taken.add(id.toLowerCase());
 	}
 
 	/**
@@ -67,8 +82,15 @@ export class AgentOutputManager {
 		this.#initialized = true;
 	}
 
+	/** The folder that holds the transcripts of the ids this manager hands out. */
+	#scanDir(): string | null {
+		const sessionFile = this.#parentPrefix ? this.#getSessionFile?.() : undefined;
+		if (sessionFile?.endsWith(JSONL_SUFFIX)) return sessionFile.slice(0, -JSONL_SUFFIX.length);
+		return this.#getArtifactsDir();
+	}
+
 	async #seedFromDisk(): Promise<void> {
-		const dir = this.#getArtifactsDir();
+		const dir = this.#scanDir();
 		if (!dir) return;
 
 		let files: string[];
@@ -128,12 +150,17 @@ export class AgentOutputManager {
 	/**
 	 * Allocate a unique ID.
 	 *
+	 * The name is first cleaned to `A-Za-z0-9_-` (a path part such as `./` would let it
+	 * name an entry of the session folder, or a path outside it); a name that cleans to
+	 * nothing gets a generated one.
+	 *
 	 * @param id Requested ID (e.g., "Anna")
 	 * @returns Unique ID ("Anna" first, then "Anna-2", "Anna-3", …)
 	 */
 	async allocate(id: string): Promise<string> {
 		await this.#ensureInitialized();
-		const usePrefix = /^\d+$/.test(id) && this.#settings && cfgTaskCrossInstance.get(this.#settings);
-		return this.#allocateUnique(usePrefix ? `Agent${id}` : id);
+		const name = sanitizeAgentId(id) ?? generateTaskName();
+		const usePrefix = /^\d+$/.test(name) && this.#settings && cfgTaskCrossInstance.get(this.#settings);
+		return this.#allocateUnique(usePrefix ? `Agent${name}` : name);
 	}
 }
