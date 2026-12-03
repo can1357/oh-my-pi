@@ -6,7 +6,6 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
-import { type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { renderRows, transcriptText } from "../../helpers/mode-terminal";
 import {
 	assistantMessage,
@@ -16,6 +15,7 @@ import {
 	useInteractiveMode,
 	zeroUsage,
 } from "../../helpers/tcodingagen17";
+import { footerTitles } from "../../helpers/turn-footers";
 
 const CMD = "which psql";
 const READ_PATH = "src/index.ts";
@@ -29,14 +29,6 @@ const readCall = (id: string, path = READ_PATH): ToolCall => ({
 });
 const reply = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]) =>
 	assistantMessage(content, { stopReason, timestamp: 2 });
-
-/** Every node under `node` (itself included) with native role `role`. */
-function withRole(node: UiNode, role: string): UiNode[] {
-	return untrack(() => {
-		const own = (node.props() as { role?: unknown }).role === role ? [node] : [];
-		return [...own, ...node.children().flatMap(child => withRole(child, role))];
-	});
-}
 
 describe("EventController retracts tool cards of superseded turns", () => {
 	const fixture = useInteractiveMode({ streaming: true });
@@ -87,10 +79,12 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		expect(countCommand()).toBe(1);
 	});
 
+	const billed = (input: number) => ({ ...zeroUsage, input, output: 10, totalTokens: input + 10 });
+	const answer = (text: string, stopReason: AssistantMessage["stopReason"], input: number) =>
+		assistantMessage(text, { stopReason, timestamp: 2, usage: billed(input) });
+	const footers = () => footerTitles(fixture.mode.shell.transcript.blocks().map(block => block.node));
+
 	it("keeps a TTSR-rewound request inside the turn: one usage line, at the turn's end", async () => {
-		const billed = (input: number) => ({ ...zeroUsage, input, output: 10, totalTokens: input + 10 });
-		const answer = (text: string, stopReason: AssistantMessage["stopReason"], input: number) =>
-			assistantMessage(text, { stopReason, timestamp: 2, usage: billed(input) });
 		await send({ type: "agent_start" });
 		ttsrRewind(true);
 		await send(
@@ -104,12 +98,25 @@ describe("EventController retracts tool cards of superseded turns", () => {
 		);
 
 		// The rewound request's usage carries into the re-run's footer: one footer, on the answer, with both requests.
-		const footers = fixture.mode.shell.transcript
-			.blocks()
-			.flatMap(block =>
-				withRole(block.node, "omp.turn.usage").map(footer => (footer.props() as { title?: unknown }).title),
-			);
-		expect(footers).toEqual([expect.stringContaining("520 tokens")]);
+		expect(footers()).toEqual([expect.stringContaining("520 tokens")]);
+	});
+
+	it("shows a TTSR-rewound request's usage on its own reply when the rerun never comes", async () => {
+		await send({ type: "agent_start" });
+		ttsrRewind(true);
+		const draft = answer("draft", "aborted", 200);
+		await send(
+			{ type: "message_start", message: reply([], "stop") },
+			{ type: "message_end", message: draft },
+			{ type: "agent_end", messages: [draft] },
+		);
+		// agent_end arrives while the rewind is still pending: the turn is not over yet.
+		expect(footers()).toEqual([]);
+
+		// The rewind is cancelled (or its rerun skipped): the rewound request was the turn's last.
+		ttsrRewind(false);
+		await send({ type: "ttsr_rewind_cancelled" });
+		expect(footers()).toEqual([expect.stringContaining("210 tokens")]);
 	});
 
 	it("retracts a TTSR-rewound turn's tool card so the re-run renders it once", async () => {

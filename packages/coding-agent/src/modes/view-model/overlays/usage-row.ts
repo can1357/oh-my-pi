@@ -59,6 +59,11 @@ export class TurnUsageTally {
 		this.#output += usage.output + (usage.orchestration?.output ?? 0);
 		this.#cost += usage.cost.total;
 		if (message.stopReason === "toolUse" || options?.ended === false) return undefined;
+		return this.close(message, turnStartedAt);
+	}
+
+	/** Ends the run at `message`, its last counted request: returns the run's summary and starts over. */
+	close(message: AssistantMessage, turnStartedAt: number | undefined): TurnUsageSummary | undefined {
 		const summary =
 			this.#input + this.#output > 0 || this.#cost > 0
 				? {

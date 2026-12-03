@@ -408,6 +408,12 @@ export class TtsrCoordinator {
 		this.#resumePromise = undefined;
 	}
 
+	/** Ends a rewind whose rerun will not run: the rewound request stays the last of its turn. */
+	#cancelRewind(): void {
+		this.#host.emitSessionEvent({ type: "ttsr_rewind_cancelled" }).catch(() => {});
+		this.resolveResume();
+	}
+
 	#ensureResumePromise(): void {
 		if (this.#resumePromise) return;
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -817,7 +823,7 @@ export class TtsrCoordinator {
 					this.#pendingInjections = [];
 					this.#pendingExcerpts = {};
 					this.#perToolInjections.clear();
-					this.resolveResume();
+					this.#cancelRewind();
 					return;
 				}
 				this.#abortPending = false;
@@ -879,8 +885,8 @@ export class TtsrCoordinator {
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",
 					generation,
-					onSkip: () => this.resolveResume(),
-					onError: () => this.resolveResume(),
+					onSkip: () => this.#cancelRewind(),
+					onError: () => this.#cancelRewind(),
 				});
 			},
 			{ delayMs: 50 },
