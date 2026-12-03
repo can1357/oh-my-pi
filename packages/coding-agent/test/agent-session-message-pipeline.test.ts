@@ -54,9 +54,11 @@ import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
 import { createTestImageDescriptions } from "./helpers/image-description";
 
 const MINI = getBundledModel("openai", "gpt-4o-mini");
@@ -298,6 +300,71 @@ describe("AgentSession message pipeline", () => {
 		sessions.push(session);
 		return { session, sessionManager };
 	}
+
+	it("restores saved /sampling overrides on switch and startup without carrying them into /new", async () => {
+		using tempDir = TempDir.createSync("@pi-sampling-");
+		const sessionDir = tempDir.join("sessions");
+		const manager = SessionManager.create(tempDir.path(), sessionDir);
+		const scripted = scriptedApi();
+		const model = localModel(scripted.api);
+		const settings = isolated({ temperature: 0.3, topP: 0.7, topK: 16 });
+		const { session } = await sdkSession(model, { sessionManager: manager, cwd: tempDir.path(), settings });
+		const command = acpSlash(session);
+		const file = session.sessionFile!;
+		const before = manager.getLeafId();
+		await command.run("/sampling temperature 0");
+		await command.run("/sampling top_p 1");
+		await command.run("/sampling top_k 32");
+		expect(manager.getLeafId()).toBe(before);
+
+		// Configure before the first prompt: /new must leave an actually resumable file behind.
+		expect(await session.newSession()).toBe(true);
+		await session.sendUserMessage("Fresh session");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.3, topP: 0.7, topK: 16 });
+		expect(await session.switchSession(file, { keepModel: true })).toBe(true);
+		await session.sendUserMessage("Switched back");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 1, topK: 32 });
+
+		await command.run("/sampling top_p default");
+		expect(await session.newSession()).toBe(true);
+		const reopened = await SessionManager.open(file, sessionDir, undefined, { throwIfMissing: true });
+		const resumed = await sdkSession(model, { sessionManager: reopened, cwd: tempDir.path(), settings });
+		await resumed.session.sendUserMessage("Resumed from disk");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 0.7, topK: 32 });
+	});
+
+	it("keeps /sampling overrides across settings changes and rejects invalid values without changing requests", async () => {
+		const scripted = scriptedApi();
+		const settings = isolated({ temperature: 0.3, topP: 0.7 });
+		const { session, sessionManager } = await sdkSession(localModel(scripted.api), { settings });
+		const tui = tuiSlash({ session, sessionManager, settings });
+		expect(await tui.run("/sampling temperature .5")).toBe(true);
+		expect(await tui.run("/sampling top_p 0")).toBe(true);
+		expect(await tui.run("/sampling top_k 10")).toBe(true);
+		cfgTemperature.override(settings, 0.8);
+		cfgTopP.override(settings, 0.9);
+
+		const command = acpSlash(session);
+		for (const input of [
+			"/sampling temperature Infinity",
+			"/sampling temperature 0x1",
+			"/sampling top_p 1.01",
+			"/sampling top_k 1.5",
+			"/sampling top_k -1",
+			"/sampling top_k 20 extra",
+			"/sampling min_p 0.5",
+		]) {
+			expect(await command.run(input)).toEqual({ consumed: true, failed: true });
+		}
+		await session.sendUserMessage("Use the overrides");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.5, topP: 0, topK: 10 });
+
+		expect(await tui.run("/sampling temperature default")).toBe(true);
+		expect(await tui.run("/sampling")).toBe(true);
+		expect(tui.showStatus).toHaveBeenLastCalledWith("temperature: 0.8, top_p: 0, top_k: 10");
+		await session.sendUserMessage("Use the configured temperature");
+		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0.8, topP: 0, topK: 10 });
+	});
 
 	/** An SDK session whose only tool is `tool`; the first request calls it, later ones finish. */
 	function toolTurnSession(tool: string, args: Record<string, unknown>, options: Partial<CreateAgentSessionOptions>) {

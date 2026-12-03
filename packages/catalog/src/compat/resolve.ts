@@ -17,21 +17,25 @@
  */
 import { Effort, THINKING_EFFORTS } from "../effort";
 import { classifyEndpointHosts, hasLocalLoopbackBaseUrl, modelMatchesHost } from "../hosts";
-import type {
-	Api,
-	CatalogPolicyInputs,
-	CompatOf,
-	ModelSpec,
-	OpenAICompat,
-	ResolvedAnthropicCompat,
-	ResolvedBedrockCompat,
-	ResolvedDevinCompat,
-	ResolvedGoogleCompat,
-	ResolvedOllamaCompat,
-	ResolvedOpenAICompat,
-	ResolvedOpenAIResponsesCompat,
-	ResolvedOpenAISharedCompat,
-	ThinkingConfig,
+import {
+	type Api,
+	type CatalogPolicyInputs,
+	type CompatOf,
+	type Model,
+	type ModelSpec,
+	type OpenAICompat,
+	type ResolvedAnthropicCompat,
+	type ResolvedBedrockCompat,
+	type ResolvedDevinCompat,
+	type ResolvedGoogleCompat,
+	type ResolvedOllamaCompat,
+	type ResolvedOpenAICompat,
+	type ResolvedOpenAIResponsesCompat,
+	type ResolvedOpenAISharedCompat,
+	SAMPLING_PARAMETER_NAMES,
+	type SamplingParameterName,
+	STANDARD_SAMPLING_PARAMETERS,
+	type ThinkingConfig,
 } from "../types";
 import { isOfficialCodexApiUrl } from "../wire/codex";
 import {
@@ -48,6 +52,7 @@ import {
 	resolveCascade,
 	resolveCascadeCatalog,
 	resolveCascadeCatalogAxis,
+	resolveCascadeWireAxis,
 } from "./cascade";
 import { compareRevision, parseRevision, type Revision } from "./revision";
 import { classifyModel, stripThinkingVariantSuffix } from "./taxonomy";
@@ -538,6 +543,7 @@ function detectOpenAICompat(
 		supportsReasoningParams: true,
 		reasoningOpaqueReplay: false,
 		supportsSamplingParams: true,
+		samplingParameters: STANDARD_SAMPLING_PARAMETERS,
 		supportsPenaltyAndStopParams: !(isGrok && reasoningCapable),
 		reasoningEffortMap: {},
 		supportsUsageInStreaming: !isCerebrasHost,
@@ -782,6 +788,7 @@ function resolveOpenAIResponsesPolicy(
 		reasoningEffortMap: {},
 		supportsReasoningParams: true,
 		supportsSamplingParams: true,
+		samplingParameters: STANDARD_SAMPLING_PARAMETERS,
 		supportsPenaltyAndStopParams: !isXaiHost,
 		thinkingFormat,
 		reasoningDisableMode: resolveReasoningDisableMode(thinkingFormat),
@@ -994,7 +1001,7 @@ function resolveBedrockPolicy(spec: ModelSpec<"bedrock-converse-stream">, axes: 
 }
 
 function resolveOllamaPolicy(spec: ModelSpec<"ollama-chat">, axes: ResolvedAxes): ResolvedOllamaCompat {
-	const compat: ResolvedOllamaCompat = { stripThinkingHistory: false };
+	const compat: ResolvedOllamaCompat = { stripThinkingHistory: false, supportsSamplingParams: undefined };
 	applyWireAxes(compat, axes.wire, "ollama-chat");
 	applyCompatOverrides(compat, spec.compat);
 	return compat;
@@ -1029,6 +1036,8 @@ function resolveGooglePolicy(
 		maxImagePayloadBytes: undefined,
 		// Unset keeps the bundled catalog rows byte-identical; the key must exist for `compat` overrides to apply.
 		base64SkipThoughtSignature: undefined,
+		supportsSamplingParams: undefined,
+		samplingParameters: undefined,
 	};
 	applyWireAxes(compat, axes.wire, spec.api);
 	applyCompatOverrides(compat, spec.compat);
@@ -1369,6 +1378,35 @@ function buildResolveTarget(
 	if (identity.family !== undefined) target.family = identity.family;
 	if (identity.revision !== undefined) target.revision = identity.revision;
 	return target;
+}
+
+/** Allowed OpenAI-style knobs, including rules newer than a bundled or cached compat record. */
+export function resolveOpenAISamplingParameters(
+	model: CatalogPolicyInputs,
+	configured: readonly SamplingParameterName[] | undefined,
+): readonly SamplingParameterName[] {
+	if (configured !== undefined) return configured;
+
+	const target = buildResolveTarget(model, resolveIdentity(model));
+	if (model.thinking?.unverified) target.reasoning = false;
+	const allowed = resolveCascadeWireAxis(target, "samplingParameters");
+	return Array.isArray(allowed) && allowed.every(isSamplingParameterName) ? allowed : STANDARD_SAMPLING_PARAMETERS;
+}
+
+function isSamplingParameterName(value: unknown): value is SamplingParameterName {
+	return SAMPLING_PARAMETER_NAMES.some(parameter => parameter === value);
+}
+
+/** Allowed sampling knobs for a provider dispatch; undefined leaves filtering to the adapter. */
+export function resolveSamplingParameters(model: Model<Api>): readonly SamplingParameterName[] | undefined {
+	const compat = model.compat;
+	const configured = compat && "samplingParameters" in compat ? compat.samplingParameters : undefined;
+	if (configured !== undefined) return configured;
+	const records = API_COMPAT_RECORDS[model.api];
+	if (records?.includes("openai") || records?.includes("openai-responses")) {
+		return resolveOpenAISamplingParameters(model, undefined);
+	}
+	return undefined;
 }
 
 function specUsesApi<TApi extends Api>(spec: ModelSpec<Api>, api: TApi): spec is ModelSpec<TApi> {

@@ -3,6 +3,9 @@
 provider "openrouter" {
 	default-model "openai/gpt-5.5"
 	env "OPENROUTER_API_KEY"
+	on-api "openrouter" "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+	}
 	// A keyed `/models` call is filtered by workspace guardrails (model and
 	// provider allow-lists); an anonymous call returns the public roster. A
 	// successful fetch therefore replaces bundled chat rows.
