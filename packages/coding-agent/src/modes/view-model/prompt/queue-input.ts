@@ -160,11 +160,6 @@ function parseEnumeratedList(text: string): EnumeratedList | undefined {
 	return { source, lines, items };
 }
 
-/** Whether text currently forms a sequential queue list, including an unfinished trailing item. */
-export function isQueuedMessageList(text: string): boolean {
-	return parseEnumeratedList(text) !== undefined;
-}
-
 /** Split a sequential numeric, Roman-numeral, or alphabetic list into queue entries. */
 export function splitQueuedMessages(text: string): string[] {
 	const list = parseEnumeratedList(text);

@@ -20,11 +20,11 @@ it("restores RPC todo edits and explicit clears after reloading the session", as
 		const phases: TodoPhase[] = [{ name: "Plan", tasks: [{ content: "Review changes", status: "pending" }] }];
 
 		await client.setTodos(phases);
-		await client.switchSession(sessionFile);
+		await client.switchSession({ sessionPath: sessionFile });
 		expect((await client.getState()).todoPhases).toEqual(phases);
 
 		await client.setTodos([]);
-		await client.switchSession(sessionFile);
+		await client.switchSession({ sessionPath: sessionFile });
 		expect((await client.getState()).todoPhases).toEqual([]);
 	} finally {
 		await client.stop();
