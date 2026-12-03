@@ -1943,7 +1943,7 @@ export function formatSelectorMatchHint(count: number): string {
 }
 
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
-const INVALID_SELECTOR_RE = /is not a valid selector/;
+const INVALID_SELECTOR_RE = /^[\s\S]*?is not a valid selector\.?/;
 /** A query-handler prefix after a comma: `input[name=q], label/Query` reads as one (invalid) CSS list. */
 const LISTED_HANDLER_PREFIX_RE = /,\s*((?:aria|text|xpath|pierce|label|placeholder|testid|alt|title|role)\/)/;
 
@@ -3059,22 +3059,30 @@ export class WorkerCore {
 	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
 	 * Disarms — hangs until the settled race drops it — the moment at least one element
 	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
-	 * toward the zero-match window.
+	 * toward the zero-match window. An endless window (`Number.POSITIVE_INFINITY`) only
+	 * refuses a selector the page cannot parse: one probe for a single match, then it disarms.
 	 */
 	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
+		const parseOnly = afterMs === Number.POSITIVE_INFINITY;
 		const deadline = Date.now() + afterMs;
 		while (!signal.aborted) {
 			let count: number | null = null;
 			try {
-				const handles = await page.$$(resolved);
-				count = handles.length;
-				for (const handle of handles) void handle.dispose().catch(() => undefined);
+				if (parseOnly) {
+					const handle = await page.$(resolved);
+					count = handle ? 1 : 0;
+					void handle?.dispose().catch(() => undefined);
+				} else {
+					const handles = await page.$$(resolved);
+					count = handles.length;
+					for (const handle of handles) void handle.dispose().catch(() => undefined);
+				}
 			} catch (error) {
 				// A selector the page cannot parse never matches: say so now, not at the action deadline.
-				const message = (error instanceof Error ? error.message : String(error)).split("\n", 1)[0]!;
-				if (INVALID_SELECTOR_RE.test(message)) {
+				const message = INVALID_SELECTOR_RE.exec(error instanceof Error ? error.message : String(error))?.[0];
+				if (message) {
 					const prefix = LISTED_HANDLER_PREFIX_RE.exec(selector)?.[1];
 					throw new ToolError(
 						`${label}: ${message}${prefix ? `; a ${prefix} prefix applies to the whole selector and cannot join a CSS list: try each selector in its own call` : ""}`,
@@ -3082,7 +3090,7 @@ export class WorkerCore {
 				}
 				// Otherwise inconclusive (mid-navigation, detached frame) — keep polling without advancing toward failure.
 			}
-			if (count !== null && count > 0) break;
+			if (count !== null && (count > 0 || parseOnly)) break;
 			if (count === 0 && Date.now() >= deadline) {
 				throw new ToolError(`${label} failed fast after ${afterMs}ms${formatSelectorMatchHint(0)}`);
 			}
@@ -3446,7 +3454,11 @@ export class WorkerCore {
 					`tab.waitFor(${JSON.stringify(selector)})`,
 					w,
 					async sig => enrich(await this.#resolveActionHandle(selector, w, sig)),
-					{ selector, zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : undefined },
+					// An explicit timeout waits out zero matches; the endless window still refuses an unparseable selector.
+					{
+						selector,
+						zeroMatchAfterMs: opts?.timeout === undefined ? ZERO_MATCH_FAIL_FAST_MS : Number.POSITIVE_INFINITY,
+					},
 				);
 			},
 			waitForSelector: async (selector, opts) => {
@@ -3477,11 +3489,14 @@ export class WorkerCore {
 					},
 					{
 						selector,
-						// `hidden: true` waits for zero matches — that is success, never a fast-fail.
+						// `hidden: true` waits for zero matches — that is success, never a fast-fail — so it and an explicit
+						// timeout keep only the parse check; `detached` reports Puppeteer's own parse error at once.
 						zeroMatchAfterMs:
-							opts?.timeout === undefined && !opts?.hidden && opts?.state !== "detached"
-								? ZERO_MATCH_FAIL_FAST_MS
-								: undefined,
+							opts?.state === "detached"
+								? undefined
+								: opts?.timeout === undefined && !opts?.hidden
+									? ZERO_MATCH_FAIL_FAST_MS
+									: Number.POSITIVE_INFINITY,
 					},
 				);
 			},

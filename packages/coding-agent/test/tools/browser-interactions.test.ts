@@ -2024,6 +2024,22 @@ return { clicks: await tab.evaluate(clicks), frameClicks: await inner.evaluate(c
 			["is not a valid selector", "a label/ prefix applies to the whole selector and cannot join a CSS list"],
 			"timed out",
 		],
+		[
+			"a wait given a timeout fails at once on a selector the page cannot parse, even one spanning lines",
+			"<p>page</p>",
+			`await tab.waitFor("window.app &&\\n window.app.ready === true", { timeout: 60000 });`,
+			20,
+			["is not a valid selector"],
+			"timed out",
+		],
+		[
+			"a wait for detachment keeps Puppeteer's own parse error",
+			"<p>page</p>",
+			`await tab.waitForSelector("div[", { state: "detached", timeout: 60000 });`,
+			20,
+			["Failed to execute 'querySelector' on"],
+			"querySelectorAll",
+		],
 	])(
 		"%s",
 		async (_label, html, action, timeout, contains, absent) => {
