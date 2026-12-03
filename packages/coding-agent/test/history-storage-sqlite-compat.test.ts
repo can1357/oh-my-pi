@@ -373,3 +373,47 @@ it("repairs a full-text index damaged under an open store on the next write, kee
 	const backups = fs.readdirSync(tempDir.path()).filter(name => name.startsWith("history.db.corrupt-"));
 	expect(backups).toHaveLength(1);
 });
+
+it("keeps recall working when a damaged store cannot be moved aside, and repairs it on a later write", async () => {
+	tempDir = TempDir.createSync("@omp-history-fts-damage-held-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history_fts_data'")
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = fs.readFileSync(dbPath);
+	bytes.fill(0, (rootpage - 1) * page_size, rootpage * page_size);
+	fs.writeFileSync(dbPath, bytes);
+
+	// Another process holding the files open makes Windows refuse to unlink them.
+	const held = new Set(["", "-wal", "-shm", "-journal"].map(suffix => `${dbPath}${suffix}`));
+	const unlink = fs.unlinkSync.bind(fs);
+	vi.spyOn(fs, "unlinkSync").mockImplementation(file => {
+		if (held.has(file.toString())) {
+			throw Object.assign(new Error(`EBUSY: resource busy or locked, unlink '${file}'`), { code: "EBUSY" });
+		}
+		return unlink(file);
+	});
+	const failures: unknown[] = [];
+	storage.setErrorListener(error => failures.push(error));
+	try {
+		await storage.add("beta prompt while held", "/project", "session-b");
+	} finally {
+		vi.restoreAllMocks();
+	}
+
+	expect(failures).toHaveLength(1);
+	expect(storage.getRecent(100)).toHaveLength(30);
+
+	await storage.add("gamma prompt after release", "/project", "session-c");
+	expect(storage.search("gamma", 10)).toMatchObject([
+		{ prompt: "gamma prompt after release", cwd: "/project", sessionId: "session-c" },
+	]);
+	expect(storage.search("alpha", 100)).toHaveLength(30);
+});
