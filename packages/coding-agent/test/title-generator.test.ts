@@ -13,7 +13,6 @@ import {
 	initTerminalTitleState,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
-	setTerminalTitle,
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -621,30 +620,6 @@ describe("terminal title runtime", () => {
 		expectWorkingSeparator(last, "my-session");
 	});
 
-	it("dedupes direct writes after sanitizing the title", () => {
-		setTerminalTitle("direct title\u0000");
-		setTerminalTitle("direct title");
-
-		expect(emittedTitles()).toEqual(["direct title"]);
-		// The native mock only fires on win32; OSC is the sink elsewhere. Exactly one sink fires once.
-		if (process.platform === "win32") {
-			expect(writes).toHaveLength(0);
-			expect(native.titles).toEqual(["direct title"]);
-		} else {
-			expect(writes).toHaveLength(1);
-			expect(native.titles).toEqual([]);
-		}
-	});
-
-	it("uses SetConsoleTitleW without an OSC write on Windows", () => {
-		withPlatform("win32", () => {
-			setTerminalTitle("native Ω");
-			setTerminalTitle("native Ω");
-			expect(native.titles).toEqual(["native Ω"]);
-			expect(writes).toEqual([]);
-		});
-	});
-
 	it("animates the working title on Windows", () => {
 		withPlatform("win32", () => {
 			setTerminalTitleSpinnerStyle("line");
@@ -713,21 +688,6 @@ describe("terminal title runtime", () => {
 			} finally {
 				setNativeRendering(false);
 			}
-		});
-	});
-
-	it("falls back to OSC verbatim when a direct title fails the native path on Windows, pinning the spinner off", () => {
-		withPlatform("win32", () => {
-			native.succeeds = false;
-			setTerminalTitle("custom direct");
-			expect(emittedTitles()).toEqual(["custom direct"]);
-			expect(native.titles).toEqual([]);
-
-			setTerminalTitleState("working");
-			resetEmitted();
-			vi.advanceTimersByTime(400);
-			expect(emittedTitles()).toEqual([]);
-			expect(vi.getTimerCount()).toBe(0);
 		});
 	});
 

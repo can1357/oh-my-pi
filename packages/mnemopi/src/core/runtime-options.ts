@@ -89,13 +89,6 @@ export interface MnemopiLlmRuntimeOptions {
 	consolidationPrompt?: string;
 }
 
-export interface MnemopiRuntimeOptions {
-	embeddings?: false | MnemopiEmbeddingRuntimeOptions;
-	llm?: false | MnemopiLlmRuntimeOptions | Model<Api> | MnemopiLlmCompletion;
-	/** Verbose diagnostics: escalates best-effort failure logs from debug to warn. */
-	debug?: boolean;
-}
-
 export interface ResolvedMnemopiEmbeddingRuntimeOptions {
 	disabled?: boolean;
 	model?: string;
