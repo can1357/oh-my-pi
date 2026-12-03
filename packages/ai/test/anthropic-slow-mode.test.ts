@@ -7,7 +7,7 @@ import {
 	parseAnthropicSlowModeHeaders,
 } from "@oh-my-pi/pi-ai/providers/anthropic-slow-mode";
 import { withOfficialAnthropicEndpoint } from "./helpers";
-import { textEvents } from "./helpers/tai10-anthropic";
+import { type AnthropicEvent, messageStart, textEvents } from "./helpers/tai10-anthropic";
 import { testModel } from "./helpers/uai2";
 
 withOfficialAnthropicEndpoint();
@@ -36,6 +36,17 @@ function rateLimited(headers: Record<string, string>): Response {
 		{ type: "error", error: { type: "rate_limit_error", message: "rate_limit_error test" } },
 		{ status: 429, headers: unified(headers) },
 	);
+}
+
+/** A 200 stream that sends the `preamble` events, then an in-band `error` refusal of `type`. */
+function streamedErrorResponse(
+	type: string,
+	headers: Record<string, string>,
+	preamble: AnthropicEvent[] = [],
+): Response {
+	const frame = { type: "error", error: { type, message: `${type} test` } };
+	const body = [...preamble, frame].map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { headers: { "content-type": "text/event-stream", ...unified(headers) } });
 }
 
 /**
@@ -161,6 +172,84 @@ describe("Anthropic provider slow mode", () => {
 			{ lane: "cred:7", httpStatus: 429, sentSlow: true, attempts: 0, waitedMs: 0 },
 		]);
 		expect(run.observed.map(signal => signal.status)).toEqual(["active"]);
+	});
+
+	it("waits the hook-chosen delay on a slot_busy rate limit streamed inside a 200 response", async () => {
+		// The slow-lane headers ride on the 200 response, and only the failure hook
+		// acts on `slot_busy`: without them on the streamed 429 the request falls
+		// back to generic backoff instead of the server-paced capacity wait.
+		const waits: number[] = [];
+		const run = await runSlowMode(
+			[
+				() => streamedErrorResponse("rate_limit_error", { "slow-status": "slot_busy", "slow-retry-after": "20" }),
+				() => successResponse(unified({ "slow-status": "active" })),
+			],
+			() => true,
+			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
+			{ providerRetryWait: async delayMs => void waits.push(delayMs) },
+		);
+		expect(run.result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(run.failures).toHaveLength(1);
+		expect(run.failures[0]).toMatchObject({
+			httpStatus: 429,
+			signal: { status: "slot_busy", retryAfterMs: 20_000 },
+		});
+	});
+
+	it("hands the hook the 529 and slow-lane headers of an overload streamed inside the opened message", async () => {
+		// An overload frame after `message_start` but before any content block ends
+		// nothing the caller saw, so it is the same refusal as an HTTP 529. Without
+		// its status and the 200 response's slow-lane headers, the hook cannot see a
+		// capacity overload and the request falls back to generic backoff.
+		const slowActive = { "slow-status": "active", "slow-retry-after": "20" };
+		const waits: number[] = [];
+		const run = await runSlowMode(
+			[
+				() => streamedErrorResponse("overloaded_error", slowActive, [messageStart()]),
+				() => successResponse(unified({ "slow-status": "active" })),
+			],
+			() => true,
+			failure =>
+				failure.httpStatus === 529 && failure.signal?.status === "active"
+					? { delayMs: 12_345, capacityWait: true }
+					: undefined,
+			{ providerRetryWait: async delayMs => void waits.push(delayMs) },
+		);
+		expect(run.result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(run.failures).toHaveLength(1);
+		expect(run.failures[0]).toMatchObject({
+			httpStatus: 529,
+			overloaded: true,
+			signal: { status: "active", retryAfterMs: 20_000 },
+		});
+	});
+
+	it("hands the hook a slot_busy rate limit streamed after a block that showed nothing", async () => {
+		// A block the turn leaves out marks the first token but shows the caller
+		// nothing, so the request may be resent after it. The resend must still wait
+		// the server-paced slow-lane interval: generic backoff resends while the lane
+		// is busy and spends the provider retry budget.
+		const ignoredBlock = { type: "content_block_start", index: 0, content_block: { type: "future_block" } };
+		const slotBusy = { "slow-status": "slot_busy", "slow-retry-after": "20" };
+		const waits: number[] = [];
+		const run = await runSlowMode(
+			[
+				() => streamedErrorResponse("rate_limit_error", slotBusy, [messageStart(), ignoredBlock]),
+				() => successResponse(unified({ "slow-status": "active" })),
+			],
+			() => true,
+			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
+			{ providerRetryWait: async delayMs => void waits.push(delayMs) },
+		);
+		expect(run.result.stopReason).toBe("stop");
+		expect(waits).toEqual([12_345]);
+		expect(run.failures).toHaveLength(1);
+		expect(run.failures[0]).toMatchObject({
+			httpStatus: 429,
+			signal: { status: "slot_busy", retryAfterMs: 20_000 },
+		});
 	});
 
 	it("resends immediately with the slow header when the hook accepts a session-limit offer", async () => {
