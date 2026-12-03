@@ -446,11 +446,6 @@ export class LocalBlobBackend implements BlobBackend {
 		};
 	}
 
-	/** Local server origin for tests and diagnostics. */
-	get localBaseUrl(): string | null {
-		return this.#server ? `http://${this.#config.bindHost}:${this.#server.port}` : null;
-	}
-
 	/** Stop serving and flush persistent registry state. */
 	stop(): void {
 		this.#dead = true;

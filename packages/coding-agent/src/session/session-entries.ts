@@ -135,6 +135,11 @@ export interface NewSessionOptions {
 	additionalDirectories?: string[];
 	/** Directory for the new session file (and later `/new` sessions); defaults to the current session directory. */
 	sessionDir?: string;
+	/**
+	 * Id of the new session in place of a minted one. A lowercase UUID no other session carries: callers taking it
+	 * from outside check it with `SessionManager.assertSessionIdAvailable` first.
+	 */
+	sessionId?: string;
 }
 
 export interface SessionEntryBase {

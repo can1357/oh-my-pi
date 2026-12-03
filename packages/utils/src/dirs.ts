@@ -359,6 +359,9 @@ export function getConfigDirName(): string {
 
 type XdgCategory = "data" | "state" | "cache";
 
+const WORKTREES_SUBDIR = "wt";
+const REMOTE_SUBDIR = "remote";
+
 /**
  * Resolves and caches all omp directory paths. On Linux, when XDG environment
  * variables are set, paths are redirected under $XDG_*_HOME/omp/. A new
@@ -371,9 +374,9 @@ class DirResolver {
 
 	// Per-category base dirs. Without XDG, all three equal configRoot / agentDir.
 	// With XDG on Linux, they point to $XDG_*_HOME/omp/.
-	readonly #rootDirs: Record<XdgCategory, string>;
+	readonly rootDirs: Readonly<Record<XdgCategory, string>>;
 	readonly #agentDirs: Record<XdgCategory, string>;
-	readonly #baseRootDirs: Record<XdgCategory, string>;
+	readonly baseRootDirs: Readonly<Record<XdgCategory, string>>;
 
 	readonly #rootCache = new Map<string, string>();
 	readonly #agentCache = new Map<string, string>();
@@ -439,7 +442,7 @@ class DirResolver {
 			return undefined;
 		};
 
-		this.#rootDirs = {
+		this.rootDirs = {
 			data: xdgData ?? this.configRoot,
 			state: xdgState ?? this.configRoot,
 			cache: xdgCache ?? this.configRoot,
@@ -451,7 +454,7 @@ class DirResolver {
 			cache: xdgCache ?? this.agentDir,
 		};
 		const baseRoot = getBaseConfigRoot();
-		this.#baseRootDirs = {
+		this.baseRootDirs = {
 			data: resolveBase("XDG_DATA_HOME") ?? baseRoot,
 			state: resolveBase("XDG_STATE_HOME") ?? baseRoot,
 			cache: resolveBase("XDG_CACHE_HOME") ?? baseRoot,
@@ -460,14 +463,14 @@ class DirResolver {
 
 	/** Profile-independent config-root subdirectory, with optional XDG override. Shared across profiles. */
 	baseRootSubdir(subdir: string, xdg?: XdgCategory): string {
-		return path.join(xdg ? this.#baseRootDirs[xdg] : getBaseConfigRoot(), subdir);
+		return path.join(xdg ? this.baseRootDirs[xdg] : getBaseConfigRoot(), subdir);
 	}
 
 	/** Config-root subdirectory, with optional XDG override. */
 	rootSubdir(subdir: string, xdg?: XdgCategory): string {
 		const cached = this.#rootCache.get(subdir);
 		if (cached) return cached;
-		const base = xdg ? this.#rootDirs[xdg] : this.configRoot;
+		const base = xdg ? this.rootDirs[xdg] : this.configRoot;
 		const result = path.join(base, subdir);
 		this.#rootCache.set(subdir, result);
 		return result;
@@ -570,6 +573,28 @@ export function refreshDirsFromEnv(): void {
 /** Get the config root directory (~/.omp). */
 export function getConfigRootDir(): string {
 	return dirs.configRoot;
+}
+
+/** Omp-owned state locations and the checkout bases intentionally hosted within them. */
+export function getManagedFileChangeRoots(): { stateRoots: string[]; workRoots: string[] } {
+	const base = getBaseConfigRoot();
+	const stateRoots = new Set([base, dirs.configRoot, dirs.agentDir]);
+	for (const category of ["data", "state", "cache"] as const) {
+		stateRoots.add(dirs.rootDirs[category]);
+		stateRoots.add(dirs.baseRootDirs[category]);
+	}
+	// A named profile can coexist with a relocated default agent in this process.
+	if (preProfileAgentDirEnv) stateRoots.add(path.resolve(preProfileAgentDirEnv));
+
+	// Legacy and XDG layouts can coexist after migration. Keep managed checkouts
+	// visible in either, but don't treat a state/cache root as a checkout base.
+	const workRoots = new Set([getWorktreesDir(), getRemoteDir()]);
+	for (const root of new Set([base, dirs.configRoot, dirs.baseRootDirs.data, dirs.rootDirs.data])) {
+		workRoots.add(path.join(root, WORKTREES_SUBDIR));
+		workRoots.add(path.join(root, REMOTE_SUBDIR));
+	}
+	for (const root of stateRoots) workRoots.delete(root);
+	return { stateRoots: [...stateRoots], workRoots: [...workRoots] };
 }
 
 /** Set the coding agent directory. Creates a fresh resolver, invalidating all cached paths. */
@@ -790,7 +815,7 @@ export function getPluginsLockfile(home?: string): string {
 
 /** Get the remote mount directory (~/.omp/remote). */
 export function getRemoteDir(): string {
-	return dirs.rootSubdir("remote", "data");
+	return dirs.rootSubdir(REMOTE_SUBDIR, "data");
 }
 
 /**
@@ -839,7 +864,11 @@ export function setWorktreesDir(dir: string | undefined): string | undefined {
  * ignored and resolution falls through.
  */
 export function getWorktreesDir(): string {
-	return resolveAbsoluteDir(process.env.OMP_WORKTREE_DIR) ?? worktreesDirOverride ?? dirs.rootSubdir("wt", "data");
+	return (
+		resolveAbsoluteDir(process.env.OMP_WORKTREE_DIR) ??
+		worktreesDirOverride ??
+		dirs.rootSubdir(WORKTREES_SUBDIR, "data")
+	);
 }
 
 /** Get the SSH control socket directory (~/.omp/ssh-control). */
@@ -1066,6 +1095,17 @@ export function getLastChangelogVersionPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "last-changelog-version", "state");
 }
 
+/**
+ * Get the foreign config review marker (~/.omp/agent/foreign-config-reviewed; XDG default:
+ * $XDG_STATE_HOME/omp/foreign-config-reviewed). Copies a legacy agent-dir marker to the XDG
+ * path on first resolve, so a review answered before enabling XDG is not asked again.
+ */
+export function getForeignConfigReviewedPath(agentDir?: string): string {
+	const marker = dirs.agentSubdir(agentDir, "foreign-config-reviewed", "state");
+	adoptLegacyFile(path.join(agentDir ?? dirs.agentDir, "foreign-config-reviewed"), marker);
+	return marker;
+}
+
 /** Get the path to history.db (SQLite database for session history). */
 export function getHistoryDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "history.db", "data");
@@ -1094,6 +1134,12 @@ export function getDocumentConversionCacheDir(agentDir?: string): string {
 export function getComposerCacheDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, path.join("cache", "composer.db"), "cache");
 }
+
+/** Get the parsed task-agent cache (~/.omp/agent/cache/task-agents.bin; XDG default: $XDG_CACHE_HOME/omp/cache/task-agents.bin). */
+export function getTaskAgentsCachePath(agentDir?: string): string {
+	return dirs.agentSubdir(agentDir, path.join("cache", "task-agents.bin"), "cache");
+}
+
 /** Get the skill descriptions database (~/.omp/agent/skill-descriptions.db; XDG default: $XDG_DATA_HOME/omp/skill-descriptions.db). */
 export function getSkillDescriptionsDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "skill-descriptions.db", "data");

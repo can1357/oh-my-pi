@@ -1,7 +1,7 @@
 // Provider-wire compat for "google-vertex"; regenerated from the frozen census using deployment contract selectors.
 
 provider "google-vertex" {
-	default-model "gemini-3.1-pro-preview"
+	default-model "gemini-4-neon"
 	allow-unauthenticated #true
 	image-count-budget 200
 	// Vertex publishes Anthropic ids pinned to a revision (`claude-opus-4-8@default`);

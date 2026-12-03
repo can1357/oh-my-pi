@@ -913,6 +913,27 @@ export declare class Shell {
 }
 
 /**
+ * A run's deadline the host can suspend while the run waits on the user.
+ *
+ * Paused time (a tool command waiting on a verdict) does not count, and a
+ * resume continues with the time that was left. Pass it as
+ * [`ShellRunOptions::deadline`]; pauses nest.
+ */
+export declare class ShellDeadline {
+  /** A deadline `timeout_ms` from now. */
+  constructor(timeoutMs: number)
+  /** Stop the clock until the matching `resume()`. */
+  pause(): void
+  /**
+   * End one `pause()`; the last one restarts the clock with the time that was
+   * left.
+   */
+  resume(): void
+  /** Milliseconds left before the deadline elapses; `null` while paused. */
+  remainingMs(): number | null
+}
+
+/**
  * Persisted native visualization, restored once rather than reparsed on each
  * frame.
  */
@@ -966,6 +987,54 @@ export declare class TextPredictor {
    * Rejects when the engine failed to load or the state cannot be written.
    */
   persist(): Promise<void>
+}
+
+export declare class TouchBroker {
+  static listen(endpoint: string, token: string, onLivenessChange: () => void): Promise<TouchBroker>
+  get active(): boolean
+  stopIfIdle(): boolean
+  stopAccepting(): void
+  close(): Promise<void>
+}
+
+/** Authenticated owner of routes whose writers report to this process. */
+export declare class TouchOwner {
+  /**
+   * Connect to a local broker and complete the versioned hello before
+   * exposing the session.
+   */
+  static connect(endpoint: string, token: string): Promise<TouchOwner>
+  get closed(): boolean
+  /** Reserve one route for a step; the returned opaque ID goes to its writers. */
+  open(step: string): Promise<string>
+  revoke(id: string): void
+  close(): void
+}
+
+/**
+ * Tracks pre-write touches and committed splices for an eval cell. `flush()`
+ * (a mid-cell sync) or `close()` (the cell's end) returns eligible changes,
+ * as `ShellFilesystem.onFileChange` reports a command's changes. Only small
+ * non-ignored host text files inside a destination Git worktree qualify;
+ * new and unindexed files are eligible.
+ */
+export declare class TouchSession {
+  /** Registers the eval collector for a daemon-assigned touch route. */
+  static open(id: string, privacy?: FileChangePrivacy | undefined | null): TouchSession
+  /** Snapshot a path before a host-side write, without registering a route. */
+  static snapshot(path: string, privacy?: FileChangePrivacy | undefined | null): Promise<TouchSession>
+  /**
+   * Snapshot one write independently, sharing this cell's destination
+   * worktree and privacy policy without draining its pending changes.
+   */
+  beforeWrite(path: string): Promise<TouchSession>
+  /**
+   * Returns tracked changes so far without closing the route. A path
+   * reported again is snapshotted afresh.
+   */
+  flush(): Promise<Array<ShellFileChange>>
+  /** Unregisters the route and returns tracked changes since the last flush. */
+  close(): Promise<Array<ShellFileChange>>
 }
 
 /**
@@ -2617,6 +2686,19 @@ export interface ExtractSegmentsResult {
   afterWidth: number
 }
 
+/**
+ * Host storage excluded from automatic shell and eval snapshots, including
+ * relocated session files.
+ */
+export interface FileChangePrivacy {
+  /** Private state directories, except for strictly nested work roots. */
+  stateRoots: Array<string>
+  /** Managed work directories which may live inside private state or a cache. */
+  workRoots: Array<string>
+  /** Always private, including descendants. Overrides a work root. */
+  privatePaths: Array<string>
+}
+
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
   /** Regular file. */
@@ -2954,6 +3036,13 @@ export declare function hashlineStripPrefixes(lines: Array<string>): Array<strin
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
 /**
+ * Whether the embedded shell traces external writes through Linux
+ * `seccomp_unotify`, requiring no `PYTHONPATH`/`NODE_OPTIONS`/`BUN_OPTIONS`
+ * hook injection for bash runs.
+ */
+export declare function hasSeccompTracking(): boolean
+
+/**
  * How `path` is held by this process: open through another descriptor and
  * locked. `null` when it is not, and always outside Linux.
  *
@@ -3097,6 +3186,9 @@ export interface IpcListenOptions {
    */
   maxFrameBytes?: number
 }
+
+/** Shared credential basename policy for host change tracking and jfind. */
+export declare function isCredentialFileName(name: string): boolean
 
 /** Kind enum of the backend selected by default for this build target. */
 export declare function isoBackend(): IsoBackendKind
@@ -4242,10 +4334,13 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character. The
- * caller supplies distinct scalars, without synthetic markers or controls.
+ * Select one installed face covering every supplied printable character.
+ *
+ * Runs on a worker: the first call reads every installed face's `cmap` and
+ * parses covering faces' outlines. The caller supplies distinct scalars,
+ * without synthetic markers or controls.
  */
-export declare function resolveSnapcompactFont(chars: string): number | null
+export declare function resolveSnapcompactFont(chars: string): Promise<number | null>
 
 /**
  * Put back a stdin console mode `enableConsoleVtInput` returned. False when
@@ -4431,12 +4526,16 @@ export interface ShellFilesystem {
    * injected filesystem and receives every path, host paths included.
    */
   nativeLocalPaths?: boolean
+  /** Host-private files and state directories excluded from change reports. */
+  changePrivacy?: FileChangePrivacy
   /**
    * Called for each host text file a command changed itself: a builtin's
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
-   * target of a redirection, once the command is done with it. Only files
-   * git would track are reported (in a work tree, not ignored), at most
-   * 4 MiB each; what a spawned program writes on its own is not.
+   * target of a redirection, once the command is done with it. Eligible
+   * non-ignored host text files in Git worktrees are reported, at most
+   * 4 MiB each. Spawned programs report writes through Linux syscall
+   * tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+   * exposed to interpreter hooks and cooperative commands such as ovnfs.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
   /**
@@ -4785,6 +4884,11 @@ export interface ShellRunOptions {
   env?: Record<string, string>
   /** Timeout in milliseconds before cancelling the command. */
   timeoutMs?: number
+  /**
+   * A deadline the host may pause while the run waits on the user; used in
+   * place of `timeout_ms` when given.
+   */
+  deadline?: ShellDeadline
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**

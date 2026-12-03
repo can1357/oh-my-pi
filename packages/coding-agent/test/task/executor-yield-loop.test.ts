@@ -80,6 +80,7 @@ function createMockSession(onPrompt: OnPrompt): MockSessionHandle {
 		get isRunActive() {
 			return asyncPending.value;
 		},
+		hasQueuedSteering: () => false,
 		get wakeSources() {
 			return asyncPending.value ? { jobs: ["bg_1"], agents: [], queued: false } : undefined;
 		},
