@@ -152,15 +152,16 @@ export class Transcript {
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
 	/**
-	 * What a live fold group does when an operation is about to drop it
-	 * ({@link unfoldBeforeDrop}): reinsert its stowed members before it, so the
-	 * drop takes them too. A member never outlives the transcript entry it
-	 * belongs to this way.
+	 * What a live fold group does when an operation is about to drop a block
+	 * ({@link unfoldBeforeDrop}): a group's row reinserts its stowed members
+	 * before it, so the drop takes them too; a member leaves its group and a
+	 * stowed one returns to the list, so its removal disposes it. A member never
+	 * outlives the transcript entry it belongs to this way.
 	 */
-	#dropHandler: ((group: TranscriptBlock) => void) | undefined;
+	#dropHandler: ((block: TranscriptBlock) => void) | undefined;
 
 	/** The handler fold groups register (one transcript has one presenter folding it). */
-	setDropHandler(handler: ((group: TranscriptBlock) => void) | undefined): void {
+	setDropHandler(handler: ((block: TranscriptBlock) => void) | undefined): void {
 		this.#dropHandler = handler;
 	}
 
@@ -299,9 +300,10 @@ export class Transcript {
 
 	/**
 	 * Let a fold group hand its stowed members back before an operation drops
-	 * it ({@link retain}, {@link truncate}, {@link commit}, {@link clear},
+	 * its row ({@link retain}, {@link truncate}, {@link commit}, {@link clear},
 	 * {@link remove}), so the members go or stay with it instead of leaking
-	 * live blocks nothing draws. No-op for any other block.
+	 * live blocks nothing draws; a member about to go ({@link remove}) leaves
+	 * its group first, stowed or not. No-op for any other block.
 	 */
 	unfoldBeforeDrop(block: TranscriptBlock): void {
 		this.#dropHandler?.(block);

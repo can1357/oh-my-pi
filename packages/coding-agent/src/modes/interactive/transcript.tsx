@@ -53,8 +53,8 @@ import "../../ui/tools";
 import "../../ui/styles/messages";
 import "../../ui/styles/tools";
 import "../../ui/styles/transcript/exec-run";
+import "../../ui/styles/transcript/fold-group";
 import "../../ui/styles/transcript/read-group";
-import "../../ui/transcript/fold-group";
 import { defaultPresenter } from "../../ui/tools/default";
 import { toolEditMode } from "../../ui/tools/edit";
 import { legacyPresenter, type LegacyToolRenderer } from "../../ui/tools/legacy";
@@ -203,10 +203,12 @@ export class TranscriptPresenter {
 		this.#host = host;
 		// Anything about to drop a group row (a rebuild, a rewind, a session clear) first hands
 		// its folded members back to the list, so they drop or stay with the transcript instead
-		// of leaking; the group ends either way.
+		// of leaking; the group ends either way. A member about to go (a displaced todo or wait
+		// card, even stowed) leaves its group, so the removal disposes it.
 		host.shell.transcript.setDropHandler(block => {
 			const group = this.#foldGroups.find(candidate => candidate.block === block);
 			if (group) this.#dissolveGroup(group);
+			else for (const candidate of this.#foldGroups.slice()) if (candidate.release(block)) break;
 		});
 	}
 
@@ -517,7 +519,7 @@ export class TranscriptPresenter {
 		// Position in the drawn list: runs partition in one pass over it. Prompts, rows already
 		// grouped and blocks still visible break a run; everything else of the span joins it.
 		// Members of a group still standing never join a new run: expanded ones draw under their
-		// row, folded ones are stowed out of this list anyway — the span belongs to its toggle.
+		// row, folded ones are stowed out of this list anyway: the span belongs to its toggle.
 		const shown = transcript.blocks();
 		const olderSet = new Set<TranscriptBlock>(older);
 		const groupedRows = new Set<TranscriptBlock>();
