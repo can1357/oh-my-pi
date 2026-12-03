@@ -901,7 +901,9 @@ describe("tool guard", () => {
 
 		await guard.check(extensionTool("context_notes"), { text: "x" }, "write");
 		await guard.check(extensionTool("web_search"), { query: "x" }, "exec");
-		expect(judge.requests).toHaveLength(2);
+		// A read-only command is no proof an extension's `bash` only reads.
+		await guard.check(extensionTool("bash"), { command: "cat input.txt" }, "exec");
+		expect(judge.requests).toHaveLength(3);
 	});
 
 	it("exempts the built-in generate_image the SDK registers through the extension adapter", async () => {
