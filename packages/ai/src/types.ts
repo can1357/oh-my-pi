@@ -1432,6 +1432,9 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+/** How the credential serving a turn is billed: metered API spend (`$`) or a subscription (`S`). */
+export type RequestBillingMode = "metered" | "subscription";
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (
@@ -1448,6 +1451,8 @@ export interface AssistantMessage {
 	model: string;
 	/** Stored credential row that produced this turn; absent for external or unknown keys. */
 	credentialId?: number;
+	/** Billing mode of the credential that produced this turn; absent for unattributed/legacy turns. */
+	billingMode?: RequestBillingMode;
 	contextSnapshot?: ContextSnapshot;
 	retryRecovery?: AssistantRetryRecovery;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one

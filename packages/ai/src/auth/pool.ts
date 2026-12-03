@@ -29,6 +29,17 @@ const MAX_PENDING_DISABLED_EVENTS = 32;
 function fingerprintOAuthBearer(bearer: string): string {
 	return Bun.SHA256.hash(bearer, "base64url");
 }
+
+/** Whether `credential` uses subscription billing (OAuth, or a login API key on an opted-in provider). */
+export function isSubscriptionCredential(provider: string, credential: AuthCredential): boolean {
+	if (credential.type === "oauth") return true;
+	return (
+		authPolicyFor(provider)?.loginSubscription === true &&
+		credential.type === "api_key" &&
+		credential.source === "login"
+	);
+}
+
 /**
  * Strip broker-invisible secrets before a credential crosses the wire: the
  * refresh token becomes the sentinel and the Kiro OIDC client secret and DPoP
@@ -719,12 +730,7 @@ export class CredentialPool implements CredentialsApi {
 
 	/** OAuth and provider-opted-in login API keys use subscription billing. */
 	hasSubscription(provider: string): boolean {
-		const credentials = this.credentials(provider);
-		if (credentials.some(credential => credential.type === "oauth")) return true;
-		return (
-			authPolicyFor(provider)?.loginSubscription === true &&
-			credentials.some(credential => credential.type === "api_key" && credential.source === "login")
-		);
+		return this.credentials(provider).some(credential => isSubscriptionCredential(provider, credential));
 	}
 
 	/**

@@ -12,9 +12,10 @@ import * as AIError from "../error";
 import { getProviderDefinition } from "../registry";
 import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
 import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
+import type { RequestBillingMode } from "../types";
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from "./blocks";
-import type { CredentialPool } from "./pool";
+import { type CredentialPool, isSubscriptionCredential } from "./pool";
 import type { ApiKeySelection } from "./rank";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
 import type {
@@ -450,17 +451,37 @@ export class KeyCascade implements KeysApi {
 		);
 	}
 
+	#envBillingMode(provider: string, apiKey: string): RequestBillingMode | undefined {
+		const policy = authPolicyFor(provider);
+		if (policy?.oauthTokenEnv?.some(name => $env[name]?.trim() === apiKey)) return "subscription";
+		const envVar = getEnvApiKeyName(provider);
+		if (envVar !== undefined) {
+			if (envVar.endsWith("_OAUTH_TOKEN")) return "subscription";
+			if (policy?.refresh && !envVar.endsWith("_API_KEY")) return undefined;
+			return "metered";
+		}
+		if (policy?.env && "hook" in policy.env && policy.env.hook === "anthropic-foundry") {
+			return $env.ANTHROPIC_OAUTH_TOKEN?.trim() === apiKey ? "subscription" : "metered";
+		}
+		return policy?.refresh ? undefined : "metered";
+	}
+
 	/** A key with no stored row behind it, flagged while it is refused the request's service tier. */
 	#unstoredKey(
 		provider: string,
 		apiKey: string | undefined,
 		options: AuthApiKeyOptions | undefined,
+		billingMode: RequestBillingMode | undefined,
 	): ResolvedApiKey | undefined {
 		if (apiKey === undefined) return undefined;
 		const tierScope = serviceTierBlockScope(options?.serviceTier, options?.modelId);
-		return tierScope !== undefined && this.#deps.blocks.isUnstoredKeyRefused(provider, tierScope)
-			? { apiKey, serviceTierUnavailable: true }
-			: { apiKey };
+		return {
+			apiKey,
+			...(billingMode !== undefined ? { billingMode } : {}),
+			...(tierScope !== undefined && this.#deps.blocks.isUnstoredKeyRefused(provider, tierScope)
+				? { serviceTierUnavailable: true }
+				: {}),
+		};
 	}
 
 	/** Pin a chosen stored API key to the session and resolve its bearer. */
@@ -477,7 +498,8 @@ export class KeyCascade implements KeysApi {
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
 		const apiKey = await this.#deps.overrides.resolve(selection.credential.key);
 		if (apiKey === undefined) return undefined;
-		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
+		const billingMode = isSubscriptionCredential(provider, selection.credential) ? "subscription" : "metered";
+		return { apiKey, credentialId, billingMode, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
 	}
 
 	/**
@@ -513,7 +535,8 @@ export class KeyCascade implements KeysApi {
 			// As on the ordinary environment path: the request is not
 			// OAuth-authenticated, so the session's OAuth pin must not attribute it.
 			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
-			return { apiKey: envKey };
+			const billingMode = this.#envBillingMode(provider, envKey);
+			return { apiKey: envKey, ...(billingMode !== undefined ? { billingMode } : {}) };
 		}
 
 		const storedKey = await this.#deps.selector.selectServiceTierApiKey(
@@ -543,7 +566,7 @@ export class KeyCascade implements KeysApi {
 		// Runtime override takes highest priority
 		const runtimeKey = restricted ? undefined : this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
-			return this.#unstoredKey(provider, runtimeKey, options);
+			return this.#unstoredKey(provider, runtimeKey, options, "metered");
 		}
 
 		// Config override: explicit apiKey pinned in models.yml beats the broker's
@@ -559,7 +582,7 @@ export class KeyCascade implements KeysApi {
 		}
 		const configKey = restricted ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
-			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(configKey), options);
+			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(configKey), options, "metered");
 		}
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
@@ -603,6 +626,7 @@ export class KeyCascade implements KeysApi {
 			return {
 				apiKey: oauthResolved.apiKey,
 				credentialId,
+				billingMode: "subscription",
 				...(credentialId !== undefined && credential.access ? { oauthAccess: credential.access } : {}),
 				...(credentialId !== undefined ? { oauthIdentity } : {}),
 				...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
@@ -630,11 +654,11 @@ export class KeyCascade implements KeysApi {
 
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
 		if (fallbackKey !== undefined) {
-			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(fallbackKey), options);
+			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(fallbackKey), options, "metered");
 		}
 
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return this.#unstoredKey(provider, envKey, options);
+		if (envKey) return this.#unstoredKey(provider, envKey, options, this.#envBillingMode(provider, envKey));
 		const storedApiKey = await this.#selectStoredApiKey(
 			provider,
 			sessionId,

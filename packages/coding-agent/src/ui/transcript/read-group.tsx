@@ -18,9 +18,11 @@
  * Terminal look: `read-group` (`src/ui/styles/transcript/read-group.ts`), fed by {@link ReadGroupTerm}.
  */
 import * as path from "node:path";
+import type { RequestBillingMode, Usage } from "@oh-my-pi/pi-ai";
 import { type Accessor, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatRequestCost } from "../../modes/view-model/overlays/agent-hub-renderer";
 import type { TspCardStatus, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import type { ReadToolDetails } from "../../tools/details/read";
@@ -34,12 +36,13 @@ import { type CompactRow, conciseActivityLine, type ToolPresentation } from "./t
 /** A read's state in the group. */
 export type ReadStatus = "pending" | "success" | "warning" | "error";
 
-/** Token usage of one request. */
+/** Token usage of one request, including its optional cost. */
 export interface ReadUsage {
 	readonly input: number;
 	readonly output: number;
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
+	readonly cost?: Pick<Usage["cost"], "total">;
 }
 
 /** One request's usage line, anchored under its last read. */
@@ -50,7 +53,12 @@ export interface ReadUsageRow {
 	readonly ttftMs?: number;
 	readonly timestamp?: number;
 	readonly turnElapsedMs?: number;
+	readonly showRequestCost?: boolean;
+	readonly billingMode?: RequestBillingMode;
 }
+
+/** Optional timing and cost display fields for {@link ReadGroup.attachUsage}. */
+export type ReadUsageOptions = Omit<ReadUsageRow, "ids" | "usage">;
 
 /** A read as the group keeps it. */
 export interface ReadEntry {
@@ -325,7 +333,7 @@ function urlHref(target: string): string | undefined {
 
 // ---------------------------------------------------------------- usage
 
-/** `Δ 5.0s  ⤵ 10  ⤴ 20  ⏱ 0.3s  ⚡ 16.7/s`. */
+/** `Δ 5.0s  ⤵ 10  ⤴ 20  ⏱ 0.3s  ⚡ 16.7/s  $0.0012` (`S0.0012` for subscription estimates). */
 export function usageLine(row: ReadUsageRow): string {
 	const symbol = (key: string): string => currentTheme().symbols.symbol(key);
 	const parts: string[] = [];
@@ -342,6 +350,10 @@ export function usageLine(row: ReadUsageRow): string {
 	parts.push(`${symbol("icon.output")} ${formatNumber(usage.output)}`);
 	if (usage.cacheRead > 0) parts.push(`${symbol("icon.cache")} ${formatNumber(usage.cacheRead)}`);
 	if (ttftMs && ttftMs > 0) parts.push(`${symbol("icon.time")} ${(ttftMs / 1000).toFixed(1)}s`);
+	if (row.showRequestCost !== false) {
+		const cost = formatRequestCost(usage.cost?.total, row.billingMode);
+		if (cost !== undefined) parts.push(cost);
+	}
 	if (durationMs && durationMs > 100 && usage.output > 0)
 		parts.push(`${symbol("icon.throughput")} ${((usage.output / durationMs) * 1000).toFixed(1)}/s`);
 	return parts.join("  ");
@@ -541,14 +553,7 @@ export class ReadGroup {
 	}
 
 	/** One request's usage, under the last of its reads in the group. */
-	attachUsage(
-		ids: readonly string[],
-		usage: ReadUsage,
-		durationMs?: number,
-		ttftMs?: number,
-		timestamp?: number,
-		turnElapsedMs?: number,
-	): boolean {
+	attachUsage(ids: readonly string[], usage: ReadUsage, options: ReadUsageOptions = {}): boolean {
 		const present = new Set(this.#entries().map(entry => entry.id));
 		const attached = ids.filter(id => present.has(id));
 		const anchor = attached[attached.length - 1];
@@ -557,14 +562,7 @@ export class ReadGroup {
 		for (const id of attached) batch.set(id, anchor);
 		this.#batch.set(batch);
 		const rows = new Map(this.#usage());
-		rows.set(anchor, {
-			ids: attached,
-			usage,
-			durationMs,
-			ttftMs,
-			timestamp,
-			turnElapsedMs,
-		});
+		rows.set(anchor, { ids: attached, usage, ...options });
 		this.#usage.set(rows);
 		return true;
 	}

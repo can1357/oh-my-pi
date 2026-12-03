@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, RequestBillingMode, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { jsx } from "@oh-my-pi/pi-tui";
@@ -35,6 +35,7 @@ import {
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
 	normalizeToolArgs,
+	resolveRequestBillingMode,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
@@ -55,6 +56,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayShowTokenUsage,
+	cfgDisplayShowRequestCost,
 	cfgDisplayShowTurnTime,
 	cfgTerminalShowImages,
 } from "../settings";
@@ -480,6 +482,7 @@ export class UiHelpers {
 		let pendingUsageTimestamp: number | undefined;
 		let pendingReadUsageCallIds: string[] | undefined;
 		let pendingUsageTurnElapsed: number | undefined;
+		let pendingUsageBillingMode: RequestBillingMode | undefined;
 		let turnStartedAt: number | undefined;
 		// Rebuild-time mirror of the controller's turn tally: the message that ends
 		// a run gets the turn's totals, and with them the native footer under its
@@ -491,16 +494,18 @@ export class UiHelpers {
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
 			const usage = pendingUsage;
+			const showRequestCost = cfgDisplayShowRequestCost.get(ctx.settings);
+			const billingMode = pendingUsageBillingMode;
 			const usageAttached =
 				pendingReadUsageCallIds !== undefined &&
-				(readGroup?.group?.attachUsage(
-					pendingReadUsageCallIds,
-					usage,
-					pendingUsageDuration,
-					pendingUsageTtft,
-					pendingUsageTimestamp,
-					pendingUsageTurnElapsed,
-				) ??
+				(readGroup?.group?.attachUsage(pendingReadUsageCallIds, usage, {
+					durationMs: pendingUsageDuration,
+					ttftMs: pendingUsageTtft,
+					timestamp: pendingUsageTimestamp,
+					turnElapsedMs: pendingUsageTurnElapsed,
+					showRequestCost,
+					billingMode,
+				}) ??
 					false);
 			if (!usageAttached) {
 				sealReadGroup();
@@ -510,7 +515,17 @@ export class UiHelpers {
 				const ttftMs = pendingUsageTtft;
 				const timestamp = pendingUsageTimestamp;
 				const turnElapsed = pendingUsageTurnElapsed;
-				ctx.present(() => usageRowBlock({ usage, durationMs, ttftMs, timestamp, turnElapsedMs: turnElapsed }));
+				ctx.present(() =>
+					usageRowBlock({
+						usage,
+						durationMs,
+						ttftMs,
+						timestamp,
+						turnElapsedMs: turnElapsed,
+						showRequestCost,
+						billingMode,
+					}),
+				);
 			}
 			pendingUsage = undefined;
 			pendingUsageDuration = undefined;
@@ -518,6 +533,7 @@ export class UiHelpers {
 			pendingUsageTimestamp = undefined;
 			pendingReadUsageCallIds = undefined;
 			pendingUsageTurnElapsed = undefined;
+			pendingUsageBillingMode = undefined;
 		};
 		// Rebuild-time mirror of the event controller's displaceable-poll
 		// bookkeeping: a `wait` that found every watched job still running is
@@ -692,14 +708,20 @@ export class UiHelpers {
 				// The tally starts over after a run's last reply, so the next run counts whole even when nothing
 				// marks its start (an agent-attributed custom message resets nothing below).
 				if (message.stopReason !== "toolUse") runStartUnseen = false;
+				const showRequestCost = cfgDisplayShowRequestCost.get(ctx.settings);
+				const billingMode = showRequestCost
+					? resolveRequestBillingMode(message, ctx.viewSession.modelRegistry.authStorage)
+					: undefined;
 				pendingUsage =
-					cfgDisplayShowTokenUsage.get(ctx.settings) && assistantUsageIsBilled(message.usage)
+					cfgDisplayShowTokenUsage.get(ctx.settings) &&
+					assistantUsageIsBilled(message.usage, { includeCost: showRequestCost && billingMode !== undefined })
 						? message.usage
 						: undefined;
 				pendingUsageDuration = message.duration;
 				pendingUsageTtft = message.ttft;
 				pendingUsageTimestamp = message.timestamp;
 				pendingReadUsageCallIds = pendingUsage ? groupedReadUsageCallIds(message) : undefined;
+				pendingUsageBillingMode = pendingUsage ? billingMode : undefined;
 				pendingUsageTurnElapsed = cfgDisplayShowTurnTime.get(ctx.settings)
 					? turnElapsedMs(turnStartedAt, message)
 					: undefined;
