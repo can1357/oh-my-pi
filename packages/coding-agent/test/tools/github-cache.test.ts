@@ -501,12 +501,42 @@ describe("getOrFetchView (concurrent lookups)", () => {
 		open();
 		const [first, ...rest] = await Promise.allSettled(calls);
 		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(false);
 		expect(first?.status).toBe("rejected");
 		expect((first as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
 		expect(rest).toHaveLength(CALLS - 1);
 		for (const result of rest) {
 			expect(result).toMatchObject({ status: "fulfilled", value: { status: "miss", rendered: "live-diff" } });
 		}
+	});
+
+	it("two aborted waiters abort the shared fetch, store nothing, and the next call fetches again", async () => {
+		const gate = Promise.withResolvers<void>();
+		// Ignores its signal, as a fetch that cannot stop would, and answers once the gate opens.
+		const fetchFresh = vi.fn(async (_signal?: AbortSignal): Promise<FreshResult<unknown>> => {
+			await gate.promise;
+			return { rendered: "live-diff", sourceUrl: undefined, payload: {} };
+		});
+		const options = { authKey: TEST_AUTH_KEY, fetchRevision, fetchFresh };
+		const controllers = [new AbortController(), new AbortController()];
+		const calls = controllers.map(controller => view(diffKey(111), { ...options, signal: controller.signal }));
+		await Bun.sleep(5);
+		for (const controller of controllers) controller.abort();
+		for (const result of await Promise.allSettled(calls)) {
+			expect(result.status).toBe("rejected");
+			expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
+		}
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(true);
+
+		// The orphaned fetch answers after both waiters left and must not fill the row. Nothing exposes its promise,
+		// so a timer, which fires after its promise work, lets it settle.
+		gate.resolve();
+		await Bun.sleep(5);
+		expect(getCached(TEST_REPO, "pr-diff", 111, false, TEST_AUTH_KEY)).toBeNull();
+
+		expect(await view(diffKey(111), options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
 	});
 
 	it("an already aborted call starts no fetch", async () => {
