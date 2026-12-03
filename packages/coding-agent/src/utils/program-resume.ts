@@ -3,8 +3,9 @@
  * (https://www.superlogical.com/rex/docs/build/program-resume).
  *
  * When the host terminal supplies `OSC7577_TOKEN`, omp captures it in memory
- * and removes it from `process.env` and the OS environment so child processes
- * (tools, subagents, shells, MCP/LSP servers) never inherit it. As the session starts, persists
+ * and removes it from `process.env` and the OS environment, so the native shell, PTYs and
+ * spawns given an explicit env do not inherit it (a `Bun.spawn` without one still passes
+ * Bun's launch snapshot). As the session starts, persists
  * to disk, switches, forks, or changes working directory, omp reports its
  * exact `--restore` command and working directory authenticated with SHA-256.
  *

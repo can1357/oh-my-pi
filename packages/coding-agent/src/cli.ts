@@ -65,8 +65,8 @@ import {
 	programResumeChildEnv,
 } from "./utils/program-resume-token";
 
-// Capture OSC7577_TOKEN and OMP_RESUME_PREFIX into memory and remove them from
-// process.env and the OS environment before any subprocess, worker, or tool can inherit them.
+// Capture OSC7577_TOKEN and OMP_RESUME_PREFIX into memory and remove them from process.env and
+// the OS environment. A `Bun.spawn` without an explicit env still passes Bun's launch snapshot.
 captureProgramResumeToken();
 captureProgramResumePrefix();
 
