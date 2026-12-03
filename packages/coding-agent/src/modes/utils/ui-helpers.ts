@@ -5,7 +5,7 @@ import type { AssistantMessage, ImageContent, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { jsx } from "@oh-my-pi/pi-tui";
-import { logger } from "@oh-my-pi/pi-utils";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { RichText, RichTextPart } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToLlmText, richTextToPlainCopy } from "../../atoms";
 import { settings } from "../../config/settings";
@@ -230,14 +230,23 @@ export function imageLinksForMessage(
 	});
 }
 
-/** Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rule's reminder follows it. */
+/**
+ * Whether a stream rule (TTSR) rewound the reply at `index`: it stopped as aborted and the rewind's own
+ * reminder follows it. Only the rewind's reminder carries `matched` alongside `rules`; a judged rule warning
+ * (`rules` only) can follow a reply the user aborted, and that turn did end.
+ */
 function rewoundByStreamRule(messages: readonly AgentMessage[], index: number): boolean {
 	const reply = messages[index];
 	if (reply?.role !== "assistant" || reply.stopReason !== "aborted") return false;
 	for (let next = index + 1; next < messages.length; next++) {
 		const message = messages[next];
 		if (message.role === "toolResult" || message.role === "developer") continue;
-		return message.role === "custom" && message.customType === "ttsr-injection";
+		return (
+			message.role === "custom" &&
+			message.customType === "ttsr-injection" &&
+			isRecord(message.details) &&
+			"matched" in message.details
+		);
 	}
 	return false;
 }
