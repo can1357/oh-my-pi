@@ -12,6 +12,7 @@
  * collisions across repeated or nested task invocations.
  */
 import * as fs from "node:fs/promises";
+import { isWindowsReservedBasename } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_STEM, JSONL_SUFFIX } from "../advisor/transcript-names";
 import type { Settings } from "../config/settings";
 import { RESERVED_AGENT_IDS } from "../session/artifacts-dir-entries";
@@ -24,10 +25,10 @@ export const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
  * Manages agent output ID allocation to ensure uniqueness.
  *
  * Repeated allocations of a name, found without regard to letter case, get a
- * `-2`, `-3`, … suffix. The fixed entries of the session folder are taken for an
- * id without a parent prefix. On resume, scans existing output and child-session
- * files (a nested manager, the folder of its parent's children) so prior state is
- * never overwritten.
+ * `-2`, `-3`, … suffix. The fixed entries of the session folder and the Windows
+ * device names (`CON`, `NUL`, …) are taken for an id without a parent prefix. On
+ * resume, scans existing output and child-session files (a nested manager, the
+ * folder of its parent's children) so prior state is never overwritten.
  */
 export class AgentOutputManager {
 	#initialized = false;
@@ -124,7 +125,12 @@ export class AgentOutputManager {
 	 */
 	#allocateUnique(id: string): string {
 		let candidate = id;
-		for (let n = 2; this.#taken.has(candidate.toLowerCase()); n++) {
+		// Windows cannot create `CON.jsonl` or `CON/`; a prefixed id `<parent>.<name>` is never a device name.
+		for (
+			let n = 2;
+			this.#taken.has(candidate.toLowerCase()) || (!this.#parentPrefix && isWindowsReservedBasename(candidate));
+			n++
+		) {
 			candidate = `${id}-${n}`;
 		}
 		this.#taken.add(candidate.toLowerCase());
