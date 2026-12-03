@@ -139,4 +139,40 @@ return { body, seen };`;
 		).toBe(true);
 		expect(await run("stuck-interception", FETCH_API)).toEqual({ source: "fixture" });
 	});
+
+	test("keeps a failed run's own error when its interception cannot be reset", async () => {
+		const { run, invoke } = await openTab("failed-stuck-interception");
+		// Before: the cleanup failure replaced the run's error.
+		const failure = await invoke({
+			action: "run",
+			name: "failed-stuck-interception",
+			code: `await page.setRequestInterception(true);\n${STALL_FETCH_DISABLE}\nthrow new Error("PRIMARY");`,
+		}).catch((error: unknown) => error);
+		const message = failure instanceof Error ? failure.message : "";
+		expect(message).toStartWith("PRIMARY");
+		expect(message).toContain(
+			"Browser request interception could not be reset after this run; the tab was reattached",
+		);
+		expect(await run("failed-stuck-interception", `return "next";`)).toBe("next");
+	});
+
+	test("keeps Authorization values out of the tool result for listed and detailed requests", async () => {
+		const { invoke } = browserHost();
+		const token = "synthetic-19582-token";
+		await invoke({ action: "open", name: "auth", url: `${baseUrl}/` });
+		await invoke({ action: "call", name: "auth", chain: [{ method: "clearRequests", args: [] }] });
+		await invoke({
+			action: "run",
+			name: "auth",
+			code: `await tab.evaluate(async url => { await fetch(url, { headers: { Authorization: ${JSON.stringify(token)} } }); }, ${JSON.stringify(`${baseUrl}/api`)});`,
+		});
+		const listing = await invoke({ action: "call", name: "auth", chain: [{ method: "requests", args: [] }] });
+		expect(JSON.stringify(listing)).not.toContain(token);
+		const record = (valueOf(listing) as Array<{ id: string; url: string }>).find(request =>
+			request.url.endsWith("/api"),
+		);
+		expect(record).toBeDefined();
+		const detail = await invoke({ action: "call", name: "auth", chain: [{ method: "request", args: [record!.id] }] });
+		expect(JSON.stringify(detail)).not.toContain(token);
+	});
 });

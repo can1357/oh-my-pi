@@ -39,7 +39,6 @@ import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
-import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redirect.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
 	AUTO_THINKING,
@@ -87,6 +86,7 @@ import {
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
+import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -97,7 +97,6 @@ import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
-	cfgModelLoopGuardEnabled,
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
@@ -106,7 +105,6 @@ import {
 	cfgRetryUsageReservePolicy,
 } from "./settings";
 
-const THINKING_LOOP_REDIRECT_TYPE = "thinking-loop-redirect";
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
 // Gateway-routed judges can take ~12s (observed: bifrost judge YES at 12.2s
 // while the client aborted at 4s, dropping the verdict and skipping the nudge).
@@ -316,8 +314,8 @@ export interface TurnRecoveryHost {
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
-	/** Hard per-session effort ceiling; fallback recovery must never raise thinking above it. */
-	thinkingLevelCeiling(): Effort | undefined;
+	/** Hard per-session effort ceiling on `model`; fallback recovery must never raise thinking above it. */
+	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
 	isDisposed(): boolean;
@@ -457,6 +455,8 @@ export class TurnRecovery {
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
+	/** Latest known unblock time (epoch ms) of a usage-limit failure, by provider; never a heuristic guess. */
+	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
@@ -491,6 +491,19 @@ export class TurnRecovery {
 	 * that carried it. Anchored like {@link #fallbackRoutedFor}.
 	 */
 	#demotedReasoningOmittedFor: string | undefined;
+	/**
+	 * `provider/id` of models that refused other models' reasoning in that
+	 * session. Models the catalog marks as running the classifier are covered by
+	 * policy; this covers the rest, such as Claude behind a gateway id the
+	 * taxonomy does not recognize.
+	 */
+	#demotedReasoningRefusedModels = new Set<string>();
+	/**
+	 * Session whose branch was last checked for such a refusal, so a resumed
+	 * session restores {@link #demotedReasoningOmittedFor} once instead of
+	 * resending the reasoning and paying for the same refusal again.
+	 */
+	#demotedReasoningRestoredFor: string | undefined;
 	/**
 	 * Whether the current retry saga already resampled a `reasoning_extraction`
 	 * refusal that arrived mid-stream. Cleared in `resolveRetry()`.
@@ -638,13 +651,29 @@ export class TurnRecovery {
 
 	/**
 	 * Whether a request to `model` leaves other models' reasoning out of its
-	 * input: this session turned it off after a refusal, and `model`'s
-	 * classifier refuses reasoning replayed as text.
+	 * input: this session turned it off after a refusal (in this process, or
+	 * recorded on the branch it resumed), and `model`'s classifier refuses
+	 * reasoning replayed as text, per the catalog or because it refused it.
 	 */
 	omitsDemotedReasoning(model: Model): boolean {
+		const sessionManager = this.#host.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		if (this.#demotedReasoningRestoredFor !== sessionId) {
+			this.#demotedReasoningRestoredFor = sessionId;
+			const refusedModels = demotedReasoningRefusals(sessionManager.getBranchView());
+			if (refusedModels.size > 0) {
+				this.#demotedReasoningOmittedFor = sessionId;
+				this.#demotedReasoningRefusedModels = refusedModels;
+			}
+		}
+		return this.#omitsDemotedReasoningFor(model, sessionId);
+	}
+
+	#omitsDemotedReasoningFor(model: Model, sessionId: string): boolean {
 		return (
-			this.#demotedReasoningOmittedFor === this.#host.sessionManager.getSessionId() &&
-			resolveCatalogPolicy(model).classifierCotExtraction === true
+			this.#demotedReasoningOmittedFor === sessionId &&
+			(resolveCatalogPolicy(model).classifierCotExtraction === true ||
+				this.#demotedReasoningRefusedModels.has(`${model.provider}/${model.id}`))
 		);
 	}
 
@@ -882,6 +911,24 @@ export class TurnRecovery {
 		return this.#maybeRestoreRetryFallbackPrimary();
 	}
 
+	/**
+	 * When the provider said its usage limit lifts, from the newest usage-limit failure on
+	 * `provider`: the error's retry-after hint (merged with the stored credential block) or the
+	 * usage report's window reset. Undefined once that moment passed or when only a guess exists.
+	 */
+	usageLimitResetAt(provider: string, nowMs = Date.now()): number | undefined {
+		const at = this.#usageLimitResetAt.get(provider);
+		return at !== undefined && at > nowMs ? at : undefined;
+	}
+
+	#noteUsageLimitResetAt(provider: string, parsedRetryAfterMs: number | undefined, outcome: UsageLimitOutcome): void {
+		const at =
+			parsedRetryAfterMs !== undefined
+				? (outcome.blockedUntilMs ?? Date.now() + parsedRetryAfterMs)
+				: outcome.reportResetAtMs;
+		if (at !== undefined) this.#usageLimitResetAt.set(provider, at);
+	}
+
 	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
@@ -927,12 +974,13 @@ export class TurnRecovery {
 							// Provider-stated timing only when the error text parsed;
 							// the 30-minute fallback is a guess.
 							providerTimed: parsedRetryAfterMs !== undefined,
+							modelScoped: AIError.isModelScopedLimit(message),
 							baseUrl: activeModel.baseUrl,
 							modelId: activeModel.id,
 							signal: bookkeepingTimeout,
 						},
 					);
-					return {
+					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: outcome.switched,
 						retryAfterMs,
 						retryAtMs: outcome.retryAtMs,
@@ -941,9 +989,11 @@ export class TurnRecovery {
 						priorBlockedUntilTimed: outcome.priorBlockedUntilTimed,
 						reportResetAtMs: outcome.reportResetAtMs,
 					};
+					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					return recordedOutcome;
 				} catch (error) {
 					if (!bookkeepingTimeout.aborted) throw error;
-					return {
+					const recordedOutcome: UsageLimitOutcome = {
 						switchedCredential: false,
 						retryAfterMs,
 						retryAtMs: undefined,
@@ -952,6 +1002,8 @@ export class TurnRecovery {
 						priorBlockedUntilTimed: undefined,
 						reportResetAtMs: undefined,
 					};
+					this.#noteUsageLimitResetAt(activeModel.provider, parsedRetryAfterMs, recordedOutcome);
+					return recordedOutcome;
 				}
 			})();
 			this.#usageLimitOutcomes.set(message, recorded);
@@ -2019,6 +2071,20 @@ export class TurnRecovery {
 		this.#fallbackRoutedFor = undefined;
 	}
 
+	/**
+	 * The primary model an active retry fallback stands in for: the model the
+	 * session normally goes back to (on resume, which starts on the role's own
+	 * model unless it is usage-limited, and under the default `cooldown-expiry`
+	 * revert policy for an unpinned fallback), so it must read whatever the
+	 * fallback writes.
+	 */
+	retryFallbackPrimary(): Model | undefined {
+		const active = this.#activeRetryFallback;
+		if (!active) return undefined;
+		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
+	}
+
 	/** Checks whether a fallback selector remains in cooldown. */
 	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean {
 		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);
@@ -2246,7 +2312,6 @@ export class TurnRecovery {
 		signal: AbortSignal,
 	): Promise<{ role: string; selector: RetryFallbackSelector; apiKey: string } | undefined> {
 		const stale = () => signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel);
-		const ceiling = this.#host.thinkingLevelCeiling();
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
 			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
@@ -2254,6 +2319,7 @@ export class TurnRecovery {
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
+				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
 				// Skip a candidate whose window cannot hold the live context so we
 				// never switch onto an oversized request (issue #8065).
@@ -2337,7 +2403,7 @@ export class TurnRecovery {
 		if (requested === AUTO_THINKING || configured === AUTO_THINKING) return requested === configured;
 		const effective = resolveThinkingLevelForModel(
 			candidate,
-			clampThinkingLevelToCeiling(candidate, requested, this.#host.thinkingLevelCeiling()),
+			clampThinkingLevelToCeiling(candidate, requested, this.#host.thinkingLevelCeiling(candidate)),
 		);
 		return effective === configured;
 	}
@@ -2372,7 +2438,11 @@ export class TurnRecovery {
 		const nextThinkingLevel =
 			requestedThinkingLevel === AUTO_THINKING
 				? requestedThinkingLevel
-				: clampThinkingLevelToCeiling(candidate, requestedThinkingLevel, this.#host.thinkingLevelCeiling());
+				: clampThinkingLevelToCeiling(
+						candidate,
+						requestedThinkingLevel,
+						this.#host.thinkingLevelCeiling(candidate),
+					);
 		const candidateSelector = formatModelStringWithRouting(candidate);
 		const previousModel = this.#host.model();
 		// Capture the edit mode under the outgoing model so the base system prompt
@@ -2445,7 +2515,6 @@ export class TurnRecovery {
 			sameModelRetryAvailable?: boolean;
 		},
 	): Promise<boolean> {
-		const ceiling = this.#host.thinkingLevelCeiling();
 		const latestAssistant = options?.preserveFailedTurn
 			? failedMessage
 			: this.#host.agent.state.messages.findLast(
@@ -2546,6 +2615,7 @@ export class TurnRecovery {
 				}
 				// A candidate whose effort floor exceeds the per-spawn ceiling would be
 				// clamped UP past the cap by its model floor — skip it entirely.
+				const ceiling = this.#host.thinkingLevelCeiling(candidate);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
 				// Skip a candidate whose window cannot hold the retry context. The
 				// failed assistant is excluded only when retry removes it; preserved
@@ -2627,8 +2697,7 @@ export class TurnRecovery {
 		if (AIError.isContextOverflow(message, model.contextWindow ?? 0)) return false;
 		if (AIError.is(id, AIError.Flag.UsageLimit)) return false;
 		if (AIError.is(id, AIError.Flag.AuthFailed)) return false;
-		// A thinking loop is a same-model resample signal, not a router fault, so a
-		// base-model swap would abandon the loop-guard redirect (issue #8760).
+		// A thinking loop is the model's behavior, not a router fault: a base-model swap cannot fix it (issue #8760).
 		if (AIError.is(id, AIError.Flag.ThinkingLoop)) return false;
 		// Byte/media budget 413s fail identically on the base model — swapping cannot fix them (#9235).
 		if (AIError.isPayloadRejection(message)) return false;
@@ -3105,13 +3174,12 @@ export class TurnRecovery {
 			}
 			if (switchedCredential) delayMs = 0;
 		}
-		// A thinking-loop abort is not a provider failure — it is the loop guard
-		// asking for a same-model resample, paired with a hidden
-		// `thinking-loop-redirect` notice that only makes sense on the model that
-		// looped. Walking `fallbackChains` (or parking the selector on a cooldown)
-		// would swap a healthy planning turn to another family based on chain
-		// contents, not model health (issue #8760). Keep it on the same model; the
-		// retry budget still bounds a genuinely stuck stream.
+		// A thinking-loop failure is not a provider failure: the model looped even
+		// after pi-ai's loop guard cut it and continued. Walking `fallbackChains`
+		// (or parking the selector on a cooldown) would swap a healthy planning
+		// turn to another family based on chain contents, not model health (issue
+		// #8760). Keep it on the same model; the retry budget still bounds a
+		// genuinely stuck stream.
 		const thinkingLoop = AIError.is(id, AIError.Flag.ThinkingLoop);
 		// A Codex steering rejection answers our own `response.steer`, not the
 		// model's health, and the provider already stopped steering the session:
@@ -3176,6 +3244,7 @@ export class TurnRecovery {
 		// reasoning as text: resend it once on this model without that reasoning,
 		// and leave it out for the rest of the session, before walking the chain.
 		// A refusal of a request that carried none would only be refused again.
+		// The category itself proves the classifier, whatever the model id says.
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const stripDemotedReasoning =
 			classifierRefusal &&
@@ -3183,10 +3252,11 @@ export class TurnRecovery {
 			message.stopDetails?.category === "reasoning_extraction" &&
 			(message.demotedReasoningBlocks ?? 0) > 0 &&
 			currentModel !== undefined &&
-			resolveCatalogPolicy(currentModel).classifierCotExtraction === true &&
-			this.#demotedReasoningOmittedFor !== sessionId;
+			!this.#omitsDemotedReasoningFor(currentModel, sessionId);
 		if (stripDemotedReasoning) {
+			if (this.#demotedReasoningOmittedFor !== sessionId) this.#demotedReasoningRefusedModels = new Set();
 			this.#demotedReasoningOmittedFor = sessionId;
+			this.#demotedReasoningRefusedModels.add(`${currentModel.provider}/${currentModel.id}`);
 			delayMs = 0;
 			logger.info("Classifier refused other models' reasoning replayed as text; retrying without it", {
 				model: `${currentModel.provider}/${currentModel.id}`,
@@ -3424,10 +3494,6 @@ export class TurnRecovery {
 			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
 		}
 
-		// A thinking/response loop retried into identical context loops again. Inject a
-		// hidden redirect so the retried turn sees a directive to break the repeated
-		// pattern instead of re-sampling the same stalled reasoning.
-		this.#maybeInjectThinkingLoopRedirect(id);
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
@@ -3544,34 +3610,6 @@ export class TurnRecovery {
 		);
 	}
 
-	/**
-	 * Inject a hidden redirect notice when a thinking/response loop is being retried, so
-	 * the retried turn carries an instruction to break the repeated pattern instead of
-	 * re-sampling the same stalled context. Injected on every {@link AIError.Flag.ThinkingLoop}
-	 * retry (the failed assistant is dropped each attempt, so the notice does not accumulate
-	 * unboundedly). No-op unless `id` carries the ThinkingLoop flag and the loop guard is
-	 * enabled. The notice is generic on purpose — the detector's detail can quote raw model
-	 * text, which must not be interpolated into a higher-priority developer message.
-	 */
-	#maybeInjectThinkingLoopRedirect(id: number): void {
-		if (!AIError.is(id, AIError.Flag.ThinkingLoop)) return;
-		if (cfgModelLoopGuardEnabled.get(this.#host.settings) !== true) return;
-		this.#host.agent.appendMessage({
-			role: "custom",
-			customType: THINKING_LOOP_REDIRECT_TYPE,
-			content: thinkingLoopRedirectTemplate,
-			display: false,
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
-		this.#host.sessionManager.appendCustomMessageEntry(
-			THINKING_LOOP_REDIRECT_TYPE,
-			thinkingLoopRedirectTemplate,
-			false,
-			undefined,
-			"agent",
-		);
-	}
 	#maybeInjectMalformedFunctionCallRedirect(
 		id: number,
 		maxRetries: number,
@@ -3716,15 +3754,18 @@ export class TurnRecovery {
 	 * the same tool calls directly rather than paying a model call to re-issue
 	 * them.
 	 *
+	 * `replayTools: false` never replays: the model answers from the failed results.
+	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage): Promise<boolean> {
+	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
+		const replayTools = options?.replayTools !== false;
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
 		if (activeTurnEnd !== undefined) {
-			const replayStart = toolReplayStart(messages);
+			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) {
 				await this.#stripForToolReplay(messages, replayStart);
 			} else {
@@ -3744,7 +3785,7 @@ export class TurnRecovery {
 			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
-			const replayStart = toolReplayStart(messages);
+			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
 		}
 

@@ -291,7 +291,7 @@ function deckRows(
 	const face = (at: number): Face => {
 		const card = model.cards[at];
 		if (card) return cardFace(card, at, width, height, layout);
-		const keys = `${formatKeyHint("enter")} send · ${formatKeyHint("backspace")} undo`;
+		const keys = [`${formatKeyHint("enter")} send`, `${formatKeyHint("backspace")} undo`];
 		return doneFace(model, { width, height }, keys, palette);
 	};
 	const blank: Face = { width, height, cells: [] };

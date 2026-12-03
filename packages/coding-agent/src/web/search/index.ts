@@ -8,6 +8,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { type Api, type AssistantMessage, type AuthStorage, type Model, tokenUsage } from "@oh-my-pi/pi-ai";
+import type { FileTouchingTool } from "../../tools/earlier-calls";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { formatAge, formatCount, prompt, truncate } from "@oh-my-pi/pi-utils";
@@ -310,8 +311,11 @@ async function executeSearch(
 	let lastProvider: { id: string; label: string } | undefined;
 	let failedResponseProvider: SearchResponse["provider"] = "none";
 	const scope = parsedQuery.hasConstraints ? scopeConstraints(parsedQuery) : undefined;
-	/** Engines that answered, but with nothing inside the query's scope directives. */
-	const scopeMisses: { id: SearchResponse["provider"]; label: string }[] = [];
+	/**
+	 * Engines that answered, but with nothing inside the query's scope directives. Also in
+	 * `failures`, so an engine that answers later names them in its fallback note.
+	 */
+	const scopeMisses: { provider: SearchProvider; error: SearchProviderError }[] = [];
 	// The tool result holds the text; this is the only place a search's tokens reach session totals.
 	const journal = journalCompletion(options.usageLedger, { purpose: "web-search", usageOnly: true });
 	for (const candidate of expanded) {
@@ -433,7 +437,12 @@ async function executeSearch(
 				}
 				if (scope) {
 					if (filtered.sources.length === 0 && !citations?.length) {
-						scopeMisses.push({ id: provider.id, label: provider.label });
+						const miss = {
+							provider,
+							error: new SearchProviderError(provider.id, `no results inside \`${scope.label}\``, 204),
+						};
+						failures.push(miss);
+						scopeMisses.push(miss);
 						continue;
 					}
 					const offScope =
@@ -481,15 +490,16 @@ async function executeSearch(
 
 	if (scope && scopeMisses.length > 0) {
 		// Engines answered, just not inside the requested scope: an empty result, not an error.
-		const searched = scopeMisses.map(miss => miss.label).join(", ");
-		const notes = fallbackNotes(failureDetails(failures), { label: searched });
+		const searched = scopeMisses.map(miss => miss.provider.label).join(", ");
+		const failed = failureDetails(failures.filter(failure => !scopeMisses.some(miss => miss === failure)));
 		const text = [
-			...notes.map(note => `Note: ${note}`),
+			...fallbackNotes(failed, { label: searched }).map(note => `Note: ${note}`),
 			`No results from ${searched} matched \`${scope.label}\`.`,
 		].join("\n");
+		const response: SearchResponse = { provider: scopeMisses[0]!.provider.id, sources: [] };
 		return {
 			content: [{ type: "text" as const, text }],
-			details: { response: { provider: scopeMisses[0]!.id, sources: [] } },
+			details: failed.length > 0 ? { response, failures: failed } : { response },
 		};
 	}
 
@@ -578,9 +588,13 @@ let registryDescription: string | undefined;
  *
  * Supports the configured web model role chain with automatic fallback.
  */
-export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails> {
+export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchResultDetails>, FileTouchingTool {
 	readonly name = "web_search";
 	readonly approval = "read" as const;
+	/** Touches no file: later edits need not wait for the search. */
+	touchedFiles(): readonly string[] {
+		return [];
+	}
 	readonly label = "Web Search";
 	readonly parameters = webSearchSchema;
 	readonly strict = true;

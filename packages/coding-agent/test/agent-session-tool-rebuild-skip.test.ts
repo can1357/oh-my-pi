@@ -97,6 +97,18 @@ function mountNoticesIn(messages: readonly Message[] = []): string[] {
 		.filter(text => text.includes("Tool command inventory changed."));
 }
 
+/** Messages provider call `index` carries beyond the previous call's context. */
+function addedIn(contexts: readonly Message[][], index: number): Message[] {
+	return contexts[index]!.slice(contexts[index - 1]!.length);
+}
+
+/** Rendered MCP instructions notices within one provider call's messages. */
+function instructionNoticesIn(messages: readonly Message[] = []): string[] {
+	return messages
+		.map(message => textOf(message.content))
+		.filter(text => text.includes("MCP server instructions changed."));
+}
+
 /** Mount-notice custom messages spliced into the session transcript. */
 function noticeMessages(session: AgentSession): CustomMessage[] {
 	return session.agent.state.messages.filter(
@@ -142,10 +154,12 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		initialMessages?: AgentMessage[];
 		/** Rebuild renders the mounted tool-command catalog and reports it, like `toolCommandDocsAll`. */
 		exposeToolCommandCatalog?: boolean;
-		/** Per-turn system prompt replacement returned by before_agent_start. */
-		beforeAgentStartSystemPrompt?: string[];
+		/** Per-turn system prompt replacement returned by before_agent_start, or a builder over the prompt it receives. */
+		beforeAgentStartSystemPrompt?: string[] | ((systemPrompt: string[]) => string[]);
 		/** Inline late tool-command docs for `mcp__nucleus_*` mounts. */
 		inlineDocs?: boolean;
+		/** A trailing base block, as the append prompt that carries MCP route guidance forms. */
+		appendBlock?: string;
 		/** Model binds signed thinking to its prompt prefix, so implicit rebuilds freeze once a reply exists. */
 		prefixBound?: boolean;
 		/** Built-in tools registered and active from the start. */
@@ -222,16 +236,23 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			},
 			extensionRunner: options.beforeAgentStartSystemPrompt
 				? ({
-						emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
+						emitBeforeAgentStart: async (_prompt: string, _images: unknown, systemPrompt: string[]) => {
+							const override = options.beforeAgentStartSystemPrompt;
+							return { systemPrompt: typeof override === "function" ? override(systemPrompt) : override };
+						},
 						emit: async () => undefined,
 					} as unknown as ExtensionRunner)
 				: undefined,
 			rebuildSystemPrompt: async (toolNames, tools, commands) => {
 				rebuildCount++;
 				const base = await (options.rebuild ?? (names => `tools:${names.join(",")}`))(toolNames, tools, commands);
-				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base] };
+				const append = options.appendBlock === undefined ? [] : [options.appendBlock];
+				if (!options.exposeToolCommandCatalog) return { systemPrompt: [base, ...append] };
 				const catalog = commands ? [...commands.mountedNames] : [];
-				return { systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`], toolCommandCatalogNames: catalog };
+				return {
+					systemPrompt: [`${base}\ntool commands: ${catalog.join(",")}`, ...append],
+					toolCommandCatalogNames: catalog,
+				};
 			},
 			getMcpServerInstructions: options.getMcpServerInstructions,
 			toolCommands,
@@ -622,7 +643,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(await launch(["nucleus", "reminders", "extension"])).toEqual(extensionFirst);
 	});
 
-	it("suppresses routed mount notices; unmounts still wait for the next user prompt", async () => {
+	it("suppresses routed mount notices; mid-conversation mounts and unmounts ride notices", async () => {
 		const firstCallStarted = Promise.withResolvers<void>();
 		const releaseFirstCall = Promise.withResolvers<void>();
 		const { session, contexts, rebuilds } = newSession({
@@ -641,24 +662,90 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		// Mounting mid-request must not trigger a second, unsolicited provider call.
 		const firstPrompt = session.prompt("hello");
 		await firstCallStarted.promise;
+		// SEARCH leaves the top-level roster (a rebuild); FETCH only adds a route, held out of the prompt.
 		await session.refreshMCPTools([SEARCH]);
 		await session.refreshMCPTools([SEARCH, FETCH]);
 		releaseFirstCall.resolve();
 		await firstPrompt;
-		expect(rebuilds()).toBe(2);
+		expect(rebuilds()).toBe(1);
 		expect(contexts).toHaveLength(1);
 		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
 
-		// Routed tools are already listed by the same request's route guidance, so the
-		// consumed delta emits nothing, yet a later unmount stays announceable.
+		// SEARCH is already listed by the rebuilt prompt's route guidance; FETCH is not.
 		await session.prompt("again");
-		expect(mountNoticesIn(contexts[1])).toHaveLength(0);
+		expectOneNotice(contexts[1], [FETCH.name], [`- \`${SEARCH.name}\``]);
 
 		await session.refreshMCPTools([SEARCH]);
-		expect(rebuilds()).toBe(3);
+		expect(rebuilds()).toBe(1);
 		expect(contexts).toHaveLength(2);
 		await session.prompt("third");
-		expectOneNotice(contexts[2], ["Unavailable; invocations fail:", FETCH.name], ["Available tools."]);
+		expectOneNotice(addedIn(contexts, 2), ["Unavailable; invocations fail:", FETCH.name], ["Available tools."]);
+	});
+
+	it("holds mid-conversation instruction changes out of the prompt until a rebuild absorbs them", async () => {
+		const instructions = new Map([["nucleus", "nucleus v1"]]);
+		const { session, contexts, rebuilds } = newSession({
+			getMcpServerInstructions: () => instructions,
+			responses: 3,
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("one");
+
+		// A rebuild for another reason renders the live set, so no notice repeats it.
+		instructions.set("glean", "glean v1");
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("two");
+		expect(instructionNoticesIn(addedIn(contexts, 1))).toEqual([]);
+
+		const built = rebuilds();
+		instructions.set("nucleus", "nucleus v2");
+		instructions.delete("glean");
+		await session.refreshMCPTools([SEARCH]);
+		expect(rebuilds()).toBe(built);
+		await session.prompt("three");
+		const [notice, ...rest] = instructionNoticesIn(addedIn(contexts, 2));
+		expect(rest).toEqual([]);
+		expect(notice).toContain("nucleus v2");
+		expect(notice).toContain("Withdrawn; those servers' earlier instructions no longer apply:\n- `glean`");
+	});
+
+	it("announces a server mounted by a tool call before the run's next model call", async () => {
+		const instructions = new Map<string, string>();
+		let mount = async (): Promise<void> => {};
+		const probe: AgentTool = {
+			...basicTool("mount_probe", "Mount Probe"),
+			async execute() {
+				await mount();
+				return { content: [{ type: "text", text: "mounted" }] };
+			},
+		};
+		const { session, contexts, systemPrompts, rebuilds } = newSession({
+			toolCommands: true,
+			extraTools: [probe],
+			getMcpServerInstructions: () => instructions,
+			responses: [
+				{ content: [{ type: "toolCall", name: probe.name, arguments: { value: "fetch" } }] },
+				{ content: ["done"] },
+				{ content: ["again"] },
+			],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		const built = rebuilds();
+		mount = async () => {
+			instructions.set("nucleus", "Fetch URLs with fetch.");
+			await session.refreshMCPTools([SEARCH, FETCH]);
+		};
+
+		await session.prompt("mount fetch");
+		expect(rebuilds()).toBe(built);
+		expect(systemPrompts[1]).toEqual(systemPrompts[0]);
+		expectOneNotice(contexts[1], [FETCH.name], [`- \`${SEARCH.name}\``]);
+		expect(instructionNoticesIn(contexts[1])).toEqual([expect.stringContaining("Fetch URLs with fetch.")]);
+
+		// Delivered once: the next user prompt repeats neither.
+		await session.prompt("next");
+		expect(mountNoticesIn(addedIn(contexts, 2))).toEqual([]);
+		expect(instructionNoticesIn(addedIn(contexts, 2))).toEqual([]);
 	});
 
 	it("delivers one coalesced notice with inline docs, matching its pre-prompt estimate", async () => {
@@ -716,11 +803,13 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		await session.refreshMCPTools([FETCH]);
 		await session.refreshMCPTools([]);
 		await session.prompt("hi");
-		// The post-refresh rebuild renders the mounted catalog, so a notice would duplicate it verbatim.
+		// A rebuild (here an explicit one) renders the mounted catalog, so a notice would duplicate it verbatim.
 		await session.refreshMCPTools([SEARCH]);
+		await session.refreshBaseSystemPrompt();
 		await session.prompt("again");
 		expect(session.systemPrompt.join("\n")).toContain(SEARCH.name);
 		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.refreshBaseSystemPrompt();
 		await session.prompt("third");
 		expect(session.systemPrompt.join("\n")).toContain(FETCH.name);
 		expect(contexts.flatMap(messages => mountNoticesIn(messages))).toEqual([]);
@@ -832,6 +921,52 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			await session.refreshMCPTools([]);
 			await session.prompt("second");
 			expectOneNotice(contexts[1], ["Unavailable; invocations fail:", SEARCH.name]);
+		},
+	);
+
+	it("sends no mount notice for commands a before_agent_start override keeps from the base catalog", async () => {
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 1,
+			exposeToolCommandCatalog: true,
+			beforeAgentStartSystemPrompt: base => [...base, "extension policy"],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("first");
+		// The appended override still ships the catalog; repeating it as a notice doubles its tokens (#21168).
+		expect(systemPrompts[0]?.at(-1)).toBe("extension policy");
+		expect(systemPrompts[0]?.join("\n")).toContain(SEARCH.name);
+		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
+	});
+
+	it("sends no mount notice when a before_agent_start override rewrites only blocks after the catalog's", async () => {
+		const { session, contexts, systemPrompts } = newSession({
+			toolCommands: true,
+			responses: 1,
+			exposeToolCommandCatalog: true,
+			beforeAgentStartSystemPrompt: base => [base[0], ...base.slice(1).map(() => "rewritten"), "extension policy"],
+		});
+		await session.refreshMCPTools([SEARCH]);
+		await session.prompt("first");
+		expect(systemPrompts[0]?.[0]).toContain(SEARCH.name);
+		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
+	});
+
+	it.each([
+		["keeps", (base: string[]) => [...base, "extension policy"], 0],
+		["rewrites", (base: string[]) => [base[0]!, ...base.slice(1).map(() => "rewritten")], 1],
+	])(
+		"announces a routed command only when a before_agent_start override %s the route block",
+		async (_shape, override, notices) => {
+			const { session, contexts } = newSession({
+				toolCommands: true,
+				responses: 1,
+				appendBlock: "mcp routes",
+				beforeAgentStartSystemPrompt: override,
+			});
+			await session.refreshMCPTools([SEARCH]);
+			await session.prompt("first");
+			expect(mountNoticesIn(contexts[0])).toHaveLength(notices);
 		},
 	);
 

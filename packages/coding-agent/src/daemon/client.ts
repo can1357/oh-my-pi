@@ -39,6 +39,7 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "./protocol";
+import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from "./start-failure";
 
 export { canonicalProjectDir };
 
@@ -219,9 +220,8 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, o
 }
 
 function unreachableError(lastError: Error | undefined): Error {
-	const where = daemonTcpAddress() ? `${DAEMON_TCP_ENV}=${process.env[DAEMON_TCP_ENV]}` : daemonEndpoint();
 	return new Error(
-		`The omp daemon did not answer at ${where} within ${START_TIMEOUT_MS / 1000}s: ` +
+		`The omp daemon did not answer at ${daemonAddress()} within ${START_TIMEOUT_MS / 1000}s: ` +
 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
 			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
 	);
@@ -706,6 +706,12 @@ class DaemonConnection implements DaemonClient {
 				lastError = toError(error);
 				if (mode === "probe") throw lastError;
 				if (mode === "start" && (spawnedAt === undefined || Date.now() - spawnedAt >= RESPAWN_MS)) {
+					// A recent failed start (ours or any other caller's) holds back the next one.
+					const failure = await readStartFailure();
+					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
+					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
+						throw startBackoffError(failure);
+					}
 					spawnDaemon();
 					spawnedAt = Date.now();
 				}
@@ -1014,11 +1020,18 @@ class DaemonConnection implements DaemonClient {
 let shared: Promise<DaemonConnection> | undefined;
 let cancelExitCleanup: (() => void) | undefined;
 
-/** Process-shared daemon client; spawns the daemon if absent and upgrades an older one. */
-export function daemonClient(): Promise<DaemonClient> {
-	if (!shared) {
-		const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: true });
-		const pending = client.connect().then(() => client);
+/**
+ * Process-shared daemon client; spawns the daemon if absent and upgrades an older one.
+ * `startup-only` returns a temporary connection that the caller must close.
+ */
+export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
+	const startupOnly = mode === "startup-only";
+	if (!startupOnly && shared) return shared;
+	const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: !startupOnly });
+	const pending = client.connect().then(() => client);
+	if (startupOnly) {
+		pending.catch(() => client.close());
+	} else {
 		shared = pending;
 		pending.then(bindBoardEntries, () => {});
 		pending.catch(() => {
@@ -1027,7 +1040,7 @@ export function daemonClient(): Promise<DaemonClient> {
 		});
 		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
 	}
-	return shared;
+	return pending;
 }
 
 /**

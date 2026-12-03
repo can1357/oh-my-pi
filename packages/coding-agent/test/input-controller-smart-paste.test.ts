@@ -15,11 +15,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { $which } from "@oh-my-pi/pi-utils";
-import { chipLabel } from "../src/ui/composer/attachments";
-import { createInputContext } from "./helpers/tcodingagen16";
+import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { $which, TempDir } from "@oh-my-pi/pi-utils";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createInputContext, gate, nextCall } from "./helpers/tcodingagen16";
 
 type Clipboard = ConstructorParameters<typeof InputController>[1];
 
@@ -46,14 +54,13 @@ function createContext(clipboard?: Clipboard) {
 		...t,
 		controller,
 		insertText: vi.spyOn(t.editor, "insertText"),
-		insertAtom: vi.spyOn(t.editor, "insertAtom"),
 		status: () => String(t.fn.showStatus.mock.calls[0]?.[0] ?? ""),
 	};
 }
 
 async function withImageSettings() {
 	resetSettingsForTest();
-	await Settings.init({ inMemory: true, overrides: { "images.autoResize": false } });
+	await Settings.init({ inMemory: true, overrides: { "images.noAutoResize": true } });
 }
 
 afterEach(() => {
@@ -108,8 +115,103 @@ describe("InputController.handleImagePaste smart-paste fallback", () => {
 
 		expect(await pending).toBe(true);
 		expect(t.editor.text()).toBe("copied text\nsecond line");
-		expect(t.insertAtom).not.toHaveBeenCalled();
+		expect(t.editor.richText()).toEqual(["copied text\nsecond line"]);
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+	});
+});
+
+describe("InputController protected paste", () => {
+	it("holds Enter until a detected credential is represented by a session-only atom", async () => {
+		using dir = TempDir.createSync("@omp-input-secret-");
+		const credential = ["sk", "test", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"].join("_");
+		const settings = Settings.isolated({ "secrets.enabled": "auto" });
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected built-in model");
+		const authStorage = createInMemoryAuthStorage();
+		const secrets = new SessionSecrets(settings, dir.path(), () => dir.path(), dir.path());
+		const session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [] } }),
+			sessionManager: SessionManager.create(dir.path(), dir.path()),
+			settings,
+			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+			secrets,
+		});
+		try {
+			const naming = gate();
+			const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
+			const showHookInput = vi.fn(async (_prompt: string, _placeholder: string) => {
+				await naming.hold();
+				return "";
+			});
+			const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookInput } });
+			const controller = new InputController(t.ctx);
+			controller.setupKeyHandlers();
+			controller.setupEditorSubmitHandler();
+
+			let draftBeforeEnter: readonly RichTextPart[] | undefined;
+			let displayedBeforeEnter: string | undefined;
+			const replay = t.fn.shell.input;
+			t.fn.shell.input = event => {
+				draftBeforeEnter = t.editor.richText();
+				displayedBeforeEnter = t.editor.text();
+				return replay(event);
+			};
+			t.paste(`Use ${credential} for this request.`);
+			expect(t.press("enter")).toBe("intercepted");
+			await naming.entered;
+			expect(t.editor.text()).not.toContain(credential);
+			expect(showHookInput.mock.calls[0]?.[0]).not.toContain(credential);
+			expect(onInputCallback).not.toHaveBeenCalled();
+
+			const submitted = nextCall(onInputCallback);
+			naming.release();
+			await submitted;
+			const [registered] = session.obfuscator?.getNamedSecrets() ?? [];
+			expect(registered).toMatchObject({ ephemeral: true, n: 1 });
+			const placeholder = registered && session.obfuscator?.placeholderForNamedSecret(registered.id);
+			expect(placeholder && session.obfuscator?.deobfuscate(placeholder)).toBe(credential);
+			expect(draftBeforeEnter).toEqual([
+				"Use ",
+				{ type: "secret", id: registered?.id, ephemeral: true, n: 1 },
+				" for this request.",
+			]);
+			const input = onInputCallback.mock.calls[0]?.[0];
+			expect(input?.richText).toEqual(draftBeforeEnter);
+			expect(t.fn.showStatus.mock.calls.at(-1)?.[0]).toContain("this session only");
+			expect(
+				JSON.stringify([displayedBeforeEnter, draftBeforeEnter, t.fn.showStatus.mock.calls, input]),
+			).not.toContain(credential);
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	});
+});
+
+describe("InputController.handleImagePaste after a sent draft", () => {
+	beforeEach(withImageSettings);
+
+	// #21267: the follow-up key cleared the draft but left its chips registered, so the next paste's
+	// `📷 #1` showed beside the sent one's and expanded to the sent image's marker.
+	it("gives the next paste its own chip once a mid-turn follow-up took the draft", async () => {
+		let image = ICON;
+		const t = createContext({ readImage: async () => image, readText: async () => "" });
+		t.session.isStreaming = true;
+		await t.controller.handleImagePaste();
+		t.editor.insertText("sent");
+		await t.controller.handleFollowUp();
+		expect(t.session.prompt).toHaveBeenCalledWith(
+			'<IMG id="1" size="2x2" path="/tmp/h.png"/> sent',
+			expect.anything(),
+		);
+
+		image = { data: ONE_PX_PNG, mimeType: "image/png" };
+		await t.controller.handleImagePaste();
+		expect(t.editor.richText()).toEqual([
+			expect.objectContaining({ type: "image", n: 1, dims: { w: 1, h: 1 } }),
+			" ",
+		]);
+		expect(t.editor.expandedText()).toBe('<IMG id="1" size="1x1" path="/tmp/h.png"/> ');
 	});
 });
 
@@ -303,7 +405,11 @@ describe("InputController.handleImagePathPaste unreachable and non-image paths",
 		expect(t.insertText).not.toHaveBeenCalled();
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
-		expect(t.insertAtom).toHaveBeenCalledWith(chipLabel("video", 1), "[Video #1, 960x480]", expect.anything());
+		expect(t.editor.richText()).toEqual([
+			expect.objectContaining({ type: "video", n: 1, dims: { w: 960, h: 480 } }),
+			" ",
+		]);
+		expect(t.editor.expandedText()).toBe(`<VID id="1" size="960x480" path="${video}"/> `);
 	});
 });
 

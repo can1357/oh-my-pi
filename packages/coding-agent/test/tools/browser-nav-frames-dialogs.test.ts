@@ -188,6 +188,21 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		const state = await tab.dialog(); return state.open ? state : false;
 	}, { timeout: 2000, interval: 10 });`;
 
+	test("lets a run's own dialog listener settle the dialog before the tab's default", async () => {
+		const tab = await open("own-dialogs", "card");
+		// Before: the alert auto-accept won the race and the run's accept failed as an unhandled rejection.
+		expect(
+			await tab.run(
+				'page.on("dialog", dialog => dialog.accept()); return await page.evaluate(() => { alert("hi"); return "continued"; });',
+			),
+		).toBe("continued");
+		expect(
+			await tab.run(
+				'page.on("dialog", dialog => dialog.accept()); const answer = await page.evaluate(() => confirm("ok?")); return { answer, state: await tab.dialog() };',
+			),
+		).toEqual({ answer: true, state: { open: false } });
+	}, 30_000);
+
 	test("auto-accepts alerts, accepts pending confirm/prompt dialogs, and can auto-dismiss", async () => {
 		const tab = await open("dialogs");
 		expect(await tab.run('return await tab.evaluate(() => { alert("notice"); return "continued"; });')).toBe(

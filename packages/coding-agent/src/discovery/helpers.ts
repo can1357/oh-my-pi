@@ -96,6 +96,35 @@ export function parseRequestIdFormat(value: unknown): MCPRequestIdFormat | undef
 	return undefined;
 }
 
+/** `process.platform` values an MCP server's `platforms` list may name. */
+const MCP_PLATFORMS: Record<NodeJS.Platform, true> = {
+	aix: true,
+	android: true,
+	cygwin: true,
+	darwin: true,
+	freebsd: true,
+	haiku: true,
+	linux: true,
+	netbsd: true,
+	openbsd: true,
+	sunos: true,
+	win32: true,
+};
+
+/**
+ * Parse an MCP `platforms` list. Anything but an array of known `process.platform`
+ * values is dropped, so a typo such as `"windows"` cannot hide the server everywhere.
+ */
+export function parseMcpPlatforms(value: unknown): NodeJS.Platform[] | undefined {
+	if (
+		!Array.isArray(value) ||
+		!value.every(entry => typeof entry === "string" && Object.hasOwn(MCP_PLATFORMS, entry))
+	) {
+		return undefined;
+	}
+	return value as NodeJS.Platform[];
+}
+
 /**
  * Parse a comma-separated string into an array of trimmed, non-empty strings.
  */

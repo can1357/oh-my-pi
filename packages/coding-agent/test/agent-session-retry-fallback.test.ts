@@ -56,6 +56,7 @@ import {
 } from "./helpers/retry-fallback-harness";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -467,8 +468,8 @@ function copilotLongContextPair(baseId: string): [Model<Api>, Model<Api>] {
  * an id the online refresh supplies; `publishVariant` stands in for that refresh writing the row.
  */
 async function hydrateCopilotCacheWithoutVariant(dir: TempDir, auth: AuthStorage) {
-	const cachedPair = copilotLongContextPair("gpt-5.6-terra");
-	const laterPair = copilotLongContextPair("gpt-5.6-sol");
+	const cachedPair = copilotLongContextPair("claude-opus-5");
+	const laterPair = copilotLongContextPair("gpt-5.6-terra");
 	auth.keys.setRuntime("github-copilot", "ghp_startup_validation_token");
 	const cacheDbPath = path.join(dir.path(), "models.db");
 	const cacheProviderId = resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_startup_validation_token" });
@@ -1673,9 +1674,9 @@ describe("AgentSession retry fallback", () => {
 		},
 		{
 			name: "an id-prefixed wildcard entry re-prefixing the bare id",
-			model: FLASH,
+			model: "google/gemini-3.5-flash",
 			chains: { "google/*": ["openrouter/google/*"] },
-			to: "openrouter/google/gemini-2.5-flash",
+			to: "openrouter/google/gemini-3.5-flash",
 			role: "google/*",
 		},
 		{
@@ -2145,6 +2146,144 @@ describe("AgentSession retry fallback", () => {
 
 			expect(omits).toEqual([...requests]);
 			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: answer }]);
+		});
+
+		it("recovers a gateway Claude id the catalog does not recognize, and only for that model (#21172)", async () => {
+			// A gateway alias for Claude the taxonomy cannot place: no catalog identity, same classifier.
+			const gatewayClaude = buildModel({
+				id: "corp-frontier-large",
+				name: "Claude Opus 5.5",
+				api: "anthropic-messages",
+				provider: "corp-gateway",
+				baseUrl: "http://localhost:4000",
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				maxTokens: 8192,
+				contextWindow: 200_000,
+				reasoning: true,
+			});
+			vi.spyOn(h.registry, "getApiKey").mockResolvedValue("sk-test");
+			const omits: string[] = [];
+			const run: FallbackRun = h.fallback({
+				model: gatewayClaude,
+				respond: (model, { attempt }) => {
+					omits.push(`${sel(model)} omit=${run.session.omitsDemotedReasoning(model)}`);
+					return attempt === 0 ? reasoningRefusal(1) : { content: ["Claude answer"] };
+				},
+			});
+			const gateway = sel(gatewayClaude);
+
+			await turn(run.session, "Prompt");
+			await turn(run.session, "Next prompt");
+
+			expect(omits).toEqual([`${gateway} omit=false`, `${gateway} omit=true`, `${gateway} omit=true`]);
+			expect(lastAssistant(run.session).content).toEqual([{ type: "text", text: "Claude answer" }]);
+			// A model that neither refused nor runs the classifier keeps getting the reasoning.
+			expect(run.session.omitsDemotedReasoning(bundled(MINI))).toBe(false);
+		});
+
+		it("keeps the reasoning out after a restart of a session that recorded the refusal", async () => {
+			const dir = path.join(h.tempDir.path(), "omit-restart");
+			// Keep the transcript registration out of the real custom-session-files registry.
+			setAgentDir(path.join(dir, "agent"));
+			const omits: string[] = [];
+			const first: FallbackRun = h.fallback({
+				chains: [MINI],
+				settings: { "retry.maxRetries": 1 },
+				respond: (model, { attempt }) => {
+					omits.push(`${sel(model)} omit=${first.session.omitsDemotedReasoning(model)}`);
+					return attempt === 0 ? reasoningRefusal(2) : { content: ["Claude answer"] };
+				},
+				session: { sessionManager: SessionManager.create(dir, dir) },
+			});
+			await turn(first.session, "Prompt before restart");
+			await first.sessionManager.flush();
+
+			// A new process: fresh recovery state over the same transcript.
+			const resumed = await SessionManager.open(first.sessionManager.getSessionFile()!, dir);
+			const second: FallbackRun = h.fallback({
+				chains: [MINI],
+				respond: model => {
+					omits.push(`${sel(model)} omit=${second.session.omitsDemotedReasoning(model)}`);
+					return { content: ["Claude answer"] };
+				},
+				session: { sessionManager: resumed },
+			});
+			await turn(second.session, "Prompt after restart");
+
+			expect(omits).toEqual([`${SONNET} omit=false`, `${SONNET} omit=true`, `${SONNET} omit=true`]);
+		});
+	});
+
+	describe("compaction while a retry fallback stands in for the primary", () => {
+		// An OpenAI remote compaction is an encrypted payload only OpenAI replays; a Claude primary the
+		// session returns to would skip it and re-read everything behind it.
+		const CODEX_PRIMARY = "openai-codex/gpt-6-astra";
+		const fallbackRun = (primary: string, settings: Record<string, unknown>) => {
+			vi.spyOn(h.registry, "getAvailable").mockReturnValue([
+				bundled(SONNET),
+				bundled(CODEX_PRIMARY),
+				bundled(CODEX_SOL),
+			]);
+			const compact = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+				summary: "summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+			const run = h.fallback({
+				model: primary,
+				chains: [CODEX_SOL],
+				settings: { "compaction.keepRecentTokens": 1, ...settings },
+				respond: { [primary]: [OVERLOADED_THROW] },
+			});
+			return { ...run, compact };
+		};
+		const compactionMethods = (run: FallbackRun) =>
+			run.sessionManager.getBranch().flatMap(entry => (entry.type === "compaction" ? [entry.method] : []));
+
+		it.each([
+			{
+				name: "skips OpenAI remote compaction for a Claude primary",
+				primary: SONNET,
+				mode: undefined,
+				method: "soft",
+			},
+			{
+				name: "keeps it for a primary on the same provider",
+				primary: CODEX_PRIMARY,
+				mode: undefined,
+				method: "remote",
+			},
+			{ name: "keeps an explicit /compact remote", primary: SONNET, mode: "remote" as const, method: "remote" },
+		])("$name", async ({ primary, mode, method }) => {
+			const run = fallbackRun(primary, { "compaction.methodOrder": ["remote", "soft"] });
+			await turn(run.session, "First prompt");
+			await turn(run.session, "Second prompt");
+			expect(sel(run.session.model!)).toBe(CODEX_SOL);
+
+			await run.session.compact(undefined, mode ? { mode } : undefined);
+
+			expect(run.compact).toHaveBeenCalledTimes(1);
+			expect(compactionMethods(run)).toEqual([method]);
+		});
+
+		it.each([
+			{ name: "summarizes in place when remote is the only method", order: ["remote"], methods: ["soft"] },
+			{ name: "keeps automatic compaction off when no method is configured", order: [], methods: [] },
+		])("at the threshold, $name", async ({ order, methods }) => {
+			const run = fallbackRun(SONNET, {
+				"compaction.enabled": true,
+				"compaction.methodOrder": order,
+				"compaction.thresholdPercent": -1,
+				"compaction.thresholdTokens": 50,
+				"compaction.asyncEnabled": false,
+				"compaction.autoContinue": false,
+			});
+			await turn(run.session, `First prompt ${BIG_TEXT}`);
+			await turn(run.session, "Second prompt");
+			expect(sel(run.session.model!)).toBe(CODEX_SOL);
+
+			expect([...new Set(compactionMethods(run))]).toEqual([...methods]);
 		});
 	});
 
@@ -2635,12 +2774,26 @@ describe("AgentSession retry fallback", () => {
 
 	it("keeps exact @-suffixed model IDs in fallback selectors", async () => {
 		const vertex = "google-vertex/claude-opus-4-8@default";
-		const { session, requested } = h.fallback({ model: MINI, chains: [vertex], respond: { [MINI]: [RATE_LIMITED] } });
+		// Vertex partner rows carry a `{project}`/`{location}` URL template; the registry only offers them
+		// once both are configured.
+		const savedEnv = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"].map(key => [key, process.env[key]] as const);
+		restoreEnvValue("GOOGLE_CLOUD_PROJECT", "test-project");
+		restoreEnvValue("GOOGLE_CLOUD_LOCATION", "us-east5");
+		try {
+			h.registry = new ModelRegistry(h.authStorage, path.join(h.tempDir.path(), "models-vertex.yml"));
+			const { session, requested } = h.fallback({
+				model: MINI,
+				chains: [vertex],
+				respond: { [MINI]: [RATE_LIMITED] },
+			});
 
-		await turn(session);
+			await turn(session);
 
-		expect(requested).toEqual([MINI, vertex]);
-		expect(sel(session.model!)).toBe(vertex);
+			expect(requested).toEqual([MINI, vertex]);
+			expect(sel(session.model!)).toBe(vertex);
+		} finally {
+			for (const [key, value] of savedEnv) restoreEnvValue(key, value);
+		}
 	});
 
 	it("suppresses cooled selectors and lazily reverts to the role primary after cooldown expiry without overwriting user thinking", async () => {
@@ -2913,7 +3066,7 @@ describe("AgentSession retry fallback", () => {
 		withScratchAuth(async (dir, auth) => {
 			const { registry, variantSelector, publishVariant } = await hydrateCopilotCacheWithoutVariant(dir, auth);
 			expect(registry.getProviderDiscoveryState("github-copilot")?.status).toBe("cached");
-			expect(registry.find("github-copilot", "gpt-5.6-sol-1m")).toBeUndefined();
+			expect(registry.find("github-copilot", "gpt-5.6-terra-1m")).toBeUndefined();
 			const unknown = chainWarning("github-copilot/no-such-model");
 			// An embedder managing discovery itself never starts a background refresh, so nothing would lift a deferral.
 			expect(chainSession(h, registry, ["github-copilot/no-such-model"]).configWarnings).toContain(unknown);
@@ -2925,7 +3078,7 @@ describe("AgentSession retry fallback", () => {
 			expect(session.configWarnings).not.toContain(unknown);
 			await warningsChanged;
 
-			expect(registry.find("github-copilot", "gpt-5.6-sol-1m")).toBeDefined();
+			expect(registry.find("github-copilot", "gpt-5.6-terra-1m")).toBeDefined();
 			expect(session.configWarnings).not.toContain(chainWarning(variantSelector));
 			expect(session.configWarnings.filter(message => message === unknown)).toHaveLength(1);
 		}));
