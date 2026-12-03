@@ -1051,8 +1051,11 @@ describe("ChainJudge", () => {
 
 		it("keeps a __proto__ question id as an own answer when the cache read throws", async () => {
 			using tempDir = TempDir.createSync("@omp-judgment-proto-read-");
-			const cache = JudgmentCache.open(path.join(tempDir.path(), "judgment-cache.db"));
-			cache.close();
+			const dbPath = path.join(tempDir.path(), "judgment-cache.db");
+			const cache = JudgmentCache.open(dbPath);
+			// Dropping the table makes the prepared lookup read fail inside lookup()'s try block.
+			using db = new Database(dbPath);
+			db.run("DROP TABLE oracle");
 			const { judge } = setup([JEV_PREVIEW]);
 			const sent: string[][] = [];
 			mockFetch((_url, body) => {
@@ -1066,6 +1069,7 @@ describe("ChainJudge", () => {
 			) as Record<string, NoulQuestion>;
 
 			const result = await judge({ cache }).judge({ state: { file: "a.ts", body: "x" }, questions });
+			cache.close();
 
 			expect(sent).toEqual([["__proto__", "normal"]]);
 			expect(Object.keys(result.answers).sort()).toEqual(["__proto__", "normal"]);
