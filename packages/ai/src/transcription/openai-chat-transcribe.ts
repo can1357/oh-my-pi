@@ -10,9 +10,12 @@ import systemPrompt from "./prompts/chat-transcribe-system.md" with { type: "tex
 import userPrompt from "./prompts/chat-transcribe-user.md" with { type: "text" };
 import type { TranscriptionRequest, TranscriptionResult } from "./types";
 
+/** The only `input_audio.format` values the chat completions wire carries. */
+type ChatAudioFormat = "wav" | "mp3";
+
 interface InputAudioPart {
 	type: "input_audio";
-	input_audio: { data: string; format: string };
+	input_audio: { data: string; format: ChatAudioFormat };
 }
 
 /**
@@ -36,7 +39,9 @@ export async function transcribeOpenAIChat(
 		throw new AIError.ValidationError(`${label} does not support ${request.responseFormat} responses`);
 	}
 	const format = inputAudioFormat(request.mimeType);
-	if (!format) throw new AIError.ValidationError(`${label} does not accept ${request.mimeType} audio`);
+	if (format !== "wav" && format !== "mp3") {
+		throw new AIError.ValidationError(`${label} does not accept ${request.mimeType} audio`);
+	}
 	const bytes =
 		request.audio instanceof Uint8Array ? request.audio : new Uint8Array(await request.audio.arrayBuffer());
 	const audioPart: InputAudioPart = { type: "input_audio", input_audio: { data: bytes.toBase64(), format } };

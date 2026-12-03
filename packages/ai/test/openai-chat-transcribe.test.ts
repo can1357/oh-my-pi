@@ -164,4 +164,18 @@ describe("openai-chat-transcribe runner", () => {
 		).rejects.toBeInstanceOf(ValidationError);
 		expect(urls).toHaveLength(0);
 	});
+
+	it("rejects audio the chat input_audio part cannot carry before sending", async () => {
+		const { fetch, urls } = upstream(() => sse("x"));
+		for (const mimeType of ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg"]) {
+			await expect(
+				transcribeAudio(
+					getBundledModel("kilo", "nemotron-omni-transcribe"),
+					{ audio: AUDIO, mimeType, responseFormat: "json" },
+					{ apiKey: "k", fetch },
+				),
+			).rejects.toBeInstanceOf(ValidationError);
+		}
+		expect(urls).toHaveLength(0);
+	});
 });
