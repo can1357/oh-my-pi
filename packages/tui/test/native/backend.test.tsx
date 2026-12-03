@@ -16,6 +16,7 @@ import {
 	type UiEvent,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
+import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
 import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
@@ -168,6 +169,20 @@ describe("native handshake", () => {
 			false,
 			true,
 		]);
+		connection.close();
+	});
+
+	it("chunks messages to fit one output write even when the terminal allows longer APC strings", async () => {
+		const tern = new FakeTern({ apc: 1 << 20 });
+		const pending = TspConnection.connect(tern, { clock: new ManualClock() });
+		tern.pump();
+		const connection = (await pending)!;
+		const sent = tern.apc.length;
+		connection.sendJson("f", { sf: "s:x", s: 1, ops: [["text", "t", "replace", "é".repeat(64 * 1024)]] });
+		const chunks = tern.apc.slice(sent);
+		expect(chunks.length).toBeGreaterThan(1);
+		// `ESC _` and `ESC \` frame each chunk on the wire.
+		for (const chunk of chunks) expect(Buffer.byteLength(chunk) + 4).toBeLessThanOrEqual(CONPTY_CHUNK_BYTES);
 		connection.close();
 	});
 
