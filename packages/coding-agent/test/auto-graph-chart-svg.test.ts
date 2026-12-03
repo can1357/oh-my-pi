@@ -33,6 +33,19 @@ function labels(svg: string): { x: number; y: number; content: string; bold: boo
 		}));
 }
 
+/** Asserts every label left of the bars, at `width`, ends 4 units before them and before the next label on its row. */
+function expectClear(svg: string, width: (label: { content: string; bold: boolean }) => number): void {
+	const plotLeft = Math.min(
+		...[...svg.matchAll(/<rect x="([\d.]+)"[^>]*fill="var\(--c\d\)"/g)].map(([, x]) => Number(x)),
+	);
+	const set = labels(svg).filter(label => label.x < plotLeft);
+	for (const label of set) {
+		const end = label.x + width(label);
+		expect(end).toBeLessThan(plotLeft - 4);
+		for (const next of set) if (next.x > label.x && Math.abs(next.y - label.y) < 1) expect(end).toBeLessThan(next.x);
+	}
+}
+
 describe("chart label column", () => {
 	// Issue #16623: names sized for a narrow UI sans ran into the bars, and a bold group name into its members,
 	// where the chart falls back to DejaVu Sans (Linux).
@@ -47,19 +60,29 @@ describe("chart label column", () => {
 				ROWS.map(row => row.slice(0, columns)),
 			);
 			const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
-			const set = labels(svg);
-			expect(set.map(label => label.content).sort()).toEqual(
-				[...Object.keys(DEJAVU_WIDTH), ...Object.keys(DEJAVU_BOLD_WIDTH)].sort(),
-			);
-			const plotLeft = Math.min(
-				...[...svg.matchAll(/<rect x="([\d.]+)"[^>]*fill="var\(--c\d\)"/g)].map(([, x]) => Number(x)),
-			);
-			for (const label of set) {
-				const end = label.x + (label.bold ? DEJAVU_BOLD_WIDTH : DEJAVU_WIDTH)[label.content]!;
-				expect(end).toBeLessThan(plotLeft - 4);
-				for (const next of set)
-					if (next.x > label.x && Math.abs(next.y - label.y) < 1) expect(end).toBeLessThan(next.x);
-			}
+			expect(
+				labels(svg)
+					.map(label => label.content)
+					.sort(),
+			).toEqual([...Object.keys(DEJAVU_WIDTH), ...Object.keys(DEJAVU_BOLD_WIDTH)].sort());
+			expectClear(svg, label => (label.bold ? DEJAVU_BOLD_WIDTH : DEJAVU_WIDTH)[label.content]!);
 		});
 	}
+
+	it("holds an emphasized name set in DejaVu Sans Bold clear of the bars", () => {
+		// `P` advances 0.733em in DejaVu Sans Bold, 1.2× its Book width: past a mean bold-over-book factor.
+		const name = "P".repeat(28);
+		const table = analyzeTable(
+			["Name", "Score"],
+			[
+				[`**${name}**`, "**27**"],
+				["alpha", "9"],
+				["beta", "12"],
+				["gamma", "4"],
+			],
+		);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		expect(labels(svg).find(label => label.content === name)?.bold).toBe(true);
+		expectClear(svg, label => (label.content === name ? 28 * 0.733 * 13 : 0));
+	});
 });
