@@ -1,15 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
-import * as installs from "@oh-my-pi/pi-coding-agent/tools/browser/relay/installs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { extensionIdForPath, relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { installRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/installs";
+import * as installs from "@oh-my-pi/pi-coding-agent/tools/browser/relay/installs";
 import * as chromeInstall from "@oh-my-pi/pi-coding-agent/tools/browser/relay/chrome/install";
 import * as chromiumProfiles from "@oh-my-pi/pi-coding-agent/tools/browser/relay/chromium-profiles";
 import * as nativeHostManifest from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-host-manifest";
 import { runBrowserRelayCommand } from "@oh-my-pi/pi-coding-agent/cli/browser-relay-cli";
 import { serveRelayLink } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-relay";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { $ } from "bun";
 import { relayExtensionNotice } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import type { FromNativeHost, ToNativeHost } from "../../../browser-relay/extension/messages";
@@ -153,30 +156,26 @@ describe("omp browser-relay install", () => {
 		expect(manifest.manifest_version).toBe(3);
 	});
 
-	it("installs into the profile named by --profile even when another profile already loads the extension", async () => {
-		// macOS report: Profile 1 ("Chris") loads the extension and the user asks for Default.
-		spyOn(installs, "installRelayExtension").mockImplementation(async target => target);
-		spyOn(installs, "registeredRelayExtensionIds").mockResolvedValue([]);
-		spyOn(nativeHostManifest, "registerRelayNativeHost").mockResolvedValue(undefined);
-		spyOn(chromiumProfiles, "findUnpackedInstalls").mockResolvedValue([
-			{ browser: "Google Chrome", profile: "Chris", loaded: true, enabled: true, developerMode: true },
-		]);
-		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue([]);
-
-		await runBrowserRelayCommand({ action: "install", dir: dir.join("extension"), profile: "Default" });
-
-		expect(install).toHaveBeenCalledTimes(1);
-		expect(install.mock.calls[0]?.[0]).toMatchObject({ profile: "Default" });
-	});
-
 	it("leaves Chrome alone when the named --profile already loads the extension", async () => {
+		const browser = {
+			name: "Google Chrome",
+			dir: dir.join("chrome"),
+			executable: dir.join("google-chrome"),
+			keychain: "Chrome Safe Storage",
+			resourceDirs: [],
+		};
 		spyOn(installs, "installRelayExtension").mockImplementation(async target => target);
 		spyOn(installs, "registeredRelayExtensionIds").mockResolvedValue([]);
 		spyOn(nativeHostManifest, "registerRelayNativeHost").mockResolvedValue(undefined);
-		spyOn(chromiumProfiles, "findUnpackedInstalls").mockResolvedValue([
-			{ browser: "Google Chrome", profile: "Default", loaded: true, enabled: true, developerMode: true },
-		]);
-		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue([]);
+		spyOn(chromeInstall, "resolveChromeInstallTarget").mockResolvedValue({ browser, profileDir: "Default" });
+		spyOn(chromiumProfiles, "readUnpackedInstall").mockResolvedValue({
+			browser: "Google Chrome",
+			profile: "Work",
+			loaded: true,
+			enabled: true,
+			developerMode: true,
+		});
+		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue(false);
 
 		await runBrowserRelayCommand({ action: "install", dir: dir.join("extension"), profile: "Default" });
 
@@ -190,11 +189,56 @@ describe("omp browser-relay install", () => {
 		spyOn(chromiumProfiles, "findUnpackedInstalls").mockResolvedValue([
 			{ browser: "Google Chrome", profile: "Chris", loaded: true, enabled: true, developerMode: true },
 		]);
-		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue([]);
+		const install = spyOn(chromeInstall, "installRelayInChrome").mockResolvedValue(false);
 
 		await runBrowserRelayCommand({ action: "install", dir: dir.join("extension") });
 
 		expect(install).not.toHaveBeenCalled();
+	});
+
+	it.skipIf(process.platform !== "linux")("installs into --profile despite another load", async () => {
+		const home = await fs.realpath(dir.path());
+		const config = path.join(home, "config");
+		const chrome = path.join(config, "google-chrome");
+		const bin = path.join(home, "bin");
+		const executable = path.join(bin, "google-chrome");
+		const extension = path.join(home, "extension");
+		const id = extensionIdForPath(extension);
+		const work = Bun.file(path.join(chrome, "Default", "Preferences"));
+		const personal = Bun.file(path.join(chrome, "Profile 1", "Preferences"));
+		const disabled = { extensions: { settings: { [id]: { location: 4, disable_reasons: [1] } } } };
+		await Bun.write(executable, "#!/bin/sh\nexit 1\n");
+		await fs.chmod(executable, 0o755);
+		await Bun.write(
+			path.join(chrome, "Local State"),
+			JSON.stringify({
+				profile: {
+					last_used: "Profile 1",
+					info_cache: { Default: { name: "Work" }, "Profile 1": { name: "Chris" } },
+				},
+			}),
+		);
+		await Bun.write(work, "{}");
+		await Bun.write(personal, JSON.stringify(disabled));
+
+		const cli = path.resolve(import.meta.dir, "../../src/cli.ts");
+		const result = await $`${process.execPath} ${cli} browser-relay install --profile Default --dir ${extension}`
+			.env({
+				...process.env,
+				HOME: home,
+				PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+				PI_CODING_AGENT_DIR: path.join(home, "agent"),
+				PI_CONFIG_DIR: ".omp",
+				XDG_CONFIG_HOME: config,
+				XDG_DATA_HOME: path.join(home, "data"),
+				XDG_STATE_HOME: path.join(home, "state"),
+				XDG_CACHE_HOME: path.join(home, "cache"),
+			})
+			.quiet();
+		expect((await work.json()).extensions.settings[id]).toMatchObject({ location: 4, path: extension });
+		expect(await personal.json()).toEqual(disabled);
+		expect(result.text()).toContain("Google Chrome (Work; Default) has it loaded");
+		expect(result.text()).not.toContain("Google Chrome (Chris)");
 	});
 
 	it("reports the omp that installed the running script when Chrome restarts onto a newer manifest", async () => {
