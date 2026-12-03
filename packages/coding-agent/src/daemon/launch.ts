@@ -4,9 +4,13 @@
  * launch claim that admits one client's spawn at a time.
  */
 import * as fs from "node:fs/promises";
-import { errorMessage, isEnoent, isRecord, logger, withFileLock } from "@oh-my-pi/pi-utils";
+import { errorMessage, type FileLockHandle, isEnoent, isRecord, logger, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { isSameProcess } from "./children";
 import { daemonHandoverPath, daemonLaunchClaimPath } from "./paths";
+
+/** Attempts at the launch-claim lock, {@link CLAIM_LOCK_RETRY_MS} apart, before deferring to its holder. */
+const CLAIM_LOCK_ATTEMPTS = 25;
+const CLAIM_LOCK_RETRY_MS = 20;
 
 /** A handover record older than this is stale even when its pid is alive. */
 const HANDOVER_MAX_AGE_MS = 60_000;
@@ -47,35 +51,41 @@ export async function liveHandover(): Promise<Handover | undefined> {
  */
 export async function claimDaemonLaunch(holdMs: number): Promise<boolean> {
 	const file = daemonLaunchClaimPath();
-	let entered = false;
+	// The check and the takeover run under one OS-backed lock (released if this process dies),
+	// so of the callers that see the same stale claim exactly one replaces it.
+	let lock: FileLockHandle | null = null;
 	try {
-		// The check and the takeover run under one OS-backed lock (released if this process dies),
-		// so of the callers that see the same stale claim exactly one replaces it.
-		return await withFileLock(
-			file,
-			async () => {
-				entered = true;
-				let age: number | undefined;
-				try {
-					age = Date.now() - (await fs.stat(file)).mtimeMs;
-				} catch (error) {
-					if (!isEnoent(error)) throw error;
-				}
-				// The mtime may run a fraction of a millisecond ahead of `Date.now()`; a claim
-				// further in the future than `holdMs` (the clock stepped back) is stale as well.
-				if (age !== undefined && Math.abs(age) < holdMs) return false;
-				await fs.writeFile(file, String(process.pid), { mode: 0o600 });
-				return true;
-			},
-			// About half a second: holders keep the lock for one stat and one write.
-			{ retries: 25, retryDelayMs: 20 },
-		);
+		// About half a second: holders keep the lock for one stat and one write.
+		for (let attempt = 0; attempt < CLAIM_LOCK_ATTEMPTS; attempt++) {
+			lock = tryAcquireFileLock(file);
+			if (lock) break;
+			await Bun.sleep(CLAIM_LOCK_RETRY_MS);
+		}
 	} catch (error) {
-		// Still locked after the wait: another client is claiming, so this one does not launch now;
-		// the caller retries its dial and rechecks on the next launch window.
-		if (!entered) return false;
+		// The lock itself is unusable (not merely held): coordination must never block recovery.
+		logger.debug("Could not take the daemon launch claim lock", { error: errorMessage(error) });
+		return true;
+	}
+	// Still held after the wait: another client is claiming, so this one does not launch now;
+	// the caller retries its dial and rechecks on the next launch window.
+	if (!lock) return false;
+	try {
+		let age: number | undefined;
+		try {
+			age = Date.now() - (await fs.stat(file)).mtimeMs;
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+		// The mtime may run a fraction of a millisecond ahead of `Date.now()`; a claim
+		// further in the future than `holdMs` (the clock stepped back) is stale as well.
+		if (age !== undefined && Math.abs(age) < holdMs) return false;
+		await fs.writeFile(file, String(process.pid), { mode: 0o600 });
+		return true;
+	} catch (error) {
 		// Without a claim this caller still launches: coordination must never block recovery.
 		logger.debug("Could not take the daemon launch claim", { error: errorMessage(error) });
 		return true;
+	} finally {
+		lock.release();
 	}
 }
