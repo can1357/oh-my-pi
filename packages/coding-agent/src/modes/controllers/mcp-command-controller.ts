@@ -33,6 +33,7 @@ import type { McpUpstreamStatus } from "../../mcp/host/contract";
 import {
 	addMCPServer,
 	readDisabledServers,
+	readEnabledServers,
 	readMCPConfigFile,
 	removeMCPServer,
 	setServerDisabled,
@@ -894,7 +895,15 @@ export class MCPCommandController {
 		let scopeSuffix = "";
 		// The entry's own `enabled: true` does not outrank its `platforms`; only the user allowlist does.
 		if (found && !(enabled && dropped?.kind === "platform")) {
-			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped)) return showAlready();
+			// An earlier `/mcp enable` past `platforms` left an allowlist entry that outranks `enabled: false`;
+			// drop it first so the disable sticks, including for a config already stuck in that state.
+			let forced = false;
+			if (!enabled) {
+				const userConfigPath = getMCPConfigPath("user", getProjectDir());
+				forced = (await readEnabledServers(userConfigPath)).includes(name);
+				if (forced) await setServerForceEnabled(userConfigPath, name, false);
+			}
+			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped) && !forced) return showAlready();
 			await updateMCPServer(found.filePath, name, { ...found.config, enabled });
 			scopeSuffix = ` (${found.scope} config)`;
 		} else {
