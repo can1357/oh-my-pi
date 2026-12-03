@@ -548,6 +548,28 @@ describe("thinking-loop guard (stream wrapper)", () => {
 		expectLoopError(terminal.error);
 	});
 
+	test.each([
+		{ thinking: progressLexiconLoop(), exactOnly: false, outcome: "low-information" },
+		{ thinking: progressLexiconLoop(), exactOnly: true, outcome: null },
+		{ thinking: KIRO_RUNAWAY, exactOnly: true, outcome: "back-to-back" },
+	])(
+		"keeps exact cycles guarded when semantic scanning is disabled ($outcome)",
+		async ({ thinking, exactOnly, outcome }) => {
+			const mockModel = createMockModel(gemini);
+			mockModel.push({ content: [{ type: "thinking", thinking }, "Final answer."] });
+			const terminal = (await collect(streamSimple(mockModel.model, context(), { loopGuard: { exactOnly } }))).at(
+				-1,
+			);
+			if (outcome) {
+				if (terminal?.type !== "error") throw new Error("expected loop error terminal");
+				expect(terminal.error.errorMessage).toContain(outcome);
+			} else {
+				if (terminal?.type !== "done") throw new Error("expected completed answer");
+				expect(terminal.message.content).toContainEqual({ type: "text", text: "Final answer." });
+			}
+		},
+	);
+
 	test("detects the Kiro cycle across token-sized synthetic-provider deltas", async () => {
 		const model = buildModel({
 			api: "openai-completions",

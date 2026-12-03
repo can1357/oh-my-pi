@@ -311,6 +311,8 @@ async function requestTurn(
 				model.maxTokens !== null && Number.isFinite(model.maxTokens) && model.maxTokens > 0
 					? Math.min(options.maxTokens, model.maxTokens)
 					: options.maxTokens,
+			// Applying many similar actions can legitimately recycle reasoning vocabulary.
+			loopGuard: { exactOnly: true },
 			// Deterministic decoding: the benchmark measures capability, not sampling luck.
 			temperature: 0,
 			reasoning: toReasoningEffort(target.thinking),
