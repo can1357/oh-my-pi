@@ -502,6 +502,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				figureCell: signal<FigureCell | undefined>(undefined),
 				figureRows: signal<number | undefined>(undefined),
 				tableCharts: signal(true),
+				subagentView: () => built.focusedAgentId !== undefined,
 				shellVisualization: signal(true),
 				mcpMarkdown: signal(false),
 				readPreview: signal(false),

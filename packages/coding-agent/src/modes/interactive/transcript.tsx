@@ -112,6 +112,8 @@ export interface DisplayFlags {
 	readonly figureRows: Signal<number | undefined>;
 	/** Tables get charts (the main session's do, a focused subagent's do not). */
 	readonly tableCharts: Accessor<boolean>;
+	/** The view shows a focused subagent's session, whose first prompt is its assignment. */
+	readonly subagentView: Accessor<boolean>;
 	/** Show bash commands through the shell engine's presentation (`display.shellVisualization`). */
 	readonly shellVisualization: Signal<boolean>;
 	/** `mcp.renderMarkdownResults`. */
@@ -390,13 +392,22 @@ export class TranscriptPresenter {
 		for (let i = 0; i < shown.length; i++) if (isPrompt(shown[i]!)) prompts.push(i);
 		if (prompts.length <= keep) return 0;
 		const boundary = prompts[prompts.length - keep]!;
+		// A subagent's assignment (the first prompt its view shows, from the agent that spawned it)
+		// stays drawn and the fold starts under it; any other prompt folds with its turn.
+		const first = shown[prompts[0]!]!;
+		const opener = this.transcriptEntry(first);
+		const assignment =
+			untrack(display.subagentView) &&
+			opener?.kind === "message" &&
+			opener.message.role === "user" &&
+			opener.message.attribution === "agent"
+				? first
+				: undefined;
 		// Each older turn from its prompt on (startup notices above the first prompt stay), and
 		// each folded-turns row standing for turns folded before.
 		interface Turn {
 			readonly blocks: TranscriptBlock[];
 			readonly row?: EarlierRow;
-			/** Opened by a subagent's assignment, which stays drawn: the fold starts under it. */
-			readonly assignment?: boolean;
 			stays: boolean;
 		}
 		const turns: Turn[] = [];
@@ -407,10 +418,7 @@ export class TranscriptPresenter {
 				current = undefined;
 				turns.push({ blocks: [block], row, stays: false });
 			} else if (isPrompt(block)) {
-				const entry = this.transcriptEntry(block);
-				const assignment =
-					entry?.kind === "message" && entry.message.role === "user" && entry.message.attribution === "agent";
-				current = { blocks: assignment ? [] : [block], assignment, stays: false };
+				current = { blocks: block === assignment ? [] : [block], stays: false };
 				turns.push(current);
 			} else if (current !== undefined) {
 				current.blocks.push(block);
@@ -431,10 +439,9 @@ export class TranscriptPresenter {
 			run = [];
 		};
 		for (const turn of turns) {
-			// An assignment drawn in the middle splits the run, so no row stands above it. One whose
-			// turn a row below it already stands for adds no turn.
-			if (turn.stays || turn.assignment) finish();
-			if (!turn.stays && (!turn.assignment || turn.blocks.length > 0)) run.push(turn);
+			if (turn.stays) finish();
+			// An assignment whose turn a row below it already stands for adds no turn.
+			else if (turn.blocks.length > 0) run.push(turn);
 		}
 		finish();
 		return units;

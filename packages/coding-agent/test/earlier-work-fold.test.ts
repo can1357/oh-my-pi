@@ -17,7 +17,12 @@ import { UiHelpers } from "../src/modes/utils/ui-helpers";
 import type { SessionContext } from "../src/session/session-context";
 import { initTheme } from "../src/ui/theme/service";
 import { nativeShell } from "./helpers/native-shell";
-import { contextDisplay, createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import {
+	type ContextOverrides,
+	contextDisplay,
+	createInteractiveModeContext,
+	renderTranscript,
+} from "./helpers/interactive-mode-context";
 
 beforeAll(() => {
 	initTheme();
@@ -73,8 +78,8 @@ function turn(ctx: InteractiveModeContext, name: string): void {
 	ctx.presentAssistant(reply(`answer-${name}`)).finalized.set(true);
 }
 
-function autoCtx(keep: number): InteractiveModeContext {
-	const ctx = createInteractiveModeContext();
+function autoCtx(keep: number, overrides?: ContextOverrides): InteractiveModeContext {
+	const ctx = createInteractiveModeContext(overrides);
 	contextDisplay(ctx).autoCollapseOlder.set(true);
 	contextDisplay(ctx).autoCollapseKeepTurns.set(keep);
 	return ctx;
@@ -427,7 +432,7 @@ describe("folded turns", () => {
 	});
 
 	it("keeps a subagent's assignment drawn above the row when its view replays", () => {
-		const ctx = autoCtx(3);
+		const ctx = autoCtx(3, { focusedAgentId: "0-Worker" });
 		const helpers = new UiHelpers(ctx);
 		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
 		const assignment = {
@@ -453,5 +458,28 @@ describe("folded turns", () => {
 		expect(shows(ctx, "prompt-one")).toBe(false);
 		// The kept turns count from the end, the open one included.
 		for (const name of ["two", "three", "four"]) expect(shows(ctx, `answer-${name}`)).toBe(true);
+	});
+
+	it("folds a prompt the agent sends mid-history with its turn in the main session's view", () => {
+		const ctx = autoCtx(3);
+		turn(ctx, "one");
+		// An MCP resource-update batch: a user-role prompt the agent sends, not synthetic.
+		ctx.presentMessage({
+			role: "user",
+			content: [{ type: "text", text: "[MCP notification] 1 resource(s) updated" }],
+			attribution: "agent",
+			timestamp: 1,
+		} as AgentMessage);
+		ctx.presentAssistant(reply("answer-notification")).finalized.set(true);
+		for (const name of ["two", "three", "four"]) turn(ctx, name);
+		ctx.presentMessage(prompt("prompt-five"));
+
+		const rows = earlierRows(ctx);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toContain("3 turns");
+		expect(shows(ctx, "[MCP notification]")).toBe(false);
+		expect(shows(ctx, "answer-notification")).toBe(false);
+		expect(shows(ctx, "prompt-two")).toBe(false);
+		expect(shows(ctx, "prompt-three")).toBe(true);
 	});
 });

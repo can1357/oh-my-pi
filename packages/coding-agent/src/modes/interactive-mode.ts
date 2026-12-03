@@ -764,6 +764,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Set with the terminal's rows (see `init`): a signal, so a resize that keeps the share redraws nothing.
 		figureRows: signal<number | undefined>(undefined),
 		tableCharts: () => this.tableChartsVisible,
+		subagentView: () => this.#focusController.target !== undefined,
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
