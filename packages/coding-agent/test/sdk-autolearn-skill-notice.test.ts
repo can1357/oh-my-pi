@@ -98,6 +98,18 @@ describe("auto-learn skill notice", () => {
 		expect(systemPrompt(third)).toBe(systemPrompt(first));
 	});
 
+	it("does not tell the model a skill it knows is gone when an extension hides it (#21279)", async () => {
+		const session = await startSession();
+		await learnBetweenTurns(session);
+		await session.setSkillHidden(SKILL, true);
+		await session.sendUserMessage("third");
+
+		const [, second, third] = turns() as [string, string, string];
+		expect(noticeCount(second)).toBe(1);
+		// Only the earlier announcement mentions it: no "No longer available" notice was added.
+		expect(noticeCount(third)).toBe(1);
+	});
+
 	it("sends no notice when no active tool can read skill://", async () => {
 		const session = await startSession(undefined, ["edit"]);
 		expect(session.getActiveToolNames()).toContain("manage_skill");

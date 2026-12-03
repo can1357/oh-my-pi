@@ -162,3 +162,19 @@ it("agent:// marks a published output as the previous run while the agent stream
 	expect(settled.content).toBe(published);
 	expect((await router.target("agent://Visuals"))?.kind).toBe("file");
 });
+
+it("leaves out the messaging guidance when the session cannot message other agents (#20963)", () => {
+	const handler = new AgentProtocolHandler();
+	const host = {
+		skillUriAccess: false,
+		ruleCount: 0,
+		securityEnabled: false,
+		settingsApproval: false,
+		outReplies: false,
+		subagent: true,
+	};
+	expect(handler.promptDoc(host)).toContain("write = message");
+	const quiet = handler.promptDoc({ ...host, agentMessaging: false });
+	expect(quiet).not.toContain("write = message");
+	expect(quiet).toContain("latest completed output");
+});

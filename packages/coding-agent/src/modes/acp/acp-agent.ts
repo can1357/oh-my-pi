@@ -114,7 +114,12 @@ import {
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
-import { cfgMcpAcpServers, cfgMcpEnableProjectConfig, cfgMcpStartupTimeoutMs } from "../../mcp/settings";
+import {
+	cfgMcpAcpServers,
+	cfgMcpAllowedServers,
+	cfgMcpEnableProjectConfig,
+	cfgMcpStartupTimeoutMs,
+} from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
@@ -3403,11 +3408,17 @@ export class AcpAgent implements Agent {
 		// `mcp.acpServers` opts named on-disk servers into ACP sessions for hosts that cannot pass
 		// them (#16783). Normal discovery resolves them, so `enabled: false`, `disabledServers` and
 		// `mcp.enableProjectConfig` still apply; a client-declared server of the same name wins below.
-		const acpServerNames = cfgMcpAcpServers.get(record.session.settings);
+		// The session's own allow-list (`mcp.allowedServers`, `--only-mcp`) still bounds them.
+		const allowed = cfgMcpAllowedServers.get(record.session.settings);
+		const acpServerNames = cfgMcpAcpServers
+			.get(record.session.settings)
+			.filter(name => allowed.length === 0 || allowed.includes(name));
 		if (acpServerNames.length > 0) {
 			const discovered = await loadAllMCPConfigs(record.session.sessionManager.getCwd(), {
 				enableProjectConfig: cfgMcpEnableProjectConfig.get(record.session.settings),
 				allowedServers: acpServerNames,
+				// A server named here is wanted as MCP: never swap it for the native Exa integration.
+				filterExa: false,
 			});
 			Object.assign(configs, discovered.configs);
 			Object.assign(sources, discovered.sources);

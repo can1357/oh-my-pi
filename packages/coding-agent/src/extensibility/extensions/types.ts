@@ -979,7 +979,7 @@ export interface ExtensionContext {
 	 * The session's skills, read-only and live: reflects reloads and re-pointing. Skills hidden from
 	 * the listing (frontmatter `hide`, `skills.manualSkills`, {@link hideSkill}) are included.
 	 */
-	readonly skills: readonly Skill[];
+	readonly skills: readonly Readonly<Skill>[];
 	/**
 	 * Hide skill `name` (exact name) from the system prompt's `<skills>` listing and the skill notices,
 	 * for this session only (not persisted). The skill stays loadable: `/skill:<name>` and

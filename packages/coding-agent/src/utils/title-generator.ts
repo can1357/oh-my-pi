@@ -674,15 +674,18 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 			if (recomposeStaticOnFailure) {
 				const latched =
 					terminalTitleRuntime.extensionOverride ??
-					buildTerminalTitleWithState(
-						terminalTitleRuntime.label,
-						terminalTitleRuntime.state,
-						terminalTitleRuntime.frame,
-						terminalTitleRuntime.enabled,
-						process.platform,
-						terminalTitleRuntime.style,
-						$env as NodeJS.ProcessEnv,
-						true,
+					prefixTerminalTitle(
+						terminalTitleRuntime.prefix,
+						buildTerminalTitleWithState(
+							terminalTitleRuntime.label,
+							terminalTitleRuntime.state,
+							terminalTitleRuntime.frame,
+							terminalTitleRuntime.enabled,
+							process.platform,
+							terminalTitleRuntime.style,
+							$env as NodeJS.ProcessEnv,
+							true,
+						),
 					);
 				if (latched === lastTerminalTitle) return;
 				writeTerminalSequence(`\x1b]0;${latched}\x07`);
