@@ -13,6 +13,7 @@ import type {
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { assistantMessage } from "./helpers/uai2";
 
 const SOURCE_ID = "stream-auth-retry-test";
@@ -24,6 +25,7 @@ const model = {
 	provider: "test-provider",
 	contextWindow: 1000,
 	maxTokens: 100,
+	identity: classifyModel("test-provider", "test-model"),
 } as Model<Api>;
 const context: Context = { systemPrompt: [], messages: [{ role: "user", content: "hello", timestamp: 1 }] };
 const OK_EVENTS: AssistantMessageEvent["type"][] = ["start", "text_start", "text_delta", "text_end", "done"];

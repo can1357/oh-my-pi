@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.2] - 2026-12-03
+
 ### Added
 
 - Track Chrome downloads started in popups and new tabs, and wait for a specific file by name. The extension now requests Chrome’s `contentSettings` permission so a site can download multiple files without prompting.

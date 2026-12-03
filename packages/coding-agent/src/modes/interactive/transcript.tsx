@@ -37,7 +37,8 @@ import type {
 	TranscriptPresentation,
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
-import type { AgentViewSession } from "../../session/agent-session-handle";
+import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
+import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
@@ -76,6 +77,8 @@ import {
 	thinkingTail,
 	type ToolResultMedia,
 } from "../../ui/transcript/messages/assistant-message";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { providerDisplayData } from "../../ui/transcript/provider-text";
 import { ThinkingRateMeter } from "../../session/transcript/thinking-speed";
 import { ReadGroup, ReadGroupBlock, type ReadResult } from "../../ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult, type ToolPresentation } from "../../ui/transcript/tool-block";
@@ -140,6 +143,8 @@ export interface PresenterHost {
 	 */
 	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
 	readonly viewSession: AgentViewSession;
+	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 	readonly display: DisplayFlags;
 	/** The `pendingShell` slot's runs. */
 	readonly pendingShellRuns: ViewList;
@@ -204,6 +209,37 @@ export class TranscriptPresenter {
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
 	#reactionTarget: Signal<string | undefined> | undefined;
+	#wireRefsCache:
+		| {
+				messages: readonly AgentMessage[];
+				messageCount: number;
+				mentionCount: number;
+				resolver: WireReferenceResolver;
+		  }
+		| undefined;
+
+	#wireRefs = (): WireReferenceResolver => {
+		const session = this.#host.viewSession;
+		const messages = session.messages;
+		const mentions = isLocalAgentSession(session) ? session.modelMentions : [];
+		const cached = this.#wireRefsCache;
+		if (
+			cached &&
+			cached.messages === messages &&
+			cached.messageCount === messages.length &&
+			cached.mentionCount === mentions.length
+		) {
+			return cached.resolver;
+		}
+		const resolver = buildWireReferenceResolver(messages, mentions);
+		this.#wireRefsCache = {
+			messages,
+			messageCount: messages.length,
+			mentionCount: mentions.length,
+			resolver,
+		};
+		return resolver;
+	};
 
 	constructor(host: PresenterHost) {
 		this.#host = host;
@@ -217,6 +253,13 @@ export class TranscriptPresenter {
 			else for (const candidate of this.#foldGroups.slice()) if (candidate.release(block)) break;
 		});
 	}
+
+	readonly #obfuscator = (): SecretObfuscator | undefined => {
+		const host = this.#host;
+		if (host.obfuscator) return host.obfuscator();
+		const session = host.viewSession;
+		return isLocalAgentSession(session) ? session.obfuscator : undefined;
+	};
 
 	/** Install the extension transcript presenters; true when the set changed. */
 	setPresenters(presenters: readonly PresenterFn[]): boolean {
@@ -729,6 +772,8 @@ export class TranscriptPresenter {
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
+			obfuscator: this.#obfuscator,
+			wireRefs: this.#wireRefs,
 			transient: signals.transient,
 			finalized: signals.finalized,
 			hideThinking: display.hideThinking,
@@ -961,6 +1006,7 @@ export class TranscriptPresenter {
 			name: spec.name,
 			...(spec.tool?.label ? { label: spec.tool.label } : {}),
 			args: spec.args,
+			obfuscator: this.#obfuscator,
 			...(presenter ? { presenter } : {}),
 			resolveToolCommand: toolCommandResolver(spec.tool),
 			shellVisualization: display.shellVisualization.peek(),
@@ -1153,7 +1199,7 @@ export class TranscriptPresenter {
 
 	presentReadGroup(options?: { readonly before?: TranscriptBlock }): PendingTool {
 		const { display } = this.#host;
-		const group = new ReadGroup({ showContentPreview: display.readPreview.peek() });
+		const group = new ReadGroup({ showContentPreview: display.readPreview.peek(), obfuscator: this.#obfuscator });
 		// Final results by read id: their Spotlight notices follow the group.
 		const finals = signal<ReadonlyMap<string, ToolCallResult>>(new Map());
 		// The last answer per read: one changing while the group has rows in scrollback replays history.
@@ -1210,7 +1256,9 @@ export class TranscriptPresenter {
 			updateResult: (result, partial, id) => {
 				group.updateResult(result as ReadResult, partial, id);
 				if (!partial) lastResultAt = Math.max(lastResultAt ?? 0, result.timestamp ?? Date.now());
-				if (!partial && id !== undefined) finals.set(new Map(finals.peek()).set(id, result));
+				if (!partial && id !== undefined) {
+					finals.set(new Map(finals.peek()).set(id, providerDisplayData(result, this.#obfuscator())));
+				}
 			},
 			// A group shows each read's state through its result.
 			setArgsComplete: () => {},
