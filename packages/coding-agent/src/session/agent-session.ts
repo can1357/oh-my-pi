@@ -153,7 +153,12 @@ import {
 	withUpstreamPinOf,
 } from "../config/model-resolver";
 import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-templates";
-import { type FastServiceTier, isServiceTierForFamily, serviceTierSettingToTier } from "../config/service-tier";
+import {
+	type FastServiceTier,
+	isServiceTierForFamily,
+	type ModelSpeed,
+	serviceTierSettingToTier,
+} from "../config/service-tier";
 import { combine, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
@@ -635,7 +640,7 @@ import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
 import { cfgEvalJs, cfgEvalPy, cfgEvalToolsEnabled, cfgEvalWorkpoolFreshAgents } from "../eval/settings";
 import { cfgExtensions, type SkillsSettings } from "../extensibility/settings";
 import {
-	cfgImagesAutoResize,
+	cfgImagesNoAutoResize,
 	cfgMagicKeyword,
 	cfgMagicKeywordsEnabled,
 	cfgThemeDark,
@@ -1124,6 +1129,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly settings: Settings;
 	/** Tools are exactly the explicit list (`--no-tools`, structured children): no goal or plan mode. */
 	readonly restrictToolNames: boolean;
+	/** Restricted session that admits its bound extensions' tools; revived restricted subagents inherit it. */
+	readonly allowRestrictedExtensionTools: boolean;
 	/** Session-start policy, independent of the selected project memory backend. */
 	readonly memoryEnabled: boolean;
 	#costGate: CostGateApi;
@@ -2494,6 +2501,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#costGate = config.costGate ?? this.#createCostGate();
 		this.#mcpNamespaces = config.mcpNamespaces;
 		this.restrictToolNames = config.restrictToolNames === true;
+		this.allowRestrictedExtensionTools = this.restrictToolNames && config.allowRestrictedExtensionTools === true;
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
@@ -3226,7 +3234,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Tool-result hook owns synchronous post-tool actions that must affect the current loop.
 		this.agent.afterToolCall = ctx => this.#afterToolCall(ctx);
 		// Pre-scheduling tool_call wiring: extension handlers run at arg-prep
-		// time so a block/revision lands before concurrency resolution,
+		// time so a block/revision lands before access resolution,
 		// tool_execution_start, and the wrapper's approval gate.
 		this.agent.beforeToolCall = (ctx, signal) => this.#beforeToolCall(ctx, signal);
 		this.agent.providerSessionState = this.#providerSessionState;
@@ -6517,7 +6525,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 	/**
 	 * Emits the extension `tool_call` event for a loop-dispatched call at
-	 * arg-prep time — before concurrency scheduling, `tool_execution_start`,
+	 * arg-prep time — before access scheduling, `tool_execution_start`,
 	 * and the wrapper's approval gate. A handler block becomes a blocked tool
 	 * result; a handler `input` revision becomes the arguments the loop
 	 * schedules, displays, persists, and executes, so approval resolves against
@@ -9555,7 +9563,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.model });
+		return normalizeModelContextImages(images, {
+			model: this.model,
+			autoResize: !cfgImagesNoAutoResize.get(this.settings),
+		});
 	}
 
 	/**
@@ -9587,8 +9598,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return notices;
 	}
 
-	#normalizeAgentMessageImages<T extends AgentMessage>(message: T): Promise<T> {
-		return this.#providerBoundary.normalizeAgentMessageImages(message);
+	#normalizeAgentMessageImages<T extends AgentMessage>(message: T, autoResize = true): Promise<T> {
+		return this.#providerBoundary.normalizeAgentMessageImages(message, autoResize);
 	}
 
 	#magicKeywordEnabled(keyword: MagicKeywordId): boolean {
@@ -10643,8 +10654,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Auto-read @filepath mentions
 			const fileMentions = extractFileMentions(expandedText);
 			if (fileMentions.length > 0) {
+				const autoResizeImages = !cfgImagesNoAutoResize.get(this.settings);
 				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
-					autoResizeImages: cfgImagesAutoResize.get(this.settings),
+					autoResizeImages,
 					useHashLines: resolveFileDisplayMode(this).hashLines,
 					// Mentions display tagged rows like `read`: record them where edit
 					// checks provenance, the tool session's store.
@@ -10653,8 +10665,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: (this.editStore ??= new EditStore()),
 					signal: setupAbort.signal,
 				});
+				// Attached-file images follow images.noAutoResize for the WebP pass too; other payloads keep the cap.
 				for (const fileMentionMessage of fileMentionMessages) {
-					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage));
+					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage, autoResizeImages));
 				}
 			}
 
@@ -12670,7 +12683,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#modelMentions.mentions;
 	}
 
-	/** Resolve a `provider/id[:level]` mention within the session picker's scope. */
+	/** Resolve a `provider/id[:level][:speed]` mention within the session picker's scope. */
 	resolveModelMention(selector: string): ResolvedModelMention | undefined {
 		return this.#modelMentions.resolve(selector);
 	}
@@ -13515,12 +13528,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Listeners are preserved and will continue receiving events.
 	 * @param options - Optional initial messages and parent session path
 	 * @returns true if completed, false if cancelled by hook
+	 * @throws SessionIdError when `options.sessionId` is not a lowercase UUID or another session carries it; the
+	 *   current session stays.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.newSession(options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
+		if (options?.sessionId !== undefined) {
+			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
+		}
 		const previousSessionFile = this.sessionFile;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
@@ -14085,6 +14103,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Enables or disables the OpenAI `ultrafast` tier; `false` when the active model does not offer it. */
 	setUltrafastMode(enabled: boolean): boolean {
 		return this.#models.setUltrafastMode(enabled);
+	}
+
+	/** Sets the active model family's tier from a `:<speed>` suffix; `false` when the model cannot run it. */
+	setModelSpeed(speed: ModelSpeed): boolean {
+		return this.#models.setModelSpeed(speed);
 	}
 
 	/**

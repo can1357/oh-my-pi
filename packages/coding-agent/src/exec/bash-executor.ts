@@ -4,9 +4,6 @@
  * Uses the embedded bash engine through native bindings for shell
  * execution.
  */
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	hasSeccompTracking,
@@ -21,7 +18,6 @@ import {
 	type ShellFilesystem,
 	type ShellRunResult,
 	type ShellSpeech,
-	resolveTouchScope,
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -46,7 +42,8 @@ import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
-import { TOUCH_SOCK_ENV, touchHookEnv, touchScopeEnv } from "../eval/touch-hook/env";
+import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
+import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
@@ -226,8 +223,8 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** Cadence of the `onTrace` poll while an embedded run is in flight. */
 const TRACE_POLL_MS = 80;
-/** Sequence for the per-run touch socket names (kept short: macOS caps socket paths at 104 bytes). */
-let touchSockSeq = 0;
+/** Distinguishes embedded shell runs that share an enclosing tool call ID. */
+let touchStepSeq = 0;
 
 /**
  * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
@@ -554,12 +551,6 @@ export function heldShellProcesses(agentSessionKey: string | undefined): HeldPro
 	return held;
 }
 
-function resolveShellCwd(cwd: string | undefined): string | undefined {
-	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
-	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
-	return cwd;
-}
-
 /** Translate `ShellMinimizerSettings` into native `MinimizerOptions`, or `undefined` when disabled. */
 export function buildMinimizerOptions(group: ShellMinimizerSettings): MinimizerOptions | undefined {
 	if (!group.enabled) return undefined;
@@ -819,7 +810,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		!isPersistentShellCdCommand(command);
 	const minimizer = options?.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
 
-	const commandCwd = resolveShellCwd(options?.cwd);
+	// Preserve the caller's logical cwd string. The embedded shell uses this value to update `PWD` and its
+	// internal working directory, so realpathing here collapses symlinks before the shell sees them.
+	const commandCwd = options?.cwd;
 	const virtualCwd = commandCwd !== undefined && URL_CWD_RE.test(commandCwd);
 	if (virtualCwd && (usePty || !options?.filesystem)) {
 		throw new Error(`Working directory ${commandCwd} needs the embedded shell with an injected filesystem`);
@@ -931,26 +924,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const sessionEnv = options?.gitGuard
 		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
 		: shellEnv;
-	// A run whose filesystem reports file changes has the Python, Node and Bun it launches report theirs.
-	// The hooks report each path over a channel (a Unix-domain socket, or a named pipe on Windows) the
-	// native host binds on the first tracked external and closes once its last external exits. The
-	// scope is resolved once per run; with no repo at cwd the hooks still report, so a command that
-	// `cd`s into a repo is tracked.
-	const touchTracked = Boolean(options?.filesystem?.onFileChange) && !hasSeccompTracking();
-	const touchSeq = touchTracked ? ++touchSockSeq : 0;
-	const lazyTouchSock = touchTracked
-		? process.platform === "win32"
-			? `\\\\.\\pipe\\omp-bs-${process.pid}-${touchSeq}`
-			: path.join(os.tmpdir(), `omp-bs-${process.pid}-${touchSeq}.sock`)
-		: undefined;
-	const runEnv: Record<string, string> = touchTracked
-		? {
-				...commandEnv,
-				...touchHookEnv(await touchHookDir(), commandEnv),
-				...touchScopeEnv(resolveTouchScope(commandCwd ?? process.cwd())),
-				...(lazyTouchSock ? { [TOUCH_SOCK_ENV]: lazyTouchSock } : {}),
-			}
-		: commandEnv;
+	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
+	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
+	const touchTracked = Boolean(options?.filesystem?.onFileChange);
+	const seccompTracking = touchTracked && hasSeccompTracking();
+	const preloadHooks = touchTracked && !seccompTracking;
 	const shellOptions = {
 		sessionEnv,
 		snapshotPath: snapshotPath ?? undefined,
@@ -1053,6 +1031,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		timeoutTimer = setTimeout(onDeadline, fallbackTimeoutMs);
 	}
 
+	let touchRoute: DaemonTouchRoute | undefined;
 	let resetSession = false;
 	// Set when the command returns before its native run settled.
 	let unsettled: { run: Promise<ShellRunResult>; cleanup: Promise<void> } | undefined;
@@ -1068,6 +1047,29 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
+		const hooks = preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : undefined;
+		if (touchTracked) {
+			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
+			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
+		}
+		if (userSignal?.aborted || runAbortController.signal.aborted) {
+			return {
+				exitCode: undefined,
+				cancelled: true,
+				...settleTrace(),
+				...(await dump("cancelled")),
+			};
+		}
+		const runEnv = touchRoute
+			? {
+					...commandEnv,
+					...hooks,
+					[TOUCH_SOCK_ENV]: touchRoute.sock,
+					[TOUCH_ID_ENV]: touchRoute.id,
+					[TOUCH_SYNC_ENV]: "0",
+					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
+				}
+			: commandEnv;
 		const runPromise = executionShell.run(
 			{
 				command: finalCommand,
@@ -1208,14 +1210,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	} finally {
 		settleTrace();
 		await sink.dispose();
-		// Leak guard for a socket file an orphaned child's host left behind; skipped while the run or its
-		// background jobs may still use it. A Windows named pipe has no file.
-		if (lazyTouchSock && process.platform !== "win32" && !unsettled) {
-			const live = await executionShell.liveBackgroundJobCount().catch(() => 0);
-			if (live <= 0) {
-				await fs.rm(lazyTouchSock, { force: true }).catch(() => {});
-			}
-		}
+		touchRoute?.close();
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);
 		}
