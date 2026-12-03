@@ -80,6 +80,11 @@ export interface StatusQuota {
 	readonly daily?: { readonly percent: number; readonly resetMinutes?: number };
 	readonly sevenDay?: { readonly percent: number; readonly resetHours?: number };
 	readonly monthly?: { readonly percent: number; readonly resetHours?: number };
+	/**
+	 * Accounts of the provider's pool a retry-after refusal stopped for the active
+	 * model, and minutes until the first frees up; for providers without usage figures.
+	 */
+	readonly limitedAccounts?: { readonly count: number; readonly total: number; readonly resetMinutes?: number };
 	readonly resetCredits?: {
 		readonly bankedCount: number;
 		readonly redeemableCount: number;
@@ -148,7 +153,7 @@ export interface StatusFacts {
 	readonly hostname?: string;
 	/** Wall clock (ms since epoch) for the `time` segment. */
 	readonly now: number;
-	readonly plan?: { readonly enabled: boolean; readonly paused: boolean };
+	readonly plan?: boolean;
 	readonly prewalk?: boolean;
 	readonly goal?: {
 		readonly enabled: boolean;

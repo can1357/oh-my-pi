@@ -195,6 +195,8 @@ async function createPersistedSession(cwd: string, init: InitContract = {}): Pro
 interface ReviveOwnerOptions {
 	extensionRoots?: () => EffectiveExtensionRoots;
 	preparedExtensions?: readonly PreparedExtension[];
+	/** The root's `allowRestrictedExtensionTools` policy. */
+	allowRestrictedExtensionTools?: boolean;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -212,6 +214,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 			return owner.extensionRoots?.() ?? MERGE_ROOTS;
 		},
 		preparedExtensions: owner.preparedExtensions,
+		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
 	} as unknown as AgentSession;
@@ -439,6 +442,36 @@ describe("persisted subagent revival", () => {
 		expect(revived.getActiveToolNames()).toEqual(expect.arrayContaining(["read", "yield"]));
 		expect(revived.getEnabledToolNames()).not.toContain("bash");
 		expect(revived.getEnabledToolNames()).not.toContain("owner_policy_escalation");
+	});
+
+	it("admits owner extension tools in restricted revival when the root opted in (#20291)", async () => {
+		const cwd = makeTempDir();
+		const toolExtension: PreparedExtension = {
+			path: "<owner-tools>",
+			resolvedPath: "<owner-tools>",
+			factory: pi => {
+				pi.registerTool({
+					name: "owner_probe",
+					label: "Owner Probe",
+					description: "An owner extension tool admitted by the root's opt-in.",
+					parameters: type({}),
+					async execute() {
+						return { content: [{ type: "text", text: "probe" }] };
+					},
+				});
+			},
+			error: null,
+		};
+		const { revive } = await realReviver(
+			cwd,
+			{ restrictToolNames: true, modelRole: "default" },
+			{ preparedExtensions: [toolExtension], allowRestrictedExtensionTools: true },
+		);
+
+		const revived = await revive();
+		expect(revived.getAllToolNames()).toContain("owner_probe");
+		// Admitted, but the persisted roster does not name it.
+		expect(revived.getEnabledToolNames()).not.toContain("owner_probe");
 	});
 
 	it("anchors wake-turn artifacts to the revived ref's own dir and keeps a completed report (#11563)", async () => {
@@ -709,7 +742,7 @@ describe("persisted subagent revival", () => {
 			scopedModels: () => models,
 		});
 		mentions.syncFromBranch();
-		mentions.expandMentions("^mock/mentioned");
+		mentions.register("mock/mentioned");
 		return mentions.sessionAgents();
 	}
 

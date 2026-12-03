@@ -7,6 +7,10 @@
  */
 import { type Accessor, batch, type KeyEvent, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { columnOf, type EditorRow, offsetAt, rowOf } from "@oh-my-pi/pi-tui/term/painters/editor";
+import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
+import { richTextToPlainCopy } from "../../atoms";
+import { AtomDocument, type ComposerClipboard, joinClipboard } from "./atom-doc";
+import type { DraftImage } from "./attachments";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import {
 	countGraphemes,
@@ -31,6 +35,9 @@ import {
 export interface VimSnapshot {
 	readonly text: string;
 	readonly cursor: number;
+	readonly document?: AtomDocument;
+	/** Bytes and links for media held within a collapsed paste rather than a vision chip. */
+	readonly media?: { images: readonly DraftImage[]; links: readonly (string | undefined)[] };
 }
 
 /** Undo-stack position to fold later snapshots back to; `shifts` counts snapshots evicted from the front. */
@@ -82,14 +89,14 @@ export class UndoHistory {
 	/** The state to restore for one undo from `current`, or undefined with nothing to undo. */
 	undo(current: VimSnapshot): VimSnapshot | undefined {
 		const snapshot = this.#undo.pop();
-		if (snapshot) this.#redo.push({ text: current.text, cursor: snapshot.cursor });
+		if (snapshot) this.#redo.push({ ...current, cursor: snapshot.cursor });
 		return snapshot;
 	}
 
 	/** The state to restore for one redo from `current`, or undefined with nothing undone. */
 	redo(current: VimSnapshot): VimSnapshot | undefined {
 		const snapshot = this.#redo.pop();
-		if (snapshot) this.#pushUndo({ text: current.text, cursor: snapshot.cursor });
+		if (snapshot) this.#pushUndo({ ...current, cursor: snapshot.cursor });
 		return snapshot;
 	}
 
@@ -134,8 +141,13 @@ export interface VimEditorHost {
 	startMode?(): "insert" | "normal";
 	/** The field's wrapped rows as last laid out, for `gj`/`gk`; without it they move by lines. */
 	layout?(): readonly EditorRow[];
-	/** Ranges of `text` an edit takes whole or not at all (chips). */
-	atoms?(text: string): readonly { readonly from: number; readonly to: number }[];
+	/** Structured editing hooks for the composer; text-only fields need neither. */
+	document?(): AtomDocument;
+	setDocument?(document: AtomDocument, cursor: number): void;
+	restoreDocument?(snapshot: VimSnapshot): { document: AtomDocument; cursor: number };
+	snapshotMedia?(document: AtomDocument): VimSnapshot["media"];
+	clipboardDocument?(payload: ComposerClipboard): AtomDocument;
+	clipboardSlice?(document: AtomDocument, from: number, to: number): ComposerClipboard;
 	/** `k`/`j` (and `-`/`+`) with no line left above or below: step `count` prompts older or newer. */
 	historyStep?(older: boolean, count: number): void;
 	/** `/` and `?`: open the prompt-history search. */
@@ -146,7 +158,8 @@ export interface VimEditorHost {
 	 * Every yank, and anything stored into `"+`/`"*` (`register`), for the system clipboard;
 	 * linewise text ends in a newline.
 	 */
-	onYank?(text: string, register: string | undefined): void;
+	onYank?(text: string, register: string | undefined, payload?: ComposerClipboard): void;
+	readRichClipboard?(): Promise<ComposerClipboard | undefined>;
 	/** Reads the system clipboard for `"+p`/`"*p`; without it they put the last `"+y`. */
 	readClipboard?(): Promise<string>;
 }
@@ -158,6 +171,7 @@ export type DialogVim = Pick<VimEditorHost, "startMode" | "onYank" | "readClipbo
 interface Register {
 	text: string;
 	linewise: boolean;
+	payload?: ComposerClipboard;
 }
 
 interface Buffer {
@@ -219,6 +233,7 @@ export class VimEditor {
 	/** Bumped by every edit, undo and redo Vim makes. */
 	#revision = 0;
 	#session: Session | null = null;
+	#document: AtomDocument | undefined;
 	readonly #registers = new Map<string, Register>();
 	#unnamed: Register | null = null;
 	#clipboardRead: Promise<void> | null = null;
@@ -261,7 +276,9 @@ export class VimEditor {
 		if ((mode !== "visual" && mode !== "visual-line") || anchor === null) return null;
 		const buf = this.#bufferOf(this.#host.text(), this.#host.cursor());
 		const { from, to } = visualRange(buf, anchor, mode === "visual-line");
-		return { from: offsetOf(buf.lines, from), to: offsetOf(buf.lines, to) };
+		const start = offsetOf(buf.lines, from);
+		const end = offsetOf(buf.lines, to);
+		return this.#host.document?.().snapRange(start, end) ?? { from: start, to: end };
 	}
 
 	/** The Visual anchor as an offset (reactive), null outside Visual modes. */
@@ -456,10 +473,13 @@ export class VimEditor {
 	/** Type the literal tail of a run of keys whose earlier keys entered Insert mode. */
 	#typeRun(text: string): void {
 		const host = this.#host;
-		const before = { text: host.text(), cursor: host.cursor() };
+		this.#load();
+		const before = this.#snapshot();
 		const next = before.text.slice(0, before.cursor) + text + before.text.slice(before.cursor);
 		host.history.push(before);
-		host.set(next, before.cursor + text.length);
+		this.#replaceDocument(before.cursor, before.cursor, text);
+		this.#state = this.#bufferOf(next, before.cursor + text.length);
+		this.#commit();
 		const session = this.#session;
 		if (session?.tracked && !session.replace) trackSessionEdit(session, before.text, next);
 	}
@@ -486,21 +506,38 @@ export class VimEditor {
 	}
 
 	#load(): void {
-		this.#state = this.#bufferOf(this.#host.text(), this.#host.cursor());
+		this.#document = this.#host.document?.();
+		this.#state = this.#bufferOf(this.#document?.text ?? this.#host.text(), this.#host.cursor());
 	}
 
 	#snapshot(): VimSnapshot {
 		const { text, cursor } = flatten(this.#state);
-		return { text, cursor };
+		const document = this.#document;
+		return { text, cursor, document, media: document && this.#host.snapshotMedia?.(document) };
 	}
 
 	#commit(): void {
-		const { text, cursor } = this.#snapshot();
-		if (text !== this.#host.text() || cursor !== this.#host.cursor()) this.#host.set(text, cursor);
+		const { text, cursor } = flatten(this.#state);
+		const doc = this.#document;
+		if (doc && this.#host.setDocument) {
+			if (doc !== this.#host.document?.() || cursor !== this.#host.cursor()) this.#host.setDocument(doc, cursor);
+		} else if (text !== this.#host.text() || cursor !== this.#host.cursor()) this.#host.set(text, cursor);
 	}
 
 	#restore(snapshot: VimSnapshot): void {
-		this.#state = this.#bufferOf(snapshot.text, snapshot.cursor);
+		const restored = this.#host.restoreDocument?.(snapshot);
+		this.#document = restored?.document ?? snapshot.document;
+		this.#state = this.#bufferOf(this.#document?.text ?? snapshot.text, restored?.cursor ?? snapshot.cursor);
+	}
+
+	#replaceDocument(from: number, to: number, insert: string | AtomDocument): void {
+		const doc = this.#document;
+		if (!doc) return;
+		this.#document = (
+			typeof insert === "string"
+				? doc.applyEdit(from, to, insert, from + insert.length)
+				: doc.insertDocument(from, to, insert)
+		).document;
 	}
 
 	#setCursorCol(col: number): void {
@@ -565,6 +602,12 @@ export class VimEditor {
 						text: text.slice(session.leftEnd, session.rightStart),
 					}
 				: diffInsertSession(session.text, session.cursor, text);
+		if (!session.replace && session.tracked && record.text) {
+			const doc = this.#host.document?.();
+			if (doc?.atoms.some(atom => atom.from < session.rightStart && atom.to > session.leftEnd)) {
+				record.clipboard = this.#host.clipboardSlice?.(doc, session.leftEnd, session.rightStart);
+			}
+		}
 		if (!session.arrowed) this.#vim.recordInsert(record, false);
 		// An empty segment after an arrow keeps the earlier change, as Vim does.
 		else if (record.text !== "" || record.deleteBefore > 0 || record.deleteAfter > 0)
@@ -625,8 +668,13 @@ export class VimEditor {
 					this.#screenCol = null;
 					break;
 				case "yank": {
-					const body = this.#slice(command.from, command.to, command.linewise);
-					if (body || command.linewise) this.#writeRegister(body, command.linewise, true, command.register);
+					const range = command.linewise
+						? { start: command.from, end: command.to }
+						: this.#expandRange(command.from, command.to);
+					const body = this.#slice(range.start, range.end, command.linewise);
+					const payload = this.#clipboardSlice(range.start, range.end, command.linewise);
+					if (body || command.linewise)
+						this.#writeRegister(body, command.linewise, true, command.register, payload);
 					break;
 				}
 				case "delete":
@@ -680,10 +728,15 @@ export class VimEditor {
 					this.#retype(command);
 					break;
 				case "insertRepeat": {
-					const text = this.#vim.lastInsertText;
-					for (let n = 0; n < command.times && text !== ""; n++) {
+					const record = this.#vim.lastInsert;
+					for (let n = 0; n < command.times && record?.text; n++) {
 						if (command.newline) this.#openLine(true);
-						this.#spliceInsert({ deleteBefore: 0, deleteAfter: 0, text });
+						this.#spliceInsert({
+							deleteBefore: 0,
+							deleteAfter: 0,
+							text: record.text,
+							clipboard: record.clipboard,
+						});
 					}
 					// Escape's step back off the end of the typed text.
 					const line = this.#state.lines[this.#state.cursorLine] ?? "";
@@ -704,17 +757,33 @@ export class VimEditor {
 	}
 
 	#move(to: VimPosition): void {
-		const lines = this.#state.lines;
-		this.#state.cursorLine = Math.max(0, Math.min(to.line, lines.length - 1));
-		const line = lines[this.#state.cursorLine] ?? "";
-		this.#setCursorCol(Math.max(0, Math.min(to.col, line.length)));
+		const state = this.#state;
+		const lines = state.lines;
+		const cursorLine = Math.max(0, Math.min(to.line, lines.length - 1));
+		const cursorCol = Math.max(0, Math.min(to.col, lines[cursorLine]!.length));
+		const next = { line: cursorLine, col: cursorCol };
+		const target = this.#document
+			? offsetToPos(
+					lines,
+					this.#document.clampCursor(
+						offsetOf(lines, next),
+						offsetOf(lines, { line: state.cursorLine, col: state.cursorCol }),
+					),
+				)
+			: next;
+		state.cursorLine = target.line;
+		this.#setCursorCol(target.col);
 	}
 
 	/** Normal mode rests the caret on a grapheme; Insert and Visual may sit one past the end. */
 	#clampCursor(): void {
 		if (this.#modeNow() !== "normal") return;
 		const line = this.#state.lines[this.#state.cursorLine] ?? "";
-		if (this.#state.cursorCol > lastGraphemeStart(line)) this.#state.cursorCol = lastGraphemeStart(line);
+		const last = lastGraphemeStart(line);
+		const at = Math.min(this.#state.cursorCol, last);
+		const lineStart = offsetOf(this.#state.lines, { line: this.#state.cursorLine, col: 0 });
+		const chip = this.#atomAt(lineStart + at);
+		this.#state.cursorCol = chip ? chip.from - lineStart : at;
 	}
 
 	/** `gj`/`gk`: where `count` wrapped rows away lands, keeping the screen column; null when it cannot move. */
@@ -743,10 +812,7 @@ export class VimEditor {
 
 	/** The atom (chip) covering offset `at` of the buffer, if any. */
 	#atomAt(at: number): { from: number; to: number } | undefined {
-		const atoms = this.#host.atoms;
-		if (!atoms) return undefined;
-		const { text } = this.#snapshot();
-		return atoms(text).find(range => range.from <= at && at < range.to);
+		return this.#document?.atoms.find(range => range.from <= at && at < range.to);
 	}
 
 	/** Widen a charwise range so it never cuts through an atom. */
@@ -761,6 +827,16 @@ export class VimEditor {
 		return { start: offsetToPos(lines, start), end: offsetToPos(lines, end) };
 	}
 
+	#clipboardSlice(from: VimPosition, to: VimPosition, linewise: boolean): ComposerClipboard | undefined {
+		const doc = this.#document;
+		if (!doc) return undefined;
+		const lines = this.#state.lines;
+		const last = Math.min(to.line, lines.length - 1);
+		const start = offsetOf(lines, linewise ? { line: from.line, col: 0 } : from);
+		const end = offsetOf(lines, linewise ? { line: last, col: lines[last]!.length } : to);
+		return this.#host.clipboardSlice?.(doc, start, end);
+	}
+
 	/** `insert` marks a change (`cc`): a linewise range then leaves one empty line to type into. */
 	#delete(from: VimPosition, to: VimPosition, linewise: boolean, insert: boolean, register?: string): void {
 		const lines = this.#state.lines;
@@ -769,7 +845,14 @@ export class VimEditor {
 			const removed = this.#slice(from, to, true);
 			if (!removed && from.line === last && (insert || lines.length === 1)) return;
 			this.#recordUndo();
-			this.#writeRegister(removed, true, false, register);
+			this.#writeRegister(removed, true, false, register, this.#clipboardSlice(from, to, true));
+			let startOffset = offsetOf(lines, { line: from.line, col: 0 });
+			let endOffset = offsetOf(lines, { line: last, col: lines[last]!.length });
+			if (!insert) {
+				if (last + 1 < lines.length) endOffset++;
+				else if (from.line > 0) startOffset--;
+			}
+			this.#replaceDocument(startOffset, endOffset, "");
 			if (insert) lines.splice(from.line, last - from.line + 1, "");
 			else lines.splice(from.line, last - from.line + 1);
 			if (lines.length === 0) lines.push("");
@@ -783,7 +866,8 @@ export class VimEditor {
 		const removed = this.#slice(start, end, false);
 		if (!removed) return;
 		this.#recordUndo();
-		this.#writeRegister(removed, false, false, register);
+		this.#writeRegister(removed, false, false, register, this.#clipboardSlice(start, end, false));
+		this.#replaceDocument(offsetOf(lines, start), offsetOf(lines, end), "");
 		const head = (lines[start.line] ?? "").slice(0, start.col);
 		const tail = (lines[Math.min(end.line, lines.length - 1)] ?? "").slice(end.col);
 		lines.splice(start.line, Math.min(end.line, lines.length - 1) - start.line + 1, head + tail);
@@ -800,6 +884,7 @@ export class VimEditor {
 		const atom = this.#atomAt(start) ?? (end > start ? this.#atomAt(end - 1) : undefined);
 		if (atom) return;
 		this.#recordUndo();
+		this.#replaceDocument(start, end, text);
 		lines[from.line] = line.slice(0, from.col) + text + line.slice(to.col);
 		this.#state.cursorLine = from.line;
 		let last = from.col;
@@ -821,6 +906,8 @@ export class VimEditor {
 		}
 		const end = col >= line.length ? col : nextGraphemeStart(line, col);
 		const removed = line.slice(col, end);
+		const base = offsetOf(this.#state.lines, { line: lineIdx, col: 0 });
+		this.#replaceDocument(base + col, base + end, grapheme);
 		this.#state.lines[lineIdx] = line.slice(0, col) + grapheme + line.slice(end);
 		this.#replaceLog.push({ line: lineIdx, col, removed, text: grapheme });
 		this.#setCursorCol(col + grapheme.length);
@@ -845,6 +932,8 @@ export class VimEditor {
 			this.#replaceLog.push(entry);
 			return;
 		}
+		const at = offsetOf(this.#state.lines, { line: entry.line, col: entry.col });
+		this.#replaceDocument(at, at + entry.text.length, entry.removed);
 		this.#state.lines[entry.line] =
 			line.slice(0, entry.col) + entry.removed + line.slice(entry.col + entry.text.length);
 		this.#setCursorCol(entry.col);
@@ -861,6 +950,8 @@ export class VimEditor {
 		this.#recordUndo();
 		let text = lines[start] ?? "";
 		let cursor = text.length;
+		const seams: { at: number; trim: number; gap: string }[] = [];
+		let seam = this.#document ? offsetOf(lines, { line: start, col: cursor }) : 0;
 		for (let i = start + 1; i <= last; i++) {
 			const raw = lines[i] ?? "";
 			const trim = spaces ? (/^[ \t]*/.exec(raw)?.[0].length ?? 0) : 0;
@@ -874,7 +965,15 @@ export class VimEditor {
 					: /[.!?]$/.test(text)
 						? "  "
 						: " ";
+			if (this.#document) {
+				seams.push({ at: seam, trim, gap });
+				seam += raw.length + 1;
+			}
 			text += gap + next;
+		}
+		for (let i = seams.length - 1; i >= 0; i--) {
+			const { at, trim, gap } = seams[i]!;
+			this.#replaceDocument(at, at + trim + 1, gap);
 		}
 		lines.splice(start, last - start + 1, text);
 		this.#state.cursorLine = start;
@@ -897,7 +996,15 @@ export class VimEditor {
 		this.#setCursorCol(firstNonBlank(lines[first] ?? ""));
 		if (next.every((line, i) => line === (lines[first + i] ?? ""))) return;
 		this.#recordUndo();
-		for (let i = first; i <= last; i++) lines[i] = next[i - first] ?? "";
+		for (let i = last; i >= first; i--) {
+			const old = lines[i]!;
+			const updated = next[i - first]!;
+			if (old === updated) continue;
+			const at = offsetOf(lines, { line: i, col: 0 });
+			if (out) this.#replaceDocument(at, at + old.length - updated.length, "");
+			else this.#replaceDocument(at, at, updated.slice(0, updated.length - old.length));
+			lines[i] = updated;
+		}
 		this.#state.cursorLine = first;
 		this.#setCursorCol(firstNonBlank(lines[first] ?? ""));
 		this.#afterEdit();
@@ -905,8 +1012,11 @@ export class VimEditor {
 
 	#openLine(below: boolean): void {
 		this.#recordUndo();
+		const lines = this.#state.lines;
 		const at = below ? this.#state.cursorLine + 1 : this.#state.cursorLine;
-		this.#state.lines.splice(at, 0, "");
+		const offset = at === lines.length ? (this.#document?.text.length ?? 0) : offsetOf(lines, { line: at, col: 0 });
+		this.#replaceDocument(offset, offset, "\n");
+		lines.splice(at, 0, "");
 		this.#state.cursorLine = at;
 		this.#setCursorCol(0);
 		this.#afterEdit();
@@ -918,11 +1028,19 @@ export class VimEditor {
 		if (!entry) return;
 		const lines = this.#state.lines;
 		this.#recordUndo();
+		const document = this.#registerDocument(entry, count);
+		const text =
+			document?.text ?? (entry.linewise ? (entry.text + "\n").repeat(count).slice(0, -1) : entry.text.repeat(count));
+		const insert = document ?? text;
 		if (entry.linewise) {
-			const body = entry.text.split("\n");
 			const at = after ? this.#state.cursorLine + 1 : this.#state.cursorLine;
-			const payload: string[] = [];
-			for (let i = 0; i < count; i++) payload.push(...body);
+			const payload = text.split("\n");
+			const offset =
+				at === lines.length ? (this.#document?.text.length ?? 0) : offsetOf(lines, { line: at, col: 0 });
+			if (at === lines.length) this.#replaceDocument(offset, offset, "\n");
+			const bodyOffset = offset + (at === lines.length ? 1 : 0);
+			this.#replaceDocument(bodyOffset, bodyOffset, insert);
+			if (at < lines.length) this.#replaceDocument(bodyOffset + text.length, bodyOffset + text.length, "\n");
 			lines.splice(at, 0, ...payload);
 			if (cursorAfter) {
 				this.#state.cursorLine = Math.min(at + payload.length, lines.length - 1);
@@ -933,10 +1051,17 @@ export class VimEditor {
 			}
 		} else {
 			const line = lines[this.#state.cursorLine] ?? "";
-			const at = after ? nextGraphemeStart(line, this.#state.cursorCol) : this.#state.cursorCol;
-			const payload = entry.text.repeat(count);
-			const pieces = (line.slice(0, at) + payload + line.slice(at)).split("\n");
 			const first = this.#state.cursorLine;
+			const base = offsetOf(lines, { line: first, col: 0 });
+			const chip = this.#atomAt(base + this.#state.cursorCol);
+			const at = after
+				? chip
+					? chip.to - base
+					: nextGraphemeStart(line, this.#state.cursorCol)
+				: this.#state.cursorCol;
+			const payload = text;
+			const pieces = (line.slice(0, at) + payload + line.slice(at)).split("\n");
+			this.#replaceDocument(base + at, base + at, insert);
 			lines.splice(first, 1, ...pieces);
 			if (cursorAfter) {
 				const tail = payload.slice(payload.lastIndexOf("\n") + 1);
@@ -964,34 +1089,50 @@ export class VimEditor {
 		const entry = this.#readRegister(register);
 		if (!entry) return;
 		const lines = this.#state.lines;
-		const body = entry.text.split("\n");
 		this.#move(from);
 		this.#recordUndo();
+		const document = this.#registerDocument(entry);
+		const text = document?.text ?? entry.text;
+		const body = text.split("\n");
+		const insert = document ?? text;
 		let removed: string;
+		let copied: ComposerClipboard | undefined;
 		if (linewise) {
 			const last = Math.min(to.line, lines.length - 1);
 			removed = this.#slice(from, to, true);
+			copied = this.#clipboardSlice(from, to, true);
+			this.#replaceDocument(
+				offsetOf(lines, { line: from.line, col: 0 }),
+				offsetOf(lines, { line: last, col: lines[last]!.length }),
+				insert,
+			);
 			lines.splice(from.line, last - from.line + 1, ...body);
 			this.#state.cursorLine = from.line;
 			this.#setCursorCol(firstNonBlank(lines[from.line] ?? ""));
 		} else {
 			const { start, end } = this.#expandRange(from, to);
 			removed = this.#slice(start, end, false);
+			copied = this.#clipboardSlice(start, end, false);
+			const fromOffset = offsetOf(lines, start);
+			const toOffset = offsetOf(lines, end);
 			const head = (lines[start.line] ?? "").slice(0, start.col);
 			const tail = (lines[Math.min(end.line, lines.length - 1)] ?? "").slice(end.col);
 			const span = Math.min(end.line, lines.length - 1) - start.line + 1;
 			if (entry.linewise) {
+				this.#replaceDocument(fromOffset, toOffset, "\n\n");
+				this.#replaceDocument(fromOffset + 1, fromOffset + 1, insert);
 				lines.splice(start.line, span, head, ...body, tail);
 				this.#state.cursorLine = start.line + 1;
 				this.#setCursorCol(firstNonBlank(lines[start.line + 1] ?? ""));
 			} else {
-				const pieces = (head + entry.text + tail).split("\n");
+				const pieces = (head + text + tail).split("\n");
+				this.#replaceDocument(fromOffset, toOffset, insert);
 				lines.splice(start.line, span, ...pieces);
 				this.#state.cursorLine = start.line;
-				this.#setCursorCol(pieces.length > 1 ? start.col : Math.max(start.col, start.col + entry.text.length - 1));
+				this.#setCursorCol(pieces.length > 1 ? start.col : Math.max(start.col, start.col + text.length - 1));
 			}
 		}
-		if (!keepRegister && (removed || linewise)) this.#writeRegister(removed, linewise, false, undefined);
+		if (!keepRegister && (removed || linewise)) this.#writeRegister(removed, linewise, false, undefined, copied);
 		this.#afterEdit();
 	}
 
@@ -1009,16 +1150,36 @@ export class VimEditor {
 			return out;
 		};
 		const last = Math.min(to.line, lines.length - 1);
-		const next: string[] = [];
+		const before = this.#snapshot();
+		const edits: { from: number; to: number; insert: string }[] = [];
 		for (let line = from.line; line <= last; line++) {
 			const text = lines[line] ?? "";
-			const start = linewise || line > from.line ? 0 : from.col;
-			const end = linewise || line < last ? text.length : Math.min(to.col, text.length);
-			next.push(text.slice(0, start) + convert(text.slice(start, end)) + text.slice(end));
+			const base = offsetOf(lines, { line, col: 0 });
+			let start = base + (linewise || line > from.line ? 0 : from.col);
+			const end = base + (linewise || line < last ? text.length : Math.min(to.col, text.length));
+			const addEdit = (right: number): void => {
+				if (right <= start) return;
+				const old = text.slice(start - base, right - base);
+				const insert = convert(old);
+				if (old !== insert) edits.push({ from: start, to: right, insert });
+			};
+			for (const atom of this.#document?.atoms ?? []) {
+				if (atom.from >= end) break;
+				if (atom.to <= start) continue;
+				addEdit(atom.from);
+				start = atom.to;
+			}
+			addEdit(end);
 		}
-		if (next.every((text, i) => text === lines[from.line + i])) return;
+		if (edits.length === 0) return;
 		this.#recordUndo();
-		lines.splice(from.line, next.length, ...next);
+		let text = before.text;
+		for (let i = edits.length - 1; i >= 0; i--) {
+			const edit = edits[i]!;
+			text = text.slice(0, edit.from) + edit.insert + text.slice(edit.to);
+			this.#replaceDocument(edit.from, edit.to, edit.insert);
+		}
+		this.#state.lines = text.split("\n");
 		this.#afterEdit();
 	}
 
@@ -1045,13 +1206,17 @@ export class VimEditor {
 			const lines = this.#state.lines;
 			const line = lines[this.#state.cursorLine] ?? "";
 			const col = this.#state.cursorCol;
+			const at = offsetOf(lines, { line: this.#state.cursorLine, col });
+			if (this.#atomAt(at)) continue;
 			if (seg.segment === "\n" || seg.segment === "\r\n") {
+				this.#replaceDocument(at, at, "\n");
 				lines.splice(this.#state.cursorLine, 1, line.slice(0, col), line.slice(col));
 				this.#state.cursorLine++;
 				this.#setCursorCol(0);
 				continue;
 			}
 			const end = col >= line.length ? col : nextGraphemeStart(line, col);
+			this.#replaceDocument(at, at + end - col, seg.segment);
 			lines[this.#state.cursorLine] = line.slice(0, col) + seg.segment + line.slice(end);
 			this.#setCursorCol(col + seg.segment.length);
 		}
@@ -1070,7 +1235,9 @@ export class VimEditor {
 		this.#recordUndo();
 		const head = (lines[start.line] ?? "").slice(0, start.col);
 		const tail = (lines[end.line] ?? "").slice(end.col);
-		const parts = record.text.split("\n");
+		const insert = (record.clipboard && this.#host.clipboardDocument?.(record.clipboard)) ?? record.text;
+		this.#replaceDocument(offsetOf(lines, start), offsetOf(lines, end), insert);
+		const parts = (typeof insert === "string" ? insert : insert.text).split("\n");
 		const rows = parts.slice();
 		rows[0] = head + rows[0];
 		rows[rows.length - 1] += tail;
@@ -1088,19 +1255,36 @@ export class VimEditor {
 	 * line). The unnamed register always follows. Yanks, and anything stored into `"+`/`"*`, go to
 	 * the host's `onYank`.
 	 */
-	#writeRegister(text: string, linewise: boolean, yank: boolean, name: string | undefined): void {
+	#writeRegister(
+		text: string,
+		linewise: boolean,
+		yank: boolean,
+		name: string | undefined,
+		payload?: ComposerClipboard,
+	): void {
 		if (name === "_") return;
-		if (yank || name === "+" || name === "*") this.#host.onYank?.(linewise ? `${text}\n` : text, name);
-		let entry: Register = { text, linewise };
+		if (yank || name === "+" || name === "*") {
+			const plain = payload ? richTextToPlainCopy(payload.richText) : text;
+			this.#host.onYank?.(
+				linewise ? `${plain}\n` : plain,
+				name,
+				payload && linewise ? { ...payload, richText: [...payload.richText, "\n"] } : payload,
+			);
+		}
+		let entry: Register = { text, linewise, payload };
 		const named = name !== undefined && /^[a-zA-Z]$/.test(name) ? name.toLowerCase() : undefined;
 		if (named !== undefined) {
 			const previous = this.#registers.get(named);
 			if (name !== named && previous) {
 				// Appending to or with whole lines keeps the result linewise, each part on its own line.
-				entry =
-					previous.linewise || linewise
-						? { text: `${previous.text}\n${text}`, linewise: true }
-						: { text: previous.text + text, linewise: false };
+				const join = previous.linewise || linewise ? "\n" : "";
+				const left = previous.payload ?? { richText: [previous.text], images: [] };
+				const right = payload ?? { richText: [text], images: [] };
+				entry = {
+					text: previous.text + join + text,
+					linewise: join !== "",
+					payload: previous.payload || payload ? joinClipboard(left, right, join) : undefined,
+				};
 			}
 			this.#registers.set(named, entry);
 		} else if (name !== undefined && /^[0-9+*-]$/.test(name)) {
@@ -1120,6 +1304,18 @@ export class VimEditor {
 		this.#unnamed = entry;
 	}
 
+	#registerDocument(entry: Register, count = 1): AtomDocument | undefined {
+		const payload = entry.payload;
+		if (!payload || !this.#host.clipboardDocument) return undefined;
+		if (count === 1) return this.#host.clipboardDocument(payload);
+		const rich: RichText[] = [];
+		for (let i = 0; i < count; i++) {
+			if (i && entry.linewise) rich.push("\n");
+			rich.push(payload.richText);
+		}
+		return this.#host.clipboardDocument({ ...payload, richText: flattenRichText(rich) });
+	}
+
 	/** What `p` puts from register `name` (unnamed: the last store). */
 	#readRegister(name: string | undefined): Register | null {
 		if (name === undefined || name === '"') return this.#unnamed;
@@ -1130,20 +1326,28 @@ export class VimEditor {
 	/** `"+`/`"*` named: start reading the clipboard now, so it has usually landed by the `p` that follows. */
 	#prefetchClipboard(name: string): void {
 		const host = this.#host;
-		if (host.readClipboard === undefined) return;
+		if (host.readClipboard === undefined && host.readRichClipboard === undefined) return;
 		const generation = this.#clipboardGeneration;
-		const pending: Promise<void> = host
-			.readClipboard()
+		const pending: Promise<void> = (async () => {
+			const payload = await host.readRichClipboard?.();
+			if (payload) return { text: richTextToPlainCopy(payload.richText), payload };
+			return { text: (await host.readClipboard?.()) ?? "", payload: undefined };
+		})()
 			.then(
-				text => {
+				({ text, payload }) => {
 					// A store into the register since the read began wins; an empty read (no clipboard
 					// tool, as over SSH) keeps the last `"+y`.
-					if (generation !== this.#clipboardGeneration || text === "") return;
+					if (generation !== this.#clipboardGeneration || (!text && !payload)) return;
 					// Clipboard text carries no type; like Vim, a trailing newline makes it linewise.
-					this.#registers.set(
-						name,
-						text.endsWith("\n") ? { text: text.slice(0, -1), linewise: true } : { text, linewise: false },
-					);
+					const linewise = text.endsWith("\n");
+					let content = payload;
+					if (payload && linewise) {
+						const parts = payload.richText.slice();
+						const last = parts.at(-1);
+						if (typeof last === "string" && last.endsWith("\n")) parts[parts.length - 1] = last.slice(0, -1);
+						content = { ...payload, richText: parts };
+					}
+					this.#registers.set(name, { text: linewise ? text.slice(0, -1) : text, linewise, payload: content });
 				},
 				() => {},
 			)
@@ -1162,9 +1366,10 @@ export class VimEditor {
 		if (read === null || (command.register !== "+" && command.register !== "*")) return false;
 		const serial = this.#keySerial;
 		const text = this.#host.text();
+		const document = this.#host.document?.();
 		this.#putDeferred = true;
 		void read.then(() => {
-			if (serial !== this.#keySerial || text !== this.#host.text()) return;
+			if (serial !== this.#keySerial || text !== this.#host.text() || document !== this.#host.document?.()) return;
 			const revision = this.#revision;
 			this.#load();
 			this.#apply([command]);

@@ -7,9 +7,8 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
-import { deobfuscateSessionContext, obfuscateMessages } from "../secrets/message-transform";
+import { obfuscateMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import { imageAttachmentSource } from "../utils/image-source";
@@ -25,6 +24,7 @@ import type { SessionManager } from "./session-manager";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
+	cfgModelLoopGuardToolCallReminder,
 	cfgModelLoopGuardEnabled,
 	cfgProvidersMaxInFlightRequests,
 	cfgProvidersOpenrouterVariant,
@@ -107,20 +107,17 @@ export class SessionProviderBoundary {
 	}
 
 	/**
-	 * Builds the current deobfuscated context for agent display and replay as `model` reads it: sized for its
+	 * Builds the masked context for display and replay as `model` reads it: sized for its
 	 * frame budget, standing on the newest compaction it can replay (the active model unless a caller is about
 	 * to adopt another).
 	 */
 	buildDisplaySessionContext(model = this.#host.model()): SessionContext {
-		return deobfuscateSessionContext(
-			this.#host.sessionManager.buildSessionContext({
-				inFlightToolCallIds: this.#inFlightToolCallIds(),
-				maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
-				model,
-				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
-			}),
-			this.#host.obfuscator(),
-		);
+		return this.#host.sessionManager.buildSessionContext({
+			inFlightToolCallIds: this.#inFlightToolCallIds(),
+			maxFrameDataBytes: snapcompact.frameDataBytesBudget(model),
+			model,
+			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+		});
 	}
 
 	/**
@@ -162,15 +159,12 @@ export class SessionProviderBoundary {
 	 */
 	buildTranscriptSessionContext(options?: TranscriptSessionContextOptions): SessionContext {
 		const keepLive = options?.keepInFlightToolCalls === true && this.#host.agent.state.isStreaming;
-		return deobfuscateSessionContext(
-			this.#host.sessionManager.buildSessionContext({
-				transcript: true,
-				collapseCompactedHistory: options?.collapseCompactedHistory,
-				inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
-				retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
-			}),
-			this.#host.obfuscator(),
-		);
+		return this.#host.sessionManager.buildSessionContext({
+			transcript: true,
+			collapseCompactedHistory: options?.collapseCompactedHistory,
+			inFlightToolCallIds: keepLive ? this.#host.runToolCallIds() : undefined,
+			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
+		});
 	}
 
 	/** Obfuscates optional plaintext before a provider request. */
@@ -194,20 +188,6 @@ export class SessionProviderBoundary {
 		return { ...preparation, previousSummary, previousPreserveData };
 	}
 
-	/** Deobfuscates provider text before exposing it to the session. */
-	deobfuscateText(text: string): string {
-		const obfuscator = this.#host.obfuscator();
-		if (!obfuscator?.hasSecrets()) return text;
-		return obfuscator.deobfuscate(text);
-	}
-
-	/** Deobfuscates a streamed delta and removes an incomplete secret placeholder suffix. */
-	deobfuscateDelta(text: string): string {
-		const deobfuscated = this.deobfuscateText(text);
-		if (!this.#host.obfuscator()?.hasSecrets()) return deobfuscated;
-		return stripPendingSecretPlaceholderSuffix(deobfuscated);
-	}
-
 	/**
 	 * Converts side-request messages through the session's secret boundary. With `withImageDescriptions`, each
 	 * image with a description {@link prepareImageDescriptions} made is replaced by it, before obfuscation so
@@ -218,12 +198,12 @@ export class SessionProviderBoundary {
 		reader: Model,
 		options?: { withImageDescriptions: boolean },
 	): Message[] {
-		let converted = convertToLlm(messages, reader);
+		const obfuscator = this.#host.obfuscator();
+		let converted = convertToLlm(messages, reader, obfuscator);
 		const descriptions = this.#host.imageDescriptions;
 		if (options?.withImageDescriptions && descriptions) {
 			converted = converted.map(message => descriptions.withDescriptions(message));
 		}
-		const obfuscator = this.#host.obfuscator();
 		return obfuscator ? obfuscateMessages(obfuscator, converted) : converted;
 	}
 
@@ -272,6 +252,7 @@ export class SessionProviderBoundary {
 			loopGuard: {
 				enabled: cfgModelLoopGuardEnabled.get(this.#host.settings),
 				checkAssistantContent: cfgModelLoopGuardCheckAssistantContent.get(this.#host.settings),
+				toolCallReminder: cfgModelLoopGuardToolCallReminder.get(this.#host.settings),
 				...options.loopGuard,
 			},
 		};
@@ -324,28 +305,35 @@ export class SessionProviderBoundary {
 		return preparedOptions;
 	}
 
-	/** Normalizes image payloads for the active model. */
-	normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.#host.model() });
+	/**
+	 * Normalizes image payloads for the active model. `autoResize` is the inverse of `images.noAutoResize`; only
+	 * attached-file messages pass it, so every other caller keeps the default cap.
+	 */
+	normalizeImagesForModel(images: ImageContent[] | undefined, autoResize = true): Promise<ImageContent[] | undefined> {
+		return normalizeModelContextImages(images, { model: this.#host.model(), autoResize });
 	}
 
-	/** Normalizes every image embedded in an agent message. */
-	async normalizeAgentMessageImages<T extends AgentMessage>(message: T): Promise<T> {
+	/**
+	 * Normalizes every image embedded in an agent message. `autoResize` defaults to the cap; only
+	 * an attached-file message passes the inverse of `images.noAutoResize`.
+	 */
+	async normalizeAgentMessageImages<T extends AgentMessage>(message: T, autoResize = true): Promise<T> {
 		if (!("content" in message)) return message;
 		const content = message.content;
 		if (typeof content !== "string" && !Array.isArray(content)) return message;
-		const normalized = await this.#normalizeMessageContentImages(content);
+		const normalized = await this.#normalizeMessageContentImages(content, autoResize);
 		if (normalized === content) return message;
 		return Object.assign({}, message, { content: normalized });
 	}
 
 	async #normalizeMessageContentImages(
 		content: string | NormalizableContentBlock[],
+		autoResize: boolean,
 	): Promise<string | NormalizableContentBlock[]> {
 		if (typeof content === "string") return content;
 		const images = content.filter((part): part is ImageContent => part.type === "image");
 		if (images.length === 0) return content;
-		const normalizedImages = await this.normalizeImagesForModel(images);
+		const normalizedImages = await this.normalizeImagesForModel(images, autoResize);
 		if (!normalizedImages) return content;
 		let imageIndex = 0;
 		return content.map(part => (part.type === "image" ? normalizedImages[imageIndex++]! : part));

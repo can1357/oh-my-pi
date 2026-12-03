@@ -911,6 +911,22 @@ export interface ExtensionContext {
 	 */
 	getPendingPlanReview(): PlanReviewRequestedEvent | undefined;
 	/**
+	 * Answer a pending tool approval (see `tool_approval_requested`) as if the user picked `answer` in
+	 * its dialog; the host's dialog closes and the user is told an extension answered. `session` and
+	 * grant answers apply exactly as from the dialog (session approval, `always-ask-cached` grants).
+	 * First answer wins: false when the call is not pending (unknown, already answered, aborted, or not
+	 * `answerable`) or the prompt does not offer `answer` (no `session` label, or a grant scope it does not list).
+	 * An answer given while the call's turn is being aborted is discarded and the call fails closed, even when
+	 * this returned true. Once `tool_approval_resolved` has reported an approval, a later abort does not rewrite
+	 * it: `approved` reports the answer, and the call's tool result shows the abort.
+	 */
+	resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer): boolean;
+	/**
+	 * Tool approvals still awaiting an answer, oldest first, as `tool_approval_requested` reported them,
+	 * including the live `signal`: an extension that connects mid-prompt can still cancel its remote work.
+	 */
+	getPendingToolApprovals(): ToolApprovalRequestedEvent[];
+	/**
 	 * Open the interactive plan review on the newest plan file, like `/plan-review`, while the
 	 * session is idle. True once a review is awaiting an answer (an already-open review is kept,
 	 * not replaced), without waiting for a choice. False, without aborting anything or showing
@@ -923,7 +939,11 @@ export interface ExtensionContext {
 	 * only: `undefined` in print, JSON, RPC, and ACP modes and in subagents.
 	 */
 	sessionModes?: ExtensionSessionModes;
-	/** Identity of the agent this session runs: the top-level session or a subagent. */
+	/**
+	 * Identity of the agent this session runs: the top-level session or a subagent. Always
+	 * populated on every context (`tool_call`/`tool_result` and other handlers, commands, tool
+	 * execution) in every session kind, so security gates may rely on `agent.kind`.
+	 */
 	agent: ExtensionAgentIdentity;
 	/**
 	 * Whether the current project/workspace is trusted. OMP performs no
@@ -1492,22 +1512,54 @@ export interface InputEvent {
 // Tool Events
 // ============================================================================
 
+/**
+ * A tool call is waiting for approval. `prompt` is the approval dialog's own text and choices, so an
+ * extension can relay it elsewhere (another device, a chat) and answer with `ctx.resolveToolApproval(event.approvalId, answer)`.
+ * The prompt stays open until the first answer: the host's dialog or an extension, whichever comes first.
+ * `tool_approval_resolved` and the host dialog wait until every handler of this event returns, so
+ * handlers should hand long work (a remote round-trip) off rather than await it; a resolve made inside
+ * a handler answers the call before any dialog opens. Only `answerable` calls take an extension's answer.
+ */
 export interface ToolApprovalRequestedEvent {
 	type: "tool_approval_requested";
 	sessionId: string;
+	/**
+	 * Unique to this approval within the runner; pass it to `ctx.resolveToolApproval`. Unlike `toolCallId`
+	 * (the provider's), it never repeats across concurrent agent loops sharing the runner.
+	 */
+	approvalId: string;
 	toolCallId: string;
 	toolName: string;
 	reason?: string;
 	approvalMode: ApprovalMode;
+	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
+	prompt: ExtensionApprovalPrompt;
+	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
+	safetyChecks: boolean;
+	/**
+	 * Aborts when the call is aborted (Esc, a session switch). The call then stops waiting on handlers and the
+	 * approval closes: hand it to remote work so it stops too. Absent when the call has no abort signal.
+	 */
+	signal?: AbortSignal;
+	/**
+	 * Whether `ctx.resolveToolApproval` can answer this call. False when only the host can: a host without a
+	 * UI (the call fails closed), provider safety checks, or a prompt raised by `tools.restrictedFolders`.
+	 */
+	answerable: boolean;
 }
 
 export interface ToolApprovalResolvedEvent {
 	type: "tool_approval_resolved";
 	sessionId: string;
+	/** The `approvalId` of the `tool_approval_requested` event this resolves. */
+	approvalId: string;
 	toolCallId: string;
 	toolName: string;
+	/** The answer: true when approved. A call aborted after an approval still reports `true`; its tool result shows the abort. */
 	approved: boolean;
 	reason?: string;
+	/** `extension` when `ctx.resolveToolApproval` gave the answer; `local` for the host's dialog, an abort or a headless refusal. */
+	by: "local" | "extension";
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
@@ -1573,9 +1625,9 @@ export type SessionModeRequest =
 	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
 	| { mode: "loop"; action: "exit" };
 
-/** Detached snapshot of the built-in session modes. `paused` states come from the slash commands or a goal pause. */
+/** Detached snapshot of the built-in session modes. */
 export interface SessionModeState {
-	plan: { status: "inactive" | "active" | "paused"; planFilePath?: string };
+	plan: { status: "inactive" | "active"; planFilePath?: string };
 	vibe: { status: "inactive" | "active" };
 	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
@@ -2278,7 +2330,11 @@ export interface ExtensionAPI {
 	/** Get all configured tools (built-in + extension tools) with schema and source metadata. */
 	getAllTools(): ToolInfo[];
 
-	/** Set the active tools by name. */
+	/**
+	 * Set the active tools by name; names absent from the session's registry are ignored.
+	 * Available from `session_start` on (every session, subagents included, activates its
+	 * initial tools first), so a `session_start` handler can shape the first turn's tools.
+	 */
 	setActiveTools(toolNames: string[]): Promise<void>;
 
 	/** Get available slash commands in the current session. */
@@ -2428,7 +2484,8 @@ export interface ProviderConfig extends Pick<
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by
-	 * provider name, default 24 h TTL). Receives the resolved API key (undefined
+	 * provider name): a successful roster is reused for two hours, a failed or partial
+	 * one is retried after five minutes. Receives the resolved API key (undefined
 	 * when unauthenticated). When combined with `models`, the static models remain as fallbacks
 	 * alongside the live catalog.
 	 */

@@ -15,6 +15,8 @@ export interface SessionSelectorEntry {
 	firstMessage: string;
 	allMessagesText: string;
 	status?: SessionSelectorStatus;
+	/** `provider/model` of the session's last assistant reply; absent when it is not known. */
+	model?: string;
 	/** Path to the parent session when this one was forked. */
 	parentSessionPath?: string;
 }
@@ -40,6 +42,7 @@ function sessionSearchText(session: SessionSelectorEntry): string {
 		session.cwd ?? "",
 		session.allMessagesText.startsWith(session.firstMessage) ? "" : session.firstMessage,
 		session.allMessagesText,
+		session.model ?? "",
 		session.path,
 	];
 	return parts.filter(Boolean).join(" ");
@@ -220,54 +223,4 @@ export class SessionSearch<T extends SessionSelectorEntry> {
 		}
 		return result;
 	}
-}
-
-export interface SessionSelectorOptions<T extends SessionSelectorEntry = SessionSelectorEntry> {
-	onDelete?: (session: T) => Promise<boolean>;
-	/**
-	 * Rename the selected session to a user-supplied title; resolve with the
-	 * title as stored (the session canonicalizes it) or null when the rename
-	 * did not happen.
-	 */
-	onRename?: (session: T, title: string) => Promise<string | null>;
-	/** Persist the selected session's pin state (pin keys / the picker's Pin action). */
-	onSetPinned?: (session: T, pinned: boolean) => Promise<void>;
-	historyMatcher?: SessionHistoryMatcher;
-	/**
-	 * Complete folder listing when the constructor's `sessions` are a
-	 * preliminary subset; replaces them once it settles (see {@link SessionListing}).
-	 */
-	completeSessions?: Promise<T[]>;
-	/** Loads sessions across all projects for the all-projects scope toggle (Tab). */
-	loadAllSessions?: () => Promise<SessionListing<T>>;
-	/** Preloaded all-projects listing; cached so the first Tab toggle is instant. */
-	allSessions?: SessionListing<T>;
-	/** Picker heading; defaults to "Resume Session". */
-	title?: string;
-	/** Fixed scope label, or false to omit the scope suffix. */
-	scopeLabel?: string | false;
-	/** Name each session's folder even in a single-scope listing, e.g. an import picker. */
-	showCwd?: boolean;
-	/**
-	 * Reads the live terminal height so the visible window fits the viewport.
-	 * Omitted only in tests; defaults to a conservative 24 rows.
-	 */
-	getTerminalRows?: () => number;
-	/**
-	 * Fill the whole viewport and pin the footer (hint + bottom border) to the
-	 * last rows, so the footer stops drifting as the list window changes height.
-	 * Set by the standalone `--resume` picker (fullscreen alternate screen); the
-	 * in-editor selector leaves it off and renders compactly.
-	 */
-	fillHeight?: boolean;
-	/** Set of pinned session ids to display with a pin indicator. */
-	pinnedIds?: ReadonlySet<string>;
-	/** Path of the live session, or a getter so detach/newSession stays accurate. */
-	currentSessionPath?: string | (() => string | undefined);
-	/**
-	 * The picker is the whole program (`omp --resume`): the native picker
-	 * fills the screen surface (`size:"screen"`) instead of floating as a
-	 * sheet over the transcript.
-	 */
-	standalone?: boolean;
 }
