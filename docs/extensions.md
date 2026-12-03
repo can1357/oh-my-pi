@@ -1125,11 +1125,12 @@ a native pane ID exists. Every function takes the environment explicitly (pass
 The TUI host injects this capability; extensions do not need to import dispatcher
 code to use it.
 
-Built-in OMP callers can pass `classifyMultiplexer(env)` to
+Built-in OMP callers can pass `detectTerminalLaunchMultiplexer(env)` (the classified
+multiplexer, else Herdr in a Herdr desktop terminal) to
 `getTerminalLaunchPlacement(...)` for support and presentation metadata or as the
 first argument to `createDefaultTerminalLaunchRequest(...)` for a validated
 provider-default request. The factory also takes a placement, command argv, cwd, and
-optional shell confirmation. Both helpers are exported by
+optional shell confirmation. These helpers are exported by
 `src/subprocess/terminal-launch.ts`.
 Placement lookup returns the provider display name, user-facing group label (such as
 `pane`, `tab`, or `workspace`), and any required shell grammar, or an error when no
@@ -1163,6 +1164,15 @@ Targets are provider-native IDs/refs, with different meanings by placement:
 - Herdr pane placement targets a pane ID and defaults to `HERDR_PANE_ID`; tab
   placement targets a workspace ID and defaults to `HERDR_WORKSPACE_ID`. The
   destination must be in an active Herdr pane or workspace.
+- In a Herdr desktop app terminal (herdr-core, `HC_TERMINAL_ID`, no `HERDR_*`
+  pane identity), Herdr launches go through `hc` instead. Pane placement targets a
+  herdr-core terminal address and joins its tab, defaulting to `HC_TERMINAL_ID`;
+  tab placement targets a Herdr space ID and defaults to the calling terminal's
+  space. Both read the `herdr.space`/`herdr.tab` labels with `hc get` and label the
+  new terminal with them; the app chooses its position, so `direction`, `focus`,
+  and `label` are rejected, as are another machine's `machine/id` targets.
+  `detectTerminalLaunchMultiplexer(env)` resolves such a terminal to Herdr, while
+  `classifyMultiplexer(env)` stays null there (the TUI renders it as a direct terminal).
 - Orca pane splits resolve `ORCA_PANE_KEY` to the current terminal handle;
   detection requires both `ORCA_PANE_KEY` and `ORCA_WORKTREE_ID`. Tab creation
   defaults to worktree `id:<ORCA_WORKTREE_ID>`; an application label alone is
@@ -1200,7 +1210,10 @@ Herdr `pane run` types text into the destination's interactive shell, so the
 adapter writes the POSIX-quoted argv to a private, self-deleting `/bin/sh` script
 under the temp directory and types only its absolute path. Any interactive shell
 that runs a bare path (POSIX shells, fish, Nushell) launches the exact argv, so
-Herdr requests take no `shellGrammar`. Herdr launches are rejected on Windows.
+Herdr requests take no `shellGrammar`. In a Herdr desktop terminal the same line is
+typed with `hc send` into a new shell started by `hc run --bg --no-parent`, so the
+command gets the user's shell environment rather than the core's; `result.id` is the
+new terminal's address. Herdr launches are rejected on Windows.
 
 CMUX `--command` and Orca `terminal split`/`terminal create`
 submit shell command text to the destination's interactive shell rather than
