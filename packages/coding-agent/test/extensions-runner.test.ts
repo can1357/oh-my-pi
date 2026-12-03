@@ -2637,5 +2637,49 @@ describe("ExtensionRunner", () => {
 			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
 			expect(result).toEqual({ prompt: "custom prompt", context: ["keep note"] });
 		});
+
+		it("concatenates context from every handler instead of keeping only the last (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note A"] }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note B"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ context: ["note A", "note B"] });
+		});
+
+		it("lets a later handler's preserveData value win for a colliding key (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "first", onlyA: true } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "second" } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { shared: "second", onlyA: true } });
+		});
 	});
 });
