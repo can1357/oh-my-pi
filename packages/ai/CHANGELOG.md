@@ -20,6 +20,7 @@
 - With an auth broker, a failed OAuth refresh no longer disables an account another session has rotated, even when this client has not received the rotation yet; brokers older than this release still disable it in that case ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
 - Workers AI decision models (`workers-ai-systemone`, such as Clef) declared with a base URL that has no `<account>` placeholder, such as a proxy, no longer require `CLOUDFLARE_ACCOUNT_ID`, and accept the bare System One response such proxies return ([#21462](https://github.com/can1357/oh-my-pi/pull/21462) by [@asuffield](https://github.com/asuffield)).
 - Antigravity CLI sessions keep their live agy conversation when omp prunes stale or uneventful tool results, instead of replaying the whole history into a new conversation every turn, where agy could truncate away the latest prompt ([#21491](https://github.com/can1357/oh-my-pi/issues/21491)).
+- Judgment question ids named `__proto__` are kept in judgment requests and answers instead of being dropped ([#21502](https://github.com/can1357/oh-my-pi/pull/21502) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.1] - 2026-12-01
 
