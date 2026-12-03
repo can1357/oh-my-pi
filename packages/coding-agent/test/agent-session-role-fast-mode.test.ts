@@ -255,12 +255,17 @@ describe("role model fast mode", () => {
 		});
 	});
 
-	it("seeds a deferred `--model <role>` alias from that role's preference, not default's", async () => {
+	it("seeds a deferred `--model <role>` alias from that role's preference, not default's, and /new keeps it", async () => {
 		const settings = Settings.isolated({
 			modelRoles: { default: "openai/gpt-5.5", smol: "anthropic/claude-missing-x,anthropic/claude-sonnet-4-5" },
 			modelRoleFast: { default: false, smol: true },
 		});
-		await startSession({ settings, seedRoleFast: true, modelPattern: "@smol" }, started => {
+		await startSession({ settings, seedRoleFast: true, modelPattern: "@smol" }, async started => {
+			expect(started.serviceTierByFamily.anthropic).toBe("priority");
+			// The transcript records the alias role, so `/new` re-seeds from smol rather than default.
+			expect(started.sessionManager.getLastModelChangeRole()).toBe("smol");
+			expect(await started.newSession()).toBe(true);
+			expect(started.model?.id).toBe(sonnet().id);
 			expect(started.serviceTierByFamily.anthropic).toBe("priority");
 		});
 	});

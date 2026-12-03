@@ -5141,12 +5141,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		} else if (options.openAIServiceTier !== undefined) {
 			initialServiceTierByFamily.openai = options.openAIServiceTier;
 		}
+		// The role a `--model <role>` alias selected: resolved by the caller, or by the deferred pattern walk.
+		const aliasRole = options.modelRole ?? deferredModelRole;
 		// A new main session starts on its role's `modelRoleFast` preference, as a switch to that role
 		// would, recorded so a resume restores it; a resumed session keeps the tier its transcript (or
 		// the tier.* settings) gives it, and explicit tier options win.
 		const startupRoleFast =
 			model && options.seedRoleFast && !hasExistingSession && !persistInitialServiceTier
-				? settings.getRoleSwitchFast(options.modelRole ?? deferredModelRole ?? "default")
+				? settings.getRoleSwitchFast(aliasRole ?? "default")
 				: undefined;
 		if (model && startupRoleFast !== undefined) {
 			const seeded = withRoleFastTier(initialServiceTierByFamily, model, startupRoleFast);
@@ -5420,7 +5422,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// The retry role follows the explicit default entry, as the task executor records it,
 		// so chain lookup prefers the role's chain while resume still restores this model as the default.
-		const retryRole = options.modelRole ?? modelPatternRetryFallbackRole;
+		// The recorded role is also the one `/new` re-seeds the fast tier from.
+		const retryRole = aliasRole ?? modelPatternRetryFallbackRole;
 		const recordInitialModelChange = (initialModel: string) => {
 			sessionManager.appendModelChange(initialModel);
 			if (retryRole && retryRole !== "default") sessionManager.appendModelChange(initialModel, retryRole);
@@ -5444,7 +5447,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agent.replaceMessages(restored.messages);
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.
-			if (model && options.modelRole) recordInitialModelChange(formatModelStringWithRouting(model));
+			if (model && aliasRole) recordInitialModelChange(formatModelStringWithRouting(model));
 			if (persistInitialServiceTier) {
 				sessionManager.appendServiceTierChange(
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
