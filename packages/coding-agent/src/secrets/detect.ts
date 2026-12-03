@@ -33,8 +33,11 @@ const PATH_SEGMENTS_RE = /[^/]+\/[^/]+/;
  * letter-digit groups (`Xk3`, `mRt`) stay suspicious: grouped recovery codes and generated keys use that shape.
  */
 const NAME_SEGMENT_RE = /^(?:[a-z]+|[A-Z]+|[a-z]*(?:[A-Z][a-z]{2,})+|\d+|v\d+)$/;
-/** Trailing single-case file extension (`.mp4`, `.JPG`, `.docx`); credentials do not end in one. */
+// A suffix can support a filename match, but does not make an opaque stem readable.
 const FILE_EXTENSION_RE = /\.(?:[a-z][a-z0-9]{0,4}|[A-Z][A-Z0-9]{0,4})$/;
+const FILE_STEM_WORD_RE = /(?:^|[-_.])[a-z]{4,}(?=$|[-_.])/i;
+const FILE_STEM_TAG_RE = /^(?:[a-z]\d{1,4}|\d{3,4}[a-z])$/i;
+const NAME_SEPARATOR_RE = /[-_.]+/;
 const PRIORITY = { pattern: 0, "url-password": 1, "env-assignment": 2, "high-entropy": 3 } as const;
 
 /** Find likely secrets in pasted text, without consulting the environment or mutating any store. */
@@ -101,9 +104,9 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 		EMAIL_RE.test(value) ||
 		PATH_SEGMENTS_RE.test(value) ||
 		UUID_RE.test(value) ||
-		((length === 32 || length === 40 || length === 64) && /^[a-f0-9]+$/i.test(value)) ||
-		FILE_EXTENSION_RE.test(value) ||
-		value.split(/[-_.]+/).every(segment => segment === "" || NAME_SEGMENT_RE.test(segment))
+		isHexDigest(value) ||
+		value.split(NAME_SEPARATOR_RE).every(segment => segment === "" || NAME_SEGMENT_RE.test(segment)) ||
+		hasFilenameShape(value)
 	) {
 		return;
 	}
@@ -133,6 +136,24 @@ function detectHighEntropyToken(text: string): DetectedSecretSpan | undefined {
 	if (entropy < 3.6) return;
 	const start = text.length - text.trimStart().length;
 	return { start, end: start + length, value, kind: "high-entropy", label: "High-entropy token" };
+}
+
+function isHexDigest(value: string): boolean {
+	const length = value.length;
+	return (length === 32 || length === 40 || length === 64) && /^[a-f0-9]+$/i.test(value);
+}
+
+function hasFilenameShape(value: string): boolean {
+	const extension = FILE_EXTENSION_RE.exec(value);
+	if (!extension) return false;
+	const stem = value.slice(0, extension.index);
+	return (
+		isHexDigest(stem) ||
+		(FILE_STEM_WORD_RE.test(stem) &&
+			stem
+				.split(NAME_SEPARATOR_RE)
+				.every(segment => segment === "" || NAME_SEGMENT_RE.test(segment) || FILE_STEM_TAG_RE.test(segment)))
+	);
 }
 
 function deduplicateSpans(spans: DetectedSecretSpan[]): DetectedSecretSpan[] {
