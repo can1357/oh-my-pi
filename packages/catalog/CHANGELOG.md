@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `MiniMax-M4` across `minimax`, `minimax-cn`, `minimax-code`, and `minimax-code-cn` with official pricing ($0.80 input, $3.10 output, $0.05 cache read; China PAYG equivalent on `minimax-cn` and `minimax-code-cn`), 1M context window, 262,144-token output cap, native image input, `low`–`max` adaptive thinking effort (defaulting to `max`), and MiniMax tokenizer support.
+- Added `minimax-cn` catalog provider and auth policy (`MINIMAX_CN_API_KEY`, `api.minimax.cn` host matching).
+
+### Changed
+
+- Set `MiniMax-M4` as the default model for `minimax`, `minimax-cn`, `minimax-code`, and `minimax-code-cn`, and updated Token Plan key validation probes from `MiniMax-M3` to `MiniMax-M3.1-Flash`.
+
+### Fixed
+
+- Enabled the semantic thinking-loop guard across MiniMax's own endpoints and tightened MiniMax Anthropic endpoint handling (`supports-context-management #false`, `supports-forced-tool-choice #false`, `supports-none-tool-choice #false` omitting `tools`/`tool_choice` when opting out, 10 MB per-image cap, 200-image official-endpoint budget, and 120 MB inline-image / 128 MB request-body clamp).
+
 ## [19.4.2] - 2026-12-03
 
 - `/login` gathers each vendor's sign-in methods, regions and plans into one entry: OpenAI, Anthropic, Z.AI/Zhipu, Kimi/Moonshot, Devin, xAI, GitLab Duo, Qwen, MiniMax, Xiaomi MiMo, Fireworks, Meta, SiliconFlow, Cloudflare, OpenCode, Ollama and SingularityAPI
