@@ -251,9 +251,13 @@ describe("Warp CLI-agent events", () => {
 		send({
 			type: "tool_approval_requested",
 			sessionId,
+			approvalId: "approval-123",
 			toolCallId: "call",
 			toolName: "bash",
 			approvalMode: "always-ask",
+			prompt: { full: "Allow tool: bash", compact: "Allow tool: bash" },
+			safetyChecks: false,
+			answerable: true,
 		});
 		expect(bodies().at(-1)).toEqual({
 			event: "permission_request",
