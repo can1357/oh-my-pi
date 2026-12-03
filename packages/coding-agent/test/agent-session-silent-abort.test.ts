@@ -3,7 +3,7 @@
  * plan-internal abort flag is armed, consuming the flag; the stamp lands before the obfuscator's display copy.
  */
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -39,8 +39,8 @@ describe("AgentSession silent-abort marker stamping", () => {
 		expect(session.isPlanInternalAbortPending).toBe(c.armedAfter);
 	});
 
-	it("stamps before the obfuscator's display copy so the emitted event carries the marker", async () => {
-		// Deobfuscating a placeholder yields new content, which forces the display-event spread copy.
+	it("stamps the emitted message_end even when an obfuscator is configured", async () => {
+		// Secrets are deobfuscated at the provider boundary; the session emits the message as-is, stamped.
 		const obfuscator = new SecretObfuscator([{ type: "plain", content: "SECRET_VALUE" }]);
 		const { session } = harness.create({ config: { obfuscator } });
 		const seen: AgentSessionEvent[] = [];
@@ -54,8 +54,7 @@ describe("AgentSession silent-abort marker stamping", () => {
 		expectMarked(message);
 		const emitted = seen.find(event => event.type === "message_end")?.message;
 		if (emitted?.role !== "assistant") throw new Error("expected an assistant message_end");
-		expect(emitted).not.toBe(message);
-		expect((emitted.content[0] as TextContent).text).toBe("hello SECRET_VALUE world");
+		expect(emitted).toBe(message);
 		expectMarked(emitted);
 		expect(session.isPlanInternalAbortPending).toBe(false);
 	});
