@@ -5475,8 +5475,10 @@ pub struct ClearContextResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenSessionParams {
-	#[serde(rename = "sessionDir")]
-	pub session_dir: String,
+	#[serde(rename = "sessionDir", default, skip_serializing_if = "Option::is_none")]
+	pub session_dir: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
@@ -6625,11 +6627,13 @@ impl Command for ClearContextCommand {
 	}
 }
 
-/// Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct OpenSessionCommand {
-	#[serde(rename = "sessionDir")]
-	pub session_dir: String,
+	#[serde(rename = "sessionDir", default, skip_serializing_if = "Option::is_none")]
+	pub session_dir: Option<String>,
+	#[serde(rename = "sessionId", default, skip_serializing_if = "Option::is_none")]
+	pub session_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub provider: Option<String>,
 	#[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]

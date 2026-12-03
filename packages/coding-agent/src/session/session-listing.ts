@@ -1918,6 +1918,17 @@ export class SessionIdError extends Error {
 }
 
 /**
+ * Fail unless `sessionId` is a lowercase UUID. Lookups that may also create the session check it first, so an id
+ * prefix never opens another session.
+ * @throws SessionIdError naming the malformed id.
+ */
+export function assertSessionIdFormat(sessionId: string): void {
+	if (!SESSION_ID_RE.test(sessionId)) {
+		throw new SessionIdError(`Session id ${JSON.stringify(sessionId)} is not a lowercase UUID.`);
+	}
+}
+
+/**
  * Fail unless `sessionId` can name a new session: a lowercase UUID that no session file carries, in `sessionDir`
  * (listed through `storage`) or under any project directory, and whose ownership lease no live process holds.
  * Resume-by-id, the title index and the lease key on the id, so two sessions must never share one.
@@ -1928,9 +1939,7 @@ export async function assertSessionIdAvailable(
 	sessionDir?: string,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<void> {
-	if (!SESSION_ID_RE.test(sessionId)) {
-		throw new SessionIdError(`Session id ${JSON.stringify(sessionId)} is not a lowercase UUID.`);
-	}
+	assertSessionIdFormat(sessionId);
 	const taken =
 		isSessionLeaseHeld(sessionId) === true ||
 		(sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) ||

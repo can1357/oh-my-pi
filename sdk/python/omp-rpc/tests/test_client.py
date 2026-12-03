@@ -1535,7 +1535,7 @@ class RpcClientTests(unittest.TestCase):
 
     def test_open_session_returns_typed_result(self) -> None:
         with self.make_client() as client:
-            result = client.open_session(Path("/tmp/host-key"))
+            result = client.open_session(session_dir=Path("/tmp/host-key"))
 
         self.assertEqual(
             result,
@@ -1562,7 +1562,7 @@ class RpcClientTests(unittest.TestCase):
                         before = client.get_state()
                         with self.assertRaises(RpcCommandError) as ctx:
                             if command == "open_session":
-                                client.open_session(target)
+                                client.open_session(session_dir=target)
                             else:
                                 client.switch_session(session_path=target)
                         self.assertEqual(ctx.exception.command, command)
@@ -1571,7 +1571,7 @@ class RpcClientTests(unittest.TestCase):
                         self.assertEqual(client.get_state(), before)
 
                         result = (
-                            client.open_session(target, provider="local", model_id="renamed-model")
+                            client.open_session(session_dir=target, provider="local", model_id="renamed-model")
                             if command == "open_session"
                             else client.switch_session(
                                 session_path=target, provider="local", model_id="renamed-model"
