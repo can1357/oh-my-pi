@@ -469,7 +469,11 @@ fn expand_alts(toks: Vec<Tok>, limit: usize) -> Option<Vec<Vec<Tok>>> {
 		let mut branches = Vec::new();
 		for alt in alts {
 			if !alt.is_empty() {
-				branches.extend(expand_alts(alt, limit)?);
+				branches.extend(
+					expand_alts(alt, limit)?
+						.into_iter()
+						.filter(|seq| !seq.is_empty()),
+				);
 			}
 		}
 		if branches.is_empty() {
