@@ -59,7 +59,7 @@ use bstr::BString;
 use omp_builtins::read_process_umask as process_umask;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 
-use super::{Dir, Leftover, Sessions, Shared, child_end};
+use super::{Dir, Leftover, Sessions, Shared, SpawnChanges, child_end};
 use crate::{
 	bash::{
 		ChildRedir, ChildRedirs, EnvView, ExitStatus, ExtProc, OpenFlags, OsHandle, PgroupSpec,
@@ -611,7 +611,7 @@ pub(super) fn spawn(
 	shared: &Arc<Shared>,
 	spec: SpawnSpec<'_>,
 	measured: bool,
-	collector: Option<omp_vfs::ChangeCollector>,
+	changes: Option<SpawnChanges>,
 ) -> io::Result<Box<dyn ExtProc>> {
 	let SpawnSpec {
 		path,
@@ -684,7 +684,7 @@ pub(super) fn spawn(
 	// A setuid program would refuse (or escape) the filter: untracked. A
 	// failed setup only loses the tracking, never the spawn.
 	#[cfg(target_os = "linux")]
-	let (seccomp, channel) = if collector.is_some()
+	let (seccomp, channel) = if changes.is_some()
 		&& seccomp::supported()
 		&& !seccomp::is_setuid_or_setgid(Path::new(OsStr::from_bytes(path)))
 	{
@@ -698,7 +698,7 @@ pub(super) fn spawn(
 	#[cfg(not(target_os = "linux"))]
 	let seccomp: Option<Seccomp> = None;
 	#[cfg(not(target_os = "linux"))]
-	drop(collector);
+	drop(changes);
 	let direct = |fds: &[(i32, Source)]| match &redirs {
 		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref()),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
@@ -721,7 +721,8 @@ pub(super) fn spawn(
 		// closes our copy of the child socket, so the supervisor sees end of
 		// file at once when no child sent a listener.
 		drop(seccomp);
-		if let (Some(channel), Some(collector)) = (channel, &collector) {
+		if let (Some(channel), Some(changes)) = (channel, &changes) {
+			let (SpawnChanges::Child(collector) | SpawnChanges::Shared(collector)) = changes;
 			channel.start_supervisor(collector.clone());
 		}
 	}
@@ -782,7 +783,10 @@ pub(super) fn spawn(
 		#[cfg(target_os = "linux")]
 		report,
 		#[cfg(target_os = "linux")]
-		collector,
+		collector: changes.and_then(|changes| match changes {
+			SpawnChanges::Child(collector) => Some(collector),
+			SpawnChanges::Shared(_) => None,
+		}),
 	}))
 }
 
