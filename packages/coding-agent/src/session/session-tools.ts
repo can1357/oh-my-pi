@@ -778,6 +778,13 @@ export class SessionTools {
 		});
 	}
 
+	/** Forgets every skill hidden in the previous logical session (`/new`, session switch, tree navigation). */
+	clearHiddenSkills(): void {
+		if (this.#hiddenSkillNames.size === 0) return;
+		this.#hiddenSkillNames = new Set();
+		this.#promptHiddenSkillNames = this.#hiddenSkillNames;
+	}
+
 	/** Whether {@link refreshSkills} rediscovers the list; false when it was fixed at creation (a subagent's). */
 	get skillsReloadable(): boolean {
 		return this.#skillsReloadable;

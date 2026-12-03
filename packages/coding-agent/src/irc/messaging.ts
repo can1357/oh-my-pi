@@ -12,9 +12,12 @@ function coordinationErrorResult(text: string, details: CoordinationDetails): Ag
 	return { content: [{ type: "text", text }], details, isError: true };
 }
 
-/** Messaging is available to subagents (unless `task.peerMessaging` is off) and to top-level sessions able to spawn peers. */
-export function isIrcEnabled(settings: Settings, taskDepth: number): boolean {
-	if (taskDepth > 0) return cfgTaskPeerMessaging.get(settings);
+/**
+ * Messaging is available to subagents (unless `task.peerMessaging` is off) and to top-level sessions able
+ * to spawn peers. `subagent` marks a subagent at depth 0 (a `/tan` clone), which depth alone misses.
+ */
+export function isIrcEnabled(settings: Settings, taskDepth: number, subagent?: boolean): boolean {
+	if (taskDepth > 0 || subagent) return cfgTaskPeerMessaging.get(settings);
 	const maxDepth = cfgTaskMaxRecursionDepth.get(settings);
 	return canSpawnAtDepth(maxDepth, taskDepth);
 }

@@ -680,7 +680,11 @@ describe("bash services via proc://", () => {
 		// `launch.ownerNotifications: false`: no owner events track the unit, yet its lease must survive a reconnect.
 		const adopted = serviceUnit("quiet-service", { owner: undefined, pids: [4321] });
 		let reconnect: (() => void) | undefined;
-		const open = vi.fn(async () => ({ unit: adopted, lease: "lease-2", created: false }));
+		const open = vi.fn(async (_request: { key: string; owner?: string }) => ({
+			unit: adopted,
+			lease: "lease-2",
+			created: false,
+		}));
 		const client = {
 			...stubClient(async operation => {
 				if (operation.op === "open") return { unit: adopted, lease: "lease-1", created: true };
@@ -700,7 +704,7 @@ describe("bash services via proc://", () => {
 			reconnect?.();
 			await open.mock.results[0]?.value;
 			expect(open).toHaveBeenCalledTimes(1);
-			const retake = open.mock.calls[0]?.[0] as { key: string; owner?: string } | undefined;
+			const retake = open.mock.calls[0]?.[0];
 			expect(retake?.key).toBe("quiet-service");
 			expect(retake?.owner).toBeUndefined();
 		} finally {

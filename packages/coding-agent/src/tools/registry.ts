@@ -854,7 +854,7 @@ async function buildBuiltinToolPlan(
 		if (name === "wait") {
 			return (
 				cfgAsyncEnabled.get(session.settings) ||
-				(session.enableIrc !== false && isIrcEnabled(session.settings, session.taskDepth ?? 0)) ||
+				(session.enableIrc !== false && isIrcEnabled(session.settings, session.taskDepth ?? 0, session.tanFork)) ||
 				cfgLaunchEnabled.get(session.settings)
 			);
 		}

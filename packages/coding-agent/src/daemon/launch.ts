@@ -69,12 +69,26 @@ export async function claimDaemonLaunch(holdMs: number): Promise<boolean> {
 		// The mtime may run a fraction of a millisecond ahead of `Date.now()`; a claim
 		// further in the future than `holdMs` (the clock stepped back) is stale as well.
 		if (Math.abs(age) < holdMs) return false;
+		// Take the stale claim over atomically: the rename moves exactly one file, so of the
+		// callers that saw the same stale claim only one gets it, and the others find it gone.
+		const taken = `${file}.${process.pid}.${Math.floor(Math.random() * 2 ** 32).toString(16)}`;
 		try {
-			await fs.rm(file, { force: true });
+			await fs.rename(file, taken);
 		} catch (error) {
-			logger.debug("Could not remove a stale daemon launch claim", { error: errorMessage(error) });
+			if (isEnoent(error)) continue;
+			logger.debug("Could not take over a stale daemon launch claim", { error: errorMessage(error) });
 			return true;
 		}
+		// Between the stat and the rename another caller may have replaced the stale claim with
+		// its own fresh one, which this rename just moved: that caller launches, so this one must not.
+		let takenAge = Number.POSITIVE_INFINITY;
+		try {
+			takenAge = Date.now() - (await fs.stat(taken)).mtimeMs;
+		} catch (error) {
+			logger.debug("Could not read a taken-over daemon launch claim", { error: errorMessage(error) });
+		}
+		await fs.rm(taken, { force: true }).catch(() => undefined);
+		if (Math.abs(takenAge) < holdMs) return false;
 	}
 	return false;
 }
