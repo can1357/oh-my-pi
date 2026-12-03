@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed relay reconnect delays exceeding the requested maximum after jitter ([#21633](https://github.com/can1357/oh-my-pi/pull/21633) by [@dogac-fal](https://github.com/dogac-fal)).
+
 ## [19.4.1] - 2026-12-01
 
 ### Added
