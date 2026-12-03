@@ -451,6 +451,30 @@ describe("browser targets with a relay per Chrome profile", () => {
 		}
 	}, 20_000);
 
+	it("lists a Chrome tab once when two relays both list it, and a relay once however its URL is spelled", async () => {
+		for (const key of ENV_KEYS) delete process.env[key];
+		const mail = snapshot(1, { url: "https://mail.example/", title: "Mail", active: true });
+		// One Chrome profile linked to both relays: each names the tab by the same target id.
+		const relays = await startRelayProfiles([mail], [mail]);
+		try {
+			const { value } = await invoke(session(), { action: "targets", timeout: 10, app: "relay" });
+			expect(value).toEqual([
+				{
+					target: "https://mail.example/",
+					title: "Mail",
+					url: "https://mail.example/",
+					shown: true,
+					relay: relays.newer,
+				},
+			]);
+			const localhost = relays.newer.replace("127.0.0.1", "localhost");
+			expect(await discovery.relayEndpointsToSearch(localhost)).toEqual([localhost, relays.older]);
+			expect(await discovery.relayEndpointsToSearch(`${relays.newer}/`)).toEqual([`${relays.newer}/`, relays.older]);
+		} finally {
+			await relays.cleanup();
+		}
+	}, 20_000);
+
 	it("finds the relay that has the page a target names, past one that does not answer", async () => {
 		const relays = await startRelayProfiles(
 			[snapshot(1, { url: "https://mail.example/", title: "Mail" })],
