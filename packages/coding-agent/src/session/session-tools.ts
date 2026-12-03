@@ -778,11 +778,14 @@ export class SessionTools {
 		});
 	}
 
-	/** Forgets every skill hidden in the previous logical session (`/new`, session switch, tree navigation). */
+	/**
+	 * Forgets every skill hidden in the previous logical session (`/new`, session switch, tree navigation).
+	 * The prompt's snapshot is left alone: a path that rebuilds the prompt syncs it, and one that does not
+	 * (a branch) announces the re-shown skills through the skill notice.
+	 */
 	clearHiddenSkills(): void {
 		if (this.#hiddenSkillNames.size === 0) return;
 		this.#hiddenSkillNames = new Set();
-		this.#promptHiddenSkillNames = this.#hiddenSkillNames;
 	}
 
 	/** Whether {@link refreshSkills} rediscovers the list; false when it was fixed at creation (a subagent's). */
