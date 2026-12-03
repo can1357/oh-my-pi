@@ -552,8 +552,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	/** Benchmarked Snapcompact grid override; frame size still follows the reader's resolution tier. */
 	"snapcompact-variant": { key: "snapcompactVariant", set: "catalog", shape: "scalar" },
 	/**
-	 * Snapcompact frame edge, in pixels, for the reader's resolution tier: set where it reads frames larger than its
-	 * grid's own at no extra cost. Unassigned: the grid's own size. Frames never exceed `image-max-edge`.
+	 * Snapcompact frame edge, in pixels, for a reader measured to read another edge best. Unassigned: the edge
+	 * snapcompact gives the model line. Frames never exceed `image-max-edge`.
 	 */
 	"snapcompact-frame-size": { key: "snapcompactFrameSize", set: "catalog", shape: "scalar" },
 	"image-model": { key: "imageModel", set: "catalog", shape: "scalar" },
