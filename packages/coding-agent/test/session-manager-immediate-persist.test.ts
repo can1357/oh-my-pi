@@ -253,10 +253,8 @@ describe("SessionManager JSONL software-crash durability", () => {
 		async function discardAfter(appendChildren: (manager: SessionManager) => string) {
 			const { manager, sessionFile, sessionDir } = createFileSession();
 			const priorId = manager.appendMessage(assistant("prior turn"));
-			const discarded = assistant("");
-			const discardedId = manager.appendMessage(discarded);
+			const discardedId = manager.appendMessage(assistant(""));
 			const childId = appendChildren(manager);
-			const usageBefore = manager.getUsageStatistics();
 			await manager.discardEntryDurably(discardedId);
 			await manager.close();
 			const reloaded = await SessionManager.open(sessionFile, sessionDir);
@@ -266,25 +264,61 @@ describe("SessionManager JSONL software-crash durability", () => {
 				summary: "",
 				details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
 			};
-			return { reloaded, branch, priorId, discarded, discardedId, childId, usageBefore, marker };
+			return { reloaded, branch, priorId, discardedId, childId, marker };
 		}
 
-		it("reparents metadata children and keeps billed usage", async () => {
-			const r = await discardAfter(manager => manager.appendServiceTierChange(null));
-			expect(r.branch.some(entry => entry.id === r.discardedId || entry.type === "model_usage")).toBe(false);
-			expect(r.branch).toContainEqual(expect.objectContaining({ id: r.childId, parentId: r.priorId }));
-			expect(r.reloaded.getEntries()).toContainEqual(
+		// If this regresses, discarding a failed turn rewrites the whole session file again, a write that grows with the
+		// session, or the discarded turn's billed usage and the metadata recorded after it leave the reloaded session.
+		it("appends instead of rewriting when durably discarding an entry, carrying metadata children onto the new branch and keeping billed usage", async () => {
+			const storage = new FileSessionStorage();
+			const { manager, sessionFile, sessionDir } = createFileSession(storage);
+			const priorId = manager.appendMessage(assistant("prior turn"));
+			const discarded = assistant("");
+			const discardedId = manager.appendMessage(discarded);
+			const serviceTierId = manager.appendServiceTierChange(null);
+			const usageBefore = manager.getUsageStatistics();
+			await manager.flush();
+			const bytesBefore = await Bun.file(sessionFile).text();
+			const inodeBefore = (await fs.promises.stat(sessionFile)).ino;
+			// Every full rewrite publishes its body through one of these, in place or by rename.
+			const fullRewrites = [spyOn(storage, "writeTextSync"), spyOn(storage, "writeTextAtomic")];
+			try {
+				await manager.discardEntryDurably(discardedId);
+				expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(0);
+			} finally {
+				for (const spy of fullRewrites) spy.mockRestore();
+			}
+			await manager.close();
+			// The discard did not replace the file, and the bytes written before it are still in place.
+			expect((await fs.promises.stat(sessionFile)).ino).toBe(inodeBefore);
+			expect((await Bun.file(sessionFile).text()).slice(0, bytesBefore.length)).toBe(bytesBefore);
+
+			const reloaded = await SessionManager.open(sessionFile, sessionDir);
+			const branch = reloaded.getBranch();
+			expect(branch.some(entry => entry.id === discardedId || entry.id === serviceTierId)).toBe(false);
+			expect(branch.some(entry => entry.type === "model_usage")).toBe(false);
+			// The discarded turn stays in the journal off the branch and still carries its billed usage.
+			expect(reloaded.getEntries()).toContainEqual(
 				expect.objectContaining({
-					type: "model_usage",
-					parentId: r.childId,
-					provider: r.discarded.provider,
-					model: r.discarded.model,
-					usage: r.discarded.usage,
+					id: discardedId,
+					message: expect.objectContaining({
+						provider: discarded.provider,
+						model: discarded.model,
+						usage: discarded.usage,
+					}),
 				}),
 			);
-			expect(r.branch.at(-1)).toMatchObject({ ...r.marker, parentId: r.childId });
-			expect(r.reloaded.getUsageStatistics()).toEqual(r.usageBefore);
-			await r.reloaded.close();
+			expect(branch.slice(-2)).toMatchObject([
+				{
+					type: "branch_summary",
+					summary: "",
+					details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
+					parentId: priorId,
+				},
+				{ type: "service_tier_change", serviceTier: null },
+			]);
+			expect(reloaded.getUsageStatistics()).toEqual(usageBefore);
+			await reloaded.close();
 		});
 
 		it("keeps content children off-branch behind a branch marker", async () => {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Dropping a model reply that has no text or tool call no longer takes longer as the session grows, and the dropped reply now stays in the session file off the active branch ([#20889](https://github.com/can1357/oh-my-pi/pull/20889) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
