@@ -187,9 +187,8 @@ function reply(model: Model<Api>, text: string): AssistantMessage {
 
 /** Prompted judges answer `text(model, context)` and report the attempt. */
 const mockChat = (text: (model: Model<Api>, context: Context) => string) =>
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context, options) => {
+	vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context) => {
 		const response = reply(model, text(model, context));
-		options?.onAttempt?.(response);
 		return response;
 	});
 
@@ -1198,10 +1197,9 @@ describe("ChainJudge", () => {
 	it("bills a chat-backed judgment once per completion attempt on the ledger and in telemetry", async () => {
 		const { judge } = setup([ONLINE]);
 		const replies = ["no idea", "level: high"];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context, options) => {
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context) => {
 			const response = reply(model, replies.shift() ?? "");
 			response.usage.cost = { input: 0.01, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 };
-			options?.onAttempt?.(response);
 			return response;
 		});
 		const onUsage = vi.fn();

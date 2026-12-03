@@ -169,6 +169,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--plugin-dir <dir>`              | Add a local plugin directory to discovery (repeatable).                                                                                                                                   |
 | `--no-extensions`                 | Disable extension, custom tool, and custom command module discovery (explicit `-e` paths still work).                                                                                                                             |
 | `--skills <globs>`                | Comma-separated glob patterns to filter [skills](./skills.md) (e.g. `git-*,docker`).                                                                                                      |
+| `--only-mcp <names>`              | Comma-separated MCP server names; load only these and skip every other discovered server. Overrides `mcp.allowedServers` for this run; see [Scoping a session to named servers](./mcp-config.md#scoping-a-session-to-named-servers). |
 | `--no-skills`                     | Disable skills discovery and loading.                                                                                                                                                     |
 | `--no-rules`                      | Disable rules discovery and loading. See [context files](./context-files.md).                                                                                                             |
 | `--no-context-files`              | Disable [context files](./context-files.md) (`AGENTS.md`, `CLAUDE.md`, ...) for the working directory and every `--add-dir` root. Subagents inherit it.                                   |
@@ -179,6 +180,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `--system-prompt <text\|file>`        | Plain-text system prompt override (default: coding assistant prompt). See [system prompt customization](./system-prompt-customization.md).                                     |
 | `--system-prompt-template <path>`     | Strictly read `<path>` as a system-prompt template; mutually exclusive with `--system-prompt`. See [system prompt customization](./system-prompt-customization.md). |
+| `--agent-name <name>` | Agent name that rule `agents` frontmatter is matched against (default `main`), so a standalone `--mode rpc` or `-p` process can load the rules scoped to a named agent such as `implementer`. Only rule scoping changes: tools, model, prompt and main-session behaviour stay the same. |
 | `--append-system-prompt <text\|file>` | Append plain text or file contents to the system prompt.                                                                                                                       |
 
 #### Output mode
@@ -326,12 +328,62 @@ Run `omp <command> --help` for each command's own flags and examples.
 | `toks`                      | Count file or text tokens with the embedded offline tokenizers.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                                                                                                                                                      |
 | `ttsr`                      | Inspect and test Time-Traveling Stream Rules (TTSR). (Covers the CLI command; the [TTSR feature](./ttsr-injection-lifecycle.md) is documented separately.)                                                                                                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                                                      |
 | `worktree`, `wt`            | Add, list, or clear git worktrees; uses clone-first behavior when enabled.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                                                      |
+| `wm-bench`                  | Estimate reliable working-memory span by filtering and sorting shuffled lists of Korean and Chinese names. | [Working-memory benchmark](#working-memory-benchmark) |
+| `size-bench`                | Estimate model parameter count and parametric memory profile via incompressible Wikidata facts and public-domain text memorization. | [Parameter-size benchmark](#parameter-size-benchmark) |
 | `search`, `q`, `web-search` | Test web search providers from the CLI.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | [web_search tool](./tools/web_search.md)                                                                                                             |
 
 > `install`, `join`, `browser-relay`, `auth-gateway`, and `tiny-models` are also
 > reachable through related mechanisms (the `plugin` command, the `/join` slash
 > command, and so on). The table lists each as it is registered in
 > `packages/coding-agent/src/cli-commands.ts`.
+
+### Working-memory benchmark
+
+```bash
+omp wm-bench opus:off sonnet:off --seed 42
+```
+
+Each model or effort gets the same seeded lists in fresh requests, starting at
+`--start` (default: 8) and doubling until the first non-pass or `--max`
+(default: 6,000 names), then bisecting between the last pass and first task
+failure (`--refine`, default: 2 steps) to narrow the cutoff. Each list mixes
+Korean names in Hangul and Chinese names in Hanzi in `[N] Name` form; the task
+is to copy only the Korean entries, sorted by their original numeric labels.
+
+The output reports the estimated reliable working-memory span (`~N` items),
+whether the model solved it via direct attention (`direct`) or chain-of-thought
+(`CoT`), the failure's set-match fidelity or ordering breakdown, and where the
+span lands relative to calibrated open-weight reference models in the same mode.
+Token-limit and provider errors report a lower bound (`≥N`) rather than a
+measured upper cutoff. `--json` includes attempted fixtures, replies, span
+estimates, and token counts.
+
+### Parameter-size benchmark
+
+```bash
+omp size-bench opus sonnet haiku
+```
+
+Estimates total parameter count from two deterministic, zero-judge probe sets
+grounded in incompressible knowledge capacity scaling (Allen-Zhu & Li 2024;
+arXiv:2604.24827; arXiv:2605.29223):
+
+1. **Wikidata founding years** (96 probes stratified across 6 Wikipedia
+   sitelink tiers, from globally famous institutions to 1–2 sitelink long-tail
+   entities).
+2. **Public-domain text memorization** (96 unique mid-text next-word probes
+   across 16 Project Gutenberg classics).
+
+Reasoning is disabled by default so scores measure static weight capacity
+rather than test-time compute (pass an explicit suffix such as `opus:high` to
+override). The calibration curve was fit on 30 open-weight models (3B–1T across
+7 vendors: combined LOO $R^2 = 0.87$, 1.41× median fold error; dense LOO
+$R^2 = 0.88$, 100% within 2×). Alongside the estimated parameter band and
+dense/MoE equivalents, output reports epistemic refusal deflation (flagging
+heavy refusers as lower bounds with a refusal-immune verbatim-only estimate),
+median year miss on wrong guesses, encyclopedic-vs-verbatim corpus skew, and
+the `T1→T6` frequency-tier recall curve. Use `--probes 48` for a faster
+stratified half-run.
 
 `__complete` is an internal, hidden subcommand used by shell completion scripts.
 

@@ -22,6 +22,8 @@ const server = Bun.serve({
 	hostname: "127.0.0.1",
 	port: 0,
 	async fetch(request) {
+		// omp probes a provider's endpoint type with GETs (/models, /version, …); only chat requests are POSTs.
+		if (request.method !== "POST") return new Response("Not Found", { status: 404 });
 		const body = (await request.json()) as { model: string };
 		if (body.model !== "tiny") requestedModels.push(body.model);
 		const delta = { role: "assistant", content: `Fixture result from ${body.model}` };

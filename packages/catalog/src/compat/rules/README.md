@@ -508,6 +508,23 @@ provider "muse-code" {
 }
 ```
 
+`endpoint-type "engine"` or `endpoint-type "gateway"` at a provider root makes the id a models.yml endpoint `type`: a custom provider naming it gets `providerType: "<id>"`, so this file's rules apply under the custom provider's name. Wire-compat-only files may declare it (`providers/sglang.kdl`); it compiles into `endpointTypes` in `rules.json`, read through `endpointTypes()`. Adding an engine is one file: the marker plus its `on-api "openai-completions"` dialect. An `alias "<name>" …` child under the marker names other engines that serve the same wire (e.g. `aphrodite` under `vllm`); a models.yml `type` naming one resolves to the marked id. Aliases compile into `endpointTypeAliases` (`endpointTypeAliases()`); an alias may not repeat or name another endpoint type.
+
+`detect` children under the marker fingerprint the type for custom providers that declare no `type`. Detection makes only GETs, never inference: `{base}/models` plus every path a `detect` names, under the server root (the base URL minus a trailing `/v1`; `endpointProbePlan` / `endpointRootUrl` in `src/compat/endpoint-detection.ts`). One `detect` is one sufficient signal; its properties must all hold, and a type matches when any of its `detect` nodes does:
+
+```kdl
+endpoint-type "engine" {
+    detect owned-by="vllm"                                       // every /models entry's owned_by
+    detect owned-by="organization_owner" entry-keys="id object owned_by"  // entry-keys: exact keyset; entry-has: required keys
+    detect server="llama.cpp"                                    // some probed response's Server header starts with this
+    detect header-prefix="x-litellm-"                            // some probed response has a header name with this prefix (lowercase)
+    detect get="/live" json-key="message" json-equals="Service is live"  // root-relative GET, 2xx, dotted JSON key (equals / present)
+    detect get="/" text-prefix="Ollama is running"               // …or a text-prefix body; `get` alone needs a 2xx JSON body
+}
+```
+
+Entry properties read every entry of a successful, non-empty listing. `detectEndpointType` keeps only the strongest matching level — server identity (`server`, `header-prefix`, `get`) over card owner (`owned-by`) over card shape (`entry-keys`, `entry-has`) — and yields no type when two types match there. So a gateway's headers or a frontend's own route beat the card of an engine behind it; encode a weak signal (a generic owner literal, a stock `Server` header, a bare keyset) only together with the signal that makes it specific. Rules compile into `endpointTypeDetection`; the compiler rejects unknown or empty properties, positional values, body checks without `get`, `json-equals` without `json-key`, a `get` path not starting with `/`, a `detect` outside `endpoint-type`, and one rule declared for two types. Probe outcomes are cached per provider and base URL (`readEndpointTypeDetection` / `writeEndpointTypeDetection`): a detected type for 7 days, no match for 1 day, transport failures not at all.
+
 Only `discovery` enrolls a provider in `generate-models.ts`; providers without it are never fetched at generation time (see the `charm-hyper` entry for why a live gateway deliberately omits it).
 
 `automatic-default #false` keeps a provider available for explicit selection but excludes it from startup fallback and automatic model presets. The default is `#true`; `apple` opts out because its on-device context cannot accommodate the standard coding-agent prompt in many projects.

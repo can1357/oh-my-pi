@@ -105,6 +105,7 @@ const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
 	model_usage: true,
 	thinking_level_change: true,
 	service_tier_change: true,
+	sampling_change: true,
 	title_change: true,
 	credential_pin: true,
 	session_init: true,

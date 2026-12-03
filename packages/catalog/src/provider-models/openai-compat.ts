@@ -35,6 +35,7 @@ import { datedCost } from "../pricing";
 import {
 	KIND_API_KINDS,
 	MODEL_KINDS,
+	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
 	type Model,
@@ -2384,9 +2385,11 @@ export function fetchOpenRouterChatModels(
 				},
 				contextWindow: toPositiveNumber(entry.context_length, baseModel.contextWindow),
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), baseModel.maxTokens),
-				...(!params.includes("tool_choice") && {
-					compat: { ...baseModel.compat, supportsToolChoice: false },
-				}),
+				compat: {
+					...baseModel.compat,
+					...(!params.includes("tool_choice") && { supportsToolChoice: false }),
+					samplingParameters: SAMPLING_PARAMETER_NAMES.filter(parameter => params.includes(parameter)),
+				},
 			};
 		},
 		fetch: options.fetch,

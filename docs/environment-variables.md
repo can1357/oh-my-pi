@@ -84,6 +84,7 @@ Plain provider credential names come from `env` entries in `packages/catalog/src
 | `ZHIPU_API_KEY`                       | Zhipu Coding Plan auth                             | Using `zhipu-coding-plan` provider                             |                                                                                                                                              |
 | `UMANS_AI_CODING_PLAN_API_KEY`        | Umans AI Coding Plan auth                          | Using `umans` provider                                         |                                                                                                                                              |
 | `MINIMAX_API_KEY`                     | MiniMax auth                                       | Using `minimax` provider                                       |                                                                                                                                              |
+| `MINIMAX_CN_API_KEY`                  | MiniMax CN auth                                    | Using `minimax-cn` provider                                    |                                                                                                                                              |
 | `MINIMAX_CODE_API_KEY`                | MiniMax Code auth                                  | Using `minimax-code` provider                                  |                                                                                                                                              |
 | `MINIMAX_CODE_CN_API_KEY`             | MiniMax Code CN auth                               | Using `minimax-code-cn` provider                               |                                                                                                                                              |
 | `OPENCODE_API_KEY`                    | OpenCode auth                                      | Using `opencode-go` / `opencode-zen` models                    |                                                                                                                                              |
@@ -494,7 +495,7 @@ Small typed decisions the app makes about its own state (the `auto` thinking-lev
 | `VIRTUAL_ENV`          | Highest-priority venv path for Python runtime resolution                                            |
 | `CONDA_PREFIX`         | Python environment fallback after `VIRTUAL_ENV`, before local `.venv` / `venv` directories          |
 
-Python subprocess filtering denies common API keys and allows safe base variables plus `LC_`, `XDG_`, and `PI_` prefixes.
+Python subprocess filtering denies common API keys and allows safe base variables plus `LC_`, `XDG_`, and `PI_` prefixes. Extend the allowlist with the `eval.envPassthrough.names` and `eval.envPassthrough.prefixes` settings; the API-key denylist still wins.
 
 Shell subprocess filtering is separate (`packages/utils/src/env.ts`): it strips project-dotenv values rather than applying Python's key allowlist.
 

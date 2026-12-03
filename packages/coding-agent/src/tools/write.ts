@@ -43,6 +43,7 @@ import {
 	cfgLspEnabled,
 	cfgLspFormatOnWrite,
 	cfgLspRequestTimeout,
+	cfgOperatorLspSources,
 } from "../lsp/settings";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -446,6 +447,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 				? (path, result) => getDiagnosticsLedger(this.session).reduce(path, result)
 				: undefined,
 			requestTimeoutSec: cfgLspRequestTimeout.get(settings),
+			sourcePolicy: cfgOperatorLspSources.get(settings),
 		});
 		return { writethrough, deferred: enableDiagnostics ? this.#deferredDiagnostics : undefined };
 	}

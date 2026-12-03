@@ -254,7 +254,7 @@ describe("InteractiveMode loop auto-submit", () => {
 		mode.disableLoopMode();
 		const resolved = armLoop();
 
-		await mode.composer.onSubmit?.("/skill:recap go");
+		await mode.composer.onSubmit?.("/skill:recap go", ["/skill:recap go"]);
 		expect(promptCustomMessage).toHaveBeenCalledTimes(1);
 		expect(mode.loopPrompt).toBe("/skill:recap go");
 		expect(resolved).toHaveLength(0);

@@ -4945,6 +4945,13 @@ export interface ShellRunResult {
    * with it off.
    */
   errexit: boolean
+  /**
+   * The output callback stopped receiving output before the command's
+   * output ended: a forward stalled past the per-chunk deadline or the
+   * callback failed, and later output was discarded so the child could not
+   * wedge. The exit status is still the command's own.
+   */
+  outputIncomplete: boolean
 }
 
 /** The application's speech synthesizer, injected into a shell run. */

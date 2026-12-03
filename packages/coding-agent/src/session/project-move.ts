@@ -20,6 +20,7 @@ import {
 import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { mapWithConcurrencyLimit } from "../task/parallel";
+import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE, LOCAL_ROOT_DIR } from "./artifacts-dir-entries";
 import { readSessionHeaderPrefix, type SessionHeaderPrefix } from "./session-header-id";
 import { parseTerminalBreadcrumb, sessionDirForCwd, sessionDirNamesForCwd } from "./session-paths";
 import { findActiveSessionDraft, tryAcquireProjectMoveLock, tryAcquireSessionLease } from "./session-storage";
@@ -137,10 +138,10 @@ async function collectManaged(roots: readonly Rename[], sessions: string, rebase
 
 async function collectNested(dir: string, journals: Map<string, Journal>, changeFiles: Set<string>): Promise<void> {
 	for (const item of await list(dir)) {
-		if (item.name.startsWith(".") || item.name === "local" || item.name === "blobs") continue;
+		if (item.name.startsWith(".") || item.name === LOCAL_ROOT_DIR || item.name === CHANGE_BLOBS_DIR) continue;
 		const file = path.join(dir, item.name);
 		if (item.isDirectory()) await collectNested(file, journals, changeFiles);
-		else if (item.isFile() && item.name === "changes.jsonl") changeFiles.add(file);
+		else if (item.isFile() && item.name === CHANGE_JOURNAL_FILE) changeFiles.add(file);
 		else if (item.isFile() && item.name.endsWith(".jsonl")) {
 			const journal = await journalAt(file);
 			if (journal) journals.set(file, journal);
@@ -455,7 +456,7 @@ export async function moveProject(source: string, destination: string): Promise<
 					additionalDirectories.some(dir => typeof dir === "string" && rebase(dir) !== dir)) ||
 				(typeof parentSession === "string" && moveFile(parentSession) !== parentSession)
 			) {
-				const changes = path.join(file.slice(0, -6), "changes.jsonl");
+				const changes = path.join(file.slice(0, -6), CHANGE_JOURNAL_FILE);
 				if ((await lstat(changes))?.isFile()) changeFiles.add(changes);
 			} else journals.delete(file);
 		}

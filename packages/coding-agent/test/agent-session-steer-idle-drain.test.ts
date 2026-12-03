@@ -63,7 +63,9 @@ describe("AgentSession steer idle drain", () => {
 		const image = { type: "image" as const, data: "abc", mimeType: "image/png" };
 		await session.steer("with image", [image]);
 
-		expect(session.clearQueue().steering).toEqual([{ text: "with image", images: [image] }]);
+		expect(session.clearQueue().steering).toEqual([
+			{ text: "with image", images: [image], richText: ["with image"] },
+		]);
 		expect(session.agent.hasQueuedMessages()).toBe(false);
 		await session.abort();
 		await running.catch(() => {});

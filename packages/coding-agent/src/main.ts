@@ -91,6 +91,7 @@ import {
 	type MarketplaceAutoUpdateOptions,
 } from "./extensibility/plugins/marketplace-auto-update";
 import type { MCPManager } from "./mcp";
+import { cfgMcpAllowedServers } from "./mcp/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
@@ -122,12 +123,10 @@ import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import {
-	assertSessionIdAvailable,
-	assertSessionIdFormat,
 	findSessionContinuation,
-	hasSessionFile,
 	type PickerListing,
 	readSessionInfo,
+	resolveExplicitSessionId,
 	resolveResumeTarget,
 	resolveResumableSession,
 	type SessionContinuation,
@@ -135,6 +134,7 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
+import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -461,9 +461,10 @@ export async function submitInteractiveInput(
 		} else if (input.resume) {
 			// No queue intent: a continue shortcut interrupts a running turn instead.
 			await session.resume();
-		} else if (isKnownSkillCommand(skillHost, input.text)) {
+		} else if (isKnownSkillCommand(skillHost, input.text, input.richText)) {
 			// Otherwise the model receives a literal `/skill:` token.
 			await invokeSkillCommandFromText(skillHost, input.text, streamingBehavior, {
+				...(input.richText && { richText: input.richText }),
 				images: input.images,
 				imageLinks: input.imageLinks,
 				optimistic: true,
@@ -475,6 +476,7 @@ export async function submitInteractiveInput(
 			try {
 				forwarded = await session.prompt(input.text, {
 					submittedAt: input.submittedAt,
+					...(input.richText && { richText: input.richText }),
 					images: input.images,
 					streamingBehavior,
 					followUps: input.followUps,
@@ -1017,14 +1019,14 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 		);
 	}
 	try {
-		assertSessionIdFormat(sessionId);
-		const opens = !parsed.fork && !parsed.noSession;
-		if (opens && (await hasSessionFile(sessionId, parsed.sessionDir))) {
+		const action = await resolveExplicitSessionId(sessionId, {
+			sessionDir: parsed.sessionDir ?? sessionDirForCwd(cwd),
+			resume: parsed.fork || parsed.noSession ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
+		});
+		if (action === "resume") {
 			parsed.resume = sessionId;
 			parsed.sessionId = undefined;
-			return;
 		}
-		await assertSessionIdAvailable(sessionId, parsed.sessionDir);
 	} catch (err) {
 		if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
 		throw err;
@@ -1538,6 +1540,8 @@ export async function buildSessionOptions(
 		]);
 
 	if (sessionManager) options.sessionManager = sessionManager;
+	const agentName = parsed.agentName?.trim();
+	if (agentName) options.agentName = agentName;
 	if (parsed.providerSessionId) options.providerSessionId = parsed.providerSessionId;
 	if (parsed.providerPromptCacheKey) {
 		options.providerPromptCacheKey = parsed.providerPromptCacheKey;
@@ -1931,6 +1935,7 @@ export async function runRootCommand(
 			cfgTuiSpinnerInterval.override(settingsInstance, parsedArgs.spinnerInterval);
 		}
 		if (parsedArgs.maxFps !== undefined) cfgTuiMaxFps.override(settingsInstance, parsedArgs.maxFps);
+		if (parsedArgs.onlyMcp !== undefined) cfgMcpAllowedServers.override(settingsInstance, parsedArgs.onlyMcp);
 		if (parsedArgs.motion !== undefined) cfgTuiMotion.override(settingsInstance, parsedArgs.motion);
 
 		const symbolPreset = cfgSymbolPreset.get(settingsInstance);
