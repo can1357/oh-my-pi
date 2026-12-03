@@ -856,6 +856,9 @@ describe("runEvalCompletion model roles", () => {
 		const session = roleSession([FAST_1, makeModel("google-vertex", "claude-opus-4-8@default")], "p/fast1");
 
 		await expect(complete(session, { model: "@def" })).rejects.toThrow('model role "def"');
+		await expect(complete(session, { model: "@def:low" })).rejects.toThrow('model role "def"');
+		// A known role later in a list must not carry the unknown first entry into model-id matching.
+		await expect(complete(session, { model: "@def,@fastrole" })).rejects.toThrow("model role");
 		expect(spy).not.toHaveBeenCalled();
 	});
 });

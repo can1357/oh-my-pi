@@ -24,7 +24,7 @@ import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelSelectorValue } from "../config/model-selector";
+import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
@@ -601,8 +601,13 @@ export async function runEvalCompletion(
 	const requested = modelArg ?? "default";
 	const tier = requestedTier(requested);
 	const roleRequested = tier === undefined && requested.startsWith("@");
-	// Only a built-in or configured role: an unknown `@name` must not fall through to matching model ids.
-	const role = roleRequested ? resolveExplicitModelRole(requested, options.session.settings) : tier;
+	// Only one built-in or configured role: an unknown `@name`, alone or in a comma list, must not fall
+	// through to matching model ids.
+	const role = !roleRequested
+		? tier
+		: requested.includes(",")
+			? undefined
+			: resolveExplicitModelRole(requested, options.session.settings);
 	const candidates = tier
 		? resolveTierCandidates(tier, options.session)
 		: roleRequested
@@ -612,7 +617,7 @@ export async function runEvalCompletion(
 			: resolveTaggedAgentCandidates(requested, options.session);
 	if (candidates.length === 0) {
 		if (roleRequested) {
-			const name = role ?? requested.slice(1);
+			const name = role ?? splitThinkingSuffix(requested.slice(1), -1, MAX_THINKING_SUFFIX_OPTIONS).base;
 			throw new ToolError(
 				`completion() could not resolve model role "${name}". Configure modelRoles.${name} with a model that is available.`,
 			);
