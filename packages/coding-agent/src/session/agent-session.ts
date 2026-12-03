@@ -3191,6 +3191,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				stop: reason => {
 					void this.abort({ reason });
 				},
+				tool: name => this.getToolByName(name),
 			}),
 		);
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());

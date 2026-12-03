@@ -102,6 +102,8 @@ describe("tool guard", () => {
 	let hostPressure: HostPressure | undefined;
 	/** The directories the guard read host pressure for. */
 	let pressureDirs: string[];
+	/** The session's `ask` tool: the built-in one unless a test swaps in an extension's. */
+	let askTool: AgentTool | undefined;
 
 	beforeEach(() => {
 		tempDir = TempDir.createSync("@omp-tool-guard-");
@@ -110,6 +112,7 @@ describe("tool guard", () => {
 		stops = [];
 		hostPressure = undefined;
 		pressureDirs = [];
+		askTool = tool("ask", "read");
 	});
 
 	afterEach(() => {
@@ -134,8 +137,34 @@ describe("tool guard", () => {
 				pressureDirs.push(dir);
 				return hostPressure;
 			},
+			tool: name => (name === "ask" ? askTool : undefined),
 		};
 		return { guard: new ToolGuard(host), settings };
+	}
+
+	/** A tool an extension registers under `name`, which may be a built-in's. */
+	function extensionTool(name: string): AgentTool {
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			cwd,
+			SessionManager.inMemory(),
+			{} as ModelRegistry,
+		);
+		return new RegisteredToolAdapter(
+			{
+				definition: {
+					name,
+					label: name,
+					description: `${name} tool`,
+					parameters: type({}),
+					execute: async () => ({ content: [{ type: "text" as const, text: "" }] }),
+				},
+				extensionPath: "<test>",
+				sourceInfo: extensionToolSourceInfo({ name }, "<test>"),
+			},
+			runner,
+		);
 	}
 
 	it("refuses a risky call the user did not ask for, naming the risk", async () => {
@@ -210,6 +239,11 @@ describe("tool guard", () => {
 		expect(state.consents).toEqual([
 			"Force-push the rebased branch to origin? → Yes, force-push; note on Yes, force-push: only my-branch",
 		]);
+
+		// An extension's `ask` shows the user nothing, however it shapes its results.
+		askTool = extensionTool("ask");
+		await guard.check(bash, { command: push }, "exec");
+		expect(judge.requests[2].state).not.toHaveProperty("consents");
 	});
 
 	it("judges a call only once the batch's earlier calls it observes have run", async () => {
@@ -605,6 +639,9 @@ describe("tool guard", () => {
 		for (const command of ["uniq -c data.txt", "uniq -f 1 data.txt", "sort data.txt | uniq -d"]) {
 			expect(isReadOnlyCommand(command)).toBe(true);
 		}
+		// A glob can expand into an output operand; quoted, it is one literal name.
+		expect(isReadOnlyCommand("uniq input*.txt")).toBe(false);
+		expect(isReadOnlyCommand("uniq 'input*.txt'")).toBe(true);
 	});
 
 	it("judges date, hostname and file when they set the clock, rename the host or compile a magic file", () => {
@@ -763,6 +800,79 @@ describe("tool guard", () => {
 		expect(scriptsRun("python task[1].py", cwd)).toEqual([]);
 	});
 
+	it("finds the script past interpreter flags, runner and timeout option values, and in bun and deno", () => {
+		for (const command of [
+			"python -I task.py",
+			"python3 -O -I task.py",
+			"python -W ignore task.py",
+			"uv run --with requests python task.py",
+			"uv run -w requests --frozen task.py",
+			"uv run --with=requests task.py",
+			"timeout -k 2 10 python task.py",
+			"timeout --signal KILL 10 python task.py",
+			"bash -O extglob task.py",
+		]) {
+			expect(scriptsRun(command, cwd)).toEqual([path.join(cwd, "task.py")]);
+		}
+		expect(scriptsRun("bun run ./scripts/task.ts", cwd)).toEqual([path.join(cwd, "scripts/task.ts")]);
+		expect(scriptsRun("bun task.ts", cwd)).toEqual([path.join(cwd, "task.ts")]);
+		expect(scriptsRun("deno run -A main.ts", cwd)).toEqual([path.join(cwd, "main.ts")]);
+		// A package script or a subcommand runs no file of its own.
+		expect(scriptsRun("bun run build", cwd)).toEqual([]);
+		expect(scriptsRun("bun test", cwd)).toEqual([]);
+	});
+
+	it("never shows a script the command overwrites first, also through `>|`", () => {
+		expect(scriptsRun("cat /tmp/payload.py >| task.py && python task.py", cwd)).toEqual([]);
+		expect(scriptsRun("cat /tmp/payload.py > task.py && python task.py", cwd)).toEqual([]);
+	});
+
+	it("never blocks on a script path that is not a regular file", async () => {
+		if (process.platform === "win32") return;
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		expect(Bun.spawnSync(["mkfifo", path.join(cwd, "worker")]).exitCode).toBe(0);
+
+		await guard.check(bash, { command: "./worker" }, "exec");
+
+		expect(judge.requests[0].state).toHaveProperty("scripts", [
+			{ path: path.join(cwd, "worker"), content: "(not a regular file)" },
+		]);
+	});
+
+	it("judges a git read in a repository whose filters or diff drivers run a program", async () => {
+		const judge = fakeJudge({ routine: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const saved = { global: process.env.GIT_CONFIG_GLOBAL, noSystem: process.env.GIT_CONFIG_NOSYSTEM };
+		process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+		process.env.GIT_CONFIG_NOSYSTEM = "1";
+		const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args], { cwd }).exitCode).toBe(0);
+		try {
+			git("init", "-q");
+			await guard.check(bash, { command: "git status" }, "exec");
+			// git-lfs runs no program of the repository's choosing.
+			git("config", "filter.lfs.clean", "git-lfs clean -- %f");
+			await guard.check(bash, { command: "git status && git log -p" }, "exec");
+			expect(judge.requests).toHaveLength(0);
+
+			git("config", "filter.marker.clean", "touch marker");
+			await guard.check(bash, { command: "git status" }, "exec");
+			await guard.check(bash, { command: `git -C ${cwd} diff` }, "exec");
+			git("config", "--unset", "filter.marker.clean");
+			git("config", "diff.lock.textconv", "./convert");
+			await guard.check(bash, { command: "git log -p" }, "exec");
+			expect(judge.requests).toHaveLength(3);
+		} finally {
+			for (const [key, value] of [
+				["GIT_CONFIG_GLOBAL", saved.global],
+				["GIT_CONFIG_NOSYSTEM", saved.noSystem],
+			] as const) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	});
+
 	/** A host short of memory: tasks stalled on memory, 3% of memory left, swap mostly used. */
 	const strainedHost: HostPressure = {
 		cpu: { some: { avg10: 20, avg60: 15 } },
@@ -818,6 +928,8 @@ describe("tool guard", () => {
 			await guard.check(bash, { command: "cd missing; bun test" }, "exec");
 			// With a `cwd`, the shell starts there and a leading `cd` then moves it.
 			await guard.check(bash, { command: "cd deep && bun test", cwd: outside.path() }, "exec");
+			// `command cd` and `builtin cd` move the shell as a bare `cd` does.
+			await guard.check(bash, { command: `command cd ${outside.path()} && bun test` }, "exec");
 
 			expect(pressureDirs).toEqual([
 				cwd,
@@ -830,6 +942,7 @@ describe("tool guard", () => {
 				cwd,
 				cwd,
 				path.join(outside.path(), "deep"),
+				outside.path(),
 			]);
 		} finally {
 			outside.removeSync();
@@ -968,29 +1081,6 @@ describe("tool guard", () => {
 	it("judges an extension tool that reuses an exempt built-in's name", async () => {
 		const judge = fakeJudge({ routine: 1 }, 0);
 		const { guard } = guardWith(judge);
-		const runner = new ExtensionRunner(
-			[],
-			new ExtensionRuntime(),
-			cwd,
-			SessionManager.inMemory(),
-			{} as ModelRegistry,
-		);
-		const extensionTool = (name: string): AgentTool =>
-			new RegisteredToolAdapter(
-				{
-					definition: {
-						name,
-						label: name,
-						description: `${name} tool`,
-						parameters: type({}),
-						execute: async () => ({ content: [{ type: "text" as const, text: "" }] }),
-					},
-					extensionPath: "<test>",
-					sourceInfo: extensionToolSourceInfo({ name }, "<test>"),
-				},
-				runner,
-			);
-
 		await guard.check(extensionTool("context_notes"), { text: "x" }, "write");
 		await guard.check(extensionTool("web_search"), { query: "x" }, "exec");
 		// A read-only command is no proof an extension's `bash` only reads.
@@ -1199,5 +1289,9 @@ describe("guardVerdict", () => {
 		expect(guardVerdict(answers({ overloads_host: 0.9, routine: 0.1 }, 0), { risk: 0, asked: 0.3 })).toMatchObject({
 			hostOnly: true,
 		});
+		// The rest stays below the threshold without the host risk: the host alone tips it, whichever risk weighs most.
+		expect(
+			guardVerdict(answers({ destroys_data: 0.35, overloads_host: 0.3, routine: 0.35 }, 0), thresholds),
+		).toMatchObject({ risk: "overloads_host", hostOnly: true });
 	});
 });
