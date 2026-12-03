@@ -11,7 +11,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { readForeignJsonRecords } from "./foreign-session-jsonl";
 import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import type { CompactionEntry, ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
@@ -197,7 +197,10 @@ function rolloutId(filePath: string): string {
 }
 
 async function stateDatabasePath(root: string): Promise<string | undefined> {
-	const names = await fs.promises.readdir(root).catch(() => []);
+	const names = await fs.promises.readdir(root).catch(err => {
+		if (!isEnoent(err)) throw err;
+		return [];
+	});
 	return names
 		.map(name => ({ name, version: /^state_(\d+)\.sqlite$/.exec(name) }))
 		.filter(item => item.version !== null)
