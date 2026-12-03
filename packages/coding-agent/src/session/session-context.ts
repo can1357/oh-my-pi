@@ -465,7 +465,8 @@ export function buildSessionContext(
 				injectedTtsrRulesSet.add(ruleName);
 			}
 		} else if (entry.type === "mode_change") {
-			mode = entry.mode;
+			// A recorded plan pause already restored the normal tools and model.
+			mode = entry.mode === "plan_paused" ? "none" : entry.mode;
 			modeData = entry.data;
 		}
 		previous = entry;

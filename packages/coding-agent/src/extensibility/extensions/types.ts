@@ -1577,9 +1577,9 @@ export type SessionModeRequest =
 	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
 	| { mode: "loop"; action: "exit" };
 
-/** Detached snapshot of the built-in session modes. `paused` states come from the slash commands or a goal pause. */
+/** Detached snapshot of the built-in session modes. */
 export interface SessionModeState {
-	plan: { status: "inactive" | "active" | "paused"; planFilePath?: string };
+	plan: { status: "inactive" | "active"; planFilePath?: string };
 	vibe: { status: "inactive" | "active" };
 	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
