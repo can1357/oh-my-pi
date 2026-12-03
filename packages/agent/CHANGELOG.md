@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `CustomMessage.tag`, a caller correlation id that stays with the message ([#18359](https://github.com/can1357/oh-my-pi/pull/18359) by [@sjawhar](https://github.com/sjawhar))
+
+## [19.4.2] - 2026-12-03
+
 ### Breaking Changes
 
 - Tool calls in the same assistant message now start concurrently. `AgentTool.concurrency` and `resolveToolConcurrency` have been removed. Tools that depend on earlier calls should replace `ctx.toolCall.earlierEffectsSettled` with `ctx.toolCall.earlierSettled(matches)`. It waits for all matching earlier calls to finish, never rejects, and returns `undefined` if none match.
@@ -11,7 +17,6 @@
 
 ### Added
 
-- Added `CustomMessage.tag`, a caller correlation id that stays with the message ([#18359](https://github.com/can1357/oh-my-pi/pull/18359) by [@sjawhar](https://github.com/sjawhar))
 - Tools can declare a `read`, `write`, or `exec` effect through `AgentTool.effect`. Use `resolveToolEffect(tool, args)` to resolve the effect from that declaration or the approval tier for the supplied arguments. If neither provides an effect, it defaults to `exec`; if the approval check throws, it uses `write`. The `earlierSettled` predicate receives `EarlierToolCall` records with `id`, `name`, and `effect`, so tools can wait only for calls they depend on.
 
 ### Fixed

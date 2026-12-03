@@ -277,6 +277,18 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	fallback?: ModelFallbackCause;
 }
 
+/** Agent sampling knobs that users can override for one session. */
+export type SamplingParameter = "temperature" | "topP" | "topK";
+
+/** A snapshot of session sampling overrides; omitted parameters inherit settings. */
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+
+/** Session-wide sampling state, recorded without moving the conversation leaf. */
+export interface SamplingChangeEntry extends SessionEntryBase {
+	type: "sampling_change";
+	sampling: SamplingOverrides;
+}
+
 export interface ServiceTierChangeEntry extends SessionEntryBase {
 	type: "service_tier_change";
 	serviceTier: ServiceTierByFamily | null;
@@ -343,6 +355,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		titleChange: TitleChangeEntry;
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
+		samplingChange: SamplingChangeEntry;
 	}
 }
 
@@ -474,6 +487,7 @@ export type SessionEntry =
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
+	| SamplingChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| CustomEntry

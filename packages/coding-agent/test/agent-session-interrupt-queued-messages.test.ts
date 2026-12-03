@@ -257,7 +257,10 @@ describe("AgentSession editor-restoring interrupt", () => {
 		const restored = await interrupt(session, mock, running);
 
 		// Only the person's own typing goes back to the editor ...
-		expect(restored).toEqual({ steering: [{ text: "typed here", images: undefined }], followUp: [] });
+		expect(restored).toEqual({
+			steering: [{ text: "typed here", images: undefined, richText: ["typed here"] }],
+			followUp: [],
+		});
 		// ... and the forwarded input is recorded once with its tag, live and persisted, so the bridge finds it.
 		expect(
 			session.agent.state.messages.filter(message => message.role === "user" && message.tag === "bridge-msg-1"),
@@ -314,13 +317,21 @@ describe("AgentSession editor-restoring interrupt", () => {
 		// The chip stays visible ...
 		expect(session.getQueuedMessages().steering).toEqual(["typed here", "forwarded message"]);
 		// ... but Alt+Up steps over it to the typed message, then finds nothing else to restore,
-		expect(session.popLastQueuedMessage()).toEqual({ text: "typed here", images: undefined, queue: "steering" });
+		expect(session.popLastQueuedMessage()).toEqual({
+			text: "typed here",
+			images: undefined,
+			richText: ["typed here"],
+			queue: "steering",
+		});
 		expect(session.popLastQueuedMessage()).toBeUndefined();
 		// RPC take/remove does not match it,
 		expect(session.takeQueuedMessage("forwarded message", "steering")).toBeUndefined();
 		// and a plain clear restores nothing of it and keeps it, tag intact, with its companion.
 		await session.prompt("typed again", { streamingBehavior: "steer" });
-		expect(session.clearQueue()).toEqual({ steering: [{ text: "typed again", images: undefined }], followUp: [] });
+		expect(session.clearQueue()).toEqual({
+			steering: [{ text: "typed again", images: undefined, richText: ["typed again"] }],
+			followUp: [],
+		});
 		expect(session.agent.peekSteeringQueue()).toMatchObject([
 			{ role: "custom", customType: "ultrathink-notice" },
 			{ role: "user", tag: "bridge-msg-3" },
