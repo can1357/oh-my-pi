@@ -968,18 +968,6 @@ export class UiHelpers {
 		return run;
 	}
 
-	/**
-	 * Make a transcript replay still in flight rebuild its blocks with the current extension text
-	 * renderers and link schemes before it commits. Returns whether a replay was in flight; the
-	 * caller then leaves the redraw to it.
-	 */
-	restartTranscriptReplay(): boolean {
-		if (this.#replaysInFlight === 0) return false;
-		this.#textRendererSetVersion++;
-		this.#textRendererSetChangedDuringReplay = true;
-		return true;
-	}
-
 	async #renderInitialMessages(options: RenderInitialMessagesOptions, generation: number): Promise<void> {
 		if (generation !== this.#replayGeneration) return;
 		const ctx = this.ctx;
