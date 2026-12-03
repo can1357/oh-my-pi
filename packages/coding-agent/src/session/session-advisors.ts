@@ -2324,7 +2324,7 @@ export class SessionAdvisors {
 				{
 					retryAfterMs,
 					providerTimed: retryAfterMs !== undefined,
-					errorMessage: message,
+					modelScoped: AIError.isModelScopedLimit(assistantFailure ?? error),
 					baseUrl: currentModel.baseUrl,
 					modelId: currentModel.id,
 					signal,

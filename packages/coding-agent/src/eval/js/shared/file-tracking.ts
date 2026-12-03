@@ -16,11 +16,12 @@
  * {@link trackedBuiltin}'s copy holding the wrappers. `require` returns the wrapped module objects.
  *
  * Not seen: a package that statically imports those modules (its bindings are the snapshot), `Bun.$`
- * builtins (`echo > f`, `rm`), and what programs other than Python, Node and Bun write.
+ * builtins (`echo > f`, `rm`), and writes from other programs unless they report over the touch channel,
+ * as ovnfs does.
  */
 import type * as ChildProcess from "node:child_process";
 import * as path from "node:path";
-import { TOUCH_SOCK_ENV, TOUCH_TRACKER, touchHookEnv, touchScopeEnv } from "../../touch-hook/env";
+import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_TRACKER, touchHookEnv, touchScopeEnv } from "../../touch-hook/env";
 import type { RunTouchLog } from "../worker-protocol";
 
 /** The touch hook's logger (`_omp_touch.cjs`). */
@@ -31,7 +32,7 @@ interface TrackerScope {
 }
 
 interface Tracker {
-	install(sockPath: () => string | undefined, getScope?: () => TrackerScope | undefined): void;
+	install(getRoute: () => RunTouchLog | undefined, getScope: () => TrackerScope | undefined): void;
 	trackedBuiltin(specifier: string, namespace: unknown): unknown;
 }
 
@@ -61,7 +62,7 @@ export function trackRun(log: RunTouchLog, active: () => RunTouchLog | undefined
 		wrapSpawns();
 	}
 	tracker.install(
-		() => activeRun()?.sock,
+		() => activeRun(),
 		() => {
 			const run = activeRun();
 			return run ? { roots: run.roots, skip: run.skip, sync: true } : undefined;
@@ -89,6 +90,7 @@ function childEnv(given: Env | undefined): Env | undefined {
 		...hookVars(run.hook, base),
 		...touchScopeEnv(run.roots || run.skip ? { roots: run.roots ?? [], skip: run.skip ?? [] } : null, { sync: true }),
 		[TOUCH_SOCK_ENV]: run.sock,
+		[TOUCH_ID_ENV]: run.id,
 	};
 }
 
