@@ -22,6 +22,16 @@ const RAW: Record<string, string> = {
 	pageDown: "\x1b[6~",
 };
 
+/** Plan lines longer than the context width: a wider view reflows them past the width the notes are anchored at. */
+const LONG_PLAN = [
+	"# Plan",
+	"",
+	...Array.from({ length: STEPS }, (_, i) => {
+		const n = String(i + 1).padStart(2, "0");
+		return `- step ${n} ${"lorem ipsum dolor sit amet ".repeat(8)}end${n}`;
+	}),
+].join("\n");
+
 /** Plan lines whose wrapped width changes with the terminal size: each row names its item so the line is identifiable. */
 const WIDE_PLAN = [
 	"# Plan",
@@ -121,7 +131,7 @@ describe("plan review body annotation reaches the tail", () => {
 		expect(presses).toBe(last + 1);
 	});
 
-	it("a resize reflow keeps the annotation on the same plan line", () => {
+	it("a width shrink puts the annotation on the top visible row, not the walked-to line", () => {
 		let size = { columns: 120, rows: 24 };
 		const model = openReview(WIDE_PLAN, () => size);
 		press(model, "up"); // Actions → body
@@ -129,6 +139,8 @@ describe("plan review body annotation reaches the tail", () => {
 		for (let i = 0; i < target; i++) press(model, "down");
 
 		size = { columns: 40, rows: 24 };
+		const frame = model.reference();
+		const top = frame.body.anchors[model.offsetIn(frame)]!.context;
 		press(model, "a");
 		type(model, "after resize");
 		press(model, "enter");
@@ -136,10 +148,29 @@ describe("plan review body annotation reaches the tail", () => {
 		const annotations = model.annotationState().annotations;
 		expect(annotations).toHaveLength(1);
 		expect(annotations[0]!.note).toBe("after resize");
-		expect(contextOf(annotations[0])).toContain("item15-alpha");
+		expect(contextOf(annotations[0])).toBe(top);
 	});
 
-	it("a height shrink keeps the annotation on the same plan line", () => {
+	it("a width increase past the context width puts the annotation on the top visible row", () => {
+		let size = { columns: 80, rows: 24 };
+		const model = openReview(LONG_PLAN, () => size);
+		press(model, "up"); // Actions → body
+		const target = model.reference().body.anchors.findIndex(anchor => anchor.context.includes("step 10"));
+		for (let i = 0; i < target; i++) press(model, "down");
+
+		size = { columns: 200, rows: 24 };
+		const frame = model.reference();
+		const top = frame.body.anchors[model.offsetIn(frame)]!.context;
+		press(model, "a");
+		type(model, "after widen");
+		press(model, "enter");
+
+		const annotations = model.annotationState().annotations;
+		expect(annotations).toHaveLength(1);
+		expect(contextOf(annotations[0])).toBe(top);
+	});
+
+	it("a height shrink puts the annotation on the top visible row, not the walked-to line", () => {
 		let size = { columns: 80, rows: 50 };
 		const model = openReview(WIDE_PLAN, () => size);
 		press(model, "up"); // Actions → body
@@ -147,13 +178,15 @@ describe("plan review body annotation reaches the tail", () => {
 		for (let i = 0; i < target; i++) press(model, "down");
 
 		size = { columns: 80, rows: 16 };
+		const frame = model.reference();
+		const top = frame.body.anchors[model.offsetIn(frame)]!.context;
 		press(model, "a");
 		type(model, "after shrink");
 		press(model, "enter");
 
 		const annotations = model.annotationState().annotations;
 		expect(annotations).toHaveLength(1);
-		expect(contextOf(annotations[0])).toContain("item29-alpha");
+		expect(contextOf(annotations[0])).toBe(top);
 	});
 
 	it("annotates every plan line by walking up from the final line", () => {
