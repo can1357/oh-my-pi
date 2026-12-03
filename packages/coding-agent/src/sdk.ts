@@ -3503,6 +3503,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		) {
 			throw new SessionModelRestoreError(sessionModelStrings[0]);
 		}
+		// A revived child passes its captured model explicitly, which skips the restore check above;
+		// enabledModels may have narrowed since, so judge it now that extension models are registered.
+		if (isSubagentSession && options.model) {
+			const inScope = enabledModelScope(settings, modelRegistry.getAvailable());
+			if (inScope && !inScope(options.model)) throw new SessionModelRestoreError(formatModelString(options.model));
+		}
 		// Resolve deferred --model/subagent patterns now that extension models are
 		// registered. Use the same CLI resolver as the immediate path so bare role
 		// names, exact model names, and provider selectors keep one precedence rule.
