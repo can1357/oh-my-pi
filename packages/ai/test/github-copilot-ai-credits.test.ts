@@ -5,7 +5,10 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { Context } from "@oh-my-pi/pi-ai/types";
-import { rememberCopilotTokenBilling, resetCopilotTokenBillingForTesting } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import {
+	rememberCopilotTokenBilling,
+	resetCopilotTokenBillingForTesting,
+} from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { captureFetch, copilotModel, jsonResponse, sse } from "./helpers/tai10-copilot";
 
 // The billing-mode map is process-wide and other files write to it. Forget only the tokens this file uses,
