@@ -534,6 +534,32 @@ describe("ACP event mapper", () => {
 		expect(normalizeReplayToolArguments(rawArgs).args).toBe(rawArgs);
 	});
 
+	it("keeps opaque local write locations on start and update, but excludes extension URIs", () => {
+		const cwd = path.join(os.tmpdir(), "acp-location-cwd");
+		const target = "urn:example:document";
+		const args = { path: target, content: "file data" };
+		const expected = [{ path: path.join(cwd, target) }];
+		const started = one(start("write", args), { cwd });
+		const updated = one(progress("write", args, { content: [], details: {} }), { cwd });
+		expect(started.locations).toEqual(expected);
+		expect(started.title).toBe(`write: ${target}`);
+		expect(started.rawInput).toEqual(args);
+		expect(updated.locations).toEqual(expected);
+		const extension = one(start("extension_tool", { path: target }), { cwd });
+		expect(extension.locations).toBeUndefined();
+		expect(extension.title).toBe(target);
+	});
+
+	it.each(["write", "read", "edit", "grep", "glob", "find", "ast_grep", "ast_edit", "lsp", "extension_tool"])(
+		"does not publish hierarchical URLs as %s file locations",
+		toolName => {
+			for (const path of ["skill://react", "https://example.com/file"]) {
+				const update = one(start(toolName, { path }));
+				expect(update.locations).toBeUndefined();
+			}
+		},
+	);
+
 	it("does not navigate to opaque URIs while retaining Windows drive and plain paths", () => {
 		for (const input of ["C:\\x\\y.ts", "C:/x/y.ts", "src/a.ts"]) {
 			const update = one(start("extension_tool", { path: input }));

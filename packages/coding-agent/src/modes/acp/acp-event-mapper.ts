@@ -245,7 +245,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
-			const locations = extractToolLocationsFromResult(event.result, options.cwd);
+			const locations = extractToolLocationsFromResult(event.result, options.cwd, event.toolName);
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
@@ -571,6 +571,28 @@ function mergeToolUpdateContent(startContent: ToolCallContent[], resultContent: 
 	return merged;
 }
 
+// These built-ins interpret opaque names as local paths, even when they resemble URI schemes.
+const LOCAL_PATH_TOOLS = new Set([
+	"read",
+	"write",
+	"edit",
+	"ast_edit",
+	"ast_grep",
+	"grep",
+	"glob",
+	"find",
+	"lsp",
+	"delete",
+	"move",
+]);
+const HIERARCHICAL_URI = /^[a-z][a-z0-9+.-]*:\/\//i;
+
+function isNonFileUri(subject: string, toolName: string | undefined): boolean {
+	return toolName && LOCAL_PATH_TOOLS.has(toolName)
+		? HIERARCHICAL_URI.test(subject)
+		: extractUriScheme(subject) !== undefined;
+}
+
 function isCommandToolName(toolName: string): boolean {
 	return toolName === "bash" || toolName === "shell" || toolName === "exec";
 }
@@ -599,7 +621,7 @@ export function buildToolTitle(toolName: string, args: unknown, intent: string |
 	if (subject) {
 		// Internal URLs (skill://react, help://read/sources, …) name their target fully;
 		// prefixing the transport tool reads as a file write to a fake path.
-		if (extractUriScheme(subject)) return subject;
+		if (isNonFileUri(subject, toolName)) return subject;
 		return `${toolName}: ${subject}`;
 	}
 
@@ -621,8 +643,8 @@ function toAcpLocationPath(value: string, cwd?: string): string {
 	}
 }
 
-function existingFileLocationPath(raw: string | undefined, cwd?: string): string | undefined {
-	if (!raw || extractUriScheme(raw)) return undefined;
+function existingFileLocationPath(raw: string | undefined, cwd?: string, toolName?: string): string | undefined {
+	if (!raw || isNonFileUri(raw, toolName)) return undefined;
 	const resolved = toAcpLocationPath(raw, cwd);
 	try {
 		return fs.statSync(resolved).isFile() ? resolved : undefined;
@@ -645,10 +667,10 @@ function readLocationBasePath(
 	toolName: string | undefined,
 ): string | undefined {
 	if (raw === undefined || toolName !== "read") return raw;
-	if (!cwd || extractUriScheme(raw)) return undefined;
+	if (!cwd || isNonFileUri(raw, toolName)) return undefined;
 
 	const candidate = splitPathAndSelPreferringLiteralSync(raw, cwd).path;
-	return existingFileLocationPath(candidate, cwd);
+	return existingFileLocationPath(candidate, cwd, toolName);
 }
 
 /** Resolve ACP navigation locations from tool arguments, including read selectors. */
@@ -656,7 +678,7 @@ export function extractToolLocations(args: unknown, cwd?: string, toolName?: str
 	const locations: ToolCallLocation[] = [];
 	const seen = new Set<string>();
 	const pushPath = (raw: string | undefined) => {
-		if (!raw || extractUriScheme(raw)) return;
+		if (!raw || isNonFileUri(raw, toolName)) return;
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) return;
 		seen.add(path);
@@ -671,14 +693,15 @@ export function extractToolLocations(args: unknown, cwd?: string, toolName?: str
 }
 
 /** Pull locations from a tool result's details (e.g. EditToolDetails.perFileResults[].path). */
-function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCallLocation[] {
+function extractToolLocationsFromResult(result: unknown, cwd?: string, toolName?: string): ToolCallLocation[] {
 	if (typeof result !== "object" || result === null) return [];
 	const details = (result as { details?: unknown }).details;
 	if (typeof details !== "object" || details === null) return [];
-	const direct = extractToolLocations(details, cwd);
+	const direct = extractToolLocations(details, cwd, toolName);
 	const resolvedFile = existingFileLocationPath(
 		extractStringProperty<ResolvedPathContainer>(details, "resolvedPath"),
 		cwd,
+		toolName,
 	);
 	if (resolvedFile && !direct.some(location => location.path === resolvedFile)) {
 		direct.push({ path: resolvedFile });
@@ -691,7 +714,7 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 	const locations = [...direct];
 	for (const entry of perFile) {
 		const raw = extractStringProperty<PathContainer>(entry, "path");
-		if (!raw) continue;
+		if (!raw || isNonFileUri(raw, toolName)) continue;
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) continue;
 		seen.add(path);
