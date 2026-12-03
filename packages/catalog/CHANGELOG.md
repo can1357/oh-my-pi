@@ -7,6 +7,7 @@
 
 ### Added
 
+- Exposed paginated Gemini chat model metadata for gateways that use their own connection settings ([#21560](https://github.com/can1357/oh-my-pi/issues/21560)).
 - Added GitHub Copilot’s long-context (`-1m`) models with published per-token pricing. The corresponding base models now use Copilot’s default-tier prompt limits ([#21320](https://github.com/can1357/oh-my-pi/pull/21320) by [@eggpeat](https://github.com/eggpeat)).
 - Added GigaAM Multilingual v2 (`local/gigaam-multilingual-v2`), a local dictation model that supports 21 languages ([#21425](https://github.com/can1357/oh-my-pi/pull/21425) by [@CherkaSSH](https://github.com/CherkaSSH)).
 

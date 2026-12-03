@@ -10,6 +10,7 @@ import { getAppleFoundationModelsAvailability } from "@oh-my-pi/pi-ai/providers/
 import type { Api, FetchImpl, Model, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildDiscoveredModel, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
+import { collectGeminiModelPages } from "@oh-my-pi/pi-catalog/discovery/gemini";
 import {
 	getBundledModelReferenceIndex,
 	inheritReferenceThinking,
@@ -1207,7 +1208,24 @@ export async function discoverOpenAIModelsList(
 				: Promise.resolve(null);
 		const [payload, nativeMetadata] = await Promise.all([
 			withTimeoutSignal(timeoutMs, async signal => {
-				return (await fetchDiscoveryJson(ctx, modelsUrl, h, signal)) as {
+				const payload = await fetchDiscoveryJson(ctx, modelsUrl, h, signal);
+				if (
+					providerConfig.api === "google-generative-ai" &&
+					providerConfig.discovery.type === "openai-models-list" &&
+					isRecord(payload) &&
+					!Array.isArray(payload.data) &&
+					Array.isArray(payload.models)
+				) {
+					const gemini = await collectGeminiModelPages(async pageToken => {
+						if (!pageToken) return payload;
+						const url = new URL(modelsUrl);
+						url.searchParams.set("pageToken", pageToken);
+						return fetchDiscoveryJson(ctx, url.toString(), h, signal);
+					});
+					if (!gemini) throw new Error(`Invalid Gemini model list from ${modelsUrl}`);
+					return { gemini };
+				}
+				const openai = payload as {
 					data?: Array<{
 						id?: string;
 						max_model_len?: unknown;
@@ -1233,6 +1251,7 @@ export async function discoverOpenAIModelsList(
 						service_tiers?: unknown;
 					}>;
 				};
+				return { openai };
 			}),
 			nativeMetadataPromise,
 		]);
@@ -1243,7 +1262,25 @@ export async function discoverOpenAIModelsList(
 		baseHeaders,
 		attempt,
 	);
-	const models = payload.data ?? [];
+	if (payload.gemini) {
+		const models: Model<Api>[] = [];
+		for (const { advertisedThinking, ...spec } of payload.gemini) {
+			const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
+				buildModel({
+					...spec,
+					reasoning: advertisedThinking ?? spec.reasoning,
+					api: "google-generative-ai",
+					provider: providerConfig.provider,
+					baseUrl,
+					headers: baseHeaders,
+					cost: perTokenPricingCost(undefined),
+				}),
+			);
+			if (model) models.push(model);
+		}
+		return models;
+	}
+	const models = payload.openai.data ?? [];
 	const references = getBundledModelReferenceIndex();
 	const specs: ModelSpec<Api>[] = [];
 	for (const item of models) {

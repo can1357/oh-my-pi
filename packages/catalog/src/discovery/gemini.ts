@@ -1,9 +1,9 @@
 import { type } from "@oh-my-pi/omptype";
 import { revisionAtLeast } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
-import { getBundledModels } from "../models";
+import { getBundledModel } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
-import type { FetchImpl, Model, ModelSpec } from "../types";
+import type { FetchImpl, ModelSpec } from "../types";
 import { discoveryFetch } from "../utils";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -33,6 +33,7 @@ const geminiModelListItemSchema = type({
 	"supportedGenerationMethods?": "string[]",
 	"inputTokenLimit?": resilientNumber,
 	"outputTokenLimit?": resilientNumber,
+	"thinking?": type("unknown").pipe(value => (typeof value === "boolean" ? value : undefined)),
 });
 
 type GeminiModelListItem = typeof geminiModelListItemSchema.infer;
@@ -54,6 +55,34 @@ const geminiModelListResponseSchema = type({
 	models: modelsSchema,
 	"nextPageToken?": resilientString,
 });
+
+type GeminiModelMetadata = Pick<
+	ModelSpec<"google-generative-ai">,
+	"id" | "name" | "contextWindow" | "maxTokens" | "reasoning" | "input" | "supportsTools"
+> & { advertisedThinking?: boolean };
+
+/** Collect normalized Gemini chat metadata using the caller's discovery transport. */
+export async function collectGeminiModelPages(
+	fetchPage: (pageToken?: string) => Promise<unknown>,
+	maxPages = DEFAULT_MAX_PAGES,
+): Promise<GeminiModelMetadata[] | null> {
+	const modelsById = new Map<string, GeminiModelMetadata>();
+	const seenTokens = new Set<string>();
+	let nextPageToken: string | undefined;
+	for (let page = 0; page < maxPages; page += 1) {
+		const parsed = geminiModelListResponseSchema(await fetchPage(nextPageToken));
+		if (parsed instanceof type.errors) return null;
+		for (const item of parsed.models) {
+			const model = normalizeModel(item);
+			if (model) modelsById.set(model.id, model);
+		}
+		nextPageToken = normalizePageToken(parsed.nextPageToken);
+		if (!nextPageToken || seenTokens.has(nextPageToken)) break;
+		seenTokens.add(nextPageToken);
+	}
+	return Array.from(modelsById.values());
+}
+
 /**
  * Configuration for Google Generative AI model discovery.
  */
@@ -90,60 +119,36 @@ export async function fetchGeminiModels(
 	const pageSize = normalizePositiveInt(options.pageSize, DEFAULT_PAGE_SIZE);
 	const maxPages = normalizePositiveInt(options.maxPages, DEFAULT_MAX_PAGES);
 
-	const bundledById = new Map(
-		getBundledModels("google").map(model => [model.id, toModelSpec(model as Model<"google-generative-ai">)]),
-	);
-	const modelsById = new Map<string, ModelSpec<"google-generative-ai">>();
-	const seenTokens = new Set<string>();
-	let nextPageToken: string | undefined;
-
-	for (let page = 0; page < maxPages; page += 1) {
-		const requestUrl = buildModelsUrl(baseUrl, options.apiKey, pageSize, nextPageToken);
-		let response: Response;
+	const models = await collectGeminiModelPages(async pageToken => {
+		const requestUrl = buildModelsUrl(baseUrl, options.apiKey, pageSize, pageToken);
 		try {
-			response = await fetchImpl(requestUrl, {
+			const response = await fetchImpl(requestUrl, {
 				method: "GET",
 				signal: options.signal,
 			});
+			return response.ok ? await response.json() : null;
 		} catch {
 			return null;
 		}
+	}, maxPages);
+	if (!models) return null;
 
-		if (!response.ok) {
-			return null;
-		}
-
-		let payload: unknown;
-		try {
-			payload = await response.json();
-		} catch {
-			return null;
-		}
-
-		const parsed = geminiModelListResponseSchema(payload);
-		if (parsed instanceof type.errors) {
-			return null;
-		}
-
-		for (const item of parsed.models) {
-			const model = normalizeModel(item, baseUrl, bundledById);
-			if (model) {
-				modelsById.set(model.id, model);
-			}
-		}
-
-		const token = normalizePageToken(parsed.nextPageToken);
-		if (!token) {
-			break;
-		}
-		if (seenTokens.has(token)) {
-			break;
-		}
-		seenTokens.add(token);
-		nextPageToken = token;
-	}
-
-	return Array.from(modelsById.values()).sort((left, right) => left.id.localeCompare(right.id));
+	return models
+		.map(({ advertisedThinking: _, ...model }): ModelSpec<"google-generative-ai"> => {
+			const reference = getBundledModel<"google-generative-ai">("google", model.id);
+			return {
+				...(reference
+					? toModelSpec(reference)
+					: {
+							api: "google-generative-ai",
+							provider: "google",
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						}),
+				...model,
+				baseUrl,
+			};
+		})
+		.sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function buildModelsUrl(baseUrl: string, apiKey: string, pageSize: number, pageToken?: string): URL {
@@ -182,11 +187,7 @@ function normalizePageToken(value: unknown): string | undefined {
 	return token.length > 0 ? token : undefined;
 }
 
-function normalizeModel(
-	item: GeminiModelListItem,
-	baseUrl: string,
-	bundledById: Map<string, ModelSpec<"google-generative-ai">>,
-): ModelSpec<"google-generative-ai"> | null {
+function normalizeModel(item: GeminiModelListItem): GeminiModelMetadata | null {
 	const id = normalizeModelId(item.name);
 	if (!id) {
 		return null;
@@ -195,32 +196,20 @@ function normalizeModel(
 		return null;
 	}
 
-	const reference = bundledById.get(id);
-	const contextWindow = normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null);
-	const maxTokens = normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null);
-	const name = normalizeModelName(item.displayName, reference?.name ?? id);
-
-	if (reference) {
-		return {
-			...reference,
-			id,
-			name,
-			baseUrl,
-			contextWindow,
-			maxTokens,
-		};
-	}
+	const reference = getBundledModel("google", id);
 	return {
 		id,
-		name,
-		api: "google-generative-ai",
-		provider: "google",
-		baseUrl,
-		reasoning: inferReasoningFromIdentity(id),
-		input: inferInputFromIdentity(id),
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow,
-		maxTokens,
+		name: normalizeModelName(item.displayName, reference?.name ?? id),
+		reasoning: reference
+			? reference.thinking?.unverified
+				? undefined
+				: reference.reasoning
+			: inferReasoningFromIdentity(id),
+		input: reference?.input ?? inferInputFromIdentity(id),
+		...(reference?.supportsTools !== undefined ? { supportsTools: reference.supportsTools } : {}),
+		contextWindow: normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null),
+		maxTokens: normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null),
+		advertisedThinking: item.thinking,
 	};
 }
 
@@ -232,7 +221,7 @@ function normalizeModelId(value: string | undefined): string | null {
 	if (!trimmed) {
 		return null;
 	}
-	return trimmed.startsWith("models/") ? trimmed.slice("models/".length) : trimmed;
+	return (trimmed.startsWith("models/") ? trimmed.slice("models/".length).trim() : trimmed) || null;
 }
 
 function normalizeModelName(displayName: string | undefined, id: string): string {

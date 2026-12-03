@@ -2240,6 +2240,166 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(registry.find("opper", "opper-full-a")?.baseUrl).toBe("https://api.opper.ai/v3/compat");
 	});
 
+	test("openai-models-list discovers native Gemini chat models at the configured gateway URL", async () => {
+		const baseUrl = `${GW}/gemini/v1beta`;
+		writeRawModelsJson({
+			"gemini-gateway": provider(
+				baseUrl,
+				{ type: "openai-models-list", injectV1: false },
+				{ api: "google-generative-ai", headers: { "x-gateway": "gemini" } },
+			),
+		});
+		const fetch = routes({
+			[`${baseUrl}/models`]: {
+				models: [
+					{
+						name: "models/gemini-2.5-flash",
+						displayName: "Gateway Flash",
+						inputTokenLimit: 123456,
+						outputTokenLimit: 4321,
+						supportedGenerationMethods: ["generateContent", "countTokens"],
+					},
+					{ name: "models/gemini-embedding", supportedGenerationMethods: ["embedContent"] },
+				],
+			},
+		});
+		const registry = newRegistry(fetch);
+		await registry.refresh();
+
+		expect(fetch.to(GW).map(call => call.url)).toEqual([`${baseUrl}/models`]);
+		expect(providerIds(registry, "gemini-gateway")).toEqual(["gemini-2.5-flash"]);
+		const model = registry.find("gemini-gateway", "gemini-2.5-flash");
+		expect(model).toMatchObject({
+			provider: "gemini-gateway",
+			api: "google-generative-ai",
+			name: "Gateway Flash",
+			baseUrl,
+			contextWindow: 123456,
+			maxTokens: 4321,
+			input: ["text", "image"],
+			reasoning: true,
+			cost: ZERO_COST,
+		});
+		expect(await model?.resolveHeaders?.()).toEqual({ "x-gateway": "gemini" });
+	});
+
+	test("openai-models-list follows native Gemini pages with gateway credentials and stops at a repeated token", async () => {
+		const baseUrl = `${GW}/gemini/v1beta`;
+		const modelsUrl = `${baseUrl}/models`;
+		const nextUrl = `${modelsUrl}?pageToken=next+%2B%2F%3D`;
+		const first = { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] };
+		writeRawModelsJson({
+			"gemini-gateway": provider(
+				baseUrl,
+				{ type: "openai-models-list", injectV1: false },
+				{
+					api: "google-generative-ai",
+					auth: undefined,
+					apiKey: "gateway-test-key",
+					headers: { "x-gateway": "gemini" },
+				},
+			),
+		});
+		const fetch = routes({
+			[modelsUrl]: { models: [first], nextPageToken: "next +/=" },
+			[nextUrl]: {
+				models: [
+					{ ...first, displayName: "Gateway Flash" },
+					{ name: "models/gateway-preview", supportedGenerationMethods: ["generateContent"], thinking: true },
+					{ name: "models/amazon/openai.gpt-6.1-sol", supportedGenerationMethods: ["generateContent"] },
+				],
+				nextPageToken: "next +/=",
+			},
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gemini-gateway");
+
+		const calls = fetch.to(GW);
+		expect(calls.map(call => call.url)).toEqual([modelsUrl, nextUrl]);
+		expect(calls.map(call => call.headers.get("x-gateway"))).toEqual(["gemini", "gemini"]);
+		expect(auth(calls)).toEqual(["Bearer gateway-test-key", "Bearer gateway-test-key"]);
+		expect(calls.map(call => call.headers.get("x-goog-api-key"))).toEqual([null, null]);
+		expect(providerIds(registry, "gemini-gateway")).toEqual(["gateway-preview", "gemini-2.5-flash"]);
+		expect(registry.find("gemini-gateway", "gateway-preview")?.reasoning).toBe(true);
+		expect(registry.find("gemini-gateway", "gemini-2.5-flash")?.name).toBe("Gateway Flash");
+	});
+
+	test("openai-models-list stops native Gemini discovery after 25 pages with distinct tokens", async () => {
+		const modelsUrl = `${GW}/v1/models`;
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list", { api: "google-generative-ai" }) });
+		let page = 0;
+		const fetch = routes({
+			[`${modelsUrl}*`]: () => {
+				page += 1;
+				return {
+					models: [{ name: `models/gateway-chat-${page}`, supportedGenerationMethods: ["generateContent"] }],
+					nextPageToken: String(page),
+				};
+			},
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gw");
+
+		const calls = fetch.to(modelsUrl);
+		expect(calls).toHaveLength(25);
+		expect(calls.at(-1)?.url).toBe(`${modelsUrl}?pageToken=24`);
+		expect(registry.find("gw", "gateway-chat-25")?.id).toBe("gateway-chat-25");
+	});
+
+	test.each([
+		[401, "unauthenticated"],
+		[503, "unavailable"],
+	] as const)("openai-models-list reports native Gemini page HTTP %i with status %s", async (status, state) => {
+		const baseUrl = `${GW}/gemini/v1beta`;
+		const modelsUrl = `${baseUrl}/models`;
+		const nextUrl = `${modelsUrl}?pageToken=next`;
+		writeRawModelsJson({
+			"gemini-gateway": provider(
+				baseUrl,
+				{ type: "openai-models-list", injectV1: false },
+				{ api: "google-generative-ai" },
+			),
+		});
+		const fetch = routes({
+			[modelsUrl]: {
+				models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
+				nextPageToken: "next",
+			},
+			[nextUrl]: () => new Response(null, { status }),
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gemini-gateway");
+
+		expect(registry.getProviderDiscoveryState("gemini-gateway")).toMatchObject({
+			status: state,
+			error: `HTTP ${status} from ${nextUrl}`,
+			models: [],
+		});
+		expect(providerIds(registry, "gemini-gateway")).toEqual([]);
+	});
+
+	test.each([
+		["google-generative-ai", [{ id: "openai-roster-row" }], ["openai-roster-row"]],
+		["openai-completions", [{ id: "openai-roster-row" }], ["openai-roster-row"]],
+		["google-generative-ai", [], []],
+		["openai-completions", undefined, []],
+	] as const)("openai-models-list preserves %s data precedence for %j", async (api, data, ids) => {
+		const modelsUrl = `${GW}/v1/models`;
+		writeRawModelsJson({ gw: provider(GW, "openai-models-list", { api }) });
+		const fetch = routes({
+			[modelsUrl]: {
+				data,
+				models: [{ name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] }],
+				nextPageToken: "ignore",
+			},
+		});
+		const registry = newRegistry(fetch);
+		await registry.refreshProvider("gw");
+
+		expect(providerIds(registry, "gw")).toEqual([...ids]);
+		expect(fetch.to(GW).map(call => call.url)).toEqual([modelsUrl]);
+	});
+
 	test("lm-studio discovery keeps native VLM modalities over a thin OpenAI row", async () => {
 		writeRawModelsJson({ lms: provider(GW, "lm-studio") });
 		const registry = newRegistry(
