@@ -113,7 +113,7 @@ describe("InputController orphaned submit", () => {
 		await t.submit("doomed message [Image #1]");
 
 		expect(t.ctx.showError).toHaveBeenCalledWith("queue exploded");
-		expect(t.editor.expandedText()).toBe("doomed message [Image #1]");
+		expect(t.editor.expandedText()).toBe(`doomed message <IMG id="1"/>`);
 		expect(t.editor.pendingImages).toEqual([image]);
 		// The signature must not leak for a message that never started.
 		expect(t.ctx.locallySubmittedUserSignatures.has("doomed message [Image #1]\u00001")).toBe(false);

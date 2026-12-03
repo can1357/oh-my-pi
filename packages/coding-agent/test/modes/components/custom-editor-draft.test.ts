@@ -54,17 +54,21 @@ const LONG_PASTE = (label: string) => Array.from({ length: 12 }, (_, i) => `${la
 
 describe("composer draft restore", () => {
 	it.each([
-		// The wire format is restored at submit time via the atom table.
-		["look at [Image #1, 800x600] please", "look at [Image #1, 800x600] please"],
+		// Restored markers serialize as structured IMG atoms.
+		[
+			"look at [Image #1, 800x600] please",
+			"look at [Image #1, 800x600] please",
+			`look at <IMG id="1" size="800x600"/> please`,
+		],
 		// A legacy attachment URI is stripped.
-		["see [Image #1] attachment://1 end", "see [Image #1] end"],
-	])("collapses stored image markers in %p into chip tokens", (draft, expanded) => {
+		["see [Image #1] attachment://1 end", "see [Image #1] end", `see <IMG id="1"/> end`],
+	])("collapses stored image markers in %p into chip tokens", (draft, expanded, wire) => {
 		const { composer } = editor();
 		composer.setDraft(draft, [image]);
 		expect(composer.text()).toBe(
 			expanded.replace(/\[Image #1[^\]]*\]/, formatAtomChip({ type: "image", n: 1 }).label),
 		);
-		expect(composer.expandedText()).toBe(expanded);
+		expect(composer.expandedText()).toBe(wire);
 	});
 
 	it("resolves image links asynchronously so restored chips are clickable", async () => {
@@ -125,13 +129,13 @@ describe("cleared draft recall", () => {
 		expect(ed.composer.pendingImages).toEqual([]);
 
 		ed.press(KEYS.up!);
-		expect(ed.composer.expandedText()).toBe("[Image #1]");
+		expect(ed.composer.expandedText()).toBe(`<IMG id="1"/>`);
 		expect(ed.chips()).toEqual([{ kind: "image", n: 1, image }]);
 		ed.press(KEYS.up!);
 		expect(ed.composer.text()).toBe("earlier prompt");
 		expect(ed.composer.pendingImages).toEqual([]);
 		ed.press(KEYS.down!);
-		expect(ed.composer.expandedText()).toBe("[Image #1]");
+		expect(ed.composer.expandedText()).toBe(`<IMG id="1"/>`);
 		expect(ed.composer.pendingImages).toEqual([image]);
 		ed.press(KEYS.backspace!); // Down recalls at the end, after the chip.
 		expect(ed.composer.expandedText()).toBe("");

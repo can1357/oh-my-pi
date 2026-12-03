@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { FileChange } from "@oh-my-pi/pi-coding-agent/tools/file-changes";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
@@ -38,7 +37,7 @@ const SPAWN_CELLS = {
 		'import { execFileSync } from "node:child_process";',
 		"Bun.spawnSync([\"python3\", \"-c\", \"open('py.txt', 'w').write('p\\\\n')\"]);",
 		"execFileSync(\"node\", [\"-e\", \"require('node:fs').writeFileSync('node.txt', 'n\\\\n')\"]);",
-		"await Bun.$`bun -e ${\"await Bun.write('bun.txt', 'b\\\\n')\"}`;",
+		`await Bun.$\`bun -e \${"await Bun.write('bun.txt', 'b\\\\n')"}\`;`,
 		// An explicit environment still gets the cell's log.
 		"Bun.spawnSync([\"node\", \"-e\", \"require('node:fs').writeFileSync('env.txt', 'e\\\\n')\"], { env: { PATH: process.env.PATH } });",
 	].join("\n"),
@@ -221,7 +220,7 @@ describe("eval file changes", () => {
 		expect(changes.map(change => [change.tool, path.basename(String(change.args?.path))])).toEqual([
 			["edit", "a.txt"],
 		]);
-		expect((changes[0]?.inner as EditToolDetails).diff).toBe("-1|one\n+1|1\n 2|two\n+3|three");
+		expect(changes[0]?.inner).toMatchObject({ diff: "-1|one\n+1|1\n 2|two\n+3|three" });
 	});
 
 	it("js: lists on each of two overlapping cells only what the programs it started changed", async () => {
