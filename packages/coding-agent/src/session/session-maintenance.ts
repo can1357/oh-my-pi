@@ -35,6 +35,7 @@ import {
 	effectiveReserveTokens,
 	invalidateMessageCache,
 	isTranscriptUsageAnchor,
+	ManualCompactionNoOpError,
 	NativeCompactionError,
 	prepareCompaction,
 	promptBudgetTokens,
@@ -495,20 +496,6 @@ function handoffSummaryFromDocument(
 		summary: snapcompact.upsertFileOperations(document, readFiles, modifiedFiles, preparation.fileOps.read),
 		details: { readFiles, modifiedFiles },
 	};
-}
-
-/**
- * Manual compaction rejected as a no-op: the session is too small, or its
- * branch already ends in a compaction entry. Thrown before this pass runs a
- * method or appends anything, so — unlike a hook cancel or a summarizer
- * failure — a turn the pass aborted (or a resume it inherited from an earlier
- * pass) is resumed exactly as after a committed summary.
- */
-class ManualCompactionNoOpError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "ManualCompactionNoOpError";
-	}
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -6384,12 +6371,30 @@ export class SessionMaintenance {
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
+					const hasMoreMethods = methodIndex + 1 < methods.length;
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
 					let attempt = 0;
 					while (true) {
+						let summaryProviderRetried = false;
+						// Only the last candidate of the last method owns summary retries. Other
+						// candidates keep the outer loop's existing fallback behavior. The policy
+						// uses the existing retry knobs exactly, replacing rather than multiplying
+						// the outer provider-retry budget once an inner retry actually runs.
+						const summaryRetry: SummaryOptions["oneshotRetry"] =
+							method === "soft" && retrySettings.enabled && !hasMoreCandidates && !hasMoreMethods
+								? {
+										maxAttempts: retrySettings.maxRetries + 1,
+										baseDelayMs: retrySettings.baseDelayMs,
+										maxDelayMs:
+											retrySettings.maxDelayMs === 0 ? Number.MAX_SAFE_INTEGER : retrySettings.maxDelayMs,
+										onRetry: () => {
+											summaryProviderRetried = true;
+										},
+									}
+								: false;
 						try {
 							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
 							compactResult = await compact(
@@ -6406,11 +6411,10 @@ export class SessionMaintenance {
 									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
 									initiatorOverride: "agent",
 									codexCompaction,
-									// This loop already retries the whole compaction attempt on
-									// transient errors, so the summarization oneshots must not
-									// retry too — the budgets would multiply and each outer
-									// wait would stack on top of an inner backoff.
-									oneshotRetry: false,
+									// On the final soft fallback, split summaries recover independently: a failed
+									// prefix does not repeat a successful history request. Other fallbacks and
+									// errors deferred by the inner policy remain owned by this outer loop.
+									oneshotRetry: summaryRetry,
 									// The default transport, wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
 										const message = await completeSimple(requestModel, requestContext, requestOptions);
@@ -6465,6 +6469,7 @@ export class SessionMaintenance {
 							// transient/usage-limit arms, which a provider blob can trip on
 							// coincidence alone.
 							const shouldRetry =
+								!summaryProviderRetried &&
 								retrySettings.enabled &&
 								attempt < retrySettings.maxRetries &&
 								!AIError.is(id, AIError.Flag.ContextOverflow) &&
