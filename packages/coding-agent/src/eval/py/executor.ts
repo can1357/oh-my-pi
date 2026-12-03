@@ -246,9 +246,12 @@ const formatKernelTimeoutAnnotation = formatSessionKernelTimeoutAnnotation;
 // Kernel start helpers
 // ---------------------------------------------------------------------------
 
+/** The `eval.envPassthrough.*` environment each kernel started with, for kernels started with session settings. */
+const kernelEnvKeys = new WeakMap<PythonKernel, string>();
+
 async function startKernel(cwd: string, options: PythonExecutorOptions): Promise<PythonKernel> {
 	requireRemainingTimeoutMs(options.deadlineMs);
-	return await PythonKernel.start({
+	const kernel = await PythonKernel.start({
 		cwd,
 		env: buildManagedKernelEnv(options),
 		signal: options.signal,
@@ -257,6 +260,8 @@ async function startKernel(cwd: string, options: PythonExecutorOptions): Promise
 		settings: options.settings,
 		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
 	});
+	if (options.settings) kernelEnvKeys.set(kernel, envPassthroughKey(options.settings));
+	return kernel;
 }
 
 async function replaceSessionKernel(
@@ -347,7 +352,14 @@ async function acquireLiveSessionKernel(
 ): Promise<PythonKernel> {
 	while (context.sessions.get(session.sessionKey) === session) {
 		const kernel = session.kernel;
-		if (kernel.isAlive()) {
+		// The environment is fixed at kernel start: a retained kernel started under other
+		// `eval.envPassthrough.*` values is restarted, so added variables appear and removed ones go.
+		const startedEnv = kernelEnvKeys.get(kernel);
+		const stale =
+			startedEnv !== undefined &&
+			options.settings !== undefined &&
+			startedEnv !== envPassthroughKey(options.settings);
+		if (kernel.isAlive() && !stale) {
 			reportKernelAlive(session, kernel, options.toolSession);
 			return kernel;
 		}
@@ -430,12 +442,9 @@ async function executePerCall(code: string, cwd: string, options: PythonExecutor
 const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutorOptions, PythonResult, PythonSession>({
 	languageLabel: "Python",
 	cancelledErrorClass: PythonExecutionCancelledError,
-	// The environment is fixed at kernel start, so a changed `eval.envPassthrough.*` must land on a new kernel.
 	buildSessionKey: (sessionId, cwd, options) => {
 		const normalizedCwd = normalizeKernelSessionCwd(cwd);
-		const interpreter = normalizeExplicitInterpreter(normalizedCwd, options.interpreter);
-		const env = options.settings ? envPassthroughKey(options.settings) : "";
-		return `${sessionId}\0${normalizedCwd}\0${interpreter}\0${env}`;
+		return `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, options.interpreter)}`;
 	},
 	createSession: session => ({ ...session, generation: 0, stateSessions: new Set() }),
 	startKernel,
