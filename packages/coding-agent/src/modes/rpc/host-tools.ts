@@ -76,7 +76,6 @@ class RpcHostToolAdapter<TParams extends TSchema = TSchema, TTheme extends Theme
 
 export class RpcHostToolBridge {
 	#output: RpcHostToolOutput;
-	#definitions = new Map<string, RpcHostToolDefinition>();
 	#pendingCalls = new Map<string, PendingHostToolCall>();
 	#closedError: Error | undefined;
 
@@ -84,12 +83,7 @@ export class RpcHostToolBridge {
 		this.#output = output;
 	}
 
-	getToolNames(): string[] {
-		return Array.from(this.#definitions.keys());
-	}
-
 	setTools(tools: RpcHostToolDefinition[]): AgentTool[] {
-		this.#definitions = new Map(tools.map(tool => [tool.name, tool]));
 		return tools.map(tool => new RpcHostToolAdapter(tool, this));
 	}
 
@@ -153,15 +147,6 @@ export class RpcHostToolBridge {
 		});
 
 		return promise;
-	}
-
-	rejectAllPending(message: string): void {
-		const error = new Error(message);
-		const pendingCalls = Array.from(this.#pendingCalls.values());
-		this.#pendingCalls.clear();
-		for (const pending of pendingCalls) {
-			pending.reject(error);
-		}
 	}
 
 	/** Reject active and future host tool requests after the RPC client disconnects. */

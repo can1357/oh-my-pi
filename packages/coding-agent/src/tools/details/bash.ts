@@ -55,7 +55,7 @@ export interface BashToolDetails {
 	/**
 	 * Files the run's builtins and redirections changed, each as the tool that would have made the change
 	 * shows it: an `edit` dispatch (diff) for a file that existed before the run, a `write` dispatch
-	 * (content) for one it created. Only eligible text up to 4 MiB; no Git root is required.
+	 * (content) for one it created. Only eligible text up to 4 MiB in the destination Git worktree.
 	 */
 	changes?: ToolCommandRenderDispatch[];
 	/** What the session's Spotlight shaping did to the output. */
