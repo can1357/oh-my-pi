@@ -81,6 +81,8 @@ import {
 	type NewSessionOptions,
 	parseSessionOrigin,
 	type ResetBoundaryEntry,
+	type SamplingChangeEntry,
+	type SamplingOverrides,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
 	type SessionEntry,
@@ -102,7 +104,6 @@ import {
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
-	assertSessionIdAvailable,
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
 	findSessionContinuation,
@@ -113,6 +114,7 @@ import {
 	listSessionsForPicker,
 	movesConversation,
 	type PickerListing,
+	resolveExplicitSessionId,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -3632,13 +3634,13 @@ export class SessionManager {
 	}
 
 	/**
-	 * {@link assertSessionIdAvailable} for a session this manager would start: in `sessionDir`, else its own
+	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
 	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
 	 */
-	assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
-		return assertSessionIdAvailable(
+	async assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
+		await resolveExplicitSessionId(
 			sessionId,
-			this.#persist ? (sessionDir ?? this.#sessionDir) : undefined,
+			{ sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined, resume: "never" },
 			this.#storage,
 		);
 	}
@@ -4074,6 +4076,21 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Read the latest sampling snapshot, even after moving to another conversation branch. */
+	getSamplingOverrides(): SamplingOverrides | undefined {
+		return this.#latestSamplingChange()?.sampling;
+	}
+
+	#latestSamplingChange(): SamplingChangeEntry | undefined {
+		return this.#entries.findLast(entry => entry.type === "sampling_change");
+	}
+
+	/** Journal session sampling overrides without changing the active conversation branch. */
+	appendSamplingChange(sampling: SamplingOverrides): void {
+		const fields = this.#freshEntryFields();
+		this.#recordEntry({ type: "sampling_change", ...fields, sampling, activeLeafId: fields.parentId });
+	}
+
 	appendModeChange(mode: string, data?: Record<string, unknown>): string {
 		const entry: ModeChangeEntry = { type: "mode_change", ...this.#freshEntryFields(), mode, data };
 		this.#recordEntry(entry);
@@ -4497,12 +4514,15 @@ export class SessionManager {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
-		const canReparentChildren = children.every(child => child.type === "service_tier_change");
+		const canReparentChildren = children.every(
+			child => child.type === "service_tier_change" || child.type === "sampling_change",
+		);
 		let leafId = entry.parentId;
 		if (canReparentChildren) {
 			for (const child of children) {
 				child.parentId = leafId;
-				leafId = child.id;
+				if (child.type === "sampling_change") child.activeLeafId = leafId;
+				else leafId = child.id;
 			}
 			this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
 			this.#index.rebuild(this.#entries);
@@ -4566,6 +4586,7 @@ export class SessionManager {
 	): string | undefined {
 		const sourceSessionFile = this.#sessionFile;
 		const branchPath = this.getBranch(leafId);
+		const samplingChange = this.#latestSamplingChange();
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
@@ -4625,6 +4646,9 @@ export class SessionManager {
 
 		this.#header = header;
 		this.#entries = [...entriesToKeep, ...labels];
+		if (samplingChange && !keptIds.has(samplingChange.id)) {
+			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
+		}
 		this.#sessionId = newSessionId;
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
