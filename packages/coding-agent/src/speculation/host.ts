@@ -2,7 +2,6 @@ import type {
 	SpeculativeAuthorization,
 	SpeculativeExecutionHost,
 	SpeculativeLaunchContext,
-	SpeculativeOperationContext,
 	SpeculativeToolExecutionConfig,
 	SpeculativeToolReference,
 } from "@oh-my-pi/pi-agent-core";
@@ -33,11 +32,9 @@ function hasLifecycleHandlers(runner: SpeculationLifecycle): boolean {
 }
 
 /**
- * Session-scoped policy boundary for speculative stream-session launches.
- *
- * Ordinary approval and extension lifecycle hooks remain authoritative. Every
- * speculative tool operation (reads, writes, completions, remote GETs) fails
- * closed; only stream-session launches such as `task` subagents are allowed.
+ * Session-scoped policy boundary for speculative stream-session launches such
+ * as `task` subagents. Ordinary approval and extension lifecycle hooks remain
+ * authoritative.
  */
 export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecutionHost {
 	constructor(
@@ -45,10 +42,6 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 		private readonly toolSession: ToolSession,
 		private readonly extensionRunner: SpeculationLifecycle,
 	) {}
-
-	authorize(_context: SpeculativeOperationContext): SpeculativeAuthorization {
-		return { allowed: false, reason: "tool and effect pair is not supported for speculative execution" };
-	}
 
 	/**
 	 * Stream-session launches (e.g. `task` subagents started from streamed

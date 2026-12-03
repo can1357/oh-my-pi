@@ -2,6 +2,7 @@ export * from "@oh-my-pi/pi-catalog/effort";
 export * from "@oh-my-pi/pi-catalog/types";
 
 import type { Type } from "@oh-my-pi/omptype";
+import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
 import type {
 	DeleteArgs,
@@ -1758,15 +1759,14 @@ export interface CursorExecHandlers {
 	 */
 	mcpApprovalPreflight?: (call: CursorMcpCall) => Promise<boolean>;
 	/**
-	 * How a locally executed MCP call is ordered against the run's other exec
-	 * frames: `"exclusive"` waits for every unfinished earlier frame and holds
-	 * later frames until it finishes, mirroring the agent loop's scheduling of
-	 * the same tool. Resolve it from the tool the call will actually run — the
-	 * frame's name may be an alias the host rewrites onto another tool.
-	 * Without it every MCP call is `"shared"`. Approval probes execute
-	 * nothing, so they are never classified.
+	 * What a locally executed MCP call does, ordering it against the run's
+	 * other exec frames by {@link effectWaitsFor}. Resolve it from the tool the
+	 * call will actually run — the frame's name may be an alias the host
+	 * rewrites onto another tool. `undefined` means the call runs nothing.
+	 * Without it every MCP call is `"exec"`; a throwing handler is `"write"`.
+	 * Approval probes execute nothing, so they are never classified.
 	 */
-	mcpConcurrency?: (call: CursorMcpCall) => "shared" | "exclusive";
+	mcpEffect?: (call: CursorMcpCall) => ToolEffect | undefined;
 	/**
 	 * Modern Cursor CLI Pi tool frames (`ExecServerMessage` 45-51). They are a
 	 * distinct frame family from the legacy `readArgs`/`shellArgs`/... set, not

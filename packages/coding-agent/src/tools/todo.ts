@@ -11,6 +11,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 
 import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -753,14 +754,17 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 // Tool Class
 // =============================================================================
 
-export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
+export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, FileTouchingTool {
 	readonly name = "todo";
 	readonly approval = "read" as const;
+	/** Touches no file: later edits and reads need not wait for it. */
+	touchedFiles(): readonly string[] {
+		return [];
+	}
 	readonly label = "Todo";
 	readonly summary = "Write a structured todo list to track progress within a session";
 	readonly description: string;
 	readonly parameters = todoSchema;
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 	// Raw args reach execute() on schema failure; resolveTodoParams re-validates
 	// and repairs the one recoverable shape (missing `op`, unambiguous payload).
@@ -776,8 +780,14 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
 		params: TodoParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<TodoToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<TodoToolDetails>> {
+		// After every earlier call of the batch: each todo call rewrites the list the one before it left, and a
+		// backend's `apply` sees the work the calls before it did (a `done` after the command that finished it).
+		// It touches no file, so only later calls that follow every earlier call wait for it: this holds no other
+		// call up.
+		const earlier = earlierCalls(context, signal, everyCall);
+		if (earlier) await earlier;
 		const previousPhases = clonePhases(this.session.getTodoPhases?.() ?? []);
 		const storage = this.session.getSessionFile() ? "session" : "memory";
 		const resolved = resolveTodoParams(params, previousPhases.length > 0);

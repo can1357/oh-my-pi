@@ -122,6 +122,7 @@
 ### Changed
 
 - `/model` and `/switch` complete their model argument with the same picker as `@m:` (provider, context, price and role chips, the Thinking slider), including thinking-level and speed suffixes (`/switch opus:high:fast`); `@role` arguments still list role aliases
+- Every tool call in a model message now starts at once and waits only for the earlier calls it depends on, instead of `edit`, `write`, `eval`, `todo`, `ask` and `debug` pausing the whole message: edits and writes to different files run in parallel, `eval` runs beside `bash` and `task`, `todo` and `ask` no longer hold up the calls after them, `web_search`, `task` and MCP tools no longer wait behind edits, and `grep`, `glob`, `find`, `ast_grep` and `lsp` now wait for earlier shell commands and edits as `read` does
 - The shell's `find` walks large directory trees up to 1.8× faster
 - The eval `commit` helper's `amend=True` can amend any HEAD commit the draft was made on, including your own, instead of only commits it made in the same session; it refuses when HEAD moved after the draft
 - The model switcher lists every model by its display name; its thinking bar shows the highlighted model's `provider/id`, and each row's tooltip its own

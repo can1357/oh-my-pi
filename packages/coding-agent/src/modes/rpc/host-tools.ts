@@ -47,7 +47,6 @@ class RpcHostToolAdapter<TParams extends TSchema = TSchema, TTheme extends Theme
 	declare description: string;
 	declare parameters: TParams;
 	readonly strict = true;
-	concurrency: "shared" | "exclusive" = "shared";
 	readonly loadMode: ToolLoadMode;
 	#bridge: RpcHostToolBridge;
 	#definition: RpcHostToolDefinition;

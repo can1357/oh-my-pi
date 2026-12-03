@@ -1698,7 +1698,7 @@ const CAPTURE_DROPPED_KEYS = [
 	"servesToolCommandLine",
 	"openArgStream",
 	"docTopics",
-	"concurrency",
+	"effect",
 	"speculation",
 	"interruptible",
 	"handlesToolInterrupt",

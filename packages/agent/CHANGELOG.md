@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed `AgentTool.concurrency` and `resolveToolConcurrency`: the tool calls of one assistant message now all start at once, and a tool whose result depends on an earlier call's effect waits for it itself through `ctx.toolCall.earlierSettled`
+- Replaced `ToolCallContext.earlierEffectsSettled` with `earlierSettled(matches)`, which settles once every earlier call of the batch that `matches` accepts has finished and never rejects; it returns `undefined` when none matches, so a tool with nothing to wait for stays synchronous
+- Removed finalized-call speculation; tool stream sessions (`speculation.stream`) are the only speculative execution:
+  - `ToolSpeculationPolicy.finalized` is gone and `ToolSpeculationPolicy.stream` is required
+  - `SpeculativeOperationCoordinator` lost `admitFinalized`, `admit`, `claim`, `finalizeAdmissions`, `settleAdmissions`, `directExecutionArgsFor`, `discardChildren`, `ineligible`, `register`, `discardAll` (use `close`), `isRunning`, `onIdle`, `size`, and `maxInFlight`; its constructor takes only the config, and `close`/`discardForMessage` no longer take an outcome
+  - `SpeculativeExecutionHost` now has only a required `authorizeLaunch`; `authorize`, `captureEvidence`, `validate`, `commit`, `discard`, and `close` are gone, as are `SpeculativeToolExecutionConfig.maxInFlight` and `onTelemetry`
+  - Removed `normalizeSpeculationEffect`, `createExecutionFingerprint`, `SpeculativeRawOutcome`, `CoerceToolResult`, `SPECULATIVE_STREAM_SESSION`, `ToolCallContext.hasActiveSpeculation`, `ToolSpeculationStreamSession.contextIndependent`, `SpeculativeAuthorization.deferBeforeToolCall`, and the types `SpeculativeResourceAccess`, `ToolSpeculationEffect`, `ToolSpeculationAssessment`, `ToolSpeculationExecutionContext`, `ToolSpeculationCommitContext`, `ToolSpeculationDiscardContext`, `SpeculativePhysicalOutcome`, `SpeculativeOperationContext`, `SpeculativeCommitContext`, `SpeculativeDiscardContext`, `SpeculativeCommitDecision`, `SpeculativeChildDefinition`, `SpeculativeChildHandle`, and `SpeculativeToolTelemetry`
+  - Renamed `SpeculativeOperationSink` to `SpeculativeLaunchAuthorizer` (now just a required `authorizeLaunch`) and `ToolSpeculationAssessmentContext` to `ToolSpeculationFinalizeContext`
+
+### Added
+
+- Added `AgentTool.effect` (`"read"`, `"write"`, or `"exec"`): what a tool's calls do, as later calls of their batch see it
+- Added `EarlierToolCall` (`id`, `name`, `effect`), the earlier calls `earlierSettled` offers to `matches`
+- Added `resolveToolEffect(tool, args)`: a call's effect is its tool's `effect`, else its approval tier asked with the call's arguments, else `"exec"`; a throwing approval counts as `"write"`
+
 ### Fixed
 
 - Context estimates now count replayed GitHub Copilot reasoning summaries without charging for the encrypted state. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))

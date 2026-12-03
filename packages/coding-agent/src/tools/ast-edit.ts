@@ -1,4 +1,5 @@
 import type { AstEditToolDetails } from "./details/ast-edit";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
@@ -259,8 +260,10 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 		params: AstEditSchemaInfer,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AstEditToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<AstEditToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.write);
+		if (earlier) await earlier;
 		return untilAborted(signal, async () => {
 			const ops = params.ops.map((entry, index) => {
 				if (entry.pat.length === 0) {
