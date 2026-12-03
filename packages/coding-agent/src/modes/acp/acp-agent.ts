@@ -203,6 +203,11 @@ type PromptTurnState = {
 	abortController: AbortController;
 	cancelRequested: boolean;
 	settled: boolean;
+	settlementClaimed: boolean;
+	settlementHandler: Promise<void> | undefined;
+	latestTerminalOutcome: PromptResponse["stopReason"] | RequestError | undefined;
+	deliveryExpired: boolean;
+	promptEventHandlers: Set<Promise<void>>;
 	/**
 	 * Delivery of streamed assistant `error` chunks this turn (the mapper
 	 * surfaces them as `agent_message_chunk`s). Resolves `true` once at least
@@ -416,7 +421,6 @@ type ManagedSessionRecord = {
 	lifetimeUpdatesReady: boolean;
 	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
 	closedError: RequestError | undefined;
-	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
 
@@ -1306,6 +1310,11 @@ export class AcpAgent implements Agent {
 					abortController: new AbortController(),
 					cancelRequested: false,
 					settled: false,
+					settlementClaimed: false,
+					settlementHandler: undefined,
+					latestTerminalOutcome: undefined,
+					deliveryExpired: false,
+					promptEventHandlers: new Set(),
 					errorTextDelivery: undefined,
 					cleanup: undefined,
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
@@ -1325,11 +1334,9 @@ export class AcpAgent implements Agent {
 				// has already stopped.
 				if (cancellation.cancelled) {
 					const cleanup = this.#beginCancelCleanup(record, record.promptTurn);
-					// The wire response already says cancelled, but the cleanup
-					// barrier must still be observed: an abort that hangs past
-					// the timeout closes the managed session here instead of
-					// surfacing an unhandled rejection (mirrors cancel() and
-					// the implicit-cancel guard above).
+					// Observe the cleanup barrier: an abort that hangs past the timeout
+					// closes the managed session instead of surfacing an unhandled rejection
+					// (mirrors cancel() and the implicit-cancel guard above).
 					cleanup.catch(async (error: unknown) => {
 						logger.warn("ACP cancel cleanup timed out; closing session", {
 							sessionId: record.protocolSessionId,
@@ -1345,7 +1352,12 @@ export class AcpAgent implements Agent {
 				// flight on the session still lands on AgentSession's busy guard. Type that
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
+				const owningTurn = record.promptTurn;
 				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
+					if (!this.#ownsSettlement(record, owningTurn)) {
+						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
+						return;
+					}
 					this.#finishPrompt(
 						record,
 						undefined,
@@ -1395,18 +1407,37 @@ export class AcpAgent implements Agent {
 	}
 
 	#trackPromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
-		const handling = this.#handlePromptEvent(record, event).catch((error: unknown) => {
+		const turn = record.promptTurn;
+		if (!turn) return;
+		if (event.type === "agent_end")
+			turn.latestTerminalOutcome = this.#resolvePromptOutcome(event, turn.cancelRequested);
+		// Only one terminal handler settles the prompt; it drains the others without waiting on itself.
+		const owner = event.type === "agent_end" && !turn.settlementClaimed;
+		if (owner) turn.settlementClaimed = true;
+		const handling = this.#handlePromptEvent(record, turn, event, owner).catch((error: unknown) => {
 			logger.warn("ACP prompt event handler failed", { error });
 		});
-		record.promptEventHandlers.add(handling);
-		void handling.finally(() => {
-			record.promptEventHandlers.delete(handling);
-		});
+		if (owner) turn.settlementHandler = handling;
+		turn.promptEventHandlers.add(handling);
+		void handling.finally(() => turn.promptEventHandlers.delete(handling));
 	}
 
-	async #waitForPromptEventHandlers(record: ManagedSessionRecord): Promise<void> {
-		while (record.promptEventHandlers.size > 0) {
-			await Promise.allSettled(Array.from(record.promptEventHandlers));
+	/** Whether a turn can still send a subsequent ACP update. */
+	#canDeliver(record: ManagedSessionRecord, turn: PromptTurnState): boolean {
+		return record.promptTurn === turn && !turn.deliveryExpired;
+	}
+
+	/** Whether this active turn can settle normally rather than through cancellation. */
+	#ownsSettlement(record: ManagedSessionRecord, turn: PromptTurnState | undefined): turn is PromptTurnState {
+		return turn !== undefined && record.promptTurn === turn && !turn.cancelRequested && !turn.settled;
+	}
+
+	async #waitForPromptEventHandlers(turn: PromptTurnState | undefined, exclude?: Promise<void>): Promise<void> {
+		if (!turn) return;
+		for (;;) {
+			const pending = [...turn.promptEventHandlers].filter(handler => handler !== exclude);
+			if (pending.length === 0) return;
+			await Promise.allSettled(pending);
 		}
 	}
 
@@ -1436,7 +1467,7 @@ export class AcpAgent implements Agent {
 	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
 		const promptTurn = record.promptTurn;
 		const skillResult = await this.#tryRunSkillCommand(record, text, images);
-		if (skillResult || promptTurn?.cancelRequested) {
+		if (skillResult || !promptTurn || promptTurn.cancelRequested || !this.#canDeliver(record, promptTurn)) {
 			return;
 		}
 
@@ -1445,10 +1476,10 @@ export class AcpAgent implements Agent {
 			sessionManager: record.session.sessionManager,
 			settings: record.session.settings,
 			cwd: record.session.sessionManager.getCwd(),
-			signal: promptTurn?.abortController.signal,
-			output: output => this.#emitCommandOutput(record, output),
-			refreshCommands: () => this.#emitAvailableCommandsUpdate(record),
-			reloadPlugins: () => this.#reloadPluginState(record),
+			signal: promptTurn.abortController.signal,
+			output: output => this.#emitCommandOutput(record, promptTurn, output),
+			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
+			reloadPlugins: () => this.#reloadPluginState(record, promptTurn),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -1476,26 +1507,28 @@ export class AcpAgent implements Agent {
 				// idle. Drain the tracked handlers too, or the prompt response can
 				// overtake its own updates. Same pairing as the `!agentInvoked`
 				// path below.
-				await this.#waitForPromptEventHandlers(record);
+				await this.#waitForPromptEventHandlers(promptTurn);
 			},
 			notifyTitleChanged: async () => {
-				await this.#connection.sessionUpdate({
-					sessionId: record.protocolSessionId,
-					update: {
-						sessionUpdate: "session_info_update",
-						title: record.session.sessionName,
-						updatedAt: new Date().toISOString(),
-					},
-				});
+				await this.#trackCommandDelivery(promptTurn, () =>
+					this.#connection.sessionUpdate({
+						sessionId: record.protocolSessionId,
+						update: {
+							sessionUpdate: "session_info_update",
+							title: record.session.sessionName,
+							updatedAt: new Date().toISOString(),
+						},
+					}),
+				);
 			},
 			notifyConfigChanged: async options => {
 				// Once lifetime delivery is ready, model/thinking events already
 				// push the config update. Keep the pre-bootstrap explicit path.
 				if (options?.handledBySessionEvent && record.lifetimeUpdatesReady) {
-					await this.#waitForPromptEventHandlers(record);
+					await this.#waitForPromptEventHandlers(promptTurn);
 					return;
 				}
-				await this.#pushConfigOptionUpdate(record);
+				await this.#trackCommandDelivery(promptTurn, () => this.#pushConfigOptionUpdate(record));
 			},
 		});
 		if (promptTurn?.cancelRequested) return;
@@ -1510,11 +1543,13 @@ export class AcpAgent implements Agent {
 				// `session/prompt` request never resolves (#9206).
 				if (!residualAgentInvoked) {
 					await this.#waitForExtensionUserMessages(record, residualBaseline);
-					await this.#waitForPromptEventHandlers(record);
+					await this.#waitForPromptEventHandlers(promptTurn);
+					if (!this.#ownsSettlement(record, promptTurn)) return;
 					this.#finishPrompt(record, { stopReason: "end_turn" });
 				}
 				return;
 			}
+			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, {
 				stopReason: "end_turn",
 				usage: this.#buildTurnUsage(
@@ -1535,7 +1570,8 @@ export class AcpAgent implements Agent {
 		// only then is `false` proof that the slash command was purely local.
 		if (!agentInvoked) {
 			await this.#waitForExtensionUserMessages(record, extensionPromptBaseline);
-			await this.#waitForPromptEventHandlers(record);
+			await this.#waitForPromptEventHandlers(promptTurn);
+			if (!this.#ownsSettlement(record, promptTurn)) return;
 			this.#finishPrompt(record, { stopReason: "end_turn" });
 		}
 	}
@@ -1627,16 +1663,37 @@ export class AcpAgent implements Agent {
 		if (promptTurn.cleanup) {
 			return promptTurn.cleanup;
 		}
+		// The abort may have finished while an accepted client update is still draining.
+		// A second cancel or close must not start another abort in that window.
+		if (promptTurn.cancelRequested) return Promise.resolve();
 		promptTurn.cancelRequested = true;
 		promptTurn.abortController.abort();
 		promptTurn.unsubscribe?.();
 		const cleanup = this.#runCancelCleanup(record, promptTurn, reason);
 		promptTurn.cleanup = cleanup;
+		void this.#finishCancelledAfterHandlers(record, promptTurn);
+		return cleanup;
+	}
+
+	/** Wait only for updates already accepted before unsubscribe, with the cancel cleanup bound. */
+	async #finishCancelledAfterHandlers(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
+		const acceptedHandlers = [...promptTurn.promptEventHandlers];
+		const deadline = Promise.withResolvers<void>();
+		const timer = setTimeout(deadline.resolve, this.#cancelCleanupTimeoutMs);
+		try {
+			const expired = await Promise.race([
+				Promise.allSettled(acceptedHandlers).then(() => false),
+				deadline.promise.then(() => true),
+			]);
+			if (expired) promptTurn.deliveryExpired = true;
+		} finally {
+			clearTimeout(timer);
+		}
+		if (record.promptTurn !== promptTurn || promptTurn.settled) return;
 		this.#finishPrompt(record, {
 			stopReason: "cancelled",
 			usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 		});
-		return cleanup;
 	}
 
 	async #runCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState, reason: string): Promise<void> {
@@ -2012,7 +2069,6 @@ export class AcpAgent implements Agent {
 			toolArgsById: new Map(),
 			extensionsConfigured: false,
 			closedError: undefined,
-			promptEventHandlers: new Set(),
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
@@ -2075,13 +2131,14 @@ export class AcpAgent implements Agent {
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
-		record.promptEventHandlers.add(delivery);
+		const turn = record.promptTurn;
+		turn?.promptEventHandlers.add(delivery);
 		void delivery.then(
 			() => {
-				record.promptEventHandlers.delete(delivery);
+				turn?.promptEventHandlers.delete(delivery);
 			},
 			error => {
-				record.promptEventHandlers.delete(delivery);
+				turn?.promptEventHandlers.delete(delivery);
 				logger.warn("Failed to deliver ACP lifetime update", {
 					acpSessionId: record.protocolSessionId,
 					eventType,
@@ -2128,9 +2185,13 @@ export class AcpAgent implements Agent {
 		return storedSession.path;
 	}
 
-	async #handlePromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): Promise<void> {
-		const promptTurn = record.promptTurn;
-		if (!promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
+	async #handlePromptEvent(
+		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState,
+		event: AgentSessionEvent,
+		settlementOwner: boolean,
+	): Promise<void> {
+		if (record.promptTurn !== promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
 			return;
 		}
 
@@ -2159,6 +2220,7 @@ export class AcpAgent implements Agent {
 			cwd: record.session.sessionManager.getCwd(),
 			resolveImageData: resolveImageDataForAcp,
 		})) {
+			if (!this.#canDeliver(record, promptTurn)) return;
 			const delivery = this.#connection.sessionUpdate(notification);
 			if (streamedAssistantError) {
 				// Resolves true only once the error chunk actually reached the
@@ -2172,6 +2234,7 @@ export class AcpAgent implements Agent {
 			}
 			await delivery;
 		}
+		if (!this.#canDeliver(record, promptTurn)) return;
 		if (event.type === "tool_execution_end") {
 			record.toolArgsById.delete(event.toolCallId);
 		}
@@ -2179,15 +2242,22 @@ export class AcpAgent implements Agent {
 
 		if (event.type === "agent_end") {
 			await this.#flushMissedFinalAssistantText(record, event);
-			await this.#flushUnreportedTurnError(record, event);
-			await this.#emitEndOfTurnUpdates(record);
+			if (!this.#canDeliver(record, promptTurn)) return;
+			await this.#flushUnreportedTurnError(record, promptTurn, event);
+			if (!this.#canDeliver(record, promptTurn)) return;
+			await this.#emitEndOfTurnUpdates(record, promptTurn);
+			if (!settlementOwner) return;
 			await this.#waitForAcpPromptIdle(record, promptTurn);
-			// A follow-up turn's `agent_end` handler can settle the prompt first; this
-			// handler must not then reset or settle the next prompt's state.
-			if (promptTurn.settled) return;
+			if (promptTurn.cancelRequested) return;
+			await this.#waitForPromptEventHandlers(promptTurn, promptTurn.settlementHandler);
+			if (promptTurn.cancelRequested) return;
+			// Cancellation may have settled this prompt while the owner was waiting.
+			// Never reset or settle a subsequent prompt's state.
+			if (record.promptTurn !== promptTurn || promptTurn.settled) return;
 			record.liveMessageId = undefined;
 			record.liveMessageProgress = undefined;
-			const outcome = this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
+			const outcome =
+				promptTurn.latestTerminalOutcome ?? this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
 			if (outcome instanceof RequestError) {
 				this.#finishPrompt(record, undefined, outcome);
 				return;
@@ -2256,12 +2326,14 @@ export class AcpAgent implements Agent {
 	 */
 	async #flushUnreportedTurnError(
 		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState,
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 	): Promise<void> {
-		const streamedDelivery = record.promptTurn?.errorTextDelivery;
+		const streamedDelivery = promptTurn.errorTextDelivery;
 		if (streamedDelivery && (await streamedDelivery)) {
 			return;
 		}
+		if (!this.#canDeliver(record, promptTurn)) return;
 		const lastAssistant = [...event.messages]
 			.reverse()
 			.find((message): message is AssistantMessage => message.role === "assistant");
@@ -2284,8 +2356,9 @@ export class AcpAgent implements Agent {
 
 	async #waitForAcpPromptIdle(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		for (let pass = 0; pass < ACP_ASYNC_DELIVERY_DRAIN_MAX_PASSES; pass++) {
+			if (promptTurn.settled || promptTurn.cancelRequested) return;
 			await record.session.waitForIdle();
-			if (promptTurn.settled) return;
+			if (promptTurn.settled || promptTurn.cancelRequested) return;
 			const delivered = await record.session.drainAsyncJobDeliveriesForAcp({
 				timeoutMs: ACP_ASYNC_DELIVERY_DRAIN_TIMEOUT_MS,
 			});
@@ -2294,7 +2367,7 @@ export class AcpAgent implements Agent {
 			}
 		}
 
-		await record.session.waitForIdle();
+		if (!promptTurn.settled && !promptTurn.cancelRequested) await record.session.waitForIdle();
 	}
 
 	#prepareLiveAssistantMessage(record: ManagedSessionRecord, event: AgentSessionEvent): void {
@@ -2403,18 +2476,29 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #emitCommandOutput(record: ManagedSessionRecord, text: string): Promise<void> {
-		if (!text) {
-			return;
+	/** Track command deliveries already in flight when cancellation begins. */
+	async #trackCommandDelivery(turn: PromptTurnState, send: () => Promise<void>): Promise<void> {
+		const delivery = send();
+		turn.promptEventHandlers.add(delivery);
+		try {
+			await delivery;
+		} finally {
+			turn.promptEventHandlers.delete(delivery);
 		}
-		await this.#connection.sessionUpdate({
-			sessionId: record.protocolSessionId,
-			update: {
-				sessionUpdate: "agent_message_chunk",
-				content: { type: "text", text },
-				messageId: crypto.randomUUID(),
-			},
-		});
+	}
+
+	async #emitCommandOutput(record: ManagedSessionRecord, turn: PromptTurnState, text: string): Promise<void> {
+		if (!text || turn.cancelRequested || !this.#canDeliver(record, turn)) return;
+		await this.#trackCommandDelivery(turn, () =>
+			this.#connection.sessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: {
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text },
+					messageId: crypto.randomUUID(),
+				},
+			}),
+		);
 	}
 
 	#assertAbsoluteCwd(cwd: string): void {
@@ -2862,11 +2946,12 @@ export class AcpAgent implements Agent {
 	}
 
 	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord): Promise<void> {
+		const availableCommands = await this.#buildAvailableCommands(record.session);
 		await this.#connection.sessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "available_commands_update",
-				availableCommands: await this.#buildAvailableCommands(record.session),
+				availableCommands,
 			},
 		});
 	}
@@ -2878,21 +2963,22 @@ export class AcpAgent implements Agent {
 	 * session's slash-command state, then re-advertises commands so the client
 	 * sees newly installed/disabled plugins.
 	 */
-	async #reloadPluginState(record: ManagedSessionRecord): Promise<void> {
+	async #reloadPluginState(record: ManagedSessionRecord, turn: PromptTurnState): Promise<void> {
 		const cwd = record.session.sessionManager.getCwd();
 		const projectPath = await resolveActiveProjectRegistryPath(cwd);
 		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
 		await refreshAgentDiscovery(cwd, record.session.effectiveExtensionRoots);
 		await record.session.refreshSkillsAndCommands();
-		await this.#emitAvailableCommandsUpdate(record);
+		await this.#trackCommandDelivery(turn, () => this.#emitAvailableCommandsUpdate(record));
 	}
 
-	async #emitEndOfTurnUpdates(record: ManagedSessionRecord): Promise<void> {
+	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
 		const sessionId = record.protocolSessionId;
 
 		const contextUsage = record.session.getContextUsage();
 		if (contextUsage) {
 			const cost = await this.#sessionTreeCost(record);
+			if (!this.#canDeliver(record, promptTurn)) return;
 			await this.#connection.sessionUpdate({
 				sessionId,
 				update: {
@@ -2904,6 +2990,7 @@ export class AcpAgent implements Agent {
 			});
 		}
 
+		if (!this.#canDeliver(record, promptTurn)) return;
 		await this.#connection.sessionUpdate({
 			sessionId,
 			update: {
