@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added an opt-in decision layer (`decision.*`, off by default) that asks the judge which skills each task needs and hints or loads them with the request; see [docs/decision-layer.md](https://github.com/can1357/oh-my-pi/blob/main/docs/decision-layer.md) ([#19056](https://github.com/can1357/oh-my-pi/pull/19056) by [@Xytronix](https://github.com/Xytronix))
+- Added decision-layer tool preflight (`decision.tools.mode`, off by default): before the first request of a task, the judge picks which mounted tool commands, including connected MCP server tools, the task needs and names them or delivers their `--help` with the request; see [docs/decision-layer.md](https://github.com/can1357/oh-my-pi/blob/main/docs/decision-layer.md#tools) ([#19057](https://github.com/can1357/oh-my-pi/pull/19057) by [@Xytronix](https://github.com/Xytronix))
 - Added the `compat.supportsNoneToolChoice` boolean option to the `models.yml` schema for Anthropic-compatible endpoints that ignore `tool_choice: { type: "none" }` ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
 - Added `tools.approvalKeys: strict` so approval prompts ignore Enter and the arrow keys and answer only to a click, the approve key (Ctrl+Enter) or Esc ([#21419](https://github.com/can1357/oh-my-pi/issues/21419))
 - Added `agent://peers` details (cwd, session file and ID, last activity) and `agent://peers?json` ([#21567](https://github.com/can1357/oh-my-pi/issues/21567))

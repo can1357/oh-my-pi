@@ -13,6 +13,9 @@ If a skill applies, you MUST read `skill://<name>` before proceeding.
 {% endfor %}
 </skills>
 {% endif %}
+{% if skillDiscoveryInstruction %}
+{{skillDiscoveryInstruction}}
+{% endif %}
 {% if hasSkillUriAccess %}
 {% if not skills %}
 Loaded skills remain addressable as `skill://<name>`.
