@@ -9,7 +9,7 @@ import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { getUpstreamPin, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
-import { AUTO_PREWALK_ESCALATE_TIMEOUT_MS, type AutoPrewalkDecision } from "../auto-prewalk/classifier";
+import type { AutoPrewalkDecision } from "../auto-prewalk/classifier";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -28,13 +28,13 @@ import { isMCPToolName } from "../tools/builtin-names";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { PlanProposalHandler } from "../tools/resolve";
-import { toolCommandDispatches } from "../tools/tool-commands";
+import { TOOL_COMMAND_TRANSPORT_TOOLS, toolCommandDispatches } from "../tools/tool-commands";
 import { ToolError } from "../tools/tool-errors";
 import type { PlanYolo, Prewalk } from "./agent-session-types";
 import { PREWALK_PLAN_MESSAGE_TYPE } from "./messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { cfgPrewalkAuto, cfgPrewalkAutoTarget, PREWALK_INITIAL_TARGET } from "./settings";
+import { cfgPrewalkAuto, cfgPrewalkAutoTarget, cfgPrewalkEscalateTimeoutMs, PREWALK_INITIAL_TARGET } from "./settings";
 const PREWALK_CONTINUE_MESSAGE_TYPE = "prewalk-continue";
 const PREWALK_CHECKLIST_MESSAGE_TYPE = "prewalk-checklist";
 
@@ -76,6 +76,16 @@ function prewalkImplementationTool(result: ToolResultMessage): string | undefine
 	return toolCommandDispatches(result.toolName, result).find(
 		dispatch => dispatch.mode === "execute" && dispatch.tier === "write" && dispatch.readOnlyHint !== true,
 	)?.tool;
+}
+
+/**
+ * Whether a session limited to `toolNames` can make a call {@link prewalkImplementationTool} counts. Without one the
+ * hand-off never fires, so arming would only steer plan/continue nudges the agent cannot act on (issue #16385).
+ */
+export function canArmPrewalkHandoff(toolNames: readonly string[]): boolean {
+	return toolNames.some(
+		name => Object.hasOwn(PREWALK_ACTION_TOOLS, name) || Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, name),
+	);
 }
 
 /** Capabilities the prewalk coordinator borrows from its owning session. */
@@ -365,7 +375,7 @@ export class PrewalkCoordinator {
 		const baselineThinkingLevel = this.#host.configuredThinkingLevel() ?? ThinkingLevel.Inherit;
 		const epoch = this.#selectionEpoch;
 		const prepared = this.#host.prepareAutoPrewalkPlanner(planner.target);
-		const decision = await this.#judge(request, signal, AUTO_PREWALK_ESCALATE_TIMEOUT_MS);
+		const decision = await this.#judge(request, signal, cfgPrewalkEscalateTimeoutMs.get(this.#host.settings));
 		if (!baseline || !decision?.arm) return decision;
 		const model = await prepared;
 		if (typeof model === "string") {

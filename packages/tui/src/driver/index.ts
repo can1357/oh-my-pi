@@ -11,9 +11,11 @@ import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { restoreTerminalStderr, suppressTerminalStderr } from "@oh-my-pi/pi-utils/stderr-guard";
 import { setJamoWidth } from "../text/width";
 import { resolveJamoWidth } from "./caps/identity";
+import { isWsl } from "./caps/env";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
 import { kittyPlaceholdersSupported, TerminalImages } from "./images";
 import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
+import { isHerdrDesktopTerminal } from "./mux/detect";
 import {
 	FrameWriter,
 	type OutputSink,
@@ -36,7 +38,7 @@ export interface TerminalDriverOptions extends ProcessInputOptions {
 	readonly sink?: OutputSink | StreamSink;
 	/** Retained history after a settled resize. Default: `PI_TUI_RESIZE_SCROLLBACK`, else `preserve`. */
 	readonly resizeScrollback?: ResizeScrollback;
-	/** Repaint in place after resizes. Default: `PI_TUI_RESIZE_IN_PLACE`, else Warp outside multiplexers/ConPTY, or Herdr (see #8433: an alt-screen switch toggles Herdr's scrollbar gutter and width, looping the resize). */
+	/** Repaint in place after resizes. Default: `PI_TUI_RESIZE_IN_PLACE`, else Warp outside multiplexers/ConPTY, Herdr (see #8433: an alt-screen switch toggles Herdr's scrollbar gutter and width, looping the resize), or a Herdr desktop (herdr-core) terminal outside multiplexers and native Windows ConPTY (see #21099: the core keeps the history, and an ED3 replay erases it). */
 	readonly inPlaceResize?: boolean;
 	/** Quiet window ending a resize burst, in ms. */
 	readonly resizeSettleMs?: number;
@@ -251,9 +253,18 @@ export function createTerminalDriver(
 		warp,
 		// Herdr: an alt-screen switch toggles its scrollbar gutter (#8433), changing pane width by one
 		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.
+		// Herdr desktop (herdr-core) keeps each terminal's history server-side; ED3 plus a replay
+		// would erase it, leaving only the screen (#21099). Excluded: a grid-owning mux inside it
+		// (Orca, an outer app, is none, as in TerminalInput's pty-size check) and native Windows
+		// ConPTY, whose conhost re-emits the viewport as for Warp. In WSL the core's own Linux pty,
+		// not conhost, sits in between.
 		inPlaceResize: () =>
 			forcedInPlace ??
-			((warp() && !multiplexed() && !terminal.identity.conpty) || terminal.identity.multiplexer === "herdr"),
+			((warp() && !multiplexed() && !terminal.identity.conpty) ||
+				terminal.identity.multiplexer === "herdr" ||
+				(isHerdrDesktopTerminal(env) &&
+					(terminal.identity.multiplexer === null || terminal.identity.multiplexer === "orca") &&
+					!(terminal.identity.conpty && !isWsl(env, process.platform)))),
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
 			resizeScrollback === "rebuild" &&
@@ -428,7 +439,10 @@ export function createTerminalDriver(
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
-			if (running) writer.writeRaw(data);
+			if (!running) return;
+			writer.writeRaw(data);
+			// Native (TSP) frames never pass `present`: a terminal that stopped reading them must still read as gone.
+			if (stream) sampleStall(stream.pending());
 		},
 		onInput(listener) {
 			inputListeners.add(listener);

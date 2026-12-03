@@ -552,18 +552,6 @@ export class ContextViewerModel {
 		if (from !== "entry" || this.state !== "entry") this.touch();
 		return true;
 	}
-
-	/** Keys the viewer takes from the modal focus path. */
-	capturesInput(key: string): boolean {
-		const id = listKeyId(key);
-		return (
-			id === "escape" ||
-			id === "up" ||
-			id === "down" ||
-			id === "enter" ||
-			(this.state === "entry" && (id === "pageUp" || id === "pageDown"))
-		);
-	}
 }
 
 // ─── Native tree ────────────────────────────────────────────────────────────

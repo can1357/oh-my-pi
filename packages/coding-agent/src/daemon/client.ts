@@ -14,6 +14,7 @@ import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnoent, isPidAlive, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
+import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
 import {
 	compareDaemonBuilds,
@@ -39,6 +40,7 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "./protocol";
+import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from "./start-failure";
 
 export { canonicalProjectDir };
 
@@ -49,8 +51,8 @@ const START_TIMEOUT_MS = 10_000;
 const DIAL_RETRY_MS = 50;
 /**
  * Spawn again when nothing answered this long after the last spawn: that daemon
- * may have lost the lock to one that was still exiting. Extra spawns are
- * harmless; the lock admits one.
+ * may have lost the lock to one that was still exiting. Also how long one
+ * client's launch claim holds back every other client's spawn.
  */
 const RESPAWN_MS = 1_000;
 const HELLO_TIMEOUT_MS = 10_000;
@@ -219,9 +221,8 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, o
 }
 
 function unreachableError(lastError: Error | undefined): Error {
-	const where = daemonTcpAddress() ? `${DAEMON_TCP_ENV}=${process.env[DAEMON_TCP_ENV]}` : daemonEndpoint();
 	return new Error(
-		`The omp daemon did not answer at ${where} within ${START_TIMEOUT_MS / 1000}s: ` +
+		`The omp daemon did not answer at ${daemonAddress()} within ${START_TIMEOUT_MS / 1000}s: ` +
 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
 			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
 	);
@@ -689,14 +690,15 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	/**
-	 * Dial and hello until a daemon welcomes this client. Concurrent spawners
-	 * race; the daemon's single-instance lock picks one and every client
-	 * converges on it. A daemon that refuses new clients while it exits is
-	 * waited out, then replaced when `mode` is `start`.
+	 * Dial and hello until a daemon welcomes this client. In `start` mode a
+	 * daemon re-exec'ing in place is waited for; otherwise the client holding
+	 * the shared launch claim spawns one, and the daemon's single-instance lock
+	 * settles any remaining race. A daemon that refuses new clients while it
+	 * exits is waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
 		const deadline = Date.now() + START_TIMEOUT_MS;
-		let spawnedAt: number | undefined;
+		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
 			let conn: IpcConnection | undefined;
@@ -705,9 +707,16 @@ class DaemonConnection implements DaemonClient {
 			} catch (error) {
 				lastError = toError(error);
 				if (mode === "probe") throw lastError;
-				if (mode === "start" && (spawnedAt === undefined || Date.now() - spawnedAt >= RESPAWN_MS)) {
-					spawnDaemon();
-					spawnedAt = Date.now();
+				if (mode === "start" && (launchCheckedAt === undefined || Date.now() - launchCheckedAt >= RESPAWN_MS)) {
+					// A recent failed start (ours or any other caller's) holds back the next one.
+					const failure = await readStartFailure();
+					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
+					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
+						throw startBackoffError(failure);
+					}
+					launchCheckedAt = Date.now();
+					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
+					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
 				}
 			}
 			if (conn) {
@@ -717,7 +726,7 @@ class DaemonConnection implements DaemonClient {
 					if (!(error instanceof DaemonTransientError) || mode === "probe") throw error;
 					// The answering daemon was exiting; the next one may need spawning.
 					lastError = error;
-					spawnedAt = undefined;
+					launchCheckedAt = undefined;
 				}
 			}
 			if (Date.now() >= deadline) throw unreachableError(lastError);
@@ -1014,11 +1023,18 @@ class DaemonConnection implements DaemonClient {
 let shared: Promise<DaemonConnection> | undefined;
 let cancelExitCleanup: (() => void) | undefined;
 
-/** Process-shared daemon client; spawns the daemon if absent and upgrades an older one. */
-export function daemonClient(): Promise<DaemonClient> {
-	if (!shared) {
-		const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: true });
-		const pending = client.connect().then(() => client);
+/**
+ * Process-shared daemon client; spawns the daemon if absent and upgrades an older one.
+ * `startup-only` returns a temporary connection that the caller must close.
+ */
+export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
+	const startupOnly = mode === "startup-only";
+	if (!startupOnly && shared) return shared;
+	const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: !startupOnly });
+	const pending = client.connect().then(() => client);
+	if (startupOnly) {
+		pending.catch(() => client.close());
+	} else {
 		shared = pending;
 		pending.then(bindBoardEntries, () => {});
 		pending.catch(() => {
@@ -1027,7 +1043,7 @@ export function daemonClient(): Promise<DaemonClient> {
 		});
 		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
 	}
-	return shared;
+	return pending;
 }
 
 /**

@@ -69,7 +69,7 @@ import {
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
-import { cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
+import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
@@ -375,6 +375,7 @@ class FakeAgentSession {
 	getEvalPreludes = (): [] => [];
 	isFastModeEnabled = (): boolean => this.fastMode;
 	isUltrafastModeEnabled = (): boolean => false;
+	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
@@ -1599,6 +1600,31 @@ describe("ACP agent", () => {
 		]);
 	});
 
+	it("replays recorded tool intents as _meta.intent", async () => {
+		const { updates } = await replay([
+			userMessage("run tests"),
+			{
+				...makeAssistantMessage(""),
+				content: [
+					{
+						type: "toolCall",
+						id: "toolu_bash",
+						name: "bash",
+						arguments: { command: "npm test" },
+						intent: "Running tests",
+					},
+					{ type: "toolCall", id: "toolu_read", name: "read", arguments: { path: "a.ts" } },
+				],
+				stopReason: "toolUse",
+			},
+			toolResult("toolu_bash", "bash", "tests passed"),
+		]);
+		const [bash] = toolUpdates(updates, "toolu_bash").filter(update => update.sessionUpdate === "tool_call");
+		expect(bash).toMatchObject({ title: "$ npm test", _meta: { intent: "Running tests" } });
+		const [read] = toolUpdates(updates, "toolu_read").filter(update => update.sessionUpdate === "tool_call");
+		expect(read?._meta?.intent).toBeUndefined();
+	});
+
 	it("does not replay internal peer messages to ACP clients", async () => {
 		const { updates } = await replay([
 			userMessage("Delegate this task"),
@@ -2766,6 +2792,34 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 			expect(namesOf(refreshSpy.mock.calls[0]?.[0])).toEqual([]);
 			await pollUntil(() => refreshSpy.mock.calls.length > 1);
 			expect(namesOf(refreshSpy.mock.calls.at(-1)?.[0])).toEqual([`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`]);
+		} finally {
+			refreshSpy.mockRestore();
+		}
+	}, 15_000);
+
+	it("loads on-disk servers named in mcp.acpServers alongside the host's, host winning on a name clash (#16783)", async () => {
+		const harness = await createHarness();
+		cfgMcpStartupTimeoutMs.set(Settings.instance, 5_000);
+		cfgMcpAcpServers.set(Settings.instance, ["delayed", "omp_acp_disk_16783"]);
+		const fixture = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
+		await Bun.write(
+			path.join(harness.cwdA, ".mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					// The host's `delayed` must win: this on-disk entry would never connect.
+					delayed: { type: "stdio", command: "/nonexistent/omp-fixture-binary" },
+					omp_acp_disk_16783: fixture,
+					omp_acp_unlisted_16783: fixture,
+				},
+			}),
+		);
+		const refreshSpy = spyOn(FakeAgentSession.prototype, "refreshMCPTools");
+		try {
+			await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [delayedServer] });
+			expect(namesOf(refreshSpy.mock.calls[0]?.[0]).sort()).toEqual([
+				`mcp__delayed_${DELAYED_MCP_TOOL_NAME}`,
+				`mcp__omp_acp_disk_16783_${DELAYED_MCP_TOOL_NAME}`,
+			]);
 		} finally {
 			refreshSpy.mockRestore();
 		}
