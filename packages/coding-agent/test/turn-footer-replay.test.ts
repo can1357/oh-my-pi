@@ -5,6 +5,7 @@ import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { footerTitles, withRole } from "./helpers/turn-footers";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const AT = new Date(2026, 0, 2, 3, 4, 5).getTime();
@@ -21,26 +22,6 @@ function assistant(content: string | typeof call, input: number, output: number,
 		timestamp,
 		completedAt: timestamp + 1_000,
 	};
-}
-
-/** Every node under `node` (itself included) with native role `role`. */
-function withRole(node: UiNode, role: string): UiNode[] {
-	return untrack(() => {
-		const own = (node.props() as { role?: unknown }).role === role ? [node] : [];
-		return [...own, ...node.children().flatMap(child => withRole(child, role))];
-	});
-}
-
-/** Title of every turn usage footer under `nodes`, in order. */
-function footerTitles(nodes: readonly UiNode[]): unknown[] {
-	return nodes.flatMap(node =>
-		withRole(node, "omp.turn.usage").map(footer =>
-			untrack(() => {
-				const props = footer.props();
-				return "title" in props ? props.title : undefined;
-			}),
-		),
-	);
 }
 
 /** Every `text` prop under `node` (text and prose nodes), joined. */

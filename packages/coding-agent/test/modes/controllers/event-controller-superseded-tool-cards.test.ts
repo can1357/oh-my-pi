@@ -6,7 +6,6 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
-import { type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import { renderRows, transcriptText } from "../../helpers/mode-terminal";
 import {
 	assistantMessage,
@@ -16,6 +15,7 @@ import {
 	useInteractiveMode,
 	zeroUsage,
 } from "../../helpers/tcodingagen17";
+import { footerTitles } from "../../helpers/turn-footers";
 
 const CMD = "which psql";
 const READ_PATH = "src/index.ts";
@@ -29,14 +29,6 @@ const readCall = (id: string, path = READ_PATH): ToolCall => ({
 });
 const reply = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"]) =>
 	assistantMessage(content, { stopReason, timestamp: 2 });
-
-/** Every node under `node` (itself included) with native role `role`. */
-function withRole(node: UiNode, role: string): UiNode[] {
-	return untrack(() => {
-		const own = (node.props() as { role?: unknown }).role === role ? [node] : [];
-		return [...own, ...node.children().flatMap(child => withRole(child, role))];
-	});
-}
 
 describe("EventController retracts tool cards of superseded turns", () => {
 	const fixture = useInteractiveMode({ streaming: true });
@@ -90,12 +82,7 @@ describe("EventController retracts tool cards of superseded turns", () => {
 	const billed = (input: number) => ({ ...zeroUsage, input, output: 10, totalTokens: input + 10 });
 	const answer = (text: string, stopReason: AssistantMessage["stopReason"], input: number) =>
 		assistantMessage(text, { stopReason, timestamp: 2, usage: billed(input) });
-	const footers = () =>
-		fixture.mode.shell.transcript
-			.blocks()
-			.flatMap(block =>
-				withRole(block.node, "omp.turn.usage").map(footer => (footer.props() as { title?: unknown }).title),
-			);
+	const footers = () => footerTitles(fixture.mode.shell.transcript.blocks().map(block => block.node));
 
 	it("keeps a TTSR-rewound request inside the turn: one usage line, at the turn's end", async () => {
 		await send({ type: "agent_start" });
