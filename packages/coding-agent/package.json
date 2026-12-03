@@ -336,6 +336,22 @@
 			"types": "./src/if-bench/*.ts",
 			"import": "./src/if-bench/*.ts"
 		},
+		"./wm-bench": {
+			"types": "./src/wm-bench/index.ts",
+			"import": "./src/wm-bench/index.ts"
+		},
+		"./wm-bench/*": {
+			"types": "./src/wm-bench/*.ts",
+			"import": "./src/wm-bench/*.ts"
+		},
+		"./size-bench": {
+			"types": "./src/size-bench/index.ts",
+			"import": "./src/size-bench/index.ts"
+		},
+		"./size-bench/*": {
+			"types": "./src/size-bench/*.ts",
+			"import": "./src/size-bench/*.ts"
+		},
 		"./eval/js/*": {
 			"types": "./src/eval/js/*.ts",
 			"import": "./src/eval/js/*.ts"
