@@ -329,6 +329,31 @@ describe("pi.sendUserMessage with expand", () => {
 		]);
 	});
 
+	it("keeps an image sent with /skill: in the skill's draft, as a typed /skill: with an image does", async () => {
+		const skill = await writeReviewerSkill();
+		const { api, session, started } = await start({ skills: [skill] });
+		const image = {
+			type: "image" as const,
+			mimeType: "image/png",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+		};
+
+		expect(
+			await api.sendUserMessage([{ type: "text", text: "/skill:reviewer inspect this" }, image], { expand: true }),
+		).toEqual({ handled: "skill" });
+		await session.waitForIdle();
+
+		const turns = userTurns(started);
+		expect(turns).toHaveLength(1);
+		// The model gets the skill's own message with the image ...
+		expect(turns[0]).toMatchObject({
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: [{ type: "text", text: expect.stringContaining("Review the supplied code.") }, { type: "image" }],
+		});
+		// ... and the draft the transcript row and the queue chip show holds the image's chip.
+		expect(turns[0]).toMatchObject({ details: { richText: expect.arrayContaining([{ type: "image", n: 1 }]) } });
+	});
+
 	it("sends slash text that names no command to the model, as typed input does", async () => {
 		const { api, session, started } = await start();
 		// Both shapes: a bare `/name` word, and prose that starts with an absolute path.
