@@ -179,6 +179,23 @@ describe("executeBash", () => {
 		expect(presentation.watches?.some(watch => watch.name === "v")).toBe(true);
 	});
 
+	it.each([
+		{ streams: "stdout and stderr", firstRedirect: "", firstOrigin: undefined },
+		{ streams: "two stderr writers", firstRedirect: " >&2", firstOrigin: 2 },
+	])("preserves byte origins when $streams form one UTF-8 character", async ({ firstRedirect, firstOrigin }) => {
+		// One capture segment: EOF between the writes would flush the incomplete scalar.
+		const command = `{ printf '\\303'${firstRedirect}; printf '\\251' >&2; }`;
+		const result = await run(command, { onTrace: () => {} });
+		expect(result.output).toBe("é");
+		const entry = result.trace?.history?.find(event => event.kind === "Output" && event.text === "é");
+		expect(entry?.fd).toBe(1);
+		expect(entry?.origin_fd).toBe(firstOrigin);
+		expect(entry?.contributors?.map(({ bytes, origin_fd }) => [bytes, origin_fd])).toEqual([
+			[[0xc3], firstOrigin],
+			[[0xa9], 2],
+		]);
+	});
+
 	it("omits minimizer options when the feature is disabled", () => {
 		expect(
 			buildMinimizerOptions({
