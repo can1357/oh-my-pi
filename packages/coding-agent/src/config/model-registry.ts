@@ -59,10 +59,12 @@ import {
 } from "@oh-my-pi/pi-catalog/model-cache";
 import {
 	createModelManager,
+	DEFAULT_CACHE_TTL_MS,
 	fingerprintStaticModels,
 	type ModelManagerOptions,
 	type ModelRefreshStrategy,
 	resolveProviderModels,
+	shouldFetchRemoteSources,
 } from "@oh-my-pi/pi-catalog/model-manager";
 import {
 	getBundledCatalogHash,
@@ -146,8 +148,6 @@ import {
 	unservedOverrideKind,
 } from "./model-patch";
 import {
-	BUILT_IN_DISCOVERY_CACHE_TTL_MS,
-	BUILT_IN_DISCOVERY_NON_AUTHORITATIVE_RETRY_MS,
 	type BuiltInDiscoveryResult,
 	getOAuthCredentialsForProvider,
 	isAuthenticated,
@@ -296,7 +296,7 @@ function startupModelCacheInput(options: ModelManagerOptions<Api>): string {
 
 function startupModelCacheFresh(state: ProviderDiscoveryState, options: ModelManagerOptions<Api>): boolean {
 	const age = (options.now?.() ?? Date.now()) - (state.fetchedAt ?? Number.NEGATIVE_INFINITY);
-	return age >= 0 && age <= (options.cacheTtlMs ?? BUILT_IN_DISCOVERY_CACHE_TTL_MS);
+	return age >= 0 && age <= (options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
 }
 
 interface ConfiguredModelDiscoveryResult {
@@ -1421,10 +1421,7 @@ export class ModelRegistry {
 			await this.#backgroundRefresh;
 			changed = true;
 		}
-		if (
-			this.#lastOnlineRefreshAt !== undefined &&
-			Date.now() - this.#lastOnlineRefreshAt >= BUILT_IN_DISCOVERY_CACHE_TTL_MS
-		) {
+		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
 			// Providers whose cache is still fresh (another process refreshed them)
 			// replay it; only expired ones fetch. Opening a picker lifts no
 			// retry-fallback cooldown.
@@ -1684,8 +1681,9 @@ export class ModelRegistry {
 	 * set without reloading static models, so dynamically-discovered models from
 	 * other providers are preserved. No-op when no runtime providers are registered.
 	 *
-	 * Drives the same SQLite model cache as built-in providers, so the default
-	 * `online-if-uncached` strategy fetches at most once per cache TTL (24 h).
+	 * Drives the same SQLite model cache as built-in providers, so under the default
+	 * `online-if-uncached` strategy a fresh authoritative roster is reused for the
+	 * cache TTL (2 h); a non-authoritative one is retried after five minutes.
 	 */
 	async refreshRuntimeProviders(strategy: ModelRefreshStrategy = "online-if-uncached"): Promise<void> {
 		if (this.#owner) return this.#owner.refreshRuntimeProviders(strategy);
@@ -3471,13 +3469,18 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy,
 	): Promise<ConfiguredModelDiscoveryResult> {
 		const cacheProviderId = this.#configuredDiscoveryCacheProviderId(providerConfig);
-		const cached = readModelCache<Api>(cacheProviderId, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath);
+		const cached = readModelCache<Api>(cacheProviderId, DEFAULT_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
 		const cacheOlderThanConfig = cached !== null && this.#isDiscoveryCacheOlderThanModelsConfig(cached.updatedAt);
 		const bypassFreshCache = providerConfig.discovery.type === "llama.cpp" && strategy === "online-if-uncached";
 		const effectiveStrategy =
 			strategy === "online-if-uncached" && (cacheOlderThanConfig || bypassFreshCache) ? "online" : strategy;
-		const willFetch =
-			effectiveStrategy === "online" || (effectiveStrategy === "online-if-uncached" && cached === null);
+		// The manager's own rule: an expired row, or a non-authoritative one past its retry interval, is refetched.
+		const willFetch = shouldFetchRemoteSources(
+			effectiveStrategy,
+			cached?.fresh === true,
+			cached?.authoritative === true,
+			cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY,
+		);
 		const requiresAuth = !this.#keylessProviders.has(providerConfig.provider);
 		if (requiresAuth && willFetch) {
 			const apiKey = await this.#peekApiKeyForProvider(providerConfig.provider);
@@ -3535,7 +3538,6 @@ export class ModelRegistry {
 			restoreCachedHeaders: cachedHeaderResolver ? () => ({ resolveHeaders: cachedHeaderResolver }) : undefined,
 			cacheDbPath: this.#cacheDbPath,
 			cacheProviderId,
-			cacheTtlMs: 24 * 60 * 60 * 1000,
 			fetchDynamicModels,
 		});
 		const result = await manager.refresh(effectiveStrategy);
@@ -3664,7 +3666,7 @@ export class ModelRegistry {
 			strategy === "offline" && pending.length > 1
 				? readModelCaches<Api>(
 						pending.map(options => options.cacheProviderId ?? options.providerId),
-						BUILT_IN_DISCOVERY_CACHE_TTL_MS,
+						DEFAULT_CACHE_TTL_MS,
 						Date.now,
 						this.#cacheDbPath,
 					)
@@ -3743,16 +3745,10 @@ export class ModelRegistry {
 		// A credential-scoped catalog has no credential-less namespace to probe,
 		// and only its manager can load the account's rows, so it always refreshes.
 		if (strategy === "online-if-uncached" && !authoritative && cacheProviderId !== undefined) {
-			// Mirror shouldFetchRemoteSources: built-in managers use the catalog's
-			// default TTL, so only refresh when the manager will actually fetch.
-			const cache = readModelCache<Api>(
-				cacheProviderId,
-				BUILT_IN_DISCOVERY_CACHE_TTL_MS,
-				Date.now,
-				this.#cacheDbPath,
-			);
+			// Built-in managers use the catalog's default TTL: only refresh when the manager will actually fetch.
+			const cache = readModelCache<Api>(cacheProviderId, DEFAULT_CACHE_TTL_MS, Date.now, this.#cacheDbPath);
 			const cacheAgeMs = cache ? Date.now() - cache.updatedAt : Number.POSITIVE_INFINITY;
-			if (cache?.fresh && (cache.authoritative || cacheAgeMs < BUILT_IN_DISCOVERY_NON_AUTHORITATIVE_RETRY_MS)) {
+			if (!shouldFetchRemoteSources(strategy, cache?.fresh === true, cache?.authoritative === true, cacheAgeMs)) {
 				return peekedKey;
 			}
 		}
@@ -4857,7 +4853,7 @@ export class ModelRegistry {
 			if (staticCollision) return staticCollision;
 			const cache = readModelCache(
 				options.cacheProviderId ?? other,
-				options.cacheTtlMs ?? BUILT_IN_DISCOVERY_CACHE_TTL_MS,
+				options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS,
 				Date.now,
 				this.#cacheDbPath,
 			);
@@ -5680,7 +5676,6 @@ export class ModelRegistry {
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
-				cacheTtlMs: 24 * 60 * 60 * 1000,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {
 					const apiKey = await this.#peekApiKeyForProvider(providerName);
@@ -6022,7 +6017,8 @@ export interface ProviderConfigInput {
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * When present, the result is run through the same SQLite model-cache as
-	 * built-in providers (keyed by provider name, default 24 h TTL).
+	 * built-in providers (keyed by provider name): a successful roster is reused
+	 * for two hours, a failed or partial one is retried after five minutes.
 	 * The factory receives the resolved API key (undefined when unauthenticated).
 	 */
 	fetchDynamicModels?: (
