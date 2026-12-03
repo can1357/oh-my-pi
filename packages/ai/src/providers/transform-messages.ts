@@ -822,8 +822,10 @@ function demotedThinkingBlock(model: Model, thinking: string): TextContent & Dem
  * blocks. Official OpenAI / Codex streams skip live healing, so such spans are
  * stored as plain text. Replayed to an Anthropic-dialect target unsplit, they
  * reach Claude's `reasoning_extraction` classifier and survive the
- * `omitDemotedReasoning` retry; marked as demoted, they are counted and omitted
- * like any other foreign reasoning.
+ * `omitDemotedReasoning` retry; marked as demoted, they are counted, and that
+ * retry omits them. Claude receives no thinking block another model wrote
+ * ({@link dropsForeignThinking}), so these spans are the other models'
+ * reasoning a request to it can still carry.
  *
  * Only the leading run of reasoning spans is split, and only when it closes:
  * a block that opens with prose, leaves a tag span open, or opens another span
@@ -1162,9 +1164,9 @@ export function transformMessages<TApi extends Api>(
 		}
 	}
 	const targetHasReasoningSlot = targetReplaysPlaintextReasoning(model, targetCompat);
-	// Claude reads another model's reasoning only as demoted text, which the
-	// `omitDemotedReasoning` retry can leave out; reasoning the other model wrote
-	// into its visible text must be marked the same way.
+	// Claude receives no thinking block another model wrote (`dropsThinking`
+	// below), but reasoning that model wrote into its visible text still reaches
+	// it; marked as demoted text, the `omitDemotedReasoning` retry can leave it out.
 	const splitsInbandThinking = preferredDialect(model.id) === "anthropic";
 	// Origin-scope sets, accumulated by the normalization map itself (below) so
 	// the scope needs no second transcript walk. Only read via `.has`, so

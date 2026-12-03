@@ -235,7 +235,7 @@ describe("AgentSession Anthropic native compaction", () => {
 		);
 	});
 
-	it("leaves out other models' reasoning the session stopped sending after a refusal", async () => {
+	it("leaves other models' reasoning out of the first request, its refusal retry and compaction", async () => {
 		const refusal = sse("msg_refused", [thinking("Considering")], {
 			stop_reason: "refusal",
 			stop_details: { type: "refusal", category: "reasoning_extraction", explanation: null },
@@ -243,7 +243,7 @@ describe("AgentSession Anthropic native compaction", () => {
 		const [refused, live, compaction] = await record(
 			request => (request === 1 ? refusal : request === 2 ? answer(request) : captured()),
 			async ({ session }) => {
-				// An earlier Kimi turn: its reasoning reaches Claude as text.
+				// An earlier Kimi turn: Claude receives none of its reasoning, from the first request on.
 				const kimiTurn = assistantMessage(
 					[
 						{ type: "thinking", thinking: "kimi private plan", thinkingSignature: "sig-kimi" },
@@ -259,7 +259,7 @@ describe("AgentSession Anthropic native compaction", () => {
 				await expect(session.compact()).rejects.toThrow("captured");
 			},
 		);
-		expect(JSON.stringify(refused.messages)).toContain("kimi private plan");
+		expect(JSON.stringify(refused.messages)).not.toContain("kimi private plan");
 		expect(JSON.stringify(live.messages)).not.toContain("kimi private plan");
 		expectPrefix(compaction, live);
 		expect(JSON.stringify(compaction.messages)).not.toContain("kimi private plan");
