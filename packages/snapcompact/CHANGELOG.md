@@ -4,7 +4,7 @@
 
 ### Changed
 
-- `resolveShape()` takes a reader's frame size from its catalog `snapcompact-frame-size` rule when one applies, below a configured `snapcompactShape`
+- `resolveShape()` takes a reader's frame size from its catalog `snapcompact-frame-size` rule when one applies, below a configured `snapcompactShape` ([#21623](https://github.com/can1357/oh-my-pi/pull/21623) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.2] - 2026-12-03
 
