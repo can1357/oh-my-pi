@@ -524,11 +524,13 @@ struct Lookup {
 }
 
 impl Lookup {
-	/// How `command` runs; `NotFound` when nothing has its name,
-	/// `PermissionDenied` when only files that cannot be executed have it, and
-	/// the error that ends `execvp`'s search ([`crate::sys::execvp_fatal`],
-	/// such as `ELOOP`) where the search meets one first. A name with a slash
-	/// is not searched: its own error is the answer, as `execve`'s.
+	/// How `command` runs; when nothing has its name, the last `PATH`
+	/// candidate's error, as `execvp` ends with it (`NotFound` for a missing
+	/// file, `ENOTDIR` for an entry that is a file); `PermissionDenied` when
+	/// only files that cannot be executed have it; and the error that ends
+	/// `execvp`'s search ([`crate::sys::execvp_fatal`], such as `ELOOP`) where
+	/// the search meets one first. A name with a slash is not searched: its
+	/// own error is the answer, as `execve`'s.
 	fn program(&self, command: &ShellCommand) -> io::Result<Program> {
 		if command.source().is_some() {
 			return Ok(Program::Line);
@@ -547,7 +549,9 @@ impl Lookup {
 			return match executable(cwd.join(name), cwd, false) {
 				Some(Candidate::Runs(file)) => Ok(Program::Path(file)),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
-				Some(Candidate::Refused(errno)) => Err(io::Error::from_raw_os_error(errno)),
+				Some(Candidate::Refused(errno) | Candidate::Missing(errno)) => {
+					Err(io::Error::from_raw_os_error(errno))
+				},
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
@@ -580,20 +584,22 @@ impl Lookup {
 			};
 		}
 		let mut denied = false;
+		// The last candidate's error, unless it was a missing file.
+		let mut last = None;
 		for dir in std::env::split_paths(OsStr::new(path)) {
 			match executable(cwd.join(dir).join(name), cwd, true) {
 				Some(Candidate::Runs(file)) => return Ok(Program::Path(file)),
 				Some(Candidate::Denied) => denied = true,
 				Some(Candidate::Refused(errno)) => return Err(io::Error::from_raw_os_error(errno)),
-				None => {},
+				Some(Candidate::Missing(errno)) => last = Some(errno),
+				None => last = None,
 			}
 		}
-		let kind = if denied {
-			io::ErrorKind::PermissionDenied
-		} else {
-			io::ErrorKind::NotFound
-		};
-		Err(kind.into())
+		Err(match (denied, last) {
+			(true, _) => io::ErrorKind::PermissionDenied.into(),
+			(false, Some(errno)) => io::Error::from_raw_os_error(errno),
+			(false, None) => io::ErrorKind::NotFound.into(),
+		})
 	}
 
 	/// What runs `name` in-process: an engine intrinsic or a shell the engine
@@ -642,6 +648,11 @@ enum Candidate {
 	/// (Unix only, [`crate::sys::execvp_fatal`]).
 	#[cfg_attr(not(unix), expect(dead_code, reason = "only Unix searches as `execvp`"))]
 	Refused(i32),
+	/// A `PATH` candidate `execvp` passes over with this error, other than a
+	/// missing file (`ENOTDIR`: an entry that is a file), which it ends with
+	/// when no later candidate runs (Unix only).
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only Unix searches as `execvp`"))]
+	Missing(i32),
 }
 
 /// What `path` names as a command, as `execve` would take it: `None` for
@@ -649,8 +660,9 @@ enum Candidate {
 /// bit, or a path through a directory the user cannot search (`EACCES`);
 /// [`Candidate::Refused`] where `stat` fails with another error that is
 /// final. For a `PATH` candidate (`searched`), only an error `execvp` does
-/// not pass over is (`ELOOP`, `ENAMETOOLONG`); for a name with a slash,
-/// which `execvp` hands to `execve` once, every error but `ENOENT` is. Only
+/// not pass over is (`ELOOP`, `ENAMETOOLONG`), and one it passes over but a
+/// missing file is [`Candidate::Missing`]; for a name with a slash, which
+/// `execvp` hands to `execve` once, every error but `ENOENT` is final. Only
 /// on Linux is a script also refused for its `#!` interpreter
 /// ([`interpreted`]); elsewhere the run reports it.
 #[cfg(unix)]
@@ -662,7 +674,15 @@ fn executable(path: PathBuf, cwd: &std::path::Path, searched: bool) -> Option<Ca
 		Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
 			return Some(Candidate::Denied);
 		},
-		Err(error) if searched => return crate::sys::execvp_fatal(&error).map(Candidate::Refused),
+		Err(error) if searched => {
+			return match crate::sys::execvp_fatal(&error) {
+				Some(errno) => Some(Candidate::Refused(errno)),
+				None => error
+					.raw_os_error()
+					.filter(|&errno| errno != libc::ENOENT)
+					.map(Candidate::Missing),
+			};
+		},
 		Err(error) => {
 			return error
 				.raw_os_error()

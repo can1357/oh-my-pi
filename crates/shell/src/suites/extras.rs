@@ -478,12 +478,14 @@ async fn nohup_reports_a_command_it_cannot_run_as_coreutils() {
 	}
 }
 
-/// `timeout` and `nohup` find a command as the shell does: a file that
-/// cannot be run earlier on `PATH` is passed over for one that can, as by
-/// GNU's, and a name the shell's hash table holds runs from it.
+/// `timeout` and `nohup` find a command as `execvp` does: a file that cannot
+/// be run earlier on `PATH` is passed over for one that can, as by GNU's, and
+/// the shell's hash table is not consulted, so a program the session ran
+/// (and hashed) that has since moved to a later `PATH` entry runs from
+/// there, as GNU's run it.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timeout_and_nohup_find_a_command_as_the_shell_does() {
+async fn timeout_and_nohup_find_a_command_as_execvp_does() {
 	use std::os::unix::fs::PermissionsExt as _;
 
 	let dir = tempfile::tempdir().unwrap();
@@ -494,22 +496,38 @@ async fn timeout_and_nohup_find_a_command_as_the_shell_does() {
 		std::fs::write(&file, format!("#!/bin/sh\necho {}\n", sub.to_uppercase())).unwrap();
 		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
 	}
+	for sub in ["first", "later"] {
+		std::fs::create_dir(p.join(sub)).unwrap();
+	}
 	let path = format!(
 		"{}:{}:{}",
 		p.join("a").display(),
 		p.join("b").display(),
 		std::env::var("PATH").unwrap()
 	);
+	let moves = format!(
+		"{}:{}:{}",
+		p.join("first").display(),
+		p.join("later").display(),
+		std::env::var("PATH").unwrap()
+	);
+	let (first, later) = (p.join("first/mover"), p.join("later/mover"));
 	for wrapper in ["timeout 5", "nohup"] {
 		let path = [("PATH", path.as_str())];
 		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path, (0, "B\n", "")).await;
-		let command = format!("hash -p /bin/echo myecho; {wrapper} myecho hi");
-		let ran = run(&mut session_in(p, &[]), &command).await;
+
+		let _ = std::fs::remove_file(&later);
+		std::fs::write(&first, "#!/bin/sh\necho MOVED\n").unwrap();
+		std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o755)).unwrap();
+		let command = format!("mover; mv {} {}; {wrapper} mover", first.display(), later.display());
+		let ran = run(&mut session_in(p, &[("PATH", moves.as_str())]), &command).await;
 		assert_eq!(
 			(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
-			(0, "hi\n", ""),
-			"{wrapper}"
+			(0, "MOVED\nMOVED\n", ""),
+			"{wrapper} after the hashed program moved"
 		);
+		let moves = [("PATH", moves.as_str())];
+		assert_wrapper_as_coreutils(p, wrapper, "mover", "C", &moves, (0, "MOVED\n", "")).await;
 	}
 }
 
@@ -563,8 +581,9 @@ async fn timeout_and_nohup_still_run_functions_and_builtins() {
 /// `PATH`, not from `cwd/NAME`: a directory in `cwd` does not turn into
 /// `EACCES`/126 when `PATH` excludes `.`, a directory in a `PATH` entry
 /// yields `EACCES`/126 when nothing runnable follows it (and is passed over
-/// when a runnable file follows), and an empty command name yields
-/// `ENOENT`/127.
+/// when a runnable file follows), a search whose last entry is a file ends
+/// with that entry's `ENOTDIR`/126, as `execvp` ends with the last error,
+/// and an empty command name yields `ENOENT`/127.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_and_nohup_derive_refusal_from_searched_path() {
@@ -588,6 +607,7 @@ async fn timeout_and_nohup_derive_refusal_from_searched_path() {
 	let path_with_dir = [("PATH", inpath.as_str())];
 	let both_path = format!("{}:{}:/bin", p.join("early").display(), p.join("late").display());
 	let path_dir_then_file = [("PATH", both_path.as_str())];
+	let path_then_file = [("PATH", "/bin:/etc/passwd")];
 
 	for (wrapper, prefix) in [
 		("timeout 5", "timeout: failed to run command "),
@@ -604,6 +624,10 @@ async fn timeout_and_nohup_derive_refusal_from_searched_path() {
 
 		assert_wrapper_as_coreutils(p, wrapper, "both", "C", &path_dir_then_file, (0, "LATER\n", ""))
 			.await;
+
+		let enotdir = format!("{prefix}'lastisfile': Not a directory\n");
+		let expected = (126, "", enotdir.as_str());
+		assert_wrapper_as_coreutils(p, wrapper, "lastisfile", "C", &path_then_file, expected).await;
 
 		let empty = format!("{prefix}'': No such file or directory\n");
 		assert_wrapper_as_coreutils(p, wrapper, "", "C", &path_only_bin, (127, "", &empty)).await;

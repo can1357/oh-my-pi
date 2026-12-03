@@ -2077,7 +2077,8 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		k.clock_stale();
 		// bash's `search_for_command`: a `PATH` in the command's temporary
 		// environment bypasses the hash table (lookup and insertion); on
-		// Windows `PATHEXT` changes the same answer.
+		// Windows `PATHEXT` changes the same answer. An `execvp` search
+		// bypasses it too: the program a wrapper stands for searches `PATH`.
 		let windows = k.engine.config().platform == crate::bash::ids::Platform::Windows;
 		let temp_path = st(vp)
 			.assigns
@@ -2087,7 +2088,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		let mut sc = exec::take_scratch(vp);
 		let name = sc.exec.as_ref().map_or_default(|e| e.argv[0].clone());
 		if sc.io.as_ref().is_none_or(|io| io.search.is_none()) {
-			let hashed = if preferred || std_path || temp_path {
+			let hashed = if preferred || std_path || temp_path || execvp {
 				None
 			} else {
 				match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
@@ -2146,7 +2147,8 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						nonexec: None,
 						denied: false,
 						execvp,
-						refused: None,
+						last_error: None,
+						exec_failed: false,
 					});
 				},
 			}
@@ -2169,10 +2171,11 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					io.search = None;
 				}
 				// bash hashes every command it finds in PATH (not with a
-				// temporary PATH).
+				// temporary PATH, nor for an `execvp` search).
 				// zsh `pathdirs` names (with a slash) are not hashed.
 				if !preferred
 					&& !temp_path
+					&& !execvp
 					&& (vp.mode.dialect() != crate::bash::ids::Dialect::Zsh || !name.contains(&b'/'))
 					&& state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Hashall)
 						.unwrap_or(true)
@@ -2190,7 +2193,11 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				None
 			},
 			Some(Search::NotFound { denied }) => {
-				let refused = sc.io().search.take().and_then(|search| search.refused);
+				let (last_error, exec_failed) = sc
+					.io()
+					.search
+					.take()
+					.map_or((None, false), |search| (search.last_error, search.exec_failed));
 				// The host's stand-in for a missing tool, unless a not-found
 				// hook handles it; `exec` keeps its not-found handling (a
 				// process image cannot be a native).
@@ -2207,7 +2214,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						.into()
 				} else if (exec.exec_as.is_none()
 					|| (!denied
-						&& refused.is_none()
+						&& !exec_failed
 						&& matches!(exec.control, Some(Transfer::Exec))
 						&& vp.runs.front().is_some_and(|run| run.refusal_to_host)))
 					&& vp.lineage.detached
@@ -2222,18 +2229,18 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					Target::Native(native)
 				} else {
 					// What `execvp` returns: `EACCES` once a candidate was
-					// denied, else the error of the last `execve` it passed over.
+					// denied, else the last candidate's error.
 					#[cfg(unix)]
 					if let Some(errno) = denied
 						.then_some(libc::EACCES)
-						.or_else(|| refused.map(std::num::NonZeroI32::get))
+						.or_else(|| last_error.map(std::num::NonZeroI32::get))
 						&& matches!(exec.control, Some(Transfer::Exec))
 						&& let Some(run) = vp.runs.front().filter(|run| run.refusal_to_host)
 					{
 						k.exec_refusals.insert(run.id, errno);
 					}
 					#[cfg(not(unix))]
-					let _ = (denied, refused);
+					let _ = (denied, last_error, exec_failed);
 					Target::NotFound
 				};
 				exec.target = Some(target);
@@ -2381,9 +2388,9 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			// `env`) hears of it as `execvp` fails: with the error that ended
 			// the PATH search (`ELOOP`, `ENAMETOOLONG`: 126), else `EACCES`
 			// (126) when it met a candidate it could not execute (a
-			// directory, an unsearchable entry), else the error of the last
-			// candidate after one whose `execve` failed (`ENOENT` for a
-			// missing `#!` interpreter), else `ENOENT` (127), with no
+			// directory, an unsearchable entry), else the last candidate's
+			// error (`ENOTDIR` for a `PATH` entry that is a file: 126;
+			// `ENOENT` for a missing file or `#!` interpreter: 127), with no
 			// diagnostic and without probing `cwd/name`.
 			#[cfg(unix)]
 			if refusal_to_host(vp) {
@@ -2743,7 +2750,8 @@ fn spawned_external(
 		search.idx += 1;
 		search.checking_exec = false;
 		search.denied |= err.kind() == std::io::ErrorKind::PermissionDenied;
-		search.refused = std::num::NonZeroI32::new(errno);
+		search.last_error = std::num::NonZeroI32::new(errno);
+		search.exec_failed = true;
 		scratch(vp).io().search = Some(search);
 		let s = st(vp);
 		s.target = Some(Target::Search);

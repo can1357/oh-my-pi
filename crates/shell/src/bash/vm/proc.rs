@@ -1735,17 +1735,21 @@ pub struct PathSearch {
 	/// `EACCES`): `execvp` reports `EACCES` (126) when nothing else matches.
 	pub denied:        bool,
 	/// The search stands for `execvp`'s, for a host that reports the
-	/// refusal ([`Run::refusal_to_host`]): it ends at a candidate
-	/// whose search fails with an error other than a missing file or
-	/// `EACCES` (`ELOOP`, `ENAMETOOLONG`), where bash's goes on, and it is
-	/// kept for the spawn, which resumes it past a candidate whose `execve`
-	/// fails with an error `execvp` passes over.
+	/// refusal ([`Run::refusal_to_host`]): it skips the hash table, ends at
+	/// a candidate whose search fails with an error other than a missing
+	/// file or `EACCES` (`ELOOP`, `ENAMETOOLONG`), where bash's goes on, and
+	/// is kept for the spawn, which resumes it past a candidate whose
+	/// `execve` fails with an error `execvp` passes over.
 	pub execvp:        bool,
-	/// The error of the last such `execve` (`ENOENT` for a missing `#!`
-	/// interpreter): what the host reports when no later candidate runs,
-	/// unless one was [`denied`](Self::denied). Non-zero, so it fits beside
-	/// the flags.
-	pub refused:       Option<std::num::NonZeroI32>,
+	/// For an `execvp` search, the error of the last candidate it passed
+	/// over, by `stat` or `execve` (`ENOTDIR` for a `PATH` entry that is a
+	/// file, `ENOENT` for a missing file or `#!` interpreter): what the host
+	/// reports when no candidate runs, unless one was
+	/// [`denied`](Self::denied). Non-zero, so it fits beside the flags.
+	pub last_error:    Option<std::num::NonZeroI32>,
+	/// A candidate was found and its `execve` failed: no stand-in runs for
+	/// the name, as `PATH` holds it.
+	pub exec_failed:   bool,
 }
 
 /// What an `Exec` waits for in `Stage::Await`.
