@@ -1104,13 +1104,14 @@ async fn await_drain(
 		return;
 	};
 	let complete = if matches!(result, Ok(result) if result.cancelled || result.timed_out) {
-		match napi::tokio::time::timeout(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, &mut handle).await {
-			Ok(joined) => joined.unwrap_or(false),
-			Err(_) => {
-				handle.abort();
-				let _ = handle.await;
-				false
-			},
+		if let Ok(joined) =
+			napi::tokio::time::timeout(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, &mut handle).await
+		{
+			joined.unwrap_or(false)
+		} else {
+			handle.abort();
+			let _ = handle.await;
+			false
 		}
 	} else {
 		handle.await.unwrap_or(false)
