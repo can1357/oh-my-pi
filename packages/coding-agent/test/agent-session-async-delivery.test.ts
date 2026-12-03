@@ -1123,6 +1123,33 @@ describe('AgentSession deliver: "idle" results', () => {
 		expect(contextText(mock, 1)).toContain("HELD-RESULT");
 	});
 
+	it.each([
+		["follow-up", (text: string) => session.followUp(text)],
+		["steer", (text: string) => session.steer(text)],
+	] as const)("rides a held result along with a %s queued during a final answer", async (_name, queue) => {
+		const job = Promise.withResolvers<string>();
+		const queued = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					job.resolve("HELD-RESULT");
+					await queued.promise;
+					await queue("NEXT-STEP");
+					return { content: ["Done"] };
+				},
+			],
+			handler: () => ({ content: ["Done"] }),
+		});
+		const { manager } = await startSession({ agentId: "Lead", mock });
+		void observeHeldEnqueue(1).then(queued.resolve, queued.reject);
+		manager.register("bash", "held job", () => job.promise, { id: "held", ownerId: "Lead", deliver: "idle" });
+
+		await session.prompt("finish up");
+		expect(mock.calls).toHaveLength(2);
+		expect(contextText(mock, 1)).toContain("NEXT-STEP");
+		expect(contextText(mock, 1)).toContain("HELD-RESULT");
+	});
+
 	it("carries a held result in the first request of a turn another result starts", async () => {
 		const { mock, manager } = await startSession({ agentId: "Lead" });
 		const queued = observeHeldEnqueue(1);

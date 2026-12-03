@@ -696,7 +696,7 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /**
  * Yield-queue kind of a `deliver: "idle"` job's result (see {@link AsyncJob.deliver}): built like an async-result,
  * but it never starts or extends a turn on its own. A turn that runs anyway takes it along: a prompt or a wake in its
- * first request, a running turn after a tool batch or next to another delivery.
+ * first request, a running turn after a tool batch, next to another delivery, or with a steer or follow-up.
  */
 const HELD_ASYNC_RESULT_KIND = "async-result-held";
 /**
@@ -3010,6 +3010,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// boundary injection would drain them. Foreground tools are unaffected.
 		this.agent.hasQueuedAsides = () => this.#irc.hasAsides();
 		this.agent.setAsideMessageProvider(boundary => {
+			// A steer or follow-up continues the finished turn anyway: held results kept back at "stop" ride along.
+			if (boundary === "continue") {
+				const held = this.yieldQueue.take(HELD_ASYNC_RESULT_KIND);
+				return held ? this.#withPreludeGuide([held]) : [];
+			}
 			// A subagent whose messages get turns of their own (its run holds them,
 			// or its wake observer answers them) never extends a finished turn with
 			// one: that turn's text is its result.
@@ -3018,7 +3023,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let hasDelivery = false;
 			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
 			// A held result never extends a finished turn on its own: at the stop boundary it rides along with another
-			// delivery, or stays for the next turn that runs anyway.
+			// delivery, or with live input at `"continue"`, or stays for the next turn that runs anyway.
 			const holdBack = boundary === "stop";
 			queued.push(...this.yieldQueue.drainLazy(holdBack ? [HELD_ASYNC_RESULT_KIND] : []));
 			if (holdBack) queued.push(() => (hasDelivery ? this.yieldQueue.take(HELD_ASYNC_RESULT_KIND) : null));

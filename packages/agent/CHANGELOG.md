@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Aside providers are also polled with a `"continue"` boundary when a steer or follow-up continues a turn that ended without tool calls, so a message held back at `"stop"` can ride along with that request ([#21512](https://github.com/can1357/oh-my-pi/pull/21512) by [@Xytronix](https://github.com/Xytronix))
+
 ### Fixed
 
 - Context estimates now count replayed GitHub Copilot reasoning summaries without charging for the encrypted state. ([#19989](https://github.com/can1357/oh-my-pi/pull/19989) by [@ashtacore](https://github.com/ashtacore))
