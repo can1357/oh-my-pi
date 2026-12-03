@@ -241,34 +241,34 @@ describe("InputController keybinding setup", () => {
 		expect(t.editor.text()).toBe("");
 	});
 
-	it("attaches an image path an enhanced text paste delivers to the composer", async () => {
-		for (const [escaped, path] of [
-			["/tmp/Screenshot\\ 2026-10-19\\ at\\ 14.25.32.png", "/tmp/Screenshot 2026-10-19 at 14.25.32.png"],
-			["/tmp/Screenshot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png", "/tmp/Screenshot 2026-12-02, at 1.28.04 PM.png"],
-			["C:\\Photos\\#2026\\,draft\\shot.png", "C:\\Photos\\#2026\\,draft\\shot.png"],
-			["C:/Photos\\#2026\\shot.png", "C:/Photos\\#2026\\shot.png"],
-			["\\\\server\\share\\(old)\\shot.png", "\\\\server\\share\\(old)\\shot.png"],
-			["//server/share\\#2026\\shot.png", "//server/share\\#2026\\shot.png"],
-			["C:\\\\Photos\\\\My\\ Shot.png", "C:\\\\Photos\\\\My\\ Shot.png"],
-			["C:\\\\Photos\\#2026\\shot.png", "C:\\\\Photos\\#2026\\shot.png"],
-			["\\\\\\\\server\\\\share\\\\My\\ Shot.png", "\\\\\\\\server\\\\share\\\\My\\ Shot.png"],
-			[".\\shots\\,draft\\image.png", ".\\shots\\,draft\\image.png"],
-			["..\\shots\\#draft\\image.png", "..\\shots\\#draft\\image.png"],
-			["./shots/image\\,\\ 1.png", "./shots/image, 1.png"],
-			["shots\\,draft\\image.png", "shots\\,draft\\image.png"],
-			["\\shots\\,draft\\image.png", "\\shots\\,draft\\image.png"],
-			["~/Desktop/Shot\\,\\ 1.png", "~/Desktop/Shot, 1.png"],
+	it("attaches an image path an enhanced text paste delivers to the composer, as pasted", async () => {
+		// Lookup (`resolveReadPath`) tries each as written first, then shell-unescaped: in the Windows
+		// paths a `\` before `#`, `,` or `(` is a separator, not an escape.
+		for (const pasted of [
+			"/tmp/Screenshot\\ 2026-12-02\\,\\ at\\ 1.28.04\\ PM.png",
+			"~/Desktop/Shot\\,\\ 1.png",
+			"C:\\Photos\\#2026\\,draft\\shot.png",
+			"C:/Photos\\#2026\\shot.png",
+			"\\\\server\\share\\(old)\\shot.png",
+			"//server/share\\#2026\\shot.png",
+			"C:\\\\Photos\\\\My\\ Shot.png",
+			".\\shots\\,draft\\image.png",
+			"..\\shots\\#draft\\image.png",
+			"./shots\\,draft\\image.png",
+			"/shots\\#draft\\image.png",
+			"shots\\,draft\\image.png",
+			"\\shots\\,draft\\image.png",
 		]) {
 			const t = createContext();
 			deliverPastesToComposer(t);
-			const pasted = nextCall(t.fn.shell.paste);
+			const delivered = nextCall(t.fn.shell.paste);
 			const controller = new InputController(t.ctx);
 			const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
 			controller.setupKeyHandlers();
 
-			enhancedTextPaste(t, escaped);
-			await pasted;
-			expect(attach).toHaveBeenCalledWith(path);
+			enhancedTextPaste(t, pasted);
+			await delivered;
+			expect(attach).toHaveBeenCalledWith(pasted);
 			expect(t.editor.text()).toBe("");
 		}
 	});

@@ -21,6 +21,8 @@ describe("readPathCandidates shell-unescaped fallback", () => {
 		["\\\\Shot\\,draft.png", "\\\\Shot\\,draft.png\\", "C:\\Shot,draft.png"],
 		// A separator that looks like an escape is still tried as a separator first.
 		["shots\\,draft\\image.png", "C:\\work\\shots\\,draft\\image.png", "C:\\work\\shots,draft\\image.png"],
+		["./shots\\,draft\\image.png", "C:\\work\\shots\\,draft\\image.png", "C:\\work\\shots,draft\\image.png"],
+		["/shots\\#draft\\image.png", "C:\\shots\\#draft\\image.png", "C:\\shots#draft\\image.png"],
 	])("on Windows tries %s as %s, then %s", (pasted, literal, unescaped) => {
 		expect([...readPathCandidates(pasted, resolveWin32)].slice(0, 2)).toEqual([literal, unescaped]);
 	});

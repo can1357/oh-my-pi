@@ -9,12 +9,6 @@ const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 const FILE_URI_REGEX = /^file:\/\//i;
 
 /**
- * Starts a terminal shell-escapes (`/`, `~/`, `./`, `../`). A Windows path never starts so; its `\` may be a
- * separator, so {@link normalizePastedPath} keeps it literal.
- */
-const POSIX_ANCHORED_PATH_REGEX = /^(?:\/(?!\/)|\\?~\/|\.\.?\/)/;
-
-/**
  * Alternation of the filesystem prefixes that make a path unambiguously
  * absolute (POSIX root, home, `file://`, UNC, Windows drive). Shared by
  * {@link ABSOLUTE_PATH_PREFIX_REGEX} and {@link INTERIOR_PATH_ANCHOR_REGEX} so
@@ -71,16 +65,15 @@ function normalizePastedPath(path: string): string {
 			try {
 				return url.fileURLToPath(unquoted, { windows: false });
 			} catch {
-				// Malformed file URL: drop through to the shell-unescape branch
-				// so the caller can still reject it as a non-explicit path.
+				// Malformed file URL: drop through so the caller can still
+				// reject it as a non-explicit path.
 			}
 		}
 	}
-	// Only a POSIX-anchored path is shell-unescaped here. Any other (`C:\`, `C:/`, `\\server`, `//server`,
-	// `.\`, `\shots`, `shots\,draft\image.png`) may use `\` as a separator, so it stays literal;
-	// `resolveReadPath` tries it as written first and its shell-unescaped form only when that is missing.
-	if (!POSIX_ANCHORED_PATH_REGEX.test(unquoted)) return unquoted;
-	return (unquoted.startsWith("\\~/") ? unquoted.slice(1) : unquoted).replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
+	// Shell escapes stay as pasted: in `C:\Photos\#2026` or `./shots\,draft\image.png` a `\` is a Windows
+	// separator, and no path shape tells it from an escape. `resolveReadPath` tries the path as written first
+	// and its shell-unescaped form only when that is missing. A leading `\~/` is an escaped home path.
+	return unquoted.startsWith("\\~/") ? unquoted.slice(1) : unquoted;
 }
 
 function isExplicitPastedPath(path: string): boolean {
