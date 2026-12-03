@@ -2,16 +2,22 @@ import { expect, test } from "bun:test";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import type { OAuthController } from "@oh-my-pi/pi-ai/oauth/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 const defaultUrl = "http://127.0.0.1:8000/v1";
 const remoteUrl = "http://gpu-box.internal:8001/v1";
-const model = {
+const model = buildModel({
 	provider: "vllm",
 	id: "gpt-oss-20b",
+	name: "gpt-oss-20b",
 	api: "openai-completions",
-	reasoning: false,
 	baseUrl: defaultUrl,
-} as const;
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	maxTokens: 8192,
+	contextWindow: 32768,
+	reasoning: false,
+});
 
 async function login(answers: string[]) {
 	const handler = getProviderDefinition("vllm")?.login;
@@ -38,7 +44,13 @@ test("vLLM login asks for the endpoint and stores it with the key", async () => 
 
 test("vLLM request setup honours the stored endpoint", async () => {
 	const { credential } = await login([remoteUrl, "vllm-secret"]);
-	const setup = resolveOpenAIRequestSetup(model, { apiKey: credential, messages: [] });
+	const prepareRequest = getProviderDefinition("vllm")?.prepareRequest;
+	if (!prepareRequest) throw new Error("vLLM request preparer is not registered");
+	const prepared = prepareRequest(model, { apiKey: credential });
+	const setup = resolveOpenAIRequestSetup(
+		{ ...model, baseUrl: prepared.model.baseUrl },
+		{ apiKey: prepared.options.apiKey, messages: [] },
+	);
 	expect(setup.baseUrl).toBe(remoteUrl);
 	expect(setup.headers.Authorization).toBe("Bearer vllm-secret");
 });

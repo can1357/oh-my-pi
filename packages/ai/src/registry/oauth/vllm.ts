@@ -2,7 +2,8 @@ import * as AIError from "../../error";
 import type { OAuthController } from "./types";
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1";
-const DEFAULT_API_KEY = "vllm-local";
+/** Stored when the key prompt is left empty: a no-auth server, so it must never be sent as a bearer. */
+export const DEFAULT_API_KEY = "vllm-local";
 
 /**
  * Log in to a vLLM OpenAI-compatible server.
