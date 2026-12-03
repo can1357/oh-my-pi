@@ -6,8 +6,14 @@ import { pastForeignFrames } from "../foreign-frames";
 import { enqueueGroupOp, groupRelayTabs, isNonEmpty } from "./groups";
 import { relayOverlay } from "./overlay-host";
 import type { RelayLink } from "./relay";
-import { findDownload, relayInitiatedDetachTabs } from "./relay-events";
-import { focusTab, removeTab, snapshot } from "./tabs";
+import {
+	allowAutomaticDownloads,
+	downloadForTab,
+	nameDownload,
+	relayInitiatedDetachTabs,
+	setDownloadNaming,
+} from "./relay-events";
+import { focusTab, navigateTab, removeTab, snapshot } from "./tabs";
 
 /** Run one relay RPC; `origin` is the link epoch it came in on, which alone can carry its answer. */
 export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): Promise<unknown> {
@@ -49,6 +55,8 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 		case "activateTab":
 			await focusTab(request.tabId);
 			return {};
+		case "navigateTab":
+			return { tab: await navigateTab(request.tabId, request.action, request.url, request.timeoutMs) };
 		case "group":
 			return await enqueueGroupOp(() => groupRelayTabs(request.tabIds, request.title, request.color));
 		case "ungroup": {
@@ -56,8 +64,16 @@ export async function runRelayRpc(request: RelayRpcRequest, origin: RelayLink): 
 			if (isNonEmpty(tabIds)) await enqueueGroupOp(() => chrome.tabs.ungroup(tabIds).catch(() => {}));
 			return {};
 		}
-		case "findDownload":
-			return await findDownload(request.guid);
+		case "allowDownloads":
+			return await allowAutomaticDownloads(request.url);
+		case "nameDownloads":
+			setDownloadNaming(request.active);
+			return {};
+		case "nameDownload":
+			nameDownload(request.downloadId, request.filename);
+			return {};
+		case "download":
+			return await downloadForTab(request.tabId, request.url);
 		case "overlay":
 			return await relayOverlay(request.tabId, request.action);
 	}

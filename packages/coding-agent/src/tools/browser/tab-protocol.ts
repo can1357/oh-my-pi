@@ -2,8 +2,9 @@ import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { ImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { ToolError } from "../tool-errors";
 import type { Viewport } from "puppeteer-core";
-import type { FrontTabSource } from "./native-windows";
+import type { FrontTabSource, NativeTabWindow } from "./native-windows";
 import type { HiddenFrame } from "./relay/protocol";
+import type { WithheldPage } from "./relay/withheld";
 
 export type Transferable = Bun.Transferable;
 
@@ -14,6 +15,11 @@ export interface ObservationEntry {
 	value?: string | number;
 	description?: string;
 	keyshortcuts?: string;
+	/**
+	 * For an element whose name another element shares, or that sits in a menu: the menu items, headings and named
+	 * regions above it and its own name, joined by ` › ` (`Kart › Kredi Kartı`).
+	 */
+	path?: string;
 	states: string[];
 }
 
@@ -58,6 +64,8 @@ export interface SessionSnapshot {
 	excludeWebP?: boolean;
 	/** Image limits of the session's active model; unset without one. */
 	screenshotLimits?: ScreenshotLimits;
+	/** The session's eval has the computer prelude: notices may name `computer.window(id)`. */
+	computerWindows?: boolean;
 }
 
 /**
@@ -162,7 +170,9 @@ export type WorkerInbound =
 	| { type: "abort"; id: string; expectedCleanup?: boolean }
 	| { type: "tool-reply"; id: string; reply: ToolReply }
 	/** `keepPage` leaves a page omp created open in its browser; only the worker's hold on it goes. */
-	| { type: "close"; keepPage?: boolean };
+	| { type: "close"; keepPage?: boolean }
+	/** Read where the page is now; answered with an `info` message of the same `id`. */
+	| { type: "info"; id: string };
 
 export interface ReadyInfo {
 	url: string;
@@ -208,13 +218,18 @@ export interface RunErrorPayload {
 	 * its code started, or `before` it, so nothing ran; the worker runs nothing more. `reason` is Chrome's
 	 * (`target_closed`, `canceled_by_user`): after a user cancel the relay hides the tab, otherwise it is re-adopted.
 	 */
-	debuggerDetached?: { when: "during" | "before"; reason: string };
+	debuggerDetached?: { when: "during" | "before"; reason: string; url?: string };
 	/**
 	 * The page's Puppeteer session went stale (main frame detached, CDP session closed) `during` this run, after its
 	 * code started, or `before` it, so nothing ran; the supervisor reattaches the target on a new worker. `closed`:
 	 * the page itself closed, which a reattach cannot undo.
 	 */
 	pageLost?: { when: "during" | "before"; closed: boolean };
+	/**
+	 * The relay tab could not be adopted: Chrome keeps omp out of it over what it shows (its PDF viewer, another
+	 * extension's page or frame). The tab is the user's still; adopting it may work once it leaves that page.
+	 */
+	withheld?: WithheldPage;
 }
 
 export type WorkerOutbound =
@@ -235,9 +250,15 @@ export type WorkerOutbound =
 	 */
 	| { type: "page-closed" }
 	| { type: "ready"; info: ReadyInfo }
+	/** Answers an `info` request: where the page is now; null when the page could not be read. */
+	| { type: "info"; id: string; info: ReadyInfo | null }
 	| { type: "init-failed"; error: RunErrorPayload }
 	| ({ type: "result"; id: string } & RunOutcome)
 	| { type: "tool-call"; id: string; runId: string; name: string; args: unknown }
+	/** Something the tab raised while run `id` goes on, for its caller at once rather than with the run's result. */
+	| { type: "notice"; id: string; text: string }
+	/** Where the tab's browser window is on screen, whenever its worker locates it anew; for `browser.chromeDialogs()`. */
+	| { type: "native-window"; window?: NativeTabWindow }
 	| { type: "log"; level: "debug" | "warn" | "error"; msg: string; meta?: Record<string, unknown> }
 	| { type: "closed" };
 
