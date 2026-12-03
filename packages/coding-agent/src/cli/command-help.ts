@@ -153,6 +153,10 @@ export const sayHelp = {
 
 export const searchHelp = { description: "Test web search providers" } satisfies CommandMetadata;
 
+export const secretsHelp = {
+	description: "List, add, remove, or rename encrypted named secrets",
+} satisfies CommandMetadata;
+
 export const sessionHelp = {
 	description:
 		"Hand a session to another machine (pack, unpack, moved) or check which sessions a running omp owns (lease)",

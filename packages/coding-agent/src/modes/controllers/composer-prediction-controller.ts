@@ -3,6 +3,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import { PLACEHOLDER_RE } from "../../secrets/placeholder";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../../eval/state";
 import composerPredictionPrompt from "../../prompts/system/composer-prediction-user.md" with { type: "text" };
 import type { AgentViewSession } from "../../session/agent-session-handle";
@@ -94,6 +95,10 @@ export function parseComposerPrediction(reply: string): string | undefined {
 	const quoted = WRAPPING_QUOTES.exec(text);
 	if (quoted) text = (quoted[1] ?? quoted[2] ?? quoted[3] ?? "").trim();
 	if (!text || text.includes(SKIP_REPLY) || text.length > MAX_PREDICTION_LENGTH) return undefined;
+	if (text.includes("$$")) {
+		PLACEHOLDER_RE.lastIndex = 0;
+		if (PLACEHOLDER_RE.test(text)) return undefined;
+	}
 	return text;
 }
 

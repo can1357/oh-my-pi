@@ -30,10 +30,3 @@ export function draftAddress(text: string): DraftAddress | undefined {
 	if (!match || !id || id === "all" || /^\d+$/.test(id)) return undefined;
 	return { id, bodyFrom: match[0].length };
 }
-
-/** `text` addressed to agent `id`: its own address (if any) replaced by `id`'s mention. */
-export function addressTo(text: string, id: string): string {
-	const current = draftAddress(text);
-	const body = current ? text.slice(current.bodyFrom) : text.trimStart();
-	return `agent://${id} ${body}`;
-}

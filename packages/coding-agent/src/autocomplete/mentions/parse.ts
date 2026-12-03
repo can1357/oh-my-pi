@@ -22,6 +22,7 @@ export const MENTION_NAMESPACES = {
 	git: { category: "vcs" },
 	mcp: { category: "mcp" },
 	ssh: { category: "ssh" },
+	s: { category: "secrets" },
 } as const satisfies Readonly<Record<string, MentionNamespaceRule>>;
 
 export type MentionNamespace = keyof typeof MENTION_NAMESPACES;
@@ -87,6 +88,7 @@ export interface MentionParseOptions {
 	readonly isKnownDir?: (head: string) => boolean;
 }
 
+const SECRET_MENTION_PREFIX_RE = /(?:^|[\s"'`(<=])(@s:[^\s"'`()<>@=]*)$/i;
 const FILE_LINE_SUFFIX_RE = /^(.+)(:\d+(?:-\d*)?)$/;
 const MODIFIER_FRAGMENT_RE = /^[a-z]*$/i;
 const HEX_SHA_LOCK_RE = /^[0-9a-f]{7,40}$/i;
@@ -105,6 +107,13 @@ export function splitModelSuffix(body: string): { base: string; suffix?: Mention
 	const fixed = previous > 0 ? parseModelMentionModifier(base.slice(previous + 1).toLowerCase()) : undefined;
 	if (fixed) base = base.slice(0, previous);
 	return { base, suffix: { typed: typed.toLowerCase(), literal: body, ...(fixed ? { fixed } : {}) } };
+}
+
+/** Detect an explicit `@s:` token even when no Secrets source is registered. */
+export function extractSecretMentionPrefix(text: string): string | undefined {
+	const prefix = extractAtFilePrefix(text);
+	if (prefix) return /^@s:/i.test(prefix) ? prefix : undefined;
+	return SECRET_MENTION_PREFIX_RE.exec(text)?.[1];
 }
 
 /**
@@ -144,7 +153,7 @@ export function parseMentionQuery(textBeforeCursor: string, options?: MentionPar
 	}
 
 	// 3. `@...` unified trigger (quoted or unquoted).
-	const atPrefix = extractAtFilePrefix(textBeforeCursor);
+	const atPrefix = extractAtFilePrefix(textBeforeCursor) ?? SECRET_MENTION_PREFIX_RE.exec(textBeforeCursor)?.[1];
 	if (!atPrefix) return null;
 
 	const quoted = atPrefix.startsWith('@"');

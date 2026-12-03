@@ -78,7 +78,7 @@ describe("focused subagent view slash commands", () => {
 			const t = await submitFocused(shortcut);
 			expect(t.view.resume).toHaveBeenCalledTimes(1);
 			expect(t.view.prompt).not.toHaveBeenCalled();
-			expect(t.editor.addToHistory).toHaveBeenCalledWith(shortcut);
+			expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(shortcut);
 			expect(t.editor.text()).toBe("");
 			expect(t.ctx.withLocalSubmission).not.toHaveBeenCalled();
 		}

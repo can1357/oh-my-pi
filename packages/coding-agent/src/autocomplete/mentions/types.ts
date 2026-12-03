@@ -7,16 +7,24 @@
  * and unambiguous strong matches shine cleanly.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { TspPickerColumn, TspPickerGroup, TspPickerItem } from "@oh-my-pi/pi-wire";
+import type { RichTextAtom, TspPickerColumn, TspPickerGroup, TspPickerItem } from "@oh-my-pi/pi-wire";
 import type { ModelSpeed } from "../../config/service-tier";
 import type { ModelMentionModifier } from "../../session/model-mention-syntax";
 import type { AutocompleteItem } from "../autocomplete";
 
 /** Built-in mention categories, with Files first by default. `vcs` holds repository refs and GitHub items alike. */
-export type MentionCategoryId = "files" | "models" | "chat" | "vcs" | "mcp" | "ssh";
+export type MentionCategoryId = "files" | "models" | "chat" | "vcs" | "mcp" | "ssh" | "secrets";
 
 /** Canonical display order: Files always lead unless another scope is locked or clearly wins. */
-export const MENTION_CATEGORY_ORDER: readonly MentionCategoryId[] = ["files", "models", "chat", "vcs", "mcp", "ssh"];
+export const MENTION_CATEGORY_ORDER: readonly MentionCategoryId[] = [
+	"files",
+	"models",
+	"chat",
+	"vcs",
+	"mcp",
+	"ssh",
+	"secrets",
+];
 
 /**
  * Normalized match strength across heterogeneous sources. Lower is stronger.
@@ -35,7 +43,7 @@ export const MATCH_TIER = {
 export type MatchTier = (typeof MATCH_TIER)[keyof typeof MATCH_TIER];
 
 /** A scope of the palette's scope bar: one category the user can lock a mention to. */
-export type MentionScopeId = "files" | "models" | "chat" | "git" | "mcp" | "ssh";
+export type MentionScopeId = "files" | "models" | "chat" | "git" | "mcp" | "ssh" | "secrets";
 
 /**
  * What a Git mention narrows to: one kind of repository ref, one kind of GitHub item, or `github`
@@ -107,6 +115,8 @@ export interface MentionItem extends AutocompleteItem {
 	readonly pickerItem: TspPickerItem;
 	/** Present on model rows so the contextual thinking-effort slider renders. */
 	readonly modelEffort?: MentionModelEffort;
+	/** Structured secret reference to insert instead of the row's plaintext token. Contains no value. */
+	readonly secretAtom?: Extract<RichTextAtom, { type: "secret" }>;
 }
 
 /** Result returned by one source for a single query. */

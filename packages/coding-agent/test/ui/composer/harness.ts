@@ -18,7 +18,6 @@ import {
 	type AutocompleteProvider,
 	Composer,
 	type ComposerOptions,
-	chipLabel,
 } from "../../../src/ui/composer";
 
 /** Raw sequences of the capture's named keys (kitty keyboard protocol active). */
@@ -196,10 +195,10 @@ export async function applyStage(composer: Composer, env: StaticEnvironment, lab
 				composer.insertTextAttachment("line1\nline2\tx\nline3\n日本語のテキスト");
 				break;
 			case "image atom":
-				composer.insertAtom(chipLabel("image", 1), "[Image #1, 2x2]", { kind: "image", image: IMAGE });
+				composer.attachImage(IMAGE, { size: { w: 2, h: 2 } });
 				break;
 			case "video atom":
-				composer.insertAtom(chipLabel("video", 2), "[Video #2, 2x2]", { kind: "video", image: { ...IMAGE } });
+				composer.attachImage({ ...IMAGE }, { type: "video", size: { w: 2, h: 2 } });
 				break;
 			case "focus":
 				env.setFocus(field);

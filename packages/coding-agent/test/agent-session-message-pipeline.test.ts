@@ -378,9 +378,9 @@ describe("AgentSession message pipeline", () => {
 		return { ...scripted, sdk: sdkSession(localModel(scripted.api), { settings, toolNames: [tool], ...options }) };
 	}
 
-	function sideSession(chunks: string[], finalFlush = false): AgentSession {
+	function sideSession(chunks: string[], obfuscator?: SecretObfuscator): AgentSession {
 		return makeSession({
-			obfuscator: finalFlush ? new SecretObfuscator([{ type: "plain", content: "test-secret" }]) : undefined,
+			obfuscator,
 			sideStreamFn: () => {
 				const stream = new AssistantMessageEventStream();
 				const message = createAssistantMessage(chunks.join(""));
@@ -390,6 +390,26 @@ describe("AgentSession message pipeline", () => {
 			},
 		});
 	}
+
+	const sideSecret = "EPHEMERAL_DISPLAY_SECRET";
+	const makeSideObfuscator = () => new SecretObfuscator([{ type: "plain", content: sideSecret }]);
+
+	it("keeps a split secret placeholder masked in side-turn deltas and final content", async () => {
+		const obfuscator = makeSideObfuscator();
+		const placeholder = obfuscator.obfuscate(sideSecret);
+		const session = sideSession(["Echo ", placeholder.slice(0, -1), placeholder.slice(-1)], obfuscator);
+		const deltas: string[] = [];
+
+		const result = await session.runEphemeralTurn({
+			promptText: "Question?",
+			onTextDelta: delta => void deltas.push(delta),
+		});
+
+		expect(deltas.join("")).toBe(`Echo ${placeholder}`);
+		expect(result.replyText).toBe(`Echo ${placeholder}`);
+		expect(result.assistantMessage.content).toEqual([{ type: "text", text: `Echo ${placeholder}` }]);
+		expect(JSON.stringify({ result, deltas })).not.toContain(sideSecret);
+	});
 
 	/** Records an abortable side stream; abort ends it with an `aborted` error. */
 	function abortableSideStream() {
@@ -415,7 +435,7 @@ describe("AgentSession message pipeline", () => {
 
 	it.each([false, true])("awaits ordered async delivery, final flush=%s", async finalFlush => {
 		const chunks = ["A", finalFlush ? "$" : "B"];
-		const session = sideSession(chunks, finalFlush);
+		const session = sideSession(chunks, finalFlush ? makeSideObfuscator() : undefined);
 		const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
 		const delivered: string[] = [];
@@ -447,7 +467,7 @@ describe("AgentSession message pipeline", () => {
 	});
 
 	it.each([false, true])("propagates async delivery failure, final flush=%s", async finalFlush => {
-		const session = sideSession(["A", finalFlush ? "$" : "B"], finalFlush);
+		const session = sideSession(["A", finalFlush ? "$" : "B"], finalFlush ? makeSideObfuscator() : undefined);
 		await expect(
 			session.runEphemeralTurn({
 				promptText: "Question?",
@@ -1660,6 +1680,10 @@ describe("AgentSession message pipeline", () => {
 
 		await session.sendUserMessage("run it");
 
+		expect(session.agent.state.messages.find(message => message.role === "toolResult")).toMatchObject({
+			isError: false,
+			content: [expect.objectContaining({ type: "text", text: expect.stringContaining("output") })],
+		});
 		expect(contexts).toHaveLength(2);
 		const expected: TextContent[] = [
 			{
