@@ -825,13 +825,16 @@ export class RpcClient {
 	}
 
 	/**
-	 * Continue the newest session in `sessionDir`, or start a fresh one there.
-	 * Lets a pre-spawned process bind to a host-keyed conversation. With `model`,
-	 * the session uses it instead of its saved model; otherwise a saved model that
-	 * cannot be restored rejects with `Could not restore model <provider/id>`.
+	 * Open a host-keyed conversation, or start it when none exists: the newest session in `sessionDir`, or the
+	 * session carrying `sessionId` (only in `sessionDir` when given). Lets a pre-spawned process bind to it. With
+	 * `model`, the session uses it instead of its saved model; otherwise a saved model that cannot be restored
+	 * rejects with `Could not restore model <provider/id>`.
 	 */
-	async openSession(sessionDir: string, model?: { provider: string; modelId: string }): Promise<RpcOpenSessionResult> {
-		const response = await this.#send({ type: "open_session", sessionDir, ...model });
+	async openSession(
+		target: { sessionDir: string; sessionId?: string } | { sessionDir?: string; sessionId: string },
+		model?: { provider: string; modelId: string },
+	): Promise<RpcOpenSessionResult> {
+		const response = await this.#send({ type: "open_session", ...target, ...model });
 		return this.#getData(response);
 	}
 

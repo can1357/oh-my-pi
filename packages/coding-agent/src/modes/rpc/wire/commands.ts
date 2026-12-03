@@ -93,8 +93,8 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "open_session",
-		doc: "Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
-		params: { sessionDir: "string", "provider?": "string", "modelId?": "string" },
+		doc: "Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.",
+		params: { "sessionDir?": "string", "sessionId?": "string", "provider?": "string", "modelId?": "string" },
 		result: "OpenSessionResult",
 	},
 
