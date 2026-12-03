@@ -71,6 +71,7 @@ function createRuntime() {
 		refreshProjectScope: async () => {},
 		isFastModeEnabled: () => session.fastMode,
 		isUltrafastModeEnabled: () => false,
+		isSlowModeEnabled: () => false,
 		getEvalPreludes: () => [],
 		setForcedToolChoice(toolName: string) {
 			session.forcedToolChoice = toolName;
@@ -184,7 +185,10 @@ const emptySnapshot = () => ({
 
 /** Commands whose observable effect is their result and the text they print. */
 const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
-	{ cmd: "/session info", out: ["Session: fake-session-id", "Fast tier: off", "Computer use: disabled"] },
+	{
+		cmd: "/session info",
+		out: ["Session: fake-session-id", "Fast tier: off", "Slow mode: off", "Computer use: disabled"],
+	},
 	{ cmd: "/jobs", out: ["background jobs"] },
 	{ cmd: "/jobs", out: ["background jobs"], setup: t => (t.runtime.session.getAsyncJobSnapshot = emptySnapshot) },
 	{ cmd: "/jobs kill", out: ["Usage: /jobs kill <id>|all"] },

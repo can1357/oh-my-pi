@@ -4,6 +4,7 @@
 
 ### Breaking Changes
 
+- `/slow` now toggles with no arguments and accepts `on` or `off`; `/session info` reports slow mode alongside the fast tier. The old `/slow status` argument is removed.
 - `images.autoResize` is replaced by `images.noAutoResize` (off by default): images are resized unless you turn it on, and an existing `images.autoResize: false` is dropped rather than carried over
 - Browser `select()` (tab, element handle, Tern and cmux) returns the chosen option as `{value, label, index}` (null when none; an array of them for a `multiple` select) instead of an array of values
 
