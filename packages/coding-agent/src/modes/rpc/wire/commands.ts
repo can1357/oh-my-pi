@@ -439,7 +439,14 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "btw",
 		doc: "Ask a side question, or a follow-up in topic `recordId`; returns the record once it is running.",
-		params: { question: "string", "recordId?": "string" },
+		params: {
+			question: "string",
+			"recordId?": "string",
+			"inject?": doc(
+				"boolean",
+				"Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn.",
+			),
+		},
 		result: { record: "BtwHistoryRecord" },
 		unwrap: "record",
 	},
