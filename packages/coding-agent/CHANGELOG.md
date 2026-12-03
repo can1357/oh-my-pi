@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An approved plan tells the agent to track its steps with `todo` again when the `todo` tool is enabled; the instruction never rendered because the approval prompt was given no tool list
+- The leftover-process reminder no longer suggests `o2ctl services add` when `launch.enabled` is off, where that command always fails
+- The edit, `recall`, `memory_edit`, `security_scan`, autoresearch and output-shaping prompts no longer state tool names, error messages, fields and thresholds the code does not have
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

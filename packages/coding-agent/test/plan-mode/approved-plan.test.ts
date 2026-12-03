@@ -3,6 +3,7 @@ import {
 	humanizePlanTitle,
 	normalizePlanTitle,
 	planFileUrlForSlug,
+	renderApprovedPlanPrompt,
 	resolveApprovedPlan,
 	resolvePlanTitle,
 } from "@oh-my-pi/pi-coding-agent/plan-mode/approved-plan";
@@ -88,5 +89,15 @@ describe("resolvePlanTitle", () => {
 			fileName: `${title}.md`,
 			source,
 		});
+	});
+});
+
+describe("renderApprovedPlanPrompt", () => {
+	const render = (tools: string[]) =>
+		renderApprovedPlanPrompt({ planFilePath: auth, planContent: "# Auth", contextPreserved: false, tools });
+
+	it("tells the agent to track the plan with todo only when todo is enabled", () => {
+		expect(render(["read", "todo"])).toContain("initialize todo tracking with `todo`");
+		expect(render(["read"])).not.toContain("`todo`");
 	});
 });
