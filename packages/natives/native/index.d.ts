@@ -1046,41 +1046,6 @@ export declare class TouchSession {
   close(): Promise<Array<ShellFileChange>>
 }
 
-/**
- * Dedicated, cancellable terminal writer.
- *
- * The destination must be a TTY (reopened independently when possible, else
- * duplicated) on unix or a console on Windows; pipes and files are
- * deliberately rejected.
- */
-export declare class TtyWriter {
-  /**
-   * Start a writer on its own handle to the terminal. onDrain runs when the
-   * pending bound crosses from above drainThreshold to at/below it, and on
-   * fatal writes even below the threshold. It does not retain the event loop.
-   */
-  constructor(fd: number, drainThreshold: number, onDrain: () => void)
-  /**
-   * Copy UTF-16 into pooled storage without UTF-8 sizing or transcoding on
-   * JS's thread. Returns a conservative pending UTF-8 byte upper bound.
-   */
-  write(data: string): number
-  /** Conservative UTF-8 bytes not yet written (tightened by the worker). */
-  pending(): number
-  /** True after a terminal write failed; all pending output is dropped. */
-  get dead(): boolean
-  /** Wait for queued output until the deadline. False on timeout or failure. */
-  flushSync(timeoutMs: number): boolean
-  /**
-   * Drain until the deadline, then cancel and join. Nothing is written after
-   * return, except one chunk whose write could not be aborted (a Windows
-   * console refusing to, a blocking duplicate on unix). Already
-   * queued JS callbacks may still run; callers must ignore callbacks from a
-   * stopped writer.
-   */
-  stop(flushTimeoutMs: number): void
-}
-
 /** In-process Git repository handle. */
 export declare class VcsGitRepo {
   /** Repository metadata. */
