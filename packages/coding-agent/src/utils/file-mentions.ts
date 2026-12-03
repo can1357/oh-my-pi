@@ -13,14 +13,22 @@ import { countNewlines, formatAge, formatBytes, isProbablyBinary, readImageMetad
 import { splitMentionNamespace } from "../autocomplete/mentions/parse";
 import { normalizeToLF } from "../edit/normalize";
 import type { FileMentionMessage } from "../session/messages";
-import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "../tools/hashline-format";
-import { resolveReadPath } from "../tools/path-utils";
+import { splitPathAndSel } from "../tools/details/read";
+import {
+	formatHashlineHeader,
+	formatNumberedLines,
+	HL_LINE_BODY_SEP,
+	splitAddressableFileLines,
+} from "../tools/hashline-format";
+import { resolveReadPath, splitPathAndSelPreferringLiteral } from "../tools/path-utils";
+import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
 import {
 	DEFAULT_MAX_BYTES,
 	formatHeadTruncationNotice,
 	truncateHead,
 	truncateHeadBytes,
 } from "../tools/streaming-output";
+import { ToolError } from "../tools/tool-errors";
 import { formatDimensionNote, resizeImage } from "./image-resize";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "./markit";
 import { VideoError, buildVideoContactSheetPng, formatVideoDetails, probeVideo, videoMimeForPath } from "./video";
@@ -31,6 +39,7 @@ const FILE_MENTION_REGEX = /@(?:"([^"]+)"|'([^']+)'|([^\s@]+))/g;
 const LEADING_PUNCTUATION_REGEX = /^[`"'([{<]+/;
 const TRAILING_PUNCTUATION_REGEX = /[)\]}>.,;:!?"'`]+$/;
 const MENTION_BOUNDARY_REGEX = /[\s([{<"'`]/;
+const QUOTED_SELECTOR_TAIL_RE = /^:([^\s]+)/;
 const DEFAULT_DIR_LIMIT = 500;
 
 // Avoid OOM when users @mention very large files. Above these limits we skip
@@ -62,6 +71,44 @@ async function resolveMentionPath(
 	}
 }
 
+/** A mention selector that picks lines: ranges, a `-N` tail, or a list mixing both. */
+type LineSelector = Extract<ParsedSelector, { kind: "lines" | "tail" }>;
+
+interface ResolvedMention {
+	/** The mention as typed, selector included; labels the injected file. */
+	displayPath: string;
+	/** The mention path without its selector; names the file in the hashline header. */
+	filePath: string;
+	absolutePath: string;
+	/** Line selection; `undefined` injects the whole file. */
+	selector: LineSelector | undefined;
+}
+
+/**
+ * Parse a mention selector with the read tool's grammar (`15` is that one line, `15-` runs to EOF).
+ * Returns `undefined` without a selector, and `null` for malformed bounds (`:0`, `:3-1`) or display-only
+ * selectors (`raw`, `conflicts`, `img`), so the mention degrades to prose instead of aborting the prompt.
+ */
+function parseMentionSelector(sel: string | undefined): LineSelector | undefined | null {
+	if (!sel) return undefined;
+	try {
+		const parsed = parseSel(sel);
+		return (parsed.kind === "lines" || parsed.kind === "tail") && !parsed.raw ? parsed : null;
+	} catch (error) {
+		if (error instanceof ToolError) return null;
+		throw error;
+	}
+}
+
+async function resolveMention(mention: string, cwd: string): Promise<ResolvedMention | null> {
+	const split = await splitPathAndSelPreferringLiteral(mention, cwd);
+	const resolved = await resolveMentionPath(split.path, cwd);
+	if (!resolved) return null;
+	const selector = parseMentionSelector(split.sel);
+	if (selector === null) return null;
+	return { displayPath: mention, filePath: split.path, absolutePath: resolved.absolutePath, selector };
+}
+
 interface TextOutput {
 	/** Source text shown: the head of the file, or a byte prefix of line 1 when `firstLineCut`. */
 	body: string;
@@ -74,9 +121,16 @@ interface TextOutput {
 	shownLines?: number;
 }
 
-function buildTextOutput(textContent: string): TextOutput {
+/** Position of `textContent` in its file, for truncation notices of a line selection. */
+interface TextView {
+	startLine: number;
+	totalFileLines: number;
+}
+
+function buildTextOutput(textContent: string, view?: TextView): TextOutput {
 	const allLines = textContent.split("\n");
-	const totalFileLines = allLines.length;
+	const totalFileLines = view?.totalFileLines ?? allLines.length;
+	const startLine = view?.startLine ?? 1;
 	const truncation = truncateHead(textContent);
 
 	if (truncation.firstLineExceedsLimit) {
@@ -85,10 +139,10 @@ function buildTextOutput(textContent: string): TextOutput {
 		const snippet = truncateHeadBytes(firstLine, DEFAULT_MAX_BYTES);
 		const notice =
 			snippet.text.length > 0
-				? `\n\n[Line 1 is ${formatBytes(firstLineBytes)}, exceeds ${formatBytes(
+				? `\n\n[Line ${startLine} is ${formatBytes(firstLineBytes)}, exceeds ${formatBytes(
 						DEFAULT_MAX_BYTES,
 					)} limit. Showing first ${formatBytes(snippet.bytes)} of the line.]`
-				: `[Line 1 is ${formatBytes(firstLineBytes)}, exceeds ${formatBytes(
+				: `[Line ${startLine} is ${formatBytes(firstLineBytes)}, exceeds ${formatBytes(
 						DEFAULT_MAX_BYTES,
 					)} limit. Unable to display a valid UTF-8 snippet.]`;
 		return { body: snippet.text, notice, lineCount: totalFileLines, firstLineCut: true };
@@ -96,11 +150,46 @@ function buildTextOutput(textContent: string): TextOutput {
 
 	return {
 		body: truncation.content,
-		notice: formatHeadTruncationNotice(truncation, { startLine: 1, totalFileLines }),
+		notice: formatHeadTruncationNotice(truncation, { startLine, totalFileLines }),
 		lineCount: totalFileLines,
 		firstLineCut: false,
 		shownLines: truncation.truncated ? countNewlines(truncation.content) + 1 : undefined,
 	};
+}
+
+interface MentionText {
+	output: string;
+	lineCount: number;
+}
+
+/**
+ * Render the selected lines numbered with their file positions, or `null` when the selection is past EOF.
+ * Hashline mode uses the edit anchor separator and records exactly the whole rows shown, so the patcher's
+ * unseen-line guard still rejects anchors on hidden lines; plain mode keeps `|` so content colons stay unambiguous.
+ */
+function buildSelectionOutput(
+	normalized: string,
+	mention: ResolvedMention,
+	selector: LineSelector,
+	snapshotStore: EditStore | undefined,
+): MentionText | null {
+	const lines = splitAddressableFileLines(normalized);
+	const pinned = resolveTailSelector(selector, lines.length);
+	if (pinned.kind !== "lines") return null;
+	const lineNumbers = pinned.ranges.flatMap(range => {
+		const endLine = Math.min(range.endLine ?? lines.length, lines.length);
+		return Array.from({ length: Math.max(0, endLine - range.startLine + 1) }, (_, i) => range.startLine + i);
+	});
+	if (lineNumbers.length === 0) return null;
+	const separator = snapshotStore ? HL_LINE_BODY_SEP : "|";
+	const text = lineNumbers.map(lineNumber => `${lineNumber}${separator}${lines[lineNumber - 1]}`).join("\n");
+	const view = { startLine: lineNumbers[0], totalFileLines: lines.length };
+	const { body, notice, firstLineCut, shownLines } = buildTextOutput(text, view);
+	const lineCount = lineNumbers.length;
+	if (!snapshotStore || firstLineCut) return { output: body + notice, lineCount };
+	const seenLines = lineNumbers.slice(0, shownLines ?? lineCount);
+	const tag = snapshotStore.recordSnapshot(mention.absolutePath, normalized, seenLines);
+	return { output: `${formatHashlineHeader(mention.filePath, tag)}\n${body}${notice}`, lineCount };
 }
 
 async function buildDirectoryListing(absolutePath: string): Promise<{ output: string; lineCount: number }> {
@@ -178,11 +267,26 @@ export function extractFileMentions(text: string): string[] {
 		const body = quoted ? rawPath.trim() : rawPath.replace(LEADING_PUNCTUATION_REGEX, "");
 		// Check before stripping trailing punctuation, which would turn a bare `@s:` into `@s`.
 		if (splitMentionNamespace(body).namespace === "s") continue;
-		const cleaned = quoted ? body : body.replace(TRAILING_PUNCTUATION_REGEX, "").trim();
+		const cleaned = quoted
+			? withQuotedSelector(body, text, match)
+			: body.replace(TRAILING_PUNCTUATION_REGEX, "").trim();
 		if (cleaned) mentions.add(cleaned);
 	}
 
 	return [...mentions];
+}
+
+/**
+ * The regex stops a quoted mention at its closing quote, so a typed selector (`@"My Folder/app.ts":10-20`)
+ * lands outside the capture; recover an immediately following tail the read tool's splitter peels off whole.
+ */
+function withQuotedSelector(cleaned: string, text: string, match: RegExpMatchArray): string {
+	if (!cleaned) return cleaned;
+	const tail = QUOTED_SELECTOR_TAIL_RE.exec(text.slice((match.index ?? 0) + match[0].length));
+	const sel = tail?.[1].replace(TRAILING_PUNCTUATION_REGEX, "");
+	if (!sel) return cleaned;
+	const withSel = `${cleaned}:${sel}`;
+	return splitPathAndSel(withSel).sel === sel ? withSel : cleaned;
 }
 
 /**
@@ -209,13 +313,15 @@ export async function generateFileMentionMessages(
 
 	for (const filePath of filePaths) {
 		if (options?.signal?.aborted) return [];
-		const resolved = await resolveMentionPath(filePath, cwd);
+		const resolved = await resolveMention(filePath, cwd);
 		if (!resolved) {
 			continue;
 		}
-		const { resolvedPath, absolutePath } = resolved;
+		const { displayPath: resolvedPath, absolutePath, selector } = resolved;
 		try {
 			const stat = await Bun.file(absolutePath).stat();
+			// Line selectors on a directory are a no-op: listings have no lines to select.
+			if (stat.isDirectory() && selector) continue;
 			if (stat.isDirectory()) {
 				const { output, lineCount } = await buildDirectoryListing(absolutePath);
 				files.push({ path: resolvedPath, content: output, lineCount });
@@ -336,6 +442,13 @@ export async function generateFileMentionMessages(
 			const content = await Bun.file(absolutePath).text();
 			const snapshotStore = options?.useHashLines ? options.snapshotStore : undefined;
 			const normalized = snapshotStore ? normalizeToLF(content) : content;
+			const selection = selector && buildSelectionOutput(normalized, resolved, selector, snapshotStore);
+			if (selection) {
+				files.push({ path: resolvedPath, content: selection.output, lineCount: selection.lineCount });
+				continue;
+			}
+			// A selection past EOF injects nothing rather than the whole file.
+			if (selector) continue;
 			const displayText = snapshotStore ? splitAddressableFileLines(normalized).join("\n") : normalized;
 			const { body, notice, lineCount, firstLineCut, shownLines } = buildTextOutput(displayText);
 			let output = body + notice;
