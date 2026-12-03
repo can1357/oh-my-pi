@@ -673,7 +673,8 @@ async function readScript(file: string): Promise<string> {
 /** Whether a call can do harm the approval layer does not judge, so the judge should see it. */
 export function needsJudgement(call: GuardedCall, cwd: string): boolean {
 	if (call.tier === "read" || (!call.extension && inTable(UNJUDGED_TOOLS, call.toolName))) return false;
-	if (call.toolName === "bash") {
+	// Only the built-in bash runs `command` as a shell command; an extension's `bash` may do anything with it.
+	if (call.toolName === "bash" && !call.extension) {
 		const command = stringArg(call.args, "command");
 		if (command === undefined) return true;
 		return !isReadOnlyCommand(command);
