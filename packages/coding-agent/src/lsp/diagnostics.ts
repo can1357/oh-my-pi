@@ -631,8 +631,7 @@ export async function getDiagnosticsForFile(
 	// during client init (no default timeout when a signal is present) and
 	// custom `LinterClient.lint` (no signal at all) can otherwise block forever
 	// on a wedged server (issue #4910). A server that overruns its budget is
-	// rejected by `untilAborted`, lands as a rejected `allSettled` entry, and is
-	// simply skipped for this round — the edit still returns.
+	// rejected by `untilAborted` and counted as unreported — the edit still returns.
 	const results = await Promise.allSettled(
 		servers.map(([serverName, serverConfig]) => {
 			const budgetSignal = AbortSignal.timeout(pipelineBudgetMs);
@@ -665,8 +664,11 @@ export async function getDiagnosticsForFile(
 	);
 
 	const unreported: string[] = [];
-	for (const result of results) {
-		if (result.status !== "fulfilled") continue;
+	for (const [index, result] of results.entries()) {
+		if (result.status === "rejected") {
+			unreported.push(servers[index][0]);
+			continue;
+		}
 		// A server that sent no fresh report leaves the file unverified: counting it
 		// as a server that answered would report the file as clean.
 		if (result.value.diagnostics === undefined) {
@@ -684,9 +686,6 @@ export async function getDiagnosticsForFile(
 		);
 	}
 
-	if (serverNames.length === 0 && unreported.length === 0) {
-		return undefined;
-	}
 	const server = [...serverNames, ...unreported].join(", ");
 	const unreportedField = unreported.length > 0 ? unreported : undefined;
 

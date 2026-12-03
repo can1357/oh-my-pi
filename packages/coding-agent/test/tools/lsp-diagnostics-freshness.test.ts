@@ -28,12 +28,12 @@ const FORMATTED = "export const value = 1;\n";
 const UNFORMATTED = "export const value=1\n";
 const TYPE_ERROR = "export const value: number = 'x';\n";
 
-function createFormatter(format: (filePath: string, content: string) => Promise<string>): ServerConfig {
+function createFormatter(format: LinterClient["format"], lint: LinterClient["lint"] = async () => []): ServerConfig {
 	return {
 		command: "test-formatter",
 		fileTypes: ["ts"],
 		rootMarkers: [],
-		createClient: () => ({ format, lint: async () => [] }) satisfies LinterClient,
+		createClient: () => ({ format, lint }),
 	};
 }
 
@@ -127,7 +127,7 @@ function installVirtualTime(): VirtualClock {
 
 /** Points file lookup at `servers` and stubs workspace watched-file notifications. */
 function mockServers(servers: Array<[string, ServerConfig]>) {
-	vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+	vi.spyOn(lspConfig, "loadConfigAsync").mockResolvedValue({ servers: {}, idleTimeoutMs: undefined });
 	vi.spyOn(lspConfig, "getServersForFile").mockReturnValue(servers);
 	return vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
 }
@@ -181,6 +181,65 @@ describe("LSP diagnostics freshness", () => {
 	const writethroughOf = (enableFormat: boolean, enableDiagnostics: boolean) =>
 		createLspWritethrough(cwd, { enableFormat, enableDiagnostics });
 
+	it("reports a server cut off by the writethrough deadline even if another reports clean", async () => {
+		const hung = Promise.withResolvers<Diagnostic[]>();
+		const clean = vi.fn(async () => []);
+		const slow = vi.fn(() => hung.promise);
+		mockServers([
+			["clean", createFormatter(async (_file, content) => content, clean)],
+			["slow", createFormatter(async (_file, content) => content, slow)],
+		]);
+		const dst = file("partially-verified.ts");
+		try {
+			const result = await writethroughOf(false, true)(dst, FORMATTED);
+			expect(clean).toHaveBeenCalledTimes(1);
+			expect(slow).toHaveBeenCalledTimes(1);
+			expect(await Bun.file(dst).text()).toBe(FORMATTED);
+			expect(result.diagnostics).toMatchObject({
+				server: "clean, slow",
+				messages: [],
+				unreported: ["slow"],
+				summary: "no diagnostics report yet from slow",
+			});
+		} finally {
+			hung.resolve([]);
+		}
+	}, 8_000);
+
+	it("does not report a batch as clean when the second file's server cannot initialize before the deadline", async () => {
+		const clean = vi.fn(async () => []);
+		const slowServer = { ...TEST_SERVER, command: "slow-lsp" };
+		mockServers([]);
+		vi.spyOn(lspConfig, "getServersForFile").mockImplementation((_config, dst) =>
+			dst === file("first.ts")
+				? [["clean", createFormatter(async (_file, content) => content, clean)]]
+				: [["slow-lsp", slowServer]],
+		);
+		const budget = new AbortController();
+		vi.spyOn(lspClient, "getOrCreateClient").mockImplementation(async (_config, _cwd, _timeout, signal) => {
+			budget.abort(new DOMException("Writethrough deadline", "TimeoutError"));
+			signal?.throwIfAborted();
+			throw new Error("Expected the batch's deadline to abort server initialization");
+		});
+
+		const write = writethroughOf(false, true);
+		const id = crypto.randomUUID();
+		const first = file("first.ts");
+		const second = file("second.ts");
+		await write(first, FORMATTED, undefined, undefined, { id, flush: false });
+		vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(budget.signal);
+		const result = await write(second, TYPE_ERROR, undefined, undefined, { id, flush: true });
+
+		expect(clean).toHaveBeenCalledWith(first, expect.any(AbortSignal));
+		expect(await Bun.file(second).text()).toBe(TYPE_ERROR);
+		expect(result.diagnostics).toMatchObject({
+			server: "clean, slow-lsp",
+			messages: [],
+			unreported: ["slow-lsp"],
+			summary: "no diagnostics report yet from slow-lsp",
+		});
+	});
+
 	it("announces watched-file creates without starting a server when write-time features are disabled", async () => {
 		const cases: Array<[name: string, servers: Array<[string, ServerConfig]>]> = [
 			["probe.module.scss", []],
@@ -196,7 +255,7 @@ describe("LSP diagnostics freshness", () => {
 			expect(result.finalContent).toBe(FORMATTED);
 			expect(await Bun.file(filePath).text()).toBe(FORMATTED);
 			expect(notify).toHaveBeenCalledWith(cwd, [{ filePath, type: FileChangeType.Created }], undefined);
-			expect(lspConfig.loadConfig).not.toHaveBeenCalled();
+			expect(lspConfig.loadConfigAsync).not.toHaveBeenCalled();
 			expect(getOrCreate).not.toHaveBeenCalled();
 			vi.restoreAllMocks();
 		}
@@ -623,7 +682,7 @@ describe("LSP diagnostics freshness", () => {
 			});
 			client.config = server;
 			openFile(client, fileToUri(filePath));
-			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({
+			vi.spyOn(lspConfig, "loadConfigAsync").mockResolvedValue({
 				servers: { "typescript-language-server": server },
 				idleTimeoutMs: undefined,
 			});
@@ -648,7 +707,7 @@ describe("LSP diagnostics freshness", () => {
  * user-abort-only signal, and the edit tool runs `exclusive`, so one wedged server would queue every
  * later edit behind it. Each server's whole pipeline therefore runs under a wall-clock budget
  * (`pipelineBudgetMs`, defaulting to the diagnostics wait budget plus
- * `DIAGNOSTICS_PIPELINE_GRACE_MS`); an overrunning server is rejected and skipped by the
+ * `DIAGNOSTICS_PIPELINE_GRACE_MS`); an overrunning server is counted as unreported by the
  * `Promise.allSettled` collection. These cases use the custom-linter branch (no real LSP process)
  * with the budget shrunk so the bound is observable in milliseconds.
  */
@@ -673,8 +732,9 @@ describe("diagnostics pipeline wall-clock budget", () => {
 
 	it("a linter that never settles cannot hang getDiagnosticsForFile", async () => {
 		const started = Date.now();
-		// The hung server is skipped, so no server produced results.
-		expect(await lintWith("hung-linter", () => Promise.withResolvers<Diagnostic[]>().promise, 50)).toBeUndefined();
+		expect(await lintWith("hung-linter", () => Promise.withResolvers<Diagnostic[]>().promise, 50)).toMatchObject({
+			unreported: ["hung-linter"],
+		});
 		// Bounded by the budget, not any multi-second default; generous ceiling for slow CI machines.
 		expect(Date.now() - started).toBeLessThan(5_000);
 	});
@@ -693,7 +753,7 @@ describe("diagnostics pipeline wall-clock budget", () => {
 			);
 			return pending.promise;
 		};
-		expect(await lintWith("cancellable-linter", lint, 50)).toBeUndefined();
+		expect(await lintWith("cancellable-linter", lint, 50)).toMatchObject({ unreported: ["cancellable-linter"] });
 		expect(aborted).toBe(true);
 	});
 

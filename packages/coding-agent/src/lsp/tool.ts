@@ -23,10 +23,9 @@ import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
 	ensureWorkspaceFolders,
-	getActiveClients,
+	getClientStatus,
 	getOrCreateClient,
 	isRustAnalyzerClient,
-	type LspServerStatus,
 	realPathOf,
 	reconcileFileFromDisk,
 	reconcileIdleChecker,
@@ -45,7 +44,7 @@ import {
 } from "./client";
 import { getLinterClient } from "./clients";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
-import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
+import { describeMissingServers, getConfigAsync, getServersForFile, invalidateConfigCache } from "./config";
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -420,7 +419,13 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			throw new ToolAbortError();
 		};
 
-		const config = getConfig(this.session.cwd);
+		const reloadWorkspace = action === "reload" && (!file || file === "*");
+		if (reloadWorkspace) invalidateConfigCache(this.session.cwd);
+		const config = await getConfigAsync(this.session.cwd, signal).catch(error => {
+			rethrowAbort(error);
+			throw error;
+		});
+		throwIfAborted(signal);
 
 		// Status action doesn't need a file
 		if (action === "status") {
@@ -438,25 +443,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// component) still appears here. Distinguish "configured" from
 			// "started" (have a live in-process client) so callers cannot mistake
 			// presence-on-PATH for a working server.
-			const startedClients = getActiveClients();
-			const startedByConfigName = new Map<string, LspServerStatus>();
-			// getActiveClients() reports `name = client.config.command` (the
-			// unresolved binary name from defaults.json), so match against
-			// `serverConfig.command`, not the resolved path.
-			for (const [name, serverConfig] of Object.entries(config.servers)) {
-				const matched = startedClients.find(c => c.name === serverConfig.command);
-				if (matched) startedByConfigName.set(name, matched);
-			}
-
 			const lines: string[] = [];
 			if (configuredNames.length === 0) {
 				lines.push("No language servers configured for this project");
 			} else {
 				const labelled = await Promise.all(
 					configuredNames.map(async name => {
-						const started = startedByConfigName.get(name);
-						if (started) return `${name} (${started.status})`;
 						const serverConfig = config.servers[name]!;
+						const status = getClientStatus(serverConfig, this.session.cwd);
+						if (status) return `${name} (${status.status})`;
 						const command = serverConfig.resolvedCommand ?? serverConfig.command;
 						const proxyError = await probeRustupProxy(command, signal);
 						return proxyError ? `${name} (unusable: ${proxyError})` : `${name} (configured, not started)`;
@@ -1368,16 +1363,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			};
 		}
 
-		if (action === "reload" && (isWorkspace || !resolvedFile)) {
-			// `reload *` is the user's explicit request to re-read config from
-			// disk. Drop the per-cwd cache entry so `.omp/lsp.json`, root markers,
-			// and plugin configs added after the first LSP call become visible —
-			// otherwise `getConfig` returns the first observation for the rest of
-			// the process lifetime (#3546).
-			configCache.delete(this.session.cwd);
-			const refreshedConfig = getConfig(this.session.cwd);
+		if (reloadWorkspace) {
 			reconcileIdleChecker();
-			const servers = getLspServers(refreshedConfig);
+			const servers = getLspServers(config);
 			// Identity-aware client keys make a changed server resolve to a fresh
 			// client below, but the process spawned from the superseded config
 			// would stay registered and running otherwise (#8384). This also

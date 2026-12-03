@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { isEnoent, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
 import { isPermissionDeniedError, writeFileWithFallback } from "../tools/file-write-fallback";
+import { throwIfAborted } from "../tools/tool-errors";
 import {
 	beginPendingDiskWrite,
 	endPendingDiskWrite,
@@ -12,7 +13,7 @@ import {
 	sendRequest,
 	workspaceDocumentPath,
 } from "./client";
-import { getConfig, getServersForFile } from "./config";
+import { configCache, getConfigAsync, getServersForFile } from "./config";
 import {
 	captureDiagnosticVersions,
 	captureOpenFileVersions,
@@ -31,6 +32,20 @@ import { FileChangeType, type LspClient, type ServerConfig } from "./types";
 import { summarizeDiagnosticMessages } from "./utils";
 
 const TSSERVER_REQUEST_COMMAND = "typescript.tsserverRequest";
+const WRITETHROUGH_BUDGET_MS = 5_000;
+
+interface WritethroughBudget {
+	remainingMs: () => number;
+	timeout: AbortSignal;
+	signal: AbortSignal;
+}
+
+function createWritethroughBudget(signal?: AbortSignal): WritethroughBudget {
+	const deadline = Date.now() + WRITETHROUGH_BUDGET_MS;
+	const remainingMs = () => Math.max(0, deadline - Date.now());
+	const timeout = AbortSignal.timeout(remainingMs());
+	return { remainingMs, timeout, signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
+}
 
 function supportsTsserverRequest(capabilities: unknown): boolean {
 	if (!isRecord(capabilities)) return false;
@@ -146,14 +161,16 @@ export type WritethroughCallback = (
 export async function writethroughNoop(
 	dst: string,
 	content: string,
-	_signal?: AbortSignal,
+	signal?: AbortSignal,
 	file?: BunFile,
 	_batch?: LspWritethroughBatchRequest,
 	_getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
 	onCommitted?: WritethroughCommitHook,
 ): Promise<WritethroughResult> {
+	throwIfAborted(signal);
 	await writeFileWithFallback(dst, content, file);
 	await onCommitted?.(content);
+	throwIfAborted(signal);
 	return { finalContent: content };
 }
 
@@ -337,7 +354,7 @@ async function scheduleDeferredDiagnosticsFetch(args: {
  * channel is available, the in-flight fetch is handed off to deliver late via
  * `onDeferredDiagnostics`, and this returns `undefined` so the tool result
  * lands immediately. Without a deferred channel (direct/CI callers) it blocks
- * for the standard budget so the result is still returned inline.
+ * for the remaining writethrough budget so the result is still returned inline.
  */
 async function fetchDiagnosticsWithDeferral(args: {
 	dst: string;
@@ -385,10 +402,13 @@ async function fetchDiagnosticsWithDeferral(args: {
 		timeoutMs: deferredWaitMs,
 	});
 	const INLINE_TIMEOUT = Symbol("inline-diagnostics-timeout");
-	const raced = await Promise.race([
-		fetchPromise,
-		Bun.sleep(INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS).then(() => INLINE_TIMEOUT),
-	]);
+	const raced = await untilAborted(
+		signal,
+		Promise.race([fetchPromise, Bun.sleep(INLINE_DIAGNOSTICS_WAIT_TIMEOUT_MS).then(() => INLINE_TIMEOUT)]),
+	).catch(error => {
+		if (!signal?.aborted) throw error;
+		return INLINE_TIMEOUT;
+	});
 	if (raced !== INLINE_TIMEOUT) {
 		return apply(raced as FileDiagnosticsResult | undefined);
 	}
@@ -410,6 +430,7 @@ async function runLspWritethrough(
 	cwd: string,
 	options: ResolvedWritethroughOptions,
 	changeType: FileChangeType,
+	budget: WritethroughBudget,
 	signal?: AbortSignal,
 	file?: BunFile,
 	deferred?: {
@@ -420,29 +441,45 @@ async function runLspWritethrough(
 ): Promise<WritethroughResult> {
 	const { enableFormat, enableDiagnostics } = options;
 	const contentAlreadyWritten = runOptions?.contentAlreadyWritten ?? false;
+	throwIfAborted(signal);
 	const documentPath = await workspaceDocumentPath(cwd, dst);
+	throwIfAborted(signal);
 
 	let finalContent = content;
 	// Bytes this operation has committed to disk; `undefined` until they land
 	// there (the caller already wrote `content` when `contentAlreadyWritten`).
 	let diskContent = contentAlreadyWritten ? content : undefined;
+	let pendingWrite: Promise<void> | undefined;
 	const writeContent = async (value: string) => {
-		await writeFileWithFallback(dst, value, file);
-		diskContent = value;
+		throwIfAborted(signal);
+		pendingWrite = writeFileWithFallback(dst, value, file).then(() => {
+			diskContent = value;
+		});
+		try {
+			await pendingWrite;
+		} finally {
+			pendingWrite = undefined;
+		}
 	};
 	/** Commit {@link finalContent} unless those exact bytes are already on disk. */
 	const commitWrite = async () => {
 		if (diskContent !== finalContent) await writeContent(finalContent);
 	};
 	let committed: Promise<void> | undefined;
+	const runCommitHook = async () => {
+		const onCommitted = runOptions?.onCommitted;
+		const bytes = diskContent;
+		if (onCommitted && bytes !== undefined) {
+			await (committed ??= Promise.resolve().then(() => onCommitted(bytes)));
+		}
+	};
 	/**
 	 * Commit the final bytes, then run the caller's `onCommitted` hook on them, once. A budget
 	 * timeout that interrupts the hook leaves the catch path awaiting this same run.
 	 */
 	const commitFinalWrite = async () => {
 		await commitWrite();
-		const onCommitted = runOptions?.onCommitted;
-		if (onCommitted) await (committed ??= onCommitted(finalContent));
+		await runCommitHook();
 	};
 	let writeNotified = false;
 	const notifyWriteCommitted = async (notifySignal: AbortSignal | undefined = signal) => {
@@ -461,50 +498,74 @@ async function runLspWritethrough(
 			throw error;
 		}
 	};
-	if (!enableFormat && !enableDiagnostics) {
+	const budgetExpired = () => budget.timeout.aborted || budget.remainingMs() === 0;
+	const skippedDiagnostics = (servers?: Array<[string, ServerConfig]>): FileDiagnosticsResult | undefined => {
+		if (!enableDiagnostics || servers?.length === 0) return undefined;
+		const unreported = servers?.map(([name]) => name) ?? ["LSP config discovery (timed out)"];
+		return {
+			server: unreported.join(", "),
+			messages: [],
+			summary: unreportedSummary(unreported),
+			errored: false,
+			unreported,
+		};
+	};
+	const commitWithoutLsp = async (servers?: Array<[string, ServerConfig]>) => {
 		await commitFinalWrite();
 		await notifyWriteCommitted();
-		return { finalContent, diagnostics: undefined };
-	}
+		return { finalContent, diagnostics: skippedDiagnostics(servers) };
+	};
+	if (!enableFormat && !enableDiagnostics) return commitWithoutLsp();
 
-	const config = getConfig(cwd);
+	let config = configCache.get(cwd);
+	if (!config) {
+		if (budgetExpired()) return commitWithoutLsp();
+		try {
+			config = await getConfigAsync(cwd, budget.signal);
+		} catch (error) {
+			throwIfAborted(signal);
+			if (!budget.timeout.aborted) throw error;
+			return commitWithoutLsp();
+		}
+	}
 	// Match extensions and nested root markers on the input path, as the lsp tool does.
 	const servers = getServersForFile(config, dst);
 
-	if (servers.length === 0) {
-		await commitFinalWrite();
-		await notifyWriteCommitted();
-		return { finalContent, diagnostics: undefined };
-	}
+	const remainingMs = budget.remainingMs();
+	if (servers.length === 0 || budget.timeout.aborted || remainingMs === 0) return commitWithoutLsp(servers);
 	const { lspServers, customLinterServers } = splitServers(servers);
 	const useCustomFormatter = enableFormat && customLinterServers.length > 0;
 
 	// Capture diagnostic versions BEFORE syncing to detect stale diagnostics
 	// Bound client creation by the writethrough budget: a hung/broken server
 	// must not add its full init wait (30s default) to every edit.
-	const minVersionsPromise = enableDiagnostics ? captureDiagnosticVersions(cwd, servers, 5_000, signal) : undefined;
-	let minVersions = useCustomFormatter ? undefined : await minVersionsPromise;
+	const minVersionsPromise = enableDiagnostics
+		? captureDiagnosticVersions(cwd, servers, remainingMs, budget.signal)
+		: undefined;
+	let minVersions: ServerVersionMap | undefined;
+	if (!useCustomFormatter && minVersionsPromise) {
+		try {
+			// Joining an existing initializer must not cancel its owner or outlive this write.
+			minVersions = await untilAborted(budget.signal, minVersionsPromise);
+		} catch (error) {
+			throwIfAborted(signal);
+			if (!budget.timeout.aborted) throw error;
+			return commitWithoutLsp(servers);
+		}
+	}
+	throwIfAborted(signal);
+	if (budgetExpired()) return commitWithoutLsp(servers);
 	let expectedDocumentVersions: ServerVersionMap | undefined;
 
 	let formatter: FileFormatResult | undefined;
 	let diagnostics: FileDiagnosticsResult | undefined;
-	let timedOut = false;
 	let synced = false;
-	let operationSignal: AbortSignal | undefined;
+	const operationSignal = budget.signal;
 	// The overlay leads disk from the first sync below until the write commits;
 	// bar disk-reconciliation for the file so a concurrent semantic query cannot
 	// revert the server to pre-write content.
 	beginPendingDiskWrite(documentPath);
 	try {
-		const timeoutSignal = AbortSignal.timeout(5_000);
-		timeoutSignal.addEventListener(
-			"abort",
-			() => {
-				timedOut = true;
-			},
-			{ once: true },
-		);
-		operationSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 		await untilAborted(operationSignal, async () => {
 			if (enableDiagnostics) {
 				// The target overlay leads disk until commit; reconcile only other
@@ -516,6 +577,7 @@ async function runLspWritethrough(
 					}),
 				);
 			}
+			operationSignal.throwIfAborted();
 			if (useCustomFormatter) {
 				// Custom linters operate on on-disk input; the shared pre-write also
 				// supports implementations that inspect the file before formatting.
@@ -524,6 +586,7 @@ async function runLspWritethrough(
 					formatContent(documentPath, content, cwd, customLinterServers, operationSignal),
 					minVersionsPromise,
 				]);
+				operationSignal.throwIfAborted();
 				finalContent = formattedContent.content;
 				minVersions = capturedVersions;
 				if (formattedContent.failed) {
@@ -558,6 +621,7 @@ async function runLspWritethrough(
 				// 2. Format in-memory via LSP
 				if (enableFormat) {
 					const formatted = await formatContent(documentPath, content, cwd, lspServers, operationSignal);
+					operationSignal.throwIfAborted();
 					finalContent = formatted.content;
 					if (formatted.failed) {
 						formatter = FileFormatResult.FAILED;
@@ -573,6 +637,7 @@ async function runLspWritethrough(
 					await syncFileContent(documentPath, finalContent, cwd, lspServers, operationSignal);
 				}
 
+				operationSignal.throwIfAborted();
 				// 4. Write to disk. A formatter-altered body is the only thing left to
 				// commit when the create already landed above; the hook runs either way.
 				await commitFinalWrite();
@@ -594,12 +659,21 @@ async function runLspWritethrough(
 		});
 		synced = true;
 	} catch {
+		// Abort races the LSP task, not the disk write it may already have started.
+		// Wait for that write's outcome before deciding whether the hook is owed.
+		if (pendingWrite) await pendingWrite.catch(() => {});
+		if (signal?.aborted) {
+			try {
+				await runCommitHook();
+			} finally {
+				throwIfAborted(signal);
+			}
+		}
 		// The commit (and its hook) precedes the late fetch below, so that fetch
 		// cannot lint the file before the bytes and their metadata are final.
 		await commitFinalWrite();
-		if (timedOut) {
+		if (budget.timeout.aborted) {
 			formatter = undefined;
-			diagnostics = undefined;
 			// Schedule background diagnostic fetch if caller wants deferred results
 			if (deferred && !deferred.signal.aborted && enableDiagnostics) {
 				void scheduleDeferredDiagnosticsFetch({
@@ -622,7 +696,7 @@ async function runLspWritethrough(
 		endPendingDiskWrite(documentPath);
 	}
 
-	if (synced && enableDiagnostics) {
+	if (synced && enableDiagnostics && !budgetExpired()) {
 		diagnostics = await fetchDiagnosticsWithDeferral({
 			dst,
 			documentPath,
@@ -633,9 +707,11 @@ async function runLspWritethrough(
 			transformDiagnostics: options.transformDiagnostics,
 			deferredWaitMs: options.deferredWaitMs,
 			deferred,
-			signal,
+			signal: operationSignal,
 		});
+		throwIfAborted(signal);
 	}
+	if (!diagnostics && budgetExpired()) diagnostics = skippedDiagnostics(servers);
 
 	if (formatter !== undefined) {
 		// Carries the formatter result. With diagnostics requested, none arrived in time
@@ -670,6 +746,9 @@ async function flushWritethroughBatch(
 	if (batch.length === 0) {
 		return { finalContent: "" };
 	}
+	// All entries share one cwd and budget. A discovery timeout exhausts
+	// the flush's LSP budget, so later entries never restart the provider.
+	const budget = createWritethroughBudget(signal);
 	const results: Array<FileDiagnosticsResult | undefined> = [];
 	const finalContents = new Map<string, string>();
 	let requestedFormatted = false;
@@ -700,6 +779,7 @@ async function flushWritethroughBatch(
 			cwd,
 			options,
 			entry.changeType,
+			budget,
 			signal,
 			entry.file,
 			deferredInner,
@@ -755,19 +835,22 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 				cwd,
 				resolvedOptions,
 				changeType,
+				createWritethroughBudget(signal),
 				signal,
 				file,
 				deferredInner,
 				{ onCommitted },
 			);
 			bundle?.finalize(diagnostics.diagnostics);
+			throwIfAborted(signal);
 			return diagnostics;
 		}
 
 		// File commits are never deferred: the batch owns only LSP post-processing,
 		// so a later flush cannot replay an obsolete whole-file snapshot.
 		try {
-			await writethroughNoop(dst, content, signal, file);
+			throwIfAborted(signal);
+			await writeFileWithFallback(dst, content, file);
 		} catch (error) {
 			if (batch.flush) {
 				const pending = writethroughBatches.get(batch.id);
@@ -799,18 +882,36 @@ export function createLspWritethrough(cwd: string, options?: WritethroughOptions
 			// The flush formats and diagnoses this entry after this call returns, so
 			// these bytes are the call's result: run its hook on them now.
 			await onCommitted?.(content);
+			throwIfAborted(signal);
 			return { finalContent: content };
 		}
 		writethroughBatches.delete(batch.id);
-		const result = await flushWritethroughBatch(
-			Array.from(state.entries.values()),
-			dst,
-			cwd,
-			state.options,
-			signal,
-			getDeferred,
-			onCommitted,
-		);
-		return result;
+		let committed: Promise<void> | undefined;
+		const commit = onCommitted
+			? (bytes: string) => (committed ??= Promise.resolve().then(() => onCommitted(bytes)))
+			: undefined;
+		try {
+			const result = await flushWritethroughBatch(
+				Array.from(state.entries.values()),
+				dst,
+				cwd,
+				state.options,
+				signal,
+				getDeferred,
+				commit,
+			);
+			throwIfAborted(signal);
+			return result;
+		} catch (error) {
+			// The requested file is already on disk even if the flush never reached it.
+			if (signal?.aborted) {
+				try {
+					await commit?.(content);
+				} finally {
+					throwIfAborted(signal);
+				}
+			}
+			throw error;
+		}
 	};
 }

@@ -26,6 +26,7 @@ import { isTimeoutError } from "../utils/fetch-timeout";
 import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
+	LSP_MODULE_LEGACY_VERSION,
 	LSP_MODULE_VERSION,
 	LSP_STARTUP_MAX_MS,
 	LSP_UNRESERVE_METHOD,
@@ -269,17 +270,22 @@ async function connectSharedLspTransport(opts: {
 	cwd: string;
 	env?: Record<string, string>;
 	initializationOptions: unknown;
+	fingerprint?: string;
 	signal?: AbortSignal;
 }): Promise<LspTransport | null> {
 	try {
 		const daemon = await daemonClient();
-		if (daemon.welcome.caps[LSP_MODULE_KIND] !== LSP_MODULE_VERSION) return null;
+		const version = daemon.welcome.caps[LSP_MODULE_KIND];
+		if (version !== LSP_MODULE_VERSION && (version !== LSP_MODULE_LEGACY_VERSION || opts.fingerprint)) {
+			return null;
+		}
 		const params: LspUnitParams = {
 			command: opts.command,
 			args: opts.args,
 			cwd: opts.cwd,
 			env: opts.env,
 			initializationOptions: opts.initializationOptions,
+			...(opts.fingerprint ? { fingerprint: opts.fingerprint } : {}),
 			spawnEnv: workerEnvFromParent(opts.env),
 		};
 		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
@@ -1553,6 +1559,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		...(config.fingerprint ? [config.fingerprint] : []),
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1711,17 +1718,26 @@ export async function getOrCreateClient(
 			? { clangdFileStatus: true, ...config.initOptions }
 			: (config.initOptions ?? {});
 
-		// Wrap with lspmux if available and supported
-		const { command, args, env } = isLspmuxSupported(baseCommand)
-			? await getLspmuxCommand(baseCommand, baseArgs)
-			: { command: baseCommand, args: baseArgs };
+		// External lspmux cannot distinguish provider fingerprints.
+		const { command, args, env } =
+			!config.fingerprint && isLspmuxSupported(baseCommand)
+				? await getLspmuxCommand(baseCommand, baseArgs)
+				: { command: baseCommand, args: baseArgs };
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal })
+				? await connectSharedLspTransport({
+						command,
+						args,
+						cwd,
+						env,
+						initializationOptions,
+						signal,
+						...(config.fingerprint ? { fingerprint: config.fingerprint } : {}),
+					})
 				: null;
 		const proc =
 			sharedProc ??
@@ -2894,15 +2910,25 @@ export interface LspServerStatus {
 	error?: string;
 }
 
+function toClientStatus(client: LspClient): LspServerStatus {
+	return {
+		name: client.config.command,
+		status: client.status,
+		fileTypes: client.config.fileTypes,
+	};
+}
+
+/** Look up a running client by its exact configuration and cwd without starting it. */
+export function getClientStatus(config: ServerConfig, cwd: string): LspServerStatus | undefined {
+	const client = clients.get(clientKey(config, cwd));
+	return client && toClientStatus(client);
+}
+
 /**
  * Get status of all active LSP clients.
  */
 export function getActiveClients(): LspServerStatus[] {
-	return Array.from(clients.values()).map(client => ({
-		name: client.config.command,
-		status: client.status,
-		fileTypes: client.config.fileTypes,
-	}));
+	return Array.from(clients.values(), toClientStatus);
 }
 
 // =============================================================================

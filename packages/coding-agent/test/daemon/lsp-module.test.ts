@@ -294,8 +294,8 @@ describe("lsp client shared-server connector", () => {
 		hold = undefined;
 	});
 
-	async function fixtureServerParent(): Promise<number> {
-		const lsp = await getOrCreateClient(fixtureConfig, cwd, 20_000);
+	async function fixtureServerParent(fingerprint?: string): Promise<number> {
+		const lsp = await getOrCreateClient({ ...fixtureConfig, fingerprint }, cwd, 20_000);
 		const state = (await sendRequest(lsp, "fake/state", {}, undefined, 10_000)) as FakeState;
 		harness.track(state.pid);
 		return state.ppid;
@@ -310,6 +310,19 @@ describe("lsp client shared-server connector", () => {
 		// The connector keys the server exactly like this: no lspmux env, `{}` initialization options.
 		const server: LspServerParams = { command: missing, args: [], cwd, initializationOptions: {} };
 		expect((await acquireIdle(client, server)).key).toBe(muxServerKey(server));
+	});
+
+	test("acquires the fingerprinted server identity through the connector", async () => {
+		const client = await daemon();
+		const fingerprint = "provider-revision";
+		const lsp = await getOrCreateClient({ ...fixtureConfig, fingerprint }, cwd, 20_000);
+		const state = (await sendRequest(lsp, "fake/state", {}, undefined, 10_000)) as FakeState;
+		harness.track(state.pid);
+		expect(state.ppid).toBe(client.welcome.daemon.pid);
+		const identity = serverParams({ fingerprint });
+		expect((await acquire(client, identity)).key).toBe(lspInstanceKey(muxServerKey(identity), 1));
+		const legacy = serverParams();
+		expect((await acquire(client, legacy)).key).toBe(muxServerKey(legacy));
 	});
 
 	test.each([true, false])("a timed-out LSP startup (shared: %p) reaps its launcher and descendant", async shared => {
@@ -354,18 +367,21 @@ describe("lsp client shared-server connector", () => {
 		);
 	});
 
-	test("a daemon without the lsp capability makes the client spawn the server itself instead of acquiring", async () => {
-		const calls: string[] = [];
-		const stub = {
-			welcome: { v: 1, daemon: { pid: 1, build: "stub", startedAt: 0 }, caps: {} },
-			call: async (module: string, method: string) => {
-				calls.push(`${module}.${method}`);
-				throw new Error("stub daemon has no lsp module");
-			},
-		} as unknown as DaemonClient;
-		vi.spyOn(daemonClientModule, "daemonClient").mockResolvedValue(stub);
+	test.each([undefined, 1])(
+		"a daemon without fingerprint support (%s) cannot acquire a fingerprinted server",
+		async version => {
+			const calls: string[] = [];
+			const stub = {
+				welcome: { v: 1, daemon: { pid: 1, build: "stub", startedAt: 0 }, caps: version ? { lsp: version } : {} },
+				call: async (module: string, method: string) => {
+					calls.push(`${module}.${method}`);
+					throw new Error("legacy daemon must not receive the fingerprinted acquire");
+				},
+			} as unknown as DaemonClient;
+			vi.spyOn(daemonClientModule, "daemonClient").mockResolvedValue(stub);
 
-		expect(await fixtureServerParent()).toBe(process.pid);
-		expect(calls).toEqual([]);
-	});
+			expect(await fixtureServerParent("provider-revision")).toBe(process.pid);
+			expect(calls).toEqual([]);
+		},
+	);
 });

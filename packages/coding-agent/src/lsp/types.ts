@@ -337,6 +337,8 @@ export interface ServerConfig {
 	rootMarkers: string[];
 	initOptions?: Record<string, unknown>;
 	settings?: Record<string, unknown>;
+	/** Opaque provider identity for replacing clients when wrapper inputs change. */
+	fingerprint?: string;
 	disabled?: boolean;
 	/** Per-server warmup timeout in milliseconds. Overrides the global WARMUP_TIMEOUT_MS for this server during startup. */
 	warmupTimeoutMs?: number;

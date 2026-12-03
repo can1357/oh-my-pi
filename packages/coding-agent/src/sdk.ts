@@ -168,6 +168,7 @@ import type { HindsightSessionStateApi } from "./hindsight/state";
 import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
 import { holdSharedLsp } from "./lsp/client";
+import { hasLspConfigProvider } from "./lsp/config";
 import { holdSharedMcp } from "./mcp/host/access";
 import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "./lsp/startup-events";
 import {
@@ -6360,20 +6361,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			lspServers = startupLspServers;
 			let lspWarmupStarted = false;
 			const startLspWarmup = () => {
-				if (lspWarmupStarted || startupLspServers.length === 0) return;
+				if (lspWarmupStarted || (startupLspServers.length === 0 && !hasLspConfigProvider())) return;
 				lspWarmupStarted = true;
 				for (const server of startupLspServers) server.status = "connecting";
 				void (async () => {
 					try {
 						const result = await logger.time("warmupLspServers", warmupLspServers, cwd);
-						const serversByName = new Map(result.servers.map(server => [server.name, server] as const));
-						for (const server of startupLspServers) {
-							const next = serversByName.get(server.name);
-							if (!next) continue;
+						const startupByName = new Map(startupLspServers.map(server => [server.name, server] as const));
+						const warmedServers = result.servers.map(next => {
+							const server = startupByName.get(next.name);
+							if (!server) return next;
 							server.status = next.status;
 							server.fileTypes = next.fileTypes;
 							server.error = next.error;
-						}
+							return server;
+						});
+						startupLspServers.splice(0, startupLspServers.length, ...warmedServers);
 						const event: LspStartupEvent = {
 							type: "completed",
 							servers: result.servers,

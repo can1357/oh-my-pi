@@ -29,7 +29,8 @@ export class DeferredDiagnostics {
 			},
 			signal: controller.signal,
 			finalize: diagnostics => {
-				if (!diagnostics) {
+				// An inline unverified result can still have a late report in flight.
+				if (!diagnostics || (diagnostics.unreported && diagnostics.messages.length === 0)) {
 					this.#pendingFetches.set(path, controller);
 				} else {
 					controller.abort();

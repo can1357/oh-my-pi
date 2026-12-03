@@ -28,6 +28,8 @@ export function readConfigFile<T>(filePath: string, adapt: ConfigFileAdapter<T>)
 }
 
 export interface ConfigFileSourcesOptions<T> {
+	/** Source between the user config directories and plugin roots. */
+	providerSource?: ConfigFileSource<T>;
 	/** Extra source emitted right after each plugin root's config files (e.g. its marketplace catalog). */
 	pluginRootSource?: (root: ClaudePluginRoot) => ConfigFileSource<T>;
 }
@@ -35,8 +37,8 @@ export interface ConfigFileSourcesOptions<T> {
 /**
  * Config sources for base name `base` — `"lsp"` covers `lsp.json`/`.lsp.json`/`lsp.yaml`/`.lsp.yaml`/
  * `lsp.yml`/`.lsp.yml` — in priority order: cwd files, project config dirs, user config dirs,
- * plugin roots (plus {@link ConfigFileSourcesOptions.pluginRootSource} per root), then home-directory
- * files. Lowest priority comes last, so callers merge over a reversed list.
+ * the optional provider, plugin roots (plus {@link ConfigFileSourcesOptions.pluginRootSource}
+ * per root), then home-directory files. Lowest priority comes last, so callers merge over a reversed list.
  */
 export function configFileSources<T>(
 	base: string,
@@ -57,6 +59,8 @@ export function configFileSources<T>(
 	for (const dir of getConfigDirPaths("", { user: false, project: true, cwd })) addDir(dir);
 
 	for (const dir of getConfigDirPaths("", { user: true, project: false })) addDir(dir);
+
+	if (options.providerSource) sources.push(options.providerSource);
 
 	for (const root of getPreloadedPluginRoots()) {
 		addDir(root.path);

@@ -15,8 +15,10 @@ import { TOOL_TIMEOUTS } from "../../tools/tool-timeouts";
 
 /** Daemon unit kind and `call` module name. */
 export const LSP_MODULE_KIND = "lsp";
+/** Last `lsp` protocol version without fingerprint-aware server identities. */
+export const LSP_MODULE_LEGACY_VERSION = 1;
 /** `lsp` module protocol version advertised in the daemon's caps. */
-export const LSP_MODULE_VERSION = 1;
+export const LSP_MODULE_VERSION = 2;
 
 /** Hard ceiling for a cold LSP handshake, including callers with no deadline. */
 export const LSP_STARTUP_MAX_MS = TOOL_TIMEOUTS.lsp.max * 1_000;
@@ -94,6 +96,8 @@ export interface LspServerParams {
 	 * it was started with are part of its identity.
 	 */
 	initializationOptions?: unknown;
+	/** Provider identity for wrappers whose command and args stay the same. */
+	fingerprint?: string;
 }
 
 /** `open` params of an `lsp` unit. */
@@ -148,6 +152,7 @@ export function muxServerKey(params: LspServerParams): string {
 		params.cwd,
 		params.env ?? {},
 		params.initializationOptions ?? {},
+		...(params.fingerprint ? [params.fingerprint] : []),
 	]);
 	return `sha256:${Bun.SHA256.hash(identity, "hex")}`;
 }

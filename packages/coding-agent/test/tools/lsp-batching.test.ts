@@ -42,7 +42,9 @@ describe("createLspWritethrough batching", () => {
 
 	/** A writethrough over mocked LSP config; `write(name, content, flush?)` joins one batch unless `flush` is undefined. */
 	function batchWriter(servers: Array<[string, ServerConfig]> = [], enableDiagnostics = true) {
-		const loadConfig = vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		const loadConfig = vi
+			.spyOn(lspConfig, "loadConfigAsync")
+			.mockResolvedValue({ servers: {}, idleTimeoutMs: undefined });
 		const getServers = vi.spyOn(lspConfig, "getServersForFile").mockReturnValue(servers);
 		const writethrough = createLspWritethrough(tempDir.path(), { enableFormat: true, enableDiagnostics });
 		const batchId = `batch-${crypto.randomUUID()}`;
@@ -144,7 +146,7 @@ describe.skipIf(process.getuid?.() === 0)("createLspWritethrough batching with a
 	});
 
 	it("flushes a batch whose brokered destination cannot be read back", async () => {
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		vi.spyOn(lspConfig, "loadConfigAsync").mockResolvedValue({ servers: {}, idleTimeoutMs: undefined });
 		vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
 		const writethrough = createLspWritethrough(root, { enableFormat: true, enableDiagnostics: true });
 
@@ -199,7 +201,7 @@ describe.skipIf(process.platform === "win32")("write tool shebang execute bits u
 		sessionManager = SessionManager.inMemory(tempDir.path());
 		authStorage = await AuthStorage.create(":memory:");
 		linted = [];
-		vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
+		vi.spyOn(lspConfig, "loadConfigAsync").mockResolvedValue({ servers: {}, idleTimeoutMs: undefined });
 	});
 
 	afterEach(async () => {
@@ -335,6 +337,7 @@ describe.skipIf(process.platform === "win32")("write tool shebang execute bits u
 	it("sets the execute bits before late diagnostics of a write that outran its budget", async () => {
 		// `runLspWritethrough`'s 5s operation budget: the formatter ends it and never answers.
 		const budget = new AbortController();
+		vi.spyOn(Date, "now").mockReturnValue(Date.now());
 		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
 		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms === 5_000 ? budget.signal : realTimeout(ms)));
 		useModeCheckingLinter(() => {
@@ -348,7 +351,10 @@ describe.skipIf(process.platform === "win32")("write tool shebang execute bits u
 			createSession({ "lsp.formatOnWrite": true }, entry => late.resolve(entry)),
 		).execute("write", { path: filePath, content: SHEBANG_SCRIPT });
 
-		expect(result.details?.diagnostics).toBeUndefined();
+		expect(result.details?.diagnostics).toMatchObject({
+			unreported: ["mode-linter"],
+			summary: "no diagnostics report yet from mode-linter",
+		});
 		expect(result.details?.madeExecutable).toBe(true);
 		expect((await late.promise).messages).toEqual([]);
 		expect(linted).toEqual([{ file: "slow.py", mode: 0o755 }]);

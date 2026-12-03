@@ -17,21 +17,23 @@ OMP starts from the built-in server definitions, applies config overrides, then 
 
 Root-marker detection at startup is cwd-only; it does not search parent directories. Wildcard markers such as `*.cabal` match entries directly inside the cwd and do not recurse. No configuration is required for common setups; see [`defaults.json`](../packages/coding-agent/src/lsp/defaults.json) for the full built-in set.
 
-## Config file locations
+## Config sources
 
 OMP merges LSP config from multiple sources, lowest to highest precedence:
 
-| Precedence | Location                                                                                                     |
-| ---------: | ------------------------------------------------------------------------------------------------------------ |
-|     Lowest | `~/lsp.json`, `~/.lsp.json`, `~/lsp.yaml`, `~/.lsp.yaml`, `~/lsp.yml`, `~/.lsp.yml`                          |
-|            | Plugin LSP configs (marketplace / `--plugin-dir` roots)                                                      |
-|            | User config dir: active native agent directory (`~/.omp/agent/lsp.*`)                       |
-|            | Cwd config dir: `<cwd>/.omp/lsp.*`                                                              |
-|    Highest | Cwd root: `<cwd>/lsp.*` and `<cwd>/.lsp.*`                                                                   |
+| Precedence | Source |
+| ---------: | ------ |
+|     Lowest | Built-in defaults |
+|            | Home directory: `~/lsp.*` and `~/.lsp.*` |
+|            | Plugin LSP configs (marketplace / `--plugin-dir` roots) |
+|            | `PI_LSP_CONFIG_COMMAND` |
+|            | User config dir: active native agent directory (`~/.omp/agent/lsp.*`) |
+|            | Cwd config dir: `<cwd>/.omp/lsp.*` |
+|    Highest | Cwd root: `<cwd>/lsp.*` and `<cwd>/.lsp.*` |
 
-Each location accepts `.json`, `.yaml`, and `.yml`, including hidden variants. When multiple variants coexist in one location, precedence from highest to lowest is `lsp.json`, `.lsp.json`, `lsp.yaml`, `.lsp.yaml`, `lsp.yml`, `.lsp.yml`. All readable variants are merged; this is not a first-file-only search.
+Each file location accepts `.json`, `.yaml`, and `.yml`, including hidden variants. When multiple variants coexist in one location, precedence from highest to lowest is `lsp.json`, `.lsp.json`, `lsp.yaml`, `.lsp.yaml`, `lsp.yml`, `.lsp.yml`. All readable variants are merged; this is not a first-file-only search.
 
-Merging is shallow per server: a higher-precedence server object overrides only its top-level fields, but object-valued fields such as `settings`, `initOptions`, `capabilities`, and `workspaceReadyTimings` replace the lower value as a whole rather than deep-merging it. Servers absent from override files remain at built-in defaults.
+Merging is shallow per server: a higher-precedence server object overrides only its top-level fields, but object-valued fields such as `settings`, `initOptions`, `capabilities`, and `workspaceReadyTimings` replace the lower value as a whole rather than deep-merging it. Omitted servers keep their lower-precedence definitions unless the source uses top-level `disabled: true`.
 
 The native user config directory is the active agent directory: it follows `PI_CONFIG_DIR`, active profiles, and, in the default profile, `PI_CODING_AGENT_DIR`; `~/.omp/agent/lsp.json` is the default-profile spelling.
 
@@ -42,7 +44,13 @@ The native user config directory is the active agent directory: it follows `PI_C
 
 > **Note:** There is no separate configured-server mode: built-in defaults, partial overrides, and new custom servers all pass through the same root-marker/binary/`disabled` filter. A config that only sets `idleTimeoutMs` leaves server selection unchanged.
 
-Config is cached per cwd. After changing LSP files, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current.
+Config is cached per cwd. After changing LSP files, provider output, root markers, or installed binaries, call the `lsp` tool with `action: "reload", file: "*"` (or omit `file`) to reread config and shut down clients whose configuration is no longer current.
+
+### Dynamic provider
+
+Set `PI_LSP_CONFIG_COMMAND` to an executable name or path. OMP runs `[command, cwd]` from the project directory without a shell. The command should print a JSON object with optional `servers`, `disabled`, and `idleTimeoutMs` keys. Blank output adds no configuration. If the command fails, takes longer than 10 minutes, or returns invalid JSON config, OMP warns and uses the other sources.
+
+Interactive startup lists servers from local config without waiting for the provider. OMP runs the provider during background warmup when `lsp.lazy` is off, or on first LSP use otherwise.
 
 ## File shape
 
@@ -69,9 +77,10 @@ or (flat, without the `servers` wrapper):
 Top-level keys:
 
 - `servers` — map of server name to `ServerConfig` (optional wrapper; flat form is equivalent)
+- `disabled` — set `true` to clear all servers from lower-precedence sources; this source and higher-precedence sources can still define servers
 - `idleTimeoutMs` — shut down idle language servers after this many milliseconds; defaults to `900000` (15 minutes) when omitted; zero or negative disables idle shutdown
 
-Do not mix wrapped and flat server entries: when `servers` is an object, sibling keys other than `idleTimeoutMs` are not treated as servers.
+Do not mix wrapped and flat server entries: when `servers` is an object, sibling keys are not treated as servers.
 
 ## ServerConfig fields
 
@@ -84,6 +93,7 @@ Do not mix wrapped and flat server entries: when `servers` is an object, sibling
 | `rootMarkers`           | `string[]` |                       yes | Files/directories indicating a project root; one-level wildcard patterns such as `*.cabal` are supported                                                 |
 | `initOptions`           | `object`   |                        no | Sent as `initializationOptions` during the LSP handshake                                                                                                 |
 | `settings`              | `object`   |                        no | Pushed via `workspace/didChangeConfiguration`                                                                                                            |
+| `fingerprint`           | `string`   |                        no | Opaque provider identity; change it when a wrapper's underlying command, environment, or initialization changes so `reload *` replaces the client |
 | `disabled`              | `boolean`  |                        no | Set `true` to disable this server                                                                                                                        |
 | `warmupTimeoutMs`       | `number`   |                        no | Warmup initialize timeout in milliseconds (default 5000; built-in marksman uses 2000)                                                                    |
 | `isLinter`              | `boolean`  |                        no | Dedicated linter/formatter: fallback for single-server actions; `rename_file` queries all matching LSP servers; preferred for `formatOnWrite`            |
@@ -173,7 +183,7 @@ servers:
 
 ### Register a custom server
 
-New native-format servers require non-empty `command`, `fileTypes`, and `rootMarkers`. Invalid new definitions are ignored with a warning; invalid overrides retain the previous server definition. An unreadable file or invalid JSON/YAML is ignored; the loader continues with the remaining sources.
+New native-format servers require non-empty `command`, `fileTypes`, and `rootMarkers`. Invalid new definitions are ignored with a warning, except for incomplete disabled entries, which are ignored silently. A complete disabled definition can be enabled by a higher-priority source with `disabled: false`. Invalid overrides retain the previous server definition. An unreadable file or invalid JSON/YAML is ignored; the loader continues with the remaining sources.
 
 ```json
 {
