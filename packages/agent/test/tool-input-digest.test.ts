@@ -4,13 +4,20 @@ import { digestToolInput } from "@oh-my-pi/pi-agent-core/tool-input-digest";
 const T0 = Date.UTC(2026, 10, 28, 12, 0, 0);
 
 describe("digestToolInput", () => {
-	test("equal inputs digest alike, whatever their key order", () => {
+	test("equal inputs digest alike, and key order is part of the input", () => {
 		expect(digestToolInput({ a: 1, b: "x", c: [true, null] })).toBe(
-			digestToolInput({ c: [true, null], b: "x", a: 1 }) as string,
+			digestToolInput({ a: 1, b: "x", c: [true, null] }) as string,
 		);
 		expect(digestToolInput({ at: new Date(T0), tags: new Set(["a"]), bytes: new Uint8Array([1, 2]) })).toBe(
-			digestToolInput({ bytes: new Uint8Array([1, 2]), tags: new Set(["a"]), at: new Date(T0) }) as string,
+			digestToolInput({ at: new Date(T0), tags: new Set(["a"]), bytes: new Uint8Array([1, 2]) }) as string,
 		);
+		// `Object.keys` shows a tool the order the keys arrived in.
+		expect(digestToolInput({ first: 1, second: 2 })).not.toBe(digestToolInput({ second: 2, first: 1 }) as string);
+		const tag = Symbol.for("tag");
+		const mark = Symbol.for("mark");
+		expect(digestToolInput({ [tag]: 1, [mark]: 2 })).not.toBe(digestToolInput({ [mark]: 2, [tag]: 1 }) as string);
+		// Integer keys list first in ascending order whatever the insertion order.
+		expect(digestToolInput({ 2: "b", 1: "a" })).toBe(digestToolInput({ 1: "a", 2: "b" }) as string);
 	});
 
 	test("a shared subtree never digests like two equal copies, and equal sharing digests alike", () => {
@@ -20,8 +27,8 @@ describe("digestToolInput", () => {
 		expect(sharedDigest).not.toBe(
 			digestToolInput({ p: { path: "src", list: [1, 2] }, q: { list: [1, 2], path: "src" } }) as string,
 		);
-		const again = { list: [1, 2], path: "src" };
-		expect(digestToolInput({ q: again, p: again })).toBe(sharedDigest as string);
+		const again = { path: "src", list: [1, 2] };
+		expect(digestToolInput({ p: again, q: again })).toBe(sharedDigest as string);
 		// Two views over one buffer alias each other's bytes; two buffers do not.
 		const buffer = new ArrayBuffer(2);
 		expect(digestToolInput({ a: new Uint8Array(buffer), b: new Uint8Array(buffer) })).not.toBe(
@@ -40,7 +47,7 @@ describe("digestToolInput", () => {
 		const keyed = digestToolInput(input, () => install);
 
 		expect(keyed).toBeString();
-		expect(digestToolInput({ timeout: 300, command: "git status" }, () => install)).toBe(keyed as string);
+		expect(digestToolInput({ command: "git status", timeout: 300 }, () => install)).toBe(keyed as string);
 		expect(digestToolInput(input, () => other)).not.toBe(keyed as string);
 		// No host key: the per-process key, which matches neither.
 		expect(digestToolInput(input)).not.toBe(keyed as string);

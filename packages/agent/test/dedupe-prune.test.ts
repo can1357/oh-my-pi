@@ -177,7 +177,7 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(prunedAt(newer)).toBeUndefined();
 	});
 
-	test("key order and stripped harness intent do not split an identity: the tool received the same input", async () => {
+	test("stripped harness intent does not split an identity: the tool received the same input", async () => {
 		const grep = agentTool("grep", type({ pattern: "string", path: "string" }), STATUS_OUTPUT);
 		const call = (id: string, args: Record<string, unknown>): ToolCall => ({
 			type: "toolCall",
@@ -191,7 +191,7 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 			[],
 			[
 				call("first", { pattern: "foo", path: "src", i: "look for foo" }),
-				call("second", { path: "src", pattern: "foo", i: "again" }),
+				call("second", { pattern: "foo", path: "src", i: "again" }),
 			],
 		);
 		const at = Date.now();
@@ -231,7 +231,7 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 			const history = await runLoop(
 				[page],
 				[],
-				[call("first", { doc: "guide", i: "intro" }), call("second", { i: "intro", doc: "guide" })],
+				[call("first", { doc: "guide", i: "intro" }), call("second", { doc: "guide", i: "intro" })],
 			);
 			const at = Date.now();
 			const entries = history.map(message => messageEntry(message, at));
@@ -304,7 +304,7 @@ describe("pruneSupersededToolResults: identical-result dedupe", () => {
 		expect(dedupe(entries).prunedCount).toBe(0);
 
 		const first = turn("lookup", { path: "src", flag: undefined }, STATUS_OUTPUT, T0);
-		const second = turn("lookup", { flag: undefined, path: "src" }, STATUS_OUTPUT, T0 + 1_000);
+		const second = turn("lookup", { path: "src", flag: undefined }, STATUS_OUTPUT, T0 + 1_000);
 		expect(dedupe([...first, ...second]).prunedCount).toBe(1);
 		expect(text(first[1])).toBe(dedupedNotice("lookup"));
 	});

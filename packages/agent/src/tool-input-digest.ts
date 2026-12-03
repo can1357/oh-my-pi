@@ -15,8 +15,8 @@
  *   registry key.
  * - Objects by brand and prototype, extensibility, and every own property:
  *   string and symbol keys, enumerable or not, each with its enumerable,
- *   writable, and configurable bits and its value. Keys are sorted, since tool
- *   arguments are JSON objects, whose members are unordered.
+ *   writable, and configurable bits and its value, in own-key order: a tool can
+ *   observe that order (`Object.keys`, `for...in`), so it is part of the input.
  * - Supported objects: plain objects (prototype `Object.prototype` or null, two
  *   distinct brands), arrays (elements in index order, a hole distinct from
  *   `undefined`), Date (time value), RegExp (source and flags), Map and Set
@@ -148,27 +148,6 @@ function registryKey(symbol: symbol): string {
  */
 function stringToken(value: string): string {
 	return value.isWellFormed() ? `${value.length}:${value}` : `!${JSON.stringify(value)}`;
-}
-
-function compareStrings(a: string, b: string): number {
-	return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/** In-place code-unit sort; insertion sort beats the generic sort on the few keys arguments carry. */
-function sortStrings(keys: string[]): void {
-	if (keys.length > 16) {
-		keys.sort(compareStrings);
-		return;
-	}
-	for (let index = 1; index < keys.length; index++) {
-		const key = keys[index];
-		let slot = index - 1;
-		while (slot >= 0 && keys[slot] > key) {
-			keys[slot + 1] = keys[slot];
-			slot--;
-		}
-		keys[slot + 1] = key;
-	}
 }
 
 /**
@@ -334,23 +313,17 @@ class CanonicalEncoder {
 	}
 
 	/**
-	 * Own properties, strings then symbols, each sorted. The first `skip` keys
-	 * are integer indices the brand encoded: own keys list integer indices first,
-	 * in ascending order.
+	 * Own properties in own-key order (`Reflect.ownKeys`, the order a tool
+	 * observes). The first `skip` keys are integer indices the brand encoded: own
+	 * keys list integer indices first, in ascending order.
 	 */
 	#properties(value: object, skip: number): void {
 		const keys = Reflect.ownKeys(value);
-		const strings: string[] = [];
-		const symbols: [name: string, key: symbol][] = [];
 		for (let index = skip; index < keys.length; index++) {
 			const key = keys[index];
-			if (typeof key === "string") strings.push(key);
-			else symbols.push([registryKey(key), key]);
+			const token = typeof key === "string" ? `s${stringToken(key)}` : `y${stringToken(registryKey(key))}`;
+			this.#property(value, key, token);
 		}
-		sortStrings(strings);
-		symbols.sort(([a], [b]) => compareStrings(a, b));
-		for (const key of strings) this.#property(value, key, `s${stringToken(key)}`);
-		for (const [name, key] of symbols) this.#property(value, key, `y${stringToken(name)}`);
 	}
 
 	#property(value: object, key: PropertyKey, token: string): void {
