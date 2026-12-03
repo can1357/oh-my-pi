@@ -2962,6 +2962,28 @@ describe("AgentSession retry fallback", () => {
 		expect(sel(session.model!)).toBe(expected.at(-1)!);
 	});
 
+	it("names the fallback skipped for context fit when the provider's wait ends the saga (#21531)", async () => {
+		// The only candidate cannot hold the live prompt, so it is never sent. The saga must say so,
+		// not only report the provider's wait.
+		const windowed = await useWindowedRegistry(h);
+		const { session, requested, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			settings: { ...COMPACTING, "retry.maxDelayMs": 100 },
+			respond: { [SONNET]: [{ throw: "rate limit exceeded retry-after-ms=200000" }] },
+		});
+
+		await turn(session, BIG_TEXT);
+
+		expect(requested).toEqual([SONNET]);
+		expect(events("auto_retry_end")).toEqual([
+			expect.objectContaining({
+				success: false,
+				finalError: expect.stringContaining(`exceeds retry.maxDelayMs (100ms). Fallback skipped for context fit: ${MINI}.`),
+			}),
+		]);
+	});
+
 	it.each<{
 		name: string;
 		primary: ConfiguredThinkingLevel;
