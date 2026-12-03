@@ -74,8 +74,13 @@ export interface ToolView {
 	readonly inline?: boolean;
 	/** Head actions offered on hover (`copy`, `retry`). */
 	readonly tools?: readonly TspPickerAction[];
-	/** What a shell call did through its filesystem (the `tool` node's `access`). */
+	/** What the call did through the filesystem (the `tool` node's `access`); absent when it touched nothing. */
 	readonly access?: TspToolProps["access"];
+	/**
+	 * The step's line in Tern's work fold (the `tool` node's `intent`) in place of the model's `i` argument:
+	 * a message's recipient, what a wait waited for.
+	 */
+	readonly intent?: string;
 	/**
 	 * Facts only the terminal look needs (a bash timeout, a grep scope): the
 	 * tool block puts them on the node's `term` prop, which the native backend

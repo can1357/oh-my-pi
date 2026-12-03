@@ -34,7 +34,13 @@ import { presenterRows } from "./figures/presented-block";
 import { readPeek } from "./messages/read-gallery";
 import { providerDisplayData } from "./provider-text";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
-import { type CompactRow, conciseActivityLine, type ToolPresentation } from "./tool-block";
+import {
+	callIntent,
+	type CompactRow,
+	conciseActivityLine,
+	type ToolPresentation,
+	tuckedPresentation,
+} from "./tool-block";
 
 /** A read's state in the group. */
 export type ReadStatus = "pending" | "success" | "warning" | "error";
@@ -86,6 +92,8 @@ export interface ReadEntry {
 	readonly expanded: boolean;
 	/** Wall-clock ms the model made the call (its concise row's clock). */
 	readonly timestamp: number;
+	/** Wall-clock ms its final result arrived (the wire time on replay). */
+	readonly settledAt?: number;
 }
 
 /** How extension presenters draw a read (`undefined`: in full). */
@@ -107,6 +115,8 @@ export interface ReadResult {
 	}[];
 	readonly details?: unknown;
 	readonly isError?: boolean;
+	/** When the result arrived (the wire time on replay); now when absent. */
+	readonly timestamp?: number;
 }
 
 /** Content rows a folded preview keeps. */
@@ -394,6 +404,8 @@ export class ReadGroup {
 	readonly #expanded = signal(false);
 	readonly #activityVisible = signal(true);
 	readonly #sealed = signal(false);
+	/** Tucked into compact rows (see {@link ReadGroup.tuck}). */
+	readonly #tucked = signal(false);
 	readonly #presenter: Signal<ReadPresenter | undefined> = signal<ReadPresenter | undefined>(undefined);
 	/** Bumped to ask presenters again. */
 	readonly #presentationEpoch = signal(0);
@@ -411,6 +423,7 @@ export class ReadGroup {
 		this.#batch();
 		this.#activityVisible();
 		this.#sealed();
+		this.#tucked();
 		this.#presenter();
 		this.#presentationEpoch();
 	};
@@ -534,6 +547,7 @@ export class ReadGroup {
 				...(suffix ? { correctedFrom: suffix.from } : targets.length > 0 ? { displayPaths: targets } : {}),
 				...(conflicts ? { conflictCount: conflicts } : {}),
 				status: result.isError ? "error" : suffix ? "warning" : "success",
+				settledAt: result.timestamp ?? Date.now(),
 				result: {
 					content: shown.content,
 					details: shown.details,
@@ -602,6 +616,21 @@ export class ReadGroup {
 		this.#sealed.set(true);
 	}
 
+	/**
+	 * Tuck the settled group into compact rows (collapse older activity): reads the user did not
+	 * open draw as one row each; `force` folds the opened ones too. A group with a read still
+	 * running is left alone. Returns whether the group's state changed.
+	 */
+	tuck(force: boolean): boolean {
+		const entries = this.#entries.peek();
+		if (!this.#sealed.peek() && entries.some(entry => entry.status === "pending")) return false;
+		const fold = force && entries.some(entry => entry.expanded);
+		if (fold) this.#entries.set(entries.map(entry => (entry.expanded ? { ...entry, expanded: false } : entry)));
+		const changed = fold || !this.#tucked.peek();
+		this.#tucked.set(true);
+		return changed;
+	}
+
 	/** The extension presenters (undefined: every read in full). */
 	setPresenter(presenter: ReadPresenter | undefined): void {
 		this.#presenter.set(presenter);
@@ -640,12 +669,12 @@ export class ReadGroup {
 		if (key.startsWith("p") || key.startsWith("m")) this.#update(id, entry => ({ ...entry, expanded: !collapsed }));
 	}
 
-	/** How a read draws: in full when the user opened it, else as presenters say. */
+	/** How a read draws: in full when the user opened it, else as presenters say (one row while tucked). */
 	presentation(entry: ReadEntry): ToolPresentation {
 		this.#presentationEpoch();
 		if (entry.expanded) return "full";
 		const presenter = this.#presenter();
-		return (
+		const answer =
 			presenter?.({
 				type: "toolCall",
 				id: entry.id,
@@ -654,8 +683,8 @@ export class ReadGroup {
 				result: entry.result,
 				isError: entry.status === "error",
 				isPartial: entry.status === "pending",
-			}) ?? "full"
-		);
+			}) ?? "full";
+		return this.#tucked() ? tuckedPresentation(answer) : answer;
 	}
 
 	/** Summary rows of `entries` (merged per file and request). */
@@ -986,6 +1015,18 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 	}
 	const compact = props.compact;
 	const term = groupTerm(group, entries, compact, props.activityLine);
+	// What Tern's work fold reads off the step: its time once every read settled, and its line: the
+	// model's intent for one read, the file names for several (as Tern lists reads across files).
+	const settled = entries.length > 0 && entries.every(entry => entry.settledAt !== undefined);
+	const took = settled
+		? Math.max(...entries.map(entry => entry.settledAt!)) - Math.min(...entries.map(entry => entry.timestamp))
+		: undefined;
+	const intent =
+		entries.length > 1
+			? [...new Set(entries.map(entry => path.basename(splitTarget(entry.path).path) || entry.path))].join(", ")
+			: callIntent(entries[0]?.args);
+	// A step whose every read failed read nothing.
+	const access = entries.some(entry => entry.status === "success" || entry.status === "warning") ? "read" : undefined;
 	if (compact) {
 		const compactRows = compact.rows ?? [];
 		return (
@@ -999,6 +1040,9 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 				collapsed
 				role="omp.tool.read"
 				at={entries[0]?.timestamp}
+				took={took}
+				intent={intent}
+				access={access}
 				target={compact.label ?? head.target}
 				targetKind={compact.label !== undefined ? "text" : head.targetKind}
 				href={compact.label !== undefined ? undefined : head.href}
@@ -1027,6 +1071,9 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			preview={collapsible ? TRIMMED_BODY_PREVIEW : undefined}
 			role="omp.tool.read"
 			at={entries[0]?.timestamp}
+			took={took}
+			intent={intent}
+			access={access}
 			target={head.target}
 			targetKind={head.targetKind}
 			href={head.href}

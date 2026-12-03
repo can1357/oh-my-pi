@@ -315,6 +315,11 @@ export interface ToolCallSpec {
 	readonly cwd: string;
 	/** Wall-clock ms the model made the call (a replayed call's message time); defaults to now. */
 	readonly timestamp?: number;
+	/**
+	 * Drawn from history, which keeps no time for when the card first appeared: no mount is
+	 * recorded, so its elapsed runs from the call's persisted execution start.
+	 */
+	readonly replayed?: boolean;
 }
 
 /**
@@ -342,8 +347,11 @@ export interface PendingTool {
 	setArgsComplete(toolCallId: string): void;
 	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
 	setExecutionStarted(toolCallId: string, at?: number): void;
-	/** The call returned but its background job keeps sending frames into the card. */
-	parkAsBackground(): void;
+	/**
+	 * The call returned, at `at` (wall-clock ms: a replayed call's persisted result; default now),
+	 * but its background job keeps sending frames into the card.
+	 */
+	parkAsBackground(at?: number): void;
 	/** No more events arrive: stop animations and settle the block. */
 	seal(): void;
 	/**
@@ -1171,6 +1179,12 @@ export interface InteractiveModeContext {
 	cycleThinkingLevel(): void;
 	cycleRoleModel(direction?: "forward" | "backward"): Promise<void>;
 	toggleToolOutputExpansion(): void;
+	/**
+	 * Fold every settled tool block above the latest prompt into its compact row and each span of
+	 * them into one fold-group row, the ones the user opened too (`app.tools.collapseOlder`);
+	 * returns how many display units changed.
+	 */
+	collapseOlderToolActivity(): number;
 	setToolsExpanded(expanded: boolean): void;
 	toggleThinkingBlockVisibility(): void;
 	handlePlanModeCommand(
