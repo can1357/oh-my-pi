@@ -242,7 +242,7 @@ pub mod sys {
 	/// What the result `opened` of a `pidfd_open` leaves to pin a process by:
 	/// [`Pidfd::Unavailable`] for `ENOSYS` and `EPERM`, `None` for any other
 	/// failure.
-	pub fn sort_pidfd_open(opened: io::Result<OwnedFd>) -> Option<Pidfd> {
+	fn sort_pidfd_open(opened: io::Result<OwnedFd>) -> Option<Pidfd> {
 		match opened {
 			Ok(fd) => Some(Pidfd::Open(fd)),
 			Err(error) => matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM))
@@ -285,18 +285,13 @@ pub mod sys {
 		stat_field(pid, 19)
 	}
 
-	/// Whether `pid` still names the process that started at `start_time`
-	/// (see [`start_time`]), and it has not exited: a zombie has, as a pidfd
-	/// reads it. The line is read as bytes, so a process name that is no
-	/// UTF-8 hides none of the fields after it.
-	pub fn runs(pid: i32, start_time: u64) -> bool {
-		let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
-			return false;
-		};
-		stat_fields(&String::from_utf8_lossy(&stat)).is_some_and(|mut fields| {
-			fields.next() != Some("Z")
-				&& fields.nth(18).and_then(|field| field.parse::<u64>().ok()) == Some(start_time)
-		})
+	/// Whether `pid` still names the process that started at `start` (see
+	/// [`start_time`]), and it has not exited: a zombie has, as a pidfd reads
+	/// it. The state is read first, so a start time that still matches after
+	/// it shows that both reads saw that process.
+	pub fn runs(pid: i32, start: u64) -> bool {
+		stat_field::<char>(pid, 0).is_some_and(|state| state != 'Z')
+			&& start_time(pid) == Some(start)
 	}
 
 	/// The recorded parent pid (`ppid`, field 4).

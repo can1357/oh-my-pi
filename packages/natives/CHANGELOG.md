@@ -4,7 +4,8 @@
 
 ### Fixed
 
-- Fixed `Process.fromPid` returning `null` for a running process, and `Process.killTree`, `Process.terminate`, `Process.children`, the shell's cleanup of cancelled commands and `pkill` passing over every process, where Linux gives no pidfd (`pidfd_open` fails with `ENOSYS` before Linux 5.3, or with `EPERM` under a seccomp or LSM filter). Such a process is now pinned by its start time, read again before each signal, so a pid that names another process by then is still never signalled.
+- Fixed `Process.fromPid` returning `null`, and `Process.killTree`, `Process.terminate`, `Process.children`, cancelled-command cleanup and `pkill` doing nothing, on Linux systems without pidfd support (kernels before 5.3, seccomp-filtered sandboxes) ([#21370](https://github.com/can1357/oh-my-pi/pull/21370) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `Process.terminate`'s final KILL reaching an unrelated process group that took over the group's id during the grace period (Linux and macOS), and `Process.children` returning the children of an unrelated process that took over an exited parent's pid (Linux), with or without pidfd support ([#21370](https://github.com/can1357/oh-my-pi/pull/21370) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.1] - 2026-12-01
 

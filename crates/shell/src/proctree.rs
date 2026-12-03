@@ -39,11 +39,12 @@ mod platform {
 		start_time: u64,
 	}
 
-	/// `pidfd_open(pid)` ([`sys::open_pidfd`]).
+	/// `pidfd_open(pid)` ([`sys::open_pidfd`]); in tests, as on a system that
+	/// gives no pidfd while `crate::sys::proc::fail_pidfd_opens` holds.
 	fn open_pidfd(pid: i32) -> Option<sys::Pidfd> {
 		#[cfg(test)]
-		if let Some(errno) = crate::sys::proc::pidfd_open_failure() {
-			return sys::sort_pidfd_open(Err(std::io::Error::from_raw_os_error(errno)));
+		if crate::sys::proc::pidfd_open_failure().is_some() {
+			return Some(sys::Pidfd::Unavailable);
 		}
 		sys::open_pidfd(pid)
 	}
@@ -116,6 +117,15 @@ mod platform {
 				for child_pid in sys::pids() {
 					self.push_validated_child(child_pid, &mut seen, &mut out);
 				}
+			}
+			#[cfg(test)]
+			tests::after_listing();
+			// The listing and each child's parent check went by the pid, which
+			// another process can take once this one is reaped; the children
+			// would then be that process's. A pid that still names this process
+			// after the listing named it throughout.
+			if !self.live_identity() {
+				return Vec::new();
 			}
 			out
 		}
@@ -299,9 +309,26 @@ mod platform {
 
 	#[cfg(test)]
 	mod tests {
-		use std::process::Command;
+		use std::{
+			cell::RefCell,
+			io::{BufRead as _, BufReader},
+			process::{Command, Stdio},
+		};
 
 		use super::{Process, ProcessStatus};
+
+		thread_local! {
+			/// What this thread's next walk runs once it has listed the
+			/// children, before it checks the parent again.
+			static AFTER_LISTING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+		}
+
+		/// Runs and clears [`AFTER_LISTING`].
+		pub(super) fn after_listing() {
+			if let Some(hook) = AFTER_LISTING.take() {
+				hook();
+			}
+		}
 
 		/// Without a pidfd a pin is the pid and the start time alone: once the
 		/// pid names a process of another start time (the pinned one was
@@ -332,6 +359,50 @@ mod platform {
 				assert_eq!(tree_signalled, 0, "errno {errno}: a kill of its tree signals nothing");
 				assert_eq!(status, ProcessStatus::Exited, "errno {errno}: the pin reads as exited");
 				assert!(survived, "errno {errno}: the process holding the pid runs on");
+			}
+		}
+
+		/// A walk lists the children by the parent's pid and checks each
+		/// child's parent pid, so once the parent is reaped and another process
+		/// takes the pid, it would list that process's children. A parent that
+		/// no longer holds its pin after the listing therefore gives none.
+		/// Reaping the parent right after the listing stands in for the reuse,
+		/// which a test cannot force; the walk sees the two alike.
+		#[test]
+		fn a_parent_gone_after_the_listing_gives_no_children() {
+			// 0 keeps `pidfd_open` working: the walk is the same with a pidfd.
+			for errno in [libc::ENOSYS, libc::EPERM, 0] {
+				let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+				let mut parent = Command::new("sh")
+					.args(["-c", "sleep 30 & echo $!; wait"])
+					.stdout(Stdio::piped())
+					.spawn()
+					.expect("spawn sh");
+				let mut line = String::new();
+				BufReader::new(parent.stdout.take().unwrap())
+					.read_line(&mut line)
+					.unwrap();
+				let sleep = Process::from_pid(line.trim().parse().unwrap());
+				let pinned = Process::from_pid(i32::try_from(parent.id()).unwrap());
+				let (Some(sleep), Some(pinned)) = (sleep, pinned) else {
+					let _ = parent.kill();
+					let _ = parent.wait();
+					panic!("errno {errno}: running processes are pinned");
+				};
+				AFTER_LISTING.set(Some(Box::new(move || {
+					let _ = parent.kill();
+					let _ = parent.wait();
+				})));
+				let children = pinned.children().len();
+				// Still set when the walk stopped before the listing.
+				let unwalked = AFTER_LISTING.take();
+				let walked = unwalked.is_none();
+				if let Some(reap) = unwalked {
+					reap();
+				}
+				let _ = sleep.kill(libc::SIGKILL);
+				assert!(walked, "errno {errno}: the walk listed the children");
+				assert_eq!(children, 0, "errno {errno}: the walk gives no children");
 			}
 		}
 	}
@@ -1015,11 +1086,17 @@ impl Process {
 			}
 		}
 
-		// Hard wave. Keep the captured identities: a descendant in its own
-		// session that ignored SIGTERM is outside the group and, once the root
-		// exits, no longer under it. Add anything spawned or re-parented to the
-		// root since.
-		if let Some(pgid) = process_group {
+		// Hard wave. A group id is a pid number, which a new group can take once
+		// the last member of this one is reaped: signal the group only while the
+		// root or a captured descendant, each still the process pinned, is in it.
+		// Keep the captured identities: a descendant in its own session that
+		// ignored SIGTERM is outside the group and, once the root exits, no
+		// longer under it. Add anything spawned or re-parented to the root since.
+		if let Some(pgid) = process_group
+			&& std::iter::once(self)
+				.chain(&descendants)
+				.any(|member| member.group_id() == Some(pgid))
+		{
 			let _ = kill_process_group(pgid, KILL_SIGNAL);
 		}
 		for fresh in self.signalable_descendants(&protected) {
@@ -1698,6 +1775,82 @@ mod tests {
 				.expect("bounded wait");
 			assert!(!exited_early, "errno {errno}: a running process times out");
 			assert!(exited, "errno {errno}: the exit resolves the wait");
+		}
+	}
+
+	/// A process group id is a pid number, which a new group can take once
+	/// the last member of the group is reaped. So the hard wave of
+	/// `terminate_tree` signals the root's group only while the root or a
+	/// captured descendant, each still the process pinned, is in it. Here the
+	/// root exits on the TERM, and its one descendant ignores it in a session
+	/// of its own. `stranger` stays in the root's group though the walk never
+	/// saw it: it stands in for a group that took the id over, which a test
+	/// cannot force. The descendant gets the KILL, the stranger does not.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn the_hard_wave_signals_the_group_only_while_a_pinned_process_is_in_it() {
+		use std::{
+			io::{BufRead as _, BufReader},
+			os::unix::process::CommandExt as _,
+			process::{Command, Stdio},
+			time::Instant,
+		};
+
+		// 0 keeps `pidfd_open` working: the waves are the same with a pidfd.
+		for errno in [libc::ENOSYS, libc::EPERM, 0] {
+			let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+			// The root leads a group of its own and exits on TERM; its child
+			// ignores TERM in a session of its own.
+			let mut root = Command::new("sh")
+				.args(["-c", "trap '' TERM; setsid sleep 30 & trap - TERM; echo $!; wait"])
+				.process_group(0)
+				.stdout(Stdio::piped())
+				.spawn()
+				.expect("spawn sh");
+			let mut line = String::new();
+			BufReader::new(root.stdout.take().unwrap())
+				.read_line(&mut line)
+				.unwrap();
+			let detached_pid: i32 = line.trim().parse().unwrap();
+			let root_pid = i32::try_from(root.id()).unwrap();
+			let mut stranger = Command::new("sh")
+				.args(["-c", "trap '' TERM; echo; exec sleep 30"])
+				.process_group(root_pid)
+				.stdout(Stdio::piped())
+				.spawn()
+				.expect("spawn the stranger");
+			// It ignores TERM once it has written its line.
+			BufReader::new(stranger.stdout.take().unwrap())
+				.read_line(&mut line)
+				.unwrap();
+			// The child leaves the root's group once `setsid` runs.
+			let deadline = Instant::now() + Duration::from_secs(5);
+			// SAFETY: plain syscall without pointer arguments.
+			while unsafe { libc::getpgid(detached_pid) } == root_pid && Instant::now() < deadline {
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			let pinned = Process::from_pid(root_pid);
+			let detached = Process::from_pid(detached_pid);
+			let (Some(pinned), Some(detached)) = (pinned, detached) else {
+				let _ = stranger.kill();
+				let _ = stranger.wait();
+				let _ = root.kill();
+				let _ = root.wait();
+				panic!("errno {errno}: running processes are pinned");
+			};
+			let exited = pinned
+				.terminate_tree(true, 300, 5_000, CancelToken::default())
+				.await
+				.expect("terminate the tree");
+			let stranger_runs = stranger.try_wait().unwrap().is_none();
+			let detached_status = detached.status();
+			let _ = stranger.kill();
+			let _ = stranger.wait();
+			let _ = detached.signal(KILL_SIGNAL);
+			let _ = root.wait();
+			assert!(exited, "errno {errno}: the tree exited");
+			assert_eq!(detached_status, ProcessStatus::Exited, "errno {errno}: the descendant died");
+			assert!(stranger_runs, "errno {errno}: the group's KILL spared the stranger");
 		}
 	}
 }
