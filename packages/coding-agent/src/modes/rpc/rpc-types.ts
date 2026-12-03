@@ -63,9 +63,16 @@ export type RpcCommand =
 	| { id?: string; type: "abort_and_restore_queue" }
 	| { id?: string; type: "abort_and_deliver_queue" }
 	| { id?: string; type: "resume" }
-	| { id?: string; type: "new_session"; parentSession?: string }
+	| { id?: string; type: "new_session"; parentSession?: string; sessionId?: string }
 	| { id?: string; type: "clear_context" }
-	| { id?: string; type: "open_session"; sessionDir: string; provider?: string; modelId?: string }
+	| {
+			id?: string;
+			type: "open_session";
+			sessionDir?: string;
+			sessionId?: string;
+			provider?: string;
+			modelId?: string;
+	  }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -143,7 +150,14 @@ export type RpcCommand =
 	| { id?: string; type: "get_session_stats" }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
 	| { id?: string; type: "export_html"; outputPath?: string }
-	| { id?: string; type: "switch_session"; sessionPath: string; provider?: string; modelId?: string }
+	| {
+			id?: string;
+			type: "switch_session";
+			sessionPath?: string;
+			sessionId?: string;
+			provider?: string;
+			modelId?: string;
+	  }
 	| { id?: string; type: "branch"; entryId: string }
 	| { id?: string; type: "fork"; entryId?: string }
 	| { id?: string; type: "navigate_tree"; entryId: string; summarize?: boolean; customInstructions?: string }
@@ -176,7 +190,7 @@ export type RpcCommand =
 	  }
 
 	// Side questions (/btw); answers stream as `btw_delta` / `btw_record` frames
-	| { id?: string; type: "btw"; question: string; recordId?: string }
+	| { id?: string; type: "btw"; question: string; recordId?: string; inject?: boolean }
 	| { id?: string; type: "btw_cancel"; recordId?: string }
 	| { id?: string; type: "get_btw_history" };
 
@@ -732,6 +746,8 @@ export interface RpcBtwDeltaFrame {
 export interface RpcBtwRecordFrame {
 	type: "btw_record";
 	record: RpcBtwHistoryRecord;
+	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`. */
+	inject?: string;
 }
 
 // ============================================================================

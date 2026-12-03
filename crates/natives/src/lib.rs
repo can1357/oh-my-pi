@@ -59,6 +59,7 @@ pub mod line_match;
 pub mod live;
 pub mod memory;
 pub mod mermaid;
+mod nonce;
 pub mod oauth_callback;
 /// PDF inspection and Markdown conversion.
 pub mod pdf;
