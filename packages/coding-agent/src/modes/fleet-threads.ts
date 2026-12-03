@@ -446,12 +446,9 @@ export class FleetThreads implements FleetView {
 		const structured = typeof data === "object" && data !== null ? data : structuredReport(report.join("\n"));
 		// A permissive yield accepted against its schema leads with what the check found.
 		const check = job.structured;
+		const checkError = check?.error && check.status !== "valid" ? sanitizeText(check.error) : "";
 		const checkNote =
-			check?.error && check.status !== "valid"
-				? check.status === "invalid"
-					? `Output does not match its schema: ${check.error}`
-					: check.error
-				: "";
+			checkError && check?.status === "invalid" ? `Output does not match its schema: ${checkError}` : checkError;
 		const summary =
 			status === "failed"
 				? why || summaryLine(error) || summaryLine(report) || summaryLine(text.split("\n"))

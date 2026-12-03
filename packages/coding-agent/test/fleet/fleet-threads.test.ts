@@ -631,6 +631,30 @@ describe("receipts", () => {
 		expect(details.report).toBe(JSON.stringify(data, null, 2));
 	});
 
+	it("strip terminal controls from a schema error before it leads the card", () => {
+		const data = { verdict: "clean" };
+		const run = (status: AsyncJob["status"], extra: Partial<AsyncJob> = {}) =>
+			job("Verdict", status, { type: "task", agentId: "Verdict", ...extra });
+		const jobs = jobManager([run("running")]);
+		const { rows } = fleet({ jobs: () => jobs.manager });
+		jobs.set([
+			run("completed", {
+				endTime: 4_000,
+				resultText: `<task-result id="Verdict" agent="task" status="completed" duration="3s">\n<output>\n${JSON.stringify(data)}\n</output>\n</task-result>`,
+				structured: {
+					source: "caller",
+					mode: "permissive",
+					status: "invalid",
+					data,
+					error: "unexpected property \u001b]0;pwned\u0007\u001b[31mred\u001b[0m",
+				},
+			}),
+		]);
+		const { summary } = rows[0]!.details as Receipt;
+		expect(summary).toContain("unexpected property");
+		expect(summary).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f]/);
+	});
+
 	it("draw an agent's receipt as its result card: head facts, summary, the report folded, Show kept", () => {
 		const details: Receipt = {
 			ref: "Verdict",
