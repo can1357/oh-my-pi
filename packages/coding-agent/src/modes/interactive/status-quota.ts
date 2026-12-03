@@ -7,11 +7,7 @@
  * remaining model/tier scopes, exact-model groups outrank provider-wide ones
  * and untiered groups outrank tiered ones.
  */
-import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import {
-	getAntigravityCounterKeyForModel,
-	scopeAntigravityLimitsForModel,
-} from "@oh-my-pi/pi-ai/usage/google-antigravity";
+import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
 import type { StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
@@ -107,22 +103,18 @@ export function quotaFromReports(
 ): StatusQuota | undefined {
 	if (!Array.isArray(reports)) return undefined;
 	const activeModelId = normalizeScopeValue(context.modelId);
-	const antigravityCounter =
-		context.provider === "google-antigravity" ? getAntigravityCounterKeyForModel(context.modelId) : undefined;
 	const monthlyProvider = context.provider !== undefined && MONTHLY_SUBSCRIPTION_PROVIDERS[context.provider] === true;
 	const groups = new Map<string, ScopeGroup>();
 	const resetReports: UsageReport[] = [];
+	const providerReports: UsageReport[] = [];
 	for (const report of reports) {
 		if (!isUsageReport(report)) continue;
 		if (context.provider && report.provider !== context.provider) continue;
+		providerReports.push(report);
 		if (report.resetCredits && (!context.identity || reportMatchesExactIdentity(report, context.identity))) {
 			resetReports.push(report);
 		}
-		const limits: readonly UsageLimit[] =
-			report.provider === "google-antigravity" && antigravityCounter
-				? scopeAntigravityLimitsForModel(report, context)
-				: report.limits;
-		for (const limit of limits) {
+		for (const limit of report.limits) {
 			if (!limit?.scope || !limit.amount) continue;
 			if (context.identity && !host.limitMatchesActiveAccount(report, limit, context.identity)) continue;
 			const fraction = limit.amount.usedFraction;
@@ -133,7 +125,7 @@ export function quotaFromReports(
 			const modelId = normalizeScopeValue(limit.scope.modelId);
 			if (modelId && modelId !== activeModelId) continue;
 			const rawTier = limit.scope.tier;
-			const planType = report.metadata?.planType;
+			const planType = usageSubscriptionPlan(report) ?? report.metadata?.planType;
 			// Scoped tiers win; plan-wide tiers label otherwise-untiered windows.
 			const tier =
 				(typeof rawTier === "string" && rawTier.trim() ? rawTier.trim() : undefined) ??
@@ -179,7 +171,6 @@ export function quotaFromReports(
 					...(expiring ? { expiring: { tier: expiring.tier, count: expiring.count } } : {}),
 				}
 			: undefined;
-	if (!selected) return resetCredits ? { resetCredits } : undefined;
 
 	const minutes = (at: number | undefined) =>
 		at === undefined ? undefined : Math.max(0, Math.round((at - now) / 60_000));
@@ -190,7 +181,7 @@ export function quotaFromReports(
 	let sevenDay: StatusQuota["sevenDay"];
 	let monthly: StatusQuota["monthly"];
 	let monthlyPriority = Number.POSITIVE_INFINITY;
-	for (const candidate of selected.candidates) {
+	for (const candidate of selected?.candidates ?? []) {
 		const percent = candidate.fraction * 100;
 		if (candidate.windowClass === "5h" && !fiveHour)
 			fiveHour = withReset(percent, "resetMinutes", minutes(candidate.resetsAt));
@@ -206,15 +197,53 @@ export function quotaFromReports(
 			}
 		}
 	}
-	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits) return undefined;
+	const limitedAccounts = limitedAccountsOf(providerReports, activeModelId, now);
+	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits && !limitedAccounts) return undefined;
 	return {
-		...(selected.tier ? { tier: selected.tier } : {}),
+		...(selected?.tier ? { tier: selected.tier } : {}),
 		...(fiveHour ? { fiveHour } : {}),
 		...(daily ? { daily } : {}),
 		...(sevenDay ? { sevenDay } : {}),
 		...(monthly ? { monthly } : {}),
 		...(resetCredits ? { resetCredits } : {}),
+		...(limitedAccounts ? { limitedAccounts } : {}),
 	};
+}
+
+/**
+ * Accounts of the pool a retry-after block stopped for the active model
+ * ({@link RETRY_AFTER_WINDOW_ID} rows, every account's, not just the active
+ * one's), with the minutes until the first frees up; undefined while none is.
+ */
+function limitedAccountsOf(
+	reports: readonly UsageReport[],
+	activeModelId: string | undefined,
+	now: number,
+): StatusQuota["limitedAccounts"] {
+	let total = 0;
+	let count = 0;
+	let firstFreeAt: number | undefined;
+	for (const report of reports) {
+		let pooled = false;
+		// An account is free again once its last blocking row resets.
+		let freeAt: number | undefined;
+		for (const limit of report.limits) {
+			if (limit?.window?.id !== RETRY_AFTER_WINDOW_ID) continue;
+			pooled = true;
+			const modelId = normalizeScopeValue(limit.scope?.modelId);
+			if (limit.status !== "exhausted" || (modelId !== undefined && modelId !== activeModelId)) continue;
+			freeAt = Math.max(freeAt ?? 0, limit.window.resetsAt ?? 0);
+		}
+		if (!pooled) continue;
+		total++;
+		if (freeAt === undefined) continue;
+		count++;
+		if (freeAt > now && (firstFreeAt === undefined || freeAt < firstFreeAt)) firstFreeAt = freeAt;
+	}
+	if (count === 0) return undefined;
+	return firstFreeAt === undefined
+		? { count, total }
+		: { count, total, resetMinutes: Math.round((firstFreeAt - now) / 60_000) };
 }
 
 function withReset<K extends "resetMinutes" | "resetHours">(

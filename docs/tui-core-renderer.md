@@ -120,6 +120,8 @@ The writer (`FrameWriter`):
    the shell never writes over the last history row.
 2. Anchors the mutable viewport immediately below history.
 3. Normalizes and width-fits rows, writes only changed rows with autowrap off.
+   Trailing spaces that paint nothing (no background, underline, inverse,
+   strike, overline or open hyperlink) become an erase to the line end.
 4. Parks the hardware cursor inside the synchronized-output frame.
 
 History and viewport have different update rules. History is an ordered
@@ -134,8 +136,17 @@ line, line feeds on the bottom row push them into scrollback, surviving rows
 shift into place with DL/IL (never deleting on the top row, which Terminal.app
 archives into scrollback), and only rows that still differ are rewritten. Every
 intermediate screen is the previous frame scrolled or shifted, never a row
-beside its stale copy or an erased band awaiting repaint. Frames with images or
+beside its stale copy or an erased band awaiting repaint. With synchronized
+output the terminal shows only whole frames, so the same shifting skips the
+stale-copy clears; it runs when history scrolls in, the viewport shrinks, or at
+least three rows changed and two of them only moved. Frames with images or
 OSC 66 text keep the plain row-rewrite path.
+
+On the alternate screen a frame whose changed rows mostly moved by the same
+distance scrolls them in place: DECSTBM margins around the changed band, DL or
+IL, margins reset, then only rows that still differ from the scrolled screen
+are rewritten. Images, Kitty placements and raster anchors keep the row
+rewrite.
 
 Visible overlays are screen-coordinate content. They composite over the
 viewport and never become history.
@@ -143,6 +154,15 @@ viewport and never become history.
 The writer is fail-stop: a sink write that throws stops it for good (no later
 write, no acknowledgement of the batch that failed) and rethrows. The process
 driver also stops on a failing or stalled stdout.
+
+On a POSIX TTY the process sink queues writes and hands them to the OS as
+asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
+handling; while more than 64 KiB wait, the driver holds frames and repaints once
+the queue drains. A crash or hard exit cannot await the queue: a running
+session drops the stale frame backlog (a short tail still goes out), closes
+whatever the cut left open without moving the cursor, and tears down afresh; a
+stop already in progress writes its queued teardown out synchronously, since it
+cannot be produced again.
 
 ### 2.1 Viewport allocation
 
@@ -164,8 +184,70 @@ popup) draw over the transcript instead of taking room from it: the room for
 Once the viewport has reached the bottom of the screen it keeps its height
 there: when live content shrinks, blank rows between the live main rows and the
 dock keep the dock at the bottom. Those rows are not live rows: retirement and
-allocation never count them. A replay and a resize reset it; a fullscreen
-layer leaves the normal screen, and so the pinned viewport, as it was.
+allocation never count them. The dock stays on the bottom row when the backend
+replays history because previously emitted rows changed or retired blocks were
+replaced. A caller rebuilding the same transcript can request the same behavior
+with `replayHistory({ preserveDock: true })`, as the coding agent does during
+compaction. When a settled resize clears the normal screen and rebuilds history
+(for example, on ConPTY), a dock that already occupied the last row there
+returns to the last row at the new size. Other resize scrollback policies keep
+their existing placement. A plain `replayHistory()` or a display reset starts
+a fresh viewport. A fullscreen layer leaves the normal screen in place.
+
+### 2.2 Fullscreen screen mode
+
+`TermBackendOptions.screen` (`HostOptions.screen`; the coding agent's
+`tui.screen`) chooses where the session draws: `inline` (everything above) or
+`fullscreen`. A fullscreen frame is a `FramePlan.fullscreen` frame: the
+writer keeps the alternate screen for the whole session and the normal screen
+is left as it was.
+
+- The dock is painted as inline and pinned to the bottom row, also under a
+  short transcript; `main` fills the rows above it in a window. Blocks paint at
+  natural height (what inline history would hold): no allocation, no summary
+  row, no retirement, no history batch. Layers composite over the frame;
+  a fullscreen layer replaces it as it does inline.
+- The window follows the tail or stays anchored to a row of a `main` block.
+  When a width change rewraps matching plain text, the window keeps the original
+  reading point or paragraph gap until you scroll again. If the rows no longer
+  match, for example when a tool card adds a gutter on each wrapped row, the
+  window keeps the last displayed row number within that block. Output below
+  the window never moves it. The scrollbar shows the position without taking
+  a transcript row.
+  With the scrollbar off, its last row reads `↓ N lines below` if room allows.
+  Leading blank dock padding yields to transcript rows. An anchor whose rows from
+  there on fit (scrolled to the end, a taller screen, the blocks below
+  removed) follows the tail again; an anchor row past a block that shrank is
+  clamped; an anchor node that left `main` follows the tail.
+- `TermBackend.scroll(by)` (`Host.scroll`) moves it by a page (the window less
+  one row), a row count, to `start`, or to `end` (following). It returns false
+  when no window is on screen (inline, a fullscreen layer up, Tern) so the
+  caller's key goes elsewhere. Line, half-page and semantic user-prompt actions
+  use the same window. Wheel reports use automatic or fixed steps; modal
+  sheets keep their own input. The right-edge scrollbar tracks the viewport.
+- Fullscreen requests SGR button-motion and focus reports. Drag selects
+  transcript cells, double-click selects words, triple-click selects rows,
+  and holding at an edge extends the selection beyond the screen. Copy runs
+  through the app's clipboard sink (OSC 52 and local platform helpers).
+- `Host.openSearch()` opens incremental transcript find without putting query
+  text in the editor. Matches are highlighted; Enter and Shift+Enter cycle
+  them, Escape restores the reading position and draft. Inline and native
+  hosts decline transcript actions.
+- Nothing reaches history until the shutdown flush, which composes the usual
+  inline frame: the writer leaves the alternate screen and writes every block
+  after the commit frontier below where the session started. With
+  `tui.exitTranscript: false`, fullscreen exits without this flush. Emergency
+  restoration never invokes application painters: the crash reporter prints a
+  resume command after cleanup when the session reached durable storage.
+- The commit frontier survives switching modes at runtime: blocks committed
+  inline stay committed, a fullscreen stretch commits nothing, and the next
+  inline frame retires from the frontier on, so every block reaches history
+  once.
+- With only fullscreen frames so far (nothing of ours on the normal screen), a
+  settled resize repaints instead of replaying and a display reset repaints the
+  alternate screen whole instead of clearing: such a session never clears
+  native history. `Host.suspend()` does not reset the display on resume unless
+  history was written; the next frame enters the alternate screen again.
 
 ## 3. Reset and resize behavior
 
@@ -198,8 +280,9 @@ a loss).
 The raw default is `preserve`; the coding agent sets `rebuild`. A replay keeps
 the commit frontier and acknowledges only after the write returned.
 
-In-place resize (Warp by default outside multiplexers/ConPTY, or forced with
-`PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
+In-place resize (by default: Warp outside multiplexers/ConPTY, Herdr panes,
+and Herdr desktop terminals outside multiplexers and native Windows ConPTY; or
+forced with `PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
 settles. `PI_TUI_RESIZE_IN_PLACE=0` forces the borrowed-buffer path.
 See [runtime resize details](./tui-runtime-internals.md#resize).
 
@@ -278,11 +361,13 @@ reply switches `TUI` to `native/backend.ts`: components
 are described (`describe()`, or `rows` fallback from `render()`), reconciled
 into document ops (`native/reconcile.ts`) and sent as frames, paced by the
 terminal's acknowledgements instead of the render cadence. A frame that echoes
-user input (a key, a paste, an `edit`, `undo` or `send` event) may run two
-frames past the credits, counting only frames unacknowledged for less than
-250 ms, so a controlled editor keeps echoing typing while Tern is slow to
-acknowledge a streaming transcript. The allowance is a rate, not a total: while
-Tern stays silent, typing sends at most `credits + 2` frames per 250 ms until
+user input (a key, a paste, or any UI event Tern reports for a node: a click, a
+toggle, an `edit`, …) may run two frames past the credits, counting only frames
+unacknowledged for less than 250 ms, so a controlled editor keeps echoing
+typing, and a clicked button's effect shows (a form it closes leaves the
+screen), while Tern is slow to acknowledge a streaming transcript. The
+allowance is a rate, not a total: while Tern stays silent, input sends at most
+`credits + 2` frames per 250 ms until
 the 5 s stall reset, and each echo carries every change held behind the
 credits. Other frames wait for an ack or that reset. None of this
 document's history, viewport, resize-replay or CPR machinery runs on that path;
@@ -375,6 +460,12 @@ viewport rows with the height-preserving text fallback. It does not replay
 history. An image already retained in terminal history may lose its pixels when
 demoted because historical rows are immutable.
 
+In a fullscreen transcript the viewport clips Kitty placements and SIXEL bands.
+OSC 1337 has no source rectangle: a clipped iTerm2 image keeps its space and
+reappears when fully visible. A sheet must not be punched through by a
+non-cell graphic underneath. Buffer switches invalidate alternate placements;
+the graceful transcript flush recreates eligible images on the normal screen.
+
 Never retransmit full base64 image data on every frame. Kitty Unicode
 placeholders remain capability-gated and can be overridden with the existing
 image environment settings.
@@ -393,7 +484,8 @@ image environment settings.
 5. Every active block keeps a viewport row while rows allow; overflow is
    summarized, never retired.
 6. Only explicit display resets, `rebuild` resizes and ledger mismatches
-   destructively clear native history.
+   destructively clear native history, and only once rows of ours are on the
+   normal screen (never in a session that drew only fullscreen frames).
 7. A failed write stops the writer; a graceful stop flushes the transcript.
 8. Width handling uses the shared ANSI-aware helpers and clamps rather than
    throwing in the render hot path. The renderer never probes scroll position.

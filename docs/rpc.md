@@ -30,6 +30,7 @@ Behavior notes:
 - RPC/ACP pin neutral defaults for settings declaring the corresponding `protocolDefault`, including task isolation/execution, memory, advisor, and advisor tier settings. RPC additionally pins async-job and bash/eval auto-background defaults. Explicit project/global config, `--config`, and isolated settings remain authoritative; on-disk config changes are watched in long-lived CLI RPC processes. Todo settings are not host-defaulted.
 - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
+- A startup resume (`--continue`, `--resume`) whose saved models can no longer be resolved (a provider was renamed or removed, a model id changed, or credentials are missing) fails closed rather than send the transcript to another model: the process writes `{ type: "notice", level: "error", message: "Could not restore model <provider/id>", source: "session-model-restore" }` to stdout, then exits with code `1` without a `ready` frame. `--model` at startup picks the model explicitly and skips the check. A host that needs to recover in-process should start without `--continue`/`--resume` and bind the session with [`open_session`](#open_session-payload) or `switch_session`, which fail as a recoverable command error on the same condition and accept an explicit `provider`/`modelId`.
 - Extension startup (`session_start`) runs after `ready`. While it runs, only `extension_ui_response` (an extension may be waiting on a dialog) and `set_ask_dialog` are handled; every other valid frame is read and waits, in order, until startup finishes (a malformed line still gets its `parse` failure at once). If stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
 - When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - Responses/events are written as one JSON object per line.
@@ -37,6 +38,8 @@ Behavior notes:
 ## Transport and Framing
 
 Protocol v1 stdout frames are a single JSON object followed by `\n`. The server caps each physical stdout frame at 1 MiB, including the newline. Inbound frames are always one unchunked JSONL object; clients SHOULD keep them within the advertised physical-frame limit. Input is not reassembled from `rpc_chunk` frames.
+
+A stdin record over the ready frame's `maxReassembledFrameBytes` (64 MiB) is reported as a `parse` error once it passes that cap, and its bytes are skipped through its newline, so the next record still runs. A record that is not valid UTF-8 is reported as a `parse` error and is not run.
 
 The initial ready frame uses protocol v1 and advertises the opt-in lossless transport:
 
@@ -76,7 +79,7 @@ For an oversized `agent_end` in either version, the encoder first removes the le
 
 Legacy clients may ignore the added ready fields and remain on v1. In v1, an oversized response becomes `success: false` with `error: "RPC response exceeded the transport limit"`; oversized events may have strings, arrays, or object fields elided. If a v2 logical frame exceeds 64 MiB after terminal-frame compaction, responses receive the same overflow error, other events produce `rpc_frame_error`, and `agent_end` falls back to an empty `messages` array plus `messageCount`. Large history APIs should use pagination rather than depending on arbitrarily large logical frames.
 
-Output goes directly to stdout while the reader keeps up. Under backpressure, the server spills pending bytes to a private temporary file and drains it in 64 KiB blocks, preserving frame order. This limits queued output memory at the cost of disk I/O and temporary disk usage, which can grow until the reader catches up. The file is removed when the backlog drains or the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1`.
+Output goes directly to stdout while the reader keeps up. Under backpressure, the server spills pending bytes to a private temporary file and drains it in 64 KiB blocks, preserving frame order. This limits queued output memory at the cost of disk I/O and temporary disk usage, which can grow until the reader catches up. While the backlog lasts, consecutive `text_delta`, `thinking_delta`, and `toolcall_delta` updates of the same content block (in the session's `message_update` frames and in `subagent_event` payloads) are merged into one `message_update` whose `delta` is their concatenation and whose `message`/`partial` snapshots are the latest, so the spool does not store a full snapshot per token. Merging never crosses another frame of the same stream or any non-delta frame; updates of different streams (the session's message, each subagent) may arrive reordered relative to each other. The file is removed when the backlog drains or the process shuts down. Output or spool failures are logged, dispose the session, and exit with code `1`.
 
 Clients MUST continue reading stdout after closing stdin. Normal EOF and extension-requested shutdown wait for pending output delivery; a client that keeps its stdout pipe open without reading can delay exit indefinitely.
 
@@ -138,8 +141,9 @@ Important edge behavior from runtime:
 - `{ id?, type: "abort_and_restore_queue" }`
 - `{ id?, type: "abort_and_deliver_queue" }`
 - `{ id?, type: "resume" }`
-- `{ id?, type: "new_session", parentSession?: string }`
-- `{ id?, type: "open_session", sessionDir: string, provider?: string, modelId?: string }`
+- `{ id?, type: "new_session", parentSession?: string, sessionId?: string }` — `sessionId` names the new session in place of a minted ID: a lowercase UUID that no saved or running session carries, else the request fails and the current session stays. Launch with `--session-id <uuid>` to name the first session.
+- `{ id?, type: "clear_context" }` — clears the conversation in place like the TUI's `/clear`: session ID, title, model, settings and transcript file are kept, a reset boundary is appended, and extensions receive `session_clear`. On success, earlier queued input does not run in the cleared conversation and outstanding prompts settle. Returns `{ droppedCount }`; fails with `session_busy` while a response streams or a foreground bash/eval runs.
+- `{ id?, type: "open_session", sessionDir?: string, sessionId?: string, provider?: string, modelId?: string }`
 
 ### Protocol
 
@@ -247,7 +251,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_session_stats" }`
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
 - `{ id?, type: "export_html", outputPath?: string }`
-- `{ id?, type: "switch_session", sessionPath: string, provider?: string, modelId?: string }`
+- `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
 - `{ id?, type: "branch", entryId: string }`
 - `{ id?, type: "fork", entryId?: string }`
 - `{ id?, type: "navigate_tree", entryId: string, summarize?: boolean, customInstructions?: string }` → `data: { cancelled: boolean, aborted?: true, editorText?: string }`
@@ -326,7 +330,7 @@ they typed past it. Feedback tunes the engine's learned state.
 
 ### Side questions
 
-- `{ id?, type: "btw", question: string, recordId?: string }` → `data: { record: BtwHistoryRecord }`
+- `{ id?, type: "btw", question: string, recordId?: string, inject?: boolean }` → `data: { record: BtwHistoryRecord }`
 - `{ id?, type: "btw_cancel", recordId?: string }` → `data: { cancelled: boolean }`
 - `{ id?, type: "get_btw_history" }` → `data: { records: BtwHistoryRecord[] }`
 
@@ -390,6 +394,8 @@ Wait on `prompt_result` to present a turn's answer; wait on `session_settled` (o
 ```json
 { "cancelled": false, "resumed": true, "sessionId": "01a0...", "sessionFile": "/srv/threads/t1/2026-...jsonl" }
 ```
+
+With `sessionId` (a lowercase UUID), it opens the session carrying that id instead: found as `switch_session` finds it, or only in `sessionDir` when that is given too. When none is found it starts a fresh session under that id, in `sessionDir` when given. This lets a host key conversations by its own ids and send the same `open_session` whether or not the conversation exists yet. It fails without changing anything when the id is malformed, or when no session is found but one outside `sessionDir` carries it.
 
 `resumed` is `false` when a fresh session was started. The command fails when the process runs without persistence (`--no-session`).
 
@@ -1195,6 +1201,18 @@ transcript; they are checkpointed in the session's BTW history sidecar, which
 the TUI `/btw` history reads too. With `recordId`, the question is a follow-up
 in that topic and its earlier turns are replayed as context.
 
+With `inject: true`, the turn asks the model, like the TUI's `btw.inject`
+setting, to draft a steering prompt for the main session in one
+`<inject>…</inject>` block when the question calls for one. The flag applies
+to that `btw` call only; set it on each follow-up that should keep asking.
+When such a turn completes with a closed, non-blank block, its `btw_record`
+frame carries the block's text in `inject`, formatted exactly as the TUI sends
+it; send it to the main session with `prompt` or `steer`.
+
+```json
+{ "type": "btw_record", "record": { "id": "1596…", "answer": "Fix the build first.\n<inject>Pause the refactor and fix the failing build first.</inject>", "status": "complete", … }, "inject": "Pause the refactor and fix the failing build first." }
+```
+
 ```ts
 type BtwStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";
 interface BtwHistoryTurn {
@@ -1299,7 +1317,7 @@ That means:
 - `"steer"` => queued steering message (interrupt path)
 - `"followUp"` => queued follow-up message (post-turn path)
 
-If omitted during streaming, prompt fails.
+If omitted while a turn the agent started on its own streams (an IRC wake, a background-job delivery, a scheduled continuation), the prompt waits for that run to end and takes the next turn. It fails only while another client prompt is in flight.
 
 Providers supporting live steering may consume queued steering during the
 streaming response; otherwise it is delivered at a turn/tool-batch boundary.
@@ -1549,7 +1567,7 @@ session runs per RPC server.
 dispatched concurrently like `bash`; `live_stop` sent meanwhile cancels the
 connection and the pending `live_start` then fails. `voice` defaults to the
 `live.voice` setting and the response reports the voice used. `instructions`
-replaces the bundled live prompt; it is rendered as a Handlebars template with
+replaces the bundled live prompt; it is rendered as a template with
 `{{username}}` and `{{firstName}}` of the local OS account. Starting while a
 session is connecting, active, or closing, or while dictation is active, fails.
 
@@ -1751,6 +1769,7 @@ Failures are `success: false` with string `error`.
 - Empty `set_session_name` is rejected (`Session name cannot be empty`).
 - Extension UI responses and valid host-tool/host-URI updates/results with unknown `id` are ignored. These side-channel frames do not receive command response frames.
 - Normal termination occurs on stdin close or extension-triggered shutdown. Output/spool failures and unrecovered session-persistence failures are fatal.
+- A startup resume whose saved model cannot be restored is fatal before `ready`; its `notice` frame has `source: "session-model-restore"` (see [Startup](#startup)).
 - Session-persistence errors emit an unfiltered `{ type: "notice", level: "error", message, source: "session-persistence" }` frame and a stderr mirror. A recovered failure can still shut down normally; a failure still latched during disposal exits with code `1` after draining stdout.
 
 ## Compact Command Flows

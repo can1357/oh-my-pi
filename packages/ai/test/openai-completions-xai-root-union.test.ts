@@ -1,24 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import type { Context, Model, ModelSpec, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-
-interface ChatCompletionsPayload {
-	tool_choice?: unknown;
-	tools?: Array<{ type?: string; function?: { name?: string; parameters?: { anyOf?: unknown } } }>;
-}
+import type { Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
+import { capturePayload, completionsModel, userContext } from "./helpers/tai8";
 
 const coverageTool: Tool = {
-	name: "mcp__codebase_memory_check_index_coverage",
+	name: "mcp__coverage",
 	description: "coverage",
 	parameters: {
 		type: "object",
-		properties: {
-			project: { type: "string" },
-			paths: { type: "array", items: { type: "string" } },
-			scopes: { type: "array", items: { type: "string" } },
-		},
+		properties: { project: { type: "string" }, paths: { type: "array" }, scopes: { type: "array" } },
 		required: ["project"],
 		anyOf: [{ required: ["paths"] }, { required: ["scopes"] }],
 	} as unknown as Tool["parameters"],
@@ -37,86 +27,33 @@ const leftoverTool: Tool = {
 	} as unknown as Tool["parameters"],
 };
 
-const goodTool: Tool = {
-	name: "read_file",
-	description: "read a file",
-	parameters: type({ path: type("string") }),
+const goodTool: Tool = { name: "read_file", description: "read", parameters: type({ path: type("string") }) };
+
+const models = {
+	openai: completionsModel({ id: "gpt-4o-mini", provider: "openai", baseUrl: "https://api.openai.com/v1" }),
+	xai: completionsModel({ id: "grok-4", provider: "xai", baseUrl: "https://api.x.ai/v1" }),
 };
 
-function makeModel(provider: "openai" | "xai"): Model<"openai-completions"> {
-	return buildModel({
-		id: provider === "xai" ? "grok-4" : "gpt-4o-mini",
-		name: provider === "xai" ? "Grok 4" : "GPT-4o Mini",
-		api: "openai-completions",
-		provider,
-		baseUrl: provider === "xai" ? "https://api.x.ai/v1" : "https://api.openai.com/v1",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 4096,
-	} as ModelSpec<"openai-completions">);
-}
-
-function abortedSignal(): AbortSignal {
-	const controller = new AbortController();
-	controller.abort();
-	return controller.signal;
-}
-
-function capturePayload(
-	provider: "openai" | "xai",
-	tools: Tool[],
-	toolChoice?: ToolChoice,
-): Promise<ChatCompletionsPayload> {
-	const { promise, resolve } = Promise.withResolvers<ChatCompletionsPayload>();
-	const context: Context = {
-		messages: [{ role: "user", content: "check coverage", timestamp: 0 }],
-		tools,
-	};
-	streamOpenAICompletions(makeModel(provider), context, {
-		apiKey: "test-key",
-		toolChoice,
-		signal: abortedSignal(),
-		onPayload: payload => resolve(payload as ChatCompletionsPayload),
-	});
-	return promise;
-}
-
-function toolNames(payload: ChatCompletionsPayload): Array<string | undefined> {
-	return payload.tools?.map(tool => tool.function?.name) ?? [];
-}
-
 describe("openai-completions xAI leftover-union quarantine", () => {
-	it("keeps an exclusive-required MCP tool after xAI flatten on paid xAI", async () => {
-		const payload = await capturePayload("xai", [coverageTool, goodTool]);
-		expect(toolNames(payload)).toEqual(["mcp__codebase_memory_check_index_coverage", "read_file"]);
-		expect(payload.tools?.[0]?.function?.parameters?.anyOf).toBeUndefined();
-	});
-
-	it("preserves an exclusive-required MCP tool on OpenAI Completions", async () => {
-		const payload = await capturePayload("openai", [coverageTool, goodTool]);
-		expect(toolNames(payload)).toEqual(["mcp__codebase_memory_check_index_coverage", "read_file"]);
-		expect(payload.tools?.[0]?.function?.parameters?.anyOf).toHaveLength(2);
-	});
-
-	it("keeps a leftover object-root union on OpenAI Completions", async () => {
-		const payload = await capturePayload("openai", [leftoverTool, goodTool]);
-		expect(toolNames(payload)).toEqual(["mcp__leftover_union", "read_file"]);
-		expect(payload.tools?.[0]?.function?.parameters?.anyOf).toHaveLength(2);
-	});
-
-	it("quarantines a leftover object-root union on paid xAI only", async () => {
-		const payload = await capturePayload("xai", [leftoverTool, goodTool]);
-		expect(toolNames(payload)).toEqual(["read_file"]);
+	it.each([
+		// Exclusive-required unions flatten on xAI and survive verbatim on OpenAI.
+		["xai", coverageTool, ["mcp__coverage", "read_file"], undefined],
+		["openai", coverageTool, ["mcp__coverage", "read_file"], 2],
+		// Leftover object-root unions are quarantined on paid xAI only.
+		["openai", leftoverTool, ["mcp__leftover_union", "read_file"], 2],
+		["xai", leftoverTool, ["read_file"], undefined],
+	] as const)("%s with %p keeps %p", async (provider, tool, names, anyOfLength) => {
+		const payload = await capturePayload(models[provider], userContext("check", { tools: [tool, goodTool] }));
+		expect(payload.tools?.map(t => t.function.name)).toEqual([...names]);
+		expect((payload.tools?.[0]?.function.parameters?.anyOf as unknown[] | undefined)?.length).toBe(anyOfLength);
 	});
 
 	it("drops a forced tool_choice when the leftover-union tool was quarantined", async () => {
-		const payload = await capturePayload("xai", [leftoverTool, goodTool], {
-			type: "tool",
-			name: "mcp__leftover_union",
+		const toolChoice: ToolChoice = { type: "tool", name: "mcp__leftover_union" };
+		const payload = await capturePayload(models.xai, userContext("check", { tools: [leftoverTool, goodTool] }), {
+			toolChoice,
 		});
-		expect(toolNames(payload)).toEqual(["read_file"]);
+		expect(payload.tools?.map(t => t.function.name)).toEqual(["read_file"]);
 		expect(payload.tool_choice).toBeUndefined();
 	});
 });

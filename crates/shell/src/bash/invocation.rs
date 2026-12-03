@@ -924,6 +924,51 @@ impl ShellArgs {
 		}
 		Some(out)
 	}
+
+	/// What `--help` prints: bash's help, or zsh's when the shell is zsh.
+	/// Both the process shell and the engine's nested shell answer with it.
+	pub fn help_text(&self) -> Vec<u8> {
+		if self.mode.dialect() == Dialect::Zsh {
+			self.zsh_help_text()
+		} else {
+			bash_help_text(&self.shell_name)
+		}
+	}
+
+	/// What `--version` prints: bash's version text, or zsh's when the
+	/// shell is zsh.
+	pub fn version_text(&self) -> Vec<u8> {
+		if self.mode.dialect() == Dialect::Zsh {
+			zsh_version_text()
+		} else {
+			bash_version_text()
+		}
+	}
+
+	/// zsh 5.9 `printhelp`: the usage with `argv[0]` as given, then the
+	/// option list. Its shape depends only on whether the options before
+	/// `--help` set `SHOPTIONLETTERS` (the emulation's defaults apply after
+	/// the parse): set, the `-b` line goes and the sh option letters are
+	/// listed. The list is zsh's own output, kept verbatim (including its
+	/// off-by-one `Option aliases` equivalents).
+	fn zsh_help_text(&self) -> Vec<u8> {
+		let sh_letters = self
+			.zsh_options
+			.iter()
+			.rev()
+			.find(|(opt, _)| *opt == ZshOpt::Shoptionletters)
+			.is_some_and(|&(_, on)| on);
+		let body: &[u8] = if sh_letters {
+			include_bytes!("zsh_help_sh.txt")
+		} else {
+			include_bytes!("zsh_help.txt")
+		};
+		let mut out = b"Usage: ".to_vec();
+		out.extend_from_slice(&self.shell_name);
+		out.extend_from_slice(b" [<options>] [<argument> ...]\n");
+		out.extend_from_slice(body);
+		out
+	}
 }
 
 /// `BASH_ENV`/`ENV` expanded as bash's `expand_string_unsplit_to_string`
@@ -1035,7 +1080,7 @@ pub const fn machtype() -> &'static str {
 }
 
 /// `bash --help`: the version line, the usage and bash's pointers.
-pub fn help_text(shell_name: &[u8]) -> Vec<u8> {
+fn bash_help_text(shell_name: &[u8]) -> Vec<u8> {
 	let name = BStr::new(shell_name);
 	let mut out = format!("GNU bash, version {}-({})\n", crate::bash::vm::BASH_VERSION, machtype())
 		.into_bytes();
@@ -1053,7 +1098,7 @@ pub fn help_text(shell_name: &[u8]) -> Vec<u8> {
 }
 
 /// `bash --version` (`show_shell_version(1)`).
-pub fn version_text() -> Vec<u8> {
+fn bash_version_text() -> Vec<u8> {
 	format!(
 		"GNU bash, version {} ({})\nCopyright (C) 2025 Free Software Foundation, Inc.\nLicense \
 		 GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>\n\nThis is free \
@@ -1063,6 +1108,25 @@ pub fn version_text() -> Vec<u8> {
 		machtype()
 	)
 	.into_bytes()
+}
+
+/// zsh 5.9 `--version`: `zsh 5.9 (MACHTYPE-VENDOR-OSTYPE)` as configure
+/// names the build host (`arm64-apple-darwinN.0`, `x86_64-pc-linux-gnu`,
+/// MSYS2's `x86_64-pc-msys` on Windows).
+fn zsh_version_text() -> Vec<u8> {
+	let arch = std::env::consts::ARCH;
+	let vendor = if arch == "x86_64" { "pc" } else { "unknown" };
+	let host = if cfg!(target_os = "macos") {
+		let release = crate::sys::uname::uname().map_or_default(|(_, release, _)| release);
+		let major = release.split(|&c| c == b'.').next().unwrap_or_default();
+		let cpu = if arch == "aarch64" { "arm64" } else { arch };
+		format!("{cpu}-apple-darwin{}.0", String::from_utf8_lossy(major))
+	} else if cfg!(windows) {
+		format!("{arch}-{vendor}-msys")
+	} else {
+		format!("{arch}-{vendor}-linux-gnu")
+	};
+	format!("zsh 5.9 ({host})\n").into_bytes()
 }
 
 #[cfg(test)]

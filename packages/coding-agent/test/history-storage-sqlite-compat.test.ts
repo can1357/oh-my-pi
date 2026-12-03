@@ -239,18 +239,21 @@ it("recalls and searches only text prompts when a row decodes as a BLOB", async 
 	await HistoryStorage.open(dbPath).add("readable prompt", "/project", "session");
 	HistoryStorage.close();
 	const raw = new Database(dbPath);
-	raw.run("INSERT INTO history (prompt, created_at) VALUES (x'72656164', 4102444800)");
-	raw.run("INSERT INTO history (prompt, created_at, use_count) VALUES ('readable counter', 4102444800, x'01')");
+	raw.run("INSERT INTO history (prompt, created_at, session_id) VALUES (x'72656164', 4102444800, 'bad-prompt')");
+	raw.run(
+		"INSERT INTO history (prompt, created_at, use_count, session_id) VALUES ('readable counter', 4102444800, x'01', 'bad-count')",
+	);
 	raw.close();
 
 	const storage = HistoryStorage.open(dbPath);
 	expect(storage.getRecent(10).map(entry => entry.prompt)).toEqual(["readable prompt"]);
 	expect(storage.search("read", 10).map(entry => entry.prompt)).toEqual(["readable prompt"]);
+	expect([...storage.matchingSessionExcerpts("read")]).toEqual([["session", "readable prompt"]]);
 	// An intact store with odd values is filtered, not quarantined.
 	expect(fs.readdirSync(tempDir.path()).filter(name => name.includes(".corrupt-"))).toEqual([]);
 });
 
-it("quarantines a store whose newest rows are unreadable and keeps every readable prompt, title, and recap", async () => {
+it("quarantines a store whose newest rows are unreadable and preserves readable history and acceptance links", async () => {
 	tempDir = TempDir.createSync("@omp-history-storage-salvage-");
 	const dbPath = tempDir.join("history.db");
 	HistoryStorage.open(dbPath);
@@ -264,6 +267,14 @@ CREATE TABLE session_titles (session_id TEXT PRIMARY KEY, title TEXT NOT NULL, u
 CREATE TABLE session_recaps (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, cwd TEXT NOT NULL, recap TEXT NOT NULL, created_at INTEGER NOT NULL);
 INSERT INTO session_titles VALUES ('session-a', 'Title A', 1700000000);
 INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES ('session-a', '/project', 'Recap A', 1700000000);
+CREATE TABLE composer_prediction_offers (
+	id INTEGER PRIMARY KEY, session_path TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL, text TEXT NOT NULL
+);
+CREATE TABLE composer_prediction_accepts (offer_id INTEGER PRIMARY KEY);
+INSERT INTO composer_prediction_offers VALUES
+	(47, '/project/session.jsonl', 'session-a', 'turn-a', 'run the tests'),
+	(48, '/project/session.jsonl', 'session-a', 'turn-a', 'show the diff');
+INSERT INTO composer_prediction_accepts VALUES (48);
 	`);
 	const insert = seed.prepare("INSERT INTO history (id, prompt, created_at, cwd, session_id) VALUES (?, ?, ?, ?, ?)");
 	seed.transaction(() => {
@@ -313,6 +324,18 @@ INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES ('session
 		]);
 		expect(db.query("SELECT session_id, cwd, recap FROM session_recaps").all()).toEqual([
 			{ session_id: "session-a", cwd: "/project", recap: "Recap A" },
+		]);
+		expect(
+			db
+				.query(`
+			SELECT id, text, offer_id
+			FROM composer_prediction_offers LEFT JOIN composer_prediction_accepts ON offer_id = id
+			ORDER BY id
+		`)
+				.all(),
+		).toEqual([
+			{ id: 47, text: "run the tests", offer_id: null },
+			{ id: 48, text: "show the diff", offer_id: 48 },
 		]);
 		expect(db.query<{ quick_check: string }, []>("PRAGMA quick_check").get()?.quick_check).toBe("ok");
 	} finally {

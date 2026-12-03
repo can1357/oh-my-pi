@@ -12,7 +12,8 @@ export const anonymizeHelp = {
 } satisfies CommandMetadata;
 
 export const authHelp = {
-	description: "Export or import stored provider credentials (API keys and OAuth logins) as JSON",
+	description:
+		"Export or import stored provider credentials (API keys and OAuth logins) as JSON, or show or set the key that encrypts them",
 } satisfies CommandMetadata;
 
 export const authBrokerHelp = {
@@ -61,6 +62,11 @@ export const compressHelp = {
 
 export const configHelp = { description: "Manage configuration settings" } satisfies CommandMetadata;
 
+export const debugHelp = {
+	description:
+		"Profile, dump a report bundle, or collect memory stats of a running omp from another terminal (SIGUSR2; results in ~/.omp/reports). Signals only an omp session that advertises the handler in ~/.omp/debug/<pid>.ready. The target's main event loop must come back to answer: a wedged main thread cannot",
+} satisfies CommandMetadata;
+
 export const dryBalanceHelp = {
 	description: "Dry-run OAuth account balancing across random session ids",
 } satisfies CommandMetadata;
@@ -73,6 +79,17 @@ export const gcHelp = { description: "Run storage garbage collection" } satisfie
 export const ifBenchHelp = {
 	description:
 		"Benchmark instruction following and working memory: one cached thread of glyph array actions with a moving cat-sound directive",
+} satisfies CommandMetadata;
+/** Short help for the working-memory retrieval and sorting span benchmark. */
+export const wmBenchHelp = {
+	description:
+		"Estimate reliable working-memory span: filter and numerically sort progressively larger shuffled lists of Korean and Chinese names",
+} satisfies CommandMetadata;
+
+/** Short help for the incompressible knowledge and memorization parameter-size benchmark. */
+export const sizeBenchHelp = {
+	description:
+		"Estimate model parameter count and memory profile using incompressible Wikidata facts and public-domain text memorization",
 } satisfies CommandMetadata;
 export const gitHelp = {
 	description: "Interactive fullscreen git UI: split diff viewer, staging sidebar, and commit composer",
@@ -106,6 +123,11 @@ export const modelsHelp = { description: "List, search, and refresh available mo
 
 export const pluginHelp = { description: "Manage plugins (install, uninstall, list, etc.)" } satisfies CommandMetadata;
 
+/** Help shared by the command registry and `omp mv --help`. */
+export const mvHelp = {
+	description: "Move a folder and its OMP sessions, prompt history, and recaps",
+} satisfies CommandMetadata;
+
 export const playHelp = {
 	description: "Replay a /record session recording in the terminal (space pauses, q quits)",
 } satisfies CommandMetadata;
@@ -130,6 +152,10 @@ export const sayHelp = {
 } satisfies CommandMetadata;
 
 export const searchHelp = { description: "Test web search providers" } satisfies CommandMetadata;
+
+export const secretsHelp = {
+	description: "List, add, remove, or rename encrypted named secrets",
+} satisfies CommandMetadata;
 
 export const sessionHelp = {
 	description:
@@ -172,7 +198,9 @@ export const skillHelp = {
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;
 
-export const statsHelp = { description: "View usage statistics" } satisfies CommandMetadata;
+export const statsHelp = {
+	description: "View usage statistics and composer prediction acceptance",
+} satisfies CommandMetadata;
 
 export const streamHelp = {
 	description: "Broadcast local omp session screens and chat to your public live channel",

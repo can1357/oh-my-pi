@@ -53,7 +53,7 @@ export function stillMark(theme: Theme, props: ToolProps): string {
 /** The animated status mark: spinner frame while working (uncolored), else `stillMark`; stopped spinners draw a muted `⏳`. */
 export function liveMark(cx: PaintContext, props: ToolProps): string {
 	if (!isActive(props)) return stillMark(cx.theme, props);
-	return cx.reduceMotion ? cx.theme.fg("muted", spinnerGlyph(cx)) : spinnerGlyph(cx);
+	return cx.spinnerInterval === 0 ? cx.theme.fg("muted", spinnerGlyph(cx)) : spinnerGlyph(cx);
 }
 
 /** Background key of a status box. */
@@ -96,11 +96,6 @@ export function nodeStyle(node: UiNode): string | undefined {
 /** Each line of `text` styled with `tokens` (styles never span a row break). */
 export function styledLines(theme: Theme, tokens: string | undefined, text: string): string[] {
 	return text.split("\n").map(line => (tokens ? theme.style(tokens, line) : line));
-}
-
-/** A head row cut to the width. */
-export function headRow(text: string, width: number): string {
-	return visibleWidth(text) > width ? truncate(text, width) : text;
 }
 
 /** A row's resolved-model badge ({@link feedModelBadge}) styled: the thinking glyph accent, the rest dim; "" when nothing fits. */

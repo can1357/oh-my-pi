@@ -652,7 +652,13 @@ fn stop_and_cont_reach_every_member_of_the_group() {
 	let a = sh("/bin/sleep 30 & /bin/sleep 30 & wait");
 	let mut p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let group = p.pid() as i32;
-	until("three members", || live_group(group).len() == 3);
+	// Both sleeps run `sleep` before the stop: gVisor's `execve` discards a
+	// stop signal still pending when it replaces the image (Linux keeps it),
+	// so a member stopped during its exec would run on.
+	until("three members, both sleeps exec'd", || {
+		let members = live_group(group);
+		members.len() == 3 && members.iter().filter(|m| m.name == "sleep").count() == 2
+	});
 	p.stop().unwrap();
 	until("all stopped", || {
 		live_group(group)
@@ -1198,7 +1204,8 @@ fn umask_probe_preserves_concurrent_file_creation_mask() {
 		return;
 	}
 
-	assert_eq!(process_umask(), Some(0o077));
+	// The first read probes (forks, off Linux) while the main thread creates
+	// files; every later read is the cached mask.
 	let dir = tempfile::tempdir().unwrap();
 	let done = Arc::new(AtomicBool::new(false));
 	let probing = Arc::clone(&done);
@@ -1206,6 +1213,7 @@ fn umask_probe_preserves_concurrent_file_creation_mask() {
 	let probe_start = Arc::clone(&start);
 	let probe = thread::spawn(move || {
 		probe_start.wait();
+		assert_eq!(process_umask(), Some(0o077));
 		while !probing.load(Ordering::Relaxed) {
 			assert_eq!(process_umask(), Some(0o077));
 		}
@@ -1238,13 +1246,14 @@ fn umask_probe_preserves_concurrent_file_creation_mask() {
 	assert!(wrong_modes.is_empty(), "concurrent files had wrong modes: {wrong_modes:?}");
 
 	// This subprocess runs only this test. Change its own mask after the
-	// reader thread joined, then restore it before checking the result.
+	// reader thread joined, then restore it before checking the result: a
+	// read after the first one must not probe again.
 	// SAFETY: umask cannot fail; neither call affects the parent process.
 	let previous = unsafe { libc::umask(0o027) };
-	let changed = process_umask();
+	let read = process_umask();
 	// SAFETY: restore the mask returned above in this isolated subprocess.
 	unsafe { libc::umask(previous) };
-	assert_eq!(changed, Some(0o027), "the probe returned a cached mask");
+	assert_eq!(read, Some(0o077), "the mask was probed again instead of cached");
 }
 
 #[test]

@@ -1,94 +1,137 @@
 /**
- * AgentStorage opens the same agent.db as the auth store and must salvage too.
- * A corrupt agent.db is quarantined and replaced by an empty store. The provider
- * credentials in it must come back, because workers otherwise fail with
- * "No API key for provider" until each provider is logged into again.
- *
- * The fixture reproduces the 2026-10-26 incident image: the main file holds
- * intact table pages, but page 1 declares one page more than the file contains, so
- * SQLite rejects every statement (SQLITE_CORRUPT) even though the rows are fine.
+ * AgentStorage shares agent.db with the auth store and must salvage too: a corrupt agent.db is quarantined, and
+ * its provider credentials must come back or workers fail with "No API key for provider" (2026-10-26 incident).
  */
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import { SqliteAuthCredentialStore, type StoredAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { AgentStorage } from "../src/session/agent-storage";
-import { logger } from "@oh-my-pi/pi-utils";
+import { readTableSql } from "./helpers/sqlite-inspect";
 
-let dir: string;
+let dir: TempDir;
 let dbPath: string;
-
 beforeEach(() => {
-	dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-auth-salvage-"));
-	dbPath = path.join(dir, "agent.db");
+	dir = TempDir.createSync("@omp-auth-salvage-");
+	dbPath = dir.join("agent.db");
+	vi.spyOn(logger, "warn").mockImplementation(() => {});
 });
-
 afterEach(() => {
+	AgentStorage.close();
 	vi.restoreAllMocks();
-	fs.rmSync(dir, { recursive: true, force: true });
+	dir.removeSync();
 });
 
-const KEYS: Record<string, string> = {
-	deepseek: "sk-deepseek-fixture",
-	cerebras: "csk-cerebras-fixture",
-	inception: "sk-inception-fixture",
-};
+const KEYS: Record<string, string> = { deepseek: "sk-deepseek", cerebras: "csk-cerebras", inception: "sk-inception" };
+const cipher = new vault.CredentialCipher(new Uint8Array(32).fill(7));
+const inAMinute = () => Math.floor(Date.now() / 1000) + 60;
 
-async function seedStore(): Promise<void> {
-	const store = await SqliteAuthCredentialStore.open(dbPath);
-	for (const [provider, key] of Object.entries(KEYS)) {
-		await store.replaceAuthCredentials(provider, [{ type: "api_key", key }]);
-	}
+async function seedStore(withCipher?: vault.CredentialCipher): Promise<void> {
 	const db = new Database(dbPath);
-	// Grow the file so tail pages exist, then fold the WAL into the main file.
-	db.run("BEGIN");
-	for (let i = 0; i < 600; i++) {
-		db.run(
-			"INSERT INTO usage_history (recorded_at, provider, account_key, limit_id, label) VALUES (?, 'p', 'a', ?, 'l')",
-			[i, `limit-${i}-${"x".repeat(200)}`],
-		);
-	}
-	db.run("COMMIT");
-	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
-	db.close();
+	const store = new SqliteAuthCredentialStore(db, { cipher: withCipher, encrypt: withCipher !== undefined });
+	for (const provider in KEYS) await store.saveApiKey(provider, KEYS[provider]!);
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)"); // fold the WAL into the main file the fixtures patch
 	store.close();
 }
 
-/** Makes page 1 declare one more page than the file holds. */
-function tearHeader(file: string): void {
-	const fd = fs.openSync(file, "r+");
-	try {
-		const header = Buffer.alloc(100);
-		fs.readSync(fd, header, 0, 100, 0);
-		const pageSize = header.readUInt16BE(16);
-		const pages = fs.statSync(file).size / pageSize;
-		header.writeUInt32BE(pages + 1, 28);
-		fs.writeSync(fd, header, 28, 4, 28);
-	} finally {
-		fs.closeSync(fd);
-	}
+/** Overwrites the database file through `mutate(bytes, pageSize)`. */
+function patchFile(mutate: (bytes: Buffer, pageSize: number) => void): void {
+	const bytes = fs.readFileSync(dbPath);
+	mutate(bytes, bytes.readUInt16BE(16));
+	fs.writeFileSync(dbPath, bytes);
 }
 
-function storedKeys(store: SqliteAuthCredentialStore): Record<string, string> {
-	const out: Record<string, string> = {};
-	for (const row of store.listAuthCredentials()) {
-		if (row.credential.type === "api_key") out[row.provider] = row.credential.key;
-	}
-	return out;
-}
+const storedKeys = (rows: StoredAuthCredential[]) =>
+	Object.fromEntries(rows.map(({ provider, credential }) => [provider, "key" in credential && credential.key]));
+
+test("metadata and cache never unlock auth; first concurrent credential reads unlock sealed rows once", async () => {
+	await seedStore(cipher);
+	const load = vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(cipher);
+	const unlock = vi.spyOn(SqliteAuthCredentialStore.prototype, "unlock");
+	const storage = await AgentStorage.open(dbPath);
+	expect(storage.getSettings()).toBeNull();
+	storage.setCache("cached", "value", inAMinute());
+	expect(unlock).not.toHaveBeenCalled();
+	expect(load).not.toHaveBeenCalled();
+
+	const [all, one] = await Promise.all([storage.listAuthCredentials(), storage.listAuthCredentials("deepseek")]);
+	expect(storedKeys(all)).toEqual(KEYS);
+	expect(storedKeys(one)).toEqual({ deepseek: KEYS.deepseek });
+	expect(unlock).toHaveBeenCalledTimes(1);
+	expect(load).toHaveBeenCalledTimes(1);
+	expect(storage.getCache("cached")).toBe("value");
+});
+
+test("failed credential unlock leaves the borrowed metadata connection usable and can retry", async () => {
+	await seedStore();
+	const unlock = vi.spyOn(SqliteAuthCredentialStore.prototype, "unlock");
+	unlock.mockRejectedValueOnce(new Error("Vault down"));
+	const storage = await AgentStorage.open(dbPath);
+
+	await expect(storage.listAuthCredentials()).rejects.toThrow("Vault down");
+	storage.setCache("cached", "value", inAMinute());
+	expect(storage.getCache("cached")).toBe("value");
+	expect(storedKeys(await storage.listAuthCredentials())).toEqual(KEYS);
+	expect(unlock).toHaveBeenCalledTimes(2);
+});
+
+test("closing AgentStorage during unlock prevents the old credential read from succeeding", async () => {
+	await seedStore();
+	const started = Promise.withResolvers<void>();
+	const unlocked = Promise.withResolvers<void>();
+	vi.spyOn(SqliteAuthCredentialStore.prototype, "unlock").mockImplementationOnce(() => {
+		started.resolve();
+		return unlocked.promise;
+	});
+	const read = (await AgentStorage.open(dbPath)).listAuthCredentials();
+	await started.promise;
+	AgentStorage.close();
+	unlocked.resolve();
+
+	await expect(read).rejects.toThrow("AgentStorage is closed");
+	expect(storedKeys(await (await AgentStorage.open(dbPath)).listAuthCredentials())).toEqual(KEYS);
+});
+
+test("fresh metadata access does not create credential tables", async () => {
+	const storage = await AgentStorage.open(dbPath);
+	storage.recordModelUsage("test/model");
+	expect(storage.getModelUsageOrder()).toEqual(["test/model"]);
+	expect(readTableSql(dbPath, "auth_credentials")).toBeNull();
+});
 
 describe("AgentStorage quarantine salvage", () => {
+	// Page 1 declares one page more than the file holds: every statement fails though the rows are intact.
 	test("credentials survive a store whose header page count is torn", async () => {
 		await seedStore();
-		tearHeader(dbPath);
-		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		patchFile((bytes, pageSize) => bytes.writeUInt32BE(bytes.length / pageSize + 1, 28));
+		const [storage, concurrent] = await Promise.all([AgentStorage.open(dbPath), AgentStorage.open(dbPath)]);
+		expect(concurrent).toBe(storage);
+		expect(storedKeys(await storage.listAuthCredentials())).toEqual(KEYS);
+	});
+
+	test("lazy reads leave a live database in place; the auth opener can still recover it", async () => {
+		await seedStore(cipher);
+		const db = new Database(dbPath, { readonly: true });
+		const { rootpage } = db
+			.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_schema WHERE name = 'auth_schema_version'")
+			.get()!;
+		db.close();
+		// Invalid b-tree page type on the auth schema table; all non-auth pages remain readable.
+		patchFile((bytes, pageSize) => bytes.writeUInt8(0xff, (rootpage - 1) * pageSize));
+		vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(cipher);
 		const storage = await AgentStorage.open(dbPath);
-		try {
-			expect(storedKeys(storage.authStore as SqliteAuthCredentialStore)).toEqual(KEYS);
-		} finally {
-			AgentStorage.close();
-		}
+		storage.recordModelUsage("old/model");
+
+		await expect(storage.listAuthCredentials()).rejects.toThrow(/corrupt|malformed/i);
+		expect(storage.getModelUsageOrder()).toEqual(["old/model"]);
+		expect(fs.readdirSync(dir.path()).filter(name => name.includes(".corrupt-"))).toEqual([]);
+
+		const owner = await SqliteAuthCredentialStore.open(dbPath, { encrypt: false });
+		expect(storedKeys(owner.listAuthCredentials())).toEqual(KEYS);
+		storage.recordModelUsage("recovered/model");
+		expect(storage.getModelUsageOrder()).toEqual(["recovered/model"]);
+		owner.close();
 	});
 });

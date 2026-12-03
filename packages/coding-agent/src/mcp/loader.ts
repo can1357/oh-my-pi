@@ -52,6 +52,7 @@ export async function discoverAndLoadMCPTools(cwd: string, options?: MCPToolsLoa
 			filterBrowser: options?.filterBrowser,
 			extensionRoots: options?.extensionRoots,
 			builtinTransforms: options?.builtinTransforms,
+			allowedServers: options?.allowedServers,
 		});
 	} catch (error) {
 		// If discovery fails entirely, return empty result
@@ -84,7 +85,7 @@ export async function discoverAndLoadMCPTools(cwd: string, options?: MCPToolsLoa
 		return {
 			path,
 			resolvedPath: `mcp:${tool.name}`,
-			tool: tool as any, // MCPToolDetails is compatible with CustomTool<TSchema, any>
+			tool,
 		};
 	});
 

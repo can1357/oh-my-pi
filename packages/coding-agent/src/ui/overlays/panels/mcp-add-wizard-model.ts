@@ -379,11 +379,6 @@ export class MCPAddWizardModel {
 		this.rev.set(++this.#rev);
 	}
 
-	/** Whether Back exists on the mounted step (the name step cancels instead). */
-	hasBack(): boolean {
-		return this.step !== "name";
-	}
-
 	/** The phase strip: whether Auth was skipped (no credentials needed). */
 	authSkipped(phase: number): boolean {
 		return phase > PHASE_AUTH && this.state.authMethod === "none";
@@ -1189,7 +1184,10 @@ export class MCPAddWizardModel {
 						...checking,
 						lines: [
 							{ text: "Running connection health check...", tone: "muted" },
-							{ text: "⚠ Health check failed (will still save config)", tone: "warning" },
+							{
+								text: `${this.terminal.theme().symbols.symbol("status.warning")} Health check failed (will still save config)`,
+								tone: "warning",
+							},
 							{ text: "" },
 							{ text: displayText(failure instanceof Error ? failure.message : String(failure)), tone: "muted" },
 						],

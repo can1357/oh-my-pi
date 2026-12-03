@@ -3,6 +3,7 @@ import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel-passthrough";
 import { formatRawOutputNotice } from "./output-meta-format";
+import type { ToolSession } from "./registry";
 
 // =============================================================================
 // Constants
@@ -95,6 +96,8 @@ export interface OutputSinkOptions {
 	 * claims a spill file.
 	 */
 	allocateArtifact?: ArtifactAllocator;
+	/** Sanitize the assembled preview and the complete retained artifact before exposing either. */
+	sanitizeOutput?: (text: string) => string;
 	/**
 	 * Total inline body budget (bytes). Default DEFAULT_MAX_BYTES. The head
 	 * window and rolling tail window share this budget, so a composed
@@ -263,19 +266,7 @@ function truncateBytesWindowed(
 		const windowBytes = Buffer.byteLength(window, "utf-8");
 		if (windowBytes === window.length) return { text: window, bytes: windowBytes };
 
-		const buf = Buffer.from(window, "utf-8");
-
-		if (mode === "head") {
-			const end = findUtf8BoundaryBackward(buf, maxBytes);
-			if (end <= 0) return { text: "", bytes: 0 };
-			const slice = buf.subarray(0, end);
-			return { text: slice.toString("utf-8"), bytes: slice.length };
-		} else {
-			const startAt = Math.max(0, buf.length - maxBytes);
-			const start = findUtf8BoundaryForward(buf, startAt);
-			const slice = buf.subarray(start);
-			return { text: slice.toString("utf-8"), bytes: slice.length };
-		}
+		return sliceUtf8Window(Buffer.from(window, "utf-8"), maxBytes, mode);
 	}
 
 	// --------------------------
@@ -283,18 +274,20 @@ function truncateBytesWindowed(
 	// --------------------------
 	const buf = asBuffer(data);
 	if (buf.length <= maxBytes) return { text: buf.toString("utf-8"), bytes: buf.length };
+	return sliceUtf8Window(buf, maxBytes, mode);
+}
 
+/** The first (`head`) or last (`tail`) at most `maxBytes` of `buf`, cut on a UTF-8 character boundary. */
+function sliceUtf8Window(buf: Buffer, maxBytes: number, mode: "head" | "tail"): ByteTruncationResult {
 	if (mode === "head") {
 		const end = findUtf8BoundaryBackward(buf, maxBytes);
 		if (end <= 0) return { text: "", bytes: 0 };
 		const slice = buf.subarray(0, end);
 		return { text: slice.toString("utf-8"), bytes: slice.length };
-	} else {
-		const startAt = buf.length - maxBytes;
-		const start = findUtf8BoundaryForward(buf, startAt);
-		const slice = buf.subarray(start);
-		return { text: slice.toString("utf-8"), bytes: slice.length };
 	}
+	const start = findUtf8BoundaryForward(buf, Math.max(0, buf.length - maxBytes));
+	const slice = buf.subarray(start);
+	return { text: slice.toString("utf-8"), bytes: slice.length };
 }
 
 /**
@@ -434,30 +427,12 @@ export function truncateHead(content: string, options: TruncationOptions = {}): 
 			break;
 		}
 
-		// Fast reject huge lines without slicing/encoding:
-		// UTF-8 bytes >= UTF-16 code units, so if code units exceed remaining, bytes must exceed too.
+		// Fast reject huge lines without slicing/encoding: UTF-8 bytes >= UTF-16 code units, so code units
+		// over `remaining` already overflow. Otherwise a small slice (bounded by remaining <= maxBytes) gives the
+		// exact UTF-8 byte count.
 		const lineCodeUnits = lineEnd - cursor;
-		if (lineCodeUnits > remaining) {
-			truncatedBy = "bytes";
-			if (includedLines === 0) {
-				return {
-					content: "",
-					truncated: true,
-					truncatedBy: "bytes",
-					totalLines,
-					totalBytes,
-					outputLines: 0,
-					outputBytes: 0,
-					lastLinePartial: false,
-					firstLineExceedsLimit: true,
-				};
-			}
-			break;
-		}
-
-		// Small slice (bounded by remaining <= maxBytes) for exact UTF-8 byte count.
-		const lineText = content.slice(cursor, lineEnd);
-		const lineBytes = Buffer.byteLength(lineText, "utf-8");
+		const lineBytes =
+			lineCodeUnits > remaining ? lineCodeUnits : Buffer.byteLength(content.slice(cursor, lineEnd), "utf-8");
 
 		if (lineBytes > remaining) {
 			truncatedBy = "bytes";
@@ -787,6 +762,18 @@ export async function enforceInlineByteCap(text: string, options: InlineByteCapO
 	return composed;
 }
 
+/** Write `text` to a new session output artifact and return its id; undefined when none can be allocated or written. */
+export async function saveOutputArtifact(session: ToolSession, text: string): Promise<string | undefined> {
+	try {
+		const alloc = await session.allocateOutputArtifact?.();
+		if (!alloc?.path || !alloc.id) return undefined;
+		await Bun.write(alloc.path, text);
+		return alloc.id;
+	} catch {
+		return undefined;
+	}
+}
+
 // =============================================================================
 // TailBuffer — ring-style tail buffer with lazy joining
 // =============================================================================
@@ -991,6 +978,8 @@ export class OutputSink {
 
 	/** Cleared when a claim comes back empty, so later chunks stop mirroring. */
 	#allocateArtifact?: ArtifactAllocator;
+	readonly #sanitizeOutput?: (text: string) => string;
+	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
 	readonly #onChunk?: (chunk: string) => void;
@@ -1018,6 +1007,7 @@ export class OutputSink {
 	constructor(options?: OutputSinkOptions) {
 		const {
 			allocateArtifact,
+			sanitizeOutput,
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
 			maxColumns = 0,
@@ -1027,6 +1017,7 @@ export class OutputSink {
 			artifactHeadBytes,
 		} = options ?? {};
 		this.#allocateArtifact = allocateArtifact;
+		this.#sanitizeOutput = sanitizeOutput;
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
 		this.#maxColumns = Math.max(0, maxColumns);
@@ -1408,12 +1399,24 @@ export class OutputSink {
 	#recordArtifactError(operation: OutputArtifactError): void {
 		this.#artifactError ??= operation;
 		this.#pendingFileWrites = undefined;
+		this.#privateArtifactChunks = undefined;
 		this.#artifactTailRing = "";
 		this.#artifactTailRingBytes = 0;
 	}
 
 	#writeArtifact(chunk: string, operation: OutputArtifactError = "write"): void {
 		if (this.#artifactError) return;
+		if (this.#sanitizeOutput) {
+			// Chunk boundaries are not credential boundaries. Hold the retained
+			// artifact in memory, under the same head/tail capture budget, until
+			// it can be masked as one string. Never send these bytes to the writer.
+			if (this.#file || this.#pendingFileWrites) (this.#privateArtifactChunks ??= []).push(chunk);
+			return;
+		}
+		this.#writeArtifactChunk(chunk, operation);
+	}
+
+	#writeArtifactChunk(chunk: string, operation: OutputArtifactError): void {
 		if (!this.#file) {
 			// Still claiming the spill file; dropped if the claim comes back empty.
 			this.#pendingFileWrites?.push(chunk);
@@ -1446,6 +1449,7 @@ export class OutputSink {
 			if (!id || !path) {
 				this.#allocateArtifact = undefined;
 				this.#pendingFileWrites = undefined;
+				this.#privateArtifactChunks = undefined;
 				return;
 			}
 			// Bun's Windows FileSink defers the open: an unopenable target (e.g. a
@@ -1591,7 +1595,8 @@ export class OutputSink {
 	 * onChunk (`chunkThrottleMs`), not once per raw chunk.
 	 */
 	preview(): string {
-		return this.#composeBody().body;
+		const { body } = this.#composeBody();
+		return this.#sanitizeOutput?.(body) ?? body;
 	}
 
 	/**
@@ -1672,8 +1677,9 @@ export class OutputSink {
 		const { body, outputBytes, outputLines, elidedBytes, elidedLines } = this.#composeBody();
 		if (elidedBytes !== undefined) this.#truncated = true;
 
+		const output = `${noticeLine}${body}`;
 		return {
-			output: `${noticeLine}${body}`,
+			output: this.#sanitizeOutput?.(output) ?? output,
 			truncated: this.#truncated,
 			totalLines,
 			totalBytes: this.#totalBytes,
@@ -1722,6 +1728,11 @@ export class OutputSink {
 		// even when tail replay or flushing fails, and never advertise that file.
 		try {
 			this.#flushArtifactTailIfCapped();
+			if (this.#privateArtifactChunks && this.#sanitizeOutput) {
+				const chunks = this.#privateArtifactChunks;
+				this.#privateArtifactChunks = undefined;
+				this.#writeArtifactChunk(this.#sanitizeOutput(chunks.join("")), "flush");
+			}
 			if (this.#pendingArtifactWrites?.size) await Promise.all(this.#pendingArtifactWrites);
 			if (!this.#artifactError) await file.sink.flush();
 		} catch {

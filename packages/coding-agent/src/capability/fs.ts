@@ -26,7 +26,7 @@ async function readFileWithCache(filePath: string, cache: Map<string, string | n
 
 	try {
 		// Gate on the file type first: discovery scans foreign config dirs
-		// (~/.claude, ~/.cursor, project trees), and reading a FIFO/socket/char
+		// (`.claude`, `.codex`, project trees), and reading a FIFO/socket/char
 		// device with `.text()` blocks until EOF — i.e. forever — hanging
 		// startup with zero output. `stat` follows symlinks, so symlinked
 		// context files (CLAUDE.md -> AGENTS.md) still resolve.
@@ -57,32 +57,6 @@ export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
 	} catch {
 		dirCache.set(abs, []);
 		return [];
-	}
-}
-
-export async function readDir(dirPath: string): Promise<string[]> {
-	const entries = await readDirEntries(dirPath);
-	return entries.map(entry => entry.name);
-}
-
-export async function walkUp(
-	startDir: string,
-	name: string,
-	opts: { file?: boolean; dir?: boolean } = {},
-): Promise<string | null> {
-	const { file = true, dir = true } = opts;
-	let current = resolvePath(startDir);
-
-	while (true) {
-		const entries = await readDirEntries(current);
-		const entry = entries.find(e => e.name === name);
-		if (entry) {
-			if (file && entry.isFile()) return path.join(current, name);
-			if (dir && entry.isDirectory()) return path.join(current, name);
-		}
-		const parent = path.dirname(current);
-		if (parent === current) return null;
-		current = parent;
 	}
 }
 

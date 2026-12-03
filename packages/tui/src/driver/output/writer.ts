@@ -22,7 +22,9 @@
  * settles. See docs/tui-core-renderer.md and docs/tui-runtime-internals.md.
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import { widthEpoch } from "../../text/width";
 import type { FramePlan } from "../contract";
+import { alternatePlacement, rasterDamage } from "../images/viewport";
 import type { KeyboardScreenModes } from "../io";
 import {
 	ALT_ENTER,
@@ -42,15 +44,19 @@ import {
 	ERASE_LINE_LEFT,
 	hasGraphics,
 	insertLines,
+	type NormalizedRow,
+	normalizeRowMeta,
 	normalizeRow,
 	position,
 	reflowHeight,
 	right,
+	SCROLL_REGION_RESET,
+	scrollRegion,
 	SYNC_BEGIN,
 	SYNC_END,
 	up,
 } from "./ansi";
-import { planShift } from "./shift";
+import { planRegionScroll, planShift } from "./shift";
 
 /** Where frames go: the terminal's output stream. */
 export interface OutputSink {
@@ -124,7 +130,7 @@ export interface FrameWriterOptions {
 	 * replays history instead of trusting the damaged copy.
 	 */
 	readonly growsBeforeResize?: () => boolean;
-	/** Default `preserve`. */
+	/** Initial {@link FrameWriter.setResizeScrollback} policy. Default `preserve`. */
 	readonly resizeScrollback?: ResizeScrollback;
 	/** Quiet window ending a resize burst, in ms. Default 100. */
 	readonly settleMs?: number;
@@ -138,7 +144,7 @@ export interface FrameWriterOptions {
 	/** The frame source can answer `replay` invalidations (otherwise resizes never replay). */
 	readonly canReplay?: () => boolean;
 	/** Ask the frame source for a new frame. */
-	readonly onInvalidate?: (request: Invalidation) => void;
+	readonly onInvalidate?: (request: Invalidation, cause?: "resize-rebuild") => void;
 }
 
 function schedule(callback: () => void, ms: number): () => void {
@@ -189,6 +195,11 @@ interface Transaction {
 	readonly quiet: boolean;
 	/** The viewport reached the bottom row before the resize. */
 	readonly full: boolean;
+	/**
+	 * Screen row of the viewport top before the resize, when known and short of
+	 * the bottom: borrowed frames stay there. Undefined: bottom-anchored.
+	 */
+	readonly top: number | undefined;
 	cancel: (() => void) | undefined;
 }
 
@@ -204,15 +215,19 @@ export class FrameWriter {
 	#started = false;
 
 	/** The last viewport's rows, raw to normalized at {@link #normalizedWidth} ({@link #normalizeViewport}). */
-	#normalized = new Map<string, { text: string; graphics: boolean }>();
+	#normalized = new Map<string, NormalizedRow>();
 	#shownGraphics = false;
+	#shownOsc66 = false;
 	#normalizedWidth = 0;
+	#normalizedEpoch = widthEpoch();
 	// Inline viewport on the normal screen.
 	/** Rows shown, normalized. */
 	#shown: string[] = [];
 	/** Cursor row/column relative to the viewport top (column -1: unknown). */
 	#cursorRow = 0;
 	#cursorCol = 0;
+	/** The shell's line may be partial (including a missing CPR); only the first inline frame may advance it. */
+	#partialShellLine = false;
 	/** Rows clipped from the start of the last inline frame. */
 	#clipped = 0;
 	/** Bounds on the viewport top's screen row; equal when known. */
@@ -229,9 +244,21 @@ export class FrameWriter {
 	#fullscreen = false;
 	/** Rows on the alternate screen, null to repaint all. */
 	#altShown: string[] | null = null;
+	/** Deletes for direct Kitty bands on alt. Resizing invalidates row diffs but need not discard placements. */
+	#altPlacements?: Set<string>;
+	#altAnchors = false;
+	#altShownGraphics = false;
+	#altNormalized = new Map<string, NormalizedRow>();
+	#altNormalizedWidth = 0;
+	#altNormalizedEpoch = widthEpoch();
 
 	/** The next inline frame clears screen and scrollback first (display reset, rebuild). */
 	#pendingClear = false;
+	/**
+	 * Rows of ours are on the normal screen (an inline frame was written since start). A session
+	 * drawing only fullscreen frames has none: resizes and display resets have nothing to rebuild there.
+	 */
+	#inlineWritten = false;
 	/** The next replay batch appends below retained history instead of replacing it. */
 	#replayAppends = false;
 	/** The normal screen reflowed under the writer: recover the anchor before painting it. */
@@ -257,12 +284,19 @@ export class FrameWriter {
 	#pushed: string[] = [];
 	/** Where the cursor report after that shrink must find the cursor for `#pushed` to hold; undefined once checked. */
 	#pushedCursor: number | undefined;
+	#resizeScrollback: ResizeScrollback;
 
 	constructor(options: FrameWriterOptions) {
 		this.#options = options;
 		this.#sink = options.sink;
 		this.#columns = Math.max(1, options.columns);
 		this.#rows = Math.max(1, options.rows);
+		this.#resizeScrollback = options.resizeScrollback ?? "preserve";
+	}
+
+	/** Retained-history policy for resizes that settle from now on (`tui.resizeScrollback`, changeable live). */
+	setResizeScrollback(mode: ResizeScrollback): void {
+		this.#resizeScrollback = mode;
 	}
 
 	get columns(): number {
@@ -287,17 +321,12 @@ export class FrameWriter {
 		return this.#recovery;
 	}
 
-	/** Whether the alternate screen is active (fullscreen frame or resize borrow). */
-	get alternateScreen(): boolean {
-		return this.#alt;
-	}
-
 	/**
 	 * Start writing below the cursor. `cursor` is its 0-based position when
 	 * known (CPR at startup); otherwise the viewport top stays unknown until
 	 * content fills the screen.
 	 */
-	start(cursor?: { readonly row: number; readonly col: number } | null): void {
+	start(cursor?: { readonly row: number; readonly col: number } | null, deferShellLine = false): void {
 		this.#epoch++;
 		this.#started = true;
 		this.#shown = [];
@@ -308,16 +337,22 @@ export class FrameWriter {
 		this.#alt = false;
 		this.#fullscreen = false;
 		this.#altShown = null;
+		this.#altShownGraphics = false;
+		this.#altNormalized.clear();
+		this.#altNormalizedWidth = 0;
+		this.#altNormalizedEpoch = widthEpoch();
 		this.#stale = false;
 		this.#anchoring = false;
 		this.#pendingClear = false;
+		this.#inlineWritten = false;
 		this.#replayAppends = false;
 		this.#deferred = undefined;
 		this.#pushed = [];
 		this.#pushedCursor = undefined;
+		this.#partialShellLine = deferShellLine && (!cursor || cursor.col > 0);
 		if (cursor) {
 			let row = Math.min(Math.max(0, cursor.row), this.#rows - 1);
-			if (cursor.col > 0) {
+			if (cursor.col > 0 && !this.#partialShellLine) {
 				// Leave a partial line the shell left behind.
 				this.#send("\r\n");
 				row = Math.min(row + 1, this.#rows - 1);
@@ -372,13 +407,13 @@ export class FrameWriter {
 	 * the writer stops, so a shutdown flush is not lost.
 	 */
 	hold(frame: FramePlan): void {
-		if (this.#started && !frame.fullscreen) this.#deferred = frame;
+		if (this.#started) this.#deferred = frame.fullscreen ? undefined : frame;
 	}
 
 	/** Whether a settled width change replays history (the policy rebuilds or appends it, not in place). */
 	replaysOnWidthChange(): boolean {
 		if (this.#options.inPlaceResize?.() || !(this.#options.canReplay?.() ?? false)) return false;
-		return (this.#options.hostOwnsGrid?.() ?? false) || (this.#options.resizeScrollback ?? "preserve") !== "preserve";
+		return (this.#options.hostOwnsGrid?.() ?? false) || this.#resizeScrollback !== "preserve";
 	}
 
 	/** Write bytes that bypass frame diffing (protocol messages). */
@@ -391,6 +426,12 @@ export class FrameWriter {
 	 * inline frame (which should carry the replay) so no blank screen shows.
 	 */
 	resetDisplay(): void {
+		if (this.#alt) this.#altShown = null;
+		if (this.#alt && this.#fullscreen && !this.#inlineWritten) {
+			// Only fullscreen frames so far: the normal screen holds nothing of ours to clear or replay.
+			this.#options.onInvalidate?.("repaint");
+			return;
+		}
 		this.#pendingClear = true;
 		this.#replayAppends = false;
 		this.#stale = false;
@@ -423,6 +464,8 @@ export class FrameWriter {
 		this.#expectEcho = false;
 		if (!this.#resize) {
 			const inPlace = this.#options.inPlaceResize?.() ?? false;
+			const known = this.#topKnown();
+			const full = known && this.#shown.length > 0 && this.#topLo + this.#shown.length >= before.rows;
 			this.#resize = {
 				columns: before.columns,
 				rows: before.rows,
@@ -430,7 +473,8 @@ export class FrameWriter {
 				grew: false,
 				inPlace,
 				quiet: inPlace || (!this.#alt && (this.#options.resizeAvoidsAlternate?.() ?? false)),
-				full: this.#topKnown() && this.#shown.length > 0 && this.#topLo + this.#shown.length >= before.rows,
+				full,
+				top: known && !full ? this.#topLo : undefined,
 				cancel: undefined,
 			};
 		}
@@ -486,14 +530,15 @@ export class FrameWriter {
 	 * autowrap and the cursor. The caller restores input modes and flushes the
 	 * sink.
 	 */
-	stop(): void {
+	stop(emergency = false): void {
 		if (!this.#started) return;
 		this.#epoch++;
 		this.#started = false;
 		this.#anchoring = false;
 		this.#resize?.cancel?.();
 		this.#resize = undefined;
-		const deferred = this.#deferred;
+		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
+		const deferred = emergency && this.#alt ? undefined : this.#deferred;
 		this.#deferred = undefined;
 		if (deferred) {
 			// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
@@ -505,6 +550,11 @@ export class FrameWriter {
 		}
 		let out = "";
 		if (this.#alt) out += this.#leaveAlt();
+		if (this.#partialShellLine) {
+			// Nothing took the normal-screen cursor. Even CR would move the next shell output.
+			this.#send(`${out}${AUTOWRAP_ON}${CURSOR_SHOW}`);
+			return;
+		}
 		const content = this.#shown.findLastIndex(row => row !== "");
 		if (this.#stale) {
 			// Mid-resize: the cursor sits where the reflow left it.
@@ -550,77 +600,156 @@ export class FrameWriter {
 	}
 
 	/** `rows` normalized at `width`, reusing the previous frame's results: most rows repeat frame to frame. */
-	#normalizeViewport(rows: readonly string[], width: number, first: number): string[] {
-		const previous = width === this.#normalizedWidth ? this.#normalized : undefined;
-		const next = new Map<string, { text: string; graphics: boolean }>();
+	#normalizeViewport(
+		rows: readonly string[],
+		width: number,
+		first: number,
+	): { readonly rows: string[]; readonly widths: number[]; readonly graphics: boolean; readonly osc66: boolean } {
+		const epoch = widthEpoch();
+		const previous =
+			width === this.#normalizedWidth && epoch === this.#normalizedEpoch ? this.#normalized : undefined;
+		const next = new Map<string, NormalizedRow>();
 		const out: string[] = [];
+		const widths: number[] = [];
 		let graphics = false;
+		let osc66 = false;
 		for (let i = first; i < rows.length; i++) {
 			const row = rows[i]!;
 			let entry = next.get(row) ?? previous?.get(row);
-			if (!entry) {
-				const text = normalizeRow(row, width);
-				entry = { text, graphics: hasGraphics(text) };
-			}
+			if (!entry) entry = normalizeRowMeta(row, width);
 			next.set(row, entry);
 			out.push(entry.text);
+			widths.push(entry.width);
 			graphics ||= entry.graphics;
+			osc66 ||= entry.osc66;
 		}
 		this.#normalized = next;
 		this.#normalizedWidth = width;
+		this.#normalizedEpoch = epoch;
 		this.#shownGraphics = graphics;
-		return out;
+		this.#shownOsc66 = osc66;
+		return { rows: out, widths, graphics, osc66 };
 	}
 
 	#paintInline(frame: FramePlan, prefix: string): number | undefined {
 		const width = this.#columns;
 		const height = this.#rows;
-		let body = prefix;
+		let body = "";
 		const offered = frame.history;
 		const history = offered && offered.id > this.#written ? offered : undefined;
 		if (history?.kind === "replay") {
 			if (this.#replayAppends) this.#replayAppends = false;
 			else this.#pendingClear = true;
 		}
-		let lead = "";
+		let lead = prefix;
 		if (this.#pendingClear) {
-			// The erase goes before the image sequences: it frees images without a placement.
-			lead = body + CLEAR_ALL;
-			body = "";
+			// Switch buffers and erase before uploading pictures to the destination buffer.
+			lead += CLEAR_ALL;
 			this.#options.images?.cleared?.();
 			this.#pendingClear = false;
 			this.#shown = [];
 			this.#cursorRow = 0;
 			this.#topLo = this.#topHi = 0;
 			this.#extent = height;
+		} else if (this.#partialShellLine) {
+			lead += "\r\n";
+			this.#topLo = Math.min(this.#topLo + 1, height - 1);
+			this.#topHi = Math.min(this.#topHi + 1, height - 1);
 		}
+		this.#partialShellLine = false;
 		const previousGraphics = this.#shown.length > 0 && this.#shownGraphics;
 		this.#clipped = Math.max(0, frame.viewport.length - height);
-		let viewport = this.#normalizeViewport(frame.viewport, width, this.#clipped);
+		const normalizedViewport = this.#normalizeViewport(frame.viewport, width, this.#clipped);
+		let viewport = normalizedViewport.rows;
+		let viewportWidths: (number | undefined)[] = normalizedViewport.widths;
 		let cursor = frame.cursor;
 		if (this.#clipped > 0) {
 			cursor = cursor && cursor.row >= this.#clipped ? { row: cursor.row - this.#clipped, col: cursor.col } : null;
 		}
-		let past = history ? history.rows.map(row => normalizeRow(row, width)) : [];
+		const past: string[] = [];
+		const pastWidths: (number | undefined)[] = [];
+		let pastGraphics = false;
+		let pastOsc66 = false;
+		if (history) {
+			for (const row of history.rows) {
+				const meta = normalizeRowMeta(row, width);
+				past.push(meta.text);
+				pastWidths.push(meta.width);
+				pastGraphics ||= meta.graphics;
+				pastOsc66 ||= meta.osc66;
+			}
+		}
+		let skipped = 0;
 		if (this.#pushed.length > 0 && (this.#pendingClear || history?.kind === "replay")) this.#pushed = [];
 		if (this.#pushed.length > 0 && past.length > 0) {
-			// Rows a height shrink already pushed into scrollback are not written twice.
+			// Rows a height shrink already pushed into scrollback are not written twice. Compare the
+			// original identity of rows whose cut image was replaced, not the replacement's bytes.
 			let same = 0;
-			while (same < past.length && same < this.#pushed.length && past[same] === this.#pushed[same]) same++;
+			while (same < past.length && same < this.#pushed.length) {
+				// The pushed copy is the original row, or already the cut one when the viewport had cut it.
+				const pushed = this.#pushed[same];
+				const original = history?.originalRows?.[same];
+				if (past[same] !== pushed && (original === undefined || normalizeRow(original, width) !== pushed)) break;
+				same++;
+			}
 			this.#pushed = same === past.length ? this.#pushed.slice(same) : [];
-			past = past.slice(same);
+			skipped = same;
+			past.splice(0, skipped);
+			pastWidths.splice(0, skipped);
+		}
+		// Compare plain rows before adding one-shot control sequences: a resize
+		// can already have scrolled some of these rows beyond the writer's reach.
+		if (history?.marks) {
+			for (const { row, before, after } of history.marks) {
+				const index = row - skipped;
+				const text = past[index];
+				if (text !== undefined) {
+					past[index] = before + text + after;
+					pastWidths[index] = undefined;
+					if (hasGraphics(before) || hasGraphics(after)) {
+						pastGraphics = true;
+						if (before.includes("\x1b]66;") || after.includes("\x1b]66;")) pastOsc66 = true;
+					}
+				}
+			}
 		}
 		// History under an empty viewport ends with the row the cursor parks on, made by a line feed like
 		// every row past the bottom: the next frame (or the shell) writes there, never over history.
-		if (past.length > 0 && viewport.length === 0) viewport = [""];
+		if (past.length > 0 && viewport.length === 0) {
+			viewport = [""];
+			viewportWidths = [0];
+		}
 		const stream = past.length > 0 ? [...past, ...viewport] : viewport;
-		const shift =
-			!this.#options.synchronizedOutput() &&
-			this.#topKnown() &&
-			!previousGraphics &&
-			!this.#shownGraphics &&
-			!past.some(hasGraphics);
-		const pen = shift ? this.#shifted(stream, past.length, viewport.length) : this.#rewritten(stream);
+		const streamWidths = past.length > 0 ? [...pastWidths, ...viewportWidths] : viewportWidths;
+		const streamOsc66 = pastOsc66 || this.#shownOsc66;
+		if (stream.length > 0) this.#inlineWritten = true;
+		const sync = this.#options.synchronizedOutput();
+		let shift = this.#topKnown() && !previousGraphics && !this.#shownGraphics && !pastGraphics;
+		if (shift && sync) {
+			if (this.#shown.length === 0) {
+				shift = false;
+			} else if (past.length === 0) {
+				if (viewport.length > this.#shown.length) {
+					shift = false;
+				} else if (viewport.length === this.#shown.length) {
+					let diffs = 0;
+					let moved = 0;
+					let shownSet: Set<string> | undefined;
+					for (let i = 0; i < stream.length; i++) {
+						const row = stream[i]!;
+						if (row !== this.#shown[i]) {
+							diffs++;
+							if (row !== "" && (shownSet ??= new Set(this.#shown)).has(row)) moved++;
+							if (diffs >= 3 && moved >= 2) break;
+						}
+					}
+					shift = diffs >= 3 && moved >= 2;
+				}
+			}
+		}
+		const pen = shift
+			? this.#shifted(stream, past.length, viewport.length, streamWidths)
+			: this.#rewritten(stream, streamWidths, streamOsc66);
 		body += pen.out;
 		const written = pen.out !== "" || past.length > 0;
 
@@ -652,13 +781,13 @@ export class FrameWriter {
 	}
 
 	/** Write the changed rows of `stream` from the viewport top down (history first). */
-	#rewritten(stream: readonly string[]): Pen {
+	#rewritten(stream: readonly string[], widths: readonly (number | undefined)[], osc66: boolean): Pen {
 		const pen = new Pen(this.#cursorRow, this.#existing());
 		const shown = this.#shown;
 		for (let k = 0; k < stream.length; k++) {
 			if (k < shown.length && k < pen.limit && shown[k] === stream[k]) continue;
 			pen.goto(k);
-			pen.out += drawRow(stream[k]!, this.#columns, coveredCells(stream, k));
+			pen.out += drawRow(stream[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);
 		}
 		if (shown.length > stream.length) {
 			pen.goto(stream.length);
@@ -668,12 +797,12 @@ export class FrameWriter {
 	}
 
 	/**
-	 * The unsynchronized path with a known top: rows that will scroll into
+	 * The path with a known top: rows that will scroll into
 	 * history show their history line first, line feeds on the bottom row
 	 * push them out, then surviving rows shift into place and only rows
 	 * that still differ are rewritten. Returns a pen in viewport-top rows.
 	 */
-	#shifted(stream: readonly string[], h: number, n: number): Pen {
+	#shifted(stream: readonly string[], h: number, n: number, widths: readonly (number | undefined)[]): Pen {
 		const height = this.#rows;
 		const top = this.#topLo;
 		const existing = height - top;
@@ -685,7 +814,7 @@ export class FrameWriter {
 		for (let row = 0; row < pushed; row++) {
 			if (current[row] === stream[row]) continue;
 			pen.goto(row);
-			pen.out += drawRow(stream[row]!, this.#columns);
+			pen.out += drawRow(stream[row]!, this.#columns, 0, widths[row]);
 		}
 		// Line feeds on the bottom row push the rest out (pen rows are content rows: the bottom is existing - 1 + scroll).
 		if (scroll > 0) pen.goto(existing - 1 + scroll);
@@ -696,11 +825,21 @@ export class FrameWriter {
 		const before = Array.from({ length: regionHeight }, (_, row) => current[row + pushed] ?? "");
 		const after = Array.from({ length: regionHeight }, (_, row) => stream[row + pushed] ?? "");
 		// Region row r is content row r + pushed.
-		for (const step of planShift(before, after, regionTop === 0)) {
+		const plan = planShift(before, after, {
+			topIsScreenTop: regionTop === 0,
+			avoidDuplicates: !this.#options.synchronizedOutput(),
+		});
+		for (const step of plan) {
 			pen.goto(step.row + pushed);
 			if (step.kind === "delete") pen.out += deleteLines(step.count);
 			else if (step.kind === "insert") pen.out += insertLines(step.count);
-			else pen.out += drawRow(step.kind === "clear" ? "" : after[step.row]!, this.#columns);
+			else
+				pen.out += drawRow(
+					step.kind === "clear" ? "" : after[step.row]!,
+					this.#columns,
+					0,
+					widths[step.row + pushed],
+				);
 		}
 		return pen;
 	}
@@ -717,8 +856,13 @@ export class FrameWriter {
 
 	#enterAlt(): string {
 		this.#options.images?.enteredAlternate?.();
+		this.#altPlacements = undefined;
 		this.#alt = true;
 		this.#altShown = null;
+		this.#altShownGraphics = false;
+		this.#altNormalized.clear();
+		this.#altNormalizedWidth = 0;
+		this.#altNormalizedEpoch = widthEpoch();
 		this.#visible = undefined;
 		this.#expectEcho = this.#echoes();
 		return `${ALT_ENTER}${this.#options.keyboardScreenModes?.().enterAlt ?? ""}`;
@@ -729,7 +873,12 @@ export class FrameWriter {
 		this.#alt = false;
 		this.#fullscreen = false;
 		this.#altShown = null;
+		this.#altShownGraphics = false;
+		this.#altNormalized.clear();
+		this.#altNormalizedWidth = 0;
+		this.#altNormalizedEpoch = widthEpoch();
 		this.#visible = undefined;
+		this.#altPlacements = undefined;
 		this.#expectEcho = this.#echoes();
 		return `${modes?.leaveAltBefore ?? ""}${ALT_LEAVE}${modes?.leaveAltAfter ?? ""}`;
 	}
@@ -740,34 +889,100 @@ export class FrameWriter {
 	}
 
 	#paintAlternate(rows: readonly string[], cursor: FramePlan["cursor"], prefix: string, fullscreen: boolean): void {
-		let body = prefix;
-		if (!this.#alt) body += this.#enterAlt();
+		let lead = this.#alt ? prefix : prefix + this.#enterAlt();
+		let body = "";
 		this.#fullscreen = fullscreen;
 		const height = this.#rows;
 		const width = this.#columns;
 		const shown = this.#altShown ?? [];
+		const epoch = widthEpoch();
+		const prevNorm =
+			width === this.#altNormalizedWidth && epoch === this.#altNormalizedEpoch ? this.#altNormalized : undefined;
+		const nextNorm = new Map<string, NormalizedRow>();
 		const next: string[] = [];
+		const nextWidths: (number | undefined)[] = [];
+		let placements: Set<string> | undefined;
+		let anchors = false;
+		let altGraphics = false;
+		let altOsc66 = false;
 		for (let row = 0; row < height; row++) {
-			const text = normalizeRow(rows[row] ?? "", width);
-			next.push(text);
-			if (this.#altShown && shown[row] === text) continue;
-			body += `${position(row, 0)}${drawRow(text, width, coveredCells(next, row))}`;
+			const raw = rows[row] ?? "";
+			let entry = nextNorm.get(raw) ?? prevNorm?.get(raw);
+			if (!entry) entry = normalizeRowMeta(raw, width);
+			nextNorm.set(raw, entry);
+			anchors ||= entry.text.includes("\x1b7\x1b[");
+			const placement = alternatePlacement(entry.text, row);
+			next.push(placement?.row ?? entry.text);
+			nextWidths.push(placement ? undefined : entry.width);
+			altGraphics ||= entry.graphics || Boolean(placement);
+			altOsc66 ||= entry.osc66;
+			if (placement) (placements ??= new Set()).add(placement.deletion);
+		}
+		this.#altNormalized = nextNorm;
+		this.#altNormalizedWidth = width;
+		this.#altNormalizedEpoch = epoch;
+		const hadAltPlacements = Boolean(this.#altPlacements);
+		if (this.#altPlacements) {
+			for (const deletion of this.#altPlacements) if (!placements?.has(deletion)) lead += deletion;
+		}
+		this.#altPlacements = placements;
+		const hadAltAnchors = this.#altAnchors;
+		const damaged = this.#altShown && (anchors || hadAltAnchors) ? rasterDamage(shown, next) : undefined;
+		this.#altAnchors = anchors;
+		let baseline = shown;
+		if (
+			this.#altShown !== null &&
+			!anchors &&
+			!hadAltAnchors &&
+			!placements &&
+			!hadAltPlacements &&
+			!altGraphics &&
+			!this.#altShownGraphics
+		) {
+			const scroll = planRegionScroll(shown, next);
+			if (scroll) {
+				const { top } = scroll;
+				const shift = Math.abs(scroll.delta);
+				if (top + shift <= scroll.bottom) {
+					const op = scroll.delta < 0 ? deleteLines(shift) : insertLines(shift);
+					body += `${scrollRegion(top, scroll.bottom)}${position(top, 0)}${op}${SCROLL_REGION_RESET}`;
+					const sim = shown.slice();
+					if (scroll.delta < 0) {
+						for (let r = top; r <= scroll.bottom - shift; r++) sim[r] = shown[r + shift] ?? "";
+						for (let r = scroll.bottom - shift + 1; r <= scroll.bottom; r++) sim[r] = "";
+					} else {
+						for (let r = scroll.bottom; r >= top + shift; r--) sim[r] = shown[r - shift] ?? "";
+						for (let r = top; r < top + shift; r++) sim[r] = "";
+					}
+					baseline = sim;
+				}
+			}
+		}
+		this.#altShownGraphics = altGraphics;
+		for (let row = 0; row < height; row++) {
+			const text = next[row]!;
+			if (this.#altShown && baseline[row] === text && !damaged?.[row]) continue;
+			body += `${position(row, 0)}${drawRow(text, width, altOsc66 ? coveredCells(next, row) : 0, nextWidths[row])}`;
 		}
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
 		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";
-		this.#write(body, park, show);
+		this.#write(body, park, show, lead);
 	}
 
-	/** The viewport tail, bottom-anchored on the borrowed alternate screen. */
+	/**
+	 * The viewport tail on the borrowed alternate screen: at the row it held
+	 * before the resize ({@link Transaction.top}) while it fits below it, else
+	 * bottom-anchored, so a short session does not jump to the bottom mid-drag.
+	 */
 	#paintBorrowed(frame: FramePlan, prefix = ""): void {
 		const height = this.#rows;
 		const tail = frame.viewport.slice(-height);
-		const pad = height - tail.length;
 		const cut = frame.viewport.length - tail.length;
-		const rows = [...Array.from({ length: pad }, () => ""), ...tail];
+		const top = Math.min(this.#resize?.top ?? height, height - tail.length);
+		const rows = [...Array.from({ length: top }, () => ""), ...tail];
 		const cursor =
-			frame.cursor && frame.cursor.row >= cut ? { row: frame.cursor.row - cut + pad, col: frame.cursor.col } : null;
+			frame.cursor && frame.cursor.row >= cut ? { row: frame.cursor.row - cut + top, col: frame.cursor.col } : null;
 		this.#paintAlternate(rows, cursor, prefix, false);
 	}
 
@@ -817,7 +1032,16 @@ export class FrameWriter {
 		const widthChanged = tx.columns !== this.#columns;
 		const ownsGrid = this.#options.hostOwnsGrid?.() ?? false;
 		const canReplay = this.#options.canReplay?.() ?? false;
-		const mode = this.#options.resizeScrollback ?? "preserve";
+		const mode = this.#resizeScrollback;
+		if (this.#alt && this.#fullscreen && !this.#inlineWritten) {
+			// Only fullscreen frames so far: nothing of ours on the normal screen to rebuild or re-anchor.
+			// The first inline frame (the shutdown flush) starts wherever the cursor is.
+			this.#stale = false;
+			this.#topLo = 0;
+			this.#topHi = this.#rows - 1;
+			this.#options.onInvalidate?.("repaint");
+			return;
+		}
 		let replay: "rebuild" | "append" | null = null;
 		if (!tx.inPlace && canReplay) {
 			if (ownsGrid) replay = "rebuild";
@@ -830,7 +1054,7 @@ export class FrameWriter {
 			this.#pendingClear = true;
 			this.#replayAppends = false;
 			this.#stale = false;
-			this.#options.onInvalidate?.(replay ? "replay" : "repaint");
+			this.#options.onInvalidate?.(replay ? "replay" : "repaint", tx.full ? "resize-rebuild" : undefined);
 			return;
 		}
 		this.#replayAppends = replay === "append";
@@ -900,7 +1124,7 @@ export class FrameWriter {
 			tx?.grew &&
 			tx.full &&
 			this.#topLo + stale < height &&
-			(this.#options.resizeScrollback ?? "preserve") === "rebuild" &&
+			this.#resizeScrollback === "rebuild" &&
 			(this.#options.canReplay?.() ?? false) &&
 			(this.#options.growsBeforeResize?.() ?? false)
 		) {
@@ -908,7 +1132,7 @@ export class FrameWriter {
 			// coordinates: replay instead of trusting the pulled-down copy.
 			this.#pendingClear = true;
 			this.#replayAppends = false;
-			this.#options.onInvalidate?.("replay");
+			this.#options.onInvalidate?.("replay", "resize-rebuild");
 			return;
 		}
 		const replay = this.#replayAppends;

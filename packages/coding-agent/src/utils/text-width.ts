@@ -1,21 +1,15 @@
 import {
 	Ellipsis,
-	type ExtractSegmentsResult,
-	extractSegments as nativeExtractSegments,
-	sliceWithWidth as nativeSliceWithWidth,
 	truncateToWidth as nativeTruncateToWidth,
 	wrapTextWithAnsi as nativeWrapTextWithAnsi,
-	type SliceResult,
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
-
-export function sliceWithWidth(line: string, startCol: number, length: number, strict?: boolean | null): SliceResult {
-	return nativeSliceWithWidth(line, startCol, length, strict ?? null, DEFAULT_TAB_WIDTH);
-}
 
 const SGR_SEQUENCE = /\x1b\[([0-9:;]*)m/g;
 
 const SGR_RESET = "\x1b[0m";
+
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/;
 
 function ellipsisText(kind: Ellipsis): string {
 	switch (kind) {
@@ -99,6 +93,8 @@ export function truncateToWidth(
 	if (!pad && !text.includes("\x1b]66") && text.length * 3 <= maxWidth) {
 		return text;
 	}
+	// Printable ASCII is one cell per unit: a row that fits is returned as is, without a native call.
+	if (!pad && text.length <= maxWidth && PRINTABLE_ASCII.test(text)) return text;
 	const kind = (typeof ellipsisKind === "string" ? Ellipsis.Omit : ellipsisKind) ?? Ellipsis.Unicode;
 	const truncated = nativeTruncateToWidth(text, maxWidth, kind, pad ?? false, DEFAULT_TAB_WIDTH);
 	return preserveTruncatedBackground(text, truncated, kind);
@@ -106,16 +102,6 @@ export function truncateToWidth(
 
 export function wrapTextWithAnsi(text: string, width: number): string[] {
 	return nativeWrapTextWithAnsi(text, width, DEFAULT_TAB_WIDTH);
-}
-
-export function extractSegments(
-	line: string,
-	beforeEnd: number,
-	afterStart: number,
-	afterLen: number,
-	strictAfter: boolean,
-): ExtractSegmentsResult {
-	return nativeExtractSegments(line, beforeEnd, afterStart, afterLen, strictAfter, DEFAULT_TAB_WIDTH);
 }
 
 const TAB_SPACES = " ".repeat(DEFAULT_TAB_WIDTH);
@@ -130,23 +116,4 @@ export function replaceTabs(text: string): string {
 /** Tabs expanded and line breaks collapsed to spaces, for text confined to one rendered row. */
 export function singleLine(text: string): string {
 	return replaceTabs(text).replace(/[\r\n]+/g, " ");
-}
-
-// Grapheme segmenter (shared instance)
-const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
-/**
- * Get the shared grapheme segmenter instance.
- */
-export function getSegmenter(): Intl.Segmenter {
-	return segmenter;
-}
-
-/**
- * Extract a range of visible columns from a line. Handles ANSI codes and wide chars.
- *
- * @param strict - If true, exclude wide chars at boundary that would extend past the range
- */
-export function sliceByColumn(line: string, startCol: number, length: number, strict = false): string {
-	return sliceWithWidth(line, startCol, length, strict).text;
 }

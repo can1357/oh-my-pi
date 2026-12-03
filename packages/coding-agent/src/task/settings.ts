@@ -12,9 +12,11 @@ import type { Settings } from "../config/settings";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
-import { getThinkingLevelMetadata } from "../thinking/levels";
+import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
+import { compileModelPatterns, matchModelPattern } from "../utils/model-patterns";
 import { setFeedModelBadgeEnabled } from "../utils/render-utils";
 
+const EMPTY_EFFORT_RECORD: Record<string, string> = {};
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
@@ -89,7 +91,7 @@ export const cfgWorktreeClone = register({
 		group: "Isolation",
 		label: "Clone Checkout into Worktrees",
 		description:
-			"New worktrees from `github pr_checkout` and `git worktree add` in bash start as a copy-on-write clone of the current checkout so ignored build artifacts (node_modules, target) carry over; falls back to a plain checkout when the filesystem cannot clone",
+			"New worktrees from `github pr_checkout` and `git worktree add` in bash start as a copy-on-write clone of the current checkout so ignored files carry over: build artifacts (node_modules, target) and also ignored secrets such as .env files and signing keys; falls back to a plain checkout when the filesystem cannot clone",
 	},
 });
 
@@ -508,7 +510,7 @@ export const cfgTaskEnableLsp = register({
 	},
 });
 
-/** Allow interactive instances in the same folder to discover and message each other's agents. */
+/** Allow interactive and RPC instances on this machine to discover and message each other's agents. */
 export const cfgTaskCrossInstance = register({
 	id: "task.crossInstance",
 	type: "boolean",
@@ -517,7 +519,7 @@ export const cfgTaskCrossInstance = register({
 		tab: "tasks",
 		group: "Subagents",
 		label: "Cross-Instance Agent Messaging",
-		description: "Let other omp instances in this folder read agent outputs and send messages that can wake agents",
+		description: "Let other omp instances on this machine read agent outputs and send messages that can wake agents",
 	},
 });
 
@@ -525,15 +527,16 @@ export const cfgTaskMaxRecursionDepth = register({
 	id: "task.maxRecursionDepth",
 	protocolDefault: ["rpc", "acp"],
 	type: "number",
-	default: 2,
+	default: 1,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Max Task Recursion",
-		description: "How many levels deep subagents can spawn their own subagents",
+		description:
+			"Subagent generations allowed, counting from this session: 0 disables subagents entirely, 1 lets this session spawn but not its subagents",
 		options: [
 			{ value: "-1", label: "Unlimited" },
-			{ value: "0", label: "None" },
+			{ value: "0", label: "Disabled" },
 			{ value: "1", label: "Single" },
 			{ value: "2", label: "Double" },
 			{ value: "3", label: "Triple" },
@@ -661,6 +664,32 @@ export const cfgTaskMaxEffort = register({
 		options: THINKING_EFFORTS.map(getThinkingLevelMetadata),
 	},
 });
+
+/** Per-model effort ceiling: model-selector substring (case-insensitive) → effort. Config-file only. */
+export const cfgTaskMaxEffortByModel = register({
+	id: "task.maxEffortByModel",
+	type: "record",
+	default: EMPTY_EFFORT_RECORD,
+});
+
+/** {@link cfgTaskMaxEffortByModel} compiled for `matchModelPattern`; entries naming an unknown effort are dropped. */
+const taskMaxEffortByModel = cfgTaskMaxEffortByModel.map(ceilings => compileModelPatterns(ceilings, parseEffort));
+
+/**
+ * Effort ceiling for a task spawn: `task.maxEffort`, lowered on each model by the longest
+ * `task.maxEffortByModel` pattern occurring in its `provider/id`. A plain level when no pattern is set.
+ */
+export function taskEffortCeiling(settings: Settings): ThinkingLevelCeiling {
+	const maxEffort = cfgTaskMaxEffort.get(settings);
+	const patterns = taskMaxEffortByModel.get(settings);
+	if (patterns.length === 0) return maxEffort;
+	return model => {
+		const modelMax = model && matchModelPattern(patterns, `${model.provider}/${model.id}`);
+		return modelMax && THINKING_EFFORTS.indexOf(modelMax) < THINKING_EFFORTS.indexOf(maxEffort)
+			? modelMax
+			: maxEffort;
+	};
+}
 
 export const cfgTaskDisabledAgents = register({
 	id: "task.disabledAgents",

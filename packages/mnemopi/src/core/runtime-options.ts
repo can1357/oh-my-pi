@@ -56,7 +56,7 @@ export interface MnemopiEmbeddingRuntimeOptions {
 	provider?: MnemopiEmbeddingProvider | ((texts: readonly string[]) => EmbeddingOutput | Promise<EmbeddingOutput>);
 	/** Override `MNEMOPI_EMBEDDING_MAX_INPUT_CHARS`. `0` disables the cap. See `config.embeddingMaxInputChars`. */
 	maxInputChars?: number;
-	/** Override `MNEMOPI_EMBEDDING_BATCH_SIZE`: max texts per embedding API request. */
+	/** Override `MNEMOPI_EMBEDDING_BATCH_SIZE`: max texts per local or hosted embedding request. */
 	batchSize?: number;
 	/**
 	 * Override `MNEMOPI_EMBEDDING_QUERY_PREFIX`: text prepended to recall queries before
@@ -87,13 +87,6 @@ export interface MnemopiLlmRuntimeOptions {
 	extractionPrompt?: string;
 	/** Override the consolidation/sleep prompt template ({memories}/{source}/{memory_count}). */
 	consolidationPrompt?: string;
-}
-
-export interface MnemopiRuntimeOptions {
-	embeddings?: false | MnemopiEmbeddingRuntimeOptions;
-	llm?: false | MnemopiLlmRuntimeOptions | Model<Api> | MnemopiLlmCompletion;
-	/** Verbose diagnostics: escalates best-effort failure logs from debug to warn. */
-	debug?: boolean;
 }
 
 export interface ResolvedMnemopiEmbeddingRuntimeOptions {

@@ -1,4 +1,5 @@
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { type HostRequestHandlers, registerHostRequest } from "./host-request";
 import { InternalUrlRouter, posixCksum, RemoteEditConflictError } from "../../internal-urls";
 import type {
 	InternalResource,
@@ -18,11 +19,9 @@ import type {
 
 type RpcHostUriOutput = (frame: RpcHostUriRequest | RpcHostUriCancelRequest) => void;
 
-type PendingUriRequest = {
+type PendingUriRequest = HostRequestHandlers<RpcHostUriResult> & {
 	operation: "read" | "write";
 	url: string;
-	resolve: (frame: RpcHostUriResult) => void;
-	reject: (error: Error) => void;
 };
 
 /** Type guard for inbound `host_uri_result` frames coming from the host. */
@@ -108,10 +107,6 @@ export class RpcHostUriBridge {
 	constructor(output: RpcHostUriOutput, router: InternalUrlRouter = InternalUrlRouter.instance()) {
 		this.#output = output;
 		this.#router = router;
-	}
-
-	getSchemes(): string[] {
-		return Array.from(this.#definitions.keys());
 	}
 
 	/**
@@ -220,44 +215,15 @@ export class RpcHostUriBridge {
 			return Promise.reject(new Error(`Host URI ${operation} for ${url} was aborted`));
 		}
 
-		const id = Snowflake.next() as string;
-		const { promise, resolve, reject } = Promise.withResolvers<RpcHostUriResult>();
-		let settled = false;
-
-		const cleanup = () => {
-			signal?.removeEventListener("abort", onAbort);
-			this.#pending.delete(id);
-		};
-
-		const onAbort = () => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			this.#output({
-				type: "host_uri_cancel",
-				id: Snowflake.next() as string,
-				targetId: id,
-			});
-			reject(new Error(`Host URI ${operation} for ${url} was aborted`));
-		};
-
-		signal?.addEventListener("abort", onAbort, { once: true });
-		this.#pending.set(id, {
-			operation,
-			url,
-			resolve: frame => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				resolve(frame);
+		const { id, promise } = registerHostRequest<RpcHostUriResult, PendingUriRequest>(
+			this.#pending,
+			signal,
+			handlers => ({ operation, url, ...handlers }),
+			targetId => {
+				this.#output({ type: "host_uri_cancel", id: Snowflake.next() as string, targetId });
+				return new Error(`Host URI ${operation} for ${url} was aborted`);
 			},
-			reject: err => {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				reject(err);
-			},
-		});
+		);
 
 		const frame: RpcHostUriRequest = {
 			type: "host_uri_request",

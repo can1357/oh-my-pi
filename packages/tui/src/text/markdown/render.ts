@@ -11,13 +11,14 @@
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type { Theme } from "../../theme/contract";
+import { type Theme, themeCacheId } from "../../theme/contract";
 import { highlightCode, supportsLanguage } from "../highlight";
-import { latexToUnicode } from "../latex";
+import { type LatexOptions, latexToUnicode } from "../latex";
 import { latexToBlock } from "../latex-block";
 import { textSized } from "../osc";
+import { stripControl } from "../sanitize";
 import { tokens as ansiTokens } from "../ansi";
-import { pieces, spaces, truncate, visibleWidth, wrap } from "../width";
+import { pieces, spaces, truncate, visibleWidth, widthEpoch, wrap } from "../width";
 import { FORMATTING_TAGS, type InlineContext, type InlineEnvironment, PLAIN_CONTEXT, renderInline } from "./inline";
 import {
 	lexInline,
@@ -80,11 +81,21 @@ export interface MarkdownOptions {
 	 */
 	readonly stream?: boolean;
 	/**
-	 * Columns code fence bodies are indented by (default 2). 0 draws them
-	 * literally: at the row's column 0 whatever quote, list or padding holds
-	 * them, wrapped by cells, so copying the rows yields the code.
+	 * Columns code fence bodies are indented by (default 2). 0 draws them and
+	 * their ``` fence rows literally: at the row's column 0 whatever quote,
+	 * list or padding holds them, wrapped by cells, so copying the rows yields
+	 * the code and copying the whole block yields its markdown (with
+	 * {@link codeFrame} on, the copied fence rows are hairlines instead).
 	 */
 	readonly codeIndent?: number;
+	/**
+	 * Draw code blocks, fenced and indented, as a dashed hairline carrying the
+	 * language above the code and a bare one below, in place of the literal ```
+	 * rows (default: the host's {@link markdownLook}). The frame adds no
+	 * characters to the body rows, so copying them yields the same text;
+	 * copying the whole block yields the hairlines, not the fence markdown.
+	 */
+	readonly codeFrame?: boolean;
 }
 
 /** A code row drawn at column 0 of the full width, outside every container. */
@@ -332,6 +343,23 @@ function fenceLanguage(token: Tokens.Code): string | undefined {
 	return lang ? lang : undefined;
 }
 
+/**
+ * A code frame's dashed hairline, `width` cells wide: with a `lang` it carries
+ * the language (`╌╌ lang ╌╌╌╌`), cut to fit; without one it is bare. The label is
+ * display text only: escapes and controls in an info string are dropped, since
+ * JS width and native truncation disagree on spans such as an out-of-range OSC 66 scale.
+ */
+function frameBar(theme: Theme, width: number, lang?: string): string {
+	const dash = theme.symbols.preset === "ascii" ? "-" : "╌";
+	// `fenceLanguage()` already drops whitespace; only controls and escapes remain to strip.
+	const text = lang === undefined ? "" : stripControl(lang);
+	// Two dashes and a space before the label, a space and at least one dash after it.
+	const room = width - 5;
+	if (!text || room < 1) return dash.repeat(width);
+	const label = truncate(text, room, "…");
+	return `${dash.repeat(2)} ${label} ${dash.repeat(width - 4 - visibleWidth(label))}`;
+}
+
 function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	const { styles, options } = r;
 	const lang = fenceLanguage(token);
@@ -342,18 +370,28 @@ function renderCode(r: Renderer, token: Tokens.Code, width: number): Row[] {
 	const code = token.text;
 	const lines =
 		lang !== undefined && supportsLanguage(lang) ? highlightCode(code, lang, options.theme) : code.split("\n");
-	const out: Row[] = wrap(styles.codeBorder(`\`\`\`${lang ?? ""}`), width);
-	const fence = r.fence?.token === token ? r.fence : undefined;
 	const indent = options.codeIndent ?? 2;
+	// A literal body takes its fence rows to column 0 with it, so the block stays aligned.
+	const border = (text: string): Row[] =>
+		indent > 0
+			? wrap(styles.codeBorder(text), width)
+			: wrap(styles.codeBorder(text), r.fullWidth).map(literal => ({ literal }));
+	// A frame's hairlines span what the fence rows would (the container's width, or the full row for a literal body),
+	// capped like a thematic break so wide terminals do not get a full-width row that reflows in history on resize.
+	const barWidth = Math.min(indent > 0 ? width : r.fullWidth, MAX_RULE);
+	const framed = options.codeFrame === true;
+	const out: Row[] = border(framed ? frameBar(options.theme, barWidth, lang) : `\`\`\`${lang ?? ""}`);
+	const fence = r.fence?.token === token ? r.fence : undefined;
+	const mayHaveUrl = options.hyperlinks === true && code.includes("://");
 	for (let i = 0; i < lines.length; i++) {
 		// Every line another line follows is final; the last one can still grow or become the closing fence.
 		if (fence && i === lines.length - 1) fence.head = out.length;
-		const line = options.hyperlinks ? linkUrls(lines[i]!) : lines[i]!;
+		const line = mayHaveUrl ? linkUrls(lines[i]!) : lines[i]!;
 		if (indent > 0) out.push(...wrap(spaces(indent) + line, width));
 		else if (line === "") out.push({ literal: "" });
 		else for (const literal of wrap(line, r.fullWidth)) out.push({ literal });
 	}
-	out.push(...wrap(styles.codeBorder("```"), width));
+	out.push(...border(framed ? frameBar(options.theme, barWidth) : "```"));
 	return out;
 }
 
@@ -416,6 +454,7 @@ function trimUrl(url: string): string {
 
 /** A styled code line with every URL in it wrapped in an OSC 8 hyperlink, across its style changes. */
 function linkUrls(line: string): string {
+	if (!line.includes(":")) return line;
 	const parts = pieces(line);
 	let visible = "";
 	const offsets: number[] = [];
@@ -453,8 +492,8 @@ function renderQuote(r: Renderer, token: Tokens.Blockquote, width: number): Row[
 }
 
 function renderDisplayMath(r: Renderer, latex: string, width: number, ctx: InlineContext): string[] {
-	const rows = latexToBlock(latex);
-	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex)), width);
+	const rows = latexToBlock(latex, r.inline.latex);
+	if (rows.length === 0) return wrap(ctx.text(latexToUnicode(latex, r.inline.latex)), width);
 	return rows.flatMap(row => wrap(row, width));
 }
 
@@ -527,6 +566,7 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 	const colorful = options.colorful ?? true;
 	const styles = markdownStyles(options.theme, colorful);
 	const prose = proseContext(options.theme, options.textStyle);
+	const latex: LatexOptions = { trueColor: options.theme.depth === "truecolor", italics: options.theme.italics };
 	return {
 		options,
 		styles,
@@ -537,6 +577,7 @@ function createRenderer(tokens: readonly Token[], fullWidth: number, options: Ma
 			linkTarget: options.linkTarget,
 			extensionLink: extensionLinkTest(options.linkSchemes ?? []),
 			marks: options.marks,
+			latex,
 		},
 		prose,
 		header:
@@ -730,13 +771,6 @@ function isClosedFence(token: Token): boolean {
 /** Rows of the settled heads of streaming documents, by prefix (see `renderMarkdownFrame`). */
 const settledHeads = new LRUCache<string, readonly string[]>({ max: 64 });
 
-const kThemeId = Symbol("pi-tui.markdown.theme-id");
-let nextThemeId = 0;
-
-interface KeyedTheme extends Theme {
-	[kThemeId]?: number;
-}
-
 /**
  * A cache key for blocks rendered under `options` at `width` with the
  * document's reference definitions `links`; undefined when options hold
@@ -744,17 +778,17 @@ interface KeyedTheme extends Theme {
  */
 function blockKey(width: number, options: MarkdownOptions, links: string): string | undefined {
 	if (options.linkTarget || options.marks) return undefined;
-	const theme = options.theme as KeyedTheme;
-	const id = (theme[kThemeId] ??= ++nextThemeId);
 	return [
-		id,
+		themeCacheId(options.theme),
 		width,
+		widthEpoch(),
 		options.paddingX ?? 0,
 		options.colorful ?? true,
 		options.hyperlinks ?? false,
 		drawsLinkUrls(options),
 		options.textSizing ?? false,
 		options.mermaid ?? true,
+		options.codeFrame ?? false,
 		options.textStyle ?? "",
 		options.codeIndent ?? 2,
 		options.linkSchemes?.join(",") ?? "",
@@ -882,9 +916,14 @@ export function renderMarkdown(source: string, width: number, options: MarkdownO
 	return [...renderMarkdownFrame(source, width, options).rows];
 }
 
-/** `options` with the host's look where they leave `colorful`, `mermaid` or `linkUrls` unset. */
+/** `options` with the host's look where they leave `colorful`, `mermaid`, `linkUrls` or `codeFrame` unset. */
 function withHostLook(options: MarkdownOptions): MarkdownOptions {
-	if (options.colorful !== undefined && options.mermaid !== undefined && options.linkUrls !== undefined)
+	if (
+		options.colorful !== undefined &&
+		options.mermaid !== undefined &&
+		options.linkUrls !== undefined &&
+		options.codeFrame !== undefined
+	)
 		return options;
 	const look = markdownLook();
 	return {
@@ -892,6 +931,7 @@ function withHostLook(options: MarkdownOptions): MarkdownOptions {
 		colorful: options.colorful ?? look.colorful,
 		mermaid: options.mermaid ?? look.mermaid,
 		linkUrls: options.linkUrls ?? look.linkUrls,
+		codeFrame: options.codeFrame ?? look.codeFrame,
 	};
 }
 
@@ -910,14 +950,9 @@ export function renderMarkdownFrame(source: string, width: number, given: Markdo
 	const inner = Math.max(1, width - 2 * (options.paddingX ?? 0));
 	const paddingY = options.paddingY ?? 0;
 	if (!stream) {
-		const rows = renderPart(
-			lexMarkdown(repairOrphanClosingFence(normalized)),
-			inner,
-			width,
-			options,
-			undefined,
-			false,
-		);
+		const tokens = lexMarkdown(repairOrphanClosingFence(normalized));
+		const key = blockKey(width, options, linksKey(tokens));
+		const rows = renderPart(tokens, inner, width, options, key, false);
 		return { rows: paddingY > 0 ? padVertically(rows, width, paddingY, []) : rows, stable: 0 };
 	}
 	const lexed = lexStream(source, normalized);

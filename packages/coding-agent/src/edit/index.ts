@@ -25,7 +25,7 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import {
 	extractUriScheme,
@@ -49,6 +49,7 @@ import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
+import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
 import { approvalTargetKey } from "../tools/approval-targets";
 import { strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
@@ -64,6 +65,7 @@ import { type EditMode } from "../tools/details/edit";
 import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
+import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
 import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
 import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
@@ -103,6 +105,7 @@ import {
 	cfgLspEnabled,
 	cfgLspFormatOnWrite,
 	cfgLspRequestTimeout,
+	cfgOperatorLspSources,
 } from "../lsp/settings";
 
 export type {
@@ -216,6 +219,7 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
 					: undefined,
 				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
+				sourcePolicy: cfgOperatorLspSources.get(session.settings),
 			})
 		: writethroughNoop;
 }
@@ -263,7 +267,7 @@ function mergeDiagnosticsWithWarnings(
 	};
 }
 
-function toPerFileResult(file: EditFileOutcome, mode: EditMode): EditToolPerFileResult {
+function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?: string): EditToolPerFileResult {
 	let diagnostics = parseDiagnostics(file.diagnosticsJson);
 	if (mode === "patch" || mode === "apply_patch") {
 		diagnostics = mergeDiagnosticsWithWarnings(diagnostics, file.warnings);
@@ -271,6 +275,7 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode): EditToolPerFile
 	const resultPath = file.moveTo ?? file.path;
 	return {
 		path: resultPath,
+		checkoutNotice,
 		diff: file.diff,
 		firstChangedLine: file.firstChangedLine,
 		diagnostics,
@@ -286,9 +291,19 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode): EditToolPerFile
 	};
 }
 
-function aggregateDetails(files: readonly EditFileOutcome[], mode: EditMode): EditToolDetails | undefined {
+function mutationKey(sourcePath: string, moveTo?: string): string {
+	return `${sourcePath}\0${moveTo ?? ""}`;
+}
+
+function aggregateDetails(
+	files: readonly EditFileOutcome[],
+	mode: EditMode,
+	checkoutNotices: ReadonlyMap<string, string>,
+): EditToolDetails | undefined {
 	if (files.length === 0) return undefined;
-	const perFileResults = files.map(file => toPerFileResult(file, mode));
+	const perFileResults = files.map(file =>
+		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
+	);
 	if (perFileResults.length === 1) {
 		const [file] = perFileResults;
 		return {
@@ -299,6 +314,7 @@ function aggregateDetails(files: readonly EditFileOutcome[], mode: EditMode): Ed
 			move: file.move,
 			sourcePath: file.sourcePath,
 			path: file.path,
+			checkoutNotice: file.checkoutNotice,
 			oldText: file.oldText,
 			newText: file.newText,
 			snapshotsPruned: file.snapshotsPruned,
@@ -387,6 +403,8 @@ interface OpenEditSession {
 	resolveContext: ResolveContext;
 	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
 	argsJson: () => string;
+	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
+	finalArgsJson?: string;
 	/** Bumped whenever {@link argsJson} would return something new; keys {@link argsView}. */
 	argsVersion: number;
 	/** {@link argsJson} inspected and parsed once per {@link argsVersion} (`#callArgs`). */
@@ -504,17 +522,15 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool implements AgentTool<TInput> {
+export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 
 	readonly #editMode?: EditMode;
 	readonly #deferredDiagnostics: DeferredDiagnostics;
 	readonly #sessions = new Map<string, OpenEditSession>();
-	readonly #streamedArgs = new Map<string, string>();
 
 	constructor(
 		private readonly session: ToolSession,
@@ -578,9 +594,7 @@ export class EditTool implements AgentTool<TInput> {
 	 * section targets plus move/rename destinations. "write" while no target is known.
 	 */
 	readonly approval = (args: unknown): ToolApprovalDecision => {
-		const { paths, fileOps } = this.#inspect(args);
-		const targets = [...paths];
-		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
+		const targets = this.#writtenTargets(args);
 		if (targets.length === 0) return "write";
 		const router = InternalUrlRouter.instance();
 		return strictestApproval(targets.map(target => router.writeTier(target, undefined, this.session)));
@@ -602,16 +616,26 @@ export class EditTool implements AgentTool<TInput> {
 	 * plus move/rename destinations, mirroring {@link approval}.
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
-		const { paths, fileOps } = this.#inspect(args);
-		const targets = [...paths];
-		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
 		const keys: string[] = [];
-		for (const target of targets) {
+		for (const target of this.#writtenTargets(args)) {
 			const key = approvalTargetKey(this.session.cwd, target);
 			if (key !== undefined) keys.push(key);
 		}
 		return keys.length > 0 ? keys : undefined;
 	};
+
+	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
+	touchedFiles(args: unknown): readonly string[] | undefined {
+		return this.approvalCacheTargets(args);
+	}
+
+	/** Every path the payload writes: section targets plus move/rename destinations. */
+	#writtenTargets(args: unknown): string[] {
+		const { paths, fileOps } = this.#inspect(args);
+		const targets = [...paths];
+		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
+		return targets;
+	}
 
 	matcherDigest(args: unknown): string | undefined {
 		const digest = this.#inspect(args)
@@ -634,37 +658,34 @@ export class EditTool implements AgentTool<TInput> {
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
 		this.#sessions.get(init.toolCallId)?.native.close();
-		this.#streamedArgs.delete(init.toolCallId);
-		// A call that arrived through the custom-tool wire streams the payload
-		// verbatim; JSON function calls stream JSON text.
 		const rawInput = init.customWireName !== undefined;
 		let settled: Promise<void> = Promise.resolve();
-		const open = this.#openSession(rawInput, undefined, (error, batch) => {
-			if (error) {
-				logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
-				return;
-			}
-			// Batches arrive in generation order; settling keeps that order. A batch is
-			// always emitted: one whose settling fails goes out as the engine produced it
-			// (deferred entries still shown as placeholders), so the approval it gates
-			// never waits on a lost preview.
-			settled = settled
-				.then(async () => {
-					let settledBatch: SettledPreviewBatch = batch;
-					try {
-						settledBatch = await this.#settlePreview(batch, open);
-					} catch (settleError) {
-						logger.debug("Edit preview settling failed", { error: String(settleError) });
-						settledBatch = { ...batch, files: this.#markDeferred(batch.files, open) };
-					}
-					init.emit(settledBatch);
-				})
-				.catch(emitError => logger.debug("Edit preview emit failed", { error: String(emitError) }));
-		});
-		const editSession = open.native;
+		const startPreview = (raw: boolean): OpenEditSession => {
+			const call = this.#openSession(raw, undefined, (error, batch) => {
+				if (error) {
+					logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
+					return;
+				}
+				// Settle batches in order. A failed deferral still emits placeholders so approval never waits on it.
+				settled = settled
+					.then(async () => {
+						if (call !== open) return;
+						let settledBatch: SettledPreviewBatch;
+						try {
+							settledBatch = await this.#settlePreview(batch, call);
+						} catch (settleError) {
+							logger.debug("Edit preview settling failed", { error: String(settleError) });
+							settledBatch = { ...batch, files: this.#markDeferred(batch.files, call) };
+						}
+						if (call === open) init.emit(settledBatch);
+					})
+					.catch(emitError => logger.debug("Edit preview emit failed", { error: String(emitError) }));
+			});
+			return call;
+		};
+		let open = startPreview(rawInput);
 		let streamed = "";
 		open.argsJson = () => (rawInput ? JSON.stringify({ input: streamed }) : streamed);
-		open.argsVersion++;
 		this.#sessions.delete(init.toolCallId);
 		this.#sessions.set(init.toolCallId, open);
 		while (this.#sessions.size > 32) {
@@ -672,22 +693,34 @@ export class EditTool implements AgentTool<TInput> {
 			if (oldestId === undefined) break;
 			this.#sessions.get(oldestId)?.native.close();
 			this.#sessions.delete(oldestId);
-			this.#streamedArgs.delete(oldestId);
 		}
 		return {
 			push: delta => {
 				streamed += delta;
 				open.argsVersion++;
-				editSession.push(delta);
+				open.native.push(delta);
 			},
 			end: args => {
-				editSession.finish();
-				this.#streamedArgs.set(init.toolCallId, JSON.stringify(args));
+				if (this.#sessions.get(init.toolCallId) !== open) return;
+				const json = JSON.stringify(args);
+				const matches = rawInput ? isRecord(args) && args.input === streamed : json === streamed;
+				if (!matches) {
+					// Providers can omit or revise deltas. A raw session would treat JSON as patch text.
+					if (rawInput) {
+						open.native.close();
+						open = startPreview(false);
+						this.#sessions.set(init.toolCallId, open);
+					}
+					open.native.setArgsJson(json);
+				}
+				open.finalArgsJson = json;
+				open.argsJson = () => json;
+				open.argsVersion++;
+				open.native.finish();
 			},
 			cancel: () => {
-				editSession.close();
+				open.native.close();
 				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
-				this.#streamedArgs.delete(init.toolCallId);
 			},
 		};
 	}
@@ -699,6 +732,11 @@ export class EditTool implements AgentTool<TInput> {
 		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
+		// After the batch's earlier commands and its earlier calls on these files (or on files they cannot name);
+		// edits to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
+		// flush covers their files.
+		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
+		if (earlier) await earlier;
 		if (this.#magic && "input" in params) {
 			return runMagicEdit({
 				session: this.session,
@@ -720,12 +758,11 @@ export class EditTool implements AgentTool<TInput> {
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
 		let open = this.#sessions.get(toolCallId);
 		const argsJson = JSON.stringify(params);
-		if (open && this.#streamedArgs.get(toolCallId) !== argsJson) {
+		if (open && open.finalArgsJson !== argsJson) {
 			open.native.close();
 			this.#sessions.delete(toolCallId);
 			open = undefined;
 		}
-		this.#streamedArgs.delete(toolCallId);
 		if (open) {
 			// The streamed session was opened before any signal existed; URL targets
 			// resolved during apply honor this call's abort.
@@ -744,6 +781,8 @@ export class EditTool implements AgentTool<TInput> {
 		const current = open;
 		const editSession = open.native;
 		const batch = getLspBatchRequest(context?.toolCall);
+		const resolveCheckoutNotice = createCheckoutNotice(this.session.cwd);
+		const checkoutNotices = new Map<string, string>();
 		let outcome;
 		try {
 			outcome = await editSession.apply(
@@ -754,7 +793,16 @@ export class EditTool implements AgentTool<TInput> {
 							path: request.path,
 						});
 					}
-					return this.#write(request, current, signal);
+					const response = await this.#write(request, current, signal);
+					const notice = resolveCheckoutNotice?.({
+						path: request.path,
+						moveTo: request.moveTo,
+						followSymlinks: request.op !== "delete",
+					});
+					if (notice !== undefined) {
+						checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
+					}
+					return response;
 				},
 			);
 			if (outcome.isError && batch?.flush) {
@@ -766,7 +814,6 @@ export class EditTool implements AgentTool<TInput> {
 		} finally {
 			editSession.close();
 			if (this.#sessions.get(toolCallId) === open) this.#sessions.delete(toolCallId);
-			this.#streamedArgs.delete(toolCallId);
 		}
 
 		if (outcome.isError) {
@@ -777,13 +824,22 @@ export class EditTool implements AgentTool<TInput> {
 			};
 		}
 
-		const details = aggregateDetails(outcome.files, this.mode);
+		const details = aggregateDetails(outcome.files, this.mode, checkoutNotices);
 		const result: AgentToolResult<EditToolDetails, TInput> = {
 			content: [{ type: "text", text: outcome.text }],
 			...(details ? { details } : {}),
 		};
 		const record = createEditBlackboxRecorder(this.session, this.mode, params);
 		const notes: string[] = [];
+		if (details?.checkoutNotice) notes.push(details.checkoutNotice);
+		for (const file of details?.perFileResults ?? []) {
+			if (file.checkoutNotice) {
+				const label = file.sourcePath
+					? `${path.relative(this.session.cwd, file.sourcePath)} → ${path.relative(this.session.cwd, file.path)}`
+					: path.relative(this.session.cwd, file.path);
+				notes.push(`${file.checkoutNotice} — ${label}`);
+			}
+		}
 		for (const file of outcome.files) {
 			if (!file.parseRegressed || file.oldText === undefined || file.newText === undefined) continue;
 			const snapshot: AppliedEditSnapshot = {
@@ -843,7 +899,14 @@ export class EditTool implements AgentTool<TInput> {
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [] };
 		}
-		if (tagged) tagged[kInspection] = { mode: this.mode, inspection };
+		// Non-enumerable: the memo must not change what equality checks and spreads see of the arguments.
+		if (tagged) {
+			Object.defineProperty(tagged, kInspection, {
+				value: { mode: this.mode, inspection },
+				configurable: true,
+				writable: true,
+			});
+		}
 		return inspection;
 	}
 

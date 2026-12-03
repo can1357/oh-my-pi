@@ -4,207 +4,132 @@ import type { ElementHandle, Page } from "puppeteer-core";
 import { isNavigatedContextError } from "./navigation";
 
 /** Default computed-style properties returned by `tab.styles()`. */
-export const DEFAULT_STYLE_PROPERTIES = [
-	"font-family",
-	"font-size",
-	"font-weight",
-	"color",
-	"background-color",
-	"display",
-	"visibility",
-	"opacity",
-	"position",
-	"z-index",
-	"width",
-	"height",
-	"margin",
-	"padding",
-] as const;
+const DEFAULT_STYLE_NAMES =
+	"font-family font-size font-weight color background-color display visibility opacity position z-index width height margin padding";
+export const DEFAULT_STYLE_PROPERTIES: readonly string[] = DEFAULT_STYLE_NAMES.split(" ");
 
-/** JSON-safe element bounds in page coordinates. */
+/** JSON-safe element bounds in page coordinates (CSS pixels). */
 export interface QueryBox {
-	/** Left edge in CSS pixels. */
 	x: number;
-	/** Top edge in CSS pixels. */
 	y: number;
-	/** Element width in CSS pixels. */
 	width: number;
-	/** Element height in CSS pixels. */
 	height: number;
 }
 
 /** Read-only helpers attached to browser element handles. */
 export interface ElementQueryHelpers {
-	/** Return this element's rendered text. */
 	text(): Promise<string>;
-	/** Return this element's inner HTML. */
 	html(): Promise<string>;
-	/** Return this form element's current value, or `null` when unsupported. */
+	/** Current form value, or `null` when unsupported. */
 	value(): Promise<string | null>;
-	/** Return one attribute value, or `null` when absent. */
 	attr(name: string): Promise<string | null>;
-	/** Return selected computed styles. */
 	styles(props?: string[]): Promise<Record<string, string>>;
-	/** Report whether this element is enabled. */
 	isEnabled(): Promise<boolean>;
-	/** Report whether this element is checked. */
 	isChecked(): Promise<boolean>;
 }
 
 /** Per-operation guard used to keep element query helpers abort-aware. */
 export type ElementQueryGuard = <T>(label: string, fn: (signal: AbortSignal) => Promise<T>) => Promise<T>;
 
-async function firstHandle(page: Page, selector: string, signal: AbortSignal): Promise<ElementHandle | null> {
-	return (await untilAborted(signal, () => page.$(selector))) as ElementHandle | null;
+// Page-side readers: serialized into the page by `handle.evaluate`, so they must stay self-contained.
+const readText = (element: Element): string =>
+	((element as unknown as { innerText?: string }).innerText ?? element.textContent ?? "").trim();
+const readHtml = (element: Element): string => element.innerHTML;
+const readValue = (element: Element): string | null => {
+	const candidate = element as Element & { value?: unknown };
+	return "value" in candidate && candidate.value != null ? String(candidate.value) : null;
+};
+const readAttribute = (element: Element, attribute: string): string | null => element.getAttribute(attribute);
+const readStyles = (element: Element, properties: string[]): Record<string, string> => {
+	const computed = getComputedStyle(element) as unknown as { getPropertyValue(property: string): string };
+	return Object.fromEntries(properties.map(property => [property, computed.getPropertyValue(property)]));
+};
+const readEnabled = (element: Element): boolean =>
+	!element.matches(":disabled") && element.getAttribute("aria-disabled") !== "true";
+const readChecked = (element: Element): boolean => {
+	const candidate = element as Element & { checked?: unknown };
+	return typeof candidate.checked === "boolean" ? candidate.checked : element.getAttribute("aria-checked") === "true";
+};
+
+/** Run `read` against the first element matching `selector`, or return `missing` when none does. */
+async function withFirst<T, M>(
+	page: Page,
+	selector: string,
+	signal: AbortSignal,
+	missing: M,
+	read: (handle: ElementHandle) => Promise<T>,
+): Promise<T | M> {
+	const handle = (await untilAborted(signal, () => page.$(selector))) as ElementHandle | null;
+	if (!handle) return missing;
+	try {
+		return await untilAborted(signal, () => read(handle));
+	} finally {
+		await handle.dispose().catch(() => undefined);
+	}
 }
 
 /** Return the first matching element's rendered text, or `null`. */
-export async function queryText(page: Page, selector: string, signal: AbortSignal): Promise<string | null> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return null;
-	try {
-		return (await untilAborted(signal, () =>
-			handle.evaluate(element =>
-				((element as unknown as { innerText?: string }).innerText ?? element.textContent ?? "").trim(),
-			),
-		)) as string;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+export function queryText(page: Page, selector: string, signal: AbortSignal): Promise<string | null> {
+	return withFirst(page, selector, signal, null, handle => handle.evaluate(readText));
 }
 
 /** Return the first matching element's inner HTML, or `null`. */
-export async function queryHtml(page: Page, selector: string, signal: AbortSignal): Promise<string | null> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return null;
-	try {
-		return (await untilAborted(signal, () => handle.evaluate(element => element.innerHTML))) as string;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+export function queryHtml(page: Page, selector: string, signal: AbortSignal): Promise<string | null> {
+	return withFirst(page, selector, signal, null, handle => handle.evaluate(readHtml));
 }
 
 /** Return the first matching form element's current value, or `null`. */
-export async function queryValue(page: Page, selector: string, signal: AbortSignal): Promise<string | null> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return null;
-	try {
-		return (await untilAborted(signal, () =>
-			handle.evaluate(element => {
-				const candidate = element as Element & { value?: unknown };
-				return "value" in candidate && candidate.value != null ? String(candidate.value) : null;
-			}),
-		)) as string | null;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+export function queryValue(page: Page, selector: string, signal: AbortSignal): Promise<string | null> {
+	return withFirst(page, selector, signal, null, handle => handle.evaluate(readValue));
 }
 
 /** Return an attribute from the first matching element, or `null`. */
-export async function queryAttribute(
+export function queryAttribute(
 	page: Page,
 	selector: string,
 	name: string,
 	signal: AbortSignal,
 ): Promise<string | null> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return null;
-	try {
-		return (await untilAborted(signal, () =>
-			handle.evaluate((element, attribute) => element.getAttribute(attribute), name),
-		)) as string | null;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+	return withFirst(page, selector, signal, null, handle => handle.evaluate(readAttribute, name));
 }
 
 /** Count elements matching a selector. */
 export async function queryCount(page: Page, selector: string, signal: AbortSignal): Promise<number> {
 	const handles = (await untilAborted(signal, () => page.$$(selector))) as ElementHandle[];
-	try {
-		return handles.length;
-	} finally {
-		await Promise.all(handles.map(async handle => handle.dispose().catch(() => undefined)));
-	}
+	await Promise.all(handles.map(handle => handle.dispose().catch(() => undefined)));
+	return handles.length;
 }
 
 /** Return the first matching element's bounds, or `null`. */
-export async function queryBox(page: Page, selector: string, signal: AbortSignal): Promise<QueryBox | null> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return null;
-	try {
-		return (await untilAborted(signal, () => handle.boundingBox())) as QueryBox | null;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+export function queryBox(page: Page, selector: string, signal: AbortSignal): Promise<QueryBox | null> {
+	return withFirst(page, selector, signal, null, handle => handle.boundingBox());
 }
 
 /** Return computed styles for the first matching element, or `null`. */
-export async function queryStyles(
+export function queryStyles(
 	page: Page,
 	selector: string,
 	props: string[] | undefined,
 	signal: AbortSignal,
 ): Promise<Record<string, string> | null> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return null;
-	try {
-		return (await untilAborted(signal, () =>
-			handle.evaluate(
-				(element, properties) => {
-					const computed = getComputedStyle(element) as unknown as {
-						getPropertyValue(property: string): string;
-					};
-					return Object.fromEntries(properties.map(property => [property, computed.getPropertyValue(property)]));
-				},
-				props ?? [...DEFAULT_STYLE_PROPERTIES],
-			),
-		)) as Record<string, string>;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+	return withFirst(page, selector, signal, null, handle =>
+		handle.evaluate(readStyles, props ?? [...DEFAULT_STYLE_PROPERTIES]),
+	);
 }
 
 /** Report whether the first matching element is visible. */
-export async function queryVisible(page: Page, selector: string, signal: AbortSignal): Promise<boolean> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return false;
-	try {
-		return await untilAborted(signal, () => handle.isVisible());
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+export function queryVisible(page: Page, selector: string, signal: AbortSignal): Promise<boolean> {
+	return withFirst(page, selector, signal, false, handle => handle.isVisible());
 }
 
 /** Report whether the first matching element is enabled. */
-export async function queryEnabled(page: Page, selector: string, signal: AbortSignal): Promise<boolean> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return false;
-	try {
-		return (await untilAborted(signal, () =>
-			handle.evaluate(element => !element.matches(":disabled") && element.getAttribute("aria-disabled") !== "true"),
-		)) as boolean;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+export function queryEnabled(page: Page, selector: string, signal: AbortSignal): Promise<boolean> {
+	return withFirst(page, selector, signal, false, handle => handle.evaluate(readEnabled));
 }
 
 /** Report whether the first matching element is checked. */
-export async function queryChecked(page: Page, selector: string, signal: AbortSignal): Promise<boolean> {
-	const handle = await firstHandle(page, selector, signal);
-	if (!handle) return false;
-	try {
-		return (await untilAborted(signal, () =>
-			handle.evaluate(element => {
-				const candidate = element as Element & { checked?: unknown };
-				return typeof candidate.checked === "boolean"
-					? candidate.checked
-					: element.getAttribute("aria-checked") === "true";
-			}),
-		)) as boolean;
-	} finally {
-		await handle.dispose().catch(() => undefined);
-	}
+export function queryChecked(page: Page, selector: string, signal: AbortSignal): Promise<boolean> {
+	return withFirst(page, selector, signal, false, handle => handle.evaluate(readChecked));
 }
 
 /** Attach browser-tool query methods to a Puppeteer element handle. */
@@ -213,66 +138,16 @@ export function enrichElementQueries<T extends ElementHandle>(
 	guard: ElementQueryGuard,
 ): T & ElementQueryHelpers {
 	const enriched = handle as T & ElementQueryHelpers;
-	enriched.text = () =>
-		guard("handle.text()", signal =>
-			untilAborted(signal, () =>
-				handle.evaluate(element =>
-					((element as unknown as { innerText?: string }).innerText ?? element.textContent ?? "").trim(),
-				),
-			),
-		) as Promise<string>;
-	enriched.html = () =>
-		guard("handle.html()", signal =>
-			untilAborted(signal, () => handle.evaluate(element => element.innerHTML)),
-		) as Promise<string>;
-	enriched.value = () =>
-		guard("handle.value()", signal =>
-			untilAborted(signal, () =>
-				handle.evaluate(element => {
-					const candidate = element as Element & { value?: unknown };
-					return "value" in candidate && candidate.value != null ? String(candidate.value) : null;
-				}),
-			),
-		) as Promise<string | null>;
-	enriched.attr = name =>
-		guard("handle.attr()", signal =>
-			untilAborted(signal, () => handle.evaluate((element, attribute) => element.getAttribute(attribute), name)),
-		) as Promise<string | null>;
+	const run = <R>(label: string, read: () => Promise<R>): Promise<R> =>
+		guard(label, signal => untilAborted(signal, read));
+	enriched.text = () => run("handle.text()", () => handle.evaluate(readText));
+	enriched.html = () => run("handle.html()", () => handle.evaluate(readHtml));
+	enriched.value = () => run("handle.value()", () => handle.evaluate(readValue));
+	enriched.attr = name => run("handle.attr()", () => handle.evaluate(readAttribute, name));
 	enriched.styles = props =>
-		guard("handle.styles()", signal =>
-			untilAborted(signal, () =>
-				handle.evaluate(
-					(element, properties) => {
-						const computed = getComputedStyle(element) as unknown as {
-							getPropertyValue(property: string): string;
-						};
-						return Object.fromEntries(
-							properties.map(property => [property, computed.getPropertyValue(property)]),
-						);
-					},
-					props ?? [...DEFAULT_STYLE_PROPERTIES],
-				),
-			),
-		) as Promise<Record<string, string>>;
-	enriched.isEnabled = () =>
-		guard("handle.isEnabled()", signal =>
-			untilAborted(signal, () =>
-				handle.evaluate(
-					element => !element.matches(":disabled") && element.getAttribute("aria-disabled") !== "true",
-				),
-			),
-		) as Promise<boolean>;
-	enriched.isChecked = () =>
-		guard("handle.isChecked()", signal =>
-			untilAborted(signal, () =>
-				handle.evaluate(element => {
-					const candidate = element as Element & { checked?: unknown };
-					return typeof candidate.checked === "boolean"
-						? candidate.checked
-						: element.getAttribute("aria-checked") === "true";
-				}),
-			),
-		) as Promise<boolean>;
+		run("handle.styles()", () => handle.evaluate(readStyles, props ?? [...DEFAULT_STYLE_PROPERTIES]));
+	enriched.isEnabled = () => run("handle.isEnabled()", () => handle.evaluate(readEnabled));
+	enriched.isChecked = () => run("handle.isChecked()", () => handle.evaluate(readChecked));
 	return enriched;
 }
 
@@ -283,21 +158,17 @@ export async function waitForPageText(
 	opts: { timeout: number; selector?: string; exact?: boolean; signal: AbortSignal },
 ): Promise<void> {
 	const deadline = Date.now() + opts.timeout;
+	const readBody = () =>
+		page.evaluate(
+			() =>
+				(globalThis as unknown as { document: { body?: { innerText?: string } } }).document.body?.innerText ?? "",
+		);
 	while (Date.now() <= deadline) {
 		let content: string | null;
 		try {
-			if (opts.selector) {
-				content = await queryText(page, opts.selector, opts.signal);
-			} else {
-				content = (await untilAborted(opts.signal, () =>
-					page.evaluate(() => {
-						const pageGlobal = globalThis as unknown as {
-							document: { body?: { innerText?: string } };
-						};
-						return pageGlobal.document.body?.innerText ?? "";
-					}),
-				)) as string;
-			}
+			content = opts.selector
+				? await queryText(page, opts.selector, opts.signal)
+				: await untilAborted(opts.signal, readBody);
 		} catch (error) {
 			// The text may well be on the page a navigation is bringing in; read that one on the next poll.
 			if (opts.signal.aborted || !isNavigatedContextError(error)) throw error;

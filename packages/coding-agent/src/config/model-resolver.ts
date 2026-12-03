@@ -3,8 +3,10 @@ import {
 	parseThinkingSuffix,
 	splitThinkingSuffix,
 	parseModelString,
+	splitSpeedSuffix,
 	splitUpstreamRouting,
 } from "./model-selector";
+import type { ModelSpeed } from "./service-tier";
 /**
  * Model resolution, scoping, and initial selection.
  *
@@ -24,7 +26,7 @@ import {
 
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
-import type { Api, Effort, KnownProvider, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -34,7 +36,6 @@ import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { collapseVariantId, stripThinkingVariantSuffix } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
-import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	type GeneratedProvider,
 	getBundledModels,
@@ -46,7 +47,6 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models";
 import { fuzzyMatch } from "../utils/fuzzy";
 import { logger } from "@oh-my-pi/pi-utils";
-import chalk from "@oh-my-pi/pi-utils/chalk";
 import {
 	AUTO_THINKING,
 	concreteThinkingLevel,
@@ -59,7 +59,6 @@ import {
 	DEFAULT_MODEL_ROLE_ALIAS,
 	formatModelRoleAlias,
 	LEGACY_MODEL_ROLE_ALIAS_PREFIX,
-	CHAT_MODEL_ROLE_IDS,
 	MODEL_ROLE_ALIAS_PREFIX,
 	MODEL_ROLE_IDS,
 	type ModelRole,
@@ -68,10 +67,6 @@ import type { Settings } from "./settings";
 
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./model-settings";
 import { cfgRetryFallbackChains } from "../session/settings";
-
-function isKnownProvider(provider: string): provider is KnownProvider {
-	return provider in DEFAULT_MODEL_PER_PROVIDER;
-}
 
 /**
  * Pick the first auto-selectable provider-default model in availability order.
@@ -118,7 +113,7 @@ export function pickDefaultAvailableModel(
 	const isDefaultForProvider = (model: Model<Api>): boolean =>
 		accountDefaultProviders.has(model.provider)
 			? model.isProviderDefault === true
-			: isKnownProvider(model.provider) && DEFAULT_MODEL_PER_PROVIDER[model.provider] === model.id;
+			: DEFAULT_MODEL_PER_PROVIDER[model.provider] === model.id;
 	const firstDefault = models.find(isDefaultForProvider);
 	if (!firstDefault) return models[0];
 
@@ -198,6 +193,24 @@ export function findScopedModelIndex(scoped: ReadonlyArray<{ model: Model }>, mo
 	const exact = scoped.findIndex(entry => routedModelsAreEqual(entry.model, model));
 	if (exact !== -1) return exact;
 	return scoped.findIndex(entry => modelsAreEqual(entry.model, model) && getUpstreamPin(entry.model) === undefined);
+}
+
+/**
+ * Split a `:<speed>` suffix off a `--model`/`/model` selector (see {@link splitSpeedSuffix}) unless the
+ * whole selector is the id or `provider/id` of one of `models`: a literal id wins over a speed as it
+ * does over a thinking level.
+ */
+export function splitCliModelSpeed(
+	selector: string,
+	models: readonly Model<Api>[],
+): { base: string; speed?: ModelSpeed } {
+	const split = splitSpeedSuffix(selector);
+	if (!split.speed) return split;
+	const lowered = selector.toLowerCase();
+	const literal = models.some(
+		model => model.id.toLowerCase() === lowered || formatModelString(model).toLowerCase() === lowered,
+	);
+	return literal ? { base: selector } : split;
 }
 
 export function formatModelStringWithRouting(model: Model<Api>): string {
@@ -303,7 +316,7 @@ const BEDROCK_INFERENCE_PROFILE_ARN =
 	/^arn:aws(?:-[a-z]+)*:bedrock:[a-z0-9-]+:[0-9]*:(?:application-inference-profile|inference-profile)\/[a-z0-9][a-z0-9._:-]*$/i;
 
 function hasBedrockInferenceProfileThinkingSuffix(modelId: string): boolean {
-	const { base, level } = splitThinkingSuffix(modelId);
+	const { base, level } = splitThinkingSuffix(modelId, -1, MAX_THINKING_SUFFIX_OPTIONS);
 	return level !== undefined && BEDROCK_INFERENCE_PROFILE_ARN.test(base.trim());
 }
 
@@ -668,8 +681,6 @@ export interface ModelMatchPreferences {
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
 type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
 	Partial<Pick<ModelRegistry, "hasProvider" | "getProviderModels">>;
-type InitialModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "hasConcreteAuth">;
-type RestorableModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "getApiKey" | "hasConcreteAuth">;
 
 const kModelOrderIndex = Symbol("model-resolver.modelOrderIndex");
 type ModelsWithOrderIndex = readonly Model<Api>[] & {
@@ -1065,6 +1076,10 @@ export interface ParsedModelResult {
 	explicitThinkingLevel: boolean;
 }
 
+function parseExactModelMatch(pattern: string, model: Model<Api>): ParsedModelResult {
+	const thinkingLevel = inferWireRouteThinkingLevel(pattern, model);
+	return { model, thinkingLevel, warning: undefined, explicitThinkingLevel: thinkingLevel !== undefined };
+}
 /*
  * An allow-list (a pool marked by filterAvailableModelsByEnabledPatterns, resolveAllowedModels or
  * scopeAllowList) constrains upstream pins only; IDs, variants and thinking suffixes match as in an
@@ -1078,6 +1093,7 @@ export interface ParsedModelResult {
  *                  there                              pinned there or a listed unpinned id pinned
  *                                                     there; never re-pinned
  */
+
 /**
  * Parse a pattern to extract model and thinking level.
  * Handles models with colons in their IDs (e.g., OpenRouter's :exacto suffix).
@@ -1108,15 +1124,7 @@ function parseModelPatternInPool(
 ): ParsedModelResult {
 	// A literal model ID takes precedence over a thinking suffix.
 	const exactMatch = matchModel(pattern, availableModels, context, { exactOnly: true });
-	if (exactMatch) {
-		const thinkingLevel = inferWireRouteThinkingLevel(pattern, exactMatch);
-		return {
-			model: exactMatch,
-			thinkingLevel,
-			warning: undefined,
-			explicitThinkingLevel: thinkingLevel !== undefined,
-		};
-	}
+	if (exactMatch) return parseExactModelMatch(pattern, exactMatch);
 
 	// Prefer a fuzzy match whose actual id ends in the suffix, preserving
 	// shorthand selectors for literal tier models such as `router:low`. Other
@@ -1809,31 +1817,6 @@ export function resolveModelFromString(
 	return parseModelPattern(value, available, matchPreferences).model;
 }
 
-/**
- * Resolve a model from configured roles, honoring order and overrides.
- */
-export function resolveModelFromSettings(options: {
-	settings: Settings;
-	availableModels: Model<Api>[];
-	matchPreferences?: ModelMatchPreferences;
-	roleOrder?: readonly ModelRole[];
-}): Model<Api> | undefined {
-	const { settings, availableModels, matchPreferences, roleOrder } = options;
-	const roles = roleOrder ?? CHAT_MODEL_ROLE_IDS;
-	let sawConfiguredProviderQualifiedRole = false;
-	for (const role of roles) {
-		const configured = settings.getModelRole(role);
-		if (!configured) continue;
-		const expanded = expandRoleAlias(configured, settings).trim();
-		if (expanded.includes("/")) {
-			sawConfiguredProviderQualifiedRole = true;
-		}
-		const resolved = resolveModelFromString(expanded, availableModels, matchPreferences);
-		if (resolved) return resolved;
-	}
-	return sawConfiguredProviderQualifiedRole ? undefined : availableModels[0];
-}
-
 /** A resolved role-chain attempt and whether configuration explicitly admitted it. */
 export interface RoleChainCandidate {
 	model: Model<Api>;
@@ -2009,9 +1992,10 @@ export function resolveRoutedModelSelector(
 
 /**
  * Resolve a saved session model selector (`provider/id`, optionally with an
- * upstream route and thinking suffix) to a registered model whose provider is
- * enabled and has credentials configured. Startup resume and runtime session
- * switches share this lookup, so both restore the same models.
+ * upstream route and thinking suffix) to a registered chat-transport model
+ * (`chat` or `tiny`) whose provider is enabled and has credentials configured.
+ * Startup resume and runtime session switches share this lookup, so both restore
+ * the same models.
  *
  * Uses the side-effect-free `hasConfiguredAuth` probe: it refreshes no OAuth
  * tokens and runs no `!command` keys, which would stall a restore on the network.
@@ -2021,7 +2005,12 @@ export function resolveSessionModelSelector(
 	selector: string,
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const resolved = resolveRoutedModelSelector(modelRegistry, selector);
-	return resolved && modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
+	if (!resolved) return undefined;
+	// A runner kind such as web/exa (`search`, api `web-search`) has no chat transport:
+	// mapOptionsForApi throws on its api at the session's next turn.
+	const kind = modelKind(resolved.model);
+	if (kind !== "chat" && kind !== "tiny") return undefined;
+	return modelRegistry.hasConfiguredAuth(resolved.model) ? resolved : undefined;
 }
 
 /**
@@ -2536,13 +2525,129 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 }
 
 /**
+ * Provider prefix worth probing before a broad catalog read. A syntactically
+ * qualified selector can still be an aggregator's flat id; a miss must fall back.
+ */
+export function modelSelectorProviderHint(selector: string): string | undefined {
+	const value = selector.trim();
+	if (modelRoleAliasPrefixLength(value) !== undefined || /[,*?[\]{}]/.test(value)) return undefined;
+	const slash = value.indexOf("/");
+	if (slash <= 0 || !value.slice(slash + 1).trim()) return undefined;
+	return value.slice(0, slash).trim().toLowerCase() || undefined;
+}
+
+interface StartupModelRoleSelector {
+	provider: string;
+	pattern: string;
+}
+
+/** The leading configured pattern, if it names a provider worth hydrating first. */
+export function getStartupModelRoleSelector(
+	role: string | undefined,
+	settings?: Settings,
+): StartupModelRoleSelector | undefined {
+	const pattern = resolveConfiguredModelPatterns(role, settings)[0];
+	if (!pattern) return undefined;
+	const provider = modelSelectorProviderHint(pattern);
+	return provider ? { provider, pattern } : undefined;
+}
+
+function rejectStartupRoleScope(reason: string): undefined {
+	logger.time(`resolveDefaultModelRole:scope:${reason}`);
+	return undefined;
+}
+
+/**
+ * Resolve a startup role without widening its catalog. A provider reference wins
+ * outright; for a suffix/pin, the ordinary matcher must first rule out literal
+ * IDs and bare variant aliases. The registry verifies that no other roster could
+ * affect those phases. Probe after hydrating the named provider. If another
+ * roster might compete, hydrate it before inspecting its literal/alias sources.
+ * An explicit model allow-list must use the full role resolver instead.
+ */
+export async function tryResolveStartupModelRole(
+	selector: StartupModelRoleSelector,
+	registry: ModelRegistry,
+	preferences?: ModelMatchPreferences,
+	hydrateRemaining?: () => Promise<void>,
+): Promise<ResolvedModelRoleValue | undefined> {
+	const { provider, pattern } = selector;
+	const providerScope = new Set([provider]);
+	const available = registry.getAvailableForProviders(providerScope);
+	const exact = findExactModelReferenceMatch(pattern, available);
+	if (exact) {
+		logger.time("resolveDefaultModelRole:scope:provider-reference");
+		return toResolvedRoleValue(exact, parseExactModelMatch(pattern, exact), 0);
+	}
+	if (available.length === 0) {
+		logger.time("resolveDefaultModelRole:scope:unavailable-provider");
+		return undefined;
+	}
+
+	const route = splitUpstreamRouting(pattern);
+	if (!route && !splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).level) {
+		logger.time("resolveDefaultModelRole:scope:no-exact-reference");
+		return undefined;
+	}
+	const spellings = new Set<string>();
+	// The parser may recursively remove colons, including an invalid suffix
+	// ahead of a clean route. Check every spelling it could inspect for a
+	// globally registered bare variant alias before using the smaller pool.
+	for (const spelling of route ? [pattern, route.base] : [pattern]) {
+		for (let end = spelling.length; end > 0;) {
+			spellings.add(spelling.slice(0, end).trim());
+			end = spelling.lastIndexOf(":", end - 1);
+		}
+	}
+	const shadowSelectors = new Set(Array.from(spellings, spelling => spelling.toLowerCase()));
+	let parsed = await registry.withStartupModelRoleCatalog(provider, shadowSelectors, models =>
+		parseModelPattern(pattern, models, preferences),
+	);
+	let hydratedModels: Model<Api>[] | undefined;
+	if (typeof parsed === "string") {
+		if (!hydrateRemaining) return rejectStartupRoleScope(`hydration-unavailable:${parsed}`);
+		await hydrateRemaining();
+		// Hydration can replace the named provider's rows and register aliases
+		// from unkeyed providers. Never reuse the pre-hydration match.
+		hydratedModels = registry.getAvailableForProviders(providerScope);
+		parsed = parseModelPattern(pattern, hydratedModels, preferences);
+	}
+	if (!parsed.model || hydratedModels?.length === 0) return rejectStartupRoleScope(`candidate-missing:${provider}`);
+	if (parsed.warning) return rejectStartupRoleScope(`candidate-warning:${provider}`);
+	if (hydratedModels) {
+		shadowSelectors.clear();
+		for (const spelling of spellings) {
+			// A provider-qualified reference wins before all bare-ID phases,
+			// even over an aggregator carrying the base as a literal ID.
+			if (!findExactModelReferenceMatch(spelling, hydratedModels)) shadowSelectors.add(spelling.toLowerCase());
+		}
+		for (const id of shadowSelectors) {
+			// Only an intact, known provider prefix forbids cross-provider
+			// fuzzy matches (including matches against display names).
+			if (!id.startsWith(`${provider}/`)) return rejectStartupRoleScope("conservative:unqualified-spelling");
+			if (stripThinkingVariantSuffix(id)) return rejectStartupRoleScope("conservative:thinking-variant");
+			if (BEDROCK_INFERENCE_PROFILE_ARN.test(id)) return rejectStartupRoleScope("conservative:bedrock-profile");
+		}
+		const blocker = registry.hydratedStartupRoleBlocker(provider, shadowSelectors);
+		if (blocker) return rejectStartupRoleScope(blocker);
+		// Projecting a competing provider may have registered aliases not present in its raw rows.
+		for (const id of shadowSelectors) {
+			const alias = resolveBareVariantSelector(id);
+			if (alias) return rejectStartupRoleScope(`collision:registered-alias:${alias.providers.join(",")}`);
+		}
+	}
+	logger.time("resolveDefaultModelRole:scope:suffix-or-route");
+	return toResolvedRoleValue(parsed.model, parsed, 0);
+}
+
+/**
  * Single-provider fast path for {@link resolveCliModel}. Resolves an exact
  * `provider/id` (with optional `:thinking` suffix) or `--provider P --model id`
  * against only `P`'s chat models so startup avoids composing the full catalog.
  * Returns `undefined` whenever full-catalog semantics (roles, fuzzy match,
  * aggregator flat ids, unknown provider errors) are needed.
  */
-function tryResolveExplicitProviderCliModel(
+export function tryResolveExplicitProviderCliModel(
 	cliProvider: string | undefined,
 	cliModel: string,
 	modelRegistry: CliModelRegistry,
@@ -2834,228 +2939,4 @@ function resolveCliModelInScope(
 		warning,
 		error: undefined,
 	};
-}
-
-export interface InitialModelResult {
-	model: Model<Api> | undefined;
-	thinkingLevel?: ThinkingLevel;
-	fallbackMessage: string | undefined;
-}
-
-/**
- * Find the initial model to use based on priority:
- * 1. CLI args (provider + model)
- * 2. First model from scoped models (if not continuing/resuming)
- * 3. Restored from session (if continuing/resuming)
- * 4. Saved default from settings
- * 5. First available model with valid API key
- */
-export async function findInitialModel(options: {
-	cliProvider?: string;
-	cliModel?: string;
-	scopedModels: ScopedModel[];
-	isContinuing: boolean;
-	defaultProvider?: string;
-	defaultModelId?: string;
-	defaultThinkingSelector?: Effort;
-	modelRegistry: InitialModelRegistry;
-}): Promise<InitialModelResult> {
-	const {
-		cliProvider,
-		cliModel,
-		scopedModels,
-		isContinuing,
-		defaultProvider,
-		defaultModelId,
-		defaultThinkingSelector,
-		modelRegistry,
-	} = options;
-
-	let model: Model<Api> | undefined;
-	let thinkingLevel: Effort | undefined;
-
-	// 1. CLI args take priority
-	if (cliProvider && cliModel) {
-		const found = modelRegistry.find(cliProvider, cliModel);
-		if (!found) {
-			console.error(chalk.red(`Model ${cliProvider}/${cliModel} not found`));
-			process.exit(1);
-		}
-		return { model: found, thinkingLevel: undefined, fallbackMessage: undefined };
-	}
-
-	// 2. Use first model from scoped models (skip if continuing/resuming)
-	if (scopedModels.length > 0 && !isContinuing) {
-		const scoped = scopedModels[0];
-		const scopedThinkingSelector =
-			scoped.thinkingLevel === ThinkingLevel.Inherit
-				? defaultThinkingSelector
-				: (scoped.thinkingLevel ?? defaultThinkingSelector);
-		return {
-			model: scoped.model,
-			thinkingLevel:
-				scopedThinkingSelector === ThinkingLevel.Off
-					? ThinkingLevel.Off
-					: clampThinkingLevelForModel(scoped.model, scopedThinkingSelector),
-			fallbackMessage: undefined,
-		};
-	}
-
-	// 3. Try saved default from settings
-	if (defaultProvider && defaultModelId) {
-		const found = modelRegistry.find(defaultProvider, defaultModelId);
-		if (found) {
-			model = found;
-			thinkingLevel = clampThinkingLevelForModel(found, defaultThinkingSelector);
-			return { model, thinkingLevel, fallbackMessage: undefined };
-		}
-	}
-
-	// 4. Try first available model with valid API key
-	const availableModels = modelRegistry.getAvailable();
-
-	const fallback = pickDefaultAvailableModel(availableModels, provider => modelRegistry.hasConcreteAuth(provider));
-	if (fallback) {
-		return { model: fallback, thinkingLevel: undefined, fallbackMessage: undefined };
-	}
-
-	// 5. No model found
-	return { model: undefined, thinkingLevel: undefined, fallbackMessage: undefined };
-}
-
-/**
- * Restore model from session, with fallback to available models
- */
-export async function restoreModelFromSession(
-	savedProvider: string,
-	savedModelId: string,
-	currentModel: Model<Api> | undefined,
-	shouldPrintMessages: boolean,
-	modelRegistry: RestorableModelRegistry,
-): Promise<{ model: Model<Api> | undefined; fallbackMessage: string | undefined }> {
-	const restoredModel = modelRegistry.find(savedProvider, savedModelId);
-
-	// Check if restored model exists and has a valid API key
-	const hasApiKey = restoredModel ? !!(await modelRegistry.getApiKey(restoredModel)) : false;
-
-	if (restoredModel && hasApiKey) {
-		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Restored model: ${savedProvider}/${savedModelId}`));
-		}
-		return { model: restoredModel, fallbackMessage: undefined };
-	}
-
-	// Model not found or no API key - fall back
-	const reason = !restoredModel ? "model no longer exists" : "no API key available";
-
-	if (shouldPrintMessages) {
-		console.error(chalk.yellow(`Warning: Could not restore model ${savedProvider}/${savedModelId} (${reason}).`));
-	}
-
-	// If we already have a model, use it as fallback
-	if (currentModel) {
-		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Falling back to: ${currentModel.provider}/${currentModel.id}`));
-		}
-		return {
-			model: currentModel,
-			fallbackMessage: `Could not restore model ${savedProvider}/${savedModelId} (${reason}). Using ${currentModel.provider}/${currentModel.id}.`,
-		};
-	}
-
-	// Try to find any available model
-	const availableModels = modelRegistry.getAvailable();
-
-	const fallbackModel = pickDefaultAvailableModel(availableModels, provider =>
-		modelRegistry.hasConcreteAuth(provider),
-	);
-	if (fallbackModel) {
-		if (shouldPrintMessages) {
-			console.log(chalk.dim(`Falling back to: ${fallbackModel.provider}/${fallbackModel.id}`));
-		}
-
-		return {
-			model: fallbackModel,
-			fallbackMessage: `Could not restore model ${savedProvider}/${savedModelId} (${reason}). Using ${fallbackModel.provider}/${fallbackModel.id}.`,
-		};
-	}
-
-	// No models available
-	return { model: undefined, fallbackMessage: undefined };
-}
-
-/**
- * Find a smol/fast model using the priority chain.
- * Tries exact matches first, then fuzzy matches.
- *
- * @param modelRegistry The model registry to search
- * @param savedModel Optional saved model string from settings (provider/modelId)
- * @returns The best available smol model, or undefined if none found
- */
-export async function findSmolModel(
-	modelRegistry: ModelLookupRegistry,
-	savedModel?: string,
-): Promise<Model<Api> | undefined> {
-	const availableModels = modelRegistry.getAvailable();
-	if (availableModels.length === 0) return undefined;
-
-	// 1. Try saved model from settings
-	if (savedModel) {
-		const match = resolveModelFromString(savedModel, availableModels, undefined);
-		if (match) return match;
-	}
-
-	// 2. Try priority chain
-	for (const pattern of roleDefaultModels().smol) {
-		// Try exact match with provider prefix
-		const providerMatch = availableModels.find(m => `${m.provider}/${m.id}`.toLowerCase() === pattern);
-		if (providerMatch) return providerMatch;
-
-		// Try exact match first
-		const exactMatch = parseModelPattern(pattern, availableModels, undefined).model;
-		if (exactMatch) return exactMatch;
-
-		// Try fuzzy match (substring)
-		const fuzzyMatch = availableModels.find(m => m.id.toLowerCase().includes(pattern));
-		if (fuzzyMatch) return fuzzyMatch;
-	}
-
-	// 3. Fallback to first available (same as default)
-	return availableModels[0];
-}
-
-/**
- * Find a slow/comprehensive model using the priority chain.
- * Prioritizes reasoning and codex models for thorough analysis.
- *
- * @param modelRegistry The model registry to search
- * @param savedModel Optional saved model string from settings (provider/modelId)
- * @returns The best available slow model, or undefined if none found
- */
-export async function findSlowModel(
-	modelRegistry: ModelLookupRegistry,
-	savedModel?: string,
-): Promise<Model<Api> | undefined> {
-	const availableModels = modelRegistry.getAvailable();
-	if (availableModels.length === 0) return undefined;
-
-	// 1. Try saved model from settings
-	if (savedModel) {
-		const match = resolveModelFromString(savedModel, availableModels, undefined);
-		if (match) return match;
-	}
-
-	// 2. Try priority chain
-	for (const pattern of roleDefaultModels().slow) {
-		// Try exact match first
-		const exactMatch = parseModelPattern(pattern, availableModels, undefined).model;
-		if (exactMatch) return exactMatch;
-
-		// Try fuzzy match (substring)
-		const fuzzyMatch = availableModels.find(m => m.id.toLowerCase().includes(pattern.toLowerCase()));
-		if (fuzzyMatch) return fuzzyMatch;
-	}
-
-	// 3. Fallback to first available (same as default)
-	return availableModels[0];
 }

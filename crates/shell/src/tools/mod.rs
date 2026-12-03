@@ -5,7 +5,8 @@
 //! - `timeout`: runs its command in a labeled subshell
 //!   ([`ShellApi::run_subshell_in`]), signals that tree at the deadline
 //!   ([`SigTarget::Label`](crate::bash::SigTarget::Label)), waits for it and
-//!   the externals it started, and escalates to `KILL` after `-k`.
+//!   the externals it started, and escalates to `KILL` after `-k`. Once its
+//!   command ended it kills what that left running ([`SpawnLog::sweep`]).
 //! - `time` with options (`-l`, `-v`, `-p`): runs its command in a subshell and
 //!   reports the times and resource usage of the externals it waited for
 //!   ([`crate::bash::ProcUsage`]), as macOS and GNU `/usr/bin/time` do.
@@ -41,14 +42,21 @@ mod timeout;
 mod urlmap;
 
 use std::{collections::VecDeque, sync::Arc, task::Waker, time::Duration};
+#[cfg(unix)]
+use std::{
+	io,
+	task::{Context, Poll},
+};
 
 use bstr::{BStr, BString, ByteSlice};
 use parking_lot::Mutex;
 
+#[cfg(unix)]
+use crate::bash::{ExitStatus, ProcEvent, Signal};
 use crate::{
 	bash::{
-		CallId, CallOutcome, ControlHandle, Cx, IoPoll, Lineage, NativeRef, ProcUsage, RunId, Script,
-		Shell, ShellApi, ToolCall, ToolRef,
+		CallId, CallOutcome, ControlHandle, Cx, ExtProc, IoPoll, Lineage, NativeRef, ProcUsage,
+		RunId, Script, Shell, ShellApi, ToolCall, ToolRef,
 	},
 	commands::CommandSlot,
 	extras::{ExtrasGate, ReportedError, Speech},
@@ -65,12 +73,15 @@ const URLMAP: ToolRef = ToolRef(5);
 const TIME: ToolRef = ToolRef(6);
 
 /// pi's tools other than the extras, by name; [`ToolConfig::lookup`] offers
-/// `nohup` and `git` only when the session's switches turn them on.
+/// `timeout`, `nohup` and `git` only when the session's switches turn them on.
 const TOOLS: [(&str, ToolRef); 5] =
 	[("time", TIME), ("timeout", TIMEOUT), ("urlmap", URLMAP), ("nohup", NOHUP), ("git", GIT)];
 
 /// The switch that hands `nohup` to the system binary.
 const NOHUP_OFF: &str = "PI_DISABLE_NOHUP_BUILTIN";
+
+/// The switch that hands `timeout` to the system binary.
+const TIMEOUT_OFF: &str = "PI_DISABLE_TIMEOUT_BUILTIN";
 
 /// The commands pi adds to bash's own builtins, sorted.
 ///
@@ -84,7 +95,8 @@ pub fn builtins(on: impl Fn(&str) -> bool) -> Vec<&'static str> {
 	let mut names: Vec<&'static str> = omp_builtins::extras::extras()
 		.filter(|&(name, kind)| extras.allows(name, kind))
 		.map(|(name, _)| name)
-		.chain(["time", "timeout", "urlmap"])
+		.chain(["time", "urlmap"])
+		.chain((!on(TIMEOUT_OFF)).then_some("timeout"))
 		.chain((!on(NOHUP_OFF)).then_some("nohup"))
 		.collect();
 	names.sort_unstable();
@@ -115,6 +127,9 @@ pub struct ToolConfig {
 	/// `nohup` is the tool (off with `PI_DISABLE_NOHUP_BUILTIN`: the system
 	/// binary runs).
 	pub nohup:          bool,
+	/// `timeout` is the tool (off with `PI_DISABLE_TIMEOUT_BUILTIN`: the
+	/// system binary runs).
+	pub timeout:        bool,
 	/// The `git` layers on at the start; `git` is the binary when none is.
 	/// Each call reads the layers again from its own environment, so a
 	/// command can turn one off (`PI_GIT_GUARD=0 git …`).
@@ -125,7 +140,8 @@ pub struct ToolConfig {
 	pub vfs:            Option<VfsFs>,
 	/// pi's extras the shell offers (`PI_DISABLE_UUTILS_*`).
 	pub extras:         ExtrasGate,
-	/// Where the extras that run command lines run; without one they fail.
+	/// Where pi's extras run, and with it the extras that run command lines;
+	/// without one those fail.
 	pub runtime:        Option<tokio::runtime::Handle>,
 	/// The reported-error flag of the command in flight, for the extras.
 	pub reported_error: ReportedError,
@@ -152,6 +168,7 @@ impl ToolConfig {
 		let on = |name: &str| flag_on(var(name));
 		Self {
 			nohup: !on(NOHUP_OFF),
+			timeout: !on(TIMEOUT_OFF),
 			git: GitLayers::from_env(var),
 			vfs,
 			extras: ExtrasGate::from_switches(on),
@@ -170,10 +187,19 @@ impl ToolConfig {
 			.map(|&(_, tool)| tool);
 		match tool {
 			Some(NOHUP) => self.nohup.then_some(NOHUP),
+			Some(TIMEOUT) => self.timeout.then_some(TIMEOUT),
 			Some(GIT) => self.git.any().then_some(GIT),
 			Some(tool) => Some(tool),
-			None => self.extras.runs_commands(name).then_some(EXTRA),
+			None => self.extra(name),
 		}
+	}
+
+	/// The tool `name` resolves to when it is an offered extra that runs
+	/// command lines (`env`, `xargs`, `find`, `awk`, `perl`, …), not one of
+	/// pi's other tools: what a process shell offers
+	/// ([`crate::process::NativeHost::offer_extras`]).
+	pub fn extra(&self, name: &BStr) -> Option<ToolRef> {
+		self.extras.runs_commands(name).then_some(EXTRA)
 	}
 
 	/// The extra `name` resolves to when it is an offered extra that runs
@@ -202,26 +228,73 @@ impl ToolConfig {
 /// The externals spawned in labeled subshell trees, and which trees `time`
 /// measures.
 ///
-/// The host records each spawn whose [`Lineage::label`] is set
-/// ([`SpawnLog::record`]); `timeout` waits for and escalates on its own. The
-/// host spawns the externals of measured labels for measurement
-/// ([`SpawnLog::measured`]). Cheap to clone; clones share the log.
+/// The host hands each spawn whose [`Lineage::label`] is set to
+/// [`SpawnLog::track`]. `timeout` waits for those externals, escalates on them
+/// and kills what they leave running ([`SpawnLog::sweep`]); the externals of an
+/// ended tool pass to the tool it ran in ([`SpawnLog::adopt`]). The host spawns
+/// the externals of measured labels for measurement ([`SpawnLog::measured`]).
+/// Cheap to clone; clones share the log.
 #[derive(Clone, Default)]
 pub struct SpawnLog(Arc<Mutex<LogState>>);
 
 #[derive(Default)]
 struct LogState {
-	/// `(label, pid)` of each recorded spawn.
-	spawns:   Vec<(u32, u32)>,
+	spawns:   Vec<Spawn>,
 	/// Labels of `time` subshells and of the tool subshells below them.
 	measured: Vec<u32>,
 }
 
+/// One recorded external.
+#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix sweep reads the scope"))]
+struct Spawn {
+	label:    u32,
+	pid:      u32,
+	/// [`ExtProc::pgid`]: the group it leads (with `Sessions::Detach` also
+	/// the session), or the group it joined.
+	group:    Option<u32>,
+	/// Spawned in a `nohup` tree ([`Lineage::detached`]).
+	detached: bool,
+	/// [`crate::sys::proc::now`] when the engine let go of it, read while it
+	/// was still unreaped ([`Tracked`]); `None` while the engine holds it.
+	released: Option<u64>,
+}
+
 impl SpawnLog {
-	/// `pid` was spawned with `lineage`.
-	pub fn record(&self, lineage: Lineage, pid: u32) {
-		if lineage.label != 0 {
-			self.0.lock().spawns.push((lineage.label, pid));
+	/// Record `child`, spawned with `lineage`, and hand it back: on Unix a
+	/// labeled external outside `nohup` comes back [`Tracked`].
+	pub fn track(&self, lineage: Lineage, child: Box<dyn ExtProc>) -> Box<dyn ExtProc> {
+		if lineage.label == 0 {
+			return child;
+		}
+		self.0.lock().spawns.push(Spawn {
+			label:    lineage.label,
+			pid:      child.pid(),
+			group:    child.pgid(),
+			detached: lineage.detached,
+			released: None,
+		});
+		#[cfg(unix)]
+		if !lineage.detached {
+			return Box::new(Tracked { child, log: self.clone(), released: false });
+		}
+		child
+	}
+
+	/// The tracked external `pid` is about to be reaped or let go of.
+	#[cfg(unix)]
+	fn release(&self, pid: u32) {
+		// 0 when the clock cannot be read: no member predates it, so a sweep
+		// leaves the scope alone.
+		let at = crate::sys::proc::now().unwrap_or(0);
+		// Unique: every other unreleased record is of an unreaped process.
+		if let Some(spawn) = self
+			.0
+			.lock()
+			.spawns
+			.iter_mut()
+			.find(|s| s.pid == pid && !s.detached && s.released.is_none())
+		{
+			spawn.released = Some(at);
 		}
 	}
 
@@ -239,18 +312,83 @@ impl SpawnLog {
 			.lock()
 			.spawns
 			.iter()
-			.filter(|&&(label, pid)| labels.contains(&label) && running(pid))
-			.map(|&(_, pid)| pid)
+			.filter(|s| labels.contains(&s.label) && running(s.pid))
+			.map(|s| s.pid)
 			.collect()
 	}
 
 	fn forget(&self, labels: &[u32]) {
-		self
+		self.0.lock().spawns.retain(|s| !labels.contains(&s.label));
+	}
+
+	/// The externals of `labels`, an ended tool's tree, belong to the tree of
+	/// `parent`, the tool it ran in: a process stays in its group when the
+	/// program that started it exits.
+	fn adopt(&self, labels: &[u32], parent: u32) {
+		for spawn in &mut self.0.lock().spawns {
+			if labels.contains(&spawn.label) {
+				spawn.label = parent;
+			}
+		}
+	}
+
+	/// `KILL` what the externals of `labels` left running: each one the
+	/// engine still holds, with every member of the group or session it
+	/// leads. `nohup`'s externals are spared, and so is a process that moved
+	/// to a group or session of its own (a daemon's `setsid`).
+	///
+	/// A scope's id is the external's while the external is unreaped. Later
+	/// it names another scope only once this one emptied and the pid was
+	/// reused, so a member that started before the external was released
+	/// ([`Spawn::released`]) has kept the scope from emptying and every member
+	/// is the external's. A released scope without such a member is left
+	/// alone. Starting in the same clock tick counts as before: reusing the
+	/// pid takes the pid counter a full wrap.
+	#[cfg(unix)]
+	fn sweep(&self, labels: &[u32]) {
+		use crate::sys::proc;
+
+		// (pid, whether it leads its group, released)
+		let spawns: Vec<(i32, bool, Option<u64>)> = self
 			.0
 			.lock()
 			.spawns
-			.retain(|(label, _)| !labels.contains(label));
+			.iter()
+			.filter(|s| !s.detached && labels.contains(&s.label))
+			.filter_map(|s| Some((i32::try_from(s.pid).ok()?, s.group == Some(s.pid), s.released)))
+			.collect();
+		if spawns.is_empty() {
+			return;
+		}
+		let Ok(table) = proc::list() else {
+			return;
+		};
+		let me = std::process::id() as i32;
+		let scope = |id: i32| {
+			table
+				.iter()
+				.filter(move |p| p.pid != me && (p.sid == id || p.pgid == id))
+		};
+		let mut doomed: Vec<&proc::ProcInfo> = Vec::new();
+		for (pid, leads, released) in spawns {
+			if leads {
+				if released.is_none_or(|at| scope(pid).any(|p| p.start <= at)) {
+					doomed.extend(scope(pid));
+				}
+			} else if released.is_none() {
+				// The pid is its only scope (`Sessions::Inherit`), or the group
+				// is another external's.
+				doomed.extend(table.iter().filter(|p| p.pid == pid));
+			}
+		}
+		doomed.sort_unstable_by_key(|p| p.pid);
+		doomed.dedup_by_key(|p| p.pid);
+		proc::signal_each(doomed, libc::SIGKILL);
 	}
+
+	/// Off Unix externals are not watched ([`running`]).
+	#[cfg(not(unix))]
+	const fn sweep(&self, _labels: &[u32]) {}
 
 	/// Measure the externals of `label`, and of the labels started below it.
 	fn measure(&self, label: u32) {
@@ -263,6 +401,68 @@ impl SpawnLog {
 			.lock()
 			.measured
 			.retain(|label| !labels.contains(label));
+	}
+}
+
+/// An external of a labeled tree ([`SpawnLog::track`]): marks its spawn
+/// released when the engine reaps it ([`ExtProc::usage`]) or lets go of it,
+/// before the process is reaped.
+#[cfg(unix)]
+struct Tracked {
+	child:    Box<dyn ExtProc>,
+	log:      SpawnLog,
+	released: bool,
+}
+
+#[cfg(unix)]
+impl Tracked {
+	fn release(&mut self) {
+		if !std::mem::replace(&mut self.released, true) {
+			self.log.release(self.child.pid());
+		}
+	}
+}
+
+#[cfg(unix)]
+impl ExtProc for Tracked {
+	fn pid(&self) -> u32 {
+		self.child.pid()
+	}
+
+	fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
+		self.child.poll_wait(cx)
+	}
+
+	fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
+		self.child.poll_event(cx)
+	}
+
+	fn pgid(&self) -> Option<u32> {
+		self.child.pgid()
+	}
+
+	fn signal(&mut self, sig: Signal) -> io::Result<()> {
+		self.child.signal(sig)
+	}
+
+	fn stop(&mut self) -> io::Result<()> {
+		self.child.stop()
+	}
+
+	fn cont(&mut self) -> io::Result<()> {
+		self.child.cont()
+	}
+
+	fn usage(&mut self) -> Option<ProcUsage> {
+		self.release();
+		self.child.usage()
+	}
+}
+
+#[cfg(unix)]
+impl Drop for Tracked {
+	fn drop(&mut self) {
+		self.release();
 	}
 }
 
@@ -319,6 +519,15 @@ impl Labels {
 			}
 		}
 		self.last
+	}
+
+	/// The label `label` was started under, while that tool runs.
+	fn parent(&self, label: u32) -> Option<u32> {
+		self
+			.parents
+			.iter()
+			.find(|&&(child, _)| child == label)
+			.map(|&(_, parent)| parent)
 	}
 
 	/// `label` and every label started below it.
@@ -636,7 +845,10 @@ impl ToolCalls {
 			};
 			let (_, tool) = self.active.swap_remove(at);
 			self.orphans.extend(tool.pending());
-			self.log.forget(&group);
+			match self.labels.parent(tool.child().label) {
+				Some(parent) => self.log.adopt(&group, parent),
+				None => self.log.forget(&group),
+			}
 			self.labels.release(&group);
 			if let Some(outcome) = answer {
 				shell.complete(id, outcome);
@@ -694,15 +906,18 @@ mod tests {
 		assert_eq!(plain.lookup("xargs".into()), Some(EXTRA));
 		assert_eq!(plain.lookup("sort".into()), None);
 		assert!(plain.native_extra("sort".into()).is_some());
-		let layered = config(&[("PI_GIT_GUARD", "1"), ("PI_DISABLE_NOHUP_BUILTIN", "true")]);
+		let layered = config(&[("PI_GIT_GUARD", "1"), (NOHUP_OFF, "true"), (TIMEOUT_OFF, "true")]);
 		assert_eq!(layered.lookup("git".into()), Some(GIT));
 		assert_eq!(layered.lookup("nohup".into()), None);
+		assert_eq!(layered.lookup("timeout".into()), None);
 		let off = config(&[("PI_SMART_GIT", "false"), ("PI_GIT_GUARD", "0")]);
 		assert_eq!(off.lookup("git".into()), None);
 		let no_utils = config(&[("PI_DISABLE_UUTILS_BUILTINS", "1")]);
 		assert_eq!(no_utils.lookup("xargs".into()), None);
 		assert!(no_utils.native_extra("sort".into()).is_none());
 		assert_eq!(no_utils.lookup("timeout".into()), Some(TIMEOUT));
+		let no_timeout = config(&[(TIMEOUT_OFF, "1")]);
+		assert_eq!(no_timeout.lookup("timeout".into()), None);
 	}
 
 	/// `builtins` lists exactly the names a session started with the same
@@ -717,10 +932,11 @@ mod tests {
 			.map(|(name, _)| name)
 			.chain(["time", "timeout", "nohup", "urlmap"])
 			.collect();
-		for pairs in [&[][..], &[("PI_DISABLE_UUTILS_BUILTINS", "1"), (NOHUP_OFF, "true")], &[
-			("PI_DISABLE_UUTILS_DESTRUCTIVE", "1"),
-			("PI_DISABLE_MV_BUILTIN", "0"),
-		]] {
+		for pairs in [
+			&[][..],
+			&[("PI_DISABLE_UUTILS_BUILTINS", "1"), (NOHUP_OFF, "true"), (TIMEOUT_OFF, "true")],
+			&[("PI_DISABLE_UUTILS_DESTRUCTIVE", "1"), ("PI_DISABLE_MV_BUILTIN", "0")],
+		] {
 			let env: Vec<(BString, BString)> =
 				pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect();
 			let config = ToolConfig::from_env(&env, None, runtime.handle().clone());

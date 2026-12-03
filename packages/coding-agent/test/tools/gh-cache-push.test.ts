@@ -18,6 +18,7 @@ import {
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $ } from "bun";
+import { toolSession } from "../helpers/ucodingagen7";
 
 const REPO = "owner/example";
 const FORK = "contributor/example";
@@ -49,10 +50,7 @@ function cached(repo: string): string | undefined {
 }
 
 function bash(): BashTool {
-	const session: ToolSession = {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => null,
+	const session: ToolSession = toolSession(cwd, {
 		getSessionId: () => cwd,
 		getSessionSpawns: () => "*",
 		asyncJobManager: manager,
@@ -61,13 +59,13 @@ function bash(): BashTool {
 			"bashInterceptor.enabled": false,
 			"bash.direnv": "off",
 		}),
-	};
+	});
 	return new BashTool(session);
 }
 
 async function run(command: string, options: { exitCode?: number; cwd?: string } = {}): Promise<void> {
 	vi.spyOn(bashExecutor, "executeBash").mockResolvedValue(exited(options.exitCode ?? 0));
-	await bash().execute("push", { command, cwd: options.cwd });
+	await bash().execute("push", { command: options.cwd ? `cd ${options.cwd} && ${command}` : command });
 }
 
 beforeEach(async () => {
@@ -96,6 +94,10 @@ afterEach(async () => {
 describe("bash git push cache invalidation", () => {
 	it("drops the pushed repo's PR rows for every credential so the next diff read fetches the new head", async () => {
 		const text = vi.spyOn(github, "text").mockResolvedValue("diff --git a/old.ts b/old.ts\n");
+		vi.spyOn(github, "json").mockResolvedValue({
+			baseRefOid: "base-sha",
+			headRefOid: "head-sha",
+		} as never);
 		await getOrFetchPrDiff({ cwd, repo: REPO, number: 7 });
 		seed(REPO, "other-credential");
 		putCached({ repo: REPO, kind: "issue", number: 7, includeComments: false, payload: {}, rendered: "issue" });

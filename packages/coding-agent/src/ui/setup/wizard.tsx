@@ -73,6 +73,11 @@ export interface SetupWizardProps {
 	readonly now: Accessor<number>;
 	/** Terminal rows (the wizard fills the screen). */
 	readonly rows: Accessor<number>;
+	/**
+	 * Play the splash, its dissolve into the first scene and the outro (default true). False
+	 * (`tui.motion` reduced or none) opens on the first scene and ends right after the last.
+	 */
+	readonly animate?: boolean;
 	/** Move keyboard focus (the shell's): the wizard keeps it on the current scene's target. */
 	focus?(node: UiNode): void;
 	/** Setup finished (outro over or dismissed). */
@@ -88,11 +93,14 @@ export class SetupWizardModel {
 	/** When the outro began; undefined before it. */
 	readonly outroAt = signal<number | undefined>(undefined);
 	readonly done = signal(false);
+	readonly animate: boolean;
 	readonly #props: SetupWizardProps;
 
 	constructor(props: SetupWizardProps) {
 		this.#props = props;
 		this.start = untrack(props.now);
+		this.animate = props.animate ?? true;
+		if (!this.animate) this.splashEnd.set(this.start);
 	}
 
 	get scenes(): readonly SetupScene[] {
@@ -126,8 +134,12 @@ export class SetupWizardModel {
 		else this.exit();
 	}
 
-	/** Leave setup (Ctrl+C, native `exit`, last scene done): the outro, from its start even when it already plays. */
+	/**
+	 * Leave setup (Ctrl+C, native `exit`, last scene done): the outro, from its start even when it
+	 * already plays; done at once without animation.
+	 */
 	exit(): void {
+		if (!this.animate) return this.finish();
 		batch(() => {
 			if (untrack(this.splashEnd) === undefined) this.splashEnd.set(untrack(this.#props.now));
 			this.outroAt.set(untrack(this.#props.now));
@@ -259,7 +271,7 @@ function SceneFrame(props: {
 			subtitle: current.subtitle || undefined,
 			step: `Setup step ${model.index() + 1} of ${model.scenes.length}`,
 			footer: props.footer(),
-			dissolve: { from: model.dissolveFrom(), ms: DISSOLVE_MS, splashStart: model.start },
+			dissolve: { from: model.dissolveFrom(), ms: model.animate ? DISSOLVE_MS : 0, splashStart: model.start },
 		};
 	};
 	return (

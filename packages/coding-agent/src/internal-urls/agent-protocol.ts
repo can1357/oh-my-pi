@@ -30,12 +30,13 @@ import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/per
 import { IrcBus } from "../irc/bus";
 import { executeSend, isIrcEnabled } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
-import { formatPeerAddress, type PeerAddress } from "../irc/mesh-protocol";
+import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
 import { cfgTaskAgentModelOverrides, cfgTaskCrossInstance, cfgTaskDisabledAgents } from "../task/settings";
 import { spawnDenial } from "../task/spawn-policy";
-import { CLI_THINKING_LEVELS, parseCliThinkingLevel } from "../thinking/levels";
+import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
+import { parseCliThinkingLevel } from "../thinking/levels";
 import type { ToolSession } from "../tools";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
@@ -72,6 +73,50 @@ function pidTarget(url: InternalUrl): PidTarget | undefined {
 	if (id && /[/\\\0]/.test(id)) throw new Error("Invalid agent ID in PID-qualified URL.");
 	const pid = Number(host);
 	return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === process.pid };
+}
+
+/**
+ * One roster entry per instance: `- agent://<pid> (<status>): <title>`, then
+ * what that instance advertises of its cwd, session and last activity.
+ */
+function peerLines(peers: MeshPeer[], now: number): string {
+	return peers
+		.map(peer => {
+			const head = `- agent://${peer.pid} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`;
+			const details: string[] = [];
+			if (peer.cwd) details.push(`cwd ${peer.cwd}`);
+			if (peer.sessionFile) details.push(`session ${peer.sessionFile}`);
+			else if (peer.sessionId) details.push(`session ${peer.sessionId} (not persisted)`);
+			if (peer.lastActivity !== undefined) {
+				details.push(`last activity ${formatDuration(Math.max(0, now - peer.lastActivity))} ago`);
+			}
+			return details.length > 0 ? `${head}\n  ${details.join(" · ")}` : head;
+		})
+		.join("\n");
+}
+
+/** {@link MeshPeer} as `agent://peers?json` lists it: a stable shape for external tools. */
+function peerJson(peer: MeshPeer) {
+	return {
+		pid: peer.pid,
+		project: peer.project,
+		cwd: peer.cwd ?? null,
+		sessionId: peer.sessionId ?? null,
+		sessionFile: peer.sessionFile,
+		status: peer.status,
+		lastActivity: peer.lastActivity ?? null,
+		title: peer.title ?? null,
+		agents: peer.agents,
+	};
+}
+
+/** {@link peerLines} under one heading per project, `own` first. */
+function peersByProject(peers: MeshPeer[], own: string | undefined, now: number): string {
+	const groups = [...Map.groupBy(peers, peer => peer.project)];
+	groups.sort(([a], [b]) => Number(b === own) - Number(a === own) || a.localeCompare(b));
+	return groups
+		.map(([project, group]) => `## ${project}${project === own ? " (this project)" : ""}\n${peerLines(group, now)}`)
+		.join("\n\n");
 }
 
 function crossInstanceEnabled(context?: ResolveContext): boolean {
@@ -428,13 +473,34 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		});
 	}
 
-	/** Roster of the other omp instances in this project. */
+	/**
+	 * Roster of the other omp instances: this project's, or every project's with
+	 * `?all`. `?json` lists them as a JSON array of {@link peerJson} instead.
+	 */
 	#resolvePeers(url: InternalUrl): InternalResource {
-		const peers = agentMesh()?.peers() ?? [];
-		const content =
-			peers.length === 0
-				? "No other omp instances in this project.\n"
-				: `${peers.map(peer => `- agent://${peer.pid} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`).join("\n")}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent.\n`;
+		const mesh = agentMesh();
+		const all = url.searchParams.has("all");
+		const peers = mesh?.peers({ allProjects: all }) ?? [];
+		if (url.searchParams.has("json")) {
+			const content = `${JSON.stringify(peers.map(peerJson), null, 2)}\n`;
+			return {
+				url: url.href,
+				content,
+				contentType: "application/json",
+				size: Buffer.byteLength(content, "utf-8"),
+				notes: [`This instance: ${process.pid}`],
+				shape: "value",
+			};
+		}
+		const allHint = "agent://peers?all lists every project's.";
+		let content: string;
+		if (peers.length === 0) {
+			content = all ? "No other omp instances.\n" : `No other omp instances in this project; ${allHint}\n`;
+		} else {
+			const now = Date.now();
+			const list = all ? peersByProject(peers, mesh?.project, now) : peerLines(peers, now);
+			content = `${list}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent; agent://peers?json lists the same as JSON.${all ? "" : ` ${allHint}`}\n`;
+		}
 		return {
 			url: url.href,
 			content,
@@ -449,7 +515,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	async #resolvePeer(url: InternalUrl, target: PidTarget): Promise<InternalResource> {
 		const { pid, id } = target.address;
 		const peer = agentMesh()?.peer(pid);
-		if (!peer) throw new Error(`No omp instance with pid ${pid} in this project. List them with agent://peers`);
+		if (!peer) throw new Error(`No live omp instance with pid ${pid}. List them with agent://peers?all`);
 		const sessionFile = peer.sessionFile;
 		if (!sessionFile) throw new Error(`Instance ${pid} has no session file; its agents cannot be read.`);
 		if (!id) {

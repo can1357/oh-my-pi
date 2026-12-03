@@ -7,8 +7,8 @@ import {
 	isEisdir,
 	isEnoent,
 	isEnotdir,
+	isRecord,
 	parseJsonlLenient,
-	peekFile,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { Semaphore } from "../task/parallel";
@@ -27,7 +27,7 @@ import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
-import { SESSION_HEADER_READ_LIMIT, sessionHeaderIdFromPrefix } from "./session-header-id";
+import { readSessionHeaderPrefix } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
 	parseTitleSlotLine,
@@ -182,28 +182,10 @@ export function parseSessionContent(content: string): SessionLoadResult {
 	};
 }
 
-/** First read; holds the title slot and any real header, so the full limit is read only for outliers. */
-const SESSION_HEADER_FIRST_READ = 16 * 1024;
-
-/** {@link sessionHeaderIdFromPrefix} result when the window ends inside the first record. */
-const HEADER_INCOMPLETE = Symbol("header-incomplete");
-
-/**
- * The session id in `filePath`'s header, or `undefined` when there is no file
- * there or it does not start with a valid session header. Reads
- * {@link SESSION_HEADER_FIRST_READ} bytes, and up to
- * {@link SESSION_HEADER_READ_LIMIT} only when the first record runs past them.
- */
+/** Read the session id from the header without parsing the rest of the transcript. */
 export async function readSessionHeaderId(filePath: string): Promise<string | undefined> {
 	try {
-		const id = await peekFile(filePath, SESSION_HEADER_FIRST_READ, prefix =>
-			prefix.length < SESSION_HEADER_FIRST_READ
-				? sessionHeaderIdFromPrefix(prefix)
-				: (sessionHeaderIdFromPrefix(prefix) ?? HEADER_INCOMPLETE),
-		);
-		if (id !== HEADER_INCOMPLETE) return id;
-		const full = await peekFile(filePath, SESSION_HEADER_READ_LIMIT, prefix => sessionHeaderIdFromPrefix(prefix));
-		return full ?? undefined;
+		return (await readSessionHeaderPrefix(filePath))?.header.id;
 	} catch (err) {
 		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
 		throw err;
@@ -591,11 +573,43 @@ function hasImageUrl(value: unknown): value is { image_url: string } {
 
 /** A persisted blob reference and the field that holds it. */
 interface BlobRefSite {
-	holder: Record<string, unknown>;
-	key: string;
 	ref: string;
-	/** Provider image URLs persist the whole data URL; image payloads persist bare base64. */
+	/** Provider image URLs and text records persist the whole string; image payloads persist bare base64. */
 	asDataUrl: boolean;
+	/** Store the resolved data in place; a blob that is gone resolves to `ref` itself. */
+	settle(data: string): void;
+}
+
+function fieldSite(holder: Record<string, unknown>, key: string, ref: string, asDataUrl: boolean): BlobRefSite {
+	return {
+		ref,
+		asDataUrl,
+		settle: data => {
+			holder[key] = data;
+		},
+	};
+}
+
+/**
+ * Sites for a Cursor assistant turn's externalized server records. A record whose blob is gone voids the turn's
+ * payload: the provider then rebuilds the turn from its content, rather than sending a storage ref as a record.
+ */
+function collectCursorRecordSites(message: Record<string, unknown>, sites: BlobRefSite[]): void {
+	const payload = message.providerPayload;
+	if (!isRecord(payload) || payload.type !== "cursorHistory" || !Array.isArray(payload.records)) return;
+	const records: unknown[] = payload.records;
+	for (let index = 0; index < records.length; index++) {
+		const ref = records[index];
+		if (typeof ref !== "string" || !isBlobRef(ref)) continue;
+		sites.push({
+			ref,
+			asDataUrl: true,
+			settle: data => {
+				if (isBlobRef(data)) delete message.providerPayload;
+				else records[index] = data;
+			},
+		});
+	}
 }
 
 /**
@@ -604,7 +618,7 @@ interface BlobRefSite {
  */
 function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string): void {
 	if (key !== "frames" && isExternalizableImagePosition(value, key) && isBlobRef(value.data)) {
-		sites.push({ holder: value, key: "data", ref: value.data, asDataUrl: false });
+		sites.push(fieldSite(value, "data", value.data, false));
 		return;
 	}
 
@@ -616,12 +630,14 @@ function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string)
 	if (typeof value !== "object" || value === null) return;
 	const holder = value as Record<string, unknown>;
 	if (holder.type === "image_generation_call" && typeof holder.result === "string" && isBlobRef(holder.result)) {
-		sites.push({ holder, key: "result", ref: holder.result, asDataUrl: false });
+		sites.push(fieldSite(holder, "result", holder.result, false));
 	}
 
 	if (hasImageUrl(value) && isBlobRef(value.image_url)) {
-		sites.push({ holder, key: "image_url", ref: value.image_url, asDataUrl: true });
+		sites.push(fieldSite(holder, "image_url", value.image_url, true));
 	}
+
+	if (holder.role === "assistant") collectCursorRecordSites(holder, sites);
 
 	for (const childKey in holder) collectBlobRefSites(holder[childKey], sites, childKey);
 }
@@ -700,7 +716,7 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 				})();
 				resolved.set(key, data);
 			}
-			site.holder[site.key] = await data;
+			site.settle(await data);
 		}),
 	);
 }
@@ -729,7 +745,7 @@ export function resolveBlobRefsInEntriesSync(entries: FileEntry[], blobStore: Bl
 				: resolveImageDataSync(blobStore, site.ref);
 			resolved.set(key, data);
 		}
-		site.holder[site.key] = data;
+		site.settle(data);
 	}
 }
 

@@ -73,8 +73,9 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 				{ label: "normal" },
 				{
 					label: "fast + advisor active",
-					facts: { fastMode: true, advisor: { status: "running", yielded: false } },
+					facts: { fastTier: "priority", advisor: { status: "running", yielded: false } },
 				},
+				{ label: "ultrafast", facts: { fastTier: "ultrafast" } },
 				{ label: "advisor warning", facts: { advisor: { status: "quota_exhausted", yielded: false } } },
 				{ label: "advisor error", facts: { advisor: { status: "error", yielded: false } } },
 				{ label: "advisor idle", facts: { advisor: { status: "idle", yielded: false } } },
@@ -106,8 +107,7 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 				goal: { enabled: true, paused, status, tokensUsed: 12_400, tokenBudget: 50_000, showBudget: true },
 			});
 			return [
-				{ label: "active", facts: { plan: { enabled: true, paused: false } } },
-				{ label: "warning / paused", facts: { plan: { enabled: true, paused: true } } },
+				{ label: "active", facts: { plan: true } },
 				{ label: "prewalk active", facts: { plan: undefined, prewalk: true } },
 				{ label: "vibe active", facts: { plan: undefined, vibe: true } },
 				{ label: "loop active", facts: { plan: undefined, loop: { state: "running", limit: LOOP_LIMIT } } },

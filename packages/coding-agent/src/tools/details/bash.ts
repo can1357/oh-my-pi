@@ -5,17 +5,20 @@ import type { SpotlightDetails } from "./spotlight";
 import { type ToolCommandRenderDispatch } from "./tool-commands";
 
 /**
- * LLM-facing footer appended when a tool call becomes a background job. It states the job's kill
- * deadline (`timeoutSec`, `undefined` when disabled) so the model knows the job will die at it before
- * it waits on the result. The deadline counts the job's whole run time, not time left from now: an
- * auto-backgrounded call has already spent its foreground wait. `reason` names why a call left the
- * foreground before its threshold (`incoming message`).
+ * Reports the effective timeout for a newly backgrounded call (`undefined` when disabled),
+ * not time remaining or an exit status. `reason` explains an early handoff from the foreground.
  */
 export function formatBackgroundNotice(jobId: string, timeoutSec: number | undefined, reason?: string): string {
-	const deadline = timeoutSec === undefined ? "no deadline" : `killed at ${timeoutSec}s total`;
+	const deadline = timeoutSec === undefined ? "no deadline" : `deadline ${timeoutSec}s total`;
 	const why = reason ? ` (${reason})` : "";
 	return `[backgrounded as ${jobId}${why}, ${deadline}; result arrives as follow-up; never poll]`;
 }
+
+/**
+ * The most consequential work a bash run did through the embedded shell's filesystem, least to most:
+ * read files or listed directories, created/changed/removed entries, ran a program outside the shell.
+ */
+export type BashAccess = "read" | "write" | "execute";
 
 /** Shell execution metadata used by transcript rendering. */
 export interface BashToolDetails {
@@ -30,6 +33,8 @@ export interface BashToolDetails {
 	exitCode?: number;
 	/** True when the command was killed by its timeout deadline (not a failure). */
 	timedOut?: boolean;
+	/** True when the shell stopped delivering output before the command's output ended, so the output lacks its tail. */
+	outputIncomplete?: boolean;
 	/** Text the command wrote to `out://`, oldest first; transcripts draw each as a reply after the call. */
 	replies?: string[];
 	/**
@@ -47,6 +52,14 @@ export interface BashToolDetails {
 	cdSeparator?: ";";
 	/** Tool command invocations of this run, in invocation order. */
 	toolCommands?: ToolCommandRenderDispatch[];
+	/** What the run did through the embedded shell's filesystem; absent when it touched nothing or was not observed. */
+	access?: BashAccess;
+	/**
+	 * Files the run's builtins and redirections changed, each as the tool that would have made the change
+	 * shows it: an `edit` dispatch (diff) for a file that existed before the run, a `write` dispatch
+	 * (content) for one it created. Only eligible text up to 4 MiB in the destination Git worktree.
+	 */
+	changes?: ToolCommandRenderDispatch[];
 	/** What the session's Spotlight shaping did to the output. */
 	spotlight?: SpotlightDetails;
 	/** Live ACP update only; completed results refer to released terminals. */
@@ -85,6 +98,15 @@ export function formatWallTimeNotice(wallTimeMs: number): string {
 export function formatTimeoutNotice(timeoutMs?: number): string {
 	if (timeoutMs === undefined) return "timed out";
 	return `timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s`;
+}
+
+/**
+ * Body of the notice on a run whose output stream stopped before the command's output ended (the native bridge
+ * gave up on a stalled or failed consumer and discarded the rest); callers bracket it, as `OutputSink.dump` does.
+ */
+export function formatOutputIncompleteNotice(exitCode: number | undefined): string {
+	const status = exitCode === undefined ? "" : `; exit code ${exitCode} is still the command's own`;
+	return `output incomplete: the shell stopped delivering output before the command finished, later output was lost${status}`;
 }
 
 /** Formats the notice bash and eval add when the requested `timeout` was clamped. */

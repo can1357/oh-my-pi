@@ -15,10 +15,10 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine, selectList } from "@oh-my-pi/pi-tui/term/painters/prefs";
-import { nodeState } from "@oh-my-pi/pi-tui/term/painters/state";
-import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
+import { defineRoleWidget, nodeState } from "@oh-my-pi/pi-tui/term/widgets";
 import { padTo, sliceColumns, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import { bindingGlyph, keyGlyph } from "../panels/common";
 import { appExternalEditorKeys, appFollowUpKeys } from "../../../config/keybindings/matchers";
 import { canonicalKeyId } from "../../../config/keybindings/key-id";
@@ -71,6 +71,7 @@ export type AdvisorScreenLook =
 			readonly rows: readonly AdvisorModelRow[];
 			/** Selected model id (`provider/id`). */
 			readonly selected: string | undefined;
+			readonly warning?: string;
 			readonly detail: string;
 	  }
 	| { readonly k: "editor"; readonly title: string; readonly text: string; readonly cursor: number };
@@ -191,7 +192,8 @@ function previewLines(theme: Theme, lines: readonly AdvisorPreviewLine[], width:
 			for (const part of wrapped) out.push(truncate(style(line, part), width));
 			continue;
 		}
-		const text = line.label === undefined ? style(line, line.text) : `${theme.fg("dim", line.label)} ${line.text}`;
+		const text =
+			line.label === undefined ? style(line, line.text) : `${theme.fg("dim", line.label)} ${style(line, line.text)}`;
 		out.push(truncate(text, width));
 	}
 	return out;
@@ -224,7 +226,7 @@ function modelRows(
 	rows.push(
 		` ${theme.fg("accent", "🔍")} > ${inputLine(screen.query, screen.cursor, Math.max(1, width - visibleWidth(search)), "")}`,
 	);
-	rows.push("");
+	rows.push(screen.warning ? truncate(theme.fg("warning", `  ${screen.warning}`), width) : "");
 	ids.push(undefined, undefined);
 	// Window of MODEL_ROWS rows keeping the selection in view.
 	const selectedAt = screen.rows.findIndex(row => !row.sep && row.id === screen.selected);
@@ -270,8 +272,6 @@ interface TextRow {
 	readonly last: boolean;
 }
 
-const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
 /**
  * Word-wrap `text` to `width` cells. Blanks and every wide (CJK) grapheme are
  * break opportunities; blanks at a break vanish into it; a word wider than a
@@ -285,7 +285,7 @@ function layoutEditorText(text: string, width: number): TextRow[] {
 		const line = lines[l]!;
 		// Runs of blanks, runs of narrow non-blanks, and each wide grapheme alone.
 		const tokens: { start: number; end: number; width: number; blank: boolean; wide: boolean }[] = [];
-		for (const { segment, index } of graphemeSegmenter.segment(line)) {
+		for (const { segment, index } of segmentGraphemes(line)) {
 			const cells = Bun.stringWidth(segment);
 			const blank = /^\s+$/.test(segment);
 			const wide = !blank && cells >= 2;
@@ -323,7 +323,7 @@ function layoutEditorText(text: string, width: number): TextRow[] {
 				textEnd = token.end;
 				continue;
 			}
-			for (const { segment, index } of graphemeSegmenter.segment(line.slice(token.start, token.end))) {
+			for (const { segment, index } of segmentGraphemes(line.slice(token.start, token.end))) {
 				const cells = Bun.stringWidth(segment);
 				const at = token.start + index;
 				if (rowWidth + cells > width && rowWidth > 0) close(at === token.start ? textEnd : at, at);

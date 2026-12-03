@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/pi-coding-agent",
-	"version": "19.2.1",
+	"version": "19.4.2",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"keywords": [
 		"agent",
@@ -15,7 +15,10 @@
 		"url": "https://github.com/can1357/oh-my-pi/issues"
 	},
 	"license": "MIT",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"author": {
+		"name": "Stencil Labs, Inc.",
+		"url": "https://stencil.so"
+	},
 	"contributors": [
 		"Mario Zechner"
 	],
@@ -38,7 +41,6 @@
 		"dist/CHANGELOG-*.md",
 		"dist/*.node",
 		"dist/*.json-*.zst",
-		"dist/perturbation-pool.json-*.txt",
 		"scripts",
 		"examples",
 		"README.md",
@@ -64,6 +66,10 @@
 		"./async/*": {
 			"types": "./src/async/*.ts",
 			"import": "./src/async/*.ts"
+		},
+		"./autolearn/settings": {
+			"types": "./src/autolearn/settings.ts",
+			"import": "./src/autolearn/settings.ts"
 		},
 		"./autoresearch": {
 			"types": "./src/autoresearch/index.ts",
@@ -333,6 +339,22 @@
 			"types": "./src/if-bench/*.ts",
 			"import": "./src/if-bench/*.ts"
 		},
+		"./wm-bench": {
+			"types": "./src/wm-bench/index.ts",
+			"import": "./src/wm-bench/index.ts"
+		},
+		"./wm-bench/*": {
+			"types": "./src/wm-bench/*.ts",
+			"import": "./src/wm-bench/*.ts"
+		},
+		"./size-bench": {
+			"types": "./src/size-bench/index.ts",
+			"import": "./src/size-bench/index.ts"
+		},
+		"./size-bench/*": {
+			"types": "./src/size-bench/*.ts",
+			"import": "./src/size-bench/*.ts"
+		},
 		"./eval/js/*": {
 			"types": "./src/eval/js/*.ts",
 			"import": "./src/eval/js/*.ts"
@@ -449,6 +471,10 @@
 			"types": "./src/registry/*.ts",
 			"import": "./src/registry/*.ts"
 		},
+		"./atoms": {
+			"types": "./src/atoms/index.ts",
+			"import": "./src/atoms/index.ts"
+		},
 		"./secrets": {
 			"types": "./src/secrets/index.ts",
 			"import": "./src/secrets/index.ts"
@@ -557,7 +583,6 @@
 		"@oh-my-pi/pi-wire": "catalog:",
 		"@oh-my-pi/snapcompact": "catalog:",
 		"@opentelemetry/api": "catalog:",
-		"@opentelemetry/api-logs": "catalog:",
 		"@opentelemetry/context-async-hooks": "catalog:",
 		"@opentelemetry/exporter-logs-otlp-proto": "catalog:",
 		"@opentelemetry/exporter-metrics-otlp-proto": "catalog:",
@@ -565,13 +590,14 @@
 		"@opentelemetry/resources": "catalog:",
 		"@opentelemetry/sdk-logs": "catalog:",
 		"@opentelemetry/sdk-metrics": "catalog:",
-		"@opentelemetry/sdk-trace-base": "catalog:",
-		"@opentelemetry/sdk-trace-node": "catalog:",
-		"axe-core": "4.13.0",
-		"puppeteer-core": "catalog:"
+		"@opentelemetry/sdk-trace": "catalog:",
+		"axe-core": "4.14.1",
+		"puppeteer-core": "catalog:",
+		"yaml": "catalog:"
 	},
 	"devDependencies": {
-		"@types/bun": "catalog:"
+		"@types/bun": "catalog:",
+		"resedit": "3.1.1"
 	},
 	"engines": {
 		"bun": ">=1.4.4"

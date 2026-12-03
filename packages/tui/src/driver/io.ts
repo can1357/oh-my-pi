@@ -33,11 +33,9 @@ export interface TerminalIdentity {
 	readonly notify: NotifyProtocol;
 	/** The terminal confirmed structured OSC 99 notifications (title/body) to the startup probe. */
 	readonly richNotifications: boolean;
-	/** The terminal took the bundled private-use icons over the Glyph Protocol (they render without a patched font). */
-	readonly glyphs: boolean;
 }
 
-/** Bytes the writer must emit around alternate-screen switches so key reporting survives them. */
+/** Bytes the writer must emit around alternate-screen switches so key reporting and alternate scroll survive them. */
 export interface KeyboardScreenModes {
 	/** Append right after `CSI ? 1049 h`. */
 	readonly enterAlt: string;
@@ -65,7 +63,7 @@ export interface TerminalInput extends Pick<
 	stop(): void;
 	/** Current alternate-screen keyboard bytes (they change once the keyboard probe settles). */
 	keyboardScreenModes(): KeyboardScreenModes;
-	setMouse(tracking: MouseTracking): void;
+	setMouse(tracking: MouseTracking, reportFocus?: boolean): void;
 	/** Re-query the background color (OSC 11); the answer arrives through `onCapabilities`. */
 	refreshAppearance(): void;
 	/** Ask for the cursor position (CPR); null when the terminal does not answer in time. */

@@ -33,9 +33,12 @@ import {
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils";
+import type { RichTextTermChip } from "../../../atoms";
+import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel } from "../../keys/hints";
 import { hexFg, paddedText, propsOf, termOf } from "./fill";
+import { paintRichTextChips } from "./user";
 import { imageLink } from "../tools/file-common";
 
 /** Facets of the hidden-thinking pulse. */
@@ -51,6 +54,7 @@ interface AssistantTerm {
 
 interface ProseTerm {
 	source?: string;
+	chips?: readonly RichTextTermChip[];
 	links?: ReadonlyMap<string, string>;
 	deferFigures?: boolean;
 }
@@ -118,8 +122,9 @@ interface MarkdownNode extends UiNode {
 function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean): ReplyFrame {
 	const props = propsOf<{ text: string; stream: boolean; tone: string }>(child);
 	const term = termOf<ProseTerm>(child);
-	const source = term.source ?? props.text ?? "";
 	const { width, theme, hyperlinks } = cx;
+	const text = term.source ?? props.text ?? "";
+	const source = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
 	const paddingX = terminalPaddingX();
 	const textStyle = thinking
 		? "thinkingText em"
@@ -151,7 +156,12 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		textStyle,
 		stream: props.stream === true,
 		hyperlinks,
-		linkTarget: links?.size ? href => links.get(href) : undefined,
+		linkTarget: links?.size
+			? href => {
+					const target = links.get(href);
+					return target === undefined || providerDisplayText(target) !== target ? undefined : target;
+				}
+			: undefined,
 		linkSchemes: schemes?.length ? schemes : undefined,
 	});
 	if (schemes?.length) {
@@ -233,13 +243,24 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	for (const child of node.children()) {
 		const role = propsOf<{ role: string }>(child).role ?? "";
 		const key = child.key() ?? "";
-		if (role === "omp.embed" || role === "omp.figure.svg" || role === "omp.figure.code") {
+		if (role === "omp.figure.chart.pending") {
+			// A late chart goes here, not after prose already committed to scrollback.
+			deferredAt = Math.min(deferredAt, rows.length);
+			afterFigure = rendered;
+		} else if (
+			role === "omp.embed" ||
+			role === "omp.figure.svg" ||
+			role === "omp.figure.code" ||
+			role === "omp.figure.chart"
+		) {
 			const figure = cx.paint(child, cx.width);
 			if (figure.rows.length > 0) {
 				if (rendered) rows.push("");
 				rows.push(...figure.rows);
 				rendered = true;
 				afterFigure = true;
+			} else if (role === "omp.figure.chart") {
+				afterFigure = rendered;
 			}
 		} else if (child.kind === "md") {
 			const frame = markdownRows(child, cx, false);

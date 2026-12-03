@@ -1,13 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../../registry/agent-lifecycle";
-import {
-	AgentRegistry,
-	type AgentRegistryApi,
-	MAIN_AGENT_ID,
-	type AgentRef,
-	type RegistryEvent,
-} from "../../registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID, type RegistryEvent } from "../../registry/agent-registry";
 import { type AgentViewSession, isAgentViewSession } from "../../session/agent-session-handle";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { sameMessageContent, sessionMessagePersistenceKey } from "../../session/turn-persistence";
@@ -36,28 +30,6 @@ function replayedIncludes(replayed: ReadonlyMap<unknown, readonly AgentMessage[]
 }
 
 /**
- * Pick the most recently active focusable subagent. Advisors are read-only
- * transcripts and killed agents wait for an explicit revive, so neither is
- * cycled to; the main session is the view itself, not a focus target. A focused caller passes
- * its id to cycle to the next-most-recent agent (wrapping), so repeated
- * presses walk the roster instead of sticking on the newest row.
- */
-export function pickRecentFocusableAgentId(refs: readonly AgentRef[], currentId?: string): string | undefined {
-	const ordered = refs
-		.filter(ref => ref.id !== MAIN_AGENT_ID && ref.kind !== "advisor" && ref.status !== "aborted")
-		.filter(ref => ref.status === "running" || ref.status === "idle" || ref.status === "parked")
-		.toSorted(
-			(a, b) =>
-				b.lastActivity - a.lastActivity || b.createdAt - a.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-		);
-	if (ordered.length === 0) return undefined;
-	if (!currentId) return ordered[0]?.id;
-	const currentIndex = ordered.findIndex(ref => ref.id === currentId);
-	if (currentIndex === -1) return ordered[0]?.id;
-	return ordered[(currentIndex + 1) % ordered.length]?.id;
-}
-
-/**
  * SessionFocusController - Weak retargeting primitive between the rendering/
  * input layer and the AgentSession it displays.
  *
@@ -76,6 +48,8 @@ export class SessionFocusController {
 	#attachGeneration = 0;
 	/** Monotonic focus-request id: a request that resolves after a newer one drops instead of clobbering the view. */
 	#focusRequestSeq = 0;
+	/** Agent last reported through `agent_view_changed`; undefined for the main session. */
+	#shownAgentId: string | undefined;
 
 	constructor(
 		private ctx: InteractiveModeContext,
@@ -272,6 +246,7 @@ export class SessionFocusController {
 			if (generation !== this.#attachGeneration) return;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.updateEditorBorderColor();
+			this.#reportViewChange(target);
 		} catch (error) {
 			if (generation === this.#attachGeneration) {
 				this.#focusedAgentId = undefined;
@@ -290,6 +265,20 @@ export class SessionFocusController {
 			}
 			throw error;
 		}
+	}
+
+	/** Tell the main session's extensions which agent the view now shows, once per actual change. */
+	#reportViewChange(target: AgentViewSession): void {
+		const agentId = this.#focusedAgentId;
+		const previousAgentId = this.#shownAgentId;
+		if (agentId === previousAgentId) return;
+		this.#shownAgentId = agentId;
+		void this.ctx.session.extensionRunner?.emit({
+			type: "agent_view_changed",
+			agentId,
+			previousAgentId,
+			sessionId: target.sessionManager.getSessionId(),
+		});
 	}
 
 	/**

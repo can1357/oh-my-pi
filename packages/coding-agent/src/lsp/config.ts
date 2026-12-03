@@ -27,6 +27,8 @@ export interface LspConfig {
 	nested?: { cwd: string; servers: Record<string, ServerConfig> };
 	/** Servers a project marker called for whose binary does not resolve, with the command looked up. */
 	unresolved?: Record<string, ServerConfig>;
+	/** Source policy this config was loaded under; nested servers resolve with it. */
+	policy?: LspSourcePolicy;
 }
 
 // =============================================================================
@@ -295,21 +297,20 @@ export interface ResolveCommandOptions extends Pick<WhichOptions, "cache" | "PAT
 
 /**
  * Resolve a command to an executable path.
- * Checks project-local bin directories first, then falls back to $PATH.
+ * Checks project-local bin directories first (bare names only), then falls back to $PATH.
  *
  * @param command - The command name (e.g., "typescript-language-server")
  * @param cwd - Working directory to search from
  * @returns Absolute path to the executable, or null if not found
  */
 export function resolveCommand(command: string, cwd: string, options?: ResolveCommandOptions): string | null {
-	if (options?.localRoots) {
-		for (const root of options.localRoots) {
+	// A path-like command names one file; joining it onto a project bin dir would turn
+	// `/usr/bin/x` into `<root>/node_modules/.bin/usr/bin/x`.
+	if (!command.includes("/") && !command.includes("\\")) {
+		for (const root of options?.localRoots ?? [cwd]) {
 			const resolved = resolveCommandFromLocalRoot(command, root);
 			if (resolved) return resolved;
 		}
-	} else {
-		const resolved = resolveCommandFromLocalRoot(command, cwd);
-		if (resolved) return resolved;
 	}
 
 	if (!options) return $which(command);
@@ -444,6 +445,8 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
  * 5. Auto-detect from project markers + available binaries
  *
  * Config files are merged from lowest to highest priority; later files override earlier settings.
+ * `policy.projectConfig: false` drops sources 1-2 (and project-scoped plugins);
+ * `policy.localBinaries: false` resolves server binaries from PATH only.
  *
  * Config file format (JSON or YAML):
  * ```json
@@ -465,14 +468,37 @@ function marketplaceConfigSource(root: ClaudePluginRoot): ConfigFileSource<Norma
  * }
  * ```
  */
-export function loadConfig(cwd: string): LspConfig {
+/** Default idle shutdown for language servers; `idleTimeoutMs: 0` (or negative) disables it. */
+export const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+
+/** Which project-controlled sources LSP config loading may use (`lsp.projectConfig`, `lsp.localBinaries`). */
+export interface LspSourcePolicy {
+	/** Load server definitions from project files and project-scoped plugins. */
+	projectConfig: boolean;
+	/** Resolve server binaries from project-local bin directories before PATH. */
+	localBinaries: boolean;
+}
+
+/** The policy the `lsp.projectConfig` / `lsp.localBinaries` defaults yield. Callers with a session pass its operator policy. */
+export const DEFAULT_LSP_SOURCE_POLICY: Readonly<LspSourcePolicy> = { projectConfig: true, localBinaries: true };
+
+/** User-level sources only: what the idle checker falls back to when no session loaded a config for a cwd. */
+const USER_ONLY_SOURCE_POLICY: Readonly<LspSourcePolicy> = { projectConfig: false, localBinaries: false };
+
+/** Lookup roots for project-local binaries: none when the policy forbids them. */
+function localRootsFor(policy: LspSourcePolicy, roots: readonly string[]): ResolveCommandOptions {
+	return { localRoots: policy.localBinaries ? roots : [] };
+}
+
+export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
 	let mergedServers = coerceServerConfigs(DEFAULTS);
 
 	const configSources = configFileSources("lsp", cwd, adaptConfig, {
 		pluginRootSource: marketplaceConfigSource,
+		project: policy.projectConfig,
 	}).reverse();
 
-	let idleTimeoutMs: number | undefined;
+	let idleTimeoutMs: number = DEFAULT_IDLE_TIMEOUT_MS;
 	for (const source of configSources) {
 		const parsed = source.read();
 		if (!parsed) continue;
@@ -494,7 +520,7 @@ export function loadConfig(cwd: string): LspConfig {
 			if (config.rootMarkers.length > 0) nested[name] = config;
 			continue;
 		}
-		const resolved = resolveCommand(config.command, cwd);
+		const resolved = resolveCommand(config.command, cwd, localRootsFor(policy, [cwd]));
 		if (!resolved) {
 			unresolved[name] = config;
 			continue;
@@ -503,7 +529,7 @@ export function loadConfig(cwd: string): LspConfig {
 	}
 	selectTypescriptServer(servers, cwd);
 
-	return { servers, idleTimeoutMs, nested: { cwd, servers: nested }, unresolved };
+	return { servers, idleTimeoutMs, nested: { cwd, servers: nested }, unresolved, policy };
 }
 
 /**
@@ -534,7 +560,11 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
 		if (!markerDir) continue;
 		delete nested.servers[name];
-		const resolved = resolveCommand(serverConfig.command, nested.cwd, { localRoots: [markerDir, nested.cwd] });
+		const resolved = resolveCommand(
+			serverConfig.command,
+			nested.cwd,
+			localRootsFor(config.policy ?? DEFAULT_LSP_SOURCE_POLICY, [markerDir, nested.cwd]),
+		);
 		if (!resolved) {
 			(config.unresolved ??= {})[name] = serverConfig;
 			continue;
@@ -563,16 +593,50 @@ function serverHandlesFile(serverConfig: ServerConfig, filePath: string): boolea
 	});
 }
 
-// Cache config per cwd to avoid repeated file I/O
-export const configCache = new Map<string, LspConfig>();
+function policyKey(policy: LspSourcePolicy): string {
+	return `${policy.projectConfig ? 1 : 0}${policy.localBinaries ? 1 : 0}`;
+}
 
-export function getConfig(cwd: string): LspConfig {
-	let config = configCache.get(cwd);
+/**
+ * Config per cwd, then per source policy, to avoid repeated file I/O. Sessions with different
+ * operator policies share a cwd without seeing each other's configs; `delete(cwd)` drops every policy's.
+ */
+export const configCache = new Map<string, Map<string, LspConfig>>();
+
+/** The cached config for `cwd` under `policy` (the calling session's `cfgOperatorLspSources`). */
+export function getConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SOURCE_POLICY): LspConfig {
+	let byPolicy = configCache.get(cwd);
+	if (!byPolicy) {
+		byPolicy = new Map();
+		configCache.set(cwd, byPolicy);
+	}
+	const key = policyKey(policy);
+	let config = byPolicy.get(key);
 	if (!config) {
-		config = loadConfig(cwd);
-		configCache.set(cwd, config);
+		config = loadConfig(cwd, policy);
+		byPolicy.set(key, config);
 	}
 	return config;
+}
+
+/**
+ * Idle timeout for clients rooted at `cwd`. Clients are shared across sessions, so this takes the
+ * shortest positive timeout any session's loaded config set; with none loaded, user-level config decides.
+ */
+export function getIdleTimeoutMs(cwd: string): number | undefined {
+	const byPolicy = configCache.get(cwd);
+	if (!byPolicy || byPolicy.size === 0) return getConfig(cwd, USER_ONLY_SOURCE_POLICY).idleTimeoutMs;
+	let shortest: number | undefined;
+	let fallback: number | undefined;
+	for (const config of byPolicy.values()) {
+		const timeoutMs = config.idleTimeoutMs;
+		if (timeoutMs !== undefined && timeoutMs > 0) {
+			if (shortest === undefined || timeoutMs < shortest) shortest = timeoutMs;
+		} else {
+			fallback ??= timeoutMs;
+		}
+	}
+	return shortest ?? fallback;
 }
 
 // =============================================================================
@@ -630,14 +694,4 @@ export function describeMissingServers(config: LspConfig, filePath: string): str
 export function getServerForFile(config: LspConfig, filePath: string): [string, ServerConfig] | null {
 	const servers = getServersForFile(config, filePath);
 	return servers.length > 0 ? servers[0] : null;
-}
-
-/**
- * Check if a server has a specific capability
- */
-export function hasCapability(
-	config: ServerConfig,
-	capability: keyof NonNullable<ServerConfig["capabilities"]>,
-): boolean {
-	return config.capabilities?.[capability] === true;
 }

@@ -2,7 +2,7 @@ import { $env, logger } from "@oh-my-pi/pi-utils";
 import { DisasmUnavailableError, type WorkerRuntime } from "../disasm/backend";
 import { $ } from "bun";
 import { findWorkerRuntime, memoizeWorkerRuntime } from "../disasm/python-runtime";
-import type { PythonRuntime } from "../eval/py/runtime";
+import { envPassthroughKey, type PythonRuntime } from "../eval/py/runtime";
 import type { ToolSession } from "../tools";
 import { cfgIdaInstall } from "./install";
 import { cfgIdaPython } from "./settings";
@@ -25,10 +25,11 @@ export function resolveIdaRuntime(session: ToolSession): Promise<WorkerRuntime> 
 		);
 	}
 	const python = cfgIdaPython.get(session.settings)?.trim() || undefined;
-	return memoizeWorkerRuntime("ida", [python, installDir, session.cwd], () =>
+	return memoizeWorkerRuntime("ida", [python, installDir, session.cwd, envPassthroughKey(session.settings)], () =>
 		findWorkerRuntime(
 			python,
 			session.cwd,
+			session.settings,
 			async candidate => ((await probeCandidate(candidate)) ? buildRuntime(candidate, installDir) : undefined),
 			tried =>
 				new DisasmUnavailableError(
@@ -54,10 +55,7 @@ function buildRuntime(candidate: PythonRuntime, installDir: string): WorkerRunti
 		const value = candidate.env[key];
 		if (typeof value === "string") env[key] = value;
 	}
-	env.PYTHONUNBUFFERED = "1";
-	env.PYTHONIOENCODING = "utf-8";
-	env.IDADIR = installDir;
-	const idaUsr = $env.IDAUSR;
-	if (idaUsr) env.IDAUSR = idaUsr;
+	Object.assign(env, { PYTHONUNBUFFERED: "1", PYTHONIOENCODING: "utf-8", IDADIR: installDir });
+	if ($env.IDAUSR) env.IDAUSR = $env.IDAUSR;
 	return { pythonPath: candidate.pythonPath, env };
 }

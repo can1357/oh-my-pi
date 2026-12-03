@@ -29,6 +29,7 @@ import type {
 	PluginSettingsHost,
 } from "../../../modes/view-model/overlays/plugin-settings";
 import { fuzzyFilter } from "../../../utils/fuzzy";
+import { shortenPath } from "../../../utils/render-utils";
 import type { PanelBlock, PanelSetting } from "../../styles/settings/plugins";
 import { editLine, type LineState } from "../settings/line-edit";
 import type { SettingsPluginsPage, SettingsPluginsPrefs } from "../settings/settings";
@@ -119,11 +120,6 @@ function entryValue(entry: PluginListEntry): string {
 
 function marketplaceEnabled(summary: InstalledPluginSummary): boolean {
 	return summary.entries[0]?.enabled !== false;
-}
-
-function shortenPath(path: string): string {
-	const home = process.env.HOME;
-	return home && path.startsWith(home) ? `~${path.slice(home.length)}` : path;
 }
 
 function filterText(item: DetailItem): string {
@@ -501,7 +497,7 @@ export function createPluginSettings(
 			{
 				id: "__enabled__",
 				label: "Enabled",
-				description: "Enable or disable this plugin",
+				description: "Enable or disable this plugin; running sessions keep it until restart",
 				value: plugin.enabled ? "true" : "false",
 				toggle: true,
 			},
@@ -578,7 +574,7 @@ export function createPluginSettings(
 			{
 				id: "__enabled__",
 				label: "Enabled",
-				description: "Enable or disable this marketplace plugin",
+				description: "Enable or disable this marketplace plugin; running sessions keep it until restart",
 				value: marketplaceEnabled(summary) ? "true" : "false",
 				toggle: true,
 			},

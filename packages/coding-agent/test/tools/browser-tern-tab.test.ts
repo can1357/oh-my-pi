@@ -3,7 +3,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import type { ScreenshotResult } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
-import { TernElementHandle, TernTab, userSourceFunction } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
+import {
+	TernElementHandle,
+	type TernOpenOptions,
+	TernTab,
+	userSourceFunction,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tern/tern-tab";
 import { parseTernSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/selectors";
 import { TernError, TernSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/wire";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
@@ -35,16 +40,29 @@ afterEach(async () => {
 	daemon = undefined;
 });
 
-async function startPage(page: FakePage): Promise<FakeDaemon> {
+const URL = "https://example.test/";
+const VIEWPORT = { width: 800, height: 600 };
+const OPEN = { ok: { block: 7, url: "about:blank" } };
+const empty = { ok: {} };
+
+function blankLoad() {
+	return { ok: { events: BLANK_LOAD.map((event, index) => ({ seq: index + 1, ...event })), next: 2, dropped: 0 } };
+}
+
+async function startPage({
+	eventBatches = [],
+	kit = {},
+	blankLoadPoll = 0,
+}: Partial<FakePage> = {}): Promise<FakeDaemon> {
 	let seq = 0;
 	let polls = 0;
 	daemon = await startFakeDaemon((op): FakeAnswer => {
 		switch (op.op) {
 			case "open":
-				return { ok: { block: 7, url: "about:blank" } };
+				return OPEN;
 			case "events": {
-				const batch = page.eventBatches.shift() ?? [];
-				if (polls++ === (page.blankLoadPoll ?? 0)) batch.unshift(...BLANK_LOAD);
+				const batch = eventBatches.shift() ?? [];
+				if (polls++ === blankLoadPoll) batch.unshift(...BLANK_LOAD);
 				return { ok: { events: batch.map(event => ({ seq: ++seq, ...event })), next: seq, dropped: 0 } };
 			}
 			case "state":
@@ -62,16 +80,14 @@ async function startPage(page: FakePage): Promise<FakeDaemon> {
 			case "eval": {
 				const args = Array.isArray(op.args) ? op.args : [];
 				if (String(op.function).includes("__ompTernKit") && typeof args[0] === "string") {
-					const stub = page.kit[args[0]];
+					const stub = kit[args[0]];
 					if (!stub) return { error: { kind: "js", message: `Error: kit method ${args[0]} not stubbed` } };
 					return { ok: { value: { value: stub(Array.isArray(args[1]) ? args[1] : []) } } };
 				}
 				return { ok: {} };
 			}
-			case "dialog":
-				return { ok: {} };
 			default:
-				return { ok: {} };
+				return empty;
 		}
 	});
 	return daemon;
@@ -92,19 +108,30 @@ function opsOf(fake: FakeDaemon): string[] {
 	return fake.requests.map(request => String(request.op.op));
 }
 
-async function openTab(
-	fake: FakeDaemon,
-	extra: { url?: string; dialogs?: "accept" | "dismiss" } = {},
-): Promise<TernTab> {
+async function openTab(fake: FakeDaemon, extra: Partial<TernOpenOptions> = {}): Promise<TernTab> {
 	client = new TernSocketClient({ socketPath: fake.socketPath });
 	return await TernTab.open(client, {
 		name: "main",
 		pane: 3,
-		viewport: { width: 800, height: 600 },
+		viewport: VIEWPORT,
 		timeoutMs: 5_000,
 		allowedDomains: ["example.test"],
 		...extra,
 	});
+}
+
+function beginRun(tab: TernTab, timeoutMs = 5_000) {
+	const output = new RunOutput();
+	const screenshots: ScreenshotResult[] = [];
+	tab.setRunContext({
+		timeoutMs,
+		deadline: Date.now() + timeoutMs,
+		signal: new AbortController().signal,
+		session: { cwd: os.tmpdir() },
+		output,
+		screenshots,
+	});
+	return { output, screenshots };
 }
 
 describe("TernTab", () => {
@@ -151,7 +178,7 @@ describe("TernTab", () => {
 			let goto = false;
 			let afterGoto = 0;
 			const fake = await startFakeDaemon((op): FakeAnswer => {
-				if (op.op === "open") return { ok: { block: 7, url: "about:blank" } };
+				if (op.op === "open") return OPEN;
 				if (op.op === "goto") goto = true;
 				if (op.op === "state") return { ok: { url: stateUrl, loading: false, width: 800, height: 600 } };
 				if (op.op !== "events") return { ok: {} };
@@ -160,14 +187,7 @@ describe("TernTab", () => {
 				return { ok: { events, next: seq, dropped: 0 } };
 			});
 			daemon = fake;
-			client = new TernSocketClient({ socketPath: fake.socketPath });
-			const failure = await TernTab.open(client, {
-				name: "main",
-				pane: 3,
-				viewport: { width: 800, height: 600 },
-				timeoutMs: 1_500,
-				url: "https://example.test/",
-			}).catch((error: unknown) => error);
+			const failure = await openTab(fake, { url: URL, timeoutMs: 1_500 }).catch((error: unknown) => error);
 			expect(String(failure)).toContain('tab.goto("https://example.test/") timed out');
 			expect(String(failure)).toContain("about:blank load since the goto");
 			// The PiP of the failed open is closed again.
@@ -176,7 +196,7 @@ describe("TernTab", () => {
 	);
 
 	it("opens at about:blank without a goto, which a Tern web view would never load", async () => {
-		const fake = await startPage({ eventBatches: [], kit: {} });
+		const fake = await startPage();
 		await openTab(fake, { url: "about:blank" });
 		expect(opsOf(fake)).not.toContain("goto");
 	});
@@ -184,7 +204,6 @@ describe("TernTab", () => {
 	it("reloads for a goto to the address the page shows, which an older Tern never navigates", async () => {
 		const fake = await startPage({
 			eventBatches: [[], [], [{ type: "committed", url: "https://example.test/" }, { type: "loaded" }]],
-			kit: {},
 		});
 		const tab = await openTab(fake);
 		// Tern's `state` reports the page at https://example.test/.
@@ -201,23 +220,24 @@ describe("TernTab", () => {
 				[],
 				[{ type: "failed", message: "A server with the specified hostname could not be found." }],
 			],
-			kit: {},
 		});
-		client = new TernSocketClient({ socketPath: fake.socketPath });
-		const tab = await TernTab.open(client, {
-			name: "main",
-			pane: 3,
-			viewport: { width: 800, height: 600 },
-			timeoutMs: 5_000,
-		});
+		const tab = await openTab(fake, { allowedDomains: undefined });
 		const failure = await tab.goto("https://nowhere.test/").catch((error: unknown) => error);
 		expect(String(failure)).toContain("hostname could not be found");
 	});
 
-	it("clicks with trusted mouse events at the actionable element centre", async () => {
-		const targets: unknown[] = [];
+	it.each([
+		{ name: "selector default", handle: false, button: "left", count: 1 },
+		{ name: "selector right click", handle: false, button: "right", count: 1 },
+		{ name: "handle double click", handle: true, button: "right", count: 2 },
+	] as const)("sends trusted mouse events for $name", async ({ handle, button, count }) => {
+		const selector = button === "right" ? "#menu" : "text/Sign in";
+		const target =
+			button === "right"
+				? ({ engine: "css", query: "#menu" } as const)
+				: ({ engine: "text", query: "Sign in" } as const);
+		const targets: unknown[][] = [];
 		const fake = await startPage({
-			eventBatches: [],
 			kit: {
 				target: args => {
 					targets.push(args);
@@ -226,51 +246,25 @@ describe("TernTab", () => {
 			},
 		});
 		const tab = await openTab(fake);
-		await tab.click("text/Sign in");
-		expect(targets).toEqual([[{ engine: "text", query: "Sign in" }, "click"]]);
-		const input = fake.requests.find(request => request.op.op === "input")!.op;
-		expect(input.events).toEqual([
-			{ type: "mouse", action: "move", x: 40, y: 20, button: "left", clicks: 0, mods: [] },
-			{ type: "mouse", action: "down", x: 40, y: 20, button: "left", clicks: 1, mods: [] },
-			{ type: "mouse", action: "up", x: 40, y: 20, button: "left", clicks: 1, mods: [] },
-		]);
-	});
-
-	it("presses the requested button and click count for an element click", async () => {
-		const fake = await startPage({
-			eventBatches: [],
-			kit: { target: () => ({ ok: true, x: 40, y: 20, width: 30, height: 12, count: 1 }) },
+		if (handle) await new TernElementHandle(tab, target, null).click({ button, count });
+		else await tab.click(selector, button === "right" ? { button } : undefined);
+		expect(targets).toEqual([[target, count === 2 ? "dblclick" : "click"]]);
+		const mouse = (action: string, clicks: number) => ({
+			type: "mouse",
+			action,
+			x: 40,
+			y: 20,
+			button,
+			clicks,
+			mods: [],
 		});
-		const tab = await openTab(fake);
-		await new TernElementHandle(tab, { engine: "css", query: "#menu" }, null).click({ button: "right", count: 2 });
-		const input = fake.requests.find(request => request.op.op === "input")!.op;
-		expect(input.events).toEqual([
-			{ type: "mouse", action: "move", x: 40, y: 20, button: "right", clicks: 0, mods: [] },
-			{ type: "mouse", action: "down", x: 40, y: 20, button: "right", clicks: 1, mods: [] },
-			{ type: "mouse", action: "up", x: 40, y: 20, button: "right", clicks: 1, mods: [] },
-			{ type: "mouse", action: "down", x: 40, y: 20, button: "right", clicks: 2, mods: [] },
-			{ type: "mouse", action: "up", x: 40, y: 20, button: "right", clicks: 2, mods: [] },
-		]);
-	});
-
-	it("presses the requested button for a selector click", async () => {
-		const fake = await startPage({
-			eventBatches: [],
-			kit: { target: () => ({ ok: true, x: 40, y: 20, width: 30, height: 12, count: 1 }) },
-		});
-		const tab = await openTab(fake);
-		await tab.click("#menu", { button: "right" });
-		const input = fake.requests.find(request => request.op.op === "input")!.op;
-		expect(input.events).toEqual([
-			{ type: "mouse", action: "move", x: 40, y: 20, button: "right", clicks: 0, mods: [] },
-			{ type: "mouse", action: "down", x: 40, y: 20, button: "right", clicks: 1, mods: [] },
-			{ type: "mouse", action: "up", x: 40, y: 20, button: "right", clicks: 1, mods: [] },
-		]);
+		const events = [mouse("move", 0), mouse("down", 1), mouse("up", 1)];
+		if (count === 2) events.push(mouse("down", 2), mouse("up", 2));
+		expect(fake.requests.find(request => request.op.op === "input")?.op.events).toEqual(events);
 	});
 
 	it("fills text controls with trusted text input after the kit selects their content", async () => {
 		const fake = await startPage({
-			eventBatches: [],
 			kit: {
 				target: () => ({ ok: true, x: 5, y: 5, width: 100, height: 20, count: 1 }),
 				prepareFill: () => ({ mode: "insert" }),
@@ -307,7 +301,7 @@ describe("TernTab", () => {
 		);
 		client = new TernSocketClient({ socketPath: daemon.socketPath });
 		await client.connect();
-		const tab = new TernTab({ client, block: 7, name: "main", viewport: { width: 800, height: 600 } });
+		const tab = new TernTab({ client, block: 7, name: "main", viewport: VIEWPORT });
 		await new TernElementHandle(tab, { engine: "ref", ref: node.ref }, null).press("Enter");
 		const events = daemon.requests.filter(request => request.op.op === "input").flatMap(request => request.op.events);
 		expect(events).toContainEqual(expect.objectContaining({ type: "key", action: "down", key: "Enter" }));
@@ -317,7 +311,6 @@ describe("TernTab", () => {
 	it("sends one key press to an uncovered element and none to an element a dialog covers", async () => {
 		let covered = false;
 		const fake = await startPage({
-			eventBatches: [],
 			kit: {
 				target: () =>
 					covered
@@ -328,14 +321,7 @@ describe("TernTab", () => {
 		});
 		const tab = await openTab(fake);
 		// A short cell budget, so the refused press stops polling the covered target quickly.
-		tab.setRunContext({
-			timeoutMs: 2_000,
-			deadline: Date.now() + 2_000,
-			signal: new AbortController().signal,
-			session: { cwd: os.tmpdir() },
-			output: new RunOutput(),
-			screenshots: [],
-		});
+		beginRun(tab, 2_000);
 		await tab.press("Enter", { selector: "#name" });
 		const inputs = () => fake.requests.filter(request => request.op.op === "input").length;
 		expect(inputs()).toBe(1);
@@ -361,7 +347,6 @@ describe("TernTab", () => {
 					},
 				],
 			],
-			kit: {},
 		});
 		const tab = await openTab(fake);
 		expect(await tab.dialog()).toEqual({ open: true, type: "prompt", message: "Name?", defaultValue: "x" });
@@ -408,7 +393,6 @@ describe("TernTab", () => {
 					},
 				],
 			],
-			kit: {},
 		});
 		const tab = await openTab(fake);
 		const response = await tab.waitForResponse("/slow", { timeout: 5_000 });
@@ -420,7 +404,7 @@ describe("TernTab", () => {
 	it("runs a string evaluate exactly once, as an expression or as statements", async () => {
 		expect(userSourceFunction("1 + 1")).toContain("return (\n1 + 1\n);");
 		expect(userSourceFunction("const a = 1; return a;")).toBe("function () {\nconst a = 1; return a;\n}");
-		const fake = await startPage({ eventBatches: [], kit: {} });
+		const fake = await startPage();
 		const tab = await openTab(fake);
 		const before = fake.requests.length;
 		await tab.evaluate("const response = await fetch('/api', { method: 'POST' }); return JSON.parse('{')");
@@ -431,7 +415,6 @@ describe("TernTab", () => {
 	it("returns one handle per match from page.$$", async () => {
 		const reads: unknown[] = [];
 		const fake = await startPage({
-			eventBatches: [],
 			kit: {
 				markAll: () => ["t1", "t2"],
 				read: args => {
@@ -450,7 +433,6 @@ describe("TernTab", () => {
 	it("reads the page body when text or html gets no selector", async () => {
 		const reads: unknown[][] = [];
 		const fake = await startPage({
-			eventBatches: [],
 			kit: {
 				read: args => {
 					reads.push(args.slice(0, 2));
@@ -478,15 +460,8 @@ describe("TernTab", () => {
 			if (op.op === "close") closed.resolve(op.block);
 			return { ok: {} };
 		});
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
 		const aborter = new AbortController();
-		const opening = TernTab.open(client, {
-			name: "main",
-			pane: 3,
-			viewport: { width: 800, height: 600 },
-			timeoutMs: 5_000,
-			signal: aborter.signal,
-		}).catch((error: unknown) => error);
+		const opening = openTab(daemon, { signal: aborter.signal }).catch((error: unknown) => error);
 		const id = await opened.promise;
 		aborter.abort(new Error("caller gave up"));
 		expect(((await opening) as Error).message).toBe("caller gave up");
@@ -498,11 +473,8 @@ describe("TernTab", () => {
 		const area: Record<string, string> = { a: "1", b: "2" };
 		const names = ["a", "b"];
 		daemon = await startFakeDaemon(op => {
-			if (op.op === "open") return { ok: { block: 7, url: "about:blank" } };
-			if (op.op === "events") {
-				const events = BLANK_LOAD.map((event, index) => ({ seq: index + 1, ...event }));
-				return { ok: { events, next: events.length, dropped: 0 } };
-			}
+			if (op.op === "open") return OPEN;
+			if (op.op === "events") return blankLoad();
 			const source = String(op.function);
 			if (op.op !== "eval" || !source.includes("localStorage")) return { ok: {} };
 			// The page: the helper's function runs against a stand-in Web Storage area.
@@ -516,70 +488,53 @@ describe("TernTab", () => {
 			});
 			return { ok: { value: run(...(Array.isArray(op.args) ? op.args : [])) } };
 		});
-		client = new TernSocketClient({ socketPath: daemon.socketPath });
-		const tab = await TernTab.open(client, {
-			name: "main",
-			pane: 3,
-			viewport: { width: 800, height: 600 },
-			timeoutMs: 5_000,
-		});
+		const tab = await openTab(daemon, { allowedDomains: undefined });
 		expect(await tab.storage("local")).toEqual({ a: "1", b: "2" });
 		expect(await tab.storage("local", { key: "b" })).toBe("2");
 	});
 
-	it("reports a block the window no longer lists as gone, with how to reopen, and sends nothing more", async () => {
-		let gone = false;
+	it.each([false, true])("checks whether a not_found block is gone (listed: %s)", async listed => {
+		let opened = false;
 		daemon = await startFakeDaemon((op): FakeAnswer => {
 			switch (op.op) {
 				case "open":
-					return { ok: { block: 7, url: "about:blank" } };
+					return OPEN;
 				case "events":
-					return { ok: { events: BLANK_LOAD.map((event, index) => ({ seq: index + 1, ...event })), next: 2 } };
+					return blankLoad();
 				case "blocks":
-					return { ok: { blocks: gone ? [] : [{ block: 7, url: "about:blank", title: "", owner: 3 }] } };
+					return { ok: { blocks: listed ? [{ block: 7, url: "about:blank", title: "", owner: 3 }] : [] } };
 				case "state":
-					if (gone) return { error: { kind: "not_found", message: "no browser block 7 in this window" } };
-					return { ok: { url: "about:blank", width: 800, height: 600 } };
+					return opened
+						? { error: { kind: "not_found", message: "stale ref e3" } }
+						: { ok: { url: "about:blank", ...VIEWPORT } };
 				default:
-					return { ok: {} };
+					return empty;
 			}
 		});
 		const fake = daemon;
 		const tab = await openTab(fake);
-		gone = true;
-		const failure = await tab.readyInfo().catch((error: unknown) => error);
-		expect(String(failure)).toContain(
-			'Tab "main" is gone: its Tern browser block 7 is no longer in this Tern window',
-		);
-		expect(String(failure)).toContain('browser.targets({ app: "tern" })');
+		opened = true;
+		const failure = tab.readyInfo();
+		if (listed) {
+			await expect(failure).rejects.toThrow("stale ref e3");
+			expect(tab.gone).toBeUndefined();
+			return;
+		}
+		await expect(failure).rejects.toThrow(/Tab "main" is gone: its Tern browser block 7/);
+		await expect(failure).rejects.toThrow('browser.targets({ app: "tern" })');
 		expect(tab.gone).toContain("browser block 7 is no longer in this Tern window");
 		const before = fake.requests.length;
-		await expect(tab.readyInfo()).rejects.toBe(failure);
-		expect(fake.requests.length).toBe(before);
-	});
-
-	it("keeps a not_found for a block the window still lists as that op's own failure", async () => {
-		daemon = await startFakeDaemon((op): FakeAnswer => {
-			if (op.op === "open") return { ok: { block: 7, url: "about:blank" } };
-			if (op.op === "events") {
-				return { ok: { events: BLANK_LOAD.map((event, index) => ({ seq: index + 1, ...event })), next: 2 } };
-			}
-			if (op.op === "blocks") return { ok: { blocks: [{ block: 7, url: "about:blank", title: "", owner: 3 }] } };
-			if (op.op === "state") return { error: { kind: "not_found", message: "stale ref e3" } };
-			return { ok: {} };
-		});
-		const tab = await openTab(daemon);
-		await expect(tab.readyInfo()).rejects.toThrow("stale ref e3");
-		expect(tab.gone).toBeUndefined();
+		await expect(tab.readyInfo()).rejects.toBe(await failure.catch((error: unknown) => error));
+		expect(fake.requests).toHaveLength(before);
 	});
 
 	it("says how to get a fixed viewport when the block was docked", async () => {
 		daemon = await startFakeDaemon((op): FakeAnswer => {
 			switch (op.op) {
 				case "open":
-					return { ok: { block: 7, url: "about:blank" } };
+					return OPEN;
 				case "events":
-					return { ok: { events: BLANK_LOAD.map((event, index) => ({ seq: index + 1, ...event })), next: 2 } };
+					return blankLoad();
 				case "viewport":
 					return { error: { kind: "failed", message: "the block is docked: its page takes the block's size" } };
 				case "blocks":
@@ -601,7 +556,7 @@ describe("TernTab", () => {
 			client: new TernSocketClient({ socketPath: "/nonexistent" }),
 			block: 7,
 			name: "main",
-			viewport: { width: 800, height: 600 },
+			viewport: VIEWPORT,
 		});
 		expect(() => tab.page.on("request", () => {})).toThrow(
 			/page\.on\("request"\) is not supported on the Tern browser backend: .*tab\.requests\(\)/,
@@ -609,8 +564,38 @@ describe("TernTab", () => {
 		expect(() => tab.page.once("console", () => {})).toThrow(/tab\.console\(\)/);
 	});
 
+	it("rejects a non-string selector as one before it reaches the page kit", async () => {
+		const fake = await startPage();
+		const tab = await openTab(fake);
+		const before = fake.requests.length;
+		// Eval passes these through unchecked: `waitFor(1500)`, `waitFor(() => …)`, a selector lost to JSON as null.
+		await expect(tab.waitFor(1500 as never, { timeout: 50 })).rejects.toThrow(
+			/Browser selector must be a string; got a number .*await Bun\.sleep\(ms\)/,
+		);
+		await expect(tab.waitFor((() => true) as never, { timeout: 50 })).rejects.toThrow(
+			/got a function .*page\.waitForFunction\(fn\)/,
+		);
+		await expect(tab.waitForSelector(null as never, { timeout: 50 })).rejects.toThrow(
+			/Browser selector must be a string; got no selector \(null\/undefined passed\)/,
+		);
+		expect(fake.requests.length).toBe(before);
+	});
+
+	it("says what replaces page.setExtraHTTPHeaders and accepts clearing them", async () => {
+		const tab = new TernTab({
+			client: new TernSocketClient({ socketPath: "/nonexistent" }),
+			block: 7,
+			name: "main",
+			viewport: VIEWPORT,
+		});
+		await expect(tab.page.setExtraHTTPHeaders({ Authorization: "Basic x" })).rejects.toThrow(
+			/page\.setExtraHTTPHeaders\(\) is not supported on the Tern browser backend: .*tab\.emulate\(\{ credentials/,
+		);
+		await expect(tab.page.setExtraHTTPHeaders({})).resolves.toBeUndefined();
+	});
+
 	it("names the Tern backend and the reason for helpers it cannot provide", async () => {
-		const fake = await startPage({ eventBatches: [], kit: {} });
+		const fake = await startPage();
 		const tab = await openTab(fake);
 		await expect(tab.traceStart()).rejects.toThrow(
 			/tab\.traceStart\(\) is not supported on the Tern browser backend/,
@@ -635,15 +620,8 @@ describe("TernTab on an unresponsive page", () => {
 		client = new TernSocketClient({ socketPath: fake.socketPath });
 		// The welcome says what the host does: a tab reads it from the connected client.
 		await client.connect();
-		const tab = new TernTab({ client, block: 7, name: "main", viewport: { width: 800, height: 600 } });
-		tab.setRunContext({
-			timeoutMs,
-			deadline: Date.now() + timeoutMs,
-			signal: new AbortController().signal,
-			session: { cwd: os.tmpdir() },
-			output: new RunOutput(),
-			screenshots: [],
-		});
+		const tab = new TernTab({ client, block: 7, name: "main", viewport: VIEWPORT });
+		beginRun(tab, timeoutMs);
 		return tab;
 	}
 
@@ -710,16 +688,7 @@ describe("TernTab screenshots", () => {
 			name: "main",
 			viewport: { width: 1200, height: 700, deviceScaleFactor: 1 },
 		});
-		const output = new RunOutput();
-		const screenshots: ScreenshotResult[] = [];
-		tab.setRunContext({
-			timeoutMs: 5_000,
-			deadline: Date.now() + 5_000,
-			signal: new AbortController().signal,
-			session: { cwd: os.tmpdir() },
-			output,
-			screenshots,
-		});
+		const { output, screenshots } = beginRun(tab);
 		const shot = tab.screenshot();
 		const captureId = await captureAsked.promise;
 		await tab.setViewport({ width: 1200, height: 700, deviceScaleFactor: 2 });
@@ -746,15 +715,7 @@ describe("TernTab screenshots", () => {
 			name: "main",
 			viewport: { width: 4000, height: 400, deviceScaleFactor: 1 },
 		});
-		const screenshots: ScreenshotResult[] = [];
-		tab.setRunContext({
-			timeoutMs: 5_000,
-			deadline: Date.now() + 5_000,
-			signal: new AbortController().signal,
-			session: { cwd: os.tmpdir() },
-			output: new RunOutput(),
-			screenshots,
-		});
+		const { screenshots } = beginRun(tab);
 		await tab.screenshot();
 		await tab.clickAt(1000, 100);
 		await tab.page.mouse.click(1000, 100);

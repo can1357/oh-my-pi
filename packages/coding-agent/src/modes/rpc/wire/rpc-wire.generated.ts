@@ -89,6 +89,9 @@ export interface Usage {
 	cttl?: Record<string, unknown>;
 	server?: Record<string, unknown>;
 	credits?: Record<string, unknown>;
+	aiu?: Record<string, unknown>;
+	/** The model reports AI credits and this call's billing frame never arrived. */
+	aiuMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */
@@ -154,6 +157,7 @@ export interface ToolResultMessage {
 	attribution?: Attribution;
 	prunedAt?: number;
 	useless?: boolean;
+	noop?: boolean;
 }
 
 export interface BashExecutionMessage {
@@ -542,6 +546,8 @@ export interface BashResult {
 	outputBytes: number;
 	exitCode?: number;
 	timedOut?: boolean;
+	/** The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own. */
+	outputIncomplete?: boolean;
 	artifactId?: string;
 	artifactElidedBytes?: number;
 	/** Bytes dropped from the middle of `output`, which keeps the head and tail. */
@@ -563,6 +569,8 @@ export interface BashResult {
 	movedCwd?: boolean;
 	/** The command ended with `set -e` on; the next command starts with it off. */
 	errexit?: boolean;
+	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
+	exited?: boolean;
 	images?: ImageContent[];
 	/** The embedded shell's final `ShellTrace` of the run; only when the caller asked for one. */
 	trace?: Record<string, unknown>;
@@ -670,6 +678,7 @@ export interface PromoteQueuedMessageResult {
 /** Queued user content withdrawn from the queue, as the editor would restore it. */
 export interface RestoredQueuedMessage {
 	text: string;
+	richText?: unknown;
 	images?: ImageContent[];
 }
 
@@ -716,6 +725,13 @@ export interface SessionCredits {
 	acuCost: number;
 }
 
+export interface SessionAiu {
+	/** Reported charge in nano-AIU (1e9 = 1 AI credit). */
+	nano: number;
+	/** Calls whose billing frame never arrived; positive makes `nano` a lower bound. */
+	unknownCalls: number;
+}
+
 export interface SessionStats {
 	sessionId: string;
 	userMessages: number;
@@ -728,6 +744,8 @@ export interface SessionStats {
 	cost: number;
 	sessionFile?: string;
 	credits?: SessionCredits;
+	/** Server-reported AI credits of the session and its subagent tree. */
+	aiu?: SessionAiu;
 	routedModels?: Record<string, number>;
 	/** Failed edits by the engine's `errorKind`. */
 	editRejections?: Record<string, number>;
@@ -845,6 +863,20 @@ export interface LogoutAccount {
 	detail: string;
 	type: "api_key" | "oauth";
 	active: boolean;
+	/** Present when signing out can also disconnect the account at the provider. */
+	connection?: LogoutAccountConnection;
+}
+
+export interface LogoutAccountConnection {
+	/** Label for the action that disconnects the account at the provider. */
+	disconnectLabel: string;
+	/** Provider page where the connection can be managed. */
+	manage?: LogoutAccountLink;
+}
+
+export interface LogoutAccountLink {
+	label: string;
+	url: string;
 }
 
 export interface HandoffResult {
@@ -1287,6 +1319,8 @@ export interface BtwDeltaEvent {
 export interface BtwRecordEvent {
 	type: "btw_record";
 	record: BtwHistoryRecord;
+	/** Steering prompt from the `<inject>` block of a completed turn asked with `inject: true`, as the TUI sends it. */
+	inject?: string;
 }
 
 /** Output of a builtin slash command. */
@@ -1504,7 +1538,7 @@ export interface AnswersUiResponse {
 export interface DataUiResponse {
 	type: "extension_ui_response";
 	id: string;
-	/** Submitted values by control `name`: a string, a number, or a string array. */
+	/** Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted). */
 	data: Record<string, unknown>;
 }
 
@@ -1531,6 +1565,7 @@ export interface HostToolResultPayload {
 	details?: unknown;
 	isError?: boolean;
 	useless?: boolean;
+	noop?: boolean;
 	providerMetadata?: Record<string, unknown>;
 }
 
@@ -1673,10 +1708,16 @@ export interface AbortAndDeliverQueueResult {
 
 export interface NewSessionParams {
 	parentSession?: string;
+	sessionId?: string;
+}
+
+export interface ClearContextResult {
+	droppedCount: number;
 }
 
 export interface OpenSessionParams {
-	sessionDir: string;
+	sessionDir?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
@@ -1900,7 +1941,8 @@ export interface ExportHtmlResult {
 }
 
 export interface SwitchSessionParams {
-	sessionPath: string;
+	sessionPath?: string;
+	sessionId?: string;
 	provider?: string;
 	modelId?: string;
 }
@@ -1978,6 +2020,7 @@ export interface LogoutParams {
 
 export interface LogoutResult {
 	remainingSource?: string;
+	signOutError?: string;
 }
 
 export interface PredictWordParams {
@@ -1999,6 +2042,8 @@ export interface PredictWordFeedbackParams {
 export interface BtwParams {
 	question: string;
 	recordId?: string;
+	/** Ask for a steering prompt for the main session in an `<inject>` block (the TUI's `btw.inject`); applies to this turn. */
+	inject?: boolean;
 }
 
 export interface BtwResult {
@@ -2031,6 +2076,7 @@ export interface RpcWireCommands {
 	abort_and_deliver_queue: { params: undefined; result: AbortAndDeliverQueueResult };
 	resume: { params: undefined; result: undefined };
 	new_session: { params: NewSessionParams; result: CancellationResult };
+	clear_context: { params: undefined; result: ClearContextResult };
 	open_session: { params: OpenSessionParams; result: OpenSessionResult };
 	get_state: { params: undefined; result: SessionState };
 	set_fast_mode: { params: SetFastModeParams; result: FastModeResult };

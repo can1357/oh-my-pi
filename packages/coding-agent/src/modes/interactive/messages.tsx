@@ -12,6 +12,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AdvisorMessageDetails } from "../../advisor";
+import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
@@ -20,6 +21,8 @@ import {
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	type SkillPromptDetails,
+	TAN_RESULT_MESSAGE_TYPE,
+	type TanResultDetails,
 } from "../../session/messages";
 import type { LateDiagnosticsFile } from "../../session/transcript/late-diagnostics-message";
 import {
@@ -44,14 +47,22 @@ import { FileMentions } from "../../ui/transcript/messages/file-mention";
 import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../ui/transcript/messages/frame";
 import { LateDiagnostics } from "../../ui/transcript/messages/late-diagnostics";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
-import { TangentDispatch } from "../../ui/transcript/messages/notices";
+import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
 import {
 	BranchSummaryBlock,
 	CompactionSummaryBlock,
 	HandoffSummaryBlock,
 } from "../../ui/transcript/messages/summaries";
-import { UserMessage } from "../../ui/transcript/messages/user-message";
+import { type SentPrompt, UserMessage } from "../../ui/transcript/messages/user-message";
+import { FleetReceipt, FleetSent } from "../../ui/fleet/thread";
+import {
+	FLEET_RECEIPT_MESSAGE_TYPE,
+	FLEET_SENT_MESSAGE_TYPE,
+	type Receipt,
+	type FleetSentDetails,
+	type FleetView,
+} from "../../ui/fleet/types";
 
 export type CustomOrHookMessage = Extract<AgentMessage, { role: "custom" | "hookMessage" }>;
 
@@ -59,7 +70,7 @@ export type CustomOrHookMessage = Extract<AgentMessage, { role: "custom" | "hook
 export interface MessageFaceEnv {
 	/** The transcript-wide expansion (`ctrl+o`). */
 	readonly expanded: Accessor<boolean>;
-	/** Tool activity shown (`display.hideToolActivity` off). */
+	/** Tool activity shown (`display.toolActivity` other than `hidden`). */
 	readonly activityVisible: Accessor<boolean>;
 	/** Most note rows a collapsed advisor card shows (`display.advisorCollapsedLines`; 0: no cap). */
 	readonly advisorCollapsedLines: Accessor<number>;
@@ -80,7 +91,9 @@ export interface MessageFaceEnv {
 	/** The enabled magic keywords a sent prompt glows. */
 	readonly magicKeywords: Accessor<readonly GlowingKeyword[]>;
 	/** A prompt's transcript action (`copy-message`, `edit-turn`, `rewind-turn`, …). */
-	onUserAction(act: string, text: string, timestamp: number): void;
+	onUserAction(act: string, prompt: SentPrompt): void;
+	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
+	readonly fleet?: FleetView;
 }
 
 /** A message's face and how the transcript mounts it. */
@@ -109,7 +122,7 @@ export function messageFace(
 	switch (message.role) {
 		case "custom":
 		case "hookMessage":
-			return message.display ? customFace(message, env) : undefined;
+			return message.display ? customFace(message, env, options) : undefined;
 		case "compactionSummary":
 			return {
 				face: () => <CompactionSummaryBlock message={message} expanded={env.expanded} />,
@@ -123,14 +136,17 @@ export function messageFace(
 				? { face: () => <FileMentions files={message.files} indent={0} /> }
 				: undefined;
 		case "user":
-		case "developer":
 			return promptFace(message, env, options);
 		default:
 			return undefined;
 	}
 }
 
-function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageFace | undefined {
+function customFace(
+	message: CustomOrHookMessage,
+	env: MessageFaceEnv,
+	options: MessageFaceOptions | undefined,
+): MessageFace | undefined {
 	const customType = message.customType;
 	if (customType === "async-result") {
 		const renderer = env.renderer(customType);
@@ -178,9 +194,15 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 	}
 	if (customType === SKILL_PROMPT_MESSAGE_TYPE) {
 		const skill = message as CustomMessage<SkillPromptDetails>;
+		const imageLinks = options?.imageLinks ?? env.imageLinks(skill, imageContent(skill.content));
 		return {
 			face: fold => (
-				<SkillMessage content={skill.content} details={skill.details} {...(fold ?? { expanded: env.expanded })} />
+				<SkillMessage
+					content={skill.content}
+					details={skill.details}
+					imageLinks={imageLinks}
+					{...(fold ?? { expanded: env.expanded })}
+				/>
 			),
 			presented: message,
 		};
@@ -207,8 +229,20 @@ function customFace(message: CustomOrHookMessage, env: MessageFaceEnv): MessageF
 		const details = (message as CustomMessage<Record<string, unknown>>).details;
 		return { face: () => <TangentDispatch details={details} /> };
 	}
+	if (customType === TAN_RESULT_MESSAGE_TYPE) {
+		const details = (message as CustomMessage<Partial<TanResultDetails>>).details;
+		return { face: () => <TangentResult details={details} /> };
+	}
 	if (customType === "handoff") {
 		return { face: () => <HandoffSummaryBlock content={message.content} expanded={env.expanded} /> };
+	}
+	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
+		const details = (message as CustomMessage<Receipt>).details;
+		return details?.kind === "agent" ? { face: () => <FleetReceipt details={details} /> } : undefined;
+	}
+	if (customType === FLEET_SENT_MESSAGE_TYPE) {
+		const details = (message as CustomMessage<FleetSentDetails>).details;
+		return details ? { face: () => <FleetSent details={details} />, compact: () => true } : undefined;
 	}
 	const renderer = env.renderer(customType);
 	const output = signal<unknown>(undefined);
@@ -257,39 +291,47 @@ function extensionFace(
 }
 
 function promptFace(
-	message: Extract<AgentMessage, { role: "user" | "developer" }>,
+	message: Extract<AgentMessage, { role: "user" }>,
 	env: MessageFaceEnv,
 	options: MessageFaceOptions | undefined,
 ): MessageFace | undefined {
-	if (message.role === "user" && message.parentIrc) {
+	if (message.parentIrc) {
 		const parentIrc = message.parentIrc;
 		return {
 			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
 		};
 	}
-	const text = message.role === "user" ? textContent(message.content) : "";
-	if (!text) return undefined;
 	const images = imageContent(message.content);
+	const richText =
+		message.richText ?? legacyTextToRichText(textContent(message.content), { skillPath: env.skillPath });
+	if (richText.length === 0 && images.length === 0) return undefined;
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
 	const reaction = signal<string | undefined>(undefined);
-	const synthetic = message.role === "developer" ? true : (message.synthetic ?? false);
+	const synthetic = message.synthetic ?? false;
 	return {
 		face: () => (
 			<UserMessage
 				model={{
-					text,
+					richText,
 					images,
 					...(imageLinks ? { imageLinks } : {}),
 					synthetic,
-					liveSteered: message.role === "user" && message.liveSteered === true,
-					skillPath: env.skillPath,
+					liveSteered: message.liveSteered === true,
 					timestamp: message.timestamp,
 					hour12: env.hour12,
 					reaction,
 					actions: env.actions,
 					promptZones: env.promptZones,
+					promptZoneKey: message,
 					magicKeywords: env.magicKeywords,
-					onAction: act => env.onUserAction(act, text, message.timestamp),
+					...(env.fleet ? { fleet: env.fleet } : {}),
+					onAction: act =>
+						env.onUserAction(act, {
+							text: richTextToPlainCopy(richText),
+							richText,
+							images,
+							timestamp: message.timestamp,
+						}),
 				}}
 			/>
 		),

@@ -43,17 +43,17 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 	switch (block.kind) {
 		case "user":
 			return block.synthetic ? (
-				<SyntheticMessage text={block.text} expanded={model.expanded} />
+				<SyntheticMessage richText={block.richText} expanded={model.expanded} />
 			) : (
 				<UserMessage
 					model={{
-						text: block.text,
+						richText: block.richText,
 						images: block.images,
 						liveSteered: block.liveSteered,
 						timestamp: block.timestamp,
 						hour12: model.deps.hour12,
 						actions: actions !== undefined,
-						onAction: act => actions?.prompt(act, block.text, block.timestamp),
+						onAction: act => actions?.prompt(act, block),
 					}}
 				/>
 			);
@@ -64,6 +64,7 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 				<AssistantMessageBlock
 					model={{
 						message: block.message,
+						obfuscator: model.deps.obfuscator,
 						finalized: true,
 						expandThinking: model.expanded,
 						turnUsage: block.usage,

@@ -14,7 +14,7 @@
  */
 import { signal } from "@oh-my-pi/pi-tui";
 import type { TspChecklistItem, TspChecklistPhase } from "@oh-my-pi/pi-wire";
-import { todoMatchesAnyDescription } from "../../tools/details/todo";
+import { todoMatchesAnyDescription, todoTaskTargets } from "../../tools/details/todo";
 import type { ToolPresenter, ToolView } from "./contract";
 import { cleanText, countText, ErrorText, NoteText } from "./agent-common";
 import { resultText } from "./default";
@@ -91,35 +91,6 @@ function isClosed(task: TodoItem): boolean {
 	return task.status === "completed" || task.status === "abandoned";
 }
 
-/** Task contents a `task` arg names: verbatim, or a list split on newlines, `;`, `,` or spaces. */
-function taskTargets(phases: readonly TodoPhase[], task: readonly string[]): string[] {
-	const known = new Set(phases.flatMap(phase => phase.tasks.map(item => item.content)));
-	const split = (content: string): string[] => {
-		if (known.has(content)) return [content];
-		let partial: string[] | undefined;
-		for (const [pattern, allowPartial] of [
-			[/\r?\n/, true],
-			[/;/, true],
-			[/,/, true],
-			[/\s+/, false],
-			[/[\s,;]+/, false],
-		] as const) {
-			const parts = content
-				.split(pattern)
-				.map(part => {
-					const trimmed = part.trim();
-					return /^(["'`])(.*)\1$/s.exec(trimmed)?.[2]!.trim() ?? trimmed;
-				})
-				.filter(part => part.length > 0);
-			const named = parts.filter(part => known.has(part)).length;
-			if (named > 0 && named === parts.length) return parts;
-			if (!partial && allowPartial && named > 0 && parts.length > 1) partial = parts;
-		}
-		return partial ?? [content];
-	};
-	return task.flatMap(split);
-}
-
 /** Phases the update touched (ids), or undefined to show every phase in full. */
 function touchedPhases(
 	args: TodoArgs | undefined,
@@ -136,7 +107,7 @@ function touchedPhases(
 		}
 		if (typeof op.phase === "string" && op.phase && phases.some(phase => phase.name === op.phase))
 			touched.add(op.phase);
-		for (const content of taskTargets(phases, opTasks(op))) {
+		for (const content of todoTaskTargets(phases, opTasks(op))) {
 			const phase = phases.find(entry => entry.tasks.some(task => task.content === content));
 			if (phase) touched.add(phase.name);
 		}

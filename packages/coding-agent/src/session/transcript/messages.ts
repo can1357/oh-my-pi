@@ -1,6 +1,6 @@
 import type { AssistantMessage, ImageContent, MessageAttribution, TextContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { OutputMeta } from "../../tools/output-meta-format";
 
@@ -23,6 +23,9 @@ export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";
 
+/** `customType` of both rows a finished `/tan` leaves in its owner's session; see {@link TanResultDetails}. */
+export const TAN_RESULT_MESSAGE_TYPE = "tan-result";
+
 export const PREWALK_PLAN_MESSAGE_TYPE = "prewalk-plan";
 
 /** Custom message type for the transient Vibe mode directive. */
@@ -41,6 +44,12 @@ export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 
 /** Custom message carrying a coding request delegated by the live voice model. */
 export const LIVE_DELEGATION_MESSAGE_TYPE = "live-delegation";
+
+/**
+ * Custom type of the notice telling the coding agent that the live voice session ended. LLM conversion
+ * places it before the first prompt the user writes after spoken requests; nothing saves it.
+ */
+export const LIVE_ENDED_MESSAGE_TYPE = "live-ended";
 
 /** Content shape accepted for extension-injected messages. */
 export type CustomMessageContent = string | (TextContent | ImageContent)[];
@@ -68,6 +77,20 @@ export interface BackgroundTanDispatchDetails {
 	sessionFile: string;
 }
 
+/**
+ * Details on the rows a finished `/tan` leaves in its owner's session: a
+ * breadcrumb the user sees (kept out of context) and a hidden record that
+ * links the clone's output for the model.
+ */
+export interface TanResultDetails {
+	jobId: string;
+	/** The clone's agent id; `agent://` and `history://` resolve its output and transcript. */
+	agentId: string;
+	work: string;
+	failed: boolean;
+	durationMs: number;
+}
+
 export interface SkillPromptDetails {
 	name: string;
 	path: string;
@@ -76,6 +99,14 @@ export interface SkillPromptDetails {
 	 *  token renders as a skill callout, a mid-prompt token as an inline chip in
 	 *  a plain user bubble. Absent on sessions recorded before chips existed. */
 	prompt?: string;
+	/** Submitted draft with its skill token and any other inline atoms. */
+	richText?: readonly RichTextPart[];
+	/** User arguments appended to the stored skill prefix at projection time. */
+	argsRichText?: readonly RichTextPart[];
+	/** Replaces the text prefix in `content` when the skill itself contains masked text. */
+	bodyRichText?: readonly RichTextPart[];
+	/** The skill actually entered the steering queue; delivery mode alone does not set this. */
+	steering?: true;
 	lineCount: number;
 	/** Internal: compact label shown for a queued custom message. Optional —
 	 *  non-streaming skill prompts never set it. Stripped from persisted

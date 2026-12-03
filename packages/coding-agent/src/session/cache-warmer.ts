@@ -63,7 +63,6 @@ export function capCacheWarmingMode(mode: CacheWarmingMode, cap: CacheWarmingMod
  * the prompt reaches the bridge-compaction threshold.
  */
 export type CacheWarmingStrategy = "auto" | "keepalive" | "compact";
-export const CACHE_WARMING_STRATEGIES = ["auto", "keepalive", "compact"] as const;
 
 /**
  * How a refresh reaches the provider: "prewarm" sends the request with
@@ -115,8 +114,8 @@ const CACHE_WARMING_DECIDE_TIMEOUT_MS = 2_000;
 const REPLAY_OUTPUT_PRIOR_TOKENS = 512;
 /** A bridge compaction is decided this long before its entry expires, so its request still reads the entry. */
 const BRIDGE_COMPACTION_LEAD_MS = 60_000;
-/** A refresh replacing a bridge compaction that never reached the provider must go out this long before expiry. */
-const BRIDGE_FALLBACK_MARGIN_MS = 10_000;
+/** Minimum remaining cache lifetime for a warming decision to act. */
+const CACHE_WARMING_EXPIRY_MARGIN_MS = 10_000;
 /** Status reason while a bridge compaction holds the entry. */
 const BRIDGE_IN_PROGRESS_REASON = "bridge compaction in progress";
 
@@ -132,8 +131,8 @@ export function resolveBridgeCompactionThreshold(contextWindow: number, percent:
 
 /** Refresh at 90% of the TTL while preserving at least ten seconds of margin. */
 export function getCacheWarmingDelayMs(ttlMs: number): number | undefined {
-	if (ttlMs <= 10_000) return undefined;
-	return Math.max(1, Math.floor(Math.min(ttlMs * 0.9, ttlMs - 10_000)));
+	if (ttlMs <= CACHE_WARMING_EXPIRY_MARGIN_MS) return undefined;
+	return Math.max(1, Math.floor(Math.min(ttlMs * 0.9, ttlMs - CACHE_WARMING_EXPIRY_MARGIN_MS)));
 }
 
 /**
@@ -870,6 +869,7 @@ export class CacheWarmer {
 		run.timer = undefined;
 		run.refreshSentAt = undefined;
 		if (!this.#validateRun(run)) return;
+		// Use the scheduled slot for bridge selection; validation checks wall-clock expiry.
 		const evaluation = this.#evaluate(run, run.nextWarmAt);
 		const { decision, stopReason } = evaluation;
 		run.decisions++;
@@ -912,8 +912,7 @@ export class CacheWarmer {
 		run.bridgeFailed = true;
 		if (outcome === "failed-unaccepted" && this.#validateRun(run)) {
 			const method = this.#rentMethod(run);
-			const expiresAt = this.#expiresAt(run);
-			if (method && expiresAt !== undefined && Date.now() <= expiresAt - BRIDGE_FALLBACK_MARGIN_MS) {
+			if (method) {
 				await this.#refresh(run, method, extensionOverride);
 				return;
 			}
@@ -1145,8 +1144,14 @@ export class CacheWarmer {
 
 	#validateRun(run: ActiveRun): boolean {
 		if (this.#run !== run) return false;
-		const reason =
+		let reason =
 			this.#getModeStopReason(run) ?? (run.change() !== undefined ? "conversation context changed" : undefined);
+		if (!reason) {
+			const expiresAt = this.#expiresAt(run);
+			if (expiresAt === undefined) reason = "cache lifetime unavailable";
+			else if (Date.now() > expiresAt - CACHE_WARMING_EXPIRY_MARGIN_MS)
+				reason = "cache expiry safety margin reached";
+		}
 		if (!reason) return true;
 		this.#stop(reason);
 		return false;
@@ -1223,56 +1228,4 @@ export class CacheWarmer {
 		}
 		return "stop";
 	}
-}
-
-function formatDollars(value: number): string {
-	return value < 0 ? `-$${Math.abs(value).toFixed(3)}` : `$${value.toFixed(3)}`;
-}
-
-function formatCacheWarmingEconomics(decision: CacheWarmingDecision): string {
-	if (!decision.economicsAvailable) return "cache economics unavailable";
-	const rent = decision.method ? `${decision.method} ${formatDollars(decision.warmCost)}` : "no safe refresh";
-	if (decision.phase === "idle") {
-		const probability = Math.round(decision.continuationProbability * 100);
-		const comparison = decision.expectedSavings >= CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS ? ">=" : "<";
-		return `${rent}, ${probability}% continuation probability, expected savings ${formatDollars(decision.expectedSavings)} ${comparison} $${CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS.toFixed(3)}`;
-	}
-	const buy =
-		decision.compactCost !== undefined && decision.compactCost < decision.missCost
-			? `compact ${formatDollars(decision.compactCost)}`
-			: `expire ${formatDollars(decision.missCost)}`;
-	return `${rent}, spent ${formatDollars(decision.spentCost)} of buy-out ${buy}`;
-}
-
-function formatCacheWarmingDecisionTime(nextWarmAt: number | undefined, now: number): string {
-	if (nextWarmAt === undefined || nextWarmAt <= now) return "Decision now";
-	let remainingSeconds = Math.ceil((nextWarmAt - now) / 1000);
-	const hours = Math.floor(remainingSeconds / 3600);
-	remainingSeconds %= 3600;
-	const minutes = Math.floor(remainingSeconds / 60);
-	const seconds = remainingSeconds % 60;
-	const parts: string[] = [];
-	if (hours > 0) parts.push(`${hours}h`);
-	if (minutes > 0) parts.push(`${minutes}m`);
-	if (seconds > 0 || parts.length === 0) parts.push(`${seconds}s`);
-	return `Decision in ${parts.join(" ")}`;
-}
-
-/** One-line human-readable warming status for hosts that surface it. */
-export function formatCacheWarmingStatus(status: CacheWarmingStatus, now = Date.now()): string {
-	const decision = status.decision;
-	// A decision is attached once the warmer (or an extension) acted on it; "inactive"
-	// without one never got that far.
-	if (!decision || (status.state === "inactive" && !decision.economicsAvailable && !status.extensionOverride)) {
-		return `Inactive (${status.reason ?? "unknown reason"})`;
-	}
-	const details = status.extensionOverride
-		? `extension override, ${formatCacheWarmingEconomics(decision)}`
-		: `${formatCacheWarmingEconomics(decision)} -> ${decision.action}`;
-	if (status.state === "inactive") {
-		const verb = status.reason === BRIDGE_IN_PROGRESS_REASON ? "Compacting" : "Stopped";
-		return status.reason ? `${verb} (${status.reason}; ${details})` : `${verb} (${details})`;
-	}
-	if (status.state === "refreshing") return `Warming cache (${details})`;
-	return `${formatCacheWarmingDecisionTime(status.nextWarmAt, now)} (${details})`;
 }

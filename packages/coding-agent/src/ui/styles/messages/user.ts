@@ -9,7 +9,8 @@
  *   top fill row (left and right, inside the padding).
  * - Tools and thumbnails are native-only.
  * - A one-row allocation shows the first content row (no zone marks).
- * - With prompt zones on, the bubble is an OSC 133 prompt zone.
+ * - With prompt zones on, the first content row is marked as an OSC 133 command
+ *   (`B`..`C`) when it enters terminal history.
  * - An empty prompt draws nothing.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
@@ -22,42 +23,51 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { TspCardProps } from "@oh-my-pi/pi-wire";
 import { type GlowingKeyword, MAGIC_KEYWORD_PERIOD_MS, magicKeywordLetters } from "../../composer/magic-keywords";
-import type { TermChip } from "../../transcript/messages/chips";
+import type { RichTextTermChip } from "../../../atoms";
 import { fileLink } from "../tools/file-common";
 import { expandKeyLabel } from "../../keys/hints";
-import { fillRow, hexFg, propsOf, termOf, withResolvedColor } from "./fill";
+import { chipInk, fillRow, propsOf, termOf, withResolvedColor } from "./fill";
 
-const ZONE_START = "\x1b]133;A\x07";
-const ZONE_CLOSE = "\x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07";
+/** Prompt start, then command start: terminals that list commands read the marked row (#20123). */
+const ZONE_START = "\x1b]133;A\x07\x1b]133;B\x07";
+/** Command executed and finished in the same write, so Ghostty leaves its input state (#8030). */
+const ZONE_CLOSE = "\x1b]133;C\x07\x1b]133;D;0\x07";
 const BG = "userMessageBg";
 
 interface UserTerm {
 	zones?: boolean;
+	zoneKey?: object;
 	steered?: boolean;
 	reaction?: string;
 }
 
 interface PromptTerm {
-	chips?: readonly TermChip[];
+	chips?: readonly RichTextTermChip[];
 	synthetic?: boolean;
 	/** Magic keywords that glow (their gradient sweeps on the terminal clock). */
 	keywords?: readonly GlowingKeyword[];
-	/** What the terminal shows when it differs from the native source (markers collapsed to chips). */
-	display?: string;
 }
 
-/** `text` with each chip label drawn in its color (bold), linked to its file when `hyperlinks`. */
-function colorChips(theme: Theme, text: string, chips: readonly TermChip[], hyperlinks: boolean): string {
-	let out = text;
+/** Paint only the actual atoms, without restyling matching prose or rewriting another chip's label. */
+export function paintRichTextChips(
+	theme: Theme,
+	text: string,
+	chips: readonly RichTextTermChip[],
+	hyperlinks: boolean,
+	paintProse?: (prose: string, from: number) => string,
+): string {
+	if (chips.length === 0) return paintProse ? paintProse(text, 0) : text;
+	let out = "";
+	let at = 0;
 	for (const chip of chips) {
-		const styled = chip.color.startsWith("#")
-			? hexFg(chip.color, `\x1b[1m${chip.t}\x1b[22m`)
-			: chip.pill
-				? theme.bg("customMessageBg", theme.style(chip.color, chip.t))
-				: theme.style(chip.color, chip.t);
-		out = out.split(chip.t).join(fileLink({ hyperlinks }, styled, chip.link?.path, chip.link?.line));
+		const prose = text.slice(at, chip.from);
+		if (prose) out += paintProse ? paintProse(prose, at) : prose;
+		const styled = chipInk(theme, chip.t, chip.color, chip.pill);
+		out += fileLink({ hyperlinks }, styled, chip.link?.path, chip.link?.line);
+		at = chip.to;
 	}
-	return out;
+	const after = text.slice(at);
+	return out + (paintProse && after ? paintProse(after, at) : after);
 }
 
 /** Prompt Markdown as a user bubble draws it (unfilled): bubble prose color, chips in their colors. */
@@ -66,7 +76,8 @@ export function bubbleMarkdown(
 	text: string,
 	width: number,
 	options: {
-		chips?: readonly TermChip[];
+		chips?: readonly RichTextTermChip[];
+		paintProse?: (prose: string, from: number) => string;
 		synthetic?: boolean;
 		padding?: number;
 		/** The terminal draws OSC 8 links: chips link to their files. */
@@ -74,7 +85,8 @@ export function bubbleMarkdown(
 	},
 ): readonly string[] {
 	const padding = options.padding ?? 0;
-	return renderMarkdownFrame(colorChips(theme, text, options.chips ?? [], options.hyperlinks === true), width, {
+	const source = paintRichTextChips(theme, text, options.chips ?? [], options.hyperlinks === true, options.paintProse);
+	return renderMarkdownFrame(source, width, {
 		// A terminal-default text color reads as the theme's contrast fallback on the fill.
 		theme: withResolvedColor(theme, "userMessageText"),
 		paddingX: padding,
@@ -87,8 +99,9 @@ export function bubbleMarkdown(
 export function bubbleRows(cx: PaintContext, prompt: UiNode, width: number): string[] {
 	const theme = cx.theme;
 	const term = termOf<PromptTerm>(prompt);
-	const text = glowKeywords(cx, term.display ?? propsOf<{ text: string }>(prompt).text ?? "", term.keywords ?? []);
+	const text = propsOf<{ text: string }>(prompt).text ?? "";
 	const rows = bubbleMarkdown(theme, text, width, {
+		paintProse: glowKeywords(cx, text, term.keywords ?? [], term.chips ?? []),
 		chips: term.chips,
 		synthetic: term.synthetic,
 		padding: 1,
@@ -101,25 +114,41 @@ export function bubbleRows(cx: PaintContext, prompt: UiNode, width: number): str
  * `text` with each magic keyword letter in its gradient color, swept on the terminal clock (still
  * under reduced motion). The clock is read only when a keyword glows, so other bubbles never tick.
  */
-function glowKeywords(cx: PaintContext, text: string, keywords: readonly GlowingKeyword[]): string {
-	if (keywords.length === 0 || magicKeywordLetters(text, keywords).length === 0) return text;
-	const now = cx.reduceMotion ? 0 : cx.now();
-	const letters = magicKeywordLetters(text, keywords, (now % MAGIC_KEYWORD_PERIOD_MS) / MAGIC_KEYWORD_PERIOD_MS);
+function glowKeywords(
+	cx: PaintContext,
+	text: string,
+	keywords: readonly GlowingKeyword[],
+	chips: readonly RichTextTermChip[],
+): ((prose: string, from: number) => string) | undefined {
+	const base = magicKeywordLetters(text, keywords);
+	if (!base.some(letter => !chips.some(chip => letter.from < chip.to && letter.to > chip.from))) return undefined;
+	const phase = cx.reduceMotion ? 0 : (cx.now() % MAGIC_KEYWORD_PERIOD_MS) / MAGIC_KEYWORD_PERIOD_MS;
+	const letters = phase === 0 ? base : magicKeywordLetters(text, keywords, phase);
 	const theme = cx.theme;
 	const depth = "depth" in theme && (theme.depth === "256" || theme.depth === "16") ? theme.depth : "truecolor";
-	let out = "";
-	let at = 0;
-	for (const letter of letters) {
-		out += `${text.slice(at, letter.from)}${fgSgr(letter.color, depth)}${text.slice(letter.from, letter.to)}\x1b[39m`;
-		at = letter.to;
-	}
-	return out + text.slice(at);
+	let i = 0;
+	return (prose, from) => {
+		let out = "";
+		let at = 0;
+		const end = from + prose.length;
+		while (i < letters.length) {
+			const letter = letters[i]!;
+			if (letter.to > end) break;
+			i++;
+			if (letter.from < from) continue;
+			const start = letter.from - from;
+			const to = letter.to - from;
+			out += `${prose.slice(at, start)}${fgSgr(letter.color, depth)}${prose.slice(start, to)}\x1b[39m`;
+			at = to;
+		}
+		return out + prose.slice(at);
+	};
 }
 
-/** The first row holding text (the top fill row when none does). */
-function emergencyRow(rows: readonly string[]): string {
-	for (let i = 1; i < rows.length - 1; i++) if (stripEscapes(rows[i]!).trim()) return rows[i]!;
-	return rows[rows.length >= 3 ? 1 : 0]!;
+/** The index of the first row holding text (the top fill row when none does). */
+function firstContentRow(rows: readonly string[]): number {
+	for (let i = 1; i < rows.length - 1; i++) if (stripEscapes(rows[i]!).trim()) return i;
+	return rows.length >= 3 ? 1 : 0;
 }
 
 function paintUser(node: UiNode, cx: PaintContext): Block {
@@ -128,7 +157,7 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 	if (!prompt) return EMPTY_BLOCK;
 	const rows = bubbleRows(cx, prompt, cx.width);
 	if (rows.length === 0) return EMPTY_BLOCK;
-	if (cx.height === 1) return { rows: [emergencyRow(rows)] };
+	if (cx.height === 1) return { rows: [rows[firstContentRow(rows)]!] };
 	const term = termOf<UserTerm>(node);
 	if (term.steered || term.reaction !== undefined) {
 		const marker = term.steered ? theme.fg("accent", "*") : "";
@@ -136,11 +165,17 @@ function paintUser(node: UiNode, cx: PaintContext): Block {
 		const gap = Math.max(0, cx.width - 2 - visibleWidth(marker) - visibleWidth(emoji));
 		rows[0] = fillRow(theme, BG, ` ${marker}${" ".repeat(gap)}${emoji}`, cx.width);
 	}
-	if (term.zones) {
-		rows[0] = ZONE_START + rows[0]!;
-		rows[rows.length - 1] += ZONE_CLOSE;
-	}
-	return { rows };
+	return term.zones
+		? {
+				rows,
+				historyMark: {
+					key: term.zoneKey ?? node,
+					row: firstContentRow(rows),
+					before: ZONE_START,
+					after: ZONE_CLOSE,
+				},
+			}
+		: { rows };
 }
 
 /**

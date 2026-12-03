@@ -26,9 +26,11 @@ export interface LeftoverProcessHost {
 }
 
 /**
- * Processes the session's bash calls left running (`cmd &`, `(cmd &)`, `nohup cmd &`):
- * a reminder when the main agent yields, and the `&` ones killed at session end.
- * Both gated on `bash.reapBackground` (forced off in RPC mode).
+ * Processes the session's bash calls left running (`cmd &`, `(cmd &)`, `nohup cmd &`) that this
+ * omp process owns: its own, and those of an omp that ran the session and is gone. A reminder
+ * when the main agent yields, and the `&` ones killed at session end. Another live omp holding
+ * the same session id (a render of a live session's copy, a second resume) never touches them.
+ * Both gated on `bash.reapBackground` (forced off in non-interactive runs and `omp render`).
  */
 export class LeftoverProcessTracker {
 	readonly #host: LeftoverProcessHost;
@@ -87,8 +89,19 @@ export class LeftoverProcessTracker {
 		if (killed > 0) logger.debug("Leftover processes: reaped at session end", { killed });
 	}
 
-	/** Leftover roots; undefined when the service registry cannot be read (nothing is safe to act on). */
+	/** Leftover roots; undefined when they cannot be listed (nothing is safe to act on). */
 	async #list(): Promise<LeftoverProcess[] | undefined> {
+		try {
+			return await this.#listRoots();
+		} catch (error) {
+			// Both callers run at run or session end: a throw would skip `session_stop` and the passes after it.
+			logger.warn("Leftover processes: process listing failed; leaving processes alone", { error: String(error) });
+			return undefined;
+		}
+	}
+
+	/** Leftover roots; undefined when the service registry cannot be read. */
+	async #listRoots(): Promise<LeftoverProcess[] | undefined> {
 		const sessionId = this.#host.sessionManager.getSessionId();
 		const excluded: number[] = [];
 		for (const job of this.#host.asyncJobManager()?.getAllJobs() ?? []) {

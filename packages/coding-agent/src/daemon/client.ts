@@ -10,7 +10,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection } from "@oh-my-pi/pi-natives";
+import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnoent, isPidAlive, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
@@ -39,6 +39,7 @@ import {
 	type UnitScope,
 	type UnitSnapshot,
 } from "./protocol";
+import { daemonAddress, readStartFailure, startBackoffError, startRetryAt } from "./start-failure";
 
 export { canonicalProjectDir };
 
@@ -71,12 +72,6 @@ const ABANDONED_LIMIT = 256;
 /** Server errors (`server.ts`) meaning "this daemon is going away; dial its successor". */
 const DAEMON_RESTARTING = "Daemon is restarting";
 const DAEMON_SHUTTING_DOWN = "Daemon is shutting down";
-/**
- * The daemon must outlive whichever omp process spawned it. Bun on Windows puts
- * every non-detached child in a kill-on-close job object owned by the parent,
- * so it is detached; it then has no console and its units spawn hidden.
- */
-const DAEMON_SPAWN_OPTIONS = { detached: true, windowsHide: true } as const;
 
 /** The daemon answered a request with an error. */
 export class DaemonRejectedError extends Error {}
@@ -183,16 +178,29 @@ function dial(): Promise<IpcConnection> {
  * serves every project, so it never inherits this process's cwd: on Windows a
  * running process's cwd cannot be removed or renamed. Only the no-host
  * fallback pins a cwd, because its entry path is relative to it.
+ *
+ * On Windows a detached `Bun.spawn` still leaves the child in every job object
+ * this process is in, and a terminal host that terminates its job on close
+ * would take down the daemon and every other session's units with it, so the
+ * daemon breaks away from those jobs where they permit it (issue #20722). It
+ * has no console either way, so its units spawn hidden.
  */
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
+	const cwd = spawn.cwd ?? daemonDir();
+	const env = workerEnvFromParent();
+	if (process.platform === "win32") {
+		const [application, ...args] = spawn.cmd;
+		spawnBreakaway({ application, args, env, cwd });
+		return;
+	}
 	const child = Bun.spawn(spawn.cmd, {
-		cwd: spawn.cwd ?? daemonDir(),
-		env: workerEnvFromParent(),
+		cwd,
+		env,
 		stdin: "ignore",
 		stdout: "ignore",
 		stderr: "ignore",
-		...DAEMON_SPAWN_OPTIONS,
+		detached: true,
 	});
 	child.unref();
 }
@@ -212,9 +220,8 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, o
 }
 
 function unreachableError(lastError: Error | undefined): Error {
-	const where = daemonTcpAddress() ? `${DAEMON_TCP_ENV}=${process.env[DAEMON_TCP_ENV]}` : daemonEndpoint();
 	return new Error(
-		`The omp daemon did not answer at ${where} within ${START_TIMEOUT_MS / 1000}s: ` +
+		`The omp daemon did not answer at ${daemonAddress()} within ${START_TIMEOUT_MS / 1000}s: ` +
 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
 			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
 	);
@@ -699,6 +706,12 @@ class DaemonConnection implements DaemonClient {
 				lastError = toError(error);
 				if (mode === "probe") throw lastError;
 				if (mode === "start" && (spawnedAt === undefined || Date.now() - spawnedAt >= RESPAWN_MS)) {
+					// A recent failed start (ours or any other caller's) holds back the next one.
+					const failure = await readStartFailure();
+					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
+					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
+						throw startBackoffError(failure);
+					}
 					spawnDaemon();
 					spawnedAt = Date.now();
 				}
@@ -1007,11 +1020,18 @@ class DaemonConnection implements DaemonClient {
 let shared: Promise<DaemonConnection> | undefined;
 let cancelExitCleanup: (() => void) | undefined;
 
-/** Process-shared daemon client; spawns the daemon if absent and upgrades an older one. */
-export function daemonClient(): Promise<DaemonClient> {
-	if (!shared) {
-		const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: true });
-		const pending = client.connect().then(() => client);
+/**
+ * Process-shared daemon client; spawns the daemon if absent and upgrades an older one.
+ * `startup-only` returns a temporary connection that the caller must close.
+ */
+export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
+	const startupOnly = mode === "startup-only";
+	if (!startupOnly && shared) return shared;
+	const client = new DaemonConnection({ spawn: true, upgrade: true, reconnect: !startupOnly });
+	const pending = client.connect().then(() => client);
+	if (startupOnly) {
+		pending.catch(() => client.close());
+	} else {
 		shared = pending;
 		pending.then(bindBoardEntries, () => {});
 		pending.catch(() => {
@@ -1020,7 +1040,7 @@ export function daemonClient(): Promise<DaemonClient> {
 		});
 		cancelExitCleanup ??= postmortem.register("daemon-client", () => closeDaemonClient());
 	}
-	return shared;
+	return pending;
 }
 
 /**

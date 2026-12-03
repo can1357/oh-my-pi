@@ -13,6 +13,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, onCleanup, type Signal, signal, type TextEdit, untrack } from "@oh-my-pi/pi-tui";
 import type { EditorTerm } from "@oh-my-pi/pi-tui/term/painters/editor";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
+import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
 import type { HookEditorOptions } from "../../../modes/view-model/overlays/hook-editor";
 import {
 	compactImageMarkers,
@@ -74,7 +75,11 @@ export interface HookInputProps {
 }
 
 /** Mask of a secret value, one bullet per character. */
-const mask = (text: string) => "•".repeat([...text].length);
+const mask = (text: string) => {
+	let length = 0;
+	for (const _ of text) length++;
+	return "•".repeat(length);
+};
 
 export function HookInput(props: HookInputProps): JSXNode {
 	const { head, detail } = splitTitle(props.title);
@@ -98,7 +103,11 @@ export function HookInput(props: HookInputProps): JSXNode {
 	const restart = () => {
 		if (timeout !== undefined) remaining.set(Math.ceil(timeout / 1000));
 	};
-	const submit = () => props.onSubmit(untrack(line).text);
+	const submit = () => {
+		const value = untrack(line).text;
+		if (secret) line.set({ text: "", cursor: 0 });
+		props.onSubmit(value);
+	};
 	const submitKey = getKeybindings().keysFor("tui.input.submit")[0] ?? "enter";
 	const placeholder = props.placeholder?.trim() ? props.placeholder : undefined;
 	return (
@@ -212,7 +221,6 @@ function vimTerm(vim: VimEditor): EditorTerm {
 
 /** Editor rows when the caller sets no height. */
 const DEFAULT_MAX_LINES = 18;
-const graphemes = new Intl.Segmenter();
 
 /** `edit` with a deletion that reaches into an attached image's marker widened to the whole marker. */
 function widenOverMarkers(edit: TextEdit, text: string, images: number): TextEdit {
@@ -271,7 +279,7 @@ export function HookEditor(props: HookEditorProps & { readonly ref?: (handle: Ho
 			field.from === field.to &&
 			field.cursor === field.from + field.text.length &&
 			/^\S/u.test(field.text) &&
-			(field.text.length === 1 || graphemes.segment(field.text).containing(0)?.segment === field.text);
+			isSingleGrapheme(field.text);
 		if (next.text !== before.text && !(word && field.from === wordEnd)) history.push(before);
 		wordEnd = word ? next.cursor : -1;
 		line.set(next);

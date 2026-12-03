@@ -1,5 +1,6 @@
 //! Embedded bash engine shell execution exported via N-API.
 
+mod change_privacy;
 mod changes;
 pub mod commands;
 pub mod speech;
@@ -361,6 +362,7 @@ impl From<ShellOptions> for CoreShellOptions {
 			snapshot_path: value.snapshot_path,
 			minimizer:     value.minimizer.map(Into::into),
 			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
+			extras:        Some(task::filesystem_runtime()),
 		}
 	}
 }
@@ -376,6 +378,9 @@ pub struct ShellRunOptions<'env> {
 	pub env:        Option<HashMap<String, String>>,
 	/// Timeout in milliseconds before cancelling the command.
 	pub timeout_ms: Option<u32>,
+	/// A deadline the host may pause while the run waits on the user; used in
+	/// place of `timeout_ms` when given.
+	pub deadline:   Option<ClassInstance<'env, ShellDeadline>>,
 	/// Abort signal for cancelling the operation.
 	pub signal:     Option<Unknown<'env>>,
 	/// Filesystem for this run only, replacing the session's; the session's
@@ -392,6 +397,51 @@ pub struct ShellRunOptions<'env> {
 	pub streams:    Option<ClassInstance<'env, PipeStreams>>,
 	/// Folds the run's engine events into a live model of the command.
 	pub trace:      Option<ClassInstance<'env, RunTrace>>,
+}
+
+/// A run's deadline the host can suspend while the run waits on the user.
+///
+/// Paused time (a tool command waiting on a verdict) does not count, and a
+/// resume continues with the time that was left. Pass it as
+/// [`ShellRunOptions::deadline`]; pauses nest.
+#[napi]
+pub struct ShellDeadline {
+	inner: Arc<omp_shell::cancel::Deadline>,
+}
+
+#[napi]
+impl ShellDeadline {
+	/// A deadline `timeout_ms` from now.
+	#[napi(constructor)]
+	pub fn new(timeout_ms: u32) -> Self {
+		Self {
+			inner: Arc::new(omp_shell::cancel::Deadline::new(std::time::Duration::from_millis(
+				u64::from(timeout_ms),
+			))),
+		}
+	}
+
+	/// Stop the clock until the matching `resume()`.
+	#[napi]
+	pub fn pause(&self) {
+		self.inner.pause();
+	}
+
+	/// End one `pause()`; the last one restarts the clock with the time that was
+	/// left.
+	#[napi]
+	pub fn resume(&self) {
+		self.inner.resume();
+	}
+
+	/// Milliseconds left before the deadline elapses; `null` while paused.
+	#[napi]
+	pub fn remaining_ms(&self) -> Option<f64> {
+		self
+			.inner
+			.remaining()
+			.map(|left| left.as_secs_f64() * 1000.0)
+	}
 }
 
 /// Actual command state, source units and bounded history for one shell run,
@@ -621,32 +671,42 @@ pub struct ShellRunResult {
 	pub cancelled: bool,
 	/// Whether the command timed out before completion.
 	pub timed_out: bool,
+	/// The command ended through `exit` or `set -e`: the termination path,
+	/// not a claim about what was left; a trailing `exit` sets it too.
+	pub exited:    bool,
 
 	/// When the minimizer rewrote the captured output, this carries the
 	/// original buffer + telemetry so the session layer can persist it as
 	/// a spill and splice the spill's URL into the minimized text shown to
 	/// the agent. `None` when nothing was rewritten.
-	pub minimized:   Option<MinimizerResult>,
+	pub minimized:         Option<MinimizerResult>,
 	/// Shell working directory after command completion.
-	pub working_dir: Option<String>,
+	pub working_dir:       Option<String>,
 	/// The command ended in another directory than it started in (a `cd` in
 	/// it); a later run that passes `cwd` starts there instead.
-	pub moved_cwd:   bool,
+	pub moved_cwd:         bool,
 	/// The command ended with `errexit` (`set -e`) on; the next run starts
 	/// with it off.
-	pub errexit:     bool,
+	pub errexit:           bool,
+	/// The output callback stopped receiving output before the command's
+	/// output ended: a forward stalled past the per-chunk deadline or the
+	/// callback failed, and later output was discarded so the child could not
+	/// wedge. The exit status is still the command's own.
+	pub output_incomplete: bool,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
 	fn from(value: CoreShellRunResult) -> Self {
 		Self {
-			exit_code:   value.exit_code,
-			cancelled:   value.cancelled,
-			timed_out:   value.timed_out,
-			minimized:   value.minimized.map(Into::into),
-			working_dir: value.working_dir,
-			moved_cwd:   value.moved_cwd,
-			errexit:     value.errexit,
+			exit_code:         value.exit_code,
+			cancelled:         value.cancelled,
+			timed_out:         value.timed_out,
+			exited:            value.exited,
+			minimized:         value.minimized.map(Into::into),
+			working_dir:       value.working_dir,
+			moved_cwd:         value.moved_cwd,
+			errexit:           value.errexit,
+			output_incomplete: false,
 		}
 	}
 }
@@ -666,7 +726,11 @@ impl Shell {
 	pub fn new(options: Option<ShellOptions>) -> Self {
 		let inner = match options {
 			Some(options) if options.process == Some(true) => CoreShell::for_process(options.into()),
-			options => CoreShell::new(options.map(Into::into)),
+			Some(options) => CoreShell::new(Some(options.into())),
+			None => CoreShell::new(Some(CoreShellOptions {
+				extras: Some(task::filesystem_runtime()),
+				..CoreShellOptions::default()
+			})),
 		};
 		Self { inner: Arc::new(inner) }
 	}
@@ -709,7 +773,12 @@ impl Shell {
 		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
 		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
-		let cancel_token = task::CancelToken::new(options.timeout_ms, options.signal);
+		let cancel_token = match &options.deadline {
+			Some(deadline) => {
+				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), options.signal)
+			},
+			None => task::CancelToken::new(options.timeout_ms, options.signal),
+		};
 		let inner = Arc::clone(&self.inner);
 		let run_options = CoreShellRunOptions {
 			command:    options.command,
@@ -724,12 +793,12 @@ impl Shell {
 		};
 		task::future(env, "shell.run", async move {
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
-			let result = inner
+			let mut result = inner
 				.run(run_options, chunk_tx, cancel_token.into_core())
 				.await
 				.map(Into::into)
 				.map_err(|err| Error::from_reason(err.to_string()));
-			await_drain(drain_handle, &result).await;
+			await_drain(drain_handle, &mut result).await;
 			result
 		})
 	}
@@ -801,7 +870,11 @@ pub struct HeldProcess {
 /// their defaults for the run and restored after it.
 #[napi]
 pub fn run_shell_main(argv: Vec<String>) -> i32 {
-	let opts = omp_shell::process::ProcessOptions { embedded: true };
+	// On Windows pi's utilities stand in for the Unix tools `PATH` lacks.
+	let opts = omp_shell::process::ProcessOptions {
+		embedded: true,
+		extras:   cfg!(windows).then_some(omp_shell::process::ExtrasOrder::AfterPath),
+	};
 	std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| omp_shell::process::main(argv, opts)))
 		.unwrap_or(101)
 }
@@ -828,14 +901,15 @@ pub fn execute_shell<'env>(
 		snapshot_path: options.snapshot_path,
 		minimizer:     options.minimizer.map(Into::into),
 		filesystem:    options.filesystem.map_or_default(ShellFilesystem::into_fs),
+		extras:        Some(task::filesystem_runtime()),
 	};
 	task::future(env, "shell.execute", async move {
 		let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
-		let result = core_execute_shell(exec_options, chunk_tx, cancel_token.into_core())
+		let mut result = core_execute_shell(exec_options, chunk_tx, cancel_token.into_core())
 			.await
 			.map(Into::into)
 			.map_err(|err| Error::from_reason(err.to_string()));
-		await_drain(drain_handle, &result).await;
+		await_drain(drain_handle, &mut result).await;
 		result
 	})
 }
@@ -863,7 +937,7 @@ pub(crate) const FORWARD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn bridge_chunks(
 	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
-) -> (Option<flume::Sender<String>>, Option<napi::tokio::task::JoinHandle<()>>) {
+) -> (Option<flume::Sender<String>>, Option<napi::tokio::task::JoinHandle<bool>>) {
 	let Some(on_chunk) = on_chunk else {
 		return (None, None);
 	};
@@ -908,12 +982,16 @@ impl BridgeItem for String {
 /// `busy` is held from the moment a chunk is taken until its batch has been
 /// forwarded, so an empty queue with `busy` clear really means no output is
 /// in transit (the PTY's stuck-open-slave check).
+///
+/// Returns `true` when the output ended (disconnect or end marker) with every
+/// batch forwarded, `false` when the pump stopped early and later output was
+/// discarded.
 pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 	rx: flume::Receiver<T>,
 	stall_timeout: Duration,
 	busy: Option<&AtomicBool>,
 	mut forward: impl AsyncFnMut(String) -> bool,
-) {
+) -> bool {
 	// Hard cap on one coalesced batch so the JS main thread never sees a
 	// multi-MB napi callback (a giant single string would stall sanitize +
 	// tail-buffer maintenance for the whole copy).
@@ -960,9 +1038,10 @@ pub(crate) async fn pump_chunks<T: BridgeItem + Send>(
 		let forwarded = napi::tokio::time::timeout(stall_timeout, forward(payload)).await;
 		set_busy(false);
 		if !matches!(forwarded, Ok(true)) {
-			return;
+			return false;
 		}
 	}
+	true
 }
 
 /// Upper bound on how long to wait for the chunk-forwarding pump after an
@@ -979,23 +1058,30 @@ const INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// accepted chunk. Cancellation and timeout are bounded because an orphaned
 /// pipe reader can otherwise keep a sender alive forever; aborting the pump
 /// drops its `flume::Receiver`, disconnecting that reader.
+///
+/// Marks `result` `output_incomplete` when the pump stopped before the output
+/// ended, so a run whose tail was discarded never reads as lossless.
 async fn await_drain(
-	handle: Option<napi::tokio::task::JoinHandle<()>>,
-	result: &Result<ShellRunResult>,
+	handle: Option<napi::tokio::task::JoinHandle<bool>>,
+	result: &mut Result<ShellRunResult>,
 ) {
 	let Some(mut handle) = handle else {
 		return;
 	};
-	if !matches!(result, Ok(result) if result.cancelled || result.timed_out) {
-		let _ = handle.await;
-		return;
-	}
-	if napi::tokio::time::timeout(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, &mut handle)
-		.await
-		.is_err()
-	{
-		handle.abort();
-		let _ = handle.await;
+	let complete = if matches!(result, Ok(result) if result.cancelled || result.timed_out) {
+		match napi::tokio::time::timeout(INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT, &mut handle).await {
+			Ok(joined) => joined.unwrap_or(false),
+			Err(_) => {
+				handle.abort();
+				let _ = handle.await;
+				false
+			},
+		}
+	} else {
+		handle.await.unwrap_or(false)
+	};
+	if let Ok(result) = result {
+		result.output_incomplete = !complete;
 	}
 }
 
@@ -1119,19 +1205,11 @@ mod tests {
 		tx.send("accepted".to_string())
 			.expect("pump should be connected");
 		drop(tx);
-		let result = Ok(ShellRunResult {
-			exit_code:   Some(0),
-			cancelled:   false,
-			timed_out:   false,
-			minimized:   None,
-			working_dir: None,
-			moved_cwd:   false,
-			errexit:     false,
-		});
+		let mut result = Ok(run_result(Some(0), false));
 
 		time::timeout(
 			INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
-			await_drain(Some(handle), &result),
+			await_drain(Some(handle), &mut result),
 		)
 		.await
 		.expect("successful completion must drain slow accepted output");
@@ -1139,6 +1217,49 @@ mod tests {
 			forwarded.load(Ordering::Acquire),
 			"accepted output was dropped before success returned"
 		);
+		assert!(
+			!result.expect("run result").output_incomplete,
+			"a fully drained run must not be marked incomplete"
+		);
+	}
+
+	/// Regression for #18250: when the pump stops forwarding before the output
+	/// ends (a stalled consumer), a successful run keeps its exit status but is
+	/// marked `output_incomplete` instead of reading as lossless.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn await_drain_marks_success_incomplete_when_the_pump_stalls() {
+		const STALL: Duration = Duration::from_millis(100);
+		let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+		tx.send("first".to_string()).expect("send primes the pump");
+		let handle = napi::tokio::spawn(pump_chunks(rx, STALL, None, async |_payload: String| {
+			std::future::pending::<bool>().await
+		}));
+		let mut result = Ok(run_result(Some(0), false));
+		time::timeout(STALL + Duration::from_secs(5), async {
+			// The tail the stalled consumer never sees.
+			let _ = tx.send_async("last".to_string()).await;
+			drop(tx);
+			await_drain(Some(handle), &mut result).await;
+		})
+		.await
+		.expect("await_drain must return once the stalled pump gave up");
+		let result = result.expect("run result");
+		assert_eq!(result.exit_code, Some(0));
+		assert!(result.output_incomplete, "a dropped tail must mark the run incomplete");
+	}
+
+	fn run_result(exit_code: Option<i32>, timed_out: bool) -> ShellRunResult {
+		ShellRunResult {
+			exit_code,
+			cancelled: false,
+			timed_out,
+			exited: false,
+			minimized: None,
+			working_dir: None,
+			moved_cwd: false,
+			errexit: false,
+			output_incomplete: false,
+		}
 	}
 
 	/// Regression for #10308: a grandchild that inherits the stdout pipe keeps a
@@ -1157,19 +1278,11 @@ mod tests {
 			async |_payload: String| true,
 		));
 		drop(tx);
-		let result = Ok(ShellRunResult {
-			exit_code:   None,
-			cancelled:   false,
-			timed_out:   true,
-			minimized:   None,
-			working_dir: None,
-			moved_cwd:   false,
-			errexit:     false,
-		});
+		let mut result = Ok(run_result(None, true));
 		let started = time::Instant::now();
 		time::timeout(
 			INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT + Duration::from_secs(2),
-			await_drain(Some(handle), &result),
+			await_drain(Some(handle), &mut result),
 		)
 		.await
 		.expect("await_drain must return when an interrupted reader orphans a sender");

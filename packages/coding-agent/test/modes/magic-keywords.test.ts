@@ -50,7 +50,6 @@ describe("orchestrate notice", () => {
 
 describe("workflow notice", () => {
 	const base = {
-		taskBatch: true,
 		scoutAvailable: true,
 		evalTools: true,
 		py: true,
@@ -111,8 +110,8 @@ describe("workflow notice", () => {
 			[off, 0],
 			[on, 2],
 		] as const) {
-			expect(text.match(/model=None\)/g) ?? []).toHaveLength(count);
-			expect(text.match(/, model \}\)/g) ?? []).toHaveLength(count);
+			expect(text.match(/model=None[,)]/g) ?? []).toHaveLength(count);
+			expect(text.match(/, model(, freshAgents)? \}\)/g) ?? []).toHaveLength(count);
 		}
 	});
 });

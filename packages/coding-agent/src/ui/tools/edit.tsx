@@ -26,6 +26,7 @@ import {
 	type EditMode,
 	type EditToolDetails,
 	type EditToolPerFileResult,
+	inspectionFileEntries,
 	type Operation,
 	type PerFileDiffPreview,
 } from "../../tools/details/edit";
@@ -45,6 +46,7 @@ import {
 	displayPath,
 	type FileDiagnostics,
 	fileHref,
+	fileNames,
 	pendingLinkPath,
 } from "./file-common";
 import { registerToolPresenter } from "./registry";
@@ -148,8 +150,8 @@ interface CallFacts {
 	readonly rawPath: string;
 	readonly rename?: string;
 	readonly op?: Operation;
-	/** Distinct files the call touches (0 when unknown). */
-	readonly fileCount: number;
+	/** Distinct files the call touches, in order (none when unknown). */
+	readonly paths: readonly string[];
 	readonly applyPatchError?: string;
 	readonly hasLineEdits: boolean;
 }
@@ -240,19 +242,7 @@ let inspected: { mode: EditMode; input: string; entries?: FileEntry[]; error?: s
 function inspectEntries(mode: EditMode, input: string): { entries: FileEntry[]; error?: string } {
 	if (inspected?.mode !== mode || inspected.input !== input) {
 		try {
-			const inspection = editInspect(mode, JSON.stringify({ input }));
-			const entries = new Map<string, FileEntry>();
-			for (const path of inspection.paths) entries.set(path, { path });
-			for (const intent of inspection.fileOps) {
-				const entry = entries.get(intent.path) ?? { path: intent.path };
-				if (intent.kind === "delete") entry.op = "delete";
-				else if (intent.kind === "move") {
-					entry.op = "update";
-					entry.rename = intent.to;
-				}
-				entries.set(intent.path, entry);
-			}
-			inspected = { mode, input, entries: [...entries.values()] };
+			inspected = { mode, input, entries: inspectionFileEntries(editInspect(mode, JSON.stringify({ input }))) };
 		} catch (error) {
 			inspected = { mode, input, error: error instanceof Error ? error.message : String(error) };
 		}
@@ -273,15 +263,16 @@ function partialJsonPath(args: EditArgs): string | undefined {
 	}
 }
 
-function editFileCount(edits: NonNullable<EditArgs["edits"]>): number {
-	return new Set(edits.map(edit => str(edit.path)).filter(Boolean)).size;
+/** The named paths, each once, in order. */
+function distinctPaths(paths: readonly (string | undefined)[]): string[] {
+	return [...new Set(paths.filter((path): path is string => Boolean(path)))];
 }
 
 function callFacts(args: EditArgs, state: ToolViewState, mode: EditMode | undefined): CallFacts {
 	const magic = magicPayload(args, mode);
 	if (magic !== undefined) {
 		const files = magicChanges(magic);
-		return { rawPath: files[0]?.path ?? "", fileCount: files.length, hasLineEdits: false };
+		return { rawPath: files[0]?.path ?? "", paths: files.map(file => file.path), hasLineEdits: false };
 	}
 	const input = payloadOf(args);
 	const hashline = mode === "hashline" && input !== undefined ? hashlineEntries(input) : undefined;
@@ -312,14 +303,16 @@ function callFacts(args: EditArgs, state: ToolViewState, mode: EditMode | undefi
 	const rename =
 		str(args.rename) ?? str(first?.rename) ?? str(first?.move) ?? patch?.entries[0]?.rename ?? hashline?.[0]?.rename;
 	const op = args.op || first?.op || patch?.entries[0]?.op || hashline?.[0]?.op;
-	const fileCount = args.edits
-		? editFileCount(args.edits)
-		: (hashline?.length ?? sloppy?.length ?? patch?.entries.length ?? 0);
+	const paths = distinctPaths(
+		args.edits
+			? args.edits.map(edit => str(edit.path))
+			: (hashline ?? sloppy ?? patch?.entries ?? []).map(entry => entry.path),
+	);
 	return {
 		rawPath,
 		rename,
 		op,
-		fileCount,
+		paths,
 		applyPatchError: patch?.error,
 		hasLineEdits: hashline?.[0]?.hasLineEdits === true,
 	};
@@ -341,7 +334,8 @@ function shownPath(raw: string): string {
 interface HeadFacts {
 	readonly op?: Operation;
 	readonly path?: string;
-	readonly files?: number;
+	/** Every file of the call; several make the head list them. */
+	readonly files?: readonly string[];
 	readonly line?: number;
 	readonly href?: string;
 	readonly rename?: string;
@@ -350,9 +344,10 @@ interface HeadFacts {
 	readonly diagnostics?: readonly (FileDiagnostics | undefined)[];
 }
 
-/** `Edit · path:line · +8 −1 · → new/path` for one file, `Edit · 3 files · +21 −4` for several. */
+/** `Edit · path:line · +8 −1 · → new/path` for one file, `Edit · a.ts, b.ts · +21 −4` for several. */
 function editHead(facts: HeadFacts): ToolHead {
-	const multi = (facts.files ?? 0) > 1;
+	const files = facts.files && facts.files.length > 1 ? facts.files : undefined;
+	const multi = files !== undefined;
 	const meta = [
 		statsMeta(facts.added, facts.removed),
 		!multi && facts.rename ? `→ ${shownPath(facts.rename)}` : undefined,
@@ -360,8 +355,8 @@ function editHead(facts: HeadFacts): ToolHead {
 	const badge = facts.diagnostics && diagnosticsBadge(facts.diagnostics);
 	return {
 		title: multi ? "Edit" : operationTitle(facts.op),
-		target: multi
-			? `${facts.files} files`
+		target: files
+			? fileNames(files.map(shownPath))
 			: facts.path
 				? `${shownPath(facts.path)}${facts.line ? `:${facts.line}` : ""}`
 				: undefined,
@@ -430,7 +425,12 @@ function magicCallView(input: string, state: ToolViewState, card: EditCard): Too
 	const view = (file: MagicChange): JSXNode => (
 		<md role="omp.tool.edit.change" text={file.change} stream={state.isPartial && file.open} />
 	);
-	const head = editHead({ path: files[0]?.path, files: files.length, added: 0, removed: 0 });
+	const head = editHead({
+		path: files[0]?.path,
+		files: files.map(file => file.path),
+		added: 0,
+		removed: 0,
+	});
 	const body =
 		files.length === 1
 			? files[0]!.change
@@ -462,13 +462,13 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 	const facts = callFacts(args, state, context.mode);
 	const spinning = !state.argsComplete;
 	const multi = multiPreview(context);
-	const more = facts.fileCount > 1 ? facts.fileCount - 1 : undefined;
+	const more = facts.paths.length > 1 ? facts.paths.length - 1 : undefined;
 
 	// Terminal card.
 	let card: EditCard;
 	const payload = hasPayload(args, context) || facts.hasLineEdits;
 	if (
-		facts.fileCount <= 1 &&
+		facts.paths.length <= 1 &&
 		!facts.applyPatchError &&
 		(facts.op === "delete" || (facts.rename !== undefined && !payload))
 	) {
@@ -553,7 +553,8 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 				</FileSection>,
 			);
 		}
-		head = editHead({ op: facts.op, files: Math.max(facts.fileCount, multi.length), added, removed });
+		const files = multi.length >= facts.paths.length ? multi.map(preview => preview.path) : facts.paths;
+		head = editHead({ op: facts.op, files, added, removed });
 	} else {
 		let diffText: string | undefined;
 		let line: number | undefined;
@@ -579,7 +580,7 @@ function callView(args: EditArgs, state: ToolViewState, defaultMode: EditMode | 
 		head = editHead({
 			op: facts.op,
 			path: facts.rawPath,
-			files: facts.fileCount,
+			files: facts.paths,
 			line,
 			rename: facts.rename,
 			...stats,
@@ -647,6 +648,8 @@ function fileParts(
 	const link = line ? { ...paths, line } : paths;
 
 	const body: JSXNode[] = [];
+	const checkoutNotice = details?.checkoutNotice && sanitizeText(details.checkoutNotice);
+	if (checkoutNotice) body.push(<NoteText message={checkoutNotice} />);
 	let errorText = "";
 	if (isError) {
 		const display = details && "displayErrorText" in details ? details.displayErrorText : undefined;
@@ -660,8 +663,12 @@ function fileParts(
 	if (diagnostics) body.push(<DiagnosticsSection diagnostics={diagnostics} />);
 	const stats = diffText ? diffStats(diffText) : { added: 0, removed: 0 };
 
-	// Terminal: a delete or move-only result is one status row; anything else a card.
-	const inline = !isError && !details?.diff && !details?.diagnostics && (op === "delete" || rename !== undefined);
+	const inline =
+		!isError &&
+		!checkoutNotice &&
+		!details?.diff &&
+		!details?.diagnostics &&
+		(op === "delete" || rename !== undefined);
 	let card: EditCard;
 	if (inline) {
 		card = {
@@ -676,6 +683,7 @@ function fileParts(
 		};
 	} else {
 		const parts: EditBodyPart[] = [];
+		if (checkoutNotice) parts.push({ k: "note", text: checkoutNotice });
 		const headerDiff = isError ? undefined : details?.diff || previewDiff;
 		if (isError) {
 			if (errorText) parts.push({ k: "error", text: errorText });
@@ -726,16 +734,18 @@ function resultView(
 ): ToolView {
 	const context = contextOf(state, defaultMode);
 	const perFile = result.details?.perFileResults;
-	const totalFiles = args?.edits ? editFileCount(args.edits) : 0;
-	if (perFile && (perFile.length > 1 || totalFiles > 1)) {
-		const remaining = Math.max(0, totalFiles - perFile.length);
+	const argPaths = args?.edits ? distinctPaths(args.edits.map(edit => str(edit.path))) : [];
+	if (perFile && (perFile.length > 1 || argPaths.length > 1)) {
+		const remaining = Math.max(0, argPaths.length - perFile.length);
 		let added = 0;
 		let removed = 0;
 		const cards: EditCard[] = [];
+		const done: string[] = [];
 		const body: JSXNode[] = perFile.map(file => {
 			const parts = fileParts({ content: [], details: file, isError: file.isError }, state, context);
 			added += parts.head.added;
 			removed += parts.head.removed;
+			done.push(parts.head.path);
 			cards.push(parts.card);
 			return (
 				<FileSection
@@ -754,7 +764,7 @@ function resultView(
 			);
 		return {
 			head: editHead({
-				files: Math.max(totalFiles, perFile.length),
+				files: done.length >= argPaths.length ? done : argPaths,
 				added,
 				removed,
 				diagnostics: perFile.map(file => file.diagnostics as FileDiagnostics | undefined),
@@ -785,7 +795,7 @@ function editPresenter(defaultMode: EditMode | undefined): ToolPresenter<EditArg
 			if (!facts.rawPath) return { label };
 			let detail = shownPath(facts.rawPath);
 			if (facts.rename) detail += ` → ${shownPath(facts.rename)}`;
-			if (facts.fileCount > 1) detail += ` (+${facts.fileCount - 1} more)`;
+			if (facts.paths.length > 1) detail += ` (+${facts.paths.length - 1} more)`;
 			return { label, detail };
 		},
 		call: (args, state) => callView(args ?? {}, state, defaultMode),

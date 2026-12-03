@@ -28,6 +28,13 @@ export interface LoadMCPConfigsOptions {
 	 * the servers it makes redundant. Omitted: no built-in transform applies.
 	 */
 	builtinTransforms?: MCPTransformContext;
+	/** Server to load even while inactive (`enabled: false`, user `disabledServers`, built-in drop); config is not changed. */
+	activate?: string;
+	/**
+	 * The owning session's allow-list (`mcp.allowedServers`, `--only-mcp`): when non-empty, every
+	 * other server name is dropped. Omitted or empty: no allow-list applies.
+	 */
+	allowedServers?: readonly string[];
 }
 
 /** Result of loading MCP configs */
@@ -46,6 +53,14 @@ export interface LoadMCPConfigsResult {
 export interface McpServerOverrideLists {
 	disabledServers: ReadonlySet<string>;
 	enabledServers: ReadonlySet<string>;
+}
+
+/** Read the enable/disable override sets from a user MCP config file, treating a non-array list as empty. */
+export function mcpServerOverrideLists(userConfig: MCPConfigFile): McpServerOverrideLists {
+	return {
+		disabledServers: new Set(Array.isArray(userConfig.disabledServers) ? userConfig.disabledServers : []),
+		enabledServers: new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []),
+	};
 }
 
 /**
@@ -152,15 +167,17 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 		logger.warn("Ignoring unreadable user MCP config for server lists", { path: userPath, error: String(error) });
 		userConfig = { mcpServers: {} };
 	}
-	const overrideLists: McpServerOverrideLists = {
-		disabledServers: new Set(Array.isArray(userConfig.disabledServers) ? userConfig.disabledServers : []),
-		enabledServers: new Set(Array.isArray(userConfig.enabledServers) ? userConfig.enabledServers : []),
-	};
+	const overrideLists = mcpServerOverrideLists(userConfig);
 
 	// Scope exclusions drop entries entirely BEFORE deduplication: with project
 	// config disabled, a project entry must not shadow anything.
+	// The session allow-list (`mcp.allowedServers`, `--only-mcp`) drops every other name
+	// outright: an excluded server is not part of this session at all.
+	const allowedServers = options?.allowedServers;
+	const allowed = allowedServers && allowedServers.length > 0 ? new Set(allowedServers) : undefined;
 	const includeServer = (server: MCPServer & { _source: SourceMeta }): boolean =>
-		enableProjectConfig || server._source.level !== "project";
+		(enableProjectConfig || server._source.level !== "project") &&
+		(!allowed || allowed.has(server.name) || server.name === options?.activate);
 
 	// Disabled servers are suppressed rather than dropped: they still own their
 	// name at key-level dedupe (a disabled project `foo` keeps a same-named,
@@ -172,19 +189,36 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 	// `enabled: false`, except that an explicit enable outranks it. Items arrive
 	// highest priority first, so only the first entry of a name is the one that
 	// would have connected; a drop of a later one is not worth reporting.
+	//
+	// A `platforms` list that omits this OS suppresses the same way. Only an
+	// enable by name (`enabledServers`, `activate`) outranks it: the entry's own
+	// `enabled: true` describes the platforms it lists.
 	const transformContext = options?.builtinTransforms;
 	const claimed = new Set<string>();
 	let dropped: Record<string, MCPDroppedServer> | undefined;
 	const suppressServer = (server: MCPServer & { _source: SourceMeta }): boolean => {
 		const owner = !claimed.has(server.name);
 		claimed.add(server.name);
+		if (server.name === options?.activate) return false;
 		if (!isMcpServerEnabled(server.name, server, overrideLists)) return true;
-		if (!transformContext || overrideLists.enabledServers.has(server.name) || server.enabled === true) return false;
+		const forced = overrideLists.enabledServers.has(server.name);
+		if (!forced && server.platforms && !server.platforms.includes(process.platform)) {
+			if (owner) {
+				dropped ??= {};
+				dropped[server.name] = {
+					kind: "platform",
+					reason: `configured for ${server.platforms.join(", ") || "no platform"}, not ${process.platform}`,
+					source: server._source,
+				};
+			}
+			return true;
+		}
+		if (!transformContext || forced || server.enabled === true) return false;
 		const drop = builtinDropFor(server, transformContext);
 		if (!drop) return false;
 		if (owner) {
 			dropped ??= {};
-			dropped[server.name] = { reason: drop.reason, source: server._source };
+			dropped[server.name] = { kind: "builtin", reason: drop.reason, source: server._source };
 			logger.debug("Built-in MCP transform dropped a server", { server: server.name, transform: drop.id });
 		}
 		return true;

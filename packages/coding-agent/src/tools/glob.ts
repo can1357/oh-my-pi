@@ -1,4 +1,5 @@
 import { type GlobToolDetails, globSearchPath } from "./details/glob";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
@@ -15,6 +16,7 @@ import { resolveToolTier } from "./approval";
 import { findHintVisible } from "./jfind";
 import { applyListLimit } from "./list-limit";
 import {
+	assertNotFilesystemRoot,
 	expandDelimitedPathEntries,
 	formatPathRelativeToCwd,
 	normalizePathLikeInput,
@@ -37,7 +39,7 @@ const findSchema = type({
 	"path?": "string",
 	"hidden?": "boolean",
 	"gitignore?": "boolean",
-	"limit?": "1 <= number.integer <= 200",
+	"limit?": "number.integer >= 1",
 });
 
 export type GlobToolInput = typeof findSchema.infer;
@@ -46,7 +48,7 @@ export type GlobToolInput = typeof findSchema.infer;
 const GLOB_ARGUMENTS: ReadonlySet<string> = new Set(["path", "hidden", "gitignore", "limit", "pattern"]);
 
 const DEFAULT_LIMIT = 200;
-/** The schema's `limit` bound. */
+/** Most paths one call returns; a larger `limit` is clamped to it. */
 const MAX_LIMIT = 200;
 const DEFAULT_GLOB_TIMEOUT_MS = 5000;
 
@@ -200,8 +202,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		params: typeof findSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
 		if (undeclared.length > 0) {
 			const keys = undeclared.map(key => `\`${key}\``).join(", ");
@@ -246,9 +250,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			const aliasResolvedPatterns = this.#rootPathAlias
 				? rawPatterns.map(pattern => (/^\/+$/.test(pattern) ? "." : pattern))
 				: rawPatterns;
-			if (aliasResolvedPatterns.some(pattern => /^\/+$/.test(pattern))) {
-				throw new ToolError("Searching from root directory '/' is not allowed");
-			}
+			// Without the alias a slash-only pattern is the root, refused before
+			// resolveSearchBase would collapse it to the workspace.
+			assertNotFilesystemRoot(aliasResolvedPatterns.filter(pattern => /^\/+$/.test(pattern)));
 			const normalizedPatterns = aliasResolvedPatterns.map(pattern => internalRouter.normalize(pattern));
 			if (normalizedPatterns.some(pattern => pattern.length === 0)) {
 				throw new ToolError("`path` must contain non-empty globs or paths");
@@ -298,13 +302,11 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					];
 			const scopePath = multiPattern?.scopePath ?? formatScopePath(targets[0].searchPath);
 
-			for (const target of targets) {
-				if (target.searchPath === "/") {
-					throw new ToolError("Searching from root directory '/' is not allowed");
-				}
-			}
+			assertNotFilesystemRoot(targets.map(target => target.searchPath));
 
-			const effectiveLimit = limit ?? DEFAULT_LIMIT;
+			const effectiveLimit = Math.min(limit ?? DEFAULT_LIMIT, MAX_LIMIT);
+			// Reported with the reached-limit notice so a caller that asked for more learns why a larger limit cannot help (#13263).
+			const clampedFrom = limit !== undefined && limit > MAX_LIMIT ? limit : undefined;
 			const includeHidden = hidden ?? true;
 			const useGitignore = gitignore ?? true;
 			const timeoutMs = this.#timeoutMs;
@@ -319,6 +321,12 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 
 			const missingPathsNote =
 				missingPaths.length > 0 ? `Skipped missing paths: ${missingPaths.join(", ")}` : undefined;
+			// An empty result after delimiter recovery split one entry must say so,
+			// or a parsing effect reads as proof of absence (issue #12179).
+			const splitNote =
+				rawPatternInputs.length > effectivePaths.length && effectivePaths.some(entry => /\s/.test(entry))
+					? `\`path\` was split into ${rawPatternInputs.length} entries: ${rawPatternInputs.map(entry => `\`${entry}\``).join(", ")}; to match a space inside one name, use \`?\``
+					: undefined;
 
 			const buildResult = (
 				files: string[],
@@ -340,6 +348,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					// absence — never emit the definitive "No files found" claim next
 					// to a timeout notice (the two statements contradict each other).
 					const parts = opts?.timedOut ? [] : ["No files found matching pattern"];
+					if (splitNote) parts.push(splitNote);
 					if (notice) parts.push(notice);
 					if (missingPathsNote) parts.push(missingPathsNote);
 					// Zero results is useless regardless of notices: the follow-up
@@ -371,7 +380,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 
 				// Cap the doubled suggestion at MAX_LIMIT; once the reached count
 				// is already the cap there is no larger usable limit, so suppress
-				// the advice rather than recommend a value the schema rejects (#13263).
+				// the advice rather than recommend a value that clamps back (#13263).
 				const reachedLimit = limitMeta.resultLimit;
 				const cappedSuggestion =
 					reachedLimit === undefined ? undefined : Math.min(reachedLimit.reached * 2, MAX_LIMIT);
@@ -380,7 +389,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 						? undefined
 						: cappedSuggestion !== undefined && cappedSuggestion > reachedLimit.reached
 							? { reached: reachedLimit.reached, suggestion: cappedSuggestion }
-							: { reached: reachedLimit.reached, suggestion: null };
+							: { reached: reachedLimit.reached, suggestion: null, requested: clampedFrom };
 				const resultBuilder = toolResult(details)
 					.text(truncation.content)
 					.limits({ resultLimit: resultLimitInput });

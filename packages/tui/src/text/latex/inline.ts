@@ -8,6 +8,7 @@
  * instance, so nested `\textbf` closes and re-opens bold while a color
  * change simply switches color.
  */
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type { LatexOptions } from "../latex";
 import type { ColorSpec, FontName, MathNode, StyleChange } from "./parse";
 import { fontGlyph, SUBSCRIPTS, SUPERSCRIPTS, VULGAR_FRACTIONS } from "./symbols";
@@ -137,7 +138,9 @@ function colorSgr(spec: ColorSpec, background: boolean, options: LatexOptions): 
 export function applyStyle(frame: Frame, style: StyleChange, options: LatexOptions): Frame {
 	let next: Frame = frame;
 	if (style.bold !== undefined) next = { ...next, bold: style.bold ? {} : undefined };
-	if (style.italic !== undefined) next = { ...next, italic: style.italic ? {} : undefined };
+	if (style.italic !== undefined && options.italics !== false) {
+		next = { ...next, italic: style.italic ? {} : undefined };
+	}
 	if (style.fg !== undefined) {
 		const fg = colorSgr(style.fg, false, options);
 		if (fg !== undefined) next = { ...next, fg };
@@ -193,11 +196,9 @@ export function plainText(segments: readonly Segment[]): string {
 	return out;
 }
 
-const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
 function graphemeCount(text: string): number {
 	let count = 0;
-	for (const _ of segmenter.segment(text)) count++;
+	for (const _ of segmentGraphemes(text)) count++;
 	return count;
 }
 
@@ -255,7 +256,7 @@ export function applyAccent(segments: Segment[], mark: string, each: boolean): S
 	if (each) {
 		return segments.map(segment => {
 			let t = "";
-			for (const { segment: grapheme } of segmenter.segment(segment.t))
+			for (const { segment: grapheme } of segmentGraphemes(segment.t))
 				t += grapheme.trim() === "" ? grapheme : grapheme + mark;
 			return { t, f: segment.f };
 		});

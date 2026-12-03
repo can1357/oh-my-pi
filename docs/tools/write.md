@@ -80,7 +80,7 @@ Single-shot result.
 
 - It rejects high-confidence mis-dispatched read targets: a missing selector-shaped filename with empty content, or a missing semicolon-joined list of selector paths. Existing literal paths win; non-empty content is the escape hatch for a single deliberate selector-shaped filename.
 - Plan-mode policy and path resolution run before mutation. An existing target that is neither a regular file nor a directory (including through a symlink) is refused; existing regular files then pass the generated-file guard, which opens and reads the file head on the main thread and could block forever on such a target.
-- If submitted content ends in an OMP read-truncation notice and covers less than the current source, the overwrite is refused. This also applies to text handler-owned resources.
+- If submitted content ends in an OMP read-truncation notice and covers less than the current source, the overwrite is refused; a missing target is refused too, since the new file would be an incomplete copy. This also applies to text handler-owned resources.
 - ACP bridge `writeTextFile` is tried first when available; otherwise the session writethrough writes the content. LSP settings may format, synchronize, and diagnose the write.
 - When the written (post-format) content starts with `#!` and not `#![`, adds execute bits (`mode | 0o111`, `chmod a+x`) once those bytes are on disk — after ACP `writeTextFile`, or in the writethrough before `textDocument/didSave` and LSP diagnostics (returned in the result or delivered late).
 
@@ -188,7 +188,7 @@ content: ""
    - Enforces plan-mode write restrictions before mutating the target.
    - Updates file mutation/snapshot state for plain files and conflict resolutions; resolved conflict ids are invalidated.
 - Background work / cancellation
-   - Marks the tool `concurrency = "exclusive"` in `WriteTool`.
+   - Before writing, waits (`ctx.toolCall.earlierSettled`) for the batch's earlier commands and its earlier calls on the same file or on files they cannot name; writes to different files run in parallel, and the batch's last edit or write waits for all the others, since its LSP flush covers their files.
    - The write body is wrapped with `untilAborted`; LSP writethrough can deliver diagnostics late when its inline wait expires or schedule a deferred fetch after its `5_000` ms operation timeout, in both cases after writing the final content and applying any shebang `chmod a+x`.
 
 ## Limits & Caps
@@ -216,7 +216,7 @@ content: ""
 - A file-backed URL write whose target is an existing directory fails with `<scheme>:// URL must resolve to a file: <url>`.
 - URI-like unknown targets fail rather than writing local files.
 - Empty writes to missing selector-shaped targets and semicolon-joined selector lists are rejected as likely read/write mis-dispatches.
-- Incomplete read projections that would discard unseen source are rejected; re-read omitted ranges and replace the whole file, or use `edit` for a partial change.
+- Incomplete read projections that would discard unseen source, or create a new file from one, are rejected; re-read omitted ranges and replace the whole file, or use `edit` for a partial change.
 - Conflict scope writes are read-only; invalid/stale ids, malformed bulk directives, missing `@base`, and stale marker locations surface `ToolError`.
 - Archive read/write failures and unexpected SQLite exceptions are wrapped in `ToolError(error.message)`.
 - If no LSP server matches or LSP formatting/diagnostics times out, file writes still complete; diagnostics may be omitted.
@@ -231,4 +231,4 @@ content: ""
 - Generic write receipts count UTF-8 bytes with `Buffer.byteLength(...)`; handler-owned receipts define their own content/status wording.
 - `stripWriteContent()` only removes hashline prefixes when the session’s file display mode has `hashLines` enabled; otherwise content is written unchanged. Even then it removes them only when every content row carries one and each number is one more than the row above, except after a blank, elision or header row (how `read` and `grep` number their rows); numbers that jump, such as hex dump addresses or log timestamps, stay as written, and so do partial views that skip rows without a marker (edit previews, `ast_grep` matches). `conflict://*` per-id directives are recognized behind a copied `LINE:` prefix either way.
 
-- The tool has `strict = true`, `loadMode = "essential"`, and exclusive concurrency. The native transcript view previews the first 8 content lines.
+- The tool has `strict = true`, `loadMode = "essential"`, and waits only for earlier calls of its batch that can affect its file before writing. The native transcript view previews the first 8 content lines.
