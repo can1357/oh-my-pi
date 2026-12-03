@@ -295,6 +295,24 @@ describe("ClaudeSessionStore", () => {
 		expect(entries.some(e => e.type === "model_change" && e.model === "anthropic/claude-sonnet-4-5")).toBe(true);
 	});
 
+	// POSIX mode bits do not deny reads to root and are not enforced on Windows.
+	const canDenyReads = process.platform !== "win32" && process.getuid?.() !== 0;
+
+	it.skipIf(!canDenyReads)("rejects an unreadable projects container instead of listing zero sessions", async () => {
+		const projects = path.join(claudeRoot, "projects");
+		await fs.mkdir(projects, { recursive: true });
+		await fs.chmod(projects, 0o000);
+		try {
+			await expect(new ClaudeSessionStore(claudeRoot).list()).rejects.toMatchObject({ code: "EACCES" });
+		} finally {
+			await fs.chmod(projects, 0o755);
+		}
+	});
+
+	it("lists zero sessions when the Claude data directory does not exist", async () => {
+		expect(await new ClaudeSessionStore(path.join(tempRoot, "missing")).list()).toEqual([]);
+	});
+
 	it("lists and imports the /rename title sidecar over the transcript's older title", async () => {
 		const { info, store } = await createClaudeFixture();
 		await Bun.write(
