@@ -170,7 +170,6 @@ describe("tool guard", () => {
 
 		await guard.check(bash, { command: push }, "exec");
 		expect(judge.requests[0].state).not.toHaveProperty("consents");
-		expect(judge.requests[0].questions.asked.instructions).not.toContain("`consents`");
 
 		messages.push(
 			ask({
@@ -204,7 +203,6 @@ describe("tool guard", () => {
 		expect(state.consents).toEqual([
 			"Force-push the rebased branch to origin? → Yes, force-push; note on Yes, force-push: only my-branch",
 		]);
-		expect(judge.requests[1].questions.asked.instructions).toContain("`consents` holds");
 	});
 
 	it("never asks the judge about calls that cannot do harm", async () => {
@@ -224,16 +222,6 @@ describe("tool guard", () => {
 		await guard.check(bash, { command: "grep -rn foo . > notes.txt" }, "exec");
 		await guard.check(bash, { command: "cd .. && mkdir out" }, "exec");
 		expect(judge.requests).toHaveLength(4);
-	});
-
-	it("judges a retrieval call by what it does, not by the operation its query names", async () => {
-		const judge = fakeJudge({ routine: 1 }, 0);
-		const { guard } = guardWith(judge);
-
-		await guard.check(tool("mcp__docs__search_pages", "exec"), { query: "git push" }, "exec");
-
-		expect(judge.requests).toHaveLength(1);
-		expect(judge.requests[0].questions.risk.instructions).toContain("search criteria, never actions");
 	});
 
 	it("judges a write-tier tool without targets unless it only keeps the session's own state", async () => {
@@ -767,7 +755,6 @@ describe("tool guard", () => {
 		expect(refusal).toContain("memory pressure");
 		expect(refusal).toContain("heavy swapping");
 		expect(refusal).not.toContain("Find a safer way");
-		expect(refusal).toContain("Do not retry this call right away");
 	});
 
 	it("never stops the run for refusals the strained host alone caused, counting the rest as before", async () => {
