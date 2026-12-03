@@ -164,8 +164,11 @@ interface UnitEntry {
 	/** The idle timer fires no earlier than this: a lease holder's connection dropped and it may reconnect. */
 	idleNotBefore?: number;
 	pidStartedAt?: number;
-	/** `Process.startMark()` of the unit's pid, when it could be read; compared exactly before a signal. */
-	pidStartMark?: string;
+	/**
+	 * `Process.startMark()` of the unit's pid, compared exactly before a signal; `null` when this daemon could not
+	 * read it, and then the pid is never signalled. A record of a daemon from before marks has none.
+	 */
+	pidStartMark?: string | null;
 	outputOffset: number;
 	completion: StoredCompletionState;
 	pendingCompletions: DaemonCompletionEvent[];
@@ -1636,7 +1639,7 @@ export class UnitTable {
 		snapshot.state = "running";
 		snapshot.pids = [pid];
 		entry.pidStartedAt = target.startTime() ?? undefined;
-		entry.pidStartMark = target.startMark() ?? undefined;
+		entry.pidStartMark = target.startMark();
 		snapshot.startedAt = entry.pidStartedAt ?? snapshot.createdAt;
 		const files = processOutputFiles(pid);
 		const output = files.stdout ?? files.stderr;
@@ -1909,7 +1912,7 @@ export class UnitTable {
 		const pid = entry.snapshot.pids[0];
 		const target = pid === undefined ? null : Process.fromPid(pid);
 		entry.pidStartedAt = target?.startTime() ?? undefined;
-		entry.pidStartMark = target?.startMark() ?? undefined;
+		entry.pidStartMark = target?.startMark() ?? null;
 	}
 
 	#ptyHandlers(entry: UnitEntry, launch: number, session: PtySession): (error: Error | null, chunk: string) => void {

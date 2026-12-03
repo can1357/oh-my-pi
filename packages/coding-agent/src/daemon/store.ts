@@ -43,8 +43,11 @@ export interface StoredUnit {
 	pid?: number;
 	/** `Process.startTime()` of `pid`: what a daemon from before marks pins it by, and shown as its start. */
 	pidStartedAt?: number;
-	/** `Process.startMark()` of `pid`: pins it against pid reuse whatever the wall clock did. */
-	pidStartMark?: string;
+	/**
+	 * `Process.startMark()` of `pid`: pins it against pid reuse whatever the wall clock did. `null` when the daemon
+	 * could not read it, which pins nothing; a row a daemon from before marks wrote has none.
+	 */
+	pidStartMark?: string | null;
 	childFds?: StoredChildFds;
 	/** `ModuleUnit.snapshot()` captured before a re-exec. */
 	moduleState?: unknown;
@@ -82,10 +85,10 @@ interface EnvRow {
 	env: string;
 }
 
-/** A pid's start mark as stored: with the launch it was read in. */
+/** A pid's start mark as stored, `null` when it could not be read: with the launch it was read in. */
 interface StoredStartMark {
 	generation: string;
-	mark: string;
+	mark: string | null;
 }
 
 function migrate(db: Database): void {
@@ -130,11 +133,11 @@ function serializeEnv(env: Record<string, string>): string {
 }
 
 /**
- * The stored mark, when the unit's launch is the one it was read in. A daemon from before marks
- * leaves the column as it was when it relaunches a unit under a new pid: such a row is matched by
- * its start time, as that daemon wrote it.
+ * The stored mark, or `null` for one that could not be read, when the unit's launch is the one it was
+ * read in. A daemon from before marks leaves the column as it was when it relaunches a unit under a new
+ * pid: such a row is matched by its start time, as that daemon wrote it.
  */
-function decodeStartMark(text: string | null | undefined, generation: string): string | undefined {
+function decodeStartMark(text: string | null | undefined, generation: string): string | null | undefined {
 	if (text == null) return undefined;
 	const stored = JSON.parse(text) as StoredStartMark;
 	return stored.generation === generation ? stored.mark : undefined;

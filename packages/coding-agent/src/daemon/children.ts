@@ -32,11 +32,12 @@ export function isSameProcess(pid: number, startedAt: number | undefined): boole
 }
 
 /**
- * What pins a recorded pid to one process: its `Process.startMark()`, and its start time, which is
- * all a record of a daemon from before marks carries.
+ * What pins a recorded pid to one process: its `Process.startMark()`, `null` when the daemon that
+ * recorded the pid could not read the mark, and its start time. A record of a daemon from before
+ * marks carries only the start time, and no `startMark` at all.
  */
 export interface ProcessPin {
-	startMark?: string;
+	startMark?: string | null;
 	startedAt?: number;
 }
 
@@ -49,15 +50,19 @@ export type PinnedProcess =
 /**
  * The process `pin` recorded at `pid`, if it still runs. A pin with a mark is compared exactly: no
  * wall-clock step moves a mark, and a process that reused the pid within the same second has another.
- * A pin with only a start time keeps the start-time comparison. A live pid that cannot be pinned (no
- * descriptor left), whose mark cannot be read, or whose pin holds neither value is `unverified`:
- * neither gone nor safe to signal.
+ * Only a record from before marks is compared by its start time. A live pid that cannot be pinned (no
+ * descriptor left), whose mark cannot be read, whose mark could not be read when it was recorded, or
+ * whose pin holds neither value is `unverified`: neither gone nor safe to signal.
  */
 export function verifyProcess(pid: number | undefined, pin: ProcessPin): PinnedProcess {
 	if (pid === undefined) return { state: "gone" };
 	const target = Process.fromPid(pid);
 	if (!target) return pidInUse(pid) ? { state: "unverified", reason: "it cannot be pinned" } : { state: "gone" };
 	if (target.status() !== "running") return { state: "gone" };
+	if (pin.startMark === null) {
+		// Its start time would match whatever took the pid within the tolerance, so only a mark pins it.
+		return { state: "unverified", reason: "its start mark could not be read when it was recorded" };
+	}
 	if (pin.startMark === undefined) {
 		// Nothing was recorded to compare: the process at the pid now may be anyone's.
 		if (pin.startedAt === undefined) {
@@ -116,7 +121,7 @@ class RawManagedChild implements ManagedChild {
 	readonly pid: number;
 	readonly exited: Promise<ChildExit>;
 	readonly #startedAt: number;
-	readonly #startMark: string | undefined;
+	readonly #startMark: string | null | undefined;
 	readonly #fds: { stdin: number; stdout: number; stderr: number };
 	readonly #stdin: FdStream;
 	readonly #stdoutStream: FdStream;
@@ -236,7 +241,7 @@ export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
 	return new RawManagedChild({
 		pid: raw.pid,
 		startedAt: pinned?.startTime() ?? Date.now(),
-		startMark: pinned?.startMark() ?? undefined,
+		startMark: pinned?.startMark() ?? null,
 		stdin: raw.stdin,
 		stdout: raw.stdout,
 		stderr: raw.stderr,

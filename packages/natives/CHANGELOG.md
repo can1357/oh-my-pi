@@ -6,7 +6,7 @@
 
 - `ShellDeadline`, a shell run deadline the host can pause and resume, passed to `Shell.run` as `deadline`; paused time does not count against the run.
 - `ShellFilesystem.onFileChange` now also reports what programs a shell run launches changed: on Linux every program in the process tree (seccomp), elsewhere any Python, Node or Bun, which report over the touch channel named by `PI_TOUCH_SOCK` (a Unix socket, or a named pipe on Windows). Added `TouchSession`, `resolveTouchScope()` and `hasSeccompTracking()`.
-- `Process.startMark()`: the kernel's mark of a process's start, which no later step of the wall clock moves; on Linux (the boot id and the start in clock ticks since that boot) and macOS, with the pid it names that process alone for the life of the boot
+- `Process.startMark()`: an identifier of a process's start that later wall-clock steps do not change, for telling a process from a later one at the same pid ([#21461](https://github.com/can1357/oh-my-pi/pull/21461) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Changed
 

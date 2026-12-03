@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import { processStartTime } from "../../src/daemon/children";
+import { processStartTime, spawnManagedChild, verifyProcess } from "../../src/daemon/children";
 import * as paths from "../../src/daemon/paths";
 import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import { DaemonStore } from "../../src/daemon/store";
@@ -122,7 +122,7 @@ describe.skipIf(process.platform === "win32")("daemon units pinned by their star
 			await exitOf(unit.pids[0]);
 			const stranger = spawnStranger().pid;
 			strangers.push(stranger);
-			// The row a daemon writes when it could not pin the unit's process at launch (no descriptor left).
+			// A row with neither value: what a daemon from before marks writes when it could not read the start time.
 			editUnits(
 				d.dbPath,
 				"UPDATE units SET pid = ?1, pid_started_at = NULL, pid_start_mark = NULL, snapshot = json_set(snapshot, '$.pids[0]', ?1) WHERE key = ?2",
@@ -300,5 +300,65 @@ describe.skipIf(process.platform === "win32")("a unit whose process cannot be ve
 		expect(unitOf(table)).toMatchObject({ state: "running", pids: [pid], policy, outputBytes });
 		expect(tunnelled).toEqual([]);
 		expect(policy.survive).not.toBe("detached");
+	}, 30_000);
+});
+
+/** Every `Process.fromPid` pin with a start mark that cannot be read, as on a host that hides the boot id. */
+function hideMarks(): void {
+	spyOn(Process, "fromPid").mockImplementation(candidate => {
+		const pinned = realFromPid(candidate);
+		return pinned && withoutMark(pinned);
+	});
+}
+
+describe.skipIf(process.platform === "win32")("a process whose start mark could not be read when it started", () => {
+	const unread = "its start mark could not be read when it was recorded";
+
+	it("is not matched by its start time: a stranger that took a restored detached unit's pid is never signalled", async () => {
+		const { dir, store } = freshStore();
+		hideMarks();
+		const first = await startTable(store);
+		const pid = await openSleeper(first, "markless", dir, { policy: DETACHED });
+		await first.shutdown();
+		process.kill(pid, "SIGKILL");
+		await until(
+			() => (realFromPid(pid)?.status() === ProcessStatus.Running ? undefined : true),
+			"the unit's process to exit",
+		);
+		const stranger = spawnStranger().pid;
+		// The record names the stranger with its own start time, as at the unit's pid within the same second.
+		editUnits(
+			path.join(dir, "daemon.db"),
+			"UPDATE units SET pid = ?1, pid_started_at = ?2, snapshot = json_set(snapshot, '$.pids[0]', ?1) WHERE key = ?3",
+			stranger,
+			processStartTime(stranger)!,
+			"markless",
+		);
+
+		const second = await startTable(store);
+		cleanups.push(() => second.shutdown());
+		expect(unitOf(second)).toMatchObject({ state: "running", pids: [stranger] });
+		const refused = `process ${stranger} cannot be verified (${unread}); it was not signalled`;
+		expect(await rejection(second.send({ op: "send", unit: "markless", signal: "SIGTERM" }))).toContain(refused);
+		expect(await rejection(second.stop({ op: "stop", unit: "markless", timeoutMs: 200 }))).toContain(refused);
+		expect(pidAlive(stranger)).toBe(true);
+	}, 30_000);
+
+	it("is not matched by its start time: a managed child's state does not let adoption take a stranger at its pid", () => {
+		hideMarks();
+		const child = spawnManagedChild({
+			application: "sleep",
+			args: ["60"],
+			env: { PATH: process.env.PATH ?? "" },
+			cwd: os.tmpdir(),
+		});
+		cleanups.push(async () => {
+			child.kill("SIGKILL");
+			await child.exited;
+		});
+		const stranger = spawnStranger().pid;
+		// What `adoptChild` checks, were the stranger at the child's pid within the second the child started in.
+		const state = { ...child.state(), pid: stranger, startedAt: processStartTime(stranger)! };
+		expect(verifyProcess(state.pid, state)).toEqual({ state: "unverified", reason: unread });
 	}, 30_000);
 });

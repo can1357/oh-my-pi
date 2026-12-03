@@ -5,6 +5,8 @@
 //! JavaScript and re-exports the termination primitives used by other native
 //! modules (e.g. [`crate::pty`]).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use napi::{
@@ -369,7 +371,7 @@ fn read_start_mark(pid: i32) -> Option<String> {
 /// failure (no descriptor left) can change a mark.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn boot_id() -> Option<&'static str> {
-	static BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+	static BOOT_ID: OnceLock<String> = OnceLock::new();
 	if let Some(id) = BOOT_ID.get() {
 		return Some(id);
 	}

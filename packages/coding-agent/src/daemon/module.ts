@@ -69,8 +69,11 @@ export interface ManagedChild {
 export interface ManagedChildState {
 	pid: number;
 	startedAt: number;
-	/** `Process.startMark()` of `pid`, when it could be read; adoption then compares it exactly. */
-	startMark?: string;
+	/**
+	 * `Process.startMark()` of `pid`, which adoption compares exactly; `null` when it could not be read at spawn, and
+	 * such a child is never adopted. A state written before marks has none.
+	 */
+	startMark?: string | null;
 	stdin: number;
 	stdout: number;
 	stderr: number;
