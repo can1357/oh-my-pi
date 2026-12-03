@@ -14,6 +14,8 @@ const PLAN = [
 	...Array.from({ length: STEPS }, (_, i) => `- step ${String(i + 1).padStart(2, "0")}`),
 ].join("\n");
 
+const SHORT_PLAN = ["# Plan", "", "- step 01", "- step 02", "- step 03"].join("\n");
+
 const RAW: Record<string, string> = {
 	end: "\x1b[F",
 	up: "\x1b[A",
@@ -204,5 +206,24 @@ describe("plan review body annotation reaches the tail", () => {
 		}
 		const every = Array.from({ length: STEPS }, (_, i) => `step ${String(i + 1).padStart(2, "0")}`);
 		expect([...annotated].sort()).toEqual(every.sort());
+	});
+});
+
+describe("plan review annotation cursor is drawn", () => {
+	it("draws the row the next note attaches to when the cursor walks a plan that fits the view", () => {
+		const model = openReview(SHORT_PLAN);
+		press(model, "up"); // Actions → body
+		const before = model.reference().rows;
+		press(model, "down");
+		press(model, "down");
+		const after = model.reference().rows;
+		const drawn = after.filter((row, i) => row !== before[i]);
+
+		press(model, "a");
+		const context = model.target?.row === null ? undefined : model.target?.context;
+
+		expect(drawn).toHaveLength(1);
+		expect(context).toBeTruthy();
+		expect(Bun.stripANSI(drawn[0]!)).toContain(context!);
 	});
 });
