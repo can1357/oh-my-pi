@@ -18,13 +18,7 @@
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m · Bash ×3` row; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
-- With `display.autoCollapseToolActivity` on, settled turns above the last `display.autoCollapseKeepTurns` prompts (default 3, `0` turns it off) fold into one `Earlier work · N turns · <work time>` row, in the terminal and in Tern; it grows as more turns age, opens like any fold row (or with `Ctrl+O`), and a turn still running or ended by an error stays drawn
-
-### Changed
-
-- The linux-x64 standalone binary is smaller: it embeds one native addon instead of separate AVX2 and baseline builds.
-- Auto-QA reports now strip emails, UUIDs, tokens, URL credentials, IP and MAC addresses, long opaque IDs, and `local://` names before they are stored or sent
-- Tool cards report elapsed time from when the card first appeared, so thinking or queue time before execution counts ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
+- With `display.autoCollapseToolActivity` on, settled turns above the last `display.autoCollapseKeepTurns` prompts (default 3, `0` turns it off) fold into one `Earlier work · N turns · <work time>` row, in the terminal and in Tern; it grows as more turns age, opens like any fold row (or with `Ctrl+O`), and a turn still running or ended by an error stays drawn ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
