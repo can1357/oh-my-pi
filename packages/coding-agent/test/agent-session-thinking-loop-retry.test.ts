@@ -21,9 +21,9 @@ const RECOVERED = [{ type: "text", text: "Recovered after retry." }];
 
 type StreamFn = NonNullable<AgentOptions["streamFn"]>;
 
-/** Thinking streamed in repeated chunks, so the loop guard itself trips mid-stream. */
-const chunkedThinkingLoop: StreamFn = (model, _context, options) =>
-	withThinkingLoopGuard(model, options, () => {
+/** Thinking streamed in repeated chunks on every request, so the loop guard trips mid-stream and its continuation loops too. */
+const chunkedThinkingLoop: StreamFn = (model, context, options) =>
+	withThinkingLoopGuard(model, context, options, (_context, attemptOptions) => {
 		const inner = new AssistantMessageEventStream();
 		queueMicrotask(() => {
 			const thinking: ThinkingContent = { type: "thinking", thinking: "" };
@@ -31,7 +31,7 @@ const chunkedThinkingLoop: StreamFn = (model, _context, options) =>
 			inner.push({ type: "start", partial });
 			inner.push({ type: "thinking_start", contentIndex: 0, partial });
 			for (let index = 0; index < 12; index++) {
-				if (options?.signal?.aborted) return;
+				if (attemptOptions?.signal?.aborted) return;
 				const delta = `**Confirming Safety ${index}**\n\n${LOOP_PARAGRAPHS[index % LOOP_PARAGRAPHS.length]}\n\n\n`;
 				thinking.thinking += delta;
 				inner.push({ type: "thinking_delta", contentIndex: 0, delta, partial });

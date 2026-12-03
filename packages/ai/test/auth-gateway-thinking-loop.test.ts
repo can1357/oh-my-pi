@@ -24,7 +24,7 @@ const chat = (model: string, extra: object = {}) => ({
 describe("auth-gateway non-streaming thinking-loop retries", () => {
 	it("returns an error after three guarded looping attempts", async () => {
 		await using gw = await startMockGateway({ provider: "openrouter", id: "google/gemini-3.5-flash" });
-		for (let i = 0; i < 4; i++) {
+		for (let i = 0; i < 7; i++) {
 			gw.mock.push({ content: [{ type: "thinking", thinking: loopThinking() }, "Unreachable cooked answer."] });
 		}
 		const waitSpy = spyOn(scheduler, "wait").mockResolvedValue(undefined);
@@ -32,7 +32,8 @@ describe("auth-gateway non-streaming thinking-loop retries", () => {
 			const res = await gw.post("/v1/chat/completions", chat("google/gemini-3.5-flash"));
 			expect(res.status).toBe(502);
 			expect(await res.json()).toHaveProperty("error");
-			expect(gw.mock.calls).toHaveLength(3);
+			// Each attempt is a request plus its one continuation.
+			expect(gw.mock.calls).toHaveLength(6);
 			expect(gw.mock.calls.every(call => call.options?.loopGuard?.enabled !== false)).toBe(true);
 		} finally {
 			waitSpy.mockRestore();

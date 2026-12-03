@@ -417,21 +417,30 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
+	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
+}
+
+/** {@link stream} without the loop guard; {@link streamSimple} guards the whole request itself. */
+function streamUnguarded<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options: OptionsForApi<TApi> | undefined,
+): AssistantMessageEventStream {
 	if (model.resolveHeaders) {
-		return withResolvedModelHeaders(model, options?.signal, resolvedModel => stream(resolvedModel, context, options));
+		return withResolvedModelHeaders(model, options?.signal, resolvedModel =>
+			streamUnguarded(resolvedModel, context, options),
+		);
 	}
 	if (!model.requiresGlyphTokenization) {
-		return withThinkingLoopGuard(model, options, opts =>
-			withProviderInFlightLimit(model, opts, limited => streamDispatch(model, context, opts, limited)),
-		);
+		return withProviderInFlightLimit(model, options, limited => streamDispatch(model, context, options, limited));
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options?.execHandlers;
 	const wireOptions: OptionsForApi<TApi> | undefined =
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
 	return codec.wrap(
-		withThinkingLoopGuard(model, wireOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited => streamDispatch(model, codec.context, opts, limited)),
+		withProviderInFlightLimit(model, wireOptions, limited =>
+			streamDispatch(model, codec.context, wireOptions, limited),
 		),
 	);
 }
@@ -802,22 +811,31 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	const sessionOptions = withInferenceSessionId(options);
+	return withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
+		streamSimpleAttempt(model, ctx, opts),
+	);
+}
+
+/** One {@link streamSimple} request, inside the loop guard that wraps it. */
+function streamSimpleAttempt<TApi extends Api>(
+	model: Model<TApi>,
+	context: Context,
+	options: SimpleStreamOptions,
+): AssistantMessageEventStream {
 	// Requests without an effort keep unknown thinking controls off the wire.
-	const effortRequested =
-		sessionOptions.reasoning !== undefined && !sessionOptions.disableReasoning && !sessionOptions.forceReasoningOff;
+	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
 	if (!model.requiresGlyphTokenization) {
-		return streamSimpleRequest(model, context, sessionOptions);
+		return streamSimpleRequest(model, context, options);
 	}
 	const codec = applyGlyphCodec(context);
-	const execHandlers = sessionOptions.cursorExecHandlers ?? sessionOptions.execHandlers;
+	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
 	const wrappedExecHandlers = execHandlers === undefined ? undefined : codec.wrapCursorExecHandlers(execHandlers);
 	const wireOptions =
 		wrappedExecHandlers === undefined
-			? sessionOptions
+			? options
 			: {
-					...sessionOptions,
+					...options,
 					execHandlers: wrappedExecHandlers,
 					cursorExecHandlers: wrappedExecHandlers,
 				};
@@ -1034,64 +1052,60 @@ function streamSimpleDispatch<TApi extends Api>(
 	// extension-registered APIs can't accidentally override a configured
 	// pi-native transport.
 	if (model.transport === "pi-native") {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
-			withProviderInFlightLimit(model, opts, () => {
-				const nativeOptions =
-					model.api === "bedrock-converse-stream"
-						? {
-								...opts,
-								guardrailIdentifier: model.guardrailIdentifier ?? opts?.guardrailIdentifier,
-								guardrailVersion: model.guardrailVersion ?? opts?.guardrailVersion,
-								guardrailTrace: model.guardrailTrace ?? opts?.guardrailTrace,
-								// The model itself never crosses the wire — the client sends only
-								// `modelId` and the gateway resolves its own model — so the model's
-								// tags must be flattened in here or they are lost entirely. Per-call
-								// entries win per key; the merged map then wins per key over the
-								// gateway-resolved model's own tags in its `streamBedrock`.
-								requestMetadata:
-									model.requestMetadata || opts?.requestMetadata
-										? { ...model.requestMetadata, ...opts?.requestMetadata }
-										: undefined,
-								headers: forwardBedrockUserAgent(model.headers, opts?.headers),
-							}
-						: opts;
-				return streamPiNative(model, context, nativeOptions);
-			}),
-		);
+		return withProviderInFlightLimit(model, requestOptions, () => {
+			const nativeOptions =
+				model.api === "bedrock-converse-stream"
+					? {
+							...requestOptions,
+							guardrailIdentifier: model.guardrailIdentifier ?? requestOptions.guardrailIdentifier,
+							guardrailVersion: model.guardrailVersion ?? requestOptions.guardrailVersion,
+							guardrailTrace: model.guardrailTrace ?? requestOptions.guardrailTrace,
+							// The model itself never crosses the wire — the client sends only
+							// `modelId` and the gateway resolves its own model — so the model's
+							// tags must be flattened in here or they are lost entirely. Per-call
+							// entries win per key; the merged map then wins per key over the
+							// gateway-resolved model's own tags in its `streamBedrock`.
+							requestMetadata:
+								model.requestMetadata || requestOptions.requestMetadata
+									? { ...model.requestMetadata, ...requestOptions.requestMetadata }
+									: undefined,
+							headers: forwardBedrockUserAgent(model.headers, requestOptions.headers),
+						}
+					: requestOptions;
+			return streamPiNative(model, context, nativeOptions);
+		});
 	}
 
 	// A hooked provider keeps its api's option mapping; stream() then hands the request to the hook.
 	if (getProviderHooks(model.provider)?.stream) {
 		const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
 		const apiKey = typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider);
-		return stream(providerModel, context, mapOptionsForApi(providerModel, requestOptions, apiKey));
+		return streamUnguarded(providerModel, context, mapOptionsForApi(providerModel, requestOptions, apiKey));
 	}
 
 	// Check custom API registry (extension-provided APIs)
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited =>
-				customApiProvider.streamSimple(model, context, { ...opts, waitForTerminalDrain: limited }),
-			),
+		return withProviderInFlightLimit(model, requestOptions, limited =>
+			customApiProvider.streamSimple(model, context, { ...requestOptions, waitForTerminalDrain: limited }),
 		);
 	}
 
 	// Vertex AI uses Application Default Credentials, not API keys
 	if (model.api === "google-vertex") {
 		const providerOptions = mapOptionsForApi(model, requestOptions, undefined);
-		return stream(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions);
 	} else if (model.api === "bedrock-converse-stream") {
 		// Bedrock doesn't have any API keys instead it sources credentials from standard AWS env variables or from given AWS profile.
 		const providerOptions = mapOptionsForApi(model, requestOptions, undefined);
-		return stream(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions);
 	} else if (getProviderDefinition(model.provider)?.allowsMissingApiKey) {
 		const providerOptions = mapOptionsForApi(
 			model,
 			requestOptions,
 			typeof requestOptions.apiKey === "string" ? requestOptions.apiKey : getEnvApiKey(model.provider),
 		);
-		return stream(model, context, providerOptions);
+		return streamUnguarded(model, context, providerOptions);
 	}
 
 	// The resolver form is handled by the wrapper above; only a static string
@@ -1104,30 +1118,26 @@ function streamSimpleDispatch<TApi extends Api>(
 
 	// GitLab Duo - wraps Anthropic/OpenAI behind GitLab AI Gateway direct access tokens
 	if (model.provider === "gitlab-duo") {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited =>
-				streamGitLabDuo(model, context, {
-					...opts,
-					apiKey,
-					waitForTerminalDrain: limited,
-				}),
-			),
+		return withProviderInFlightLimit(model, requestOptions, limited =>
+			streamGitLabDuo(model, context, {
+				...requestOptions,
+				apiKey,
+				waitForTerminalDrain: limited,
+			}),
 		);
 	}
 
 	// GitLab Duo Workflow - IDE workflow protocol + WebSocket action bridge
 	if (model.api === "gitlab-duo-agent") {
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
-		return withThinkingLoopGuard(model, requestOptions, opts => {
-			opts?.beforeDispatch?.();
-			return healLeakedThinking(
-				model,
-				streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
-					...opts,
-					apiKey,
-				}),
-			);
-		});
+		requestOptions.beforeDispatch?.();
+		return healLeakedThinking(
+			model,
+			streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
+				...requestOptions,
+				apiKey,
+			}),
+		);
 	}
 
 	// Kimi Code managed endpoint (`kimi-code-endpoint` axis) - route to the
@@ -1139,35 +1149,31 @@ function streamSimpleDispatch<TApi extends Api>(
 		// thinking, so clamp disabled requests to the lowest supported effort
 		// (mirrors the mapOptionsForApi path every other provider takes).
 		const kimiOptions = normalizeMandatoryReasoningOptions(model, requestOptions);
-		return withThinkingLoopGuard(model, kimiOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited =>
-				streamKimi(model as Model<"openai-completions">, context, {
-					...opts,
-					apiKey,
-					format: opts?.kimiApiFormat,
-					waitForTerminalDrain: limited,
-				}),
-			),
+		return withProviderInFlightLimit(model, kimiOptions, limited =>
+			streamKimi(model as Model<"openai-completions">, context, {
+				...kimiOptions,
+				apiKey,
+				format: kimiOptions?.kimiApiFormat,
+				waitForTerminalDrain: limited,
+			}),
 		);
 	}
 
 	// Synthetic - route to dedicated handler that wraps OpenAI or Anthropic API
 	if (model.provider === "synthetic") {
 		// Pass raw SimpleStreamOptions - streamSynthetic handles mapping internally.
-		return withThinkingLoopGuard(model, requestOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited =>
-				streamSynthetic(model as Model<"openai-completions">, context, {
-					...opts,
-					apiKey,
-					format: opts?.syntheticApiFormat ?? "openai",
-					waitForTerminalDrain: limited,
-				}),
-			),
+		return withProviderInFlightLimit(model, requestOptions, limited =>
+			streamSynthetic(model as Model<"openai-completions">, context, {
+				...requestOptions,
+				apiKey,
+				format: requestOptions.syntheticApiFormat ?? "openai",
+				waitForTerminalDrain: limited,
+			}),
 		);
 	}
 	const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
 	const providerOptions = mapOptionsForApi(providerModel, requestOptions, apiKey);
-	return stream(providerModel, context, providerOptions);
+	return streamUnguarded(providerModel, context, providerOptions);
 }
 
 export async function completeSimple<TApi extends Api>(
@@ -1460,7 +1466,6 @@ function mapOptionsForApi<TApi extends Api>(
 		initiatorOverride: options?.initiatorOverride,
 		maxRetryDelayMs: options?.maxRetryDelayMs,
 		metadata: options?.metadata,
-		loopGuard: options?.loopGuard,
 		taskBudget: options?.taskBudget,
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
