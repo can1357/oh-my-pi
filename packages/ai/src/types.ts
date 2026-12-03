@@ -1499,6 +1499,12 @@ export interface AssistantMessage {
 	/** Structured machine-readable error classifier; see `utils/error-id.ts` for bit layout and helpers. */
 	errorId?: number;
 	/**
+	 * True when the failure is a usage limit the provider stated for `model` alone
+	 * (a per-model quota pool): credential bookkeeping blocks only that model and
+	 * the credential's other models keep serving. Set from `AIError.markModelScopedLimit`.
+	 */
+	errorModelScoped?: boolean;
+	/**
 	 * True when the agent loop ended the turn with this error itself (for example, after the model
 	 * kept missing a soft tool requirement), so no provider request failed.
 	 */

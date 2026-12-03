@@ -641,21 +641,28 @@ export interface ThinkingCapabilityCacheKey {
 	wireModelId: string;
 }
 
+const SELECT_THINKING_CAPABILITY =
+	"SELECT capability FROM thinking_capability WHERE provider_id = ? AND api = ? AND endpoint = ? AND wire_model_id = ?";
+
+function selectThinkingCapability(db: Database, key: ThinkingCapabilityCacheKey): string | undefined {
+	return db
+		.query<{ capability: string }, [string, string, string, string]>(SELECT_THINKING_CAPABILITY)
+		.get(key.provider, key.api, key.endpoint, key.wireModelId)?.capability;
+}
+
 /** Read raw thinking-capability metadata through the shared, corruption-recovering cache connection. */
 export function readCachedThinkingCapability(key: ThinkingCapabilityCacheKey, dbPath?: string): string | undefined {
 	try {
-		return withModelCacheDb(
-			dbPath,
-			db =>
-				db
-					.query<{ capability: string }, [string, string, string, string]>(
-						"SELECT capability FROM thinking_capability WHERE provider_id = ? AND api = ? AND endpoint = ? AND wire_model_id = ?",
-					)
-					.get(key.provider, key.api, key.endpoint, key.wireModelId)?.capability,
-		);
+		return withModelCacheDb(dbPath, db => selectThinkingCapability(db, key));
 	} catch {
 		return undefined;
 	}
+}
+
+/** Options for {@link writeCachedThinkingCapability}. */
+export interface ThinkingCapabilityWriteOptions {
+	/** Leave the stored row in place when this returns true; checked in the same transaction as the write. */
+	keep?: (stored: string) => boolean;
 }
 
 /** Persist validated thinking-capability JSON; storage failures never interrupt a request. */
@@ -663,13 +670,19 @@ export function writeCachedThinkingCapability(
 	key: ThinkingCapabilityCacheKey,
 	capability: string,
 	dbPath?: string,
+	options: ThinkingCapabilityWriteOptions = {},
 ): void {
+	const { keep } = options;
 	try {
 		withModelCacheDb(dbPath, db => {
-			db.run(
-				"INSERT OR REPLACE INTO thinking_capability (provider_id, api, endpoint, wire_model_id, capability) VALUES (?, ?, ?, ?, ?)",
-				[key.provider, key.api, key.endpoint, key.wireModelId, capability],
-			);
+			db.transaction(() => {
+				const stored = keep ? selectThinkingCapability(db, key) : undefined;
+				if (stored !== undefined && keep?.(stored)) return;
+				db.run(
+					"INSERT OR REPLACE INTO thinking_capability (provider_id, api, endpoint, wire_model_id, capability) VALUES (?, ?, ?, ?, ?)",
+					[key.provider, key.api, key.endpoint, key.wireModelId, capability],
+				);
+			}).immediate();
 		});
 	} catch {
 		// Capability persistence is best-effort, like model-cache persistence.

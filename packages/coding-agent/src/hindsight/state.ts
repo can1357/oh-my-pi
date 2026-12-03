@@ -639,7 +639,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
 		const { context, ok } = await this.recallForContext(truncated, signal);
-		if (!ok) return undefined;
+		// A cancelled turn sends nothing, so the next prompt is still the first turn.
+		if (signal?.aborted) return undefined;
+		// A failed recall still consumes the first turn: a later success would change the cached system prompt (#21424).
+		if (!ok) return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
 
 		return {
 			context: context ?? undefined,
