@@ -823,7 +823,7 @@ describe("AgentSession retry fallback", () => {
 		expect(requested.at(-1)).toBe(sel(session.model!));
 	});
 
-	describe("cooldown-expiry revert while the fallback's prompt cache is warm", () => {
+	describe("fallback revert while the fallback's prompt cache is warm", () => {
 		/** The fallback's entry lifetime: Anthropic's 5-minute tier under `providers.cacheRetention: short`. */
 		const FALLBACK_CACHE_TTL_MS = 300_000;
 
@@ -832,13 +832,13 @@ describe("AgentSession retry fallback", () => {
 		 * cache, with the primary recovered afterwards. Warming is off, so only served turns move the entry's
 		 * lifetime, and the clock moves only through the returned `advance`.
 		 */
-		async function fallBackWithCachedPrompt() {
+		async function fallBackWithCachedPrompt(revertPolicy: "cooldown-expiry" | "cache-expiry" = "cache-expiry") {
 			const advance = frozenClock();
 			let primaryDown = true;
 			const run = h.fallback({
 				model: MINI,
 				chains: [SONNET],
-				settings: { ...COOLDOWN_REVERT, "providers.cacheRetention": "short" },
+				settings: { "retry.fallbackRevertPolicy": revertPolicy, "providers.cacheRetention": "short" },
 				respond: (model, { context }) => {
 					if (sel(model) === MINI && primaryDown) return RATE_LIMITED;
 					// What the SDK's main-loop stream wrapper does for every request.
@@ -895,6 +895,26 @@ describe("AgentSession retry fallback", () => {
 
 			expect(await run.promptAfter(FALLBACK_CACHE_TTL_MS, "Cache expired: revert")).toEqual([MINI]);
 			expect(sel(run.session.model!)).toBe(MINI);
+		});
+
+		it("does not let warm refreshes extend the hold past the last served turn's cache lifetime", async () => {
+			const run = await fallBackWithCachedPrompt();
+			// What idle cache warming reports after refreshing the entry: still warm, touched just now.
+			const status = run.session.getPromptCacheStatus()!;
+			vi.spyOn(run.session, "getPromptCacheStatus").mockImplementation(() => ({
+				...status,
+				touchedAt: Date.now() - 1,
+			}));
+
+			expect(await run.promptAfter(FALLBACK_CACHE_TTL_MS, "Refreshed, but no turn served since: revert")).toEqual([
+				MINI,
+			]);
+		});
+
+		it("keeps the default cooldown-expiry revert regardless of the fallback's warm cache", async () => {
+			const run = await fallBackWithCachedPrompt("cooldown-expiry");
+
+			expect(await run.promptAfter(1_000, "Cooldown over, cache warm: revert")).toEqual([MINI]);
 		});
 	});
 

@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- `retry.fallbackRevertPolicy: cooldown-expiry` now waits for the fallback's prompt cache to go cold before returning to the primary model, so a revert no longer makes the primary re-read the whole conversation uncached while the fallback's cache entry is still warm ([#21589](https://github.com/can1357/oh-my-pi/pull/21589) by [@Xytronix](https://github.com/Xytronix))
+- Added `retry.fallbackRevertPolicy: cache-expiry`, which returns to the primary model only once the prompt cache the fallback's last turn left has gone cold, so the primary does not re-read the whole conversation uncached ([#21589](https://github.com/can1357/oh-my-pi/pull/21589) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

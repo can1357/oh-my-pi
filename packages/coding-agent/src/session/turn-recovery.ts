@@ -34,7 +34,6 @@ import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
-import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
@@ -320,10 +319,11 @@ export interface TurnRecoveryHost {
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
 	/**
-	 * What the next request finds in the prompt cache (`AgentSession.getPromptCacheStatus`); undefined when
-	 * nothing is known. A host without it never holds a fallback revert.
+	 * When the prompt-cache entry the last served turn read or wrote lapses, counting served turns only
+	 * (not warm refreshes); undefined when the next request finds the cache cold or the entry never
+	 * expires. A host without it never holds a `cache-expiry` revert.
 	 */
-	getPromptCacheStatus?(): PromptCacheStatus | undefined;
+	servedPromptCacheExpiry?(): number | undefined;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -2807,7 +2807,8 @@ export class TurnRecovery {
 	async #maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
 		if (!this.#activeRetryFallback) return false;
 		if (this.#activeRetryFallback.pinned) return false;
-		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+		const revertPolicy = this.#getRetryFallbackRevertPolicy();
+		if (revertPolicy === "never") return false;
 
 		const {
 			originalSelector: originalSelectorRaw,
@@ -2845,12 +2846,14 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
-		// The fallback holds the live prompt-cache entry (one another model wrote reads cold), and the primary
-		// would re-write the whole prefix: stay until that entry lapses. Each turn here refreshes it, so an
-		// active session stays and the first idle gap past its lifetime reverts. An entry that never expires
-		// has no such boundary and holds nothing.
-		const promptCache = this.#host.getPromptCacheStatus?.();
-		if (promptCache?.state === "warm" && promptCache.ttlMs !== undefined) return false;
+		// `cache-expiry`: the fallback holds the live prompt-cache entry (one another model wrote reads cold),
+		// and the primary would re-write the whole prefix, so stay until the entry the last served turn left
+		// lapses. Warm refreshes extend nothing here: an idle session reverts one cache lifetime after its
+		// last served turn even while the warmer keeps the entry alive.
+		if (revertPolicy === "cache-expiry") {
+			const warmUntil = this.#host.servedPromptCacheExpiry?.();
+			if (warmUntil !== undefined && Date.now() < warmUntil) return false;
+		}
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId());
 		if (!apiKey) return false;
 

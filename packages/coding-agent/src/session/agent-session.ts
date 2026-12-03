@@ -2784,8 +2784,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
-			// Only the state and lifetime are read; a zero `nextTokens` skips counting the context.
-			getPromptCacheStatus: () => this.getPromptCacheStatus(Date.now(), 0),
+			servedPromptCacheExpiry: () => this.#servedPromptCacheExpiry(),
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -7054,6 +7053,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			shape,
 		};
 		return shape;
+	}
+
+	/**
+	 * When the prompt-cache entry the last served turn left lapses: its send time (or the reply's, when a
+	 * warm refresh has moved the entry since) plus the entry's lifetime. Undefined when the next request
+	 * finds the cache cold or the entry never expires. Warm refreshes are not counted, so the warmer cannot
+	 * extend it.
+	 */
+	#servedPromptCacheExpiry(): number | undefined {
+		// Only the state and lifetime are read; a zero `nextTokens` skips counting the context.
+		const status = this.getPromptCacheStatus(Date.now(), 0);
+		if (status?.state !== "warm" || status.ttlMs === undefined) return undefined;
+		const lastReply = this.messages.findLast(message => message.role === "assistant");
+		const servedAt = lastReply ? Math.min(status.touchedAt, lastReply.timestamp) : status.touchedAt;
+		return servedAt + status.ttlMs;
 	}
 
 	/**
