@@ -1953,7 +1953,14 @@ describe("ModelRegistry", () => {
 				model: "provider-compact",
 			};
 			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
-			writeModelCache("cached-compact-proxy:openai-models-list-context-v9", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache(
+				"cached-compact-proxy:openai-models-list-context-v10",
+				Date.now(),
+				[cached],
+				true,
+				"",
+				cacheDb,
+			);
 			const provider = { ...discoveryProvider("openai-models-list", base, "openai-responses"), remoteCompaction };
 			const registry = create({ "cached-compact-proxy": provider });
 			expect(registry.find("cached-compact-proxy", cached.id)?.remoteCompaction).toEqual(remoteCompaction);
@@ -1985,10 +1992,10 @@ describe("ModelRegistry", () => {
 			expect(providerModels(registry, provider)).toHaveLength(0);
 		});
 
-		test("restores LiteLLM backend session policy from rich-v10 alias rows without changing their API", () => {
+		test("restores LiteLLM backend session policy from rich-v11 alias rows without changing their API", () => {
 			const baseUrl = "http://litellm-proxy.example:4000/v1";
 			const cached = row("litellm-proxy", "minimax/minimax-m3", "openai-responses", baseUrl, { name: "MiniMax-M3" });
-			writeModelCache("litellm-proxy:litellm-rich-v10", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache("litellm-proxy:litellm-rich-v11", Date.now(), [cached], true, "", cacheDb);
 			const registry = create({ "litellm-proxy": discoveryProvider("litellm", baseUrl) });
 			const model = registry.find("litellm-proxy", cached.id);
 			expect(model).toMatchObject({ name: "MiniMax-M3", api: "openai-responses", providerType: "litellm" });
