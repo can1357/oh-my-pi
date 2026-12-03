@@ -164,4 +164,41 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
 		expect(maintenance(live, { sessionManager }).contextFitsModel(claude, failed)).toBe(false);
 	});
+
+	it("counts the snapcompact archive behind a remote compaction as the text a reader of text in place of frames gets", () => {
+		// DeepSeek V4.1 Flash cannot replay the remote compaction, so it reads the older archive, as text
+		// (catalog `snapcompact-text-archive`).
+		const deepseek = { ...getBundledModel("opencode-go", "deepseek-v4.1-flash"), contextWindow: 60_000 };
+		const sessionManager = SessionManager.inMemory();
+		const archivedId = sessionManager.appendMessage(user("Archived turn."));
+		// ~33,000 tokens of kept source behind one frame; the reader takes 60% of its threshold of it.
+		const text = "archived history line\n".repeat(6_000);
+		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+		sessionManager.appendCompaction("Archived onto frames.", undefined, archivedId, 40_000, {
+			method: "snapcompact",
+			preserveData: {
+				snapcompact: {
+					frames: [frame],
+					text,
+					textHead: text.slice(0, 100),
+					textTail: text.slice(-100),
+					totalChars: 216,
+					truncatedChars: 0,
+				},
+			},
+		});
+		// ~25,000 tokens the remote compaction summarized and the archive's readers still read.
+		sessionManager.appendMessage(user("y".repeat(100_000), 1));
+		const keptId = sessionManager.appendMessage(user("Kept question.", 2));
+		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
+		sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 4_000, {
+			preserveData: {
+				openaiRemoteCompaction: { provider: active.provider, replacementHistory: [compactionItem], compactionItem },
+			},
+		});
+		const live = sessionManager.buildSessionContext({ model: active }).messages;
+		expect(maintenance(live, { sessionManager }).contextFitsModel(deepseek)).toBe(false);
+		// Control: a reader of the frames fits the same window.
+		expect(maintenance(live, { sessionManager }).contextFitsModel({ ...claude, contextWindow: 60_000 })).toBe(true);
+	});
 });
