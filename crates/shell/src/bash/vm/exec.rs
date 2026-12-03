@@ -1646,8 +1646,19 @@ fn read_script_line(
 			},
 		},
 	};
-	let ProbeResult::Input { data, eof, .. } = answer else {
-		return None;
+	let (data, eof) = match answer {
+		ProbeResult::Input { data, eof, .. } => (data, eof),
+		// A script line past `EngineConfig::input_limit`: reported, and the
+		// script ends there with status 1.
+		ProbeResult::Bytes(Err(msg)) => {
+			k.diag(cx, vp, 0, Diag::Usage { msg: msg.to_string().into() });
+			vp.status = 1;
+			if let FrameKind::Script { stdin, .. } = &mut top_frame(vp).kind {
+				*stdin = false;
+			}
+			return None;
+		},
+		_ => return None,
 	};
 	let mut text = data;
 	if zhist && !text.is_empty() {

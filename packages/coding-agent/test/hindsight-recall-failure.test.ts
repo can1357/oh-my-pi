@@ -307,8 +307,8 @@ describe("Hindsight automatic recall after a failure", () => {
 		const first = await state.beforeAgentStartPrompt(PROMPT);
 		const second = await state.beforeAgentStartPrompt("And the staging host?");
 
-		expect(first).toBeUndefined();
-		expect(second).toBeUndefined();
+		expect(first).toMatchObject({ context: undefined });
+		expect(second).toMatchObject({ context: undefined });
 		expect(recallRequests).toBe(1);
 	}, 10_000);
 
@@ -318,7 +318,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		const { state, notices } = start(newSessionManager(), client);
 		setSystemTime(T0);
 		for (const prompt of [PROMPT, "And the staging host?", "And the backup host?"]) {
-			expect(await state.beforeAgentStartPrompt(prompt)).toBeUndefined();
+			expect(await state.beforeAgentStartPrompt(prompt)).toMatchObject({ context: undefined });
 		}
 		const failureLines = warn.mock.calls.filter(([message]) => message === "Hindsight: recall failed");
 		const skipLines = warn.mock.calls.filter(
@@ -455,13 +455,13 @@ describe("Hindsight automatic recall after a failure", () => {
 		await called.promise;
 
 		client.answer = failWithBoom;
-		expect(await state.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+		expect(await state.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 		expect(notices[0]).toEqual({
 			level: "warning",
 			message: "Memory recall failed: recall request failed: boom",
 			source: HINDSIGHT_NOTICE_SOURCE,
 		});
-		expect(await state.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+		expect(await state.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 		expect(client.calls).toBe(2);
 
 		compactionAnswer.resolve({ results: [{ id: "m", text: "We chose alpha-7." }] });
@@ -485,7 +485,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		setSystemTime(T0);
 		const firstManager = newSessionManager();
 		const first = start(firstManager, new CountingRecallApi(), shipped);
-		expect(await first.state.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+		expect(await first.state.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 		const sessionFile = await writeTurn(firstManager);
 		await firstManager.close();
 
@@ -536,7 +536,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		await called.promise;
 		state.resetConversationTracking();
 		pendingRecall.reject(new HindsightError("recall request failed: boom"));
-		expect(await stale).toBeUndefined();
+		expect(await stale).toMatchObject({ context: undefined });
 
 		client.answer = failWithBoom;
 		await state.beforeAgentStartPrompt(PROMPT);
@@ -557,7 +557,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		setSystemTime(T0);
 		expect(await compacted.recallForCompaction(messages)).toBeUndefined();
 		expect(afterCompaction.calls).toBe(1);
-		expect(await promptAt(compacted, T0 + COOLDOWN_MS - 1_000)).toBeUndefined();
+		expect(await promptAt(compacted, T0 + COOLDOWN_MS - 1_000)).toMatchObject({ context: undefined });
 		expect(afterCompaction.calls).toBe(1);
 	});
 
@@ -570,8 +570,8 @@ describe("Hindsight automatic recall after a failure", () => {
 			recallCooldownMs: Number.MAX_SAFE_INTEGER,
 		});
 
-		await expect(promptAt(state, T0)).resolves.toBeUndefined();
-		await expect(promptAt(state, T0 + 60_000)).resolves.toBeUndefined();
+		await expect(promptAt(state, T0)).resolves.toMatchObject({ context: undefined });
+		await expect(promptAt(state, T0 + 60_000)).resolves.toMatchObject({ context: undefined });
 
 		expect(client.calls).toBe(1);
 		const failureLines = warn.mock.calls.filter(([message]) => message === "Hindsight: recall failed");
@@ -614,7 +614,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		// The first-turn recall fails and starts the pause; the compaction recall, sent before
 		// the pause began, fails inside it.
 		firstTurnAnswer.reject(new HindsightError("recall request failed: boom"));
-		expect(await firstTurn).toBeUndefined();
+		expect(await firstTurn).toMatchObject({ context: undefined });
 		setSystemTime(T0 + 30_000);
 		compactionAnswer.reject(new HindsightError("recall request failed: boom"));
 		expect(await compaction).toBeUndefined();
@@ -637,7 +637,7 @@ describe("Hindsight automatic recall after a failure", () => {
 
 	it("an alias's compaction recall waits out the primary's pause", async () => {
 		const { client, primary, alias } = startWithAlias();
-		expect(await promptAt(primary.state, T0)).toBeUndefined();
+		expect(await promptAt(primary.state, T0)).toMatchObject({ context: undefined });
 		expect(client.calls).toBe(1);
 
 		expect(await compactAt(alias.state, T0 + 30_000)).toBeUndefined();
@@ -671,7 +671,7 @@ describe("Hindsight automatic recall after a failure", () => {
 
 		// The subagent's skip notice lands in its own session; the primary's user still sees one.
 		const beforePrimarySkip = warn.mock.calls.length;
-		expect(await promptAt(primary.state, T0 + 20_000)).toBeUndefined();
+		expect(await promptAt(primary.state, T0 + 20_000)).toMatchObject({ context: undefined });
 		expect(client.calls).toBe(1);
 		const primarySkipLines = warn.mock.calls
 			.slice(beforePrimarySkip)
@@ -689,7 +689,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		expect(await compactAt(alias.state, T0)).toBeUndefined();
 		expect(client.calls).toBe(1);
 
-		expect(await promptAt(primary.state, T0 + 1_000)).toBeUndefined();
+		expect(await promptAt(primary.state, T0 + 1_000)).toMatchObject({ context: undefined });
 		expect(client.calls).toBe(1);
 	});
 
@@ -707,7 +707,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		await manager.newSession();
 		state.resetConversationTracking();
 		client.answer = failWithBoom;
-		expect(await state.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+		expect(await state.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 		expect(client.calls).toBe(2);
 
 		// `/resume` of the first transcript during the pause: its saved recall needs no request.

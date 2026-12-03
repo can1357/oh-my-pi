@@ -268,6 +268,8 @@ const CAPABILITIES: TerminalCapabilities = {
 	tsp: true,
 	emoji: { vs16Wide: false, bareFits: false },
 	styledUnderlines: false,
+	italics: true,
+	glyphs: false,
 };
 
 /** See the module docs. */

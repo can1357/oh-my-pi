@@ -202,6 +202,7 @@ class RemoteCredentials
 			remove: "call",
 			removeById: "call",
 			disable: "call",
+			disableIfWireMatches: "callSync",
 			listDisabled: "call",
 			snapshot: "callSync",
 		},
@@ -473,6 +474,7 @@ class RemoteHealth extends remoteClass<AuthStorageProtocol>()({ model: "call" },
 class RemoteLimits
 	extends remoteClass<AuthStorageProtocol>()(
 		{
+			credentialBlocks: "callSync",
 			markReached: "call",
 			rotate: "call",
 			markServiceTierUnavailable: "call",

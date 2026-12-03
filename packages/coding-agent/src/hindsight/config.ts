@@ -18,6 +18,7 @@ import {
 	cfgHindsightGlobalScope,
 	cfgHindsightMentalModelAutoSeed,
 	cfgHindsightMentalModelMaxRenderChars,
+	cfgHindsightMentalModelMaxTokens,
 	cfgHindsightMentalModelsEnabled,
 	cfgHindsightRecallBudget,
 	cfgHindsightRecallContextTurns,
@@ -85,6 +86,8 @@ export interface HindsightConfig {
 	mentalModelsEnabled: boolean;
 	mentalModelAutoSeed: boolean;
 	mentalModelMaxRenderChars: number;
+	/** Completion budget for newly seeded mental models; unset keeps each seed's built-in `max_tokens`. */
+	mentalModelMaxTokens?: number;
 }
 
 const DEFAULT_PREAMBLE =
@@ -133,6 +136,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		mentalModelsEnabled: cfgHindsightMentalModelsEnabled.get(settings),
 		mentalModelAutoSeed: cfgHindsightMentalModelAutoSeed.get(settings),
 		mentalModelMaxRenderChars: cfgHindsightMentalModelMaxRenderChars.get(settings),
+		mentalModelMaxTokens: cfgHindsightMentalModelMaxTokens.get(settings),
 	};
 
 	return config;

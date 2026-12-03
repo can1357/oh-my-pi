@@ -16,8 +16,11 @@ class "glm" {
 	revision ">=5.2 <5.3" priority=10 {
 		thinking-efforts "minimal" "low" "medium" "high" "max"
 	}
+	// GLM-5.2+ on Z.AI's own OpenAI-format endpoints: `reasoning_effort`,
+	// `tool_stream` and the full 131072 output cap. GLM-5.3/5.4 keep the same
+	// dialect as 5.2.
 	on "zai" "zhipu-coding-plan" {
-		revision ">=5.2 <5.3" {
+		revision ">=5.2" {
 			zai-reasoning-effort-dialect #true
 			clamp-output-to-model-max #true
 		}

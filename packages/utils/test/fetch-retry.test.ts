@@ -168,3 +168,44 @@ it("ignores elapsed absolute account reset timestamps", () => {
 	expect(extractRetryHint(undefined, `Your limit will reset at ${past}`)).toBeUndefined();
 	expect(extractRetryHint(undefined, `429 rests until ${past} (quota)`)).toBeUndefined();
 });
+
+it.each([
+	["429 Too Many Requests; Retry-After: Wed, 21 Oct 2099 07:28:00 GMT; request-id=abc", "2099-10-21T07:28:00Z"],
+	["Retry-After: Sunday, 06-Nov-2099 08:49:37 GMT", "2099-11-06T08:49:37Z"],
+	["Retry-After: Sun Nov  6 08:49:37 2099", "2099-11-06T08:49:37Z"],
+	['{"error":"rate_limited","retry-after":"Wed, 21 Oct 2099 07:28:00 GMT"}', "2099-10-21T07:28:00Z"],
+	["Rate limited (retry-after: 2099-10-21 07:28:00Z)", "2099-10-21T07:28:00Z"],
+] as const)("parses body retry-after date %j as UTC %s", (body, target) => {
+	const hint = extractRetryHint(undefined, body);
+	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(100);
+});
+
+it("parses obsolete asctime Retry-After headers in GMT regardless of host timezone", () => {
+	const hint = extractRetryHint(new Headers({ "retry-after": "Sun Nov  6 08:49:37 2099" }));
+	expect(Math.abs((hint ?? NaN) - (Date.parse("2099-11-06T08:49:37Z") - Date.now()))).toBeLessThan(100);
+});
+
+it("clamps elapsed retry-after HTTP dates and accepts delimited numeric values without matching garbage", () => {
+	expect(extractRetryHint(undefined, "429 Too Many Requests. Retry-After: Wed, 21 Oct 2020 07:28:00 GMT")).toBe(0);
+	expect(
+		extractRetryHint(undefined, "429 quota exceeded. reset in 5 minutes; Retry-After: Wed, 21 Oct 2020 07:28:00 GMT"),
+	).toBe(5 * minute);
+	expect(extractRetryHint(undefined, "Rate limited (retry-after=60)")).toBe(60_000);
+	expect(extractRetryHint(undefined, '{"error":"rate_limited","retry-after":"60"}')).toBe(60_000);
+	expect(extractRetryHint(undefined, '{"error":"rate_limited","retry-after":""}')).toBeUndefined();
+	expect(extractRetryHint(undefined, "Retry-After:\n500")).toBeUndefined();
+	expect(extractRetryHint(undefined, "retry-after: 30-60")).toBeUndefined();
+});
+
+it("honors a body Retry-After HTTP date when deciding whether to fail fast in fetchWithRetry", async () => {
+	let attempts = 0;
+	const response = await runFetch(
+		async () => {
+			attempts++;
+			return new Response("429 Too Many Requests. Retry-After: Wed, 21 Oct 2099 07:28:00 GMT", { status: 429 });
+		},
+		{ maxDelayMs: 1_000 },
+	);
+	expect(response.status).toBe(429);
+	expect(attempts).toBe(1);
+});

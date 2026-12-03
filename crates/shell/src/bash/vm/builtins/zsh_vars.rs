@@ -668,8 +668,15 @@ fn read_input(
 				return Err(need);
 			},
 		};
-		let ProbeResult::Input { data: d, eof, timed_out } = answer else {
-			return Ok((data, true, false));
+		let (d, eof, timed_out) = match answer {
+			ProbeResult::Input { data, eof, timed_out } => (data, eof, timed_out),
+			// Input past `EngineConfig::input_limit`: reported, and nothing is
+			// kept.
+			ProbeResult::Bytes(Err(msg)) => {
+				ctx.diag(Diag::Usage { msg: msg.to_string().into() });
+				return Ok((Vec::new(), true, false));
+			},
+			_ => return Ok((data, true, false)),
 		};
 		data.extend_from_slice(&d);
 		if timed_out {

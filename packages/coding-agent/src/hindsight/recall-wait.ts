@@ -1,10 +1,11 @@
 /**
  * The pause after a failed automatic Hindsight recall (`hindsight.recallCooldownMs`).
  *
- * While the server does not respond, every prompt would otherwise wait out the recall
- * timeout again. After a failure, no automatic recall runs until the pause ends. The first
- * pause is `recallCooldownMs`. Each further failure in a row doubles it, up to 30 minutes,
- * or up to `recallCooldownMs` when that is longer. `0` or less turns the pause off.
+ * While the server does not respond, each compaction and each new conversation's first turn
+ * would otherwise wait out the recall timeout again. After a failure, no automatic recall runs
+ * until the pause ends. The first pause is `recallCooldownMs`. Each further failure in a row
+ * doubles it, up to 30 minutes, or up to `recallCooldownMs` when that is longer. `0` or less
+ * turns the pause off.
  *
  * An automatic recall that answers ends the pause, and the next pause starts again at
  * `recallCooldownMs`. The `recall` tool neither waits for the pause nor ends it.

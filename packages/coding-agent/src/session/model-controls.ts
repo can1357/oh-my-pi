@@ -25,12 +25,19 @@ import {
 	findScopedModelIndex,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	pickDefaultAvailableModel,
 	type ResolvedModelRoleValue,
 	resolveImplicitDefaultRole,
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
-import type { FastServiceTier } from "../config/service-tier";
+import {
+	type FastServiceTier,
+	MODEL_SPEED_TIERS,
+	type ModelSpeed,
+	serviceTierSettingToTier,
+	supportedModelSpeeds,
+} from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { containsMagicKeyword } from "./magic-keywords";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
@@ -570,6 +577,45 @@ export class ModelControls {
 		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
 	}
 
+	/**
+	 * Adopt a default model when the session has none: the configured `default`
+	 * role resolved within the `enabledModels` scope, else the first credentialed
+	 * available model — preferring `preferredProvider`'s models so a fresh sign-in
+	 * lands on the provider just authenticated rather than an ambient one (an
+	 * `amazon-bedrock`/`google-vertex` transport self-resolving stray credentials,
+	 * issue #9967). No-op when a model is already selected or nothing usable is
+	 * available. Applies session-only (never persists).
+	 */
+	async adoptDefaultModel(preferredProvider?: string): Promise<Model | undefined> {
+		if (this.#model) return undefined;
+		const candidates = this.getAvailableModels();
+		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
+			settings: this.#host.settings,
+			matchPreferences: getModelMatchPreferences(this.#host.settings),
+		});
+		const preferred = preferredProvider
+			? candidates.filter(candidate => candidate.provider === preferredProvider)
+			: [];
+		const pool = preferred.length > 0 ? preferred : candidates;
+		const pick =
+			role.model ??
+			pickDefaultAvailableModel(
+				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
+				provider => this.#host.modelRegistry.hasConcreteAuth(provider),
+			);
+		if (!pick) return undefined;
+		try {
+			await this.setModel(pick, "default");
+			if (role.model && role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
+				this.setThinkingLevel(role.thinkingLevel);
+			}
+			return pick;
+		} catch (error) {
+			logger.warn("Default model adoption failed after sign-in", { error: String(error) });
+			return undefined;
+		}
+	}
+
 	// =========================================================================
 	// Thinking Level Management
 	// =========================================================================
@@ -983,6 +1029,20 @@ export class ModelControls {
 		}
 		this.#rearmServiceTier(model, "ultrafast");
 		this.setServiceTierFamily("openai", "ultrafast");
+		return true;
+	}
+
+	/**
+	 * Set the active model family's tier from a `:<speed>` suffix (`/model opus:fast`); `std` clears it.
+	 * Returns false, leaving tiers unchanged, when the model cannot run the speed.
+	 */
+	setModelSpeed(speed: ModelSpeed): boolean {
+		const model = this.#model;
+		const family = model ? serviceTierFamily(model) : undefined;
+		if (!model || !family || !supportedModelSpeeds(model).includes(speed)) return false;
+		if (speed === "fast") return this.setFastMode(true);
+		if (speed === "ultrafast") return this.setUltrafastMode(true);
+		this.setServiceTierFamily(family, serviceTierSettingToTier(MODEL_SPEED_TIERS[speed]));
 		return true;
 	}
 

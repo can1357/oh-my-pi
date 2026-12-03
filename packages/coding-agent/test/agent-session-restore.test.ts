@@ -15,6 +15,7 @@ import {
 	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
 	SESSION_EXIT_CUSTOM_TYPE,
+	TOOL_EXECUTION_START_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -50,6 +51,15 @@ type Step = Message | ((manager: SessionManager) => void);
 
 const signalExit = { reason: "sighup", kind: "signal", recordedAt: new Date().toISOString() };
 const exit: Step = m => void m.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, signalExit);
+/** The marker a session persists as a tool call starts running. */
+const startMarker =
+	(toolCallId: string, toolName: string): Step =>
+	m =>
+		void m.appendCustomEntry(TOOL_EXECUTION_START_CUSTOM_TYPE, {
+			toolCallId,
+			toolName,
+			startedAt: new Date().toISOString(),
+		});
 const quit: Step = m =>
 	void m.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, { ...signalExit, reason: "quit", kind: "normal" });
 /** An eval state snapshot persisted as a custom message. */
@@ -197,9 +207,9 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 	const largeHeredoc = `cat <<'EOF'\n${"echo payload-line\n".repeat(1_200)}EOF_SENTINEL\nEOF`;
 
-	it("goes on with a turn a crash cut off mid tool call, running the cut-off call again", async () => {
+	it("goes on with a turn a crash cut off before its tool call started, running the call", async () => {
 		const executed: string[] = [];
-		// The process died while `probe` ran: no tool result, no session_exit record.
+		// The process died before `probe` started: no start marker, no tool result, no session_exit record.
 		const { session, mock } = open(
 			transcript(user("run the probe"), call("call_1", "probe", { value: "again" })),
 			[probeTool(v => executed.push(v))],
@@ -209,6 +219,32 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(executed).toEqual(["again"]);
 		expect(mock.calls.length).toBe(1);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "done after restore" }] });
+	});
+
+	it.each([
+		// A crash while `probe` ran: no tool result, no session_exit record.
+		{ label: "a crash cut off", steps: [] },
+		// The call took its own process down, which still persisted the call's result (an error) and the abort.
+		{
+			label: "its own process exit cut off",
+			steps: [exit, toolResult("call_1", "probe", "raw output", { isError: true }), abort()],
+		},
+	])("never runs a call that started again after $label: the model answers from its outcome", async ({ steps }) => {
+		const executed: string[] = [];
+		const { session, mock } = open(
+			transcript(
+				user("run the probe"),
+				call("call_1", "probe", { value: "again" }),
+				startMarker("call_1", "probe"),
+				...steps,
+			),
+			[probeTool(v => executed.push(v))],
+			[reply("checked the outcome")],
+		);
+		await restoreAndSettle(session);
+		expect(executed).toEqual([]);
+		expect(mock.calls.length).toBe(1);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ content: [{ text: "checked the outcome" }] });
 	});
 
 	it("names subagents going on as background jobs instead of running their cut-off spawning call again", async () => {
@@ -248,7 +284,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 		manager.evictCompletedJobs();
 		const nextId = manager.register("bash", "next command", async () => "done");
-		expect(nextId).toBe("bg_2");
+		expect(nextId).toBe("next-command");
 		await manager.getJob(nextId)?.promise;
 	});
 
@@ -355,9 +391,11 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(mock.calls.length).toBe(restored ? 1 : 0);
 	});
 
-	it("goes on again with a restored turn a second shutdown cut off", async () => {
-		let started = Promise.withResolvers<void>();
+	it("goes on again with a restored turn a second shutdown cut off, never running its started call again", async () => {
+		let runs = 0;
+		const started = Promise.withResolvers<void>();
 		const hang = probeTool(async (_value, signal) => {
+			runs++;
 			started.resolve();
 			const aborted = Promise.withResolvers<void>();
 			signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
@@ -369,17 +407,22 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 			first.dispose({ reason: postmortem.Reason.EXIT }),
 		);
 
-		// The restored turn replays the cut-off call (a scheduled continuation), and the next shutdown cuts it off too.
-		started = Promise.withResolvers<void>();
-		const { session: second } = await reopen(file, [hang]);
+		// The restored turn asks the model about the cut-off call's outcome, and the next shutdown cuts that request off.
+		const requested = Promise.withResolvers<void>();
+		const hanging = () => {
+			requested.resolve();
+			return { delayMs: 60_000, content: ["never streamed"] };
+		};
+		const { session: second } = await reopen(file, [hang], [hanging]);
 		await expect(second.restoreInterruptedTurn()).resolves.toBe(true);
-		await started.promise;
+		await requested.promise;
 		await second.dispose({ reason: postmortem.Reason.EXIT });
 
 		const executed: string[] = [];
 		const { session: third, mock } = await reopen(file, [probeTool(v => executed.push(v))], [reply("done")]);
 		await restoreAndSettle(third);
-		expect(executed).toEqual(["again"]);
+		expect(runs).toBe(1);
+		expect(executed).toEqual([]);
 		expect(mock.calls.length).toBe(1);
 	});
 

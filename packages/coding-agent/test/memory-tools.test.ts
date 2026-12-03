@@ -457,7 +457,7 @@ describe("Hindsight memory tools", () => {
 		const recallSpy = vi.spyOn(HindsightApi.prototype, "recall").mockRejectedValue(new Error("HTTP 503"));
 		const state = registerState();
 		// The automatic recall fails, which starts the pause.
-		expect(await state.beforeAgentStartPrompt("Where is the deploy host?")).toBeUndefined();
+		expect(await state.beforeAgentStartPrompt("Where is the deploy host?")).toMatchObject({ context: undefined });
 		expect(recallSpy).toHaveBeenCalledTimes(1);
 
 		recallSpy.mockResolvedValueOnce({ results: [{ text: "the deploy host is alpha-7", id: "1" }] } as never);
@@ -469,7 +469,7 @@ describe("Hindsight memory tools", () => {
 		});
 		expect(recallSpy).toHaveBeenCalledTimes(2);
 
-		expect(await state.beforeAgentStartPrompt("And the staging host?")).toBeUndefined();
+		expect(await state.beforeAgentStartPrompt("And the staging host?")).toMatchObject({ context: undefined });
 		expect(recallSpy).toHaveBeenCalledTimes(2);
 	});
 });

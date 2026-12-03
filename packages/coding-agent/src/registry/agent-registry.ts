@@ -268,7 +268,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		this.#refs.set(ref.id, ref);
 		this.#snapshot = undefined;
 		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
-		if (ref.kind === "sub") noteAgentArrival(ref.id, ref.createdAt);
+		if (ref.kind === "sub") noteAgentArrival(this);
 		this.#emit({ type: "registered", ref });
 		return ref;
 	}

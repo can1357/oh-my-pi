@@ -160,7 +160,7 @@ describe("memory thread service", () => {
 		const { parent, recall } = timingOutParent();
 		try {
 			setSystemTime(T0);
-			expect(await parent.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+			expect(await parent.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 			expect(recall).toHaveBeenCalledTimes(1);
 
 			setSystemTime(T0 + 30_000);
@@ -175,7 +175,7 @@ describe("memory thread service", () => {
 		const { parent, recall } = timingOutParent();
 		try {
 			setSystemTime(T0);
-			expect(await parent.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+			expect(await parent.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 			const aliasFailedAt = T0 + FIRST_PAUSE_MS + 1_000;
 			setSystemTime(aliasFailedAt);
 			expect(await probe.hindsightCompaction(parent, COMPACTION_MESSAGES)).toBeUndefined();
@@ -183,10 +183,10 @@ describe("memory thread service", () => {
 
 			// The second failure in a row pauses for two minutes, not one.
 			setSystemTime(aliasFailedAt + 2 * FIRST_PAUSE_MS - 1_000);
-			expect(await parent.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+			expect(await parent.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 			expect(recall).toHaveBeenCalledTimes(2);
 			setSystemTime(aliasFailedAt + 2 * FIRST_PAUSE_MS + 1_000);
-			expect(await parent.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+			expect(await parent.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 			expect(recall).toHaveBeenCalledTimes(3);
 		} finally {
 			parent.dispose();
