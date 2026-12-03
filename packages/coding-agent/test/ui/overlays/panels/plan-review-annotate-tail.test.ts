@@ -14,19 +14,33 @@ const PLAN = [
 	...Array.from({ length: STEPS }, (_, i) => `- step ${String(i + 1).padStart(2, "0")}`),
 ].join("\n");
 
-const RAW: Record<string, string> = { end: "\x1b[F", up: "\x1b[A", enter: "\r", pageDown: "\x1b[6~" };
+const RAW: Record<string, string> = {
+	end: "\x1b[F",
+	up: "\x1b[A",
+	down: "\x1b[B",
+	enter: "\r",
+	pageDown: "\x1b[6~",
+};
 
-function openReview(): PlanReviewModel {
+/** Plan lines whose wrapped width changes with the terminal size: each row names its item so the line is identifiable. */
+const WIDE_PLAN = [
+	"# Plan",
+	"",
+	...Array.from({ length: STEPS }, (_, i) => {
+		const n = String(i + 1).padStart(2, "0");
+		return `- step ${n} item${n}-alpha item${n}-beta item${n}-gamma item${n}-delta item${n}-epsilon`;
+	}),
+].join("\n");
+
+function openReview(
+	plan: string = PLAN,
+	size: () => { columns: number; rows: number } = () => ({ columns: 80, rows: 24 }),
+): PlanReviewModel {
 	ensureTheme();
 	const theme = currentTheme();
 	const options: PlanReviewOptions = { options: [{ id: "approve", label: "Approve" }] };
 	const noop = () => {};
-	return new PlanReviewModel(
-		PLAN,
-		options,
-		{ onPick: noop, onCancel: noop },
-		{ theme: () => theme, size: () => ({ columns: 80, rows: 24 }) },
-	);
+	return new PlanReviewModel(plan, options, { onPick: noop, onCancel: noop }, { theme: () => theme, size });
 }
 
 /** Press a named key (`end`, `up`, `enter`) or a printable character (`a`). */
@@ -91,6 +105,38 @@ describe("plan review body annotation reaches the tail", () => {
 		const annotations = model.annotationState().annotations;
 		expect(annotations).toHaveLength(1);
 		expect(contextOf(annotations[0])).toContain("Plan");
+	});
+
+	it("Down walks the annotation cursor to the final row before leaving the body", () => {
+		const model = openReview();
+		press(model, "up"); // Actions → body
+		const last = model.reference().body.anchors.length - 1;
+		// From the top the cursor moves one row per Down; the scroll stops at the last page first.
+		let presses = 0;
+		while (model.focus === "body") {
+			press(model, "down");
+			presses++;
+		}
+		expect(model.focus).toBe("actions");
+		expect(presses).toBe(last + 1);
+	});
+
+	it("a resize reflow keeps the annotation on the same plan line", () => {
+		let size = { columns: 120, rows: 24 };
+		const model = openReview(WIDE_PLAN, () => size);
+		press(model, "up"); // Actions → body
+		const target = model.reference().body.anchors.findIndex(anchor => anchor.context.includes("step 15"));
+		for (let i = 0; i < target; i++) press(model, "down");
+
+		size = { columns: 40, rows: 24 };
+		press(model, "a");
+		type(model, "after resize");
+		press(model, "enter");
+
+		const annotations = model.annotationState().annotations;
+		expect(annotations).toHaveLength(1);
+		expect(annotations[0]!.note).toBe("after resize");
+		expect(contextOf(annotations[0])).toContain("item15-alpha");
 	});
 
 	it("annotates every plan line by walking up from the final line", () => {
