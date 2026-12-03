@@ -531,8 +531,8 @@ export class TranscriptPresenter {
 	/**
 	 * Fold the settled calls of the tool run around `block` (a `wait` poll or an IRC send)
 	 * under one row, the run's newest call left drawn under it. A row the run already has
-	 * gives way to one standing for all of it. Nothing folds while Ctrl+O holds everything
-	 * open.
+	 * gives way to one standing for all of it. A call or row already in scrollback ends the
+	 * run: it stays as history. Nothing folds while Ctrl+O holds everything open.
 	 */
 	#foldToolRun(block: TranscriptBlock): void {
 		untrack(() => {
@@ -605,7 +605,6 @@ export class TranscriptPresenter {
 				if (collapsed) group.refold();
 				else group.expand();
 			};
-			if (members.some(member => transcript.retired(member.block))) this.#oweReplay();
 		});
 	}
 
@@ -620,7 +619,8 @@ export class TranscriptPresenter {
 
 	/** How `block` relates to a tool run of `kind`; see {@link toolRunRange}. */
 	#toolRunLink(block: TranscriptBlock, kind: ToolRunKind, opened: ReadonlySet<TranscriptBlock>): ToolRunLink {
-		if (opened.has(block)) return undefined;
+		// Rows already in scrollback are immutable history: folding them would rewrite all of it.
+		if (opened.has(block) || this.#host.shell.transcript.retired(block)) return undefined;
 		const row = this.#toolRuns.get(block);
 		if (row !== undefined) return row.kind === kind && row.group.folded() ? { kind: "row" } : undefined;
 		if (this.transcriptEntry(block)?.kind === "assistant")

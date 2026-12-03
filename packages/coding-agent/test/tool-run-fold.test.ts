@@ -1,12 +1,15 @@
 /**
  * Tool runs: back-to-back `wait` polls and IRC sends fold under one row
  * (`Waiting ×3 · 2m`, `IRC ×3 · Main, Reviewer`) while the run's newest call
- * stays drawn. Prose between calls, a failed call and a call still running end
- * the run; a later span fold takes the row in like the calls it stands for.
+ * stays drawn. Prose between calls, a failed call, a call still running and a
+ * call already in scrollback end the run; a later span fold takes the row in
+ * like the calls it stands for.
  */
 import { beforeAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
 import { initTheme } from "../src/ui/theme/service";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
@@ -105,6 +108,31 @@ function rows(ctx: InteractiveModeContext, text: string): string[] {
 	return renderTranscript(ctx).filter(row => row.includes(text));
 }
 
+/** A small terminal drawing the context's transcript; `replays` counts scrollback rewrites it asked for. */
+function attachTerminal(ctx: InteractiveModeContext) {
+	const transcript = ctx.shell.transcript;
+	const term = createTestTerminal(() => ({ main: transcript.nodes }), {
+		columns: 80,
+		rows: 8,
+		separator: transcript.separator,
+	});
+	let replays = 0;
+	transcript.attach({
+		retired: node => term.backend.retired(node),
+		contentInHistory: node => term.backend.contentInHistory(node),
+		replayHistory: () => replays++,
+		redescribe: () => {},
+	});
+	return {
+		term,
+		replays: () => replays,
+		[Symbol.dispose]() {
+			transcript.attach(undefined);
+			term.dispose();
+		},
+	};
+}
+
 describe("tool run folds", () => {
 	it("folds a wait loop under one row and keeps the newest poll drawn", () => {
 		const ctx = createInteractiveModeContext();
@@ -195,5 +223,35 @@ describe("tool run folds", () => {
 		expect(drawn(ctx, first)).toBe(true);
 		expect(drawn(ctx, second)).toBe(true);
 		expect(drawn(ctx, third)).toBe(true);
+	});
+
+	it("leaves a poll already in scrollback as history while the loop goes on", () => {
+		const ctx = createInteractiveModeContext();
+		using attached = attachTerminal(ctx);
+		const { term, replays } = attached;
+		ctx.presentMessage(prompt("go"));
+		const first = poll(ctx, "a", 0);
+		term.render();
+		// Tool-only requests thinking at length push the first poll off the screen.
+		for (let i = 0; i < 4; i++) thought(ctx, `thinking ${i}`);
+		term.render();
+		expect(term.backend.retired(first.block.node)).toBe(true);
+		const history = [...term.history()];
+
+		poll(ctx, "b", 5);
+		term.render();
+		poll(ctx, "c", 9);
+		term.render();
+		const latest = poll(ctx, "d", 12);
+		term.render();
+
+		// Folding it would rewrite all of scrollback: it stays, and the loop folds below it.
+		expect(replays()).toBe(0);
+		expect(term.history().slice(0, history.length)).toEqual(history);
+		expect(drawn(ctx, first)).toBe(true);
+		expect(drawn(ctx, latest)).toBe(true);
+		const shown = [...term.history().map(stripEscapes), ...term.screen()].join("\n");
+		expect(shown).toContain("label-a");
+		expect(shown).toContain("Waiting ×3 · 7m");
 	});
 });
