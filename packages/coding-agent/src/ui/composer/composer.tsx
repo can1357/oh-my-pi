@@ -476,7 +476,14 @@ export class Composer {
 	 * Receives every Vim yank and unnamed delete, plus any write to `"+`/`"*`, for the system clipboard.
 	 * `kind` distinguishes yanks from deletes; linewise text ends in a newline.
 	 */
-	onYank: ((text: string, register: string | undefined, payload: ComposerClipboard | undefined, kind: "yank" | "delete") => void) | undefined;
+	onYank:
+		| ((
+				text: string,
+				register: string | undefined,
+				payload: ComposerClipboard | undefined,
+				kind: "yank" | "delete",
+		  ) => void)
+		| undefined;
 	/** Reads the system clipboard for Vim's `"+p`/`"*p`; without it they put the last `"+y`. */
 	readClipboard: (() => Promise<string>) | undefined;
 	readRichClipboard: (() => Promise<ComposerClipboard | undefined>) | undefined;

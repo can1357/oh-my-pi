@@ -4936,8 +4936,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					deleteToClipboard: cfgTuiVimDeleteToClipboard.get(settings),
 				});
 				if (copies) void this.#copyYankToClipboard(text);
-			}
 			},
+			readClipboard: readTextFromClipboard,
 		};
 	}
 

@@ -159,7 +159,12 @@ export interface VimEditorHost {
 	 * and anything stored into `"+`/`"*` (`register`), for the system clipboard; linewise text ends in a newline.
 	 * The host decides which kinds are copied.
 	 */
-	onYank?(text: string, register: string | undefined, payload: ComposerClipboard | undefined, kind: "yank" | "delete"): void;
+	onYank?(
+		text: string,
+		register: string | undefined,
+		payload: ComposerClipboard | undefined,
+		kind: "yank" | "delete",
+	): void;
 	readRichClipboard?(): Promise<ComposerClipboard | undefined>;
 	/** Reads the system clipboard for `"+p`/`"*p`; without it they put the last `"+y`. */
 	readClipboard?(): Promise<string>;

@@ -432,7 +432,7 @@ describe("composer Vim mode", () => {
 	it("reports yanks and unnamed writes to onYank with their kind", () => {
 		const kinds: string[] = [];
 		const editor = vimEditor("alfa beta");
-		editor.onYank = (_text, _register, _payload, kind) => kinds.push(kind);
+		editor.onYank = (_text, _register, kind) => kinds.push(kind);
 		check(editor, ["yw", "alfa beta"]);
 		check(editor, ["dw", "beta"]);
 		expect(kinds).toEqual(["yank", "delete"]);
