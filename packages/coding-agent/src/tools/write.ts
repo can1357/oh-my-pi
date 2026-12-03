@@ -507,6 +507,13 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		this.#deferredDiagnostics = session.queueDeferredDiagnostics ? new DeferredDiagnostics(session) : undefined;
 	}
 
+	/** Normalize content with this tool's session settings and read-snapshot evidence. */
+	normalizeFileContent(content: string, targetPath: string | undefined): { text: string; stripped: boolean } {
+		return stripWriteContent(this.session, content, {
+			targetPath: targetPath === undefined ? undefined : resolveToCwd(targetPath, this.session.cwd),
+		});
+	}
+
 	/** Resolves the LSP writethrough from the current `lsp.*` settings so changes apply to the next write. */
 	#lspWritethrough(): { writethrough: WritethroughCallback; deferred: DeferredDiagnostics | undefined } {
 		const { settings } = this.session;
@@ -644,9 +651,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const verbatim = policy?.payload === "verbatim";
 			const { text: cleanContent, stripped } = verbatim
 				? { text: content, stripped: false }
-				: stripWriteContent(this.session, content, {
-						targetPath: target ? undefined : resolveToCwd(path, this.session.cwd),
-					});
+				: this.normalizeFileContent(content, target ? undefined : path);
 			const cleanBytes = Buffer.byteLength(cleanContent, "utf8");
 			assertWriteTargetAddressable(path, router);
 			if (target) {

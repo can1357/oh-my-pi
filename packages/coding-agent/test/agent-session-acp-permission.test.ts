@@ -32,6 +32,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import {
@@ -491,6 +492,7 @@ it("uses container locations for compound write approval targets", async () => {
 		"text.sqlite:table:key",
 		"[hashline.txt#ABCD]",
 		"plain-new.txt",
+		"unknown-normalizer.ts:1-20",
 		"urn:example:document",
 		"local://scratch.txt",
 		"https://example.com/file",
@@ -503,6 +505,7 @@ it("uses container locations for compound write approval targets", async () => {
 		[],
 		[{ path: tempDir.join("hashline.txt") }],
 		[{ path: tempDir.join("plain-new.txt") }],
+		[],
 		[{ path: tempDir.join("urn:example:document") }],
 		[],
 		[],
@@ -514,6 +517,7 @@ it("uses container locations for compound write approval targets", async () => {
 		{ path: "text.sqlite:table:key", content: "hello" },
 		{ path: "[hashline.txt#ABCD]", content: "hello" },
 		{ path: "plain-new.txt", content: "hello" },
+		{ path: "unknown-normalizer.ts:1-20", content: "hello" },
 		{ path: "urn:example:document", content: "hello" },
 		{ path: "local://scratch.txt", content: "hello" },
 		{ path: "https://example.com/file", content: "hello" },
@@ -536,7 +540,11 @@ it("omits a missing selector target only when the write content is empty", async
 		undefined,
 		settings,
 	);
-	const wrapped = new ExtensionToolWrapper(makeFakeTool("write"), runner);
+	const toolSession = makeToolSession(bridge);
+	toolSession.settings = Settings.isolated({ "edit.mode": "hashline" });
+	const write = new WriteTool(toolSession);
+	spyOn(write, "execute").mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
+	const wrapped = new ExtensionToolWrapper(write as AgentTool, runner);
 	await createSession([wrapped], {
 		bridge,
 		extensionRunner: runner,
@@ -547,11 +555,18 @@ it("omits a missing selector target only when the write content is empty", async
 	await run("write", { path, content: "" });
 	await run("write", { path, content: "actual file data" });
 	await run("write", { path, content: "1:" });
-	expect(bridge.requests.map(request => request.locations)).toEqual([[], [{ path: tempDir.join(path) }], []]);
+	await run("write", { path, content: "[src/a.ts#XYZ]\n1:" });
+	expect(bridge.requests.map(request => request.locations)).toEqual([
+		[],
+		[{ path: tempDir.join(path) }],
+		[{ path: tempDir.join(path) }],
+		[],
+	]);
 	expect(bridge.requests.map(request => request.rawInput)).toEqual([
 		{ path, content: "" },
 		{ path, content: "actual file data" },
 		{ path, content: "1:" },
+		{ path, content: "[src/a.ts#XYZ]\n1:" },
 	]);
 });
 

@@ -26,8 +26,7 @@ import {
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
-import { assertNotReadSelectorMisfire, resolveWriteTarget } from "../../tools/write";
-import { stripHashlinePrefixes } from "../../tools/hashline-format";
+import { assertNotReadSelectorMisfire, resolveWriteTarget, WriteTool } from "../../tools/write";
 import { splitPathAndSel } from "../../tools/details/read";
 import { resolveToCwd } from "../../tools/path-utils";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -579,16 +578,16 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										resolveToCwd(path, this.runner.cwd),
 									);
 									if (target.kind === "file") {
-										await assertNotReadSelectorMisfire(target.path, input.content, this.runner.cwd, true);
-										// WriteTool may strip copied hashline prefixes before checking the content.
-										// If that could make it empty, require the empty-content check too.
-										if (
-											input.content &&
-											splitPathAndSel(target.path).sel !== undefined &&
-											stripHashlinePrefixes(input.content.split("\n")).join("\n") === ""
-										) {
-											await assertNotReadSelectorMisfire(target.path, "", this.runner.cwd, true);
+										// A replaced write tool may have different settings or normalization.
+										// Avoid guessing for targets whose meaning depends on content.
+										if (!(this.tool instanceof WriteTool) && splitPathAndSel(target.path).sel !== undefined) {
+											throw new Error("Write content normalization is unavailable");
 										}
+										const content =
+											this.tool instanceof WriteTool
+												? this.tool.normalizeFileContent(input.content, target.path).text
+												: input.content;
+										await assertNotReadSelectorMisfire(target.path, content, this.runner.cwd, true);
 									}
 									const path =
 										target.kind === "archive"
