@@ -1,5 +1,4 @@
 import * as crypto from "node:crypto";
-import { scheduler } from "node:timers/promises";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	hasVertexUrlTemplate,
@@ -623,57 +622,14 @@ function streamDispatch<TApi extends Api>(
 	}
 }
 
-/** Maximum guarded attempts for a detected thinking loop. */
-const THINKING_LOOP_MAX_ATTEMPTS = 3;
-const THINKING_LOOP_RETRY_BASE_DELAY_MS = 500;
-const THINKING_LOOP_RETRY_MAX_DELAY_MS = 8_000;
-
-function isRetryableThinkingLoop(message: AssistantMessage): boolean {
-	return (
-		message.stopReason === "error" &&
-		message.content.length === 0 &&
-		AIError.is(message.errorId, AIError.Flag.ThinkingLoop)
-	);
-}
-
 /**
- * Resolve a completion, re-sampling a thinking-loop stall for at most
- * {@link THINKING_LOOP_MAX_ATTEMPTS} guarded attempts. The loop guard raises an
- * empty `stopReason: "error"` stall; after the budget is spent that error is
- * returned unchanged. Detection is never disabled as a fallback, because an
- * unguarded retry can consume the remaining output budget and persist runaway
- * content. Non-stall results, including genuine errors, return immediately. A
- * caller abort during backoff propagates so cancellation surfaces as an abort,
- * never a stale stall result.
+ * The final message of a stream whose deltas the caller does not read. Draining
+ * them as they arrive keeps the event queue from retaining the whole response.
  */
-async function resolveWithThinkingLoopRetries(
-	signal: AbortSignal | undefined,
-	dispatch: () => AssistantMessageEventStream,
-	onAttempt?: (message: AssistantMessage) => void,
-): Promise<AssistantMessage> {
-	const dispatchAttempt = async (): Promise<AssistantMessage> => {
-		const response = dispatch();
-		for await (const _event of response) {
-			// Completion callers do not consume deltas; drain them as they arrive to avoid retaining the response history.
-		}
-		const message = await response.result();
-		onAttempt?.(message);
-		return message;
-	};
-	let message = await dispatchAttempt();
-	let thinkingLoopRetry = isRetryableThinkingLoop(message);
-	for (let attempt = 1; thinkingLoopRetry && attempt < THINKING_LOOP_MAX_ATTEMPTS; attempt += 1) {
-		// A caller abort surfaces as a thrown abort (never the stall, which would
-		// misclassify as a 502): throwIfAborted before backoff, and scheduler.wait
-		// rejects if the abort lands mid-delay.
-		signal?.throwIfAborted();
-		const delay = Math.min(THINKING_LOOP_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), THINKING_LOOP_RETRY_MAX_DELAY_MS);
-		await scheduler.wait(delay, { signal });
-		message = await dispatchAttempt();
-		thinkingLoopRetry = isRetryableThinkingLoop(message);
+async function finalMessage(response: AssistantMessageEventStream): Promise<AssistantMessage> {
+	for await (const _event of response) {
 	}
-	if (thinkingLoopRetry) signal?.throwIfAborted();
-	return message;
+	return response.result();
 }
 
 export async function complete<TApi extends Api>(
@@ -681,7 +637,7 @@ export async function complete<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): Promise<AssistantMessage> {
-	return resolveWithThinkingLoopRetries(options?.signal, () => stream(model, context, options));
+	return finalMessage(stream(model, context, options));
 }
 
 type AuthRetryFailure = {
@@ -1179,18 +1135,9 @@ function streamSimpleDispatch<TApi extends Api>(
 export async function completeSimple<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
-	options?: SimpleStreamOptions & {
-		/** Receives every completed result, including results retried by the thinking-loop guard. */
-		onAttempt?: (message: AssistantMessage) => void;
-	},
+	options?: SimpleStreamOptions,
 ): Promise<AssistantMessage> {
-	const { onAttempt, ...streamOptions } = options ?? {};
-	const sessionOptions = withInferenceSessionId(streamOptions);
-	return resolveWithThinkingLoopRetries(
-		options?.signal,
-		() => streamSimple(model, context, sessionOptions),
-		onAttempt,
-	);
+	return finalMessage(streamSimple(model, context, options));
 }
 
 const MIN_OUTPUT_TOKENS = 1024;
