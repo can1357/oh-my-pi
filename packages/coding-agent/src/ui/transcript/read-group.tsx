@@ -25,12 +25,14 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber, isUrlLikePath, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspCardStatus, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import type { ReadToolDetails } from "../../tools/details/read";
 import { shortenPath } from "../../utils/render-utils";
 import { fileHref, fileNames } from "../tools/file-common";
 import { ContentCode, firstSelectorLine, readLinkPath, splitTarget } from "../tools/read";
 import { presenterRows } from "./figures/presented-block";
 import { readPeek } from "./messages/read-gallery";
+import { providerDisplayData } from "./provider-text";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import { type CompactRow, conciseActivityLine, type ToolPresentation } from "./tool-block";
 
@@ -377,11 +379,13 @@ function usageByRow(rows: readonly SummaryRow[], usage: readonly ReadUsageRow[])
 export interface ReadGroupOptions {
 	/** Show each read's content under the group. */
 	readonly showContentPreview?: boolean;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }
 
 /** A read run's state: its reads, their usage, expansion, visibility and presenters. */
 export class ReadGroup {
 	readonly showContentPreview: boolean;
+	readonly #obfuscator: ReadGroupOptions["obfuscator"];
 	readonly #entries: Signal<readonly ReadEntry[]> = signal<readonly ReadEntry[]>([]);
 	/** Usage rows by anchor read id. */
 	readonly #usage: Signal<ReadonlyMap<string, ReadUsageRow>> = signal<ReadonlyMap<string, ReadUsageRow>>(new Map());
@@ -396,6 +400,7 @@ export class ReadGroup {
 
 	constructor(options: ReadGroupOptions = {}) {
 		this.showContentPreview = options.showContentPreview ?? false;
+		this.#obfuscator = options.obfuscator;
 	}
 
 	readonly entries: Accessor<readonly ReadEntry[]> = () => this.#entries();
@@ -431,13 +436,16 @@ export class ReadGroup {
 		id: string,
 		timestamp?: number,
 	): void {
-		const raw = typeof args.file_path === "string" ? args.file_path : typeof args.path === "string" ? args.path : "";
+		const shown = providerDisplayData(args, this.#obfuscator?.());
+		const raw =
+			typeof shown.file_path === "string" ? shown.file_path : typeof shown.path === "string" ? shown.path : "";
+		const pathChanged = shown.file_path !== args.file_path || shown.path !== args.path;
 		const fields = {
 			path: sanitizeText(raw),
 			raw: args.raw === true,
-			args,
+			args: shown,
 			// The file, not its selector: `/abs/a.ts:5-9` links `/abs/a.ts` (at line 5).
-			...(path.isAbsolute(raw) ? { linkPath: splitTarget(raw).path } : {}),
+			...(!pathChanged && path.isAbsolute(raw) ? { linkPath: splitTarget(raw).path } : {}),
 		};
 		const existing = this.#entries().find(entry => entry.id === id);
 		if (existing) {
@@ -475,7 +483,11 @@ export class ReadGroup {
 	/** A read's final result (partial results are ignored). */
 	updateResult(result: ReadResult, isPartial: boolean, id: string): void {
 		if (isPartial || !this.#entries().some(entry => entry.id === id)) return;
-		const details = result.details as ReadToolDetails | undefined;
+		const obfuscator = this.#obfuscator?.();
+		const shown = providerDisplayData(result, obfuscator);
+		const details = shown.details as ReadToolDetails | undefined;
+		const realLink = readLinkPath(result.details as ReadToolDetails | undefined);
+		const displayLink = readLinkPath(details);
 		const suffix =
 			typeof details?.suffixResolution?.from === "string" && typeof details.suffixResolution.to === "string"
 				? details.suffixResolution
@@ -494,10 +506,10 @@ export class ReadGroup {
 			: [];
 		const conflicts =
 			typeof details?.conflictCount === "number" && details.conflictCount > 0 ? details.conflictCount : undefined;
-		const text = result.content.find(block => block.type === "text")?.text;
+		const text = shown.content.find(block => block.type === "text")?.text;
 		const display = details?.displayContent;
 		this.#update(id, entry => {
-			const link = readLinkPath(details) ?? entry.linkPath;
+			const link = (realLink === displayLink ? displayLink : undefined) ?? entry.linkPath;
 			let shownPath = entry.path;
 			if (suffix) {
 				const sel = splitTarget(entry.path).sel;
@@ -523,9 +535,9 @@ export class ReadGroup {
 				...(conflicts ? { conflictCount: conflicts } : {}),
 				status: result.isError ? "error" : suffix ? "warning" : "success",
 				result: {
-					content: result.content,
-					details: result.details,
-					...(result.isError ? { isError: true } : {}),
+					content: shown.content,
+					details: shown.details,
+					...(shown.isError ? { isError: true } : {}),
 				},
 				...(details?.contentType ? { contentType: details.contentType } : {}),
 				...(hasContent
