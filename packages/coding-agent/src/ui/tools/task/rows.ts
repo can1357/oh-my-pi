@@ -741,7 +741,7 @@ export function toolCallDetail(
 	return intent ? shortenEmbeddedPaths(toolIntentLabel(intent)) : shortenToolArgumentPaths(args ?? "", argsKey);
 }
 
-/** The agent's recent output, newest last, exactly as the agent wrote it. */
+/** The agent's recent output, oldest first; notice-like assistant lines are kept. */
 function recentOutputText(recent: readonly string[]): string {
 	return sanitizeText([...recent].reverse().join("\n")).trimEnd();
 }
