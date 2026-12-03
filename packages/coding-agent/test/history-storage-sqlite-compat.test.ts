@@ -343,13 +343,12 @@ INSERT INTO composer_prediction_accepts VALUES (48);
 	}
 });
 
-it("repairs a full-text index damaged under an open store on the next write, keeping every prompt", async () => {
-	tempDir = TempDir.createSync("@omp-history-fts-damage-");
-	const dbPath = tempDir.join("history.db");
-	const storage = HistoryStorage.open(dbPath);
-	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
-
-	// Zero the root page of the FTS index; opening the store reads none of it.
+/**
+ * Zeroes the root page of the FTS index of the store at `dbPath`; opening the store reads none of it.
+ * The TRUNCATE checkpoint from this second connection resets the WAL, so a store already open on
+ * `dbPath` drops its cached pages at its next read transaction and reads the damaged page from disk.
+ */
+function zeroFtsRootPage(dbPath: string): void {
 	const db = new Database(dbPath);
 	const { rootpage } = db
 		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history_fts_data'")
@@ -360,6 +359,15 @@ it("repairs a full-text index damaged under an open store on the next write, kee
 	const bytes = fs.readFileSync(dbPath);
 	bytes.fill(0, (rootpage - 1) * page_size, rootpage * page_size);
 	fs.writeFileSync(dbPath, bytes);
+}
+
+it("repairs a full-text index damaged under an open store on the next write, keeping every prompt", async () => {
+	tempDir = TempDir.createSync("@omp-history-fts-damage-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
+
+	zeroFtsRootPage(dbPath);
 
 	const failures: unknown[] = [];
 	storage.setErrorListener(error => failures.push(error));
@@ -380,16 +388,7 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	const storage = HistoryStorage.open(dbPath);
 	for (let i = 0; i < 30; i++) await storage.add(`alpha prompt ${i}`, "/project", "session-a");
 
-	const db = new Database(dbPath);
-	const { rootpage } = db
-		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'history_fts_data'")
-		.get()!;
-	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
-	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
-	db.close();
-	const bytes = fs.readFileSync(dbPath);
-	bytes.fill(0, (rootpage - 1) * page_size, rootpage * page_size);
-	fs.writeFileSync(dbPath, bytes);
+	zeroFtsRootPage(dbPath);
 
 	// Another process holding the files open makes Windows refuse to unlink them.
 	const held = new Set(["", "-wal", "-shm", "-journal"].map(suffix => `${dbPath}${suffix}`));
@@ -402,13 +401,20 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 	});
 	const failures: unknown[] = [];
 	storage.setErrorListener(error => failures.push(error));
+	const dir = tempDir.path();
+	const backups = () => fs.readdirSync(dir).filter(name => name.startsWith("history.db.corrupt-"));
 	try {
-		await storage.add("beta prompt while held", "/project", "session-b");
+		// Each held write retries the repair; a failed attempt keeps no copy of the store.
+		for (const prompt of ["beta one while held", "beta two while held", "beta three while held"]) {
+			await storage.add(prompt, "/project", "session-b");
+		}
 	} finally {
 		vi.restoreAllMocks();
 	}
 
+	// The outage is reported once, and recall keeps working on the store left in place.
 	expect(failures).toHaveLength(1);
+	expect(backups()).toEqual([]);
 	expect(storage.getRecent(100)).toHaveLength(30);
 
 	await storage.add("gamma prompt after release", "/project", "session-c");
@@ -416,4 +422,5 @@ it("keeps recall working when a damaged store cannot be moved aside, and repairs
 		{ prompt: "gamma prompt after release", cwd: "/project", sessionId: "session-c" },
 	]);
 	expect(storage.search("alpha", 100)).toHaveLength(30);
+	expect(backups()).toHaveLength(1);
 });
