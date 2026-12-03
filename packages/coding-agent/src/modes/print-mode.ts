@@ -16,7 +16,7 @@ import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
 import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
-import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
+import { COST_GATE_NOTICE_SOURCE, MODEL_CALL_CAP_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
@@ -68,6 +68,8 @@ export const PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS = 30_000;
 const MAX_TIMER_MS = 2_147_483_647;
 /** Exit status of a run the cost gate stopped (`--max-cost` / `session.maxCost` reached). */
 export const PRINT_MODE_COST_CAP_EXIT_CODE = 3;
+/** Exit status when the prompt cannot send its next main-loop model call. */
+export const PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE = 4;
 
 /** Sanitize untrusted text (server names, errors) into one stderr-safe line. */
 function singleLine(text: string): string {
@@ -307,8 +309,8 @@ async function runPrintModeCore(
 	// persisted previous turn must not be reprinted or its old stop reason
 	// reused as this run's exit status.
 	let admittedAgentTurn = false;
-	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
-	let costCapRefusalBeforeTurn = session.costCapRefusal;
+	// The latest cap refusal when the last admitted turn started.
+	let refusalBeforeTurn = session.requestCapRefusal;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
 	// (`/mcp reauth` engine, `session.compact`,
@@ -356,7 +358,7 @@ async function runPrintModeCore(
 			return true;
 		}
 		const { executeAcpBuiltinSlashCommand } = await import("../slash-commands/acp-builtins");
-		const refusalBeforeCommand = session.costCapRefusal;
+		const refusalBeforeCommand = session.requestCapRefusal;
 		const result = await executeAcpBuiltinSlashCommand(message, builtinRuntimeFor());
 		// The allow-list only matches registered commands, so `false` (not a
 		// command) and a `{ prompt }` residual cannot occur; stay defensive.
@@ -366,7 +368,7 @@ async function runPrintModeCore(
 		// turn: its answer (and stop reason) belong to this run.
 		if (result.agentInvoked) {
 			admittedAgentTurn = true;
-			costCapRefusalBeforeTurn = refusalBeforeCommand;
+			refusalBeforeTurn = refusalBeforeCommand;
 		}
 		// A recovery command may have repaired a server the strict gate
 		// failed on, so the gate re-evaluates before the next model turn.
@@ -392,16 +394,18 @@ async function runPrintModeCore(
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
 				event.source === COST_GATE_NOTICE_SOURCE ||
+				event.source === MODEL_CALL_CAP_NOTICE_SOURCE ||
 				event.source === HINDSIGHT_NOTICE_SOURCE ||
 				event.source === MNEMOPI_NOTICE_SOURCE ||
 				event.source === SPOTLIGHT_NOTICE_SOURCE)
 		) {
 			// Text mode renders no session notices, but an automatic sign-out must not stay
 			// hidden behind a sibling account that quietly answers the prompt, a run must
-			// say when it crossed its cost thresholds, a memory failure must not pass
-			// as an answer that used memories, and Spotlight must say when it lost its
-			// credential or Cloud access and fell back to unranked cuts.
-			writeStderrLine(event.source === COST_GATE_NOTICE_SOURCE ? event.message : `Warning: ${event.message}`);
+			// say when it crossed its cost thresholds or its model call limit, a memory failure
+			// must not pass as an answer that used memories, and Spotlight must say when it lost
+			// its credential or Cloud access and fell back to unranked cuts.
+			const budgetNotice = event.source === COST_GATE_NOTICE_SOURCE || event.source === MODEL_CALL_CAP_NOTICE_SOURCE;
+			writeStderrLine(budgetNotice ? event.message : `Warning: ${event.message}`);
 		} else if (event.type === "auto_retry_start") {
 			// Text mode shows only `Working...` while a turn runs; a turn stuck retrying
 			// (offline, an outage) must say why instead of looking like a slow answer.
@@ -505,7 +509,7 @@ async function runPrintModeCore(
 	): Promise<void> => {
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
-		costCapRefusalBeforeTurn = session.costCapRefusal;
+		refusalBeforeTurn = session.requestCapRefusal;
 		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
 	};
 
@@ -586,10 +590,11 @@ async function runPrintModeCore(
 	// can trail synthetic tool results — both would hide the terminal
 	// assistant message (and its error) from a last-element read.
 	const assistantMsg = admittedAgentTurn ? session.getLastAssistantMessage() : undefined;
-	// A request refused during the last admitted turn ends the run short of an
-	// answer; the refusal (already on stderr, or a `cost-gate` notice in the JSON
-	// stream) is the outcome, with its own exit code.
-	const costCapped = admittedAgentTurn && !strictMCPFailure && session.costCapRefusal !== costCapRefusalBeforeTurn;
+	// A request refused during the last admitted turn ends the run short of an answer.
+	const refusal =
+		admittedAgentTurn && !strictMCPFailure && session.requestCapRefusal !== refusalBeforeTurn
+			? session.requestCapRefusal
+			: undefined;
 	// The terminal stop reason decides the process exit code in every output
 	// mode: `--mode json` used to report success for the same turn-fatal error
 	// text mode exits 1 on (issue #11498). Silent aborts (plan-mode compaction
@@ -597,7 +602,7 @@ async function runPrintModeCore(
 	// postmortem owns the signal-specific exit code (130/143/129).
 	const terminalFailure =
 		!strictMCPFailure &&
-		!costCapped &&
+		!refusal &&
 		assistantMsg !== undefined &&
 		(assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") &&
 		!isSilentAbort(assistantMsg) &&
@@ -606,7 +611,7 @@ async function runPrintModeCore(
 	// In text mode, output the final response. A terminal failure prints only
 	// the error line below; JSON mode already emitted the assistant message and
 	// stop reason through the event subscription.
-	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !refusal) {
 		if (assistantMsg) {
 			if (
 				assistantMsg.errorMessage &&
@@ -635,9 +640,7 @@ async function runPrintModeCore(
 		// verdict is the point of a headless advisor run, so wait through recovery,
 		// and wait on `strict` reviewers past the budget like every primary boundary.
 		await session.waitForAdvisorCatchup(
-			terminalFailure || costCapped
-				? PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS
-				: PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
+			terminalFailure || refusal ? PRINT_MODE_ERROR_ADVISOR_DRAIN_TIMEOUT_MS : PRINT_MODE_ADVISOR_DRAIN_TIMEOUT_MS,
 			{ waitThroughRecovery: true, strictWithoutDeadline: true },
 		);
 	}
@@ -679,5 +682,6 @@ async function runPrintModeCore(
 
 	await stderrTail;
 	if (terminalFailure || durabilityFailure || strictMCPFailure || builtinFailed || asyncWaitExpired) return 1;
-	return costCapped ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
+	if (refusal?.code === "model_call_cap") return PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE;
+	return refusal ? PRINT_MODE_COST_CAP_EXIT_CODE : 0;
 }

@@ -1232,6 +1232,20 @@ session:
 
 Both are unset by default and accept positive USD amounts; `--warn-cost` and `--max-cost` override them for one run, and setting or changing either while a session is open applies to its next request. Spend counts every model request of the session and its subagents at the costs the model catalog prices: agent turns, side requests (compaction, handoff, advisor reviews, `/btw`, cache warming), eval `completion()`/`judge()`/`judge_batch()`, judgment-backed `find`, image questions, image descriptions for text-only models, edit auto-repair, and job widgets; at the cap these are refused too, and no session title is generated. Memory extraction (Mnemopi and memories consolidation) runs in the background and is neither counted nor refused. The cap is checked before each request goes out, so requests already in flight can finish past it. A session started with `--resume`/`--continue`, or switched to, starts from the spend its session file records (the total the footer and `/usage` show), which leaves out background subagents' spend and side requests from earlier runs; `/new` starts from zero, while fork, branch and `/btw` keep the session's spend. When the cap stops a run, the interactive TUI shows the reason and puts a refused prompt back in the editor, print mode exits with status `3`, and RPC reports `error.code: "cost_cap"`.
 
+### Model call limit
+
+Set `session.maxModelCalls` to a positive integer to limit how many times one prompt's main agent loop can call a model. It is unset by default. `--max-model-calls <n>` overrides it for one run.
+
+Each submission through the session's prompt entry points starts at zero when it claims the agent, whether it comes from a person, an RPC or SDK host, or an Oh My Pi driver. A submission dropped before then leaves the count unchanged. Tool rounds, retries (including `/retry`), recoveries, and runs that drain the message queue keep the count, as do steers and follow-ups taken by a live run.
+
+`/new`, `/clear`, and a successful switch to another saved session reset the count. A cancelled or rolled-back switch keeps the higher of its starting and rollback counts, so calls spent during the switch stay spent and nothing nested in it gives the restored prompt more calls. A reload of the same file leaves the count unchanged. A fork, a branch, and a `/btw` branch continue the same conversation and keep the count, just as they keep the cost cap's budget. The next prompt starts a new count.
+
+A provider adapter's retry within one model call is part of that call. Compaction and the automatic thinking-level judge do not spend the prompt's limit. Subagent calls do not spend it either: each subagent session applies the setting to its own prompts.
+
+Setting the limit registers a `beforeModelCall` gate. If a run started without a gate, a limit first set during that run takes effect on that prompt's next run or on the next prompt. If the run already has a gate (for example, for the cost cap), the limit applies from the next model call. Calls sent before the limit's gate was registered do not count.
+
+The limit stops the next main-loop call before it is sent. Queued input still goes into the transcript; its drained run is refused under the same limit, and the session settles.
+
 ### Spotlight experiment
 
 Experimental tool-output shaping and `find` ranking with Stencil Spotlight (`POST https://cloud.stencil.so/v1/spotlight`, authenticated with the Stencil credential `omp token stencil` prints). With it on, every session (subagents included, helper sessions excluded) shapes its tool results and ranks `find` candidates with Spotlight, and journals what shaping did; random holdouts measure it against the unshaped (plain) result. Without a credential, shaping falls back to the unranked rules and the session warns once each time the credential goes missing.

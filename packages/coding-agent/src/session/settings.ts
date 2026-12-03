@@ -1815,3 +1815,18 @@ export const cfgSessionMaxCost = register({
 	default: undefined,
 	validate: validateCostThreshold("session.maxCost"),
 });
+
+/**
+ * Limits main-loop model calls from when a prompt claims the agent, including retries, recoveries, and queue drains.
+ * A provider adapter's retry inside a call is part of that call.
+ */
+export const cfgSessionMaxModelCalls = register({
+	id: "session.maxModelCalls",
+	type: "number",
+	default: undefined,
+	validate(raw: unknown) {
+		if (raw === undefined || raw === null || (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 1))
+			return;
+		throw new Error(`Invalid session.maxModelCalls: expected a positive integer, got ${Bun.inspect(raw)}.`);
+	},
+});

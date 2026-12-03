@@ -33,6 +33,7 @@ export interface Args extends TableFlagFields {
 	maxTime?: number;
 	warnCost?: number;
 	maxCost?: number;
+	maxModelCalls?: number;
 	thinking?: ConfiguredThinkingLevel;
 	serviceTier?: ServiceTierOpenAISettingValue;
 	resume?: string | true;
@@ -239,6 +240,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 				// The flag-looking token is still its (rejected) value: `--preset --profile work` must
 				// not activate a profile.
 				if (hasValue) i++;
+			} else if (arg === "--max-model-calls") {
+				result.invalidFlagValues.push("--max-model-calls requires a positive integer.");
 			}
 		} else if (Object.hasOwn(OPTIONAL_FLAGS, arg)) {
 			const config = OPTIONAL_FLAGS[arg];

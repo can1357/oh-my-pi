@@ -5,15 +5,24 @@ import { cfgSessionMaxCost, cfgSessionWarnCost } from "./settings";
 
 /** `notice` source of cost-gate warnings and refusals. */
 export const COST_GATE_NOTICE_SOURCE = "cost-gate";
+export const MODEL_CALL_CAP_NOTICE_SOURCE = "model-call-cap";
 
 /** A model request the cost gate refused to send. */
 export interface CostCapRefusal {
+	readonly code?: never;
 	/** Session-tree spend in USD when the request was refused. */
 	readonly spent: number;
 	/** The `session.maxCost` cap in USD. */
 	readonly cap: number;
 	readonly message: string;
 }
+
+export interface ModelCallCapRefusal {
+	readonly code: "model_call_cap";
+	readonly message: string;
+}
+
+export type RequestCapRefusal = CostCapRefusal | ModelCallCapRefusal;
 
 /** Rejects a model request the cost gate refused (the caller sends nothing). */
 export class CostCapError extends Error {

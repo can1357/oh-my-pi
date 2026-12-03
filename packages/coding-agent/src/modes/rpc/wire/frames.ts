@@ -31,8 +31,8 @@ export const frameDefs = {
 			"httpStatus?": "number.integer",
 			retryable: doc("boolean", "Transient: resubmitting later may succeed (omp's own retries are exhausted)."),
 			"code?": doc(
-				"'cost_cap'",
-				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.",
+				"'cost_cap' | 'model_call_cap'",
+				"`cost_cap`: the session reached `session.maxCost` (`--max-cost`); `model_call_cap`: the prompt reached `session.maxModelCalls` (`--max-model-calls`). Either way omp did not send the next request.",
 			),
 		},
 		'Failure detail of a `prompt_result` with `status: "error"`.',

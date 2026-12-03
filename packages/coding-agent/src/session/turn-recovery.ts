@@ -1051,6 +1051,15 @@ export class TurnRecovery {
 		}
 	}
 
+	/** Close an automatic retry whose next model call was refused. */
+	async failRetry(finalError: string): Promise<void> {
+		if (this.#retryAttempt === 0) {
+			this.resolveRetry();
+			return;
+		}
+		await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError }, {});
+	}
+
 	/**
 	 * Ends a retry saga: records its outcome in the session (the terminal empty
 	 * error turn, the annotations on the attempts it retried), publishes

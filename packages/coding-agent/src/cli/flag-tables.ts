@@ -207,6 +207,15 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	"--max-time": assign("maxTime", parseMaxTimeSeconds),
 	"--warn-cost": assign("warnCost", parseCostUsd),
 	"--max-cost": assign("maxCost", parseCostUsd),
+	"--max-model-calls": assign("maxModelCalls", value => {
+		const calls = Number(value.trim());
+		if (!Number.isSafeInteger(calls) || calls < 1) {
+			throw new CliUsageError(
+				`Invalid --max-model-calls value: ${JSON.stringify(value)}. Expected a positive integer.`,
+			);
+		}
+		return calls;
+	}),
 	"--service-tier": assign("serviceTier", value => {
 		if (isServiceTierOpenAISettingValue(value)) return value;
 		throw new CliUsageError(

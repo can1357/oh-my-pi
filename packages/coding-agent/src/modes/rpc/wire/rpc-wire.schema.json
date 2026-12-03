@@ -4853,8 +4853,12 @@
 					"type": "integer"
 				},
 				"code": {
-					"const": "cost_cap",
-					"description": "`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request."
+					"enum": [
+						"cost_cap",
+						"model_call_cap"
+					],
+					"type": "string",
+					"description": "`cost_cap`: the session reached `session.maxCost` (`--max-cost`); `model_call_cap`: the prompt reached `session.maxModelCalls` (`--max-model-calls`). Either way omp did not send the next request."
 				}
 			},
 			"required": [

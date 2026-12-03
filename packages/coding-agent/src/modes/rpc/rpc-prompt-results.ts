@@ -14,7 +14,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { toError } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import type { CostCapRefusal } from "../../session/cost-gate";
+import type { CostCapRefusal, RequestCapRefusal } from "../../session/cost-gate";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcPromptError, RpcPromptResultFrame, RpcPromptStatus } from "./rpc-types";
@@ -36,8 +36,8 @@ interface OpenPrompt {
 	ownOutcome?: RunOutcome;
 	/** Settled while another run was live: reported at the next yield that leaves nothing queued. */
 	waiting: boolean;
-	/** The cost gate's latest refusal at acceptance; a newer one refused this prompt before dispatch. */
-	refusalAtBegin: CostCapRefusal | undefined;
+	/** The latest cap refusal at acceptance; a newer one refused this prompt before dispatch. */
+	refusalAtBegin: RequestCapRefusal | undefined;
 }
 
 /**
@@ -61,14 +61,15 @@ export class RpcPromptResults {
 	readonly #session: SessionSettleState;
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
-	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
+	readonly #requestCapRefusal: (() => RequestCapRefusal | undefined) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
-	#refusalAtRunStart: CostCapRefusal | undefined;
+	#refusalAtRunStart: RequestCapRefusal | undefined;
 
 	/**
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
 	 * @param scheduledTurn reports a host-scheduled turn not yet admitted (not settled).
-	 * @param hooks.costCapRefusal the session's latest cost-gate refusal; a new one before a prompt's run ends makes its outcome `cost_cap`.
+	 * @param hooks.requestCapRefusal the latest request the session refused due to a cap.
+	 * @param hooks.costCapRefusal the latest cost-cap refusal, used if `requestCapRefusal` is not provided.
 	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused or aborted before
 	 *   dispatch): no `agent_end` follows, so the host re-checks session settlement here.
 	 */
@@ -76,12 +77,16 @@ export class RpcPromptResults {
 		session: SessionSettleState,
 		output: (frame: RpcPromptResultFrame) => void,
 		scheduledTurn?: RpcScheduledTurnProbe,
-		hooks?: { costCapRefusal?: () => CostCapRefusal | undefined; settledWithoutRun?: () => void },
+		hooks?: {
+			requestCapRefusal?: () => RequestCapRefusal | undefined;
+			costCapRefusal?: () => CostCapRefusal | undefined;
+			settledWithoutRun?: () => void;
+		},
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
-		this.#costCapRefusal = hooks?.costCapRefusal;
+		this.#requestCapRefusal = hooks?.requestCapRefusal ?? hooks?.costCapRefusal;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
 	}
 
@@ -90,7 +95,7 @@ export class RpcPromptResults {
 		const ticket: RpcPromptTicket = { id };
 		this.#open.set(ticket, {
 			startsAtBegin: this.#agentStarts,
-			refusalAtBegin: this.#costCapRefusal?.(),
+			refusalAtBegin: this.#requestCapRefusal?.(),
 			waiting: false,
 		});
 		return ticket;
@@ -114,9 +119,9 @@ export class RpcPromptResults {
 			// Queued into a live run, or its own run paused for agent-owned follow-up work (e.g. a retry).
 			open.waiting = true;
 		} else {
-			// Idle with no run since acceptance: the cost gate refused the prompt, or an
+			// Idle with no run since acceptance: a cap refused the prompt, or an
 			// abort won the race before dispatch.
-			this.#report(ticket, true, this.#costCapOutcome(open.refusalAtBegin) ?? { status: "aborted" });
+			this.#report(ticket, true, this.#capOutcome(open.refusalAtBegin) ?? { status: "aborted" });
 			this.#settledWithoutRun?.();
 		}
 	}
@@ -150,13 +155,13 @@ export class RpcPromptResults {
 	observe(event: AgentSessionEvent): void {
 		if (event.type === "agent_start") {
 			this.#agentStarts++;
-			this.#refusalAtRunStart = this.#costCapRefusal?.();
+			this.#refusalAtRunStart = this.#requestCapRefusal?.();
 			return;
 		}
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
-		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		// A request a cap refused during this run is its outcome, whatever message ended it.
+		const outcome = this.#capOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
 		// A still-queued steer/follow-up has not been read by the agent yet.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
@@ -168,11 +173,14 @@ export class RpcPromptResults {
 		}
 	}
 
-	/** The `cost_cap` outcome when the cost gate refused a request after `since`. */
-	#costCapOutcome(since: CostCapRefusal | undefined): RunOutcome | undefined {
-		const refusal = this.#costCapRefusal?.();
+	/** The outcome when a cap refused a request after `since`. */
+	#capOutcome(since: RequestCapRefusal | undefined): RunOutcome | undefined {
+		const refusal = this.#requestCapRefusal?.();
 		if (refusal === undefined || refusal === since) return undefined;
-		return { status: "error", error: { message: refusal.message, retryable: false, code: "cost_cap" } };
+		return {
+			status: "error",
+			error: { message: refusal.message, retryable: false, code: refusal.code ?? "cost_cap" },
+		};
 	}
 
 	#report(ticket: RpcPromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {

@@ -158,6 +158,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--prepaint <mode>`        | Draw the composer before startup finishes, so typing lands at once: `on` (default) skips it when another flag or a `--config`/`PI_CONFIG_FILES` overlay would change that frame, `off` never draws it early, `force` always does.                     |
 | `--warn-cost <usd>`        | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                         |
 | `--max-cost <usd>`         | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                        |
+| `--max-model-calls <n>`    | Limit main-loop model calls per prompt, including retries, recoveries, and queue drains. The count starts when the prompt claims the agent. Overrides `session.maxModelCalls`. See [Model call limit](settings.md#model-call-limit). |
 
 #### Extensions, hooks, skills, and rules
 
@@ -225,6 +226,7 @@ Related flags for headless runs:
 - `--max-time <duration>` — bound the run.
 - `--wait-async` — keep the run alive for its background jobs even when `async.printWake` is off (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
+- `--max-model-calls <n>` — limit the main loop's model calls per prompt.
 
 Print mode does not exit while the run's background jobs (`bash` or `task`
 calls run asynchronously, or slow calls auto-backgrounded) are still running:
@@ -252,6 +254,8 @@ messages arrive in `message_end`, and opaque provider replay payloads are omitte
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
 A run stopped by `--max-cost` exits with status `3`: the cap message goes to
 stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+A run stopped by `--max-model-calls` exits with status `4`: the limit message goes to
+stderr (a `model-call-cap` notice in JSON mode) and no answer is printed.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.
