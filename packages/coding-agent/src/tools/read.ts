@@ -932,6 +932,19 @@ function formatLocatedFileNotice(url: string, backingPath: string, size: number,
 }
 
 /**
+ * A `file://` URL as the local path it names. Expansion drops a URL's query, so a `?q=` question
+ * stays on the path for {@link splitImageQuestionTarget}; any other query is dropped as before.
+ */
+export function expandFileUrlTarget(readPath: string): string {
+	if (!readPath.startsWith("file://")) return readPath;
+	const queryIndex = readPath.indexOf("?");
+	if (queryIndex === -1) return expandPath(readPath);
+	const query = readPath.slice(queryIndex);
+	const local = expandPath(readPath.slice(0, queryIndex));
+	return new URLSearchParams(query.slice(1)).has("q") ? `${local}${query}` : local;
+}
+
+/**
  * Peel `?q=<question>` (ask a vision model about an image) from a plain path or a URL whose
  * scheme declares {@link SchemeSpec.imageQuestion}; every other URL owns its query string.
  */
@@ -2055,9 +2068,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		plainWindow?: boolean,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		let { path: readPath } = params;
-		if (readPath.startsWith("file://")) {
-			readPath = expandPath(readPath);
-		}
+		readPath = expandFileUrlTarget(readPath);
 		readPath = recoverConflictUriPrefix(readPath).path;
 		// A `;` list mixing URLs with local paths must split before URL detection
 		// claims the whole string as one fetch or one internal/MCP resource.
