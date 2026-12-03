@@ -281,7 +281,11 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(output()).toContain("<restore>");
 	});
 
-	it("declares a terminal whose output stopped draining for good disconnected", async () => {
+	const stallingWrites: [string, (driver: TerminalDriver) => void][] = [
+		["a frame", driver => driver.present({ viewport: ["live"], cursor: null })],
+		["a raw (TSP) write", driver => driver.writeRaw("\x1b_tsp\x1b\\")],
+	];
+	it.each(stallingWrites)("declares a terminal that stopped draining %s for good disconnected", async (_, write) => {
 		vi.useFakeTimers();
 		try {
 			let pending = 0;
@@ -290,7 +294,7 @@ describe("createTerminalDriver terminal quirks", () => {
 			const reasons: string[] = [];
 			driver.onDisconnect(reason => reasons.push(reason));
 			pending = 100 * 1024 * 1024;
-			driver.present({ viewport: ["live"], cursor: null });
+			write(driver);
 			vi.advanceTimersByTime(59_000);
 			expect(reasons).toEqual([]);
 			vi.advanceTimersByTime(2_000);
