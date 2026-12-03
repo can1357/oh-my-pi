@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- `grep` of a file over 4 MiB that a URL scheme serves (such as `pr://…/diff/all`) streams it in 64 KiB reads, as it streams a host file, instead of holding a whole copy of the file for each call ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed glob patterns treating a comma-less `{name}` as a brace group instead of literal braces ([#12179](https://github.com/can1357/oh-my-pi/issues/12179))
 
 ## [19.4.2] - 2026-12-03

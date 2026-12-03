@@ -420,6 +420,26 @@ describe("pr://.../diff family", () => {
 		expect(textSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it("a resource resolved through the router keeps its decoded diff copy across a collection", async () => {
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue(diffText);
+		const router = InternalUrlRouter.instance();
+		// The first read fills the cache; the second is warm and holds the row's shared decoded copy.
+		await router.resolve("pr://owner/example/77/diff");
+		const resource = await router.resolve("pr://owner/example/77/diff/all");
+		const authKey = resolveGithubCacheAuthKey();
+		// Only a WeakRef: a strong reference here would keep the copy alive by itself.
+		const held = new WeakRef(getCached<object>("owner/example", "pr-diff", 77, false, authKey)!.payload);
+		// A WeakRef target lives until the current task ends, and fake timers cannot end a task: yield one.
+		await Bun.sleep(0);
+		Bun.gc(true);
+		const next = await router.resolve("pr://owner/example/77/diff/all");
+		expect(held.deref()).toBeDefined();
+		expect(getCached<object>("owner/example", "pr-diff", 77, false, authKey)?.payload).toBe(held.deref());
+		expect(textSpy).toHaveBeenCalledTimes(1);
+		expect(next.content).toBe(diffText);
+		expect(resource.content).toBe(diffText);
+	});
+
 	it("pr://owner/repo/<n>/diff renders an empty-file body when the PR has no changes", async () => {
 		vi.spyOn(github, "text").mockResolvedValue("");
 

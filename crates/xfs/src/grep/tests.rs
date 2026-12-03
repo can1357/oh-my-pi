@@ -4,7 +4,7 @@ use std::{
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
-		atomic::{AtomicU64, Ordering},
+		atomic::{AtomicU64, AtomicUsize, Ordering},
 	},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -1256,4 +1256,165 @@ async fn unlistable_root_fails_the_search() {
 			result.map(|r| r.files_searched)
 		);
 	}
+}
+
+/// The most a streamed file root asks a provider for in one read (`run.rs`'s
+/// `STREAM_READ_BYTES`).
+const STREAM_READ: usize = 64 * 1024;
+
+/// The provider file the streaming tests search.
+const BIG_URL: &str = "mem://h/big.txt";
+
+/// More than [`MAX_FILE_BYTES`] of `line {n} haystack` lines, with `needle`
+/// on three: near the start, across a [`STREAM_READ`] boundary (`needle`
+/// itself split by it), and past [`MAX_FILE_BYTES`]. Returns the content and
+/// the needles' line numbers.
+fn oversized_with_needles() -> (String, Vec<u64>) {
+	let boundary = 3 * STREAM_READ;
+	let mut content = String::with_capacity(5 << 20);
+	let mut needles = Vec::new();
+	let mut line = 0;
+	while content.len() as u64 <= MAX_FILE_BYTES + MAX_FILE_BYTES / 8 {
+		line += 1;
+		let start = content.len();
+		if line == 3 || (needles.len() == 2 && start as u64 > MAX_FILE_BYTES) {
+			needles.push(line);
+			let _ = writeln!(content, "line {line} needle");
+		} else if needles.len() == 1 && start + 64 >= boundary {
+			needles.push(line);
+			let _ = write!(content, "line {line} ");
+			let pad = boundary - 3 - content.len();
+			let _ = writeln!(content, "{}needle across a read", "-".repeat(pad));
+		} else {
+			let _ = writeln!(content, "line {line} haystack");
+		}
+	}
+	assert_eq!(&content[boundary - 3..boundary + 3], "needle");
+	(content, needles)
+}
+
+/// The line numbers of `res`'s matches.
+fn match_lines(res: &GrepResult) -> Vec<u64> {
+	res.matches.iter().map(|m| m.line).collect()
+}
+
+/// A match without its path: line number, text, and context before and after.
+fn unplaced(m: &Match) -> (u64, &str, &[ContextLine], &[ContextLine]) {
+	(m.line, m.text.as_str(), m.before.as_slice(), m.after.as_slice())
+}
+
+/// A streamed provider file root reports what the same bytes in a host file
+/// do: each match's line number, text and context, the match across a read
+/// boundary included.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_file_root_gives_the_matches_of_a_host_file() {
+	let (content, needles) = oversized_with_needles();
+	let dir = TempDir::new();
+	let host = dir.write("big.txt", &content);
+	let (_mem, vfs) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let engine = needle();
+	let opts = GrepOptions { before: 1, after: 1, ..options(&engine) };
+	let native = grep(&Fs::native(), &host, opts.clone())
+		.await
+		.expect("grep a host file");
+	let provided = grep(&Fs::Provider(vfs), Path::new(BIG_URL), opts)
+		.await
+		.expect("grep a provider file");
+	let theirs: Vec<_> = native.matches.iter().map(unplaced).collect();
+	let ours: Vec<_> = provided.matches.iter().map(unplaced).collect();
+	assert_eq!(ours, theirs);
+	assert_eq!(provided.total_matches, needles.len() as u64);
+	assert_eq!(match_lines(&provided), needles);
+	for m in &provided.matches {
+		assert_eq!((m.before.len(), m.after.len()), (1, 1), "context of line {}", m.line);
+	}
+	let across = &provided.matches[1].text;
+	assert!(across.starts_with(&format!("line {} -", needles[1])), "{across}");
+	assert!(across.ends_with("-needle across a read"), "{across}");
+}
+
+/// A provider over a [`crate::testing::MemFs`] whose files record the
+/// largest read they are asked for.
+#[derive(Debug)]
+struct LargestRead {
+	mem:     Arc<crate::testing::MemFs>,
+	largest: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl omp_vfs::FileSystem for LargestRead {
+	async fn open(
+		&self,
+		path: &Path,
+		options: &omp_vfs::OpenOptions,
+	) -> std::io::Result<omp_vfs::File> {
+		let inner = self.mem.open(path, options).await?;
+		let largest = Arc::clone(&self.largest);
+		Ok(omp_vfs::File::from_handle(LargestReadFile { inner, largest }))
+	}
+
+	async fn metadata(&self, path: &Path) -> std::io::Result<omp_vfs::Metadata> {
+		self.mem.metadata(path).await
+	}
+
+	async fn read_dir(&self, path: &Path) -> std::io::Result<omp_vfs::ReadDir> {
+		self.mem.read_dir(path).await
+	}
+}
+
+/// A [`LargestRead`] file: each read raises the largest read size seen.
+#[derive(Debug)]
+struct LargestReadFile {
+	inner:   omp_vfs::File,
+	largest: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl omp_vfs::FileHandle for LargestReadFile {
+	async fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+		self.largest.fetch_max(buf.len(), Ordering::Relaxed);
+		self.inner.read_async(buf).await
+	}
+
+	async fn write(&self, buf: &[u8]) -> std::io::Result<usize> {
+		self.inner.write_async(buf).await
+	}
+
+	async fn seek(&self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+		self.inner.seek_async(pos).await
+	}
+
+	async fn metadata(&self) -> std::io::Result<omp_vfs::Metadata> {
+		self.inner.metadata_async().await
+	}
+}
+
+/// A streamed provider file root is read at most [`STREAM_READ`] bytes at a
+/// time, never whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_file_root_reads_at_most_the_stream_buffer() {
+	let (content, needles) = oversized_with_needles();
+	let (mem, _) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let largest = Arc::new(AtomicUsize::new(0));
+	let vfs = omp_vfs::Fs::new(Arc::new(LargestRead { mem, largest: Arc::clone(&largest) }));
+	let engine = needle();
+	let res = grep(&Fs::Provider(vfs), Path::new(BIG_URL), options(&engine))
+		.await
+		.expect("grep a provider file");
+	assert_eq!(match_lines(&res), needles);
+	let largest = largest.load(Ordering::Relaxed);
+	assert!((1..=STREAM_READ).contains(&largest), "the largest read asked for {largest} bytes");
+}
+
+/// A streamed provider file root needs no thread of its own: it is searched
+/// on a current-thread runtime.
+#[tokio::test]
+async fn provider_file_root_streams_on_a_current_thread_runtime() {
+	let (content, needles) = oversized_with_needles();
+	let (_mem, vfs) = crate::testing::MemFs::with_files(&[(BIG_URL, content.as_str())]);
+	let engine = needle();
+	let res = grep(&Fs::Provider(vfs), Path::new(BIG_URL), options(&engine))
+		.await
+		.expect("grep a provider file");
+	assert_eq!(match_lines(&res), needles);
 }

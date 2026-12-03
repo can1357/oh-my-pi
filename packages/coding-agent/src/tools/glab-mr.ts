@@ -10,6 +10,7 @@ import {
 	GITLAB_TOKEN_ENV_VARS,
 	getGlabConfigPath,
 	getOrFetchView,
+	keepSharedCopy,
 	resolveGitlabCacheAuthKey,
 } from "./github-cache";
 import { ToolAbortError, ToolError } from "./tool-errors";
@@ -172,8 +173,12 @@ export async function getOrFetchMrDiff(options: MrDiffLookupOptions): Promise<Vi
 		includeComments: false,
 		settings: options.settings,
 		authKey,
-		fetchRevision: () => fetchMrDiffRevision(options),
-		fetchFresh: () => fetchMrDiffFresh(options),
+		signal: options.signal,
+		fetchRevision: signal => fetchMrDiffRevision({ ...options, signal }),
+		fetchFresh: signal => fetchMrDiffFresh({ ...options, signal }),
 	});
-	return { ...lookup, payload: { unified: lookup.rendered, files: lookup.payload.files } };
+	return {
+		...lookup,
+		payload: keepSharedCopy({ unified: lookup.rendered, files: lookup.payload.files }, lookup.payload),
+	};
 }

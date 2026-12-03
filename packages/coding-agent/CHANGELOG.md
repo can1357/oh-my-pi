@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Concurrent `pr://…/diff` reads and greps of one pull request share one GitHub fetch and one copy of the diff, instead of each fetching and holding the whole diff (50 at once held over 3 GiB) ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar))
 - Fixed todo "Task not found" errors to explain tasks are named by exact text and list open task labels ([#20822](https://github.com/can1357/oh-my-pi/issues/20822))
 - Fixed omp crashing on startup on Windows when a junction-linked plugin is refused (e.g. inside Tern or over SSH); the plugin is now skipped with a warning ([#14315](https://github.com/can1357/oh-my-pi/issues/14315))
 - Fixed Cursor sessions growing by megabytes per turn: server records are stored once in the session blob store ([#15816](https://github.com/can1357/oh-my-pi/issues/15816))

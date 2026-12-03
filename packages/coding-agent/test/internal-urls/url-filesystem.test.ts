@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type LocalProtocolOptions, resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import {
+	InternalUrlRouter,
+	type LocalProtocolOptions,
+	type ProtocolHandler,
+	resolveLocalRoot,
+} from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { executeShell, ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -275,5 +280,45 @@ describe("InternalUrlFilesystem rendered resources", () => {
 		});
 		expect(read.data?.length).toBeGreaterThan(0);
 		expect(rendered.error?.code).toBe("EROFS");
+	});
+});
+
+describe("InternalUrlFilesystem shared resource bytes", () => {
+	afterEach(() => {
+		InternalUrlRouter.resetForTests();
+	});
+
+	it("shares one encoded copy of a large resource text among open nodes until the text changes", async () => {
+		let text = "a".repeat(2 * 1024 * 1024);
+		const handler: ProtocolHandler = {
+			scheme: "large",
+			spec: { backing: "virtual", selectors: "lines", immutable: true },
+			async resolve(url) {
+				return { url: url.href, content: text, contentType: "text/plain", size: text.length };
+			},
+		};
+		InternalUrlRouter.instance().register(handler);
+		// Each read keeps its handle open, as a grep does while it reads, so its node holds its bytes.
+		const openAndRead = async () => {
+			const filesystem = shellFs();
+			const opened = await filesystem.handle({ op: ShellFsOp.Open, path: "large://doc", open: READ });
+			const handle = opened.handle;
+			if (handle === undefined) throw new Error(`open large://doc returned no handle: ${opened.error?.message}`);
+			const read = await filesystem.handle({ op: ShellFsOp.Read, handle, offset: 0n, length: 16 });
+			if (!read.data) throw new Error("read large://doc returned no data");
+			return { filesystem, handle, data: read.data };
+		};
+
+		const first = await openAndRead();
+		const second = await openAndRead();
+		text = "b".repeat(2 * 1024 * 1024);
+		const changed = await openAndRead();
+		for (const { filesystem, handle } of [first, second, changed]) {
+			await filesystem.handle({ op: ShellFsOp.Close, handle });
+		}
+
+		expect(second.data.buffer).toBe(first.data.buffer);
+		expect(new TextDecoder().decode(changed.data)).toBe("b".repeat(16));
+		expect(changed.data.buffer).not.toBe(first.data.buffer);
 	});
 });

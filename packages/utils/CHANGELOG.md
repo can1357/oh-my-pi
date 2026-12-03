@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `WeakValueMap`, a map that holds its values weakly, so holders of one large derived value share one copy and the map keeps none alive ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.2] - 2026-12-03
 
 ### Added

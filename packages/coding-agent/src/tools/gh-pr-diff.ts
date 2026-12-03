@@ -6,6 +6,7 @@ import type { ViewLookupResult } from "./gh-view";
 import {
 	getOrFetchView,
 	getRetainedGeneration,
+	keepSharedCopy,
 	retainCachedGeneration,
 	resolveGithubCacheAuthKey,
 } from "./github-cache";
@@ -39,7 +40,7 @@ export interface PrDiffFile {
 export interface PrDiffPayload {
 	/** Full unified diff text as returned by `gh pr diff --color never`. */
 	unified: string;
-	files: PrDiffFile[];
+	files: readonly Readonly<PrDiffFile>[];
 }
 
 export interface PrDiffLookupOptions {
@@ -480,7 +481,6 @@ async function fetchPrRevision(
  */
 export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<ViewLookupResult<PrDiffPayload>> {
 	const authKey = options.cacheAuthKey === undefined ? (resolveGithubCacheAuthKey() ?? null) : options.cacheAuthKey;
-	const doFetch = () => fetchPrDiffFresh(options.cwd, options.repo, options.number, options.signal);
 	const lookup = await getOrFetchView<PrDiffPayload>({
 		repo: options.repo,
 		kind: "pr-diff",
@@ -488,14 +488,15 @@ export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<Vi
 		includeComments: false,
 		settings: options.settings,
 		authKey,
-		fetchFresh: doFetch,
-		fetchRevision: () => fetchPrRevision(options.cwd, options.repo, options.number, options.signal),
+		signal: options.signal,
+		fetchFresh: signal => fetchPrDiffFresh(options.cwd, options.repo, options.number, signal),
+		fetchRevision: signal => fetchPrRevision(options.cwd, options.repo, options.number, signal),
 	});
 	return {
 		rendered: lookup.rendered,
 		sourceUrl: lookup.sourceUrl,
 		// Rehydrate the unified text from `rendered` (stored once per row).
-		payload: { unified: lookup.rendered, files: lookup.payload.files },
+		payload: keepSharedCopy({ unified: lookup.rendered, files: lookup.payload.files }, lookup.payload),
 		status: lookup.status,
 		fetchedAt: lookup.fetchedAt,
 	};
@@ -506,7 +507,7 @@ export interface PrDiffGenerationOptions {
 	number: number;
 	fetchedAt: number;
 	rendered: string;
-	files: PrDiffFile[];
+	files: PrDiffPayload["files"];
 	cacheAuthKey?: string | null;
 }
 

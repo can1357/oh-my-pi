@@ -22,7 +22,10 @@ use tokio::sync::mpsc;
 
 use super::{
 	Engine, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
-	scan::{STREAM_LINE_LIMIT, ScanOutcome, ScanParams, Scanner, scan_reader},
+	scan::{
+		STREAM_LINE_LIMIT, ScanOutcome, ScanParams, Scanner, StreamCollector, scan_reader,
+		stream_searcher,
+	},
 	types::TypeFilter,
 };
 use crate::{
@@ -37,6 +40,11 @@ const SINK_BATCH: usize = 1024;
 
 /// Error text when the sink's receiver is gone.
 const SINK_CLOSED: &str = "grep sink closed";
+
+/// The bytes asked of a provider per read when a file root streams. It is
+/// grep-searcher's own buffer capacity, so a provider file is read in the
+/// steps a host file is.
+const STREAM_READ_BYTES: usize = 64 * 1024;
 
 /// Which entries a directory search reads.
 struct PathFilter {
@@ -285,9 +293,13 @@ async fn file_root<M: Matcher + Sync>(
 	Ok(result)
 }
 
-/// Searches `file` line by line: a native file through grep-searcher's
-/// bounded reader (lines up to [`STREAM_LINE_LIMIT`]), ending once `halt`
-/// is raised; a provider file read in full.
+/// Searches `file` line by line through grep-searcher's bounded line buffer
+/// (lines up to [`STREAM_LINE_LIMIT`]), ending once `halt` is raised. Both
+/// kinds of file stream, so a call holds one read's bytes and the line
+/// buffer, never the whole file. A native file is read by a synchronous
+/// reader. A provider file is read asynchronously, [`STREAM_READ_BYTES`] at
+/// a time, each chunk pushed to the same search: no thread blocks on a read,
+/// so the search does not depend on the runtime the caller runs on.
 async fn stream_file<M: Matcher + Sync>(
 	matcher: &M,
 	file: &mut File,
@@ -298,11 +310,26 @@ async fn stream_file<M: Matcher + Sync>(
 	if let Some(reader) = file.native_reader() {
 		return scan_reader(matcher, Halting { reader, halt }, params, matches);
 	}
-	let mut buf = Vec::new();
-	file.read_into(&mut buf, u64::MAX).await?;
-	Scanner::default()
-		.scan(matcher, false, false, &buf, params, matches)
-		.map_err(|err| io::Error::other(err.to_string()))
+	let mut searcher = stream_searcher(params);
+	let mut sink = StreamCollector::new(matcher, params, matches);
+	let mut search = searcher.search_push(matcher, &mut sink);
+	let mut chunk = vec![0; STREAM_READ_BYTES];
+	loop {
+		if halt.load(Ordering::Relaxed) {
+			return Err(io::Error::other("grep stopped"));
+		}
+		let read = match file.read(&mut chunk).await {
+			Ok(0) => break,
+			Ok(read) => read,
+			Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+			Err(err) => return Err(err),
+		};
+		if !search.push(&chunk[..read])? {
+			break;
+		}
+	}
+	search.finish()?;
+	Ok(sink.outcome())
 }
 
 /// A reader that fails once the search is halted.

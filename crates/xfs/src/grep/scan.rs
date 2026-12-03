@@ -403,13 +403,25 @@ impl Scanner {
 
 /// pi's `MatchCollector` over grep-searcher: the streamed search of a file
 /// root too large to hold in memory.
-struct StreamCollector<'a, M> {
+pub(super) struct StreamCollector<'a, M> {
 	matcher: &'a M,
 	params:  &'a ScanParams,
 	out:     &'a mut Vec<Match>,
 	res:     ScanOutcome,
 	skipped: u64,
 	before:  Vec<ContextLine>,
+}
+
+impl<'a, M> StreamCollector<'a, M> {
+	/// A collector of `matcher`'s matches into `out`, as `params` asks.
+	pub(super) fn new(matcher: &'a M, params: &'a ScanParams, out: &'a mut Vec<Match>) -> Self {
+		Self { matcher, params, out, res: ScanOutcome::default(), skipped: 0, before: Vec::new() }
+	}
+
+	/// What the search found, read once it is over.
+	pub(super) const fn outcome(&self) -> ScanOutcome {
+		self.res
+	}
 }
 
 impl<M: Matcher> Sink for StreamCollector<'_, M> {
@@ -476,6 +488,24 @@ impl<M: Matcher> Sink for StreamCollector<'_, M> {
 	}
 }
 
+/// The searcher of a streamed search: grep-searcher's bounded line buffer
+/// (lines up to [`STREAM_LINE_LIMIT`]) without binary detection, with line
+/// numbers and context in content mode only.
+pub fn stream_searcher(p: &ScanParams) -> Searcher {
+	let (before, after) = if p.content {
+		(p.before, p.after)
+	} else {
+		(0, 0)
+	};
+	SearcherBuilder::new()
+		.binary_detection(BinaryDetection::none())
+		.line_number(p.content)
+		.before_context(before)
+		.after_context(after)
+		.heap_limit(Some(STREAM_LINE_LIMIT))
+		.build()
+}
+
 /// Searches `reader` line by line through grep-searcher's bounded buffer
 /// (lines up to [`STREAM_LINE_LIMIT`]), with the semantics of
 /// [`Scanner::scan`] in line mode. Only explicit file roots stream, so the
@@ -486,26 +516,7 @@ pub fn scan_reader<M: Matcher>(
 	p: &ScanParams,
 	out: &mut Vec<Match>,
 ) -> io::Result<ScanOutcome> {
-	let (before, after) = if p.content {
-		(p.before, p.after)
-	} else {
-		(0, 0)
-	};
-	let mut searcher = SearcherBuilder::new()
-		.binary_detection(BinaryDetection::none())
-		.line_number(p.content)
-		.before_context(before)
-		.after_context(after)
-		.heap_limit(Some(STREAM_LINE_LIMIT))
-		.build();
-	let mut sink = StreamCollector {
-		matcher,
-		params: p,
-		out,
-		res: ScanOutcome::default(),
-		skipped: 0,
-		before: Vec::new(),
-	};
-	searcher.search_reader(matcher, reader, &mut sink)?;
-	Ok(sink.res)
+	let mut sink = StreamCollector::new(matcher, p, out);
+	stream_searcher(p).search_reader(matcher, reader, &mut sink)?;
+	Ok(sink.outcome())
 }

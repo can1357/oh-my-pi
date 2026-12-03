@@ -8,9 +8,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getOrFetchIssue, getOrFetchPr } from "@oh-my-pi/pi-coding-agent/tools/gh";
+import { getOrFetchPrDiff, parsePrUnifiedDiff } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
 import { Database } from "bun:sqlite";
 import {
 	type CacheLookupOptions,
+	type FreshResult,
 	type PutCachedInput,
 	getCached,
 	getCachedGeneration,
@@ -25,7 +27,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { ToolAbortError, throwIfAborted } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { removeWithRetries, untilAborted } from "@oh-my-pi/pi-utils";
 
 const TEST_REPO = "owner/example";
 const TEST_AUTH_KEY = "test-auth";
@@ -59,6 +61,24 @@ function put(key: Key, row: Partial<PutCachedInput> = {}): void {
 
 function fetcher(rendered = "live", payload: unknown = {}) {
 	return vi.fn(async () => ({ rendered, sourceUrl: undefined, payload }));
+}
+
+/**
+ * A fetchFresh that counts its calls and answers only once `open()` runs; given a signal, it
+ * rejects with ToolAbortError when that signal aborts first.
+ */
+function gatedFetcher(rendered = "live", payload: unknown = {}) {
+	const gate = Promise.withResolvers<void>();
+	const fetchFresh = vi.fn(async (signal?: AbortSignal): Promise<FreshResult<unknown>> => {
+		try {
+			await untilAborted(signal, gate.promise);
+		} catch (err) {
+			throwIfAborted(signal);
+			throw err;
+		}
+		return { rendered, sourceUrl: undefined, payload };
+	});
+	return { fetchFresh, open: gate.resolve };
 }
 
 function view(key: Key, options: Partial<CacheLookupOptions<unknown>> = {}) {
@@ -448,6 +468,229 @@ describe("getOrFetchView (TTL semantics)", () => {
 			rendered: "head B",
 			revision: "base-b/head-b",
 		});
+	});
+});
+
+describe("getOrFetchView (concurrent lookups)", () => {
+	const CALLS = 50;
+	const REVISION = "base-a:head-a";
+	const fetchRevision = async () => REVISION;
+	// Each call joins the shared lookup in the microtask drain after the calls start (its revision probe and the
+	// cache read after it run as promise work), so `Bun.sleep(5)`, a timer, fires only after every call has joined.
+
+	it("runs one fetch for 50 concurrent misses of one row", async () => {
+		const { fetchFresh, open } = gatedFetcher("live-diff");
+		const calls = Array.from({ length: CALLS }, () =>
+			view(diffKey(101), { authKey: TEST_AUTH_KEY, fetchRevision, fetchFresh }),
+		);
+		await Bun.sleep(5);
+		open();
+		const results = await Promise.all(calls);
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		for (const result of results) expect(result).toMatchObject({ status: "miss", rendered: "live-diff" });
+	});
+
+	it("an aborted call ends alone while the shared fetch goes on", async () => {
+		const { fetchFresh, open } = gatedFetcher("live-diff");
+		const controllers = Array.from({ length: CALLS }, () => new AbortController());
+		const calls = controllers.map(controller =>
+			view(diffKey(102), { authKey: TEST_AUTH_KEY, fetchRevision, fetchFresh, signal: controller.signal }),
+		);
+		await Bun.sleep(5);
+		controllers[0]!.abort();
+		open();
+		const [first, ...rest] = await Promise.allSettled(calls);
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(false);
+		expect(first?.status).toBe("rejected");
+		expect((first as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
+		expect(rest).toHaveLength(CALLS - 1);
+		for (const result of rest) {
+			expect(result).toMatchObject({ status: "fulfilled", value: { status: "miss", rendered: "live-diff" } });
+		}
+	});
+
+	it("two aborted waiters abort the shared fetch, store nothing, and the next call fetches again", async () => {
+		const gate = Promise.withResolvers<void>();
+		// Ignores its signal, as a fetch that cannot stop would, and answers once the gate opens.
+		const fetchFresh = vi.fn(async (_signal?: AbortSignal): Promise<FreshResult<unknown>> => {
+			await gate.promise;
+			return { rendered: "live-diff", sourceUrl: undefined, payload: {} };
+		});
+		const options = { authKey: TEST_AUTH_KEY, fetchRevision, fetchFresh };
+		const controllers = [new AbortController(), new AbortController()];
+		const calls = controllers.map(controller => view(diffKey(111), { ...options, signal: controller.signal }));
+		await Bun.sleep(5);
+		for (const controller of controllers) controller.abort();
+		for (const result of await Promise.allSettled(calls)) {
+			expect(result.status).toBe("rejected");
+			expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
+		}
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(true);
+
+		// The orphaned fetch answers after both waiters left and must not fill the row. Nothing exposes its promise,
+		// so a timer, which fires after its promise work, lets it settle.
+		gate.resolve();
+		await Bun.sleep(5);
+		expect(getCached(TEST_REPO, "pr-diff", 111, false, TEST_AUTH_KEY)).toBeNull();
+
+		expect(await view(diffKey(111), options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+	});
+
+	it("an already aborted call starts no fetch", async () => {
+		const fetchFresh = fetcher("live-diff");
+		const options = { authKey: TEST_AUTH_KEY, fetchRevision, fetchFresh };
+		const aborted = view(diffKey(110), { ...options, signal: AbortSignal.abort() });
+		await expect(aborted).rejects.toBeInstanceOf(ToolAbortError);
+		expect(fetchFresh).not.toHaveBeenCalled();
+
+		expect(await view(diffKey(110), options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+	});
+
+	it("a failed shared fetch fails every waiter, and the next call fetches again", async () => {
+		const gate = Promise.withResolvers<void>();
+		const failure = new Error("HTTP 502 from GitHub");
+		const fetchFresh = vi
+			.fn(async (): Promise<FreshResult<unknown>> => ({ rendered: "live-diff", sourceUrl: undefined, payload: {} }))
+			.mockImplementationOnce(async () => {
+				await gate.promise;
+				throw failure;
+			});
+		const lookup = () => view(diffKey(103), { authKey: TEST_AUTH_KEY, fetchRevision, fetchFresh });
+		const calls = Array.from({ length: CALLS }, lookup);
+		await Bun.sleep(5);
+		gate.resolve();
+		const results = await Promise.allSettled(calls);
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		for (const result of results) expect(result).toEqual({ status: "rejected", reason: failure });
+
+		expect(await lookup()).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+	});
+
+	it("concurrent misses of two rows run one fetch per row", async () => {
+		const authKeys = [TEST_AUTH_KEY, "other-auth"];
+		const fetches = authKeys.map(authKey => gatedFetcher(`diff for ${authKey}`));
+		const calls = Array.from({ length: CALLS }, (_, index) => {
+			const { fetchFresh } = fetches[index % 2]!;
+			return view(diffKey(104), { authKey: authKeys[index % 2], fetchRevision, fetchFresh });
+		});
+		await Bun.sleep(5);
+		for (const { open } of fetches) open();
+		const results = await Promise.all(calls);
+		for (const { fetchFresh } of fetches) expect(fetchFresh).toHaveBeenCalledTimes(1);
+		results.forEach((result, index) => expect(result.rendered).toBe(`diff for ${authKeys[index % 2]}`));
+	});
+
+	it("concurrent refreshes of one stored row run one fetch", async () => {
+		put(diffKey(105), { authKey: TEST_AUTH_KEY, rendered: "old-diff", revision: "rev-old" });
+		const { fetchFresh, open } = gatedFetcher("new-diff");
+		const calls = Array.from({ length: CALLS }, () =>
+			view(diffKey(105), { authKey: TEST_AUTH_KEY, fetchRevision: async () => "rev-new", fetchFresh }),
+		);
+		await Bun.sleep(5);
+		open();
+		const results = await Promise.all(calls);
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		for (const result of results) expect(result).toMatchObject({ status: "refreshed", rendered: "new-diff" });
+	});
+
+	it("concurrent warm reads of one row share one decoded copy", async () => {
+		put(diffKey(106), {
+			authKey: TEST_AUTH_KEY,
+			rendered: "stored-diff",
+			payload: { unified: "", files: [] },
+			revision: REVISION,
+		});
+		const { fetchFresh, open } = gatedFetcher("should-not-run");
+		const calls = Array.from({ length: CALLS }, () =>
+			view(diffKey(106), { authKey: TEST_AUTH_KEY, fetchRevision, fetchFresh }),
+		);
+		await Bun.sleep(5);
+		open();
+		const results = await Promise.all(calls);
+		expect(fetchFresh).not.toHaveBeenCalled();
+		for (const result of results) {
+			expect(result).toMatchObject({ status: "fresh", rendered: "stored-diff" });
+			expect(result.payload).toBe(results[0]!.payload);
+		}
+	});
+
+	it("a warm read sees a row another connection rewrote while a copy is held", async () => {
+		const key = issueKey(107);
+		const lookup = () => view(key, { authKey: TEST_AUTH_KEY, fetchFresh: fetcher("should-not-run") });
+		put(key, {
+			authKey: TEST_AUTH_KEY,
+			rendered: "first",
+			payload: { body: "first" },
+			fetchedAt: Date.now() - 1000,
+		});
+		const held = await lookup();
+		expect((await lookup()).payload).toBe(held.payload);
+
+		const other = new Database(process.env.OMP_GITHUB_CACHE_DB!);
+		other
+			.query(
+				"INSERT OR REPLACE INTO github_view_cache (auth_key, repo, kind, number, include_comments, fetched_at, payload, rendered, source_url, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			)
+			.run(
+				TEST_AUTH_KEY,
+				TEST_REPO,
+				"issue",
+				107,
+				1,
+				Date.now(),
+				JSON.stringify({ body: "second" }),
+				"second",
+				null,
+				null,
+			);
+		other.close();
+
+		expect(await lookup()).toMatchObject({ status: "fresh", rendered: "second", payload: { body: "second" } });
+		expect(held).toMatchObject({ rendered: "first", payload: { body: "first" } });
+	});
+
+	it("a held warm result keeps its decoded copy across a collection", async () => {
+		const key = issueKey(108);
+		put(key, { authKey: TEST_AUTH_KEY, rendered: "stored", payload: { body: "stored" } });
+		const fetchFresh = vi.fn(async (): Promise<FreshResult<unknown>> => {
+			throw new Error("a warm read must not fetch");
+		});
+		const lookup = () => view(key, { authKey: TEST_AUTH_KEY, fetchFresh });
+		const first = await lookup();
+		// A WeakRef target lives until the current task ends, and fake timers cannot end a task: yield one.
+		await Bun.sleep(0);
+		Bun.gc(true);
+		const second = await lookup();
+		expect(fetchFresh).not.toHaveBeenCalled();
+		expect(second.payload).toBe(first.payload);
+		expect(first).toMatchObject({ status: "fresh", rendered: "stored" });
+	});
+
+	it("a held pr:// diff result keeps its decoded copy across a collection", async () => {
+		const diff = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n";
+		put(diffKey(109), {
+			authKey: TEST_AUTH_KEY,
+			rendered: diff,
+			payload: { unified: "", files: parsePrUnifiedDiff(diff).files },
+			revision: "base-sha:head-sha",
+		});
+		vi.spyOn(github, "json").mockResolvedValue({ baseRefOid: "base-sha", headRefOid: "head-sha" } as never);
+		const fetchDiff = vi.spyOn(github, "text").mockRejectedValue(new Error("a warm read must not fetch"));
+		const lookup = () =>
+			getOrFetchPrDiff({ cwd: "/tmp/test", repo: TEST_REPO, number: 109, cacheAuthKey: TEST_AUTH_KEY });
+		const first = await lookup();
+		// Ends the task, as above, so the collection can clear what only a WeakRef holds.
+		await Bun.sleep(0);
+		Bun.gc(true);
+		const second = await lookup();
+		expect(fetchDiff).not.toHaveBeenCalled();
+		expect(second.payload.files).toBe(first.payload.files);
+		expect(first).toMatchObject({ status: "fresh", payload: { unified: diff } });
 	});
 });
 
