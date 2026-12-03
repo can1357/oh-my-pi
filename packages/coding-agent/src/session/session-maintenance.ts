@@ -5878,7 +5878,7 @@ export class SessionMaintenance {
 		includeThinking: boolean,
 	): Promise<ShapedRender> {
 		try {
-			if (!snapcompact.scanRenderability(source).isSafe) return "undrawable";
+			if (!(await snapcompact.scanRenderability(source)).isSafe) return "undrawable";
 			const view = await this.#rerenderedView(entry, model, maxFrames, includeThinking);
 			return view.archive.frames.length > 0 ? view : "undrawable";
 		} catch (error) {
