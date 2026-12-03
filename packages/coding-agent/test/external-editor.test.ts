@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { getEditorCommand, getEditorName, openInEditor, resolveEditorSpawnCommand } from "../src/utils/external-editor";
+import { getEditorCommand, openInEditor, resolveEditorSpawnCommand } from "../src/utils/external-editor";
 
 interface MutableProcess {
 	platform: NodeJS.Platform;
@@ -40,17 +40,6 @@ describe("getEditorCommand", () => {
 		setPlatform(platform);
 		expect(getEditorCommand()).toBe(command);
 	});
-});
-
-it.each([
-	["notepad", "Notepad"],
-	[String.raw`C:\Windows\System32\notepad.exe`, "Notepad"],
-	["code --wait", "code"],
-	[String.raw`"C:\Program Files\Microsoft VS Code\bin\code.cmd" --wait`, "code"],
-	["'/opt/My Editors/subl' -w", "subl"],
-	["", undefined],
-] as const)("derives the editor name from %s", (command, name) => {
-	expect(getEditorName(command)).toBe(name);
 });
 
 describe("openInEditor", () => {
