@@ -629,6 +629,33 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
+	it("records the primary's pre-fallback thinking level, not the level the hop clamped to, in a /new transcript", async () => {
+		// As launch records them: the primary and its level, before the hop to a non-reasoning fallback.
+		const launched = SessionManager.inMemory();
+		launched.appendModelChange(SONNET);
+		launched.appendThinkingLevelChange(Effort.High);
+		const { session, sessionManager } = h.fallback({
+			chains: [MINI],
+			roles: { default: `${SONNET}:high` },
+			settings: COOLDOWN_REVERT,
+			session: { thinkingLevel: Effort.High, sessionManager: launched },
+			respond: { [SONNET]: [RATE_LIMITED] },
+		});
+		frozenClock();
+		await turn(session, "Rate limit hops to the fallback");
+		expect(sel(session.model!)).toBe(MINI);
+		expect(session.thinkingLevel).toBeUndefined();
+
+		// Quitting before the cooldown restore leaves only the fresh transcript for resume to read.
+		for (const _ of [1, 2]) {
+			expect(await session.newSession()).toBe(true);
+			expect(sel(session.model!)).toBe(MINI);
+			const context = sessionManager.buildSessionContext();
+			expect(getRestorableSessionModels(context.models, sessionManager.getLastModelChangeRole())).toEqual([SONNET]);
+			expect(context.configuredThinkingLevel).toBe(Effort.High);
+		}
+	});
+
 	const SOFT_TOOL_ABORT =
 		"Soft tool requirement 'bash' was not satisfied after 3 forced turns; aborting to avoid an unbounded force loop.";
 	it.each([

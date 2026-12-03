@@ -13538,6 +13538,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionFile = this.sessionFile;
 		// The role the carried model was switched to (see the fresh transcript's model change below).
 		const newSessionRole = this.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default";
+		// A retry fallback still serving: the thinking level its hop applied is as ephemeral as the hop, so carry the
+		// level a resume of this transcript restores with the primary (the pre-fallback level, unless a later
+		// change superseded the hop's), not the hop's.
+		const fallbackThinking = this.#recovery.retryFallbackPrimary()
+			? this.sessionManager.buildSessionContext()
+			: undefined;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -13628,12 +13634,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The model carries into the fresh transcript, and with it the role it was switched to: record both,
 			// as launch records the initial model, so the next `/new`, a live role-fast edit, retry-role lookup,
 			// role cycling and a later resume read the same role instead of falling back to `default`. A retry
-			// fallback is still serving: record the primary it stands in for, which resume goes back to, while
-			// the live fallback keeps reverting by its own policy.
-			const carriedModel = this.#recovery.retryFallbackPrimary() ?? this.model;
+			// fallback is still serving: record the primary it stands in for, which resume goes back to, with the
+			// thinking level captured above, while the live fallback keeps reverting by its own policy.
+			const fallbackPrimary = this.#recovery.retryFallbackPrimary();
+			const carriedModel = fallbackPrimary ?? this.model;
 			if (carriedModel)
 				this.sessionManager.appendModelChange(formatModelStringWithRouting(carriedModel), newSessionRole);
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
+			if (fallbackPrimary && fallbackThinking)
+				this.sessionManager.appendThinkingLevelChange(
+					fallbackThinking.thinkingLevel,
+					fallbackThinking.configuredThinkingLevel,
+				);
+			else this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
 			// A fresh main-session transcript starts on its role's fast preference, as launch does, unless an
 			// explicit tier option pins the active model's family.
 			const family = this.model ? serviceTierFamily(this.model) : undefined;
