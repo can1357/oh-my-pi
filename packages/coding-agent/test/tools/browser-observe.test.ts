@@ -469,6 +469,37 @@ describe("browser reads after an action", () => {
 		45_000,
 	);
 
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"honors a handle click's waitUnobscured beyond the default action deadline",
+		async () => {
+			const pages = detailServer();
+			try {
+				const result = await runOnPage(
+					pages.url,
+					`
+						const load = await tab.waitForSelector("#load");
+						await page.evaluate(() => {
+							const cover = document.createElement("div");
+							cover.id = "cover";
+							cover.style.cssText = "position:fixed;inset:0;z-index:999;background:white";
+							document.body.append(cover);
+						});
+						${latency(9000)}
+						await page.evaluate(() => {
+							fetch("/mark").then(() => document.querySelector("#cover").remove());
+						});
+						await load.click({ waitUnobscured: 10000 });
+						return await page.$eval("#pane", el => el.textContent);
+					`,
+				);
+				expect(result).toBe("Loading");
+			} finally {
+				pages.stop();
+			}
+		},
+		45_000,
+	);
+
 	it.skipIf(!CHROMIUM_AVAILABLE)("reads the URL while a confirm is pending", async () => {
 		const url = `data:text/html,${encodeURIComponent(`<button id="b" onclick="confirm('Go?')">Go</button>`)}`;
 		const result = await runOnPage(
