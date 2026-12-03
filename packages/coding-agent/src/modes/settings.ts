@@ -973,14 +973,14 @@ export const cfgDisplayAutoCollapseKeepTurns = register({
 	validate: raw => {
 		// A fractional count names no prompt to keep from: every turn, the one just sent too, would fold.
 		if (typeof raw === "number" && !(Number.isInteger(raw) && raw >= 0))
-			throw new Error(`Turns before Earlier work must be a whole number ≥ 0 (0 never folds), got ${raw}.`);
+			throw new Error(`Turns kept unfolded must be a whole number ≥ 0 (0 never folds), got ${raw}.`);
 	},
 	ui: {
 		tab: "appearance",
 		group: "Display",
-		label: "Turns Before Earlier Work",
+		label: "Turns Kept Unfolded",
 		description:
-			"With Auto-Collapse Older Activity on, how many recent turns keep their own rows; settled turns above them fold into one Earlier work row (a turn still running or ended by an error stays)",
+			"With Auto-Collapse Older Activity on, how many recent turns keep their own rows; settled turns above them fold into one 'Worked for … · N turns' row (a turn still running or ended by an error stays)",
 		options: [
 			{ value: "0", label: "Never", description: "Every turn keeps its own rows." },
 			{ value: "1", label: "1 turn" },

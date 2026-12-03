@@ -29,7 +29,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { formatCount, formatElapsed, isRecord } from "@oh-my-pi/pi-utils";
+import { formatCount, isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
 	TranscriptBlock as PresentedTranscriptBlock,
@@ -65,7 +65,7 @@ import { holdSettle, mountNode } from "../../ui/shell";
 import { type ExecRun, ExecRunBlock } from "../../ui/transcript/exec-run";
 import type { FleetView } from "../../ui/fleet/types";
 import { type CardExpansion, cardExpansion } from "../../ui/transcript/expansion";
-import { foldGroupBlock, type FoldGroupHandle, type FoldMember } from "../../ui/transcript/fold-group";
+import { foldGroupBlock, type FoldGroupHandle, type FoldMember, workedFor } from "../../ui/transcript/fold-group";
 import { olderBlocks } from "./collapse-older";
 import { PresentedBlock, presentedMode } from "../../ui/transcript/figures/presented-block";
 import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
@@ -122,7 +122,7 @@ export interface DisplayFlags {
 	readonly autoCollapseOlder: Signal<boolean>;
 	/**
 	 * `display.autoCollapseKeepTurns`: under the automatic rule, how many recent turns keep rows
-	 * of their own; the settled turns above them fold into one `Earlier work` row (0: never).
+	 * of their own; the settled turns above them fold into one `Worked for 4m 05s · N turns` row (0: never).
 	 */
 	readonly autoCollapseKeepTurns: Signal<number>;
 }
@@ -163,7 +163,7 @@ interface EntryTagged extends TranscriptBlock {
 	[kSpan]?: { readonly mountedAt: number; readonly settledAt?: number };
 }
 
-/** An `Earlier work` row: its group and the settled turns it stands for. */
+/** A folded-turns row (`Worked for 4m 05s · N turns`): its group and the settled turns it stands for. */
 interface EarlierRow {
 	readonly group: FoldGroupHandle;
 	readonly turns: number;
@@ -193,7 +193,7 @@ export class TranscriptPresenter {
 	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
 	/** The fold groups standing in the transcript, in formation order. */
 	readonly #foldGroups: FoldGroupHandle[] = [];
-	/** The `Earlier work` rows among {@link #foldGroups}, by row block. */
+	/** The folded-turns rows among {@link #foldGroups}, by row block. */
 	readonly #earlier = new Map<TranscriptBlock, EarlierRow>();
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
@@ -204,7 +204,7 @@ export class TranscriptPresenter {
 		// Anything about to drop a group row (a rebuild, a rewind, a session clear) first hands
 		// its folded members back to the list, so they drop or stay with the transcript instead
 		// of leaking; the group ends either way. A block about to go (a displaced todo or wait
-		// card, even stowed, or a span row its last member's removal ends inside `Earlier work`)
+		// card, even stowed, or a span row its last member's removal ends inside a folded-turns row)
 		// leaves any group stowing it, so the removal disposes it.
 		host.shell.transcript.setDropHandler(block => {
 			const group = this.#foldGroups.find(candidate => candidate.block === block);
@@ -372,10 +372,10 @@ export class TranscriptPresenter {
 
 	/**
 	 * Under the automatic rule (`display.autoCollapseToolActivity`), fold the settled turns above
-	 * the `display.autoCollapseKeepTurns` most recent prompts into one `Earlier work` row: their
+	 * the `display.autoCollapseKeepTurns` most recent prompts into one `Worked for … · N turns` row: their
 	 * prompts, span rows and replies stow behind it, and an earlier row the run reaches gives way
 	 * to one standing for all of it. A span row the user opened folds again with its turn. A turn
-	 * still running work or ended by an error stays drawn and splits the run; an `Earlier work`
+	 * still running work or ended by an error stays drawn and splits the run; a folded-turns
 	 * row the user opened leaves the history as it is.
 	 * Returns the display units it folded (the loose blocks stowed plus each new row).
 	 */
@@ -390,7 +390,7 @@ export class TranscriptPresenter {
 		if (prompts.length <= keep) return 0;
 		const boundary = prompts[prompts.length - keep]!;
 		// Each older turn from its prompt on (startup notices above the first prompt stay), and
-		// each `Earlier work` row standing for turns folded before.
+		// each folded-turns row standing for turns folded before.
 		interface Turn {
 			readonly blocks: TranscriptBlock[];
 			readonly row?: EarlierRow;
@@ -433,7 +433,7 @@ export class TranscriptPresenter {
 	}
 
 	/**
-	 * Stow one run of whole turns (and earlier rows) behind a single `Earlier work` row: a run
+	 * Stow one run of whole turns (and earlier rows) behind a single folded-turns row: a run
 	 * that starts at a row grows it, any other forms a new one.
 	 */
 	#foldEarlierRun(run: readonly { readonly blocks: readonly TranscriptBlock[]; readonly row?: EarlierRow }[]): number {
@@ -476,9 +476,7 @@ export class TranscriptPresenter {
 		}
 		if (blocks.length === 0) return 0;
 		const members: FoldMember[] = blocks.map(block => ({ block }));
-		const detail = [formatCount("turn", turns)];
-		if (workedMs !== undefined) detail.push(formatElapsed(workedMs));
-		const summary = { title: "Earlier work", detail: detail.join(" · ") };
+		const summary = { title: workedFor(workedMs), detail: formatCount("turn", turns) };
 		if (target !== undefined) {
 			target.group.grow(members, workedMs, summary);
 			this.#earlier.set(target.group.block, { group: target.group, turns, workedMs });
@@ -500,7 +498,7 @@ export class TranscriptPresenter {
 
 	/**
 	 * Fold `group` again, closing first every group among its members the user opened (a span
-	 * row inside `Earlier work`): their own members would otherwise stay drawn under the
+	 * row inside a folded-turns row): their own members would otherwise stay drawn under the
 	 * folded row.
 	 */
 	#refoldWithin(group: FoldGroupHandle): void {
@@ -677,7 +675,7 @@ export class TranscriptPresenter {
 	 */
 	expandFoldGroups(): number {
 		const groups = this.#foldGroups.filter(group => group.live() && group.folded());
-		// `Earlier work` rows first: the span rows they stow draw again before their members return.
+		// Folded-turns rows first: the span rows they stow draw again before their members return.
 		groups.sort((a, b) => Number(this.#earlier.has(b.block)) - Number(this.#earlier.has(a.block)));
 		for (const group of groups) group.expand();
 		return groups.length;

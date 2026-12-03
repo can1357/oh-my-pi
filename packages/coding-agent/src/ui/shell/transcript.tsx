@@ -312,7 +312,7 @@ export class Transcript {
 	/**
 	 * {@link unfoldBeforeDrop} every listed block `drops` selects. The list is read again
 	 * after each one: a group stowed among another group's members (a span row inside
-	 * `Earlier work`) returns right under that row, so the walk reaches it and it hands
+	 * a folded-turns row) returns right under that row, so the walk reaches it and it hands
 	 * back its own members in turn.
 	 */
 	#unfoldBeforeDropping(drops: (block: TranscriptBlock, index: number) => boolean): void {

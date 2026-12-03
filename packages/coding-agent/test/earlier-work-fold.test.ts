@@ -1,5 +1,5 @@
 /**
- * `Earlier work`: under the automatic rule, settled turns above the
+ * Folded turns (`Worked for 4m 05s · N turns`): under the automatic rule, settled turns above the
  * `display.autoCollapseKeepTurns` most recent prompts fold into one row standing for
  * whole turns (prompts, span rows and replies). The row grows as turns age, a turn
  * still running or ended by an error stays drawn, and the row opens like any fold.
@@ -82,11 +82,14 @@ function shows(ctx: InteractiveModeContext, text: string): boolean {
 	return renderTranscript(ctx).some(row => row.includes(text));
 }
 
+/** A folded-turns row: Tern's `Worked for <time>` head (`Worked` untimed), then its turn count. */
+const TURNS_ROW = /• Worked(?: for [^·]+)? · \d+ turns?\b/;
+
 function earlierRows(ctx: InteractiveModeContext): string[] {
-	return renderTranscript(ctx).filter(row => row.includes("Earlier work"));
+	return renderTranscript(ctx).filter(row => TURNS_ROW.test(row));
 }
 
-/** The fold rows' toggle nodes (span rows and `Earlier work` rows), in transcript order. */
+/** The fold rows' toggle nodes (span rows and folded-turns rows), in transcript order. */
 function foldNodes(ctx: InteractiveModeContext): UiNode[] {
 	const rows: UiNode[] = [];
 	for (const block of ctx.shell.transcript.blocks()) {
@@ -101,7 +104,7 @@ function foldNodes(ctx: InteractiveModeContext): UiNode[] {
 	return rows;
 }
 
-/** The `Earlier work` rows' toggle nodes, in transcript order. */
+/** The folded-turns rows' toggle nodes, in transcript order. */
 function earlierNodes(ctx: InteractiveModeContext): UiNode[] {
 	return foldNodes(ctx).filter(node => {
 		const props = node.props();
@@ -109,8 +112,9 @@ function earlierNodes(ctx: InteractiveModeContext): UiNode[] {
 			"term" in props &&
 			typeof props.term === "object" &&
 			props.term !== null &&
-			"title" in props.term &&
-			props.term.title === "Earlier work"
+			"detail" in props.term &&
+			typeof props.term.detail === "string" &&
+			/^\d+ turns?$/.test(props.term.detail)
 		);
 	});
 }
@@ -141,7 +145,7 @@ function countListWork(ctx: InteractiveModeContext): { count: number } {
 	return work;
 }
 
-describe("earlier work", () => {
+describe("folded turns", () => {
 	it("folds the turns above the kept ones into one row that grows as turns age", () => {
 		const ctx = autoCtx(2);
 		turn(ctx, "one");
@@ -205,12 +209,10 @@ describe("earlier work", () => {
 		for (const keep of [2.5, -1]) {
 			await Bun.write(config, YAML.stringify({ display: { autoCollapseKeepTurns: keep } }));
 			await expect(Settings.loadIsolated({ inMemory: true, configFiles: [config] })).rejects.toThrow(
-				"Turns before Earlier work",
+				"Turns kept unfolded",
 			);
 		}
-		expect(() => cfgDisplayAutoCollapseKeepTurns.override(Settings.isolated(), 1.5)).toThrow(
-			"Turns before Earlier work",
-		);
+		expect(() => cfgDisplayAutoCollapseKeepTurns.override(Settings.isolated(), 1.5)).toThrow("Turns kept unfolded");
 	});
 
 	it("a turn ended by an error or still running stays drawn and splits the run", () => {
@@ -253,7 +255,7 @@ describe("earlier work", () => {
 		toggle(earlierNodes(ctx)[0]!, false);
 		const rows = renderTranscript(ctx);
 		const at = (text: string) => rows.findIndex(row => row.includes(text));
-		expect(at("prompt-one")).toBeGreaterThan(at("Earlier work"));
+		expect(at("prompt-one")).toBeGreaterThan(rows.findIndex(row => TURNS_ROW.test(row)));
 		expect(at("answer-one")).toBeGreaterThan(at("prompt-one"));
 		expect(at("prompt-two")).toBeGreaterThan(at("answer-one"));
 		// The turns' own span rows stay folded inside.
@@ -291,7 +293,7 @@ describe("earlier work", () => {
 		const drawn = () => ctx.shell.transcript.indexOf(card.block) >= 0;
 		ctx.presentMessage(prompt("prompt-two"));
 		toggle(earlierNodes(ctx)[0]!, false);
-		// The span row of turn one, now drawn under the open Earlier work row.
+		// The span row of turn one, now drawn under the open folded-turns row.
 		const span = foldNodes(ctx).find(node => !earlierNodes(ctx).includes(node));
 		expect(span).toBeDefined();
 		toggle(span!, false);
@@ -304,7 +306,7 @@ describe("earlier work", () => {
 		toggle(earlierNodes(ctx)[0]!, false);
 		const rows = renderTranscript(ctx);
 		const at = (text: string) => rows.findIndex(row => row.includes(text));
-		expect(at("prompt-one")).toBeGreaterThan(at("Earlier work"));
+		expect(at("prompt-one")).toBeGreaterThan(rows.findIndex(row => TURNS_ROW.test(row)));
 		expect(at("answer-one")).toBeGreaterThan(at("prompt-one"));
 		expect(at("prompt-two")).toBeGreaterThan(at("answer-one"));
 		expect(drawn()).toBe(false);
@@ -348,14 +350,14 @@ describe("earlier work", () => {
 		ctx.presentMessage(prompt("prompt-two"));
 		expect(earlierRows(ctx)[0]).toContain("1 turn");
 
-		// A displaced snapshot goes while stowed behind its span row, itself behind Earlier work.
+		// A displaced snapshot goes while stowed behind its span row, itself behind the folded-turns row.
 		ctx.shell.transcript.remove(card.block);
 		expect(card.block.node.disposed).toBe(true);
 		// Opened, the turn draws no leftover span row standing for nothing.
 		toggle(earlierNodes(ctx)[0]!, false);
 		expect(shows(ctx, "prompt-one")).toBe(true);
 		expect(foldNodes(ctx)).toHaveLength(1);
-		expect(shows(ctx, "Worked for")).toBe(false);
+		expect(renderTranscript(ctx).filter(row => row.includes("• Worked") && !TURNS_ROW.test(row))).toEqual([]);
 	});
 
 	it.each([
@@ -396,10 +398,11 @@ describe("earlier work", () => {
 		const cards = [...ui.tern.doc(ui.sf).nodes.values()].filter(
 			node => (node.p as { role?: string }).role === "omp.fold-group",
 		);
-		const earlier = cards.find(node => (node.p as { head?: { t: string }[] }).head?.[0]?.t === "Earlier work");
+		const earlier = cards.find(node => /^\d+ turns?$/.test((node.p as { meta?: string }).meta ?? ""));
 		expect(earlier).toBeDefined();
-		const props = earlier!.p as { meta?: string; collapsed?: boolean };
-		expect(props.meta).toContain("2 turns");
+		const props = earlier!.p as { meta?: string; collapsed?: boolean; head?: { t: string }[] };
+		expect(props.head?.[0]?.t).toMatch(/^Worked(?: for .+)?$/);
+		expect(props.meta).toBe("2 turns");
 		expect(props.collapsed).toBe(true);
 		expect([...ui.tern.doc(ui.sf).nodes.values()].some(node => node.k === "tool")).toBe(false);
 	});
@@ -416,7 +419,7 @@ describe("earlier work", () => {
 		ctx.presentMessage(prompt("prompt-four"));
 		ui.surface();
 		const metas = [...ui.tern.doc(ui.sf).nodes.values()].flatMap(node =>
-			Array.isArray(node.p.head) && node.p.head[0]?.t === "Earlier work" ? [node.p.meta] : [],
+			typeof node.p.meta === "string" && /^\d+ turns?$/.test(node.p.meta) ? [node.p.meta] : [],
 		);
 		expect(metas).toEqual([expect.stringContaining("3 turns")]);
 	});

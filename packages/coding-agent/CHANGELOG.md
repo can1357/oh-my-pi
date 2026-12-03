@@ -18,7 +18,7 @@
 - `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
 - `Alt+Z` (`app.tools.collapseOlder`) folds each finished span of tool activity above the latest prompt into one `Worked for 4m 05s · 5 steps` row; `display.autoCollapseToolActivity` does it on each new prompt ([#21071](https://github.com/can1357/oh-my-pi/pull/21071) by [@Xytronix](https://github.com/Xytronix))
 - Native frontends show a send icon on a queued steering message and a clock icon on one waiting for the turn to yield, instead of the same arrow for both ([#21442](https://github.com/can1357/oh-my-pi/pull/21442) by [@Xytronix](https://github.com/Xytronix))
-- `display.autoCollapseKeepTurns` (default 3) folds settled turns above the most recent prompts into one `Earlier work` row when `display.autoCollapseToolActivity` is on ([#21511](https://github.com/can1357/oh-my-pi/pull/21511) by [@Xytronix](https://github.com/Xytronix))
+- `display.autoCollapseKeepTurns` (default 3) folds settled turns above the most recent prompts into one `Worked for 44m 50s · N turns` row when `display.autoCollapseToolActivity` is on ([#21511](https://github.com/can1357/oh-my-pi/pull/21511) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 

@@ -38,14 +38,18 @@ export type FoldGroupTerm = {
 	readonly elapsedMs?: number;
 	/** `5 steps` (Tern's own count), or a summary row's own detail; undefined when nothing counts. */
 	readonly detail?: string;
-	/** A summary row's own head (`Earlier work`), in place of the span's `Worked for`. */
+	/** A summary row's own head (a folded-turns row's {@link workedFor}), in place of the span's `Worked for`. */
 	readonly title?: string;
 };
 
-/** `Worked for 9.3s`: the head, Tern's own fold idiom; a summary row's own title; `Worked` when nothing carries a time, as Tern reads an untimed run. */
+/** `Worked for 9.3s`: Tern's own head for a settled work run; `Worked` when nothing carries a time, as Tern reads an untimed run. */
+export function workedFor(elapsedMs: number | undefined): string {
+	return elapsedMs !== undefined ? `Worked for ${formatElapsed(elapsedMs)}` : "Worked";
+}
+
+/** The row's head: a summary row's own title, else {@link workedFor} the span. */
 export function foldGroupLabel(term: Pick<FoldGroupTerm, "elapsedMs" | "title">): string {
-	if (term.title !== undefined) return term.title;
-	return term.elapsedMs !== undefined ? `Worked for ${formatElapsed(term.elapsedMs)}` : "Worked";
+	return term.title ?? workedFor(term.elapsedMs);
 }
 
 /** A fold group's display state: its row's facts and the fold toggle. */
@@ -100,7 +104,7 @@ function foldGroupFactory(
 	};
 }
 
-/** A summary row's own head (`Earlier work`) and detail, in place of the span's step count. */
+/** A summary row's own head (`Worked for 4m 05s`) and detail (`3 turns`), in place of the span's step count. */
 export interface FoldGroupSummary {
 	readonly title: string;
 	readonly detail?: string;
@@ -153,7 +157,7 @@ export interface FoldGroupHandle {
 	dissolve(): void;
 	/**
 	 * Stow `added` (blocks listed after the folded row) behind the row too, which then stands for
-	 * `elapsedMs` and `summary`: an `Earlier work` row takes in the next aged turn without handing
+	 * `elapsedMs` and `summary`: a folded-turns row takes in the next aged turn without handing
 	 * back what it already stows.
 	 */
 	grow(added: readonly FoldMember[], elapsedMs: number | undefined, summary?: FoldGroupSummary): void;
@@ -179,7 +183,7 @@ export function foldGroupBlock(
 	elapsedMs: number | undefined,
 	/** What changed rows leave scrollback (stowed members had rows there): the transcript replays it. */
 	onListChange?: () => void,
-	/** A summary row (`Earlier work`): its own head and detail in place of the span's step count. */
+	/** A summary row (folded turns'): its own head and detail in place of the span's step count. */
 	summary?: FoldGroupSummary,
 ): FoldGroupHandle {
 	const folded = signal(true);
