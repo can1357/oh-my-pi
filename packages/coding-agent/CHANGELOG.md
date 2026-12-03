@@ -118,6 +118,7 @@
 - Releasing a session drops the compaction-count memo so it no longer retains the discarded transcript and tool results ([#21369](https://github.com/can1357/oh-my-pi/pull/21369) by [@milkyway0308](https://github.com/milkyway0308)).
 - Skill, mention and attachment chips in the composer are no longer underlined as misspelled, autocorrected or offered spelling suggestions ([#21377](https://github.com/can1357/oh-my-pi/pull/21377) by [@aleister1102](https://github.com/aleister1102))
 - Browser tabs opened with `persist: true` no longer keep their headless or WebKit browser running after you leave their conversation with `/new`, `/delete`, `/clear` or `/resume` of another session; they return to idle close. Forks and branches keep them, and relay pages stay open ([#21359](https://github.com/can1357/oh-my-pi/issues/21359), based on [#21386](https://github.com/can1357/oh-my-pi/pull/21386) by [@joesphan](https://github.com/joesphan))
+- Fixed `manage_skill` and `learn` writing a skill with two frontmatter blocks when the body began with its own `---` block ([#20923](https://github.com/can1357/oh-my-pi/pull/20923) by [@Xytronix](https://github.com/Xytronix))
 - Fixed reading a spill (`local://<N>.log`) cutting long lines at the column cap, so long single-line output such as JSON can be read without `:raw` ([#13947](https://github.com/can1357/oh-my-pi/pull/13947) by [@pedropaulovc](https://github.com/pedropaulovc))
 
 ### Changed
@@ -133,6 +134,7 @@
 - In Tern, `/resume` sends only the sessions in sight, so jumping with End or scrolling through tens of thousands of sessions stays quick (needs a Tern with picker windowing)
 - Bash `pgrep`/`pkill`/`pidwait` read unquoted pattern words as one phrase: `pkill -f bun test` matches `bun test`, no longer every process mentioning `bun` or `test`
 - `/login` group rows show whether one of their sign-in methods is connected, like single-provider rows
+- `manage_skill` `update` now takes `description`, `body`, or both; an omitted field keeps its stored value, so a one-line change no longer resends the whole skill ([#20923](https://github.com/can1357/oh-my-pi/pull/20923) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.1] - 2026-12-01
 
