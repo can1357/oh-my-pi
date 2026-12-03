@@ -137,22 +137,15 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 }
 
 /**
- * `/slow [on|off|status]` for the active model: the `flex` service tier on
+ * `/slow [on|off]` for the active model: the `flex` service tier on
  * OpenAI/Google, subscription low priority (`providers.anthropic.slowMode`
  * `auto`/`off`) on Anthropic. Bare invocation toggles.
  */
 function runSlowCommand(args: string, session: AgentSession): string | undefined {
-	const arg = args.trim().toLowerCase();
-	if (arg !== "" && arg !== "toggle" && arg !== "on" && arg !== "off" && arg !== "status") return undefined;
+	const enable = toggleTarget(args.toLowerCase(), session.isSlowModeEnabled());
+	if (enable === undefined) return undefined;
 	const anthropic = session.model?.provider === "anthropic";
-	if (arg === "status") {
-		const label = anthropic ? session.getAnthropicSlowModeLabel() : undefined;
-		if (!session.isSlowModeEnabled()) return label ? `Slow mode is off (${label}).` : "Slow mode is off.";
-		if (!anthropic) return "Slow mode is on (flex tier).";
-		return label ? `Slow mode is on (${label}).` : "Slow mode is on (low priority at the Claude session limit).";
-	}
-	const enabled = arg === "on" || (arg !== "off" && !session.isSlowModeEnabled());
-	if (!session.setSlowMode(enabled)) {
+	if (!session.setSlowMode(enable)) {
 		return "The current model has no slow mode: /slow uses the flex tier on OpenAI/Google models and low priority on Anthropic subscriptions.";
 	}
 	if (!session.isSlowModeEnabled()) {
@@ -421,17 +414,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "fast",
 		description:
 			"Toggle slow mode: flex tier on OpenAI/Google; on Anthropic, continue at low priority after the Claude session limit",
-		acpDescription: "Toggle slow mode",
-		acpInputHint: "[on|off|status]",
-		subcommands: subcommands({
-			on: "Flex tier, or Anthropic low priority at the session limit (auto)",
-			off: "Standard service; stop Anthropic low priority",
-			status: "Show slow mode status",
-		}),
 		allowArgs: true,
-		getTuiAutocompleteDescription: runtime =>
-			runtime.ctx.session.isSlowModeEnabled() ? "Slow mode: on" : "Slow mode: off",
-		...replyHandlers("Usage: /slow [on|off|status]", runSlowCommand),
+		...replyHandlers("Usage: /slow [on|off]\nCheck status with /session info.", runSlowCommand),
 	},
 	{
 		name: "skillful",
