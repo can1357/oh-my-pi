@@ -901,14 +901,14 @@ describe("runEvalCompletion role suffixes, built-in roles and tier names", () =>
 		expect(spy.mock.calls[0]?.[2]?.reasoning).toBe(Effort.Low);
 	});
 
-	it("journals a suffixed role request under the role name, not the suffix", async () => {
+	it.each(["low", "max"])("journals a @fastrole:%s request under the role name, not the suffix", async level => {
 		mockCompletions(0);
 		const sessionManager = SessionManager.inMemory();
 		const base = makeSession({ available: [makeReasoningModel("fast1")] });
 		base.settings.setModelRole("fastrole", "p/fast1");
 		const session = { ...base, sessionManager } as ToolSession;
 
-		await complete(session, { model: "@fastrole:low" });
+		await complete(session, { model: `@fastrole:${level}` });
 
 		const journaled = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
 		expect(journaled).toHaveLength(1);
