@@ -138,6 +138,10 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	 * Undefined when the acquirer did not identify itself.
 	 */
 	ownerSessionId?: string;
+	/** Registry id of the agent that created the tab, which a refused open names. */
+	ownerAgentId?: string;
+	/** Live session key (`instanceKey`) of the agent that created the tab; see `claimTabName`. */
+	ownerAgentKey?: string;
 	/**
 	 * Opt out of settle-freeze and idle-close reaping, and keep a page omp
 	 * opened in the user's Chrome (relay) open when the session ends. Set at
@@ -260,6 +264,12 @@ export interface AcquireTabOptions {
 	 * dispose. Optional — omitting it opts the tab out of session-scoped reap.
 	 */
 	ownerSessionId?: string;
+	/** Registry id of the acquiring agent, recorded on a tab it creates. */
+	ownerAgentId?: string;
+	/** Session key (`instanceKey`) of the acquiring agent, recorded on a tab it creates. */
+	ownerAgentKey?: string;
+	/** Session keys of the acquiring agent's ancestors, parent first; see `claimTabName`. */
+	ancestorAgentKeys?: readonly string[];
 	/**
 	 * Keep the tab live across turn settle and idle close, and open in the
 	 * user's Chrome (relay) after the session ends. Set at creation or explicit
@@ -586,6 +596,26 @@ function workerTargetGone(tab: TabSession): boolean {
 	return !browser.targets().some(target => privateTargetId(target) === tab.targetId);
 }
 
+/** The agent opening a tab, as `acquireTab` records it on a tab it creates and `claimTabName` checks it. */
+export type TabOpener = Pick<
+	AcquireTabOptions,
+	"ownerSessionId" | "ownerAgentId" | "ownerAgentKey" | "ancestorAgentKeys"
+>;
+
+/**
+ * Whether an open naming `tab` may take it over. Tab names are one namespace across the agents of a process, so an
+ * agent's open takes over its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a subagent
+ * by name), and is refused another agent's: it would drive or close a page that agent is still using.
+ */
+export function claimTabName(tab: TabSession, opener: TabOpener): "own" | "ancestor" {
+	if (!tab.ownerSessionId || !opener.ownerSessionId || tab.ownerSessionId === opener.ownerSessionId) return "own";
+	if (tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey)) return "ancestor";
+	const owner = tab.ownerAgentId === undefined ? "" : ` (${tab.ownerAgentId})`;
+	throw new ToolError(
+		`Tab ${JSON.stringify(tab.name)} is open in another agent${owner}; open your own tab under another name.`,
+	);
+}
+
 export function acquireTab(name: string, browser: BrowserHandle, opts: AcquireTabOptions): Promise<AcquireTabResult> {
 	// Keep the supervisor's Puppeteer handle connected until initialization,
 	// worker termination, and abandoned-target cleanup have all been scheduled.
@@ -654,6 +684,7 @@ async function acquireTabImpl(
 	if (reattaching) await reattaching;
 	const existing = tabs.get(name);
 	if (existing) {
+		claimTabName(existing, opts);
 		if (existing.backend === "webkit" && existing.ternTab.rendererFailure) {
 			throw existing.ternTab.rendererFailure;
 		}
@@ -896,6 +927,8 @@ async function acquireTabImpl(
 		kindTag: browser.kind.kind,
 		ownsPage: ownsPage(initPayload),
 		ownerSessionId: opts.ownerSessionId,
+		ownerAgentId: opts.ownerAgentId,
+		ownerAgentKey: opts.ownerAgentKey,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,
@@ -1078,6 +1111,8 @@ async function acquireCmuxTab(
 			kindTag: browser.kind.kind,
 			cmuxAttachedSurface: attachedSurface,
 			ownerSessionId: opts.ownerSessionId,
+			ownerAgentId: opts.ownerAgentId,
+			ownerAgentKey: opts.ownerAgentKey,
 			persist: opts.persist ?? false,
 			lastActivityAt: Date.now(),
 			frozen: false,
@@ -1137,6 +1172,8 @@ function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserH
 		allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
 		kindTag: browser.kind.kind,
 		ownerSessionId: opts.ownerSessionId,
+		ownerAgentId: opts.ownerAgentId,
+		ownerAgentKey: opts.ownerAgentKey,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,

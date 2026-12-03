@@ -20,6 +20,8 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as harness from "../helpers/t-agent-session-7";
 import type { CmuxKind } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/rpc";
 import { CmuxSocketClient } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/socket-client";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { acquireBrowser, getBrowsersMapForTest } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import {
 	acquireTab,
@@ -30,8 +32,9 @@ import {
 	releaseTabsForOwner,
 	type TabSession,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { browserHarness, resultText, toolSession } from "../helpers/Ucodingagen5";
+import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { rejectionOf } from "../helpers/rejection";
+import { browserHarness, browserSession, resultText, toolSession } from "../helpers/Ucodingagen5";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 
 function mockCmuxClient(close?: () => Promise<Record<string, unknown>>) {
@@ -112,8 +115,18 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		const kind = makeKind("reuse");
 		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
 
-		const first = await acquireTab("reuse-tab", browser, { timeoutMs: 1_000, ownerSessionId: "session-A" });
-		const second = await acquireTab("reuse-tab", browser, { timeoutMs: 1_000, ownerSessionId: "session-B" });
+		const first = await acquireTab("reuse-tab", browser, {
+			timeoutMs: 1_000,
+			ownerSessionId: "session-A",
+			ownerAgentKey: "key-A",
+		});
+		// A subagent of the agent that opened the tab takes it over by name.
+		const second = await acquireTab("reuse-tab", browser, {
+			timeoutMs: 1_000,
+			ownerSessionId: "session-B",
+			ownerAgentKey: "key-B",
+			ancestorAgentKeys: ["key-A"],
+		});
 
 		expect(first.tab).toBe(second.tab);
 		expect(second.created).toBe(false);
@@ -129,6 +142,81 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		const releasedA = await releaseTabsForOwner("session-A", { kill: false });
 		expect(releasedA).toBe(1);
 		expect(getTabsMapForTest().has("reuse-tab")).toBe(false);
+	});
+
+	it("refuses another agent's live tab to a sibling's open and leaves it to its owner", async () => {
+		mockCmuxClient();
+		const browser = await acquireBrowser(makeKind("sibling"), { cwd: "/tmp" });
+		const first = await acquireTab("ssa", browser, {
+			timeoutMs: 1_000,
+			ownerSessionId: "kernel-A",
+			ownerAgentId: "Lister",
+			ownerAgentKey: "key-Lister",
+			ancestorAgentKeys: ["key-Main"],
+		});
+		// A differing dialog policy would close the tab and reopen it for the caller.
+		const error = await rejectionOf(
+			acquireTab("ssa", browser, {
+				timeoutMs: 1_000,
+				dialogs: "accept",
+				ownerSessionId: "kernel-B",
+				ownerAgentId: "Packer",
+				ownerAgentKey: "key-Packer",
+				ancestorAgentKeys: ["key-Main"],
+			}),
+		);
+		expect(error).toBeInstanceOf(ToolError);
+		expect(error).toMatchObject({ message: expect.stringContaining("open in another agent (Lister)") });
+		expect(getTabsMapForTest().get("ssa")).toBe(first.tab);
+		expect(first.tab.state).toBe("alive");
+	});
+
+	it.each([
+		["a sibling", "Packer", "open in another agent (Lister); open your own tab under another name"],
+		["its subagent", "Checker", "Reopen it with the app and headed it was opened with, or open your own tab"],
+		// Holds a registry id whose agent ended; the agent now under that id did not spawn it.
+		[
+			"an agent of a reused parent id",
+			"Orphan",
+			"open in another agent (Lister); open your own tab under another name",
+		],
+	])("tells %s opening the tab on another browser not to close it", async (_, caller, expected) => {
+		mockCmuxClient();
+		const registry = new AgentRegistry();
+		const register = (id: string, parentId: string, parentSessionKey: string) =>
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId,
+				parentSessionKey,
+				session: { instanceKey: `key-${id}` } as unknown as AgentSessionHandle,
+			});
+		register("Lister", "Main", "key-Main");
+		register("Packer", "Main", "key-Main");
+		register("Checker", "Lister", "key-Lister");
+		register("Orphan", "Lister", "key-earlier-Lister");
+		const browser = await acquireBrowser(makeKind("other-kind"), { cwd: "/tmp" });
+		const first = await acquireTab("ssa", browser, {
+			timeoutMs: 1_000,
+			ownerSessionId: "kernel-Lister",
+			ownerAgentId: "Lister",
+			ownerAgentKey: "key-Lister",
+		});
+		const { invoke } = browserHarness(
+			browserSession(
+				{},
+				{
+					getEvalKernelOwnerId: () => `kernel-${caller}`,
+					getAgentId: () => caller,
+					getAgentSession: () => registry.get(caller)?.session ?? undefined,
+					agentRegistry: registry,
+				},
+			),
+		);
+		const error = await rejectionOf(invoke({ action: "open", name: "ssa" }));
+		expect(error).toMatchObject({ message: expect.stringContaining(expected) });
+		expect(getTabsMapForTest().get("ssa")).toBe(first.tab);
 	});
 
 	it.each(["agent-subagent", undefined])(
