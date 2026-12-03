@@ -610,6 +610,52 @@ async fn timeout_and_nohup_derive_refusal_from_searched_path() {
 	}
 }
 
+/// `timeout`, `nohup` and `env` go on past a `PATH` candidate whose `execve`
+/// fails with an error `execvp` passes over, as `execvp` does: a script
+/// whose `#!` interpreter is missing (`ENOENT`) gives way to a runnable file
+/// of its name in a later entry; with none, the search ends with `ENOENT`
+/// (127), or with `EACCES` (126) where a later entry holds a directory of
+/// the name.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_go_on_past_a_script_whose_interpreter_is_missing() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	std::fs::create_dir(p.join("broken")).unwrap();
+	let broken = p.join("broken/foo");
+	std::fs::write(&broken, "#!/nonexistent/interpreter\necho BROKEN\n").unwrap();
+	std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+	std::fs::create_dir(p.join("runs")).unwrap();
+	let runs = p.join("runs/foo");
+	std::fs::write(&runs, "#!/bin/sh\necho LATER\n").unwrap();
+	std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o755)).unwrap();
+	std::fs::create_dir_all(p.join("dirs/foo")).unwrap();
+
+	let entry = |name: &str| p.join(name).display().to_string();
+	let then_runs = format!("{}:{}", entry("broken"), entry("runs"));
+	let then_bin = format!("{}:/bin", entry("broken"));
+	let then_dir = format!("{}:{}", entry("broken"), entry("dirs"));
+
+	for (wrapper, prefix) in [
+		("timeout 5", "timeout: failed to run command "),
+		("nohup", "nohup: failed to run command "),
+		("env", "env: "),
+	] {
+		let path = [("PATH", then_runs.as_str())];
+		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path, (0, "LATER\n", "")).await;
+
+		let enoent = format!("{prefix}'foo': No such file or directory\n");
+		let path = [("PATH", then_bin.as_str())];
+		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path, (127, "", &enoent)).await;
+
+		let eacces = format!("{prefix}'foo': Permission denied\n");
+		let path = [("PATH", then_dir.as_str())];
+		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path, (126, "", &eacces)).await;
+	}
+}
+
 /// `timeout`, `nohup` and `env` end their `PATH` search where `execvp` does,
 /// at a candidate whose search fails with an error other than a missing file
 /// or `EACCES`, and report that error (126): a `PATH` entry that is a symlink

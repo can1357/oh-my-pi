@@ -236,6 +236,7 @@ pub fn perform(
 					nonexec:       None,
 					denied:        false,
 					execvp:        false,
+					refused:       None,
 				});
 			}
 			match path_search(&mut tcx, cx, sc, false) {
@@ -948,6 +949,13 @@ pub fn path_search(
 								&& let Some(errno) = crate::sys::execvp_fatal(&err)
 							{
 								return Search::Refused(errno);
+							} else if search.refused.is_some() {
+								// After a refused `execve`, the error `execvp` ends
+								// with is the last candidate's.
+								search.refused = err
+									.raw_os_error()
+									.and_then(std::num::NonZeroI32::new)
+									.or(search.refused);
 							}
 							search.idx += 1;
 						},

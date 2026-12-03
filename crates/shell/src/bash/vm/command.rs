@@ -2146,6 +2146,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						nonexec: None,
 						denied: false,
 						execvp,
+						refused: None,
 					});
 				},
 			}
@@ -2160,7 +2161,13 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		let flow = match found {
 			None => None,
 			Some(Search::Found(path)) => {
-				sc.io().search = None;
+				// An `execvp` search stays for the spawn, which resumes it past a
+				// candidate whose `execve` fails with an error `execvp` passes
+				// over ([`spawned_external`]).
+				let io = sc.io();
+				if io.search.as_ref().is_some_and(|search| !search.execvp) {
+					io.search = None;
+				}
 				// bash hashes every command it finds in PATH (not with a
 				// temporary PATH).
 				// zsh `pathdirs` names (with a slash) are not hashed.
@@ -2183,7 +2190,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				None
 			},
 			Some(Search::NotFound { denied }) => {
-				sc.io().search = None;
+				let refused = sc.io().search.take().and_then(|search| search.refused);
 				// The host's stand-in for a missing tool, unless a not-found
 				// hook handles it; `exec` keeps its not-found handling (a
 				// process image cannot be a native).
@@ -2200,6 +2207,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						.into()
 				} else if (exec.exec_as.is_none()
 					|| (!denied
+						&& refused.is_none()
 						&& matches!(exec.control, Some(Transfer::Exec))
 						&& vp.runs.front().is_some_and(|run| run.refusal_to_host)))
 					&& vp.lineage.detached
@@ -2213,15 +2221,19 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				{
 					Target::Native(native)
 				} else {
+					// What `execvp` returns: `EACCES` once a candidate was
+					// denied, else the error of the last `execve` it passed over.
 					#[cfg(unix)]
-					if denied
+					if let Some(errno) = denied
+						.then_some(libc::EACCES)
+						.or_else(|| refused.map(std::num::NonZeroI32::get))
 						&& matches!(exec.control, Some(Transfer::Exec))
 						&& let Some(run) = vp.runs.front().filter(|run| run.refusal_to_host)
 					{
-						k.exec_refusals.insert(run.id, libc::EACCES);
+						k.exec_refusals.insert(run.id, errno);
 					}
 					#[cfg(not(unix))]
-					let _ = denied;
+					let _ = (denied, refused);
 					Target::NotFound
 				};
 				exec.target = Some(target);
@@ -2369,7 +2381,9 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			// `env`) hears of it as `execvp` fails: with the error that ended
 			// the PATH search (`ELOOP`, `ENAMETOOLONG`: 126), else `EACCES`
 			// (126) when it met a candidate it could not execute (a
-			// directory, an unsearchable entry), else `ENOENT` (127), with no
+			// directory, an unsearchable entry), else the error of the last
+			// candidate after one whose `execve` failed (`ENOENT` for a
+			// missing `#!` interpreter), else `ENOENT` (127), with no
 			// diagnostic and without probing `cwd/name`.
 			#[cfg(unix)]
 			if refusal_to_host(vp) {
@@ -2710,6 +2724,32 @@ fn spawned_external(
 	how: Spawned<'_>,
 ) -> Option<Flow> {
 	let Spawned { path, interp, child_redirs, argv } = how;
+	// The `execvp` search that found `path` ([`lookup`]), unless the spawn is
+	// tried again after the redirections.
+	let search = if child_redirs && spawned.is_err() {
+		None
+	} else {
+		scratch(vp).io.as_mut().and_then(|io| io.search.take())
+	};
+	if let (Err(err), Some(mut search)) = (&spawned, search)
+		&& refusal_to_host(vp)
+		&& !is_enoexec(err, k.engine.config().platform)
+		&& let Some(errno) = err.raw_os_error()
+		&& crate::sys::execvp_fatal(err).is_none()
+	{
+		// `execvp` goes on to the next `PATH` entry after an `execve` error it
+		// passes over (`ENOENT` for a missing `#!` interpreter, `EACCES`): so
+		// does the search, and its end reports what `execvp` would.
+		search.idx += 1;
+		search.checking_exec = false;
+		search.denied |= err.kind() == std::io::ErrorKind::PermissionDenied;
+		search.refused = std::num::NonZeroI32::new(errno);
+		scratch(vp).io().search = Some(search);
+		let s = st(vp);
+		s.target = Some(Target::Search);
+		s.stage = Stage::Lookup;
+		return None;
+	}
 	// A refused spawn (retried as a script, or reported) never makes the
 	// job a program: its `$!` readers need not wait for the rest.
 	if spawned.is_err() && !k.bangs.is_empty() {

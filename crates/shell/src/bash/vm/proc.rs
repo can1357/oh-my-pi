@@ -1731,14 +1731,21 @@ pub struct PathSearch {
 	/// `FS_EXEC_PREFERRED` finds it when no candidate is executable.
 	pub nonexec:       Option<usize>,
 	/// A candidate existed but could not be executed (a directory or other
-	/// non-regular file, or an entry whose search failed with `EACCES`):
-	/// `execvp` reports `EACCES` (126) when nothing else matches.
+	/// non-regular file, or an entry whose search or `execve` failed with
+	/// `EACCES`): `execvp` reports `EACCES` (126) when nothing else matches.
 	pub denied:        bool,
 	/// The search stands for `execvp`'s, for a host that reports the
 	/// refusal ([`Run::refusal_to_host`]): it ends at a candidate
 	/// whose search fails with an error other than a missing file or
-	/// `EACCES` (`ELOOP`, `ENAMETOOLONG`), where bash's goes on.
+	/// `EACCES` (`ELOOP`, `ENAMETOOLONG`), where bash's goes on, and it is
+	/// kept for the spawn, which resumes it past a candidate whose `execve`
+	/// fails with an error `execvp` passes over.
 	pub execvp:        bool,
+	/// The error of the last such `execve` (`ENOENT` for a missing `#!`
+	/// interpreter): what the host reports when no later candidate runs,
+	/// unless one was [`denied`](Self::denied). Non-zero, so it fits beside
+	/// the flags.
+	pub refused:       Option<std::num::NonZeroI32>,
 }
 
 /// What an `Exec` waits for in `Stage::Await`.
