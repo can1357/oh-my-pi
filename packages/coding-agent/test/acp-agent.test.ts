@@ -375,6 +375,7 @@ class FakeAgentSession {
 	getEvalPreludes = (): [] => [];
 	isFastModeEnabled = (): boolean => this.fastMode;
 	isUltrafastModeEnabled = (): boolean => false;
+	isSlowModeEnabled = (): boolean => false;
 	getPlanModeState = (): PlanModeState | undefined => this.planModeState;
 	branch = async (_entryId: string) => ({ cancelled: false });
 	navigateTree = async (_targetId: string) => ({ cancelled: false });
