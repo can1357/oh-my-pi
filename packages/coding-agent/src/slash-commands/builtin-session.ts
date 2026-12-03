@@ -51,7 +51,7 @@ import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlas
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
-const SESSION_INPUT_HINT = "[info|delete|pin [account]]";
+const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
 const SECRETS_USAGE = "Usage: /secrets [list | add [name] | rm <name>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
@@ -204,6 +204,25 @@ async function sessionPinReply(arg: string, session: AgentSession): Promise<stri
 		return `${account?.label ?? selector} is no longer available to pin.`;
 	}
 	return `Pinned ${account.label} to this session for ${providerName}.`;
+}
+
+/** `/session unpin`: drop this session's pinned OAuth account so OMP picks the provider account again. */
+async function sessionUnpinReply(session: AgentSession): Promise<string> {
+	if (session.isStreaming) return "Cannot unpin an account while the session is streaming.";
+	let accountList: SessionOAuthAccountList | undefined;
+	try {
+		accountList = await session.listCurrentProviderOAuthAccounts();
+	} catch (error) {
+		return `Could not load provider accounts: ${errorMessage(error)}`;
+	}
+	if (!accountList) return "Select a model before unpinning a provider account.";
+	const { provider } = accountList;
+	const providerName = getOAuthProviders().find(candidate => candidate.id === provider)?.name ?? provider;
+	const pinned = toSessionPinAccounts(accountList.accounts).find(account => account.active);
+	if (!session.unpinCurrentProviderOAuthAccount()) return `No ${providerName} account is pinned to this session.`;
+	return pinned
+		? `Unpinned ${pinned.label}; ${providerName} account selection is automatic again.`
+		: `Unpinned the ${providerName} account; selection is automatic again.`;
 }
 
 /**
@@ -426,6 +445,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			info: "Show session info and stats",
 			delete: "Delete current session and return to selector",
 			pin: ["Pin a stored OAuth account to the current provider for this session", "[account]"],
+			unpin: "Unpin the current provider's account so it is selected automatically again",
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
@@ -444,6 +464,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			if (verb === "pin") {
 				await runtime.output(await sessionPinReply(rest, session));
+				return;
+			}
+			if (verb === "unpin" && !rest) {
+				await runtime.output(await sessionUnpinReply(session));
 				return;
 			}
 			if (verb !== "delete" || rest) return usage(SESSION_USAGE, runtime);
@@ -484,7 +508,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.showStatus(await sessionPinReply(rest, ctx.session));
 				ctx.statusLine.refresh();
 			} else if (verb === "pin") await ctx.showSessionPinSelector();
-			else if (!verb || (verb === "info" && !rest)) await ctx.handleSessionCommand();
+			else if (verb === "unpin" && !rest) {
+				ctx.showStatus(await sessionUnpinReply(ctx.session));
+				ctx.statusLine.refresh();
+			} else if (!verb || (verb === "info" && !rest)) await ctx.handleSessionCommand();
 			else ctx.showStatus(SESSION_USAGE);
 			clearSubmittedText(runtime);
 		},
