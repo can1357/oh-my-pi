@@ -9,6 +9,7 @@
 ### Fixed
 
 - Preserve `clear_at: "next_user_message"` on string-content Anthropic developer turns combined with effort or tool-change controls by splitting the turn-scoped text into its own system message ([#21592](https://github.com/can1357/oh-my-pi/pull/21592) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed Claude subscription requests to newly released models failing once with `claude_code_version_too_old`; the current Claude Code version is now looked up from npm ([#19913](https://github.com/can1357/oh-my-pi/pull/19913) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.2] - 2026-12-03
 
@@ -48,7 +49,6 @@
 - Workers AI System One decision models such as Clef no longer require `CLOUDFLARE_ACCOUNT_ID` when the configured base URL has no `<account>` placeholder, and can read unwrapped System One responses from proxies ([#21462](https://github.com/can1357/oh-my-pi/pull/21462) by [@asuffield](https://github.com/asuffield)).
 - Antigravity CLI sessions now keep the active conversation when stale or uneventful tool results are pruned, preventing history replay from truncating the latest prompt ([#21491](https://github.com/can1357/oh-my-pi/issues/21491)).
 - Requests rejected by Google Vertex’s 30 MB size limit now trigger context compaction instead of ending the session, including when OpenRouter relays the error.
-- Fixed Claude subscription requests to newly released models failing once with `claude_code_version_too_old`; the current Claude Code version is now looked up from npm ([#19913](https://github.com/can1357/oh-my-pi/pull/19913) by [@Xytronix](https://github.com/Xytronix))
 - A failed request whose error carries no message (an Anthropic `error` frame without a payload, an error with an empty message, a thrown `undefined`) now reports a cause, naming the provider, HTTP status and error code, instead of an empty error ([#21436](https://github.com/can1357/oh-my-pi/pull/21436) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.4.1] - 2026-12-01
