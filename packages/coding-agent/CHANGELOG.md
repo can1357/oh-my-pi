@@ -9,6 +9,7 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
+- Bare code reads show each elided span's line range on its gap row (for example `25-57:…`), so a re-read no longer depends on the footer naming only the first two spans ([#17041](https://github.com/can1357/oh-my-pi/issues/17041), [#21555](https://github.com/can1357/oh-my-pi/pull/21555) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.10] - 2026-12-22
 
