@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { drawRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { duplicated, lines, Vt } from "./vt";
 
 const CURSOR_HIDE = "\x1b[?25l";
@@ -273,5 +274,95 @@ describe("shutdown", () => {
 		expect(vt.term.cursor).toMatchObject({ x: 0, y: 2, visible: true });
 		expect(vt.term.mode(7)).toBe(1);
 		expect(vt.screen().slice(0, 2)).toEqual(["a", "b"]);
+	});
+});
+
+describe("drawRow trailing space trimming", () => {
+	it("trims plain and reset-styled trailing spaces while preserving visible trailing styles", () => {
+		expect(drawRow("hello     ", 20)).toBe("\rhello\x1b[K");
+		expect(drawRow("     ", 20)).toBe("\r\x1b[2K");
+		expect(drawRow("\x1b[32mhello\x1b[39m     \x1b[0m", 20)).toBe("\r\x1b[32mhello\x1b[39m\x1b[0m\x1b[K");
+		// Foreground RGB 38;2;40;4;7 must not be mistaken for bg(40)/underline(4)/inverse(7).
+		expect(drawRow("\x1b[38;2;40;4;7mhi   \x1b[0m", 20)).toBe("\r\x1b[38;2;40;4;7mhi\x1b[0m\x1b[K");
+		// Full-width row with non-space at end omits ERASE_LINE_RIGHT.
+		expect(drawRow("abcde", 5)).toBe("\rabcde");
+
+		// Visible trailing spaces: bg, 256-color bg, colon bg, inverse, underline, colon underline, strike, overline, OSC 8.
+		for (const visible of [
+			"\x1b[44mhi   \x1b[0m",
+			"\x1b[48;5;196mhi   \x1b[0m",
+			"\x1b[48:2::10:20:30mhi   \x1b[0m",
+			"\x1b[7mhi   \x1b[0m",
+			"\x1b[4mhi   \x1b[0m",
+			"\x1b[21mhi   \x1b[0m",
+			"\x1b[4:3mhi   \x1b[0m",
+			"\x1b[9mhi   \x1b[0m",
+			"\x1b[53mhi   \x1b[0m",
+			"\x1b]8;;https://example.com\x07hi   \x1b]8;;\x1b\\",
+		]) {
+			expect(drawRow(visible, 20)).toBe(`\r${visible}\x1b[K`);
+		}
+
+		// Closing those attributes before trailing spaces allows trimming again.
+		for (const reset of [
+			"\x1b[44mhi\x1b[49m   \x1b[0m",
+			"\x1b[4mhi\x1b[24m   \x1b[0m",
+			"\x1b[4:3mhi\x1b[4:0m   \x1b[0m",
+			"\x1b[7mhi\x1b[27m   \x1b[0m",
+			"\x1b[9mhi\x1b[29m   \x1b[0m",
+			"\x1b[53mhi\x1b[55m   \x1b[0m",
+			"\x1b]8;;https://example.com\x07hi\x1b]8;;\x07   ",
+		]) {
+			expect(drawRow(reset, 20)).not.toContain("   ");
+		}
+	});
+});
+
+describe("synchronized shifting and fullscreen DECSTBM", () => {
+	it("rewrites and erases unowned host text when synchronized frame starts with or expands into blank row", () => {
+		const vt = new Vt({ columns: 20, rows: 4, sync: true });
+		vt.term.write("stale host text");
+		vt.writer.start({ row: 0, col: 0 });
+		vt.present({ viewport: [""], cursor: null });
+		expect(vt.screen()[0]).toBe("");
+
+		const vt2 = new Vt({ columns: 20, rows: 4, sync: true });
+		vt2.term.write("row0\r\nstale row 1\x1b[H");
+		vt2.writer.start({ row: 0, col: 0 });
+		vt2.present({ viewport: ["live"], cursor: null });
+		vt2.present({ viewport: ["live", ""], cursor: null });
+		expect(vt2.screen().slice(0, 2)).toEqual(["live", ""]);
+	});
+
+	it("shifts synchronized inline rows on history retirement or >=3 changed rows, and skips shifts for 1-2 row edits", () => {
+		const vt = new Vt({ columns: 30, rows: 6, sync: true });
+		vt.present({ viewport: ["r0", "r1", "r2", "r3", "dock0", "dock1"], cursor: null });
+
+		// 1-2 row edit: rewrites in place without DL/IL.
+		const smallMark = vt.writes.length;
+		vt.present({ viewport: ["r0", "r1-edit", "r2", "r3", "dock0", "dock1"], cursor: null });
+		expect(vt.since(smallMark)).not.toMatch(/\x1b\[\d*[LM]/);
+
+		// History retirement shifts surviving viewport rows.
+		const shiftMark = vt.writes.length;
+		vt.present({
+			history: { id: 1, rows: ["r0", "r1-edit"] },
+			viewport: ["r2", "r3", "r4", "r5", "dock0", "dock1"],
+			cursor: null,
+		});
+		expect(vt.since(shiftMark)).toMatch(/\x1b\[\d*[LM]/);
+		expect(vt.transcript()).toEqual(["r0", "r1-edit", "r2", "r3", "r4", "r5", "dock0", "dock1"]);
+	});
+
+	it("skips DECSTBM scrolling on fullscreen frames carrying images or OSC 66 multicell rows", () => {
+		const vt = new Vt({ columns: 30, rows: 8, sync: true });
+		const osc66Rows = ["\x1b]66;s=2;Big\x1b\\", "", "line-2", "line-3", "line-4", "line-5", "line-6", "dock"];
+		vt.present({ viewport: [], fullscreen: osc66Rows, cursor: null });
+		const mark = vt.writes.length;
+		const scrolled = ["\x1b]66;s=2;Big\x1b\\", "", "line-3", "line-4", "line-5", "line-6", "line-7", "dock"];
+		vt.present({ viewport: [], fullscreen: scrolled, cursor: null });
+		expect(vt.since(mark)).not.toMatch(/\x1b\[\d+;\d+r/);
+		expect(vt.screen()[2]).toBe("line-3");
+		expect(vt.screen()[6]).toBe("line-7");
 	});
 });
