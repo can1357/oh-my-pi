@@ -3112,11 +3112,44 @@ export class SessionMaintenance {
 
 	#estimatePrePromptContextTokens(messages: AgentMessage[], contextWindow: number): number {
 		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: messages });
-		const localEstimate = this.#estimateStoredContextTokens(messages);
+		const unswappedArchiveTokens = this.#unswappedArchiveTokens();
+		const localEstimate = this.#estimateStoredContextTokens(messages) + (unswappedArchiveTokens ?? 0);
 		// Floor by the local estimate: a payload-shrinking before_provider_request
 		// hook deflates the provider-anchored breakdown, which must not suppress
-		// pre-prompt compaction (see #estimateStoredContextTokens).
-		return compactionContextTokens(breakdown?.usedTokens ?? 0, localEstimate);
+		// pre-prompt compaction (see #estimateStoredContextTokens). A breakdown no
+		// provider usage anchors counts the live archive's frames, which this
+		// reader is not sent.
+		const breakdownTokens =
+			unswappedArchiveTokens !== undefined && !breakdown?.anchored ? 0 : (breakdown?.usedTokens ?? 0);
+		return compactionContextTokens(breakdownTokens, localEstimate);
+	}
+
+	/**
+	 * Tokens the live messages gain counted as the active model reads them: a
+	 * reader of text in place of frames gets each snapcompact archive as text,
+	 * which {@link renderArchiveForModel} swaps in only at the next model call
+	 * (a resumed session's live summary still carries frames). Checks only
+	 * messages past the prefix that call already swapped; `undefined` when none
+	 * differs.
+	 */
+	#unswappedArchiveTokens(): number | undefined {
+		const model = this.#model;
+		if (!model) return undefined;
+		const reader = archiveReader(model);
+		if (!reader.withoutFrames) return undefined;
+		const live = this.#host.messages();
+		const unscanned = live.slice(this.#summaryScanStart(live, this.#summaryScanKey(model, reader)));
+		const read = this.#messagesAsRead(unscanned, this.#host.sessionManager.getBranchView(), model);
+		if (read === unscanned) return undefined;
+		const opts = { excludeEncryptedReasoning: true } as const;
+		let tokens = 0;
+		read.forEach((message, index) => {
+			const stored = unscanned[index]!;
+			if (message !== stored) {
+				tokens += this.#tokenizer.countMessage(message, opts) - this.#tokenizer.countMessage(stored, opts);
+			}
+		});
+		return tokens;
 	}
 
 	/**
@@ -5024,7 +5057,9 @@ export class SessionMaintenance {
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(sentMessages, { excludeEncryptedReasoning: true });
+				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
+					excludeEncryptedReasoning: true,
+				});
 			return readerTokens <= fitBudget;
 		}
 		// Provider usage carries the reasoning the active model's request replayed,
@@ -5443,8 +5478,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model) return;
 		const reader = archiveReader(model);
-		// The views a scan swapped in were fitted to this model's window (#viewWithoutFrames).
-		const scanKey = `${reader.key}|${model.provider}/${model.id}|${this.#archiveTextBudget(model)}`;
+		const scanKey = this.#summaryScanKey(model, reader);
 		const lists = activeMessages
 			? [this.#host.agent.state.messages, activeMessages]
 			: [this.#host.agent.state.messages];
@@ -5480,6 +5514,11 @@ export class SessionMaintenance {
 	#summaryScanStart(list: readonly AgentMessage[], scanKey: string): number {
 		const scan = this.#summaryScans.get(list);
 		return scan?.key === scanKey && scan.first === list[0] && scan.length <= list.length ? scan.length : 0;
+	}
+
+	/** Key of a summary scan for `reader`: the views it swaps in are fitted to `model`'s window ({@link #viewWithoutFrames}). */
+	#summaryScanKey(model: Model, reader: ArchiveReader): string {
+		return `${reader.key}|${model.provider}/${model.id}|${this.#archiveTextBudget(model)}`;
 	}
 
 	/**

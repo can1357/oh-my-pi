@@ -290,9 +290,11 @@ describe("snapcompact archive read by another model", () => {
 
 		await reader.session.setModel(deepseekFlash);
 		await reader.session.prompt("What is in this image?", { images: [IMAGE] });
-		const { text, images } = requestContent(reader.mock.calls.at(-1)?.context.messages);
-		// The image the user attached; no archive frames beside it.
+		const sent = reader.mock.calls.at(-1)?.context.messages ?? [];
+		const { text, images } = requestContent(sent);
+		// The image the user attached, in the user's own turn; no archive frames beside it.
 		expect(images).toHaveLength(1);
+		expect(requestContent(sent.slice(-1)).images).toEqual(images);
 		expectText(text, [...TEXT_WITH_REASONING.contains!, imagedReply(reader.archive)], TEXT_WITH_REASONING.absent);
 		expectOriginalIntact(reader);
 	});
@@ -312,4 +314,68 @@ describe("snapcompact archive read by another model", () => {
 		await session.compact(undefined, { mode: "snapcompact" });
 		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(2);
 	});
+
+	it.each([
+		// One frame in front of ~33,000 tokens of kept source: the text DeepSeek reads costs more than the frame.
+		{ side: "compacts first once", frameCount: 1, lines: 6_000, atRequest: { attempts: 1, compactions: 2 } },
+		// Four frames in front of ~1,100 tokens: the text costs less than the frames.
+		{ side: "does not compact first until", frameCount: 4, lines: 200, atRequest: { attempts: 0, compactions: 1 } },
+	])(
+		"$side the archive text DeepSeek V4.1 Flash reads after a resume crosses the trigger",
+		async ({ frameCount, lines, atRequest }) => {
+			const sessionManager = SessionManager.inMemory();
+			const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
+			const text = "archived history line\n".repeat(lines);
+			const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 4, rows: 2, chars: 8 };
+			sessionManager.appendCompaction("Archived onto frames.", undefined, keptId, 40_000, {
+				method: "snapcompact",
+				preserveData: {
+					snapcompact: {
+						frames: Array.from({ length: frameCount }, () => frame),
+						text,
+						textHead: text.slice(0, 100),
+						textTail: text.slice(-100),
+						totalChars: 200 + 8 * frameCount,
+						truncatedChars: 0,
+					},
+				},
+			});
+			sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
+			const { session, agent, mock } = startSession(sessionManager, deepseekFlash, {
+				"compaction.enabled": true,
+				"compaction.thresholdTokens": 40_000,
+				"compaction.methodOrder": ["snapcompact"],
+				"compaction.autoContinue": false,
+				"compaction.asyncEnabled": false,
+				"compaction.keepRecentTokens": 1,
+				"contextPromotion.enabled": false,
+			});
+			// No model call yet, so the live summary still carries the frames.
+			const framed = agent.tokenizer.countMessages(session.messages);
+			const read = agent.tokenizer.countMessages(
+				await session.convertMessagesToLlm(session.messages, undefined, deepseekFlash),
+			);
+			// A prompt that crosses the trigger counted one way and not the other.
+			expect(Math.abs(read - framed)).toBeGreaterThan(4_000);
+			expect(read > framed).toBe(atRequest.attempts === 1);
+			const sentence = "the quick brown fox jumps over the lazy dog. ";
+			const promptTokens = 40_000 - Math.round((framed + read) / 2);
+			const prompt = sentence.repeat(Math.ceil(promptTokens / agent.tokenizer.countTokens(sentence)));
+			let attempts = 0;
+			session.subscribe(event => {
+				if (event.type === "auto_compaction_start") attempts++;
+			});
+			let seen: typeof atRequest | undefined;
+			mock.push(() => {
+				seen = {
+					attempts,
+					compactions: sessionManager.getBranch().filter(entry => entry.type === "compaction").length,
+				};
+				return { content: ["ok"] };
+			});
+
+			await session.prompt(prompt);
+			expect(seen).toEqual(atRequest);
+		},
+	);
 });
