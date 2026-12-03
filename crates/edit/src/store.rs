@@ -305,6 +305,7 @@ impl EditStore {
 			.and_modify(|history| previous_bytes = history.retained_bytes(path_bytes))
 			.or_insert_with(|| PathHistory { versions: Vec::new(), touched });
 		history.touched = touched;
+		let mut retired = None;
 		let stored = if let Some(index) = history
 			.versions
 			.iter()
@@ -323,7 +324,9 @@ impl EditStore {
 				},
 				carried:  Vec::new(),
 			});
-			history.versions.truncate(max_versions);
+			if history.versions.len() > max_versions {
+				retired = history.versions.pop();
+			}
 			history.versions.first_mut()
 		} else {
 			None
@@ -339,6 +342,9 @@ impl EditStore {
 		}
 		let current_bytes = history.retained_bytes(path_bytes);
 		state.retained_bytes = state.retained_bytes - previous_bytes + current_bytes;
+		if let Some(retired) = retired {
+			retire(&mut state, path, std::slice::from_ref(&retired));
+		}
 		evict(&mut state);
 		hash
 	}
@@ -742,14 +748,14 @@ fn evict(state: &mut StoreState) {
 		};
 		if let Some((path, history)) = state.histories.remove_entry(&oldest) {
 			state.retained_bytes -= history.retained_bytes(path.capacity());
-			retire(state, &path, &history);
+			retire(state, &path, &history.versions);
 		}
 	}
 }
 
-/// Keep what the session displayed of each version of an evicted history.
-fn retire(state: &mut StoreState, path: &Location, history: &PathHistory) {
-	for version in &history.versions {
+/// Keep what the session displayed of each evicted version.
+fn retire(state: &mut StoreState, path: &Location, versions: &[StoredSnapshot]) {
+	for version in versions {
 		let Some(seen) = version
 			.snapshot
 			.seen_lines
@@ -938,6 +944,18 @@ mod tests {
 			BTreeSet::from([90]),
 			"other content regains nothing"
 		);
+	}
+
+	#[test]
+	fn rereading_a_version_evicted_by_the_per_path_limit_restores_seen_lines() {
+		let store = EditStore::with_limits(4, 1, DEFAULT_MAX_TOTAL_BYTES);
+		let path = &disk("read.txt");
+		let tag = store.record(path, "x\nx", Some(&[1]));
+		store.record(path, "y\ny", Some(&[2]));
+		assert!(store.by_hash(path, &tag).is_none());
+
+		store.record(path, "x\nx", Some(&[2]));
+		assert_eq!(*store.head(path).unwrap().seen_lines.unwrap(), BTreeSet::from([1, 2]));
 	}
 
 	#[test]
