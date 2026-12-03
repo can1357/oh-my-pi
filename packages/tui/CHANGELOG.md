@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.4.2] - 2026-12-03
+
 ### Breaking Changes
 
 - Moved `TerminalIdentity.glyphs` to `TerminalCapabilities.glyphs`. Glyph Protocol confirmations now notify `onCapabilities` listeners.

@@ -20,6 +20,7 @@ export const MENTION_STYLES: Readonly<Record<MentionCategoryId, MentionCategoryS
 	vcs: { symbol: "mention.git", color: "statusLineGitClean" },
 	mcp: { symbol: "mention.mcp", color: "syntaxType" },
 	ssh: { symbol: "mention.ssh", color: "mdLink" },
+	secrets: { symbol: "mention.secret", color: "warning" },
 };
 
 const BY_ID = new Map<string, MentionCategoryStyle>();
