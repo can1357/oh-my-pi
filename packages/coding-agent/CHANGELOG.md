@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed browser `request(id)` returning GraphQL (`application/graphql`) and NDJSON (`application/x-ndjson`) response bodies as `{ base64 }`; a body of another type that declares a `charset` and is valid UTF-8 also reads as text
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

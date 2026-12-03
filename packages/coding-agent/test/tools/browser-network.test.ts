@@ -15,6 +15,26 @@ const server = Bun.serve({
 				return Response.json({ source: "fixture" }, { headers: cors });
 			case "/text":
 				return new Response("response body", { headers: { "content-type": "text/plain", ...cors } });
+			case "/graphql":
+				return new Response(JSON.stringify({ data: { viewer: "fixture" } }), {
+					headers: { "content-type": "application/graphql; charset=UTF-8", ...cors },
+				});
+			case "/ndjson":
+				return new Response('{"n":1}\n{"n":"é"}\n', {
+					headers: { "content-type": "application/x-ndjson", ...cors },
+				});
+			case "/vendor":
+				return new Response('{"kind":"vendor"}', {
+					headers: { "content-type": "application/vnd.example; charset=utf-8", ...cors },
+				});
+			case "/protobuf":
+				return new Response(Uint8Array.from([10, 3, 97, 98, 99]), {
+					headers: { "content-type": "application/x-protobuf", ...cors },
+				});
+			case "/mislabelled":
+				return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]), {
+					headers: { "content-type": "image/png; charset=utf-8", ...cors },
+				});
 			case "/image":
 				return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]), {
 					headers: { "content-type": "image/png", ...cors },
@@ -102,6 +122,26 @@ return { body, seen };`;
 		expect(await call("log", "harStop", { path: harPath })).toBe(harPath);
 		const har = JSON.parse(await Bun.file(harPath).text()) as { log: { entries: unknown[] } };
 		expect(har.log.entries).toHaveLength(2);
+	});
+
+	test("reads bodies of text types and declared-charset UTF-8 as text, binary bodies as base64", async () => {
+		const { run, call } = await openTab("bodies");
+		await call("bodies", "clearRequests");
+		const paths = ["/graphql", "/ndjson", "/vendor", "/protobuf", "/mislabelled"];
+		await run("bodies", fetchAll(paths.map(pathname => `${baseUrl}${pathname}`)));
+		const logged = await call<{ id: string; url: string }[]>("bodies", "requests");
+		const bodies: Record<string, unknown> = {};
+		for (const pathname of paths) {
+			const record = logged.find(request => request.url.endsWith(pathname));
+			bodies[pathname] = (await call<{ body?: unknown }>("bodies", "request", record!.id)).body;
+		}
+		expect(bodies).toEqual({
+			"/graphql": '{"data":{"viewer":"fixture"}}',
+			"/ndjson": '{"n":1}\n{"n":"é"}\n',
+			"/vendor": '{"kind":"vendor"}',
+			"/protobuf": { base64: Buffer.from([10, 3, 97, 98, 99]).toString("base64") },
+			"/mislabelled": { base64: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64") },
+		});
 	});
 
 	test("enforces allowed_domains and logs blocked cross-host fetches", async () => {

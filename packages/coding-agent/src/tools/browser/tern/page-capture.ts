@@ -123,10 +123,13 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 
 	// Network: fetch and XHR observer with routes.
 	const LIMIT = 1024 * 1024;
-	const textual = type => {
+	// A textual type, or a declared charset over valid UTF-8 (a body cut at LIMIT may end inside a character).
+	const textual = (type, bytes, cut) => {
 		const base = String(type || "").split(";")[0].trim().toLowerCase();
-		return base.startsWith("text/") || base.endsWith("+json") || base.endsWith("+xml") ||
-			["application/json", "application/javascript", "application/xml", "application/x-www-form-urlencoded", "image/svg+xml"].includes(base);
+		if (base.startsWith("text/") || base.endsWith("+json") || base.endsWith("+xml") ||
+			["application/json", "application/x-ndjson", "application/graphql", "application/javascript", "application/xml", "application/x-www-form-urlencoded", "image/svg+xml"].includes(base)) return true;
+		if (!/;\s*charset\s*=/i.test(String(type || ""))) return false;
+		try { new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: cut }); return true; } catch { return false; }
 	};
 	const headerRecord = headers => {
 		const out = {};
@@ -137,14 +140,15 @@ export const TERN_CAPTURE_INSTALLER = String.raw`function (config) {
 	const remember = (id, bytes, contentType, knownSize) => {
 		const size = Math.max(bytes.byteLength, knownSize || 0);
 		const capped = bytes.byteLength > LIMIT ? bytes.subarray(0, LIMIT) : bytes;
+		const isText = textual(contentType, capped, size > LIMIT);
 		let value;
-		if (textual(contentType)) value = new TextDecoder().decode(capped);
+		if (isText) value = new TextDecoder().decode(capped);
 		else {
 			let binary = "";
 			for (let index = 0; index < capped.length; index += 0x8000) binary += String.fromCharCode.apply(null, capped.subarray(index, index + 0x8000));
 			value = { base64: btoa(binary) };
 		}
-		state.bodies.set(id, { value, contentType: contentType || "application/octet-stream", truncated: size > LIMIT, bytes: size, isText: textual(contentType) });
+		state.bodies.set(id, { value, contentType: contentType || "application/octet-stream", truncated: size > LIMIT, bytes: size, isText });
 		while (state.bodies.size > 200) state.bodies.delete(state.bodies.keys().next().value);
 	};
 	const rememberText = (id, body, contentType) => remember(id, new TextEncoder().encode(body), contentType);
