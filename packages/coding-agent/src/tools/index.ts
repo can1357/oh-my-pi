@@ -51,35 +51,11 @@ export type { VibeToolDetails } from "./details/vibe";
 export * from "./write";
 export * from "./tool-commands";
 export * from "./yield";
-
-export type { AskToolDetails } from "./details/ask";
-// Issue #12680: extensions that shadow the built-in ask tool reach its
-// presenter through the injected pi.pi namespace (the root barrel of this package).
+export type * from "./details/ask";
+// Issue #12680: extensions shadowing the built-in ask tool reach its presenter through pi.pi (the root barrel).
 export { askPresenter } from "../ui/tools/ask";
-export type {
-	TodoStatus,
-	TodoOperation,
-	TodoItem,
-	TodoPhase,
-	TodoCompletionTransition,
-	TodoToolDetails,
-	CollapsedTodoSelection,
-} from "./details/todo";
-export type { ThinkRenderArgs } from "./details/think";
+export type * from "./details/todo";
+export type * from "./details/think";
 export type { ResolutionCommandName, ResolveDetails } from "./details/resolve";
-export type {
-	GhToolDetails,
-	GhPrCheckoutSummary,
-	GhRunWatchJobDetails,
-	GhRunWatchRunDetails,
-	GhRunWatchFailedLogDetails,
-	GhRunWatchViewDetails,
-} from "./details/github";
-
-export type {
-	GlToolDetails,
-	GlMrCheckoutSummary,
-	GlPipelineWatchJobDetails,
-	GlPipelineWatchFailedLogDetails,
-	GlPipelineWatchViewDetails,
-} from "./details/gitlab";
+export type * from "./details/github";
+export type * from "./details/gitlab";

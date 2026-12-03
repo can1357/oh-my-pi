@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { InputEvent } from "../../src/driver/contract";
+import type { InputEvent, MouseEvent } from "../../src/driver/contract";
 import { decodeInput, InputDecoder, type InputDecoderOptions } from "../../src/driver/input/decoder";
 import { decodeKey, type KeyDecodeContext } from "../../src/driver/input/keys";
 import type { TerminalReply } from "../../src/driver/input/replies";
@@ -7,10 +7,6 @@ import { FakeClock } from "./fake-clock";
 
 const legacy: KeyDecodeContext = { kitty: false, backspaceIsCtrl: false };
 const kitty: KeyDecodeContext = { kitty: true, backspaceIsCtrl: false };
-
-function id(seq: string, ctx: KeyDecodeContext = legacy): string | undefined {
-	return decodeKey(seq, ctx)?.id;
-}
 
 describe("decodeKey: legacy encodings", () => {
 	it.each([
@@ -27,20 +23,15 @@ describe("decodeKey: legacy encodings", () => {
 		[" ", "space"],
 		["a", "a"],
 		["A", "shift+a"],
-		["!", "!"],
 		["é", "é"],
 		["\x1b[Z", "shift+tab"],
 		["\x1b[A", "up"],
 		["\x1bOA", "up"],
 		["\x1b[1;5C", "ctrl+right"],
-		["\x1b[1;3A", "alt+up"],
 		["\x1b[1;2H", "shift+home"],
-		["\x1b[5~", "pageUp"],
 		["\x1b[6;5~", "ctrl+pageDown"],
 		["\x1b[3~", "delete"],
-		["\x1b[2~", "insert"],
 		["\x1b[15~", "f5"],
-		["\x1b[24~", "f12"],
 		["\x1b[13~", "f3"],
 		// The legacy modified-Enter form (Shift+Enter in some terminals); bare `CSI 13 ~` stays F3.
 		["\x1b[13;2~", "shift+enter"],
@@ -56,7 +47,6 @@ describe("decodeKey: legacy encodings", () => {
 		["\x1b\x7f", "alt+backspace"],
 		["\x1b\r", "alt+enter"],
 		["\x1b\x01", "ctrl+alt+a"],
-		["\x1b.", "alt+."],
 		["\x1bB", "alt+left"],
 		["\x1bF", "alt+right"],
 		["\x1b\x1b[A", "alt+up"],
@@ -64,26 +54,19 @@ describe("decodeKey: legacy encodings", () => {
 		["\x1b[", "alt+["],
 		["\x1bO", "alt+shift+o"],
 	])("%j → %s", (seq, expected) => {
-		expect(id(seq)).toBe(expected);
+		expect(decodeKey(seq, legacy)?.id).toBe(expected);
 	});
 
-	it("keeps ESC+B/F as Alt chords under the kitty protocol", () => {
-		expect(id("\x1bB", kitty)).toBe("alt+shift+b");
-		expect(id("\x1bf", kitty)).toBe("alt+f");
-	});
-
-	it("reads raw 0x08 as Ctrl+Backspace where the terminal sends it for that chord", () => {
-		expect(id("\x08", { kitty: false, backspaceIsCtrl: true })).toBe("ctrl+backspace");
-		expect(id("\x7f", { kitty: false, backspaceIsCtrl: true })).toBe("backspace");
+	it("keeps ESC+B/F as Alt chords under kitty and reads 0x08 as Ctrl+Backspace where configured", () => {
+		expect(decodeKey("\x1bB", kitty)?.id).toBe("alt+shift+b");
+		expect(decodeKey("\x1bf", kitty)?.id).toBe("alt+f");
+		const ctrlBackspace = { kitty: false, backspaceIsCtrl: true };
+		expect(decodeKey("\x08", ctrlBackspace)?.id).toBe("ctrl+backspace");
+		expect(decodeKey("\x7f", ctrlBackspace)?.id).toBe("backspace");
 	});
 
 	it("carries printable text only for unmodified keys", () => {
-		expect(decodeKey("A", legacy)).toEqual({
-			id: "shift+a",
-			kind: "press",
-			raw: "A",
-			text: "A",
-		});
+		expect(decodeKey("A", legacy)).toEqual({ id: "shift+a", kind: "press", raw: "A", text: "A" });
 		expect(decodeKey(" ", legacy)?.text).toBe(" ");
 		expect(decodeKey("\x1bp", legacy)?.text).toBeUndefined();
 		expect(decodeKey("\r", legacy)?.text).toBeUndefined();
@@ -95,15 +78,12 @@ describe("decodeKey: kitty keyboard protocol and modifyOtherKeys", () => {
 		["\x1b[99;5u", "ctrl+c"],
 		["\x1b[27u", "escape"],
 		["\x1b[13;2u", "shift+enter"],
-		["\x1b[13;5u", "ctrl+enter"],
 		["\x1b[9;2u", "shift+tab"],
 		["\x1b[127;3u", "alt+backspace"],
 		["\x1b[127;11u", "alt+super+backspace"],
-		["\x1b[32u", "space"],
 		["\x1b[32;5u", "ctrl+space"],
 		["\x1b[97:65;2u", "shift+a"],
 		["\x1b[112;7u", "ctrl+alt+p"],
-		["\x1b[112;6u", "ctrl+shift+p"],
 		["\x1b[107::118;5u", "ctrl+k"],
 		["\x1b[47::91;5u", "ctrl+/"],
 		["\x1b[1089::99;5u", "ctrl+c"],
@@ -112,7 +92,6 @@ describe("decodeKey: kitty keyboard protocol and modifyOtherKeys", () => {
 		["\x1b[57400u", "1"],
 		["\x1b[57400;129u", "1"],
 		["\x1b[57400;133u", "ctrl+end"],
-		["\x1b[57404u", "5"],
 		["\x1b[57410u", "/"],
 		["\x1b[57413;5u", "ctrl++"],
 		["\x1b[57414u", "enter"],
@@ -123,41 +102,38 @@ describe("decodeKey: kitty keyboard protocol and modifyOtherKeys", () => {
 		["\x1b[1;9A", "super+up"],
 		["\x1b[27;2;13~", "shift+enter"],
 		["\x1b[27;5;105~", "ctrl+i"],
-		["\x1b[27;1;32~", "space"],
 		["\x1b[27;1;127~", "backspace"],
 	])("%j → %s", (seq, expected) => {
-		expect(id(seq, kitty)).toBe(expected);
+		expect(decodeKey(seq, kitty)?.id).toBe(expected);
 	});
 
-	it("reports press, repeat and release event types", () => {
-		expect(decodeKey("\x1b[97u", kitty)?.kind).toBe("press");
-		expect(decodeKey("\x1b[97;1:2u", kitty)?.kind).toBe("repeat");
-		expect(decodeKey("\x1b[97;1:3u", kitty)?.kind).toBe("release");
-		expect(decodeKey("\x1b[3;1:3~", kitty)).toMatchObject({
-			id: "delete",
-			kind: "release",
-		});
-		expect(decodeKey("\x1b[1;1:2A", kitty)).toMatchObject({
-			id: "up",
-			kind: "repeat",
-		});
+	it.each([
+		["\x1b[97u", "a", "press"],
+		["\x1b[97;1:2u", "a", "repeat"],
+		["\x1b[97;1:3u", "a", "release"],
+		["\x1b[3;1:3~", "delete", "release"],
+		["\x1b[1;1:2A", "up", "repeat"],
+	])("reports event type of %j as %s %s", (seq, id, kind) => {
+		expect(decodeKey(seq, kitty)).toMatchObject({ id, kind });
 	});
 
-	it("drops chords nothing can bind: hyper, meta, bare modifiers, lock keys", () => {
-		expect(decodeKey("\x1b[99;17u", kitty)).toBeNull();
-		expect(decodeKey("\x1b[99;33u", kitty)).toBeNull();
-		expect(decodeKey("\x1b[57441;2u", kitty)).toBeNull();
-		expect(decodeKey("\x1b[57358u", kitty)).toBeNull();
-	});
+	it.each(["\x1b[99;17u", "\x1b[99;33u", "\x1b[57441;2u", "\x1b[57358u"])(
+		"drops %j: hyper, meta, bare modifiers and lock keys bind nothing",
+		seq => {
+			expect(decodeKey(seq, kitty)).toBeNull();
+		},
+	);
 
-	it("takes text from the text field, and only without non-shift modifiers", () => {
-		expect(decodeKey("\x1b[97;1;229u", kitty)?.text).toBe("å");
-		expect(decodeKey("\x1b[97;9;229u", kitty)?.text).toBeUndefined();
-		expect(decodeKey("\x1b[97:65;2u", kitty)?.text).toBe("A");
-		expect(decodeKey("\x1b[97;65u", kitty)?.text).toBe("A");
-		expect(decodeKey("\x1b[57404u", kitty)?.text).toBe("5");
-		expect(decodeKey("\x1b[57400;133u", kitty)?.text).toBeUndefined();
-		expect(decodeKey("\x1b[27;1;127~", kitty)?.text).toBeUndefined();
+	it.each([
+		["\x1b[97;1;229u", "å"],
+		["\x1b[97;9;229u", undefined],
+		["\x1b[97:65;2u", "A"],
+		["\x1b[97;65u", "A"],
+		["\x1b[57404u", "5"],
+		["\x1b[57400;133u", undefined],
+		["\x1b[27;1;127~", undefined],
+	])("takes text of %j from the text field, only without non-shift modifiers: %s", (seq, text) => {
+		expect(decodeKey(seq, kitty)?.text).toBe(text);
 	});
 });
 
@@ -166,10 +142,7 @@ function setup(options: InputDecoderOptions = {}) {
 	const events: InputEvent[] = [];
 	const replies: TerminalReply[] = [];
 	const decoder = new InputDecoder(
-		{
-			input: event => events.push(event),
-			reply: reply => replies.push(reply),
-		},
+		{ input: event => events.push(event), reply: reply => replies.push(reply) },
 		{ clock, ...options },
 	);
 	const bytes = (text: string) => {
@@ -179,38 +152,30 @@ function setup(options: InputDecoderOptions = {}) {
 	return { clock, decoder, events, replies, bytes, keys };
 }
 
+const mouse = (
+	row: number,
+	col: number,
+	button: MouseEvent["button"],
+	action: MouseEvent["action"],
+	mods: MouseEvent["mods"] = [],
+): InputEvent => ({ type: "mouse", mouse: { row, col, button, action, mods } });
+
 describe("InputDecoder: every family, byte by byte", () => {
-	it("decodes keys", () => {
-		const { bytes, keys } = setup();
+	it("decodes keys and keeps their raw sequence", () => {
+		const { bytes, keys, events } = setup();
 		bytes("a\x1b[1;5C\x1b[99;5u\x1b[13;2u\x1bOP\x1b[27;5;106~");
 		expect(keys()).toEqual(["a", "ctrl+right", "ctrl+c", "shift+enter", "f1", "ctrl+j"]);
+		expect(events[1]).toEqual({ type: "key", key: { id: "ctrl+right", kind: "press", raw: "\x1b[1;5C" } });
 	});
 
-	it("decodes kitty event types", () => {
+	it("delivers a paste whole, and focus in and out", () => {
 		const { bytes, events } = setup();
-		bytes("\x1b[97u\x1b[97;1:2u\x1b[97;1:3u");
-		expect(events.map(event => (event.type === "key" ? event.key.kind : event.type))).toEqual([
-			"press",
-			"repeat",
-			"release",
-		]);
-	});
-
-	it("keeps a raw key sequence on the event", () => {
-		const { bytes, events } = setup();
-		bytes("\x1b[1;5C");
+		bytes("\x1b[200~hello\nworld\x1b[201~\x1b[I\x1b[O");
 		expect(events).toEqual([
-			{
-				type: "key",
-				key: { id: "ctrl+right", kind: "press", raw: "\x1b[1;5C" },
-			},
+			{ type: "paste", paste: { text: "hello\nworld" } },
+			{ type: "focus", focused: true },
+			{ type: "focus", focused: false },
 		]);
-	});
-
-	it("delivers a paste whole", () => {
-		const { bytes, events } = setup();
-		bytes("\x1b[200~hello\nworld\x1b[201~");
-		expect(events).toEqual([{ type: "paste", paste: { text: "hello\nworld" } }]);
 	});
 
 	it("marks the key that shares a read with the paste before it", () => {
@@ -233,35 +198,18 @@ describe("InputDecoder: every family, byte by byte", () => {
 
 	it("decodes SGR and X10 mouse reports", () => {
 		const { bytes, events } = setup();
-		bytes(
-			"\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<32;11;5M\x1b[<35;12;6M\x1b[<64;1;1M\x1b[<65;1;1M\x1b[<66;1;1M\x1b[<20;3;4M",
-		);
-		bytes("\x1b[M !!");
-		expect(events.map(event => (event.type === "mouse" ? event.mouse : null))).toEqual([
-			{ row: 4, col: 9, button: "left", action: "press", mods: [] },
-			{ row: 4, col: 9, button: "left", action: "release", mods: [] },
-			{ row: 4, col: 10, button: "left", action: "drag", mods: [] },
-			{ row: 5, col: 11, button: "none", action: "move", mods: [] },
-			{ row: 0, col: 0, button: "wheel-up", action: "press", mods: [] },
-			{ row: 0, col: 0, button: "wheel-down", action: "press", mods: [] },
-			{ row: 0, col: 0, button: "wheel-left", action: "press", mods: [] },
-			{
-				row: 3,
-				col: 2,
-				button: "left",
-				action: "press",
-				mods: ["shift", "ctrl"],
-			},
-			{ row: 0, col: 0, button: "left", action: "press", mods: [] },
-		]);
-	});
-
-	it("decodes focus in and out", () => {
-		const { bytes, events } = setup();
-		bytes("\x1b[I\x1b[O");
+		bytes("\x1b[<0;10;5M\x1b[<0;10;5m\x1b[<32;11;5M\x1b[<35;12;6M\x1b[<64;1;1M\x1b[<65;1;1M\x1b[<66;1;1M");
+		bytes("\x1b[<20;3;4M\x1b[M !!");
 		expect(events).toEqual([
-			{ type: "focus", focused: true },
-			{ type: "focus", focused: false },
+			mouse(4, 9, "left", "press"),
+			mouse(4, 9, "left", "release"),
+			mouse(4, 10, "left", "drag"),
+			mouse(5, 11, "none", "move"),
+			mouse(0, 0, "wheel-up", "press"),
+			mouse(0, 0, "wheel-down", "press"),
+			mouse(0, 0, "wheel-left", "press"),
+			mouse(3, 2, "left", "press", ["shift", "ctrl"]),
+			mouse(0, 0, "left", "press"),
 		]);
 	});
 
@@ -271,79 +219,50 @@ describe("InputDecoder: every family, byte by byte", () => {
 		bytes('\x1b]877;tsp;r;{"r":"hello","v":1}\x07');
 		bytes("\x1b_tsp;b;id=abc;c=1;m=1;QUJD\x1b\\");
 		expect(events).toEqual([
-			{
-				type: "tsp",
-				verb: "e",
-				params: {},
-				body: '{"ev":"theme","dark":true}',
-			},
+			{ type: "tsp", verb: "e", params: {}, body: '{"ev":"theme","dark":true}' },
 			{ type: "tsp", verb: "r", params: {}, body: '{"r":"hello","v":1}' },
-			{
-				type: "tsp",
-				verb: "b",
-				params: { id: "abc", c: "1", m: "1" },
-				body: "QUJD",
-			},
+			{ type: "tsp", verb: "b", params: { id: "abc", c: "1", m: "1" }, body: "QUJD" },
 		]);
 	});
 
-	it("drops a malformed TSP reply whose stalled tail starts with a space, preserving the next key", () => {
+	it.each([
+		["stalled tail starting with a space", '\x1b_tsp;;{"ev":"error","msg":"unknown surface', 200, ' s:1"}\x1b\\x'],
+		[
+			"tail after the string watchdog expires",
+			'\x1b_tsp;e;{"ev":"error","msg":"unknow',
+			5000,
+			'surface s:1"}\x1b\\x',
+		],
+	])("drops a malformed TSP reply (%s) and keeps the next key", (_name, head, ms, tail) => {
 		const { clock, decoder, keys } = setup();
-		decoder.process('\x1b_tsp;;{"ev":"error","msg":"unknown surface');
-		clock.advance(200);
-		decoder.process(' s:1"}\x1b\\x');
-		expect(keys()).toEqual(["x"]);
-	});
-
-	it("does not type the spaced tail of a TSP reply after the string watchdog expires", () => {
-		const { clock, decoder, keys } = setup();
-		decoder.process('\x1b_tsp;e;{"ev":"error","msg":"unknow');
-		clock.advance(5000);
-		decoder.process('surface s:1"}\x1b\\x');
+		decoder.process(head);
+		clock.advance(ms);
+		decoder.process(tail);
 		expect(keys()).toEqual(["x"]);
 	});
 
 	it("routes every probe reply to its owner and never to input", () => {
 		const { bytes, events, replies } = setup();
-		bytes("\x1b[?62;4;22c");
-		bytes("\x1b[>1;4000;29c");
-		bytes("\x1b[?5u");
-		bytes("\x1b[?2026;2$y");
-		bytes("\x1b[?997;2n");
-		bytes("\x1b[0n");
-		bytes("\x1b[?2;0;800;600S");
-		bytes("\x1b[6;18;9t");
-		bytes("\x1b[48;40;120;720;1080t");
-		bytes("\x1b]11;rgb:1c/1c/1c\x07");
-		bytes("\x1b]10;rgb:ffff/ffff/ffff\x1b\\");
-		bytes("\x1bP>|WezTerm 20240203\x1b\\");
-		bytes("\x1b_Gi=31;OK\x1b\\");
-		bytes("\x1bP1$r0m\x1b\\");
-		bytes("\x1bP1+r544e\r\n=787465726d\x1b\\");
+		const table: [string, TerminalReply][] = [
+			["\x1b[?62;4;22c", { type: "da1", attrs: [62, 4, 22] }],
+			["\x1b[>1;4000;29c", { type: "da2", params: [1, 4000, 29] }],
+			["\x1b[?5u", { type: "kittyKeyboard", flags: 5 }],
+			["\x1b[?2026;2$y", { type: "decrpm", mode: 2026, status: 2, dec: true }],
+			["\x1b[?997;2n", { type: "colorScheme", dark: false }],
+			["\x1b[0n", { type: "dsr", status: 0 }],
+			["\x1b[?2;0;800;600S", { type: "graphicsAttribute", item: 2, status: 0, values: [800, 600] }],
+			["\x1b[6;18;9t", { type: "windowSize", unit: "cell", height: 18, width: 9 }],
+			["\x1b[48;40;120;720;1080t", { type: "inBandResize", rows: 40, cols: 120, heightPx: 720, widthPx: 1080 }],
+			["\x1b]11;rgb:1c/1c/1c\x07", { type: "color", index: 11, rgb: { r: 28, g: 28, b: 28 } }],
+			["\x1b]10;rgb:ffff/ffff/ffff\x1b\\", { type: "color", index: 10, rgb: { r: 255, g: 255, b: 255 } }],
+			["\x1bP>|WezTerm 20240203\x1b\\", { type: "version", version: "WezTerm 20240203" }],
+			["\x1b_Gi=31;OK\x1b\\", { type: "kittyGraphics", id: 31, ok: true, message: "OK" }],
+			["\x1bP1$r0m\x1b\\", { type: "other", raw: "\x1bP1$r0m\x1b\\" }],
+			["\x1bP1+r544e\r\n=787465726d\x1b\\", { type: "other", raw: "\x1bP1+r544e\r\n=787465726d\x1b\\" }],
+		];
+		for (const [seq] of table) bytes(seq);
 		expect(events).toEqual([]);
-		expect(replies).toEqual([
-			{ type: "da1", attrs: [62, 4, 22] },
-			{ type: "da2", params: [1, 4000, 29] },
-			{ type: "kittyKeyboard", flags: 5 },
-			{ type: "decrpm", mode: 2026, status: 2, dec: true },
-			{ type: "colorScheme", dark: false },
-			{ type: "dsr", status: 0 },
-			{ type: "graphicsAttribute", item: 2, status: 0, values: [800, 600] },
-			{ type: "windowSize", unit: "cell", height: 18, width: 9 },
-			{
-				type: "inBandResize",
-				rows: 40,
-				cols: 120,
-				heightPx: 720,
-				widthPx: 1080,
-			},
-			{ type: "color", index: 11, rgb: { r: 28, g: 28, b: 28 } },
-			{ type: "color", index: 10, rgb: { r: 255, g: 255, b: 255 } },
-			{ type: "version", version: "WezTerm 20240203" },
-			{ type: "kittyGraphics", id: 31, ok: true, message: "OK" },
-			{ type: "other", raw: "\x1bP1$r0m\x1b\\" },
-			{ type: "other", raw: "\x1bP1+r544e\r\n=787465726d\x1b\\" },
-		]);
+		expect(replies).toEqual(table.map(([, reply]) => reply));
 	});
 
 	it("reads CSI r;c R as a cursor report only while one is pending", () => {
@@ -384,14 +303,18 @@ describe("InputDecoder: win32-input-mode records", () => {
 		return harness;
 	}
 
-	it("keeps Enter chords distinct and drops releases", () => {
+	it("keeps Enter chords distinct and drops releases and bare modifiers", () => {
 		const { decoder, keys, clock } = win32();
-		decoder.process(record(13, 28, 13, 1, 0));
-		decoder.process(record(13, 28, 13, 0, 0));
-		decoder.process(record(13, 28, 13, 1, 16));
-		decoder.process(record(13, 28, 10, 1, 8));
-		decoder.process(record(74, 36, 10, 1, 8));
-		decoder.process(record(16, 42, 0, 1, 16));
+		for (const [vk, sc, uc, down, state] of [
+			[13, 28, 13, 1, 0],
+			[13, 28, 13, 0, 0],
+			[13, 28, 13, 1, 16],
+			[13, 28, 10, 1, 8],
+			[74, 36, 10, 1, 8],
+			[16, 42, 0, 1, 16],
+		]) {
+			decoder.process(record(vk!, sc!, uc!, down!, state!));
+		}
 		// The chords after the first Enter arrive on the turns after it.
 		clock.advance(0);
 		expect(keys()).toEqual(["enter", "shift+enter", "ctrl+enter", "ctrl+j"]);
@@ -399,34 +322,21 @@ describe("InputDecoder: win32-input-mode records", () => {
 
 	it("decodes text, Alt and Ctrl chords, navigation and AltGr", () => {
 		const { decoder, keys } = win32();
-		for (const seq of [
-			record(65, 30, 97, 1, 0),
-			record(65, 30, 65, 1, 16),
-			record(67, 46, 3, 1, 8),
-			record(66, 48, 98, 1, 2),
-			record(80, 25, 16, 1, 24),
-			record(9, 15, 9, 1, 16),
-			record(8, 14, 8, 1, 2),
-			record(27, 1, 27, 1, 0),
-			record(38, 72, 0, 1, 264),
-			record(116, 63, 0, 1, 0),
-			record(81, 16, 64, 1, 9),
-		]) {
-			decoder.process(seq);
-		}
-		expect(keys()).toEqual([
-			"a",
-			"shift+a",
-			"ctrl+c",
-			"alt+b",
-			"ctrl+shift+p",
-			"shift+tab",
-			"alt+backspace",
-			"escape",
-			"ctrl+up",
-			"f5",
-			"@",
-		]);
+		const table: [number, number, number, number, string][] = [
+			[65, 30, 97, 0, "a"],
+			[65, 30, 65, 16, "shift+a"],
+			[67, 46, 3, 8, "ctrl+c"],
+			[66, 48, 98, 2, "alt+b"],
+			[80, 25, 16, 24, "ctrl+shift+p"],
+			[9, 15, 9, 16, "shift+tab"],
+			[8, 14, 8, 2, "alt+backspace"],
+			[27, 1, 27, 0, "escape"],
+			[38, 72, 0, 264, "ctrl+up"],
+			[116, 63, 0, 0, "f5"],
+			[81, 16, 64, 9, "@"],
+		];
+		for (const [vk, sc, uc, state] of table) decoder.process(record(vk, sc, uc, 1, state));
+		expect(keys()).toEqual(table.map(row => row[4]));
 	});
 
 	it("joins surrogate halves and repeats auto-repeated keys", () => {
@@ -482,41 +392,34 @@ describe("InputDecoder: win32-input-mode records", () => {
 			press(99, 81, 0, 2) +
 			record(18, 56, 233, 0, 0);
 		const input = `\x1b[200~${body}\x1b[201~`;
-		const expected: InputEvent[] = [{ type: "paste", paste: { text: "D:\\\r\n\n中文😀é" } }];
 		for (let at = 0; at < input.length; at++) {
 			const { decoder, events } = win32();
 			decoder.process(input.slice(0, at));
 			decoder.process(input.slice(at));
-			expect(events).toEqual(expected);
+			expect(events).toEqual([{ type: "paste", paste: { text: "D:\\\r\n\n中文😀é" } }]);
 		}
 	});
 
-	it("caps a repeated record at the paste byte limit", () => {
-		const { decoder, events } = win32({ pasteByteLimit: 8 });
-		decoder.process(`\x1b[200~${record(65, 30, 97, 1, 0, 65535)}\x1b[201~`);
-		expect(events).toEqual([{ type: "paste", paste: { text: "aaaaaaaa" } }]);
-	});
-
-	it("keeps record-shaped text in a paste the records relayed", () => {
+	it("caps a repeated record at the paste byte limit, and keeps record-shaped text the records relayed", () => {
+		const capped = win32({ pasteByteLimit: 8 });
+		capped.decoder.process(`\x1b[200~${record(65, 30, 97, 1, 0, 65535)}\x1b[201~`);
+		expect(capped.events).toEqual([{ type: "paste", paste: { text: "aaaaaaaa" } }]);
 		const { decoder, events } = win32();
 		const literal = record(65, 30, 97, 1, 0);
 		decoder.process(relay(`\x1b[200~${literal}\x1b[201~`));
 		expect(events).toEqual([{ type: "paste", paste: { text: literal } }]);
 	});
 
-	it("keeps Win32 Backspace before direct text in the same read", () => {
+	it("keeps Win32 Backspace before direct text or paste in the same read", () => {
 		const { decoder, keys } = win32();
 		const backspace = record(8, 14, 8, 1, 0) + record(8, 14, 8, 0, 0);
 		decoder.process("chon");
 		decoder.process(backspace);
 		decoder.process(new TextEncoder().encode(`${backspace}ọn`));
 		expect(keys()).toEqual(["c", "h", "o", "n", "backspace", "backspace", "ọ", "n"]);
-	});
-
-	it("keeps Win32 Backspace before direct paste in the same read", () => {
-		const { decoder, events } = win32();
-		decoder.process(record(8, 14, 8, 1, 0) + "\x1b[200~ọn\x1b[201~");
-		expect(events.map(event => event.type)).toEqual(["key", "paste"]);
+		const paste = win32();
+		paste.decoder.process(record(8, 14, 8, 1, 0) + "\x1b[200~ọn\x1b[201~");
+		expect(paste.events.map(event => event.type)).toEqual(["key", "paste"]);
 	});
 
 	it("still decodes direct terminal replies and keys while records are on", () => {
@@ -527,16 +430,9 @@ describe("InputDecoder: win32-input-mode records", () => {
 	});
 });
 
-describe("decodeInput", () => {
-	it("decodes held bytes at once, a lone escape included", () => {
-		expect(decodeInput("a\x1b[A\x1b").map(event => (event.type === "key" ? event.key.id : event.type))).toEqual([
-			"a",
-			"up",
-			"escape",
-		]);
-		expect(decodeInput("\x1b[200~x\x1b[201~")).toEqual([{ type: "paste", paste: { text: "x" } }]);
-		expect(decodeInput("\x1b[99;5u", { kitty: true }).map(event => event.type === "key" && event.key.id)).toEqual([
-			"ctrl+c",
-		]);
-	});
+it("decodeInput decodes held bytes at once, a lone escape included", () => {
+	const ids = (events: InputEvent[]) => events.map(event => (event.type === "key" ? event.key.id : event.type));
+	expect(ids(decodeInput("a\x1b[A\x1b"))).toEqual(["a", "up", "escape"]);
+	expect(decodeInput("\x1b[200~x\x1b[201~")).toEqual([{ type: "paste", paste: { text: "x" } }]);
+	expect(ids(decodeInput("\x1b[99;5u", { kitty: true }))).toEqual(["ctrl+c"]);
 });

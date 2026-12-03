@@ -46,15 +46,12 @@ describe("user message magic-keyword highlighting", () => {
 		expect(raw).not.toContain("orchestrate");
 	});
 
-	it("does not paint a keyword inside an inline code span", () => {
-		const raw = bubbleRaw({ text: "ship the `orchestrate` helper" });
-		expect(raw).toContain("orchestrate");
-	});
-
-	it("does not paint a keyword inside a fenced code block", () => {
-		const raw = bubbleRaw({ text: "intro\n```\norchestrate\n```" });
-		expect(raw).toContain("orchestrate");
-	});
+	it.each(["ship the `orchestrate` helper", "intro\n```\norchestrate\n```"])(
+		"does not paint a keyword inside code: %p",
+		text => {
+			expect(bubbleRaw({ text })).toContain("orchestrate");
+		},
+	);
 });
 
 describe("user message bubble", () => {

@@ -144,8 +144,11 @@ export class Transcript {
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
-	/** An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row). */
-	onAction: ((act: string) => void) | undefined;
+	/**
+	 * An action no node inside a block handled (`subagents.focus=<id>` from a task card's agent row,
+	 * a fleet button's `tray.stop`), with the value Tern split off it (`act=value` arrives as both).
+	 */
+	onAction: ((act: string, value: string | undefined) => void) | undefined;
 
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();
@@ -372,7 +375,7 @@ export class Transcript {
 	#fallback(node: UiNode): void {
 		const handlers = node.handlers as UiHandlers;
 		handlers.onSelect ??= item => this.onSelect?.(item);
-		handlers.onAction ??= act => this.onAction?.(act);
+		handlers.onAction ??= (act, event) => this.onAction?.(act, event.value);
 	}
 
 	#compact(node: UiNode): boolean {

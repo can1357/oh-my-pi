@@ -2,8 +2,8 @@ import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamGoogleVertex } from "@oh-my-pi/pi-ai/providers/google-vertex";
-import type { AssistantMessageEvent, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { AssistantMessageEvent, Context } from "@oh-my-pi/pi-ai/types";
+import { geminiModel, userMessage } from "./helpers/uai7";
 
 // A Gemini turn that finishes with `finishReason: STOP` but carries only an empty text part —
 // the well-known "empty response" failure. Delivered as-is, the agent receives a blank message
@@ -14,19 +14,14 @@ function sse(...chunks: unknown[]): Response {
 	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
-/** Top-level `candidates` shape (public Generative Language + Vertex). */
-function genaiChunk(text: string): Record<string, unknown> {
-	return {
-		candidates: [{ content: { parts: [{ text }] }, finishReason: "STOP" }],
-		usageMetadata: { promptTokenCount: 10, candidatesTokenCount: text ? 5 : 0, totalTokenCount: 15 },
-	};
+function candidate(parts: unknown[], finishReason?: string) {
+	return { candidates: [{ content: { parts }, finishReason }] };
 }
 
-/** A Gemini finish the SDK's enum lacks: the backend failed to produce a response. */
-function malformedResponseChunk(): Record<string, unknown> {
+function genaiChunk(text: string, finishReason = "STOP") {
 	return {
-		candidates: [{ content: { parts: [{ text: "Partial" }] }, finishReason: "MALFORMED_RESPONSE" }],
-		usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+		...candidate([{ text }], finishReason),
+		usageMetadata: { promptTokenCount: 10, candidatesTokenCount: text ? 5 : 0, totalTokenCount: 15 },
 	};
 }
 
@@ -43,72 +38,57 @@ function textOf(message: { content: Array<{ type: string; text?: string }> }): s
 		.join("");
 }
 
-const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 1 }] };
+const context: Context = { messages: [userMessage("hi", 1)] };
 
-const genaiModel: Model<"google-generative-ai"> = buildModel({
-	id: "gemini-3-flash",
-	name: "Gemini 3 Flash",
-	api: "google-generative-ai",
-	provider: "google",
-	baseUrl: "",
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 32_000,
-});
+const genai = geminiModel("google-generative-ai", { baseUrl: "", reasoning: true });
+const vertex = geminiModel("google-vertex", { provider: "google", reasoning: true });
 
-const vertexModel: Model<"google-vertex"> = buildModel({
-	id: "gemini-3-flash",
-	name: "Gemini 3 Flash (Vertex)",
-	api: "google-vertex",
-	provider: "google",
-	baseUrl: "",
-	reasoning: true,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 200_000,
-	maxTokens: 32_000,
-});
+function startGoogle(chunks: unknown[], acceptEmptyResponse = false) {
+	let calls = 0;
+	const stream = streamGoogle(genai, context, {
+		apiKey: "k",
+		acceptEmptyResponse,
+		fetch: async () => sse(chunks[Math.min(calls++, chunks.length - 1)]),
+	});
+	return { stream, calls: () => calls };
+}
+
+function startVertex(...chunks: unknown[]) {
+	return streamGoogleVertex(vertex, context, {
+		project: "project",
+		location: "location",
+		fetch: async input => {
+			const url = input instanceof Request ? input.url : input.toString();
+			if (url.includes("oauth2.googleapis.com/token") || url.includes("metadata.google.internal")) {
+				return Response.json({ access_token: "token", expires_in: 3600 });
+			}
+			return sse(...chunks);
+		},
+	});
+}
 
 describe("Google empty-response retry (public + Vertex path)", () => {
 	it("retries a STOP-with-empty-text response and delivers the real follow-up content", async () => {
-		let calls = 0;
-		const fetchMock: FetchImpl = async () => {
-			calls += 1;
-			return calls === 1 ? sse(genaiChunk("")) : sse(genaiChunk("Hello!"));
-		};
-
-		const stream = streamGoogle(genaiModel, context, { apiKey: "k", fetch: fetchMock });
-		const { events, starts } = await drain(stream);
+		const { stream, calls } = startGoogle([genaiChunk(""), genaiChunk("Hello!")]);
+		const { starts } = await drain(stream);
 		const result = await stream.result();
-
-		expect(calls).toBe(2); // one empty attempt + one successful retry
+		expect(calls()).toBe(2);
 		expect(starts).toBe(1); // exactly one start across the retry — no duplicate partials
 		expect(result.stopReason).toBe("stop");
 		expect(textOf(result)).toBe("Hello!");
-		void events;
 	});
 
 	it("surfaces an error after exhausting retries when every attempt is empty", async () => {
-		let calls = 0;
-		const fetchMock: FetchImpl = async () => {
-			calls += 1;
-			return sse(genaiChunk(""));
-		};
-
-		const stream = streamGoogle(genaiModel, context, { apiKey: "k", fetch: fetchMock });
+		const { stream, calls } = startGoogle([genaiChunk("")]);
 		const result = await stream.result();
-
-		expect(calls).toBe(3); // MAX_EMPTY_STREAM_RETRIES (2) + 1 initial attempt
+		expect(calls()).toBe(3);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("empty response");
 	});
 
 	it("ends a MALFORMED_RESPONSE finish as a transient error that keeps the turn's usage", async () => {
-		const fetchMock: FetchImpl = async () => sse(malformedResponseChunk());
-
-		const result = await streamGoogle(genaiModel, context, { apiKey: "k", fetch: fetchMock }).result();
+		const { stream } = startGoogle([genaiChunk("Partial", "MALFORMED_RESPONSE")]);
+		const result = await stream.result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.usage.input).toBe(10);
@@ -116,47 +96,18 @@ describe("Google empty-response retry (public + Vertex path)", () => {
 	});
 
 	it("accepts an empty STOP when silence is a valid caller result", async () => {
-		let calls = 0;
-		const fetchMock: FetchImpl = async () => {
-			calls += 1;
-			return sse(genaiChunk(""));
-		};
-
-		const stream = streamGoogle(genaiModel, context, {
-			apiKey: "k",
-			fetch: fetchMock,
-			acceptEmptyResponse: true,
-		});
+		const { stream, calls } = startGoogle([genaiChunk("")], true);
 		const result = await stream.result();
-
-		expect(calls).toBe(1);
+		expect(calls()).toBe(1);
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
 	});
 
 	it("filters out empty text parts at stream end but preserves terminal thought signatures", async () => {
-		const chunks = [
-			{ candidates: [{ content: { parts: [{ text: "Hello" }] } }] },
-			{
-				candidates: [
-					{ content: { parts: [{ text: "", thoughtSignature: "terminal-sig" }] }, finishReason: "STOP" },
-				],
-			},
-		];
-
-		const fetchMock: FetchImpl = async input => {
-			const url = input instanceof Request ? input.url : input.toString();
-			if (url.includes("oauth2.googleapis.com/token") || url.includes("metadata.google.internal")) {
-				return new Response(JSON.stringify({ access_token: "token", expires_in: 3600 }));
-			}
-			return sse(...chunks);
-		};
-
-		const stream = streamGoogleVertex(vertexModel, context, {
-			project: "project",
-			location: "location",
-			fetch: fetchMock,
-		});
+		const stream = startVertex(
+			candidate([{ text: "Hello" }]),
+			candidate([{ text: "", thoughtSignature: "terminal-sig" }], "STOP"),
+		);
 		const { events } = await drain(stream);
 		const result = await stream.result();
 
@@ -182,38 +133,18 @@ describe("Google empty-response retry (public + Vertex path)", () => {
 	});
 
 	it("does not coalesce function-call thought signatures into the preceding Vertex text block", async () => {
-		const chunks = [
-			{ candidates: [{ content: { parts: [{ text: "Hello" }] } }] },
-			{
-				candidates: [
+		const stream = startVertex(
+			candidate([{ text: "Hello" }]),
+			candidate(
+				[
 					{
-						content: {
-							parts: [
-								{
-									functionCall: { name: "lookup", args: { q: "x" }, id: "call_1" },
-									thoughtSignature: "function-call-sig",
-								},
-							],
-						},
-						finishReason: "STOP",
+						functionCall: { name: "lookup", args: { q: "x" }, id: "call_1" },
+						thoughtSignature: "function-call-sig",
 					},
 				],
-			},
-		];
-
-		const fetchMock: FetchImpl = async input => {
-			const url = input instanceof Request ? input.url : input.toString();
-			if (url.includes("oauth2.googleapis.com/token") || url.includes("metadata.google.internal")) {
-				return new Response(JSON.stringify({ access_token: "token", expires_in: 3600 }));
-			}
-			return sse(...chunks);
-		};
-
-		const stream = streamGoogleVertex(vertexModel, context, {
-			project: "project",
-			location: "location",
-			fetch: fetchMock,
-		});
+				"STOP",
+			),
+		);
 		const result = await stream.result();
 
 		expect(result.stopReason).toBe("toolUse");

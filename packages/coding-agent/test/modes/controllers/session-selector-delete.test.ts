@@ -1,112 +1,66 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
 import { initTheme } from "../../../src/ui/theme/service";
-import { type MountedSessionSelector, mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
+import { mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
 
-beforeAll(() => {
-	initTheme();
-});
+beforeAll(() => initTheme());
+afterEach(() => vi.restoreAllMocks());
 
-afterEach(() => {
-	vi.restoreAllMocks();
-});
-
-/** Resolves once every delete the picker asked for has settled (its reaction runs first). */
-async function deletes(onDelete: { mock: { results: { value: unknown }[] } }): Promise<void> {
-	await Promise.allSettled(onDelete.mock.results.map(result => result.value));
-}
-
-function mount(onDelete: (session: SessionSelectorEntry) => Promise<boolean>): MountedSessionSelector {
-	return mountSessionSelector({
+function mount(result: () => Promise<boolean>) {
+	const onDelete = vi.fn(result);
+	const picker = mountSessionSelector({
 		sessions: [
 			sessionEntry("session-a", "Alpha", "2024-01-03T00:00:00Z"),
 			sessionEntry("session-b", "Beta", "2024-01-02T00:00:00Z"),
 		],
 		onDelete,
 	});
-}
-
-/** The delete question replaces the list: titled, naming only the selected session (Alpha). */
-function expectAlphaDeleteQuestion(picker: MountedSessionSelector): void {
-	const screen = picker.screen();
-	expect(screen).toContain("Delete session?");
-	expect(screen).toContain("Alpha");
-	expect(screen).not.toContain("Beta");
+	return {
+		picker,
+		onDelete,
+		/** Resolves once every delete the picker asked for has settled (its reaction runs first). */
+		deletes: () => Promise.allSettled(onDelete.mock.results.map(result => result.value)),
+	};
 }
 
 describe("session picker delete confirmation", () => {
-	it("keeps the session visible and shows the error when delete fails after confirmation", async () => {
-		const onDelete = vi.fn(async () => {
-			throw new Error("disk failed");
-		});
-		const picker = mount(onDelete);
-
-		picker.press("delete");
-		expectAlphaDeleteQuestion(picker);
+	it.each([
+		["Delete", "delete", async () => true, false, undefined],
+		["Backspace on an empty query (macOS Fn+Backspace)", "backspace", async () => true, false, undefined],
+		["Delete when delete is canceled upstream", "delete", async () => false, true, undefined],
+		[
+			"Delete when the delete fails",
+			"delete",
+			async () => {
+				throw new Error("disk failed");
+			},
+			true,
+			"Error: disk failed",
+		],
+	])("%s asks about the selected session, then applies the outcome", async (_name, key, result, kept, error) => {
+		const { picker, onDelete, deletes } = mount(result);
+		picker.press(key);
+		expect(picker.screen()).toContain("Delete session?");
+		expect(picker.screen()).toContain("Alpha");
+		expect(picker.screen()).not.toContain("Beta");
 
 		picker.press("enter");
-		await deletes(onDelete);
-
+		await deletes();
 		const screen = picker.screen();
 		expect(onDelete).toHaveBeenCalledTimes(1);
-		expect(screen).toContain("Error: disk failed");
-		expect(screen).toContain("Alpha");
+		expect(screen.includes("Alpha")).toBe(kept);
 		expect(screen).toContain("Beta");
 		expect(screen).not.toContain("Delete session?");
-	});
-
-	it("keeps the session visible when delete is canceled upstream", async () => {
-		const onDelete = vi.fn(async () => false);
-		const picker = mount(onDelete);
-
-		picker.press("delete", "enter");
-		await deletes(onDelete);
-
-		const screen = picker.screen();
-		expect(onDelete).toHaveBeenCalledTimes(1);
-		expect(screen).toContain("Alpha");
-		expect(screen).toContain("Beta");
-		expect(screen).not.toContain("Error:");
-	});
-
-	it("removes the session row after a successful delete", async () => {
-		const onDelete = vi.fn(async () => true);
-		const picker = mount(onDelete);
-
-		picker.press("delete", "enter");
-		await deletes(onDelete);
-
-		const screen = picker.screen();
-		expect(onDelete).toHaveBeenCalledTimes(1);
-		expect(screen).not.toContain("Alpha");
-		expect(screen).toContain("Beta");
-	});
-
-	it("Backspace on an empty search query asks to delete the session (macOS Fn+Backspace)", async () => {
-		const onDelete = vi.fn(async () => true);
-		const picker = mount(onDelete);
-
-		picker.press("backspace");
-		expectAlphaDeleteQuestion(picker);
-
-		picker.press("enter");
-		await deletes(onDelete);
-
-		expect(onDelete).toHaveBeenCalledTimes(1);
-		expect(picker.screen()).not.toContain("Alpha");
-		expect(picker.screen()).toContain("Beta");
+		if (error) expect(screen).toContain(error);
+		else expect(screen).not.toContain("Error:");
 	});
 
 	it("Backspace with a non-empty search query edits the query, not the session", async () => {
-		const onDelete = vi.fn(async () => true);
-		const picker = mount(onDelete);
-
+		const { picker, onDelete, deletes } = mount(async () => true);
 		picker.press(..."alpha");
 		expect(picker.screen()).toContain("alpha");
 
 		picker.press("backspace");
-		await deletes(onDelete);
-
+		await deletes();
 		const screen = picker.screen();
 		expect(onDelete).not.toHaveBeenCalled();
 		expect(screen).not.toContain("Delete session?");

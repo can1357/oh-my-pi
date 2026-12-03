@@ -67,7 +67,28 @@ export const PREVIEW_LIMITS = {
 } as const;
 
 /** Match a Markdown fenced-code opener and capture its indentation and marker. */
-export const FENCE_RE = /^( {0,3})([`~]{3,})/;
+const FENCE_RE = /^( {0,3})([`~]{3,})/;
+
+/** The fence `line` opens (marker char and length), or `undefined`; a backtick fence's info string may not contain a backtick. */
+export function openingFence(line: string): { char: string; len: number } | undefined {
+	const open = FENCE_RE.exec(line);
+	if (!open) return undefined;
+	const marker = open[2]!;
+	const char = marker[0]!;
+	if (char === "`" && line.slice(open[1]!.length + marker.length).includes("`")) return undefined;
+	return { char, len: marker.length };
+}
+
+/** Whether `line` closes a fence opened with `char` × `len`: the same char, at least as long, with nothing else on the line. */
+export function closesFence(line: string, char: string, len: number): boolean {
+	const close = FENCE_RE.exec(line);
+	return (
+		close !== null &&
+		close[2]![0] === char &&
+		close[2]!.length >= len &&
+		line.slice(close[1]!.length + close[2]!.length).trim() === ""
+	);
+}
 
 /** Default display width reserved for a resolved model badge. */
 export const FEED_MODEL_BADGE_WIDTH = 30;
@@ -512,22 +533,20 @@ export type DelimitedPathSplitMode = "comma" | "semicolon" | "whitespace" | "mix
 
 const TOP_LEVEL_WHITESPACE_RE = /\s/;
 
-export function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
+function isDelimitedPathSeparator(ch: string, mode: DelimitedPathSplitMode): boolean {
 	if (mode === "comma") return ch === ",";
 	if (mode === "semicolon") return ch === ";";
 	if (mode === "whitespace") return TOP_LEVEL_WHITESPACE_RE.test(ch);
 	return ch === "," || ch === ";" || TOP_LEVEL_WHITESPACE_RE.test(ch);
 }
 
-/**
- * Split a flattened path list at its `mode` separators outside `{…}` braces; a
- * backslash keeps the character after it. One part when nothing separates.
- */
-export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
-	const parts: string[] = [];
+/** Find the next unescaped separator outside braces, starting at a part boundary. */
+export function nextPathSeparator(entry: string, mode: DelimitedPathSplitMode, start = 0): number {
+	if ((mode === "semicolon" || mode === "comma") && entry.indexOf(mode === "semicolon" ? ";" : ",", start) < 0) {
+		return -1;
+	}
 	let braceDepth = 0;
-	let start = 0;
-	for (let i = 0; i < entry.length; i++) {
+	for (let i = start; i < entry.length; i++) {
 		const ch = entry[i];
 		if (ch === "\\" && i + 1 < entry.length) {
 			i++;
@@ -541,7 +560,16 @@ export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSpl
 			if (braceDepth > 0) braceDepth--;
 			continue;
 		}
-		if (braceDepth !== 0 || !isDelimitedPathSeparator(ch, mode)) continue;
+		if (braceDepth === 0 && isDelimitedPathSeparator(ch, mode)) return i;
+	}
+	return -1;
+}
+
+/** Split a flattened path list at its top-level separators. */
+export function splitTopLevelDelimitedPath(entry: string, mode: DelimitedPathSplitMode): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	for (let i = nextPathSeparator(entry, mode); i >= 0; i = nextPathSeparator(entry, mode, start)) {
 		parts.push(entry.slice(start, i));
 		start = i + 1;
 	}

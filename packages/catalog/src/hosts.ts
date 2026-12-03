@@ -258,3 +258,38 @@ export function isDashscopeCompatibleModeUrl(baseUrl: string): boolean {
 		normalized.includes("dashscope") && normalized.includes("aliyuncs.com") && normalized.includes("/compatible-mode")
 	);
 }
+
+/**
+ * True when `baseUrl` resolves to a loopback, RFC1918 or `.local` host — local/LAN servers
+ * (llama.cpp, vLLM, sglang) registered under any provider id. Hostname only; ports, paths and
+ * unparseable URLs do not count.
+ */
+export function hasLocalLoopbackBaseUrl(
+	baseUrl: string | undefined,
+	options?: { stripTrailingDot?: boolean },
+): boolean {
+	if (!baseUrl) return false;
+	let hostname: string;
+	try {
+		hostname = new URL(baseUrl).hostname.toLowerCase();
+		if (options?.stripTrailingDot !== false && hostname.endsWith(".")) hostname = hostname.slice(0, -1);
+	} catch {
+		return false;
+	}
+	if (
+		hostname === "localhost" ||
+		hostname === "127.0.0.1" ||
+		hostname === "0.0.0.0" ||
+		hostname === "::1" ||
+		hostname === "[::1]"
+	) {
+		return true;
+	}
+	// RFC1918 private IPv4 ranges.
+	if (hostname.startsWith("10.")) return true;
+	if (hostname.startsWith("192.168.")) return true;
+	if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(hostname)) return true;
+	// Common ".local" mDNS hostnames used for home-LAN boxes.
+	if (hostname.endsWith(".local")) return true;
+	return false;
+}

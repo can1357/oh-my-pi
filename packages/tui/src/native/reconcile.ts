@@ -171,15 +171,18 @@ function longestIncreasing(values: readonly number[]): Set<number> {
 	return out;
 }
 
-/** Collect blob ids referenced by `props` (an image's `blob`, editor decorations). */
+/** Collect blob ids referenced by `props` (an image's `blob`, editor decorations, picker item and scope marks). */
 function collectBlobs(props: Props, out: Set<string>): void {
 	for (const name in props) {
 		const value = props[name];
 		if (name === "blob" && typeof value === "string") out.add(value);
 		else if (Array.isArray(value)) {
 			for (const item of value) {
-				const blob = (item as { blob?: unknown } | null)?.blob;
+				const entry = item as { blob?: unknown; mark?: { blob?: unknown } | null } | null;
+				const blob = entry?.blob;
 				if (typeof blob === "string") out.add(blob);
+				const markBlob = entry?.mark?.blob;
+				if (typeof markBlob === "string") out.add(markBlob);
 			}
 		}
 	}

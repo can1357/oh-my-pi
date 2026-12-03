@@ -32,7 +32,9 @@ import {
 	type MentionQuery,
 	type MentionSourceResult,
 	type MentionSubKind,
+	rankedSourceResult,
 } from "../types";
+import { formatShortAge } from "./short-age";
 
 const MAX_FORGE_ITEMS = 25;
 const SWR_TTL_MS = 120_000;
@@ -68,17 +70,6 @@ function formatAuthor(raw: GhListRow["author"]): string {
 	return raw.login ?? "";
 }
 
-function formatShortAge(iso: string): string {
-	if (!iso) return "";
-	const ms = Date.parse(iso);
-	if (!Number.isFinite(ms)) return "";
-	const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-	if (sec < 60) return `${sec}s`;
-	if (sec < 3600) return `${Math.floor(sec / 60)}m`;
-	if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
-	return `${Math.floor(sec / 86400)}d`;
-}
-
 function forgeGlyph(kind: "pr" | "issue"): string {
 	return currentTheme().symbols.symbol(kind === "pr" ? "mention.pr" : "mention.issue");
 }
@@ -88,7 +79,8 @@ function buildIndexedItem(entry: ForgeIndexEntry, tier: MatchTier): MentionItem 
 	const badge = stateBadge(entry.kind, entry.state);
 	const iconName = entry.kind === "pr" ? "pr" : "info";
 	const glyph = forgeGlyph(entry.kind);
-	const age = formatShortAge(entry.updatedAt);
+	const updatedMs = Date.parse(entry.updatedAt);
+	const age = Number.isFinite(updatedMs) ? formatShortAge(updatedMs) : "";
 	const author = entry.author ? `@${entry.author}` : "";
 	const facts: Record<string, string> = {};
 	if (author) facts.meta = author;
@@ -333,16 +325,7 @@ export class GithubMentionPart implements MentionPart {
 		}
 
 		scored.sort((a, b) => a.item.tier - b.item.tier || a.score - b.score);
-		const items = scored.slice(0, MAX_FORGE_ITEMS).map(entry => entry.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return {
-			category: "vcs",
-			items,
-			bestTier,
-			total: scored.length,
-			loading,
-			available: true,
-		};
+		return rankedSourceResult("vcs", scored, MAX_FORGE_ITEMS, { loading, available: true });
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {

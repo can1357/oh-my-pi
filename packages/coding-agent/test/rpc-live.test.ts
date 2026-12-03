@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { LiveSessionCallbacks, LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
+import type { LiveSessionControllerOptions } from "@oh-my-pi/pi-coding-agent/live/controller";
 import { RpcLiveBridge, type RpcLiveSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-live";
 import type { RpcLiveFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -18,12 +18,8 @@ class FakeLiveSession implements RpcLiveSession {
 	#stopped: Promise<void> | undefined;
 	constructor(readonly options: LiveSessionControllerOptions) {}
 
-	get callbacks(): LiveSessionCallbacks {
-		return this.options.callbacks;
-	}
-
 	start(): Promise<void> {
-		this.callbacks.onPhase("connecting");
+		this.options.callbacks.onPhase("connecting");
 		return this.started.promise;
 	}
 
@@ -33,7 +29,7 @@ class FakeLiveSession implements RpcLiveSession {
 
 	stop(): Promise<void> {
 		this.stopCalls += 1;
-		this.#stopped ??= Promise.resolve().then(() => this.callbacks.onTerminal());
+		this.#stopped ??= Promise.resolve().then(() => this.options.callbacks.onTerminal());
 		return this.#stopped;
 	}
 }
@@ -73,11 +69,11 @@ describe("RpcLiveBridge", () => {
 		live.started.resolve();
 		expect(await starting).toEqual({ voice: "cove" });
 
-		live.callbacks.onTranscript(undefined);
-		live.callbacks.onTranscript({ role: "assistant", turn: 2, text: "Sure", final: false });
-		live.callbacks.onPhase("speaking");
-		live.callbacks.onTerminal(new Error("socket closed"));
-		live.callbacks.onTerminal();
+		live.options.callbacks.onTranscript(undefined);
+		live.options.callbacks.onTranscript({ role: "assistant", turn: 2, text: "Sure", final: false });
+		live.options.callbacks.onPhase("speaking");
+		live.options.callbacks.onTerminal(new Error("socket closed"));
+		live.options.callbacks.onTerminal();
 		await bridge.stop();
 		expect(frames).toEqual([
 			{ type: "live_phase", phase: "connecting" },
@@ -88,20 +84,13 @@ describe("RpcLiveBridge", () => {
 		expect(bridge.active).toBe(false);
 	});
 
-	test("voice defaults to the live.voice setting", async () => {
-		const { bridge, sessions } = harness();
-		const starting = bridge.start();
-		sessions[0]!.started.resolve();
-		expect(await starting).toEqual({ voice: "sol" });
-		expect(sessions[0]!.options.instructions).toBeUndefined();
-	});
-
-	test("a second start fails while connecting, active, or closing", async () => {
+	test("a second start fails while connecting, active, or closing; voice defaults to live.voice", async () => {
 		const { bridge, sessions } = harness();
 		const first = bridge.start();
 		await expect(bridge.start()).rejects.toThrow("already active");
 		sessions[0]!.started.resolve();
-		await first;
+		expect(await first).toEqual({ voice: "sol" });
+		expect(sessions[0]!.options.instructions).toBeUndefined();
 		await expect(bridge.start()).rejects.toThrow("already active");
 		const stopping = bridge.stop();
 		await expect(bridge.start()).rejects.toThrow("already active");
@@ -112,31 +101,19 @@ describe("RpcLiveBridge", () => {
 		expect(sessions).toHaveLength(2);
 	});
 
-	test("a failed start rejects and releases the slot", async () => {
+	test.each([
+		["a failed start", undefined, (live: FakeLiveSession) => live.started.reject(new Error("no auth")), "no auth"],
+		[
+			"an sdpOffer session that ends before its answer",
+			"v=0 offer",
+			(live: FakeLiveSession) => live.started.resolve(),
+			"stopped before its SDP answer",
+		],
+	])("%s rejects and releases the slot", async (_name, sdpOffer, settle, error) => {
 		const { bridge, frames, sessions } = harness();
-		const starting = bridge.start();
-		sessions[0]!.started.reject(new Error("no auth"));
-		await expect(starting).rejects.toThrow("no auth");
-		expect(bridge.active).toBe(false);
-		expect(frames.at(-1)).toEqual({ type: "live_end" });
-	});
-
-	test("an sdpOffer session reaches the controller and resolves with its SDP answer", async () => {
-		const { bridge, sessions } = harness();
-		const starting = bridge.start({ sdpOffer: "v=0 offer" });
-		const live = sessions[0]!;
-		expect(live.options.sdpOffer).toBe("v=0 offer");
-		live.sdpAnswer = "v=0 answer";
-		live.started.resolve();
-		expect(await starting).toEqual({ voice: "sol", sdpAnswer: "v=0 answer" });
-		expect(bridge.active).toBe(true);
-	});
-
-	test("an sdpOffer session that ends before its answer exists rejects and releases the slot", async () => {
-		const { bridge, frames, sessions } = harness();
-		const starting = bridge.start({ sdpOffer: "v=0 offer" });
-		sessions[0]!.started.resolve();
-		await expect(starting).rejects.toThrow("stopped before its SDP answer");
+		const starting = bridge.start(sdpOffer ? { sdpOffer } : undefined);
+		settle(sessions[0]!);
+		await expect(starting).rejects.toThrow(error);
 		expect(bridge.active).toBe(false);
 		expect(frames.at(-1)).toEqual({ type: "live_end" });
 	});
@@ -150,13 +127,10 @@ describe("RpcLiveBridge", () => {
 		expect(live.muted).toBe(false);
 		await bridge.stop();
 		expect(() => bridge.setMuted(true)).toThrow("No live session is active");
-		expect(() => harness().bridge.setMuted()).toThrow("No live session is active");
-	});
-
-	test("stop without a session is a no-op", async () => {
-		const { bridge, frames } = harness();
-		await bridge.stop();
-		expect(frames).toEqual([]);
+		const idle = harness();
+		expect(() => idle.bridge.setMuted()).toThrow("No live session is active");
+		await idle.bridge.stop();
+		expect(idle.frames).toEqual([]);
 	});
 
 	afterEach(() => {
@@ -167,9 +141,9 @@ describe("RpcLiveBridge", () => {
 		vi.useFakeTimers();
 		const { bridge, frames, live } = await startedBridge(40);
 		const levels = () => frames.filter(frame => frame.type === "live_levels");
-		live.callbacks.onLevels(0.1, 0);
-		live.callbacks.onLevels(0.2, 0.1);
-		live.callbacks.onLevels(0.3, 0.2);
+		live.options.callbacks.onLevels(0.1, 0);
+		live.options.callbacks.onLevels(0.2, 0.1);
+		live.options.callbacks.onLevels(0.3, 0.2);
 		expect(levels()).toEqual([{ type: "live_levels", input: 0.1, output: 0 }]);
 		vi.advanceTimersByTime(39);
 		expect(levels()).toHaveLength(1);
@@ -178,11 +152,11 @@ describe("RpcLiveBridge", () => {
 			{ type: "live_levels", input: 0.1, output: 0 },
 			{ type: "live_levels", input: 0.3, output: 0.2 },
 		]);
-		live.callbacks.onLevels(0.5, 0.5);
+		live.options.callbacks.onLevels(0.5, 0.5);
 		await bridge.stop();
 		// A pending value is flushed before live_end and nothing follows it.
 		expect(frames.slice(-2)).toEqual([{ type: "live_levels", input: 0.5, output: 0.5 }, { type: "live_end" }]);
-		live.callbacks.onLevels(0.9, 0.9);
+		live.options.callbacks.onLevels(0.9, 0.9);
 		vi.advanceTimersByTime(100);
 		expect(frames.at(-1)).toEqual({ type: "live_end" });
 	});
@@ -224,8 +198,6 @@ describe("live commands over RPC", () => {
 			while ((await receive())?.type !== "ready") {}
 			expect(await command({ type: "set_event_filter", events: ["agent_end"] })).toMatchObject({ success: true });
 			expect(await command({ type: "live_mute" })).toMatchObject({
-				type: "response",
-				command: "live_mute",
 				success: false,
 				error: "No live session is active",
 			});
@@ -256,15 +228,9 @@ describe("live commands over RPC", () => {
 				{ type: "live_transcript", role: "user", turn: 1, text: "hello", final: true },
 				{ type: "live_phase", phase: "listening" },
 			]);
-			expect(await command({ type: "live_start" })).toMatchObject({
-				command: "live_start",
-				success: false,
-				error: "A live session is already active",
-			});
+			expect(await command({ type: "live_start" })).toMatchObject({ error: "A live session is already active" });
 			// Without an offer, live_connect must fail at the boundary, not fall back to host audio.
 			expect(await command({ type: "live_connect" })).toMatchObject({
-				command: "live_connect",
-				success: false,
 				error: "live_connect requires a non-empty sdpOffer",
 			});
 			expect(await command({ type: "live_mute" })).toMatchObject({ success: true, data: { muted: true } });

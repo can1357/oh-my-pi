@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,13 +9,13 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
-import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
 import {
 	type SpotlightClient,
 	SpotlightError,
 	type SpotlightRequest,
 } from "@oh-my-pi/pi-coding-agent/spotlight/client";
-import { type CascadeSpotlight, runCascade } from "@oh-my-pi/pi-coding-agent/tools/jfind/cascade";
+import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
+import { type CascadeOptions, type CascadeSpotlight, runCascade } from "@oh-my-pi/pi-coding-agent/tools/jfind/cascade";
 import { keywordsFromQuery } from "@oh-my-pi/pi-coding-agent/tools/jfind/keywords";
 import { grepIndex } from "@oh-my-pi/pi-coding-agent/tools/jfind/lexical";
 import {
@@ -25,11 +25,11 @@ import {
 	sketch,
 	windows,
 } from "@oh-my-pi/pi-coding-agent/tools/jfind/passages";
-import { readText, ReadTextError } from "@oh-my-pi/pi-coding-agent/tools/jfind/text";
+import { ReadTextError, readText } from "@oh-my-pi/pi-coding-agent/tools/jfind/text";
 import { eligibleFile, renderTree, resolveSearchRoot } from "@oh-my-pi/pi-coding-agent/tools/jfind/tree";
+import { resolveSearchResultPath } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { cfgFindTimeoutMs } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { resolveSearchResultPath } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { formatDuration, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { rejectionOf } from "../helpers/rejection";
@@ -37,6 +37,19 @@ import { rejectionOf } from "../helpers/rejection";
 /** Read-tier URL filesystem rooted at `cwd`, as the `find` tool builds one per call. */
 function urlFs(cwd: string): InternalUrlFilesystem {
 	return new InternalUrlFilesystem({ context: { cwd }, tier: "read" });
+}
+
+const tempDirs: string[] = [];
+afterAll(async () => {
+	await Promise.all(tempDirs.map(dir => removeWithRetries(dir)));
+});
+
+/** A temp directory holding `files` (relative path → content). */
+async function tree(files: Record<string, string | Uint8Array>): Promise<string> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-"));
+	tempDirs.push(dir);
+	for (const name in files) await Bun.write(path.join(dir, name), files[name]!);
+	return dir;
 }
 
 describe("jfind keywords", () => {
@@ -55,26 +68,25 @@ describe("jfind passages", () => {
 		const text = Array.from({ length: 12 }, (_, i) => `line${i} needle`).join("\n");
 		const passages = windows(text, 64, ["needle"], [1]);
 		expect(passages.length).toBeGreaterThan(1);
-		for (const passage of passages) expect(Buffer.byteLength(passage.text)).toBeLessThanOrEqual(64);
+		for (const passage of passages) {
+			expect(Buffer.byteLength(passage.text)).toBeLessThanOrEqual(64);
+			expect(passage.text).toStartWith(`L${passage.start}| `);
+			expect(passage.score).toBeGreaterThan(0);
+		}
 		expect(passages[0]!.start).toBe(1);
-		expect(passages[passages.length - 1]!.end).toBe(12);
-		expect(passages.every(p => p.text.startsWith(`L${p.start}| `))).toBe(true);
-		expect(passages.every(p => p.score > 0)).toBe(true);
+		expect(passages.at(-1)!.end).toBe(12);
 	});
 
-	it("spreads the selection through the file when nothing matched lexically", () => {
-		const passages: Passage[] = Array.from({ length: 10 }, (_, i) => ({
+	it("selects the strongest windows in file order, spreading through the file when nothing matched", () => {
+		const unscored: Passage[] = Array.from({ length: 10 }, (_, i) => ({
 			start: i + 1,
 			end: i + 1,
 			text: "",
 			score: 0,
 		}));
-		expect(selectWindows(passages, 4).map(p => p.start)).toEqual([1, 4, 7, 10]);
-	});
-
-	it("keeps the strongest windows in file order otherwise", () => {
-		const passages: Passage[] = [1, 2, 3, 4].map(start => ({ start, end: start, text: "", score: start % 2 }));
-		expect(selectWindows(passages, 2).map(p => p.start)).toEqual([1, 3]);
+		expect(selectWindows(unscored, 4).map(p => p.start)).toEqual([1, 4, 7, 10]);
+		const scored: Passage[] = [1, 2, 3, 4].map(start => ({ start, end: start, text: "", score: start % 2 }));
+		expect(selectWindows(scored, 2).map(p => p.start)).toEqual([1, 3]);
 	});
 
 	it("sketches keep original line coordinates and deep evidence", () => {
@@ -119,14 +131,18 @@ describe("jfind passages", () => {
 
 describe("jfind tree", () => {
 	it("never lists credential material but keeps committed env templates", () => {
-		expect(eligibleFile(".env", 10, true)).toBe(false);
-		expect(eligibleFile("deploy/.env.production", 10, true)).toBe(false);
-		expect(eligibleFile(".env.example", 10, true)).toBe(true);
-		expect(eligibleFile("certs/server.PEM", 10, true)).toBe(false);
-		expect(eligibleFile("node_modules/x/index.js", 10, true)).toBe(false);
-		expect(eligibleFile(".github/ci.yml", 10, false)).toBe(false);
-		expect(eligibleFile(".github/ci.yml", 10, true)).toBe(true);
-		expect(eligibleFile("src/empty.ts", 0, true)).toBe(false);
+		for (const [rel, size, hidden, eligible] of [
+			[".env", 10, true, false],
+			["deploy/.env.production", 10, true, false],
+			[".env.example", 10, true, true],
+			["certs/server.PEM", 10, true, false],
+			["node_modules/x/index.js", 10, true, false],
+			[".github/ci.yml", 10, false, false],
+			[".github/ci.yml", 10, true, true],
+			["src/empty.ts", 0, true, false],
+		] as const) {
+			expect(eligibleFile(rel, size, hidden)).toBe(eligible);
+		}
 	});
 
 	it("renders the judge-facing tree with the question tag before each name", () => {
@@ -150,40 +166,34 @@ describe("jfind tree", () => {
 	});
 });
 
-describe("jfind readText", () => {
+describe("jfind readText and lexical index", () => {
 	it("rejects binaries and trims a truncated read to the last full line", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-read-"));
-		try {
-			await Bun.write(path.join(dir, "bin.dat"), new Uint8Array([0x41, 0x00, 0x42]));
-			await Bun.write(path.join(dir, "text.txt"), "first line\nsecond line\nthird");
-			const filesystem = urlFs(dir);
-			await expect(readText(filesystem, path.join(dir, "bin.dat"), 100)).rejects.toBeInstanceOf(ReadTextError);
-			const read = await readText(filesystem, path.join(dir, "text.txt"), 16);
-			expect(read).toEqual({ text: "first line\n", bytes: 11, truncated: true });
-			const whole = await readText(filesystem, path.join(dir, "text.txt"), 100);
-			expect(whole.truncated).toBe(false);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const dir = await tree({
+			"bin.dat": new Uint8Array([0x41, 0x00, 0x42]),
+			"text.txt": "first line\nsecond line\nthird",
+		});
+		const filesystem = urlFs(dir);
+		await expect(readText(filesystem, path.join(dir, "bin.dat"), 100)).rejects.toBeInstanceOf(ReadTextError);
+		expect(await readText(filesystem, path.join(dir, "text.txt"), 16)).toEqual({
+			text: "first line\n",
+			bytes: 11,
+			truncated: true,
+		});
+		expect((await readText(filesystem, path.join(dir, "text.txt"), 100)).truncated).toBe(false);
 	});
-});
 
-describe("jfind lexical index", () => {
 	it("counts keyword occurrences case-insensitively over every streamed matching line", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-lexical-"));
-		try {
-			// Far more matching lines than one streamed batch carries.
-			await Bun.write(path.join(dir, "dense.txt"), "ΣΊΣΥΦΟΣ Service_Tier service_tier\n".repeat(3_000));
-			await Bun.write(path.join(dir, "other.txt"), "SERVICE_TIER\nunrelated\n");
-			const index = await grepIndex(dir, ["Σίσυφος", "service_tier"], {
-				includeHidden: false,
-				filesystem: urlFs(dir).shellFilesystem(),
-			});
-			expect(index.filesScanned).toBe(2);
-			expect(Object.fromEntries(index.perFileKw)).toEqual({ "dense.txt": [3_000, 6_000], "other.txt": [0, 1] });
-		} finally {
-			await removeWithRetries(dir);
-		}
+		// Far more matching lines than one streamed batch carries.
+		const dir = await tree({
+			"dense.txt": "ΣΊΣΥΦΟΣ Service_Tier service_tier\n".repeat(3_000),
+			"other.txt": "SERVICE_TIER\nunrelated\n",
+		});
+		const index = await grepIndex(dir, ["Σίσυφος", "service_tier"], {
+			includeHidden: false,
+			filesystem: urlFs(dir).shellFilesystem(),
+		});
+		expect(index.filesScanned).toBe(2);
+		expect(Object.fromEntries(index.perFileKw)).toEqual({ "dense.txt": [3_000, 6_000], "other.txt": [0, 1] });
 	});
 });
 
@@ -225,378 +235,247 @@ function stateOf(request: JudgmentRequest): Record<string, unknown> {
 	return request.state as Record<string, unknown>;
 }
 
+/** Which cascade wave a request belongs to: filename ranking, sketch routing, or passage verification. */
+function waveOf(request: JudgmentRequest): "tree" | "files" | "file" {
+	const state = stateOf(request);
+	return "tree" in state ? "tree" : "files" in state ? "files" : "file";
+}
+
+const countWave = (judge: FakeJudge, wave: "tree" | "files" | "file") =>
+	judge.requests.filter(request => waveOf(request) === wave).length;
+
+function cascade(dir: string, options: Partial<CascadeOptions> & Pick<CascadeOptions, "judge">) {
+	return runCascade({
+		root: { path: dir, type: "directory" },
+		filesystem: urlFs(dir),
+		query: "token parsing",
+		extraKeywords: [],
+		includeHidden: false,
+		...options,
+	});
+}
+
+const RETRY_FILES = {
+	"src/retry.ts": Array.from({ length: 600 }, (_, i) =>
+		i === 250 ? "function retryBudget() { return attempts * 2; } // retry" : `const noise${i} = ${i};`,
+	).join("\n"),
+	"src/other.ts": "export const unrelated = 1;\n",
+};
+
+/** Routes `retry.ts` by name and the `retryBudget` sketch onward; `verify` scores verification passages. */
+function retryRouting(verify: (passage: string) => number) {
+	return (request: JudgmentRequest, key: string) => {
+		const state = stateOf(request);
+		if ("tree" in state) return String(state.tree).includes(`${key} retry.ts`) ? 0.9 : 0.1;
+		if ("files" in state) {
+			return (state.passages as Record<string, [string, string]>)[key]![1].includes("retryBudget") ? 0.8 : 0.2;
+		}
+		return verify((state.passages as Record<string, string>)[key]!);
+	};
+}
+
+const retryQuery = { query: "how is the retry budget computed?", extraKeywords: ["attempts"] };
+
+function findTool(cwd: string, settings: Record<string, unknown> = {}, modelRegistry?: ModelRegistry): FindTool {
+	return new FindTool({
+		cwd,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "find.enabled": "on", ...settings }),
+		modelRegistry: modelRegistry ?? (new ModelRegistry(createInMemoryAuthStorage()) as never),
+	});
+}
+
+const firstText = (result: { content: Array<{ type: string; text?: string }> }) =>
+	result.content[0]?.type === "text" ? (result.content[0].text ?? "") : "";
+
 describe("jfind cascade", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
 
 	it("verifies only sketched passages, reports merged ranges, and runs waves in parallel", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-"));
-		try {
-			// 72 files, so two 64-question filename batches (> 128 would be truncated).
-			for (let i = 0; i < 70; i++) {
-				await Bun.write(path.join(dir, "pkg", `filler${i}.ts`), `export const filler${i} = ${i};\n`);
-			}
-			const target = Array.from({ length: 600 }, (_, i) =>
-				i === 250 ? "function retryBudget() { return attempts * 2; } // retry" : `const noise${i} = ${i};`,
-			).join("\n");
-			await Bun.write(path.join(dir, "src", "retry.ts"), target);
-			await Bun.write(path.join(dir, "src", "other.ts"), "export const unrelated = 1;\n");
+		// 72 files, so two 64-question filename batches (> 128 would be truncated).
+		const files: Record<string, string> = { ...RETRY_FILES };
+		for (let i = 0; i < 70; i++) files[`pkg/filler${i}.ts`] = `export const filler${i} = ${i};\n`;
+		const dir = await tree(files);
+		const judge = new FakeJudge(retryRouting(passage => (passage.includes("retryBudget") ? 0.95 : 0.3)));
+		const result = await cascade(dir, { ...retryQuery, judge });
 
-			const judge = new FakeJudge((request, key) => {
-				const state = stateOf(request);
-				if ("tree" in state) return String(state.tree).includes(`${key} retry.ts`) ? 0.9 : 0.1;
-				if ("files" in state) {
-					const card = (state.passages as Record<string, [string, string]>)[key]!;
-					return card[1].includes("retryBudget") ? 0.8 : 0.2;
-				}
-				const passage = (state.passages as Record<string, string>)[key]!;
-				return passage.includes("retryBudget") ? 0.95 : 0.3;
-			});
-			const result = await runCascade({
-				root: { path: dir, type: "directory" },
-				filesystem: urlFs(dir),
-				query: "how is the retry budget computed?",
-				extraKeywords: ["attempts"],
-				judge,
-				includeHidden: false,
-			});
+		expect(result.keywords).toEqual(["retry", "budget", "comput", "attempts"]);
+		expect(result.hits.map(hit => hit.rel)).toEqual(["src/retry.ts"]);
+		const hit = result.hits[0]!;
+		expect(hit.nameScore).toBe(0.9);
+		expect(hit.contentScore).toBe(0.95);
+		expect(hit.ranges).toHaveLength(1);
+		expect(hit.ranges[0]!.start).toBeLessThanOrEqual(251);
+		expect(hit.ranges[0]!.end).toBeGreaterThanOrEqual(251);
+		expect(hit.ranges[0]!.snippet).toBe("const noise0 = 0;");
 
-			expect(result.keywords).toEqual(["retry", "budget", "comput", "attempts"]);
-			expect(result.hits.map(hit => hit.rel)).toEqual(["src/retry.ts"]);
-			const hit = result.hits[0]!;
-			expect(hit.nameScore).toBe(0.9);
-			expect(hit.contentScore).toBe(0.95);
-			expect(hit.ranges).toHaveLength(1);
-			expect(hit.ranges[0]!.start).toBeLessThanOrEqual(251);
-			expect(hit.ranges[0]!.end).toBeGreaterThanOrEqual(251);
-			expect(hit.ranges[0]!.snippet).toBe("const noise0 = 0;");
-
-			// Wave 1 judged every listed file by name; wave 3 verified only the routed sketch.
-			const nameRequests = judge.requests.filter(request => "tree" in stateOf(request));
-			const verifyRequests = judge.requests.filter(request => "file" in stateOf(request));
-			expect(nameRequests).toHaveLength(2);
-			expect(verifyRequests).toHaveLength(1);
-			expect(Object.keys(verifyRequests[0]!.questions)).toEqual(["p00"]);
-			expect(result.stats.judged).toBe(72);
-			expect(result.stats.failed).toBe(0);
-			expect(result.coverage).toBe("complete");
-			expect(result.stats.failures).toEqual([]);
-			expect(judge.peak).toBeGreaterThan(1);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		// Wave 1 judged every listed file by name; wave 3 verified only the routed sketch.
+		expect(countWave(judge, "tree")).toBe(2);
+		const verify = judge.requests.filter(request => waveOf(request) === "file");
+		expect(verify).toHaveLength(1);
+		expect(Object.keys(verify[0]!.questions)).toEqual(["p00"]);
+		expect(result.stats).toMatchObject({ judged: 72, failed: 0, failures: [] });
+		expect(result.coverage).toBe("complete");
+		expect(judge.peak).toBeGreaterThan(1);
 	});
 
 	it("verifies with verifyJudge and routes filenames and sketches with judge", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-verifier-"));
-		try {
-			await Bun.write(
-				path.join(dir, "src", "retry.ts"),
-				Array.from({ length: 600 }, (_, i) =>
-					i === 250 ? "function retryBudget() { return attempts * 2; } // retry" : `const noise${i} = ${i};`,
-				).join("\n"),
-			);
-			await Bun.write(path.join(dir, "src", "other.ts"), "export const unrelated = 1;\n");
-			const judge = new FakeJudge((request, key) => {
-				const state = stateOf(request);
-				if ("tree" in state) return String(state.tree).includes(`${key} retry.ts`) ? 0.9 : 0.1;
-				if ("files" in state) {
-					return (state.passages as Record<string, [string, string]>)[key]![1].includes("retryBudget") ? 0.8 : 0.2;
-				}
-				return 0.3;
-			});
-			const verifyJudge = new FakeJudge((request, key) =>
-				(stateOf(request).passages as Record<string, string>)[key]!.includes("retryBudget") ? 0.95 : 0.05,
-			);
-			const result = await runCascade({
-				root: { path: dir, type: "directory" },
-				filesystem: urlFs(dir),
-				query: "how is the retry budget computed?",
-				extraKeywords: ["attempts"],
-				judge,
-				verifyJudge,
-				includeHidden: false,
-			});
+		const dir = await tree(RETRY_FILES);
+		const judge = new FakeJudge(retryRouting(() => 0.3));
+		const verifyJudge = new FakeJudge(retryRouting(passage => (passage.includes("retryBudget") ? 0.95 : 0.05)));
+		const result = await cascade(dir, { ...retryQuery, judge, verifyJudge });
 
-			expect(result.hits.map(hit => hit.rel)).toEqual(["src/retry.ts"]);
-			expect(result.hits[0]!.contentScore).toBe(0.95);
-			expect(judge.requests.some(request => "tree" in stateOf(request))).toBe(true);
-			expect(judge.requests.some(request => "files" in stateOf(request))).toBe(true);
-			expect(judge.requests.some(request => "file" in stateOf(request))).toBe(false);
-			expect(verifyJudge.requests.length).toBeGreaterThan(0);
-			expect(verifyJudge.requests.every(request => "file" in stateOf(request))).toBe(true);
-			expect(result.stats.requests).toBe(judge.requests.length + verifyJudge.requests.length);
-			expect(result.stats.inputTokens).toBe(100 * result.stats.requests);
-			expect(result.coverage).toBe("complete");
-		} finally {
-			await removeWithRetries(dir);
-		}
+		expect(result.hits.map(hit => hit.rel)).toEqual(["src/retry.ts"]);
+		expect(result.hits[0]!.contentScore).toBe(0.95);
+		expect(countWave(judge, "tree")).toBeGreaterThan(0);
+		expect(countWave(judge, "files")).toBeGreaterThan(0);
+		expect(countWave(judge, "file")).toBe(0);
+		expect(verifyJudge.requests.length).toBeGreaterThan(0);
+		expect(countWave(verifyJudge, "file")).toBe(verifyJudge.requests.length);
+		expect(result.stats.requests).toBe(judge.requests.length + verifyJudge.requests.length);
+		expect(result.stats.inputTokens).toBe(100 * result.stats.requests);
+		expect(result.coverage).toBe("complete");
 	});
 
 	it("a failing verifyJudge degrades coverage without retrying verification on judge", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-verifier-down-"));
-		try {
-			await Bun.write(
-				path.join(dir, "src", "retry.ts"),
-				Array.from({ length: 600 }, (_, i) =>
-					i === 250 ? "function retryBudget() { return attempts * 2; } // retry" : `const noise${i} = ${i};`,
-				).join("\n"),
-			);
-			await Bun.write(path.join(dir, "src", "other.ts"), "export const unrelated = 1;\n");
-			const judge = new FakeJudge((request, key) => {
-				const state = stateOf(request);
-				if ("tree" in state) return String(state.tree).includes(`${key} retry.ts`) ? 0.9 : 0.1;
-				if ("files" in state) {
-					return (state.passages as Record<string, [string, string]>)[key]![1].includes("retryBudget") ? 0.8 : 0.2;
-				}
-				return 0.3;
-			});
-			const verifyJudge = new FakeJudge(() => new Error("verifier down"));
-			const result = await runCascade({
-				root: { path: dir, type: "directory" },
-				filesystem: urlFs(dir),
-				query: "how is the retry budget computed?",
-				extraKeywords: ["attempts"],
-				judge,
-				verifyJudge,
-				includeHidden: false,
-			});
+		const dir = await tree(RETRY_FILES);
+		const judge = new FakeJudge(retryRouting(() => 0.3));
+		const verifyJudge = new FakeJudge(() => new Error("verifier down"));
+		const result = await cascade(dir, { ...retryQuery, judge, verifyJudge });
 
-			expect(result.hits).toEqual([]);
-			expect(verifyJudge.requests.length).toBeGreaterThan(0);
-			expect(result.stats.failed).toBe(verifyJudge.requests.length);
-			expect(result.coverage).toBe("partial");
-			expect(result.stats.failures).toContain("verification: verifier down");
-			expect(judge.requests.some(request => "file" in stateOf(request))).toBe(false);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		expect(result.hits).toEqual([]);
+		expect(verifyJudge.requests.length).toBeGreaterThan(0);
+		expect(result.stats.failed).toBe(verifyJudge.requests.length);
+		expect(result.coverage).toBe("partial");
+		expect(result.stats.failures).toContain("verification: verifier down");
+		expect(countWave(judge, "file")).toBe(0);
 	});
 
-	it("routes sketches onward when their judgment fails and reports the failure", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-fail-"));
-		try {
-			await Bun.write(path.join(dir, "a.ts"), "export function parseToken() { return 1; }\n");
-			const judge = new FakeJudge(request => {
-				const state = stateOf(request);
-				if ("files" in state) return new Error("sketch backend down");
-				return 0.7;
-			});
-			const result = await runCascade({
-				root: { path: dir, type: "directory" },
-				filesystem: urlFs(dir),
-				query: "token parsing",
-				extraKeywords: [],
-				judge,
-				includeHidden: false,
-			});
-			expect(result.hits.map(hit => hit.rel)).toEqual(["a.ts"]);
-			expect(result.stats.failed).toBe(1);
-			expect(result.coverage).toBe("partial");
-			expect(result.stats.failures).toEqual(["sketches: sketch backend down"]);
-		} finally {
-			await removeWithRetries(dir);
-		}
+	it("routes sketches onward when their judgment fails, counting unusable answers apart from failed requests", async () => {
+		const dir = await tree({ "a.ts": "export function parseToken() { return 1; }\n" });
+		const failing = await cascade(dir, {
+			judge: new FakeJudge(request => (waveOf(request) === "files" ? new Error("sketch backend down") : 0.7)),
+		});
+		expect(failing.hits.map(hit => hit.rel)).toEqual(["a.ts"]);
+		expect(failing.stats.failed).toBe(1);
+		expect(failing.coverage).toBe("partial");
+		expect(failing.stats.failures).toEqual(["sketches: sketch backend down"]);
+
+		const garbled = await cascade(dir, {
+			judge: new FakeJudge(request => {
+				const wave = waveOf(request);
+				return wave === "tree" ? Number.NaN : wave === "files" ? new Error("sketch backend down") : 0.7;
+			}),
+		});
+		// One filename request answered with garbage, one sketch request threw, one verification succeeded.
+		expect(garbled.stats).toMatchObject({ requests: 3, failed: 1, unanswered: 1, judged: 0, filesVerified: 1 });
+		expect(garbled.coverage).toBe("partial");
+		expect(garbled.hits.map(hit => hit.rel)).toEqual(["a.ts"]);
 	});
 
-	it("reports unavailable, not an empty result, when every judge request fails", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-down-"));
-		try {
-			await Bun.write(path.join(dir, "auth.ts"), "export function refreshToken() { return 1; }\n");
-			vi.spyOn(ChainJudge.prototype, "judge").mockRejectedValue(new Error("402 billing account rejected"));
-			const tool = new FindTool({
-				cwd: dir,
-				hasUI: false,
-				getSessionFile: () => null,
-				getSessionSpawns: () => "*",
-				settings: Settings.isolated({ "find.enabled": "on" }),
-				modelRegistry: {} as never,
-			});
-			const result = await tool.execute("x", { query: "token refresh", grep_keywords: ["refreshToken"] });
-			expect(result.isError).toBe(true);
-			expect(result.details?.coverage).toBe("unavailable");
-			expect(result.details?.stats.failed).toBe(result.details?.stats.requests);
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			expect(text).toStartWith('find unavailable for "token refresh"');
-			expect(text).not.toContain("no hits");
-			expect(result.details?.lexicalFallback).toEqual([
-				{ rel: "auth.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },
-			]);
-			expect(text).toContain("unranked literal keyword matches (not semantically judged):");
-			expect(text).toContain("auth.ts:1");
-		} finally {
-			await removeWithRetries(dir);
-		}
-	});
+	it("reports unavailable with fair literal fallback rows, not an empty result, when every judge request fails", async () => {
+		const dense = Array.from({ length: 50 }, (_, i) => `export const refreshToken${i} = ${i};`).join("\n");
+		const single = await tree({ "auth.ts": "export function refreshToken() { return 1; }\n" });
+		const crowded = await tree({
+			"dense.ts": `${dense}\n`,
+			"sparse.ts": "export function refreshToken() { return 1; }\n",
+		});
+		vi.spyOn(ChainJudge.prototype, "judge").mockRejectedValue(new Error("402 billing account rejected"));
+		const search = (dir: string) =>
+			findTool(dir, {}, {} as never).execute("x", { query: "token refresh", grep_keywords: ["refreshToken"] });
 
-	it("shares fallback rows across files when one file is keyword-dense", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-fair-"));
-		try {
-			const dense = Array.from({ length: 50 }, (_, i) => `export const refreshToken${i} = ${i};`).join("\n");
-			await Bun.write(path.join(dir, "dense.ts"), `${dense}\n`);
-			await Bun.write(path.join(dir, "sparse.ts"), "export function refreshToken() { return 1; }\n");
-			vi.spyOn(ChainJudge.prototype, "judge").mockRejectedValue(new Error("402 billing account rejected"));
-			const tool = new FindTool({
-				cwd: dir,
-				hasUI: false,
-				getSessionFile: () => null,
-				getSessionSpawns: () => "*",
-				settings: Settings.isolated({ "find.enabled": "on" }),
-				modelRegistry: {} as never,
-			});
-			const result = await tool.execute("x", { query: "token refresh", grep_keywords: ["refreshToken"] });
-			expect(result.isError).toBe(true);
-			expect(result.details?.coverage).toBe("unavailable");
-			const fallback = result.details?.lexicalFallback ?? [];
-			// 51 matching lines across two files fill the 20-row cap, and both files contribute.
-			expect(fallback).toHaveLength(20);
-			expect(new Set(fallback.map(match => match.rel))).toEqual(new Set(["dense.ts", "sparse.ts"]));
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const result = await search(single);
+		expect(result.isError).toBe(true);
+		expect(result.details?.coverage).toBe("unavailable");
+		expect(result.details?.stats.failed).toBe(result.details?.stats.requests);
+		const text = firstText(result);
+		expect(text).toStartWith('find unavailable for "token refresh"');
+		expect(text).not.toContain("no hits");
+		expect(result.details?.lexicalFallback).toEqual([
+			{ rel: "auth.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },
+		]);
+		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
+		expect(text).toContain("auth.ts:1");
+
+		// 51 matching lines across two files fill the 20-row cap, and both files contribute.
+		const fallback = (await search(crowded)).details?.lexicalFallback ?? [];
+		expect(fallback).toHaveLength(20);
+		expect(new Set(fallback.map(match => match.rel))).toEqual(new Set(["dense.ts", "sparse.ts"]));
 	});
 
 	it("keeps an empty result complete when the judge answered and nothing matched", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-empty-"));
-		try {
-			await Bun.write(path.join(dir, "a.ts"), "export const unrelated = 1;\n");
-			const result = await runCascade({
-				root: { path: dir, type: "directory" },
-				filesystem: urlFs(dir),
-				query: "token parsing",
-				extraKeywords: [],
-				judge: new FakeJudge(() => 0.05),
-				includeHidden: false,
-			});
-			expect(result.hits).toEqual([]);
-			expect(result.coverage).toBe("complete");
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const dir = await tree({ "a.ts": "export const unrelated = 1;\n" });
+		const result = await cascade(dir, { judge: new FakeJudge(() => 0.05) });
+		expect(result.hits).toEqual([]);
+		expect(result.coverage).toBe("complete");
 	});
 
 	it("keeps only files whose best verified passage reaches the caller's threshold", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-threshold-"));
-		try {
-			await Bun.write(
-				path.join(dir, "src", "parse.ts"),
-				'export function parseToken(text: string) { return text.split("."); }\n',
-			);
-			await Bun.write(
-				path.join(dir, "src", "use.ts"),
-				'import { parseToken } from "./parse";\nexport const parts = parseToken("a.b");\n',
-			);
-			// Every name and sketch routes onward. Verification scores the definition 0.9 and the caller 0.3.
-			const judge = new FakeJudge((request, key) => {
-				const state = stateOf(request);
-				if ("tree" in state || "files" in state) return 0.9;
-				return (state.passages as Record<string, string>)[key]!.includes("export function parseToken") ? 0.9 : 0.3;
-			});
-			const search = (threshold?: number) =>
-				runCascade({
-					root: { path: dir, type: "directory" },
-					filesystem: urlFs(dir),
-					query: "where is the token parser defined?",
-					extraKeywords: ["parseToken"],
-					judge,
-					includeHidden: false,
-					threshold,
-				});
+		const dir = await tree({
+			"src/parse.ts": 'export function parseToken(text: string) { return text.split("."); }\n',
+			"src/use.ts": 'import { parseToken } from "./parse";\nexport const parts = parseToken("a.b");\n',
+		});
+		// Every name and sketch routes onward. Verification scores the definition 0.9 and the caller 0.3.
+		const judge = new FakeJudge((request, key) => {
+			if (waveOf(request) !== "file") return 0.9;
+			const passage = (stateOf(request).passages as Record<string, string>)[key]!;
+			return passage.includes("export function parseToken") ? 0.9 : 0.3;
+		});
+		const search = (threshold?: number) =>
+			cascade(dir, { query: "where is the token parser defined?", extraKeywords: ["parseToken"], judge, threshold });
 
-			const permissive = await search();
-			expect(permissive.threshold).toBe(0.2);
-			expect(permissive.hits.map(hit => hit.rel)).toEqual(["src/parse.ts", "src/use.ts"]);
+		const permissive = await search();
+		expect(permissive.threshold).toBe(0.2);
+		expect(permissive.hits.map(hit => hit.rel)).toEqual(["src/parse.ts", "src/use.ts"]);
+		const strict = await search(0.5);
+		expect(strict.threshold).toBe(0.5);
+		expect(strict.hits.map(hit => hit.rel)).toEqual(["src/parse.ts"]);
+	});
 
-			const strict = await search(0.5);
-			expect(strict.threshold).toBe(0.5);
-			expect(strict.hits.map(hit => hit.rel)).toEqual(["src/parse.ts"]);
-		} finally {
-			await removeWithRetries(dir);
+	it("rejects find.hitThreshold and find.timeoutMs values that are text or out of bounds", () => {
+		for (const value of ["0.5", 0]) {
+			expect(() => Settings.isolated({ "find.hitThreshold": value })).toThrow("Invalid find.hitThreshold");
+		}
+		for (const value of ["60000", 0, 600_001]) {
+			expect(() => Settings.isolated({ "find.timeoutMs": value })).toThrow("Invalid find.timeoutMs");
 		}
 	});
 
-	it("rejects a find.hitThreshold that would otherwise read as the default or admit unscored files", () => {
-		expect(() => Settings.isolated({ "find.hitThreshold": "0.5" })).toThrow("Invalid find.hitThreshold");
-		expect(() => Settings.isolated({ "find.hitThreshold": 0 })).toThrow("Invalid find.hitThreshold");
-	});
-
-	it("rejects a find.timeoutMs outside its bounds or given as text", () => {
-		expect(() => Settings.isolated({ "find.timeoutMs": "60000" })).toThrow("Invalid find.timeoutMs");
-		expect(() => Settings.isolated({ "find.timeoutMs": 0 })).toThrow("Invalid find.timeoutMs");
-		expect(() => Settings.isolated({ "find.timeoutMs": 600_001 })).toThrow("Invalid find.timeoutMs");
-	});
-
-	it("counts unusable answers apart from failed requests", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-garbled-"));
-		try {
-			await Bun.write(path.join(dir, "a.ts"), "export function parseToken() { return 1; }\n");
-			const judge = new FakeJudge(request => {
-				const state = stateOf(request);
-				if ("tree" in state) return Number.NaN;
-				if ("files" in state) return new Error("sketch backend down");
-				return 0.7;
-			});
-			const result = await runCascade({
-				root: { path: dir, type: "directory" },
-				filesystem: urlFs(dir),
-				query: "token parsing",
-				extraKeywords: [],
-				judge,
-				includeHidden: false,
-			});
-			// One filename request answered with garbage, one sketch request threw, one verification succeeded.
-			expect(result.stats).toMatchObject({ requests: 3, failed: 1, unanswered: 1, judged: 0, filesVerified: 1 });
-			expect(result.coverage).toBe("partial");
-			expect(result.hits.map(hit => hit.rel)).toEqual(["a.ts"]);
-		} finally {
-			await removeWithRetries(dir);
+	it("resolves URL scopes in place and rejects unknown docs, range selectors, http URLs, and lists", async () => {
+		const filesystem = urlFs(process.cwd());
+		const resolve = (scope: string) => resolveSearchRoot(filesystem, scope, process.cwd());
+		expect(await resolve("omp://")).toEqual({ path: "omp://", type: "directory" });
+		expect(await resolve("omp://tools/read.md")).toMatchObject({ path: "omp://tools/read.md", type: "file" });
+		for (const [scope, error] of [
+			["omp://nope.md", "Path not found: omp://nope.md"],
+			["omp://tools/read.md:1-10", "line-range selectors are not supported"],
+			["https://github.com/a/b", "not http(s) URLs: https://github.com/a/b"],
+			["src;test", "find takes one path, not a `;` list: src;test"],
+		] as const) {
+			await expect(resolve(scope)).rejects.toThrow(error);
 		}
 	});
 
-	it("resolves URL scopes in place and rejects unknown docs and range selectors before judging", async () => {
+	it("searches a single omp doc, or the whole omp root, in place and reports hits as doc URLs", async () => {
 		const filesystem = urlFs(process.cwd());
-		expect(await resolveSearchRoot(filesystem, "omp://", process.cwd())).toEqual({
-			path: "omp://",
-			type: "directory",
-		});
-		expect(await resolveSearchRoot(filesystem, "omp://tools/read.md", process.cwd())).toMatchObject({
-			path: "omp://tools/read.md",
-			type: "file",
-		});
-		await expect(resolveSearchRoot(filesystem, "omp://nope.md", process.cwd())).rejects.toThrow(
-			"Path not found: omp://nope.md",
-		);
-		await expect(resolveSearchRoot(filesystem, "omp://tools/read.md:1-10", process.cwd())).rejects.toThrow(
-			"line-range selectors are not supported",
-		);
-		await expect(resolveSearchRoot(filesystem, "https://github.com/a/b", process.cwd())).rejects.toThrow(
-			"not http(s) URLs: https://github.com/a/b",
-		);
-		await expect(resolveSearchRoot(filesystem, "src;test", process.cwd())).rejects.toThrow(
-			"find takes one path, not a `;` list: src;test",
-		);
-	});
+		const query = { query: "read the contents of a file by path", extraKeywords: ["read"] };
 
-	it("searches a single omp doc in place and reports hits as its URL", async () => {
-		const filesystem = urlFs(process.cwd());
-		const root = await resolveSearchRoot(filesystem, "omp://tools/read.md", process.cwd());
-		const result = await runCascade({
-			root,
+		const single = await resolveSearchRoot(filesystem, "omp://tools/read.md", process.cwd());
+		const one = await runCascade({
+			root: single,
 			filesystem,
-			query: "read the contents of a file by path",
-			extraKeywords: ["read"],
+			...query,
 			judge: new FakeJudge(() => 0.9),
 			includeHidden: false,
 		});
-		expect(result.stats.listed).toBe(1);
-		expect(result.hits.map(hit => resolveSearchResultPath(root.path, hit.rel))).toEqual(["omp://tools/read.md"]);
-	});
+		expect(one.stats.listed).toBe(1);
+		expect(one.hits.map(hit => resolveSearchResultPath(single.path, hit.rel))).toEqual(["omp://tools/read.md"]);
 
-	it("walks the omp root in place: every embedded doc is listed and hits resolve to doc URLs", async () => {
-		const completions = (await InternalUrlRouter.instance().complete("omp", "")) ?? [];
-		const docs = new Set(completions.map(completion => completion.value));
-		const filesystem = urlFs(process.cwd());
+		const docs = new Set(((await InternalUrlRouter.instance().complete("omp", "")) ?? []).map(entry => entry.value));
 		const root = await resolveSearchRoot(filesystem, "omp://", process.cwd());
 		const judge = new FakeJudge((request, key) => {
 			const state = stateOf(request);
@@ -607,63 +486,31 @@ describe("jfind cascade", () => {
 			}
 			return state.file === "tools/read.md" ? 0.95 : 0.1;
 		});
-		const result = await runCascade({
-			root,
-			filesystem,
-			query: "read the contents of a file by path",
-			extraKeywords: ["read"],
-			judge,
-			includeHidden: false,
-		});
-		expect(result.stats.listed).toBe(docs.size);
-		expect(result.hits.map(hit => resolveSearchResultPath(root.path, hit.rel))).toEqual(["omp://tools/read.md"]);
+		const all = await runCascade({ root, filesystem, ...query, judge, includeHidden: false });
+		expect(all.stats.listed).toBe(docs.size);
+		expect(all.hits.map(hit => resolveSearchResultPath(root.path, hit.rel))).toEqual(["omp://tools/read.md"]);
 	});
 
 	it("rejects a missing scope path or a line selector before spending any judgment", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-scope-"));
-		try {
-			await Bun.write(path.join(dir, "a.ts"), "export const a = 1;\n");
-			const tool = new FindTool({
-				cwd: dir,
-				hasUI: false,
-				getSessionFile: () => null,
-				getSessionSpawns: () => "*",
-				settings: Settings.isolated({ "find.enabled": "on" }),
-			});
-			await expect(tool.execute("x", { query: "anything", grep_keywords: [], path: "nope" })).rejects.toThrow(
-				"Path not found: nope",
-			);
-			await expect(
-				tool.execute("x", { query: "anything", grep_keywords: [], path: "omp://tools/read.md:1-10" }),
-			).rejects.toThrow("line-range selectors are not supported");
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const tool = findTool(await tree({ "a.ts": "export const a = 1;\n" }), {}, undefined);
+		await expect(tool.execute("x", { query: "anything", grep_keywords: [], path: "nope" })).rejects.toThrow(
+			"Path not found: nope",
+		);
+		await expect(
+			tool.execute("x", { query: "anything", grep_keywords: [], path: "omp://tools/read.md:1-10" }),
+		).rejects.toThrow("line-range selectors are not supported");
 	});
 
 	it("stops promptly when aborted mid-wave", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-cascade-abort-"));
-		try {
-			await Bun.write(path.join(dir, "a.ts"), "export const a = 1;\n");
-			const controller = new AbortController();
-			const judge = new FakeJudge(() => {
-				controller.abort();
-				return 0.5;
-			});
-			await expect(
-				runCascade({
-					root: { path: dir, type: "directory" },
-					filesystem: urlFs(dir),
-					query: "anything at all",
-					extraKeywords: [],
-					judge,
-					includeHidden: false,
-					signal: controller.signal,
-				}),
-			).rejects.toThrow("Operation aborted");
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const dir = await tree({ "a.ts": "export const a = 1;\n" });
+		const controller = new AbortController();
+		const judge = new FakeJudge(() => {
+			controller.abort();
+			return 0.5;
+		});
+		await expect(cascade(dir, { query: "anything at all", judge, signal: controller.signal })).rejects.toThrow(
+			"Operation aborted",
+		);
 	});
 
 	/** `find`'s wall-clock budget (`find.timeoutMs`) as a controller the test fires. */
@@ -674,134 +521,97 @@ describe("jfind cascade", () => {
 		return deadline;
 	}
 
-	function findTool(cwd: string, overrides: Record<string, unknown> = {}): FindTool {
-		return new FindTool({
-			cwd,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated({ "find.enabled": "on", ...overrides }),
-			modelRegistry: new ModelRegistry(createInMemoryAuthStorage()),
-		});
-	}
+	const macrotask = () => {
+		const tick = Promise.withResolvers<void>();
+		setImmediate(tick.resolve);
+		return tick.promise;
+	};
 
 	it("returns the hits verified before find's deadline, marked partial", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-deadline-"));
-		try {
-			await Bun.write(path.join(dir, "a.ts"), "export function refreshToken() { return 1; }\n");
-			await Bun.write(path.join(dir, "b.ts"), "export function renewToken() { return 2; }\n");
-			await Bun.write(path.join(dir, "c.ts"), "export function rotateToken() { return 3; }\n");
-			const deadline = stubDeadline();
-			const answers = new FakeJudge(() => 0.9);
-			const aVerified = Promise.withResolvers<void>();
-			const late = Promise.withResolvers<void>();
-			const macrotask = () => {
-				const tick = Promise.withResolvers<void>();
-				setImmediate(tick.resolve);
-				return tick.promise;
-			};
-			vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
-				const file = stateOf(request).file;
-				if (file === "b.ts") {
-					// The deadline fires once a.ts's verification has settled, while b.ts's is in flight.
-					await aVerified.promise;
-					await macrotask();
-					deadline.abort();
-					throw new Error("request aborted");
-				}
-				// c.ts's judge ignores the abort and answers only after the call returned.
-				if (file === "c.ts") await late.promise;
-				const result = await answers.judge(request);
-				if (file === "a.ts") aVerified.resolve();
-				return result;
-			});
-			const result = await findTool(dir).execute("x", { query: "token refresh", grep_keywords: [] });
-			expect(result.details?.hits.map(hit => hit.rel)).toEqual(["a.ts"]);
-			expect(result.details?.coverage).toBe("partial");
-			expect(result.details?.timeout).toEqual({ verified: 1, passages: 3 });
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			expect(text).toContain("1 of 3 passages verified");
-			expect(text).toContain("Narrow `path`");
-			const stats = structuredClone(result.details?.stats);
-			late.resolve();
-			await macrotask();
-			expect(result.details?.stats).toEqual(stats);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const dir = await tree({
+			"a.ts": "export function refreshToken() { return 1; }\n",
+			"b.ts": "export function renewToken() { return 2; }\n",
+			"c.ts": "export function rotateToken() { return 3; }\n",
+		});
+		const deadline = stubDeadline();
+		const answers = new FakeJudge(() => 0.9);
+		const aVerified = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<void>();
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async request => {
+			const file = stateOf(request).file;
+			if (file === "b.ts") {
+				// The deadline fires once a.ts's verification has settled, while b.ts's is in flight.
+				await aVerified.promise;
+				await macrotask();
+				deadline.abort();
+				throw new Error("request aborted");
+			}
+			// c.ts's judge ignores the abort and answers only after the call returned.
+			if (file === "c.ts") await late.promise;
+			const result = await answers.judge(request);
+			if (file === "a.ts") aVerified.resolve();
+			return result;
+		});
+		const result = await findTool(dir).execute("x", { query: "token refresh", grep_keywords: [] });
+		expect(result.details?.hits.map(hit => hit.rel)).toEqual(["a.ts"]);
+		expect(result.details?.coverage).toBe("partial");
+		expect(result.details?.timeout).toEqual({ verified: 1, passages: 3 });
+		const text = firstText(result);
+		expect(text).toContain("1 of 3 passages verified");
+		expect(text).toContain("Narrow `path`");
+		const stats = structuredClone(result.details?.stats);
+		late.resolve();
+		await macrotask();
+		expect(result.details?.stats).toEqual(stats);
 	});
 
 	it("names the interrupted phase and returns literal matches when find's deadline fires before anything is verified", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-deadline-early-"));
-		try {
-			await Bun.write(path.join(dir, "a.ts"), "export function refreshToken() { return 1; }\n");
-			const deadline = stubDeadline(90_000);
-			vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async () => {
-				deadline.abort();
-				throw new Error("request aborted");
-			});
-			const result = await findTool(dir, { "find.timeoutMs": 90_000 }).execute("x", {
-				query: "token refresh",
-				grep_keywords: [],
-			});
-			expect(result.details?.timeout).toEqual({ verified: 0, passages: 0 });
-			expect(result.details?.lexicalFallback).toEqual([
-				{ rel: "a.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },
-			]);
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			expect(text).toContain(
-				`timed out after ${formatDuration(90_000)} at "filename ranking 0/1", before any passage was verified`,
-			);
-			expect(text).toContain("unranked literal keyword matches (not semantically judged):");
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const dir = await tree({ "a.ts": "export function refreshToken() { return 1; }\n" });
+		const deadline = stubDeadline(90_000);
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(async () => {
+			deadline.abort();
+			throw new Error("request aborted");
+		});
+		const result = await findTool(dir, { "find.timeoutMs": 90_000 }).execute("x", {
+			query: "token refresh",
+			grep_keywords: [],
+		});
+		expect(result.details?.timeout).toEqual({ verified: 0, passages: 0 });
+		expect(result.details?.lexicalFallback).toEqual([
+			{ rel: "a.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },
+		]);
+		const text = firstText(result);
+		expect(text).toContain(
+			`timed out after ${formatDuration(90_000)} at "filename ranking 0/1", before any passage was verified`,
+		);
+		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
 	});
 
 	it("rejects a caller abort during verification even when the deadline fired too", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "jfind-deadline-caller-"));
-		try {
-			await Bun.write(path.join(dir, "a.ts"), "export function refreshToken() { return 1; }\n");
-			const caller = new AbortController();
-			const deadline = new AbortController();
-			const judge = new FakeJudge(request => {
-				if (!("file" in stateOf(request))) return 0.9;
-				caller.abort();
-				deadline.abort();
-				return new Error("request aborted");
-			});
-			const error = await rejectionOf(
-				runCascade({
-					root: { path: dir, type: "directory" },
-					filesystem: urlFs(dir),
-					query: "token refresh",
-					extraKeywords: [],
-					judge,
-					includeHidden: false,
-					signal: caller.signal,
-					deadline: deadline.signal,
-				}),
-			);
-			expect(error).toBeInstanceOf(ToolAbortError);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const dir = await tree({ "a.ts": "export function refreshToken() { return 1; }\n" });
+		const caller = new AbortController();
+		const deadline = new AbortController();
+		const judge = new FakeJudge(request => {
+			if (waveOf(request) !== "file") return 0.9;
+			caller.abort();
+			deadline.abort();
+			return new Error("request aborted");
+		});
+		const error = await rejectionOf(
+			cascade(dir, { query: "token refresh", judge, signal: caller.signal, deadline: deadline.signal }),
+		);
+		expect(error).toBeInstanceOf(ToolAbortError);
 	});
 
 	/** 30 lexically identical files, so the two lexical picks are `filler0.ts` and `filler1.ts` (path order). */
-	async function fillerTree(prefix: string): Promise<string> {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-		for (let i = 0; i < 30; i++) {
-			await Bun.write(path.join(dir, `filler${i}.ts`), `export const filler${i} = ${i};\n`);
-		}
-		return dir;
+	async function fillerTree(): Promise<string> {
+		const files: Record<string, string> = {};
+		for (let i = 0; i < 30; i++) files[`filler${i}.ts`] = `export const filler${i} = ${i};\n`;
+		return tree(files);
 	}
 
 	/** Spotlight stand-in answering from `answer`, recording its requests. */
-	function fakeSpotlight(answer: (request: SpotlightRequest) => number[] | Error): {
-		spotlight: CascadeSpotlight;
-		requests: SpotlightRequest[];
-	} {
+	function fakeSpotlight(answer: (request: SpotlightRequest) => number[] | Error) {
 		const requests: SpotlightRequest[] = [];
 		const client: Pick<SpotlightClient, "rank"> = {
 			async rank(request) {
@@ -811,92 +621,62 @@ describe("jfind cascade", () => {
 				return { scores: { files: scores }, inputTokens: 900, costUsd: 0.000027, ms: 300, requestId: null };
 			},
 		};
-		return { spotlight: { client, thinking: "low" }, requests };
+		const spotlight: CascadeSpotlight = { client, thinking: "low" };
+		return { spotlight, requests };
 	}
 
 	const fillerNumber = (rel: string) => Number(/filler(\d+)\.ts/.exec(rel)![1]);
 
 	it("reports a non-exhaustive miss even when all filenames were scored", async () => {
-		const dir = await fillerTree("jfind-no-hit-");
-		try {
-			const judge = new FakeJudge(request => ("tree" in stateOf(request) ? 0.8 : 0.05));
-			vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
-			const result = await findTool(dir).execute("no-hit", { query: "token parsing", grep_keywords: [] });
-			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-			expect(text).toContain("passages were verified in 0 of 30 eligible files");
-			expect(text).toContain("scored 30 filenames · read 20 files");
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const dir = await fillerTree();
+		const judge = new FakeJudge(request => (waveOf(request) === "tree" ? 0.8 : 0.05));
+		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
+		const text = firstText(await findTool(dir).execute("no-hit", { query: "token parsing", grep_keywords: [] }));
+		expect(text).toContain("passages were verified in 0 of 30 eligible files");
+		expect(text).toContain("scored 30 filenames · read 20 files");
 	});
 
 	it("reads the files Spotlight scores highest after the two lexical picks, without judge name batches", async () => {
-		const dir = await fillerTree("jfind-spotlight-");
-		try {
-			const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 100));
-			const judge = new FakeJudge(() => 0.1);
-			const result = await runCascade({
-				root: { path: dir, type: "directory" },
-				filesystem: urlFs(dir),
-				query: "token parsing",
-				extraKeywords: [],
-				judge,
-				spotlight,
-				includeHidden: false,
-			});
+		const dir = await fillerTree();
+		const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 100));
+		const judge = new FakeJudge(() => 0.1);
+		const result = await cascade(dir, { judge, spotlight });
 
-			expect(requests).toHaveLength(1);
-			expect(judge.requests.filter(request => "tree" in stateOf(request))).toHaveLength(0);
-			const expected = ["filler0.ts", "filler1.ts"];
-			for (let i = 29; expected.length < 20; i--) expected.push(`filler${i}.ts`);
-			expect(result.ranking.read).toEqual(expected);
-			expect(result.ranking).toMatchObject({
-				ranker: "spotlight",
-				candidates: 30,
-				judgeRequestsSaved: 1,
-				spotlight: { ms: 300, inputTokens: 900, costUsd: 0.000027 },
-			});
-			expect(result.ranking.spotlight?.error).toBeUndefined();
-			expect(result.stats.judged).toBe(30);
-			expect(result.stats.failures).toEqual([]);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		expect(requests).toHaveLength(1);
+		expect(countWave(judge, "tree")).toBe(0);
+		const expected = ["filler0.ts", "filler1.ts"];
+		for (let i = 29; expected.length < 20; i--) expected.push(`filler${i}.ts`);
+		expect(result.ranking.read).toEqual(expected);
+		expect(result.ranking).toMatchObject({
+			ranker: "spotlight",
+			candidates: 30,
+			judgeRequestsSaved: 1,
+			spotlight: { ms: 300, inputTokens: 900, costUsd: 0.000027 },
+		});
+		expect(result.ranking.spotlight?.error).toBeUndefined();
+		expect(result.stats.judged).toBe(30);
+		expect(result.stats.failures).toEqual([]);
 	});
 
 	it("falls back to the judge's filename ranking when Spotlight fails, and reports the failure", async () => {
-		const dir = await fillerTree("jfind-spotlight-down-");
-		try {
-			const { spotlight } = fakeSpotlight(
-				() => new SpotlightError("spotlight HTTP 503: unavailable", 503, "unavailable"),
-			);
-			// The judge favors low-numbered files, the opposite of the Spotlight test above.
-			const judge = new FakeJudge((request, key) => {
-				const state = stateOf(request);
-				if (!("tree" in state)) return 0.1;
-				const name = new RegExp(`${key} (filler\\d+\\.ts)`).exec(String(state.tree))![1]!;
-				return 1 - fillerNumber(name) / 100;
-			});
-			const result = await runCascade({
-				root: { path: dir, type: "directory" },
-				filesystem: urlFs(dir),
-				query: "token parsing",
-				extraKeywords: [],
-				judge,
-				spotlight,
-				includeHidden: false,
-			});
+		const dir = await fillerTree();
+		const { spotlight } = fakeSpotlight(
+			() => new SpotlightError("spotlight HTTP 503: unavailable", 503, "unavailable"),
+		);
+		// The judge favors low-numbered files, the opposite of the Spotlight test above.
+		const judge = new FakeJudge((request, key) => {
+			if (waveOf(request) !== "tree") return 0.1;
+			const name = new RegExp(`${key} (filler\\d+\\.ts)`).exec(String(stateOf(request).tree))![1]!;
+			return 1 - fillerNumber(name) / 100;
+		});
+		const result = await cascade(dir, { judge, spotlight });
 
-			expect(judge.requests.filter(request => "tree" in stateOf(request))).toHaveLength(1);
-			expect(result.ranking.read).toEqual(Array.from({ length: 20 }, (_, i) => `filler${i}.ts`));
-			expect(result.ranking.ranker).toBe("judge");
-			expect(result.ranking.judgeRequestsSaved).toBe(0);
-			expect(result.ranking.spotlight?.error).toBe("spotlight HTTP 503: unavailable");
-			expect(result.stats.failures).toEqual(["filenames: spotlight HTTP 503: unavailable"]);
-			// The judge took over, so the search itself is complete.
-			expect(result.coverage).toBe("complete");
-		} finally {
-			await removeWithRetries(dir);
-		}
+		expect(countWave(judge, "tree")).toBe(1);
+		expect(result.ranking.read).toEqual(Array.from({ length: 20 }, (_, i) => `filler${i}.ts`));
+		expect(result.ranking).toMatchObject({ ranker: "judge", judgeRequestsSaved: 0 });
+		expect(result.ranking.spotlight?.error).toBe("spotlight HTTP 503: unavailable");
+		expect(result.stats.failures).toEqual(["filenames: spotlight HTTP 503: unavailable"]);
+		// The judge took over, so the search itself is complete.
+		expect(result.coverage).toBe("complete");
 	});
 });

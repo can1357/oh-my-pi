@@ -413,33 +413,43 @@ function shouldRefreshHostInfo(host: SSHConnectionTarget, info: SSHHostInfo): bo
 	return false;
 }
 
+/** Parse persisted host-info JSON, apply `host`'s compat override, and cache it; undefined when it is not host info. */
+function cachePersistedHostInfo(host: SSHConnectionTarget, raw: string): SSHHostInfo | undefined {
+	const parsed = parseHostInfo(JSON.parse(raw));
+	if (!parsed) return undefined;
+	const resolved = applyCompatOverride(host, parsed);
+	hostInfoCache.set(host.name, resolved);
+	return resolved;
+}
+
+/** Treat a failed host-info cache read as a miss: silent for a missing file, logged otherwise. */
+function hostInfoLoadFailed(hostName: string, err: unknown): undefined {
+	if (!isEnoent(err)) logger.warn("Failed to load SSH host info", { host: hostName, error: String(err) });
+	return undefined;
+}
+
+/** The cached host info for `host` with its compat override applied, re-cached when the override changed it. */
+function cachedHostInfo(host: SSHConnectionTarget): SSHHostInfo | undefined {
+	const cached = hostInfoCache.get(host.name);
+	if (!cached) return undefined;
+	const resolved = applyCompatOverride(host, cached);
+	if (resolved !== cached) hostInfoCache.set(host.name, resolved);
+	return resolved;
+}
+
 async function loadHostInfoFromDisk(host: SSHConnectionTarget): Promise<SSHHostInfo | undefined> {
-	const path = getHostInfoPath(host.name);
 	try {
-		const raw = await fs.promises.readFile(path, "utf-8");
-		const parsed = parseHostInfo(JSON.parse(raw));
-		if (!parsed) return undefined;
-		const resolved = applyCompatOverride(host, parsed);
-		hostInfoCache.set(host.name, resolved);
-		return resolved;
+		return cachePersistedHostInfo(host, await fs.promises.readFile(getHostInfoPath(host.name), "utf-8"));
 	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		logger.warn("Failed to load SSH host info", { host: host.name, error: String(err) });
-		return undefined;
+		return hostInfoLoadFailed(host.name, err);
 	}
 }
 
 async function loadHostInfoFromDiskByName(hostName: string): Promise<SSHHostInfo | undefined> {
-	const path = getHostInfoPath(hostName);
 	try {
-		const raw = await fs.promises.readFile(path, "utf-8");
-		const parsed = parseHostInfo(JSON.parse(raw));
-		if (!parsed) return undefined;
-		return parsed;
+		return parseHostInfo(JSON.parse(await fs.promises.readFile(getHostInfoPath(hostName), "utf-8"))) ?? undefined;
 	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		logger.warn("Failed to load SSH host info", { host: hostName, error: String(err) });
-		return undefined;
+		return hostInfoLoadFailed(hostName, err);
 	}
 }
 
@@ -646,13 +656,7 @@ export async function getHostInfo(hostName: string): Promise<SSHHostInfo | undef
 }
 
 export async function getHostInfoForHost(host: SSHConnectionTarget): Promise<SSHHostInfo | undefined> {
-	const cached = hostInfoCache.get(host.name);
-	if (cached) {
-		const resolved = applyCompatOverride(host, cached);
-		if (resolved !== cached) hostInfoCache.set(host.name, resolved);
-		return resolved;
-	}
-	return await loadHostInfoFromDisk(host);
+	return cachedHostInfo(host) ?? (await loadHostInfoFromDisk(host));
 }
 
 /**
@@ -663,22 +667,12 @@ export async function getHostInfoForHost(host: SSHConnectionTarget): Promise<SSH
  * remote host — callers get `undefined` when nothing is cached yet.
  */
 export function getCachedHostInfoSync(host: SSHConnectionTarget): SSHHostInfo | undefined {
-	const cached = hostInfoCache.get(host.name);
-	if (cached) {
-		const resolved = applyCompatOverride(host, cached);
-		if (resolved !== cached) hostInfoCache.set(host.name, resolved);
-		return resolved;
-	}
+	const cached = cachedHostInfo(host);
+	if (cached) return cached;
 	try {
-		const parsed = parseHostInfo(JSON.parse(fs.readFileSync(getHostInfoPath(host.name), "utf-8")));
-		if (!parsed) return undefined;
-		const resolved = applyCompatOverride(host, parsed);
-		hostInfoCache.set(host.name, resolved);
-		return resolved;
+		return cachePersistedHostInfo(host, fs.readFileSync(getHostInfoPath(host.name), "utf-8"));
 	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		logger.warn("Failed to load SSH host info", { host: host.name, error: String(err) });
-		return undefined;
+		return hostInfoLoadFailed(host.name, err);
 	}
 }
 

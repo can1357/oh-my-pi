@@ -1,7 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
-import { isSettled, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { isSettled, type JSXNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -17,8 +17,7 @@ import { KITTY } from "../figures/harness";
 import { screenSuite, single } from "./harness";
 
 /** The 1×1 PNG the capture used (`"1x1 png"` in the inputs). */
-export const PNG_1X1 =
-	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 type Content = AssistantMessage["content"][number];
 
@@ -99,116 +98,76 @@ screenSuite("assistant-message", (corpusCase, env) => {
 		...(inputs.stopReason ? { stopReason: inputs.stopReason } : {}),
 		...(inputs.errorMessage ? { errorMessage: inputs.errorMessage } : {}),
 	};
-	const message = signal<AssistantMessage | undefined>(
-		STARTS_EMPTY[corpusCase.case] ? undefined : assistant(content, 0, extra),
-	);
-	const transient = signal(false);
-	const finalized = signal(false);
-	const hideThinking = signal(inputs.hideThinkingBlock === true);
-	const expandThinking = signal(false);
-	const showImages = signal(true);
-	const showToolResultImages = signal(true);
-	const toolResultMedia = signal<ReadonlyMap<string, ToolResultMedia>>(new Map());
-	const linkTargets = signal<ReadonlyMap<string, string>>(new Map());
-	const errorExpanded = signal(false);
-	const errorPinned = signal(false);
-	const cacheInvalidation = signal<CacheInvalidation | undefined>(undefined);
-	const servedModelMismatch = signal<ServedModelMismatch | undefined>(undefined);
-	const turnUsage = signal<TurnUsageSummary | undefined>(undefined);
-	const rewound = signal(false);
-	const node = single(
-		<AssistantMessageBlock
-			model={{
-				message,
-				transient,
-				finalized,
-				hideThinking,
-				expandThinking,
-				showImages,
-				showToolResultImages,
-				toolResultMedia,
-				linkTargets,
-				errorExpanded,
-				errorPinned,
-				cacheInvalidation,
-				servedModelMismatch,
-				turnUsage,
-				rewound,
-				now: () => 0,
-			}}
-		/>,
-	);
+	const m = {
+		message: signal<AssistantMessage | undefined>(
+			STARTS_EMPTY[corpusCase.case] ? undefined : assistant(content, 0, extra),
+		),
+		transient: signal(false),
+		finalized: signal(false),
+		hideThinking: signal(inputs.hideThinkingBlock === true),
+		expandThinking: signal(false),
+		showImages: signal(true),
+		showToolResultImages: signal(true),
+		toolResultMedia: signal<ReadonlyMap<string, ToolResultMedia>>(new Map()),
+		linkTargets: signal<ReadonlyMap<string, string>>(new Map()),
+		errorExpanded: signal(false),
+		errorPinned: signal(false),
+		cacheInvalidation: signal<CacheInvalidation | undefined>(undefined),
+		servedModelMismatch: signal<ServedModelMismatch | undefined>(undefined),
+		turnUsage: signal<TurnUsageSummary | undefined>(undefined),
+		rewound: signal(false),
+	};
+	const stages: Record<string, () => void> = {
+		"final message": () => {
+			m.message.set(assistant(content, 120));
+			m.transient.set(false);
+		},
+		finalized: () => m.finalized.set(true),
+		"thinking hidden": () => m.hideThinking.set(true),
+		"thinking shown": () => m.hideThinking.set(false),
+		"thinking expanded": () => m.expandThinking.set(true),
+		"cache-miss marker": () => m.cacheInvalidation.set(inputs.cacheInvalidation ?? MARKERS.cacheInvalidation),
+		"served-model marker": () => m.servedModelMismatch.set(inputs.servedModelMismatch ?? MARKERS.servedModelMismatch),
+		"turn usage": () => m.turnUsage.set({ ...MARKERS.turnUsage, ...inputs.turnUsage }),
+		rewound: () => m.rewound.set(true),
+		"markers cleared": () => {
+			m.cacheInvalidation.set(undefined);
+			m.servedModelMismatch.set(undefined);
+		},
+		"tool result image": () =>
+			m.toolResultMedia.set(
+				new Map(
+					Object.entries(inputs.toolResultImages ?? {}).map(([id, images]) => [
+						id,
+						{ images: withPng(images) as ImageContent[] },
+					]),
+				),
+			),
+		"tool images hidden": () => m.showToolResultImages.set(false),
+		"images hidden": () => m.showImages.set(false),
+		"images shown": () => m.showImages.set(true),
+		expanded: () => m.errorExpanded.set(true),
+		pinned: () => m.errorPinned.set(true),
+		"collapsed while pinned": () => m.errorExpanded.set(false),
+		unpinned: () => m.errorPinned.set(false),
+		"retry recovery attempt 2": () =>
+			m.message.set({ ...m.message()!, retryRecovery: { attempt: 2 } as AssistantMessage["retryRecovery"] }),
+		reply: () => m.message.set(assistant(content, 0)),
+		"link targets resolved": () => m.linkTargets.set(new Map(Object.entries(inputs.linkTargets ?? {}))),
+	};
 	return {
-		node,
+		node: single(<AssistantMessageBlock model={{ ...m, now: () => 0 }} />),
 		apply(label) {
 			const streaming = /^streaming (\d+)%$/.exec(label);
 			if (streaming) {
 				const fraction = Number(streaming[1]) / 100;
-				message.set(assistant(prefixed(content, fraction), Math.round(fraction * 100)));
-				transient.set(true);
+				m.message.set(assistant(prefixed(content, fraction), Math.round(fraction * 100)));
+				m.transient.set(true);
 				return;
 			}
-			switch (label) {
-				case "final message":
-					message.set(assistant(content, 120));
-					transient.set(false);
-					return;
-				case "finalized":
-					finalized.set(true);
-					return;
-				case "thinking hidden":
-					return hideThinking.set(true);
-				case "thinking shown":
-					return hideThinking.set(false);
-				case "thinking expanded":
-					return expandThinking.set(true);
-				case "cache-miss marker":
-					return cacheInvalidation.set(inputs.cacheInvalidation ?? MARKERS.cacheInvalidation);
-				case "served-model marker":
-					return servedModelMismatch.set(inputs.servedModelMismatch ?? MARKERS.servedModelMismatch);
-				case "turn usage":
-					return turnUsage.set({ ...MARKERS.turnUsage, ...inputs.turnUsage });
-				case "rewound":
-					return rewound.set(true);
-				case "markers cleared":
-					cacheInvalidation.set(undefined);
-					servedModelMismatch.set(undefined);
-					return;
-				case "tool result image":
-					return toolResultMedia.set(
-						new Map(
-							Object.entries(inputs.toolResultImages ?? {}).map(([id, images]) => [
-								id,
-								{ images: withPng(images) as ImageContent[] },
-							]),
-						),
-					);
-				case "tool images hidden":
-					return showToolResultImages.set(false);
-				case "images hidden":
-					return showImages.set(false);
-				case "images shown":
-					return showImages.set(true);
-				case "expanded":
-					return errorExpanded.set(true);
-				case "pinned":
-					return errorPinned.set(true);
-				case "collapsed while pinned":
-					return errorExpanded.set(false);
-				case "unpinned":
-					return errorPinned.set(false);
-				case "retry recovery attempt 2":
-					return message.set({
-						...message()!,
-						retryRecovery: { attempt: 2 } as AssistantMessage["retryRecovery"],
-					});
-				case "reply":
-					return message.set(assistant(content, 0));
-				case "link targets resolved":
-					return linkTargets.set(new Map(Object.entries(inputs.linkTargets ?? {})));
-				default:
-					throw new Error(`unknown stage ${label}`);
-			}
+			const stage = stages[label];
+			if (!stage) throw new Error(`unknown stage ${label}`);
+			stage();
 		},
 	};
 });
@@ -271,170 +230,134 @@ describe("assistant message tone", () => {
 	});
 });
 
-function sixelEnvironment() {
+let transcript: Transcript | undefined;
+afterEach(() => transcript?.clear());
+
+/** Mounts one assistant block on a SIXEL terminal, 80 columns wide. */
+function mountSixel(factory: () => JSXNode) {
 	const caps = signal({ ...KITTY, images: "sixel" } satisfies typeof KITTY);
 	const images = new TerminalImages({ capabilities: caps });
+	const env = staticEnvironment(loadThemeSync("dark"), { images: driverImages(images, caps), hyperlinks: true });
+	const shell = new Transcript();
+	transcript = shell;
+	const block = shell.append(factory);
+	const frame = () => paintNode(env, block.node, 80);
+	const paint = () => frame().rows.join("\n");
 	return {
-		env: staticEnvironment(loadThemeSync("dark"), { images: driverImages(images, caps), hyperlinks: true }),
+		block,
 		images,
+		frame,
+		paint,
+		settle: () => shell.settle(block),
+		/** Paints, settles, waits for figure work and encoding, and returns the drawn rows. */
+		async draw() {
+			paint();
+			shell.settle(block);
+			await figureWorkSettled();
+			paint();
+			await images.whenEncoded();
+			return paint();
+		},
 	};
 }
 
+const img = (alt: string, data = PNG_1X1) => `<img src="data:image/png;base64,${data}" alt="${alt}">`;
+
 test("a finished assistant SVG fence draws inline on SIXEL, not as XML", async () => {
-	const { env, images } = sixelEnvironment();
-	const transcript = new Transcript();
 	const finalized = signal(false);
 	const renderSvg = signal(true);
 	const text = "Before\n\n```svg\n<svg viewBox='0 0 80 32'><rect width='80' height='32'/></svg>\n```\n\nAfter";
 	const message = assistant([{ type: "text", text }], 2);
-	const block = transcript.append(() => (
-		<AssistantMessageBlock model={{ message, transient: true, finalized, renderSvg }} />
-	));
-	const paint = () => paintNode(env, block.node, 80);
-	try {
-		const streaming = paint();
-		// The visible code is replaced at completion, so it cannot already be in scrollback.
-		expect(streaming.rows.join("\n")).toContain("viewBox");
-		expect(streaming.rows.slice(0, streaming.stable ?? 0).join("\n")).not.toContain("viewBox");
-		finalized.set(true);
-		transcript.settle(block);
-		expect(isSettled(block.node)).toBe(false);
-		await figureWorkSettled();
-		expect(isSettled(block.node)).toBe(true);
-		paint();
-		await images.whenEncoded();
-		const rows = paint().rows.join("\n");
-		expect(rows).not.toContain("viewBox");
-		expect(rows).toMatch(/Before[\s\S]*\x1bP[\d;]*q[\s\S]*After/);
+	const view = mountSixel(() => <AssistantMessageBlock model={{ message, transient: true, finalized, renderSvg }} />);
+	const streaming = view.frame();
+	// The visible code is replaced at completion, so it cannot already be in scrollback.
+	expect(streaming.rows.join("\n")).toContain("viewBox");
+	expect(streaming.rows.slice(0, streaming.stable ?? 0).join("\n")).not.toContain("viewBox");
+	finalized.set(true);
+	view.settle();
+	expect(isSettled(view.block.node)).toBe(false);
+	await figureWorkSettled();
+	expect(isSettled(view.block.node)).toBe(true);
+	view.paint();
+	await view.images.whenEncoded();
+	const rows = view.paint();
+	expect(rows).not.toContain("viewBox");
+	expect(rows).toMatch(/Before[\s\S]*\x1bP[\d;]*q[\s\S]*After/);
 
-		renderSvg.set(false);
-		expect(paint().rows.join("\n")).toContain("viewBox");
-	} finally {
-		transcript.clear();
-	}
+	renderSvg.set(false);
+	expect(view.paint()).toContain("viewBox");
 });
 
 test("assistant embeds draw their image and page still, but do not load when images are turned off", async () => {
-	const { env, images } = sixelEnvironment();
-	const transcript = new Transcript();
 	const showImages = signal(false);
 	const capture = Promise.withResolvers<Uint8Array>();
 	const calls: string[] = [];
 	const png = Buffer.from(PNG_1X1, "base64");
-	const text = [
-		"Before",
-		`<img src="data:image/png;base64,${PNG_1X1}" alt="Image fixture">`,
-		"",
-		'<iframe src="page.html" title="Page fixture"></iframe>',
-		"",
-		"After",
-	].join("\n");
-	const message = assistant([{ type: "text", text }], 2);
-	const block = transcript.append(() => (
-		<AssistantMessageBlock
-			model={{
-				message,
-				finalized: true,
-				showImages,
-				renderEmbeds: true,
-				embedHost: {
-					cwd: () => import.meta.dir,
-					capturePage: url => {
-						calls.push(url);
-						return capture.promise;
-					},
-				},
-			}}
-		/>
+	const text = [img("Image fixture"), "", '<iframe src="page.html" title="Page fixture"></iframe>', "", "After"];
+	const message = assistant([{ type: "text", text: ["Before", ...text].join("\n") }], 2);
+	const embedHost = {
+		cwd: () => import.meta.dir,
+		capturePage: (url: string) => {
+			calls.push(url);
+			return capture.promise;
+		},
+	};
+	const view = mountSixel(() => (
+		<AssistantMessageBlock model={{ message, finalized: true, showImages, renderEmbeds: true, embedHost }} />
 	));
-	const paint = () => paintNode(env, block.node, 80).rows.join("\n");
 	try {
-		expect(paint()).toMatch(/Image fixture[\s\S]*Page fixture/);
+		expect(view.paint()).toMatch(/Image fixture[\s\S]*Page fixture/);
 		expect(calls).toEqual([]);
 		showImages.set(true);
-		paint();
-		transcript.settle(block);
-		expect(isSettled(block.node)).toBe(false);
+		view.paint();
+		view.settle();
+		expect(isSettled(view.block.node)).toBe(false);
 		expect(calls).toEqual([new URL("page.html", import.meta.url).href]);
 		capture.resolve(png);
 		await figureWorkSettled();
-		expect(isSettled(block.node)).toBe(true);
-		paint();
-		await images.whenEncoded();
-		const rows = paint();
+		expect(isSettled(view.block.node)).toBe(true);
+		view.paint();
+		await view.images.whenEncoded();
+		const rows = view.paint();
 		expect(rows.match(/\x1bP[\d;]*q/g)).toHaveLength(2);
 		expect(rows).toMatch(/Before[\s\S]*Page fixture[\s\S]*\[Visit\][\s\S]*After/);
 	} finally {
 		capture.resolve(png);
-		transcript.clear();
 	}
 });
 
 test("embeds at a reply's edges keep their image rows in the transcript block", async () => {
-	const { env, images } = sixelEnvironment();
-	const transcript = new Transcript();
-	const img = (alt: string) => `<img src="data:image/png;base64,${PNG_1X1}" alt="${alt}">`;
 	const text = [img("Lead"), "", "Between", "", img("Tail")].join("\n");
-	const block = transcript.append(() => (
+	const view = mountSixel(() => (
 		<AssistantMessageBlock
 			model={{ message: assistant([{ type: "text", text }], 2), finalized: true, renderEmbeds: true }}
 		/>
 	));
-	const paint = () => paintNode(env, block.node, 80).rows.join("\n");
-	try {
-		paint();
-		transcript.settle(block);
-		await figureWorkSettled();
-		paint();
-		await images.whenEncoded();
-		expect(paint()).toMatch(/^\x1bP[\d;]*q[^\n]*\n\n[^\n]*Between[^\n]*\n\n\x1bP[\d;]*q[^\n]*$/);
-	} finally {
-		transcript.clear();
-	}
+	expect(await view.draw()).toMatch(/^\x1bP[\d;]*q[^\n]*\n\n[^\n]*Between[^\n]*\n\n\x1bP[\d;]*q[^\n]*$/);
 });
 
 test("an embedded picture taller than the figure room is fitted within its rows, following the room", async () => {
 	const tall = await new Bun.Image(Buffer.from(PNG_1X1, "base64")).resize(16, 320).png().toBase64();
-	const { env, images } = sixelEnvironment();
-	const transcript = new Transcript();
 	const figureRows = signal(5);
-	const text = `<img src="data:image/png;base64,${tall}" alt="Tall">`;
-	const block = transcript.append(() => (
-		<AssistantMessageBlock
-			model={{ message: assistant([{ type: "text", text }], 2), finalized: true, renderEmbeds: true, figureRows }}
-		/>
+	const message = assistant([{ type: "text", text: img("Tall", tall) }], 2);
+	const view = mountSixel(() => (
+		<AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true, figureRows }} />
 	));
-	const paint = () => paintNode(env, block.node, 80).rows.join("\n");
-	try {
-		paint();
-		transcript.settle(block);
-		await figureWorkSettled();
-		paint();
-		await images.whenEncoded();
-		// 16×320 px is 20 rows of 8×16 cells at its natural size.
-		expect(paint()).toMatch(/^\x1b7\x1b\[4A\x1bP[\d;]*q/m);
-		figureRows.set(10);
-		paint();
-		await images.whenEncoded();
-		expect(paint()).toMatch(/^\x1b7\x1b\[9A\x1bP[\d;]*q/m);
-	} finally {
-		transcript.clear();
-	}
+	// 16×320 px is 20 rows of 8×16 cells at its natural size.
+	expect(await view.draw()).toMatch(/^\x1b7\x1b\[4A\x1bP[\d;]*q/m);
+	figureRows.set(10);
+	view.paint();
+	await view.images.whenEncoded();
+	expect(view.paint()).toMatch(/^\x1b7\x1b\[9A\x1bP[\d;]*q/m);
 });
 
 test("a leading assistant image keeps all its rows while encoding and after drawing", async () => {
 	const data = await new Bun.Image(Buffer.from(PNG_1X1, "base64")).resize(48, 48).png().toBase64();
-	const { env, images } = sixelEnvironment();
-	const transcript = new Transcript();
 	const message = assistant([{ type: "image", mimeType: "image/png", data }], 2);
-	const block = transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true }} />);
-	try {
-		expect(paintNode(env, block.node, 80).rows).toHaveLength(3);
-		await images.whenEncoded();
-		const { rows } = paintNode(env, block.node, 80);
-		expect(rows).toHaveLength(3);
-		expect(rows[2]).toMatch(/\x1b7\x1b\[2A\x1bP[\d;]*q/);
-	} finally {
-		transcript.clear();
-	}
+	const view = mountSixel(() => <AssistantMessageBlock model={{ message, finalized: true }} />);
+	expect(view.frame().rows).toHaveLength(3);
+	await view.images.whenEncoded();
+	const { rows } = view.frame();
+	expect(rows).toHaveLength(3);
+	expect(rows[2]).toMatch(/\x1b7\x1b\[2A\x1bP[\d;]*q/);
 });

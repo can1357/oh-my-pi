@@ -32,7 +32,7 @@ import {
 import { tokenHits } from "../../styles/pickers/common";
 import "../../styles/pickers/sessions";
 import type { SessionsLookTerm } from "../../styles/pickers/sessions";
-import { findNode } from "../../styles/panels/common";
+import { findNode } from "../../node-tree";
 import { applyEdit } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 import { pickerAge, pickerDate } from "./format";

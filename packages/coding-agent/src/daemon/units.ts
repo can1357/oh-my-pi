@@ -12,13 +12,14 @@ import * as path from "node:path";
 import { killProcessFamily, Process, type PtyRunResult, PtySession, processOutputFiles } from "@oh-my-pi/pi-natives";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../tools/streaming-output";
 import type { DaemonReadySpec } from "./daemon-types";
-import { errorMessage, isEnoent, logger, sanitizeText, withTimeout } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { compileNotifyPattern, type NotifyBatch, OutputNotifier } from "../async/notify";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
 import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
-import { renderTerminalOutput } from "../launch/terminal-output";
+import { TerminalLines } from "../launch/terminal-lines";
+import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
 import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
@@ -46,6 +47,12 @@ import type { DaemonStore, StoredChildFds, StoredCompletionState, StoredUnit } f
 const MAX_LOG_BYTES = 25 * 1024 * 1024;
 const LOG_READ_BYTES = 2 * 1024 * 1024;
 const READINESS_BUFFER_CHARS = 64 * 1024;
+/** Bytes of text one log read returns at most. */
+const LOG_TEXT_BYTES = 256 * 1024;
+/** Lines (and styled rows) a log view keeps: the most a tail read returns. */
+const LOG_VIEW_LINES = 1_000;
+/** Unparsed output a log view holds before it replays it without a read asking. */
+const LOG_VIEW_PENDING_CHARS = LOG_READ_BYTES / 4;
 const DETACHED_READ_BYTES = 32 * 1024;
 const DETACHED_TAIL_BYTES = READINESS_BUFFER_CHARS * 4;
 const DETACHED_TUNNEL_DRAIN_MS = 2_000;
@@ -112,6 +119,9 @@ interface ProcRuntime {
 	stopReason?: string;
 	logReady: boolean;
 	portReady: boolean;
+	/** This launch's output so far, line by line as a terminal leaves each one. */
+	lines: TerminalLines;
+	/** The latest lines `lines` ended; readiness and `wait` patterns match them with the line in progress. */
 	readinessBuffer: string;
 	readyPattern?: RegExp;
 	notify?: { tap: TextTap; notifier: OutputNotifier };
@@ -158,12 +168,6 @@ interface UnitEntry {
 	childFds?: StoredChildFds;
 }
 
-interface LogRead {
-	text: string;
-	terminalOutput: string;
-	cursor: number;
-}
-
 function isTerminal(state: UnitSnapshot["state"]): boolean {
 	return state === "exited" || state === "failed";
 }
@@ -194,46 +198,68 @@ async function fileTextSlice(filePath: string, head: boolean): Promise<string> {
 	}
 }
 
-/** Last `maxLines` lines; a trailing newline terminates the last line instead of counting as an empty one. */
-function tailLines(text: string, options: { maxLines: number; maxBytes: number }): string {
-	if (!text.endsWith("\n")) return truncateTail(text, options).content;
-	return `${truncateTail(text.slice(0, -1), options).content}\n`;
-}
-
-async function readLogFiles(
-	dir: string,
-	head: boolean,
-	lines: number,
-	cursor: number,
-	grep?: string,
-): Promise<LogRead> {
+/** The first or last {@link LOG_READ_BYTES} a unit wrote, across its previous and current log files. */
+async function readLogFiles(dir: string, head: boolean): Promise<string> {
 	const [previous, current] = await Promise.all([
 		fileTextSlice(path.join(dir, PREVIOUS_LOG_FILE), head),
 		fileTextSlice(path.join(dir, LOG_FILE), head),
 	]);
 	const combined = `${previous}${previous && current && !previous.endsWith("\n") ? "\n" : ""}${current}`;
-	const terminalOutput = head
-		? truncateHeadBytes(combined, LOG_READ_BYTES).text
-		: truncateTailBytes(combined, LOG_READ_BYTES).text;
-	let text = sanitizeText(terminalOutput);
-	if (grep) {
-		let pattern: RegExp;
-		try {
-			pattern = new RegExp(grep, "u");
-		} catch (error) {
-			throw new Error(`Invalid log regex: ${errorMessage(error)}`);
-		}
-		text = text
-			.split("\n")
-			.filter(line => pattern.test(line))
-			.join("\n");
+	return head ? truncateHeadBytes(combined, LOG_READ_BYTES).text : truncateTailBytes(combined, LOG_READ_BYTES).text;
+}
+
+/** The first (`head`) or last `count` of `lines` as text, each line ended, at most {@link LOG_TEXT_BYTES}. */
+function logText(lines: string[], head: boolean, count: number): string {
+	const text = (head ? lines.slice(0, count) : lines.slice(-count)).join("\n");
+	const options = { maxLines: count, maxBytes: LOG_TEXT_BYTES };
+	const kept = head ? truncateHead(text, options).content : truncateTail(text, options).content;
+	return kept ? `${kept}\n` : "";
+}
+
+/** Feed output to `runtime`'s line view; the lines it ends join the readiness window and are returned. */
+function takeLines(runtime: ProcRuntime, output: string): string {
+	const ended = runtime.lines.write(output);
+	if (ended) runtime.readinessBuffer = (runtime.readinessBuffer + ended).slice(-READINESS_BUFFER_CHARS);
+	return ended;
+}
+
+/**
+ * A unit log's tail kept replayed in memory for tail reads, in two slices: the
+ * replay (parsed) and the output appended since (unparsed). A read replays the
+ * unparsed slice first, and so does an append that grows it past
+ * {@link LOG_VIEW_PENDING_CHARS}: a read costs the output since the last one,
+ * not the whole read window.
+ */
+class LogView {
+	readonly #replay: TerminalReplay;
+	readonly #seeded: Promise<void>;
+	#pending = "";
+	#ready = false;
+
+	/** `seed` resolves to the log's tail on disk as of the view's creation; later output arrives through {@link append}. */
+	constructor(pty: boolean, seed: Promise<string>) {
+		this.#replay = new TerminalReplay({ pty, lines: LOG_VIEW_LINES, rows: pty ? LOG_VIEW_LINES : 0 });
+		this.#seeded = seed.then(output => {
+			this.#replay.write(output);
+			this.#ready = true;
+		});
 	}
-	const options = { maxLines: lines, maxBytes: 256 * 1024 };
-	return {
-		text: head ? truncateHead(text, options).content : tailLines(text, options),
-		terminalOutput,
-		cursor,
-	};
+
+	append(text: string): void {
+		this.#pending += text;
+		if (this.#ready && this.#pending.length >= LOG_VIEW_PENDING_CHARS) this.#consume();
+	}
+
+	async read(): Promise<TerminalReplayRead> {
+		await this.#seeded;
+		this.#consume();
+		return this.#replay.read();
+	}
+
+	#consume(): void {
+		this.#replay.write(this.#pending);
+		this.#pending = "";
+	}
 }
 
 /**
@@ -250,6 +276,8 @@ class UnitLog {
 	#closing: Promise<void> | undefined;
 	/** Set by {@link release}: the handle is closed and appends go straight to the file, holding no fd. */
 	#released = false;
+	/** In-memory replay of this log's tail, made by the first {@link tail} read. */
+	#view: LogView | undefined;
 
 	private constructor(dir: string, handle: fsp.FileHandle, currentBytes: number) {
 		this.#dir = dir;
@@ -293,6 +321,7 @@ class UnitLog {
 
 	append(text: string): void {
 		if (text.length === 0 || this.#closed) return;
+		this.#view?.append(text);
 		const data = Buffer.from(text, "utf8");
 		if (this.#released) {
 			this.#writeSync(data);
@@ -361,8 +390,23 @@ class UnitLog {
 		return this.#queue;
 	}
 
-	read(head: boolean, lines: number, cursor: number, grep?: string): Promise<LogRead> {
-		const snapshot = this.#queue.then(() => readLogFiles(this.#dir, head, lines, cursor, grep));
+	/**
+	 * The log's last lines (and styled rows of PTY output) as a terminal shows them. The first call
+	 * replays the tail on disk; later ones replay only what was appended since.
+	 */
+	async tail(pty: boolean): Promise<TerminalReplayRead> {
+		const view = (this.#view ??= new LogView(pty, this.read(false)));
+		try {
+			return await view.read();
+		} catch (error) {
+			// A failed seed must not fail every later read with it.
+			if (this.#view === view) this.#view = undefined;
+			throw error;
+		}
+	}
+
+	read(head: boolean): Promise<string> {
+		const snapshot = this.#queue.then(() => readLogFiles(this.#dir, head));
 		// Later appends queue behind the file snapshot; a failed read must not poison the queue.
 		this.#queue = snapshot.then(
 			() => undefined,
@@ -488,8 +532,8 @@ export class UnitTable {
 		return caps;
 	}
 
-	/** Initialize modules, then rebuild the table from the store. */
-	async start(): Promise<void> {
+	/** Initialize every module; a module whose init throws is logged and left serving without it. */
+	async #initModules(): Promise<void> {
 		for (const module of this.#modules.values()) {
 			try {
 				await module.init?.(this.#context(module));
@@ -497,6 +541,11 @@ export class UnitTable {
 				logger.error("Daemon module init failed", { kind: module.kind, error: errorMessage(error) });
 			}
 		}
+	}
+
+	/** Initialize modules, then rebuild the table from the store. */
+	async start(): Promise<void> {
+		await this.#initModules();
 		if (this.#resumed) {
 			this.#holdIdleUntil = Date.now() + this.#leaseGraceMs;
 			// The daemon's own idle exit is held too; look again once the grace ends.
@@ -666,10 +715,7 @@ export class UnitTable {
 		const proc = entry.proc;
 		if (!entry.procRuntime) throw new Error(`Unit ${entry.snapshot.key} is not a supervised process`);
 		await this.#refreshDetached(entry);
-		this.#assertNotDetached(entry);
-		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
-			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
-		}
+		this.#assertLive(entry);
 		const policy = entry.snapshot.policy;
 		if (operation.mode === "detached") {
 			if (policy.survive === "detached") {
@@ -711,22 +757,41 @@ export class UnitTable {
 			this.#assertNotDetached(entry);
 		}
 		const lines = Math.max(1, Math.min(1_000, Math.floor(operation.lines)));
-		const log = entry.procRuntime?.log;
-		const output = log
-			? await log.read(operation.head, lines, entry.snapshot.outputBytes, operation.grep)
-			: await readLogFiles(
-					unitLogDir(entry.snapshot.id),
-					operation.head,
-					lines,
-					entry.snapshot.outputBytes,
-					operation.grep,
-				);
-		let terminalOutput = "";
-		if (entry.proc?.pty && operation.grep === undefined) {
-			const rows = await renderTerminalOutput(output.terminalOutput, { head: operation.head, maxRows: lines });
-			terminalOutput = rows === undefined ? output.terminalOutput : rows.join("\n");
+		let grep: RegExp | undefined;
+		if (operation.grep) {
+			try {
+				grep = new RegExp(operation.grep, "u");
+			} catch (error) {
+				throw new Error(`Invalid log regex: ${errorMessage(error)}`);
+			}
 		}
-		return { text: output.text, terminalOutput, cursor: output.cursor, unit: copySnapshot(entry.snapshot) };
+		const log = entry.procRuntime?.log;
+		const pty = entry.proc?.pty === true;
+		const rows = pty && !grep ? lines : 0;
+		let replayed: TerminalReplayRead;
+		let written: number;
+		if (log && !operation.head && !grep) {
+			replayed = await log.tail(pty);
+			// The view replays every append so far, those that arrived during the read included.
+			written = entry.snapshot.outputBytes;
+		} else {
+			// The bytes the read sees: appends queued before it land first.
+			written = entry.snapshot.outputBytes;
+			const output = log
+				? await log.read(operation.head)
+				: await readLogFiles(unitLogDir(entry.snapshot.id), operation.head);
+			const replay = new TerminalReplay({ pty, head: operation.head, lines: grep ? Infinity : lines, rows });
+			replay.write(output);
+			replayed = replay.read();
+		}
+		const matched = grep ? replayed.lines.filter(line => grep.test(line)) : replayed.lines;
+		return {
+			text: logText(matched, operation.head, lines),
+			// `slice(-0)` keeps everything: a zero limit keeps nothing.
+			terminalOutput: rows === 0 ? "" : replayed.rows.slice(-rows).join("\n"),
+			cursor: written,
+			unit: copySnapshot(entry.snapshot),
+		};
 	}
 
 	async wait(operation: Op<"wait">, signal?: AbortSignal): Promise<DaemonResults["wait"]> {
@@ -752,7 +817,8 @@ export class UnitTable {
 		const condition = (): boolean => {
 			if (generationEnded()) return true;
 			if (pattern) {
-				const found = pattern.exec(entry.procRuntime?.readinessBuffer ?? "");
+				const runtime = entry.procRuntime;
+				const found = pattern.exec(runtime ? runtime.readinessBuffer + runtime.lines.current : "");
 				if (found) {
 					match = found[0].slice(0, 500);
 					return true;
@@ -782,10 +848,7 @@ export class UnitTable {
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} accepts no input`);
 		await this.#refreshDetached(entry);
-		this.#assertNotDetached(entry);
-		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
-			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
-		}
+		this.#assertLive(entry);
 		if (operation.data === undefined && operation.signal === undefined) {
 			throw new Error("send requires data or signal");
 		}
@@ -1024,13 +1087,7 @@ export class UnitTable {
 		this.#shuttingDown = true;
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
-			clearTimeout(entry.idleTimer);
-			entry.idleTimer = undefined;
-			entry.snapshot.idleAt = undefined;
-			if (entry.externalConnection !== undefined) {
-				this.#removeEntry(entry);
-				continue;
-			}
+			if (this.#releaseForExit(entry)) continue;
 			if (isTerminal(entry.snapshot.state)) continue;
 			const survive = entry.snapshot.policy.survive;
 			if (entry.moduleRuntime) {
@@ -1119,13 +1176,7 @@ export class UnitTable {
 	async abortReexec(): Promise<void> {
 		this.#store.setMeta(INHERITED_FDS_META, "[]");
 		this.#shuttingDown = false;
-		for (const module of this.#modules.values()) {
-			try {
-				await module.init?.(this.#context(module));
-			} catch (error) {
-				logger.error("Daemon module init failed", { kind: module.kind, error: errorMessage(error) });
-			}
-		}
+		await this.#initModules();
 		for (const entry of this.#units.values()) {
 			entry.childFds = undefined;
 			const runtime = entry.procRuntime;
@@ -1158,13 +1209,7 @@ export class UnitTable {
 		this.#shuttingDown = true;
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
-			clearTimeout(entry.idleTimer);
-			entry.idleTimer = undefined;
-			entry.snapshot.idleAt = undefined;
-			if (entry.externalConnection !== undefined) {
-				this.#removeEntry(entry);
-				continue;
-			}
+			if (this.#releaseForExit(entry)) continue;
 			const runtime = entry.procRuntime;
 			if (entry.moduleRuntime) {
 				if (isTerminal(entry.snapshot.state)) continue;
@@ -1231,6 +1276,66 @@ export class UnitTable {
 	}
 
 	// ── creation ───────────────────────────────────────────────────────────
+
+	/** Throw unless the refreshed unit is attached and neither stopping nor terminal. */
+	#assertLive(entry: UnitEntry): void {
+		this.#assertNotDetached(entry);
+		if (isTerminal(entry.snapshot.state) || entry.snapshot.state === "stopping") {
+			throw new Error(`Unit ${entry.snapshot.key} is ${entry.snapshot.state}`);
+		}
+	}
+
+	/** Cancel `entry`'s idle countdown as the daemon exits, dropping it when it is an external connection; true when dropped. */
+	#releaseForExit(entry: UnitEntry): boolean {
+		clearTimeout(entry.idleTimer);
+		entry.idleTimer = undefined;
+		entry.snapshot.idleAt = undefined;
+		if (entry.externalConnection === undefined) return false;
+		this.#removeEntry(entry);
+		return true;
+	}
+
+	/** Completion delivery for a unit owned by `owner`: capable while that owner holds a subscription. */
+	#completionFor(owner: string | undefined): UnitEntry["completion"] {
+		return {
+			capable: owner !== undefined && this.#subscriptions.has(owner),
+			subscriptionId: owner === undefined ? undefined : this.#subscriptions.get(owner),
+		};
+	}
+
+	/**
+	 * A new `proc` unit entry after the scope's cap admits it: supervised when it runs `proc`, unsupervised when it
+	 * adopts a running process (no `proc`).
+	 */
+	async #newProcEntry(request: OpenRequest, policy: UnitPolicy, proc: ProcSpec | undefined): Promise<UnitEntry> {
+		await this.#enforceCap("proc", request.scope, policy.cap);
+		return this.#newEntry({
+			id: crypto.randomUUID(),
+			kind: "proc",
+			scope: request.scope,
+			key: request.key,
+			label: request.label ?? request.key,
+			policy,
+			now: Date.now(),
+			owner: request.owner,
+			supervised: proc !== undefined,
+			proc,
+		});
+	}
+
+	/**
+	 * Retire `existing` in favor of the new proc `entry` (closing its log, handing over its undelivered completions
+	 * when `inheritCompletions`), then arm `entry`'s completion delivery for its owner.
+	 */
+	async #supersedeProc(entry: UnitEntry, existing: UnitEntry | undefined, inheritCompletions: boolean): Promise<void> {
+		if (existing) {
+			await existing.procRuntime?.log?.close();
+			if (inheritCompletions) entry.pendingCompletions = existing.pendingCompletions;
+			existing.pendingCompletions = [];
+			this.#removeEntry(existing);
+		}
+		entry.completion = this.#completionFor(entry.snapshot.owner);
+	}
 
 	#newEntry(init: {
 		id: string;
@@ -1430,37 +1535,15 @@ export class UnitTable {
 				);
 			}
 		}
-		await this.#enforceCap("proc", request.scope, policy.cap);
-		const now = Date.now();
-		const entry = this.#newEntry({
-			id: crypto.randomUUID(),
-			kind: "proc",
-			scope: request.scope,
-			key: request.key,
-			label: request.label ?? request.key,
-			policy,
-			now,
-			owner: request.owner,
-			supervised: true,
-			proc,
-		});
-		if (existing) {
-			await existing.procRuntime?.log?.close();
-			if (request.replace) entry.pendingCompletions = existing.pendingCompletions;
-			existing.pendingCompletions = [];
-			this.#removeEntry(existing);
-		}
-		const owner = request.owner;
-		entry.completion = {
-			capable: owner !== undefined && this.#subscriptions.has(owner),
-			subscriptionId: owner === undefined ? undefined : this.#subscriptions.get(owner),
-		};
+		const entry = await this.#newProcEntry(request, policy, proc);
+		await this.#supersedeProc(entry, existing, Boolean(request.replace));
 		entry.procRuntime = {
 			launch: 0,
 			log: await UnitLog.open(unitLogDir(entry.snapshot.id), true),
 			stopRequested: false,
 			logReady: !proc.ready?.log,
 			portReady: proc.ready?.port === undefined,
+			lines: new TerminalLines(),
 			readinessBuffer: "",
 			readyPattern: proc.ready?.log ? new RegExp(proc.ready.log, DAEMON_OUTPUT_PATTERN_FLAGS) : undefined,
 			consecutiveFailures: 0,
@@ -1506,26 +1589,14 @@ export class UnitTable {
 			restart: "no",
 			survive: "detached",
 		};
-		await this.#enforceCap("proc", request.scope, policy.cap);
-		const now = Date.now();
-		const entry = this.#newEntry({
-			id: crypto.randomUUID(),
-			kind: "proc",
-			scope: request.scope,
-			key: request.key,
-			label: request.label ?? request.key,
-			policy,
-			now,
-			owner: request.owner,
-			supervised: false,
-		});
+		const entry = await this.#newProcEntry(request, policy, undefined);
 		const snapshot = entry.snapshot;
 		snapshot.adopted = true;
 		snapshot.command = target.args().join(" ") || undefined;
 		snapshot.state = "running";
 		snapshot.pids = [pid];
 		entry.pidStartedAt = target.startTime() ?? undefined;
-		snapshot.startedAt = entry.pidStartedAt ?? now;
+		snapshot.startedAt = entry.pidStartedAt ?? snapshot.createdAt;
 		const files = processOutputFiles(pid);
 		const output = files.stdout ?? files.stderr;
 		const dir = unitLogDir(snapshot.id);
@@ -1542,22 +1613,13 @@ export class UnitTable {
 				throw error;
 			}
 		}
-		if (existing) {
-			await existing.procRuntime?.log?.close();
-			entry.pendingCompletions = existing.pendingCompletions;
-			existing.pendingCompletions = [];
-			this.#removeEntry(existing);
-		}
-		const owner = request.owner;
-		entry.completion = {
-			capable: owner !== undefined && this.#subscriptions.has(owner),
-			subscriptionId: owner === undefined ? undefined : this.#subscriptions.get(owner),
-		};
+		await this.#supersedeProc(entry, existing, true);
 		entry.procRuntime = {
 			launch: 1,
 			stopRequested: false,
 			logReady: true,
 			portReady: true,
+			lines: new TerminalLines(),
 			readinessBuffer: "",
 			consecutiveFailures: 0,
 			monitoring: false,
@@ -1770,6 +1832,7 @@ export class UnitTable {
 		snapshot.supervised = true;
 		runtime.logReady = !proc.ready?.log;
 		runtime.portReady = proc.ready?.port === undefined;
+		runtime.lines = new TerminalLines();
 		runtime.readinessBuffer = "";
 		entry.outputOffset = 0;
 		entry.childFds = undefined;
@@ -1958,7 +2021,7 @@ export class UnitTable {
 		const text = raw.toWellFormed();
 		runtime.log?.append(text);
 		entry.snapshot.outputBytes += Buffer.byteLength(text, "utf8");
-		this.#trackOutput(entry, launch, sanitizeText(text));
+		this.#trackOutput(entry, launch, text);
 	}
 
 	#readDetachedOutput(entry: UnitEntry, launch: number, mode: "live" | "restore" = "live"): Promise<void> {
@@ -1978,6 +2041,7 @@ export class UnitTable {
 					if (truncated) {
 						entry.outputOffset = 0;
 						if (!ownedLog) entry.snapshot.outputBytes = 0;
+						runtime.lines = new TerminalLines();
 						runtime.readinessBuffer = "";
 					}
 
@@ -1997,9 +2061,9 @@ export class UnitTable {
 							entry.outputOffset += bytesRead;
 							entry.snapshot.outputBytes += bytesRead;
 							const chunk = buffer.subarray(0, bytesRead);
-							const text = sanitizeText(decoder.decode(chunk, { stream: entry.outputOffset < size }));
+							const text = decoder.decode(chunk, { stream: entry.outputOffset < size });
 							if (mode === "restore") {
-								runtime.readinessBuffer = (runtime.readinessBuffer + text).slice(-READINESS_BUFFER_CHARS);
+								takeLines(runtime, text);
 								continue;
 							}
 							let drains: Promise<void>[] | undefined;
@@ -2037,12 +2101,12 @@ export class UnitTable {
 		return read;
 	}
 
-	#trackOutput(entry: UnitEntry, launch: number, text: string): void {
+	#trackOutput(entry: UnitEntry, launch: number, output: string): void {
 		const runtime = entry.procRuntime!;
 		if (launch !== runtime.launch) return;
-		runtime.readinessBuffer = (runtime.readinessBuffer + text).slice(-READINESS_BUFFER_CHARS);
+		const ended = takeLines(runtime, output);
 		if (!runtime.logReady && runtime.readyPattern) {
-			const match = runtime.readyPattern.exec(runtime.readinessBuffer);
+			const match = runtime.readyPattern.exec(runtime.readinessBuffer + runtime.lines.current);
 			if (match) {
 				runtime.logReady = true;
 				entry.snapshot.readyMatch = match[0].slice(0, 500);
@@ -2052,7 +2116,7 @@ export class UnitTable {
 		this.#markReady(entry);
 		// Output printed while the owner is away is read past: neither reported nor counted.
 		if (runtime.notify) {
-			runtime.notify.tap.append(text);
+			runtime.notify.tap.append(ended);
 			if (this.#ownerConnection(entry)) runtime.notify.notifier.poll();
 			else runtime.notify.notifier.skip();
 		}
@@ -2150,6 +2214,7 @@ export class UnitTable {
 		await this.#readDetachedOutput(entry, launch);
 		if (launch !== runtime.launch || isSettled(entry.snapshot.state)) return;
 		// The last matches, the unterminated line included, go out ahead of the exit notice.
+		runtime.notify?.tap.append(runtime.lines.current);
 		runtime.notify?.notifier.finish();
 		runtime.notify = undefined;
 		runtime.child = undefined;
@@ -2315,11 +2380,7 @@ export class UnitTable {
 				? undefined
 				: await UnitLog.open(unitLogDir(entry.snapshot.id), false);
 		runtime.stopRequested = false;
-		const owner = entry.snapshot.owner;
-		entry.completion = {
-			capable: owner !== undefined && this.#subscriptions.has(owner),
-			subscriptionId: owner === undefined ? undefined : this.#subscriptions.get(owner),
-		};
+		entry.completion = this.#completionFor(entry.snapshot.owner);
 		// A restarted unit is live again under its identity.
 		this.#byIdentity.set(identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key), entry);
 		await this.#launch(entry);
@@ -2412,6 +2473,7 @@ export class UnitTable {
 			stopRequested: false,
 			logReady: !proc?.ready?.log || stored.snapshot.state === "ready",
 			portReady: proc?.ready?.port === undefined || stored.snapshot.state === "ready",
+			lines: new TerminalLines(),
 			readinessBuffer: "",
 			readyPattern: proc?.ready?.log ? new RegExp(proc.ready.log, DAEMON_OUTPUT_PATTERN_FLAGS) : undefined,
 			consecutiveFailures: 0,

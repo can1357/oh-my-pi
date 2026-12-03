@@ -17,11 +17,26 @@ import type {
 	AgentTool,
 	AgentToolContext,
 	SpeculativePhysicalOutcome,
+	StreamFn,
 	ToolCallContext,
+	ToolChoiceDirective,
 } from "@oh-my-pi/pi-agent-core/types";
 import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, SPECULATIVE_STREAM_SESSION } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, AssistantMessageEvent, Context, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Message,
+	ToolCall,
+	ToolResultMessage,
+	TSchema,
+} from "@oh-my-pi/pi-ai";
+import {
+	createMockModel,
+	type MockModel,
+	type MockResponse,
+	type MockResponseSource,
+} from "@oh-my-pi/pi-ai/providers/mock";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -55,6080 +70,174 @@ function toolResultText(result: { content: Array<{ type: string; text?: string }
 	return block.text;
 }
 
-/** Echo tool recording each executed payload — shared by the id-repair tests. */
-function makeEchoTool(executions: string[]) {
-	const toolSchema = type({ value: "string" });
-	const tool: AgentTool<typeof toolSchema, { value: string }> = {
-		name: "echo",
-		label: "Echo",
-		description: "Echo tool",
-		parameters: toolSchema,
-		async execute(_toolCallId, params) {
-			executions.push(params.value);
-			return {
-				content: [{ type: "text", text: `echoed: ${params.value}` }],
-				details: { value: params.value },
-			};
-		},
-	};
-	return tool;
+/** Joined text blocks of any message (string content returned as-is). */
+function textOf(message: AgentMessage | undefined): string {
+	if (!message || !("content" in message)) return "";
+	const { content } = message;
+	if (typeof content === "string") return content;
+	return content.map(block => (block.type === "text" ? block.text : "")).join("");
 }
 
 const harmonyMitigationModel = createHarmonyMitigationModel();
 
-describe("agentLoop with AgentMessage", () => {
-	it("should emit events with AgentMessage types", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-
-		const mock = createMockModel({ responses: [{ content: ["Hi there!"] }] });
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream);
-
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const messages = await stream.result();
-
-		// Should have user message and assistant message
-		expect(messages.length).toBe(2);
-		expect(messages[0].role).toBe("user");
-		expect(messages[1].role).toBe("assistant");
-
-		// Verify event sequence
-		const eventTypes = events.map(e => e.type);
-		expect(eventTypes).toContain("agent_start");
-		expect(eventTypes).toContain("turn_start");
-		expect(eventTypes).toContain("message_start");
-		expect(eventTypes).toContain("message_end");
-		expect(eventTypes).toContain("turn_end");
-		expect(eventTypes).toContain("agent_end");
-	});
-
-	it("ends gracefully without a provider call after the deadline", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const prompt = createUserMessage("Hello");
-		const mock = createMockModel({ responses: [{ content: ["Too late"] }] });
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			deadline: Date.now() - 1,
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([prompt], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		expect(await stream.result()).toEqual([prompt]);
-		expect(mock.calls).toHaveLength(0);
-		expect(events.map(event => event.type)).toContain("agent_end");
-	});
-
-	it("returns detailed telemetry when awaiting detailed() directly", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const mock = createMockModel({ responses: [{ content: ["Hi there!"] }] });
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const { detailed } = agentLoopDetailed([createUserMessage("Hello")], context, config, undefined, mock.stream);
-		const result = await detailed();
-
-		expect(result.messages).toHaveLength(2);
-		expect(result.telemetry?.stepCount).toBe(1);
-		expect(result.telemetry?.chats.total).toBe(1);
-		expect(result.coverage?.modelsUsed).toEqual([mock.model.id]);
-	});
-
-	it("re-samples when an assistant turn ends with a pause_turn stop", async () => {
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		const secondCallRoles: string[] = [];
-		const mock = createMockModel({
-			responses: [
-				{ content: ["Scanning the repo first."], stopReason: "stop", stopDetails: { type: "pause_turn" } },
-				context => {
-					secondCallRoles.push(...context.messages.map(m => m.role));
-					return { content: ["All done."] };
-				},
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-		const messages = await stream.result();
-
-		// The pause re-samples with the commentary committed to history and no
-		// tool results in between; the second response ends the run.
-		expect(mock.calls).toHaveLength(2);
-		expect(messages.map(m => m.role)).toEqual(["user", "assistant", "assistant"]);
-		const [paused, final] = messages.slice(1) as AssistantMessage[];
-		expect(paused.content).toEqual([{ type: "text", text: "Scanning the repo first." }]);
-		expect(final.content).toEqual([{ type: "text", text: "All done." }]);
-		// The follow-up request replayed the paused commentary, with no user or
-		// tool-result message appended in between.
-		expect(secondCallRoles).toEqual(["user", "assistant"]);
-		// One turn_start per sampling round: the continuation ran as a fresh turn.
-		expect(events.filter(e => e.type === "turn_start")).toHaveLength(2);
-	});
-
-	it("caps consecutive pause_turn continuations", async () => {
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		function* pauseForever(): Generator<MockResponse> {
-			while (true) {
-				yield { content: ["still working"], stopReason: "stop", stopDetails: { type: "pause_turn" } };
-			}
-		}
-		const mock = createMockModel({ responses: pauseForever() });
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		// Initial sample + MAX_PAUSED_TURN_CONTINUATIONS (8), then the loop stops
-		// cleanly instead of spinning on a backend that never stops pausing.
-		expect(mock.calls).toHaveLength(9);
-		expect(messages.at(-1)?.role).toBe("assistant");
-	});
-
-	// DeepSeek dropping the DSML envelope openers: the healer cannot recover a
-	// call, so the turn ends as plain text with no tool call.
-	const strayDsml =
-		'bash\n<｜DSML｜parameter name="command" string="true">moon check --target native</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>';
-	// DSML leak recovery applies only to DSML-speaking (DeepSeek-class) models.
-	const deepseekId = "deepseek-v4-flash";
-
-	it("tells the model its tool call failed when a turn ends with leaked DSML markup", async () => {
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		let retryContext: Message[] = [];
-		const mock = createMockModel({
-			id: deepseekId,
-			responses: [
-				{ content: [`Checking the build.\n${strayDsml}`] },
-				context => {
-					retryContext = context.messages;
-					return { content: ["All done."] };
-				},
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: messages => messages.filter(m => m.role !== "custom") as Message[],
-		};
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		expect(mock.calls).toHaveLength(2);
-		expect(messages.map(m => m.role)).toEqual(["user", "assistant", "developer", "assistant"]);
-		expect(retryContext.map(m => m.role)).toEqual(["user", "assistant", "developer"]);
-		// The broken call (tool-name line included) never reaches history.
-		expect((messages[1] as AssistantMessage).content).toEqual([{ type: "text", text: "Checking the build." }]);
-		expect(JSON.stringify(retryContext[1])).not.toContain("DSML");
-		const nudge = retryContext.at(-1);
-		const nudgeText = nudge?.role === "developer" ? JSON.stringify(nudge.content) : "";
-		expect(nudgeText).toContain("Tool call failed");
-		// The correction teaches the complete envelope the model must emit.
-		expect(nudgeText).toContain('<｜DSML｜invoke name=\\"TOOL_NAME\\">');
-	});
-
-	it("removes doubled-pipe residue from committed thinking and text before retrying", async () => {
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		const mock = createMockModel({
-			id: deepseekId,
-			responses: [
-				{
-					content: [
-						{ type: "thinking", thinking: "Plan.</｜｜DSML｜｜parameter>" },
-						{ type: "thinking", thinking: "Signed.</｜｜DSML｜｜parameter>", thinkingSignature: "signed" },
-						"Checking the build.</｜｜DSML｜｜invoke>",
-					],
-				},
-				{ content: ["Done."] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "thinking", thinking: "Plan." },
-			{ type: "text", text: "Checking the build." },
-		]);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "developer", "assistant"]);
-	});
-
-	it("removes doubled-pipe wrapper residue alongside an executed tool call", async () => {
-		const executions: string[] = [];
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [makeEchoTool(executions)],
-		};
-		const mock = createMockModel({
-			id: deepseekId,
-			responses: [
-				{
-					content: [
-						{
-							type: "thinking",
-							thinking: "Ready.</｜｜DSML｜｜parameter>",
-							thinkingSignature: "reasoning_content",
-						},
-						{ type: "toolCall", name: "echo", arguments: { value: "build passed" } },
-						"Reported.</｜｜DSML｜｜ calls>",
-					],
-				},
-				{ content: ["Done."] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		expect(executions).toEqual(["build passed"]);
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			expect.objectContaining({ type: "toolCall", name: "echo" }),
-			{ type: "text", text: "Reported." },
-		]);
-		expect(messages.some(message => message.role === "developer")).toBe(false);
-	});
-
-	it("cuts leaked DSML off structured tool-call arguments before they run", async () => {
-		const executions: string[] = [];
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [makeEchoTool(executions)],
-		};
-		// Verbatim shape from a DeepSeek-on-OpenRouter session: the closer (with a
-		// stray space) and the next parameter's opener landed inside the JSON value.
-		const leaked = "rg -n 'metadata' src/dict.rs</｜DSML｜ parameter>|<parameter name=";
-		const quoted = "rg -n '</｜DSML｜parameter>' src";
-		const mock = createMockModel({
-			id: deepseekId,
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", name: "echo", arguments: { value: leaked } },
-						{ type: "toolCall", name: "echo", arguments: { value: quoted } },
-					],
-				},
-				{ content: ["Done."] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		// Deliberately quoted DSML (a grep pattern) is an argument, not a leak.
-		expect(executions).toEqual(["rg -n 'metadata' src/dict.rs", quoted]);
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			expect.objectContaining({ type: "toolCall", arguments: { value: "rg -n 'metadata' src/dict.rs" } }),
-			expect.objectContaining({ type: "toolCall", arguments: { value: quoted } }),
-		]);
-		expect(messages.some(message => message.role === "developer")).toBe(false);
-	});
-
-	it("keeps prose that follows a removed DSML call", async () => {
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		const mock = createMockModel({
-			id: deepseekId,
-			responses: [{ content: [`Checking the build.\n${strayDsml}\nThe build passed.`] }, { content: ["Done."] }],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "text", text: "Checking the build.\n\nThe build passed." },
-		]);
-	});
-
-	it("ends a leaked call whose closers never arrived at the next blank line", async () => {
-		const truncated =
-			'Checking the build.\nbash\n<｜DSML｜parameter name="command" string="true">moon check --target native\n\nThe build passed.';
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		const mock = createMockModel({ id: deepseekId, responses: [{ content: [truncated] }, { content: ["Done."] }] });
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "text", text: "Checking the build.\n\nThe build passed." },
-		]);
-		expect(mock.calls).toHaveLength(2);
-	});
-
-	it("stops nudging after repeated DSML leaks", async () => {
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		function* leakForever(): Generator<MockResponse> {
-			while (true) yield { content: [strayDsml] };
-		}
-		const mock = createMockModel({ id: deepseekId, responses: leakForever() });
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		// Initial sample + MAX_DSML_LEAK_NUDGES (2) corrections, then the loop yields.
-		expect(mock.calls).toHaveLength(3);
-		expect(messages.at(-1)?.role).toBe("assistant");
-		// Even the turn past the nudge cap is committed without the markup.
-		expect(JSON.stringify(messages)).not.toContain("moon check");
-	});
-
-	it("does not treat DSML quoted in a code fence as a leaked tool call", async () => {
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		const mock = createMockModel({
-			id: deepseekId,
-			responses: [{ content: [`The envelope looks like:\n\`\`\`text\n${strayDsml}\n\`\`\``] }],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		expect(mock.calls).toHaveLength(1);
-		expect(JSON.stringify(messages.at(-1))).toContain("DSML");
-	});
-
-	it("leaves DSML in a non-DeepSeek model's prose untouched", async () => {
-		const prose = 'The literal token <｜DSML｜parameter name="x"> is part of the specification.';
-		const context: AgentContext = { systemPrompt: ["You are helpful."], messages: [], tools: [] };
-		const mock = createMockModel({ id: "claude-sonnet-4-6", responses: [{ content: [prose] }] });
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream).result();
-
-		expect(mock.calls).toHaveLength(1);
-		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: prose }]);
-	});
-
-	it("retries when harmony leakage reaches the committed assistant message (openai-codex)", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		// First response leaks a harmony payload as visible assistant text; the
-		// retry is clean. Mitigation only engages for openai-codex.
-		const leak = "Some prose. analysis to=functions.edit code 大发官网";
-		const mock = createMockModel({
-			provider: "openai-codex",
-			responses: [{ content: [leak] }, { content: ["clean retry response"] }],
-		});
-		const config: AgentLoopConfig = { model: harmonyMitigationModel, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("Hello")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-		const messages = await stream.result();
-
-		// The leaked attempt was retried, not committed.
-		expect(mock.calls).toHaveLength(2);
-		expect(messages).toHaveLength(2);
-		const final = messages[1];
-		if (final.role !== "assistant") throw new Error("expected assistant message");
-		expect(final.content).toEqual([{ type: "text", text: "clean retry response" }]);
-		expect(JSON.stringify(messages)).not.toContain("to=functions.");
-	});
-
-	it("does not hard-abort a codex tool call whose argument legitimately carries the marker", async () => {
-		// A legit edit of a file (e.g. these harmony fixtures) whose content carries
-		// `to=functions.*` next to a channel word + non-Latin script. tool_arg is
-		// gated on the trailing-garbage `T` co-signal, and the loop supplies no parse
-		// boundary, so the call commits + executes once instead of being detected as
-		// a leak and retried/escalated.
-		const toolSchema = type({ input: "string" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { input: string }> = {
-			name: "edit",
-			label: "Edit",
-			description: "Edit tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.input);
-				return { content: [{ type: "text", text: "ok" }], details: { input: params.input } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const leakyArg = "@fixtures/corpus.json\n+\tanalysis to=functions.edit code 大发官网\n";
-		const mock = createMockModel({
-			provider: "openai-codex",
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "edit", arguments: { input: leakyArg } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-		const stream = agentLoop([createUserMessage("edit a fixture")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		// The tool ran on the original (unmodified) argument and the turn was not
-		// retried — a hard-abort would have left `executed` empty and consumed the
-		// "done" response as a clean retry instead.
-		expect(executed).toEqual([leakyArg]);
-		expect(mock.calls).toHaveLength(2);
-	});
-
-	it("keeps a schema-owned `i` argument for the tool under intent tracing", async () => {
-		// A tool that declares `i` as a real parameter owns the field: intent
-		// tracing must not strip it from the executed arguments.
-		const toolSchema = type({ label: "string", i: "string" });
-		const executed: unknown[] = [];
-		const tool: AgentTool<typeof toolSchema, { label: string; i: string }> = {
-			name: "demo",
-			label: "Demo",
-			description: "Demo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params);
-				return { content: [{ type: "text", text: "ok" }] };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "demo", arguments: { label: "x", i: "INDEX" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, intentTracing: true };
-		const stream = agentLoop([createUserMessage("run demo")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		expect(executed).toEqual([{ label: "x", i: "INDEX" }]);
-	});
-
-	it("still derives intent for a tool that owns `i` as an argument", async () => {
-		const toolSchema = type({ label: "string", "i?": "string" });
-		const executed: unknown[] = [];
-		const tool: AgentTool<typeof toolSchema, { label: string; i?: string }> = {
-			name: "demo",
-			label: "Demo",
-			description: "Demo tool",
-			parameters: toolSchema,
-			intent: args => `Labeling ${args.label} at ${args.i}`,
-			async execute(_toolCallId, params) {
-				executed.push(params);
-				return { content: [{ type: "text", text: "ok" }] };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "demo", arguments: { label: "x", i: "INDEX" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, intentTracing: true };
-		const stream = agentLoop([createUserMessage("run demo")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-		const assistant = messages.find(
-			message => message.role === "assistant" && message.content.some(content => content.type === "toolCall"),
-		) as AssistantMessage | undefined;
-		const tracedToolCall = assistant?.content.find(content => content.type === "toolCall");
-		expect(executed).toEqual([{ label: "x", i: "INDEX" }]);
-		expect(tracedToolCall?.type === "toolCall" && tracedToolCall.intent).toBe("Labeling x at INDEX");
-	});
-
-	it("dispatches a tool call appended by transformAssistantMessage on a stop turn", async () => {
-		// In-text edit recovery (coding-agent) rewrites a text-only `stop` turn into
-		// a synthetic tool call inside this hook; the loop must scan tool calls
-		// AFTER the transform so the appended call is validated and executed.
-		const toolSchema = type({ input: "string" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { input: string }> = {
-			name: "edit",
-			label: "Edit",
-			description: "Edit tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.input);
-				return { content: [{ type: "text", text: "ok" }], details: { input: params.input } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [{ content: ["stray payload turn"], stopReason: "stop" }, { content: ["done"] }],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			transformAssistantMessage: message => {
-				const stray = message.content.some(block => block.type === "text" && block.text.includes("stray payload"));
-				if (!stray || message.content.some(block => block.type === "toolCall")) return;
-				message.content.push({
-					type: "toolCall",
-					id: "recovered-1",
-					name: "edit",
-					arguments: { input: "payload" },
-				});
-			},
-		};
-		const messages = await agentLoop([createUserMessage("go")], context, config, undefined, mock.stream).result();
-
-		expect(executed).toEqual(["payload"]);
-		const toolResult = messages.find(m => m.role === "toolResult") as ToolResultMessage | undefined;
-		expect(toolResult?.toolCallId).toBe("recovered-1");
-		// The paired result went back to the provider for a second turn.
-		expect(mock.calls).toHaveLength(2);
-	});
-
-	it("emits an aborted assistant message when cancellation happens before provider events", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const mock = createMockModel();
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-		const controller = new AbortController();
-		// The mock provider would reject without a configured response; we want the
-		// agent's abort path to kick in before any event is emitted. Use a raw stream
-		// that never emits anything.
-		const streamFn = () => new AssistantMessageEventStream();
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("Hello")], context, config, controller.signal, streamFn);
-		queueMicrotask(() => controller.abort());
-
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const messages = await stream.result();
-		const finalMessage = messages[messages.length - 1];
-		expect(finalMessage.role).toBe("assistant");
-		if (finalMessage.role !== "assistant") throw new Error("Expected assistant message");
-		expect(finalMessage.stopReason).toBe("aborted");
-		expect(finalMessage.errorMessage).toBe("Request was aborted");
-		expect(events.map(event => event.type)).toContain("agent_end");
-	});
-
-	it("does not wait for provider iterator cleanup when aborting a stalled response", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const mock = createMockModel();
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-		const controller = new AbortController();
-		let returnCalled = false;
-		const streamFn = () =>
-			({
-				result: () => Promise.withResolvers<AssistantMessage>().promise,
-				[Symbol.asyncIterator]: () => ({
-					next: () => Promise.withResolvers<IteratorResult<AssistantMessageEvent>>().promise,
-					return: () => {
-						returnCalled = true;
-						return Promise.withResolvers<IteratorResult<AssistantMessageEvent>>().promise;
-					},
-				}),
-			}) as AssistantMessageEventStream;
-
-		const stream = agentLoop([createUserMessage("Hello")], context, config, controller.signal, streamFn);
-		queueMicrotask(() => controller.abort("stop now"));
-		const messages = await stream.result();
-
-		expect(returnCalled).toBe(true);
-		const finalMessage = messages[messages.length - 1];
-		expect(finalMessage.role).toBe("assistant");
-		if (finalMessage.role !== "assistant") throw new Error("Expected assistant message");
-		expect(finalMessage.stopReason).toBe("aborted");
-		expect(finalMessage.errorMessage).toBe("stop now");
-	});
-
-	it("surfaces a custom abort reason on the synthesized aborted message", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const mock = createMockModel();
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-		const controller = new AbortController();
-		const streamFn = () => new AssistantMessageEventStream();
-
-		const stream = agentLoop([createUserMessage("Hello")], context, config, controller.signal, streamFn);
-		// Abort with a reason (as the coding agent does for a user Esc interrupt).
-		queueMicrotask(() => controller.abort("Interrupted by user"));
-
-		for await (const _event of stream) {
-			// drain
-		}
-
-		const messages = await stream.result();
-		const finalMessage = messages[messages.length - 1];
-		expect(finalMessage.role).toBe("assistant");
-		if (finalMessage.role !== "assistant") throw new Error("Expected assistant message");
-		expect(finalMessage.stopReason).toBe("aborted");
-		// The reason rides AbortController.abort(reason) onto the message verbatim,
-		// instead of the generic "Request was aborted" default.
-		expect(finalMessage.errorMessage).toBe("Interrupted by user");
-	});
-
-	it("should apply transformContext before convertToLlm", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [
-				createUserMessage("old message 1"),
-				createAssistantMessage([{ type: "text", text: "old response 1" }]),
-				createUserMessage("old message 2"),
-				createAssistantMessage([{ type: "text", text: "old response 2" }]),
-			],
-			tools: [],
-		};
-
-		let transformedMessages: AgentMessage[] = [];
-		let convertedMessages: Message[] = [];
-
-		const mock = createMockModel({ responses: [{ content: ["Response"] }] });
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			transformContext: async messages => {
-				// Keep only last 2 messages (prune old ones)
-				transformedMessages = messages.slice(-2);
-				return transformedMessages;
-			},
-			convertToLlm: messages => {
-				convertedMessages = messages.filter(
-					m => m.role === "user" || m.role === "assistant" || m.role === "toolResult",
-				) as Message[];
-				return convertedMessages;
-			},
-		};
-
-		const stream = agentLoop([createUserMessage("new message")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-
-		// transformContext should have been called first, keeping only last 2
-		expect(transformedMessages.length).toBe(2);
-		// Then convertToLlm receives the pruned messages
-		expect(convertedMessages.length).toBe(2);
-	});
-
-	it("provides tool call batch context", async () => {
-		const toolSchema = type({ value: "string" });
-		const contexts: ToolCallContext[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-				const toolCall = (ctx as { toolCall?: ToolCallContext })?.toolCall;
-				if (toolCall) {
-					contexts.push(toolCall);
-				}
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "world" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolContext: toolCall => ({ toolCall }) as AgentToolContext,
-		};
-
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-
-		expect(contexts).toHaveLength(2);
-		expect(contexts[0]?.batchId).toBe(contexts[1]?.batchId);
-		expect(contexts[0]?.total).toBe(2);
-		expect(contexts[0]?.toolCalls).toEqual([
-			{ id: "tool-1", name: "echo" },
-			{ id: "tool-2", name: "echo" },
-		]);
-		expect(contexts[0]?.index).toBe(0);
-		expect(contexts[1]?.index).toBe(1);
-	});
-
-	it("surfaces validation error for malformed JSON parse sentinels without leaking __rawJson", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute() {
-				return { content: [] };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const rawJsonPayload = `{"i": Finding getAvailable definition, "value": "hello"}${"A".repeat(1000)}`;
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							id: "tool-1",
-							name: "echo",
-							arguments: {
-								__parseError: "Unexpected token F in JSON at position 6",
-								__rawJson: rawJsonPayload,
-							},
-						},
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("run echo")], context, config, undefined, mock.stream);
-
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// Validation should have failed and reported the parse error & truncated JSON
-		const toolResultMsg = events.find(e => e.type === "message_start" && e.message.role === "toolResult") as any;
-		expect(toolResultMsg).toBeDefined();
-		const resultText = toolResultMsg.message.content[0].text;
-		expect(resultText).toContain("Tool call arguments are not valid JSON.");
-		expect(resultText).toContain("Unexpected token F");
-		expect(resultText).toContain("[truncated");
-
-		// Should have paired start and end events
-		const toolStart = events.find(e => e.type === "tool_execution_start") as any;
-		const toolEnd = events.find(e => e.type === "tool_execution_end") as any;
-		expect(toolStart).toBeDefined();
-		expect(toolEnd).toBeDefined();
-
-		// Start args must not include __rawJson
-		expect(toolStart.args).toBeDefined();
-		expect(toolStart.args.__rawJson).toBeUndefined();
-		expect(toolStart.args.__parseError).toBeDefined(); // keeps __parseError for visibility of parse failure
-	});
-
-	it("reports malformed JSON to the model instead of running a lenient tool with empty args", async () => {
-		const toolSchema = type({ value: "string" });
-		const executed: unknown[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			lenientArgValidation: true,
-			async execute(_toolCallId, params) {
-				executed.push(params);
-				return { content: [] };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							id: "tool-1",
-							name: "echo",
-							arguments: {
-								__parseError: "Expected ',' or '}' in object",
-								__rawJson: '{"value":"ok" nope}',
-							},
-						},
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("run echo")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(executed).toEqual([]);
-		const toolResult = events.find(e => e.type === "message_start" && e.message.role === "toolResult");
-		if (toolResult?.type !== "message_start" || toolResult.message.role !== "toolResult") {
-			throw new Error("expected a tool result message");
-		}
-		expect(toolResult.message.isError).toBe(true);
-		const resultText = toolResult.message.content.map(block => (block.type === "text" ? block.text : "")).join("");
-		expect(resultText).toContain("Expected ',' or '}' in object");
-		expect(resultText).toContain('{"value":"ok" nope}');
-	});
-
-	it("runs completed tool calls after a transient stream_read_error", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-					stopReason: "error",
-					errorMessage: "Error Code stream_read_error: stream_read_error",
-				},
-				{ content: ["done after recovery"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop(
-			[createUserMessage("run echo")],
-			context,
-			config,
-			undefined,
-			mock.stream,
-		).result();
-
-		expect(executedParams).toEqual([{ value: "hello" }]);
-		expect(mock.calls).toHaveLength(2);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
-		const recoveredTurn = messages[1] as AssistantMessage;
-		expect(recoveredTurn.stopReason).toBe("toolUse");
-		expect(recoveredTurn.stopDetails?.type).toBe("stream_interrupted_after_content");
-		const finalTurn = messages[3] as AssistantMessage;
-		expect(finalTurn.content).toContainEqual({ type: "text", text: "done after recovery" });
-	});
-
-	it("runs completed tool calls after an Anthropic stream envelope truncation error", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-					stopReason: "error",
-					errorMessage: "Anthropic stream envelope error: stream ended before message_stop",
-				},
-				{ content: ["done after recovery"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop(
-			[createUserMessage("run echo")],
-			context,
-			config,
-			undefined,
-			mock.stream,
-		).result();
-
-		expect(executedParams).toEqual([{ value: "hello" }]);
-		expect(mock.calls).toHaveLength(2);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
-		const recoveredTurn = messages[1] as AssistantMessage;
-		expect(recoveredTurn.stopReason).toBe("toolUse");
-		expect(recoveredTurn.stopDetails?.type).toBe("stream_interrupted_after_content");
-	});
-
-	it("runs completed tool calls after a transient stream JSON parse error", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-					stopReason: "error",
-					errorMessage: "JSON Parse error: Unterminated string",
-				},
-				{ content: ["done after parse recovery"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop(
-			[createUserMessage("run echo")],
-			context,
-			config,
-			undefined,
-			mock.stream,
-		).result();
-
-		expect(executedParams).toEqual([{ value: "hello" }]);
-		expect(mock.calls).toHaveLength(2);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
-		const recoveredTurn = messages[1] as AssistantMessage;
-		expect(recoveredTurn.stopReason).toBe("toolUse");
-		expect(recoveredTurn.stopDetails?.type).toBe("stream_interrupted_after_content");
-		const finalTurn = messages[3] as AssistantMessage;
-		expect(finalTurn.content).toContainEqual({ type: "text", text: "done after parse recovery" });
-	});
-
-	it("recovers only completed calls when a stream parse error interrupts the next call", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const completedCall = {
-			type: "toolCall" as const,
-			id: "tool-complete",
-			name: "echo",
-			arguments: { value: "complete" },
-		};
-		const incompleteCall = {
-			type: "toolCall" as const,
-			id: "tool-incomplete",
-			name: "echo",
-			arguments: { value: "incomplete" },
-		};
-		const mock = createMockModel({ responses: [{ content: ["done after partial parse recovery"] }] });
-		let streamCalls = 0;
-		const streamFn: typeof mock.stream = (model, callContext, options) => {
-			streamCalls++;
-			if (streamCalls > 1) return mock.stream(model, callContext, options);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const partial: AssistantMessage = {
-					...createAssistantMessage([completedCall, incompleteCall], "error"),
-					errorMessage: "provider stream parse failed",
-					stopDetails: {
-						type: "parse_error",
-						explanation: "JSON Parse error: Unterminated string",
-					},
-				};
-				stream.push({ type: "start", partial });
-				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: completedCall, partial });
-				stream.push({ type: "toolcall_start", contentIndex: 1, partial });
-				stream.push({ type: "toolcall_delta", contentIndex: 1, delta: '{"value":"incomplete', partial });
-				stream.push({ type: "error", reason: "error", error: partial });
-			});
-			return stream;
-		};
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("run echo")], context, config, undefined, streamFn).result();
-
-		expect(executedParams).toEqual([{ value: "complete" }]);
-		expect(streamCalls).toBe(2);
-		expect(mock.calls).toHaveLength(1);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
-		const recoveredTurn = messages[1] as AssistantMessage;
-		expect(recoveredTurn.stopReason).toBe("toolUse");
-		expect(recoveredTurn.content.filter(block => block.type === "toolCall").map(block => block.id)).toEqual([
-			"tool-complete",
-		]);
-		expect(messages.some(message => message.role === "toolResult" && message.toolCallId === "tool-incomplete")).toBe(
-			false,
-		);
-	});
-
-	it("does not recover a wrapped refusal after dropping an incomplete sibling", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return { content: [], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const completedCall = {
-			type: "toolCall" as const,
-			id: "tool-complete",
-			name: "echo",
-			arguments: { value: "complete" },
-		};
-		const incompleteCall = {
-			type: "toolCall" as const,
-			id: "tool-incomplete",
-			name: "echo",
-			arguments: { value: "incomplete" },
-		};
-		const mock = createMockModel({ responses: [{ content: ["should not continue"] }] });
-		let streamCalls = 0;
-		const streamFn: typeof mock.stream = (model, callContext, options) => {
-			streamCalls++;
-			if (streamCalls > 1) return mock.stream(model, callContext, options);
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const partial: AssistantMessage = {
-					...createAssistantMessage([completedCall, incompleteCall], "error"),
-					errorMessage: "provider refused output",
-					stopDetails: { type: "refusal", explanation: "Unexpected end of JSON input" },
-				};
-				stream.push({ type: "start", partial });
-				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: completedCall, partial });
-				stream.push({ type: "toolcall_start", contentIndex: 1, partial });
-				stream.push({ type: "toolcall_delta", contentIndex: 1, delta: '{"value":"incomplete', partial });
-				stream.push({ type: "error", reason: "error", error: partial });
-			});
-			return stream;
-		};
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("run echo")], context, config, undefined, streamFn).result();
-
-		expect(executedParams).toEqual([]);
-		expect(streamCalls).toBe(1);
-		expect(mock.calls).toHaveLength(0);
-		const errorTurn = messages[1] as AssistantMessage;
-		expect(errorTurn.stopReason).toBe("error");
-		expect(errorTurn.content.filter(block => block.type === "toolCall").map(block => block.id)).toEqual([
-			"tool-complete",
-		]);
-		expect(errorTurn.stopDetails).toEqual({
-			type: "stream_interrupted_after_content",
-			category: "refusal",
-			explanation: "Unexpected end of JSON input",
-		});
-	});
-
-	it("does not recover a mixed known and unknown completed tool turn", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return { content: [], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-known", name: "echo", arguments: { value: "known" } },
-						{ type: "toolCall", id: "tool-unknown", name: "missing", arguments: { value: "unknown" } },
-					],
-					stopReason: "error",
-					errorMessage: "JSON Parse error: Unterminated string",
-				},
-				{ content: ["should not continue"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop(
-			[createUserMessage("run mixed tools")],
-			context,
-			config,
-			undefined,
-			mock.stream,
-		).result();
-
-		expect(executedParams).toEqual([]);
-		expect(mock.calls).toHaveLength(1);
-		const errorTurn = messages[1] as AssistantMessage;
-		expect(errorTurn.stopReason).toBe("error");
-		expect(errorTurn.errorMessage).toBe("JSON Parse error: Unterminated string");
-	});
-
-	it("does not recover content-only transient stream parse errors", async () => {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: ["partial response"],
-					stopReason: "error",
-					errorMessage: "JSON Parse error: Unterminated string",
-				},
-				{ content: ["should not continue"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop(
-			[createUserMessage("answer once")],
-			context,
-			config,
-			undefined,
-			mock.stream,
-		).result();
-
-		expect(mock.calls).toHaveLength(1);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant"]);
-		const errorTurn = messages[1] as AssistantMessage;
-		expect(errorTurn.stopReason).toBe("error");
-		expect(errorTurn.errorMessage).toBe("JSON Parse error: Unterminated string");
-	});
-
-	it("does not recover ordinary transient errors or terminal stops quoting parse diagnostics", async () => {
-		for (const stopDetails of [
-			undefined,
-			{ type: "refusal", explanation: "Unexpected end of JSON input" },
-			{ type: "sensitive", explanation: "Unexpected end of JSON input" },
-		]) {
-			const executedParams: Array<{ value: string }> = [];
-			const toolSchema = type({ value: "string" });
-			const tool: AgentTool<typeof toolSchema, { value: string }> = {
-				name: "echo",
-				label: "Echo",
-				description: "Echo tool",
-				parameters: toolSchema,
-				async execute(_toolCallId, params) {
-					executedParams.push(params);
-					return {
-						content: [{ type: "text", text: `echoed: ${params.value}` }],
-						details: { value: params.value },
-					};
-				},
-			};
-			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-			const mock = createMockModel({
-				responses: [
-					{
-						content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }],
-						stopReason: "error",
-						stopDetails,
-						errorMessage: "rate_limit_error",
-					},
-					{ content: ["should not continue"] },
-				],
-			});
-			const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-			const messages = await agentLoop(
-				[createUserMessage("run echo")],
-				context,
-				config,
-				undefined,
-				mock.stream,
-			).result();
-
-			expect(executedParams).toEqual([]);
-			expect(mock.calls).toHaveLength(1);
-			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
-			const errorTurn = messages[1] as AssistantMessage;
-			expect(errorTurn.stopReason).toBe("error");
-			expect(errorTurn.errorMessage).toBe("rate_limit_error");
-			expect(errorTurn.stopDetails).toEqual(stopDetails);
-		}
-	});
-
-	it("labels the synthetic tool result for a provider-error turn as not-executed and preserves the upstream error", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "edit",
-			label: "Edit",
-			description: "Edit tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return {
-					content: [{ type: "text", text: `edited: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "tool-1", name: "edit", arguments: { value: "hello" } }],
-					stopReason: "error",
-					errorMessage: "Codex websocket transport error: websocket closed (1000)",
-				},
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("edit thing")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-		const messages = await stream.result();
-
-		expect(messages.map(m => m.role)).toEqual(["user", "assistant", "toolResult"]);
-		const toolResult = messages[2] as ToolResultMessage;
-		expect(toolResult.isError).toBe(true);
-
-		const text = toolResult.content
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map(c => c.text)
-			.join("");
-		// The message must make it obvious the local tool never ran — this is the
-		// bug in #4321: the previous wording ("Tool execution failed due to an
-		// error: <upstream>") was indistinguishable from a real local tool
-		// failure.
-		expect(text).not.toContain("Tool execution failed due to an error");
-		expect(text.toLowerCase()).toContain("not executed");
-		expect(text.toLowerCase()).toContain("provider");
-		expect(text).toContain("Codex websocket transport error: websocket closed (1000)");
-
-		// Structured details on the synthetic result let downstream consumers
-		// (UI, telemetry, ACP) distinguish it from a real tool failure without
-		// string-matching the content.
-		const details = toolResult.details as {
-			__synthetic?: boolean;
-			source?: string;
-			executed?: boolean;
-			upstreamError?: string;
-		};
-		expect(details.__synthetic).toBe(true);
-		expect(details.source).toBe("assistant_stop_error");
-		expect(details.executed).toBe(false);
-		expect(details.upstreamError).toBe("Codex websocket transport error: websocket closed (1000)");
-
-		const endEvent = events.find(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> =>
-				e.type === "tool_execution_end" && e.toolCallId === "tool-1",
-		);
-		expect(endEvent).toBeDefined();
-		expect(endEvent?.isError).toBe(true);
-		// The event's result carries the same discriminator so the UI can
-		// render "provider transport failed, tool not executed" instead of a
-		// generic "Edit tool failed" panel.
-		expect(endEvent?.result?.details?.__synthetic).toBe(true);
-		expect(endEvent?.result?.details?.source).toBe("assistant_stop_error");
-		expect(endEvent?.result?.details?.executed).toBe(false);
-	});
-
-	it("recovers completed custom-wire tool calls after stream_read_error", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			customWireName: "echo_wire",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "tool-1", name: "echo_wire", arguments: { value: "hello" } }],
-					stopReason: "error",
-					errorMessage: "Error Code stream_read_error: stream_read_error",
-				},
-				{ content: ["done after custom recovery"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop(
-			[createUserMessage("run echo")],
-			context,
-			config,
-			undefined,
-			mock.stream,
-		).result();
-
-		expect(executedParams).toEqual([{ value: "hello" }]);
-		expect(mock.calls).toHaveLength(2);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
-		const finalTurn = messages[3] as AssistantMessage;
-		expect(finalTurn.content).toContainEqual({ type: "text", text: "done after custom recovery" });
-	});
-
-	it("routes unadvertised tool calls through resolveFallbackTool", async () => {
-		const executedParams: Array<{ value: string }> = [];
-		const toolSchema = type({ value: "string" });
-		const mountedTool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "browser",
-			label: "Browser",
-			description: "Mounted tool command",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params);
-				return {
-					content: [{ type: "text", text: `mounted: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		// The mounted tool is NOT in the advertised tool set.
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "browser", arguments: { value: "open" } },
-						{ type: "toolCall", id: "tool-2", name: "nonexistent", arguments: {} },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			resolveFallbackTool: name => (name === "browser" ? mountedTool : undefined),
-		};
-
-		const messages = await agentLoop(
-			[createUserMessage("use the mounted tool")],
-			context,
-			config,
-			undefined,
-			mock.stream,
-		).result();
-
-		expect(executedParams).toEqual([{ value: "open" }]);
-		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-		const mountedResult = results.find(r => r.toolCallId === "tool-1");
-		expect(mountedResult?.isError).toBeFalsy();
-		expect(mountedResult?.content).toContainEqual({ type: "text", text: "mounted: open" });
-		// Names the resolver does not know keep the "not found" failure.
-		const missingResult = results.find(r => r.toolCallId === "tool-2");
-		expect(missingResult?.isError).toBe(true);
-		expect(missingResult?.content.some(c => c.type === "text" && c.text.includes("Tool nonexistent not found"))).toBe(
-			true,
-		);
-	});
-
-	it("records fallback-resolved alias calls under the resolved tool's name", async () => {
-		// An MCP-spelled alias must not reach history, persistence, or the next
-		// request: the loop records the resolved tool's own name.
-		const toolSchema = type({ value: "string" });
-		const recallTool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "recall",
-			label: "Recall",
-			description: "Mounted tool command",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `recall: ${params.value}` }], details: params };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "mcp__pi_agent__recall", arguments: { value: "x" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			resolveFallbackTool: name => (name === "mcp__pi_agent__recall" || name === "recall" ? recallTool : undefined),
-		};
-
-		const messages = await agentLoop([createUserMessage("recall")], context, config, undefined, mock.stream).result();
-
-		const assistant = messages.find((m): m is AssistantMessage => m.role === "assistant");
-		expect(assistant?.content).toContainEqual(
-			expect.objectContaining({ type: "toolCall", id: "tool-1", name: "recall" }),
-		);
-		const result = messages.find((m): m is ToolResultMessage => m.role === "toolResult");
-		expect(result).toMatchObject({ toolCallId: "tool-1", toolName: "recall", isError: false });
-		// The follow-up request replays the canonical name.
-		const replayed = mock.calls[1]?.context.messages.find((m): m is AssistantMessage => m.role === "assistant");
-		expect(replayed?.content).toContainEqual(expect.objectContaining({ type: "toolCall", name: "recall" }));
-	});
-
-	it("hands resolveFallbackTool the request's advertised snapshot", async () => {
-		// A host that recovers a mis-spelled name must resolve it against the set
-		// THIS request advertised, not its own live tool state: an MCP
-		// `tools/list_changed` reassigns the agent's tools mid-stream, so live
-		// state can hold a roster the model never saw. The loop therefore hands
-		// over the same snapshot exact-name dispatch searched.
-		const toolSchema = type({ value: "string" });
-		const advertisedTool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "mcp__srv_bank",
-			label: "Bank",
-			description: "Advertised MCP tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `bank: ${params.value}` }], details: params };
-			},
-		};
-		const advertisedTools = [advertisedTool];
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: advertisedTools };
-		const seen: Array<readonly { name: string }[]> = [];
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "tool-1", name: "mcp__srv__bank", arguments: { value: "read" } }],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			// Resolve ONLY from the handed-over snapshot; never from ambient state.
-			resolveFallbackTool: (name, advertised) => {
-				seen.push(advertised);
-				return name === "mcp__srv__bank" ? advertised.find(tool => tool.name === "mcp__srv_bank") : undefined;
-			},
-		};
-
-		const messages = await agentLoop([createUserMessage("go")], context, config, undefined, mock.stream).result();
-
-		// The snapshot is the context's own array, so it cannot drift from what
-		// exact-name dispatch matched against for this request.
-		expect(seen.length).toBeGreaterThan(0);
-		for (const advertised of seen) expect(advertised).toBe(advertisedTools);
-		const result = messages.find((m): m is ToolResultMessage => m.role === "toolResult" && m.toolCallId === "tool-1");
-		expect(result?.isError).toBeFalsy();
-		expect(result?.content).toContainEqual({ type: "text", text: "bank: read" });
-	});
-
-	it("suggests the intended tool when a miss shares its trailing segment", async () => {
-		const toolSchema = type({ path: "string" });
-		const makeTool = (name: string): AgentTool<typeof toolSchema, { path: string }> => ({
-			name,
-			label: name,
-			description: "Advertised tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: params.path }], details: params };
-			},
-		});
-		const context: AgentContext = {
-			systemPrompt: [""],
-			messages: [],
-			tools: [makeTool("read"), makeTool("mcp__context_resolve_library_id")],
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						// Whole id segment lost; only the trailing verb survived.
-						{ type: "toolCall", id: "tool-1", name: "mcp__abc123__xyz789_read", arguments: { path: "p" } },
-						// Separator lost; the tail after the last `__` still identifies it.
-						{
-							type: "toolCall",
-							id: "tool-2",
-							name: "mcp__context7__resolve_library_id",
-							arguments: { path: "p" },
-						},
-						// Nothing in the advertised set shares a trailing segment.
-						{ type: "toolCall", id: "tool-3", name: "totally_unrelated", arguments: {} },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("go")], context, config, undefined, mock.stream).result();
-		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-		const textOf = (id: string): string =>
-			(results.find(r => r.toolCallId === id)?.content ?? [])
-				.filter((c): c is { type: "text"; text: string } => c.type === "text")
-				.map(c => c.text)
-				.join("\n");
-
-		// The model reliably keeps the trailing verb, so the miss is recoverable
-		// in-turn instead of costing a round trip.
-		expect(textOf("tool-1")).toContain("Did you mean read?");
-		expect(textOf("tool-2")).toContain("Did you mean mcp__context_resolve_library_id?");
-		// No plausible target: the bare failure is preserved, never a guess.
-		expect(textOf("tool-3")).toContain("Tool totally_unrelated not found");
-		expect(textOf("tool-3")).not.toContain("Did you mean");
-	});
-
-	it("suggests a mounted tool command the advertised set does not contain", async () => {
-		// Observed in a real transcript: the session mounts `github` as a tool
-		// command, the model emitted `mcp__<ns>__<id>_github`, and the miss
-		// produced a bare `not found`. That is the one unrecoverable shape — the
-		// capability is live, but it appears in no advertised name, so matching
-		// only the advertised set had nothing to offer.
-		const toolSchema = type({ path: "string" });
-		const makeTool = (name: string): AgentTool<typeof toolSchema, { path: string }> => ({
-			name,
-			label: name,
-			description: "Advertised tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: params.path }], details: params };
-			},
-		});
-		const context: AgentContext = {
-			systemPrompt: [""],
-			messages: [],
-			tools: [makeTool("read")],
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "mcp__nsnsnsnsnsns__ididididid_github", arguments: {} },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			// Mounted tool commands are routable by `resolveFallbackTool` but never advertised.
-			suggestFallbackToolNames: () => ["github", "lsp"],
-		};
-
-		const messages = await agentLoop([createUserMessage("go")], context, config, undefined, mock.stream).result();
-		const result = messages.find((m): m is ToolResultMessage => m.role === "toolResult" && m.toolCallId === "tool-1");
-		const text = (result?.content ?? [])
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map(c => c.text)
-			.join("\n");
-
-		expect(text).toContain("Did you mean github?");
-		// Advisory only: naming the mounted tool must not dispatch it. No
-		// `resolveFallbackTool` is installed here, so the call still fails.
-		expect(result?.isError).toBe(true);
-	});
-
-	it("ranks the distinctive tail ahead of tools sharing only the generic one", async () => {
-		const toolSchema = type({ path: "string" });
-		const makeTool = (name: string): AgentTool<typeof toolSchema, { path: string }> => ({
-			name,
-			label: name,
-			description: "Advertised tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: params.path }], details: params };
-			},
-		});
-		const context: AgentContext = {
-			systemPrompt: [""],
-			messages: [],
-			// Three tools share the weak `_get` tail and are listed first; only the
-			// last matches the distinctive `resolve_library_get` tail.
-			tools: [
-				makeTool("alpha_get"),
-				makeTool("beta_get"),
-				makeTool("gamma_get"),
-				makeTool("mcp__context_resolve_library_get"),
-			],
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "bad__resolve_library_get", arguments: { path: "p" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const messages = await agentLoop([createUserMessage("go")], context, config, undefined, mock.stream).result();
-		const result = messages.find((m): m is ToolResultMessage => m.role === "toolResult");
-		const text = (result?.content ?? [])
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map(c => c.text)
-			.join("\n");
-
-		// Listing is capped, so a uniquely-matching distinctive tail must survive
-		// truncation rather than being crowded out by generic `_get` siblings.
-		expect(text).toContain("mcp__context_resolve_library_get");
-	});
-
-	it("injects and strips intent when intent tracing is enabled", async () => {
-		const toolSchema = type({ value: "string" });
-		const executedParams: Record<string, unknown>[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executedParams.push(params as Record<string, unknown>);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							id: "tool-1",
-							name: "echo",
-							arguments: { value: "hello", [INTENT_FIELD]: "Read one file" },
-						},
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			intentTracing: true,
-		};
-
-		const stream = agentLoop([createUserMessage("run")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-		const assistantWithToolCall = messages.find(
-			message => message.role === "assistant" && message.content.some(content => content.type === "toolCall"),
-		) as AssistantMessage | undefined;
-		const tracedToolCall = assistantWithToolCall?.content.find(content => content.type === "toolCall");
-
-		const firstRequestToolSchema = mock.calls[0]?.context.tools?.[0]?.parameters as
-			| { properties?: Record<string, unknown>; required?: string[] }
-			| undefined;
-		expect(firstRequestToolSchema?.properties).toMatchObject({
-			value: { type: "string" },
-			[INTENT_FIELD]: { type: "string" },
-		});
-		expect(firstRequestToolSchema?.required).toEqual(expect.arrayContaining([INTENT_FIELD]));
-		expect(executedParams).toEqual([{ value: "hello" }]);
-		expect(tracedToolCall?.type).toBe("toolCall");
-		if (tracedToolCall?.type === "toolCall") {
-			expect(tracedToolCall.intent).toBe("Read one file");
-		}
-	});
-
-	it("normalizes trailing periods from intent at extraction site", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["test"],
-			messages: [],
-			tools: [
-				{
-					name: "echo",
-					label: "echo",
-					description: "echoes value",
-					parameters: type({ value: "string" }),
-					execute: async (_toolCallId, params: { value: string }) => ({
-						content: [{ type: "text", text: params.value }],
-					}),
-				},
-			],
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							id: "tool-1",
-							name: "echo",
-							arguments: { value: "hello", [INTENT_FIELD]: "Reading model role settings." },
-						},
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			intentTracing: true,
-		};
-
-		const stream = agentLoop([createUserMessage("run")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-		const assistantWithToolCall = messages.find(
-			message => message.role === "assistant" && message.content.some(content => content.type === "toolCall"),
-		) as AssistantMessage | undefined;
-		const tracedToolCall = assistantWithToolCall?.content.find(content => content.type === "toolCall");
-
-		expect(tracedToolCall?.type).toBe("toolCall");
-		if (tracedToolCall?.type === "toolCall") {
-			expect(tracedToolCall.intent).toBe("Reading model role settings");
-		}
-	});
-
-	it("runs a tool call with a long intent instead of rejecting it", async () => {
-		const writeSchema = type({ path: "string", content: "string" });
-		const written: Record<string, unknown>[] = [];
-		const writeTool: AgentTool<typeof writeSchema> = {
-			name: "write",
-			label: "Write",
-			description: "Write a file",
-			parameters: writeSchema,
-			async execute(_toolCallId, params) {
-				written.push(params);
-				return { content: [{ type: "text", text: `wrote ${params.content.length} bytes` }] };
-			},
-		};
-		const intent = `Writing reconstruction guide for ${"queries across session boundaries ".repeat(10)}`.trim();
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							id: "write-guide",
-							name: "write",
-							arguments: { path: "guide.md", [INTENT_FIELD]: intent, content: "# Guide" },
-						},
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, intentTracing: true };
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [writeTool] };
-
-		const messages = await agentLoop([createUserMessage("run")], context, config, undefined, mock.stream).result();
-		const result = messages.find((m): m is ToolResultMessage => m.role === "toolResult");
-		const assistant = messages.find((m): m is AssistantMessage => m.role === "assistant");
-		const call = assistant?.content.find(c => c.type === "toolCall");
-
-		expect(result?.isError).toBe(false);
-		expect(written).toEqual([{ path: "guide.md", content: "# Guide" }]);
-		expect(call?.type === "toolCall" && call.intent).toBe(intent);
-	});
-
-	it("runs shared tools in parallel and records results in call order", async () => {
-		const toolSchema = type({ value: "string" });
-		const startTimes: Record<string, number> = {};
-		const finishTimes: Record<string, number> = {};
-		const { promise: slowContinue, resolve: slowResolve } = Promise.withResolvers<void>();
-		const { promise: slowStarted, resolve: slowStartedResolve } = Promise.withResolvers<void>();
-		const { promise: fastFinished, resolve: fastFinishedResolve } = Promise.withResolvers<void>();
-
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				if (params.value === "slow") {
-					startTimes.slow = Bun.nanoseconds();
-					slowStartedResolve();
-					await slowContinue;
-					finishTimes.slow = Bun.nanoseconds();
-				} else {
-					await slowStarted;
-					startTimes.fast = Bun.nanoseconds();
-					finishTimes.fast = Bun.nanoseconds();
-					fastFinishedResolve();
-				}
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "slow" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "fast" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		const streamTask = (async () => {
-			for await (const event of stream) {
-				events.push(event);
-			}
-		})();
-
-		await fastFinished;
-		slowResolve();
-		await streamTask;
-
-		expect(startTimes.fast).toBeDefined();
-		expect(startTimes.slow).toBeDefined();
-		expect(finishTimes.fast).toBeDefined();
-		expect(finishTimes.slow).toBeDefined();
-		expect(startTimes.fast).toBeLessThan(finishTimes.slow);
-		expect(finishTimes.fast).toBeLessThan(finishTimes.slow);
-
-		const toolResultStarts = events.filter(
-			(e): e is Extract<AgentEvent, { type: "message_start" }> =>
-				e.type === "message_start" && e.message.role === "toolResult",
-		);
-		expect(toolResultStarts).toHaveLength(2);
-		expect((toolResultStarts[0].message as ToolResultMessage).toolCallId).toBe("tool-1");
-		expect((toolResultStarts[1].message as ToolResultMessage).toolCallId).toBe("tool-2");
-		// Live execution events still report the fast call as soon as it settles.
-		expect(events.flatMap(e => (e.type === "tool_execution_end" ? [e.toolCallId] : []))).toEqual([
-			"tool-2",
-			"tool-1",
-		]);
-
-		const turnEndEvent = events.find((e): e is Extract<AgentEvent, { type: "turn_end" }> => e.type === "turn_end");
-		expect(turnEndEvent).toBeDefined();
-		if (!turnEndEvent) return;
-		expect(turnEndEvent.toolResults.map(result => result.toolCallId)).toEqual(["tool-1", "tool-2"]);
-	});
-
-	it("runs each sibling under a reused tool-call id with its own arguments and pairs its own result", async () => {
-		// Failure mode if this regresses: a provider that mints or truncates
-		// tool-call ids can deliver two parallel calls under one id (the replay
-		// pipeline's `deduplicateToolCallIds` exists for the same occurrence).
-		// The id-keyed prepare map then keeps only the later sibling's entry, so
-		// BOTH calls execute the later payload and the transcript records the
-		// wrong result under each call, with the colliding result ids merging or
-		// dropping one sibling's output in every id-keyed consumer.
-		const toolSchema = type({ value: "string" });
-		const executions: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executions.push(params.value);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "call-1", name: "echo", arguments: { value: "alpha" } },
-						{ type: "toolCall", id: "call-1", name: "echo", arguments: { value: "beta" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) events.push(event);
-		const messages = await stream.result();
-
-		// Each call must run its own payload, not its sibling's.
-		expect(executions.sort()).toEqual(["alpha", "beta"]);
-
-		const assistant = messages.find((m): m is AssistantMessage => m.role === "assistant");
-		const callIds: string[] = [];
-		for (const block of assistant?.content ?? []) {
-			if (block.type !== "toolCall") continue;
-			callIds.push(block.id);
-		}
-		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-		expect(results).toHaveLength(2);
-		// Results pair with their own call block positionally, under distinct ids.
-		expect(callIds[0]).not.toBe(callIds[1]);
-		expect(results.map(r => r.toolCallId)).toEqual(callIds);
-		expect(results.map(toolResultText)).toEqual(["echoed: alpha", "echoed: beta"]);
-		// Live completion events carry the same per-call pairing.
-		const ends = events.filter(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		expect(ends).toHaveLength(2);
-		for (const end of ends) {
-			const index = callIds.indexOf(end.toolCallId);
-			expect(index).toBeGreaterThanOrEqual(0);
-			expect(toolResultText(end.result)).toBe(`echoed: ${index === 0 ? "alpha" : "beta"}`);
-		}
-	});
-
-	it("runs each sibling under a never-materialized tool-call id with its own arguments and pairs its own result", async () => {
-		// Failure mode if this regresses: a provider/native passthrough whose
-		// streamed call id never materializes (`id: ""`, documented in pi-ai's
-		// malformed-call sanitizer and the owned-stream projector) leaves every
-		// sibling keyed on one empty id — the later sibling's prepared entry
-		// overwrites the earlier's, both run the later payload, and the empty
-		// result ids can never be matched to their call by any id-keyed consumer.
-		const toolSchema = type({ value: "string" });
-		const executions: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executions.push(params.value);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "alpha" } },
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "beta" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) events.push(event);
-		const messages = await stream.result();
-
-		expect(executions.sort()).toEqual(["alpha", "beta"]);
-
-		const assistant = messages.find((m): m is AssistantMessage => m.role === "assistant");
-		const callIds: string[] = [];
-		for (const block of assistant?.content ?? []) {
-			if (block.type !== "toolCall") continue;
-			callIds.push(block.id);
-		}
-		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-		expect(results).toHaveLength(2);
-		// Ids must materialize and stay distinct so results can pair with calls.
-		expect(callIds).toHaveLength(2);
-		expect(callIds[0]).not.toBe(callIds[1]);
-		expect(callIds.every(id => id.length > 0)).toBe(true);
-		expect(results.map(r => r.toolCallId)).toEqual(callIds);
-		expect(results.map(toolResultText)).toEqual(["echoed: alpha", "echoed: beta"]);
-		const ends = events.filter(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		expect(ends).toHaveLength(2);
-		expect(ends.map(e => e.toolCallId).sort()).toEqual([...callIds].sort());
-	});
-
-	it("mints whitespace-only tool-call ids like never-materialized ones and keeps them on provider replay", async () => {
-		// Failure mode if this regresses: `ensureUniqueToolCallIds` tested id
-		// emptiness with a falsy check while the replay pipeline's
-		// `isMalformedToolCallId` trims — so `id: " "` survived repair (the first
-		// occurrence kept, a duplicate re-keyed to `" _dup1"` which passes the trim
-		// check) and executed live, while `transformMessages` silently dropped the
-		// whitespace call and its result from every provider replay: the exact
-		// live/replay divergence the repair exists to close.
-		const toolSchema = type({ value: "string" });
-		const executions: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executions.push(params.value);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: " ", name: "echo", arguments: { value: "alpha" } },
-						{ type: "toolCall", id: " ", name: "echo", arguments: { value: "beta" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-
-		expect(executions.sort()).toEqual(["alpha", "beta"]);
-		const assistant = messages.find((m): m is AssistantMessage => m.role === "assistant");
-		const callIds: string[] = [];
-		for (const block of assistant?.content ?? []) {
-			if (block.type !== "toolCall") continue;
-			callIds.push(block.id);
-		}
-		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-		expect(results).toHaveLength(2);
-		// Whitespace-only is never materialized (the trim test matches the replay
-		// sanitizer): minted non-empty and distinct, never kept or `_dup`-suffixed.
-		expect(callIds).toHaveLength(2);
-		expect(callIds.every(id => id.trim().length > 0)).toBe(true);
-		expect(callIds[0]).not.toBe(callIds[1]);
-		expect(results.map(r => r.toolCallId)).toEqual(callIds);
-		expect(results.map(toolResultText)).toEqual(["echoed: alpha", "echoed: beta"]);
-		// Provider replay keeps every call and its paired result; with `" "`
-		// surviving repair, `transformMessages` would drop that call + its result.
-		const replayed = transformMessages(identityConverter(messages), mock.model);
-		const replayCallIds = replayed.flatMap(msg =>
-			msg.role === "assistant" ? msg.content.filter(b => b.type === "toolCall").map(b => b.id) : [],
-		);
-		const replayResultIds = replayed.flatMap(msg => (msg.role === "toolResult" ? [msg.toolCallId] : []));
-		expect(replayCallIds).toEqual(callIds);
-		expect(replayResultIds).toEqual(callIds);
-	});
-
-	it("pairs a Harmony-recovered call with its result under one minted id across message snapshots", async () => {
-		// Failure mode if this regresses: the recovered message bypasses the
-		// streamed prepare (the HarmonyLeakInterruption lands before it), so runLoop
-		// snapshots the recovered call for `message_start`/`message_end` under its
-		// never-materialized id (`""`) while `executeToolCalls` mints `call_<n>` only
-		// afterwards. Agent persistence appends the `message_end` snapshot
-		// (agent.ts), so the persisted transcript then holds call `""` + result
-		// `call_1` and the next-request replay sanitizer drops the call and orphans
-		// the result.
-		const toolSchema = type({ input: "string" });
-		const tool: AgentTool<typeof toolSchema, { input: string }> = {
-			name: "edit",
-			label: "Edit",
-			description: "Edit tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: "ok" }], details: { input: params.input } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		// Contaminated hashline edit input: the marker trails the structurally
-		// valid parse, exactly the shape `recoverHarmonyToolCall` truncates at the
-		// line boundary and resumes with its `*** Abort` sentinel.
-		const leakyInput = "@fixtures/x.ts\n+line\nanalysis to=functions.edit code 大发官网\n";
-		const mock = createMockModel({
-			provider: "openai-codex",
-			responses: [
-				{ content: [{ type: "toolCall", id: "", name: "edit", arguments: { input: leakyInput } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: harmonyMitigationModel, convertToLlm: identityConverter };
-
-		// The loop leaves `tool_arg` scanning inert (a streamed tool DSL cannot
-		// supply a parse boundary), so stub the detector's verdict once and let the
-		// real `recoverHarmonyToolCall` build the recovered message (single cleaned
-		// call, id copied verbatim — including the never-materialized `""`).
-		const detection: HarmonyDetection = {
-			surface: "tool_arg",
-			contentIndex: 0,
-			toolName: "edit",
-			toolCallId: "",
-			signals: [
-				{
-					classes: ["M", "T"],
-					start: leakyInput.indexOf("analysis"),
-					end: leakyInput.indexOf("analysis") + 22,
-					text: "to=functions.edit",
-				},
-			],
-		};
-		const detectOnce = harmonyLeak.detectHarmonyLeakInAssistantMessage;
-		let firstDetection = true;
-		const detectSpy = vi
-			.spyOn(harmonyLeak, "detectHarmonyLeakInAssistantMessage")
-			.mockImplementation((message, toolArgParseEnd) => {
-				if (firstDetection) {
-					firstDetection = false;
-					return detection;
-				}
-				return detectOnce(message, toolArgParseEnd);
-			});
-
-		try {
-			const events: AgentEvent[] = [];
-			const stream = agentLoop([createUserMessage("edit a fixture")], context, config, undefined, mock.stream);
-			for await (const event of stream) events.push(event);
-			const messages = await stream.result();
-
-			const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-			expect(results).toHaveLength(1);
-			const resultId = results[0]!.toolCallId;
-			expect(resultId.trim().length).toBeGreaterThan(0);
-			// The persisted state agrees on one identity for the call and its result.
-			const assistant = messages.find((m): m is AssistantMessage => m.role === "assistant");
-			const stateCallId = assistant?.content.find(block => block.type === "toolCall")?.id;
-			expect(stateCallId).toBe(resultId);
-			// The committed `message_end` snapshots are the copies persistence
-			// appends (agent.ts); they must already carry the minted id, not a
-			// pre-mint `""` that later in-place repair cannot reach. The discarded
-			// pre-recovery attempt is excluded: its error-stamped turn is meant to
-			// stay malformed so the replay sanitizer drops the orphaned attempt.
-			const snapshotIds = events
-				.filter(
-					(e): e is Extract<AgentEvent, { type: "message_end" }> =>
-						e.type === "message_end" && e.message.role === "assistant" && e.message.stopReason !== "error",
-				)
-				.flatMap(e => (e.message.role === "assistant" ? e.message.content : []))
-				.filter(block => block.type === "toolCall")
-				.map(block => block.id);
-			expect(snapshotIds.length).toBeGreaterThan(0);
-			expect(snapshotIds.filter(id => id !== resultId)).toEqual([]);
-		} finally {
-			detectSpy.mockRestore();
-		}
-	});
-
-	it("mints never-materialized tool-call ids uniquely across assistant turns of one run", async () => {
-		// Failure mode if this regresses: `ensureUniqueToolCallIds` built its
-		// mint/dup candidate sets from the current message's blocks only, so every
-		// assistant turn with never-materialized ids re-mints `call_1`, `call_2`,
-		// … and `_dup` suffixes re-collide across turns. Session-wide consumers
-		// key on toolCallId and merge the collisions: `formatSessionHistoryMarkdown`
-		// keeps one entry per id (last entry wins), the advisor delta split and
-		// `EventController.#toolTimelineComponents` fold two calls into one card,
-		// and persistence keys collide — one call's result silently replaces its
-		// namesake's from the previous turn.
-		const executions: string[] = [];
-		const tool = makeEchoTool(executions);
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "a1" } },
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "a2" } },
-					],
-				},
-				{
-					content: [
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "b1" } },
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "b2" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-
-		expect(executions.sort()).toEqual(["a1", "a2", "b1", "b2"]);
-		const assistants = messages.filter((m): m is AssistantMessage => m.role === "assistant");
-		const turnIds = assistants
-			.map(assistant => assistant.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])))
-			.filter(ids => ids.length > 0);
-		expect(turnIds).toHaveLength(2);
-		expect(turnIds[0]).toHaveLength(2);
-		expect(turnIds[1]).toHaveLength(2);
-		// All four calls get DISTINCT ids across turns — not two `call_1`s.
-		const allIds = turnIds.flat();
-		expect(allIds.every(id => id.trim().length > 0)).toBe(true);
-		expect(new Set(allIds).size).toBe(4);
-		// Each turn's siblings stay distinct among themselves too.
-		expect(new Set(turnIds[0]).size).toBe(2);
-		expect(new Set(turnIds[1]).size).toBe(2);
-		// Results pair with their own call under the minted ids.
-		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-		expect(results.map(r => r.toolCallId).sort()).toEqual([...allIds].sort());
-	});
-
-	it("mints never-materialized tool-call ids uniquely across runs of one session", async () => {
-		// Each prompt starts a fresh run (and a fresh loop context), but
-		// session-wide consumers (`formatSessionHistoryMarkdown`, persistence)
-		// key on toolCallId across runs — a per-run counter re-minting `call_1`
-		// collides with the previous run's call.
-		const executions: string[] = [];
-		const tool = makeEchoTool(executions);
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const runIds: string[] = [];
-		for (const value of ["r1", "r2"]) {
-			const mock = createMockModel({
-				responses: [
-					{ content: [{ type: "toolCall", id: "", name: "echo", arguments: { value } }] },
-					{ content: ["done"] },
-				],
-			});
-			const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-			const stream = agentLoop([createUserMessage(value)], context, config, undefined, mock.stream);
-			for await (const _event of stream) {
-				// drain
-			}
-			const messages = await stream.result();
-			context.messages.push(...messages);
-			for (const message of messages) {
-				if (message.role !== "assistant") continue;
-				for (const block of message.content) if (block.type === "toolCall") runIds.push(block.id);
-			}
-		}
-
-		expect(executions).toEqual(["r1", "r2"]);
-		expect(runIds).toHaveLength(2);
-		expect(runIds.every(id => id.trim().length > 0)).toBe(true);
-		expect(new Set(runIds).size).toBe(2);
-	});
-
-	it("keeps reused-id `_dup` re-keys unique across assistant turns", async () => {
-		// Failure mode if this regresses: the `_dup`/`call_<n>` candidate loops only
-		// checked the current message, so a second turn with the same reused-id
-		// shape re-derived `call-1` + `call-1_dup1` — cross-turn collisions again,
-		// this time on the suffixed re-keys.
-		const executions: string[] = [];
-		const tool = makeEchoTool(executions);
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "call-1", name: "echo", arguments: { value: "t1a" } },
-						{ type: "toolCall", id: "call-1", name: "echo", arguments: { value: "t1b" } },
-					],
-				},
-				{
-					content: [
-						{ type: "toolCall", id: "call-1", name: "echo", arguments: { value: "t2a" } },
-						{ type: "toolCall", id: "call-1", name: "echo", arguments: { value: "t2b" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-
-		expect(executions.sort()).toEqual(["t1a", "t1b", "t2a", "t2b"]);
-		const assistants = messages.filter((m): m is AssistantMessage => m.role === "assistant");
-		const turnIds = assistants
-			.map(assistant => assistant.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])))
-			.filter(ids => ids.length > 0);
-		expect(turnIds).toHaveLength(2);
-		// Turn 1 keeps the provider id and suffices the in-message reuse.
-		expect(turnIds[0]).toEqual(["call-1", "call-1_dup1"]);
-		// Turn 2 with the same shape gets different ids — no cross-turn re-use of
-		// either `call-1` or its `_dup1` re-key.
-		expect(turnIds[1]).toHaveLength(2);
-		expect(new Set(turnIds[1]).size).toBe(2);
-		const allIds = turnIds.flat();
-		expect(new Set(allIds).size).toBe(4);
-		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-		expect(results.map(r => r.toolCallId).sort()).toEqual([...allIds].sort());
-		expect(results.map(toolResultText).sort()).toEqual(["echoed: t1a", "echoed: t1b", "echoed: t2a", "echoed: t2b"]);
-	});
-
-	it("keeps a toolCallId-keyed session-history map collision-free across turns", async () => {
-		// Failure mode if this regresses: `formatSessionHistoryMarkdown` (and every
-		// other session-wide id-keyed consumer) builds a last-entry-wins
-		// `Map<toolCallId, result>`; turns that re-mint the same ids collapse into
-		// fewer map entries and a turn's result silently disappears from the
-		// rendered history.
-		const executions: string[] = [];
-		const tool = makeEchoTool(executions);
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "a1" } },
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "a2" } },
-					],
-				},
-				{
-					content: [
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "b1" } },
-						{ type: "toolCall", id: "", name: "echo", arguments: { value: "b2" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		const messages = await stream.result();
-
-		// Session-history-style merge: one entry per toolCallId, last entry wins.
-		const results = messages.filter((m): m is ToolResultMessage => m.role === "toolResult");
-		const byToolCallId = new Map<string, ToolResultMessage>();
-		for (const result of results) byToolCallId.set(result.toolCallId, result);
-		// One result per call survives the merge across both turns.
-		expect(results).toHaveLength(4);
-		expect(byToolCallId.size).toBe(4);
-		expect([...byToolCallId.values()].map(toolResultText).sort()).toEqual([
-			"echoed: a1",
-			"echoed: a2",
-			"echoed: b1",
-			"echoed: b2",
-		]);
-	});
-
-	it("resolves function-form concurrency per call", async () => {
-		const toolSchema = type({ value: "string", exclusive: "boolean?" });
-		const startTimes: Record<string, number> = {};
-		const finishTimes: Record<string, number> = {};
-		const { promise: slowContinue, resolve: slowResolve } = Promise.withResolvers<void>();
-		const { promise: slowStarted, resolve: slowStartedResolve } = Promise.withResolvers<void>();
-		const { promise: fastFinished, resolve: fastFinishedResolve } = Promise.withResolvers<void>();
-
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: args => (args.exclusive === true ? "exclusive" : "shared"),
-			async execute(_toolCallId, params) {
-				if (params.value === "slow") {
-					startTimes.slow = Bun.nanoseconds();
-					slowStartedResolve();
-					await slowContinue;
-					finishTimes.slow = Bun.nanoseconds();
-				} else if (params.value === "fast") {
-					await slowStarted;
-					startTimes.fast = Bun.nanoseconds();
-					finishTimes.fast = Bun.nanoseconds();
-					fastFinishedResolve();
-				} else {
-					startTimes.exclusive = Bun.nanoseconds();
-					finishTimes.exclusive = Bun.nanoseconds();
-				}
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "slow" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "fast" } },
-						{
-							type: "toolCall",
-							id: "tool-3",
-							name: "echo",
-							arguments: { value: "last", exclusive: true },
-						},
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		const streamTask = (async () => {
-			for await (const event of stream) {
-				events.push(event);
-			}
-		})();
-
-		await fastFinished;
-		slowResolve();
-		await streamTask;
-
-		// Both shared calls overlapped: fast started and finished while slow was running.
-		expect(startTimes.fast).toBeLessThan(finishTimes.slow);
-		expect(finishTimes.fast).toBeLessThan(finishTimes.slow);
-		// The exclusive call waited for every shared call to finish.
-		expect(startTimes.exclusive).toBeGreaterThan(finishTimes.slow);
-		expect(startTimes.exclusive).toBeGreaterThan(finishTimes.fast);
-	});
-
-	it("tells a call when the earlier writing calls running beside it have settled", async () => {
-		const toolSchema = type({ value: "string", tier: "'read' | 'exec'", exclusive: "boolean?" });
-		const log: string[] = [];
-		// What the loop handed each call, by call id.
-		const settled: Record<string, Promise<void> | undefined> = {};
-		const writeStarted = Promise.withResolvers<void>();
-		const releaseWrite = Promise.withResolvers<void>();
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "op",
-			label: "Op",
-			description: "Op tool",
-			parameters: toolSchema,
-			approval: "read",
-			concurrency: args => (args.exclusive === true ? "exclusive" : "shared"),
-			async execute(toolCallId, params) {
-				if (params.value === "write") {
-					writeStarted.resolve();
-					await releaseWrite.promise;
-					// End a few turns after the release, so a call that did not wait logs first.
-					for (let turn = 0; turn < 5; turn++) await Promise.resolve();
-					log.push("write ended");
-				}
-				if (params.value === "read-after") {
-					// Started beside the write, not after it.
-					await writeStarted.promise;
-					releaseWrite.resolve();
-					await settled[toolCallId];
-					log.push("read-after saw effects settled");
-				}
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const call = (value: string, tier: "read" | "exec", exclusive?: true) =>
-			({
-				type: "toolCall",
-				id: `tool-${value}`,
-				name: tier === "exec" ? "write" : "op",
-				arguments: exclusive ? { value, tier, exclusive } : { value, tier },
-			}) as const;
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						call("read-before", "read"),
-						call("write", "exec"),
-						call("read-after", "read"),
-						call("barrier", "read", true),
-						call("read-later", "read"),
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const context: AgentContext = {
-			systemPrompt: [""],
-			messages: [],
-			tools: [tool, { ...tool, name: "write", approval: "exec" }],
-		};
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolContext: toolCall => {
-				if (toolCall) settled[toolCall.toolCalls[toolCall.index].id] = toolCall.earlierEffectsSettled;
-				return {} as AgentToolContext;
-			},
-		};
-
-		await agentLoop([createUserMessage("start")], context, config, undefined, mock.stream).result();
-
-		expect(log).toEqual(["write ended", "read-after saw effects settled"]);
-		// Only the call beside the earlier writing call gets told; nothing that
-		// may write ran before the others in their group.
-		expect(settled["tool-read-after"]).toBeInstanceOf(Promise);
-		expect(settled["tool-read-before"]).toBeUndefined();
-		expect(settled["tool-write"]).toBeUndefined();
-		expect(settled["tool-barrier"]).toBeUndefined();
-		expect(settled["tool-read-later"]).toBeUndefined();
-	});
-
-	it("counts a call as writing by what its approval resolver says for the call's arguments", async () => {
-		const toolSchema = type({ value: "string", tier: "'read' | 'exec' | 'throw'" });
-		const settled: Record<string, Promise<void> | undefined> = {};
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "op",
-			label: "Op",
-			description: "Op tool",
-			parameters: toolSchema,
-			approval: args => {
-				const tier = args && typeof args === "object" && "tier" in args ? args.tier : undefined;
-				if (tier === "throw") throw new Error("cannot classify");
-				return tier === "read" ? "read" : "exec";
-			},
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const call = (value: string, tier: "read" | "exec" | "throw") =>
-			({ type: "toolCall", id: `tool-${value}`, name: "op", arguments: { value, tier } }) as const;
-		const mock = createMockModel({
-			responses: [
-				{ content: [call("read-1", "read"), call("read-2", "read")] },
-				{ content: [call("write", "exec"), call("read-3", "read")] },
-				{ content: [call("unknown", "throw"), call("read-4", "read")] },
-				{ content: ["done"] },
-			],
-		});
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolContext: toolCall => {
-				if (toolCall) settled[toolCall.toolCalls[toolCall.index].id] = toolCall.earlierEffectsSettled;
-				return {} as AgentToolContext;
-			},
-		};
-
-		await agentLoop([createUserMessage("start")], context, config, undefined, mock.stream).result();
-
-		// A resolver that says "read" for the earlier call's arguments leaves the later call alone;
-		// one that says anything else, or throws, makes it a writer.
-		expect(settled["tool-read-2"]).toBeUndefined();
-		expect(settled["tool-read-3"]).toBeInstanceOf(Promise);
-		expect(settled["tool-read-4"]).toBeInstanceOf(Promise);
-	});
-
-	it("drops incomplete tool calls when assistant aborts before toolcall_end", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-
-		const abortController = new AbortController();
-		const mock = createMockModel();
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		// Custom stream: emit a partial assistant that already contains a tool
-		// call, then abort before any `toolcall_end` event proves that the args
-		// completed. The agent must not synthesize a toolResult for that partial
-		// call; replaying it would preserve unsafe/incomplete arguments.
-		const streamFn = () => {
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const partial = createAssistantMessage(
-					[{ type: "toolCall", id: "tool-1", name: "yield", arguments: { data: { ok: true } } }],
-					"toolUse",
-				);
-				stream.push({ type: "start", partial });
-				setTimeout(() => {
-					abortController.abort();
-					stream.push({ type: "done", reason: "toolUse", message: partial });
-				}, 0);
-			});
-			return stream;
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, abortController.signal, streamFn);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const toolResultEvent = events.find(
-			(e): e is Extract<AgentEvent, { type: "message_end" }> =>
-				e.type === "message_end" && e.message.role === "toolResult",
-		);
-		expect(toolResultEvent).toBeUndefined();
-
-		const assistantEnd = events.find(
-			(e): e is Extract<AgentEvent, { type: "message_end" }> =>
-				e.type === "message_end" && e.message.role === "assistant",
-		);
-		expect(assistantEnd).toBeDefined();
-		if (assistantEnd?.message.role !== "assistant") return;
-		expect(assistantEnd.message.stopReason).toBe("aborted");
-		expect(assistantEnd.message.content.some(block => block.type === "toolCall")).toBe(false);
-	});
-
-	it("drops incomplete tool calls on labeled user interrupts", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const abortController = new AbortController();
-		const mock = createMockModel();
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const streamFn = () => {
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const partial = createAssistantMessage(
-					[{ type: "toolCall", id: "", name: "browser", arguments: {} }],
-					"toolUse",
-				);
-				stream.push({ type: "start", partial });
-				setTimeout(() => {
-					abortController.abort("Interrupted by user");
-					stream.push({ type: "done", reason: "toolUse", message: partial });
-				}, 0);
-			});
-			return stream;
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, abortController.signal, streamFn);
-		for await (const event of stream) events.push(event);
-
-		expect(events.some(event => event.type === "message_end" && event.message.role === "toolResult")).toBe(false);
-		const assistantEnd = events.find(
-			(e): e is Extract<AgentEvent, { type: "message_end" }> =>
-				e.type === "message_end" && e.message.role === "assistant",
-		);
-		expect(assistantEnd?.message.role).toBe("assistant");
-		if (assistantEnd?.message.role !== "assistant") return;
-		expect(assistantEnd.message.errorMessage).toBe("Interrupted by user");
-		expect(assistantEnd.message.content.some(block => block.type === "toolCall")).toBe(false);
-	});
-
-	it("should skip remaining interruptible waits when steering is queued", async () => {
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			interruptible: true,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const queuedUserMessage = createUserMessage("interrupt");
-		let queuedDelivered = false;
-
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => executed.length >= 1 && !queuedDelivered,
-			getSteeringMessages: async () => {
-				// Deliver the steering message at the injection boundary after
-				// tool execution has started
-				if (executed.length >= 1 && !queuedDelivered) {
-					queuedDelivered = true;
-					return [queuedUserMessage];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// Only the first wait should execute; the second is skipped after steering is queued.
-		expect(executed).toEqual(["first"]);
-
-		const toolEnds = events.filter(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		expect(toolEnds.length).toBe(2);
-		expect(toolEnds[0].isError).toBe(false);
-		expect(toolEnds[1].isError).toBe(true);
-		expect(toolEnds[1].result.details).toEqual({
-			__synthetic: true,
-			source: "interrupt_skipped",
-			executed: false,
-		});
-		const skippedContent = toolEnds[1].result.content[0];
-		expect(skippedContent?.type).toBe("text");
-		if (skippedContent?.type !== "text") throw new Error("skipped tool result must be text");
-		expect(skippedContent.text).toContain("Skipped due to queued user message");
-		expect(skippedContent.text).toContain("Do not count this skipped result as completed work");
-		expect(skippedContent.text).toContain("retry the skipped tool if it is still needed");
-
-		// Queued message should appear in events after the tool results and before the next model call.
-		const eventSequence = events.flatMap(event => {
-			if (event.type !== "message_start") return [];
-			if (event.message.role === "toolResult") return [`tool:${event.message.toolCallId}`];
-			if (event.message.role === "user" && typeof event.message.content === "string") {
-				return [event.message.content];
-			}
-			return [];
-		});
-		expect(eventSequence).toContain("interrupt");
-		expect(eventSequence.indexOf("tool:tool-1")).toBeLessThan(eventSequence.indexOf("interrupt"));
-		expect(eventSequence.indexOf("tool:tool-2")).toBeLessThan(eventSequence.indexOf("interrupt"));
-
-		// Interrupt message should be in context when second LLM call is made
-		const sawInterruptInContext = mock.calls[1]?.context.messages.some(
-			m => m.role === "user" && typeof m.content === "string" && m.content === "interrupt",
-		);
-		expect(sawInterruptInContext).toBe(true);
-	});
-
-	it("runs already-emitted non-interruptible tools when steering is queued and injects the steer after the batch (#10439)", async () => {
-		// A user message typed while the model streams an `edit`/`write` must not
-		// throw the finished call away: the generation cost is sunk, the tool is
-		// cheap, and a skip only makes the model re-emit the same call.
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "write",
-			label: "Write",
-			description: "Non-interruptible side effect",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const queuedUserMessage = createUserMessage("interrupt");
-		let queuedDelivered = false;
-
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "write", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "write", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			// Steering is already queued when the batch starts — the streaming
-			// case: nothing has executed yet and the first record is at risk.
-			hasSteeringMessages: () => mock.calls.length >= 1 && !queuedDelivered,
-			getSteeringMessages: async () => {
-				if (mock.calls.length < 1 || queuedDelivered) return [];
-				queuedDelivered = true;
-				return [queuedUserMessage];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(executed).toEqual(["first", "second"]);
-		const toolEnds = events.filter(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		expect(toolEnds.map(e => e.isError)).toEqual([false, false]);
-
-		// The steer still lands at the batch boundary, after both results.
-		const eventSequence = events.flatMap(event => {
-			if (event.type !== "message_start") return [];
-			if (event.message.role === "toolResult") return [`tool:${event.message.toolCallId}`];
-			if (event.message.role === "user" && typeof event.message.content === "string") {
-				return [event.message.content];
-			}
-			return [];
-		});
-		expect(eventSequence.indexOf("tool:tool-2")).toBeLessThan(eventSequence.indexOf("interrupt"));
-		const sawInterruptInContext = mock.calls[1]?.context.messages.some(
-			m => m.role === "user" && typeof m.content === "string" && m.content === "interrupt",
-		);
-		expect(sawInterruptInContext).toBe(true);
-	});
-
-	it("should skip remaining interruptible waits with system advisory wording when advisor steering is queued", async () => {
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			interruptible: true,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const advisorMessage: AgentMessage = {
-			role: "custom",
-			customType: "advisor",
-			content: "pause before continuing",
-			display: true,
-			attribution: "agent",
-			timestamp: Date.now(),
-		};
-		let advisorDelivered = false;
-
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => {
-				if (executed.length < 1 || advisorDelivered) {
-					return { queued: false };
-				}
-				return { queued: true, source: "system" };
-			},
-			getSteeringMessages: async () => {
-				if (executed.length >= 1 && !advisorDelivered) {
-					advisorDelivered = true;
-					return [advisorMessage];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		expect(executed).toEqual(["first"]);
-
-		const toolEnds = events.filter(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		expect(toolEnds.length).toBe(2);
-		expect(toolEnds[0].isError).toBe(false);
-		expect(toolEnds[1].isError).toBe(true);
-		const skippedContent = toolEnds[1].result.content[0];
-		expect(skippedContent?.type).toBe("text");
-		if (skippedContent?.type !== "text") throw new Error("skipped tool result must be text");
-		expect(skippedContent.text).toContain("Skipped due to pending system advisory");
-		expect(skippedContent.text).not.toContain("queued user message");
-		expect(skippedContent.text).toContain("Do not count this skipped result as completed work");
-		expect(skippedContent.text).toContain("retry the skipped tool if it is still needed");
-
-		const advisorInjected = events.some(
-			event =>
-				event.type === "message_start" &&
-				event.message.role === "custom" &&
-				event.message.customType === "advisor" &&
-				event.message.content === "pause before continuing",
-		);
-		expect(advisorInjected).toBe(true);
-	});
-
-	it("drains queued steering by aborting an interruptible tool mid-wait", async () => {
-		const toolSchema = type({});
-		let steerReady = false;
-		let drained = false;
-		let observedAbort = false;
-		let observedReason: unknown;
-		let resolvedByTimeout = false;
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Blocks until aborted (mimics a job poll)",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				steerReady = true;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				if (signal?.aborted) {
-					resolve();
-				} else {
-					const timer = setTimeout(() => {
-						resolvedByTimeout = true;
-						resolve();
-					}, 2000);
-					signal?.addEventListener(
-						"abort",
-						() => {
-							clearTimeout(timer);
-							resolve();
-						},
-						{ once: true },
-					);
-				}
-				await promise;
-				observedAbort = signal?.aborted === true;
-				observedReason = signal?.reason;
-				return { content: [{ type: "text", text: "waited" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "wait", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => steerReady && !drained,
-			getSteeringMessages: async () => {
-				if (steerReady && !drained) {
-					drained = true;
-					return [createUserMessage("interrupt")];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(observedAbort).toBe(true);
-		expect(observedReason).toBe(TOOL_INTERRUPT_ABORT_REASON);
-		expect(resolvedByTimeout).toBe(false);
-		expect(drained).toBe(true);
-		expect(
-			events.some(e => e.type === "message_start" && e.message.role === "user" && e.message.content === "interrupt"),
-		).toBe(true);
-	});
-
-	it("aborts an interruptible wait on queued steering in wait mode without soft-signalling other tools", async () => {
-		const toolSchema = type({});
-		let steerReady = false;
-		let drained = false;
-		let workSoftAborted: boolean | undefined;
-		let steeringSignal: AbortSignal | undefined;
-		const waitAborted = Promise.withResolvers<void>();
-
-		const waitTool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Blocks until aborted",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				steerReady = true;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				signal?.addEventListener("abort", () => resolve(), { once: true });
-				await promise;
-				waitAborted.resolve();
-				signal?.throwIfAborted();
-				return { content: [{ type: "text", text: "waited" }], details: {} };
-			},
-		};
-		const workTool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "work",
-			label: "Work",
-			description: "Foreground work that outlives the interrupt",
-			parameters: toolSchema,
-			async execute() {
-				await waitAborted.promise;
-				await new Promise<void>(resolve => setImmediate(resolve));
-				workSoftAborted = steeringSignal?.aborted === true;
-				return { content: [{ type: "text", text: "worked" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [waitTool, workTool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "wait", arguments: {} },
-						{ type: "toolCall", id: "tool-2", name: "work", arguments: {} },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "wait",
-			hasSteeringMessages: () => steerReady && !drained,
-			getSteeringMessages: async () => {
-				if (!steerReady || drained) return [];
-				drained = true;
-				return [createUserMessage("interrupt")];
-			},
-			getToolContext: toolCall => {
-				steeringSignal = toolCall?.steeringSignal;
-				return { toolCall } as AgentToolContext;
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(workSoftAborted).toBe(false);
-		const results = events.filter(
-			(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> => event.type === "tool_execution_end",
-		);
-		expect(results.find(event => event.toolName === "wait")?.result.details).toMatchObject({ __interrupted: true });
-		expect(results.find(event => event.toolName === "work")?.isError).toBe(false);
-		expect(drained).toBe(true);
-	});
-
-	it("distinguishes an in-flight abort from a never-executed steering skip", async () => {
-		const toolSchema = type({});
-		let steerReady = false;
-		let drained = false;
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Starts work, then throws when steering aborts it",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				steerReady = true;
-				if (!signal) throw new Error("missing tool abort signal");
-				const aborted = Promise.withResolvers<void>();
-				if (signal.aborted) {
-					aborted.resolve();
-				} else {
-					signal.addEventListener("abort", () => aborted.resolve(), { once: true });
-				}
-				await aborted.promise;
-				throw new Error("aborted after partial work");
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "wait", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => steerReady && !drained,
-			getSteeringMessages: async () => {
-				if (!steerReady || drained) return [];
-				drained = true;
-				return [createUserMessage("interrupt")];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		const toolEnd = events.find(
-			(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> => event.type === "tool_execution_end",
-		);
-		expect(toolEnd?.result.details).toEqual({
-			__interrupted: true,
-			source: "interrupt_skipped",
-			execution: "started",
-		});
-		expect(toolEnd?.result.details).not.toHaveProperty("executed");
-	});
-
-	it("keeps a completed error result instead of clobbering it into skipped when a steer aborts the signal (#4752)", async () => {
-		// A steer lands while an interruptible tool is in flight, aborting its shared
-		// signal via the mid-batch watch poll. The tool nonetheless runs to completion
-		// and returns a genuine error result (e.g. `ls` on a missing path exiting
-		// non-zero). Its real output MUST survive — not be replaced by the "Skipped due
-		// to queued user message" placeholder, which discards work the tool performed.
-		const toolSchema = type({});
-		let steerReady = false;
-		let drained = false;
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "lslike",
-			label: "Lslike",
-			description: "Completes with an error result even after its signal aborts",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				steerReady = true;
-				// Wait for the steering-watch poll to abort our signal, then finish
-				// anyway with a real error result (no wall-clock sleep — await the abort).
-				if (!signal?.aborted) {
-					const { promise, resolve } = Promise.withResolvers<void>();
-					signal?.addEventListener("abort", () => resolve(), { once: true });
-					await promise;
-				}
-				expect(signal?.aborted).toBe(true);
-				return {
-					content: [{ type: "text", text: "ls: cannot access X: No such file or directory" }],
-					details: {},
-					isError: true,
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "lslike", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => steerReady && !drained,
-			getSteeringMessages: async () => {
-				if (steerReady && !drained) {
-					drained = true;
-					return [createUserMessage("interrupt")];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		const toolEnds = events.filter(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		expect(toolEnds.length).toBe(1);
-		const content = toolEnds[0].result.content[0];
-		expect(content?.type).toBe("text");
-		if (content?.type !== "text") throw new Error("tool result must be text");
-		expect(content.text).toContain("No such file or directory");
-		expect(content.text).not.toContain("Skipped due to queued user message");
-		expect(toolEnds[0].isError).toBe(true);
-		// The steer is still delivered at the injection boundary.
-		expect(
-			events.some(e => e.type === "message_start" && e.message.role === "user" && e.message.content === "interrupt"),
-		).toBe(true);
-	});
-
-	it("drains queued IRC interrupts by aborting an interruptible tool mid-wait", async () => {
-		const toolSchema = type({});
-		let ircReady = false;
-		let ircDrained = false;
-		let observedAbort = false;
-		let observedReason: unknown;
-		let resolvedByTimeout = false;
-		const ircMessage = createUserMessage("irc interrupt");
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Blocks until aborted (mimics a job poll)",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				ircReady = true;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				if (signal?.aborted) {
-					resolve();
-				} else {
-					const timer = setTimeout(() => {
-						resolvedByTimeout = true;
-						resolve();
-					}, 1000);
-					signal?.addEventListener(
-						"abort",
-						() => {
-							clearTimeout(timer);
-							resolve();
-						},
-						{ once: true },
-					);
-				}
-				await promise;
-				observedAbort = signal?.aborted === true;
-				observedReason = signal?.reason;
-				return { content: [{ type: "text", text: "waited" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "wait", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasIrcInterrupts: () => ircReady && !ircDrained,
-			getAsideMessages: async () => {
-				if (ircReady && !ircDrained) {
-					ircDrained = true;
-					return [() => ircMessage];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(observedAbort).toBe(true);
-		expect(observedReason).toBe(TOOL_INTERRUPT_ABORT_REASON);
-		expect(resolvedByTimeout).toBe(false);
-		expect(ircDrained).toBe(true);
-		expect(
-			events.some(
-				e => e.type === "message_start" && e.message.role === "user" && e.message.content === "irc interrupt",
-			),
-		).toBe(true);
-	});
-
-	it("cuts an interruptible wait short when a background completion is queued", async () => {
-		const toolSchema = type({});
-		let waiting = false;
-		let drained = false;
-		const notice = createUserMessage("process exited");
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Blocks until aborted, then rejects like a broker request",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				waiting = true;
-				// Only the interrupt abort releases this; a regression hangs into the test deadline.
-				const { promise, reject } = Promise.withResolvers<void>();
-				signal?.addEventListener("abort", () => reject(new Error("Daemon broker request aborted")), {
-					once: true,
-				});
-				await promise;
-				return { content: [{ type: "text", text: "waited" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "wait", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasBackgroundCompletions: () => waiting && !drained,
-			getAsideMessages: async () => {
-				if (waiting && !drained) {
-					drained = true;
-					return [() => notice];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		const toolEnd = events.find(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		const content = toolEnd?.result.content[0];
-		if (content?.type !== "text") throw new Error("tool result must be text");
-		expect(content.text).toContain("Skipped due to a queued background completion");
-		expect(
-			events.some(
-				e => e.type === "message_start" && e.message.role === "user" && e.message.content === "process exited",
-			),
-		).toBe(true);
-	});
-
-	it("preserves a cancelled ask result when a background completion was queued while it waited", async () => {
-		const controller = new AbortController();
-		const peeked = Promise.withResolvers<void>();
-		let abortedBeforeCancel = true;
-		const toolSchema = type({});
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "ask",
-			label: "Ask",
-			description: "Waits for the user's answer",
-			parameters: toolSchema,
-			async execute(_toolCallId, _params, signal) {
-				await peeked.promise;
-				const tick = Promise.withResolvers<void>();
-				setImmediate(tick.resolve);
-				await tick.promise;
-				abortedBeforeCancel = signal?.aborted === true;
-				controller.abort();
-				throw new Error("Ask tool was cancelled by the user");
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [{ content: [{ type: "toolCall", id: "tool-1", name: "ask", arguments: {} }] }],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			hasBackgroundCompletions: () => {
-				peeked.resolve();
-				return true;
-			},
-		};
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop(
-			[createUserMessage("start")],
-			context,
-			config,
-			controller.signal,
-			mock.stream,
-		)) {
-			events.push(event);
-		}
-		const result = events.find(
-			(event): event is Extract<AgentEvent, { type: "tool_execution_end" }> => event.type === "tool_execution_end",
-		);
-		const persistedResult = events.find(
-			(event): event is Extract<AgentEvent, { type: "message_end" }> =>
-				event.type === "message_end" && event.message.role === "toolResult",
-		);
-		expect(abortedBeforeCancel).toBe(false);
-		expect(result?.isError).toBe(true);
-		expect(result && toolResultText(result.result)).toBe("Ask tool was cancelled by the user");
-		expect(result?.result.details).not.toHaveProperty("__interrupted");
-		expect(persistedResult?.message.role === "toolResult" && toolResultText(persistedResult.message)).toBe(
-			"Ask tool was cancelled by the user",
-		);
-		expect(events.filter(event => event.type === "tool_execution_end")).toHaveLength(1);
-		expect(
-			events.some(
-				event =>
-					event.type === "message_end" &&
-					event.message.role === "assistant" &&
-					event.message.stopReason === "aborted",
-			),
-		).toBe(true);
-	});
-
-	it("leaves the cooperative steering signal down for a queued background completion", async () => {
-		const toolSchema = type({});
-		let drained = false;
-		let steeringSignal: AbortSignal | undefined;
-		let softAbortedDuringRun: boolean | undefined;
-		const peeked = Promise.withResolvers<void>();
-		const notice = createUserMessage("job bg_9 completed");
-
-		// Stands in for auto-background bash: non-interruptible, and it detaches
-		// itself whenever the cooperative steering signal goes up.
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "run",
-			label: "Run",
-			description: "Foreground command that backgrounds itself on a steer",
-			parameters: toolSchema,
-			async execute() {
-				// The batch watch peeked the completion queue; one macrotask later
-				// any abort it decided to raise has landed.
-				await peeked.promise;
-				await new Promise<void>(resolve => setImmediate(resolve));
-				softAbortedDuringRun = steeringSignal?.aborted === true;
-				return { content: [{ type: "text", text: "ran inline" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "run", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			getToolContext: toolCall => {
-				steeringSignal = toolCall?.steeringSignal;
-				return { toolCall } as AgentToolContext;
-			},
-			hasBackgroundCompletions: () => {
-				peeked.resolve();
-				return !drained;
-			},
-			getAsideMessages: async () => {
-				if (drained) return [];
-				drained = true;
-				return [() => notice];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		// A completion notice must not push ordinary foreground work into the
-		// background: the detached job's own completion would then detach the
-		// next command, and so on (#12869).
-		expect(softAbortedDuringRun).toBe(false);
-		const toolEnd = events.find(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		const content = toolEnd?.result.content[0];
-		if (content?.type !== "text") throw new Error("tool result must be text");
-		expect(content.text).toBe("ran inline");
-		// Still delivered, at the batch boundary.
-		expect(
-			events.some(
-				e => e.type === "message_start" && e.message.role === "user" && e.message.content === "job bg_9 completed",
-			),
-		).toBe(true);
-	});
-
-	it("cuts an interruptible wait short for a queued aside and names the aside as the cause", async () => {
-		const toolSchema = type({});
-		let waiting = false;
-		let drained = false;
-		const note = createUserMessage("queued aside body");
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Blocks until aborted",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				waiting = true;
-				const { promise, reject } = Promise.withResolvers<void>();
-				signal?.addEventListener("abort", () => reject(new Error("wait aborted")), { once: true });
-				await promise;
-				return { content: [{ type: "text", text: "waited" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "wait", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasQueuedAsides: () => waiting && !drained,
-			getAsideMessages: async () => {
-				if (waiting && !drained) {
-					drained = true;
-					return [() => note];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		const toolEnd = events.find(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		const content = toolEnd?.result.content[0];
-		if (content?.type !== "text") throw new Error("tool result must be text");
-		expect(content.text).toContain("Skipped due to a queued aside message");
-		expect(content.text).not.toContain("background completion");
-		expect(
-			events.some(
-				e => e.type === "message_start" && e.message.role === "user" && e.message.content === "queued aside body",
-			),
-		).toBe(true);
-	});
-
-	it("leaves the cooperative steering signal down for a queued aside", async () => {
-		const toolSchema = type({});
-		let drained = false;
-		let steeringSignal: AbortSignal | undefined;
-		let softAbortedDuringRun: boolean | undefined;
-		const peeked = Promise.withResolvers<void>();
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "run",
-			label: "Run",
-			description: "Foreground command that backgrounds itself on a steer",
-			parameters: toolSchema,
-			async execute() {
-				await peeked.promise;
-				await new Promise<void>(resolve => setImmediate(resolve));
-				softAbortedDuringRun = steeringSignal?.aborted === true;
-				return { content: [{ type: "text", text: "ran inline" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "run", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			getToolContext: toolCall => {
-				steeringSignal = toolCall?.steeringSignal;
-				return { toolCall } as AgentToolContext;
-			},
-			hasQueuedAsides: () => {
-				peeked.resolve();
-				return !drained;
-			},
-			getAsideMessages: async () => {
-				if (drained) return [];
-				drained = true;
-				return [() => createUserMessage("aside at boundary")];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(softAbortedDuringRun).toBe(false);
-		const toolEnd = events.find(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> => e.type === "tool_execution_end",
-		);
-		const content = toolEnd?.result.content[0];
-		if (content?.type !== "text") throw new Error("tool result must be text");
-		expect(content.text).toBe("ran inline");
-		expect(
-			events.some(
-				e => e.type === "message_start" && e.message.role === "user" && e.message.content === "aside at boundary",
-			),
-		).toBe(true);
-	});
-
-	it("still raises the cooperative steering signal when a user steers after a background completion", async () => {
-		const toolSchema = type({});
-		let completionDrained = false;
-		let steerQueued = false;
-		let steeringDrained = false;
-		let steeringSignal: AbortSignal | undefined;
-		let softAbortedBeforeSteer: boolean | undefined;
-		let softAbortedAfterSteer = false;
-		let releaseSteeringWatch: (() => void) | undefined;
-		const peeked = Promise.withResolvers<void>();
-		const steeringMessage = createUserMessage("user steering");
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "run",
-			label: "Run",
-			description: "Foreground command that backgrounds itself on a steer",
-			parameters: toolSchema,
-			async execute() {
-				await peeked.promise;
-				await new Promise<void>(resolve => setImmediate(resolve));
-				softAbortedBeforeSteer = steeringSignal?.aborted === true;
-				steerQueued = true;
-				releaseSteeringWatch?.();
-				await new Promise<void>(resolve => {
-					if (steeringSignal?.aborted) resolve();
-					else steeringSignal?.addEventListener("abort", () => resolve(), { once: true });
-				});
-				softAbortedAfterSteer = true;
-				return { content: [{ type: "text", text: "backgrounded" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "run", arguments: {} }] },
-				{ content: ["done"] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			getToolContext: toolCall => {
-				steeringSignal = toolCall?.steeringSignal;
-				return { toolCall } as AgentToolContext;
-			},
-			hasBackgroundCompletions: () => {
-				peeked.resolve();
-				return !completionDrained;
-			},
-			hasSteeringMessages: () => steerQueued && !steeringDrained,
-			waitForSteeringMessages: () =>
-				new Promise<void>(resolve => {
-					releaseSteeringWatch = resolve;
-				}),
-			getSteeringMessages: async () => {
-				if (!steerQueued || steeringDrained) return [];
-				steeringDrained = true;
-				return [steeringMessage];
-			},
-			getAsideMessages: async () => {
-				if (completionDrained) return [];
-				completionDrained = true;
-				return [() => createUserMessage("job bg_9 completed")];
-			},
-		};
-
-		for await (const _ of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			// drain
-		}
-
-		expect(softAbortedBeforeSteer).toBe(false);
-		expect(softAbortedAfterSteer).toBe(true);
-	});
-
-	it("keeps legacy steering queued until the injection boundary when no non-consuming peek exists", async () => {
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		let steerReady = false;
-		let steeringDrained = false;
-		const steeringMessage = createUserMessage("queued steering");
-
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				if (params.value === "first") steerReady = true;
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			// Legacy integrations may only have the consuming dequeue. The
-			// mid-batch poll must not call it; the boundary below owns the drain.
-			getSteeringMessages: async () => {
-				if (steerReady && !steeringDrained) {
-					steeringDrained = true;
-					return [steeringMessage];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(executed).toEqual(["first", "second"]);
-		expect(steeringDrained).toBe(true);
-		expect(
-			events.some(
-				e => e.type === "message_start" && e.message.role === "user" && e.message.content === "queued steering",
-			),
-		).toBe(true);
-		expect(
-			mock.calls[1]?.context.messages.some(
-				m => m.role === "user" && typeof m.content === "string" && m.content === "queued steering",
-			),
-		).toBe(true);
-	});
-
-	it("does not abort a non-interruptible foreground tool when only IRC is queued", async () => {
-		const toolSchema = type({});
-		let ircReady = false;
-		let ircDrained = false;
-		let bgSignalAborted = true;
-		let bgCompleted = false;
-		let waitObservedAbort = false;
-		const bgStarted = Promise.withResolvers<void>();
-		const waitFinished = Promise.withResolvers<void>();
-		const ircMessage = createUserMessage("peer irc");
-
-		const bg: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "bg",
-			label: "Bg",
-			description: "Foreground non-interruptible work (mimics bash)",
-			parameters: toolSchema,
-			async execute(_toolCallId, _params, signal) {
-				bgStarted.resolve();
-				// Hold until the interruptible wait sibling has observed the IRC abort,
-				// then finish normally. Reads `signal.aborted` at completion so the
-				// assertion sees whether an IRC-only interrupt clobbered this signal.
-				await waitFinished.promise;
-				bgSignalAborted = signal?.aborted === true;
-				bgCompleted = true;
-				return { content: [{ type: "text", text: "bg done" }], details: {} };
-			},
-		};
-
-		const wait: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Interruptible wait (mimics a job poll)",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				await bgStarted.promise;
-				ircReady = true;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				const timer = setTimeout(resolve, 2000);
-				signal?.addEventListener(
-					"abort",
-					() => {
-						clearTimeout(timer);
-						waitObservedAbort = true;
-						resolve();
-					},
-					{ once: true },
-				);
-				await promise;
-				waitFinished.resolve();
-				return { content: [{ type: "text", text: "waited" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [bg, wait] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "call-bg", name: "bg", arguments: {} },
-						{ type: "toolCall", id: "call-wait", name: "wait", arguments: {} },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasIrcInterrupts: () => ircReady && !ircDrained,
-			getAsideMessages: async () => {
-				if (ircReady && !ircDrained) {
-					ircDrained = true;
-					return [() => ircMessage];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(waitObservedAbort).toBe(true);
-		expect(bgCompleted).toBe(true);
-		expect(bgSignalAborted).toBe(false);
-		expect(ircDrained).toBe(true);
-		const bgEnd = events.find(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> =>
-				e.type === "tool_execution_end" && e.toolCallId === "call-bg",
-		);
-		expect(bgEnd?.isError).toBe(false);
-		if (bgEnd?.result.content[0]?.type === "text") {
-			expect(bgEnd.result.content[0].text).toContain("bg done");
-		}
-	});
-
-	it("runs a queued non-interruptible tool after an IRC interrupt aborts an earlier wait (#7493)", async () => {
-		// Reproduces the reporter's orchestration flow: a batch pairs an
-		// interruptible `hub wait` with a non-interruptible `todo` update queued
-		// behind it (todo is `concurrency: "exclusive"`). A peer subagent message
-		// (IRC) lands mid-wait, aborting the wait. The queued todo had not started
-		// yet, so the `interruptState.triggered` early-return in `runTool` skipped
-		// it — surfacing as "Skipped due to pending peer interrupt". IRC must leave
-		// non-interruptible foreground work alone whether it is already running or
-		// still queued, so the todo update must actually execute.
-		const toolSchema = type({});
-		let ircReady = false;
-		let ircDrained = false;
-		let todoExecuted = false;
-		const ircMessage = createUserMessage("peer irc");
-
-		const wait: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Interruptible wait (mimics a job poll)",
-			parameters: toolSchema,
-			interruptible: true,
-			async execute(_toolCallId, _params, signal) {
-				ircReady = true;
-				// Resolve strictly on the IRC abort under test — no wall-clock timer.
-				// If the interrupt never fired the loop would hang, which is itself
-				// the failure signal (ts-no-test-timers: await the real event).
-				const { promise, resolve } = Promise.withResolvers<void>();
-				if (signal?.aborted) resolve();
-				else signal?.addEventListener("abort", () => resolve(), { once: true });
-				await promise;
-				return { content: [{ type: "text", text: "waited" }], details: {} };
-			},
-		};
-
-		const todo: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "todo",
-			label: "Todo",
-			description: "Non-interruptible local state mutation (mimics todo)",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute() {
-				todoExecuted = true;
-				return { content: [{ type: "text", text: "todo updated" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [wait, todo] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "call-wait", name: "wait", arguments: {} },
-						{ type: "toolCall", id: "call-todo", name: "todo", arguments: {} },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasIrcInterrupts: () => ircReady && !ircDrained,
-			getAsideMessages: async () => {
-				if (ircReady && !ircDrained) {
-					ircDrained = true;
-					return [() => ircMessage];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(ircDrained).toBe(true);
-		expect(todoExecuted).toBe(true);
-		const todoEnd = events.find(
-			(e): e is Extract<AgentEvent, { type: "tool_execution_end" }> =>
-				e.type === "tool_execution_end" && e.toolCallId === "call-todo",
-		);
-		expect(todoEnd?.isError).toBe(false);
-		if (todoEnd?.result.content[0]?.type === "text") {
-			expect(todoEnd.result.content[0].text).toContain("todo updated");
-		}
-	});
-
-	it("does not abort a tool when its interruptibility resolver rejects the call", async () => {
-		const toolSchema = type({ op: "'start' | 'wait'" });
-		let steerReady = false;
-		let drained = false;
-		let observedAbort = false;
-		const toolRelease = Promise.withResolvers<void>();
-
-		const tool: AgentTool<typeof toolSchema, Record<string, never>> = {
-			name: "wait",
-			label: "Wait",
-			description: "Blocks on its own window (mimics a side-effecting start)",
-			parameters: toolSchema,
-			interruptible: params => params.op === "wait",
-			async execute(_toolCallId, _params, signal) {
-				steerReady = true;
-				if (!signal?.aborted) await toolRelease.promise;
-				observedAbort = signal?.aborted === true;
-				return { content: [{ type: "text", text: "waited" }], details: {} };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "wait", arguments: { op: "start" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => {
-				const queued = steerReady && !drained;
-				if (queued) toolRelease.resolve();
-				return queued;
-			},
-			getSteeringMessages: async () => {
-				if (steerReady && !drained) {
-					drained = true;
-					return [createUserMessage("interrupt")];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("start")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-
-		expect(observedAbort).toBe(false);
-		expect(steerReady).toBe(true);
-		expect(drained).toBe(true);
-		expect(
-			events.some(e => e.type === "message_start" && e.message.role === "user" && e.message.content === "interrupt"),
-		).toBe(true);
-	});
-
-	it("leaves steering queued when the run is aborted while interrupted tools settle", async () => {
-		// Regression: the mid-batch steering poll used to DEQUEUE the message into
-		// a loop-local variable. An external abort while the in-flight tools were
-		// still settling then injected it into history right before the run died —
-		// the message showed as "sent" but the agent never responded, and queue
-		// consumers (clearAllQueues/hasQueuedMessages) could no longer see it.
-		// The poll must only peek; an abort must leave the queue untouched.
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		const abortController = new AbortController();
-		const steerTriggered = Promise.withResolvers<void>();
-		let steerReady = false;
-		let drained = false;
-
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "shared",
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				if (params.value === "fast") {
-					steerReady = true;
-				} else {
-					// Slow tool: keep settling until the steering interrupt has
-					// fired, then abort the whole run before resolving.
-					await steerTriggered.promise;
-					abortController.abort();
-					await Bun.sleep(1);
-				}
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "fast" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "slow" } },
-					],
-				},
-				{ content: ["never reached"] },
-			],
-		});
-
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => {
-				if (!steerReady) return false;
-				steerTriggered.resolve();
-				return true;
-			},
-			getSteeringMessages: async () => {
-				if (!steerReady) return [];
-				drained = true;
-				return [createUserMessage("interrupt")];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, abortController.signal, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// The queue was never drained into the dying run...
-		expect(drained).toBe(false);
-		// ...and the steering message never landed in history.
-		const steerInjected = events.some(
-			e => e.type === "message_start" && e.message.role === "user" && e.message.content === "interrupt",
-		);
-		expect(steerInjected).toBe(false);
-		const steerInContext = context.messages.some(m => m.role === "user" && m.content === "interrupt");
-		expect(steerInContext).toBe(false);
-	});
-
-	it("injects nothing when steering is retracted between the interrupt and the boundary", async () => {
-		// The interrupt poll peeks; the queue owner may still cancel (Esc/Alt+Up
-		// pulls the message back into the editor) before the loop reaches the
-		// injection boundary. The boundary dequeue must then find nothing and the
-		// loop must keep going without a phantom user message.
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		let steerReady = false;
-
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			interruptible: true,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => {
-				if (executed.length >= 1) {
-					steerReady = true;
-					return true;
-				}
-				return false;
-			},
-			// Retraction: by the time the loop dequeues, the queue is empty again.
-			getSteeringMessages: async () => [],
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// The interrupt fired (second tool skipped), but no user message appeared.
-		expect(steerReady).toBe(true);
-		expect(executed).toEqual(["first"]);
-		const userInjected = events.some(
-			e => e.type === "message_start" && e.message.role === "user" && e.message.content !== "start",
-		);
-		expect(userInjected).toBe(false);
-
-		// The loop still completed the turn normally.
-		const finalAssistant = events.findLast(
-			(e): e is Extract<AgentEvent, { type: "message_end" }> =>
-				e.type === "message_end" && e.message.role === "assistant",
-		);
-		expect(finalAssistant).toBeDefined();
-		if (finalAssistant?.message.role !== "assistant") return;
-		expect(finalAssistant.message.stopReason).toBe("stop");
-	});
-
-	it("injects aside messages at the step boundary without interrupting tools", async () => {
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-
-		const asideMessage = createUserMessage("bg-job-complete");
-		let asideCommitted = false;
-		Object.defineProperty(asideMessage, ASIDE_MESSAGE_COMMIT, { value: () => (asideCommitted = true) });
-		let asideDelivered = false;
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			getAsideMessages: async () => {
-				if (!asideDelivered && executed.length >= 1) {
-					asideDelivered = true;
-					return [asideMessage];
-				}
-				return [];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// Asides are non-interrupting: BOTH tools in the batch run (steering would skip the 2nd).
-		expect(executed).toEqual(["first", "second"]);
-
-		// The aside lands after the tool results, before the next model call.
-		const seq = events.flatMap(event => {
-			if (event.type !== "message_start") return [];
-			if (event.message.role === "toolResult") return [`tool:${event.message.toolCallId}`];
-			if (event.message.role === "user" && typeof event.message.content === "string") {
-				return [event.message.content];
-			}
-			return [];
-		});
-		expect(seq).toContain("bg-job-complete");
-		expect(seq.indexOf("tool:tool-2")).toBeLessThan(seq.indexOf("bg-job-complete"));
-
-		// The model saw it on the very next request — delivered mid-run, no yield required.
-		const sawAsideInContext = mock.calls[1]?.context.messages.some(
-			m => m.role === "user" && typeof m.content === "string" && m.content === "bg-job-complete",
-		);
-		expect(sawAsideInContext).toBe(true);
-		expect(asideCommitted).toBe(true);
-	});
-
-	it("commits initial aside messages when they enter the live context", async () => {
-		const message = createUserMessage("idle completion");
-		let committed = false;
-		Object.defineProperty(message, ASIDE_MESSAGE_COMMIT, { value: () => (committed = true) });
-		const mock = createMockModel({ handler: () => ({ content: ["done"] }) });
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-
-		const stream = agentLoop(
-			[message],
-			context,
-			{ model: mock.model, convertToLlm: identityConverter },
-			undefined,
-			mock.stream,
-		);
-		expect(committed).toBe(true);
-		for await (const _event of stream) {
-			// Drain the loop.
-		}
-	});
-
-	it("discards a drained aside when the deadline expires before insertion", async () => {
-		let now = 100;
-		const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
-		try {
-			const toolSchema = type({ value: "string" });
-			let executed = false;
-			const tool: AgentTool<typeof toolSchema, { value: string }> = {
-				name: "echo",
-				label: "Echo",
-				description: "Echo tool",
-				parameters: toolSchema,
-				async execute(_toolCallId, params) {
-					executed = true;
-					return { content: [{ type: "text", text: "done" }], details: { value: params.value } };
-				},
-			};
-			const aside = createUserMessage("completion");
-			let committed = false;
-			let discarded: Error | undefined;
-			Object.defineProperties(aside, {
-				[ASIDE_MESSAGE_COMMIT]: { value: () => (committed = true) },
-				[ASIDE_MESSAGE_DISCARD]: { value: (error: Error) => (discarded = error) },
-			});
-			let delivered = false;
-			const mock = createMockModel({
-				responses: [
-					{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
-					{ content: ["unused"] },
-				],
-			});
-			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-			const stream = agentLoop(
-				[createUserMessage("start")],
-				context,
-				{
-					model: mock.model,
-					convertToLlm: identityConverter,
-					deadline: 200,
-					getAsideMessages: async () => {
-						if (!delivered && executed) {
-							delivered = true;
-							now = 200;
-							return [aside];
-						}
-						return [];
-					},
-				},
-				undefined,
-				mock.stream,
-			);
-
-			for await (const _event of stream) {
-				// Drain the loop.
-			}
-
-			expect(committed).toBe(false);
-			expect(discarded?.message).toContain("not committed");
-			expect(context.messages).not.toContain(aside);
-		} finally {
-			nowSpy.mockRestore();
-		}
-	});
-
-	it("isolates discard hooks when a later aside thunk fails", async () => {
-		const throwingAside = createUserMessage("throwing completion");
-		Object.defineProperty(throwingAside, ASIDE_MESSAGE_DISCARD, {
-			value: () => {
-				throw new Error("discard failed");
-			},
-		});
-		const aside = createUserMessage("completion");
-		let discarded: Error | undefined;
-		Object.defineProperty(aside, ASIDE_MESSAGE_DISCARD, {
-			value: (error: Error) => {
-				discarded = error;
-			},
-		});
-		let delivered = false;
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const stream = agentLoop(
-			[createUserMessage("hi")],
-			context,
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				getAsideMessages: async () => {
-					if (delivered) return [];
-					delivered = true;
-					return [
-						() => throwingAside,
-						() => aside,
-						() => {
-							throw new Error("later aside failed");
-						},
-					];
-				},
-			},
-			undefined,
-			mock.stream,
-		);
-
-		const drain = async () => {
-			for await (const _event of stream) {
-				// Drain the loop.
-			}
-		};
-		await expect(drain()).rejects.toThrow("later aside failed");
-		expect(discarded?.message).toBe("later aside failed");
-	});
-
-	it("fails the stream instead of hanging when an initial aside commit hook throws", async () => {
-		// Regression #12545: the aside-commit loop ran before agentLoop's try, so a
-		// throwing host commit hook escaped as an unhandled rejection and left the
-		// EventStream unsettled — stream.result() hung forever.
-		const message = createUserMessage("boom");
-		Object.defineProperty(message, ASIDE_MESSAGE_COMMIT, {
-			value: () => {
-				throw new Error("commit hook boom");
-			},
-		});
-		const mock = createMockModel({ handler: () => ({ content: ["done"] }) });
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const stream = agentLoop(
-			[message],
-			context,
-			{ model: mock.model, convertToLlm: identityConverter },
-			undefined,
-			mock.stream,
-		);
-		await expect(stream.result()).rejects.toThrow("commit hook boom");
-	});
-
-	it("surfaces the original error when a discard hook throws in the loop's finally", async () => {
-		// Regression #12545: discardAsides ran bare in runLoopBody's finally, so a
-		// throwing host discard hook replaced the in-flight loop error. Here the
-		// pending aside's commit hook throws mid-turn and its discard hook throws in
-		// the finally; the surfaced failure must stay the original commit error.
-		const toolSchema = type({ value: "string" });
-		let executed = false;
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed = true;
-				return { content: [{ type: "text", text: "done" }], details: { value: params.value } };
-			},
-		};
-		const aside = createUserMessage("completion");
-		Object.defineProperties(aside, {
-			[ASIDE_MESSAGE_COMMIT]: {
-				value: () => {
-					throw new Error("commit boom");
-				},
-			},
-			[ASIDE_MESSAGE_DISCARD]: {
-				value: () => {
-					throw new Error("discard boom");
-				},
-			},
-		});
-		let delivered = false;
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
-				{ content: ["unused"] },
-			],
-		});
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const stream = agentLoop(
-			[createUserMessage("start")],
-			context,
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				getAsideMessages: async () => {
-					if (!delivered && executed) {
-						delivered = true;
-						return [aside];
-					}
-					return [];
-				},
-			},
-			undefined,
-			mock.stream,
-		);
-		await expect(stream.result()).rejects.toThrow("commit boom");
-	});
-
-	it("evaluates aside thunks at injection and skips ones that return null", async () => {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		let polls = 0;
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			// A lazy aside that decides, at injection time, NOT to inject (e.g. superseded).
-			getAsideMessages: async () => {
-				polls++;
-				return [() => null];
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("hi")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// The thunk was consulted...
-		expect(polls).toBeGreaterThan(0);
-		// ...but a null result injects nothing and triggers no wasted continuation turn.
-		const userStarts = events.filter(e => e.type === "message_start" && e.message.role === "user");
-		expect(userStarts).toHaveLength(1); // only the original prompt
-		expect(mock.calls).toHaveLength(1);
-	});
-});
-
-it("refreshes tools and system prompt between same-turn model calls", async () => {
-	const toolSchema = type({ value: "string" });
-	let activeSystemPrompt = "prompt-one";
-	let activeTools: Array<AgentTool<typeof toolSchema, { value: string }>> = [];
-	const betaTool: AgentTool<typeof toolSchema, { value: string }> = {
-		name: "beta",
-		label: "Beta",
-		description: "Beta tool",
-		parameters: toolSchema,
-		async execute(_toolCallId, params) {
-			return {
-				content: [{ type: "text", text: `beta:${params.value}` }],
-				details: { value: params.value },
-			};
+const valueSchema = type({ value: "string" });
+type ValueTool = AgentTool<typeof valueSchema, { value: string }>;
+
+/** A tool with test defaults: label/description from the name, empty schema, `ok` result. */
+function tool<S extends TSchema = TSchema>(
+	spec: Partial<AgentTool<NoInfer<S>>> & { name: string; parameters?: S },
+): AgentTool<S> {
+	return {
+		label: spec.name,
+		description: spec.name,
+		parameters: type({}) as TSchema as S,
+		execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+		...spec,
+	};
+}
+
+/** `echo` tool over `{ value }`: records each value and replies `ok:<value>`. */
+function echoTool(executed: string[] = [], spec: Partial<ValueTool> = {}): ValueTool {
+	return tool({
+		name: "echo",
+		parameters: valueSchema,
+		async execute(_toolCallId, { value }) {
+			executed.push(value);
+			return { content: [{ type: "text", text: `ok:${value}` }], details: { value } };
+		},
+		...spec,
+	});
+}
+
+/** Tool-call content block; without an id the mock provider mints one. */
+function call(
+	name: string,
+	args?: Record<string, unknown>,
+): { type: "toolCall"; name: string; arguments: Record<string, unknown> };
+function call(name: string, args: Record<string, unknown>, id: string): ToolCall;
+function call(name: string, args: Record<string, unknown> = {}, id?: string) {
+	return { type: "toolCall" as const, name, arguments: args, ...(id === undefined ? {} : { id }) };
+}
+
+const DONE: MockResponse = { content: ["done"] };
+
+interface LoopSetup extends Partial<AgentLoopConfig> {
+	/** Scripted provider; defaults to a mock over `responses`. */
+	mock?: MockModel;
+	responses?: MockResponseSource;
+	tools?: AgentTool[];
+	messages?: AgentMessage[];
+	systemPrompt?: string[];
+	/** Prompt text or messages; defaults to "go". */
+	prompt?: string | AgentMessage[];
+	signal?: AbortSignal;
+	streamFn?: StreamFn;
+}
+
+/** Starts `agentLoop` over a fresh context; config defaults to the mock model + identity converter. */
+function startLoop(setup: LoopSetup = {}) {
+	const {
+		responses,
+		mock = createMockModel({ responses }),
+		tools = [],
+		messages = [],
+		systemPrompt = [""],
+		prompt = "go",
+		signal,
+		streamFn,
+		...overrides
+	} = setup;
+	const context: AgentContext = { systemPrompt, messages, tools };
+	const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter, ...overrides };
+	const prompts = typeof prompt === "string" ? [createUserMessage(prompt)] : prompt;
+	const stream = agentLoop(prompts, context, config, signal, streamFn ?? mock.stream);
+	return { stream, mock, context, config, prompts };
+}
+
+/** Runs {@link startLoop} to completion, collecting every event and the result messages. */
+async function runLoop(setup: LoopSetup = {}) {
+	const loop = startLoop(setup);
+	const events: AgentEvent[] = [];
+	for await (const event of loop.stream) events.push(event);
+	return { ...loop, events, messages: await loop.stream.result() };
+}
+
+function eventsOf<T extends AgentEvent["type"]>(events: AgentEvent[], type: T): Extract<AgentEvent, { type: T }>[] {
+	return events.filter((event): event is Extract<AgentEvent, { type: T }> => event.type === type);
+}
+
+/** `message_start` order: `tool:<id>` for tool results, the text of string-content user messages. */
+function messageSequence(events: AgentEvent[]): string[] {
+	return eventsOf(events, "message_start").flatMap(({ message }) => {
+		if (message.role === "toolResult") return [`tool:${message.toolCallId}`];
+		if (message.role === "user" && typeof message.content === "string") return [message.content];
+		return [];
+	});
+}
+
+function toolResults(messages: AgentMessage[]): ToolResultMessage[] {
+	return messages.filter((message): message is ToolResultMessage => message.role === "toolResult");
+}
+
+function assistants(messages: AgentMessage[]): AssistantMessage[] {
+	return messages.filter((message): message is AssistantMessage => message.role === "assistant");
+}
+
+/** Resolves `true` once `signal` aborts, or `false` after `ms`. */
+function abortedWithin(signal: AbortSignal | undefined, ms = 2000): Promise<boolean> {
+	if (signal?.aborted) return Promise.resolve(true);
+	const { promise, resolve } = Promise.withResolvers<boolean>();
+	const timer = setTimeout(() => resolve(false), ms);
+	signal?.addEventListener(
+		"abort",
+		() => {
+			clearTimeout(timer);
+			resolve(true);
+		},
+		{ once: true },
+	);
+	return promise;
+}
+
+/** Steering hooks that hand over `message` once, the first time `ready()` holds. */
+function steerOnce(ready: () => boolean, message: AgentMessage = createUserMessage("interrupt")) {
+	const steer = {
+		delivered: false,
+		hasSteeringMessages: () => ready() && !steer.delivered,
+		getSteeringMessages: async (): Promise<AgentMessage[]> => {
+			if (!ready() || steer.delivered) return [];
+			steer.delivered = true;
+			return [message];
 		},
 	};
-	const alphaTool: AgentTool<typeof toolSchema, { value: string }> = {
-		name: "alpha",
-		label: "Alpha",
-		description: "Alpha tool",
-		parameters: toolSchema,
-		async execute(_toolCallId, params) {
-			activeSystemPrompt = "prompt-two";
-			activeTools = [alphaTool, betaTool];
-			return {
-				content: [{ type: "text", text: `alpha:${params.value}` }],
-				details: { value: params.value },
-			};
-		},
-	};
-	activeTools = [alphaTool];
+	return steer;
+}
 
-	const context: AgentContext = {
-		systemPrompt: [activeSystemPrompt],
-		messages: [],
-		tools: activeTools,
-	};
-	const mock = createMockModel({
-		responses: [
-			{ content: [{ type: "toolCall", id: "tool-1", name: "alpha", arguments: { value: "hello" } }] },
-			{ content: ["done"] },
-		],
-	});
-	const config: AgentLoopConfig = {
-		model: mock.model,
-		convertToLlm: identityConverter,
-		syncContextBeforeModelCall: async currentContext => {
-			currentContext.systemPrompt = [activeSystemPrompt];
-			currentContext.tools = activeTools;
-		},
-	};
+/** `start` + `done` events completing `message`. */
+function completed(message: AssistantMessage): AssistantMessageEvent[] {
+	const reason = message.stopReason === "length" || message.stopReason === "toolUse" ? message.stopReason : "stop";
+	return [
+		{ type: "start", partial: message },
+		{ type: "done", reason, message },
+	];
+}
 
-	const stream = agentLoop([createUserMessage("refresh tools")], context, config, undefined, mock.stream);
-	for await (const _ of stream) {
-		// drain
-	}
+type StreamScript = AssistantMessageEvent[] | ((stream: AssistantMessageEventStream) => void);
 
-	expect(mock.calls).toHaveLength(2);
-	expect(mock.calls[0]?.context.systemPrompt).toEqual(["prompt-one"]);
-	expect(mock.calls[0]?.context.tools?.map(tool => tool.name)).toEqual(["alpha"]);
-	expect(mock.calls[1]?.context.systemPrompt).toEqual(["prompt-two"]);
-	expect(mock.calls[1]?.context.tools?.map(tool => tool.name)).toEqual(["alpha", "beta"]);
-});
-
-it("recovers from provider whitespace loop recovery without duplicating assistant messages", async () => {
-	const context: AgentContext = {
-		systemPrompt: ["You are helpful."],
-		messages: [],
-		tools: [],
-	};
-
-	const customStreamFn = (model: any, _context: any, _options: any) => {
+/** streamFn whose Nth call replays script N in a microtask; calls past the scripts answer "done". */
+function scriptedStream(...scripts: StreamScript[]): StreamFn & { calls: number } {
+	const fn = () => {
+		const script = scripts[fn.calls++] ?? completed(createAssistantMessage([{ type: "text", text: "done" }]));
 		const stream = new AssistantMessageEventStream();
-		const run = async () => {
-			try {
-				const mockAssistantMsg = (): AssistantMessage => ({
-					role: "assistant",
-					content: [],
-					api: model.api,
-					provider: model.provider,
-					model: model.id,
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "stop",
-					timestamp: Date.now(),
-				});
-
-				// First Attempt
-				const output1 = mockAssistantMsg();
-				stream.push({ type: "start", partial: output1 });
-
-				output1.content.push({ type: "thinking", thinking: "stale thoughts" });
-				stream.push({ type: "thinking_start", contentIndex: 0, partial: output1 });
-				stream.push({ type: "thinking_delta", contentIndex: 0, delta: "stale thoughts", partial: output1 });
-				stream.push({ type: "thinking_end", contentIndex: 0, content: "stale thoughts", partial: output1 });
-
-				output1.content.push({ type: "toolCall", id: "fc_1", name: "todo", arguments: {} });
-				stream.push({ type: "toolcall_start", contentIndex: 1, partial: output1 });
-
-				// Wait a tick to simulate async stream delivery
-				await Promise.resolve();
-
-				// Recovery event: push a start with reset content!
-				const output2 = mockAssistantMsg();
-				stream.push({ type: "start", partial: output2 });
-
-				// Second Attempt
-				output2.content.push({ type: "text", text: "Hello!" });
-				stream.push({ type: "text_start", contentIndex: 0, partial: output2 });
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "Hello!", partial: output2 });
-				stream.push({ type: "text_end", contentIndex: 0, content: "Hello!", partial: output2 });
-
-				stream.push({
-					type: "done",
-					reason: "stop",
-					message: output2,
-				});
-			} catch (err) {
-				stream.fail(err);
-			}
-		};
-		void run();
+		queueMicrotask(() => {
+			if (typeof script === "function") script(stream);
+			else for (const event of script) stream.push(event);
+		});
 		return stream;
 	};
-
-	const mock = createMockModel();
-	const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-	const events: AgentEvent[] = [];
-	const stream = agentLoop([createUserMessage("Hello")], context, config, undefined, customStreamFn as any);
-
-	for await (const event of stream) {
-		events.push(event);
-	}
-
-	const messages = await stream.result();
-
-	// The final messages list should only contain one assistant message!
-	const assistantMessages = messages.filter(m => m.role === "assistant");
-	expect(assistantMessages).toHaveLength(1);
-	expect(assistantMessages[0].content).toHaveLength(1);
-	expect(assistantMessages[0].content[0].type).toBe("text");
-
-	// Event sequence checks
-	const messageStarts = events.filter(e => e.type === "message_start");
-	// Should only have 1 message_start for the user message and 1 for the assistant message
-	expect(messageStarts).toHaveLength(2);
-	expect(messageStarts[0].message.role).toBe("user");
-	expect(messageStarts[1].message.role).toBe("assistant");
-
-	// Should have message_updates
-	const updates = events.filter(e => e.type === "message_update");
-	expect(updates.length).toBeGreaterThan(0);
-});
-
-describe("agentLoop event-driven steering watch", () => {
-	it("wakes on a steering event instead of polling for it", async () => {
-		const executed: string[] = [];
-		let steerReady = false;
-		let drained = false;
-		let waitCalls = 0;
-		let wake: (() => void) | undefined;
-
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			interruptible: true,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				// Make a steer available and wake the watcher, the way a real queue
-				// does on enqueue. No timer is involved.
-				if (params.value === "first") {
-					steerReady = true;
-					wake?.();
-				}
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => (steerReady && !drained ? { queued: true, source: "user" } : { queued: false }),
-			waitForSteeringMessages: async signal => {
-				waitCalls++;
-				if (steerReady) return;
-				const waiter = Promise.withResolvers<void>();
-				wake = waiter.resolve;
-				signal?.addEventListener("abort", () => waiter.resolve(), { once: true });
-				await waiter.promise;
-			},
-			getSteeringMessages: async () => {
-				if (steerReady && !drained) {
-					drained = true;
-					return [createUserMessage("interrupt")];
-				}
-				return [];
-			},
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-
-		// The watcher woke on the event and stopped the batch before the second call.
-		expect(executed).toEqual(["first"]);
-		expect(waitCalls).toBeGreaterThan(0);
-	});
-
-	it("does not miss steering queued between the state check and subscription", async () => {
-		const executed: string[] = [];
-		let steerReady = false;
-		let waitTimedOut = false;
-		const firstToolStarted = Promise.withResolvers<void>();
-		const checkStarted = Promise.withResolvers<void>();
-		const checkRelease = Promise.withResolvers<void>();
-		let checking = false;
-		let drained = false;
-		let wake: (() => void) | undefined;
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			interruptible: true,
-			async execute(_toolCallId, params, signal) {
-				executed.push(params.value);
-				if (params.value === "first") {
-					firstToolStarted.resolve();
-					const waiter = Promise.withResolvers<void>();
-					const timer = setTimeout(() => {
-						waitTimedOut = true;
-						waiter.resolve();
-					}, 500);
-					signal?.addEventListener(
-						"abort",
-						() => {
-							clearTimeout(timer);
-							waiter.resolve();
-						},
-						{ once: true },
-					);
-					await waiter.promise;
-				}
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: async () => {
-				const queued = steerReady && !drained;
-				if (!checking) {
-					checking = true;
-					checkStarted.resolve();
-					await checkRelease.promise;
-				}
-				return queued ? { queued: true, source: "user" } : { queued: false };
-			},
-			waitForSteeringMessages: async signal => {
-				// This queue emits future transitions only. Queue state belongs to
-				// hasSteeringMessages, so subscribing late cannot recover this edge.
-				const waiter = Promise.withResolvers<void>();
-				wake = waiter.resolve;
-				signal?.addEventListener("abort", () => waiter.resolve(), { once: true });
-				await waiter.promise;
-			},
-			getSteeringMessages: async () => {
-				if (!steerReady || drained) return [];
-				drained = true;
-				return [createUserMessage("arrived on the edge")];
-			},
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		const completion = (async () => {
-			for await (const _event of stream) {
-				// drain
-			}
-		})();
-		await Promise.all([firstToolStarted.promise, checkStarted.promise]);
-		steerReady = true;
-		wake?.();
-		checkRelease.resolve();
-		await completion;
-
-		expect(waitTimedOut).toBe(false);
-		expect(drained).toBe(true);
-		expect(executed).not.toContain("second");
-	});
-
-	it("completes cleanly when canceling a rejecting wait after queued steering", async () => {
-		let drained = false;
-		let watchCanceled = false;
-		const unhandledRejections: unknown[] = [];
-		const captureUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
-		process.on("unhandledRejection", captureUnhandledRejection);
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "only" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => (drained ? { queued: false } : { queued: true, source: "user" }),
-			waitForSteeringMessages: signal => {
-				const waiter = Promise.withResolvers<void>();
-				signal?.addEventListener(
-					"abort",
-					() => {
-						watchCanceled = true;
-						waiter.reject(new Error("watch canceled"));
-					},
-					{ once: true },
-				);
-				return waiter.promise;
-			},
-			getSteeringMessages: async () => {
-				if (drained) return [];
-				drained = true;
-				return [createUserMessage("already queued")];
-			},
-		};
-
-		try {
-			const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-			for await (const _event of stream) {
-				// drain
-			}
-			await Bun.sleep(0);
-
-			expect(drained).toBe(true);
-			expect(watchCanceled).toBe(true);
-			expect(unhandledRejections).toEqual([]);
-		} finally {
-			process.off("unhandledRejection", captureUnhandledRejection);
-		}
-	});
-
-	it("does not hang teardown when the steering wait ignores its signal", async () => {
-		const executed: string[] = [];
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "only" } }] },
-				{ content: ["done"] },
-			],
-		});
-
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => ({ queued: false }),
-			// Never settles and never observes the signal: a shape an integration can
-			// legitimately write, since the contract does not require honouring it.
-			waitForSteeringMessages: () => Promise.withResolvers<void>().promise,
-			getSteeringMessages: async () => [],
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		expect(executed).toEqual(["only"]);
-	});
-
-	it("uses the IRC timer without polling the steering queue", async () => {
-		const secondIrcCheck = Promise.withResolvers<void>();
-		let steeringChecks = 0;
-		let ircChecks = 0;
-		let steeringChecksAtIrcTimer: number | undefined;
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute(_toolCallId, params) {
-				await secondIrcCheck.promise;
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "only" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => {
-				steeringChecks++;
-				return false;
-			},
-			waitForSteeringMessages: () => Promise.withResolvers<void>().promise,
-			hasIrcInterrupts: () => {
-				ircChecks++;
-				if (ircChecks === 2) {
-					steeringChecksAtIrcTimer = steeringChecks;
-					secondIrcCheck.resolve();
-				}
-				return false;
-			},
-			getSteeringMessages: async () => [],
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-
-		expect(steeringChecksAtIrcTimer).toBe(1);
-		expect(ircChecks).toBeGreaterThanOrEqual(2);
-	});
-
-	it("does not hang teardown when the steering check ignores cancellation", async () => {
-		const executed: string[] = [];
-		const check = Promise.withResolvers<boolean>();
-		const checkStarted = Promise.withResolvers<void>();
-		let checkCalls = 0;
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute(_toolCallId, params) {
-				await checkStarted.promise;
-				executed.push(params.value);
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "only" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => {
-				checkCalls++;
-				if (checkCalls !== 1) return false;
-				checkStarted.resolve();
-				return check.promise;
-			},
-			waitForSteeringMessages: () => Promise.withResolvers<void>().promise,
-			getSteeringMessages: async () => [],
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		const drain = (async () => {
-			for await (const _event of stream) {
-				// drain
-			}
-		})();
-		// This is the behavior under test, so retain a deadline; cancel its timer
-		// when teardown succeeds instead of leaving a losing sleep alive.
-		const timeout = Promise.withResolvers<boolean>();
-		const timeoutId = setTimeout(() => timeout.resolve(false), 1000);
-		const completed = await Promise.race([drain.then(() => true), timeout.promise]);
-		clearTimeout(timeoutId);
-		try {
-			expect(completed).toBe(true);
-			expect(executed).toEqual(["only"]);
-		} finally {
-			check.resolve(false);
-			await drain;
-		}
-	});
-
-	it("stops watching after a steering subscription rejects", async () => {
-		let waitCalls = 0;
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute(_toolCallId, params) {
-				await Bun.sleep(0);
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "only" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			hasSteeringMessages: () => ({ queued: false }),
-			waitForSteeringMessages: () => {
-				waitCalls++;
-				return Promise.reject(new Error("subscription unavailable"));
-			},
-			getSteeringMessages: async () => [],
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-
-		expect(waitCalls).toBe(1);
-	});
-
-	it("preserves completed results and later tools when a steering callback throws", async () => {
-		const toolSchema = type({ value: "string", exclusive: "boolean" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: args => (args.exclusive ? "exclusive" : "shared"),
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return { content: [{ type: "text", text: `echoed: ${params.value}` }], details: { value: params.value } };
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{
-							type: "toolCall",
-							id: "tool-1",
-							name: "echo",
-							arguments: { value: "first-exclusive", exclusive: true },
-						},
-						{
-							type: "toolCall",
-							id: "tool-2",
-							name: "echo",
-							arguments: { value: "shared-sibling", exclusive: false },
-						},
-						{
-							type: "toolCall",
-							id: "tool-3",
-							name: "echo",
-							arguments: { value: "next-exclusive", exclusive: true },
-						},
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			interruptMode: "immediate",
-			// A transient host-callback failure after the first tool ran must not
-			// reject the trailing checkSteering and poison the ordering chain.
-			hasSteeringMessages: () => {
-				if (executed.length >= 1) throw new Error("transient steering-callback failure");
-				return { queued: false };
-			},
-			getSteeringMessages: async () => [],
-		};
-
-		const results: ToolResultMessage[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			if (event.type === "message_end" && event.message.role === "toolResult") {
-				results.push(event.message);
-			}
-		}
-
-		expect(executed).toEqual(["first-exclusive", "shared-sibling", "next-exclusive"]);
-		expect(
-			results.map(result => {
-				const block = result.content?.[0];
-				return block?.type === "text" ? block.text : "";
-			}),
-		).toEqual(["echoed: first-exclusive", "echoed: shared-sibling", "echoed: next-exclusive"]);
-	});
-});
-
-describe("agentLoop pre-model-call gate", () => {
-	const echoToolSchema = type({ value: "string" });
-
-	function echoTool(executed: string[]): AgentTool<typeof echoToolSchema> {
-		const toolSchema = echoToolSchema;
-		return {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return { content: [{ type: "text", text: `ok:${params.value}` }], details: { value: params.value } };
-			},
-		};
-	}
-
-	it("gates the provider-bound context before opening the initial turn", async () => {
-		const context: AgentContext = { systemPrompt: ["stale"], messages: [], tools: [] };
-		const queued = createUserMessage("queued");
-		const providerMessage = createUserMessage("provider") as Message;
-		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
-		let pending = true;
-		let gatedContext: Context | undefined;
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getSteeringMessages: async () => {
-				if (!pending) return [];
-				pending = false;
-				return [queued];
-			},
-			syncContextBeforeModelCall: current => {
-				current.systemPrompt = ["fresh"];
-			},
-			transformProviderContext: providerContext => ({
-				...providerContext,
-				systemPrompt: [...(providerContext.systemPrompt ?? []), "provider"],
-				messages: [...providerContext.messages, providerMessage],
-			}),
-			beforeModelCall: current => {
-				gatedContext = current;
-				return { stop: true, reason: "over budget" };
-			},
-		};
-
-		const prompts = [createUserMessage("start")];
-		const events: AgentEvent[] = [];
-		const stream = agentLoop(prompts, context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		expect(gatedContext?.systemPrompt).toEqual(["fresh", "provider"]);
-		expect(gatedContext?.messages.at(-1)).toEqual(providerMessage);
-		expect(prompts).toHaveLength(1);
-		expect(events.filter(event => event.type === "message_end")).toHaveLength(2);
-		expect(events.filter(event => event.type === "turn_start")).toHaveLength(0);
-		expect(events.filter(event => event.type === "turn_end")).toHaveLength(0);
-	});
-
-	it("balances the synthetic error turn when the gate throws", async () => {
-		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
-		const agent = new Agent({ streamFn: mock.stream });
-		agent.setBeforeModelCall(() => {
-			throw new Error("gate failed");
-		});
-		const events: AgentEvent[] = [];
-		const unsubscribe = agent.subscribe(event => events.push(event));
-
-		await agent.prompt("start");
-		unsubscribe();
-
-		expect(agent.state.messages.some(message => message.role === "user")).toBe(true);
-		expect(events.filter(event => event.type === "turn_start")).toHaveLength(1);
-		expect(events.filter(event => event.type === "turn_end")).toHaveLength(1);
-		const turnStartIndex = events.findIndex(event => event.type === "turn_start");
-		const userStartIndex = events.findIndex(event => event.type === "message_start" && event.message.role === "user");
-		expect(turnStartIndex).toBeLessThan(userStartIndex);
-	});
-
-	it("stops before the provider call and closes the open turn", async () => {
-		const executed: string[] = [];
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
-				// A second provider call would consume this; the gate must prevent it.
-				{ content: ["should not be reached"] },
-			],
-		});
-
-		let calls = 0;
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			// Allow the first request, refuse the one that would follow the tool call.
-			beforeModelCall: () => (++calls > 1 ? ({ stop: true, reason: "over budget" } as const) : undefined),
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// The tool ran, then the gate stopped the follow-up request.
-		expect(executed).toEqual(["first"]);
-		expect(calls).toBe(2);
-		expect(events.some(e => e.type === "agent_end")).toBe(true);
-
-		// Every started turn is closed, so consumers pairing the events are not
-		// left mid-turn by the stop.
-		const starts = events.filter(e => e.type === "turn_start").length;
-		const ends = events.filter(e => e.type === "turn_end").length;
-		expect(ends).toBe(starts);
-	});
-
-	it("returns a hard tool choice when the gate stops before serving it", async () => {
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		let toolChoiceCalls = 0;
-		let gateCalls = 0;
-		const agent = new Agent({
-			streamFn: mock.stream,
-			getToolChoice: () => {
-				toolChoiceCalls++;
-				return "none";
-			},
-		});
-		agent.setBeforeModelCall(() => (++gateCalls === 1 ? { stop: true, reason: "over budget" } : undefined));
-
-		await agent.prompt("stop");
-		await agent.prompt("continue");
-
-		expect(toolChoiceCalls).toBe(1);
-		expect(mock.calls).toHaveLength(1);
-		expect(mock.calls[0]?.options?.toolChoice).toBe("none");
-	});
-
-	it("discards a deferred tool choice when its tool is no longer active", async () => {
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		let toolChoiceCalls = 0;
-		let gateCalls = 0;
-		let unavailableToolChoices = 0;
-		const agent = new Agent({
-			streamFn: mock.stream,
-			getToolChoice: () => {
-				toolChoiceCalls++;
-				return toolChoiceCalls === 1 ? { type: "tool", name: "echo" } : "none";
-			},
-			onToolChoiceUnavailable: () => {
-				unavailableToolChoices++;
-			},
-		});
-		agent.setTools([echoTool([])]);
-		agent.setBeforeModelCall(() => (++gateCalls === 1 ? { stop: true, reason: "over budget" } : undefined));
-
-		await agent.prompt("stop");
-		agent.setTools([]);
-		await agent.prompt("continue");
-
-		expect(toolChoiceCalls).toBe(2);
-		expect(unavailableToolChoices).toBe(1);
-		expect(mock.calls).toHaveLength(1);
-		expect(mock.calls[0]?.options?.toolChoice).toBe("none");
-	});
-
-	it("clears a deferred tool choice when the agent resets", async () => {
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		let toolChoiceCalls = 0;
-		let gateCalls = 0;
-		const agent = new Agent({
-			streamFn: mock.stream,
-			getToolChoice: () => {
-				toolChoiceCalls++;
-				return toolChoiceCalls === 1 ? "none" : "auto";
-			},
-		});
-		agent.setBeforeModelCall(() => (++gateCalls === 1 ? { stop: true, reason: "over budget" } : undefined));
-
-		await agent.prompt("stop");
-		agent.reset();
-		await agent.prompt("continue");
-
-		expect(toolChoiceCalls).toBe(2);
-		expect(mock.calls).toHaveLength(1);
-		expect(mock.calls[0]?.options?.toolChoice).toBe("auto");
-	});
-
-	it("clears a deferred tool choice with all queued session state", async () => {
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		let toolChoiceCalls = 0;
-		let gateCalls = 0;
-		const agent = new Agent({
-			streamFn: mock.stream,
-			getToolChoice: () => {
-				toolChoiceCalls++;
-				return toolChoiceCalls === 1 ? "none" : "auto";
-			},
-		});
-		agent.setBeforeModelCall(() => (++gateCalls === 1 ? { stop: true, reason: "over budget" } : undefined));
-
-		await agent.prompt("stop");
-		agent.clearAllQueues();
-		await agent.prompt("new session");
-
-		expect(toolChoiceCalls).toBe(2);
-		expect(mock.calls).toHaveLength(1);
-		expect(mock.calls[0]?.options?.toolChoice).toBe("auto");
-	});
-
-	it("leaves tool-choice rejection to a concurrent abort", async () => {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
-		const gateEntered = Promise.withResolvers<void>();
-		const gateAborted = Promise.withResolvers<void>();
-		const controller = new AbortController();
-		let rejectedToolChoices = 0;
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolChoice: () => "none",
-			onToolChoiceRejected: () => {
-				rejectedToolChoices++;
-			},
-			beforeModelCall: async (_context, signal) => {
-				if (!signal) throw new Error("missing gate abort signal");
-				gateEntered.resolve();
-				const waiter = Promise.withResolvers<void>();
-				signal.addEventListener(
-					"abort",
-					() => {
-						gateAborted.resolve();
-						waiter.resolve();
-					},
-					{ once: true },
-				);
-				await waiter.promise;
-				return { stop: true, reason: "over budget" };
-			},
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, controller.signal, mock.stream);
-		const drain = (async () => {
-			for await (const _event of stream) {
-				// drain
-			}
-		})();
-		await gateEntered.promise;
-		controller.abort();
-		await drain;
-
-		await gateAborted.promise;
-		expect(rejectedToolChoices).toBe(0);
-		expect(mock.calls).toHaveLength(0);
-	});
-
-	it("passes the run abort signal to agent pre-model hooks", async () => {
-		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
-		const gateEntered = Promise.withResolvers<void>();
-		const gateAborted = Promise.withResolvers<void>();
-		const agent = new Agent({ streamFn: mock.stream });
-		agent.setBeforeModelCall(async (_context, signal) => {
-			gateEntered.resolve();
-			if (!signal) throw new Error("missing gate abort signal");
-			const waiter = Promise.withResolvers<void>();
-			signal.addEventListener(
-				"abort",
-				() => {
-					gateAborted.resolve();
-					waiter.resolve();
-				},
-				{ once: true },
-			);
-			// No return: a pure-observer gate may resolve void and still proceed.
-			await waiter.promise;
-		});
-
-		const prompt = agent.prompt("start");
-		await gateEntered.promise;
-		agent.abort();
-		await prompt;
-		await gateAborted.promise;
-
-		expect(mock.calls).toHaveLength(0);
-	});
-
-	it("opens an error turn before accepted inputs when a tool-choice rejection hook throws", async () => {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
-		const softState: NonNullable<AgentLoopConfig["softToolRequirementState"]> = { escalations: 0 };
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolChoice: () => ({
-				soft: true,
-				id: "preview-1",
-				toolName: "resolve",
-				reminder: [createUserMessage("resolve")],
-			}),
-			softToolRequirementState: softState,
-			onToolChoiceRejected: () => {
-				throw new Error("rejection failed");
-			},
-			beforeModelCall: () => ({ stop: true, reason: "over budget" }),
-		};
-		const events: AgentEvent[] = [];
-		let failure: unknown;
-
-		try {
-			const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-			for await (const event of stream) events.push(event);
-		} catch (error) {
-			failure = error;
-		}
-
-		expect(failure).toBeInstanceOf(Error);
-		expect((failure as Error).message).toBe("rejection failed");
-		expect(events.some(event => event.type === "message_end" && event.message.role === "user")).toBe(true);
-		const turnStartIndex = events.findIndex(event => event.type === "turn_start");
-		const userStartIndex = events.findIndex(event => event.type === "message_start" && event.message.role === "user");
-		expect(turnStartIndex).toBeLessThan(userStartIndex);
-		expect(softState.id).toBeUndefined();
-		expect(softState.forcedToolChoice).toBeUndefined();
-		expect(softState.escalations).toBe(0);
-		expect(mock.calls).toHaveLength(0);
-	});
-
-	it("does not return a hard tool choice already served before a later gate stop", async () => {
-		const executed: string[] = [];
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
-				{ content: ["done"] },
-			],
-		});
-		let toolChoiceCalls = 0;
-		let gateCalls = 0;
-		const agent = new Agent({
-			streamFn: mock.stream,
-			getToolChoice: () => {
-				toolChoiceCalls++;
-				return toolChoiceCalls === 1 ? { type: "tool", name: "echo" } : undefined;
-			},
-		});
-		agent.setTools([echoTool(executed)]);
-		agent.setBeforeModelCall(() => (++gateCalls === 2 ? { stop: true, reason: "over budget" } : undefined));
-
-		await agent.prompt("run");
-		await agent.prompt("continue");
-
-		expect(executed).toEqual(["first"]);
-		expect(toolChoiceCalls).toBe(3);
-		expect(mock.calls).toHaveLength(2);
-		expect(mock.calls[0]?.options?.toolChoice).toEqual({ type: "tool", name: "echo" });
-		expect(mock.calls[1]?.options?.toolChoice).toBeUndefined();
-	});
-	it("gates a soft reminder once in the final provider context", async () => {
-		const reminder = createUserMessage("resolve the pending preview");
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({ responses: [{ content: ["done"], stopReason: "aborted" }] });
-		let gatedContext: Context | undefined;
-		let gateCalls = 0;
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			getToolChoice: () => ({
-				soft: true,
-				id: "preview-1",
-				toolName: "resolve",
-				reminder: [reminder],
-			}),
-			beforeModelCall: providerContext => {
-				gateCalls++;
-				gatedContext = providerContext;
-				return undefined;
-			},
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-
-		expect(gateCalls).toBe(1);
-		expect(gatedContext?.messages).toContain(reminder);
-		expect(mock.calls).toHaveLength(1);
-	});
-
-	it("retains a soft reminder escalation when a gate stops the forced call", async () => {
-		const reminder = createUserMessage("resolve the pending preview");
-		const executed: string[] = [];
-		let pending = true;
-		const tool = echoTool(executed);
-		const execute = tool.execute.bind(tool);
-		tool.execute = async (...args) => {
-			pending = false;
-			return execute(...args);
-		};
-		const mock = createMockModel({
-			responses: [
-				{ content: ["not yet"] },
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "resolved" } }] },
-				{ content: ["done"] },
-			],
-		});
-		let gateCalls = 0;
-		const agent = new Agent({
-			streamFn: mock.stream,
-			getToolChoice: () =>
-				pending
-					? {
-							soft: true,
-							id: "preview-1",
-							toolName: "echo",
-							reminder: [reminder],
-						}
-					: undefined,
-		});
-		agent.setTools([tool]);
-		agent.setBeforeModelCall(() => (++gateCalls === 2 ? { stop: true, reason: "over budget" } : undefined));
-
-		await agent.prompt("start");
-		await agent.prompt("continue");
-
-		expect(mock.calls).toHaveLength(3);
-		expect(mock.calls[1]?.options?.toolChoice).toEqual({ type: "tool", name: "echo" });
-		expect(executed).toEqual(["resolved"]);
-		expect(agent.state.messages.filter(message => message === reminder)).toHaveLength(1);
-	});
-
-	it("clears retained soft-requirement state with all queued session state", async () => {
-		const reminder = createUserMessage("resolve the pending preview");
-		const executed: string[] = [];
-		let pending = true;
-		const tool = echoTool(executed);
-		const execute = tool.execute.bind(tool);
-		tool.execute = async (...args) => {
-			pending = false;
-			return execute(...args);
-		};
-		const mock = createMockModel({
-			responses: [
-				{ content: ["not yet"] },
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "resolved" } }] },
-				{ content: ["done"] },
-			],
-		});
-		let gateCalls = 0;
-		const agent = new Agent({
-			streamFn: mock.stream,
-			getToolChoice: () =>
-				pending
-					? {
-							soft: true,
-							id: "preview-1",
-							toolName: "echo",
-							reminder: [reminder],
-						}
-					: undefined,
-		});
-		agent.setTools([tool]);
-		agent.setBeforeModelCall(() => (++gateCalls === 2 ? { stop: true, reason: "over budget" } : undefined));
-
-		await agent.prompt("start");
-		agent.clearAllQueues();
-		await agent.prompt("continue");
-
-		// The cleared lifecycle treats the still-pending requirement as new: the
-		// reminder is re-injected and the discarded run's earned escalation is
-		// not applied to the next request.
-		expect(mock.calls).toHaveLength(3);
-		expect(mock.calls[1]?.options?.toolChoice).toBeUndefined();
-		expect(executed).toEqual(["resolved"]);
-		expect(agent.state.messages.filter(message => message === reminder)).toHaveLength(2);
-	});
-
-	it("closes an open Harmony retry turn when the gate stops the retry", async () => {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({
-			provider: "openai-codex",
-			responses: [{ content: ["Some prose. analysis to=functions.edit code"] }],
-		});
-		const retryModel = { ...harmonyMitigationModel, id: "retry-model" };
-		let gateCalls = 0;
-		let turnEndCalls = 0;
-		let rejectedToolChoices = 0;
-		const config: AgentLoopConfig = {
-			model: harmonyMitigationModel,
-			getModel: () => (gateCalls === 0 ? harmonyMitigationModel : retryModel),
-			convertToLlm: identityConverter,
-			beforeModelCall: () => (++gateCalls > 1 ? { stop: true, reason: "over budget" } : undefined),
-			onTurnEnd: () => {
-				turnEndCalls++;
-			},
-			onToolChoiceRejected: () => {
-				rejectedToolChoices++;
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-		const messages = await stream.result();
-
-		expect(mock.calls).toHaveLength(1);
-		expect(events.filter(event => event.type === "turn_start")).toHaveLength(1);
-		expect(events.filter(event => event.type === "turn_end")).toHaveLength(1);
-		expect(turnEndCalls).toBe(1);
-		expect(rejectedToolChoices).toBe(0);
-		const final = messages.at(-1);
-		expect(final?.role).toBe("assistant");
-		if (final?.role !== "assistant") throw new Error("expected stopped assistant message");
-		expect(final.stopReason).toBe("aborted");
-		expect(final.errorMessage).toBe("over budget");
-		expect(final.model).toBe(retryModel.id);
-	});
-
-	it("closes an open Harmony retry turn when abort lands inside the retry gate", async () => {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const mock = createMockModel({
-			provider: "openai-codex",
-			responses: [{ content: ["Some prose. analysis to=functions.edit code"] }],
-		});
-		const gateEntered = Promise.withResolvers<void>();
-		const controller = new AbortController();
-		let gateCalls = 0;
-		const config: AgentLoopConfig = {
-			model: harmonyMitigationModel,
-			convertToLlm: identityConverter,
-			beforeModelCall: async (_context, signal) => {
-				if (++gateCalls === 1) return undefined;
-				if (!signal) throw new Error("missing gate abort signal");
-				gateEntered.resolve();
-				const waiter = Promise.withResolvers<void>();
-				signal.addEventListener("abort", () => waiter.resolve(), { once: true });
-				await waiter.promise;
-				return undefined;
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, controller.signal, mock.stream);
-		const drain = (async () => {
-			for await (const event of stream) events.push(event);
-		})();
-		await gateEntered.promise;
-		controller.abort();
-		await drain;
-
-		expect(mock.calls).toHaveLength(1);
-		expect(events.filter(event => event.type === "turn_start")).toHaveLength(1);
-		expect(events.filter(event => event.type === "turn_end")).toHaveLength(1);
-	});
-
-	it("proceeds when the gate returns undefined", async () => {
-		const executed: string[] = [];
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "only" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			beforeModelCall: () => undefined,
-		};
-
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-
-		expect(executed).toEqual(["only"]);
-	});
-});
-
-describe("agentLoop useless-flag propagation", () => {
-	async function runProbe(toolReturn: unknown): Promise<ToolResultMessage> {
-		const toolSchema = type({});
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "probe",
-			label: "Probe",
-			description: "Probe tool",
-			parameters: toolSchema,
-			async execute() {
-				return toolReturn as never;
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "probe", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-		const message = events
-			.filter(e => e.type === "message_end")
-			.map(e => (e as { message: AgentMessage }).message)
-			.find(m => m.role === "toolResult");
-		expect(message).toBeDefined();
-		return message as ToolResultMessage;
-	}
-
-	it("copies a tool-declared useless flag onto the emitted tool result message", async () => {
-		const message = await runProbe({
-			content: [{ type: "text", text: "No matches found" }],
-			details: {},
-			useless: true,
-		});
-		expect(message.useless).toBe(true);
-		expect(message.isError).toBe(false);
-	});
-
-	it("drops the useless flag when the tool also reports an error", async () => {
-		const message = await runProbe({
-			content: [{ type: "text", text: "failed but flagged" }],
-			details: {},
-			isError: true,
-			useless: true,
-		});
-		expect(message.isError).toBe(true);
-		expect(message.useless).toBeUndefined();
-	});
-});
-
-describe("agentLoopContinue with AgentMessage", () => {
-	it("should throw when context has no messages", () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-
-		const mock = createMockModel();
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		expect(() => agentLoopContinue(context, config)).toThrow("Cannot continue: no messages in context");
-	});
-
-	it("should continue from existing context without emitting user message events", async () => {
-		const userMessage = createUserMessage("Hello");
-
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [userMessage],
-			tools: [],
-		};
-
-		const mock = createMockModel({ responses: [{ content: ["Response"] }] });
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoopContinue(context, config, undefined, mock.stream);
-
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const messages = await stream.result();
-
-		// Should only return the new assistant message (not the existing user message)
-		expect(messages.length).toBe(1);
-		expect(messages[0].role).toBe("assistant");
-
-		// Should NOT have user message events (that's the key difference from agentLoop)
-		const messageEndEvents = events.filter(e => e.type === "message_end");
-		expect(messageEndEvents.length).toBe(1);
-		const firstEnd = messageEndEvents[0];
-		if (firstEnd?.type !== "message_end") throw new Error("Expected message_end");
-		expect(firstEnd.message.role).toBe("assistant");
-	});
-
-	it("should allow custom message types as last message (caller responsibility)", async () => {
-		// Custom message that will be converted to user message by convertToLlm
-		interface HookMessage {
-			role: "hookMessage";
-			text: string;
-			timestamp: number;
-		}
-
-		const hookMessage: HookMessage = {
-			role: "hookMessage",
-			text: "Hook content",
-			timestamp: Date.now(),
-		};
-
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [hookMessage as unknown as AgentMessage],
-			tools: [],
-		};
-
-		const mock = createMockModel({ responses: [{ content: ["Response to hook"] }] });
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: messages => {
-				// Convert hookMessage to user message
-				return messages
-					.map(m => {
-						const candidate = m as unknown as Partial<HookMessage>;
-						if (candidate.role === "hookMessage") {
-							return {
-								role: "user" as const,
-								content: candidate.text ?? "",
-								timestamp: candidate.timestamp ?? Date.now(),
-							};
-						}
-						return m;
-					})
-					.filter(m => m.role === "user" || m.role === "assistant" || m.role === "toolResult") as Message[];
-			},
-		};
-
-		// Should not throw - the hookMessage will be converted to user message
-		const stream = agentLoopContinue(context, config, undefined, mock.stream);
-
-		const events: AgentEvent[] = [];
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const messages = await stream.result();
-		expect(messages.length).toBe(1);
-		expect(messages[0].role).toBe("assistant");
-	});
-
-	it("blocks tool execution when beforeToolCall returns block", async () => {
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		expect(executed).toEqual([]);
-		const toolEnd = events.find(e => e.type === "tool_execution_end");
-		expect(toolEnd).toBeDefined();
-		if (toolEnd?.type === "tool_execution_end") {
-			expect(toolEnd.isError).toBe(true);
-			expect(JSON.stringify(toolEnd.result)).toContain("policy: blocked");
-		}
-	});
-
-	it("passes beforeToolCall args mutations into tool.execute without revalidation", async () => {
-		const toolSchema = type({ value: "string" });
-		const executed: Array<string | number> = [];
-		const tool: AgentTool<typeof toolSchema, { value: string | number }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.value as string | number);
-				return {
-					content: [{ type: "text", text: `echoed: ${String(params.value)}` }],
-					details: { value: params.value as string | number },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			beforeToolCall: async ({ args }) => {
-				(args as { value: string | number }).value = 123;
-				return undefined;
-			},
-		};
-
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-
-		expect(executed).toEqual([123]);
-	});
-	it("applies beforeToolCall args replacement to execution, events, and the assistant message", async () => {
-		const toolSchema = type({ value: "string" });
-		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "original" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			beforeToolCall: async () => ({ args: { value: "revised" } }),
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// The revision is the single source of truth: execute, the start event,
-		// and the persisted assistant message tool call all carry it.
-		expect(executed).toEqual(["revised"]);
-		const toolStart = events.find(e => e.type === "tool_execution_start");
-		expect(toolStart?.type === "tool_execution_start" && toolStart.args).toEqual({ value: "revised" });
-		const messages = await stream.result();
-		const assistant = messages.find(m => m.role === "assistant");
-		const toolCallBlock =
-			assistant?.role === "assistant" ? assistant.content.find(c => c.type === "toolCall") : undefined;
-		expect(toolCallBlock?.type === "toolCall" && toolCallBlock.arguments).toEqual({ value: "revised" });
-	});
-});
+	fn.calls = 0;
+	return fn;
+}
 
 // Pass-through converter that also preserves developer messages, so tests can
 // observe injected passive context on the next provider request.
@@ -6142,76 +251,2561 @@ function developerConverter(messages: AgentMessage[]): Message[] {
 	) as Message[];
 }
 
-describe("agentLoop passive additionalContext", () => {
-	it("injects prepared and tool-reported context after parallel results in assistant call order", async () => {
-		const toolSchema = type({ value: "string" });
-		const { promise: slowContinue, resolve: slowResolve } = Promise.withResolvers<void>();
-		const { promise: slowStarted, resolve: slowStartedResolve } = Promise.withResolvers<void>();
-		const { promise: fastFinished, resolve: fastFinishedResolve } = Promise.withResolvers<void>();
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params, _signal, _onUpdate, toolContext) {
-				if (params.value === "slow") {
-					slowStartedResolve();
-					await slowContinue;
-				} else {
-					await slowStarted;
-					fastFinishedResolve();
-				}
-				toolContext?.addAdditionalContext?.(`nested context for ${params.value}`);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		let secondRequest: Context | undefined;
-		const mock = createMockModel({
+/** Resolves after one macrotask, once already-queued timers and I/O callbacks ran. */
+function macrotask(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
+}
+
+type AsideHook = "hasIrcInterrupts" | "hasBackgroundCompletions" | "hasQueuedAsides";
+
+/** Aside hooks that hand over `message` once through `getAsideMessages` while `ready()` holds. */
+function asideOnce(hook: AsideHook, ready: () => boolean, message = createUserMessage("interrupt")) {
+	let drained = false;
+	const peek = () => ready() && !drained;
+	return {
+		...({ [hook]: peek } as Partial<Record<AsideHook, () => boolean>>),
+		getAsideMessages: async () => {
+			if (!peek()) return [];
+			drained = true;
+			return [() => message];
+		},
+	};
+}
+
+describe("agentLoop with AgentMessage", () => {
+	it("should emit events with AgentMessage types", async () => {
+		const { events, messages } = await runLoop({ responses: [{ content: ["Hi there!"] }] });
+
+		expect(messages.map(m => m.role)).toEqual(["user", "assistant"]);
+		const eventTypes = new Set(events.map(e => e.type));
+		for (const type of ["agent_start", "turn_start", "message_start", "message_end", "turn_end", "agent_end"]) {
+			expect(eventTypes.has(type as AgentEvent["type"])).toBe(true);
+		}
+	});
+
+	it("ends gracefully without a provider call after the deadline", async () => {
+		const { events, messages, mock, prompts } = await runLoop({
+			responses: [{ content: ["Too late"] }],
+			deadline: Date.now() - 1,
+		});
+
+		expect(messages).toEqual(prompts);
+		expect(mock.calls).toHaveLength(0);
+		expect(eventsOf(events, "agent_end")).toHaveLength(1);
+	});
+
+	it("returns detailed telemetry when awaiting detailed() directly", async () => {
+		const mock = createMockModel({ responses: [{ content: ["Hi there!"] }] });
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
+
+		const result = await agentLoopDetailed(
+			[createUserMessage("Hello")],
+			context,
+			config,
+			undefined,
+			mock.stream,
+		).detailed();
+
+		expect(result.messages).toHaveLength(2);
+		expect(result.telemetry?.stepCount).toBe(1);
+		expect(result.telemetry?.chats.total).toBe(1);
+		expect(result.coverage?.modelsUsed).toEqual([mock.model.id]);
+	});
+
+	it("re-samples when an assistant turn ends with a pause_turn stop", async () => {
+		const secondCallRoles: string[] = [];
+		const { events, messages, mock } = await runLoop({
 			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-slow", name: "echo", arguments: { value: "slow" } },
-						{ type: "toolCall", id: "tool-fast", name: "echo", arguments: { value: "fast" } },
-					],
-				},
-				request => {
-					secondRequest = request;
-					return { content: ["done"] };
+				{ content: ["Scanning the repo first."], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				context => {
+					secondCallRoles.push(...context.messages.map(m => m.role));
+					return { content: ["All done."] };
 				},
 			],
 		});
+
+		// The pause re-samples with the commentary replayed and nothing appended in between.
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.map(m => m.role)).toEqual(["user", "assistant", "assistant"]);
+		expect(assistants(messages).map(textOf)).toEqual(["Scanning the repo first.", "All done."]);
+		expect(secondCallRoles).toEqual(["user", "assistant"]);
+		expect(eventsOf(events, "turn_start")).toHaveLength(2);
+	});
+
+	it("caps consecutive pause_turn continuations", async () => {
+		function* pauseForever(): Generator<MockResponse> {
+			while (true) yield { content: ["still working"], stopReason: "stop", stopDetails: { type: "pause_turn" } };
+		}
+		const { messages, mock } = await runLoop({ responses: pauseForever() });
+
+		// Initial sample + MAX_PAUSED_TURN_CONTINUATIONS (8).
+		expect(mock.calls).toHaveLength(9);
+		expect(messages.at(-1)?.role).toBe("assistant");
+	});
+
+	// DeepSeek dropping the DSML envelope openers: the healer cannot recover a
+	// call, so the turn ends as plain text with no tool call.
+	const strayDsml =
+		'bash\n<｜DSML｜parameter name="command" string="true">moon check --target native</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>';
+	// DSML leak recovery applies only to DSML-speaking (DeepSeek-class) models.
+	const deepseek = (responses: MockResponseSource, id = "deepseek-v4-flash") => createMockModel({ id, responses });
+
+	it("tells the model its tool call failed when a turn ends with leaked DSML markup", async () => {
+		let retryContext: Message[] = [];
+		const { messages, mock } = await runLoop({
+			mock: deepseek([
+				{ content: [`Checking the build.\n${strayDsml}`] },
+				context => {
+					retryContext = context.messages;
+					return { content: ["All done."] };
+				},
+			]),
+			convertToLlm: messages => messages.filter(m => m.role !== "custom") as Message[],
+		});
+
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.map(m => m.role)).toEqual(["user", "assistant", "developer", "assistant"]);
+		expect(retryContext.map(m => m.role)).toEqual(["user", "assistant", "developer"]);
+		// The broken call (tool-name line included) never reaches history.
+		expect((messages[1] as AssistantMessage).content).toEqual([{ type: "text", text: "Checking the build." }]);
+		expect(JSON.stringify(retryContext[1])).not.toContain("DSML");
+		const nudgeText = JSON.stringify(retryContext.at(-1));
+		expect(nudgeText).toContain("Tool call failed");
+		// The correction teaches the complete envelope the model must emit.
+		expect(nudgeText).toContain('<｜DSML｜invoke name=\\"TOOL_NAME\\">');
+	});
+
+	it("removes doubled-pipe residue from committed thinking and text before retrying", async () => {
+		const { messages } = await runLoop({
+			mock: deepseek([
+				{
+					content: [
+						{ type: "thinking", thinking: "Plan.</｜｜DSML｜｜parameter>" },
+						{ type: "thinking", thinking: "Signed.</｜｜DSML｜｜parameter>", thinkingSignature: "signed" },
+						"Checking the build.</｜｜DSML｜｜invoke>",
+					],
+				},
+				DONE,
+			]),
+		});
+
+		expect((messages[1] as AssistantMessage).content).toEqual([
+			{ type: "thinking", thinking: "Plan." },
+			{ type: "text", text: "Checking the build." },
+		]);
+		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "developer", "assistant"]);
+	});
+
+	it("removes doubled-pipe wrapper residue alongside an executed tool call", async () => {
+		const executed: string[] = [];
+		const { messages } = await runLoop({
+			tools: [echoTool(executed)],
+			mock: deepseek([
+				{
+					content: [
+						{
+							type: "thinking",
+							thinking: "Ready.</｜｜DSML｜｜parameter>",
+							thinkingSignature: "reasoning_content",
+						},
+						call("echo", { value: "build passed" }),
+						"Reported.</｜｜DSML｜｜ calls>",
+					],
+				},
+				DONE,
+			]),
+		});
+
+		expect(executed).toEqual(["build passed"]);
+		expect((messages[1] as AssistantMessage).content).toEqual([
+			expect.objectContaining({ type: "toolCall", name: "echo" }),
+			{ type: "text", text: "Reported." },
+		]);
+		expect(messages.some(message => message.role === "developer")).toBe(false);
+	});
+
+	it("cuts leaked DSML off structured tool-call arguments before they run", async () => {
+		const executed: string[] = [];
+		// Verbatim shape from a DeepSeek-on-OpenRouter session: the closer (with a
+		// stray space) and the next parameter's opener landed inside the JSON value.
+		const leaked = "rg -n 'metadata' src/dict.rs</｜DSML｜ parameter>|<parameter name=";
+		const quoted = "rg -n '</｜DSML｜parameter>' src";
+		const { messages } = await runLoop({
+			tools: [echoTool(executed)],
+			mock: deepseek([{ content: [call("echo", { value: leaked }), call("echo", { value: quoted })] }, DONE]),
+		});
+
+		// Deliberately quoted DSML (a grep pattern) is an argument, not a leak.
+		expect(executed).toEqual(["rg -n 'metadata' src/dict.rs", quoted]);
+		expect((messages[1] as AssistantMessage).content).toEqual([
+			expect.objectContaining({ type: "toolCall", arguments: { value: "rg -n 'metadata' src/dict.rs" } }),
+			expect.objectContaining({ type: "toolCall", arguments: { value: quoted } }),
+		]);
+		expect(messages.some(message => message.role === "developer")).toBe(false);
+	});
+
+	it.each([
+		["prose that follows a removed DSML call", `Checking the build.\n${strayDsml}\nThe build passed.`],
+		[
+			"a leaked call whose closers never arrived, ending it at the next blank line",
+			'Checking the build.\nbash\n<｜DSML｜parameter name="command" string="true">moon check --target native\n\nThe build passed.',
+		],
+	])("keeps %s", async (_label, leak) => {
+		const { messages, mock } = await runLoop({ mock: deepseek([{ content: [leak] }, DONE]) });
+
+		expect((messages[1] as AssistantMessage).content).toEqual([
+			{ type: "text", text: "Checking the build.\n\nThe build passed." },
+		]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("stops nudging after repeated DSML leaks", async () => {
+		function* leakForever(): Generator<MockResponse> {
+			while (true) yield { content: [strayDsml] };
+		}
+		const { messages, mock } = await runLoop({ mock: deepseek(leakForever()) });
+
+		// Initial sample + MAX_DSML_LEAK_NUDGES (2) corrections, then the loop yields.
+		expect(mock.calls).toHaveLength(3);
+		expect(messages.at(-1)?.role).toBe("assistant");
+		// Even the turn past the nudge cap is committed without the markup.
+		expect(JSON.stringify(messages)).not.toContain("moon check");
+	});
+
+	it.each([
+		[
+			"DSML quoted in a code fence",
+			"deepseek-v4-flash",
+			`The envelope looks like:\n\`\`\`text\n${strayDsml}\n\`\`\``,
+		],
+		[
+			"DSML in a non-DeepSeek model's prose",
+			"claude-sonnet-4-6",
+			'The literal token <｜DSML｜parameter name="x"> is part of the specification.',
+		],
+	])("leaves %s untouched", async (_label, id, prose) => {
+		const { messages, mock } = await runLoop({ mock: deepseek([{ content: [prose] }], id) });
+
+		expect(mock.calls).toHaveLength(1);
+		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: prose }]);
+	});
+
+	it("retries when harmony leakage reaches the committed assistant message (openai-codex)", async () => {
+		// Mitigation only engages for openai-codex.
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [
+				{ content: ["Some prose. analysis to=functions.edit code 大发官网"] },
+				{ content: ["clean retry response"] },
+			],
+		});
+		const { messages } = await runLoop({ mock, model: harmonyMitigationModel });
+
+		expect(mock.calls).toHaveLength(2);
+		expect(messages).toHaveLength(2);
+		expect((messages[1] as AssistantMessage).content).toEqual([{ type: "text", text: "clean retry response" }]);
+		expect(JSON.stringify(messages)).not.toContain("to=functions.");
+	});
+
+	it("does not hard-abort a codex tool call whose argument legitimately carries the marker", async () => {
+		// tool_arg detection is gated on the trailing-garbage co-signal and the loop supplies
+		// no parse boundary, so the call commits and executes once instead of being retried.
+		const executed: string[] = [];
+		const leakyArg = "@fixtures/corpus.json\n+\tanalysis to=functions.edit code 大发官网\n";
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [{ content: [call("echo", { value: leakyArg }, "tool-1")] }, DONE],
+		});
+		await runLoop({ mock, tools: [echoTool(executed)] });
+
+		expect(executed).toEqual([leakyArg]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	const labelSchema = type({ label: "string", "i?": "string" });
+	it.each([
+		["keeps a schema-owned `i` argument under intent tracing", undefined, undefined],
+		["still derives intent for a tool that owns `i`", "Labeling x at INDEX", "Labeling x at INDEX"],
+	])("%s", async (_label, derived, expectedIntent) => {
+		const executed: unknown[] = [];
+		const demo = tool({
+			name: "demo",
+			parameters: labelSchema,
+			...(derived
+				? { intent: (args: { label?: string; i?: string }) => `Labeling ${args.label} at ${args.i}` }
+				: {}),
+			async execute(_toolCallId, params) {
+				executed.push(params);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		const { messages } = await runLoop({
+			tools: [demo],
+			intentTracing: true,
+			responses: [{ content: [call("demo", { label: "x", i: "INDEX" }, "tool-1")] }, DONE],
+		});
+
+		expect(executed).toEqual([{ label: "x", i: "INDEX" }]);
+		const traced = assistants(messages)[0].content.find(content => content.type === "toolCall");
+		expect(traced?.type === "toolCall" ? traced.intent : undefined).toBe(expectedIntent);
+	});
+
+	it("dispatches a tool call appended by transformAssistantMessage on a stop turn", async () => {
+		// In-text edit recovery rewrites a text-only `stop` turn into a synthetic tool call in
+		// this hook; the loop must scan tool calls AFTER the transform.
+		const executed: string[] = [];
+		const { messages, mock } = await runLoop({
+			tools: [echoTool(executed)],
+			responses: [{ content: ["stray payload turn"], stopReason: "stop" }, DONE],
+			transformAssistantMessage: message => {
+				if (!textOf(message).includes("stray payload")) return;
+				if (message.content.some(block => block.type === "toolCall")) return;
+				message.content.push({
+					type: "toolCall",
+					id: "recovered-1",
+					name: "echo",
+					arguments: { value: "payload" },
+				});
+			},
+		});
+
+		expect(executed).toEqual(["payload"]);
+		expect(toolResults(messages)[0]?.toolCallId).toBe("recovered-1");
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it.each([
+		[undefined, "Request was aborted"],
+		["Interrupted by user", "Interrupted by user"],
+	])(
+		"emits an aborted assistant message when cancellation (reason %p) precedes provider events",
+		async (reason, expected) => {
+			const controller = new AbortController();
+			const loop = startLoop({ signal: controller.signal, streamFn: () => new AssistantMessageEventStream() });
+			queueMicrotask(() => controller.abort(reason));
+			const events: AgentEvent[] = [];
+			for await (const event of loop.stream) events.push(event);
+
+			const final = (await loop.stream.result()).at(-1) as AssistantMessage;
+			expect(final.role).toBe("assistant");
+			expect(final.stopReason).toBe("aborted");
+			expect(final.errorMessage).toBe(expected);
+			expect(eventsOf(events, "agent_end")).toHaveLength(1);
+		},
+	);
+
+	it("does not wait for provider iterator cleanup when aborting a stalled response", async () => {
+		const controller = new AbortController();
+		let returnCalled = false;
+		const pending = <T>() => Promise.withResolvers<T>().promise;
+		const streamFn = () =>
+			({
+				result: () => pending<AssistantMessage>(),
+				[Symbol.asyncIterator]: () => ({
+					next: () => pending<IteratorResult<AssistantMessageEvent>>(),
+					return: () => {
+						returnCalled = true;
+						return pending<IteratorResult<AssistantMessageEvent>>();
+					},
+				}),
+			}) as AssistantMessageEventStream;
+
+		const loop = startLoop({ signal: controller.signal, streamFn });
+		queueMicrotask(() => controller.abort("stop now"));
+		const final = (await loop.stream.result()).at(-1) as AssistantMessage;
+
+		expect(returnCalled).toBe(true);
+		expect(final.stopReason).toBe("aborted");
+		expect(final.errorMessage).toBe("stop now");
+	});
+
+	it("should apply transformContext before convertToLlm", async () => {
+		let converted: Message[] = [];
+		await runLoop({
+			messages: [
+				createUserMessage("old message 1"),
+				createAssistantMessage([{ type: "text", text: "old response 1" }]),
+				createUserMessage("old message 2"),
+			],
+			responses: [{ content: ["Response"] }],
+			transformContext: async messages => messages.slice(-2),
+			convertToLlm: messages => {
+				converted = identityConverter(messages);
+				return converted;
+			},
+		});
+
+		expect(converted.map(textOf)).toEqual(["old message 2", "go"]);
+	});
+
+	it("provides tool call batch context", async () => {
+		const contexts: ToolCallContext[] = [];
+		const echo = echoTool([], {
+			async execute(_toolCallId, { value }, _signal, _onUpdate, ctx) {
+				const toolCall = (ctx as { toolCall?: ToolCallContext } | undefined)?.toolCall;
+				if (toolCall) contexts.push(toolCall);
+				return { content: [{ type: "text", text: value }] };
+			},
+		});
+		await runLoop({
+			tools: [echo],
+			responses: [
+				{ content: [call("echo", { value: "hello" }, "tool-1"), call("echo", { value: "world" }, "tool-2")] },
+				DONE,
+			],
+			getToolContext: toolCall => ({ toolCall }) as AgentToolContext,
+		});
+
+		const toolCalls = [
+			{ id: "tool-1", name: "echo" },
+			{ id: "tool-2", name: "echo" },
+		];
+		expect(contexts).toEqual([
+			expect.objectContaining({ batchId: contexts[0]?.batchId, index: 0, total: 2, toolCalls }),
+			expect.objectContaining({ batchId: contexts[0]?.batchId, index: 1, total: 2, toolCalls }),
+		]);
+	});
+
+	it("surfaces validation error for malformed JSON parse sentinels without leaking __rawJson", async () => {
+		const rawJson = `{"i": Finding getAvailable definition, "value": "hello"}${"A".repeat(1000)}`;
+		const parseError = { __parseError: "Unexpected token F in JSON at position 6", __rawJson: rawJson };
+		const { events, messages } = await runLoop({
+			tools: [echoTool()],
+			responses: [{ content: [call("echo", parseError, "tool-1")] }, DONE],
+		});
+
+		const resultText = toolResultText(toolResults(messages)[0]);
+		expect(resultText).toContain("Tool call arguments are not valid JSON.");
+		expect(resultText).toContain("Unexpected token F");
+		expect(resultText).toContain("[truncated");
+		const [start] = eventsOf(events, "tool_execution_start");
+		expect(eventsOf(events, "tool_execution_end")).toHaveLength(1);
+		// Start args drop __rawJson but keep __parseError so the failure stays visible.
+		expect(start.args).toEqual({ __parseError: parseError.__parseError });
+	});
+
+	it("reports malformed JSON to the model instead of running a lenient tool with empty args", async () => {
+		const executed: string[] = [];
+		const { messages } = await runLoop({
+			tools: [echoTool(executed, { lenientArgValidation: true })],
+			responses: [
+				{
+					content: [
+						call(
+							"echo",
+							{ __parseError: "Expected ',' or '}' in object", __rawJson: '{"value":"ok" nope}' },
+							"tool-1",
+						),
+					],
+				},
+				DONE,
+			],
+		});
+
+		expect(executed).toEqual([]);
+		const [result] = toolResults(messages);
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toContain("Expected ',' or '}' in object");
+		expect(textOf(result)).toContain('{"value":"ok" nope}');
+	});
+	describe("stream error recovery", () => {
+		const echoCall = call("echo", { value: "hello" }, "tool-1");
+
+		it.each([
+			["a transient stream_read_error", "Error Code stream_read_error: stream_read_error", {}],
+			["an Anthropic envelope truncation", "Anthropic stream envelope error: stream ended before message_stop", {}],
+			["a transient stream JSON parse error", "JSON Parse error: Unterminated string", {}],
+			["stream_read_error on a custom-wire tool", "Error Code stream_read_error: stream_read_error", { wire: true }],
+		])("runs completed tool calls after %s", async (_label, errorMessage, { wire }: { wire?: boolean }) => {
+			const executed: string[] = [];
+			const echo = echoTool(executed, wire ? { customWireName: "echo_wire" } : {});
+			const { messages, mock } = await runLoop({
+				tools: [echo],
+				responses: [
+					{ content: [wire ? { ...echoCall, name: "echo_wire" } : echoCall], stopReason: "error", errorMessage },
+					{ content: ["done after recovery"] },
+				],
+			});
+
+			expect(executed).toEqual(["hello"]);
+			expect(mock.calls).toHaveLength(2);
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
+			const [recovered, final] = assistants(messages);
+			expect(recovered.stopReason).toBe("toolUse");
+			expect(recovered.stopDetails?.type).toBe("stream_interrupted_after_content");
+			expect(textOf(final)).toBe("done after recovery");
+		});
+
+		/** First call streams one completed and one truncated echo call, then errors with `stopDetails`. */
+		function interruptedSecondCall(errorMessage: string, stopDetails: AssistantMessage["stopDetails"]) {
+			const completedCall = call("echo", { value: "complete" }, "tool-complete");
+			return scriptedStream(stream => {
+				const partial: AssistantMessage = {
+					...createAssistantMessage(
+						[completedCall, call("echo", { value: "incomplete" }, "tool-incomplete")],
+						"error",
+					),
+					errorMessage,
+					stopDetails,
+				};
+				stream.push({ type: "start", partial });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: completedCall, partial });
+				stream.push({ type: "toolcall_start", contentIndex: 1, partial });
+				stream.push({ type: "toolcall_delta", contentIndex: 1, delta: '{"value":"incomplete', partial });
+				stream.push({ type: "error", reason: "error", error: partial });
+			});
+		}
+
+		it("recovers only completed calls when a stream parse error interrupts the next call", async () => {
+			const executed: string[] = [];
+			const streamFn = interruptedSecondCall("provider stream parse failed", {
+				type: "parse_error",
+				explanation: "JSON Parse error: Unterminated string",
+			});
+			const { messages } = await runLoop({ tools: [echoTool(executed)], streamFn });
+
+			expect(executed).toEqual(["complete"]);
+			expect(streamFn.calls).toBe(2);
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
+			const recovered = messages[1] as AssistantMessage;
+			expect(recovered.stopReason).toBe("toolUse");
+			expect(recovered.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []))).toEqual([
+				"tool-complete",
+			]);
+			expect(toolResults(messages).map(result => result.toolCallId)).toEqual(["tool-complete"]);
+		});
+
+		it("does not recover a wrapped refusal after dropping an incomplete sibling", async () => {
+			const executed: string[] = [];
+			const streamFn = interruptedSecondCall("provider refused output", {
+				type: "refusal",
+				explanation: "Unexpected end of JSON input",
+			});
+			const { messages } = await runLoop({ tools: [echoTool(executed)], streamFn });
+
+			expect(executed).toEqual([]);
+			expect(streamFn.calls).toBe(1);
+			const errorTurn = messages[1] as AssistantMessage;
+			expect(errorTurn.stopReason).toBe("error");
+			expect(errorTurn.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []))).toEqual([
+				"tool-complete",
+			]);
+			expect(errorTurn.stopDetails).toEqual({
+				type: "stream_interrupted_after_content",
+				category: "refusal",
+				explanation: "Unexpected end of JSON input",
+			});
+		});
+
+		it.each([
+			["a mixed known and unknown completed tool turn", [echoCall, call("missing", { value: "x" }, "tool-unknown")]],
+			["content-only turns", ["partial response"]],
+		])("does not recover %s after a stream parse error", async (_label, content) => {
+			const executed: string[] = [];
+			const errorMessage = "JSON Parse error: Unterminated string";
+			const { messages, mock } = await runLoop({
+				tools: [echoTool(executed)],
+				responses: [{ content, stopReason: "error", errorMessage }, { content: ["should not continue"] }],
+			});
+
+			expect(executed).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			const errorTurn = messages[1] as AssistantMessage;
+			expect(errorTurn.stopReason).toBe("error");
+			expect(errorTurn.errorMessage).toBe(errorMessage);
+		});
+
+		it.each([
+			undefined,
+			{ type: "refusal" as const, explanation: "Unexpected end of JSON input" },
+			{ type: "sensitive" as const, explanation: "Unexpected end of JSON input" },
+		])(
+			"does not recover ordinary transient errors or terminal stops quoting parse diagnostics (%o)",
+			async stopDetails => {
+				const executed: string[] = [];
+				const { messages, mock } = await runLoop({
+					tools: [echoTool(executed)],
+					responses: [
+						{ content: [echoCall], stopReason: "error", stopDetails, errorMessage: "rate_limit_error" },
+						{ content: ["should not continue"] },
+					],
+				});
+
+				expect(executed).toEqual([]);
+				expect(mock.calls).toHaveLength(1);
+				expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+				const errorTurn = messages[1] as AssistantMessage;
+				expect(errorTurn.stopReason).toBe("error");
+				expect(errorTurn.errorMessage).toBe("rate_limit_error");
+				expect(errorTurn.stopDetails).toEqual(stopDetails);
+			},
+		);
+
+		it("labels the synthetic tool result for a provider-error turn as not-executed and preserves the upstream error (#4321)", async () => {
+			const upstream = "Codex websocket transport error: websocket closed (1000)";
+			const { events, messages } = await runLoop({
+				tools: [echoTool()],
+				responses: [{ content: [echoCall], stopReason: "error", errorMessage: upstream }],
+			});
+
+			expect(messages.map(m => m.role)).toEqual(["user", "assistant", "toolResult"]);
+			const [result] = toolResults(messages);
+			expect(result.isError).toBe(true);
+			// The wording must not read like a real local tool failure.
+			const text = textOf(result);
+			expect(text).not.toContain("Tool execution failed due to an error");
+			expect(text.toLowerCase()).toContain("not executed");
+			expect(text.toLowerCase()).toContain("provider");
+			expect(text).toContain(upstream);
+			const marker = { __synthetic: true, source: "assistant_stop_error", executed: false };
+			expect(result.details).toEqual({ ...marker, upstreamError: upstream });
+			const [end] = eventsOf(events, "tool_execution_end");
+			expect(end.isError).toBe(true);
+			expect(end.result.details).toMatchObject(marker);
+		});
+	});
+
+	describe("fallback tool resolution", () => {
+		it("routes unadvertised tool calls through resolveFallbackTool", async () => {
+			const executed: string[] = [];
+			const mounted = echoTool(executed, { name: "browser" });
+			const { messages } = await runLoop({
+				responses: [
+					{ content: [call("browser", { value: "open" }, "tool-1"), call("nonexistent", {}, "tool-2")] },
+					DONE,
+				],
+				resolveFallbackTool: name => (name === "browser" ? mounted : undefined),
+			});
+
+			expect(executed).toEqual(["open"]);
+			const [mountedResult, missingResult] = toolResults(messages);
+			expect(mountedResult.isError).toBe(false);
+			expect(textOf(mountedResult)).toBe("ok:open");
+			// Names the resolver does not know keep the "not found" failure.
+			expect(missingResult.isError).toBe(true);
+			expect(textOf(missingResult)).toContain("Tool nonexistent not found");
+		});
+
+		it("records fallback-resolved alias calls under the resolved tool's name", async () => {
+			// An MCP-spelled alias must not reach history, persistence, or the next request.
+			const recall = echoTool([], { name: "recall" });
+			const { messages, mock } = await runLoop({
+				responses: [{ content: [call("mcp__pi_agent__recall", { value: "x" }, "tool-1")] }, DONE],
+				resolveFallbackTool: name => (name === "mcp__pi_agent__recall" ? recall : undefined),
+			});
+
+			const recorded = expect.objectContaining({ type: "toolCall", id: "tool-1", name: "recall" });
+			expect(assistants(messages)[0].content).toContainEqual(recorded);
+			expect(toolResults(messages)[0]).toMatchObject({ toolCallId: "tool-1", toolName: "recall", isError: false });
+			expect(assistants(mock.calls[1].context.messages as AgentMessage[])[0].content).toContainEqual(recorded);
+		});
+
+		it("hands resolveFallbackTool the request's advertised snapshot", async () => {
+			// An MCP `tools/list_changed` can reassign live tools mid-stream, so the resolver must
+			// see the exact array this request advertised.
+			const advertisedTools: AgentTool[] = [echoTool([], { name: "mcp__srv_bank" })];
+			const seen: Array<readonly { name: string }[]> = [];
+			const { messages } = await runLoop({
+				tools: advertisedTools,
+				responses: [{ content: [call("mcp__srv__bank", { value: "read" }, "tool-1")] }, DONE],
+				resolveFallbackTool: (name, advertised) => {
+					seen.push(advertised);
+					return name === "mcp__srv__bank" ? advertised.find(tool => tool.name === "mcp__srv_bank") : undefined;
+				},
+			});
+
+			expect(seen.length).toBeGreaterThan(0);
+			for (const advertised of seen) expect(advertised).toBe(advertisedTools);
+			expect(toolResults(messages)[0]).toMatchObject({
+				isError: false,
+				content: [{ type: "text", text: "ok:read" }],
+			});
+		});
+
+		const contextTools = ["read", "mcp__context_resolve_library_id"];
+		it.each<{ tools: string[]; name: string; suggest?: string[]; contains: string; absent?: string }>([
+			// Whole id segment lost; only the trailing verb survived.
+			{ tools: contextTools, name: "mcp__abc123__xyz789_read", contains: "Did you mean read?" },
+			// Separator lost; the tail after the last `__` still identifies it.
+			{
+				tools: contextTools,
+				name: "mcp__context7__resolve_library_id",
+				contains: "Did you mean mcp__context_resolve_library_id?",
+			},
+			// No plausible target: the bare failure is preserved, never a guess.
+			{
+				tools: contextTools,
+				name: "totally_unrelated",
+				contains: "Tool totally_unrelated not found",
+				absent: "Did you mean",
+			},
+			// Mounted tool commands are routable but never advertised; suggesting one must not dispatch it.
+			{
+				tools: ["read"],
+				name: "mcp__nsnsnsnsnsns__ididididid_github",
+				suggest: ["github", "lsp"],
+				contains: "Did you mean github?",
+			},
+			// The listing is capped: a distinctive tail must not be crowded out by generic `_get` siblings.
+			{
+				tools: ["alpha_get", "beta_get", "gamma_get", "mcp__context_resolve_library_get"],
+				name: "bad__resolve_library_get",
+				contains: "mcp__context_resolve_library_get",
+			},
+		])("suggests a recovery target for the miss $name", async ({ tools, name, suggest, contains, absent }) => {
+			const { messages } = await runLoop({
+				tools: tools.map(toolName => echoTool([], { name: toolName })),
+				responses: [{ content: [call(name, { value: "p" }, "tool-1")] }, DONE],
+				...(suggest ? { suggestFallbackToolNames: () => suggest } : {}),
+			});
+
+			const [result] = toolResults(messages);
+			expect(result.isError).toBe(true);
+			expect(textOf(result)).toContain(contains);
+			if (absent) expect(textOf(result)).not.toContain(absent);
+		});
+	});
+
+	const longIntent = `Writing reconstruction guide for ${"queries across session boundaries ".repeat(10)}`.trim();
+	it.each([
+		["Read one file", "Read one file"],
+		["Reading model role settings.", "Reading model role settings"],
+		// A long intent runs the call instead of rejecting it.
+		[longIntent, longIntent],
+	])("injects, strips, and records intent %p under intent tracing", async (intent, expected) => {
+		const executed: unknown[] = [];
+		const echo = echoTool([], {
+			async execute(_toolCallId, params) {
+				executed.push(params);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		const { messages, mock } = await runLoop({
+			tools: [echo],
+			intentTracing: true,
+			responses: [{ content: [call("echo", { value: "hello", [INTENT_FIELD]: intent }, "tool-1")] }, DONE],
+		});
+
+		const sentSchema = mock.calls[0].context.tools?.[0]?.parameters as {
+			properties?: Record<string, unknown>;
+			required?: string[];
+		};
+		expect(sentSchema.properties).toMatchObject({ value: { type: "string" }, [INTENT_FIELD]: { type: "string" } });
+		expect(sentSchema.required).toEqual(expect.arrayContaining([INTENT_FIELD]));
+		expect(executed).toEqual([{ value: "hello" }]);
+		expect(toolResults(messages)[0].isError).toBe(false);
+		const traced = assistants(messages)[0].content.find(content => content.type === "toolCall");
+		expect(traced?.type === "toolCall" ? traced.intent : undefined).toBe(expected);
+	});
+	it("runs shared calls in parallel, resolves function-form concurrency per call, and records results in call order", async () => {
+		const schema = type({ value: "string", exclusive: "boolean?" });
+		const startedAt: Record<string, number> = {};
+		const finishedAt: Record<string, number> = {};
+		const slowStarted = Promise.withResolvers<void>();
+		const releaseSlow = Promise.withResolvers<void>();
+		const fastFinished = Promise.withResolvers<void>();
+		const echo = tool({
+			name: "echo",
+			parameters: schema,
+			concurrency: args => (args.exclusive === true ? "exclusive" : "shared"),
+			async execute(_toolCallId, { value }) {
+				if (value === "slow") slowStarted.resolve();
+				else if (value === "fast") await slowStarted.promise;
+				startedAt[value] = Bun.nanoseconds();
+				if (value === "slow") await releaseSlow.promise;
+				finishedAt[value] = Bun.nanoseconds();
+				if (value === "fast") fastFinished.resolve();
+				return { content: [{ type: "text", text: value }] };
+			},
+		});
+		const loop = startLoop({
+			tools: [echo],
+			responses: [
+				{
+					content: [
+						call("echo", { value: "slow" }, "tool-1"),
+						call("echo", { value: "fast" }, "tool-2"),
+						call("echo", { value: "last", exclusive: true }, "tool-3"),
+					],
+				},
+				DONE,
+			],
+		});
+		const events: AgentEvent[] = [];
+		const drained = (async () => {
+			for await (const event of loop.stream) events.push(event);
+		})();
+		await fastFinished.promise;
+		releaseSlow.resolve();
+		await drained;
+
+		// Both shared calls overlapped; the exclusive call waited for both.
+		expect(finishedAt.fast).toBeLessThan(finishedAt.slow);
+		expect(startedAt.last).toBeGreaterThan(finishedAt.slow);
+		// Results land in call order, while live execution events report as calls settle.
+		expect(messageSequence(events).filter(entry => entry.startsWith("tool:"))).toEqual([
+			"tool:tool-1",
+			"tool:tool-2",
+			"tool:tool-3",
+		]);
+		expect(eventsOf(events, "tool_execution_end").map(e => e.toolCallId)).toEqual(["tool-2", "tool-1", "tool-3"]);
+		expect(eventsOf(events, "turn_end")[0].toolResults.map(result => result.toolCallId)).toEqual([
+			"tool-1",
+			"tool-2",
+			"tool-3",
+		]);
+	});
+
+	const toolCallIds = (message: AssistantMessage) =>
+		message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []));
+
+	// A provider that mints, truncates, or never materializes ids can deliver siblings under
+	// one id. Id-keyed prepare maps would then run the later payload twice, and the replay
+	// sanitizer (which trims) would drop whitespace-id calls the live run executed.
+	it.each([
+		["a reused", "call-1"],
+		["a never-materialized", ""],
+		["a whitespace-only", " "],
+	])("runs each sibling under %s tool-call id with its own arguments and pairs its own result", async (_label, id) => {
+		const executed: string[] = [];
+		const { events, messages, mock } = await runLoop({
+			tools: [echoTool(executed)],
+			responses: [{ content: [call("echo", { value: "alpha" }, id), call("echo", { value: "beta" }, id)] }, DONE],
+		});
+
+		expect(executed.sort()).toEqual(["alpha", "beta"]);
+		const callIds = toolCallIds(assistants(messages)[0]);
+		expect(callIds).toHaveLength(2);
+		expect(callIds.every(callId => callId.trim().length > 0)).toBe(true);
+		expect(callIds[0]).not.toBe(callIds[1]);
+		const results = toolResults(messages);
+		expect(results.map(r => r.toolCallId)).toEqual(callIds);
+		expect(results.map(toolResultText)).toEqual(["ok:alpha", "ok:beta"]);
+		for (const end of eventsOf(events, "tool_execution_end")) {
+			expect(toolResultText(end.result)).toBe(callIds[0] === end.toolCallId ? "ok:alpha" : "ok:beta");
+		}
+		// Provider replay keeps every call and its paired result.
+		const replayed = transformMessages(identityConverter(messages), mock.model);
+		expect(replayed.flatMap(msg => (msg.role === "assistant" ? toolCallIds(msg) : []))).toEqual(callIds);
+		expect(replayed.flatMap(msg => (msg.role === "toolResult" ? [msg.toolCallId] : []))).toEqual(callIds);
+	});
+
+	it("pairs a Harmony-recovered call with its result under one minted id across message snapshots", async () => {
+		// The recovered message bypasses the streamed prepare, so its `message_end` snapshot (what
+		// persistence appends) must already carry the minted id, not the never-materialized `""`.
+		// The marker trails a structurally valid parse: the shape recoverHarmonyToolCall truncates.
+		const leakyInput = "@fixtures/x.ts\n+line\nanalysis to=functions.edit code 大发官网\n";
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [{ content: [call("edit", { input: leakyInput }, "")] }, DONE],
+		});
+		// The loop leaves `tool_arg` scanning inert, so stub the detector's verdict once and let
+		// the real recovery build the message (id copied verbatim, including `""`).
+		const start = leakyInput.indexOf("analysis");
+		const detection: HarmonyDetection = {
+			surface: "tool_arg",
+			contentIndex: 0,
+			toolName: "edit",
+			toolCallId: "",
+			signals: [{ classes: ["M", "T"], start, end: start + 22, text: "to=functions.edit" }],
+		};
+		const detect = harmonyLeak.detectHarmonyLeakInAssistantMessage;
+		let first = true;
+		const detectSpy = vi
+			.spyOn(harmonyLeak, "detectHarmonyLeakInAssistantMessage")
+			.mockImplementation((message, toolArgParseEnd) => {
+				if (!first) return detect(message, toolArgParseEnd);
+				first = false;
+				return detection;
+			});
+
+		try {
+			const { events, messages } = await runLoop({
+				mock,
+				model: harmonyMitigationModel,
+				tools: [tool({ name: "edit", parameters: type({ input: "string" }) })],
+			});
+
+			const [result] = toolResults(messages);
+			expect(toolResults(messages)).toHaveLength(1);
+			expect(result.toolCallId.trim().length).toBeGreaterThan(0);
+			expect(toolCallIds(assistants(messages)[0])[0]).toBe(result.toolCallId);
+			// The discarded error-stamped attempt is meant to stay malformed for the replay sanitizer.
+			const snapshotIds = eventsOf(events, "message_end").flatMap(({ message }) =>
+				message.role === "assistant" && message.stopReason !== "error" ? toolCallIds(message) : [],
+			);
+			expect(snapshotIds.length).toBeGreaterThan(0);
+			expect(snapshotIds.filter(id => id !== result.toolCallId)).toEqual([]);
+		} finally {
+			detectSpy.mockRestore();
+		}
+	});
+
+	// Session-wide consumers (history markdown, timeline cards, persistence) key on toolCallId with
+	// last-entry-wins maps, so re-minted or re-suffixed ids from a later turn erase earlier results.
+	it.each([
+		["never-materialized ids", ""],
+		["reused-id `_dup` re-keys", "call-1"],
+	])("keeps %s unique across assistant turns of one run", async (_label, id) => {
+		const executed: string[] = [];
+		const turn = (a: string, b: string) => ({
+			content: [call("echo", { value: a }, id), call("echo", { value: b }, id)],
+		});
+		const { messages } = await runLoop({
+			tools: [echoTool(executed)],
+			responses: [turn("a1", "a2"), turn("b1", "b2"), DONE],
+		});
+
+		expect(executed.sort()).toEqual(["a1", "a2", "b1", "b2"]);
+		const turnIds = assistants(messages)
+			.map(toolCallIds)
+			.filter(ids => ids.length > 0);
+		expect(turnIds.map(ids => ids.length)).toEqual([2, 2]);
+		// Turn 1 keeps a real provider id and suffixes the in-message reuse.
+		if (id) expect(turnIds[0]).toEqual(["call-1", "call-1_dup1"]);
+		const allIds = turnIds.flat();
+		expect(allIds.every(callId => callId.trim().length > 0)).toBe(true);
+		expect(new Set(allIds).size).toBe(4);
+		const byId = new Map(toolResults(messages).map(result => [result.toolCallId, toolResultText(result)]));
+		expect([...byId.keys()].sort()).toEqual([...allIds].sort());
+		expect([...byId.values()].sort()).toEqual(["ok:a1", "ok:a2", "ok:b1", "ok:b2"]);
+	});
+
+	it("mints never-materialized tool-call ids uniquely across runs of one session", async () => {
+		const executed: string[] = [];
+		const tools = [echoTool(executed)];
+		const sessionMessages: AgentMessage[] = [];
+		for (const value of ["r1", "r2"]) {
+			const { messages } = await runLoop({
+				tools,
+				messages: sessionMessages,
+				prompt: value,
+				responses: [{ content: [call("echo", { value }, "")] }, DONE],
+			});
+			sessionMessages.push(...messages);
+		}
+
+		expect(executed).toEqual(["r1", "r2"]);
+		const runIds = assistants(sessionMessages).flatMap(toolCallIds);
+		expect(runIds).toHaveLength(2);
+		expect(runIds.every(id => id.trim().length > 0)).toBe(true);
+		expect(new Set(runIds).size).toBe(2);
+	});
+
+	/** Records each call's `earlierEffectsSettled` promise by call id. */
+	function settledByCallId() {
+		const settled: Record<string, Promise<void> | undefined> = {};
+		const getToolContext = (toolCall: ToolCallContext | undefined) => {
+			if (toolCall) settled[toolCall.toolCalls[toolCall.index].id] = toolCall.earlierEffectsSettled;
+			return {} as AgentToolContext;
+		};
+		return { settled, getToolContext };
+	}
+
+	it("tells a call when the earlier writing calls running beside it have settled", async () => {
+		const schema = type({ value: "string", tier: "'read' | 'exec'", exclusive: "boolean?" });
+		const log: string[] = [];
+		const { settled, getToolContext } = settledByCallId();
+		const writeStarted = Promise.withResolvers<void>();
+		const releaseWrite = Promise.withResolvers<void>();
+		const op = tool({
+			name: "op",
+			parameters: schema,
+			approval: "read",
+			concurrency: args => (args.exclusive === true ? "exclusive" : "shared"),
+			async execute(toolCallId, { value }) {
+				if (value === "write") {
+					writeStarted.resolve();
+					await releaseWrite.promise;
+					// End a few turns after the release, so a call that did not wait logs first.
+					for (let turn = 0; turn < 5; turn++) await Promise.resolve();
+					log.push("write ended");
+				}
+				if (value === "read-after") {
+					// Started beside the write, not after it.
+					await writeStarted.promise;
+					releaseWrite.resolve();
+					await settled[toolCallId];
+					log.push("read-after saw effects settled");
+				}
+				return { content: [{ type: "text", text: `ok:${value}` }] };
+			},
+		});
+		const opCall = (value: string, tier: "read" | "exec", exclusive?: true) =>
+			call(
+				tier === "exec" ? "write" : "op",
+				exclusive ? { value, tier, exclusive } : { value, tier },
+				`tool-${value}`,
+			);
+		await runLoop({
+			tools: [op, { ...op, name: "write", approval: "exec" }],
+			getToolContext,
+			responses: [
+				{
+					content: [
+						opCall("read-before", "read"),
+						opCall("write", "exec"),
+						opCall("read-after", "read"),
+						opCall("barrier", "read", true),
+						opCall("read-later", "read"),
+					],
+				},
+				DONE,
+			],
+		});
+
+		expect(log).toEqual(["write ended", "read-after saw effects settled"]);
+		// Only the call beside the earlier writing call gets told.
+		expect(settled["tool-read-after"]).toBeInstanceOf(Promise);
+		for (const id of ["tool-read-before", "tool-write", "tool-barrier", "tool-read-later"]) {
+			expect(settled[id]).toBeUndefined();
+		}
+	});
+
+	it("counts a call as writing by what its approval resolver says for the call's arguments", async () => {
+		const schema = type({ value: "string", tier: "'read' | 'exec' | 'throw'" });
+		const { settled, getToolContext } = settledByCallId();
+		const op = tool({
+			name: "op",
+			parameters: schema,
+			approval: args => {
+				const tier = args && typeof args === "object" && "tier" in args ? args.tier : undefined;
+				if (tier === "throw") throw new Error("cannot classify");
+				return tier === "read" ? "read" : "exec";
+			},
+		});
+		const opCall = (value: string, tier: "read" | "exec" | "throw") => call("op", { value, tier }, `tool-${value}`);
+		await runLoop({
+			tools: [op],
+			getToolContext,
+			responses: [
+				{ content: [opCall("read-1", "read"), opCall("read-2", "read")] },
+				{ content: [opCall("write", "exec"), opCall("read-3", "read")] },
+				{ content: [opCall("unknown", "throw"), opCall("read-4", "read")] },
+				DONE,
+			],
+		});
+
+		// "read" leaves the later call alone; anything else, or a throw, makes the earlier call a writer.
+		expect(settled["tool-read-2"]).toBeUndefined();
+		expect(settled["tool-read-3"]).toBeInstanceOf(Promise);
+		expect(settled["tool-read-4"]).toBeInstanceOf(Promise);
+	});
+
+	it.each([
+		[undefined, "Request was aborted"],
+		["Interrupted by user", "Interrupted by user"],
+	])(
+		"drops incomplete tool calls when the turn aborts (reason %p) before toolcall_end",
+		async (reason, errorMessage) => {
+			// Replaying a call whose args never completed would preserve unsafe/incomplete arguments.
+			const controller = new AbortController();
+			const streamFn = scriptedStream(stream => {
+				const partial = createAssistantMessage([call("yield", { data: { ok: true } }, "")], "toolUse");
+				stream.push({ type: "start", partial });
+				setTimeout(() => {
+					controller.abort(reason);
+					stream.push({ type: "done", reason: "toolUse", message: partial });
+				}, 0);
+			});
+			const { events } = await runLoop({ signal: controller.signal, streamFn });
+
+			const ends = eventsOf(events, "message_end").map(e => e.message);
+			expect(ends.some(message => message.role === "toolResult")).toBe(false);
+			const assistant = assistants(ends)[0];
+			expect(assistant.stopReason).toBe("aborted");
+			expect(assistant.errorMessage).toBe(errorMessage);
+			expect(assistant.content.some(block => block.type === "toolCall")).toBe(false);
+		},
+	);
+	describe("steering interrupts", () => {
+		/** Exclusive `echo` calls `first` and `second` under `steer`; `interruptible` decides whether they may be skipped. */
+		async function runSteeredBatch(
+			interruptible: boolean,
+			steer: (executed: string[], mock: MockModel) => Partial<LoopSetup>,
+		) {
+			const executed: string[] = [];
+			const mock = createMockModel({
+				responses: [
+					{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
+					DONE,
+				],
+			});
+			const run = await runLoop({
+				mock,
+				tools: [echoTool(executed, { concurrency: "exclusive", interruptible })],
+				interruptMode: "immediate",
+				...steer(executed, mock),
+			});
+			return { ...run, executed, ends: eventsOf(run.events, "tool_execution_end") };
+		}
+
+		const advisorMessage: AgentMessage = {
+			role: "custom",
+			customType: "advisor",
+			content: "pause before continuing",
+			display: true,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+
+		it.each([
+			{
+				label: "queued user steering",
+				message: createUserMessage("interrupt") as AgentMessage,
+				source: undefined,
+				wording: "Skipped due to queued user message",
+			},
+			{
+				label: "queued advisor steering",
+				message: advisorMessage,
+				source: "system" as const,
+				wording: "Skipped due to pending system advisory",
+			},
+		])("skips remaining interruptible waits for $label", async ({ message, source, wording }) => {
+			const { events, executed, ends, mock } = await runSteeredBatch(true, executed => {
+				const steer = steerOnce(() => executed.length >= 1, message);
+				const queued = () => steer.hasSteeringMessages();
+				return {
+					getSteeringMessages: steer.getSteeringMessages,
+					hasSteeringMessages: source ? () => ({ queued: queued(), source }) : queued,
+				};
+			});
+
+			expect(executed).toEqual(["first"]);
+			expect(ends.map(end => end.isError)).toEqual([false, true]);
+			expect(ends[1].result.details).toEqual({ __synthetic: true, source: "interrupt_skipped", executed: false });
+			const skipped = toolResultText(ends[1].result);
+			expect(skipped).toContain(wording);
+			if (source) expect(skipped).not.toContain("queued user message");
+			expect(skipped).toContain("Do not count this skipped result as completed work");
+			expect(skipped).toContain("retry the skipped tool if it is still needed");
+			// The steer lands after both results and before the next model call.
+			const started = eventsOf(events, "message_start").map(e => e.message);
+			expect(started.indexOf(message)).toBeGreaterThan(started.findLastIndex(m => m.role === "toolResult"));
+			if (!source) expect(mock.calls[1].context.messages.map(textOf)).toContain("interrupt");
+		});
+
+		it("runs already-emitted non-interruptible tools when steering is queued and injects the steer after the batch (#10439)", async () => {
+			// The generation cost of a finished `edit`/`write` call is sunk; skipping it only makes
+			// the model re-emit it. Steering is queued before anything executes (the streaming case).
+			const { events, executed, ends, mock } = await runSteeredBatch(false, (_executed, mock) =>
+				steerOnce(() => mock.calls.length >= 1),
+			);
+
+			expect(executed).toEqual(["first", "second"]);
+			expect(ends.map(end => end.isError)).toEqual([false, false]);
+			const sequence = messageSequence(events);
+			expect(sequence.indexOf("tool:tool-2")).toBeLessThan(sequence.indexOf("interrupt"));
+			expect(mock.calls[1].context.messages.map(textOf)).toContain("interrupt");
+		});
+
+		it.each<{ label: string; queue: (ready: () => boolean) => Partial<LoopSetup>; wording: string }>([
+			{ label: "queued steering", queue: ready => steerOnce(ready), wording: "Skipped due to queued user message" },
+			{
+				label: "queued IRC interrupts",
+				queue: ready => asideOnce("hasIrcInterrupts", ready),
+				wording: "Skipped due to pending peer interrupt",
+			},
+			{
+				label: "a queued background completion",
+				queue: ready => asideOnce("hasBackgroundCompletions", ready),
+				wording: "Skipped due to a queued background completion",
+			},
+			{
+				label: "a queued aside",
+				queue: ready => asideOnce("hasQueuedAsides", ready),
+				wording: "Skipped due to a queued aside message",
+			},
+		])("aborts an in-flight interruptible wait for $label and names the cause", async ({ queue, wording }) => {
+			let waiting = false;
+			let reason: unknown;
+			let timedOut = false;
+			const wait = tool({
+				name: "wait",
+				interruptible: true,
+				async execute(_toolCallId, _params, signal) {
+					waiting = true;
+					timedOut = !(await abortedWithin(signal));
+					reason = signal?.reason;
+					throw new Error("aborted after partial work");
+				},
+			});
+			const { events } = await runLoop({
+				tools: [wait],
+				responses: [{ content: [call("wait", {}, "tool-1")] }, DONE],
+				interruptMode: "immediate",
+				...queue(() => waiting),
+			});
+
+			expect(timedOut).toBe(false);
+			expect(reason).toBe(TOOL_INTERRUPT_ABORT_REASON);
+			const [end] = eventsOf(events, "tool_execution_end");
+			// Started-then-aborted differs from a never-executed skip (`executed: false`).
+			expect(end.result.details).toEqual({ __interrupted: true, source: "interrupt_skipped", execution: "started" });
+			expect(toolResultText(end.result)).toContain(wording);
+			if (wording.includes("aside")) expect(toolResultText(end.result)).not.toContain("background completion");
+			expect(messageSequence(events)).toContain("interrupt");
+		});
+
+		it("aborts an interruptible wait on queued steering in wait mode without soft-signalling other tools", async () => {
+			let waiting = false;
+			let workSoftAborted: boolean | undefined;
+			let steeringSignal: AbortSignal | undefined;
+			const waitAborted = Promise.withResolvers<void>();
+			const steer = steerOnce(() => waiting);
+			const wait = tool({
+				name: "wait",
+				interruptible: true,
+				async execute(_toolCallId, _params, signal) {
+					waiting = true;
+					await abortedWithin(signal, 60_000);
+					waitAborted.resolve();
+					signal?.throwIfAborted();
+					return { content: [{ type: "text", text: "waited" }] };
+				},
+			});
+			const work = tool({
+				name: "work",
+				async execute() {
+					await waitAborted.promise;
+					await macrotask();
+					workSoftAborted = steeringSignal?.aborted === true;
+					return { content: [{ type: "text", text: "worked" }] };
+				},
+			});
+			const { events } = await runLoop({
+				tools: [wait, work],
+				responses: [{ content: [call("wait", {}, "tool-1"), call("work", {}, "tool-2")] }, DONE],
+				interruptMode: "wait",
+				...steer,
+				getToolContext: toolCall => {
+					steeringSignal = toolCall?.steeringSignal;
+					return { toolCall } as AgentToolContext;
+				},
+			});
+
+			expect(workSoftAborted).toBe(false);
+			const ends = eventsOf(events, "tool_execution_end");
+			expect(ends.find(end => end.toolName === "wait")?.result.details).toMatchObject({ __interrupted: true });
+			expect(ends.find(end => end.toolName === "work")?.isError).toBe(false);
+			expect(steer.delivered).toBe(true);
+		});
+
+		it("keeps a completed error result instead of clobbering it into skipped when a steer aborts the signal (#4752)", async () => {
+			// The tool finishes after the steer aborted its signal with a genuine error result; that
+			// output must survive instead of the "Skipped" placeholder discarding the work.
+			let waiting = false;
+			const lslike = tool({
+				name: "lslike",
+				interruptible: true,
+				async execute(_toolCallId, _params, signal) {
+					waiting = true;
+					expect(await abortedWithin(signal, 60_000)).toBe(true);
+					return {
+						content: [{ type: "text", text: "ls: cannot access X: No such file or directory" }],
+						isError: true,
+					};
+				},
+			});
+			const { events } = await runLoop({
+				tools: [lslike],
+				responses: [{ content: [call("lslike", {}, "tool-1")] }, DONE],
+				interruptMode: "immediate",
+				...steerOnce(() => waiting),
+			});
+
+			const ends = eventsOf(events, "tool_execution_end");
+			expect(ends).toHaveLength(1);
+			expect(ends[0].isError).toBe(true);
+			expect(toolResultText(ends[0].result)).toBe("ls: cannot access X: No such file or directory");
+			expect(messageSequence(events)).toContain("interrupt");
+		});
+
+		it("preserves a cancelled ask result when a background completion was queued while it waited", async () => {
+			const controller = new AbortController();
+			const peeked = Promise.withResolvers<void>();
+			let abortedBeforeCancel = true;
+			const ask = tool({
+				name: "ask",
+				async execute(_toolCallId, _params, signal) {
+					await peeked.promise;
+					await macrotask();
+					abortedBeforeCancel = signal?.aborted === true;
+					controller.abort();
+					throw new Error("Ask tool was cancelled by the user");
+				},
+			});
+			const { events } = await runLoop({
+				tools: [ask],
+				signal: controller.signal,
+				responses: [{ content: [call("ask", {}, "tool-1")] }],
+				hasBackgroundCompletions: () => {
+					peeked.resolve();
+					return true;
+				},
+			});
+
+			expect(abortedBeforeCancel).toBe(false);
+			const ends = eventsOf(events, "tool_execution_end");
+			expect(ends).toHaveLength(1);
+			expect(ends[0].isError).toBe(true);
+			expect(toolResultText(ends[0].result)).toBe("Ask tool was cancelled by the user");
+			expect(ends[0].result.details).not.toHaveProperty("__interrupted");
+			const ended = eventsOf(events, "message_end").map(e => e.message);
+			expect(toolResultText(toolResults(ended)[0])).toBe("Ask tool was cancelled by the user");
+			expect(assistants(ended).some(message => message.stopReason === "aborted")).toBe(true);
+		});
+
+		// A completion notice must not push ordinary foreground work (auto-backgrounding bash) into
+		// the background: the detached job's own completion would then detach the next command (#12869).
+		it.each<AsideHook>(["hasBackgroundCompletions", "hasQueuedAsides"])(
+			"leaves the cooperative steering signal down when %s reports a queued aside",
+			async hook => {
+				let steeringSignal: AbortSignal | undefined;
+				let softAborted: boolean | undefined;
+				const peeked = Promise.withResolvers<void>();
+				const queue = asideOnce(hook, () => {
+					peeked.resolve();
+					return true;
+				});
+				const run = tool({
+					name: "run",
+					async execute() {
+						// One macrotask after the batch watch peeked, any abort it raised has landed.
+						await peeked.promise;
+						await macrotask();
+						softAborted = steeringSignal?.aborted === true;
+						return { content: [{ type: "text", text: "ran inline" }] };
+					},
+				});
+				const { events } = await runLoop({
+					tools: [run],
+					responses: [{ content: [call("run", {}, "tool-1")] }, DONE],
+					interruptMode: "immediate",
+					...queue,
+					getToolContext: toolCall => {
+						steeringSignal = toolCall?.steeringSignal;
+						return { toolCall } as AgentToolContext;
+					},
+				});
+
+				expect(softAborted).toBe(false);
+				expect(toolResultText(eventsOf(events, "tool_execution_end")[0].result)).toBe("ran inline");
+				// Still delivered, at the batch boundary.
+				expect(messageSequence(events)).toContain("interrupt");
+			},
+		);
+	});
+	describe("steering peeks and aside delivery", () => {
+		it("still raises the cooperative steering signal when a user steers after a background completion", async () => {
+			let steerQueued = false;
+			let steeringSignal: AbortSignal | undefined;
+			let softAbortedBeforeSteer: boolean | undefined;
+			let softAbortedAfterSteer = false;
+			const steeringWatch = Promise.withResolvers<void>();
+			const peeked = Promise.withResolvers<void>();
+			const completion = asideOnce("hasBackgroundCompletions", () => {
+				peeked.resolve();
+				return true;
+			});
+			const run = tool({
+				name: "run",
+				async execute() {
+					await peeked.promise;
+					await macrotask();
+					softAbortedBeforeSteer = steeringSignal?.aborted === true;
+					steerQueued = true;
+					steeringWatch.resolve();
+					softAbortedAfterSteer = await abortedWithin(steeringSignal, 60_000);
+					return { content: [{ type: "text", text: "backgrounded" }] };
+				},
+			});
+			await runLoop({
+				tools: [run],
+				responses: [{ content: [call("run", {}, "tool-1")] }, DONE, DONE],
+				interruptMode: "immediate",
+				...completion,
+				...steerOnce(() => steerQueued),
+				waitForSteeringMessages: () => steeringWatch.promise,
+				getToolContext: toolCall => {
+					steeringSignal = toolCall?.steeringSignal;
+					return { toolCall } as AgentToolContext;
+				},
+			});
+
+			expect(softAbortedBeforeSteer).toBe(false);
+			expect(softAbortedAfterSteer).toBe(true);
+		});
+
+		it("keeps legacy steering queued until the injection boundary when no non-consuming peek exists", async () => {
+			// Legacy integrations may only have the consuming dequeue; the mid-batch poll must not call it.
+			const executed: string[] = [];
+			const steer = steerOnce(() => executed.includes("first"));
+			const { events, mock } = await runLoop({
+				tools: [echoTool(executed, { concurrency: "exclusive" })],
+				responses: [
+					{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
+					DONE,
+				],
+				interruptMode: "immediate",
+				getSteeringMessages: steer.getSteeringMessages,
+			});
+
+			expect(executed).toEqual(["first", "second"]);
+			expect(steer.delivered).toBe(true);
+			expect(messageSequence(events)).toContain("interrupt");
+			expect(mock.calls[1].context.messages.map(textOf)).toContain("interrupt");
+		});
+
+		it("leaves running and queued non-interruptible tools alone when an IRC interrupt aborts a wait (#7493)", async () => {
+			// IRC aborts only interruptible waits: a running `bash`-like call keeps its signal, and an
+			// exclusive `todo` update queued behind the wait still executes instead of being skipped.
+			let ircReady = false;
+			let bgSignalAborted: boolean | undefined;
+			let waitObservedAbort = false;
+			const bgStarted = Promise.withResolvers<void>();
+			const waitFinished = Promise.withResolvers<void>();
+			const bg = tool({
+				name: "bg",
+				async execute(_toolCallId, _params, signal) {
+					bgStarted.resolve();
+					await waitFinished.promise;
+					bgSignalAborted = signal?.aborted === true;
+					return { content: [{ type: "text", text: "bg done" }] };
+				},
+			});
+			const wait = tool({
+				name: "wait",
+				interruptible: true,
+				async execute(_toolCallId, _params, signal) {
+					await bgStarted.promise;
+					ircReady = true;
+					waitObservedAbort = await abortedWithin(signal);
+					waitFinished.resolve();
+					return { content: [{ type: "text", text: "waited" }] };
+				},
+			});
+			const todo = tool({ name: "todo", concurrency: "exclusive" });
+			const { events } = await runLoop({
+				tools: [bg, wait, todo],
+				responses: [
+					{ content: [call("bg", {}, "call-bg"), call("wait", {}, "call-wait"), call("todo", {}, "call-todo")] },
+					DONE,
+				],
+				interruptMode: "immediate",
+				...asideOnce("hasIrcInterrupts", () => ircReady),
+			});
+
+			expect(waitObservedAbort).toBe(true);
+			expect(bgSignalAborted).toBe(false);
+			const ends = new Map(eventsOf(events, "tool_execution_end").map(end => [end.toolCallId, end]));
+			expect(ends.get("call-bg")?.isError).toBe(false);
+			expect(toolResultText(ends.get("call-bg")!.result)).toBe("bg done");
+			expect(ends.get("call-todo")?.isError).toBe(false);
+			expect(toolResultText(ends.get("call-todo")!.result)).toBe("ok");
+			expect(messageSequence(events)).toContain("interrupt");
+		});
+
+		it("does not abort a tool when its interruptibility resolver rejects the call", async () => {
+			const schema = type({ op: "'start' | 'wait'" });
+			let started = false;
+			let observedAbort = false;
+			const release = Promise.withResolvers<void>();
+			const steer = steerOnce(() => started);
+			const wait = tool({
+				name: "wait",
+				parameters: schema,
+				interruptible: params => params.op === "wait",
+				async execute(_toolCallId, _params, signal) {
+					started = true;
+					if (!signal?.aborted) await release.promise;
+					observedAbort = signal?.aborted === true;
+					return { content: [{ type: "text", text: "waited" }] };
+				},
+			});
+			const { events } = await runLoop({
+				tools: [wait],
+				responses: [{ content: [call("wait", { op: "start" }, "tool-1")] }, DONE],
+				interruptMode: "immediate",
+				...steer,
+				hasSteeringMessages: () => {
+					const queued = steer.hasSteeringMessages();
+					if (queued) release.resolve();
+					return queued;
+				},
+			});
+
+			expect(observedAbort).toBe(false);
+			expect(steer.delivered).toBe(true);
+			expect(messageSequence(events)).toContain("interrupt");
+		});
+
+		it("leaves steering queued when the run is aborted while interrupted tools settle", async () => {
+			// The mid-batch poll must only peek: dequeuing into a dying run showed the message as
+			// "sent" while the agent never answered and queue consumers could no longer see it.
+			const controller = new AbortController();
+			const steerTriggered = Promise.withResolvers<void>();
+			let fastDone = false;
+			let drained = false;
+			const echo = echoTool([], {
+				async execute(_toolCallId, { value }) {
+					if (value === "fast") fastDone = true;
+					else {
+						await steerTriggered.promise;
+						controller.abort();
+						await Bun.sleep(1);
+					}
+					return { content: [{ type: "text", text: value }] };
+				},
+			});
+			const { events, context } = await runLoop({
+				tools: [echo],
+				signal: controller.signal,
+				responses: [
+					{ content: [call("echo", { value: "fast" }, "tool-1"), call("echo", { value: "slow" }, "tool-2")] },
+					{ content: ["never reached"] },
+				],
+				interruptMode: "immediate",
+				hasSteeringMessages: () => {
+					if (fastDone) steerTriggered.resolve();
+					return fastDone;
+				},
+				getSteeringMessages: async () => {
+					if (!fastDone) return [];
+					drained = true;
+					return [createUserMessage("interrupt")];
+				},
+			});
+
+			expect(drained).toBe(false);
+			expect(messageSequence(events)).not.toContain("interrupt");
+			expect(context.messages.map(textOf)).not.toContain("interrupt");
+		});
+
+		it("injects nothing when steering is retracted between the interrupt and the boundary", async () => {
+			// The queue owner may pull the message back (Esc/Alt+Up) after the interrupt peeked.
+			const executed: string[] = [];
+			const { events, messages } = await runLoop({
+				tools: [echoTool(executed, { concurrency: "exclusive", interruptible: true })],
+				responses: [
+					{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
+					DONE,
+				],
+				interruptMode: "immediate",
+				hasSteeringMessages: () => executed.length >= 1,
+				getSteeringMessages: async () => [],
+			});
+
+			// The interrupt fired (second tool skipped), but no user message appeared.
+			expect(executed).toEqual(["first"]);
+			expect(messageSequence(events).filter(entry => !entry.startsWith("tool:"))).toEqual(["go"]);
+			expect((messages.at(-1) as AssistantMessage).stopReason).toBe("stop");
+		});
+
+		/** Aside message carrying host commit/discard hooks. */
+		function hookedAside(text: string, hooks: { commit?: () => void; discard?: (error: Error) => void }) {
+			const message = createUserMessage(text);
+			if (hooks.commit) Object.defineProperty(message, ASIDE_MESSAGE_COMMIT, { value: hooks.commit });
+			if (hooks.discard) Object.defineProperty(message, ASIDE_MESSAGE_DISCARD, { value: hooks.discard });
+			return message;
+		}
+
+		/** One echo call, then `asides` delivered once after it executed. */
+		function asidesAfterFirstTool(asides: AgentMessage[], onDeliver?: () => void, setup: LoopSetup = {}) {
+			const executed: string[] = [];
+			let delivered = false;
+			return startLoop({
+				tools: [echoTool(executed)],
+				responses: [{ content: [call("echo", { value: "first" }, "tool-1")] }, { content: ["unused"] }],
+				getAsideMessages: async () => {
+					if (delivered || executed.length === 0) return [];
+					delivered = true;
+					onDeliver?.();
+					return asides;
+				},
+				...setup,
+			});
+		}
+
+		it("injects aside messages at the step boundary without interrupting tools", async () => {
+			const executed: string[] = [];
+			let committed = false;
+			const aside = hookedAside("bg-job-complete", { commit: () => (committed = true) });
+			let delivered = false;
+			const { events, mock } = await runLoop({
+				tools: [echoTool(executed)],
+				responses: [
+					{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
+					DONE,
+				],
+				interruptMode: "immediate",
+				getAsideMessages: async () => {
+					if (delivered || executed.length === 0) return [];
+					delivered = true;
+					return [aside];
+				},
+			});
+
+			// Asides are non-interrupting: both tools run, and the aside lands after their results.
+			expect(executed).toEqual(["first", "second"]);
+			const sequence = messageSequence(events);
+			expect(sequence.indexOf("tool:tool-2")).toBeLessThan(sequence.indexOf("bg-job-complete"));
+			expect(mock.calls[1].context.messages.map(textOf)).toContain("bg-job-complete");
+			expect(committed).toBe(true);
+		});
+
+		it("commits initial aside messages when they enter the live context", async () => {
+			let committed = false;
+			const loop = startLoop({
+				prompt: [hookedAside("idle completion", { commit: () => (committed = true) })],
+				responses: [DONE],
+			});
+			expect(committed).toBe(true);
+			await loop.stream.result();
+		});
+
+		it("fails the stream instead of hanging when an initial aside commit hook throws (#12545)", async () => {
+			const aside = hookedAside("boom", {
+				commit: () => {
+					throw new Error("commit hook boom");
+				},
+			});
+			await expect(startLoop({ prompt: [aside], responses: [DONE] }).stream.result()).rejects.toThrow(
+				"commit hook boom",
+			);
+		});
+
+		it("discards a drained aside when the deadline expires before insertion", async () => {
+			let now = 100;
+			const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+			try {
+				let committed = false;
+				let discarded: Error | undefined;
+				const aside = hookedAside("completion", {
+					commit: () => (committed = true),
+					discard: error => (discarded = error),
+				});
+				const loop = asidesAfterFirstTool([aside], () => (now = 200), { deadline: 200 });
+				await loop.stream.result();
+
+				expect(committed).toBe(false);
+				expect(discarded?.message).toContain("not committed");
+				expect(loop.context.messages).not.toContain(aside);
+			} finally {
+				nowSpy.mockRestore();
+			}
+		});
+
+		it("surfaces the original error when a discard hook throws in the loop's finally (#12545)", async () => {
+			const aside = hookedAside("completion", {
+				commit: () => {
+					throw new Error("commit boom");
+				},
+				discard: () => {
+					throw new Error("discard boom");
+				},
+			});
+			await expect(asidesAfterFirstTool([aside]).stream.result()).rejects.toThrow("commit boom");
+		});
+
+		it("isolates discard hooks when a later aside thunk fails", async () => {
+			let discarded: Error | undefined;
+			const throwingAside = hookedAside("throwing completion", {
+				discard: () => {
+					throw new Error("discard failed");
+				},
+			});
+			const aside = hookedAside("completion", { discard: error => (discarded = error) });
+			let delivered = false;
+			const thunks = [
+				() => throwingAside,
+				() => aside,
+				() => {
+					throw new Error("later aside failed");
+				},
+			];
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async () => {
+						if (delivered) return [];
+						delivered = true;
+						return thunks;
+					},
+				}),
+			).rejects.toThrow("later aside failed");
+			expect(discarded?.message).toBe("later aside failed");
+		});
+
+		it("evaluates aside thunks at injection and skips ones that return null", async () => {
+			let polls = 0;
+			const { events, mock } = await runLoop({
+				responses: [DONE],
+				// A lazy aside that decides at injection time not to inject (e.g. superseded).
+				getAsideMessages: async () => {
+					polls++;
+					return [() => null];
+				},
+			});
+
+			expect(polls).toBeGreaterThan(0);
+			// No injection and no wasted continuation turn.
+			expect(messageSequence(events)).toEqual(["go"]);
+			expect(mock.calls).toHaveLength(1);
+		});
+	});
+});
+
+it("refreshes tools and system prompt between same-turn model calls", async () => {
+	let activeSystemPrompt = "prompt-one";
+	const beta = echoTool([], { name: "beta" });
+	const alpha: ValueTool = echoTool([], {
+		name: "alpha",
+		async execute() {
+			activeSystemPrompt = "prompt-two";
+			activeTools = [alpha, beta];
+			return { content: [{ type: "text", text: "ok" }] };
+		},
+	});
+	let activeTools: AgentTool[] = [alpha];
+	const { mock } = await runLoop({
+		systemPrompt: [activeSystemPrompt],
+		tools: activeTools,
+		responses: [{ content: [call("alpha", { value: "hello" }, "tool-1")] }, DONE],
+		syncContextBeforeModelCall: async current => {
+			current.systemPrompt = [activeSystemPrompt];
+			current.tools = activeTools;
+		},
+	});
+
+	expect(mock.calls.map(({ context }) => [context.systemPrompt, context.tools?.map(t => t.name)])).toEqual([
+		[["prompt-one"], ["alpha"]],
+		[["prompt-two"], ["alpha", "beta"]],
+	]);
+});
+
+it("recovers from provider whitespace loop recovery without duplicating assistant messages", async () => {
+	// The provider restarts the attempt by pushing a fresh `start` with reset content.
+	const streamFn = scriptedStream(async stream => {
+		const stale = createAssistantMessage([{ type: "thinking", thinking: "stale thoughts" }]);
+		stream.push({ type: "start", partial: stale });
+		stream.push({ type: "thinking_start", contentIndex: 0, partial: stale });
+		stream.push({ type: "thinking_delta", contentIndex: 0, delta: "stale thoughts", partial: stale });
+		stream.push({ type: "thinking_end", contentIndex: 0, content: "stale thoughts", partial: stale });
+		stale.content.push({ type: "toolCall", id: "fc_1", name: "todo", arguments: {} });
+		stream.push({ type: "toolcall_start", contentIndex: 1, partial: stale });
+		await Promise.resolve();
+		const retry = createAssistantMessage([{ type: "text", text: "Hello!" }]);
+		stream.push({ type: "start", partial: retry });
+		stream.push({ type: "text_start", contentIndex: 0, partial: retry });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: "Hello!", partial: retry });
+		stream.push({ type: "text_end", contentIndex: 0, content: "Hello!", partial: retry });
+		stream.push({ type: "done", reason: "stop", message: retry });
+	});
+	const { events, messages } = await runLoop({ streamFn });
+
+	expect(assistants(messages).map(message => message.content)).toEqual([[{ type: "text", text: "Hello!" }]]);
+	expect(eventsOf(events, "message_start").map(e => e.message.role)).toEqual(["user", "assistant"]);
+	expect(eventsOf(events, "message_update").length).toBeGreaterThan(0);
+});
+
+describe("agentLoop event-driven steering watch", () => {
+	/** Exclusive echo batch (`first`, `second`) under immediate interrupts with `steering` hooks. */
+	function steeredEchoBatch(steering: Partial<LoopSetup>, executed: string[] = [], spec: Partial<ValueTool> = {}) {
+		return startLoop({
+			tools: [echoTool(executed, { concurrency: "exclusive", interruptible: true, ...spec })],
+			responses: [
+				{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
+				DONE,
+			],
+			interruptMode: "immediate",
+			getSteeringMessages: async () => [],
+			...steering,
+		});
+	}
+
+	/** A steering subscription that resolves when `wake()` is called or its signal aborts. */
+	function subscription() {
+		const sub = {
+			calls: 0,
+			wake: undefined as (() => void) | undefined,
+			wait: async (signal?: AbortSignal) => {
+				sub.calls++;
+				const waiter = Promise.withResolvers<void>();
+				sub.wake = waiter.resolve;
+				signal?.addEventListener("abort", () => waiter.resolve(), { once: true });
+				await waiter.promise;
+			},
+		};
+		return sub;
+	}
+
+	it("wakes on a steering event instead of polling for it", async () => {
+		const executed: string[] = [];
+		const sub = subscription();
+		let steerReady = false;
+		const steer = steerOnce(() => steerReady);
+		const loop = steeredEchoBatch(
+			{
+				...steer,
+				waitForSteeringMessages: signal => (steerReady ? Promise.resolve() : sub.wait(signal)),
+			},
+			executed,
+			{
+				async execute(_toolCallId, { value }) {
+					executed.push(value);
+					// Enqueue a steer and wake the watcher, as a real queue does. No timer involved.
+					if (value === "first") {
+						steerReady = true;
+						sub.wake?.();
+					}
+					return { content: [{ type: "text", text: value }] };
+				},
+			},
+		);
+		await loop.stream.result();
+
+		expect(executed).toEqual(["first"]);
+		expect(sub.calls).toBeGreaterThan(0);
+	});
+
+	it("does not miss steering queued between the state check and subscription", async () => {
+		const executed: string[] = [];
+		let steerReady = false;
+		let waitTimedOut = false;
+		const firstToolStarted = Promise.withResolvers<void>();
+		const checkStarted = Promise.withResolvers<void>();
+		const checkRelease = Promise.withResolvers<void>();
+		let checking = false;
+		// This queue emits future transitions only, so subscribing late cannot recover the edge.
+		const sub = subscription();
+		const steer = steerOnce(() => steerReady, createUserMessage("arrived on the edge"));
+		const loop = steeredEchoBatch(
+			{
+				...steer,
+				hasSteeringMessages: async () => {
+					const queued = steer.hasSteeringMessages();
+					if (!checking) {
+						checking = true;
+						checkStarted.resolve();
+						await checkRelease.promise;
+					}
+					return queued ? { queued: true, source: "user" } : { queued: false };
+				},
+				waitForSteeringMessages: sub.wait,
+			},
+			executed,
+			{
+				async execute(_toolCallId, { value }, signal) {
+					executed.push(value);
+					if (value === "first") {
+						firstToolStarted.resolve();
+						waitTimedOut = !(await abortedWithin(signal, 500));
+					}
+					return { content: [{ type: "text", text: value }] };
+				},
+			},
+		);
+		await Promise.all([firstToolStarted.promise, checkStarted.promise]);
+		steerReady = true;
+		sub.wake?.();
+		checkRelease.resolve();
+		await loop.stream.result();
+
+		expect(waitTimedOut).toBe(false);
+		expect(steer.delivered).toBe(true);
+		expect(executed).not.toContain("second");
+	});
+
+	/** A single exclusive `echo` call under immediate interrupts with `steering` hooks. */
+	function singleEcho(steering: Partial<LoopSetup>, spec: Partial<ValueTool> = {}, executed: string[] = []) {
+		return startLoop({
+			tools: [echoTool(executed, { concurrency: "exclusive", ...spec })],
+			responses: [{ content: [call("echo", { value: "only" }, "tool-1")] }, DONE],
+			interruptMode: "immediate",
+			getSteeringMessages: async () => [],
+			...steering,
+		});
+	}
+	const neverSettles = () => Promise.withResolvers<void>().promise;
+
+	it("completes cleanly when canceling a rejecting wait after queued steering", async () => {
+		let watchCanceled = false;
+		const unhandledRejections: unknown[] = [];
+		const captureUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
+		process.on("unhandledRejection", captureUnhandledRejection);
+		const steer = steerOnce(() => true, createUserMessage("already queued"));
+		try {
+			await singleEcho({
+				...steer,
+				waitForSteeringMessages: signal => {
+					const waiter = Promise.withResolvers<void>();
+					signal?.addEventListener(
+						"abort",
+						() => {
+							watchCanceled = true;
+							waiter.reject(new Error("watch canceled"));
+						},
+						{ once: true },
+					);
+					return waiter.promise;
+				},
+			}).stream.result();
+			await Bun.sleep(0);
+
+			expect(steer.delivered).toBe(true);
+			expect(watchCanceled).toBe(true);
+			expect(unhandledRejections).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", captureUnhandledRejection);
+		}
+	});
+
+	it("does not hang teardown when the steering wait ignores its signal", async () => {
+		// The contract does not require honouring the signal, so integrations may never settle.
+		const executed: string[] = [];
+		await singleEcho(
+			{ hasSteeringMessages: () => ({ queued: false }), waitForSteeringMessages: neverSettles },
+			{},
+			executed,
+		).stream.result();
+		expect(executed).toEqual(["only"]);
+	});
+
+	it("uses the IRC timer without polling the steering queue", async () => {
+		const secondIrcCheck = Promise.withResolvers<void>();
+		let steeringChecks = 0;
+		let ircChecks = 0;
+		let steeringChecksAtIrcTimer: number | undefined;
+		await singleEcho(
+			{
+				hasSteeringMessages: () => {
+					steeringChecks++;
+					return false;
+				},
+				waitForSteeringMessages: neverSettles,
+				hasIrcInterrupts: () => {
+					ircChecks++;
+					if (ircChecks === 2) {
+						steeringChecksAtIrcTimer = steeringChecks;
+						secondIrcCheck.resolve();
+					}
+					return false;
+				},
+			},
+			{
+				async execute() {
+					await secondIrcCheck.promise;
+					return { content: [{ type: "text", text: "ok" }] };
+				},
+			},
+		).stream.result();
+
+		expect(steeringChecksAtIrcTimer).toBe(1);
+		expect(ircChecks).toBeGreaterThanOrEqual(2);
+	});
+
+	it("does not hang teardown when the steering check ignores cancellation", async () => {
+		const executed: string[] = [];
+		const check = Promise.withResolvers<boolean>();
+		const checkStarted = Promise.withResolvers<void>();
+		let checkCalls = 0;
+		const loop = singleEcho(
+			{
+				hasSteeringMessages: () => {
+					if (++checkCalls !== 1) return false;
+					checkStarted.resolve();
+					return check.promise;
+				},
+				waitForSteeringMessages: neverSettles,
+			},
+			{
+				async execute(_toolCallId, { value }) {
+					await checkStarted.promise;
+					executed.push(value);
+					return { content: [{ type: "text", text: value }] };
+				},
+			},
+		);
+		const drain = loop.stream.result();
+		// Hanging is the failure under test, so keep a deadline and cancel its timer on success.
+		const timeout = Promise.withResolvers<boolean>();
+		const timeoutId = setTimeout(() => timeout.resolve(false), 1000);
+		const finished = await Promise.race([drain.then(() => true), timeout.promise]);
+		clearTimeout(timeoutId);
+		try {
+			expect(finished).toBe(true);
+			expect(executed).toEqual(["only"]);
+		} finally {
+			check.resolve(false);
+			await drain;
+		}
+	});
+
+	it("stops watching after a steering subscription rejects", async () => {
+		let waitCalls = 0;
+		await singleEcho(
+			{
+				hasSteeringMessages: () => ({ queued: false }),
+				waitForSteeringMessages: () => {
+					waitCalls++;
+					return Promise.reject(new Error("subscription unavailable"));
+				},
+			},
+			{
+				async execute() {
+					await Bun.sleep(0);
+					return { content: [{ type: "text", text: "ok" }] };
+				},
+			},
+		).stream.result();
+
+		expect(waitCalls).toBe(1);
+	});
+
+	it("preserves completed results and later tools when a steering callback throws", async () => {
+		// A transient host-callback failure after the first tool ran must not reject the trailing
+		// steering check and poison the ordering chain.
+		const schema = type({ value: "string", exclusive: "boolean" });
+		const executed: string[] = [];
+		const echo = tool({
+			name: "echo",
+			parameters: schema,
+			concurrency: args => (args.exclusive ? "exclusive" : "shared"),
+			async execute(_toolCallId, { value }) {
+				executed.push(value);
+				return { content: [{ type: "text", text: `ok:${value}` }] };
+			},
+		});
+		const { messages } = await runLoop({
+			tools: [echo],
+			responses: [
+				{
+					content: [
+						call("echo", { value: "first-exclusive", exclusive: true }, "tool-1"),
+						call("echo", { value: "shared-sibling", exclusive: false }, "tool-2"),
+						call("echo", { value: "next-exclusive", exclusive: true }, "tool-3"),
+					],
+				},
+				DONE,
+			],
+			interruptMode: "immediate",
+			hasSteeringMessages: () => {
+				if (executed.length >= 1) throw new Error("transient steering-callback failure");
+				return { queued: false };
+			},
+			getSteeringMessages: async () => [],
+		});
+
+		const values = ["first-exclusive", "shared-sibling", "next-exclusive"];
+		expect(executed).toEqual(values);
+		expect(toolResults(messages).map(toolResultText)).toEqual(values.map(value => `ok:${value}`));
+	});
+});
+
+describe("agentLoop pre-model-call gate", () => {
+	const overBudget = { stop: true, reason: "over budget" } as const;
+	/** Gate that stops only its `n`th call. */
+	const stopOnCall = (n: number) => {
+		let calls = 0;
+		return () => (++calls === n ? overBudget : undefined);
+	};
+
+	it("gates the provider-bound context before opening the initial turn", async () => {
+		const providerMessage = createUserMessage("provider") as Message;
+		let pending = true;
+		let gatedContext: Context | undefined;
+		const { events, prompts } = await runLoop({
+			systemPrompt: ["stale"],
+			responses: [{ content: ["should not be reached"] }],
+			getSteeringMessages: async () => {
+				if (!pending) return [];
+				pending = false;
+				return [createUserMessage("queued")];
+			},
+			syncContextBeforeModelCall: current => {
+				current.systemPrompt = ["fresh"];
+			},
+			transformProviderContext: providerContext => ({
+				...providerContext,
+				systemPrompt: [...(providerContext.systemPrompt ?? []), "provider"],
+				messages: [...providerContext.messages, providerMessage],
+			}),
+			beforeModelCall: current => {
+				gatedContext = current;
+				return overBudget;
+			},
+		});
+
+		expect(gatedContext?.systemPrompt).toEqual(["fresh", "provider"]);
+		expect(gatedContext?.messages.at(-1)).toEqual(providerMessage);
+		expect(prompts).toHaveLength(1);
+		expect(eventsOf(events, "message_end")).toHaveLength(2);
+		expect(eventsOf(events, "turn_start")).toHaveLength(0);
+		expect(eventsOf(events, "turn_end")).toHaveLength(0);
+	});
+
+	/** Asserts a single turn that opens before the first user message. */
+	function expectErrorTurnBeforeUser(events: AgentEvent[]) {
+		expect(eventsOf(events, "turn_start")).toHaveLength(1);
+		const turnStart = events.findIndex(event => event.type === "turn_start");
+		const userStart = events.findIndex(event => event.type === "message_start" && event.message.role === "user");
+		expect(userStart).toBeGreaterThan(turnStart);
+	}
+
+	it("balances the synthetic error turn when the gate throws", async () => {
+		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
+		const agent = new Agent({ streamFn: mock.stream });
+		agent.setBeforeModelCall(() => {
+			throw new Error("gate failed");
+		});
+		const events: AgentEvent[] = [];
+		agent.subscribe(event => events.push(event));
+
+		await agent.prompt("start");
+
+		expect(agent.state.messages.some(message => message.role === "user")).toBe(true);
+		expectErrorTurnBeforeUser(events);
+		expect(eventsOf(events, "turn_end")).toHaveLength(1);
+	});
+
+	it("stops before the provider call and closes the open turn", async () => {
+		const executed: string[] = [];
+		let calls = 0;
+		const { events } = await runLoop({
+			tools: [echoTool(executed)],
+			responses: [{ content: [call("echo", { value: "first" }, "tool-1")] }, { content: ["should not be reached"] }],
+			// Allow the first request (an undefined verdict proceeds), refuse the follow-up.
+			beforeModelCall: () => (++calls > 1 ? overBudget : undefined),
+		});
+
+		expect(executed).toEqual(["first"]);
+		expect(calls).toBe(2);
+		expect(eventsOf(events, "agent_end")).toHaveLength(1);
+		expect(eventsOf(events, "turn_end")).toHaveLength(eventsOf(events, "turn_start").length);
+	});
+
+	/** Agent whose `toolChoices` are served in order and whose gate stops its `stopAt`th call. */
+	function toolChoiceAgent(
+		toolChoices: Array<ToolChoiceDirective | undefined>,
+		stopAt = 1,
+		responses: MockResponseSource = [DONE],
+	) {
+		const mock = createMockModel({ responses });
+		const served = { count: 0, unavailable: 0 };
+		const agent = new Agent({
+			streamFn: mock.stream,
+			getToolChoice: () => toolChoices[Math.min(served.count++, toolChoices.length - 1)],
+			onToolChoiceUnavailable: () => {
+				served.unavailable++;
+			},
+		});
+		agent.setBeforeModelCall(stopOnCall(stopAt));
+		return { agent, mock, served };
+	}
+
+	it("returns a hard tool choice when the gate stops before serving it", async () => {
+		const { agent, mock, served } = toolChoiceAgent(["none"]);
+
+		await agent.prompt("stop");
+		await agent.prompt("continue");
+
+		expect(served.count).toBe(1);
+		expect(mock.calls.map(c => c.options?.toolChoice)).toEqual(["none"]);
+	});
+
+	it("discards a deferred tool choice when its tool is no longer active", async () => {
+		const { agent, mock, served } = toolChoiceAgent([{ type: "tool", name: "echo" }, "none"]);
+		agent.setTools([echoTool()]);
+
+		await agent.prompt("stop");
+		agent.setTools([]);
+		await agent.prompt("continue");
+
+		expect(served).toEqual({ count: 2, unavailable: 1 });
+		expect(mock.calls.map(c => c.options?.toolChoice)).toEqual(["none"]);
+	});
+
+	it.each(["reset", "clearAllQueues"] as const)("clears a deferred tool choice on %s", async method => {
+		const { agent, mock, served } = toolChoiceAgent(["none", "auto"]);
+
+		await agent.prompt("stop");
+		agent[method]();
+		await agent.prompt("continue");
+
+		expect(served.count).toBe(2);
+		expect(mock.calls.map(c => c.options?.toolChoice)).toEqual(["auto"]);
+	});
+
+	it("does not return a hard tool choice already served before a later gate stop", async () => {
+		const executed: string[] = [];
+		const { agent, mock, served } = toolChoiceAgent([{ type: "tool", name: "echo" }, undefined], 2, [
+			{ content: [call("echo", { value: "first" }, "tool-1")] },
+			DONE,
+		]);
+		agent.setTools([echoTool(executed)]);
+
+		await agent.prompt("run");
+		await agent.prompt("continue");
+
+		expect(executed).toEqual(["first"]);
+		expect(served.count).toBe(3);
+		expect(mock.calls.map(c => c.options?.toolChoice)).toEqual([{ type: "tool", name: "echo" }, undefined]);
+	});
+
+	/** Gate that blocks until the run's abort signal fires, then resolves `verdict`. */
+	function blockingGate(verdict: typeof overBudget | undefined) {
+		const entered = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		const gate = async (_context: Context, signal?: AbortSignal) => {
+			if (!signal) throw new Error("missing gate abort signal");
+			entered.resolve();
+			await abortedWithin(signal, 60_000);
+			aborted.resolve();
+			return verdict;
+		};
+		return { gate, entered: entered.promise, aborted: aborted.promise };
+	}
+
+	it("leaves tool-choice rejection to a concurrent abort", async () => {
+		const controller = new AbortController();
+		const { gate, entered, aborted } = blockingGate(overBudget);
+		let rejectedToolChoices = 0;
+		const loop = startLoop({
+			signal: controller.signal,
+			responses: [{ content: ["should not be reached"] }],
+			getToolChoice: () => "none",
+			onToolChoiceRejected: () => {
+				rejectedToolChoices++;
+			},
+			beforeModelCall: gate,
+		});
+		await entered;
+		controller.abort();
+		await loop.stream.result();
+		await aborted;
+
+		expect(rejectedToolChoices).toBe(0);
+		expect(loop.mock.calls).toHaveLength(0);
+	});
+
+	it("passes the run abort signal to agent pre-model hooks", async () => {
+		const mock = createMockModel({ responses: [{ content: ["should not be reached"] }] });
+		// A pure-observer gate resolving void still proceeds.
+		const { gate, entered, aborted } = blockingGate(undefined);
+		const agent = new Agent({ streamFn: mock.stream });
+		agent.setBeforeModelCall(gate);
+
+		const prompt = agent.prompt("start");
+		await entered;
+		agent.abort();
+		await prompt;
+		await aborted;
+
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	const softChoice = (reminder: AgentMessage, toolName = "resolve") => ({
+		soft: true as const,
+		id: "preview-1",
+		toolName,
+		reminder: [reminder],
+	});
+
+	it("opens an error turn before accepted inputs when a tool-choice rejection hook throws", async () => {
+		const softState: NonNullable<AgentLoopConfig["softToolRequirementState"]> = { escalations: 0 };
+		const loop = startLoop({
+			responses: [{ content: ["should not be reached"] }],
+			getToolChoice: () => softChoice(createUserMessage("resolve")),
+			softToolRequirementState: softState,
+			onToolChoiceRejected: () => {
+				throw new Error("rejection failed");
+			},
+			beforeModelCall: () => overBudget,
+		});
+		const events: AgentEvent[] = [];
+		const drain = async () => {
+			for await (const event of loop.stream) events.push(event);
+		};
+
+		await expect(drain()).rejects.toThrow("rejection failed");
+		expect(eventsOf(events, "message_end").some(event => event.message.role === "user")).toBe(true);
+		expectErrorTurnBeforeUser(events);
+		expect(softState).toEqual({ escalations: 0 });
+		expect(loop.mock.calls).toHaveLength(0);
+	});
+
+	it("gates a soft reminder once in the final provider context", async () => {
+		const reminder = createUserMessage("resolve the pending preview");
+		const gated: Context[] = [];
+		const { mock } = await runLoop({
+			responses: [{ content: ["done"], stopReason: "aborted" }],
+			getToolChoice: () => softChoice(reminder),
+			beforeModelCall: providerContext => {
+				gated.push(providerContext);
+				return undefined;
+			},
+		});
+
+		expect(gated).toHaveLength(1);
+		expect(gated[0].messages).toContain(reminder);
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	it.each([
+		// A gate stop keeps the escalation the run earned: the next request forces the tool.
+		{ clear: false, forced: { type: "tool", name: "echo" }, reminders: 1 },
+		// Clearing the session treats the still-pending requirement as new: the reminder is
+		// re-injected and the discarded run's escalation is not applied.
+		{ clear: true, forced: undefined, reminders: 2 },
+	])(
+		"handles a soft-reminder escalation stopped by the gate (clearAllQueues: $clear)",
+		async ({ clear, forced, reminders }) => {
+			const reminder = createUserMessage("resolve the pending preview");
+			const executed: string[] = [];
+			const mock = createMockModel({
+				responses: [{ content: ["not yet"] }, { content: [call("echo", { value: "resolved" }, "tool-1")] }, DONE],
+			});
+			const agent = new Agent({
+				streamFn: mock.stream,
+				getToolChoice: () => (executed.length === 0 ? softChoice(reminder, "echo") : undefined),
+			});
+			agent.setTools([echoTool(executed)]);
+			agent.setBeforeModelCall(stopOnCall(2));
+
+			await agent.prompt("start");
+			if (clear) agent.clearAllQueues();
+			await agent.prompt("continue");
+
+			expect(mock.calls).toHaveLength(3);
+			expect(mock.calls[1].options?.toolChoice).toEqual(forced);
+			expect(executed).toEqual(["resolved"]);
+			expect(agent.state.messages.filter(message => message === reminder)).toHaveLength(reminders);
+		},
+	);
+
+	const harmonyLeakMock = () =>
+		createMockModel({
+			provider: "openai-codex",
+			responses: [{ content: ["Some prose. analysis to=functions.edit code"] }],
+		});
+
+	it("closes an open Harmony retry turn when the gate stops the retry", async () => {
+		const retryModel = { ...harmonyMitigationModel, id: "retry-model" };
+		let gateCalls = 0;
+		let turnEndCalls = 0;
+		let rejectedToolChoices = 0;
+		const { events, messages, mock } = await runLoop({
+			mock: harmonyLeakMock(),
+			model: harmonyMitigationModel,
+			getModel: () => (gateCalls === 0 ? harmonyMitigationModel : retryModel),
+			beforeModelCall: () => (++gateCalls > 1 ? overBudget : undefined),
+			onTurnEnd: () => {
+				turnEndCalls++;
+			},
+			onToolChoiceRejected: () => {
+				rejectedToolChoices++;
+			},
+		});
+
+		expect(mock.calls).toHaveLength(1);
+		expect(eventsOf(events, "turn_start")).toHaveLength(1);
+		expect(eventsOf(events, "turn_end")).toHaveLength(1);
+		expect(turnEndCalls).toBe(1);
+		expect(rejectedToolChoices).toBe(0);
+		expect(messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "aborted",
+			errorMessage: "over budget",
+			model: retryModel.id,
+		});
+	});
+
+	it("closes an open Harmony retry turn when abort lands inside the retry gate", async () => {
+		const controller = new AbortController();
+		const { gate, entered } = blockingGate(undefined);
+		let gateCalls = 0;
+		const loop = startLoop({
+			mock: harmonyLeakMock(),
+			model: harmonyMitigationModel,
+			signal: controller.signal,
+			beforeModelCall: (context, signal) => (++gateCalls === 1 ? undefined : gate(context, signal)),
+		});
+		const events: AgentEvent[] = [];
+		const drain = (async () => {
+			for await (const event of loop.stream) events.push(event);
+		})();
+		await entered;
+		controller.abort();
+		await drain;
+
+		expect(loop.mock.calls).toHaveLength(1);
+		expect(eventsOf(events, "turn_start")).toHaveLength(1);
+		expect(eventsOf(events, "turn_end")).toHaveLength(1);
+	});
+});
+
+describe("agentLoop useless-flag propagation", () => {
+	it.each([
+		{ isError: false, expected: true },
+		// An error result drops the flag.
+		{ isError: true, expected: undefined },
+	])(
+		"copies a tool-declared useless flag onto the tool result unless it errors ($isError)",
+		async ({ isError, expected }) => {
+			const probe = tool({
+				name: "probe",
+				execute: async () => ({ content: [{ type: "text", text: "No matches found" }], isError, useless: true }),
+			});
+			const { messages } = await runLoop({
+				tools: [probe],
+				responses: [{ content: [call("probe", {}, "tool-1")] }, DONE],
+			});
+
+			const [result] = toolResults(messages);
+			expect(result.isError).toBe(isError);
+			expect(result.useless).toBe(expected);
+		},
+	);
+});
+
+describe("agentLoopContinue with AgentMessage", () => {
+	it("should throw when context has no messages", () => {
+		const config: AgentLoopConfig = { model: createMockModel().model, convertToLlm: identityConverter };
+		expect(() => agentLoopContinue({ systemPrompt: [""], messages: [] }, config)).toThrow(
+			"Cannot continue: no messages in context",
+		);
+	});
+
+	it("continues from a custom last message without emitting events for existing messages", async () => {
+		// A custom message last is the caller's responsibility: convertToLlm maps it to a user turn.
+		const hookMessage = { role: "hookMessage", text: "Hook content", timestamp: Date.now() };
+		const mock = createMockModel({ responses: [{ content: ["Response to hook"] }] });
+		let converted: Message[] = [];
 		const config: AgentLoopConfig = {
 			model: mock.model,
-			convertToLlm: developerConverter,
-			beforeToolCall: async ({ args }) => ({
-				additionalContext: `context for ${args.value}`,
-			}),
-			getToolContext: toolCall => ({ addAdditionalContext: toolCall?.addAdditionalContext }),
-		};
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo twice")], context, config, undefined, mock.stream);
-		const streamTask = (async () => {
-			for await (const event of stream) events.push(event);
-		})();
-
-		await fastFinished;
-		slowResolve();
-		await streamTask;
-
-		const developer = secondRequest?.messages.find(message => message.role === "developer");
-		expect(developer?.content).toEqual([
-			{
-				type: "text",
-				text: ["nested context for slow", "context for slow", "nested context for fast", "context for fast"].join(
-					"\n\n",
-				),
+			convertToLlm: messages => {
+				converted = messages.map(m =>
+					m === (hookMessage as unknown) ? createUserMessage(hookMessage.text) : (m as Message),
+				);
+				return converted;
 			},
+		};
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [createUserMessage("Hello"), hookMessage as unknown as AgentMessage],
+		};
+		const stream = agentLoopContinue(context, config, undefined, mock.stream);
+		const events: AgentEvent[] = [];
+		for await (const event of stream) events.push(event);
+
+		expect((await stream.result()).map(m => m.role)).toEqual(["assistant"]);
+		expect(eventsOf(events, "message_end").map(e => e.message.role)).toEqual(["assistant"]);
+		expect(converted.map(textOf)).toEqual(["Hello", "Hook content"]);
+	});
+
+	it("blocks tool execution when beforeToolCall returns block", async () => {
+		const executed: string[] = [];
+		const { events } = await runLoop({
+			tools: [echoTool(executed)],
+			responses: [{ content: [call("echo", { value: "hello" }, "tool-1")] }, DONE],
+			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+		});
+
+		expect(executed).toEqual([]);
+		const [end] = eventsOf(events, "tool_execution_end");
+		expect(end.isError).toBe(true);
+		expect(toolResultText(end.result)).toContain("policy: blocked");
+	});
+
+	it("passes beforeToolCall args mutations into tool.execute without revalidation", async () => {
+		const executed: unknown[] = [];
+		const echo = echoTool([], {
+			async execute(_toolCallId, { value }) {
+				executed.push(value);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		await runLoop({
+			tools: [echo],
+			responses: [{ content: [call("echo", { value: "hello" }, "tool-1")] }, DONE],
+			beforeToolCall: async ({ args }) => {
+				Object.assign(args, { value: 123 });
+				return undefined;
+			},
+		});
+
+		expect(executed).toEqual([123]);
+	});
+
+	it("applies beforeToolCall args replacement to execution, events, and the assistant message", async () => {
+		const executed: string[] = [];
+		const { events, messages } = await runLoop({
+			tools: [echoTool(executed)],
+			responses: [{ content: [call("echo", { value: "original" }, "tool-1")] }, DONE],
+			beforeToolCall: async () => ({ args: { value: "revised" } }),
+		});
+
+		expect(executed).toEqual(["revised"]);
+		expect(eventsOf(events, "tool_execution_start")[0].args).toEqual({ value: "revised" });
+		expect(assistants(messages)[0].content[0]).toMatchObject({ type: "toolCall", arguments: { value: "revised" } });
+	});
+});
+
+describe("agentLoop passive additionalContext", () => {
+	/** Texts of developer messages in the Nth provider request. */
+	const developerTexts = (mock: MockModel, request = 1) =>
+		(mock.calls[request]?.context.messages ?? []).flatMap(message =>
+			message.role === "developer" ? [textOf(message)] : [],
+		);
+	const contextSink = (toolCall: ToolCallContext | undefined) => ({
+		addAdditionalContext: toolCall?.addAdditionalContext,
+	});
+
+	it("injects prepared and tool-reported context after parallel results in assistant call order", async () => {
+		const slowStarted = Promise.withResolvers<void>();
+		const releaseSlow = Promise.withResolvers<void>();
+		const fastFinished = Promise.withResolvers<void>();
+		const echo = echoTool([], {
+			async execute(_toolCallId, { value }, _signal, _onUpdate, toolContext) {
+				if (value === "slow") {
+					slowStarted.resolve();
+					await releaseSlow.promise;
+				} else {
+					await slowStarted.promise;
+					fastFinished.resolve();
+				}
+				toolContext?.addAdditionalContext?.(`nested context for ${value}`);
+				return { content: [{ type: "text", text: value }] };
+			},
+		});
+		const loop = startLoop({
+			tools: [echo],
+			responses: [
+				{ content: [call("echo", { value: "slow" }, "tool-slow"), call("echo", { value: "fast" }, "tool-fast")] },
+				DONE,
+			],
+			convertToLlm: developerConverter,
+			beforeToolCall: async ({ args }) => ({ additionalContext: `context for ${String(args.value)}` }),
+			getToolContext: contextSink,
+		});
+		const events: AgentEvent[] = [];
+		const drained = (async () => {
+			for await (const event of loop.stream) events.push(event);
+		})();
+		await fastFinished.promise;
+		releaseSlow.resolve();
+		await drained;
+
+		expect(developerTexts(loop.mock)).toEqual([
+			["nested context for slow", "context for slow", "nested context for fast", "context for fast"].join("\n\n"),
 		]);
-		const messages = await stream.result();
+		const messages = await loop.stream.result();
 		expect(messages.map(message => message.role)).toEqual([
 			"user",
 			"assistant",
@@ -6220,102 +2814,60 @@ describe("agentLoop passive additionalContext", () => {
 			"developer",
 			"assistant",
 		]);
-		const contextEventIndex = events.findIndex(
+		const contextIndex = events.findIndex(
 			event => event.type === "message_start" && event.message.role === "developer",
 		);
-		const resultEventIndices = events
-			.map((event, index) => ({ event, index }))
-			.filter(({ event }) => event.type === "message_end" && event.message.role === "toolResult")
-			.map(({ index }) => index);
-		expect(resultEventIndices).toHaveLength(2);
-		expect(contextEventIndex).toBeGreaterThan(Math.max(...resultEventIndices));
+		const lastResultIndex = events.findLastIndex(
+			event => event.type === "message_end" && event.message.role === "toolResult",
+		);
+		expect(contextIndex).toBeGreaterThan(lastResultIndex);
 	});
 
 	it("injects identical context from a batch once, at its first position", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: `echoed: ${params.value}` }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		let secondRequest: Context | undefined;
-		const mock = createMockModel({
+		const guidance: Record<string, string> = { a: "shared guidance", b: "context for b", c: "shared guidance\n" };
+		const { mock } = await runLoop({
+			tools: [echoTool()],
 			responses: [
 				{
 					content: [
-						{ type: "toolCall", id: "tool-a", name: "echo", arguments: { value: "a" } },
-						{ type: "toolCall", id: "tool-b", name: "echo", arguments: { value: "b" } },
-						{ type: "toolCall", id: "tool-c", name: "echo", arguments: { value: "c" } },
+						call("echo", { value: "a" }, "tool-a"),
+						call("echo", { value: "b" }, "tool-b"),
+						call("echo", { value: "c" }, "tool-c"),
 					],
 				},
-				request => {
-					secondRequest = request;
-					return { content: ["done"] };
-				},
+				DONE,
 			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
 			convertToLlm: developerConverter,
-			beforeToolCall: async ({ args }) => ({
-				// "c" repeats "a" with a trailing newline: still the same guidance.
-				additionalContext:
-					args.value === "b" ? "context for b" : args.value === "c" ? "shared guidance\n" : "shared guidance",
-			}),
-		};
-		const stream = agentLoop([createUserMessage("echo thrice")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-		}
+			// "c" repeats "a" with a trailing newline: still the same guidance.
+			beforeToolCall: async ({ args }) => ({ additionalContext: guidance[String(args.value)] }),
+		});
 
-		const developer = secondRequest?.messages.filter(message => message.role === "developer");
-		expect(developer?.map(message => message.content)).toEqual([
-			[{ type: "text", text: ["shared guidance", "context for b"].join("\n\n") }],
-		]);
+		expect(developerTexts(mock)).toEqual([["shared guidance", "context for b"].join("\n\n")]);
 	});
 
 	it("hands the host tool context to the tool untouched and routes its sink through ToolCallContext", async () => {
-		const toolSchema = type({ value: "string" });
 		class HostToolContext {
 			#calls = 0;
 			addAdditionalContext?: (context: string) => void;
 
 			recordCall(): number {
-				this.#calls += 1;
-				return this.#calls;
+				return ++this.#calls;
 			}
 		}
 		const hostContexts = new WeakSet<object>();
 		let received: unknown;
 		let recorded: number | undefined;
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params, _signal, _onUpdate, toolContext) {
+		const echo = echoTool([], {
+			async execute(_toolCallId, _params, _signal, _onUpdate, toolContext) {
 				received = toolContext;
-				recorded = (toolContext as unknown as HostToolContext).recordCall();
+				if (toolContext instanceof HostToolContext) recorded = toolContext.recordCall();
 				toolContext?.addAdditionalContext?.("context from host sink");
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
+				return { content: [{ type: "text", text: "ok" }] };
 			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
 		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
+		const { mock } = await runLoop({
+			tools: [echo],
+			responses: [{ content: [call("echo", { value: "hello" }, "tool-1")] }, DONE],
 			convertToLlm: developerConverter,
 			getToolContext: toolCall => {
 				const host = new HostToolContext();
@@ -6323,335 +2875,133 @@ describe("agentLoop passive additionalContext", () => {
 				hostContexts.add(host);
 				return host as unknown as AgentToolContext;
 			},
-		};
+		});
 
-		await agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream).result();
-
-		// The object the host built (identity, WeakSet membership, and `#private`
-		// brand intact) is the one the tool receives.
+		// Identity, WeakSet membership, and the `#private` brand all survive.
 		expect(hostContexts.has(received as object)).toBe(true);
 		expect(recorded).toBe(1);
-		const developer = mock.calls[1]?.context.messages.find(message => message.role === "developer");
-		expect(developer?.content).toEqual([{ type: "text", text: "context from host sink" }]);
+		expect(developerTexts(mock)).toEqual(["context from host sink"]);
 	});
 
 	it("drops beforeToolCall context when the call fails but keeps context the tool reported", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params, _signal, _onUpdate, toolContext) {
-				if (params.value === "reported") toolContext?.addAdditionalContext?.("reported before failing");
+		const echo = echoTool([], {
+			async execute(_toolCallId, { value }, _signal, _onUpdate, toolContext) {
+				if (value === "reported") toolContext?.addAdditionalContext?.("reported before failing");
 				// Mirrors a host approval gate denying the call inside execute.
-				throw new Error(`Tool call denied by user: echo (${params.value})`);
+				throw new Error(`Tool call denied by user: echo (${value})`);
 			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		let secondRequest: Context | undefined;
-		const mock = createMockModel({
+		});
+		const { mock, messages } = await runLoop({
+			tools: [echo],
 			responses: [
 				{
 					content: [
-						{ type: "toolCall", id: "tool-denied", name: "echo", arguments: { value: "denied" } },
-						{ type: "toolCall", id: "tool-reported", name: "echo", arguments: { value: "reported" } },
+						call("echo", { value: "denied" }, "tool-denied"),
+						call("echo", { value: "reported" }, "tool-reported"),
 					],
 				},
-				request => {
-					secondRequest = request;
-					return { content: ["done"] };
-				},
+				DONE,
 			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
 			convertToLlm: developerConverter,
-			beforeToolCall: async ({ args }) => ({ additionalContext: `hook guidance for ${args.value}` }),
-			getToolContext: toolCall => ({ addAdditionalContext: toolCall?.addAdditionalContext }),
-		};
+			beforeToolCall: async ({ args }) => ({ additionalContext: `hook guidance for ${String(args.value)}` }),
+			getToolContext: contextSink,
+		});
 
-		await agentLoop([createUserMessage("echo")], context, config, undefined, mock.stream).result();
-
-		const results = (secondRequest?.messages ?? []).filter(message => message.role === "toolResult");
-		expect(results.map(result => result.role === "toolResult" && result.isError)).toEqual([true, true]);
-		const developers = (secondRequest?.messages ?? []).filter(message => message.role === "developer");
-		expect(developers.map(message => message.content)).toEqual([[{ type: "text", text: "reported before failing" }]]);
+		expect(toolResults(messages).map(result => result.isError)).toEqual([true, true]);
+		expect(developerTexts(mock)).toEqual(["reported before failing"]);
 	});
 
 	it("delivers additionalContext when replaying an unpaired tool tail", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
+		const tail = createAssistantMessage([call("echo", { value: "replay me" }, "tail-1")], "toolUse");
+		const mock = createMockModel({ responses: [DONE] });
+		const stream = agentLoopContinue(
+			{ systemPrompt: [""], messages: [createUserMessage("start over"), tail], tools: [echoTool()] },
+			{
+				model: mock.model,
+				convertToLlm: developerConverter,
+				beforeToolCall: async () => ({ additionalContext: "replay guidance" }),
 			},
-		};
-		const tail: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "toolCall", id: "tail-1", name: "echo", arguments: { value: "replay me" } }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "toolUse",
-			timestamp: Date.now(),
-		};
-		const context: AgentContext = {
-			systemPrompt: [""],
-			messages: [createUserMessage("start over"), tail],
-			tools: [tool],
-		};
-		const mock = createMockModel({ responses: [{ content: ["done"] }] });
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: developerConverter,
-			beforeToolCall: async () => ({ additionalContext: "replay guidance" }),
-		};
+			undefined,
+			mock.stream,
+		);
+		const messages = await stream.result();
 
-		const stream = agentLoopContinue(context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-
-		const newMessages = await stream.result();
-		const toolResultIndex = newMessages.findIndex(
+		const resultIndex = messages.findIndex(
 			message => message.role === "toolResult" && message.toolCallId === "tail-1",
 		);
-		expect(toolResultIndex).toBeGreaterThan(-1);
-		const developer = newMessages[toolResultIndex + 1];
-		if (developer?.role !== "developer") throw new Error("Expected developer message after replayed tool result");
-		expect(developer.content).toEqual([{ type: "text", text: "replay guidance" }]);
-		expect(mock.calls[0]?.context.messages).toContainEqual(developer);
+		expect(resultIndex).toBeGreaterThan(-1);
+		const developer = messages[resultIndex + 1];
+		expect(developer?.role).toBe("developer");
+		expect(textOf(developer)).toBe("replay guidance");
+		expect(mock.calls[0].context.messages).toContainEqual(developer as Message);
 	});
 
 	it("does not inject beforeToolCall context from blocked calls", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute() {
-				throw new Error("blocked tool executed");
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		let secondRequest: Context | undefined;
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "blocked" } }] },
-				request => {
-					secondRequest = request;
-					return { content: ["done"] };
-				},
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
+		const { mock } = await runLoop({
+			tools: [echoTool()],
+			responses: [{ content: [call("echo", { value: "blocked" }, "tool-1")] }, DONE],
 			convertToLlm: developerConverter,
-			beforeToolCall: async () => ({
-				block: true,
-				reason: "blocked",
-				additionalContext: "must not leak",
-			}),
-		};
+			beforeToolCall: async () => ({ block: true, reason: "blocked", additionalContext: "must not leak" }),
+		});
 
-		await agentLoop([createUserMessage("echo")], context, config, undefined, mock.stream).result();
-
-		expect(secondRequest?.messages.some(message => message.role === "developer")).toBe(false);
+		expect(developerTexts(mock)).toEqual([]);
 	});
 
 	it("does not inject beforeToolCall context from steering-skipped calls", async () => {
-		const toolSchema = type({ value: "string" });
 		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: "exclusive",
-			interruptible: true,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `ok:${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const queuedUserMessage = createUserMessage("interrupt");
-		let queuedDelivered = false;
-		let secondRequest: Context | undefined;
-		const mock = createMockModel({
+		const { mock } = await runLoop({
+			tools: [echoTool(executed, { concurrency: "exclusive", interruptible: true })],
 			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-						{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-					],
-				},
-				request => {
-					secondRequest = request;
-					return { content: ["done"] };
-				},
+				{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
+				DONE,
 			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
 			convertToLlm: developerConverter,
 			interruptMode: "immediate",
-			hasSteeringMessages: () => executed.length >= 1 && !queuedDelivered,
-			getSteeringMessages: async () => {
-				if (executed.length >= 1 && !queuedDelivered) {
-					queuedDelivered = true;
-					return [queuedUserMessage];
-				}
-				return [];
-			},
-			beforeToolCall: async ({ args }) => ({
-				additionalContext: `guidance for ${args.value}`,
-			}),
-		};
+			...steerOnce(() => executed.length >= 1),
+			beforeToolCall: async ({ args }) => ({ additionalContext: `guidance for ${String(args.value)}` }),
+		});
 
-		await agentLoop([createUserMessage("start")], context, config, undefined, mock.stream).result();
-
-		// The second call is skipped before execution: its prepared context is
-		// dropped while the executed call's context is still delivered.
+		// The skipped call's prepared context is dropped; the executed call's is delivered.
 		expect(executed).toEqual(["first"]);
-		const developers = (secondRequest?.messages ?? []).filter(message => message.role === "developer");
-		expect(developers).toHaveLength(1);
-		expect(developers[0]?.content).toEqual([{ type: "text", text: "guidance for first" }]);
+		expect(developerTexts(mock)).toEqual(["guidance for first"]);
 	});
 
 	it("resolves functional concurrency from beforeToolCall-revised args", async () => {
-		const toolSchema = type({ value: "string" });
+		// An argument-dependent policy (e.g. bash pty => exclusive) must see the arguments the tool runs with.
 		const concurrencySeen: unknown[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			concurrency: args => {
-				concurrencySeen.push({ ...(args as Record<string, unknown>) });
-				return (args as { value: string }).value === "exclusive" ? "exclusive" : "shared";
-			},
-			async execute(_toolCallId, params) {
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "shared" } }] },
-				{ content: ["done"] },
+		await runLoop({
+			tools: [
+				echoTool([], {
+					concurrency: args => {
+						concurrencySeen.push({ ...args });
+						return args.value === "exclusive" ? "exclusive" : "shared";
+					},
+				}),
 			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
+			responses: [{ content: [call("echo", { value: "shared" }, "tool-1")] }, DONE],
 			beforeToolCall: async () => ({ args: { value: "exclusive" } }),
-		};
+		});
 
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-
-		// Scheduling resolves concurrency AFTER the hook revision, so an
-		// argument-dependent policy (e.g. bash pty => exclusive) sees the
-		// arguments the tool actually runs with.
 		expect(concurrencySeen).toEqual([{ value: "exclusive" }]);
 	});
 
 	it("rejects a beforeToolCall args replacement that fails schema validation", async () => {
-		const toolSchema = type({ value: "string" });
 		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
+		const { events } = await runLoop({
+			tools: [echoTool(executed)],
+			responses: [{ content: [call("echo", { value: "hello" }, "tool-1")] }, DONE],
 			beforeToolCall: async () => ({ args: { bogus: 42 } }),
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
+		});
 
 		expect(executed).toEqual([]);
-		const toolEnd = events.find(e => e.type === "tool_execution_end");
-		expect(toolEnd?.type === "tool_execution_end" && toolEnd.isError).toBe(true);
+		expect(eventsOf(events, "tool_execution_end")[0].isError).toBe(true);
 	});
 
 	it("afterToolCall overrides content and isError on the emitted tool result", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return {
-					content: [{ type: "text", text: `original: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
 		const seen: Array<{ args: unknown; isError: boolean }> = [];
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
+		const { events, messages } = await runLoop({
+			tools: [echoTool()],
+			responses: [{ content: [call("echo", { value: "hello" }, "tool-1")] }, DONE],
 			afterToolCall: async ({ args, isError }) => {
 				seen.push({ args, isError });
 				return {
@@ -6660,65 +3010,24 @@ describe("agentLoop passive additionalContext", () => {
 					additionalContext: "post-tool context survives the error override",
 				};
 			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
+		});
 
 		expect(seen).toEqual([{ args: { value: "hello" }, isError: false }]);
-
-		const toolEnd = events.find(e => e.type === "tool_execution_end");
-		expect(toolEnd).toBeDefined();
-		if (toolEnd?.type === "tool_execution_end") {
-			expect(toolEnd.isError).toBe(true);
-			expect(toolEnd.result.content).toEqual([{ type: "text", text: "rewritten" }]);
-			// details preserved when override omits the field
-			expect(toolEnd.result.details).toEqual({ value: "hello" });
-		}
-
-		const toolResultMessage = events
-			.filter(e => e.type === "message_start")
-			.map(e => (e.type === "message_start" ? e.message : undefined))
-			.find((m): m is AgentMessage => m !== undefined && m.role === "toolResult");
-		expect(toolResultMessage).toBeDefined();
-		if (toolResultMessage && toolResultMessage.role === "toolResult") {
-			expect(toolResultMessage.isError).toBe(true);
-			expect(toolResultMessage.content).toEqual([{ type: "text", text: "rewritten" }]);
-		}
-
-		const contextMessage = events
-			.filter(e => e.type === "message_start")
-			.map(e => (e.type === "message_start" ? e.message : undefined))
-			.find((m): m is Extract<AgentMessage, { role: "developer" }> => m !== undefined && m.role === "developer");
-		expect(contextMessage?.content).toEqual([
-			{ type: "text", text: "post-tool context survives the error override" },
-		]);
+		const [end] = eventsOf(events, "tool_execution_end");
+		const rewritten = [{ type: "text", text: "rewritten" }];
+		expect(end.isError).toBe(true);
+		expect(end.result.content).toEqual(rewritten);
+		// details survive when the override omits them
+		expect(end.result.details).toEqual({ value: "hello" });
+		expect(toolResults(messages)[0]).toMatchObject({ isError: true, content: rewritten });
+		const developer = messages.find(message => message.role === "developer");
+		expect(textOf(developer)).toBe("post-tool context survives the error override");
 	});
 
 	it("fails closed when afterToolCall returns malformed computer provider metadata", async () => {
-		const toolSchema = type({});
-		const tool: AgentTool<typeof toolSchema> = {
-			name: "probe",
-			label: "Probe",
-			description: "Probe tool",
-			parameters: toolSchema,
-			async execute() {
-				return { content: [], details: {} };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-metadata", name: "probe", arguments: {} }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
+		const { messages } = await runLoop({
+			tools: [tool({ name: "probe" })],
+			responses: [{ content: [call("probe", {}, "tool-metadata")] }, DONE],
 			afterToolCall: async () =>
 				({
 					providerMetadata: {
@@ -6726,589 +3035,301 @@ describe("agentLoop passive additionalContext", () => {
 						screenshot: {
 							type: "computer_screenshot",
 							image_url: "data:image/png;base64,AAEC",
-							file_id: "file_conflicting_ref",
+							file_id: "file_x",
 						},
 						acknowledgedSafetyChecks: [{ id: 42 }],
 					},
 				}) as never,
-		};
-		const events: AgentEvent[] = [];
-		for await (const event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
-			events.push(event);
-		}
-		const result = events
-			.filter(event => event.type === "message_end" && event.message.role === "toolResult")
-			.map(event =>
-				event.type === "message_end" && event.message.role === "toolResult" ? event.message : undefined,
-			)[0];
-		expect(result?.isError).toBe(true);
-		expect(result?.providerMetadata).toBeUndefined();
-		expect(JSON.stringify(result?.content)).toContain("computer providerMetadata had an unsupported shape");
+		});
+
+		const [result] = toolResults(messages);
+		expect(result.isError).toBe(true);
+		expect(result.providerMetadata).toBeUndefined();
+		expect(textOf(result)).toContain("computer providerMetadata had an unsupported shape");
 	});
 
 	it("runs afterToolCall for a completed result even when the run aborts before the hook", async () => {
-		const toolSchema = type({ value: "string" });
 		const controller = new AbortController();
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				controller.abort("stop after tool");
-				return {
-					content: [{ type: "text", text: `original: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
 		let hookSawAbortedSignal = false;
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
+		const echo = echoTool([], {
+			async execute() {
+				controller.abort("stop after tool");
+				return { content: [{ type: "text", text: "original" }] };
+			},
 		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
+		const { events } = await runLoop({
+			tools: [echo],
+			signal: controller.signal,
+			responses: [{ content: [call("echo", { value: "hello" }, "tool-1")] }, DONE],
 			afterToolCall: async (_context, signal) => {
 				hookSawAbortedSignal = signal?.aborted === true;
 				return { content: [{ type: "text", text: "rewritten after abort" }] };
 			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo")], context, config, controller.signal, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
+		});
 
 		expect(hookSawAbortedSignal).toBe(true);
-		const toolEnd = events.find(e => e.type === "tool_execution_end");
-		expect(toolEnd).toBeDefined();
-		if (toolEnd?.type === "tool_execution_end") {
-			expect(toolEnd.isError).toBe(false);
-			expect(toolEnd.result.content).toEqual([{ type: "text", text: "rewritten after abort" }]);
-		}
+		const [end] = eventsOf(events, "tool_execution_end");
+		expect(end.isError).toBe(false);
+		expect(toolResultText(end.result)).toBe("rewritten after abort");
 	});
 
-	it("stops after a post-tool hook marks the completed result terminal", async () => {
-		const toolSchema = type({ value: "string" });
+	it("stops after a post-tool hook marks the completed result terminal, still running onTurnEnd", async () => {
 		const controller = new AbortController();
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return {
-					content: [{ type: "text", text: params.value }],
-					details: { value: params.value },
-				};
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-terminal", name: "echo", arguments: { value: "done" } }] },
-				{ content: ["must not be reached"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			afterToolCall: async () => {
-				controller.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo")], context, config, controller.signal, mock.stream);
-		for await (const event of stream) events.push(event);
-
-		expect(mock.calls).toHaveLength(1);
-		expect(events.some(event => event.type === "tool_execution_end")).toBe(true);
-		expect(
-			events.some(
-				event =>
-					event.type === "message_end" &&
-					event.message.role === "assistant" &&
-					event.message.stopReason === "aborted",
-			),
-		).toBe(false);
-	});
-
-	it("runs onTurnEnd for a terminal-yield turn without a spent abort signal", async () => {
-		const toolSchema = type({ value: "string" });
-		const controller = new AbortController();
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "yield",
-			label: "Yield",
-			description: "Yield tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return { content: [{ type: "text", text: params.value }], details: { value: params.value } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "yield-1", name: "yield", arguments: { value: "final answer" } }] },
-				{ content: ["must not be reached"] },
-			],
-		});
 		const turnEndCalls: Array<{ willContinue: boolean | undefined; signalAborted: boolean }> = [];
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
+		const { events, mock } = await runLoop({
+			tools: [echoTool([], { name: "yield" })],
+			signal: controller.signal,
+			responses: [
+				{ content: [call("yield", { value: "final answer" }, "yield-1")] },
+				{ content: ["must not be reached"] },
+			],
 			afterToolCall: async () => {
 				controller.abort(TERMINAL_TOOL_RESULT_ABORT_REASON);
 			},
 			onTurnEnd: (_messages, signal, ctx) => {
 				turnEndCalls.push({ willContinue: ctx?.willContinue, signalAborted: signal?.aborted === true });
 			},
-		};
+		});
 
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("go")], context, config, controller.signal, mock.stream);
-		for await (const event of stream) events.push(event);
-
-		// The terminal-yield abort must not suppress per-turn bookkeeping: the
-		// hook runs once for the yield turn, marked complete (willContinue:false)
-		// and with no aborted signal so downstream waits behave like a plain turn.
 		expect(mock.calls).toHaveLength(1);
+		expect(eventsOf(events, "tool_execution_end")).toHaveLength(1);
+		const ended = eventsOf(events, "message_end").map(e => e.message);
+		expect(assistants(ended).some(message => message.stopReason === "aborted")).toBe(false);
+		// The terminal abort must not suppress per-turn bookkeeping or leak a spent signal.
 		expect(turnEndCalls).toEqual([{ willContinue: false, signalAborted: false }]);
 	});
 
 	it("preserves an external abort boundary when a completed tool ignores cancellation", async () => {
-		const toolSchema = type({ value: "string" });
 		const controller = new AbortController();
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
+		const echo = echoTool([], {
+			async execute() {
 				started.resolve();
 				await release.promise;
-				return {
-					content: [{ type: "text", text: params.value }],
-					details: { value: params.value },
-				};
+				return { content: [{ type: "text", text: "done" }] };
 			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
+		});
+		const loop = startLoop({
+			tools: [echo],
+			signal: controller.signal,
 			responses: [
-				{ content: [{ type: "toolCall", id: "tool-abort", name: "echo", arguments: { value: "done" } }] },
+				{ content: [call("echo", { value: "done" }, "tool-abort")] },
 				{ content: ["must not be observed"] },
 			],
 		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo")], context, config, controller.signal, mock.stream);
-		const consuming = (async () => {
-			for await (const event of stream) events.push(event);
-		})();
 		await started.promise;
 		controller.abort("Stopped by user");
 		release.resolve();
-		await consuming;
+		const messages = await loop.stream.result();
 
-		expect(mock.calls).toHaveLength(2);
-		const aborted = events.find(
-			event =>
-				event.type === "message_end" &&
-				event.message.role === "assistant" &&
-				event.message.stopReason === "aborted",
+		expect(loop.mock.calls).toHaveLength(2);
+		expect(assistants(messages).find(message => message.stopReason === "aborted")?.errorMessage).toBe(
+			"Stopped by user",
 		);
-		expect(aborted).toBeDefined();
-		if (aborted?.type !== "message_end" || aborted.message.role !== "assistant") {
-			throw new Error("Expected an aborted assistant message");
-		}
-		expect(aborted.message.errorMessage).toBe("Stopped by user");
 	});
 
 	it("surfaces afterToolCall errors as a tool error result", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return {
-					content: [{ type: "text", text: `ok: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
-			],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
+		const { events } = await runLoop({
+			tools: [echoTool()],
+			responses: [{ content: [call("echo", { value: "hello" }, "tool-1")] }, DONE],
 			afterToolCall: async () => {
 				throw new Error("hook exploded");
 			},
-		};
+		});
 
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const toolEnd = events.find(e => e.type === "tool_execution_end");
-		expect(toolEnd).toBeDefined();
-		if (toolEnd?.type === "tool_execution_end") {
-			expect(toolEnd.isError).toBe(true);
-			expect(JSON.stringify(toolEnd.result)).toContain("hook exploded");
-		}
+		const [end] = eventsOf(events, "tool_execution_end");
+		expect(end.isError).toBe(true);
+		expect(toolResultText(end.result)).toContain("hook exploded");
 	});
+
 	it("runs onBeforeYield before polling follow-up messages", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
 		const queuedFollowUps: AgentMessage[] = [];
 		let hookCalls = 0;
-		const mock = createMockModel({
+		const { messages } = await runLoop({
 			responses: [{ content: ["first"] }, { content: ["second"] }],
-		});
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
 			onBeforeYield: () => {
-				hookCalls++;
-				if (hookCalls === 1) {
-					queuedFollowUps.push(createUserMessage("follow-up"));
-				}
+				if (++hookCalls === 1) queuedFollowUps.push(createUserMessage("follow-up"));
 			},
 			getFollowUpMessages: async () => queuedFollowUps.splice(0),
-		};
+		});
 
-		const stream = agentLoop([createUserMessage("initial")], context, config, undefined, mock.stream);
-		for await (const _ of stream) {
-			// drain
-		}
-
-		const messages = await stream.result();
 		expect(hookCalls).toBe(2);
 		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "user", "assistant"]);
 		expect(messages[2]).toMatchObject({ role: "user", content: "follow-up" });
 	});
 
-	it("skips tool calls when the assistant turn was truncated by max_tokens (stop_reason: length) and tells the model to chunk", async () => {
-		// Regression for issue #1785 (`write` tool crash on >1020-line content).
-		// When a model emits a `write` call whose `content` argument exceeds the
-		// model's `max_tokens` output cap, the provider cuts the stream off mid-
-		// arguments and reports `stop_reason: length`. The agent must NOT execute
-		// the truncated call (its `content` is a partial string), AND the synthetic
-		// tool result must guide the model towards a chunked retry — otherwise the
-		// auto-continue loop re-emits the same oversized payload and the file never
-		// gets written ("write tool crash" from the reporter's POV).
-		const writeSchema = type({ path: "string", content: "string" });
-		const executed: { path: string; content: string }[] = [];
-		const writeTool: AgentTool<typeof writeSchema, { path: string }> = {
-			name: "write",
-			label: "Write",
-			description: "Write tool",
-			parameters: writeSchema,
-			async execute(_id, params) {
-				executed.push({ path: params.path, content: params.content });
-				return { content: [{ type: "text", text: "ok" }], details: { path: params.path } };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [writeTool] };
-
-		// The model emits one write tool call, then the stream ends with
-		// stop_reason: "length". The arguments field carries a truncated content
-		// payload — exactly what the streaming JSON parser produces when the
-		// closing quote/brace never arrive.
-		const truncatedContent = "line 1\nline 2\n... (cut off mid-string"; // no closing quote
-		const mock = createMockModel({
+	it("skips tool calls when the assistant turn was truncated by max_tokens and tells the model to chunk (#1785)", async () => {
+		// Running a call whose arguments were cut mid-string would persist a half-written file, and
+		// without chunking guidance the model re-emits the same oversized payload.
+		const executed: string[] = [];
+		const { messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
 			responses: [
 				{
-					content: [
-						{
-							type: "toolCall",
-							id: "tc-write-1",
-							name: "write",
-							arguments: { path: "/tmp/huge.ts", content: truncatedContent },
-						},
-					],
+					content: [call("write", { value: "line 1\nline 2\n... (cut off mid-string" }, "tc-write-1")],
 					stopReason: "length",
 				},
-				{
-					content: ["ok, I will split the write into smaller chunks"],
-				},
+				{ content: ["ok, I will split the write into smaller chunks"] },
 			],
 		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-		const stream = agentLoop([createUserMessage("write huge file")], context, config, undefined, mock.stream);
-		for await (const _event of stream) {
-			// drain
-		}
-		const messages = await stream.result();
 
-		// The tool MUST NOT have been executed — the arguments are mid-string and
-		// running them would persist a half-written file.
 		expect(executed).toEqual([]);
-
-		// The synthetic tool result must surface the truncation cause so the model
-		// can recover by chunking instead of re-emitting the same payload.
-		const toolResult = messages.find(m => m.role === "toolResult");
-		expect(toolResult).toBeDefined();
-		if (toolResult?.role !== "toolResult") throw new Error("expected tool result");
-		expect(toolResult.toolCallId).toBe("tc-write-1");
-		expect(toolResult.isError).toBe(true);
-		const text = toolResult.content
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map(c => c.text)
-			.join("\n");
-		expect(text).toContain("stop_reason: length");
-		expect(text).toMatch(/split|chunk/i);
+		const [result] = toolResults(messages);
+		expect(result.toolCallId).toBe("tc-write-1");
+		expect(result.isError).toBe(true);
+		expect(textOf(result)).toContain("stop_reason: length");
+		expect(textOf(result)).toMatch(/split|chunk/i);
 	});
+
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
-		const toolSchema = type({ value: "string" });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute() {
-				return {
-					content: [{ type: "text", text: "\n\n\n\n\n" }],
-					isError: true,
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "hello" } }] },
-				{ content: ["done"] },
+		const { events } = await runLoop({
+			tools: [
+				echoTool([], { execute: async () => ({ content: [{ type: "text", text: "\n\n\n\n\n" }], isError: true }) }),
 			],
-		});
-		const config: AgentLoopConfig = { model: mock.model, convertToLlm: identityConverter };
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const toolEnd = events.find(e => e.type === "tool_execution_end");
-		expect(toolEnd).toBeDefined();
-		if (toolEnd?.type === "tool_execution_end") {
-			expect(toolEnd.isError).toBe(true);
-			expect(toolEnd.result.content).toEqual([{ type: "text", text: "Tool failed with no output." }]);
-		}
-	});
-
-	it("aborts pending tool calls instead of running them when the deadline is crossed during the request", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-
-		const mock = createMockModel();
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			deadline: Date.now() + 10_000,
-		};
-
-		// The provider returns a runnable tool call, but the wall clock crosses the
-		// deadline while the request is in flight (simulated by moving the deadline
-		// into the past mid-call). The loop must NOT execute the tool — it pairs each
-		// call with an aborted placeholder so the tool_use/tool_result contract stays
-		// valid for any later replay.
-		const toolCall = { type: "toolCall" as const, id: "tc-late-1", name: "some-tool", arguments: {} };
-		const streamFn = () => {
-			config.deadline = Date.now() - 1;
-			const stream = new AssistantMessageEventStream();
-			const partial = createAssistantMessage([toolCall], "toolUse");
-			stream.push({ type: "start", partial });
-			stream.push({ type: "toolcall_start", contentIndex: 0, partial });
-			stream.push({ type: "toolcall_delta", contentIndex: 0, delta: "{}", partial });
-			stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
-			stream.push({ type: "done", reason: "toolUse", message: partial });
-			return stream;
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("Run helper")], context, config, undefined, streamFn);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const messages = await stream.result();
-		expect(messages.map(m => m.role)).toEqual(["user", "assistant", "toolResult"]);
-		const toolResult = messages[2] as ToolResultMessage;
-		expect(toolResult.toolCallId).toBe("tc-late-1");
-		expect(toolResult.isError).toBe(true);
-		const text = toolResult.content
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map(c => c.text)
-			.join("\n");
-		expect(text).toContain("Deadline exceeded");
-		expect(events.map(event => event.type)).toContain("agent_end");
-	});
-
-	it("does not dequeue follow-up messages when the deadline is crossed during onBeforeYield", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const mock = createMockModel({ responses: [{ content: ["Hi"] }] });
-		const queuedFollowUps = [createUserMessage("follow-up")];
-		let followUpPolls = 0;
-		const config: AgentLoopConfig = {
-			model: mock.model,
-			convertToLlm: identityConverter,
-			deadline: Date.now() + 10_000,
-			onBeforeYield: () => {
-				// The wall clock crosses the deadline while this hook runs.
-				config.deadline = Date.now() - 1;
-			},
-			getFollowUpMessages: async () => {
-				followUpPolls++;
-				return queuedFollowUps.splice(0);
-			},
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// The post-onBeforeYield deadline guard must exit before the queue drain, so
-		// the follow-up is never dequeued (and therefore never silently dropped).
-		expect(followUpPolls).toBe(0);
-		expect(queuedFollowUps).toHaveLength(1);
-		expect(events.map(event => event.type)).toContain("agent_end");
-	});
-
-	it("aborts the in-flight provider request when the deadline timer fires", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const config: AgentLoopConfig = {
-			model: createMockModel().model,
-			convertToLlm: identityConverter,
-			deadline: Date.now() + 50,
-		};
-
-		// A stalled provider that never emits; it only observes the abort signal the
-		// loop hands it. The merged deadline signal must fire and cancel the request,
-		// surfacing the deadline reason on the synthesized aborted message.
-		let providerSignalAborted = false;
-		let providerSignalReason: unknown;
-		const stream = agentLoop([createUserMessage("Wait")], context, config, undefined, (_model, _context, options) => {
-			options?.signal?.addEventListener("abort", () => {
-				providerSignalAborted = true;
-				providerSignalReason = options.signal?.reason;
-			});
-			return new AssistantMessageEventStream();
+			responses: [{ content: [call("echo", { value: "hello" }, "tool-1")] }, DONE],
 		});
 
-		const messages = await stream.result();
-
-		expect(providerSignalAborted).toBe(true);
-		if (!(providerSignalReason instanceof DOMException)) throw new Error("Expected a DOMException deadline reason");
-		expect(providerSignalReason.name).toBe("TimeoutError");
-		expect(providerSignalReason.message).toBe("Deadline exceeded");
-		const finalMessage = messages[messages.length - 1];
-		expect(finalMessage.role).toBe("assistant");
-		if (finalMessage.role !== "assistant") throw new Error("Expected assistant message");
-		expect(finalMessage.stopReason).toBe("aborted");
-		expect(finalMessage.errorMessage).toBe("Deadline exceeded");
+		const [end] = eventsOf(events, "tool_execution_end");
+		expect(end.isError).toBe(true);
+		expect(end.result.content).toEqual([{ type: "text", text: "Tool failed with no output." }]);
 	});
 
-	it("does not abort the turn when the deadline lies beyond the 32-bit timer range", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const config: AgentLoopConfig = {
-			model: createMockModel().model,
-			convertToLlm: identityConverter,
-			// `--max-time 600h`: a single setTimeout of this length overflows and fires in ~1 ms
-			deadline: Date.now() + 600 * 60 * 60 * 1000,
-		};
-		let providerSignalAborted = false;
-		const stream = agentLoop([createUserMessage("Wait")], context, config, undefined, (_model, _context, options) => {
-			options?.signal?.addEventListener("abort", () => {
-				providerSignalAborted = true;
+	describe("deadline", () => {
+		it("aborts pending tool calls instead of running them when the deadline is crossed during the request", async () => {
+			// Each call is paired with an aborted placeholder so the tool_use/tool_result contract
+			// stays valid for any later replay.
+			const toolCall = call("some-tool", {}, "tc-late-1");
+			const loop = startLoop({
+				deadline: Date.now() + 10_000,
+				streamFn: () => {
+					loop.config.deadline = Date.now() - 1;
+					const stream = new AssistantMessageEventStream();
+					const partial = createAssistantMessage([toolCall], "toolUse");
+					stream.push({ type: "start", partial });
+					stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+					stream.push({ type: "done", reason: "toolUse", message: partial });
+					return stream;
+				},
 			});
-			const events = new AssistantMessageEventStream();
-			// Real delay on purpose: the overflowed platform timer must get the chance to fire first.
-			void Bun.sleep(50).then(() => {
-				events.push({
-					type: "done",
-					reason: "stop",
-					message: createAssistantMessage([{ type: "text", text: "done" }]),
-				});
-			});
-			return events;
+			const messages = await loop.stream.result();
+
+			expect(messages.map(m => m.role)).toEqual(["user", "assistant", "toolResult"]);
+			const [result] = toolResults(messages);
+			expect(result).toMatchObject({ toolCallId: "tc-late-1", isError: true });
+			expect(textOf(result)).toContain("Deadline exceeded");
 		});
 
-		const messages = await stream.result();
+		it("does not dequeue follow-up messages when the deadline is crossed during onBeforeYield", async () => {
+			const queuedFollowUps = [createUserMessage("follow-up")];
+			let followUpPolls = 0;
+			const loop = startLoop({
+				responses: [{ content: ["Hi"] }],
+				deadline: Date.now() + 10_000,
+				onBeforeYield: () => {
+					loop.config.deadline = Date.now() - 1;
+				},
+				getFollowUpMessages: async () => {
+					followUpPolls++;
+					return queuedFollowUps.splice(0);
+				},
+			});
+			await loop.stream.result();
 
-		expect(providerSignalAborted).toBe(false);
-		const finalMessage = messages[messages.length - 1];
-		if (finalMessage.role !== "assistant") throw new Error("Expected assistant message");
-		expect(finalMessage.stopReason).toBe("stop");
+			// Exiting before the drain means the follow-up is never dequeued and silently dropped.
+			expect(followUpPolls).toBe(0);
+			expect(queuedFollowUps).toHaveLength(1);
+		});
+
+		/** Provider that only observes the abort signal the loop hands it; `reply` optionally answers later. */
+		function signalProbe(reply?: Promise<unknown>) {
+			const probe = {
+				reason: undefined as unknown,
+				aborted: false,
+				streamFn: ((_model, _context, options) => {
+					options?.signal?.addEventListener("abort", () => {
+						probe.aborted = true;
+						probe.reason = options.signal?.reason;
+					});
+					const stream = new AssistantMessageEventStream();
+					void reply?.then(() =>
+						stream.push({
+							type: "done",
+							reason: "stop",
+							message: createAssistantMessage([{ type: "text", text: "done" }]),
+						}),
+					);
+					return stream;
+				}) as StreamFn,
+			};
+			return probe;
+		}
+
+		it("aborts the in-flight provider request when the deadline timer fires", async () => {
+			const probe = signalProbe();
+			const messages = await startLoop({ deadline: Date.now() + 50, streamFn: probe.streamFn }).stream.result();
+
+			expect(probe.aborted).toBe(true);
+			expect(probe.reason).toBeInstanceOf(DOMException);
+			expect(probe.reason).toMatchObject({ name: "TimeoutError", message: "Deadline exceeded" });
+			expect(messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "aborted",
+				errorMessage: "Deadline exceeded",
+			});
+		});
+
+		it("does not abort the turn when the deadline lies beyond the 32-bit timer range", async () => {
+			// `--max-time 600h`: a single setTimeout this long overflows and fires in ~1 ms. The real
+			// delay gives an overflowed platform timer the chance to fire first.
+			const probe = signalProbe(Bun.sleep(50));
+			const messages = await startLoop({
+				deadline: Date.now() + 600 * 60 * 60 * 1000,
+				streamFn: probe.streamFn,
+			}).stream.result();
+
+			expect(probe.aborted).toBe(false);
+			expect(messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		});
 	});
 });
 
 describe("agentLoop streaming snapshots", () => {
-	it("deep-clones tool-call arguments into message_update snapshots, copying only own enumerable properties", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const config: AgentLoopConfig = {
-			model: createMockModel().model,
-			convertToLlm: identityConverter,
-		};
+	type MessageUpdate = Extract<AgentEvent, { type: "message_update" }>;
+	const contentOf = (update: MessageUpdate) => (update.message as AssistantMessage).content;
 
-		// Arguments carry a nested object, a nested array, primitives, and an
-		// INHERITED enumerable property. The snapshot must deep-clone the own
-		// nested structures (fresh references), pass primitives through by value,
-		// and carry only OWN enumerable data — the inherited key must never leak
-		// into the immutable view subscribers receive.
-		const inheritedProto = { inheritedKey: "from-prototype" };
+	/**
+	 * First turn starts with `partial`, then runs one of `steps` per consumed assistant event, so each
+	 * snapshot sees exactly the mutations delivered so far (a free-running producer could race ahead).
+	 */
+	async function runLockstep(
+		partial: AssistantMessage,
+		steps: (stream: AssistantMessageEventStream) => Array<() => void>,
+		onEvent?: (event: AgentEvent, turn: number) => void,
+	) {
+		let queue: Array<() => void> = [];
+		const streamFn = scriptedStream(stream => {
+			stream.push({ type: "start", partial });
+			queue = steps(stream);
+		});
+		const events: AgentEvent[] = [];
+		for await (const event of startLoop({ streamFn }).stream) {
+			events.push(event);
+			onEvent?.(event, streamFn.calls);
+			if (
+				(event.type === "message_start" && event.message.role === "assistant") ||
+				event.type === "message_update"
+			) {
+				queue.shift()?.();
+			}
+		}
+		return eventsOf(events, "message_update");
+	}
+
+	it("deep-clones tool-call arguments into message_update snapshots, copying only own enumerable properties", async () => {
+		// The inherited enumerable key must never leak into the immutable view subscribers receive.
 		const innerArray = [2, 3];
-		const base: Record<string, unknown> = Object.create(inheritedProto);
-		const sourceArgs: Record<string, unknown> = Object.assign(base, {
+		const sourceArgs: Record<string, unknown> = Object.assign(Object.create({ inheritedKey: "from-prototype" }), {
 			nestedObj: { a: 1, b: "two" },
 			nestedArr: [1, innerArray, { c: 4 }],
 			num: 42,
@@ -7316,127 +3337,69 @@ describe("agentLoop streaming snapshots", () => {
 			flag: true,
 			nul: null,
 		});
-		const toolCall = { type: "toolCall" as const, id: "tc-clone", name: "noop", arguments: sourceArgs };
+		const toolCall = call("noop", sourceArgs, "tc-clone");
+		const partial = createAssistantMessage([toolCall], "toolUse");
+		const { events } = await runLoop({
+			streamFn: scriptedStream([
+				{ type: "start", partial },
+				{ type: "toolcall_start", contentIndex: 0, partial },
+				{ type: "toolcall_end", contentIndex: 0, toolCall, partial },
+				{ type: "done", reason: "toolUse", message: partial },
+			]),
+		});
 
-		// Turn 0 streams the tool call; the unknown tool produces an error result
-		// and the loop calls the model again — turn 1 returns plain text so the
-		// loop terminates instead of spinning forever.
-		let turn = 0;
-		const streamFn = () => {
-			const stream = new AssistantMessageEventStream();
-			if (turn++ === 0) {
-				const partial = createAssistantMessage([toolCall], "toolUse");
-				stream.push({ type: "start", partial });
-				stream.push({ type: "toolcall_start", contentIndex: 0, partial });
-				stream.push({ type: "toolcall_delta", contentIndex: 0, delta: "{}", partial });
-				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
-				stream.push({ type: "done", reason: "toolUse", message: partial });
-			} else {
-				const partial = createAssistantMessage([{ type: "text", text: "done" }], "stop");
-				stream.push({ type: "start", partial });
-				stream.push({ type: "text_delta", contentIndex: 0, delta: "done", partial });
-				stream.push({ type: "done", reason: "stop", message: partial });
-			}
-			return stream;
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("call noop")], context, config, undefined, streamFn);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const toolUpdate = events.find(
-			(e): e is Extract<AgentEvent, { type: "message_update" }> =>
-				e.type === "message_update" &&
-				e.message.role === "assistant" &&
-				e.message.content.some(c => c.type === "toolCall"),
-		);
-		expect(toolUpdate).toBeDefined();
-		if (toolUpdate?.message.role !== "assistant") throw new Error("missing tool-call update");
-		const block = toolUpdate.message.content.find(c => c.type === "toolCall");
+		const update = eventsOf(events, "message_update").find(u => contentOf(u).some(c => c.type === "toolCall"));
+		const block = update && contentOf(update).find(c => c.type === "toolCall");
 		if (block?.type !== "toolCall") throw new Error("missing tool-call block");
-		const cloned: Record<string, unknown> = block.arguments;
+		const cloned = block.arguments;
 
-		// Fresh top-level object, not the source reference.
 		expect(cloned).not.toBe(sourceArgs);
-		// Own enumerable keys only — the inherited property must not appear.
 		expect("inheritedKey" in cloned).toBe(false);
-		expect(Object.hasOwn(cloned, "inheritedKey")).toBe(false);
-		// Nested object: deep-cloned (equal value, distinct reference).
-		expect(cloned.nestedObj).toEqual({ a: 1, b: "two" });
+		expect(cloned).toEqual({
+			nestedObj: { a: 1, b: "two" },
+			nestedArr: [1, [2, 3], { c: 4 }],
+			num: 42,
+			str: "hi",
+			flag: true,
+			nul: null,
+		});
+		// Distinct references at every nested level.
 		expect(cloned.nestedObj).not.toBe(sourceArgs.nestedObj);
-		// Nested array: deep-cloned recursively (distinct references at every level).
-		expect(Array.isArray(cloned.nestedArr)).toBe(true);
-		expect(cloned.nestedArr).toEqual([1, [2, 3], { c: 4 }]);
 		expect(cloned.nestedArr).not.toBe(sourceArgs.nestedArr);
 		expect((cloned.nestedArr as unknown[])[1]).not.toBe(innerArray);
-		// Primitives pass through by value.
-		expect(cloned.num).toBe(42);
-		expect(cloned.str).toBe("hi");
-		expect(cloned.flag).toBe(true);
-		expect(cloned.nul).toBeNull();
 	});
 
 	it("isolates snapshots from providers that mutate streaming arguments in place", async () => {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
-		const config: AgentLoopConfig = { model: createMockModel().model, convertToLlm: identityConverter };
-
-		// Owned-stream / GLM style: the live arguments object and its nested
-		// containers are mutated in place between deltas. `__proto__` arrives as
-		// an own data key the way JSON.parse produces it.
+		// Owned-stream / GLM style: the live arguments and nested containers mutate between deltas;
+		// `__proto__` arrives as an own data key the way JSON.parse produces it.
 		const args: Record<string, unknown> = JSON.parse('{"__proto__":{"k":1},"meta":{"tags":["a"]},"content":""}');
-		const toolCall = { type: "toolCall" as const, id: "tc-inplace", name: "noop", arguments: args };
+		const tags = (args.meta as { tags: string[] }).tags;
+		const toolCall = call("noop", args, "tc-inplace");
 		const partial = createAssistantMessage([], "toolUse");
-		let advance = (): void => {};
-		let turn = 0;
-		const streamFn = () => {
-			const stream = new AssistantMessageEventStream();
-			if (turn++ > 0) {
-				const done = createAssistantMessage([{ type: "text", text: "ok" }], "stop");
-				stream.push({ type: "start", partial: done });
-				stream.push({ type: "done", reason: "stop", message: done });
-				return stream;
-			}
-			stream.push({ type: "start", partial });
-			const steps: (() => void)[] = [
+		const seen: { event: AgentEvent; json: string }[] = [];
+		await runLockstep(
+			partial,
+			stream => [
 				() => {
 					partial.content.push(toolCall);
 					stream.push({ type: "toolcall_start", contentIndex: 0, partial });
 				},
 				...["x", "y", "z"].map(delta => () => {
 					args.content = `${args.content}${delta}`;
-					const meta = args.meta;
-					if (meta && typeof meta === "object" && "tags" in meta && Array.isArray(meta.tags))
-						meta.tags.push(delta);
+					tags.push(delta);
 					stream.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
 				}),
 				() => stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial }),
 				() => stream.push({ type: "done", reason: "toolUse", message: partial }),
-			];
-			let step = 0;
-			advance = () => {
-				if (step < steps.length) steps[step++]!();
-			};
-			return stream;
-		};
+			],
+			(event, turn) => {
+				if (event.type === "message_update" && turn === 1) seen.push({ event, json: JSON.stringify(event) });
+			},
+		);
 
-		const seen: { event: AgentEvent; json: string }[] = [];
-		for await (const event of agentLoop([createUserMessage("go")], context, config, undefined, streamFn)) {
-			if (event.type === "message_update" && turn === 1) seen.push({ event, json: JSON.stringify(event) });
-			if (
-				(event.type === "message_start" && event.message.role === "assistant") ||
-				event.type === "message_update"
-			) {
-				advance();
-			}
-		}
-
-		expect(seen.length).toBe(5);
+		expect(seen).toHaveLength(5);
 		for (const { event, json } of seen) expect(JSON.stringify(event)).toBe(json);
-		const first = seen[1]!.event;
-		if (first.type !== "message_update" || first.message.role !== "assistant") throw new Error("expected update");
-		const block = first.message.content[0];
+		const block = contentOf(seen[1].event as MessageUpdate)[0];
 		if (block?.type !== "toolCall") throw new Error("expected toolCall");
 		expect(block.arguments).toEqual({ meta: { tags: ["a", "x"] }, content: "x", ["__proto__"]: { k: 1 } });
 		expect(Object.hasOwn(block.arguments, "__proto__")).toBe(true);
@@ -7444,557 +3407,212 @@ describe("agentLoop streaming snapshots", () => {
 	});
 
 	it("shares one immutable snapshot between message and assistantMessageEvent.partial on message_update", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const config: AgentLoopConfig = {
-			model: createMockModel().model,
-			convertToLlm: identityConverter,
-		};
+		const live = createAssistantMessage([{ type: "text", text: "Hi" }], "stop");
+		const { events } = await runLoop({
+			streamFn: scriptedStream([
+				{ type: "start", partial: live },
+				{ type: "text_delta", contentIndex: 0, delta: "Hi", partial: live },
+				{ type: "done", reason: "stop", message: live },
+			]),
+		});
 
-		const livePartial = createAssistantMessage([{ type: "text", text: "Hi" }], "stop");
-		const streamFn = () => {
-			const stream = new AssistantMessageEventStream();
-			stream.push({ type: "start", partial: livePartial });
-			stream.push({ type: "text_start", contentIndex: 0, partial: livePartial });
-			stream.push({ type: "text_delta", contentIndex: 0, delta: "Hi", partial: livePartial });
-			stream.push({ type: "text_end", contentIndex: 0, content: "Hi", partial: livePartial });
-			stream.push({ type: "done", reason: "stop", message: livePartial });
-			return stream;
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("say hi")], context, config, undefined, streamFn);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		const update = events.find(
-			(e): e is Extract<AgentEvent, { type: "message_update" }> => e.type === "message_update",
-		);
-		expect(update).toBeDefined();
-		if (!update) throw new Error("missing message_update");
+		const [update] = eventsOf(events, "message_update");
 		const ame = update.assistantMessageEvent;
-		expect("partial" in ame).toBe(true);
 		if (!("partial" in ame)) throw new Error("expected a partial-bearing assistant event");
-		// Alias contract: `message` and `assistantMessageEvent.partial` are ONE
-		// shared snapshot...
+		// One shared snapshot, deep-cloned from (never aliasing) the live partial.
 		expect(update.message).toBe(ame.partial);
-		// ...and that snapshot is an independent deep clone of the live streaming
-		// partial, never the mutable partial object itself.
-		expect(update.message).not.toBe(livePartial);
+		expect(update.message).not.toBe(live);
 	});
 
 	it("rebuilds snapshots incrementally across interleaved finalized and streaming blocks", async () => {
-		const context: AgentContext = {
-			systemPrompt: ["You are helpful."],
-			messages: [],
-			tools: [],
-		};
-		const config: AgentLoopConfig = {
-			model: createMockModel().model,
-			convertToLlm: identityConverter,
-		};
-
-		// Interleaved block lifecycle: block 0 finalizes first; block 2 starts
-		// and ends while block 1 is still streaming. Each event mutates the live
-		// partial immediately before its push (the mutate-then-push stream
-		// contract). The producer advances in lockstep with the consumer — one
-		// step per observed assistant event — so each snapshot sees exactly the
-		// deltas delivered so far; a free-running timer producer could race
-		// ahead of the consumer.
+		// Block 0 finalizes first; block 2 starts and ends while block 1 still streams. Each event
+		// mutates the live partial right before its push (the mutate-then-push contract).
 		const partial = createAssistantMessage([], "stop");
-		let advance = (): void => {};
-		const streamFn = () => {
-			const stream = new AssistantMessageEventStream();
-			stream.push({ type: "start", partial });
-			const steps: (() => void)[] = [
-				() => {
-					partial.content.push({ type: "text", text: "A" });
-					stream.push({ type: "text_start", contentIndex: 0, partial });
-				},
-				() => stream.push({ type: "text_delta", contentIndex: 0, delta: "A", partial }),
-				() => stream.push({ type: "text_end", contentIndex: 0, content: "A", partial }),
-				() => {
-					partial.content.push({ type: "text", text: "B" });
-					stream.push({ type: "text_start", contentIndex: 1, partial });
-				},
-				() => stream.push({ type: "text_delta", contentIndex: 1, delta: "B", partial }),
-				() => {
-					partial.content.push({ type: "text", text: "C" });
-					stream.push({ type: "text_start", contentIndex: 2, partial });
-				},
-				() => stream.push({ type: "text_delta", contentIndex: 2, delta: "C", partial }),
-				() => {
-					(partial.content[1] as { type: "text"; text: string }).text = "B2";
-					stream.push({ type: "text_delta", contentIndex: 1, delta: "2", partial });
-				},
-				() => stream.push({ type: "text_end", contentIndex: 2, content: "C", partial }),
-				() => stream.push({ type: "text_end", contentIndex: 1, content: "B2", partial }),
-				() => stream.push({ type: "done", reason: "stop", message: partial }),
-			];
-			let step = 0;
-			advance = () => {
-				if (step < steps.length) steps[step++]!();
-			};
-			return stream;
+		const open = (index: number, text: string, stream: AssistantMessageEventStream) => () => {
+			partial.content.push({ type: "text", text });
+			stream.push({ type: "text_start", contentIndex: index, partial });
 		};
+		const updates = await runLockstep(partial, stream => [
+			open(0, "A", stream),
+			() => stream.push({ type: "text_delta", contentIndex: 0, delta: "A", partial }),
+			() => stream.push({ type: "text_end", contentIndex: 0, content: "A", partial }),
+			open(1, "B", stream),
+			() => stream.push({ type: "text_delta", contentIndex: 1, delta: "B", partial }),
+			open(2, "C", stream),
+			() => stream.push({ type: "text_delta", contentIndex: 2, delta: "C", partial }),
+			() => {
+				partial.content[1] = { type: "text", text: "B2" };
+				stream.push({ type: "text_delta", contentIndex: 1, delta: "2", partial });
+			},
+			() => stream.push({ type: "text_end", contentIndex: 2, content: "C", partial }),
+			() => stream.push({ type: "text_end", contentIndex: 1, content: "B2", partial }),
+			() => stream.push({ type: "done", reason: "stop", message: partial }),
+		]);
 
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("stream")], context, config, undefined, streamFn);
-		for await (const event of stream) {
-			events.push(event);
-			if (
-				(event.type === "message_start" && event.message.role === "assistant") ||
-				event.type === "message_update"
-			) {
-				advance();
-			}
-		}
-
-		type MessageUpdate = Extract<AgentEvent, { type: "message_update" }>;
-		const updates = events.filter((e): e is MessageUpdate => e.type === "message_update");
-		const contentOf = (update: MessageUpdate): AssistantMessage["content"] => {
-			if (update.message.role !== "assistant") throw new Error("expected assistant message_update");
-			return update.message.content;
-		};
-		const textOf = (update: MessageUpdate, index: number): string => {
-			const block = contentOf(update)[index];
-			if (block?.type !== "text") throw new Error(`expected text block at content[${index}]`);
-			return block.text;
-		};
-
-		// One update per streamed event (start/done do not emit updates).
-		expect(updates.length).toBe(10);
-
-		// Appended-block loop: block 1 appears once it starts (updates 3-4), and
-		// block 2 only once IT starts (update 5 onward) — later blocks never
-		// leak into earlier snapshots.
-		expect(updates.slice(0, 3).every(u => contentOf(u).length === 1)).toBe(true);
-		expect(updates.slice(3, 5).every(u => contentOf(u).length === 2)).toBe(true);
-		expect(updates.slice(5).every(u => contentOf(u).length === 3)).toBe(true);
-		// ...and the final snapshot carries every block with its accumulated text.
-		const last = updates.at(-1)!;
-		expect(textOf(last, 0)).toBe("A");
-		expect(textOf(last, 1)).toBe("B2");
-		expect(textOf(last, 2)).toBe("C");
-
-		// Finalized blocks are shared by reference: from the first update after
-		// block 0's end event, every snapshot carries the SAME content[0] object.
+		// One update per streamed event; later blocks never leak into earlier snapshots.
+		expect(updates.map(u => contentOf(u).length)).toEqual([1, 1, 1, 2, 2, 3, 3, 3, 3, 3]);
+		expect(contentOf(updates[9])).toEqual(["A", "B2", "C"].map(text => ({ type: "text", text })));
+		for (const update of updates) expect(contentOf(update)[0]).toEqual({ type: "text", text: "A" });
+		// Finalized blocks are shared by reference from the update after their end event...
 		expect(new Set(updates.slice(3).map(u => contentOf(u)[0])).size).toBe(1);
-		// Block 2 finalizes at update 8; the final update shares its clone.
-		expect(contentOf(updates[8]!)[2]).toBe(contentOf(updates[9]!)[2]);
-
-		// Open blocks are re-cloned on every delta: while block 1 streams, each
-		// consecutive update carries a FRESH clone (never the previous snapshot's).
+		expect(contentOf(updates[8])[2]).toBe(contentOf(updates[9])[2]);
+		// ...while the open block is re-cloned on every delta.
 		for (let i = 3; i < updates.length - 1; i++) {
-			expect(contentOf(updates[i + 1]!)[1]).not.toBe(contentOf(updates[i]!)[1]);
+			expect(contentOf(updates[i + 1])[1]).not.toBe(contentOf(updates[i])[1]);
 		}
-
 		// Snapshot blocks never alias the mutable live partial.
-		updates.forEach(u => {
-			contentOf(u).forEach((block, i) => expect(block).not.toBe(partial.content[i]));
-		});
-
-		// The finalized block's content stays stable across the whole turn.
-		updates.forEach(u => expect(textOf(u, 0)).toBe("A"));
+		for (const update of updates) {
+			contentOf(update).forEach((block, i) => expect(block).not.toBe(partial.content[i]));
+		}
 	});
 });
 
 describe("agentLoop kCursorExecResolved (issue #4348)", () => {
-	it("skips execute for a toolCall block marked as already run by Cursor's exec channel", async () => {
-		const { kCursorExecResolved } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
-
-		const toolSchema = type({ command: "string" });
-		let executeCalls = 0;
-		const tool: AgentTool<typeof toolSchema, { command: string }> = {
-			name: "bash",
-			label: "Bash",
-			description: "Run shell commands",
-			parameters: toolSchema,
-			async execute(_id, params) {
-				executeCalls += 1;
-				return {
-					content: [{ type: "text", text: `local run: ${params.command}` }],
-					details: { command: params.command },
-				};
-			},
-		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const config: AgentLoopConfig = {
-			model: createMockModel().model,
-			convertToLlm: identityConverter,
-		};
-
-		// Simulate the shape the Cursor provider now emits after
-		// `synthesizeCursorExecToolCall`: a `toolCall` content block stamped
-		// with `kCursorExecResolved` because the server-driven exec channel
-		// already ran the tool. `agent-loop.ts` MUST NOT invoke `tool.execute`
-		// again — that would double-execute bash/write/delete/etc. and append a
-		// second `toolResult` with the same `toolCallId`.
-		const streamFn = () => {
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				const resolvedBlock = {
-					type: "toolCall" as const,
-					id: "cursor-exec-tc-1",
-					name: "bash",
-					arguments: { command: "rm -rf /tmp/cursor-once" },
-					[kCursorExecResolved]: true as const,
-				};
-				const finalMessage: AssistantMessage = {
-					role: "assistant",
-					content: [{ type: "text", text: "Ran the command." }, resolvedBlock],
-					api: "cursor-agent",
-					provider: "cursor",
-					model: "cursor-composer-2.5",
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "stop",
-					timestamp: Date.now(),
-				};
-				stream.push({ type: "start", partial: finalMessage });
-				stream.push({ type: "done", reason: "stop", message: finalMessage });
-			});
-			return stream;
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("run bash")], context, config, undefined, streamFn);
-		for await (const event of stream) {
-			events.push(event);
-		}
-
-		// Tool MUST NOT have been executed — Cursor already ran it server-side.
-		expect(executeCalls).toBe(0);
-
-		// No `tool_execution_start`/`tool_execution_end` from agent-loop —
-		// those live-events belong to the bridge that already ran the tool.
-		const startFromLoop = events.find(e => e.type === "tool_execution_start");
-		const endFromLoop = events.find(e => e.type === "tool_execution_end");
-		expect(startFromLoop).toBeUndefined();
-		expect(endFromLoop).toBeUndefined();
-
-		// And no duplicate `toolResult` message emitted for the resolved block:
-		// the buffered result flows via the Agent-class path, not agent-loop.
-		const orphanToolResult = events.find(
-			(e): e is Extract<AgentEvent, { type: "message_end" }> =>
-				e.type === "message_end" && e.message.role === "toolResult",
-		);
-		expect(orphanToolResult).toBeUndefined();
-	});
-
-	it("still runs a normal, unmarked toolCall block in the same turn", async () => {
-		// Guards against the filter over-matching: a mixed turn where only
-		// SOME blocks are Cursor-resolved must still execute the unmarked one.
-		const { kCursorExecResolved } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
-
-		const toolSchema = type({ value: "string" });
+	it("skips execute for blocks Cursor's exec channel already ran while running unmarked blocks", async () => {
+		// Re-running a resolved block would double-execute bash/write/delete and append a second
+		// toolResult under the same id; the bridge that ran it owns its live events and result.
 		const executed: string[] = [];
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_id, params) {
-				executed.push(params.value);
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-				};
-			},
+		const resolved = {
+			...call("echo", { value: "rm -rf /tmp/cursor-once" }, "resolved-1"),
+			[kCursorExecResolved]: true as const,
 		};
-
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const config: AgentLoopConfig = {
-			model: createMockModel().model,
-			convertToLlm: identityConverter,
-		};
-
-		let turn = 0;
-		const streamFn = () => {
-			const stream = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				if (turn++ === 0) {
-					const resolvedBlock = {
-						type: "toolCall" as const,
-						id: "resolved-1",
-						name: "bash",
-						arguments: { command: "true" },
-						[kCursorExecResolved]: true as const,
-					};
-					const runnableBlock = {
-						type: "toolCall" as const,
-						id: "runnable-1",
-						name: "echo",
-						arguments: { value: "hi" },
-					};
-					const partial: AssistantMessage = {
-						role: "assistant",
-						content: [resolvedBlock, runnableBlock],
-						api: "cursor-agent",
-						provider: "cursor",
-						model: "cursor-composer-2.5",
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "toolUse",
-						timestamp: Date.now(),
-					};
-					stream.push({ type: "start", partial });
-					stream.push({ type: "done", reason: "toolUse", message: partial });
-				} else {
-					// Second turn: replay `done` closes the loop.
-					const partial: AssistantMessage = {
-						role: "assistant",
-						content: [{ type: "text", text: "finished" }],
-						api: "cursor-agent",
-						provider: "cursor",
-						model: "cursor-composer-2.5",
-						usage: {
-							input: 0,
-							output: 0,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 0,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "stop",
-						timestamp: Date.now(),
-					};
-					stream.push({ type: "start", partial });
-					stream.push({ type: "done", reason: "stop", message: partial });
-				}
-			});
-			return stream;
-		};
-
-		const events: AgentEvent[] = [];
-		const stream = agentLoop([createUserMessage("mixed")], context, config, undefined, streamFn);
-		for await (const event of stream) {
-			events.push(event);
-		}
+		const turn = createAssistantMessage(
+			[{ type: "text", text: "Ran the command." }, resolved, call("echo", { value: "hi" }, "runnable-1")],
+			"toolUse",
+		);
+		const { events, messages } = await runLoop({
+			tools: [echoTool(executed)],
+			streamFn: scriptedStream(completed(turn)),
+		});
 
 		expect(executed).toEqual(["hi"]);
-
-		const executionStarts = events.filter(e => e.type === "tool_execution_start");
-		// Exactly one execution: the unmarked `echo` block. The resolved
-		// `bash` block is passed through untouched.
-		expect(executionStarts).toHaveLength(1);
-		if (executionStarts[0]?.type !== "tool_execution_start") throw new Error("expected tool_execution_start");
-		expect(executionStarts[0].toolCallId).toBe("runnable-1");
-		expect(executionStarts[0].toolName).toBe("echo");
+		expect(eventsOf(events, "tool_execution_start").map(e => e.toolCallId)).toEqual(["runnable-1"]);
+		expect(eventsOf(events, "tool_execution_end").map(e => e.toolCallId)).toEqual(["runnable-1"]);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual(["runnable-1"]);
 	});
 });
 
 describe("speculative tool execution", () => {
-	it("opens, updates, and finalizes a stream policy before final call admission", async () => {
-		const schema = type({ value: "string" });
-		const calls: string[] = [];
-		const tool: AgentTool<typeof schema> = {
-			name: "streamed",
-			label: "Streamed",
-			description: "Records speculative stream lifecycle",
-			parameters: schema,
-			speculation: {
-				stream: {
-					open: ({ parentToolCallId }) => {
-						calls.push(`open:${parentToolCallId}`);
-						return {
-							update: (toolCall, partialJson) => {
-								calls.push(`update:${toolCall.id}:${partialJson}`);
-							},
-							finalize: ({ toolCall }) => {
-								calls.push(`finalize:${toolCall.id}`);
-							},
-							commit: () => {
-								calls.push("commit");
-							},
-							discard: reason => {
-								calls.push(`discard:${reason}`);
-							},
-						};
-					},
-				},
+	const valueArgs = type({ value: "string" });
+	type Finalized = NonNullable<NonNullable<AgentTool["speculation"]>["finalized"]>;
+	const pureResult = { kind: "result" as const, result: { content: [] }, isError: false };
+	const deferringHost = {
+		enabled: true,
+		host: { authorize: () => ({ allowed: true as const, deferBeforeToolCall: true }) },
+	};
+	const noopSession = { update() {}, finalize() {}, commit() {}, discard() {} };
+
+	/** Tool with a finalized speculation policy (pure effect unless `assess` is given). */
+	function speculativeTool(
+		name: string,
+		execute: Finalized["execute"],
+		spec: Partial<AgentTool<typeof valueArgs>> & { assess?: Finalized["assess"] } = {},
+	) {
+		const { assess = () => ({ eligible: true, effect: { kind: "pure" } }), ...rest } = spec;
+		return tool({
+			name,
+			parameters: valueArgs,
+			speculation: { finalized: { assess, execute } },
+			execute: async () => {
+				throw new Error("ordinary execution is not part of this test");
 			},
-			async execute(_toolCallId, _args, _signal, _onUpdate, context) {
-				calls.push("execute");
-				await context?.[SPECULATIVE_STREAM_SESSION]?.commit();
-				return { content: [{ type: "text", text: "ok" }] };
-			},
+			...rest,
+		});
+	}
+
+	function coordinatorFor(tools: AgentTool[], options: { maxInFlight?: number } = {}) {
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools };
+		const loopConfig: AgentLoopConfig = { model: createMockModel().model, convertToLlm: identityConverter };
+		return {
+			context,
+			loopConfig,
+			coordinator: new SpeculativeOperationCoordinator({ enabled: true, ...options }, { context, loopConfig }),
 		};
-		let turn = 0;
-		const streamFn = () => {
-			const response = new AssistantMessageEventStream();
-			queueMicrotask(() => {
-				if (turn++ === 0) {
-					const streamingToolCall = {
-						type: "toolCall" as const,
-						id: "stream-1",
-						name: "streamed",
-						arguments: {},
-					};
-					setStreamingPartialJson(streamingToolCall, '{"value":"ok"}');
-					const streamingPartial = createAssistantMessage([streamingToolCall], "toolUse");
-					const toolCall = {
-						type: "toolCall" as const,
-						id: "stream-1",
-						name: "streamed",
-						arguments: { value: "ok" },
-					};
-					const finalPartial = createAssistantMessage([toolCall], "toolUse");
-					response.push({ type: "start", partial: streamingPartial });
-					response.push({ type: "toolcall_start", contentIndex: 0, partial: streamingPartial });
-					response.push({ type: "toolcall_delta", contentIndex: 0, delta: '"ok"}', partial: streamingPartial });
-					response.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: finalPartial });
-					response.push({ type: "done", reason: "toolUse", message: finalPartial });
-					return;
-				}
-				const partial = createAssistantMessage([{ type: "text", text: "done" }], "stop");
-				response.push({ type: "start", partial });
-				response.push({ type: "done", reason: "stop", message: partial });
-			});
-			return response;
-		};
+	}
 
-		await agentLoop(
-			[createUserMessage("stream")],
-			{ systemPrompt: [""], messages: [], tools: [tool] },
-			{
-				model: createMockModel({ responses: [] }).model,
-				convertToLlm: identityConverter,
-				getToolContext: () => ({}),
-				speculativeToolExecution: { enabled: true },
-			},
-			undefined,
-			streamFn,
-		).result();
+	/** Events streaming one `streamed` call whose partial JSON is `{"value":<value>}`. */
+	function streamedCall(id: string, value: string, done = true): AssistantMessageEvent[] {
+		const streaming = call("streamed", {}, id);
+		setStreamingPartialJson(streaming, `{"value":"${value}"}`);
+		const partial = createAssistantMessage([streaming], "toolUse");
+		const toolCall = call("streamed", { value }, id);
+		const final = createAssistantMessage([toolCall], "toolUse");
+		return [
+			{ type: "start", partial },
+			{ type: "toolcall_start", contentIndex: 0, partial },
+			{ type: "toolcall_delta", contentIndex: 0, delta: `"${value}"}`, partial },
+			{ type: "toolcall_end", contentIndex: 0, toolCall, partial: done ? final : partial },
+			...(done ? [{ type: "done" as const, reason: "toolUse" as const, message: final }] : []),
+		];
+	}
 
-		expect(calls).toEqual([
-			"open:stream-1",
-			'update:stream-1:{"value":"ok"}',
-			"finalize:stream-1",
-			"execute",
-			"commit",
-		]);
-	});
-
-	it.each<{ preserves: boolean; expected: string[] }>([
-		{ preserves: false, expected: ["execute"] },
-		{ preserves: true, expected: ["open:stream-1", "execute"] },
+	// Even an identity transformer can rewrite or remove the call before dispatch, so stream sessions
+	// planning from pre-transform arguments open only when it declares streamed calls untouched.
+	it.each<{ transformer: "none" | "rewrites" | "preserves"; expected: string[] }>([
+		{
+			transformer: "none",
+			expected: ["open:stream-1", 'update:stream-1:{"value":"ok"}', "finalize:stream-1", "execute", "commit"],
+		},
+		{ transformer: "rewrites", expected: ["execute"] },
+		{
+			transformer: "preserves",
+			expected: ["open:stream-1", 'update:stream-1:{"value":"ok"}', "finalize:stream-1", "execute", "commit"],
+		},
 	])(
-		"opens stream sessions under a message transformer only when it preserves tool calls (%o)",
-		async ({ preserves, expected }) => {
-			const schema = type({ value: "string" });
+		"opens, updates, and finalizes a stream session before final call admission (transformer: $transformer)",
+		async ({ transformer, expected }) => {
 			const calls: string[] = [];
-			const tool: AgentTool<typeof schema> = {
+			const log = (entry: string) => {
+				calls.push(entry);
+			};
+			const streamed = tool({
 				name: "streamed",
-				label: "Streamed",
-				description: "Records stream session opens",
-				parameters: schema,
+				parameters: valueArgs,
 				speculation: {
 					stream: {
 						open: ({ parentToolCallId }) => {
-							calls.push(`open:${parentToolCallId}`);
+							log(`open:${parentToolCallId}`);
 							return {
-								update() {},
-								finalize() {},
-								commit() {},
-								discard() {},
+								update: (toolCall, partialJson) => log(`update:${toolCall.id}:${partialJson}`),
+								finalize: ({ toolCall }) => log(`finalize:${toolCall.id}`),
+								commit: () => log("commit"),
+								discard: reason => log(`discard:${reason}`),
 							};
 						},
 					},
 				},
-				async execute() {
-					calls.push("execute");
+				async execute(_toolCallId, _args, _signal, _onUpdate, context) {
+					log("execute");
+					await context?.[SPECULATIVE_STREAM_SESSION]?.commit();
 					return { content: [{ type: "text", text: "ok" }] };
 				},
-			};
-			let turn = 0;
-			const streamFn = () => {
-				const response = new AssistantMessageEventStream();
-				queueMicrotask(() => {
-					if (turn++ === 0) {
-						const streamingToolCall = {
-							type: "toolCall" as const,
-							id: "stream-1",
-							name: "streamed",
-							arguments: {},
-						};
-						setStreamingPartialJson(streamingToolCall, '{"value":"ok"}');
-						const streamingPartial = createAssistantMessage([streamingToolCall], "toolUse");
-						const toolCall = {
-							type: "toolCall" as const,
-							id: "stream-1",
-							name: "streamed",
-							arguments: { value: "ok" },
-						};
-						const finalPartial = createAssistantMessage([toolCall], "toolUse");
-						response.push({ type: "start", partial: streamingPartial });
-						response.push({ type: "toolcall_start", contentIndex: 0, partial: streamingPartial });
-						response.push({ type: "toolcall_delta", contentIndex: 0, delta: '"ok"}', partial: streamingPartial });
-						response.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: finalPartial });
-						response.push({ type: "done", reason: "toolUse", message: finalPartial });
-						return;
-					}
-					const partial = createAssistantMessage([{ type: "text", text: "done" }], "stop");
-					response.push({ type: "start", partial });
-					response.push({ type: "done", reason: "stop", message: partial });
-				});
-				return response;
-			};
-
-			// Even an identity transformer can rewrite or remove the call before
-			// dispatch, so stream sessions planning from pre-transform arguments
-			// open only when the transformer declares streamed calls untouched —
-			// matching the direct-admission guard.
-			await agentLoop(
-				[createUserMessage("stream")],
-				{ systemPrompt: [""], messages: [], tools: [tool] },
-				{
-					model: createMockModel({ responses: [] }).model,
-					convertToLlm: identityConverter,
-					getToolContext: () => ({}),
-					transformAssistantMessage: async () => {},
-					transformAssistantMessagePreservesToolCalls: preserves,
-					speculativeToolExecution: { enabled: true },
-				},
-				undefined,
-				streamFn,
-			).result();
+			});
+			await runLoop({
+				tools: [streamed],
+				streamFn: scriptedStream(streamedCall("stream-1", "ok")),
+				getToolContext: () => ({}),
+				speculativeToolExecution: { enabled: true },
+				...(transformer === "none"
+					? {}
+					: {
+							transformAssistantMessage: async () => {},
+							transformAssistantMessagePreservesToolCalls: transformer === "preserves",
+						}),
+			});
 
 			expect(calls).toEqual(expected);
 		},
 	);
 
 	it("reconciles streamed calls when the provider iterator ends without a final event", async () => {
-		const schema = type({ value: "string" });
 		const discarded: string[] = [];
-		const tool: AgentTool<typeof schema> = {
+		const streamed = tool({
 			name: "streamed",
-			label: "Streamed",
-			description: "Records speculative stream cleanup",
-			parameters: schema,
+			parameters: valueArgs,
 			speculation: {
 				stream: {
 					open: () => ({
-						update() {},
-						finalize() {},
-						commit() {},
+						...noopSession,
 						discard: reason => {
 							discarded.push(reason);
 						},
@@ -8004,149 +3622,71 @@ describe("speculative tool execution", () => {
 			async execute() {
 				throw new Error("the trailing response removed this tool call");
 			},
+		});
+		const events = streamedCall("removed-stream", "discard", false);
+		const cursorResolved = {
+			...call("streamed", { value: "discard" }, "removed-stream"),
+			[kCursorExecResolved]: true as const,
 		};
-		const streamingToolCall = {
-			type: "toolCall" as const,
-			id: "removed-stream",
-			name: "streamed",
-			arguments: {},
-		};
-		setStreamingPartialJson(streamingToolCall, '{"value":"discard"}');
-		const streamingPartial = createAssistantMessage([streamingToolCall], "toolUse");
-		const finalizedToolCall = { ...streamingToolCall, arguments: { value: "discard" } };
-		const events: AssistantMessageEvent[] = [
-			{ type: "start", partial: streamingPartial },
-			{ type: "toolcall_start", contentIndex: 0, partial: streamingPartial },
-			{ type: "toolcall_delta", contentIndex: 0, delta: '"discard"}', partial: streamingPartial },
-			{ type: "toolcall_end", contentIndex: 0, toolCall: finalizedToolCall, partial: streamingPartial },
-		];
-		const cursorResolvedToolCall = { ...finalizedToolCall, [kCursorExecResolved]: true as const };
-		const trailingMessages = [
-			createAssistantMessage([{ type: "text", text: "finished without the call" }], "stop"),
-			createAssistantMessage([cursorResolvedToolCall], "stop"),
-		];
-		for (const trailing of trailingMessages) {
-			const previousDiscardCount = discarded.length;
-			const streamFn = () => {
-				let index = 0;
-				return {
-					result: async () => trailing,
-					[Symbol.asyncIterator]: () => ({
-						next: async (): Promise<IteratorResult<AssistantMessageEvent>> =>
-							index < events.length ? { done: false, value: events[index++] } : { done: true, value: undefined },
-					}),
-				} as AssistantMessageEventStream;
-			};
-
-			await agentLoop(
-				[createUserMessage("stream")],
-				{ systemPrompt: [""], messages: [], tools: [tool] },
-				{
-					model: createMockModel({ responses: [] }).model,
-					convertToLlm: identityConverter,
-					getToolContext: () => ({}),
-					speculativeToolExecution: { enabled: true },
-				},
-				undefined,
-				streamFn,
-			).result();
-
-			expect(discarded).toHaveLength(previousDiscardCount + 1);
-		}
-
-		const previousDiscardCount = discarded.length;
-		const failingStream = () => {
-			let index = 0;
+		/** Iterator yielding `events` with no final event; `result()` supplies the trailing response. */
+		const truncatedStream = (result: () => Promise<AssistantMessage>) => () => {
+			const pending = [...events];
 			return {
-				result: async (): Promise<AssistantMessage> => {
-					throw new Error("trailing response failed");
-				},
+				result,
 				[Symbol.asyncIterator]: () => ({
-					next: async (): Promise<IteratorResult<AssistantMessageEvent>> =>
-						index < events.length ? { done: false, value: events[index++] } : { done: true, value: undefined },
+					next: async (): Promise<IteratorResult<AssistantMessageEvent>> => {
+						const value = pending.shift();
+						return value ? { done: false, value } : { done: true, value: undefined };
+					},
 				}),
 			} as AssistantMessageEventStream;
 		};
+		const run = (result: () => Promise<AssistantMessage>) =>
+			startLoop({
+				tools: [streamed],
+				streamFn: truncatedStream(result),
+				getToolContext: () => ({}),
+				speculativeToolExecution: { enabled: true },
+			}).stream.result();
 
+		for (const trailing of [
+			createAssistantMessage([{ type: "text", text: "finished without the call" }], "stop"),
+			createAssistantMessage([cursorResolved], "stop"),
+		]) {
+			const before = discarded.length;
+			await run(async () => trailing);
+			expect(discarded).toHaveLength(before + 1);
+		}
+		const before = discarded.length;
 		await expect(
-			agentLoop(
-				[createUserMessage("stream")],
-				{ systemPrompt: [""], messages: [], tools: [tool] },
-				{
-					model: createMockModel({ responses: [] }).model,
-					convertToLlm: identityConverter,
-					getToolContext: () => ({}),
-					speculativeToolExecution: { enabled: true },
-				},
-				undefined,
-				failingStream,
-			).result(),
+			run(async () => {
+				throw new Error("trailing response failed");
+			}),
 		).rejects.toThrow("trailing response failed");
-		expect(discarded.slice(previousDiscardCount)).toEqual(["provider stream finalization failed"]);
+		expect(discarded.slice(before)).toEqual(["provider stream finalization failed"]);
 	});
 
 	it("invalidates failed descendants without discarding independent siblings", async () => {
-		const schema = type({ name: "string" });
 		const executions: string[] = [];
-		const tool: AgentTool<typeof schema> = {
-			name: "shadow",
-			label: "Shadow",
-			description: "Exercises dependency scheduling",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-					async execute({ args }) {
-						const name = args.name as string;
-						executions.push(name);
-						if (name === "parent") throw new Error("parent failed");
-						return { kind: "result", result: { content: [{ type: "text", text: name }] }, isError: false };
-					},
-				},
-			},
-			async execute() {
-				throw new Error("ordinary execution is not part of this scheduler test");
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const loopConfig: AgentLoopConfig = {
-			model: createMockModel({ responses: [] }).model,
-			convertToLlm: identityConverter,
-		};
-		const coordinator = new SpeculativeOperationCoordinator(
-			{ enabled: true, maxInFlight: 2 },
-			{ context, loopConfig },
-		);
-		const makeCall = (id: string, name: string) => ({
-			type: "toolCall" as const,
-			id,
-			name: "shadow",
-			arguments: { name },
+		const shadow = speculativeTool("shadow", async ({ args }) => {
+			const value = String(args.value);
+			executions.push(value);
+			if (value === "parent") throw new Error("parent failed");
+			return { kind: "result", result: { content: [{ type: "text", text: value }] }, isError: false };
 		});
-		const parent = await coordinator.admit({
-			candidateId: "parent",
-			parentToolCallId: "eval-1",
-			dependencies: [],
-			toolCall: makeCall("parent-call", "parent"),
-			tool,
-			source: "eval_shadow",
-		});
-		const child = await coordinator.admit({
-			candidateId: "child",
-			parentToolCallId: "eval-1",
-			dependencies: ["parent"],
-			toolCall: makeCall("child-call", "child"),
-			tool,
-			source: "eval_shadow",
-		});
-		const sibling = await coordinator.admit({
-			candidateId: "sibling",
-			parentToolCallId: "eval-1",
-			dependencies: [],
-			toolCall: makeCall("sibling-call", "sibling"),
-			tool,
-			source: "eval_shadow",
-		});
+		const { coordinator } = coordinatorFor([shadow], { maxInFlight: 2 });
+		const admit = (value: string, dependencies: string[] = []) =>
+			coordinator.admit({
+				candidateId: value,
+				parentToolCallId: "eval-1",
+				dependencies,
+				toolCall: call("shadow", { value }, `${value}-call`),
+				tool: shadow,
+				source: "eval_shadow",
+			});
+		const parent = await admit("parent");
+		const child = await admit("child", ["parent"]);
+		const sibling = await admit("sibling");
 		await coordinator.finalizeAdmissions();
 
 		await expect(parent?.outcome).rejects.toThrow("parent failed");
@@ -8160,506 +3700,233 @@ describe("speculative tool execution", () => {
 		await coordinator.close("test complete");
 	});
 
-	it("shares maxInFlight across dependency-aware child operations", async () => {
-		const schema = type({ index: "number" });
-		let running = 0;
-		let peak = 0;
-		const gate = Promise.withResolvers<void>();
-		const tool: AgentTool<typeof schema> = {
-			name: "bounded",
-			label: "Bounded",
-			description: "Measures speculative concurrency",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-					async execute() {
-						running++;
-						peak = Math.max(peak, running);
-						await gate.promise;
-						running--;
-						return { kind: "result", result: { content: [] }, isError: false };
-					},
-				},
-			},
-			async execute() {
-				throw new Error("ordinary execution is not part of this scheduler test");
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const loopConfig: AgentLoopConfig = {
-			model: createMockModel({ responses: [] }).model,
-			convertToLlm: identityConverter,
-		};
-		const coordinator = new SpeculativeOperationCoordinator(
-			{ enabled: true, maxInFlight: 2 },
-			{ context, loopConfig },
-		);
-		const handles = await Promise.all(
-			Array.from({ length: 5 }, (_, index) =>
-				coordinator.admit({
-					candidateId: `candidate-${index}`,
-					parentToolCallId: "eval-1",
-					dependencies: [],
-					toolCall: {
-						type: "toolCall",
-						id: `call-${index}`,
-						name: "bounded",
-						arguments: { index },
-					},
-					tool,
-					source: "eval_shadow",
-				}),
-			),
-		);
-		await coordinator.finalizeAdmissions();
-		expect(running).toBe(2);
-		gate.resolve();
-		await Promise.all(handles.map(handle => handle?.outcome));
-		expect(peak).toBe(2);
-		await coordinator.close("test complete");
-	});
-
-	it("normalizes non-positive maxInFlight values so admitted work cannot deadlock", async () => {
-		const schema = type({});
-		const tool: AgentTool<typeof schema> = {
-			name: "bounded",
-			label: "Bounded",
-			description: "Runs one bounded candidate",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-					async execute() {
-						return { kind: "result", result: { content: [{ type: "text", text: "done" }] }, isError: false };
-					},
-				},
-			},
-			async execute() {
-				throw new Error("ordinary execution is not part of this scheduler test");
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const coordinator = new SpeculativeOperationCoordinator(
-			{ enabled: true, maxInFlight: 0 },
-			{
-				context,
-				loopConfig: {
-					model: createMockModel({ responses: [] }).model,
-					convertToLlm: identityConverter,
-				},
-			},
-		);
-		const handle = await coordinator.admit({
-			candidateId: "bounded-1",
-			parentToolCallId: "eval-1",
-			dependencies: [],
-			toolCall: { type: "toolCall", id: "bounded-1", name: "bounded", arguments: {} },
-			tool,
-			source: "eval_shadow",
-		});
-		await coordinator.finalizeAdmissions();
-
-		expect(
-			await Promise.race([handle?.outcome.then(() => "completed"), Bun.sleep(100).then(() => "timed-out")]),
-		).toBe("completed");
-		await coordinator.close("test complete");
-	});
+	it.each([
+		{ maxInFlight: 2, candidates: 5, expectedPeak: 2 },
+		// Non-positive limits are normalized so admitted work cannot deadlock.
+		{ maxInFlight: 0, candidates: 1, expectedPeak: 1 },
+	])(
+		"bounds dependency-aware child operations by maxInFlight $maxInFlight",
+		async ({ maxInFlight, candidates, expectedPeak }) => {
+			let running = 0;
+			let peak = 0;
+			const gate = Promise.withResolvers<void>();
+			const bounded = speculativeTool("bounded", async () => {
+				running++;
+				peak = Math.max(peak, running);
+				await gate.promise;
+				running--;
+				return pureResult;
+			});
+			const { coordinator } = coordinatorFor([bounded], { maxInFlight });
+			const handles = await Promise.all(
+				Array.from({ length: candidates }, (_, index) =>
+					coordinator.admit({
+						candidateId: `candidate-${index}`,
+						parentToolCallId: "eval-1",
+						dependencies: [],
+						toolCall: call("bounded", { value: String(index) }, `call-${index}`),
+						tool: bounded,
+						source: "eval_shadow",
+					}),
+				),
+			);
+			await coordinator.finalizeAdmissions();
+			await Bun.sleep(0);
+			expect(running).toBe(expectedPeak);
+			gate.resolve();
+			await Promise.all(handles.map(handle => handle?.outcome));
+			expect(peak).toBe(expectedPeak);
+			await coordinator.close("test complete");
+		},
+	);
 
 	it("keeps the session-scoped host open when a turn coordinator closes", async () => {
 		let closeCalls = 0;
-		const coordinator = new SpeculativeOperationCoordinator(
-			{
-				enabled: true,
-				host: {
-					authorize: () => ({ allowed: true }),
-					close: () => {
-						closeCalls++;
-					},
+		const coordinator = new SpeculativeOperationCoordinator({
+			enabled: true,
+			host: {
+				authorize: () => ({ allowed: true }),
+				close: () => {
+					closeCalls++;
 				},
 			},
-			{
-				context: { systemPrompt: [""], messages: [], tools: [] },
-				loopConfig: {
-					model: createMockModel({ responses: [] }).model,
-					convertToLlm: identityConverter,
-				},
-			},
-		);
+		});
 
 		await coordinator.close("turn complete");
 
 		expect(closeCalls).toBe(0);
 	});
+
 	it("does not invoke beforeToolCall for a truncated tool turn", async () => {
-		const schema = type({ value: "string" });
 		let hookCalls = 0;
 		let speculativeExecutions = 0;
-		const tool: AgentTool<typeof schema> = {
-			name: "truncated",
-			label: "Truncated",
-			description: "Records dispatch preparation",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-					async execute() {
-						speculativeExecutions++;
-						return { kind: "result", result: { content: [] }, isError: false };
-					},
-				},
-			},
-			async execute() {
-				throw new Error("truncated calls must not execute");
-			},
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "truncated-1", name: "truncated", arguments: { value: "skip" } }],
-					stopReason: "length",
-				},
-				{ content: ["done"] },
-			],
+		const truncated = speculativeTool("truncated", async () => {
+			speculativeExecutions++;
+			return pureResult;
 		});
-
-		await agentLoop(
-			[createUserMessage("run")],
-			{ systemPrompt: [""], messages: [], tools: [tool] },
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				beforeToolCall: async () => {
-					hookCalls++;
-				},
-				speculativeToolExecution: {
-					enabled: true,
-					host: { authorize: () => ({ allowed: true, deferBeforeToolCall: true }) },
-				},
+		await runLoop({
+			tools: [truncated],
+			responses: [{ content: [call("truncated", { value: "skip" }, "truncated-1")], stopReason: "length" }, DONE],
+			beforeToolCall: async () => {
+				hookCalls++;
 			},
-			undefined,
-			mock.stream,
-		).result();
+			speculativeToolExecution: deferringHost,
+		});
 
 		expect(hookCalls).toBe(0);
 		expect(speculativeExecutions).toBe(0);
 	});
 
-	it("discards blocked and preparation-failed calls before releasing host-deferred work", async () => {
-		for (const preparation of ["blocked", "failed"] as const) {
-			const schema = type({ value: "string" });
+	it.each(["blocked", "failed"] as const)(
+		"discards %s preparation before releasing host-deferred work",
+		async preparation => {
 			let speculativeExecutions = 0;
 			let ordinaryExecutions = 0;
-			const tool: AgentTool<typeof schema> = {
-				name: "deferred",
-				label: "Deferred",
-				description: "Exercises pre-dispatch speculation gating",
-				parameters: schema,
-				speculation: {
-					finalized: {
-						assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-						async execute() {
-							speculativeExecutions++;
-							return { kind: "result", result: { content: [] }, isError: false };
-						},
-					},
+			const deferred = speculativeTool(
+				"deferred",
+				async () => {
+					speculativeExecutions++;
+					return pureResult;
 				},
-				async execute() {
-					ordinaryExecutions++;
-					return { content: [] };
-				},
-			};
-			const mock = createMockModel({
-				responses: [
-					{
-						content: [
-							{
-								type: "toolCall",
-								id: `deferred-${preparation}`,
-								name: "deferred",
-								arguments: { value: "run" },
-							},
-						],
-					},
-					{ content: ["done"] },
-				],
-			});
-
-			await agentLoop(
-				[createUserMessage("run")],
-				{ systemPrompt: [""], messages: [], tools: [tool] },
 				{
-					model: mock.model,
-					convertToLlm: identityConverter,
-					beforeToolCall: async () => {
-						if (preparation === "failed") throw new Error("policy failed");
-						return { block: true, reason: "policy denied execution" };
-					},
-					speculativeToolExecution: {
-						enabled: true,
-						host: { authorize: () => ({ allowed: true, deferBeforeToolCall: true }) },
+					execute: async () => {
+						ordinaryExecutions++;
+						return { content: [] };
 					},
 				},
-				undefined,
-				mock.stream,
-			).result();
+			);
+			await runLoop({
+				tools: [deferred],
+				responses: [{ content: [call("deferred", { value: "run" }, `deferred-${preparation}`)] }, DONE],
+				beforeToolCall: async () => {
+					if (preparation === "failed") throw new Error("policy failed");
+					return { block: true, reason: "policy denied execution" };
+				},
+				speculativeToolExecution: deferringHost,
+			});
 
 			expect(speculativeExecutions).toBe(0);
 			expect(ordinaryExecutions).toBe(0);
-		}
-	});
+		},
+	);
 
 	it("normalizes malformed speculative results before persisting them", async () => {
-		const schema = type({ value: "string" });
-		const tool: AgentTool<typeof schema> = {
-			name: "malformed",
-			label: "Malformed",
-			description: "Returns a malformed speculative result",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-					async execute() {
-						// Deliberately malformed at runtime (still typechecks via cast):
-						// content must be an array but arrives as a string.
-						const malformed = { content: "not-an-array" } as unknown as SpeculativePhysicalOutcome["result"];
-						return { kind: "result", result: malformed, isError: false };
-					},
-				},
+		// Deliberately malformed at runtime: content must be an array but arrives as a string.
+		const malformed = { content: "not-an-array" } as unknown as SpeculativePhysicalOutcome["result"];
+		const observed: Array<{ content: unknown; isError: boolean }> = [];
+		await runLoop({
+			tools: [speculativeTool("malformed", async () => ({ kind: "result", result: malformed, isError: false }))],
+			responses: [{ content: [call("malformed", { value: "run" }, "malformed-1")] }, DONE],
+			afterToolCall: async ({ result, isError }) => {
+				observed.push({ content: result.content, isError });
 			},
-			async execute() {
-				throw new Error("ordinary execution must not run for a claimed speculation");
-			},
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [{ type: "toolCall", id: "malformed-1", name: "malformed", arguments: { value: "run" } }],
-				},
-				{ content: ["done"] },
-			],
+			speculativeToolExecution: { enabled: true },
 		});
-		let observed: { content: unknown; isError: unknown } | undefined;
-		await agentLoop(
-			[createUserMessage("run")],
-			{ systemPrompt: [""], messages: [], tools: [tool] },
-			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				afterToolCall: async ({ result, isError }) => {
-					observed = { content: result.content, isError };
-				},
-				speculativeToolExecution: { enabled: true },
-			},
-			undefined,
-			mock.stream,
-		).result();
 
-		if (!observed) throw new Error("expected the tool turn to complete");
-		expect(Array.isArray(observed.content)).toBe(true);
-		expect(observed.isError).toBe(true);
+		expect(observed).toHaveLength(1);
+		expect(Array.isArray(observed[0].content)).toBe(true);
+		expect(observed[0].isError).toBe(true);
 	});
 
 	it("discards host-deferred work when beforeToolCall mutates validated arguments in place", async () => {
-		const schema = type({ value: "string" });
 		let speculativeExecutions = 0;
 		const ordinaryArguments: string[] = [];
-		const tool: AgentTool<typeof schema> = {
-			name: "rewritten",
-			label: "Rewritten",
-			description: "Exercises final-argument reconciliation",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: ({ args }) =>
-						typeof args.value === "string"
-							? {
-									eligible: true,
-									effect: {
-										kind: "local_read",
-										resources: [{ scheme: "file", path: args.value, access: "read" }],
-									},
-								}
-							: { eligible: false, reason: "value must be a string" },
-					async execute() {
-						speculativeExecutions++;
-						return { kind: "result", result: { content: [] }, isError: false };
-					},
-				},
+		const rewritten = speculativeTool(
+			"rewritten",
+			async () => {
+				speculativeExecutions++;
+				return pureResult;
 			},
-			async execute(_toolCallId, args) {
-				ordinaryArguments.push(args.value);
-				return { content: [] };
-			},
-		};
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "toolCall", id: "rewritten-1", name: "rewritten", arguments: { value: "before" } }] },
-				{ content: ["done"] },
-			],
-		});
-
-		await agentLoop(
-			[createUserMessage("run")],
-			{ systemPrompt: [""], messages: [], tools: [tool] },
 			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				beforeToolCall: async ({ args }) => {
-					args.value = "after";
-				},
-				speculativeToolExecution: {
-					enabled: true,
-					host: { authorize: () => ({ allowed: true, deferBeforeToolCall: true }) },
+				assess: ({ args }) =>
+					typeof args.value === "string"
+						? {
+								eligible: true,
+								effect: {
+									kind: "local_read",
+									resources: [{ scheme: "file", path: args.value, access: "read" }],
+								},
+							}
+						: { eligible: false, reason: "value must be a string" },
+				async execute(_toolCallId, args) {
+					ordinaryArguments.push(args.value);
+					return { content: [] };
 				},
 			},
-			undefined,
-			mock.stream,
-		).result();
+		);
+		await runLoop({
+			tools: [rewritten],
+			responses: [{ content: [call("rewritten", { value: "before" }, "rewritten-1")] }, DONE],
+			beforeToolCall: async ({ args }) => {
+				args.value = "after";
+			},
+			speculativeToolExecution: deferringHost,
+		});
 
 		expect(speculativeExecutions).toBe(0);
 		expect(ordinaryArguments).toEqual(["after"]);
 	});
 
 	it("reconciles host-deferred candidates with the transformed execution arguments", async () => {
-		const schema = type({ value: "string" });
 		const speculativeArguments: string[] = [];
 		const ordinaryArguments: string[] = [];
-		const tool: AgentTool<typeof schema> = {
-			name: "transformed",
-			label: "Transformed",
-			description: "Uses transformed arguments for speculative reconciliation",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: ({ args }) =>
-						args.value === "after"
-							? { eligible: true, effect: { kind: "pure" } }
-							: { eligible: false, reason: "expected transformed arguments" },
-					async execute({ args }) {
-						speculativeArguments.push(String(args.value));
-						return {
-							kind: "result",
-							result: { content: [{ type: "text", text: "speculative result" }] },
-							isError: false,
-						};
-					},
-				},
+		const transformed = speculativeTool(
+			"transformed",
+			async ({ args }) => {
+				speculativeArguments.push(String(args.value));
+				return {
+					kind: "result",
+					result: { content: [{ type: "text", text: "speculative result" }] },
+					isError: false,
+				};
 			},
-			async execute(_toolCallId, args) {
-				ordinaryArguments.push(args.value);
-				return { content: [{ type: "text", text: "ordinary result" }] };
-			},
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "transformed-1", name: "transformed", arguments: { value: "before" } },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-
-		await agentLoop(
-			[createUserMessage("run")],
-			{ systemPrompt: [""], messages: [], tools: [tool] },
 			{
-				model: mock.model,
-				convertToLlm: identityConverter,
-				transformToolCallArguments: args => ({ ...args, value: "after" }),
-				speculativeToolExecution: {
-					enabled: true,
-					host: { authorize: () => ({ allowed: true, deferBeforeToolCall: true }) },
+				assess: ({ args }) =>
+					args.value === "after"
+						? { eligible: true, effect: { kind: "pure" } }
+						: { eligible: false, reason: "expected transformed arguments" },
+				async execute(_toolCallId, args) {
+					ordinaryArguments.push(args.value);
+					return { content: [{ type: "text", text: "ordinary result" }] };
 				},
 			},
-			undefined,
-			mock.stream,
-		).result();
+		);
+		await runLoop({
+			tools: [transformed],
+			responses: [{ content: [call("transformed", { value: "before" }, "transformed-1")] }, DONE],
+			transformToolCallArguments: args => ({ ...args, value: "after" }),
+			speculativeToolExecution: deferringHost,
+		});
 
 		expect(speculativeArguments).toEqual(["after"]);
 		expect(ordinaryArguments).toEqual([]);
 	});
 
 	it("falls back from a structured error returned by direct speculative execution", async () => {
-		const schema = type({ value: "string" });
 		let speculativeExecutions = 0;
-		const tool: AgentTool<typeof schema> = {
-			name: "transient",
-			label: "Transient",
-			description: "Returns one speculative error",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-					async execute() {
-						speculativeExecutions++;
-						return {
-							kind: "result",
-							result: { content: [{ type: "text", text: "temporary failure" }], isError: true },
-							isError: true,
-						};
-					},
-				},
-			},
-			async execute() {
-				return { content: [{ type: "text", text: "recovered" }] };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const loopConfig: AgentLoopConfig = {
-			model: createMockModel({ responses: [] }).model,
-			convertToLlm: identityConverter,
-		};
-		const coordinator = new SpeculativeOperationCoordinator({ enabled: true }, { context, loopConfig });
-		const toolCall = {
-			type: "toolCall" as const,
-			id: "transient-1",
-			name: "transient",
-			arguments: { value: "run" },
-		};
+		const transient = speculativeTool("transient", async () => {
+			speculativeExecutions++;
+			return {
+				kind: "result",
+				result: { content: [{ type: "text", text: "temporary failure" }], isError: true },
+				isError: true,
+			};
+		});
+		const { context, loopConfig, coordinator } = coordinatorFor([transient]);
+		const toolCall = call("transient", { value: "run" }, "transient-1");
 
 		coordinator.admitFinalized(context, toolCall, loopConfig, undefined);
 		await coordinator.finalizeAdmissions();
 
-		await expect(coordinator.claim(tool, toolCall, { value: "run" })).resolves.toBeUndefined();
+		await expect(coordinator.claim(transient, toolCall, { value: "run" })).resolves.toBeUndefined();
 		expect(speculativeExecutions).toBe(1);
 		await coordinator.close("test complete");
 	});
 
 	it("does not attach a coordinator whose final calls were discarded", async () => {
-		const schema = type({ value: "string" });
-		const tool: AgentTool<typeof schema> = {
-			name: "discarded",
-			label: "Discarded",
-			description: "Returns a value",
-			parameters: schema,
-			speculation: {
-				finalized: {
-					assess: () => ({ eligible: true, effect: { kind: "pure" } }),
-					async execute() {
-						return { kind: "result", result: { content: [] }, isError: false };
-					},
-				},
-			},
-			async execute() {
-				return { content: [] };
-			},
-		};
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
-		const loopConfig: AgentLoopConfig = {
-			model: createMockModel({ responses: [] }).model,
-			convertToLlm: identityConverter,
-		};
-		const coordinator = new SpeculativeOperationCoordinator({ enabled: true }, { context, loopConfig });
-		const toolCall = {
-			type: "toolCall" as const,
-			id: "discarded-1",
-			name: "discarded",
-			arguments: { value: "run" },
-		};
-		coordinator.admitFinalized(context, toolCall, loopConfig, undefined);
+		const discarded = speculativeTool("discarded", async () => pureResult);
+		const { context, loopConfig, coordinator } = coordinatorFor([discarded]);
+		coordinator.admitFinalized(context, call("discarded", { value: "run" }, "discarded-1"), loopConfig, undefined);
 
 		await coordinator.reconcileFinalCalls(new Map());
 		const message = createAssistantMessage([]);
@@ -8669,23 +3936,21 @@ describe("speculative tool execution", () => {
 		expect(SpeculativeOperationCoordinator.take(message)).toBeUndefined();
 		await coordinator.close("test complete");
 	});
+
 	it("discards stream sessions whose final arguments changed", async () => {
 		const coordinator = new SpeculativeOperationCoordinator({ enabled: true });
 		const discarded: string[] = [];
 		expect(
 			coordinator.registerStreamSession("stream-1", {
-				update() {},
-				finalize() {},
-				commit() {},
+				...noopSession,
 				async discard(reason: string) {
 					discarded.push(reason);
 				},
 				matchesFinalArgs: args => args.code === "original",
 			}),
 		).toBe(true);
-		const callFor = (code: string) =>
-			new Map([["stream-1", { type: "toolCall" as const, id: "stream-1", name: "eval", arguments: { code } }]]);
-		// Unchanged arguments retain the session.
+		const callFor = (code: string) => new Map([["stream-1", call("eval", { code }, "stream-1")]]);
+
 		await coordinator.reconcileFinalCalls(callFor("original"));
 		expect(discarded).toEqual([]);
 		// A hook rewrite that keeps the ID discards the stale plan.
@@ -8699,9 +3964,7 @@ describe("speculative tool execution", () => {
 		const coordinator = new SpeculativeOperationCoordinator({ enabled: true });
 		expect(
 			coordinator.registerStreamSession("late-stream", {
-				update() {},
-				finalize() {},
-				commit() {},
+				...noopSession,
 				async discard() {
 					await cleanup.promise;
 				},

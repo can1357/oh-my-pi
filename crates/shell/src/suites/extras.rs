@@ -43,6 +43,7 @@ fn session_in(dir: &Path, extra: &[(&str, &str)]) -> Session {
 		fs:              Box::new(crate::sys::StdFs::default()),
 		vfs:             None,
 		runtime:         tokio::runtime::Handle::current(),
+		extras:          None,
 		output_decoding: None,
 	})
 	.unwrap()
@@ -525,6 +526,7 @@ async fn utilities_read_provider_files() {
 		fs:              Box::new(vfs.clone()),
 		vfs:             Some(vfs),
 		runtime:         tokio::runtime::Handle::current(),
+		extras:          None,
 		output_decoding: None,
 	})
 	.unwrap();

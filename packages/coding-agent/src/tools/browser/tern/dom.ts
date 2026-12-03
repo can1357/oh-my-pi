@@ -1,12 +1,10 @@
 /**
- * Native DOM reads of a Tern whose engine answers them (the `dom` browser op,
- * listed in the welcome's `ops`): the read protocol's request and reply
- * shapes (`snapshot`, `resolve`, `query`, `wait`), the reply check, and the
- * pure mappings between the tab API's shapes (selectors, observations) and the
- * protocol's. The engine only reads: nothing is evaluated, injected or
- * stamped in the page, and every action stays trusted `input`.
+ * Native DOM reads of a Tern whose engine answers them (the `dom` browser op, listed in the welcome's `ops`): the read
+ * protocol's request and reply shapes (`snapshot`, `resolve`, `query`, `wait`), the reply check, and the pure mappings
+ * between the tab API's shapes and the protocol's. The engine only reads: nothing is evaluated, injected or stamped in
+ * the page, and every action stays trusted `input`.
  */
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../../tool-errors";
 import { parseRoleSelector, type RoleQuery } from "../query-handlers";
 import type { Observation, ObservationEntry } from "../tab-protocol";
@@ -17,17 +15,14 @@ import { TernError } from "./wire";
 /** Attribute the page kit stamps handle tokens on; the bridge between kit elements and engine refs. */
 export const HANDLE_ATTRIBUTE = "data-omp-tern-handle";
 
-/**
- * An engine node: valid while the node lives in its web process, never reused.
- * A dead ref reads as `detached`, never as another node.
- */
+/** An engine node: valid while the node lives in its web process, never reused (a dead ref reads as `detached`). */
 export type DomRef = string;
 
 /** `[x, y]` in CSS px of the main frame's viewport (the space pointer and wheel input use). */
-export type DomPoint = [x: number, y: number];
+type DomPoint = [x: number, y: number];
 
 /** `[x, y, width, height]` in CSS px of the main frame's viewport. */
-export type DomRect = [x: number, y: number, width: number, height: number];
+type DomRect = [x: number, y: number, width: number, height: number];
 
 /** Per-node extras a `query` adds on request. */
 export type DomInclude = "text" | "html" | "value" | "attributes" | "checked";
@@ -47,32 +42,14 @@ export interface DomNode {
 	/** A frame owner; its document's nodes are its `children`. */
 	frame?: boolean;
 	children?: DomNode[];
-	/** Rendered text (`include: "text"`). */
+	/** Rendered text, outer HTML, every attribute, and checked state (checkable nodes only), each on `include`. */
 	text?: string;
-	/** Outer HTML (`include: "html"`). */
 	html?: string;
-	/** Every attribute (`include: "attributes"`). */
 	attributes?: Record<string, string>;
-	/** Checked state of a checkable node (`include: "checked"`); absent on any other node. */
 	checked?: boolean | "mixed";
 }
 
-/** The wheel that brings a node into view: dispatch it at `at`, then resolve again. */
-export interface DomScroll {
-	at: DomPoint;
-	dx: number;
-	dy: number;
-}
-
-export interface DomSnapshotRequest {
-	read: "snapshot";
-	root?: DomRef;
-	includeAll?: boolean;
-	viewportOnly?: boolean;
-	limit?: number;
-}
-
-export interface DomSnapshot {
+interface DomSnapshot {
 	url: string;
 	title: string;
 	viewport: { width: number; height: number; scale: number };
@@ -84,37 +61,17 @@ export interface DomSnapshot {
 /** What `resolve` checks actionability for; `none` only requires a rendered node with a point in view. */
 export type DomResolveAction = "click" | "hover" | "type" | "none";
 
-export interface DomResolveRequest {
-	read: "resolve";
-	ref: DomRef;
-	action?: DomResolveAction;
-	/** Consecutive rendering updates the rect must stay identical for; `0` skips the check. */
-	stable?: number;
-	/** How long the engine waits for a stable rect, in ms. */
-	timeout?: number;
-}
-
-/** Outcome of a `resolve`, in the order the engine checks them. */
-export type DomResolveState =
-	| "detached"
-	| "hidden"
-	| "disabled"
-	| "notEditable"
-	| "offViewport"
-	| "unstable"
-	| "covered"
-	| "ok";
-
 export interface DomResolved {
-	state: DomResolveState;
+	/** Outcome, in the order the engine checks them. */
+	state: "detached" | "hidden" | "disabled" | "notEditable" | "offViewport" | "unstable" | "covered" | "ok";
 	/** The node without `children`; absent only when `detached`. */
 	node?: DomNode;
 	/** Where to click or hover (`ok`), or where the hit test landed elsewhere (`covered`). */
 	point?: DomPoint;
 	/** The visible part of the node (`ok`). */
 	rect?: DomRect;
-	/** `offViewport`: the wheel to send. `covered`: a wheel that would centre the node, worth one retry. */
-	scroll?: DomScroll;
+	/** `offViewport`: the wheel to send at `at`, then resolve again. `covered`: a centring wheel worth one retry. */
+	scroll?: { at: DomPoint; dx: number; dy: number };
 	coveredBy?: DomNode;
 }
 
@@ -136,10 +93,6 @@ export interface DomQuery {
 	include?: DomInclude[];
 }
 
-export interface DomQueryRequest extends DomQuery {
-	read: "query";
-}
-
 /** Matches in document order, without `children`; `total` counts all of them before `limit`. */
 export interface DomMatches {
 	nodes: DomNode[];
@@ -148,36 +101,27 @@ export interface DomMatches {
 
 export type DomWaitState = "visible" | "attached" | "hidden" | "detached";
 
-export interface DomWaitRequest {
-	read: "wait";
-	for: DomQuery;
-	state?: DomWaitState;
-	timeout?: number;
-}
-
-/** A timeout is `matched: false`, not an error; `nodes` lists the matches of an `attached`/`visible` wait. */
-export interface DomWaited {
-	matched: boolean;
-	nodes?: DomNode[];
-}
-
-export type DomRequest = DomSnapshotRequest | DomResolveRequest | DomQueryRequest | DomWaitRequest;
+export type DomRequest =
+	| { read: "snapshot"; root?: DomRef; includeAll?: boolean; viewportOnly?: boolean; limit?: number }
+	/** `stable`: rendering updates the rect must stay identical for (`0` skips); `timeout`: ms to wait for it. */
+	| { read: "resolve"; ref: DomRef; action?: DomResolveAction; stable?: number; timeout?: number }
+	| (DomQuery & { read: "query" })
+	| { read: "wait"; for: DomQuery; state?: DomWaitState; timeout?: number };
 
 interface DomReplies {
 	snapshot: DomSnapshot;
 	resolve: DomResolved;
 	query: DomMatches;
-	wait: DomWaited;
+	/** A timeout is `matched: false`, not an error; `nodes` lists the matches of an `attached`/`visible` wait. */
+	wait: { matched: boolean; nodes?: DomNode[] };
 }
 
 /** The reply of request `R`. */
 export type DomReply<R extends DomRequest> = DomReplies[R["read"]];
 
 /**
- * The engine's reply to `request` out of the `dom` op's `ok`. An
- * `{ error: { kind, message } }` reply (unknown read, malformed field, bad
- * selector) throws a {@link TernError} carrying the engine's message.
- * `product` names the backend in the error for a reply that is no object.
+ * The engine's reply to `request` out of the `dom` op's `ok`. An `{ error: { kind, message } }` reply throws a
+ * {@link TernError} carrying the engine's message; `product` names the backend for a reply that is no object.
  */
 export function domReply<R extends DomRequest>(product: string, request: R, answer: unknown): DomReply<R> {
 	if (!isRecord(answer)) {
@@ -194,10 +138,8 @@ export function domReply<R extends DomRequest>(product: string, request: R, answ
 type ReferenceEngine = "ariaRef" | "id";
 
 /**
- * The query matching what `selector` selects. Reads pierce shadow roots, so
- * `pierce/` is plain CSS; `aria/` compares names exactly as the kit does and
- * may name no role; the semantic handlers keep their substring matching
- * (`testid/` its equality).
+ * The query matching what `selector` selects. Reads pierce shadow roots, so `pierce/` is plain CSS; `aria/` compares
+ * names exactly as the kit does and may name no role; the semantic handlers keep substring matching (`testid/` equality).
  */
 export function domQueryFor(selector: Exclude<TernSelector, { engine: ReferenceEngine }>): DomQuery {
 	switch (selector.engine) {
@@ -219,7 +161,7 @@ export function domQueryFor(selector: Exclude<TernSelector, { engine: ReferenceE
 			try {
 				role = parseRoleSelector(selector.query);
 			} catch (error) {
-				throw new ToolError(error instanceof Error ? error.message : String(error));
+				throw new ToolError(errorMessage(error));
 			}
 			return {
 				by: "role",
@@ -265,8 +207,17 @@ const STRUCTURAL_ROLES: Readonly<Record<string, true>> = { generic: true, none: 
 const INTERACTIVE_ROLE_SET: ReadonlySet<string> = new Set(INTERACTIVE_ROLES);
 
 /** Engine states an observation passes through as they are, in the order the other backends list them. */
-const PLAIN_STATES = ["required", "readonly", "multiselectable", "multiline", "modal", "focused"] as const;
-const EXTRA_STATES = ["invalid", "haspopup", "busy"] as const;
+const PLAIN_STATES = [
+	"required",
+	"readonly",
+	"multiselectable",
+	"multiline",
+	"modal",
+	"focused",
+	"invalid",
+	"haspopup",
+	"busy",
+] as const;
 
 /** The node's engine states in the observation vocabulary (`checked=true`, `expanded=false`, `disabled`, …). */
 function observationStates(node: DomNode): string[] {
@@ -282,7 +233,6 @@ function observationStates(node: DomNode): string[] {
 	if (has.has("expanded")) states.push("expanded=true");
 	else if (has.has("collapsed")) states.push("expanded=false");
 	for (const state of PLAIN_STATES) if (has.has(state)) states.push(state);
-	for (const state of EXTRA_STATES) if (has.has(state)) states.push(state);
 	return states;
 }
 
@@ -303,9 +253,8 @@ export interface DomObservation {
 }
 
 /**
- * Map a snapshot's forest to observation entries, depth-first; ids number
- * the entries from 1. Text leaves are skipped. `compact` drops unnamed
- * structural wrappers with nothing interactive in them.
+ * Map a snapshot's forest to observation entries, depth-first, ids from 1, text leaves skipped. `compact` drops
+ * unnamed structural wrappers with nothing interactive in them.
  */
 export function observationFrom(snapshot: DomSnapshot, opts: { compact: boolean }): DomObservation {
 	const collected: Array<{ node: DomNode; ref: DomRef; drop: boolean }> = [];
@@ -314,9 +263,7 @@ export function observationFrom(snapshot: DomSnapshot, opts: { compact: boolean 
 		const item = { node, ref: node.ref, drop: false };
 		collected.push(item);
 		let below = false;
-		for (const child of node.children ?? []) {
-			if (visit(child)) below = true;
-		}
+		for (const child of node.children ?? []) below = visit(child) || below;
 		const interactive = isInteractive(node);
 		item.drop = opts.compact && !node.name && !interactive && !below && STRUCTURAL_ROLES[node.role] === true;
 		return interactive || below;
@@ -364,11 +311,7 @@ export function describeDomNode(node: DomNode): string {
 	return `${tag}${role}${node.name ? ` ${JSON.stringify(node.name)}` : ""}`;
 }
 
-/**
- * The inner HTML of a node whose outer HTML is `outer` (the reads report
- * outer HTML only): the text between its start tag and its end tag, empty for
- * a void element.
- */
+/** The inner HTML of a node whose outer HTML is `outer` (reads report outer HTML only); empty for a void element. */
 export function innerHtmlOf(outer: string, tag: string): string {
 	// Serialized attribute values are always double-quoted, with `"` inside them escaped.
 	let quoted = false;
@@ -405,11 +348,9 @@ function cssStringContent(value: string): string {
 }
 
 /**
- * A CSS selector matching `node` by its tag and attributes: the candidates
- * the page kit marks when a kit-only helper has to reach a node the engine
- * named. It may match other elements too; the engine says which candidate is
- * the node. Attributes CSS cannot name plainly, long values and the handle
- * attribute itself are left out.
+ * A CSS selector matching `node` by its tag and attributes: the candidates the page kit marks when a kit-only helper
+ * has to reach a node the engine named (the engine says which candidate is the node). Attributes CSS cannot name
+ * plainly, long values and the handle attribute itself are left out.
  */
 export function domCandidateSelector(node: DomNode): string {
 	let selector = node.tag && SIMPLE_NAME.test(node.tag) ? node.tag : "*";

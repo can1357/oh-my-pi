@@ -27,34 +27,19 @@ import {
 	releaseTabsForOwner,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
+import { browserHarness, resultText, toolSession } from "../helpers/Ucodingagen5";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
-function makeSession(ownerId?: string): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: true,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		getEvalKernelOwnerId: ownerId ? () => ownerId : undefined,
-		settings: Settings.isolated({ "browser.enabled": true }),
-	};
-}
-
-function mockCmuxClient(): void {
-	spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-	spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
+function mockCmuxClient(close?: () => Promise<Record<string, unknown>>) {
 	let openCount = 0;
-	spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-		async (method: string): Promise<Record<string, unknown>> => {
-			if (method === "browser.open_split") {
-				openCount++;
-				return { surface_id: `surface-${openCount}`, url: "about:blank" };
-			}
-			return {};
-		},
-	);
+	const connect = spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
+	const disconnect = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
+	spyOn(CmuxSocketClient.prototype, "request").mockImplementation(async method => {
+		if (method === "browser.open_split") return { surface_id: `surface-${++openCount}`, url: "about:blank" };
+		if (method === "surface.close" && close) return close();
+		return {};
+	});
+	return { connect, disconnect };
 }
 
 function makeKind(socketSuffix: string): CmuxKind {
@@ -68,84 +53,30 @@ async function drainAllTabs(): Promise<void> {
 	}
 }
 
-describe("browser lifecycle — aborted open must not leak a browser handle", () => {
-	afterEach(async () => {
-		await drainAllTabs();
-	});
+afterEach(async () => {
+	await drainAllTabs();
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
 
-	it("disposes a cmux browser whose launch resolved after the caller aborted", async () => {
-		const gate = Promise.withResolvers<void>();
-		const connectSpy = spyOn(CmuxSocketClient.prototype, "connect").mockImplementation(async () => {
-			await gate.promise;
-		});
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-
-		try {
-			const kind = makeKind("abort-orphan");
-			const controller = new AbortController();
-			const pending = acquireBrowser(kind, { cwd: "/tmp", signal: controller.signal });
-			// The reporter's scenario: abort fires while the launch is in flight.
-			controller.abort();
-			// The launch resolves *after* the abort has been observed by the caller.
-			gate.resolve();
-
-			await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
-			expect(connectSpy).toHaveBeenCalledTimes(1);
-			// The freshly-launched browser MUST be torn down before publication so it
-			// does not sit at refCount:0 in the global map, leaking a live cmux socket
-			// (or, for headless, a live Chromium process) that no `releaseAllTabs`
-			// / `dropHeadlessTabs` walk would ever reap.
-			expect(closeSpy).toHaveBeenCalledTimes(1);
-			expect(getBrowsersMapForTest().size).toBe(0);
-		} finally {
-			connectSpy.mockRestore();
-			closeSpy.mockRestore();
-		}
-	});
-
-	it("does not launch at all when the signal was already aborted", async () => {
-		const connectSpy = spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		const closeSpy = spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		try {
-			const kind = makeKind("preaborted");
-			const controller = new AbortController();
-			controller.abort();
-			await expect(acquireBrowser(kind, { cwd: "/tmp", signal: controller.signal })).rejects.toBeInstanceOf(
-				ToolAbortError,
-			);
-			// Not called: pre-abort short-circuit fires before openBrowserHandle.
-			expect(connectSpy).not.toHaveBeenCalled();
-			expect(closeSpy).not.toHaveBeenCalled();
-			expect(getBrowsersMapForTest().size).toBe(0);
-		} finally {
-			connectSpy.mockRestore();
-			closeSpy.mockRestore();
-		}
-	});
+it.each([true, false])("rejects aborted open without leaving a browser (already aborted: %p)", async already => {
+	const gate = Promise.withResolvers<void>();
+	const { connect, disconnect } = mockCmuxClient();
+	connect.mockImplementation(() => gate.promise);
+	const controller = new AbortController();
+	if (already) controller.abort();
+	const pending = acquireBrowser(makeKind("abort"), { cwd: "/tmp", signal: controller.signal });
+	controller.abort();
+	gate.resolve();
+	await expect(pending).rejects.toBeInstanceOf(ToolAbortError);
+	expect(connect).toHaveBeenCalledTimes(already ? 0 : 1);
+	expect(disconnect).toHaveBeenCalledTimes(already ? 0 : 1);
+	expect(getBrowsersMapForTest().size).toBe(0);
 });
 
 describe("browser lifecycle — session-scoped teardown reaps owned tabs", () => {
-	afterEach(async () => {
-		await drainAllTabs();
-	});
-
 	it("acquireTab records ownerSessionId and releaseTabsForOwner tears down only that session's tabs", async () => {
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		let openCount = 0;
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-			async (method: string): Promise<Record<string, unknown>> => {
-				if (method === "browser.open_split") {
-					openCount++;
-					return { surface_id: `surface-${openCount}`, url: "about:blank" };
-				}
-				if (method === "browser.wait") return {};
-				if (method === "surface.close") return {};
-				if (method === "browser.snapshot" || method === "browser.geometry") return {};
-				if (method === "browser.eval") return {};
-				return {};
-			},
-		);
+		mockCmuxClient();
 
 		const kindA = makeKind("owner-a");
 		const kindB = makeKind("owner-b");
@@ -172,14 +103,7 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 	});
 
 	it("acquireTab reusing an existing tab preserves the original owner", async () => {
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(
-			async (method: string): Promise<Record<string, unknown>> => {
-				if (method === "browser.open_split") return { surface_id: "surface-reuse", url: "about:blank" };
-				return {};
-			},
-		);
+		mockCmuxClient();
 
 		const kind = makeKind("reuse");
 		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
@@ -203,76 +127,31 @@ describe("browser lifecycle — session-scoped teardown reaps owned tabs", () =>
 		expect(getTabsMapForTest().has("reuse-tab")).toBe(false);
 	});
 
-	it("browser.close({ all: true }) releases only the calling agent's tabs (#15975)", async () => {
-		mockCmuxClient();
-
-		const kind = makeKind("subagent-close-all");
-		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
-
-		await acquireTab("parent-tab", browser, {
-			timeoutMs: 1_000,
-			ownerSessionId: "agent-parent",
-			persist: true,
-		});
-		await acquireTab("subagent-tab", browser, {
-			timeoutMs: 1_000,
-			ownerSessionId: "agent-subagent",
-		});
-
-		const subagentSession = makeSession("agent-subagent");
-		const result = await createBrowserPrelude(subagentSession).invoke(
-			{ action: "close", all: true },
-			{ session: subagentSession, toolCallId: "test-subagent-close" },
-		);
-
-		expect(result.content).toEqual([{ type: "text", text: "Released 1 managed tab" }]);
-		expect(getTabsMapForTest().has("subagent-tab")).toBe(false);
-		expect(getTabsMapForTest().has("parent-tab")).toBe(true);
-	});
-
-	it("browser.close({ all: true }) from a caller with no owner id releases every tab", async () => {
-		mockCmuxClient();
-
-		const kind = makeKind("unowned-close-all");
-		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
-
-		await acquireTab("tab-1", browser, {
-			timeoutMs: 1_000,
-			ownerSessionId: "session-1",
-		});
-		await acquireTab("tab-2", browser, {
-			timeoutMs: 1_000,
-			ownerSessionId: "session-2",
-		});
-
-		const unownedSession = makeSession();
-		const result = await createBrowserPrelude(unownedSession).invoke(
-			{ action: "close", all: true },
-			{ session: unownedSession, toolCallId: "test-unowned-close" },
-		);
-
-		expect(result.content).toEqual([{ type: "text", text: "Released 2 managed tabs" }]);
-		expect(getTabsMapForTest().size).toBe(0);
-	});
+	it.each(["agent-subagent", undefined])(
+		"releases owned tabs for browser.close(all), owner %p (#15975)",
+		async owner => {
+			mockCmuxClient();
+			const browser = await acquireBrowser(makeKind("close-all"), { cwd: "/tmp" });
+			await acquireTab("parent-tab", browser, { timeoutMs: 1_000, ownerSessionId: "agent-parent", persist: true });
+			await acquireTab("subagent-tab", browser, { timeoutMs: 1_000, ownerSessionId: "agent-subagent" });
+			const session = toolSession("/tmp", {
+				hasUI: true,
+				getEvalKernelOwnerId: owner ? () => owner : undefined,
+				settings: Settings.isolated({ "browser.enabled": true }),
+			});
+			const { invoke } = browserHarness(session);
+			const result = await invoke({ action: "close", all: true });
+			expect(resultText(result)).toBe(owner ? "Released 1 managed tab" : "Released 2 managed tabs");
+			expect([...getTabsMapForTest().keys()]).toEqual(owner ? ["parent-tab"] : []);
+		},
+	);
 });
 
 describe("browser lifecycle — close deadlines", () => {
-	afterEach(async () => {
-		vi.useRealTimers();
-		vi.restoreAllMocks();
-		await drainAllTabs();
-	});
-
 	it("rejects a stuck close with the backend, tab, and pending resource", async () => {
 		vi.useFakeTimers();
-		spyOn(CmuxSocketClient.prototype, "connect").mockResolvedValue(undefined);
-		spyOn(CmuxSocketClient.prototype, "close").mockImplementation(() => undefined);
 		const stuck = Promise.withResolvers<Record<string, unknown>>();
-		spyOn(CmuxSocketClient.prototype, "request").mockImplementation(async method => {
-			if (method === "browser.open_split") return { surface_id: "probe-surface", url: "about:blank" };
-			if (method === "surface.close") return await stuck.promise;
-			return {};
-		});
+		mockCmuxClient(() => stuck.promise);
 
 		const kind: CmuxKind = { kind: "cmux", socketPath: "/tmp/omp-close-deadline.sock" };
 		const browser = await acquireBrowser(kind, { cwd: "/tmp" });
@@ -282,7 +161,7 @@ describe("browser lifecycle — close deadlines", () => {
 		vi.advanceTimersByTime(100);
 
 		await expect(close).rejects.toThrow(
-			'Timed out after 100ms closing cmux browser tab "probe"; pending resource: cmux surface "probe-surface" (surface.close)',
+			'Timed out after 100ms closing cmux browser tab "probe"; pending resource: cmux surface "surface-1" (surface.close)',
 		);
 		expect(getTabsMapForTest().has("probe")).toBe(false);
 		expect(getBrowsersMapForTest().size).toBe(0);

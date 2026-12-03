@@ -1,63 +1,86 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, Tool } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { ollamaCloudModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/ollama";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
+import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { modelSpec, ollamaChat, ollamaHost } from "./helpers/tcatalog2";
 
 const originalApiKey = Bun.env.OLLAMA_CLOUD_API_KEY;
 
-const cloudModel: Model<"ollama-chat"> = buildModel({
-	id: "gpt-oss:120b",
-	name: "GPT OSS 120B",
-	api: "ollama-chat",
-	provider: "ollama-cloud",
-	baseUrl: "https://ollama.com",
-	reasoning: true,
-	input: ["text", "image"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 262_144,
-	maxTokens: 8_192,
+afterEach(() => {
+	if (originalApiKey === undefined) delete Bun.env.OLLAMA_CLOUD_API_KEY;
+	else Bun.env.OLLAMA_CLOUD_API_KEY = originalApiKey;
 });
+
+const cloudModel: Model<"ollama-chat"> = buildModel(
+	modelSpec("gpt-oss:120b", "ollama-chat", "ollama-cloud", {
+		baseUrl: "https://ollama.com",
+		input: ["text", "image"],
+		contextWindow: 262_144,
+		maxTokens: 8_192,
+	}),
+);
 
 const readFileTool = {
 	name: "read_file",
 	description: "Read a file from disk",
-	parameters: {
-		type: "object",
-		required: ["path"],
-		properties: {
-			path: { type: "string" },
-		},
-	} as never,
+	parameters: { type: "object", required: ["path"], properties: { path: { type: "string" } } } as never,
 } satisfies Tool;
 
-function createNdjsonResponse(lines: unknown[]): Response {
-	const body = `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
-	const encoder = new TextEncoder();
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(encoder.encode(body));
-			controller.close();
-		},
-	});
-	return new Response(stream, {
-		status: 200,
-		headers: { "content-type": "application/x-ndjson" },
-	});
+const userTurn = (content: string): Context => ({ messages: [{ role: "user", content, timestamp: Date.now() }] });
+const readReadmeCall = { type: "toolCall" as const, id: "tool-1", name: "read_file", arguments: { path: "README.md" } };
+const wireReadmeCall = { type: "function", function: { name: "read_file", arguments: { path: "README.md" } } };
+
+/** A replayed tool round: user turn, assistant tool call (with `assistantContent`), tool result. */
+function toolRound(
+	user: Context["messages"][number]["content"],
+	assistantContent: AssistantMessage["content"],
+): Context {
+	return {
+		messages: [
+			{ role: "user", content: user, timestamp: Date.now() } as Context["messages"][number],
+			{
+				role: "assistant",
+				content: assistantContent,
+				api: "ollama-chat",
+				provider: "ollama-cloud",
+				model: "gpt-oss:120b",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			},
+			{
+				role: "toolResult",
+				toolCallId: "tool-1",
+				toolName: "read_file",
+				content: [{ type: "text", text: "README contents" }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+		],
+		tools: [readFileTool],
+	};
 }
 
-afterEach(() => {
-	if (originalApiKey === undefined) {
-		delete Bun.env.OLLAMA_CLOUD_API_KEY;
-	} else {
-		Bun.env.OLLAMA_CLOUD_API_KEY = originalApiKey;
-	}
-	vi.restoreAllMocks();
-});
+async function discover(
+	ids: readonly (string | { name?: string; model?: string })[],
+	show?: (model: string) => Record<string, unknown> | Response,
+) {
+	const host = ollamaHost(ids, show);
+	const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key", fetch: host.fetch });
+	return { host, options, models: (await options.fetchDynamicModels?.()) ?? [] };
+}
 
 describe("ollama-cloud provider support", () => {
 	test("resolves OLLAMA_CLOUD_API_KEY from environment", () => {
@@ -66,260 +89,96 @@ describe("ollama-cloud provider support", () => {
 	});
 
 	test("discovers ollama-cloud models from native cloud endpoints", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input, init) => {
-			const url = String(input);
-			const headers = new Headers(init?.headers);
-			expect(headers.get("Authorization")).toBe("Bearer cloud-test-key");
-			if (url === "https://ollama.com/api/tags") {
-				return new Response(
-					JSON.stringify({
-						models: [{ name: "gpt-oss:120b" }, { model: "qwen3:32b", name: "Qwen 3 32B" }],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			if (url === "https://ollama.com/api/show") {
-				const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
-				if (body.model === "gpt-oss:120b") {
-					return new Response(
-						JSON.stringify({
+		const { host, options, models } = await discover(
+			[{ name: "gpt-oss:120b" }, { model: "qwen3:32b", name: "Qwen 3 32B" }],
+			model =>
+				model === "gpt-oss:120b"
+					? {
 							capabilities: ["completion", "thinking", "vision"],
-							model_info: { "gpt-oss.context_length": 262144 },
-						}),
-						{ status: 200, headers: { "Content-Type": "application/json" } },
-					);
-				}
-				return new Response(JSON.stringify({ capabilities: ["completion", "vision"] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		});
-
-		const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key", fetch: fetchMock });
-		const models = await options.fetchDynamicModels?.();
-		const gpt = models?.find(model => model.id === "gpt-oss:120b");
-		const qwen = models?.find(model => model.id === "qwen3:32b");
-
+							model_info: { "gpt-oss.context_length": 262_144 },
+						}
+					: { capabilities: ["completion", "vision"] },
+		);
 		expect(options.providerId).toBe("ollama-cloud");
-		expect(gpt?.provider).toBe("ollama-cloud");
-		expect(gpt?.api).toBe("ollama-chat");
-		expect(gpt?.baseUrl).toBe("https://ollama.com");
-		expect(gpt?.reasoning).toBe(true);
-		expect(gpt?.contextWindow).toBe(262144);
-		expect(gpt?.input).toEqual(["text", "image"]);
-		expect(qwen?.name).toBe("Qwen 3 32B");
-		expect(qwen?.input).toEqual(["text", "image"]);
-		expect(fetchMock).toHaveBeenCalledWith("https://ollama.com/api/tags", expect.objectContaining({ method: "GET" }));
+		expect(host.authorizations.every(header => header === "Bearer cloud-test-key")).toBe(true);
+		expect(host.fetch).toHaveBeenCalledWith(
+			"https://ollama.com/api/tags",
+			expect.objectContaining({ method: "GET" }),
+		);
+		expect(models.find(model => model.id === "gpt-oss:120b")).toMatchObject({
+			provider: "ollama-cloud",
+			api: "ollama-chat",
+			baseUrl: "https://ollama.com",
+			reasoning: true,
+			contextWindow: 262_144,
+			input: ["text", "image"],
+		});
+		expect(models.find(model => model.id === "qwen3:32b")).toMatchObject({
+			name: "Qwen 3 32B",
+			input: ["text", "image"],
+		});
 	});
 
-	test("discovers GLM-5.2 with Ollama Cloud high/max reasoning efforts", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input, _init) => {
-			const url = String(input);
-			if (url === "https://ollama.com/api/tags") {
-				return new Response(JSON.stringify({ models: [{ name: "glm-5.2" }] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			if (url === "https://ollama.com/api/show") {
-				return new Response(
-					JSON.stringify({
-						capabilities: ["completion", "thinking"],
-						model_info: { "glm.context_length": 1000000 },
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		});
-
-		const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key", fetch: fetchMock });
-		const models = await options.fetchDynamicModels?.();
-		const model = models?.find(candidate => candidate.id === "glm-5.2");
-		const built = model ? buildModel(model) : undefined;
-
-		expect(model?.reasoning).toBe(true);
-		expect(built?.thinking).toEqual({
+	test("applies rule-owned effort ladders to discovered thinking models", async () => {
+		// `/api/show` reports only the boolean `thinking` capability, so discovery must not synthesize a tier
+		// vocabulary that would shadow the KDL ladder and clamp DeepSeek V4's `max` to `high` (#8334).
+		// `deepseek-v4.1-flash` and the dated tags are the ids Ollama Cloud actually serves.
+		const ladders: Record<string, Effort[]> = {
+			"deepseek-v4.1-flash": [Effort.Low, Effort.High, Effort.Max],
+			"deepseek-v4-flash:0731": [Effort.Low, Effort.High, Effort.Max],
+			"deepseek-v4-pro:0813": [Effort.Low, Effort.High, Effort.Max],
+			"deepseek-v4-flash": [Effort.Low, Effort.High, Effort.Max],
+			"glm-5.3": [Effort.Low, Effort.High, Effort.Max],
+			// GLM-5.2 stays on Ollama Cloud's two-tier high/max scale.
+			"glm-5.2": [Effort.High, Effort.Max],
+		};
+		const { models } = await discover(Object.keys(ladders), () => ({
+			capabilities: ["completion", "thinking"],
+			model_info: { "deepseek.context_length": 1_048_576 },
+		}));
+		// No ladder may advertise `minimal`: `/api/chat` rejects it (`invalid think value: "minimal"`).
+		for (const model of models) expect(getSupportedEfforts(buildModel(model)), model.id).toEqual(ladders[model.id]);
+		expect(buildModel(models.find(model => model.id === "glm-5.2")!).thinking).toEqual({
 			mode: "effort",
 			efforts: [Effort.High, Effort.Max],
 		});
 	});
 
-	test("applies the DeepSeek effort contract to discovered ollama-cloud models", async () => {
-		// `/api/show` reports only the boolean `thinking` capability, so discovery
-		// must not synthesize a tier vocabulary: doing so shadows the KDL ladder
-		// (explicit thinking outranks rules) and silently clamps `max` down to
-		// `high` on the DeepSeek V4 line, whose real wire vocabulary is
-		// low/high/max (#8334 regression). `deepseek-v4.1-flash` and the dated
-		// tags below are the ids Ollama Cloud actually serves.
-		const ids = [
-			"deepseek-v4.1-flash",
-			"deepseek-v4-flash:0731",
-			"deepseek-v4-pro:0813",
-			"deepseek-v4-flash",
-			"glm-5.3",
-			"glm-5.2",
-		];
-		const fetchMock: FetchImpl = vi.fn(async input => {
-			const url = String(input);
-			if (url === "https://ollama.com/api/tags") {
-				return new Response(JSON.stringify({ models: ids.map(id => ({ name: id, model: id })) }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			if (url === "https://ollama.com/api/show") {
-				return new Response(
-					JSON.stringify({
-						capabilities: ["completion", "thinking"],
-						model_info: { "deepseek.context_length": 1_048_576 },
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		});
-
-		const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key", fetch: fetchMock });
-		const models = await options.fetchDynamicModels?.();
-		const effortsFor = (id: string) => {
-			const model = models?.find(candidate => candidate.id === id);
-			return model ? getSupportedEfforts(buildModel(model)) : undefined;
-		};
-
-		// Flash/V4 keep the wire-exact three-tier ladder, so `max` is reachable
-		// instead of clamping to `high`.
-		expect(effortsFor("deepseek-v4.1-flash")).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(effortsFor("deepseek-v4-flash:0731")).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(effortsFor("deepseek-v4-flash")).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(effortsFor("deepseek-v4-pro:0813")).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		// GLM-5.3 exposes low/high/max; GLM-5.2 stays on its two-tier scale.
-		expect(effortsFor("glm-5.3")).toEqual([Effort.Low, Effort.High, Effort.Max]);
-		expect(effortsFor("glm-5.2")).toEqual([Effort.High, Effort.Max]);
-		// No discovered ladder may advertise `minimal`: `/api/chat` rejects it
-		// outright (`invalid think value: "minimal"`).
-		for (const id of ids) {
-			expect(effortsFor(id)).not.toContain(Effort.Minimal);
-		}
-	});
-
 	test("tolerates individual /api/show failures during model discovery", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input, init) => {
-			const url = String(input);
-			if (url === "https://ollama.com/api/tags") {
-				return new Response(
-					JSON.stringify({
-						models: [{ name: "model-a" }, { name: "model-b" }],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			if (url === "https://ollama.com/api/show") {
-				const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
-				if (body.model === "model-b") {
-					throw new Error("network error");
-				}
-				return new Response(JSON.stringify({ capabilities: ["completion"] }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			throw new Error(`Unexpected URL: ${url}`);
+		const { models } = await discover(["model-a", "model-b"], model => {
+			if (model === "model-b") throw new Error("network error");
+			return { capabilities: ["completion"] };
 		});
-
-		const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key", fetch: fetchMock });
-		const models = await options.fetchDynamicModels?.();
-
-		const ids = models?.map(m => m.id).sort();
-		expect(ids).toEqual(["model-a", "model-b"]);
-		const modelB = models?.find(m => m.id === "model-b");
-		expect(modelB?.input).toEqual(["text"]);
+		expect(models.map(model => model.id).sort()).toEqual(["model-a", "model-b"]);
+		expect(models.find(model => model.id === "model-b")?.input).toEqual(["text"]);
 	});
 
 	test("falls back to bundled metadata when /api/show metadata is unavailable", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input, _init) => {
-			const url = String(input);
-			if (url === "https://ollama.com/api/tags") {
-				return new Response(
-					JSON.stringify({
-						models: [{ name: "gpt-oss:120b" }],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			}
-			if (url === "https://ollama.com/api/show") {
-				return new Response(null, { status: 500 });
-			}
-			throw new Error(`Unexpected URL: ${url}`);
-		});
-
-		const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key", fetch: fetchMock });
-		const models = await options.fetchDynamicModels?.();
-		const model = models?.find(candidate => candidate.id === "gpt-oss:120b");
-
-		expect(model).toBeDefined();
-		expect(model?.id).toBe("gpt-oss:120b");
-		expect(model?.api).toBe("ollama-chat");
-		expect(model?.provider).toBe("ollama-cloud");
-		expect(model?.reasoning).toBe(true);
+		const { models } = await discover(["gpt-oss:120b"], () => new Response(null, { status: 500 }));
+		const model = models.find(candidate => candidate.id === "gpt-oss:120b");
+		expect(model).toMatchObject({ api: "ollama-chat", provider: "ollama-cloud", reasoning: true });
 		expect(model?.contextWindow).toBeGreaterThan(0);
 		expect(model?.maxTokens).toBeGreaterThan(0);
 	});
 
 	test("streams native chat responses with thinking, text, and usage mapping", async () => {
-		const fetchMock: FetchImpl = vi.fn(async (input, init) => {
-			expect(String(input)).toBe("https://ollama.com/api/chat");
-			const headers = new Headers(init?.headers);
-			expect(headers.get("Authorization")).toBe("Bearer cloud-test-key");
-			return createNdjsonResponse([
-				{
-					model: "gpt-oss:120b",
-					message: { role: "assistant", thinking: "Need to think." },
-					done: false,
-				},
-				{
-					model: "gpt-oss:120b",
-					message: { role: "assistant", content: "Hello" },
-					done: false,
-				},
-				{
-					model: "gpt-oss:120b",
-					message: { role: "assistant", content: " world" },
-					done: false,
-				},
-				{
-					model: "gpt-oss:120b",
-					done: true,
-					done_reason: "stop",
-					prompt_eval_count: 11,
-					eval_count: 4,
-				},
-			]);
-		});
-
-		const response = stream(
-			cloudModel,
-			{
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
-			{ apiKey: "cloud-test-key", fetch: fetchMock },
-		);
-
+		const chat = ollamaChat([
+			{ message: { role: "assistant", thinking: "Need to think." }, done: false },
+			{ message: { role: "assistant", content: "Hello" }, done: false },
+			{ message: { role: "assistant", content: " world" }, done: false },
+			{ done: true, done_reason: "stop", prompt_eval_count: 11, eval_count: 4 },
+		]);
+		const response = stream(cloudModel, userTurn("Say hello"), { apiKey: "cloud-test-key", fetch: chat.fetch });
 		const eventTypes: string[] = [];
-		for await (const event of response) {
-			eventTypes.push(event.type);
-		}
+		for await (const event of response) eventTypes.push(event.type);
 		const result = await response.result();
 
-		expect(eventTypes).toContain("thinking_start");
-		expect(eventTypes).toContain("thinking_delta");
-		expect(eventTypes).toContain("text_start");
-		expect(eventTypes).toContain("text_delta");
-		expect(result.stopReason).toBe("stop");
-		expect(result.usage.input).toBe(11);
-		expect(result.usage.output).toBe(4);
+		expect(chat.requests[0]).toMatchObject({ url: "https://ollama.com/api/chat" });
+		expect(chat.requests[0].headers.get("Authorization")).toBe("Bearer cloud-test-key");
+		expect(eventTypes).toEqual(
+			expect.arrayContaining(["thinking_start", "thinking_delta", "text_start", "text_delta"]),
+		);
+		expect(result).toMatchObject({ stopReason: "stop", usage: { input: 11, output: 4 } });
 		expect(result.content).toEqual([
 			{ type: "thinking", thinking: "Need to think." },
 			{ type: "text", text: "Hello world" },
@@ -327,360 +186,135 @@ describe("ollama-cloud provider support", () => {
 	});
 
 	test("surfaces empty length completions as context-window errors", async () => {
-		const fetchMock: FetchImpl = vi.fn(async () =>
-			createNdjsonResponse([
-				{ model: "gpt-oss:120b", done: true, done_reason: "length", prompt_eval_count: 1000, eval_count: 0 },
-			]),
-		);
-
-		const result = await stream(
-			cloudModel,
-			{
-				messages: [{ role: "user", content: "Large task prompt", timestamp: Date.now() }],
-			},
-			{ apiKey: "cloud-test-key", fetch: fetchMock },
-		).result();
-
+		const chat = ollamaChat([{ done: true, done_reason: "length", prompt_eval_count: 1000, eval_count: 0 }]);
+		const result = await stream(cloudModel, userTurn("Large task prompt"), {
+			apiKey: "cloud-test-key",
+			fetch: chat.fetch,
+		}).result();
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("prompt filled the context window");
 	});
 
 	test("sends native max for GLM-5.2 max reasoning on Ollama Cloud", async () => {
-		let requestBody: Record<string, unknown> | undefined;
-		const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-			requestBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-			return createNdjsonResponse([
-				{ model: "glm-5.2", message: { role: "assistant", content: "ok" }, done: false },
-				{ model: "glm-5.2", done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 1 },
-			]);
-		});
-		const model: Model<"ollama-chat"> = buildModel({
-			id: "glm-5.2",
-			name: "GLM-5.2",
-			api: "ollama-chat",
-			provider: "ollama-cloud",
-			baseUrl: "https://ollama.com",
-			reasoning: true,
-			thinking: { mode: "effort", efforts: [Effort.High, Effort.Max] },
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 1_000_000,
-			maxTokens: 131_072,
-		});
-
-		await stream(
-			model,
-			{ messages: [{ role: "user", content: "hello", timestamp: Date.now() }] },
-			{
-				apiKey: "cloud-test-key",
-				fetch: fetchMock,
-				reasoning: Effort.Max,
-			},
-		).result();
-
-		expect(requestBody?.think).toBe("max");
+		const chat = ollamaChat();
+		const model = buildModel(
+			modelSpec("glm-5.2", "ollama-chat", "ollama-cloud", {
+				baseUrl: "https://ollama.com",
+				thinking: { mode: "effort", efforts: [Effort.High, Effort.Max] },
+				contextWindow: 1_000_000,
+				maxTokens: 131_072,
+			}),
+		);
+		await stream(model, userTurn("hello"), {
+			apiKey: "cloud-test-key",
+			fetch: chat.fetch,
+			reasoning: Effort.Max,
+		}).result();
+		expect(chat.body()?.think).toBe("max");
 	});
 
 	test("supports ollama-cloud through streamSimple option mapping", async () => {
-		const fetchMock: FetchImpl = vi.fn(async () =>
-			createNdjsonResponse([
-				{
-					model: "gpt-oss:120b",
-					message: { role: "assistant", content: "Mapped through streamSimple" },
-					done: false,
-				},
-				{ model: "gpt-oss:120b", done: true, done_reason: "stop", prompt_eval_count: 2, eval_count: 4 },
-			]),
-		);
-
-		const response = await streamSimple(
-			cloudModel,
-			{ messages: [{ role: "user", content: "Say hi", timestamp: Date.now() }] },
-			{ apiKey: "cloud-test-key", toolChoice: "auto", fetch: fetchMock },
-		).result();
-
-		expect(response.stopReason).toBe("stop");
+		const chat = ollamaChat([
+			{ message: { role: "assistant", content: "Mapped through streamSimple" }, done: false },
+			{ done: true, done_reason: "stop", prompt_eval_count: 2, eval_count: 4 },
+		]);
+		const response = await streamSimple(cloudModel, userTurn("Say hi"), {
+			apiKey: "cloud-test-key",
+			toolChoice: "auto",
+			fetch: chat.fetch,
+		}).result();
+		expect(response).toMatchObject({ stopReason: "stop", usage: { input: 2, output: 4 } });
 		expect(response.content).toEqual([{ type: "text", text: "Mapped through streamSimple" }]);
-		expect(response.usage.input).toBe(2);
-		expect(response.usage.output).toBe(4);
 	});
 
 	test("streams tool calls and maps native tool stop reasons", async () => {
-		const fetchMock: FetchImpl = vi.fn(async () =>
-			createNdjsonResponse([
-				{
-					model: "gpt-oss:120b",
-					message: {
-						role: "assistant",
-						tool_calls: [
-							{
-								type: "function",
-								function: {
-									index: 0,
-									name: "read_file",
-									arguments: { path: "README.md" },
-								},
-							},
-						],
-					},
-					done: false,
+		const chat = ollamaChat([
+			{
+				message: {
+					role: "assistant",
+					tool_calls: [
+						{ type: "function", function: { index: 0, name: "read_file", arguments: { path: "README.md" } } },
+					],
 				},
-				{
-					model: "gpt-oss:120b",
-					done: true,
-					done_reason: "tool_calls",
-					prompt_eval_count: 5,
-					eval_count: 2,
-				},
-			]),
-		);
-
+				done: false,
+			},
+			{ done: true, done_reason: "tool_calls", prompt_eval_count: 5, eval_count: 2 },
+		]);
 		const response = stream(
 			cloudModel,
-			{
-				messages: [{ role: "user", content: "Read README", timestamp: Date.now() }],
-				tools: [readFileTool],
-			},
-			{ apiKey: "cloud-test-key", fetch: fetchMock },
+			{ ...userTurn("Read README"), tools: [readFileTool] },
+			{ apiKey: "cloud-test-key", fetch: chat.fetch },
 		);
 		const eventTypes: string[] = [];
-		for await (const event of response) {
-			eventTypes.push(event.type);
-		}
+		for await (const event of response) eventTypes.push(event.type);
 		const result = await response.result();
-		const toolCall = result.content.find(block => block.type === "toolCall");
 
-		expect(eventTypes).toContain("toolcall_start");
-		expect(eventTypes).toContain("toolcall_end");
+		expect(eventTypes).toEqual(expect.arrayContaining(["toolcall_start", "toolcall_end"]));
 		expect(result.stopReason).toBe("toolUse");
-		expect(toolCall && toolCall.type === "toolCall" ? toolCall.name : undefined).toBe("read_file");
-		expect(
-			toolCall && toolCall.type === "toolCall" ? (toolCall.arguments as { path?: string }).path : undefined,
-		).toBe("README.md");
+		expect(result.content.find(block => block.type === "toolCall")).toMatchObject({
+			name: "read_file",
+			arguments: { path: "README.md" },
+		});
 	});
 
 	test("converts replay history, tools, and images into native ollama chat payloads", async () => {
-		let requestBody: Record<string, unknown> | undefined;
-		const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-			requestBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-			return createNdjsonResponse([
-				{
-					model: "gpt-oss:120b",
-					message: { role: "assistant", content: "done" },
-					done: false,
-				},
-				{ model: "gpt-oss:120b", done: true, done_reason: "stop", prompt_eval_count: 3, eval_count: 1 },
-			]);
-		});
-
-		const context: Context = {
-			messages: [
-				{
-					role: "user",
-					content: [
-						{ type: "text", text: "Inspect this image" },
-						{ type: "image", mimeType: "image/png", data: "aW1hZ2U=" },
-					],
-					timestamp: Date.now(),
-				},
-				{
-					role: "assistant",
-					content: [{ type: "toolCall", id: "tool-1", name: "read_file", arguments: { path: "README.md" } }],
-					api: "ollama-chat",
-					provider: "ollama-cloud",
-					model: "gpt-oss:120b",
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "toolUse",
-					timestamp: Date.now(),
-				},
-				{
-					role: "toolResult",
-					toolCallId: "tool-1",
-					toolName: "read_file",
-					content: [{ type: "text", text: "README contents" }],
-					isError: false,
-					timestamp: Date.now(),
-				},
+		const chat = ollamaChat();
+		const context = toolRound(
+			[
+				{ type: "text", text: "Inspect this image" },
+				{ type: "image", mimeType: "image/png", data: "aW1hZ2U=" },
 			],
-			tools: [readFileTool],
-		};
+			[readReadmeCall],
+		);
+		await stream(cloudModel, context, { apiKey: "cloud-test-key", fetch: chat.fetch }).result();
 
-		await stream(cloudModel, context, { apiKey: "cloud-test-key", fetch: fetchMock }).result();
-
-		const messages = requestBody?.messages as Array<Record<string, unknown>> | undefined;
-		expect(requestBody?.model).toBe("gpt-oss:120b");
-		expect(requestBody?.stream).toBe(true);
-		expect(Array.isArray(requestBody?.tools)).toBe(true);
-		expect(messages?.[0]).toMatchObject({
-			role: "user",
-			content: "Inspect this image",
-			images: ["aW1hZ2U="],
-		});
-		expect(messages?.[1]).toMatchObject({
-			role: "assistant",
-			tool_calls: [
-				{
-					type: "function",
-					function: { name: "read_file", arguments: { path: "README.md" } },
-				},
-			],
-		});
-		expect(messages?.[2]).toMatchObject({
-			role: "tool",
-			tool_name: "read_file",
-			content: "README contents",
-		});
-	});
-
-	test("strips `thinking` from assistant history messages on ollama-cloud", async () => {
-		let requestBody: Record<string, unknown> | undefined;
-		const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-			requestBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-			return createNdjsonResponse([
-				{ model: "gpt-oss:120b", message: { role: "assistant", content: "ok" }, done: false },
-				{ model: "gpt-oss:120b", done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 1 },
-			]);
-		});
-
-		const context: Context = {
-			messages: [
-				{ role: "user", content: "kick off", timestamp: Date.now() },
-				{
-					role: "assistant",
-					content: [
-						{ type: "thinking", thinking: "internal reasoning" },
-						{ type: "toolCall", id: "tool-1", name: "read_file", arguments: { path: "README.md" } },
-					],
-					api: "ollama-chat",
-					provider: "ollama-cloud",
-					model: "gpt-oss:120b",
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-					},
-					stopReason: "toolUse",
-					timestamp: Date.now(),
-				},
-				{
-					role: "toolResult",
-					toolCallId: "tool-1",
-					toolName: "read_file",
-					content: [{ type: "text", text: "README contents" }],
-					isError: false,
-					timestamp: Date.now(),
-				},
-			],
-			tools: [readFileTool],
-		};
-
-		await stream(cloudModel, context, { apiKey: "cloud-test-key", fetch: fetchMock }).result();
-
-		const messages = requestBody?.messages as Array<Record<string, unknown>> | undefined;
-		const assistant = messages?.find(message => message.role === "assistant");
-		expect(assistant).toBeDefined();
-		expect(assistant).not.toHaveProperty("thinking");
-		expect(assistant?.tool_calls).toEqual([
-			{
-				type: "function",
-				function: { name: "read_file", arguments: { path: "README.md" } },
-			},
+		const body = chat.body();
+		expect(body).toMatchObject({ model: "gpt-oss:120b", stream: true });
+		expect(Array.isArray(body?.tools)).toBe(true);
+		expect(body?.messages).toMatchObject([
+			{ role: "user", content: "Inspect this image", images: ["aW1hZ2U="] },
+			{ role: "assistant", tool_calls: [wireReadmeCall] },
+			{ role: "tool", tool_name: "read_file", content: "README contents" },
 		]);
 	});
 
-	test("emits one Ollama system message per ordered system prompt entry", async () => {
-		let requestBody: Record<string, unknown> | undefined;
-		const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-			requestBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-			return createNdjsonResponse([
-				{
-					model: "gpt-oss:120b",
-					message: { role: "assistant", content: "done" },
-					done: false,
-				},
-				{ model: "gpt-oss:120b", done: true, done_reason: "stop", prompt_eval_count: 3, eval_count: 1 },
-			]);
-		});
+	test("strips `thinking` from assistant history messages on ollama-cloud", async () => {
+		const chat = ollamaChat();
+		const context = toolRound("kick off", [{ type: "thinking", thinking: "internal reasoning" }, readReadmeCall]);
+		await stream(cloudModel, context, { apiKey: "cloud-test-key", fetch: chat.fetch }).result();
 
-		await stream(
-			cloudModel,
-			{
-				systemPrompt: ["Stable instruction.", "Extra policy."],
-				messages: [{ role: "user", content: "Hello", timestamp: Date.now() }],
-			},
-			{ apiKey: "cloud-test-key", fetch: fetchMock },
-		).result();
-
-		const messages = requestBody?.messages as Array<Record<string, unknown>> | undefined;
-		expect(messages).toHaveLength(3);
-		expect(messages?.[0]).toEqual({ role: "system", content: "Stable instruction." });
-		expect(messages?.[1]).toEqual({ role: "system", content: "Extra policy." });
-		expect(messages?.map(message => message.role)).toEqual(["system", "system", "user"]);
+		const messages = chat.body()?.messages as Record<string, unknown>[];
+		const assistant = messages.find(message => message.role === "assistant");
+		expect(assistant).not.toHaveProperty("thinking");
+		expect(assistant?.tool_calls).toEqual([wireReadmeCall]);
 	});
 
-	describe("mapToolChoice", () => {
-		test("omits tool_choice when undefined or auto", async () => {
-			let requestBody: Record<string, unknown> | undefined;
-			const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-				requestBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-				return createNdjsonResponse([
-					{ model: "gpt-oss:120b", message: { role: "assistant", content: "ok" }, done: false },
-					{ model: "gpt-oss:120b", done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 1 },
-				]);
-			});
+	test("emits one Ollama system message per ordered system prompt entry", async () => {
+		const chat = ollamaChat();
+		await stream(
+			cloudModel,
+			{ systemPrompt: ["Stable instruction.", "Extra policy."], ...userTurn("Hello") },
+			{ apiKey: "cloud-test-key", fetch: chat.fetch },
+		).result();
+		const messages = chat.body()?.messages as Record<string, unknown>[];
+		expect(messages.slice(0, 2)).toEqual([
+			{ role: "system", content: "Stable instruction." },
+			{ role: "system", content: "Extra policy." },
+		]);
+		expect(messages.map(message => message.role)).toEqual(["system", "system", "user"]);
+	});
 
-			await stream(
-				cloudModel,
-				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }], tools: [readFileTool] },
-				{ apiKey: "cloud-test-key", toolChoice: "auto", fetch: fetchMock },
-			).result();
-			expect(requestBody?.tool_choice).toBeUndefined();
-		});
-
-		test("passes tool_choice: none when ToolChoice is none", async () => {
-			let requestBody: Record<string, unknown> | undefined;
-			const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-				requestBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-				return createNdjsonResponse([
-					{ model: "gpt-oss:120b", message: { role: "assistant", content: "ok" }, done: false },
-					{ model: "gpt-oss:120b", done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 1 },
-				]);
-			});
-
-			await stream(
-				cloudModel,
-				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }], tools: [readFileTool] },
-				{ apiKey: "cloud-test-key", toolChoice: "none", fetch: fetchMock },
-			).result();
-			expect(requestBody?.tool_choice).toBe("none");
-		});
-
-		test("passes tool_choice: required when ToolChoice is required or any", async () => {
-			let requestBody: Record<string, unknown> | undefined;
-			const fetchMock: FetchImpl = vi.fn(async (_input, init) => {
-				requestBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-				return createNdjsonResponse([
-					{ model: "gpt-oss:120b", message: { role: "assistant", content: "ok" }, done: false },
-					{ model: "gpt-oss:120b", done: true, done_reason: "stop", prompt_eval_count: 1, eval_count: 1 },
-				]);
-			});
-
-			await stream(
-				cloudModel,
-				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }], tools: [readFileTool] },
-				{ apiKey: "cloud-test-key", toolChoice: "required", fetch: fetchMock },
-			).result();
-			expect(requestBody?.tool_choice).toBe("required");
-		});
+	test.each([
+		["auto", undefined],
+		["none", "none"],
+		["required", "required"],
+	] as const)("maps ToolChoice %s to tool_choice %s", async (toolChoice, expected) => {
+		const chat = ollamaChat();
+		await stream(
+			cloudModel,
+			{ ...userTurn("hi"), tools: [readFileTool] },
+			{ apiKey: "cloud-test-key", toolChoice, fetch: chat.fetch },
+		).result();
+		expect(chat.body()?.tool_choice).toBe(expected);
 	});
 });

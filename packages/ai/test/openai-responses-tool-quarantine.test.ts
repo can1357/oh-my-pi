@@ -1,223 +1,120 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { buildParams, convertTools } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import type { Context, Model, ModelSpec, Tool } from "@oh-my-pi/pi-ai/types";
+import type { Context, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
 import { findStrictToolSchemaViolation } from "@oh-my-pi/pi-ai/utils/schema";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { responsesModel } from "./helpers/tai4";
 
-function makeModel(provider: "openai" | "xai-oauth" = "openai"): Model<"openai-responses"> {
-	return buildModel({
-		id: provider === "xai-oauth" ? "grok-4" : "gpt-5",
-		name: provider === "xai-oauth" ? "Grok 4" : "GPT-5",
-		api: "openai-responses",
-		provider,
-		baseUrl: provider === "xai-oauth" ? "https://api.x.ai/v1" : "https://api.openai.com/v1",
-		reasoning: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 400000,
-		maxTokens: 128000,
-	} as ModelSpec<"openai-responses">);
-}
+const openai = responsesModel();
+const xai = responsesModel({ id: "grok-4", provider: "xai-oauth", baseUrl: "https://api.x.ai/v1" });
+
+const rawTool = (name: string, parameters: Record<string, unknown>): Tool => ({
+	name,
+	description: name,
+	parameters: parameters as unknown as Tool["parameters"],
+});
+const badTool = rawTool("mcp__server__bad", {
+	type: "object",
+	properties: { choice: { enum: ["A", "B"], type: "null" } },
+	required: ["choice"],
+});
+const coverageTool = rawTool("mcp__codebase_memory_check_index_coverage", {
+	type: "object",
+	properties: { project: { type: "string" }, paths: { type: "array" }, scopes: { type: "array" } },
+	required: ["project"],
+	anyOf: [{ required: ["paths"] }, { required: ["scopes"] }],
+});
+const leftoverTool = rawTool("mcp__leftover_union", {
+	type: "object",
+	properties: { kind: { type: "string" } },
+	anyOf: [{ required: ["kind"] }, { minProperties: 2 }],
+});
+const goodTool: Tool = { name: "read_file", description: "read a file", parameters: type({ path: "string" }) };
 
 describe("findStrictToolSchemaViolation (#2652)", () => {
-	test("flags a non-null enum on a null-typed node (nullable-enum shape)", () => {
-		expect(findStrictToolSchemaViolation({ enum: ["A", "B"], type: "null" })).toBe("#/enum");
+	it.each([
+		["nullable-enum", { enum: ["A", "B"], type: "null" }, "#/enum"],
+		["enum-on-array", { enum: [0, 1, 2], items: { type: "integer" }, type: "array" }, "#/enum"],
+		["anyOf/const", { anyOf: [{ const: 5, type: "string" }, { type: "null" }] }, "#/anyOf/0/const"],
+		[
+			"nested",
+			{ type: "object", properties: { tag: { enum: ["x"], type: "null" } }, required: ["tag"] },
+			"#/properties/tag/enum",
+		],
+		["valid enum", { enum: ["a", "b"], type: "string" }, null],
+		["nullable union", { enum: ["a", null], type: ["string", "null"] }, null],
+		["valid const", { const: 5, type: "integer" }, null],
+		["enum on array items", { type: "array", items: { enum: [1, 2], type: "integer" } }, null],
+		["untyped enum", { enum: ["x"] }, null],
+	])("%s shape reports %p", (_label, schema, expected) => {
+		expect(findStrictToolSchemaViolation(schema)).toBe(expected);
 	});
 
-	test("flags an enum on an array-typed node (enum-on-array shape)", () => {
-		expect(findStrictToolSchemaViolation({ enum: [0, 1, 2], items: { type: "integer" }, type: "array" })).toBe(
-			"#/enum",
-		);
-	});
-
-	test("flags a const incompatible with its type (anyOf/const shape) with its path", () => {
-		const schema = { anyOf: [{ const: 5, type: "string" }, { type: "null" }] };
-		expect(findStrictToolSchemaViolation(schema)).toBe("#/anyOf/0/const");
-	});
-
-	test("reports the nested path to the offending node", () => {
+	it("accepts a root anyOf of typed object branches even for xAI", () => {
 		const schema = {
-			type: "object",
-			properties: { tag: { enum: ["x"], type: "null" } },
-			required: ["tag"],
+			anyOf: [
+				{ type: "object", properties: { a: { type: "string" } } },
+				{ type: "object", properties: { b: { type: "number" } } },
+			],
 		};
-		expect(findStrictToolSchemaViolation(schema)).toBe("#/properties/tag/enum");
-	});
-
-	test("accepts valid enum/const/type combinations, including nullable unions", () => {
-		expect(findStrictToolSchemaViolation({ enum: ["a", "b"], type: "string" })).toBeNull();
-		expect(findStrictToolSchemaViolation({ enum: ["a", null], type: ["string", "null"] })).toBeNull();
-		expect(findStrictToolSchemaViolation({ const: 5, type: "integer" })).toBeNull();
-		// An enum belongs on the array's items, which is valid.
-		expect(findStrictToolSchemaViolation({ type: "array", items: { enum: [1, 2], type: "integer" } })).toBeNull();
-		// enum without a declared type cannot contradict anything.
-		expect(findStrictToolSchemaViolation({ enum: ["x"] })).toBeNull();
-	});
-
-	test("accepts a root anyOf of typed object branches even for xAI", () => {
-		expect(
-			findStrictToolSchemaViolation(
-				{
-					anyOf: [
-						{ type: "object", properties: { a: { type: "string" } } },
-						{ type: "object", properties: { b: { type: "number" } } },
-					],
-				},
-				"#",
-				{ rejectRootObjectUnion: true },
-			),
-		).toBeNull();
+		expect(findStrictToolSchemaViolation(schema, "#", { rejectRootObjectUnion: true })).toBeNull();
 	});
 });
 
-const badTool: Tool = {
-	name: "mcp__server__bad",
-	description: "an MCP tool with an invalid nullable-enum schema",
-	parameters: {
-		type: "object",
-		properties: { choice: { enum: ["A", "B"], type: "null" } },
-		required: ["choice"],
-		additionalProperties: false,
-	} as unknown as Tool["parameters"],
-};
-const coverageTool: Tool = {
-	name: "mcp__codebase_memory_check_index_coverage",
-	description: "coverage",
-	parameters: {
-		type: "object",
-		properties: {
-			project: { type: "string" },
-			paths: { type: "array", items: { type: "string" } },
-			scopes: { type: "array", items: { type: "string" } },
-		},
-		required: ["project"],
-		anyOf: [{ required: ["paths"] }, { required: ["scopes"] }],
-	} as unknown as Tool["parameters"],
-};
-const goodTool: Tool = {
-	name: "read_file",
-	description: "read a file",
-	parameters: type({ path: "string" }),
-};
-const computerTool: Tool = {
-	name: "computer",
-	description: "control the desktop",
-	parameters: type({}),
-	native: { type: "computer" },
-};
-
 describe("convertTools quarantine (#2652)", () => {
-	test("drops only the tool with the provider-rejecting schema, keeping the rest", () => {
-		const out = convertTools([goodTool, badTool], true, makeModel()) as Array<{ name: string }>;
-		const names = out.map(t => t.name);
-		expect(names).toContain("read_file");
-		expect(names).not.toContain("mcp__server__bad");
-		expect(out).toHaveLength(1);
-	});
-
-	test("flattens an exclusive-required MCP tool on xAI Responses", () => {
-		const out = convertTools([coverageTool, goodTool], true, makeModel("xai-oauth")) as Array<{
+	it.each([
+		["drops only the provider-rejecting tool", badTool, openai, ["read_file"], undefined],
+		["flattens an exclusive-required tool on xAI", coverageTool, xai, [coverageTool.name, "read_file"], undefined],
+		["preserves an exclusive-required tool on OpenAI", coverageTool, openai, [coverageTool.name, "read_file"], 2],
+		["keeps a leftover object-root union on OpenAI", leftoverTool, openai, [leftoverTool.name, "read_file"], 2],
+		["quarantines a leftover object-root union on xAI", leftoverTool, xai, ["read_file"], undefined],
+	] as const)("%s", (_label, tool, model, names, anyOfLength) => {
+		const out = convertTools([tool, goodTool], true, model) as Array<{
 			name: string;
-			parameters: { anyOf?: unknown };
+			parameters: { anyOf?: unknown[] };
 		}>;
-		expect(out.map(t => t.name)).toEqual(["mcp__codebase_memory_check_index_coverage", "read_file"]);
-		expect(out[0]?.parameters.anyOf).toBeUndefined();
+		expect(out.map(t => t.name)).toEqual([...names]);
+		expect(out[0]?.parameters.anyOf?.length).toBe(anyOfLength);
 	});
 
-	test("preserves an exclusive-required MCP tool on OpenAI Responses", () => {
-		const out = convertTools([coverageTool, goodTool], true, makeModel()) as Array<{
-			name: string;
-			parameters: { anyOf?: unknown };
-		}>;
-		expect(out.map(t => t.name)).toEqual(["mcp__codebase_memory_check_index_coverage", "read_file"]);
-		expect(out[0]?.parameters.anyOf).toHaveLength(2);
-	});
-
-	test("keeps a leftover object-root union on OpenAI Responses", () => {
-		const leftoverTool: Tool = {
-			name: "mcp__leftover_union",
-			description: "union",
-			parameters: {
-				type: "object",
-				properties: { kind: { type: "string" } },
-				anyOf: [
-					{ required: ["kind"], minProperties: 1 },
-					{ required: ["kind"], minProperties: 2 },
-				],
-			} as unknown as Tool["parameters"],
-		};
-		const out = convertTools([leftoverTool, goodTool], true, makeModel()) as Array<{
-			name: string;
-			parameters: { anyOf?: unknown };
-		}>;
-		expect(out.map(t => t.name)).toEqual(["mcp__leftover_union", "read_file"]);
-		expect(out[0]?.parameters.anyOf).toHaveLength(2);
-	});
-
-	test("quarantines a leftover object-root union on xAI Responses only", () => {
-		const leftoverTool: Tool = {
-			name: "mcp__leftover_union",
-			description: "union",
-			parameters: {
-				type: "object",
-				properties: { kind: { type: "string" } },
-				anyOf: [
-					{ required: ["kind"], minProperties: 1 },
-					{ required: ["kind"], minProperties: 2 },
-				],
-			} as unknown as Tool["parameters"],
-		};
-		const out = convertTools([leftoverTool, goodTool], true, makeModel("xai-oauth")) as Array<{ name: string }>;
-		expect(out.map(t => t.name)).toEqual(["read_file"]);
-	});
-	test("reports the hidden tool name and the offending schema path", () => {
+	it("reports the hidden tool name and the offending schema path", () => {
 		const dropped: Array<{ name: string; path: string }> = [];
-		convertTools([badTool], true, makeModel(), (name, path) => dropped.push({ name, path }));
+		convertTools([badTool], true, openai, (name, path) => dropped.push({ name, path }));
 		expect(dropped).toEqual([{ name: "mcp__server__bad", path: "#/properties/choice/enum" }]);
 	});
 });
 
 describe("buildParams tool_choice reconciliation (#2652)", () => {
-	function ctx(tools: Tool[]): Context {
-		return { systemPrompt: [], messages: [], tools } as unknown as Context;
-	}
+	const readFn = { type: "function", name: "read_file" } as const;
+	const paramsFor = (tools: Tool[], toolChoice: ToolChoice, model = openai) =>
+		buildParams(model, { systemPrompt: [], messages: [], tools } as unknown as Context, { toolChoice }, undefined)
+			.params;
 
-	test("drops a forced tool_choice when the selected tool was quarantined", () => {
-		const { params } = buildParams(
-			makeModel(),
-			ctx([goodTool, badTool]),
-			{ toolChoice: { type: "tool", name: "mcp__server__bad" } },
+	it.each([
+		[
+			"drops a forced quarantined tool",
+			[goodTool, badTool],
+			{ type: "tool", name: badTool.name },
+			["read_file"],
 			undefined,
-		);
-		expect((params.tools as Array<{ name: string }>).map(t => t.name)).toEqual(["read_file"]);
-		expect(params.tool_choice).toBeUndefined();
+		],
+		["drops 'required' when every tool was quarantined", [badTool], "required", [], undefined],
+		[
+			"keeps a forced surviving tool",
+			[goodTool, badTool],
+			{ type: "tool", name: "read_file" },
+			["read_file"],
+			readFn,
+		],
+	] as const)("%s", (_label, tools, toolChoice, names, expected) => {
+		const params = paramsFor([...tools], toolChoice as ToolChoice);
+		expect((params.tools as Array<{ name: string }>).map(t => t.name)).toEqual([...names]);
+		expect(params.tool_choice).toEqual(expected);
 	});
 
-	test("drops a 'required' tool_choice when every tool was quarantined", () => {
-		const { params } = buildParams(makeModel(), ctx([badTool]), { toolChoice: "required" }, undefined);
-		expect(params.tools).toHaveLength(0);
-		expect(params.tool_choice).toBeUndefined();
-	});
-
-	test("keeps tool_choice for a surviving forced tool", () => {
-		const { params } = buildParams(
-			makeModel(),
-			ctx([goodTool, badTool]),
-			{ toolChoice: { type: "tool", name: "read_file" } },
-			undefined,
-		);
-		expect(params.tool_choice).toEqual({ type: "function", name: "read_file" });
-	});
-
-	test("keeps a forced native computer choice when only a sibling tool is quarantined", () => {
-		const nativeModel = { ...makeModel(), supportsComputerUse: true };
-		const { params } = buildParams(
-			nativeModel,
-			ctx([computerTool, badTool]),
-			{ toolChoice: { type: "computer" } },
-			undefined,
-		);
+	it("keeps a forced native computer choice when only a sibling tool is quarantined", () => {
+		const computer: Tool = { ...rawTool("computer", {}), parameters: type({}), native: { type: "computer" } };
+		const params = paramsFor([computer, badTool], { type: "computer" }, { ...openai, supportsComputerUse: true });
 		expect(params.tools).toEqual([{ type: "computer" }]);
 		expect(params.tool_choice).toEqual({ type: "computer" });
 	});

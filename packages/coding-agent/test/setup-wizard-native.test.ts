@@ -73,15 +73,7 @@ function model(id: string, name: string): Model {
 	});
 }
 
-interface Context {
-	readonly ctx: InteractiveModeContext;
-	readonly settings: Settings;
-	/** What the app was told: `intro`, `setModel <selector>`. */
-	readonly events: string[];
-}
-
-/** An interactive-mode context over `shell`; its sign-in asks one question and waits for the answer. */
-function setupContext(shell: Shell, models: readonly Model[] = []): Context {
+function setupContext(shell: Shell, models: readonly Model[] = []) {
 	const events: string[] = [];
 	const settings = Settings.isolated();
 	const authStorage = {
@@ -119,9 +111,14 @@ function setupContext(shell: Shell, models: readonly Model[] = []): Context {
 }
 
 describe("the setup page in Tern", () => {
-	it("opens /setup as a page of the setup role whose content is all main", async () => {
+	it("shows /setup as a dedicated page and Escape returns to the session without completing onboarding", async () => {
 		await using ui = await nativeShell();
-		const done = runProviderSetupWizard(setupContext(ui.shell).ctx);
+		const before = ui.shell.focused();
+		const { ctx, settings, events } = setupContext(ui.shell);
+		let closed = false;
+		const done = runProviderSetupWizard(ctx).then(() => {
+			closed = true;
+		});
 
 		expect(ui.page()?.role).toBe("omp.app.setup");
 		expect(names(region(ui.page(), "main"))).toEqual(["col:omp.setup"]);
@@ -131,31 +128,12 @@ describe("the setup page in Tern", () => {
 
 		ui.type(ESCAPE);
 		await settle();
-		// The step is the scene under the setup header; its provider sheet sits in the page's layer.
 		expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
 		expect(names(byRole(region(ui.page(), "main"), "omp.setup.scene")?.c)).toEqual([
 			"row:omp.setup.head",
 			"col:omp.setup.body",
 		]);
-		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
 		expect(region(ui.page(), "layer")[0]?.p?.title).toBe("Sign in to your providers");
-
-		ui.type(CTRL_C);
-		ui.type(ENTER);
-		await done;
-	});
-
-	it("closes /setup with Escape alone: past the splash, the step and the outro, back to the session", async () => {
-		await using ui = await nativeShell();
-		const before = ui.shell.focused();
-		const { ctx, settings, events } = setupContext(ui.shell);
-		let closed = false;
-		const done = runProviderSetupWizard(ctx).then(() => {
-			closed = true;
-		});
-
-		ui.type(ESCAPE);
-		await settle();
 		expect(names(region(ui.page(), "layer"))).toEqual(["picker:omp.setup.sheet"]);
 
 		ui.type(ESCAPE);
@@ -174,33 +152,24 @@ describe("the setup page in Tern", () => {
 		expect(events).toEqual([]);
 	});
 
-	it("leaves setup with Ctrl+C from the splash and ends the outro with Space", async () => {
+	it.each([false, true])("leaves the setup outro via Space or click (click: %s)", click => exitSetup(click));
+
+	async function exitSetup(click: boolean) {
 		await using ui = await nativeShell();
 		const done = runProviderSetupWizard(setupContext(ui.shell).ctx);
-
+		if (click) {
+			ui.click("col", "splash");
+			await settle();
+			expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
+		}
 		ui.type(CTRL_C);
 		await settle();
 		expect(screen(ui.page())).toEqual(["col:omp.setup.outro"]);
-
-		ui.type(SPACE);
+		if (click) ui.click("col", "outro");
+		else ui.type(SPACE);
 		await done;
 		expect(ui.page()).toBeUndefined();
-	});
-
-	it("takes clicks on the splash and the outro", async () => {
-		await using ui = await nativeShell();
-		const done = runProviderSetupWizard(setupContext(ui.shell).ctx);
-
-		ui.click("col", "splash");
-		await settle();
-		expect(screen(ui.page())).toEqual(["col:omp.setup.scene"]);
-
-		ui.type(CTRL_C);
-		await settle();
-		ui.click("col", "outro");
-		await done;
-		expect(ui.page()).toBeUndefined();
-	});
+	}
 
 	it("shows a sign-in as a sheet over the page, typed into and left with Escape", async () => {
 		await using ui = await nativeShell();

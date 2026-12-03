@@ -90,6 +90,13 @@ describe("integrations thread service", () => {
 		removeSyncWithRetries(dir);
 	});
 
+	function mainToolNames(): string[] {
+		return manager
+			.getTools()
+			.map(tool => tool.name)
+			.sort();
+	}
+
 	function toolNamed(suffix: string): string {
 		const name = manager.getTools().find(tool => tool.name.endsWith(suffix))?.name;
 		if (!name) throw new Error(`no MCP tool ending in ${suffix}`);
@@ -101,12 +108,7 @@ describe("integrations thread service", () => {
 		expect(global.available).toBe(true);
 		expect(global.remote).toBe(true);
 		expect(global.servers.sort()).toEqual(["cancel", "progress"]);
-		expect(global.tools.sort()).toEqual(
-			manager
-				.getTools()
-				.map(tool => tool.name)
-				.sort(),
-		);
+		expect(global.tools.sort()).toEqual(mainToolNames());
 
 		const outcome = await probe.mcpCall(registry, toolNamed("progress_tool"), { steps: 3 });
 		expect(outcome.error).toBeUndefined();
@@ -128,10 +130,17 @@ describe("integrations thread service", () => {
 		await untilLogged(frameLog, "notifications/cancelled");
 	}, 20_000);
 
-	it("delivers main's tool-change notifications to worker subscribers", async () => {
+	it("delivers main's tool-change notifications to worker subscribers, and the worker's tool list follows", async () => {
+		const before = mainToolNames();
+		expect((await probe.mcpGlobal()).tools.sort()).toEqual(before);
+		// Unchanged set: the worker answers from what it already holds.
+		expect((await probe.mcpGlobal()).tools.sort()).toEqual(before);
 		const { changed } = await probe.watchTools();
 		await manager.disconnectServer("cancel");
 		await changed;
+		const after = mainToolNames();
+		expect(after.length).toBeLessThan(before.length);
+		expect((await probe.mcpGlobal()).tools.sort()).toEqual(after);
 	}, 20_000);
 
 	it("runs a main-defined custom tool with a worker context, streaming updates and abort", async () => {

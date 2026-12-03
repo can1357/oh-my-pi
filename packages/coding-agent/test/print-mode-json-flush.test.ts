@@ -1,64 +1,38 @@
 /**
- * Regression (#7635): `--mode json` must not exit until the final record's
- * stdout write has fully drained.
- *
- * The JSON path emitted each event with a fire-and-forget `process.stdout.write`
- * and relied on an empty-write "flush barrier" before dispose/exit. The barrier
- * awaited its own callback, not the preceding large write, so a big final
- * `agent_end` (multi-MB) could be truncated when the process exited before the
- * pipe drained — while still exiting 0. The fix serializes every print-mode
- * stdout write on its own completion callback and blocks shutdown on the tail.
- *
- * Contract: `runPrintMode` stays pending until the final record's write callback
- * fires (so `process.exit` can't discard it), and the full record is delivered.
+ * `--mode json` must not exit until the final record's stdout write has drained:
+ * every print-mode stdout write is serialized on its own completion callback and
+ * shutdown blocks on the tail (#7635), including signal teardown (#18450).
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
-import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { fakePrintSession } from "./helpers/ucodingagen17";
 
-interface FlushHarness {
-	session: AgentSession;
-	promptStarted: Promise<void>;
-	resolvePrompt: () => void;
-	emit: (event: AgentSessionEvent) => void;
-	disposed: () => boolean;
-}
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
-function createFlushHarness(dispose: () => Promise<void> = async () => {}): FlushHarness {
-	const { promise: promptStarted, resolve: markPromptStarted } = Promise.withResolvers<void>();
-	const { promise: promptReleased, resolve: resolvePrompt } = Promise.withResolvers<void>();
+/** A JSON-mode session whose prompt blocks until `resolvePrompt`; `emit` dispatches session events. */
+function createFlushHarness(dispose: () => Promise<void> = async () => {}) {
+	const promptStarted = Promise.withResolvers<void>();
+	const promptReleased = Promise.withResolvers<void>();
 	let subscriber: ((event: AgentSessionEvent) => void) | undefined;
 	let disposed = false;
 	let advisorDrainPrepared = false;
-
-	const session = {
-		sessionManager: {
-			getHeader: () => undefined,
-			buildSessionContext: () => ({ messages: [] }),
-			getEntries: () => [],
-			onPersistenceError: () => () => {},
-			onPersistenceNotice: () => () => {},
-		},
-		settings: Settings.isolated(),
-		getLastAssistantMessage: () => undefined,
-		extensionRunner: undefined,
+	const session = fakePrintSession({
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			subscriber = listener;
 			return () => {};
 		},
 		prompt: async () => {
-			markPromptStarted();
-			await promptReleased;
+			promptStarted.resolve();
+			await promptReleased.promise;
 			return true;
 		},
-		disableStopTimeTodoReminders: () => {},
-		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {
 			advisorDrainPrepared = true;
 		},
-		waitForIdle: async () => {},
 		waitForAdvisorCatchup: async () => {
 			if (!advisorDrainPrepared) throw new Error("advisor catch-up started before headless delivery was armed");
 		},
@@ -66,13 +40,12 @@ function createFlushHarness(dispose: () => Promise<void> = async () => {}): Flus
 			disposed = true;
 			return dispose();
 		},
-	} as unknown as AgentSession;
-
+	});
 	return {
 		session,
-		promptStarted,
-		resolvePrompt,
-		emit: event => subscriber?.(event),
+		promptStarted: promptStarted.promise,
+		resolvePrompt: () => promptReleased.resolve(),
+		emit: (event: AgentSessionEvent) => subscriber?.(event),
 		disposed: () => disposed,
 	};
 }
@@ -92,16 +65,11 @@ function makeLargeAgentEnd(payload: string): AgentSessionEvent {
 	} as unknown as AgentSessionEvent;
 }
 
-interface HeldAgentEndWrite {
-	writes: string[];
-	/** Resolves once the agent_end record's write has been issued (callback still held). */
-	issued: Promise<void>;
-	/** Fires the held write's completion callback. */
-	release: () => void;
-}
-
-/** Mock stdout so the agent_end record's completion callback is held, emulating a backpressured pipe. */
-function holdAgentEndWrite(): HeldAgentEndWrite {
+/**
+ * Mock stdout so the agent_end record's completion callback is held (a backpressured pipe):
+ * `issued` resolves once it is written, `release` fires its callback.
+ */
+function holdAgentEndWrite() {
 	const writes: string[] = [];
 	let releaseHeld: (() => void) | undefined;
 	const issued = Promise.withResolvers<void>();
@@ -122,10 +90,7 @@ function holdAgentEndWrite(): HeldAgentEndWrite {
 	return {
 		writes,
 		issued: issued.promise,
-		release: () => {
-			if (!releaseHeld) throw new Error("agent_end write was never issued");
-			releaseHeld();
-		},
+		release: () => releaseHeld!(),
 	};
 }
 
@@ -137,10 +102,6 @@ async function nextMacrotask(): Promise<void> {
 }
 
 describe("print-mode JSON flush (#7635)", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("blocks exit until the final agent_end write drains, then delivers it in full", async () => {
 		const held = holdAgentEndWrite();
 		const payload = "x".repeat(1_500_000);
@@ -156,8 +117,7 @@ describe("print-mode JSON flush (#7635)", () => {
 		harness.emit(makeLargeAgentEnd(payload));
 		harness.resolvePrompt();
 
-		// The pre-fix fire-and-forget path settles and disposes here; the fix
-		// must still be blocked on the undrained agent_end write.
+		// Still blocked on the undrained agent_end write.
 		await held.issued;
 		await nextMacrotask();
 		expect(settled).toBe(false);
@@ -170,78 +130,50 @@ describe("print-mode JSON flush (#7635)", () => {
 		expect(harness.disposed()).toBe(true);
 
 		const agentEndLine = held.writes.find(line => line.includes('"type":"agent_end"'));
-		expect(agentEndLine).toBeDefined();
 		expect(agentEndLine?.endsWith("\n")).toBe(true);
-		// The complete payload survives — not a pipe-buffer-sized prefix.
+		// The complete payload survives, not a pipe-buffer-sized prefix.
 		expect(agentEndLine).toContain(payload);
 		expect(JSON.parse(agentEndLine as string)).toMatchObject({ type: "agent_end" });
 	});
 });
 
-// Regression (#18450): postmortem exits as soon as the `print-mode-session`
-// signal callback settles, so that callback must join the serialized stdout
-// tail — not just session disposal — or SIGTERM truncates the last record.
+// postmortem exits once the `print-mode-session` callback settles, so it must join the stdout tail.
 describe("print-mode JSON signal teardown (#18450)", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	async function signalWithHeldAgentEnd(dispose?: () => Promise<void>) {
+	it.each([
+		{ name: "", disposeError: undefined },
+		{ name: ", keeping a disposal rejection primary", disposeError: new Error("dispose failed") },
+	])("stays pending until the held agent_end write drains$name", async ({ disposeError }) => {
 		const held = holdAgentEndWrite();
 		let signalCallback: ((reason: postmortem.Reason) => void | Promise<void>) | undefined;
 		vi.spyOn(postmortem, "register").mockImplementation((id, callback) => {
 			if (id === "print-mode-session") signalCallback = callback;
 			return () => {};
 		});
-		const harness = createFlushHarness(dispose);
+		const harness = createFlushHarness(async () => {
+			if (disposeError) throw disposeError;
+		});
 		const run = runPrintMode(harness.session, { mode: "json", initialMessage: "hello" });
 		await harness.promptStarted;
 		harness.emit(makeLargeAgentEnd("y".repeat(200_000)));
 		await held.issued;
-		if (!signalCallback) throw new Error("print-mode-session cleanup was not registered");
 
-		const teardown = Promise.resolve(signalCallback(postmortem.Reason.SIGTERM));
+		const teardown = Promise.resolve(signalCallback!(postmortem.Reason.SIGTERM));
 		let teardownSettled = false;
-		void teardown.then(
-			() => {
+		void teardown
+			.finally(() => {
 				teardownSettled = true;
-			},
-			() => {
-				teardownSettled = true;
-			},
-		);
+			})
+			.catch(() => {});
 		await nextMacrotask();
-		return { held, harness, run, teardown, teardownSettled: () => teardownSettled };
-	}
-
-	it("stays pending until the held agent_end write drains", async () => {
-		const { held, harness, run, teardown, teardownSettled } = await signalWithHeldAgentEnd();
-
 		expect(harness.disposed()).toBe(true);
-		expect(teardownSettled()).toBe(false);
+		expect(teardownSettled).toBe(false);
 
 		held.release();
-		await teardown;
-
-		harness.resolvePrompt();
-		await run;
-		const agentEndLine = held.writes.find(line => line.includes('"type":"agent_end"'));
-		expect(JSON.parse(agentEndLine as string)).toMatchObject({ type: "agent_end" });
-	});
-
-	it("joins stdout when disposal rejects and keeps the disposal error primary", async () => {
-		const disposeError = new Error("dispose failed");
-		const { held, harness, run, teardown, teardownSettled } = await signalWithHeldAgentEnd(async () => {
-			throw disposeError;
-		});
-
-		expect(harness.disposed()).toBe(true);
-		expect(teardownSettled()).toBe(false);
-
-		held.release();
-		await expect(teardown).rejects.toBe(disposeError);
-
+		if (disposeError) await expect(teardown).rejects.toBe(disposeError);
+		else await teardown;
 		harness.resolvePrompt();
 		await run.catch(() => {});
+		const agentEndLine = held.writes.find(line => line.includes('"type":"agent_end"'));
+		expect(JSON.parse(agentEndLine!)).toMatchObject({ type: "agent_end" });
 	});
 });

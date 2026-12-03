@@ -695,6 +695,8 @@ function isRetryableUpstreamError(
 	status: number | undefined,
 	message: string | undefined,
 ): boolean {
+	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
+	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;

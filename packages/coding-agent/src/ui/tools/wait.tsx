@@ -7,7 +7,7 @@
  * jobs`) over one wrapping row of job tiles (running first, then failed,
  * cancelled, done; longest first) and a row per agent outside job control.
  * A wait cut short by a message says so; a wait with nothing to show says
- * why.
+ * why. A tile or agent row opens that item's thread (`tray.thread=<id>`).
  *
  * Terminal look: `wait` (`src/ui/styles/tools/wait.ts`), from the snapshot
  * on `term.wait`.
@@ -90,7 +90,13 @@ function AgentRow(props: { readonly agent: AgentActivitySnapshot; readonly live:
 	if (agent.parentId) spans.push({ s: "dim", t: ` ← ${plainText(agent.parentId)}` });
 	const age = Math.max(0, Math.round(agent.ageMs));
 	return (
-		<row key={`agent:${agent.id}`} role="omp.wait.agent" gap="sm">
+		<row
+			key={`agent:${agent.id}`}
+			role="omp.wait.agent"
+			gap="sm"
+			actions={{ click: `tray.thread=${agent.id}` }}
+			title="Open its thread"
+		>
 			<badge text={agent.live ? "agent" : "agent · no turn"} tone={agent.live ? "accent" : "warning"} />
 			<text spans={spans} truncate="end" grow={1} />
 			{agent.live && props.live ? (
@@ -160,7 +166,11 @@ function resultView(result: ToolResult<CoordinationDetails>, state: ToolViewStat
 		inline: false,
 		body: [
 			sorted.length > 0 ? (
-				<JobTiles nodeKey="tiles" tiles={sorted.slice(0, TILES_SHOWN).map(job => jobTile(job, state.isPartial))} />
+				<JobTiles
+					nodeKey="tiles"
+					tiles={sorted.slice(0, TILES_SHOWN).map(job => jobTile(job, state.isPartial))}
+					thread
+				/>
 			) : undefined,
 			rest > 0 ? (
 				<text

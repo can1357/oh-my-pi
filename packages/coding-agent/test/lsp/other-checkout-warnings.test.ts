@@ -110,36 +110,35 @@ async function serverState() {
 	};
 }
 
+/** Runs `references` against a server answering `result`, announcing folder changes unless `folders` is false. */
+function references(result: Location[], folders = true, params: Partial<LspParams> = {}): Promise<string> {
+	return execute(
+		{ action: "references", ...params },
+		{
+			capabilities: { referencesProvider: true, ...(folders ? FOLDER_CHANGES : {}) },
+			responses: {
+				"textDocument/references": result,
+				...(params.file ? { "workspace/willRenameFiles": null } : {}),
+			},
+		},
+	);
+}
+
 function occurrenceWarning(output: string): string | undefined {
 	return output.split("\n").find(line => line.startsWith("⚠") && line.includes("textual occurrence(s)"));
 }
 
-it("reports only unmatched textual occurrences in the queried checkout", async () => {
-	const output = await execute(
-		{ action: "references" },
-		{
-			capabilities: { referencesProvider: true, ...FOLDER_CHANGES },
-			responses: { "textDocument/references": [location(queriedFile, 0, 4), location(queriedFile, 2, 8)] },
-		},
-	);
-	expect(output).toContain(`${FILE}:1:5`);
-	expect(output).toContain(`${FILE}:3:9`);
+it.each([
+	["only unmatched occurrences beside the references", true],
+	["occurrences when no references are returned", false],
+])("reports %s in the queried checkout", async (_label, found) => {
+	const output = await references(found ? [location(queriedFile, 0, 4), location(queriedFile, 2, 8)] : []);
+	if (found) {
+		expect(output).toContain(`${FILE}:1:5`);
+		expect(output).toContain(`${FILE}:3:9`);
+	} else expect(output).toContain("No references found");
 	const warning = occurrenceWarning(output);
-	expect(warning).not.toContain(`${FILE}:`);
-	expect(warning).toContain(`feature-only${EXT}:1`);
-	expect(warning).not.toContain(`main-only${EXT}`);
-});
-
-it("reports occurrences from the queried checkout when no references are returned", async () => {
-	const output = await execute(
-		{ action: "references" },
-		{
-			capabilities: { referencesProvider: true, ...FOLDER_CHANGES },
-			responses: { "textDocument/references": [] },
-		},
-	);
-	expect(output).toContain("No references found");
-	const warning = occurrenceWarning(output);
+	if (found) expect(warning).not.toContain(`${FILE}:`);
 	expect(warning).toContain(`feature-only${EXT}:1`);
 	expect(warning).not.toContain(`main-only${EXT}`);
 });
@@ -167,13 +166,7 @@ it("reports rename leftovers only in the edited checkout", async () => {
 });
 
 it("does not warn that the checkout is unloaded when references include another file in it", async () => {
-	const output = await execute(
-		{ action: "references" },
-		{
-			capabilities: { referencesProvider: true },
-			responses: { "textDocument/references": [location(queriedFile, 0, 4), location(otherFile, 0, 0)] },
-		},
-	);
+	const output = await references([location(queriedFile, 0, 4), location(otherFile, 0, 0)], false);
 	expect(output).toContain(`feature-only${EXT}:1:1`);
 	expect(output).not.toContain("cannot load the checkout");
 });
@@ -197,10 +190,7 @@ it.each(["only the queried file", "only the session checkout", "no files"] as co
 			scenario === "no files"
 				? []
 				: [location(scenario === "only the queried file" ? queriedFile : path.join(cwd, "src", FILE), 0, 4)];
-		const output = await execute(
-			{ action: "references" },
-			{ capabilities: { referencesProvider: true }, responses: { "textDocument/references": result } },
-		);
+		const output = await references(result, false);
 		expect(output).toContain(result.length === 0 ? "No references found" : `${FILE}:1:5`);
 		expect(output).toContain("cannot load the checkout");
 	},
@@ -259,13 +249,7 @@ it("keeps the checkout note for code actions that only return commands", async (
 });
 
 it("opens a file reached through a symlink inside a folder the server was told about", async () => {
-	await execute(
-		{ action: "references" },
-		{
-			capabilities: { referencesProvider: true, ...FOLDER_CHANGES },
-			responses: { "textDocument/references": [] },
-		},
-	);
+	await references([]);
 	const state = await serverState();
 	expect(Object.keys(state.didOpen)).toEqual([fileToUri(path.join(checkout, "src", FILE))]);
 	expect(state.workspaceFolders).toContain(fileToUri(checkout));
@@ -308,13 +292,7 @@ it.each([true, false])("keeps one document for an edit followed by references (f
 });
 
 it("announces watched-file changes in a checkout alias with the resolved URI", async () => {
-	await execute(
-		{ action: "references" },
-		{
-			capabilities: { referencesProvider: true, ...FOLDER_CHANGES },
-			responses: { "textDocument/references": [] },
-		},
-	);
+	await references([]);
 	await fs.rm(queriedFile);
 	await notifyWorkspaceWatchedFiles(cwd, [{ filePath: queriedFile, type: FileChangeType.Deleted }]);
 
@@ -331,13 +309,7 @@ it.each(["file", "directory"] as const)("uses resolved rename URIs for a %s in a
 	const opened = path.join(source, leaf);
 	if (kind === "directory") await Bun.write(opened, SOURCE);
 
-	await execute(
-		{ action: "references", file: opened },
-		{
-			capabilities: { referencesProvider: true, ...FOLDER_CHANGES },
-			responses: { "textDocument/references": [], "workspace/willRenameFiles": null },
-		},
-	);
+	await references([], true, { file: opened });
 	const output = await executeConfigured({ action: "rename_file", file: source, new_name: destName });
 	expect(output).toContain("Renamed");
 

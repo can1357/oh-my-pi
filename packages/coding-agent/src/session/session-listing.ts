@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { textContent } from "./transcript/transcript-entry";
+import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import type { SessionListing } from "../modes/view-model/overlays/session-selector";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { hasFsCode, isEacces, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils/fs-error";
@@ -353,6 +354,29 @@ function parseTurnLine(line: string): Message | undefined {
 	return role === "user" || role === "assistant" ? record.message : undefined;
 }
 
+/**
+ * The `/skill:<name> [args]` a user started with, from a persisted skill-prompt record; never the expanded
+ * SKILL.md body (#16502).
+ */
+function skillInvocation(entry: {
+	type?: unknown;
+	customType?: string;
+	attribution?: string;
+	details?: unknown;
+}): string | undefined {
+	return entry.type === "custom_message" ? titleTextFromSkillPrompt({ ...entry, role: "custom" }) : undefined;
+}
+
+/** {@link skillInvocation} of one transcript line. */
+function skillInvocationLine(line: string): string | undefined {
+	if (!line.includes('"skill-prompt"')) return undefined;
+	try {
+		return skillInvocation(JSON.parse(line));
+	} catch {
+		return undefined;
+	}
+}
+
 function extractFirstDisplayMessageFromPrefix(content: string): string | undefined {
 	let fallback: string | undefined;
 	let index = content.indexOf('"role"');
@@ -516,10 +540,22 @@ async function scanSessionFile(
 		let shortSummary: string | undefined;
 
 		for (let i = 1; i < entries.length; i++) {
-			const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string };
+			const entry = entries[i] as {
+				type?: string;
+				message?: Message;
+				shortSummary?: string;
+				customType?: string;
+				attribution?: string;
+				details?: unknown;
+			};
 
 			if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
 				shortSummary = entry.shortSummary;
+			}
+			const invocation = firstMessage ? undefined : skillInvocation(entry);
+			if (invocation) {
+				firstMessage = invocation;
+				allMessages.push(invocation);
 			}
 
 			if (entry.type === "message" && entry.message) {
@@ -549,6 +585,14 @@ async function scanSessionFile(
 		let needTurn = assistantTurns === 0;
 		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES) {
 			const recover = (line: string): boolean => {
+				// A skill-started session's first record holds the whole SKILL.md, past the prefix window.
+				const invocation = needPrompt ? skillInvocationLine(line) : undefined;
+				if (invocation) {
+					firstMessage = invocation;
+					allMessages.unshift(invocation);
+					needPrompt = false;
+					return !needTurn;
+				}
 				const message = parseTurnLine(line);
 				if (message?.role === "assistant" && needTurn) {
 					assistantTurns = 1;
@@ -773,10 +817,17 @@ export async function listAllSessions(
 	storage: SessionStorage = new FileSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
+	return (await scanAllSessions(storage, sessionsRoot)).filter(session => !isForeignSession(session));
+}
+
+/** Every session across all project directories (newest first), {@link isForeignSession}s included. */
+async function scanAllSessions(
+	storage: SessionStorage,
+	sessionsRoot: string = getSessionsDir(),
+): Promise<SessionInfo[]> {
 	try {
 		const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"));
-		const sessions = await collectSessionsFromFiles(files, storage, true);
-		return sessions.filter(session => !isForeignSession(session));
+		return await collectSessionsFromFiles(files, storage, true);
 	} catch {
 		return [];
 	}
@@ -1886,6 +1937,11 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
 	return "listFilesSync" in value;
 }
 
+/**
+ * The session a resume key (an id, id prefix, or file name prefix) names: first in `sessionDir` (else `cwd`'s
+ * default session directory), then, without `sessionDir` or with `allowGlobalFallback`, in every project directory.
+ * An explicit key also opens {@link isForeignSession}s, which the listings hide.
+ */
 export async function resolveResumableSession(
 	sessionArg: string,
 	cwd: string,
@@ -1896,7 +1952,7 @@ export async function resolveResumableSession(
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
-	const localSessions = await listSessions(localSessionDir, storage);
+	const localSessions = await scanSessionDir(localSessionDir, storage, true);
 	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
@@ -1906,7 +1962,7 @@ export async function resolveResumableSession(
 		return undefined;
 	}
 
-	const globalSessions = await listAllSessions(storage);
+	const globalSessions = await scanAllSessions(storage);
 	const globalMatch = globalSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (!globalMatch) {
 		return undefined;

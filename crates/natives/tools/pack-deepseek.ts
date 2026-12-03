@@ -10,6 +10,8 @@
 //
 // Usage: bun tools/pack-deepseek.ts
 
+import { writeUtok1 } from "./utok1";
+
 const ROOT = new URL("..", import.meta.url).pathname;
 const SRC = `${ROOT}tools/cache/deepseek-v4.tokenizer.json`;
 const OUT = `${ROOT}data/deepseek3.bin.zst`;
@@ -108,23 +110,5 @@ for (const bytes of byRank as Uint8Array[]) {
 	}
 }
 
-// UTOK1: magic, u32le count, per entry LEB128(len) + raw bytes.
-const parts: Uint8Array[] = [new TextEncoder().encode("UTOK1\n")];
-const count = new Uint8Array(4);
-new DataView(count.buffer).setUint32(0, VOCAB_SIZE, true);
-parts.push(count);
-for (const bytes of byRank as Uint8Array[]) {
-	let len = bytes.length;
-	const varint: number[] = [];
-	do {
-		let b = len & 0x7f;
-		len >>>= 7;
-		if (len > 0) b |= 0x80;
-		varint.push(b);
-	} while (len > 0);
-	parts.push(Uint8Array.from(varint), bytes);
-}
-const blob = Buffer.concat(parts);
-const zst = Bun.zstdCompressSync(blob, { level: 19 });
-await Bun.write(OUT, zst);
-console.log(`packed ${VOCAB_SIZE} entries: ${blob.length} raw -> ${zst.length} zst -> ${OUT}`);
+const size = await writeUtok1(OUT, byRank as Uint8Array[]);
+console.log(`packed ${VOCAB_SIZE} entries: ${size.raw} raw -> ${size.zst} zst -> ${OUT}`);

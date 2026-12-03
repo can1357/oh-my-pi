@@ -1,10 +1,4 @@
-/**
- * Settings window looks for the children a `prefs` node places by role:
- * the status-line preview (drawn from the ANSI-free spans in `term.line`,
- * which may differ from the native bar it describes) and editors without a
- * page control. Their form fields (`omp.form.field`) are drawn by the forms
- * looks.
- */
+/** Settings window looks: the status-line preview and editors without a page control. */
 import "../forms";
 import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";

@@ -51,48 +51,26 @@ describe("InteractiveMode.showStatus", () => {
 		resetSettingsForTest();
 	});
 
-	test("coalesces immediately-sequential status messages", () => {
+	test("coalesces sequential statuses, re-mounts an identical one, and appends after other content", () => {
 		const { ctx, helpers } = createHarness();
 
 		helpers.showStatus("STATUS_ONE");
-		expect(blocks(ctx)).toHaveLength(1);
-		expect(lastText(ctx)).toContain("STATUS_ONE");
-
 		helpers.showStatus("STATUS_TWO");
-		// second status updates the previous notice instead of appending
 		expect(blocks(ctx)).toHaveLength(1);
 		expect(lastText(ctx)).toContain("STATUS_TWO");
 		expect(lastText(ctx)).not.toContain("STATUS_ONE");
-	});
 
-	test("a repeated identical status swaps in a fresh notice so native terminals re-toast it", () => {
-		const { ctx, helpers } = createHarness();
-
-		helpers.showStatus("Objective: ship it");
+		// A repeated status swaps in a new block: native terminals only toast a node they have not seen.
 		const first = blocks(ctx)[0];
-		helpers.showStatus("Objective: ship it");
-		// One line in the transcript, but a new block: the reconciler only
-		// sends a toast for a node it has not seen, never for identical props.
+		helpers.showStatus("STATUS_TWO");
 		expect(blocks(ctx)).toHaveLength(1);
 		expect(blocks(ctx)[0]).not.toBe(first);
-		expect(lastText(ctx)).toContain("Objective: ship it");
-	});
 
-	test("appends a new status line if something else was added in between", () => {
-		const { ctx, helpers } = createHarness();
-
-		helpers.showStatus("STATUS_ONE");
-		expect(blocks(ctx)).toHaveLength(1);
-
-		// Something else gets added to the chat in between status updates
 		ctx.present(() => jsx("text", { text: "OTHER" }));
-		expect(blocks(ctx)).toHaveLength(2);
-
-		helpers.showStatus("STATUS_TWO");
-		// adds a fresh notice rather than rewriting the stale one
+		helpers.showStatus("STATUS_THREE");
 		expect(blocks(ctx)).toHaveLength(3);
-		expect(lastText(ctx)).toContain("STATUS_TWO");
-		expect(blockText(blocks(ctx)[0])).toContain("STATUS_ONE");
+		expect(lastText(ctx)).toContain("STATUS_THREE");
+		expect(blockText(blocks(ctx)[0])).toContain("STATUS_TWO");
 	});
 
 	test("a keyed status updates its line across notices but appends once other content follows", () => {
@@ -183,24 +161,16 @@ describe("InteractiveMode.showStatus", () => {
 		}
 	});
 
-	test("preserves startup notifications while rendering the initial transcript", async () => {
-		const { ctx, helpers } = createHarness();
-
-		helpers.showWarning("startup notification probe");
-		await helpers.renderInitialMessages({ preserveExistingChat: true });
-
-		expect(transcript(ctx)).toContain("startup notification probe");
-	});
-
-	test("preserves optimistic user signatures when rebuilding transcript state", () => {
+	test("rebuilding the transcript keeps startup notifications and the optimistic user signature (#783)", async () => {
 		const { ctx, helpers } = createHarness();
 		ctx.optimisticUserMessageSignature = "hello\u00001";
 
+		helpers.showWarning("startup notification probe");
+		await helpers.renderInitialMessages({ preserveExistingChat: true });
 		helpers.renderSessionContext(buildSessionContext([]));
 
-		// renderSessionContext must not clear the signature — the message_start
-		// handler owns this lifecycle and uses it to guard against clearing the
-		// user's in-progress editor draft during an optimistic send (#783).
+		expect(transcript(ctx)).toContain("startup notification probe");
+		// message_start owns the signature: it guards the in-progress draft during an optimistic send.
 		expect(ctx.optimisticUserMessageSignature).toBe("hello\u00001");
 	});
 });

@@ -1,110 +1,70 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { JsRuntime, type RuntimeHooks } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
+import { describe, expect, it } from "bun:test";
+import { collectHooks, sharedJsRuntime } from "../helpers/codingagen-11";
 
 describe("cell syntax error position", () => {
-	const hooks: RuntimeHooks = { onText: () => {}, onDisplay: () => {}, callTool: async () => undefined };
-	let runtime: JsRuntime;
-
-	beforeAll(() => {
-		runtime = new JsRuntime({ initialCwd: process.cwd(), sessionId: "syntax-error-position-test" });
-	});
-
-	afterAll(() => {
-		runtime.dispose();
-	});
-
-	async function runError(code: string): Promise<unknown> {
-		try {
-			await runtime.run(code, undefined, hooks);
-		} catch (error) {
-			return error;
-		}
-		throw new Error("expected the cell to throw");
+	const rt = sharedJsRuntime("syntax-error-position-test");
+	const run = (code: string) => rt().run(code, undefined, collectHooks().hooks);
+	async function runError(code: string): Promise<Error> {
+		const error = await run(code).then(
+			() => new Error("expected the cell to throw"),
+			(err: unknown) => err,
+		);
+		if (!(error instanceof Error)) throw new Error(`non-Error thrown: ${String(error)}`);
+		return error;
+	}
+	async function syntaxError(code: string): Promise<string> {
+		const error = await runError(code);
+		expect(error).toBeInstanceOf(SyntaxError);
+		return error.message;
 	}
 
-	it("reports the cell line and column with a code frame for a raw backtick inside a template literal", async () => {
-		const cell = [
-			"const script = `#!/usr/bin/env bash",
-			"now=`date +%s`",
-			'echo "stamp: $now"',
-			"`;",
-			'await write("/tmp/t1.sh", script);',
-			'"written"',
-		].join("\n");
-		const error = await runError(cell);
-		expect(error).toBeInstanceOf(SyntaxError);
-		expect((error as SyntaxError).message).toBe(
-			[
-				"Unexpected token (line 2, column 12)",
-				"1 | const script = `#!/usr/bin/env bash",
-				"2 | now=`date +%s`",
-				"  |            ^",
-			].join("\n"),
-		);
+	it.each([
+		[
+			"a raw backtick inside a template literal",
+			'const script = `#!/usr/bin/env bash\nnow=`date +%s`\necho "stamp: $now"\n`;\nawait write("/tmp/t1.sh", script);\n"written"',
+			"Unexpected token (line 2, column 12)\n1 | const script = `#!/usr/bin/env bash\n2 | now=`date +%s`\n  |            ^",
+		],
+		["an error Babel recovers from", "break;", "Unsyntactic break. (line 1, column 1)\n1 | break;\n  | ^"],
+		// `汉` takes two terminal columns, so the caret pad is "const " (6) + 2 + " = " (3) = 11 spaces.
+		[
+			"a line with wide characters",
+			"const 汉 = ;",
+			`Unexpected token (line 1, column 11)\n1 | const 汉 = ;\n  | ${" ".repeat(11)}^`,
+		],
+	])("reports the cell line, column and a code frame for %s", async (_label, cell, message) => {
+		expect(await syntaxError(cell)).toBe(message);
 	});
 
 	it("keeps the position on the original cell when call-site instrumentation applies", async () => {
-		const error = await runError('await tool.read({ path: "a.txt" });\nconst x = ;');
-		expect(error).toBeInstanceOf(SyntaxError);
-		expect((error as SyntaxError).message).toContain("(line 2, column 11)");
-		expect((error as SyntaxError).message).toContain("2 | const x = ;");
+		const message = await syntaxError('await tool.read({ path: "a.txt" });\nconst x = ;');
+		expect(message).toContain("(line 2, column 11)");
+		expect(message).toContain("2 | const x = ;");
 	});
 
-	it("reports a position for errors Babel recovers from", async () => {
-		const error = await runError("break;");
-		expect(error).toBeInstanceOf(SyntaxError);
-		expect((error as SyntaxError).message).toBe(
-			["Unsyntactic break. (line 1, column 1)", "1 | break;", "  | ^"].join("\n"),
-		);
-	});
-
-	it("aligns the caret by terminal width after wide characters", async () => {
-		const error = await runError("const 汉 = ;");
-		expect(error).toBeInstanceOf(SyntaxError);
-		// `汉` takes two terminal columns, so the caret pad is "const " (6) + 2 + " = " (3) = 11 spaces.
-		expect((error as SyntaxError).message).toBe(
-			["Unexpected token (line 1, column 11)", "1 | const 汉 = ;", `  | ${" ".repeat(11)}^`].join("\n"),
-		);
-	});
-
-	it("keeps a runtime JSON.parse SyntaxError for sloppy-legal code Babel rejects as a module", async () => {
-		const error = await runError('const package = "{"; JSON.parse(package)');
-		expect(error).toBeInstanceOf(SyntaxError);
-		expect((error as SyntaxError).message).not.toContain("line 1, column");
-		expect((error as SyntaxError).message).not.toContain("reserved word");
-	});
-
-	it("keeps a plain runtime JSON.parse SyntaxError", async () => {
-		const error = await runError('JSON.parse("{")');
-		expect(error).toBeInstanceOf(SyntaxError);
-		expect((error as SyntaxError).message).not.toContain("line 1, column");
-	});
-
-	it("keeps a runtime RegExp SyntaxError unchanged", async () => {
-		const error = await runError('new RegExp("(")');
-		expect(error).toBeInstanceOf(SyntaxError);
-		expect((error as SyntaxError).message).not.toContain("line 1, column");
+	it.each([
+		// Sloppy-legal code Babel rejects as a module must keep the runtime error, not a parse frame.
+		'const package = "{"; JSON.parse(package)',
+		'JSON.parse("{")',
+		'new RegExp("(")',
+	])("keeps the runtime SyntaxError of %s", async cell => {
+		const message = await syntaxError(cell);
+		expect(message).not.toContain("line 1, column");
+		expect(message).not.toContain("reserved word");
 	});
 
 	it("marks a truncated code frame line with an ellipsis on each cut side", async () => {
 		const pad = "a".repeat(200);
-		const middle = await runError(`const ${pad} = 1; const x = ; const ${pad} = 2;`);
-		const frameLine = (middle as SyntaxError).message.split("\n")[1];
-		expect(frameLine.startsWith("1 | …")).toBe(true);
-		expect(frameLine.endsWith("…")).toBe(true);
-		const tail = await runError(`const x = ; ${pad}`);
-		const tailLine = (tail as SyntaxError).message.split("\n")[1];
-		expect(tailLine.startsWith("1 | const x = ;")).toBe(true);
-		expect(tailLine.endsWith("…")).toBe(true);
+		const frameLine = async (code: string) => (await runError(code)).message.split("\n")[1];
+		const middle = await frameLine(`const ${pad} = 1; const x = ; const ${pad} = 2;`);
+		expect(middle.startsWith("1 | …")).toBe(true);
+		expect(middle.endsWith("…")).toBe(true);
+		const tail = await frameLine(`const x = ; ${pad}`);
+		expect(tail.startsWith("1 | const x = ;")).toBe(true);
+		expect(tail.endsWith("…")).toBe(true);
 	});
 
-	it("leaves valid cells unchanged", async () => {
-		const cell = "const ok = `a$" + "{1 + 1}b`;\nok";
-		expect(await runtime.run(cell, undefined, hooks)).toBe("a2b");
-	});
-
-	it("does not mask a runtime error thrown by a cell that parses", async () => {
-		const error = await runError('throw new SyntaxError("from user code");');
-		expect((error as SyntaxError).message).toBe("from user code");
+	it("leaves valid cells and user-thrown errors unchanged", async () => {
+		expect(await run("const ok = `a$" + "{1 + 1}b`;\nok")).toBe("a2b");
+		expect((await runError('throw new SyntaxError("from user code");')).message).toBe("from user code");
 	});
 });

@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
@@ -11,39 +10,13 @@ import {
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
 
-const tempDirs: string[] = [];
-
-async function tempDir(tag: string): Promise<string> {
-	// Real path: the shell reports paths as the kernel resolves the working directory.
-	const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), `omp-shell-journal-${tag}-`)));
-	tempDirs.push(dir);
-	return dir;
-}
-
-async function git(cwd: string, args: readonly string[]): Promise<void> {
-	const env = { ...process.env, HOME: cwd, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
-	const proc = Bun.spawn(["git", "-C", cwd, ...args], { env, stdout: "ignore", stderr: "pipe" });
-	const [err, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
-	if (code !== 0) throw new Error(`git ${args.join(" ")} failed (${code}): ${err}`);
-}
-
-/** A repository with `files` committed. */
+/** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
 async function repoWith(files: Record<string, string>): Promise<string> {
-	const root = await tempDir("repo");
-	await git(root, ["init", "-q", "-b", "main"]);
-	for (const [name, value] of [
-		["user.email", "test@example.com"],
-		["user.name", "Test"],
-		["commit.gpgSign", "false"],
-		["core.autocrlf", "false"],
-	]) {
-		await git(root, ["config", name, value]);
-	}
-	for (const file in files) await Bun.write(path.join(root, file), files[file]);
-	await git(root, ["add", "."]);
-	await git(root, ["commit", "-qm", "seed"]);
+	const root = await tempDir("omp-shell-journal-repo-");
+	await initRepo(root);
+	await commitFiles(root, files);
 	return root;
 }
 
@@ -77,7 +50,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 
 	afterEach(async () => {
 		resetSettingsForTest();
-		await Promise.all(tempDirs.splice(0).map(dir => removeWithRetries(dir)));
+		await cleanupTempDirs();
 	});
 
 	it("attributes what a command's builtins and redirections wrote, and nothing a spawned program wrote itself", async () => {
@@ -89,8 +62,8 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 			"dir/x.ts": "x\n",
 			".gitignore": "*.log\n",
 		});
-		const outside = await tempDir("outside");
-		const journal = new ChangeJournal(await tempDir("artifacts"));
+		const outside = await tempDir("omp-shell-journal-outside-");
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
 
 		await runJournaled(
 			[
@@ -142,7 +115,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 
 	it("keeps a later edit of the same file apart from what the shell wrote before it", async () => {
 		const root = await repoWith({ "notes.md": "one\ntwo\nthree\n" });
-		const journal = new ChangeJournal(await tempDir("artifacts"));
+		const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
 
 		await runJournaled("sed -i 's/two/2/' notes.md\necho end > zz.end", root, journal, "zz.end");
 		// The user edits another line afterwards, outside any tool.

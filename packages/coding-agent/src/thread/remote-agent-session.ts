@@ -6,8 +6,11 @@
  * cross-agent {@link AgentSessionHandle} surface and the TUI's
  * {@link AgentViewSession} surface, without ever blocking on the worker:
  *
- * - handle state reads come from the mirrored {@link SessionMirrorState} and
- *   message list the publisher keeps current;
+ * - handle state reads come from the mirrored {@link PublishedSessionState} and
+ *   message list the publisher keeps current, plus what main derives from its
+ *   own data: the subagent tree's AI credits in `getSessionStats()` (summed
+ *   live over main's registry, as the worker session itself would) and the
+ *   extension roots of a main-owned provider (evaluated live on main);
  * - view reads come from the {@link SessionViewState} and entry list the
  *   publisher pushes while main watches the session (any `subscribe`
  *   listener, e.g. the focused TUI view; the entry list is kept between
@@ -48,6 +51,8 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
+import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
+import type { AgentCostSnapshot } from "../modes/view-model/overlays/agent-hub-projection";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
@@ -106,6 +111,7 @@ import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
 import {
+	type PublishedSessionState,
 	type SessionAbortOptions,
 	type SessionEntriesDelta,
 	type SessionHostProtocol,
@@ -179,6 +185,12 @@ export function emptyMirrorState(): SessionMirrorState {
 	};
 }
 
+/** Published state of a mirror that never received (or no longer has) data from its home. */
+function emptyPublishedState(): PublishedSessionState {
+	const { sessionStats, effectiveExtensionRoots, ...rest } = emptyMirrorState();
+	return { ...rest, ownSessionStats: sessionStats, extensionRoots: effectiveExtensionRoots };
+}
+
 /** View state of a mirror main has not watched yet. */
 function emptyViewState(): SessionViewState {
 	return {
@@ -229,7 +241,7 @@ export interface RemoteAgentSessionInit {
 	readonly home: ThreadId;
 	readonly agentId: string | undefined;
 	readonly host: SessionHostClient | undefined;
-	readonly state: SessionMirrorState;
+	readonly state: PublishedSessionState;
 	readonly messages: AgentMessage[];
 	/** Main registry the worker session's registry mirrors. */
 	readonly modelRegistry?: ModelRegistry | null;
@@ -264,7 +276,9 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
-	#state: SessionMirrorState;
+	#state: PublishedSessionState;
+	/** Per-subagent spend reads the tree roll-up reuses between calls; see {@link getSessionStats}. */
+	readonly #subagentSpend = new WeakMap<object, AgentCostSnapshot>();
 	#pendingToolCalls: Set<string>;
 	readonly #messages: AgentMessage[];
 	#view: SessionViewState = emptyViewState();
@@ -369,7 +383,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			home,
 			agentId: undefined,
 			host: undefined,
-			state: emptyMirrorState(),
+			state: emptyPublishedState(),
 			messages: [],
 		});
 		session.#closed = reason;
@@ -418,7 +432,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	get effectiveExtensionRoots(): EffectiveExtensionRoots {
-		return this.#state.effectiveExtensionRoots;
+		const roots = this.#state.extensionRoots;
+		return typeof roots === "function" ? roots() : roots;
 	}
 
 	get hindsightActive(): boolean {
@@ -501,8 +516,19 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.hasInterruptibleInput;
 	}
 
+	/**
+	 * The worker session's statistics, with its AI credits summed here as `AgentSession.getSessionAiu`
+	 * does there: its own recorded calls plus its subagent tree's, read from main's registry.
+	 */
 	getSessionStats(): SessionStats {
-		return this.#state.sessionStats;
+		const stats = this.#state.ownSessionStats;
+		const tree = sumSubagentTreeCost({
+			refs: AgentRegistry.global().list(),
+			rootSessionFile: this.#state.sessionFile,
+			sessionCosts: this.#subagentSpend,
+		});
+		const aiu = sessionTreeAiu(this.#state.usageStatistics, tree);
+		return aiu ? { ...stats, aiu } : stats;
 	}
 
 	getAdvisorStatusOverview(): AgentSessionAdvisorOverview {
@@ -861,7 +887,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/** Bridge only: merge a state patch from the publisher. */
-	applyPatch(patch: Partial<SessionMirrorState>): void {
+	applyPatch(patch: Partial<PublishedSessionState>): void {
 		if (this.#closed !== undefined) return;
 		this.#state = { ...this.#state, ...patch };
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);

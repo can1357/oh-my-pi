@@ -1,4 +1,3 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
@@ -76,6 +75,8 @@ import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
 import { refreshAgentDiscovery } from "../../task";
 import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import {
+	cardContext,
+	cardQuestion,
 	choiceValue,
 	defaultFormData,
 	fieldQuestions,
@@ -87,7 +88,7 @@ import {
 	textValue,
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, spansText } from "../../tools/html-form/parse";
-import { resolvePlanFilePath } from "../../plan-mode/plan-files";
+import { listPlanFiles, readPlanFile } from "../../plan-mode/plan-files";
 import { ToolError } from "../../tools/tool-errors";
 import {
 	DEFAULT_TTS_SPEED,
@@ -679,7 +680,8 @@ function otherProperties(form: HtmlForm): Map<ChoiceField, string> {
  * multi-selects as an array, number inputs as numbers, other text as strings.
  * Radio and checkbox groups get an extra optional string for their free-text
  * "Other" answer ({@link otherProperties}). Preselected options and prefilled
- * text are the properties' defaults.
+ * text are the properties' defaults. Each `<booldeck>` card is an optional
+ * boolean without a default (left unanswered, a card is skipped).
  */
 function formElicitationSchema(form: HtmlForm): {
 	properties: Record<string, ElicitationPropertySchema>;
@@ -751,6 +753,15 @@ function formElicitationSchema(form: HtmlForm): {
 			...(field.value ? { default: field.value } : {}),
 		};
 	}
+	for (const card of form.cards) {
+		if (!card.name) continue;
+		const context = cardContext(card);
+		properties[card.name] = {
+			type: "boolean",
+			title: cardQuestion(card),
+			...(context ? { description: context } : {}),
+		};
+	}
 	return { properties, required };
 }
 
@@ -781,6 +792,10 @@ function formDataFromElicitation(form: HtmlForm, content: Record<string, Elicita
 			formValue = textValue(field, value === undefined || Array.isArray(value) ? "" : String(value));
 		}
 		if (formValue !== undefined) data[field.name] = formValue;
+	}
+	for (const card of form.cards) {
+		const value = card.name ? content[card.name] : undefined;
+		if (typeof value === "boolean") data[card.name] = value;
 	}
 	return data;
 }
@@ -2592,6 +2607,13 @@ export class AcpAgent implements Agent {
 		if (!state?.enabled) {
 			throw new ToolError("Plan mode is not active.");
 		}
+		const planFileOptions = {
+			localProtocolOptions: {
+				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+				getSessionId: () => session.sessionManager.getSessionId(),
+			},
+			cwd: session.sessionManager.getCwd(),
+		};
 		const {
 			planFilePath,
 			planContent,
@@ -2599,8 +2621,8 @@ export class AcpAgent implements Agent {
 		} = await resolveApprovedPlan({
 			suppliedTitle: title,
 			statePlanFilePath: state.planFilePath,
-			readPlan: url => this.#readAcpPlanFile(session, url),
-			listPlanFiles: () => this.#listAcpLocalPlanFiles(session),
+			readPlan: url => readPlanFile(url, planFileOptions),
+			listPlanFiles: () => listPlanFiles(planFileOptions),
 		});
 		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
 		const details: PlanApprovalDetails = {
@@ -2670,48 +2692,6 @@ export class AcpAgent implements Agent {
 			],
 			details,
 		};
-	}
-
-	#resolveAcpPlanFilePath(session: AgentSession, planFilePath: string): string {
-		return resolvePlanFilePath(planFilePath, {
-			localProtocolOptions: {
-				getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
-				getSessionId: () => session.sessionManager.getSessionId(),
-			},
-			cwd: session.sessionManager.getCwd(),
-		});
-	}
-
-	async #readAcpPlanFile(session: AgentSession, planFilePath: string): Promise<string | null> {
-		const resolvedPath = this.#resolveAcpPlanFilePath(session, planFilePath);
-		try {
-			return await Bun.file(resolvedPath).text();
-		} catch (error) {
-			if (isEnoent(error)) {
-				return null;
-			}
-			throw error;
-		}
-	}
-
-	/** `local://` URLs of plan files in the session-local root, newest first —
-	 *  the `resolveApprovedPlan` fallback for a dropped `extra.title`. */
-	async #listAcpLocalPlanFiles(session: AgentSession): Promise<string[]> {
-		const localRoot = this.#resolveAcpPlanFilePath(session, "local://");
-		try {
-			const entries = await fs.readdir(localRoot, { withFileTypes: true });
-			const plans = await Promise.all(
-				entries
-					.filter(entry => entry.isFile() && /plan\.md$/i.test(entry.name))
-					.map(async entry => {
-						const stat = await fs.stat(path.join(localRoot, entry.name)).catch(() => null);
-						return { url: `local://${entry.name}`, mtime: stat?.mtimeMs ?? 0 };
-					}),
-			);
-			return plans.sort((a, b) => b.mtime - a.mtime).map(plan => plan.url);
-		} catch {
-			return [];
-		}
 	}
 
 	/**

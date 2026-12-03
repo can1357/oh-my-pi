@@ -13,6 +13,7 @@ import {
 	resolveImageQuestionModel,
 } from "@oh-my-pi/pi-coding-agent/utils/image-question";
 import { rejectionOf } from "../helpers/rejection";
+import { assistantMessage } from "../helpers/ucodingagen14";
 
 function makeProxyModel(id: string, compat?: ModelSpec["compat"]): Model<Api> {
 	return buildModel({
@@ -48,15 +49,10 @@ function makeSession(active: Model<Api>, available: Model<Api>[], settings = Set
 }
 
 describe("resolveImageQuestionModel wire truth (#9697)", () => {
-	it("skips a wire-stripped model that declares image input", () => {
+	it("skips a wire-stripped model that declares image input, throwing when nothing else can see", () => {
 		const stripped = makeProxyModel("deepseek-v4-flash", { stripImageInput: true });
 		const vision = makeProxyModel("qwen-vl", { stripImageInput: false });
-		const resolved = resolveImageQuestionModel(makeSession(stripped, [stripped, vision]));
-		expect(resolved.model.id).toBe("qwen-vl");
-	});
-
-	it("throws instead of returning the stripped model when nothing else can see", () => {
-		const stripped = makeProxyModel("deepseek-v4-flash", { stripImageInput: true });
+		expect(resolveImageQuestionModel(makeSession(stripped, [stripped, vision])).model.id).toBe("qwen-vl");
 		expect(() => resolveImageQuestionModel(makeSession(stripped, [stripped]))).toThrow(
 			"Resolved model myproxy/deepseek-v4-flash does not support image input.",
 		);
@@ -90,85 +86,39 @@ describe("resolveImageQuestionModel offline mode", () => {
 	});
 });
 
-describe("askImageQuestion cost cap", () => {
-	it("sends no image question once the session is at its cost cap", async () => {
-		const model = makeProxyModel("vision");
-		const costGate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 1.2, () => {});
+describe("askImageQuestion", () => {
+	const model = makeProxyModel("vision");
+	const image = { resolvedPath: "/x.png", mimeType: "image/png", data: "AAAA", textNote: "", bytes: 3 };
+	/** Asks "what?" on a keyed session extended with `extra`, answering through `completeImpl`. */
+	function ask(extra: object, completeImpl: typeof completeSimple) {
 		const base = makeSession(model, [model]);
 		const session = {
 			...base,
-			costGate,
+			...extra,
 			modelRegistry: {
 				...base.modelRegistry,
 				getApiKey: async () => "test-key",
 				resolver: () => async () => "test-key",
 			},
 		} as unknown as ToolSession;
+		const resolved = { model, selectedPattern: "myproxy/vision" } as ResolvedImageQuestionModel;
+		return askImageQuestion(session, resolved, image, "what?", undefined, completeImpl);
+	}
+
+	it("sends no image question once the session is at its cost cap", async () => {
+		const costGate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 1.2, () => {});
 		let calls = 0;
-		const completeImpl = (async () => {
-			calls++;
-			throw new Error("should not be called");
-		}) as unknown as typeof completeSimple;
-		const image = { resolvedPath: "/x.png", mimeType: "image/png", data: "AAAA", textNote: "", bytes: 3 };
-
-		const refused = await rejectionOf(
-			askImageQuestion(
-				session,
-				{ model, selectedPattern: "myproxy/vision" } as ResolvedImageQuestionModel,
-				image,
-				"what?",
-				undefined,
-				completeImpl,
-			),
-		);
-
+		const refused = await rejectionOf(ask({ costGate }, (async () => calls++) as unknown as typeof completeSimple));
 		expect(refused).toBeInstanceOf(CostCapError);
 		expect(calls).toBe(0);
 	});
-});
 
-describe("askImageQuestion usage journal", () => {
 	it("journals an answered question once as `image-question`, with the question and no image data", async () => {
-		const model = makeProxyModel("vision");
 		const sessionManager = SessionManager.inMemory();
-		const base = makeSession(model, [model]);
-		const session = {
-			...base,
-			sessionManager,
-			modelRegistry: {
-				...base.modelRegistry,
-				getApiKey: async () => "test-key",
-				resolver: () => async () => "test-key",
-			},
-		} as unknown as ToolSession;
-		const usage = {
-			input: 12,
-			output: 3,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 15,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.02 },
-		};
-		const completeImpl = (async () => ({
-			role: "assistant",
-			content: [{ type: "text", text: "A cat." }],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage,
-			stopReason: "stop",
-			timestamp: Date.now(),
-		})) as unknown as typeof completeSimple;
-		const image = { resolvedPath: "/x.png", mimeType: "image/png", data: "AAAA", textNote: "", bytes: 3 };
-
-		await askImageQuestion(
-			session,
-			{ model, selectedPattern: "myproxy/vision" } as ResolvedImageQuestionModel,
-			image,
-			"what?",
-			undefined,
-			completeImpl,
-		);
+		const usage = { ...assistantMessage().usage, input: 12, output: 3, totalTokens: 15 };
+		usage.cost = { ...usage.cost, total: 0.02 };
+		const reply = assistantMessage([{ type: "text", text: "A cat." }], { usage });
+		await ask({ sessionManager }, (async () => reply) as unknown as typeof completeSimple);
 
 		const journaled = sessionManager.getEntries().filter(entry => entry.type === "model_usage");
 		expect(journaled).toHaveLength(1);

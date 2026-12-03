@@ -133,7 +133,8 @@ pub struct ToolConfig {
 	pub vfs:            Option<VfsFs>,
 	/// pi's extras the shell offers (`PI_DISABLE_UUTILS_*`).
 	pub extras:         ExtrasGate,
-	/// Where the extras that run command lines run; without one they fail.
+	/// Where pi's extras run, and with it the extras that run command lines;
+	/// without one those fail.
 	pub runtime:        Option<tokio::runtime::Handle>,
 	/// The reported-error flag of the command in flight, for the extras.
 	pub reported_error: ReportedError,

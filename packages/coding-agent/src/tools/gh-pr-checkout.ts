@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { IsoBackendKind, VcsGitRepo } from "@oh-my-pi/pi-natives";
+import type { IsoBackendKind, VcsGitRepo, VcsWorktreeEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getWorktreeDir, hashPath, logger, slugify } from "@oh-my-pi/pi-utils";
 import { github } from "../utils/github";
@@ -149,33 +149,52 @@ async function ensurePrRemoteWithRepo(
 		throw new ToolError(`Could not determine a clone URL for ${headRepository}.`);
 	}
 
-	const remotes = new Map<string, string>();
-	for (const remoteName of await repository.remoteList(signal)) {
-		const url = await repository.remoteUrl(remoteName, signal);
-		if (url) remotes.set(remoteName, url);
-	}
+	const remotes = await listRemoteUrls(repository, signal);
 	for (const [remoteName, url] of remotes) {
 		if (url === remoteUrl) {
 			return { name: remoteName, url };
 		}
 	}
 
-	const preferredRemoteName = sanitizeRemoteName(
+	return addForkRemote(
+		repository,
+		remotes,
 		data.headRepositoryOwner?.login ?? headRepository.split("/")[0] ?? "fork",
+		remoteUrl,
+		signal,
 	);
+}
+
+/** Every configured remote of `repository` with its fetch URL, by remote name. */
+export async function listRemoteUrls(
+	repository: VcsGitRepo,
+	signal: AbortSignal | undefined,
+): Promise<Map<string, string>> {
+	const remotes = new Map<string, string>();
+	for (const remoteName of await repository.remoteList(signal)) {
+		const url = await repository.remoteUrl(remoteName, signal);
+		if (url) remotes.set(remoteName, url);
+	}
+	return remotes;
+}
+
+/** Add `remoteUrl` as a remote named after `owner`, suffixed `-2`, `-3`, … past names `remotes` already holds. */
+export async function addForkRemote(
+	repository: VcsGitRepo,
+	remotes: Map<string, string>,
+	owner: string,
+	remoteUrl: string,
+	signal: AbortSignal | undefined,
+): Promise<{ name: string; url: string }> {
+	const preferredRemoteName = sanitizeRemoteName(owner);
 	let remoteName = preferredRemoteName;
 	let suffix = 2;
 	while (remotes.has(remoteName)) {
 		remoteName = `${preferredRemoteName}-${suffix}`;
 		suffix += 1;
 	}
-
 	await repository.remoteAdd(remoteName, remoteUrl, signal);
-
-	return {
-		name: remoteName,
-		url: remoteUrl,
-	};
+	return { name: remoteName, url: remoteUrl };
 }
 
 export async function resolvePrBranchPushTarget(
@@ -241,11 +260,7 @@ export function formatPrCheckoutResult(options: {
 	pushLine(lines, "Base", data.baseRefName);
 	pushLine(lines, "Head", data.headRefName);
 	pushLine(lines, "Local branch", localBranch);
-	pushLine(
-		lines,
-		"Worktree",
-		clonedWith != null ? `${worktreePath} (cloned via ${formatIsolationBackend(clonedWith)})` : worktreePath,
-	);
+	pushLine(lines, "Worktree", formatWorktreeLocation(worktreePath, clonedWith));
 	pushLine(lines, "Remote", remoteName);
 	pushLine(lines, "Remote URL", remoteUrl);
 	pushLine(lines, "Cross repository", data.isCrossRepository);
@@ -279,6 +294,129 @@ export function formatPrPushResult(options: {
 	return lines.join("\n").trim();
 }
 
+/** The worktree row of a checkout summary: its path, plus the isolation backend when it was cloned. */
+export function formatWorktreeLocation(worktreePath: string, clonedWith: IsoBackendKind | undefined): string {
+	return clonedWith != null ? `${worktreePath} (cloned via ${formatIsolationBackend(clonedWith)})` : worktreePath;
+}
+
+/**
+ * Point the checkout's `localBranch` at `startRef`, creating it when missing. An existing branch at a
+ * commit other than `expectedOid` is reset only with `force`, so local work is never silently dropped.
+ */
+export async function syncCheckoutBranch(
+	repository: VcsGitRepo,
+	localBranch: string,
+	startRef: string,
+	expectedOid: string | undefined,
+	force: boolean,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const localBranchRef = toLocalBranchRef(localBranch);
+	if (!(await repository.refExists(localBranchRef, signal))) {
+		await repository.createBranch(localBranch, startRef, false, signal);
+		return;
+	}
+	const existingOid = await repository.resolveRef(localBranchRef, signal);
+	if (existingOid === expectedOid) return;
+	if (!force) {
+		throw new ToolError(
+			`local branch ${localBranch} already exists at ${formatShortSha(existingOid ?? undefined) ?? existingOid ?? "unknown commit"}; pass force=true to reset it`,
+		);
+	}
+	await repository.createBranch(localBranch, startRef, true, signal);
+}
+
+/**
+ * Reuse the checkout's existing worktree, or add one for `localBranch` at a free path near
+ * `worktreePath` (cloned when settings allow). Returns its real path and the clone backend used.
+ */
+export async function ensureCheckoutWorktree(
+	session: ToolSession,
+	repository: VcsGitRepo,
+	localBranch: string,
+	worktreePath: string,
+	existingWorktrees: VcsWorktreeEntry[],
+	existingWorktree: VcsWorktreeEntry | undefined,
+	signal: AbortSignal | undefined,
+): Promise<{ resolvedWorktreePath: string; clonedWith: IsoBackendKind | undefined }> {
+	if (existingWorktree) {
+		return { resolvedWorktreePath: await fs.realpath(existingWorktree.path), clonedWith: undefined };
+	}
+	const finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
+	await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
+	const result = await repository.worktreeAdd(
+		finalWorktreePath,
+		localBranch,
+		{
+			detach: false,
+			clone: cfgWorktreeClone.get(session.settings),
+			backend: parseIsolationBackend(cfgIsolationBackend.get(session.settings)),
+		},
+		signal,
+	);
+	if (result.cloneError) {
+		logger.warn("worktree clone fell back to plain checkout", {
+			path: finalWorktreePath,
+			error: result.cloneError,
+		});
+	}
+	return { resolvedWorktreePath: await fs.realpath(finalWorktreePath), clonedWith: result.clonedWith ?? undefined };
+}
+
+/**
+ * Split a batch of settled checkouts into the outcomes and one failure line per failed ref.
+ * When every checkout failed, rethrows the lone failure or throws one error listing them all.
+ */
+export function partitionCheckouts<T>(
+	settled: PromiseSettledResult<T>[],
+	refs: readonly (string | undefined)[],
+	noun: "PR" | "MR",
+	signal: AbortSignal | undefined,
+): { outcomes: T[]; failureLines: string[] } {
+	const outcomes: T[] = [];
+	const failures: Array<{ ref: string | undefined; reason: unknown }> = [];
+	for (let i = 0; i < settled.length; i++) {
+		const entry = settled[i]!;
+		if (entry.status === "fulfilled") outcomes.push(entry.value);
+		else failures.push({ ref: refs[i], reason: entry.reason });
+	}
+	if (failures.length === 0) return { outcomes, failureLines: [] };
+	throwIfAborted(signal);
+	const failureLines = failures.map(
+		f => `- ${f.ref ?? "(current branch)"}: ${f.reason instanceof Error ? f.reason.message : String(f.reason)}`,
+	);
+	if (outcomes.length === 0) {
+		if (failures.length === 1) throw failures[0]!.reason;
+		throw new ToolError(`all ${failures.length} ${noun} checkouts failed:\n${failureLines.join("\n")}`);
+	}
+	return { outcomes, failureLines };
+}
+
+/**
+ * Text of a multi-checkout result: a count header over each outcome's section, then any failures.
+ * `total` is how many checkouts were attempted.
+ */
+export function formatCheckoutBatch<T extends { reused: boolean }>(
+	title: "Pull Request" | "Merge Request",
+	outcomes: readonly T[],
+	formatOutcome: (outcome: T) => string,
+	total: number,
+	failureLines: readonly string[],
+): string {
+	const sections = outcomes.map(formatOutcome);
+	if (failureLines.length > 0) {
+		const header = `# ${outcomes.length}/${total} ${title} Worktrees checked out (${failureLines.length} failed)`;
+		return [header, "", ...joinSections(sections), "", "## Failed", ...failureLines].join("\n").trim();
+	}
+	const reusedCount = outcomes.reduce((acc, o) => acc + (o.reused ? 1 : 0), 0);
+	const newCount = outcomes.length - reusedCount;
+	const headerParts: string[] = [];
+	if (newCount > 0) headerParts.push(`${newCount} checked out`);
+	if (reusedCount > 0) headerParts.push(`${reusedCount} reused`);
+	const header = `# ${outcomes.length} ${title} Worktrees (${headerParts.join(", ")})`;
+	return [header, "", ...joinSections(sections)].join("\n").trim();
+}
+
 export function joinSections(sections: string[]): string[] {
 	return sections.flatMap((section, idx) => (idx === 0 ? [section] : ["", "---", "", section]));
 }
@@ -297,27 +435,11 @@ export async function executePrCheckout(
 	const settled = await Promise.allSettled(
 		prRefs.map(prRef => checkoutPullRequest(session, signal, { prRef, repo, force })),
 	);
-	const outcomes: PrCheckoutOutcome[] = [];
-	const failures: Array<{ prRef: string | undefined; reason: unknown }> = [];
-	for (let i = 0; i < settled.length; i++) {
-		const entry = settled[i];
-		if (entry.status === "fulfilled") outcomes.push(entry.value);
-		else failures.push({ prRef: prRefs[i], reason: entry.reason });
-	}
-	if (failures.length > 0) {
-		throwIfAborted(signal);
-		const failureLines = failures.map(
-			f => `- ${f.prRef ?? "(current branch)"}: ${f.reason instanceof Error ? f.reason.message : String(f.reason)}`,
-		);
-		if (outcomes.length === 0) {
-			if (failures.length === 1) throw failures[0].reason;
-			throw new ToolError(`all ${failures.length} PR checkouts failed:\n${failureLines.join("\n")}`);
-		}
+	const { outcomes, failureLines } = partitionCheckouts(settled, prRefs, "PR", signal);
+	if (failureLines.length > 0) {
 		// Partial success: report the worktrees that did get created alongside
 		// the failures so the agent does not lose track of them.
-		const sections = outcomes.map(formatPrCheckoutResult);
-		const header = `# ${outcomes.length}/${settled.length} Pull Request Worktrees checked out (${failures.length} failed)`;
-		const text = [header, "", ...joinSections(sections), "", "## Failed", ...failureLines].join("\n").trim();
+		const text = formatCheckoutBatch("Pull Request", outcomes, formatPrCheckoutResult, settled.length, failureLines);
 		return buildTextResult(text, undefined, {
 			repo,
 			checkouts: outcomes.map(outcomeToSummary),
@@ -336,15 +458,7 @@ export async function executePrCheckout(
 		});
 	}
 
-	const sections = outcomes.map(formatPrCheckoutResult);
-	const reusedCount = outcomes.reduce((acc, o) => acc + (o.reused ? 1 : 0), 0);
-	const newCount = outcomes.length - reusedCount;
-	const headerParts: string[] = [];
-	if (newCount > 0) headerParts.push(`${newCount} checked out`);
-	if (reusedCount > 0) headerParts.push(`${reusedCount} reused`);
-	const header = `# ${outcomes.length} Pull Request Worktrees (${headerParts.join(", ")})`;
-	const text = [header, "", ...joinSections(sections)].join("\n").trim();
-
+	const text = formatCheckoutBatch("Pull Request", outcomes, formatPrCheckoutResult, settled.length, []);
 	return buildTextResult(text, undefined, {
 		repo,
 		checkouts: outcomes.map(outcomeToSummary),
@@ -422,27 +536,14 @@ export async function checkoutPullRequest(
 			);
 
 			if (!existingWorktree) {
-				const localBranchRef = toLocalBranchRef(localBranch);
-				const localBranchExists = await repository.refExists(localBranchRef, signal);
-				if (localBranchExists) {
-					const existingOid = await repository.resolveRef(localBranchRef, signal);
-					if (existingOid !== headRefOid) {
-						if (!force) {
-							throw new ToolError(
-								`local branch ${localBranch} already exists at ${formatShortSha(existingOid ?? undefined) ?? existingOid ?? "unknown commit"}; pass force=true to reset it`,
-							);
-						}
-
-						await repository.createBranch(
-							localBranch,
-							`refs/remotes/${remote.name}/${headRefName}`,
-							true,
-							signal,
-						);
-					}
-				} else {
-					await repository.createBranch(localBranch, `refs/remotes/${remote.name}/${headRefName}`, false, signal);
-				}
+				await syncCheckoutBranch(
+					repository,
+					localBranch,
+					`refs/remotes/${remote.name}/${headRefName}`,
+					headRefOid,
+					force,
+					signal,
+				);
 			}
 
 			const configPrefix = `branch.${localBranch}.`;
@@ -462,30 +563,15 @@ export async function checkoutPullRequest(
 				signal,
 			);
 
-			let finalWorktreePath = existingWorktree?.path ?? worktreePath;
-			let clonedWith: IsoBackendKind | undefined;
-			if (!existingWorktree) {
-				finalWorktreePath = await resolveAvailableWorktreePath(worktreePath, existingWorktrees);
-				await fs.mkdir(path.dirname(finalWorktreePath), { recursive: true });
-				const result = await repository.worktreeAdd(
-					finalWorktreePath,
-					localBranch,
-					{
-						detach: false,
-						clone: cfgWorktreeClone.get(session.settings),
-						backend: parseIsolationBackend(cfgIsolationBackend.get(session.settings)),
-					},
-					signal,
-				);
-				clonedWith = result.clonedWith ?? undefined;
-				if (result.cloneError) {
-					logger.warn("worktree clone fell back to plain checkout", {
-						path: finalWorktreePath,
-						error: result.cloneError,
-					});
-				}
-			}
-			const resolvedWorktreePath = await fs.realpath(finalWorktreePath);
+			const { resolvedWorktreePath, clonedWith } = await ensureCheckoutWorktree(
+				session,
+				repository,
+				localBranch,
+				worktreePath,
+				existingWorktrees,
+				existingWorktree,
+				signal,
+			);
 
 			return {
 				data,

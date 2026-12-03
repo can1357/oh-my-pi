@@ -1,5 +1,6 @@
 /** The 44px header: mark, session switcher, New chat and the More menu. */
 import { OmpMark } from "@oh-my-pi/collab-web/src/components/shell/OmpMark";
+import { formatCompactAge } from "@oh-my-pi/pi-utils/format";
 import { Check, ChevronDown, Ellipsis, FolderPlus, Plus } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { PanelCollabHost, PanelPastSession, RpcSessionInfo } from "../messages";
@@ -19,13 +20,9 @@ function basename(path: string): string {
 
 /** How long ago a past chat was last active: “now”, “12m”, “3h”, “4d”, else its date. */
 function age(at: number): string {
-	const minutes = Math.floor((Date.now() - at) / 60_000);
-	if (minutes < 1) return "now";
-	if (minutes < 60) return `${minutes}m`;
-	const hours = Math.floor(minutes / 60);
-	if (hours < 24) return `${hours}h`;
-	const days = Math.floor(hours / 24);
-	if (days < 7) return `${days}d`;
+	const seconds = Math.floor((Date.now() - at) / 1000);
+	if (seconds < 60) return "now";
+	if (seconds < 7 * 86_400) return formatCompactAge(seconds);
 	return new Date(at).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 

@@ -1548,6 +1548,17 @@ export interface ToolResultMessage<TDetails = unknown> {
 
 export type Message = UserMessage | DeveloperMessage | AssistantMessage | ToolResultMessage;
 
+/** Yield every image block of the messages that can carry images (user, developer, tool result), in order. */
+export function* messageImageBlocks(messages: readonly Message[]): Generator<ImageContent> {
+	for (const message of messages) {
+		if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
+		if (!Array.isArray(message.content)) continue;
+		for (const block of message.content) {
+			if (block.type === "image") yield block;
+		}
+	}
+}
+
 export type CursorExecHandlerResult<T> = { result: T; toolResult?: ToolResultMessage } | T | ToolResultMessage;
 
 /**

@@ -7,7 +7,7 @@ import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
 import { EpisodicGraph } from "../episodic-graph";
 import { type ExtractedFactCategories, heuristicExtractFacts } from "../extraction";
 import { clampVeracity, VERACITY_WEIGHTS, type Veracity, VeracityConsolidator } from "../veracity-consolidation";
-import { scheduleEmbedding } from "./helpers";
+import { authorFilter, scheduleEmbedding } from "./helpers";
 import type { BeamMemoryState, BeamStats, JsonValue, MemoriaRetrieveResult, Metadata, SleepResult } from "./types";
 
 type Row = Record<string, unknown>;
@@ -818,71 +818,57 @@ function classifyAbility(query: string): string {
 	return "";
 }
 
-function factRetrieve(beam: BeamMemoryState, query: string, topK: number): MemoriaRetrieveResult {
-	const tokens = makeQuestionTokens(query);
-	const clauses: string[] = [];
-	const params: SQLQueryBindings[] = [sourceSession(beam)];
-	for (const token of tokens) {
-		clauses.push(
-			"(lower(key) LIKE ? ESCAPE '\\' OR lower(value) LIKE ? ESCAPE '\\' OR lower(context_snippet) LIKE ? ESCAPE '\\')",
-		);
-		const like = `%${escapeLike(token)}%`;
-		params.push(like, like, like);
-	}
-	const where = clauses.length === 0 ? "1=1" : clauses.join(" OR ");
-	params.push(topK);
-	const results = asRows(
-		beam.db
-			.query(
-				`SELECT * FROM memoria_facts WHERE session_id = ? AND (${where}) ORDER BY importance DESC, id DESC LIMIT ?`,
-			)
-			.all(...params),
-	);
-	return { ability: "IE", query, results };
+/** A token search over one Memoria table: which columns to match, how to order hits, and the ability it answers. */
+interface MemoriaSearch {
+	readonly ability: string;
+	readonly table: string;
+	/** SQL expressions matched against each question token. */
+	readonly columns: readonly string[];
+	readonly orderBy: string;
 }
 
-function timelineRetrieve(beam: BeamMemoryState, query: string, topK: number): MemoriaRetrieveResult {
-	const tokens = makeQuestionTokens(query);
-	const clauses: string[] = [];
-	const params: SQLQueryBindings[] = [sourceSession(beam)];
-	for (const token of tokens) {
-		clauses.push("(lower(description) LIKE ? ESCAPE '\\' OR date LIKE ? ESCAPE '\\')");
-		const like = `%${escapeLike(token)}%`;
-		params.push(like, like);
-	}
-	const where = clauses.length === 0 ? "1=1" : clauses.join(" OR ");
-	params.push(topK);
-	const results = asRows(
-		beam.db
-			.query(
-				`SELECT * FROM memoria_timelines WHERE session_id = ? AND (${where}) ORDER BY date ASC, event_id ASC LIMIT ?`,
-			)
-			.all(...params),
-	);
-	return { ability: "TR", query, results };
-}
+const FACT_SEARCH: MemoriaSearch = {
+	ability: "IE",
+	table: "memoria_facts",
+	columns: ["lower(key)", "lower(value)", "lower(context_snippet)"],
+	orderBy: "importance DESC, id DESC",
+};
+const TIMELINE_SEARCH: MemoriaSearch = {
+	ability: "TR",
+	table: "memoria_timelines",
+	columns: ["lower(description)", "date"],
+	orderBy: "date ASC, event_id ASC",
+};
+const KG_SEARCH: MemoriaSearch = {
+	ability: "MR",
+	table: "memoria_kg",
+	columns: ["lower(subject)", "lower(predicate)", "lower(object)"],
+	orderBy: "confidence DESC, id DESC",
+};
 
-function kgRetrieve(beam: BeamMemoryState, query: string, topK: number): MemoriaRetrieveResult {
-	const tokens = makeQuestionTokens(query);
+/** The session's rows of `search.table` matching any question token in any searched column. */
+function searchMemoria(
+	beam: BeamMemoryState,
+	query: string,
+	topK: number,
+	search: MemoriaSearch,
+): MemoriaRetrieveResult {
+	const clause = `(${search.columns.map(column => `${column} LIKE ? ESCAPE '\\'`).join(" OR ")})`;
 	const clauses: string[] = [];
 	const params: SQLQueryBindings[] = [sourceSession(beam)];
-	for (const token of tokens) {
-		clauses.push(
-			"(lower(subject) LIKE ? ESCAPE '\\' OR lower(predicate) LIKE ? ESCAPE '\\' OR lower(object) LIKE ? ESCAPE '\\')",
-		);
+	for (const token of makeQuestionTokens(query)) {
+		clauses.push(clause);
 		const like = `%${escapeLike(token)}%`;
-		params.push(like, like, like);
+		for (let i = 0; i < search.columns.length; i++) params.push(like);
 	}
 	const where = clauses.length === 0 ? "1=1" : clauses.join(" OR ");
 	params.push(topK);
 	const results = asRows(
 		beam.db
-			.query(
-				`SELECT * FROM memoria_kg WHERE session_id = ? AND (${where}) ORDER BY confidence DESC, id DESC LIMIT ?`,
-			)
+			.query(`SELECT * FROM ${search.table} WHERE session_id = ? AND (${where}) ORDER BY ${search.orderBy} LIMIT ?`)
 			.all(...params),
 	);
-	return { ability: "MR", query, results };
+	return { ability: search.ability, query, results };
 }
 
 export function memoriaRetrieve(
@@ -892,10 +878,10 @@ export function memoriaRetrieve(
 	topK = 10,
 ): MemoriaRetrieveResult {
 	const selected = ability ?? classifyAbility(query);
-	if (selected === "TR" || selected === "EO") return timelineRetrieve(beam, query, topK);
-	if (selected === "MR") return kgRetrieve(beam, query, topK);
+	if (selected === "TR" || selected === "EO") return searchMemoria(beam, query, topK, TIMELINE_SEARCH);
+	if (selected === "MR") return searchMemoria(beam, query, topK, KG_SEARCH);
 	if (selected === "IE" || selected === "KU" || selected === "PF" || selected === "IF" || selected === "CR")
-		return factRetrieve(beam, query, topK);
+		return searchMemoria(beam, query, topK, FACT_SEARCH);
 	return { ability: selected, query, results: [] };
 }
 export function getEpisodicStats(
@@ -904,21 +890,7 @@ export function getEpisodicStats(
 	authorType: string | null = null,
 	channelId: string | null = null,
 ): BeamStats {
-	const clauses: string[] = [];
-	const params: SQLQueryBindings[] = [];
-	if (authorId) {
-		clauses.push("author_id = ?");
-		params.push(authorId);
-	}
-	if (authorType) {
-		clauses.push("author_type = ?");
-		params.push(authorType);
-	}
-	if (channelId) {
-		clauses.push("channel_id = ?");
-		params.push(channelId);
-	}
-	const where = clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`;
+	const { where, params } = authorFilter(authorId, authorType, channelId);
 	const total = (
 		beam.db.query(`SELECT COUNT(*) AS count FROM episodic_memory${where}`).get(...params) as {
 			count: number;
@@ -975,6 +947,39 @@ function invalidateEpisodicVectors(beam: BeamMemoryState, memoryId: string): voi
 	beam.db.run("UPDATE episodic_memory SET binary_vector = NULL WHERE id = ?", [memoryId]);
 }
 
+/** Move episodic `rows` to `tier` with their content compressed; returns how many failed and stayed put. */
+function demoteEpisodicRows(
+	beam: BeamMemoryState,
+	rows: readonly Row[],
+	tier: 2 | 3,
+	now: string,
+	compress: (content: string) => string,
+): number {
+	let failed = 0;
+	for (const row of rows) {
+		const id = rowValue(row, "id");
+		const content = rowValue(row, "content") ?? "";
+		if (!id) continue;
+		const compressed = compress(content);
+		beam.db.run("SAVEPOINT degrade_episodic");
+		try {
+			beam.db.run("UPDATE episodic_memory SET content = ?, tier = ?, degraded_at = ? WHERE id = ?", [
+				compressed,
+				tier,
+				now,
+				id,
+			]);
+			if (compressed !== content) invalidateEpisodicVectors(beam, id);
+			beam.db.run("RELEASE degrade_episodic");
+		} catch {
+			beam.db.run("ROLLBACK TO degrade_episodic");
+			beam.db.run("RELEASE degrade_episodic");
+			failed++;
+		}
+	}
+	return failed;
+}
+
 export function degradeEpisodic(beam: BeamMemoryState, dryRun = false): Record<string, JsonValue> {
 	const now = isoNow();
 	const tier2Cutoff = cutoffIso(TIER2_DAYS, 24 * 60 * 60 * 1000);
@@ -999,46 +1004,10 @@ export function degradeEpisodic(beam: BeamMemoryState, dryRun = false): Record<s
 		tier2_to_tier3: tier2Rows.length,
 	};
 	if (dryRun) return result;
-	for (const row of tier1Rows) {
-		const id = rowValue(row, "id");
-		const content = rowValue(row, "content") ?? "";
-		if (!id) continue;
-		const compressed = content.slice(0, 800);
-		beam.db.run("SAVEPOINT degrade_episodic");
-		try {
-			beam.db.run("UPDATE episodic_memory SET content = ?, tier = 2, degraded_at = ? WHERE id = ?", [
-				compressed,
-				now,
-				id,
-			]);
-			if (compressed !== content) invalidateEpisodicVectors(beam, id);
-			beam.db.run("RELEASE degrade_episodic");
-		} catch {
-			beam.db.run("ROLLBACK TO degrade_episodic");
-			beam.db.run("RELEASE degrade_episodic");
-			result.tier1_to_tier2--;
-		}
-	}
-	for (const row of tier2Rows) {
-		const id = rowValue(row, "id");
-		const content = rowValue(row, "content") ?? "";
-		if (!id) continue;
-		const compressed = content.length > TIER3_MAX_CHARS ? extractKeySignal(content, TIER3_MAX_CHARS) : content;
-		beam.db.run("SAVEPOINT degrade_episodic");
-		try {
-			beam.db.run("UPDATE episodic_memory SET content = ?, tier = 3, degraded_at = ? WHERE id = ?", [
-				compressed,
-				now,
-				id,
-			]);
-			if (compressed !== content) invalidateEpisodicVectors(beam, id);
-			beam.db.run("RELEASE degrade_episodic");
-		} catch {
-			beam.db.run("ROLLBACK TO degrade_episodic");
-			beam.db.run("RELEASE degrade_episodic");
-			result.tier2_to_tier3--;
-		}
-	}
+	result.tier1_to_tier2 -= demoteEpisodicRows(beam, tier1Rows, 2, now, content => content.slice(0, 800));
+	result.tier2_to_tier3 -= demoteEpisodicRows(beam, tier2Rows, 3, now, content =>
+		content.length > TIER3_MAX_CHARS ? extractKeySignal(content, TIER3_MAX_CHARS) : content,
+	);
 	return result;
 }
 export function getContaminated(beam: BeamMemoryState, limit = 50, minImportance = 0.0): Row[] {

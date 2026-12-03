@@ -3,23 +3,12 @@
  * every request returns the same interval), 5th and 95th percentiles, no interval under 3 sessions.
  */
 
+import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import type { SpotlightEstimate } from "./shared-types";
 
 const BOOTSTRAP_RESAMPLES = 1000;
 /** Fewest sessions an interval is drawn from. */
 export const BOOTSTRAP_MIN_SESSIONS = 3;
-
-/** mulberry32: a small seeded PRNG, so intervals are identical across requests. */
-function seededRandom(seed: number): () => number {
-	let state = seed >>> 0;
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0;
-		let t = state;
-		t = Math.imul(t ^ (t >>> 15), t | 1);
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
-}
 
 /** Linear-interpolated quantile `p` of ascending `sorted` (non-empty). */
 export function quantile(sorted: ArrayLike<number>, p: number): number {

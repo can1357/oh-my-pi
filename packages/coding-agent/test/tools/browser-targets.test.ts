@@ -24,13 +24,7 @@ const BLOCKS = [
 	{ block: 7, url: "https://docs.example/c", title: "Docs C", owner: null, shown: true, driven: false },
 ];
 
-const ENV_KEYS = [
-	"TERN_PANE_SOCKET",
-	"TERN_PANE",
-	"PI_BROWSER_TERN",
-	"PI_BROWSER_RELAY",
-	"PI_PANEL_RELAY_URL",
-] as const;
+const ENV_KEYS = ["TERN_PANE_SOCKET", "TERN_PANE", "PI_BROWSER_TERN", "PI_BROWSER_RELAY", "PI_PANEL_RELAY_URL"];
 let savedEnv: Map<string, string | undefined>;
 
 let daemon: FakeDaemon | undefined;
@@ -40,6 +34,7 @@ const opened: string[] = [];
 
 beforeEach(() => {
 	savedEnv = new Map(ENV_KEYS.map(key => [key, process.env[key]]));
+	for (const key of ENV_KEYS) delete process.env[key];
 });
 
 afterEach(async () => {
@@ -54,6 +49,7 @@ afterEach(async () => {
 		if (value === undefined) delete process.env[key];
 		else process.env[key] = value;
 	}
+	mock.restore();
 });
 
 /** A Tern window listing `blocks`, able to host an adoption of any of them. */
@@ -65,17 +61,8 @@ async function startWindow(blocks: readonly Record<string, unknown>[]): Promise<
 			case "events":
 				return { ok: { events: [], next: 40, dropped: 0 } };
 			case "state": {
-				const block = blocks.find(entry => entry.block === op.block);
-				return {
-					ok: {
-						url: block?.url ?? "about:blank",
-						title: block?.title ?? "",
-						loading: false,
-						shown: true,
-						width: 800,
-						height: 600,
-					},
-				};
+				const { url, title } = blocks.find(entry => entry.block === op.block) ?? {};
+				return { ok: { url, title, loading: false, shown: true, width: 800, height: 600 } };
 			}
 			case "eval":
 				return { ok: { value: { value: [] } } };
@@ -85,7 +72,6 @@ async function startWindow(blocks: readonly Record<string, unknown>[]): Promise<
 	});
 	process.env.TERN_PANE_SOCKET = daemon.socketPath;
 	process.env.TERN_PANE = String(PANE);
-	delete process.env.PI_BROWSER_TERN;
 	return daemon;
 }
 
@@ -147,14 +133,12 @@ describe("browser targets in Tern", () => {
 
 describe("browser targets elsewhere", () => {
 	it("explains that targets exist only inside Tern, with the relay, or at a CDP endpoint", async () => {
-		for (const key of ENV_KEYS) delete process.env[key];
 		const failure = await invoke(session(), { action: "targets", timeout: 5 }).catch((error: unknown) => error);
 		expect(String(failure)).toContain("targets exist only inside a Tern pane");
 		expect(String(failure)).toContain("at a CDP endpoint");
 	});
 
 	it("lists a CDP endpoint's pages from its /json list", async () => {
-		for (const key of ENV_KEYS) delete process.env[key];
 		using server = Bun.serve({
 			port: 0,
 			fetch: request =>
@@ -196,17 +180,8 @@ describe("cdpTargets", () => {
 });
 
 function snapshot(tabId: number, fields: Partial<TabSnapshot>): TabSnapshot {
-	return {
-		tabId,
-		url: "https://example.com/",
-		title: "Example",
-		active: false,
-		discarded: false,
-		windowId: 1,
-		pinned: false,
-		groupId: -1,
-		...fields,
-	};
+	const defaults = { url: "https://example.com/", title: "Example", active: false, discarded: false };
+	return { tabId, ...defaults, windowId: 1, pinned: false, groupId: -1, ...fields };
 }
 
 /** Stands in for the relay extension: says hello with `tabs` and acknowledges every RPC. */
@@ -325,7 +300,6 @@ describe("browser open with a mirrored WSL relay", () => {
 			old.stop();
 			replacement.stop();
 			globalThis.Worker = realWorker;
-			mock.restore();
 		}
 	});
 });
@@ -371,14 +345,10 @@ describe("browser targets with the relay", () => {
 			expect(windows).toHaveBeenCalledTimes(2);
 		} finally {
 			for (const host of hosts) host.stop();
-			windows.mockRestore();
-			local.mockRestore();
-			mode.mockRestore();
 		}
 	});
 
 	it("lists the user's Chrome pages, skipping discarded ones", async () => {
-		for (const key of ENV_KEYS) delete process.env[key];
 		const port = await findFreeCdpPort();
 		relay = startRelayServer({ port });
 		extension = await connectExtension(port, [

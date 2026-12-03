@@ -3,36 +3,29 @@ import { withModelDiscoveryTimeout } from "@oh-my-pi/pi-coding-agent/config/mode
 
 describe("withModelDiscoveryTimeout", () => {
 	it("aborts the signal passed to run when the timeout expires", async () => {
-		let runSettledByAbort = false;
+		let settledByAbort = false;
+		const run = (signal: AbortSignal) => {
+			const { promise, reject } = Promise.withResolvers<string>();
+			signal.addEventListener("abort", () => {
+				settledByAbort = true;
+				reject(signal.reason);
+			});
+			return promise;
+		};
 
-		await expect(
-			withModelDiscoveryTimeout(15, signal => {
-				const { promise, reject } = Promise.withResolvers<string>();
-				signal.addEventListener(
-					"abort",
-					() => {
-						runSettledByAbort = true;
-						reject(signal.reason);
-					},
-					{ once: true },
-				);
-				return promise;
-			}),
-		).rejects.toThrow("model discovery timed out after 15ms");
-
-		expect(runSettledByAbort).toBe(true);
+		await expect(withModelDiscoveryTimeout(15, run)).rejects.toThrow("model discovery timed out after 15ms");
+		expect(settledByAbort).toBe(true);
 	});
 
 	it("clears the timeout without aborting on fast completion", async () => {
-		let capturedSignal: AbortSignal | undefined;
+		let captured: AbortSignal | undefined;
 		const value = await withModelDiscoveryTimeout(50, async signal => {
-			capturedSignal = signal;
+			captured = signal;
 			return "ok";
 		});
-
 		expect(value).toBe("ok");
-		expect(capturedSignal?.aborted).toBe(false);
+		// Real time: the timer under test lives inside the helper and must never fire.
 		await Bun.sleep(70);
-		expect(capturedSignal?.aborted).toBe(false);
+		expect(captured?.aborted).toBe(false);
 	});
 });

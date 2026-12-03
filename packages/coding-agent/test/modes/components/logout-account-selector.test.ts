@@ -33,35 +33,8 @@ const storedAccount = (id: number, email: string): StoredAuthCredential => ({
 
 describe("logout account selector", () => {
 	it("starts on the active stored account and selects that credential", () => {
-		const rows: StoredAuthCredential[] = [
-			{
-				id: 11,
-				provider: "anthropic",
-				disabledCause: null,
-				credential: {
-					type: "oauth",
-					access: "access-a",
-					refresh: "refresh-a",
-					expires: Date.now() + 60_000,
-					email: "a@example.com",
-					accountId: "acct-a",
-				},
-			},
-			{
-				id: 12,
-				provider: "anthropic",
-				disabledCause: null,
-				credential: {
-					type: "oauth",
-					access: "access-b",
-					refresh: "refresh-b",
-					expires: Date.now() + 60_000,
-					email: "b@example.com",
-					accountId: "acct-b",
-				},
-			},
-		];
-		const accounts = toLogoutAccounts("anthropic", rows, { activeIdentity: { accountId: "acct-b" } });
+		const rows = [storedAccount(11, "a@example.com"), storedAccount(12, "b@example.com")];
+		const accounts = toLogoutAccounts(PROVIDER, rows, { activeIdentity: { accountId: "internal-account-12" } });
 		const selected: number[] = [];
 		const term = mountOverlay(
 			() =>
@@ -78,7 +51,6 @@ describe("logout account selector", () => {
 			const rendered = term.screen().join("\n");
 			expect(rendered).toContain("b@example.com (active)");
 			expect(rendered.indexOf("b@example.com")).toBeLessThan(rendered.indexOf("a@example.com"));
-
 			term.press("enter");
 		} finally {
 			term.dispose();
@@ -115,11 +87,15 @@ describe("logout account selector", () => {
 		);
 		try {
 			const rendered = term.screen().join("\n");
-			expect(rendered).toContain("me@example.com  Connected");
-			expect(rendered).toContain("Sign out on this device");
-			expect(rendered).toContain(DISCONNECT_LABEL);
-			expect(rendered).toContain(MANAGE_LABEL);
-			expect(rendered).toContain(CONNECTIONS);
+			for (const shown of [
+				"me@example.com  Connected",
+				"Sign out on this device",
+				DISCONNECT_LABEL,
+				MANAGE_LABEL,
+				CONNECTIONS,
+			]) {
+				expect(rendered).toContain(shown);
+			}
 			expect(rendered).not.toMatch(/internal-account|77|oauth/i);
 			term.press("enter");
 			term.press("f5");
