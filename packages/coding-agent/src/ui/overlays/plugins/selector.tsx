@@ -74,7 +74,8 @@ export function PluginSelector(props: {
 	const shown = computed<readonly TspPickerItem[]>(() => {
 		const query = search().text.trim();
 		if (!query) return items;
-		return fuzzyFilter(items, query, item => searchText.get(item.id) ?? item.label);
+		// The "No plugins available" placeholder has no search text, so a query never matches it.
+		return fuzzyFilter(items, query, item => searchText.get(item.id) ?? "");
 	});
 	const selected = signal<string | null>(items[0]?.id ?? null);
 	const onKey = (key: KeyEvent): boolean => {

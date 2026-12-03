@@ -598,7 +598,9 @@ export async function runEvalCompletion(
 	}
 	const { prompt, model: modelArg, system, schema } = parsed;
 	const requested = modelArg ?? "default";
-	const role = requested.startsWith("@") ? splitThinkingSuffix(requested, 1, MAX_THINKING_SUFFIX_OPTIONS).base.slice(1) : undefined;
+	const role = requested.startsWith("@")
+		? splitThinkingSuffix(requested, 1, MAX_THINKING_SUFFIX_OPTIONS).base.slice(1)
+		: undefined;
 	const tier = requestedTier(requested);
 	const candidates = tier
 		? resolveTierCandidates(tier, options.session)
