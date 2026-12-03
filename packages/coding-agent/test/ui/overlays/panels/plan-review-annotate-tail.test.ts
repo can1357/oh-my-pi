@@ -139,6 +139,23 @@ describe("plan review body annotation reaches the tail", () => {
 		expect(contextOf(annotations[0])).toContain("item15-alpha");
 	});
 
+	it("a height shrink keeps the annotation on the same plan line", () => {
+		let size = { columns: 80, rows: 50 };
+		const model = openReview(WIDE_PLAN, () => size);
+		press(model, "up"); // Actions → body
+		const target = model.reference().body.anchors.findIndex(anchor => anchor.context.includes("step 29"));
+		for (let i = 0; i < target; i++) press(model, "down");
+
+		size = { columns: 80, rows: 16 };
+		press(model, "a");
+		type(model, "after shrink");
+		press(model, "enter");
+
+		const annotations = model.annotationState().annotations;
+		expect(annotations).toHaveLength(1);
+		expect(contextOf(annotations[0])).toContain("item29-alpha");
+	});
+
 	it("annotates every plan line by walking up from the final line", () => {
 		const annotated = new Set<string>();
 		for (let up = 0; up < STEPS; up++) {

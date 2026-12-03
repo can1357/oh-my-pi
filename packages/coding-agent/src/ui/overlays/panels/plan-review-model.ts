@@ -311,9 +311,12 @@ export class PlanReviewModel {
 			this.#note = undefined;
 			return;
 		}
-		const newTop = Math.max(0, Math.min(section[k]! - note.inView, frame.maxOffset));
+		const row = section[k]!;
+		// Keep the plan row inside the view: the scroll moves to reach it, however tall the view is now.
+		let newTop = Math.min(Math.max(row - note.inView, 0), frame.maxOffset);
+		newTop = Math.min(Math.max(newTop, row - Math.max(0, frame.regionRows - 1)), row);
 		if (frame.maxOffset > 0) this.progress = newTop / frame.maxOffset;
-		this.#setNote(frame, newTop, section[k]!);
+		this.#setNote(frame, newTop, row);
 	}
 
 	/** Put the annotation cursor on body row `row` while the view's top row is `top`. */
