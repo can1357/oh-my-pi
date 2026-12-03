@@ -18,6 +18,7 @@ export const cfgSttEnabled = register({
 	},
 });
 
+/** Dictation source language as an ISO-639-1 code (`de`); empty auto-detects (local Whisper identifies it from the audio). */
 export const cfgSttLanguage = register({ id: "stt.language", type: "string", default: "en" });
 
 export const cfgSttSubmitTrigger = register({
