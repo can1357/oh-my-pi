@@ -1121,11 +1121,11 @@ mod tests {
 		}
 	}
 
-	/// A label whose run would need a node's center column widened ranks below
-	/// a gap it can widen instead: here the wider gap is what keeps two
-	/// arrowheads off one cell.
+	/// A run that would need a node's center column widened ranks below the gap
+	/// run, whose column grows even though the drawing then puts the text on
+	/// D's own stem: that growth keeps two arrowheads off one cell.
 	#[test]
-	fn labels_rank_fits_with_the_margin_they_get() {
+	fn label_growth_keeps_facing_heads_apart() {
 		let options = RenderOptions {
 			color_mode: Some(ColorMode::None),
 			padding_x: 1,
@@ -1139,6 +1139,25 @@ mod tests {
 		.unwrap();
 		assert_eq!(art.matches(['▲', '▼', '◄', '►']).count(), 5, "{art}");
 		assert!(art.contains("xxx"), "{art}");
+	}
+
+	/// At padding_y 0, a long run that keeps its node's center still gets a row
+	/// for the routes along it.
+	#[test]
+	fn roomy_label_runs_get_a_row() {
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 0,
+			padding_y: 0,
+			..RenderOptions::default()
+		};
+		let art = render(
+			"flowchart RL\nC ---|q| A\nD --> A\nB ==>|x| D\nB ---|qjxxxxxx| C\nA ---|z| B",
+			&options,
+		)
+		.unwrap();
+		assert_eq!(art.matches(['▲', '▼', '◄', '►']).count(), 2, "{art}");
+		assert!(art.contains("qjxxxxxx"), "{art}");
 	}
 
 	/// At a padding of 1, a subgraph frame keeps off a box beside it and off

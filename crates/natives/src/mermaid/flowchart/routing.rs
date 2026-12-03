@@ -414,11 +414,11 @@ pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers
 				}
 				Fit::Grow(column.is_some_and(|x| !centers.contains(&x)), room, Reverse(i))
 			};
-			let grown = column.filter(|_| !(roomy && grows_center));
-			(rank(fit), i, grown)
+			let skipped = roomy && grows_center;
+			(rank(fit), i, column.filter(|_| !skipped), skipped)
 		})
 		.max_by_key(|&(rank, ..)| rank);
-	let Some((rank, index, column)) = best else {
+	let Some((rank, index, column, skipped)) = best else {
 		return;
 	};
 	let [a, b] = [edge_data.path[index], edge_data.path[index + 1]];
@@ -430,6 +430,11 @@ pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers
 		let required = required_column_width(graph, a.x.min(b.x), a.x.max(b.x), col, span);
 		let width = graph.column_width.entry(col).or_default();
 		*width = (*width).max(required);
+	} else if skipped {
+		// At padding_y 0 the run's row may have no cells; the route along it and
+		// its label need one. Only a horizontal run can skip its center growth.
+		let height = graph.row_height.entry(a.y).or_default();
+		*height = (*height).max(1);
 	}
 }
 
