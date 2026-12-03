@@ -123,10 +123,12 @@ async fn fifo_redirect_waits_for_a_late_writer() {
 	omp_vfs::BlockingFs::native()
 		.make_node(root.path().join("f"), omp_vfs::NodeKind::Fifo, 0o600)
 		.expect("create FIFO");
+	// The writers' `sh` runs in `root`, where a relative `PATH` entry names
+	// another directory, so it gets `sleep` as `$1`.
+	let (cat, sleep) = (test_executable_word("cat"), test_executable_word("sleep"));
 	let command = format!(
-		"/bin/sh -c 'sleep 0.15; echo one > f' & {} < f; /bin/sh -c 'sleep 0.15; echo two > f' & \
-		 x=$(< f); echo \"x=$x\"; wait",
-		test_executable_word("cat")
+		"/bin/sh -c '\"$1\" 0.15; echo one > f' _ {sleep} & {cat} < f; /bin/sh -c '\"$1\" 0.15; \
+		 echo two > f' _ {sleep} & x=$(< f); echo \"x=$x\"; wait"
 	);
 	let (result, output) = run_command_capture_within(
 		Duration::from_secs(5),

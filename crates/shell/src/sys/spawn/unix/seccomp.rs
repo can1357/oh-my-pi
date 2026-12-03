@@ -764,6 +764,7 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use std::{
+		ffi::OsStr,
 		os::unix::process::CommandExt as _,
 		path::{Path, PathBuf},
 		process::{Command, ExitStatus, Stdio},
@@ -775,6 +776,7 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::{ChildSetup, supported};
+	use crate::testkit::test_executable;
 
 	/// A reported change: the file's name below the root, and its text before
 	/// and after (`None`: no file).
@@ -847,7 +849,7 @@ mod tests {
 
 		/// Runs `program` with `args` in the directory under the filter, until
 		/// it exits.
-		fn run(&self, program: &str, args: &[&str]) -> ExitStatus {
+		fn run(&self, program: impl AsRef<OsStr>, args: &[&str]) -> ExitStatus {
 			let (setup, channel) = ChildSetup::new().unwrap();
 			let mut command = Command::new(program);
 			command
@@ -902,9 +904,12 @@ mod tests {
 		let Some(tracked) = Tracked::new(&[]) else {
 			return;
 		};
+		// Looked up here: the child looks `PATH` up after it changes to the
+		// tracked root, where a relative entry names another directory.
+		let env = test_executable("env");
 		// `; true`: the outer shell forks the inner one rather than exec it.
 		let status =
-			tracked.run("env", &["-i", "/bin/sh", "-c", "/bin/sh -c \"echo deep > deep.txt\"; true"]);
+			tracked.run(env, &["-i", "/bin/sh", "-c", "/bin/sh -c \"echo deep > deep.txt\"; true"]);
 		assert!(status.success());
 		assert_eq!(tracked.changes(), [change("deep.txt", None, Some("deep\n"))]);
 	}
