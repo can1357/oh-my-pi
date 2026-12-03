@@ -184,3 +184,66 @@ test.each([1, 2])("an ask in a dock of %i rows leaves the composer under it on t
 		term.dispose();
 	}
 });
+
+test("an ask in a dock of 2 rows shows its title above the composer when one row is free", () => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 2 },
+	);
+	const term = createTestTerminal(
+		() => ({ dock: [<AskDialog key="ask" model={model} />, <text key="composer" spans={[{ t: ">" }]} />] }),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-2)).toContain("Ask");
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("an ask in a dock of 3 rows shows its title above the composer", () => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 3 },
+	);
+	const term = createTestTerminal(
+		() => ({ dock: [<AskDialog key="ask" model={model} />, <text key="composer" spans={[{ t: ">" }]} />] }),
+		{ columns: 60, rows: 3 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(3);
+		expect(term.screen().at(-2)).toContain("Ask");
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});
+
+test("a two-row dock already full of a widget and a composer shows no ask title", () => {
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 2 },
+	);
+	const term = createTestTerminal(
+		() => ({
+			dock: [
+				<AskDialog key="ask" model={model} />,
+				<text key="widget" spans={[{ t: "widget" }]} />,
+				<text key="composer" spans={[{ t: ">" }]} />,
+			],
+		}),
+		{ columns: 60, rows: 2 },
+	);
+	try {
+		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().some(row => row.includes("Ask"))).toBe(false);
+		expect(term.screen().at(-1)).toBe(">");
+	} finally {
+		term.dispose();
+	}
+});

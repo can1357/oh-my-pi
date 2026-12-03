@@ -280,8 +280,9 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 		return { rows: [truncate(`${label} ${theme.fg("muted", summary)}${more}${hint}`, cx.width, "…")] };
 	}
 	const terminalRows = model.options.terminalRows?.() ?? 40;
-	// Under three rows there is no room for both borders and a body row: the card shrinks to its title on one row,
-	// and to nothing on a one-row terminal, where the composer takes the only row.
+	// Under three rows there is no room for both borders and a body row: the card shrinks to its title on one row.
+	// A budget of 0 means the rest of the dock takes every row, so the card draws nothing (`slice(0, 0)`); a budget of 1
+	// is a row that is free, so the title shows. On a one-row terminal the composer takes the only row.
 	if ((cx.height ?? Infinity) < PANEL_CHROME_ROWS + 1) {
 		const titleRow = truncate(theme.fg("accent", title(model)), cx.width, "…");
 		return { rows: terminalRows > 1 ? [titleRow].slice(0, cx.height) : [] };
