@@ -176,7 +176,7 @@ import {
 	TRUNCATE_LENGTHS,
 } from "../utils/render-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
-import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
+import { type AutoQaGrievance, setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
 import { createTodoHudStateData, getTodoHudVisibility, TODO_HUD_STATE_CUSTOM_TYPE } from "../tools/todo";
 import { isClosedTodo, type TodoItem, type TodoPhase } from "../tools/details/todo";
@@ -634,6 +634,18 @@ const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
 const CFG_APPROVE_SESSION = "Always for this session";
 const CFG_APPROVE_ONCE = "Allow once";
 const CFG_DENY = "Deny";
+const AUTOQA_SHOW_FULL_REPORT = "Show full report";
+/** The consent prompt previews this much of a report; longer ones offer {@link AUTOQA_SHOW_FULL_REPORT}. */
+const AUTOQA_PREVIEW_MAX_LINES = 8;
+const AUTOQA_PREVIEW_MAX_CHARS = 600;
+
+/** The report bounded to the consent prompt's preview, or `undefined` when it already fits. */
+function autoQaReportPreview(report: string): string | undefined {
+	const lines = report.split("\n");
+	let preview = lines.length > AUTOQA_PREVIEW_MAX_LINES ? lines.slice(0, AUTOQA_PREVIEW_MAX_LINES).join("\n") : report;
+	if (preview.length > AUTOQA_PREVIEW_MAX_CHARS) preview = preview.slice(0, AUTOQA_PREVIEW_MAX_CHARS);
+	return preview.length < report.length ? `${preview.trimEnd()}…` : undefined;
+}
 
 const PLAN_FILENAME_SYSTEM_PROMPT = prompt.render(planFilenamePrompt);
 
@@ -820,7 +832,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 	todoExpanded = false;
 	planModeEnabled = false;
-	planModePaused = false;
 	goalModeEnabled = false;
 	goalModePaused = false;
 	vibeModeEnabled = false;
@@ -956,7 +967,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return appInterruptKeys(this.keybindings)[0] ?? "escape";
 	}
 	interruptFromPointer(): void {
-		this.#inputController.handleInterrupt();
+		this.#inputController.handleInterrupt({ confirmed: true });
 	}
 
 	/** Feed the native HUD pills: running agents and background jobs (the jobs a running agent owns count as its). */
@@ -2285,7 +2296,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => this.#signalTeardown!(reason));
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
-		setAutoQaConsentHandler(() => this.session.waitForUser(() => this.#promptAutoQaConsent()), Settings.instance);
+		setAutoQaConsentHandler(
+			grievance => this.session.waitForUser(() => this.#promptAutoQaConsent(grievance)),
+			Settings.instance,
+		);
 		// cfg:// writes are confirmed here; this session's changes get the settings panel's side effects.
 		setCfgApprovalHost({
 			// A timed prompt settles on its own, so it stays agent time like a timed `ask`.
@@ -2799,7 +2813,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		if (this.loopModeEnabled) return;
 		if (!cfgGoalContinuationModes.get(this.session.settings).includes("interactive")) return;
-		if (this.planModeEnabled || this.planModePaused || this.#goalSuppressNextContinuation) return;
+		if (this.planModeEnabled || this.#goalSuppressNextContinuation) return;
 		if (!this.#goalContinuationReady()) return;
 		const prompt = this.session.goalRuntime.buildContinuationPrompt();
 		if (!prompt) return;
@@ -3034,7 +3048,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return {
 			plan: this.planModeEnabled
 				? { status: "active", planFilePath: this.session.getPlanModeState()?.planFilePath }
-				: { status: this.planModePaused ? "paused" : "inactive" },
+				: { status: "inactive" },
 			vibe: { status: this.vibeModeEnabled ? "active" : "inactive" },
 			goal:
 				goalActive || this.goalModePaused
@@ -3126,20 +3140,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const invalid = (message: string) => ({ code: "invalid_request" as const, message });
 		const conflict = (mode: string) => ({ code: "conflict" as const, message: `Exit ${mode} mode first.` });
 		const goalDisabled = { code: "disabled" as const, message: "Goal mode is disabled in settings (goal.enabled)." };
-		const planBlocks = this.planModeEnabled || this.planModePaused;
 		const goalBlocks = this.goalModeEnabled || this.goalModePaused;
 		switch (request?.mode) {
 			case "plan":
-				if (request.action === "exit") {
-					if (this.planModeEnabled) {
-						return async () => {
-							this.#hidePlanReview();
-							await this.#exitPlanMode();
-							this.#planModeHasEntered = false;
-						};
-					}
-					return this.planModePaused ? async () => this.#disablePausedPlanMode() : undefined;
-				}
+				if (request.action === "exit") return this.planModeEnabled ? () => this.#exitPlanMode() : undefined;
 				if (request.action !== "enter") break;
 				if (this.planModeEnabled) return undefined;
 				if (!cfgPlanEnabled.get(this.session.settings)) {
@@ -3152,7 +3156,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (request.action === "exit") return this.vibeModeEnabled ? () => this.#exitVibeMode() : undefined;
 				if (request.action !== "enter") break;
 				if (this.vibeModeEnabled) return undefined;
-				if (planBlocks) return conflict("plan");
+				if (this.planModeEnabled) return conflict("plan");
 				if (goalBlocks) return conflict("goal");
 				return () => this.#enterVibeMode();
 			case "goal":
@@ -3171,7 +3175,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						}
 						if (this.goalModePaused) return invalid("Resume or drop the paused goal first.");
 						if (!cfgGoalEnabled.get(this.session.settings)) return goalDisabled;
-						if (planBlocks) return conflict("plan");
+						if (this.planModeEnabled) return conflict("plan");
 						if (this.vibeModeEnabled) return conflict("vibe");
 						return () => this.#enterGoalMode({ objective, tokenBudget: budget });
 					}
@@ -4137,11 +4141,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#updatePlanModeStatus(): void {
-		this.#setModeStatus("plan", this.planModeEnabled, this.planModePaused);
-	}
-
-	#setModeStatus(mode: "plan" | "goal", enabled: boolean, paused: boolean): void {
-		this.statusLine.setModes({ [mode]: enabled || paused ? { enabled, paused } : undefined });
+		this.statusLine.setModes({ plan: this.planModeEnabled });
 		this.#notifyModeChanged();
 	}
 
@@ -4188,7 +4188,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#updateGoalModeStatus(): void {
-		this.#setModeStatus("goal", this.goalModeEnabled, this.goalModePaused);
+		const enabled = this.goalModeEnabled;
+		const paused = this.goalModePaused;
+		this.statusLine.setModes({ goal: enabled || paused ? { enabled, paused } : undefined });
+		this.#notifyModeChanged();
 	}
 
 	#resetGoalContinuationSuppression(): void {
@@ -4311,7 +4314,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		vibeScopeAlreadySuspended?: boolean;
 		restorePlanModel?: boolean;
 	}): Promise<void> {
-		if (this.planModeEnabled || this.planModePaused) {
+		if (this.planModeEnabled) {
 			const previousModel = this.#planModePreviousModelState;
 			this.session.setPlanModeState(undefined);
 			try {
@@ -4319,7 +4322,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			} finally {
 				this.session.setPlanProposalHandler?.(null);
 				this.planModeEnabled = false;
-				this.planModePaused = false;
 				this.planModePlanFilePath = undefined;
 				this.#planModePreviousToolPresentation = undefined;
 				this.#planModePreviousModelState = undefined;
@@ -4422,7 +4424,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (!cfgPlanEnabled.get(this.session.settings)) {
 			// Clear stale plan mode so re-enabling the setting later does not restore an old plan session.
-			if (sessionContext.mode === "plan" || sessionContext.mode === "plan_paused") {
+			if (sessionContext.mode === "plan") {
 				this.sessionManager.appendModeChange("none");
 			}
 			return;
@@ -4451,10 +4453,6 @@ export class InteractiveMode implements InteractiveModeContext {
 							}
 						: undefined,
 			});
-		} else if (sessionContext.mode === "plan_paused") {
-			this.planModePaused = true;
-			this.#planModeHasEntered = true;
-			this.#updatePlanModeStatus();
 		}
 	}
 
@@ -4478,8 +4476,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.session.restrictToolNames) {
 			return this.showWarning("Plan mode is unavailable in a --no-tools session.");
 		}
-
-		this.planModePaused = false;
 
 		const planFilePath = options?.planFilePath ?? (await this.#getPlanFilePath());
 		const previousTools = this.session.getEnabledToolNames();
@@ -4583,29 +4579,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #exitPlanMode(options?: {
-		silent?: boolean;
-		paused?: boolean;
-		deferModelRestore?: boolean;
-		interruptActiveTurn?: boolean;
-	}): Promise<void> {
-		if (!this.planModeEnabled) return;
-		// The live turn would keep planning: abort it with the queue drain paused so it cannot restart on stale tools.
-		if (options?.interruptActiveTurn && this.session.isStreaming) {
+	async #exitPlanMode(): Promise<void> {
+		this.#hidePlanReview();
+		// Abort while the queue drain is paused so a queued turn starts with the normal tools.
+		if (this.session.isStreaming) {
 			await this.session.withQueueDrainPaused(async () => {
 				await this.session.abort({ reason: USER_INTERRUPT_LABEL });
-				await this.#tearDownPlanMode(options);
+				await this.#tearDownPlanMode();
 			});
-			return;
+		} else {
+			await this.#tearDownPlanMode();
 		}
-		await this.#tearDownPlanMode(options);
+		this.showStatus("Plan mode disabled.");
 	}
 
-	async #tearDownPlanMode(options?: {
-		silent?: boolean;
-		paused?: boolean;
-		deferModelRestore?: boolean;
-	}): Promise<void> {
+	async #tearDownPlanMode(approval?: { deferModelRestore: boolean }): Promise<void> {
+		if (!this.planModeEnabled) return;
 		const planModeState = this.session.getPlanModeState();
 		const planModeTools = this.session.getEnabledToolNames();
 		const planModeMountedTools = this.session.getMountedToolCommandNames();
@@ -4615,7 +4604,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.session.setPlanModeState(undefined);
 		try {
 			await this.#restorePrePlanToolPresentation();
-			if (this.#planModePreviousModelState && !options?.deferModelRestore) {
+			if (this.#planModePreviousModelState && !approval?.deferModelRestore) {
 				await this.#restorePlanPreviousModel(this.#planModePreviousModelState);
 			}
 			// A queued plan-role switch must not land after leaving plan mode, deferred restore or not (#816).
@@ -4646,26 +4635,17 @@ export class InteractiveMode implements InteractiveModeContext {
 			throw error;
 		}
 		this.session.setPlanProposalHandler?.(null);
-		const paused = options?.paused ?? false;
 		this.planModeEnabled = false;
 		// The system prompt changes: suppress the predictable cache-miss marker on the next turn.
 		this.lastAssistantUsage = undefined;
-		this.planModePaused = paused;
 		this.planModePlanFilePath = undefined;
 		this.#planModePreviousToolPresentation = undefined;
-		if (!options?.deferModelRestore || !this.#planModePreviousModelState?.model) {
+		if (!approval) this.#planModeHasEntered = false;
+		if (!approval?.deferModelRestore || !this.#planModePreviousModelState?.model) {
 			this.#planModePreviousModelState = undefined;
 		}
+		this.sessionManager.appendModeChange("none");
 		this.#updatePlanModeStatus();
-		this.sessionManager.appendModeChange(paused ? "plan_paused" : "none");
-		if (!options?.silent) this.showStatus(paused ? "Plan mode paused." : "Plan mode disabled.");
-	}
-
-	/** A paused plan already restored tools and model, so point at the second `/plan` that fully exits (#11692). */
-	#warnPlanModeBlocks(): void {
-		this.showWarning(
-			this.planModePaused ? "Plan mode is paused — run /plan again to fully exit." : "Exit plan mode first.",
-		);
 	}
 
 	async #enterGoalMode(options: {
@@ -4676,7 +4656,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}): Promise<void> {
 		using _hold = this.#holdModeChanges();
 		if (this.goalModeEnabled) return;
-		if (this.planModeEnabled || this.planModePaused) return this.#warnPlanModeBlocks();
+		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		if (this.vibeModeEnabled) return this.showWarning("Exit vibe mode first.");
 		// Goal mode runs through the `goal` tool, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
@@ -5201,11 +5181,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (options.compactBeforeExecute) this.session.markPlanInternalAbortPending();
 		let compactOutcome: CompactionOutcome | undefined;
 		try {
-			await this.#exitPlanMode({
-				silent: true,
-				paused: false,
-				deferModelRestore: options.compactBeforeExecute === true,
-			});
+			await this.#tearDownPlanMode({ deferModelRestore: options.compactBeforeExecute === true });
 
 			if (!options.preserveContext) {
 				const oldLocalRoot = this.#resolveLocalRoot();
@@ -5323,15 +5299,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/** Paused plan → off (tools and model were restored by the pause; the draft file is kept). */
-	#disablePausedPlanMode(): void {
-		this.planModePaused = false;
-		this.#planModeHasEntered = false;
-		this.#updatePlanModeStatus();
-		this.sessionManager.appendModeChange("none");
-		this.showStatus("Plan mode disabled.");
-	}
-
 	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
 		if (this.goalModeEnabled || this.goalModePaused) {
 			this.showWarning("Exit goal mode first.");
@@ -5350,14 +5317,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				);
 				if (!confirmed) return false;
 			}
-			// An open review must not outlive the plan mode it approves.
-			this.#hidePlanReview();
-			await this.#exitPlanMode({ paused: true, interruptActiveTurn: true });
-			return false;
-		}
-		// No-arg third toggle; a prompted /plan re-enters and submits the prompt.
-		if (this.planModePaused && !initialPrompt && !input?.richText?.length) {
-			this.#disablePausedPlanMode();
+			await this.#exitPlanMode();
 			return false;
 		}
 		if (!cfgPlanEnabled.get(this.session.settings)) {
@@ -5414,8 +5374,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#exitVibeMode();
 			return false;
 		}
-		if (this.planModeEnabled || this.planModePaused) {
-			this.#warnPlanModeBlocks();
+		if (this.planModeEnabled) {
+			this.showWarning("Exit plan mode first.");
 			return false;
 		}
 		if (this.goalModeEnabled || this.goalModePaused) {
@@ -5486,7 +5446,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A concurrent /vibe joins the in-flight entry (and its failure) instead of dispatching on stale tools.
 		const inFlight = this.#vibeModeEntry;
 		if (inFlight) return inFlight;
-		if (this.planModeEnabled || this.planModePaused) return this.#warnPlanModeBlocks();
+		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
 
 		const vibeRegistry = VibeSessionRegistry.global();
@@ -5569,7 +5529,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Plan or vibe mode, or the setting, refuses `/goal` commands (warned). */
 	#goalCommandBlocked(): boolean {
-		if (this.planModeEnabled || this.planModePaused) this.#warnPlanModeBlocks();
+		if (this.planModeEnabled) this.showWarning("Exit plan mode first.");
 		else if (this.vibeModeEnabled) this.showWarning("Exit vibe mode first.");
 		else if (!cfgGoalEnabled.get(this.session.settings)) {
 			this.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
@@ -6070,7 +6030,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					closePlanReview();
 					return;
 				}
-				// #approvePlan applies the tier after #exitPlanMode restores the pre-plan model; only a shown slider
+				// Approval applies the tier after restoring the pre-plan model; only a shown slider
 				// counts, and a tier matching the restore (model and effective thinking level) is implicit.
 				const restoredState = this.#planModePreviousModelState;
 				const restoredIndex =
@@ -6159,17 +6119,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		],
 	];
 
-	/** The report_tool_issue consent popup (mirrored to writable `/collab` guests). */
-	async #promptAutoQaConsent(): Promise<boolean | null> {
+	/**
+	 * The report_tool_issue consent popup (mirrored to writable `/collab` guests). Shows the grievance that
+	 * triggered it, with every field that gets sent; a long report is previewed until the user asks for all of it.
+	 */
+	async #promptAutoQaConsent(grievance: AutoQaGrievance): Promise<boolean | null> {
 		const pool = InteractiveMode.#AUTOQA_CONSENT_PROMPTS;
 		const [headline, body] = pool[Math.floor(Math.random() * pool.length)];
-		const choice = await this.#extensionUiController.showCollabAwareSelector(
-			`${headline}\n${body}`,
-			["Yes", "No"],
-			undefined,
-			{ kind: "permission" },
-		);
-		return choice === "Yes";
+		let preview = autoQaReportPreview(grievance.report);
+		for (;;) {
+			const payload = [
+				`Tool: ${grievance.tool} (${grievance.source})`,
+				preview ?? grievance.report,
+				`Model: ${grievance.model} · omp ${grievance.version}`,
+			].join("\n");
+			const choice = await this.#extensionUiController.showCollabAwareSelector(
+				`${headline}\n${body}\n\n${payload}\n\nYes also sends later reports without asking; review them with \`omp grievances\`.`,
+				preview === undefined ? ["Yes", "No"] : ["Yes", "No", AUTOQA_SHOW_FULL_REPORT],
+				undefined,
+				{ kind: "permission" },
+			);
+			if (choice !== AUTOQA_SHOW_FULL_REPORT) return choice === "Yes";
+			preview = undefined;
+		}
 	}
 
 	/**

@@ -18,6 +18,7 @@ import { termOf } from "../src/ui/styles/messages/fill";
 import { initTheme } from "../src/ui/theme/service";
 import { type FoldGroupTerm, foldGroupLabel } from "../src/ui/transcript/fold-group";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { nativeShell } from "./helpers/native-shell";
 
 beforeAll(() => {
 	initTheme();
@@ -486,5 +487,25 @@ describe("tool runs with tool activity hidden", () => {
 		expect(rows(ctx, "Waited")).toHaveLength(0);
 		ctx.toolActivity = "detailed";
 		expect(rows(ctx, "Waited for 2m 00s · 3 calls")).toHaveLength(1);
+	});
+});
+
+describe("tool runs over Tern", () => {
+	it("get no run row natively: each call stays raw, read by what it waited for or whom it told", async () => {
+		const ctx = createInteractiveModeContext();
+		await using ui = await nativeShell(ctx.shell);
+		ctx.presentMessage(prompt("go"));
+		poll(ctx, "a", 0);
+		poll(ctx, "b", 5);
+		poll(ctx, "c", 19);
+		send(ctx, "s1", "Main");
+		send(ctx, "s2", "Reviewer");
+		ui.surface();
+		const nodes = [...ui.tern.doc(ui.sf).nodes.values()];
+		expect(nodes.filter(node => node.p.role === "omp.fold-group")).toEqual([]);
+		const tools = nodes.filter(node => node.k === "tool");
+		expect(tools.map(node => node.p.key).sort()).toEqual(["a", "b", "c", "s1", "s2"]);
+		expect(tools.find(node => node.p.key === "a")!.p.intent).toBe("label-a");
+		expect(tools.find(node => node.p.key === "s2")!.p.intent).toBe("Reviewer");
 	});
 });

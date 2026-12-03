@@ -62,8 +62,6 @@ export interface FoldGroupDisplay {
 	readonly term: Accessor<FoldGroupTerm>;
 	/** The row draws nothing (a tool run's row while tool activity is hidden, like the calls it stands for). */
 	readonly hidden?: Accessor<boolean>;
-	/** The row is natively a note (a tool run's, see {@link FoldGroupSummary.note}). */
-	readonly note?: boolean;
 	/** A native or terminal fold toggle; the presenter answers by folding or expanding. */
 	toggle(collapsed: boolean): void;
 	/** The row's fold toggle (native or terminal) asked for a fold (`true`) or an expand (`false`). */
@@ -75,13 +73,10 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 	// No text child: the terminal row is the painter's alone, and natively the
 	// head and meta already carry the summary (a child repeating it painted a
 	// second, dotted line inside the card).
-	// A tool run's row sits inside a turn's work: as a note, Tern folds it into the
-	// work run around it instead of splitting that run.
 	return (
 		<card
 			role="omp.fold-group"
 			variant="bare"
-			{...(display.note ? { chatPart: "note" as const } : {})}
 			collapsible
 			collapsed={display.folded}
 			head={() => [{ t: foldGroupLabel(term()), s: "muted" }]}
@@ -106,7 +101,6 @@ function foldGroupFactory(
 		folded,
 		term,
 		...(summary?.hidden ? { hidden: summary.hidden } : {}),
-		...(summary?.note ? { note: true } : {}),
 		toggle(collapsed) {
 			// The row asks; the presenter answers by folding or expanding the group.
 			if (collapsed !== folded.peek()) display.onToggleRequest?.(collapsed);
@@ -127,8 +121,6 @@ export interface FoldGroupSummary {
 	readonly detail?: string;
 	/** The row draws nothing while this says so (a tool run's row, with the tool activity it stands for). */
 	readonly hidden?: Accessor<boolean>;
-	/** The row sits inside a turn's work (a tool run's): natively a note, which Tern folds into the work run around it. */
-	readonly note?: boolean;
 }
 
 /** The row facts of a group standing for `members`. */

@@ -215,6 +215,7 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 	if (result?.isError && receipts.length === 0) {
 		return {
 			label,
+			intent: recipient,
 			tone: "error",
 			body: <ErrorText message={resultText(result) || "Message delivery failed."} />,
 			term,
@@ -222,6 +223,7 @@ function messageView(target: string, body: string, result: ToolResult<WriteDetai
 	}
 	return {
 		label,
+		intent: recipient,
 		tone: error ? "error" : undefined,
 		body: [
 			<QuotedPreview body={body} />,

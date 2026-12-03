@@ -590,8 +590,8 @@ export class TranscriptPresenter {
 	}
 
 	/**
-	 * Whether this presenter folds runs of blocks under rows of its own (`omp.fold-group`: a span's work,
-	 * older turns).
+	 * Whether this presenter folds runs of blocks under rows of its own (`omp.fold-group`: a span's work, a
+	 * wait or IRC run, older turns).
 	 * The terminal does. Tern's native surface folds the raw blocks itself (its work fold), so there every
 	 * block stays drawn as it is, carrying what that fold reads.
 	 */
@@ -813,7 +813,7 @@ export class TranscriptPresenter {
 	#foldToolRun(block: TranscriptBlock): void {
 		untrack(() => {
 			const kind = this.#toolRunCall(block)?.kind;
-			if (kind === undefined || this.#host.display.toolOutputExpanded()) return;
+			if (kind === undefined || this.#host.display.toolOutputExpanded() || !this.#foldsRuns()) return;
 			const transcript = this.#host.shell.transcript;
 			const shown = transcript.blocks();
 			const anchor = shown.indexOf(block);
@@ -882,7 +882,6 @@ export class TranscriptPresenter {
 				...(detail !== undefined ? { detail } : {}),
 				// Like the calls it stands for, the row goes with the tool activity setting.
 				hidden: () => this.#host.display.toolActivity() === "hidden",
-				note: true,
 			});
 			// The row stands for its calls' time when a span folds it.
 			if (start !== undefined)
