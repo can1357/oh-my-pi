@@ -678,6 +678,48 @@ describe("NativeJudge", () => {
 			const direct = await routedBy("judge", {});
 			for (const result of [foreign, resolvedOnly, direct]) expect(result.gatewayRoute).toBeUndefined();
 		});
+
+		it("prices each chunk of a split judgment at its own route before summing", async () => {
+			const routed = { provider: "anthropic", model: "claude-sonnet-4-6" };
+			const judge = native({
+				model: "judge",
+				maxQuestions: 1,
+				fetch: async (_url, init) => {
+					const [id] = Object.keys(JSON.parse(String(init?.body)).questions);
+					return Response.json(
+						{ model: "judge", answers: { [id]: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1 } },
+						{
+							headers:
+								id === "a"
+									? {
+											"x-bifrost-routing-info-requested-model": "judge",
+											"x-bifrost-routing-info-provider": routed.provider,
+											"x-bifrost-routing-info-model": routed.model,
+										}
+									: {},
+						},
+					);
+				},
+			});
+			const priced: (typeof routed | undefined)[] = [];
+			const result = await judge.judge(
+				{
+					state: "s",
+					questions: { a: { type: "noul", instructions: "A?" }, b: { type: "noul", instructions: "B?" } },
+				},
+				{
+					priceUsage: (usage, route) => {
+						priced.push(route);
+						usage.cost.total = route ? 10 : 1;
+					},
+				},
+			);
+			expect(priced).toHaveLength(2);
+			expect(priced).toContainEqual(routed);
+			expect(priced).toContainEqual(undefined);
+			expect(result.usage.cost.total).toBe(11);
+			expect(result.gatewayRoute).toEqual(routed);
+		});
 	});
 
 	it("preserves OpenRouter state roots and appends validated image data URLs to state", async () => {
