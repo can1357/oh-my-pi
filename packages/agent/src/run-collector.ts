@@ -301,6 +301,10 @@ export class AgentRunCollector {
 		});
 	}
 
+	hasEstimatedCost(): boolean {
+		return this.#chats.some(chat => chat.costUsd != null);
+	}
+
 	/** Build the immutable summary value from buffered records. */
 	snapshot(opts: { readonly stepCount: number }): {
 		readonly summary: AgentRunSummary;

@@ -4,7 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { agentLoop, TerminalToolResult } from "@oh-my-pi/pi-agent-core/agent-loop";
 import {
 	type ChatUsageEvent,
 	type CostEstimatorContext,
@@ -33,6 +33,12 @@ import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { createUserMessage } from "./helpers";
+
+declare module "@oh-my-pi/pi-agent-core/types" {
+	interface CustomAgentMessages {
+		otelTestPrompt: { role: "custom"; customType: "otel-test-prompt"; content: string; timestamp: number };
+	}
+}
 
 const exporter = new InMemorySpanExporter();
 let provider: TracerProvider;
@@ -84,16 +90,19 @@ interface RunOptions {
 	systemPrompt?: string[];
 	tools?: AgentTool[];
 	stream?: (mock: MockModel) => StreamFn;
+	signal?: AbortSignal;
+	inputs?: AgentMessage[];
+	history?: AgentMessage[];
 }
 
 /** Runs one telemetry-enabled loop turn over a scripted mock model and returns its chat span. */
 async function run(responses: MockResponse[], config: Partial<AgentLoopConfig> = {}, options: RunOptions = {}) {
 	const mock = createMockModel({ id: "mock-model", provider: "mock-provider", ...options.model, responses });
 	const loop = agentLoop(
-		[createUserMessage("hi")],
-		{ systemPrompt: options.systemPrompt ?? [], messages: [], tools: options.tools ?? [] },
+		options.inputs ?? [createUserMessage("hi")],
+		{ systemPrompt: options.systemPrompt ?? [], messages: options.history ?? [], tools: options.tools ?? [] },
 		{ model: mock.model, convertToLlm, telemetry: {}, ...config },
-		undefined,
+		options.signal,
 		options.stream?.(mock) ?? mock.stream,
 	);
 	for await (const _ of loop);
@@ -192,7 +201,7 @@ describe("agent-loop OTEL instrumentation", () => {
 			{ model: { id: "gpt-mock", provider: "openai" } },
 		);
 		expect(openAi.chat?.attributes[OpenAIAttr.RequestServiceTier]).toBe("priority");
-		expect(openAi.chat?.attributes["gen_ai.request.service_tier"]).toBeUndefined();
+		expect(openAi.chat?.attributes["gen_ai.request.service_tier"]).toBe("priority");
 	});
 
 	it("reports the model a router served as gen_ai.response.model", async () => {
@@ -236,7 +245,7 @@ describe("agent-loop OTEL instrumentation", () => {
 			},
 			"echoes input",
 		);
-		await run(toolTurns("alpha"), {}, { tools: [alpha] });
+		await run(toolTurns("alpha"), { telemetry: { captureMessageContent: true } }, { tools: [alpha] });
 
 		const invoke = findSpan("invoke_agent")!;
 		const toolSpan = findSpan("execute_tool alpha")!;
@@ -250,7 +259,18 @@ describe("agent-loop OTEL instrumentation", () => {
 			[GenAIAttr.ToolType]: "function",
 			[GenAIAttr.ToolDescription]: "echoes input",
 		});
-		expect(toolSpan.status.code).toBe(SpanStatusCode.UNSET);
+		expect(toolSpan.status.code).toBe(SpanStatusCode.OK);
+		expect(toolSpan.attributes["openinference.span.kind"]).toBe("TOOL");
+		expect(toolSpan.attributes["input.mime_type"]).toBe("application/json");
+		expect(JSON.parse(toolSpan.attributes["input.value"] as string)).toMatchObject({ value: "x" });
+		expect(JSON.parse(toolSpan.attributes["output.value"] as string)).toMatchObject({
+			content: [{ type: "text", text: "alpha-result" }],
+		});
+		expect(invoke.status.code).toBe(SpanStatusCode.OK);
+		expect(spansByName("chat mock-model").map(span => span.status.code)).toEqual([
+			SpanStatusCode.OK,
+			SpanStatusCode.OK,
+		]);
 		// omp.gen_ai.agent.step.count counts chat completions
 		expect(invoke.attributes[OmpGenAIAttr.AgentStepCount]).toBe(2);
 	});
@@ -265,6 +285,10 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(toolSpan?.status.code).toBe(SpanStatusCode.ERROR);
 		expect(toolSpan?.attributes[GenAIAttr.ErrorType]).toBe("Error");
 		expect(toolSpan?.events.some(e => e.name === "exception")).toBe(true);
+		expect(findSpan("invoke_agent")?.status).toEqual({
+			code: SpanStatusCode.ERROR,
+			message: expect.stringContaining("tools failed"),
+		});
 	});
 
 	it("emits ERROR status on chat spans when stopReason is error", async () => {
@@ -272,6 +296,91 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(chat?.status.code).toBe(SpanStatusCode.ERROR);
 		expect(chat?.attributes[GenAIAttr.ErrorType]).toBe("error");
 		expect(chat?.attributes[GenAIAttr.ResponseFinishReasons]).toEqual(["error"]);
+		expect(findSpan("invoke_agent")?.status.code).toBe(SpanStatusCode.ERROR);
+	});
+
+	it("uses the provider status code as the error type when available", async () => {
+		const { chat } = await run(
+			[{ throw: "provider returned 503" }],
+			{},
+			{
+				stream: relay(event =>
+					event.type === "error" ? { ...event, error: { ...event.error, errorStatus: 503 } } : event,
+				),
+			},
+		);
+		expect(chat?.attributes[GenAIAttr.ErrorType]).toBe("503");
+		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("503");
+	});
+
+	it("marks blocked tools and their invocation as errors even when the model recovers", async () => {
+		await run(
+			toolTurns("guarded"),
+			{ beforeToolCall: async () => ({ block: true, reason: "blocked by policy" }) },
+			{ tools: [tool("guarded")] },
+		);
+		expect(findSpan("execute_tool guarded")?.attributes[GenAIAttr.ErrorType]).toBe("tool_blocked");
+		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("tool_failure");
+		expect(findSpan("invoke_agent")?.status.code).toBe(SpanStatusCode.ERROR);
+	});
+
+	it("reports cancellation and deadlines on the invoking span", async () => {
+		await run([{ content: ["must not be sent"] }], {}, { signal: AbortSignal.abort() });
+		expect(findSpan("invoke_agent")?.status.code).toBe(SpanStatusCode.ERROR);
+		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("aborted");
+
+		exporter.reset();
+		await run([{ content: ["must not be sent"] }], { deadline: Date.now() - 1 });
+		expect(findSpan("invoke_agent")?.status).toEqual({
+			code: SpanStatusCode.ERROR,
+			message: "Agent deadline exceeded",
+		});
+		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("deadline_exceeded");
+	});
+
+	it("records an uncaught loop exception without losing its status or event", async () => {
+		await expect(
+			run([], {
+				getSteeringMessages: async () => {
+					throw new Error("queue unavailable");
+				},
+			}),
+		).rejects.toThrow("queue unavailable");
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.status).toEqual({ code: SpanStatusCode.ERROR, message: "queue unavailable" });
+		expect(invoke?.events.map(event => event.name)).toContain("exception");
+	});
+
+	it.each([true, false])("uses terminal tool output instead of intermediate text (capture=%s)", async capture => {
+		const controller = new AbortController();
+		const output = { answer: [1, 2] };
+		await run(
+			[{ content: ["working", { type: "toolCall", id: "submit-1", name: "submit", arguments: { value: "x" } }] }],
+			{
+				telemetry: { captureMessageContent: capture },
+				afterToolCall: async ({ result }) => {
+					controller.abort(new TerminalToolResult(result.details));
+				},
+			},
+			{
+				tools: [tool("submit", async () => ({ content: [{ type: "text", text: "submitted" }], details: output }))],
+				signal: controller.signal,
+			},
+		);
+		const invoke = findSpan("invoke_agent")!;
+		expect(invoke.status.code).toBe(SpanStatusCode.OK);
+		expect(spansByName("chat mock-model")).toHaveLength(1);
+		if (capture) {
+			expect(invoke.attributes["output.mime_type"]).toBe("application/json");
+			expect(JSON.parse(invoke.attributes["output.value"] as string)).toEqual(output);
+		} else {
+			for (const span of exporter.getFinishedSpans()) {
+				expect(Object.keys(span.attributes)).not.toContain("input.value");
+				expect(Object.keys(span.attributes)).not.toContain("output.value");
+				expect(span.attributes[GenAIAttr.ToolCallArguments]).toBeUndefined();
+				expect(span.attributes[GenAIAttr.ToolCallResult]).toBeUndefined();
+			}
+		}
 	});
 
 	it("captures request/response content when captureMessageContent is true", async () => {
@@ -286,6 +395,129 @@ describe("agent-loop OTEL instrumentation", () => {
 			{ role: "assistant", parts: [{ type: "text", content: "hi back" }], finish_reason: "stop" },
 		]);
 		expect(json(GenAIAttr.SystemInstructions)).toEqual([{ type: "text", content: "sys-instruction" }]);
+		expect(findSpan("invoke_agent")?.attributes).toMatchObject({
+			"openinference.span.kind": "AGENT",
+			"input.value": "hi",
+			"input.mime_type": "text/plain",
+			"output.value": "hi back",
+			"output.mime_type": "text/plain",
+		});
+	});
+
+	it("captures a converted custom prompt instead of an earlier user prompt with the same timestamp", async () => {
+		await run(
+			[{ content: ["ok"] }],
+			{
+				telemetry: { captureMessageContent: true },
+				convertToLlm: messages =>
+					messages.flatMap(message =>
+						message.role === "custom" && message.customType === "otel-test-prompt"
+							? [{ role: "user" as const, content: "expanded skill prompt", timestamp: message.timestamp }]
+							: message.role === "user"
+								? [message]
+								: [],
+					),
+			},
+			{
+				history: [{ ...createUserMessage("earlier prompt"), timestamp: 1 }],
+				inputs: [{ role: "custom", customType: "otel-test-prompt", content: "/skill:test", timestamp: 1 }],
+			},
+		);
+		expect(findSpan("invoke_agent")?.attributes["input.value"]).toBe("expanded skill prompt");
+	});
+
+	it("captures the first submitted prompt even when another shares its timestamp", async () => {
+		await run(
+			[{ content: ["ok"] }],
+			{ telemetry: { captureMessageContent: true } },
+			{
+				inputs: [
+					{ ...createUserMessage("initial prompt"), timestamp: 1 },
+					{ ...createUserMessage("another user message"), timestamp: 1 },
+				],
+			},
+		);
+		expect(findSpan("invoke_agent")?.attributes["input.value"]).toBe("initial prompt");
+	});
+
+	it("captures the prepared prompt without the original text removed by the provider transform", async () => {
+		await run(
+			[{ content: ["ok"] }],
+			{
+				telemetry: { captureMessageContent: true },
+				transformProviderContext: async providerContext => ({
+					...providerContext,
+					messages: providerContext.messages.map(message =>
+						message.role === "user" ? { ...message, content: "[masked]" } : message,
+					),
+				}),
+			},
+			{ inputs: [createUserMessage("private test marker")] },
+		);
+		expect(findSpan("invoke_agent")?.attributes["input.value"]).toBe("[masked]");
+	});
+
+	it("does not duplicate input or output controlled by custom summary serializers", async () => {
+		const { chat } = await run([{ content: ["private output"] }], {
+			telemetry: {
+				captureMessageContent: "summary",
+				contentSerializer: { requestMessages: () => undefined, responseText: () => '["filtered"]' },
+			},
+		});
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.attributes["input.value"]).toBeUndefined();
+		expect(invoke?.attributes["output.value"]).toBeUndefined();
+		expect(chat?.attributes[OmpGenAIAttr.ResponseText]).toBe('["filtered"]');
+	});
+
+	it("omits intermediate prose and the terminal payload when the tool summary serializer suppresses output", async () => {
+		const controller = new AbortController();
+		await run(
+			[
+				{
+					content: [
+						"intermediate",
+						{ type: "toolCall", id: "submit-1", name: "submit", arguments: { value: "x" } },
+					],
+				},
+			],
+			{
+				telemetry: { captureMessageContent: "summary", contentSerializer: { toolCallResult: () => undefined } },
+				afterToolCall: async ({ result }) => {
+					controller.abort(new TerminalToolResult(result.details));
+				},
+			},
+			{
+				tools: [tool("submit", async () => ({ content: [], details: { private: "sample" } }))],
+				signal: controller.signal,
+			},
+		);
+		expect(findSpan("invoke_agent")?.attributes["output.value"]).toBeUndefined();
+		expect(findSpan("execute_tool submit")?.attributes["output.value"]).toBeUndefined();
+	});
+
+	it("emits a multimodal prompt as structured input", async () => {
+		await run(
+			[{ content: ["ok"] }],
+			{ telemetry: { captureMessageContent: true } },
+			{
+				inputs: [
+					{
+						...createUserMessage("see image"),
+						content: [
+							{ type: "text", text: "see image" },
+							{ type: "image", mimeType: "image/png", data: "AA==" },
+						],
+					},
+				],
+			},
+		);
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.attributes["input.mime_type"]).toBe("application/json");
+		expect(JSON.parse(invoke?.attributes["input.value"] as string)).toEqual([
+			{ type: "text", content: "see image" },
+			{ type: "blob", modality: "image", mime_type: "image/png", content: "AA==" },
+		]);
 	});
 
 	it("captures string systemPrompt without crashing when captureMessageContent is true", async () => {
@@ -340,6 +572,34 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 		// Providers that surface no headers leave the event's headers unset.
 		expect(events[0]?.headers).toBeUndefined();
+	});
+
+	it("rolls up multiple priced steps and includes cache charges in the prompt cost", async () => {
+		await run(
+			toolTurns("alpha"),
+			{
+				telemetry: {
+					costEstimator: () => ({ usd: 10, inputUsd: 1, outputUsd: 2, cacheReadUsd: 3, cacheWriteUsd: 4 }),
+				},
+			},
+			{ tools: [tool("alpha")] },
+		);
+		for (const chat of spansByName("chat mock-model")) {
+			expect(chat.attributes).toMatchObject({
+				"llm.cost.total": 10,
+				"llm.cost.prompt": 8,
+				"llm.cost.completion": 2,
+				"llm.cost.prompt_details.cache_read": 3,
+				"llm.cost.prompt_details.cache_write": 4,
+			});
+		}
+		expect(findSpan("invoke_agent")?.attributes["llm.cost.total"]).toBe(20);
+	});
+
+	it("emits an explicit zero only when pricing is known", async () => {
+		await run([{ content: ["ok"] }], { telemetry: { costEstimator: () => ({ usd: 0 }) } });
+		expect(findSpan("chat mock-model")?.attributes["llm.cost.total"]).toBe(0);
+		expect(findSpan("invoke_agent")?.attributes["llm.cost.total"]).toBe(0);
 	});
 
 	it("gives costEstimator the request's computed cost and the requested model's registry ids", async () => {
@@ -420,6 +680,8 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 		expect(chat?.attributes[OmpGenAIAttr.CostUnavailableReason]).toBe("unsupported_tier");
 		expect(chat?.attributes[OmpGenAIAttr.CostEstimatedUsd]).toBeUndefined();
+		expect(chat?.attributes["llm.cost.total"]).toBeUndefined();
+		expect(findSpan("invoke_agent")?.attributes["llm.cost.total"]).toBeUndefined();
 		expect(events[0]?.cost).toEqual({ unavailable: "unsupported_tier" });
 	});
 
@@ -512,7 +774,10 @@ describe("agent-loop OTEL instrumentation", () => {
 
 	it("records manual chat telemetry for non-loop calls, skipping onChatUsage without usage", async () => {
 		const { events, onChatUsage } = collectUsage();
-		const telemetry = resolveTelemetry({ costEstimator: () => ({ usd: 0.02 }), onChatUsage }, "manual-conv");
+		const telemetry = resolveTelemetry(
+			{ captureMessageContent: "summary", costEstimator: () => ({ usd: 0.02 }), onChatUsage },
+			"manual-conv",
+		);
 		const model = createMockModel({ id: "mock-model", provider: "mock-provider" });
 
 		await recordManualChatTelemetry(telemetry, { model, responseModel: "manual-model", stepNumber: 0 });

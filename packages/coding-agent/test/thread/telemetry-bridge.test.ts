@@ -7,7 +7,7 @@ import type {
 	TelemetryAttributeContext,
 	TelemetryHookContext,
 } from "@oh-my-pi/pi-agent-core";
-import { context, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
+import { context, ROOT_CONTEXT, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { MainThreadLink } from "../../src/thread/protocol";
@@ -87,7 +87,10 @@ describe("telemetry thread service", () => {
 			},
 		};
 		parent = tracer.startSpan("execute_tool task");
-		const workerConfig = context.with(trace.setSpan(context.active(), parent), () => toWorkerTelemetryConfig(config));
+		const workerConfig = toWorkerTelemetryConfig({
+			...config,
+			parentContext: trace.setSpan(ROOT_CONTEXT, parent),
+		});
 
 		const spawned = await spawnLinkedWorker(
 			new URL("../fixtures/telemetry-bridge-worker.ts", import.meta.url),
@@ -120,7 +123,7 @@ describe("telemetry thread service", () => {
 		return span;
 	}
 
-	it("starts worker spans on main's tracer, nested under the hand-off context", async () => {
+	it("starts worker spans on main's tracer using the fallback hand-off context", async () => {
 		// Hook calls and span updates precede the run's reply on the port, so main has applied them all here.
 		const report = await probe.run();
 		parent.end();

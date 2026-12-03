@@ -11,6 +11,7 @@ import {
 	type Context,
 	EventStream,
 	isApiKeyResolver,
+	type Message,
 	type Model,
 	resolveApiKeyOnce,
 	seedApiKeyResolver,
@@ -63,6 +64,7 @@ import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } fro
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
 	type AgentTelemetry,
+	applyInvokeAgentInput,
 	failChatSpan,
 	finishChatSpan,
 	finishExecuteToolSpan,
@@ -230,6 +232,18 @@ export function createToolScopedAbortReason(
  * boundary; this reason stops after persisting the completed tool batch.
  */
 export const TERMINAL_TOOL_RESULT_ABORT_REASON = Symbol.for("pi-agent-core.terminal-tool-result");
+
+/** A graceful terminal tool abort carrying the caller-visible result. */
+export class TerminalToolResult {
+	constructor(
+		readonly output: unknown,
+		readonly failed = false,
+	) {}
+}
+
+function isTerminalToolResult(reason: unknown): boolean {
+	return reason === TERMINAL_TOOL_RESULT_ABORT_REASON || reason instanceof TerminalToolResult;
+}
 
 /**
  * Abort reason carried by an interruptible tool's signal when queued steering,
@@ -845,7 +859,7 @@ async function emitTurnEnd(
 ): Promise<void> {
 	stream.push({ type: "turn_end", message, toolResults });
 	config.onTurnEndEmitted?.();
-	const terminalYield = signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON;
+	const terminalYield = isTerminalToolResult(signal?.reason);
 	const isAbortedOrError =
 		message.role === "assistant" && (message.stopReason === "aborted" || message.stopReason === "error");
 	if ((signal?.aborted && !terminalYield) || (isAbortedOrError && !runHookOnAbortedMessage)) return;
@@ -1190,7 +1204,7 @@ async function runLoop(
 	const telemetry = resolveTelemetry(config.telemetry, config.sessionId);
 	const invokeAgentSpan = startInvokeAgentSpan(telemetry, config.model);
 	const stepCounter = { count: 0 };
-	let caughtError: unknown;
+	let failure: { error: unknown } | undefined;
 	try {
 		await runInActiveSpan(invokeAgentSpan, () =>
 			runLoopBody(
@@ -1207,14 +1221,68 @@ async function runLoop(
 			),
 		);
 	} catch (err) {
-		caughtError = err;
+		failure = { error: err };
 		throw err;
 	} finally {
-		finishInvokeAgentSpan(telemetry, invokeAgentSpan, {
-			stepCount: stepCounter.count,
-			errorObject: caughtError,
-		});
+		if (invokeAgentSpan) {
+			const message = newMessages.findLast(entry => entry.role === "assistant");
+			const reason: unknown = signal?.reason;
+			const terminal = isTerminalToolResult(reason);
+			finishInvokeAgentSpan(telemetry, invokeAgentSpan, {
+				stepCount: stepCounter.count,
+				message: terminal ? undefined : message,
+				terminalResult: reason instanceof TerminalToolResult ? reason : undefined,
+				failure:
+					failure ??
+					(!terminal && isDeadlineExceeded(config.deadline)
+						? { type: "deadline_exceeded", message: "Agent deadline exceeded" }
+						: !terminal && signal?.aborted && message?.stopReason !== "aborted"
+							? { type: "aborted", message: "Agent run aborted" }
+							: undefined),
+			});
+		}
 	}
+}
+
+function findPreparedInvocationInput(
+	initialMessages: readonly AgentMessage[],
+	history: readonly AgentMessage[],
+	prepared: readonly Message[],
+): Message | undefined {
+	const prompt =
+		initialMessages.length === 0
+			? lastContextMessage(history)
+			: initialMessages.find(
+					message =>
+						message.role === "user" ||
+						message.role === "developer" ||
+						(message.role === "custom" &&
+							"timestamp" in message &&
+							prepared.some(entry => entry.role === "user" && entry.timestamp === message.timestamp)),
+				);
+	if (!prompt || !("timestamp" in prompt)) return undefined;
+	const role = prompt.role === "custom" ? "user" : prompt.role;
+	if (role !== "user" && role !== "developer") return undefined;
+
+	// Match the occurrence when timestamps repeat. If conversion changes the
+	// number of candidates, do not guess which prepared input replaced the prompt.
+	let sourceCount = 0;
+	let target = -1;
+	for (const message of history) {
+		if (message.role !== role && !(role === "user" && message.role === "custom")) continue;
+		if (!("timestamp" in message) || message.timestamp !== prompt.timestamp || isExcludedFromContext(message))
+			continue;
+		if (message === prompt) target = sourceCount;
+		sourceCount++;
+	}
+	let input: Message | undefined;
+	let preparedCount = 0;
+	for (const message of prepared) {
+		if (message.role !== role || message.timestamp !== prompt.timestamp) continue;
+		if (preparedCount === target) input = message;
+		preparedCount++;
+	}
+	return preparedCount === sourceCount ? input : undefined;
 }
 
 interface StepCounter {
@@ -1431,7 +1499,7 @@ async function runLoopBody(
 			deliveryLaps.lap("resumedToolsMs");
 			// A tool hook may mark its completed result as terminal (e.g. subagent
 			// yield) — same stop-before-next-model-call rule as the main loop.
-			if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
+			if (isTerminalToolResult(signal?.reason)) {
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 				return;
 			}
@@ -1538,6 +1606,21 @@ async function runLoopBody(
 					throw error;
 				}
 				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+				if (
+					stepCounter.count === 0 &&
+					invokeAgentSpan?.isRecording() &&
+					telemetry &&
+					telemetry.contentCapture !== "none"
+				) {
+					const input = findPreparedInvocationInput(
+						initialMessages,
+						currentContext.messages,
+						preparedProviderCall.context.messages,
+					);
+					if (input?.role === "user" || input?.role === "developer") {
+						applyInvokeAgentInput(telemetry, invokeAgentSpan, input);
+					}
+				}
 				if (config.beforeModelCall && signal?.aborted) {
 					gateResult = { stop: true };
 				}
@@ -1882,7 +1965,7 @@ async function runLoopBody(
 
 				// A tool hook may mark its completed result as terminal (e.g. subagent yield).
 				// Stop before the next provider call without changing external/user abort semantics.
-				if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
+				if (isTerminalToolResult(signal?.reason)) {
 					hasMoreToolCalls = false;
 				}
 

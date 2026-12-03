@@ -178,11 +178,16 @@ export function toWorkerTelemetryConfig(config: AgentTelemetryConfig): AgentTele
 		config.tracer instanceof BridgedTracer
 			? config.tracer.target
 			: (config.tracer ?? trace.getTracer(config.tracerName ?? DEFAULT_TRACER_NAME));
-	const tracer = new BridgedTracer(target, context.active());
-	const { onTelemetryWarning, onChatUsage } = config;
+	const { parentContext: fallback, onTelemetryWarning, onChatUsage, ...workerConfig } = config;
+	const active = context.active();
+	const activeSpan = trace.getSpanContext(active);
+	const tracer = new BridgedTracer(
+		target,
+		activeSpan && trace.isSpanContextValid(activeSpan) ? active : (fallback ?? active),
+	);
 	const report = warningReporter(onTelemetryWarning);
 	const bridged: AgentTelemetryConfig = {
-		...config,
+		...workerConfig,
 		tracer,
 		resolveAttributes: syncHook(config.resolveAttributes),
 		costEstimator: syncHook(config.costEstimator),

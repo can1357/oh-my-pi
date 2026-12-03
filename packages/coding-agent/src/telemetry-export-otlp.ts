@@ -21,20 +21,24 @@ import type {
 	CostEstimatorContext,
 	ToolStatus,
 } from "@oh-my-pi/pi-agent-core";
-import { $otelEnv, logger, postmortem, untilAborted, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
+import { $env, $otelEnv, logger, postmortem, untilAborted, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
 import {
 	type Attributes,
 	type Counter,
+	type Context,
 	context,
+	defaultTextMapGetter,
 	type Histogram,
 	logs,
 	type Logger as OtelLogger,
 	type Meter,
 	metrics,
+	ROOT_CONTEXT,
 	SeverityNumber,
 	trace,
 } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { W3CTraceContextPropagator } from "@opentelemetry/core";
 import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-proto";
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-proto";
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-proto";
@@ -79,6 +83,39 @@ let meterProvider: MeterProvider | undefined;
 let metricRecorder: AgentMetricRecorder | undefined;
 let otelLogger: OtelLogger | undefined;
 let unregisterLogSink: (() => void) | undefined;
+let startupParent: Context | undefined;
+let startupAttributes: Attributes | undefined;
+let startupAgentName: string | undefined;
+
+function parseTraceJson(value: string | undefined): unknown {
+	if (!value) return undefined;
+	try {
+		return JSON.parse(value);
+	} catch {
+		return undefined;
+	}
+}
+
+function readTraceStartupContext(): void {
+	const extracted = new W3CTraceContextPropagator().extract(
+		ROOT_CONTEXT,
+		{ traceparent: $env.TRACEPARENT, tracestate: $env.TRACESTATE },
+		defaultTextMapGetter,
+	);
+	if (trace.getSpanContext(extracted)) startupParent = extracted;
+
+	const attributes: Attributes = {};
+	const metadata = parseTraceJson($env.OMP_TRACE_METADATA);
+	if (metadata !== null && typeof metadata === "object" && !Array.isArray(metadata)) {
+		attributes.metadata = $env.OMP_TRACE_METADATA;
+	}
+	const tags = parseTraceJson($env.OMP_TRACE_TAGS);
+	if (Array.isArray(tags) && tags.every(tag => typeof tag === "string")) attributes["tag.tags"] = tags;
+	const userId = $env.OMP_TRACE_USER_ID?.trim();
+	if (userId) attributes["user.id"] = userId;
+	if (Object.keys(attributes).length > 0) startupAttributes = attributes;
+	startupAgentName = $env.OMP_TRACE_AGENT_NAME?.trim() || "omp";
+}
 
 /** Whether {@link registerProviders} registered any real OTLP signal provider. */
 export function isTelemetryExportEnabled(): boolean {
@@ -101,24 +138,25 @@ export function estimateProviderCost(
 ): CostEstimate {
 	const providerId = context.providerId ?? context.provider;
 	const modelId = context.modelId ?? context.model;
-	if (!modelPricingResolver(providerId, modelId) && context.usageCost.total === 0) {
-		return { unavailable: "model_price_unavailable" };
+	if (!modelPricingResolver(providerId, modelId)) {
+		// Without pricing, a reported charge can be kept in Usage.cost.input for
+		// additive bookkeeping. It is not an actual input charge.
+		return context.usageCost.total === 0
+			? { unavailable: "model_price_unavailable" }
+			: { usd: context.usageCost.total };
 	}
 	return {
 		usd: context.usageCost.total,
 		inputUsd: context.usageCost.input,
 		outputUsd: context.usageCost.output,
+		cacheReadUsd: context.usageCost.cacheRead,
+		cacheWriteUsd: context.usageCost.cacheWrite,
 	};
 }
 
 /**
- * Merge OTLP metrics/log hooks into an existing agent telemetry config.
- *
- * The caller still owns content-capture policy and custom attributes, and its
- * own `costEstimator` wins. Without one, `modelPricingResolver` installs
- * {@link estimateProviderCost}. Beyond that, this only appends host-level
- * metrics/log forwarding for the providers registered by
- * {@link registerProviders}.
+ * Merge startup trace context and OTLP hooks into an existing config.
+ * Caller-supplied attributes, identity, parent, and cost estimator take precedence.
  */
 export function createTelemetryExportConfig(
 	config: AgentTelemetryConfig | undefined,
@@ -132,6 +170,9 @@ export function createTelemetryExportConfig(
 			: undefined);
 	return {
 		...config,
+		...(startupParent && !config?.parentContext ? { parentContext: startupParent } : {}),
+		...(startupAttributes ? { attributes: { ...startupAttributes, ...config?.attributes } } : {}),
+		...(startupAgentName && !config?.agent?.name ? { agent: { ...config?.agent, name: startupAgentName } } : {}),
 		...(costEstimator ? { costEstimator } : {}),
 		onChatUsage: async event => {
 			await config?.onChatUsage?.(event);
@@ -171,10 +212,14 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 		);
 
 		if (signalConfig.trace) {
+			readTraceStartupContext();
 			const exporter = new OTLPTraceExporter();
+			// sdk-trace's standalone processor doesn't load batch settings from the environment.
+			const batchSize = Number($otelEnv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"));
+			const maxExportBatchSize = Number.isSafeInteger(batchSize) && batchSize > 0 ? batchSize : undefined;
 			traceProvider = new TracerProvider({
 				resource,
-				spanProcessors: [new BatchSpanProcessor({ exporter })],
+				spanProcessors: [new BatchSpanProcessor({ exporter, maxExportBatchSize })],
 			});
 			trace.setGlobalTracerProvider(traceProvider);
 			context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());

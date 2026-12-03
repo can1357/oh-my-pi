@@ -4,6 +4,8 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { extractRetryHint, logger } from "@oh-my-pi/pi-utils";
+import type * as OtelApi from "@opentelemetry/api";
+import type { Context } from "@opentelemetry/api";
 import { isEvalStateContext } from "../eval/state";
 import {
 	collectNativeReplayRegexSecretValues,
@@ -53,6 +55,8 @@ export interface AdvisorAgent {
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
+	/** Isolate reviews with no captured parent from ambient traces when tracing is enabled. */
+	telemetryEnabled?: boolean;
 	/** Redact primary transcript bytes before they reach the advisor model. */
 	obfuscator?: SecretObfuscator;
 	/**
@@ -264,6 +268,8 @@ interface PendingDelta {
 	turns: number;
 	/** Whether the primary was mid-turn (willContinue:true) when this delta was rendered. */
 	wip: boolean;
+	/** Origin of the newest captured update in this delta, not the context that dispatches it. */
+	parentContext?: Context;
 	overflowRecovery?: boolean;
 }
 
@@ -442,8 +448,12 @@ export class AdvisorRuntime {
 	 * @param opts.dispatch - `false` when review cadence skips this boundary: the
 	 *   delta is still captured now, as the primary saw it, and held until the
 	 *   next dispatching boundary sends every held delta as one review.
+	 * @param opts.parentContext - The active primary context when this delta was captured.
 	 */
-	onTurnEnd(messages?: AgentMessage[], opts?: { willContinue?: boolean; dispatch?: boolean }): void {
+	onTurnEnd(
+		messages?: AgentMessage[],
+		opts?: { willContinue?: boolean; dispatch?: boolean; parentContext?: Context },
+	): void {
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
 		const all = messages ?? this.host.snapshotMessages();
 		this.#latestMessages = all;
@@ -479,10 +489,15 @@ export class AdvisorRuntime {
 			// dispatches it, after the primary's per-turn prune may have elided
 			// these tool results in place. Detach the held copies so the review
 			// sees what the primary saw at this boundary.
-			this.#held.push({ ...rendered, rawMessages: rendered.rawMessages.map(message => ({ ...message })), turns: 1 });
+			this.#held.push({
+				...rendered,
+				rawMessages: rendered.rawMessages.map(message => ({ ...message })),
+				turns: 1,
+				parentContext: opts.parentContext,
+			});
 			return;
 		}
-		this.#dispatch(rendered ? { ...rendered, turns: 1 } : undefined);
+		this.#dispatch(rendered ? { ...rendered, turns: 1, parentContext: opts?.parentContext } : undefined);
 	}
 
 	/**
@@ -523,7 +538,13 @@ export class AdvisorRuntime {
 	}
 
 	/** Hold a superseded batch ahead of everything captured after it. */
-	#holdSuperseded(text: string, rawMessages: AgentMessage[], turns: number, wip: boolean): void {
+	#holdSuperseded(
+		text: string,
+		rawMessages: AgentMessage[],
+		turns: number,
+		wip: boolean,
+		parentContext?: Context,
+	): void {
 		this.#superseded = false;
 		this.#backlog = Math.max(0, this.#backlog - turns);
 		this.#held.unshift({
@@ -532,6 +553,7 @@ export class AdvisorRuntime {
 			renderRevision: this.#renderRevision,
 			turns: 1,
 			wip,
+			parentContext,
 		});
 		this.#notifyWaiters();
 	}
@@ -572,6 +594,7 @@ export class AdvisorRuntime {
 						renderRevision: Math.min(...parts.map(part => part.renderRevision)),
 						turns: 1,
 						wip: last.wip,
+						parentContext: last.parentContext,
 					},
 		);
 		this.#backlog++;
@@ -1234,12 +1257,12 @@ export class AdvisorRuntime {
 
 		for (let round = 0; round < MAX_COALESCE_ROUNDS; round++) {
 			if (this.#sessionTransitionPaused) break;
-			if (this.host.maintainContext) {
+			const maintainContext = this.host.maintainContext;
+			if (maintainContext) {
 				let shouldResetContext = false;
 				try {
-					shouldResetContext = await this.host.maintainContext(
-						{ role: "user", content: batchText, timestamp: Date.now() },
-						signal,
+					shouldResetContext = await this.#withBatchContext(initial.at(-1)?.parentContext, () =>
+						maintainContext.call(this.host, { role: "user", content: batchText, timestamp: Date.now() }, signal),
 					);
 				} catch (err) {
 					logger.debug("advisor context maintenance failed", { err: String(err) });
@@ -1289,7 +1312,7 @@ export class AdvisorRuntime {
 					this.#clearAdvisorContextAtCurrentCursor();
 					if (
 						this.host.prepareImageDescriptions &&
-						!(await this.#prepareImageDescriptions(rawMessages, epoch, signal))
+						!(await this.#prepareImageDescriptions(rawMessages, epoch, signal, initial.at(-1)?.parentContext))
 					) {
 						return null;
 					}
@@ -1330,7 +1353,10 @@ export class AdvisorRuntime {
 		// now): filters advisor custom messages and collapses re-injected
 		// primary-context to "(unchanged…)". BOTH the single-block text and the
 		// multi-message split derive from this exact list so they never diverge.
-		if (this.host.prepareImageDescriptions && !(await this.#prepareImageDescriptions(rawMessages, epoch, signal))) {
+		if (
+			this.host.prepareImageDescriptions &&
+			!(await this.#prepareImageDescriptions(rawMessages, epoch, signal, initial.at(-1)?.parentContext))
+		) {
 			return null;
 		}
 		const preparedMessages = this.#prepareBatch(rawMessages);
@@ -1349,9 +1375,20 @@ export class AdvisorRuntime {
 	 * rendered. Resolves false when a reset or dispose during the wait invalidated the batch. Without the
 	 * host hook there is nothing to wait for, so the drain keeps its synchronous timing.
 	 */
-	async #prepareImageDescriptions(rawMessages: AgentMessage[], epoch: number, signal: AbortSignal): Promise<boolean> {
-		await this.host.prepareImageDescriptions?.(rawMessages, signal);
+	async #prepareImageDescriptions(
+		rawMessages: AgentMessage[],
+		epoch: number,
+		signal: AbortSignal,
+		parentContext: Context | undefined,
+	): Promise<boolean> {
+		await this.#withBatchContext(parentContext, () => this.host.prepareImageDescriptions?.(rawMessages, signal));
 		return this.#epoch === epoch;
+	}
+
+	#withBatchContext<T>(parentContext: Context | undefined, callback: () => T): T {
+		if (!parentContext && !this.host.telemetryEnabled) return callback();
+		const { context, ROOT_CONTEXT } = require("@opentelemetry/api") as typeof OtelApi;
+		return context.with(parentContext ?? ROOT_CONTEXT, callback);
 	}
 
 	/**
@@ -1449,9 +1486,10 @@ export class AdvisorRuntime {
 				}
 
 				const { batchText, rawMessages, preparedMessages, finalTurns, wip, resetContext } = result;
+				const parentContext = popped.at(-1)?.parentContext;
 				if (this.#superseded) {
 					this.#restoreSeenContextInFlight();
-					this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
+					this.#holdSuperseded(batchText, rawMessages, finalTurns, wip, parentContext);
 					continue;
 				}
 				// The single-block text is only needed when the multi-message split
@@ -1500,7 +1538,7 @@ export class AdvisorRuntime {
 					// tested), so the advisor sees identical context.
 					const splitMessages = this.#formatRawDeltaMessageChunks(preparedMessages, wip, batchIncludeThinking);
 					const promptInput: string | AgentMessage[] = splitMessages ?? batch();
-					const prompt = this.agent.prompt(promptInput);
+					const prompt = this.#withBatchContext(parentContext, () => this.agent.prompt(promptInput));
 					prompted = true;
 					this.#promptInFlight = prompt;
 					try {
@@ -1532,7 +1570,10 @@ export class AdvisorRuntime {
 					this.#refusalModelsTried.clear();
 					if (this.host.onTurnSuccess) {
 						try {
-							await raceWithSignal(Promise.resolve(this.host.onTurnSuccess()), iterationAbort.signal);
+							await raceWithSignal(
+								Promise.resolve(this.#withBatchContext(parentContext, () => this.host.onTurnSuccess?.())),
+								iterationAbort.signal,
+							);
 						} catch (hookErr) {
 							logger.debug("advisor onTurnSuccess hook failed", { err: String(hookErr) });
 						}
@@ -1545,7 +1586,7 @@ export class AdvisorRuntime {
 					}
 					if (this.#superseded) {
 						this.#rollbackFailedTurn(reviewStart());
-						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip);
+						this.#holdSuperseded(batchText, rawMessages, finalTurns, wip, parentContext);
 						continue;
 					}
 					// reset()/dispose() aborts the in-flight prompt; treat it as a
@@ -1602,6 +1643,7 @@ export class AdvisorRuntime {
 									renderRevision: this.#renderRevision,
 									turns: finalTurns,
 									wip,
+									parentContext,
 									overflowRecovery: recoveringOverflow || undefined,
 								});
 								logger.debug("advisor refusal recovered by stripping primary reasoning");
@@ -1620,9 +1662,11 @@ export class AdvisorRuntime {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
 								this.#refusalModelsTried.add(refusalModel);
 								refusalRecovered =
-									(await raceWithSignal(
-										Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-										iterationAbort.signal,
+									(await this.#withBatchContext(parentContext, () =>
+										raceWithSignal(
+											Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+											iterationAbort.signal,
+										),
 									)) === true;
 							} else {
 								logger.debug("advisor refusal chain exhausted", { model: refusalModel });
@@ -1644,6 +1688,7 @@ export class AdvisorRuntime {
 								renderRevision: this.#renderRevision,
 								turns: finalTurns,
 								wip,
+								parentContext,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
 							logger.debug("advisor refusal recovered by model fallback");
@@ -1662,9 +1707,11 @@ export class AdvisorRuntime {
 					let recovered = false;
 					try {
 						recovered =
-							(await raceWithSignal(
-								Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
-								iterationAbort.signal,
+							(await this.#withBatchContext(parentContext, () =>
+								raceWithSignal(
+									Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
+									iterationAbort.signal,
+								),
 							)) === true;
 					} catch (hookErr) {
 						logger.debug("advisor onTurnError hook failed", { err: String(hookErr) });
@@ -1689,10 +1736,11 @@ export class AdvisorRuntime {
 							continue;
 						}
 						const rePrime = this.#pending.length > 0 ? this.#latestMessages : undefined;
+						const rePrimeParent = this.#pending.at(-1)?.parentContext;
 						// Wake catchup waiters only when nothing is re-primed; otherwise the
 						// re-primed turn restores the backlog and waiters resolve on its completion.
 						this.#resetAdvisorContext(true, !rePrime, "quarantine-recovery");
-						if (rePrime) this.onTurnEnd(rePrime);
+						if (rePrime) this.onTurnEnd(rePrime, { parentContext: rePrimeParent });
 						continue;
 					}
 					// Epoch guard after the async error hook.
@@ -1706,6 +1754,7 @@ export class AdvisorRuntime {
 							renderRevision: this.#renderRevision,
 							turns: finalTurns,
 							wip,
+							parentContext,
 							overflowRecovery: recoveringOverflow || undefined,
 						});
 						continue;
@@ -1725,6 +1774,7 @@ export class AdvisorRuntime {
 							renderRevision: this.#renderRevision,
 							turns: finalTurns,
 							wip,
+							parentContext,
 							overflowRecovery: recoveringOverflow || undefined,
 						});
 						this.#wakeAllWaiters();
@@ -1774,6 +1824,7 @@ export class AdvisorRuntime {
 								renderRevision: this.#renderRevision,
 								turns: finalTurns,
 								wip,
+								parentContext,
 								overflowRecovery: true,
 							});
 							logger.debug("advisor context overflow recovered at current primary cursor");
@@ -1797,6 +1848,7 @@ export class AdvisorRuntime {
 								renderRevision: this.#renderRevision,
 								turns: finalTurns,
 								wip,
+								parentContext,
 								overflowRecovery: recoveringOverflow || undefined,
 							});
 							const retryDelayMs = this.#retryDelayFor(
