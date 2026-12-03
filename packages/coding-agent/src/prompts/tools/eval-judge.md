@@ -5,7 +5,7 @@ completion(prompt, *, model?="default"|"smol"|"slow"|"m<N>"|"@role", system?=Non
 await completion(prompt, { model?: "default"|"smol"|"slow"|"m<N>"|"@role", system?, schema? }) → handle
 {% endif %}
     Returns at once; `.wait()` returns text (parsed with `schema`). Stateless, no tools/history.
-    `model` is a tier, a user-tagged model agent name (`m<N>`) to run that pinned model, or `"@role"` for a configured model role name from settings `modelRoles`: its listed models are tried in order and its `retry.fallbackChains` entry is used on failure.
+    `model` is a tier, a user-tagged model agent name (`m<N>`) to run that pinned model, or `"@role"` for a configured model role name from settings `modelRoles`: the first available model it lists answers; `retry.fallbackChains` entries are tried on failure. `@default`, `@smol` and `@slow` name the tiers, so they behave exactly like `"default"`, `"smol"` and `"slow"`.
 {% if py and js %}
     JS: ONE trailing object — `h = await completion(prompt, { model, system, schema })`; without `await`, `.id` is undefined. `.wait()` returns a Promise.
 {% else %}

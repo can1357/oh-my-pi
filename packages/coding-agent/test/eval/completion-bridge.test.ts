@@ -888,6 +888,48 @@ describe("runEvalCompletion model roles", () => {
 	});
 });
 
+describe("runEvalCompletion role suffixes, built-in roles and tier names", () => {
+	it("applies a :level suffix on the request to a configured role", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({ available: [makeReasoningModel("fast1")] });
+		session.settings.setModelRole("fastrole", "p/fast1");
+
+		const result = await complete(session, { model: "@fastrole:low" });
+
+		expect(result.details.model).toBe("p/fast1");
+		expect(calledIds(spy)).toEqual(["fast1"]);
+		expect(spy.mock.calls[0]?.[2]?.reasoning).toBe(Effort.Low);
+	});
+
+	it("resolves a built-in role with no modelRoles entry, such as @smol", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({ roles: {}, available: [makeModel("p", "claude-haiku-5-5")] });
+
+		await complete(session, { model: "@smol" });
+
+		expect(calledIds(spy)).toEqual(["claude-haiku-5-5"]);
+	});
+
+	it("maps @default to the default tier, so the active model is preferred over the role", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({ roles: { default: "p/default" }, activeModel: "p/slow" });
+
+		await complete(session, { model: "@default" });
+
+		expect(calledIds(spy)).toEqual(["slow"]);
+	});
+
+	it("maps @slow to the slow tier, so it enables thinking on a reasoning model", async () => {
+		const spy = mockCompletions(0);
+		const session = makeSession({ available: [SMOL, REASONING_SLOW] });
+
+		await complete(session, { model: "@slow" });
+
+		expect(calledIds(spy)).toEqual(["slow"]);
+		expect(spy.mock.calls[0]?.[2]?.reasoning).toBe(Effort.High);
+	});
+});
+
 describe("completion() through eval runtimes", () => {
 	const tempDirs: TempDir[] = [];
 	afterEach(() => {

@@ -313,16 +313,59 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 			...reasoningForCandidate(tier, primary.model, primary.configuredEffort),
 		},
 	];
+	appendRetryFallbacks(session, modelRegistry, lookup, primary.configuredEffort, tier, tier, candidates);
+	return candidates;
+}
+
+/**
+ * Resolve a configured model role (`@<role>`, optionally with a `:level` suffix) to its first
+ * available listed model, plus the role's retry-fallback candidates.
+ */
+function resolveRoleCandidates(requested: string, role: string, session: ToolSession): CompletionCandidate[] {
+	const modelRegistry = session.modelRegistry;
+	if (!modelRegistry) return [];
+	const lookup = completionModelLookup(session, modelRegistry);
+	const resolved = resolveModelRoleValue(requested, lookup.getAvailable(), {
+		settings: session.settings,
+		matchPreferences: getModelMatchPreferences(session.settings),
+	});
+	if (!resolved.model) return [];
+	const candidates: CompletionCandidate[] = [
+		{
+			selector: requested,
+			model: resolved.model,
+			...reasoningForCandidate("default", resolved.model, resolved.thinkingLevel),
+		},
+	];
+	appendRetryFallbacks(session, modelRegistry, lookup, resolved.thinkingLevel, "default", role, candidates);
+	return candidates;
+}
+
+/**
+ * Append the retry-fallback chain behind a resolved primary (`candidates[0]`), when retries and
+ * model fallback are enabled. `tier` is the tier the fallbacks run under; `roleHint` names the
+ * tier or role whose chain applies; `primaryLevel` is the primary's configured thinking level.
+ */
+function appendRetryFallbacks(
+	session: ToolSession,
+	modelRegistry: ModelRegistry,
+	lookup: ModelLookupRegistry,
+	primaryLevel: ConfiguredThinkingLevel | undefined,
+	tier: CompletionTier,
+	roleHint: string,
+	candidates: CompletionCandidate[],
+): void {
 	const retry = cfgRetry.get(session.settings);
-	if (!retry.enabled || !retry.modelFallback) return candidates;
-	const primaryLevel = primary.configuredEffort === AUTO_THINKING ? undefined : primary.configuredEffort;
-	const inheritPrimary = shouldDisableReasoning(primaryLevel) || toReasoningEffort(primaryLevel) !== undefined;
+	if (!retry.enabled || !retry.modelFallback) return;
+	const primary = candidates[0]!;
+	const level = primaryLevel === AUTO_THINKING ? undefined : primaryLevel;
+	const inheritPrimary = shouldDisableReasoning(level) || toReasoningEffort(level) !== undefined;
 
 	appendFallbackCandidates(
 		{
 			context: {
 				chains: getRetryFallbackChains(session.settings),
-				getModelRole: (role: string) => session.settings.getModelRole(role),
+				getModelRole: (name: string) => session.settings.getModelRole(name),
 				modelLookup: modelRegistry,
 			},
 			lookup,
@@ -334,63 +377,12 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 		},
 		primary.selector,
 		primary.model,
-		inheritPrimary ? candidates[0] : undefined,
-		tier,
-		new Set([candidateIdentity(primary.model, candidates[0])]),
-		new Set(),
-		candidates,
-	);
-	return candidates;
-}
-
-/**
- * Resolve a configured model role (`@<role>`) to its first available listed model,
- * plus the role's retry-fallback candidates.
- */
-function resolveRoleCandidates(role: string, session: ToolSession): CompletionCandidate[] {
-	const modelRegistry = session.modelRegistry;
-	if (!modelRegistry) return [];
-	const roleValue = session.settings.getModelRole(role);
-	if (!roleValue) return [];
-	const lookup = completionModelLookup(session, modelRegistry);
-	const resolved = resolveModelRoleValue(roleValue, lookup.getAvailable(), {
-		settings: session.settings,
-		matchPreferences: getModelMatchPreferences(session.settings),
-	});
-	if (!resolved.model) return [];
-	const primary: CompletionCandidate = {
-		selector: roleValue,
-		model: resolved.model,
-		...reasoningForCandidate("default", resolved.model, resolved.thinkingLevel),
-	};
-	const candidates: CompletionCandidate[] = [primary];
-	const retry = cfgRetry.get(session.settings);
-	if (!retry.enabled || !retry.modelFallback) return candidates;
-	const primaryLevel = resolved.thinkingLevel === AUTO_THINKING ? undefined : resolved.thinkingLevel;
-	const inheritPrimary = shouldDisableReasoning(primaryLevel) || toReasoningEffort(primaryLevel) !== undefined;
-
-	appendFallbackCandidates(
-		{
-			context: {
-				chains: getRetryFallbackChains(session.settings),
-				getModelRole: (name: string) => session.settings.getModelRole(name),
-				modelLookup: modelRegistry,
-			},
-			lookup,
-			settings: session.settings,
-			tier: "default",
-			disabledProviders: new Set(cfgDisabledProviders.get(session.settings)),
-			offlineProvider: cfgOffline.get(session.settings) ? primary.model.provider : undefined,
-		},
-		primary.selector,
-		primary.model,
 		inheritPrimary ? primary : undefined,
-		role,
+		roleHint,
 		new Set([candidateIdentity(primary.model, primary)]),
 		new Set(),
 		candidates,
 	);
-	return candidates;
 }
 
 /**
@@ -409,6 +401,15 @@ function reasoningForTier(tier: CompletionTier, model: Model<Api>): Effort | und
 /** Whether `value` names one of the fixed completion tiers rather than a model agent. */
 function isCompletionTier(value: string): value is CompletionTier {
 	return value === "smol" || value === "default" || value === "slow";
+}
+
+/**
+ * The tier a request names: a bare tier, or `@smol` / `@default` / `@slow`, which keep the tier
+ * path's active-model preference and slow-tier thinking.
+ */
+function requestedTier(requested: string): CompletionTier | undefined {
+	const name = requested.startsWith("@") ? requested.slice(1) : requested;
+	return isCompletionTier(name) ? name : undefined;
 }
 
 /**
@@ -596,14 +597,14 @@ export async function runEvalCompletion(
 	const { prompt, model: modelArg, system, schema } = parsed;
 	const requested = modelArg ?? "default";
 	const role = requested.startsWith("@") ? requested.slice(1) : undefined;
-	const tier = isCompletionTier(requested) ? requested : undefined;
+	const tier = requestedTier(requested);
 	const candidates = tier
 		? resolveTierCandidates(tier, options.session)
 		: role !== undefined
-			? resolveRoleCandidates(role, options.session)
+			? resolveRoleCandidates(requested, role, options.session)
 			: resolveTaggedAgentCandidates(requested, options.session);
 	if (candidates.length === 0) {
-		if (role !== undefined) {
+		if (role !== undefined && tier === undefined) {
 			throw new ToolError(
 				`completion() could not resolve model role "${role}". Configure modelRoles.${role} with a model that is available.`,
 			);
