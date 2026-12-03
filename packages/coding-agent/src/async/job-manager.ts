@@ -1683,11 +1683,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#inFlightDeliveries.push(delivery);
 			let delivered = false;
 			try {
-				await sink(
+				const receipt = sink(
 					delivery.jobId,
 					delivery.text,
 					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
 				);
+				// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt.
+				this.#armWaveEviction(delivery.jobId);
+				await receipt;
 				delivered = true;
 				// A foreground snapshot may have consumed this result while the
 				// sink receipt was parked. The receipt has now settled, so the
@@ -1732,15 +1735,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Whether a wave member's row must stay: the owner's session batches a released wave from these rows, and a
-	 * watching `wait` reports from them. A row outlives its open wave, then its result until something takes it:
-	 * its delivery settles, a snapshot consumes it, or the `wait` watching it ends.
+	 * Whether a wave member's row must stay: the owner's session batches a released wave from these rows when the
+	 * first of its pushes reaches the sink, and a watching `wait` reports from them. A row outlives its open wave,
+	 * then its result until something takes it: its first delivery attempt starts (retention then bounds the
+	 * receipt, as for any job), a snapshot consumes it, or the `wait` watching it ends.
 	 */
 	#waveRowOwed(row: AsyncJob): boolean {
 		if (row.deliveryGroup === undefined) return false;
 		if (this.#waveOpen(row)) return true;
 		if (this.#consumedJobResults.has(row.id)) return false;
-		return this.isDeliveryPending(row.id) || this.#watchedJobs.has(row.id);
+		return (
+			this.#deliveries.some(delivery => delivery.jobId === row.id && delivery.attempt === 0) ||
+			this.#watchedJobs.has(row.id)
+		);
 	}
 
 	/** Arm the eviction {@link #scheduleEviction} put off while a wave member's row was owed. */
