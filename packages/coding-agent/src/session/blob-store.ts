@@ -338,20 +338,6 @@ export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: strin
  * Externalize an image's base64 data to the blob store, returning a blob reference.
  * If the data is already a blob reference, returns it unchanged.
  */
-export async function externalizeImageData(
-	blobStore: BlobStore,
-	base64Data: string,
-	mimeType?: string,
-): Promise<string> {
-	if (isBlobRef(base64Data)) return base64Data;
-	const buffer = Buffer.from(base64Data, "base64");
-	const { ref } = await blobStore.put(buffer, {
-		extension: blobExtensionForImageMimeType(mimeType),
-	});
-	return ref;
-}
-
-/** Synchronous variant of {@link externalizeImageData}. */
 export function externalizeImageDataSync(blobStore: BlobStore, base64Data: string, mimeType?: string): string {
 	if (isBlobRef(base64Data)) return base64Data;
 	return blobStore.putSync(Buffer.from(base64Data, "base64"), {

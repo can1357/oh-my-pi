@@ -299,31 +299,6 @@ export class TripleStore {
 			.map(rowToTriple);
 	}
 
-	queryByPredicate(predicate: string, object?: string | null, subject?: string | null): TripleRow[] {
-		const conditions = ["predicate = ?"];
-		const params: string[] = [predicate];
-		if (object) {
-			conditions.push("object = ?");
-			params.push(object);
-		}
-		if (subject) {
-			conditions.push("subject = ?");
-			params.push(subject);
-		}
-		return this.conn
-			.query(`SELECT ${TRIPLE_COLUMNS} FROM triples WHERE ${conditions.join(" AND ")} ORDER BY created_at DESC`)
-			.all(...params)
-			.map(rowToTriple);
-	}
-	getDistinctObjects(predicate: string): string[] {
-		return this.conn
-			.query("SELECT DISTINCT object FROM triples WHERE predicate = ? ORDER BY object")
-			.all(predicate)
-			.map(row => (row as { object: string }).object);
-	}
-	exportAll(): TripleRow[] {
-		return this.conn.query(`SELECT ${TRIPLE_COLUMNS} FROM triples ORDER BY id`).all().map(rowToTriple);
-	}
 	importAll(triples: readonly TripleImportRow[], force = false): TripleImportStats {
 		const stats: TripleImportStats = {
 			inserted: 0,

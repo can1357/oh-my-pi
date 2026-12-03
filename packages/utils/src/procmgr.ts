@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { Process } from "@oh-my-pi/pi-natives";
 import type { Subprocess } from "bun";
 import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
 import { getDotenvProjectDir } from "./dotenv-pin";
@@ -253,19 +253,6 @@ function resolveDefaultShell(): string {
 
 	// 4. Fallback: use basic shell
 	return resolveBasicShell() ?? "sh";
-}
-
-/**
- * Check if a process is running.
- */
-export function isPidRunning(pid: number | Subprocess): boolean {
-	if (typeof pid !== "number") {
-		if (pid.killed) return false;
-		if (pid.exitCode !== null) return false;
-		return true;
-	}
-
-	return Process.fromPid(pid)?.status() === ProcessStatus.Running;
 }
 
 export async function onProcessExit(proc: Subprocess | number, abortSignal?: AbortSignal): Promise<boolean> {
