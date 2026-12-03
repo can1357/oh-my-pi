@@ -45,6 +45,7 @@
 
 ### Fixed
 
+- Unreadable session, memory, advisor and task directories no longer look empty: session and memory scans report the read error, while advisor cost restore and task discovery log it ([#11476](https://github.com/can1357/oh-my-pi/issues/11476), [#21553](https://github.com/can1357/oh-my-pi/pull/21553) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Esc closes `/settings` and returns input to the waiting prompt even if a question or selector opened behind it ([#21522](https://github.com/can1357/oh-my-pi/issues/21522)).
 - Incoming IRC messages reach busy agents immediately in `interruptMode: wait` by moving running Bash or eval work to the background.
 - `fd --prune` lists matching directories and skips only their contents.
