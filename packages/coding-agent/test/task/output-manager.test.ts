@@ -148,6 +148,25 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("mcp")).toBe("Anna.mcp");
 	});
 
+	it("reserves Windows device names for a top-level id, in any letter case", async () => {
+		// Windows cannot create `CON.jsonl` or `CON/`, so a subagent given a device name could not start there.
+		const names = ["CON", "con", "C.O.N", "NUL", "com1", "LPT9", "PRN", "AUX"];
+		const ids = await Promise.all(names.map(name => new AgentOutputManager(() => null).allocate(name)));
+		expect(ids).toEqual(["CON-2", "con-2", "CON-2", "NUL-2", "com1-2", "LPT9-2", "PRN-2", "AUX-2"]);
+		// Names that only share a prefix keep their names.
+		const mgr = new AgentOutputManager(() => null);
+		expect(await mgr.allocate("CONSOLE")).toBe("CONSOLE");
+		expect(await mgr.allocate("nullable")).toBe("nullable");
+		expect(await mgr.allocate("COM10")).toBe("COM10");
+	});
+
+	it("keeps a device name under a parent prefix", async () => {
+		// `Anna.CON` is no device name on Windows, so bumping it would rename the nested child for nothing.
+		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
+		expect(await mgr.allocate("CON")).toBe("Anna.CON");
+		expect(await mgr.allocate("nul")).toBe("Anna.nul");
+	});
+
 	it("keeps ids unique without regard to letter case, in the case each was asked for", async () => {
 		// Two ids that differ only in letter case name one transcript on a case-insensitive volume.
 		const mgr = new AgentOutputManager(() => null);
