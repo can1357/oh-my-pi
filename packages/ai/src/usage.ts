@@ -28,6 +28,13 @@ export interface UsageWindow {
 	resetLabel?: string;
 }
 
+/**
+ * {@link UsageWindow.id} of limits read off a provider's retry-after refusals
+ * instead of a usage endpoint. All-or-nothing: a blocked account reads
+ * exhausted until the stated reset, its unblocked siblings read 0%.
+ */
+export const RETRY_AFTER_WINDOW_ID = "retry-after";
+
 /** Quantitative usage data. */
 export interface UsageAmount {
 	/** Amount used in the given unit. */

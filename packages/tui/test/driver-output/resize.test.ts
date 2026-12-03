@@ -133,6 +133,11 @@ describe("resize", () => {
 		vt.present(modal);
 		expect(vt.since(mark)).toContain("modal");
 		vt.present({ viewport: ["live"], cursor: null });
+		vt.resize(30, 10);
+		expect(vt.invalidations).toEqual(["repaint", "repaint"]);
+		const exitMark = vt.writes.length;
+		vt.present({ viewport: ["live"], cursor: null });
+		expect(vt.since(exitMark)).not.toContain(ALT_ENTER);
 		expect(vt.term.isMainScreen).toBe(true);
 		expect(vt.screen().filter(row => row === "live").length).toBe(1);
 	});

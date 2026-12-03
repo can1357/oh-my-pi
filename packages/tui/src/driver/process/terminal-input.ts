@@ -525,7 +525,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#graphemeClustering = false;
 		this.#unicodeVersionPushed = false;
 		this.#graphemeStatus = null;
-		this.#identity = { ...this.#identity, richNotifications: false, glyphs: false };
+		this.#identity = { ...this.#identity, richNotifications: false };
 		// A later start probes afresh; nothing learned from this session's terminal carries over.
 		this.#update(this.#baseline);
 	}
@@ -880,7 +880,8 @@ export class ProcessTerminalInput implements TerminalInput {
 			});
 		} else if (reply.verb === "q" && this.#glyphPhase === "confirm" && reply.cp === GLYPH_CONFIRMATION_CODEPOINT) {
 			this.#glyphPhase = "idle";
-			if (reply.coverage.includes("glossary")) this.#identity = { ...this.#identity, glyphs: true };
+			// A capability, so the app hears it: the confirmation lands after `start()` resolves.
+			if (reply.coverage.includes("glossary")) this.#update({ glyphs: true });
 			else logger.warn("pi-tui: Glyph Protocol registration not served from the glossary");
 		}
 		return true;

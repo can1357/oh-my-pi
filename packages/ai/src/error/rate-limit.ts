@@ -636,12 +636,37 @@ export function isAccountScopedCapText(message: string): boolean {
 const MODEL_SCOPED_LIMIT_PATTERN = /\blimit for this model\b/i;
 
 /**
- * Whether a usage-limit refusal names only the requested model, so its block
- * belongs to that model on the credential rather than to the whole account
- * (`markReached` checks `MarkUsageLimitOptions.errorMessage`).
+ * Whether a usage-limit refusal's text names only the requested model. For
+ * providers that state a per-model cap only in prose (Devin), which then
+ * {@link markModelScopedLimit} the error they raise.
  */
 export function isModelScopedLimitText(message: string): boolean {
 	return MODEL_SCOPED_LIMIT_PATTERN.test(message);
+}
+
+/**
+ * Marks `error` as a usage limit the provider stated for the requested model
+ * alone (a per-model quota pool), so credential bookkeeping blocks only that
+ * model and the credential's other models keep serving. Providers mark the
+ * error they raise; `finalize` carries the mark to
+ * `AssistantMessage.errorModelScoped`.
+ */
+export function markModelScopedLimit<E extends object>(error: E): E {
+	Object.defineProperty(error, "errorModelScoped", { value: true, enumerable: false, configurable: true });
+	return error;
+}
+
+/**
+ * Whether `failure` (a raised error or a failed `AssistantMessage`) is a usage
+ * limit scoped to its model; see {@link markModelScopedLimit}.
+ */
+export function isModelScopedLimit(failure: unknown): boolean {
+	return (
+		typeof failure === "object" &&
+		failure !== null &&
+		"errorModelScoped" in failure &&
+		failure.errorModelScoped === true
+	);
 }
 
 /**

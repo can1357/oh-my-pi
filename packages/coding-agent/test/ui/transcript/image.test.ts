@@ -44,6 +44,7 @@ const caps: TerminalCapabilities = {
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
 	italics: true,
+	glyphs: false,
 };
 
 const cleanups: Array<() => void> = [];
