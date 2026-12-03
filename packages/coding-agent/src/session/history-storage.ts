@@ -185,6 +185,8 @@ export class HistoryStorage {
 	#provisionalIds = new Map<string, number>();
 
 	readonly #dbPath: string;
+	/** Whether `#db` and `#stmts` are open; false after a repair that could not reattach to any store. */
+	#connected = false;
 
 	// Prepared statements, made by #attach for each connection
 	#stmts: HistoryStatements;
@@ -195,6 +197,7 @@ export class HistoryStorage {
 		this.#dbPath = dbPath;
 		this.#db = db;
 		this.#stmts = this.#attach();
+		this.#connected = true;
 	}
 
 	/** Initializes the schema on the current connection and prepares this store's statements on it. */
@@ -269,29 +272,34 @@ ON CONFLICT(prompt) DO UPDATE SET
 		fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 		// Windows cannot move history.db aside while the session index holds it open.
 		closeSessionIndex();
-		let backupPath = undefined as string | undefined;
-		const instance = openSqliteDatabaseSync(
-			dbPath,
-			db => {
-				const instance = new HistoryStorage(db, dbPath);
-				// Exit-only: a keep-alive cleanup leaves the handle valid so the editor can
-				// keep submitting prompts; the real exit closes. Register before publishing
-				// so a real-exit-in-progress late registration cannot close this instance.
-				cancelExitCleanup = postmortem.register("history-storage", () => HistoryStorage.close(), {
-					exitOnly: true,
-				});
-				HistoryStorage.#instance = instance;
-				return instance;
-			},
-			{
-				recoverCorruption: true,
-				onCorruptionPreserved: preserved => {
-					backupPath = preserved;
-				},
-			},
-		);
+		const { result: instance, backupPath } = HistoryStorage.#openRecovering(dbPath, db => {
+			const instance = new HistoryStorage(db, dbPath);
+			// Exit-only: a keep-alive cleanup leaves the handle valid so the editor can
+			// keep submitting prompts; the real exit closes. Register before publishing
+			// so a real-exit-in-progress late registration cannot close this instance.
+			cancelExitCleanup = postmortem.register("history-storage", () => HistoryStorage.close(), {
+				exitOnly: true,
+			});
+			HistoryStorage.#instance = instance;
+			return instance;
+		});
 		if (backupPath) instance.#salvage(backupPath);
 		return instance;
+	}
+
+	/**
+	 * Opens `dbPath` through the open-time recovery: a damaged store is quarantined and `init` runs
+	 * on its replacement. Returns what `init` returned and the quarantined copy, if one was made.
+	 */
+	static #openRecovering<T>(dbPath: string, init: (db: Database) => T): { result: T; backupPath?: string } {
+		let backupPath: string | undefined;
+		const result = openSqliteDatabaseSync(dbPath, init, {
+			recoverCorruption: true,
+			onCorruptionPreserved: preserved => {
+				backupPath = preserved;
+			},
+		});
+		return { result, backupPath };
 	}
 
 	/** Writes queued prompts, checkpoints and closes the process-wide database, and permits reopening it. */
@@ -308,12 +316,15 @@ ON CONFLICT(prompt) DO UPDATE SET
 		// before the checkpoint and before their statement is finalized, including
 		// in process.on("exit").
 		void this.#drain.flush();
+		if (!this.#connected) return;
 		checkpointWal(this.#db);
 		this.#closeConnection();
 	}
 
-	/** Finalizes the prepared statements and closes the connection. */
+	/** Finalizes the prepared statements and closes the connection, if one is open. */
 	#closeConnection(): void {
+		if (!this.#connected) return;
+		this.#connected = false;
 		for (const stmt of this.#substringStmts.values()) stmt.finalize();
 		this.#substringStmts.clear();
 		this.#stmts.upsertRow.finalize();
@@ -334,8 +345,10 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/** Writes one drained batch in a single transaction; failures are logged and reported once per outage. */
 	#write(rows: QueuedPrompt[]): void {
 		this.#queued = [];
-		let error = this.#tryInsertBatch(rows);
-		if (isSqliteCorruptionError(error) && this.#reopenRepaired()) error = this.#tryInsertBatch(rows);
+		// A store left without a connection by a failed repair is repaired again, like a damaged one.
+		let error = this.#connected ? this.#tryInsertBatch(rows) : undefined;
+		if (!this.#connected || isSqliteCorruptionError(error))
+			error = this.#reopenRepaired() ?? this.#tryInsertBatch(rows);
 		if (error !== undefined) {
 			logger.error("HistoryStorage add failed", { error: String(error) });
 			if (!this.#writeFailureReported) {
@@ -362,38 +375,30 @@ ON CONFLICT(prompt) DO UPDATE SET
 	 * A write found the store damaged where opening it does not look, such as the
 	 * full-text index. Reopens it through the open-time recovery, made to run an
 	 * integrity check first: a damaged store is quarantined and its readable rows
-	 * are copied into the replacement. False when the store could not be repaired;
-	 * the instance then reopens the store as it is, so recall keeps working.
+	 * are copied into the replacement. Returns the error when the store could not be
+	 * repaired; the instance then reopens the store as it is, so recall keeps working.
 	 */
-	#reopenRepaired(): boolean {
+	#reopenRepaired(): unknown {
 		// Closed first: Windows cannot move history.db aside while this handle holds it.
 		this.#closeConnection();
 		// Windows cannot move history.db aside while the session index holds it open.
 		closeSessionIndex();
-		let backupPath = undefined as string | undefined;
+		let backupPath: string | undefined;
 		try {
-			openSqliteDatabaseSync(
-				this.#dbPath,
-				db => {
-					const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
-					if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
-					this.#db = db;
-					this.#stmts = this.#attach();
-				},
-				{
-					recoverCorruption: true,
-					onCorruptionPreserved: preserved => {
-						backupPath = preserved;
-					},
-				},
-			);
+			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
+				const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
+				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
+				this.#db = db;
+				this.#stmts = this.#attach();
+				this.#connected = true;
+			}));
 		} catch (error) {
 			logger.error("HistoryStorage could not reopen the damaged store", { error: String(error) });
 			this.#reopenUnrepaired();
-			return false;
+			return error;
 		}
 		if (backupPath) this.#salvage(backupPath);
-		return true;
+		return undefined;
 	}
 
 	/** Reattaches to the store left in place by a failed repair, as {@link open} would. */
@@ -402,6 +407,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			openSqliteDatabaseSync(this.#dbPath, db => {
 				this.#db = db;
 				this.#stmts = this.#attach();
+				this.#connected = true;
 			});
 		} catch (error) {
 			logger.error("HistoryStorage could not reopen the store", { error: String(error) });
