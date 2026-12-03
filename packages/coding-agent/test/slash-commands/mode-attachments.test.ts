@@ -3,6 +3,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext, SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { draftComposer } from "../helpers/input-harness";
+import { draftParts, submitDraft } from "../helpers/tcodingagen16";
 
 type Attachments = Pick<SubmittedUserInput, "images" | "imageLinks">;
 type InputResult = { images?: ImageContent[]; text?: string };
@@ -53,15 +54,15 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	} as unknown as InteractiveModeContext;
 	new InputController(ctx).setupEditorSubmitHandler();
 	const submit = (text: string) => {
-		const submission = editor.onSubmit?.(text);
+		const submission = submitDraft(editor, text);
 		if (!submission) throw new Error("expected editor submit handler");
 		return submission;
 	};
 	/** Simulates the user starting a new draft with its own image while the submission is in flight. */
 	const typeLaterDraft = (text: string) => {
-		editor.setText(text);
 		editor.pendingImages.push(laterImage);
 		editor.pendingImageLinks.push("file:///later.png");
+		editor.setRichText(draftParts(editor, text));
 	};
 	const attachments = () => [editor.pendingImages, editor.pendingImageLinks];
 	return { editor, showError, submit, typeLaterDraft, attachments, ...handlers };
@@ -79,9 +80,12 @@ describe("mode command attachments", () => {
 	});
 
 	it("does not submit images removed by an extension", async () => {
-		const h = createHarness({ images: [] });
-		await h.submit("/goal keep this private");
-		expect(h.handleGoalModeCommand).toHaveBeenCalledWith("keep this private", undefined);
+		const h = createHarness({ text: "/goal keep this private", images: [] });
+		await h.submit("/goal keep this private [Image #1]");
+		expect(h.handleGoalModeCommand).toHaveBeenCalledWith(
+			"keep this private",
+			expect.objectContaining({ images: [] }),
+		);
 		expect(h.attachments()).toEqual([[], []]);
 	});
 

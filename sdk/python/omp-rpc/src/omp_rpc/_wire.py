@@ -849,6 +849,7 @@ class PromoteQueuedMessageResult:
 class RestoredQueuedMessage:
     """Queued user content withdrawn from the queue, as the editor would restore it."""
     text: str
+    rich_text: JsonValue | None = None
     images: tuple[ImageContent, ...] | None = None
 
 
@@ -2352,6 +2353,7 @@ def parse_restored_queued_message(value: object, path: str = "RestoredQueuedMess
     payload = expect_object(value, path)
     return RestoredQueuedMessage(
         text=required(payload, "text", decode_str, path),
+        rich_text=optional(payload, "richText", decode_json, path),
         images=optional(payload, "images", array(parse_image_content), path),
     )
 

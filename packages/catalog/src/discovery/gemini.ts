@@ -3,7 +3,7 @@ import { revisionAtLeast } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { getBundledModel } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
-import type { FetchImpl, ModelSpec } from "../types";
+import { type FetchImpl, type ModelSpec, SAMPLING_PARAMETER_NAMES, STANDARD_SAMPLING_PARAMETERS } from "../types";
 import { discoveryFetch } from "../utils";
 
 const GOOGLE_GENERATIVE_AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
@@ -34,6 +34,7 @@ const geminiModelListItemSchema = type({
 	"inputTokenLimit?": resilientNumber,
 	"outputTokenLimit?": resilientNumber,
 	"thinking?": type("unknown").pipe(value => (typeof value === "boolean" ? value : undefined)),
+	"topK?": resilientNumber,
 });
 
 type GeminiModelListItem = typeof geminiModelListItemSchema.infer;
@@ -59,7 +60,7 @@ const geminiModelListResponseSchema = type({
 type GeminiModelMetadata = Pick<
 	ModelSpec<"google-generative-ai">,
 	"id" | "name" | "contextWindow" | "maxTokens" | "reasoning" | "input" | "supportsTools"
-> & { advertisedThinking?: boolean };
+> & { advertisedThinking?: boolean; topK?: number };
 
 /** Collect normalized Gemini chat metadata using the caller's discovery transport. */
 export async function collectGeminiModelPages(
@@ -134,18 +135,23 @@ export async function fetchGeminiModels(
 	if (!models) return null;
 
 	return models
-		.map(({ advertisedThinking: _, ...model }): ModelSpec<"google-generative-ai"> => {
+		.map(({ advertisedThinking: _, topK, ...model }): ModelSpec<"google-generative-ai"> => {
 			const reference = getBundledModel<"google-generative-ai">("google", model.id);
+			const referenceSpec = reference && toModelSpec(reference);
 			return {
-				...(reference
-					? toModelSpec(reference)
-					: {
-							api: "google-generative-ai",
-							provider: "google",
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-						}),
+				...(referenceSpec ?? {
+					api: "google-generative-ai",
+					provider: "google",
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				}),
 				...model,
 				baseUrl,
+				compat: {
+					...referenceSpec?.compat,
+					// The ListModels contract disallows a top-k override when the model has no topK default.
+					samplingParameters:
+						topK !== undefined && topK > 0 ? SAMPLING_PARAMETER_NAMES : STANDARD_SAMPLING_PARAMETERS,
+				},
 			};
 		})
 		.sort((left, right) => left.id.localeCompare(right.id));
@@ -210,6 +216,7 @@ function normalizeModel(item: GeminiModelListItem): GeminiModelMetadata | null {
 		contextWindow: normalizePositiveInt(item.inputTokenLimit, reference?.contextWindow ?? null),
 		maxTokens: normalizePositiveInt(item.outputTokenLimit, reference?.maxTokens ?? null),
 		advertisedThinking: item.thinking,
+		topK: item.topK,
 	};
 }
 
