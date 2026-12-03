@@ -25,6 +25,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
+	type ShellAccess,
 	type ShellFileChange,
 	type ShellFilesystem,
 	ShellFsFileType,
@@ -36,6 +37,7 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
+import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import { TIER_RANK } from "../tools/approval";
 import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
 import { UrlContainmentError } from "./filesystem-resource";
@@ -328,11 +330,17 @@ export interface InternalUrlFilesystemOptions {
 	 */
 	onWrite?: (report: UrlWriteReport) => void;
 	/**
-	 * Receives each host text file git would track that a command changed itself, with its
+	 * Receives each eligible host text file a command changed, with its
 	 * content before and after: a builtin's write, rename or removal (`sed -i`, `cp`, `mv`, `rm`)
 	 * and a redirection's target, once the command is done with it. Absent: changes are not tracked.
 	 */
 	onFileChange?: (change: ShellFileChange) => void;
+	/**
+	 * Receives each escalation of the run's work through the filesystem, host and URL paths alike:
+	 * `read`, then `write`, then `execute` (a program launched), each at most once and only upward.
+	 * Absent: access is not tracked.
+	 */
+	onAccess?: (access: ShellAccess) => void;
 	/** Tool call the command runs under; handler writes carry its id. */
 	toolCallId?: string;
 }
@@ -349,6 +357,7 @@ export class InternalUrlFilesystem {
 	readonly #onReply: ((text: string) => void) | undefined;
 	readonly #onWrite: ((report: UrlWriteReport) => void) | undefined;
 	readonly #onFileChange: ((change: ShellFileChange) => void) | undefined;
+	readonly #onAccess: ((access: ShellAccess) => void) | undefined;
 	readonly #toolCallId: string | undefined;
 	readonly #handles = new Map<number, VirtualNode | WriteSink>();
 	#nextHandle = 1;
@@ -367,20 +376,28 @@ export class InternalUrlFilesystem {
 		this.#onReply = options.onReply;
 		this.#onWrite = options.onWrite;
 		this.#onFileChange = options.onFileChange;
+		this.#onAccess = options.onAccess;
 		this.#toolCallId = options.toolCallId;
 	}
 
 	/** Native shell binding: URL paths reach {@link handle}; host paths stay on the native filesystem. */
 	shellFilesystem(): ShellFilesystem {
 		const onFileChange = this.#onFileChange;
+		const onAccess = this.#onAccess;
 		return {
 			handler: (error, request) =>
 				error ? Promise.resolve({ error: { code: "EIO", message: error.message } }) : this.handle(request),
 			nativeLocalPaths: true,
+			changePrivacy: onFileChange ? getFileChangePrivacy(this.#context) : undefined,
 			onFileChange:
 				onFileChange &&
 				((error, change) => {
 					if (!error) onFileChange(change);
+				}),
+			onAccess:
+				onAccess &&
+				((error, access) => {
+					if (!error) onAccess(access);
 				}),
 		};
 	}

@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
-import type { AgentRecordLike } from "../registry/agent-hub-types";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
 import type { AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
 import type { ObservableSession, SessionObserverRegistry } from "../task/session-observer-registry";
@@ -47,14 +46,17 @@ export function createAgentHubRuntime(
 > & { transcript: AgentTranscriptSource } {
 	const registry = options.registry ?? AgentRegistry.global();
 	const rootSessionFile = options.sessionFile?.endsWith(".jsonl") ? options.sessionFile : undefined;
-	const copied = new Set<AgentRecordLike>();
+	// Keyed by id and source transcript, not ref identity: reviving a killed copy
+	// (`AgentRegistry.reopen`) swaps in a new ref on the same transcript.
+	const copied = new Set<string>();
+	const copyKey = (ref: { id: string; sessionFile: string | null }): string => `${ref.id}\0${ref.sessionFile}`;
 	return {
 		registry,
 		// Local roster only: a collab guest mirrors the host's registry, whose
 		// transcript paths never sit under the guest's replica session.
 		inSession:
 			rootSessionFile && !options.remote
-				? ref => isSessionTreeRef(ref, rootSessionFile) || copied.has(ref)
+				? ref => isSessionTreeRef(ref, rootSessionFile) || copied.has(copyKey(ref))
 				: undefined,
 		lifecycle: () => options.lifecycle ?? AgentLifecycleManager.global(),
 		irc: options.irc ?? IrcBus.global(),
@@ -64,7 +66,7 @@ export function createAgentHubRuntime(
 		loadPersisted: shouldContinue =>
 			registerPersistedSubagents(registry, options.sessionFile, {
 				shouldContinue,
-				onCopiedRef: ref => copied.add(ref),
+				onCopiedRef: ref => copied.add(copyKey(ref)),
 			}),
 		getRoleInfo: options.settings ? role => getRoleInfo(role, options.settings!) : undefined,
 	};
@@ -73,18 +75,24 @@ export function createAgentHubRuntime(
 /**
  * Agent Hub spend (dollars and AI credits) for the main session's subagent tree
  * (descendants included). Excludes the main session's own advisors, which the
- * status line bills separately. Refs with a transcript count only inside
- * `rootSessionFile`'s artifacts tree (the process-global registry keeps earlier
- * sessions' agents); file-less refs count only while this session's observer
- * tracks them, so without `observers` only transcript-backed refs count.
+ * status line bills separately. With `rootSessionId`, a ref whose record names
+ * its main session (`history.rootSessionId`, written at spawn and restore)
+ * counts when that is `rootSessionId`, with or without a transcript (a run with
+ * no session keeps its subagents' transcripts outside any session tree). Any
+ * other ref with a transcript counts only inside `rootSessionFile`'s artifacts
+ * tree (the process-global registry keeps earlier sessions' agents); a
+ * file-less one counts only while this session's observer tracks it, so
+ * without `observers` only transcript-backed refs count.
  */
 export function sumSubagentTreeCost(args: {
 	refs: readonly AgentRef[];
 	observers?: SessionObserverRegistry;
 	rootSessionFile: string | undefined;
+	/** Id of the main session whose tree is summed; undefined for a subagent's own tree. */
+	rootSessionId?: string;
 	sessionCosts: WeakMap<object, AgentCostSnapshot>;
 }): AgentTreeSpend {
-	const { observers, rootSessionFile, sessionCosts } = args;
+	const { observers, rootSessionFile, rootSessionId, sessionCosts } = args;
 	const rows: AgentRef[] = [];
 	const observedById = new Map<string, ObservableSession>();
 	// Multi-session hosts (ACP, SDK) register each root as `kind: "main"` under
@@ -96,9 +104,13 @@ export function sumSubagentTreeCost(args: {
 		if (mainIds.has(ref.id)) continue;
 		if (ref.kind === "advisor" && mainIds.has(ref.parentId ?? MAIN_AGENT_ID)) continue;
 		const observed = observers?.getSession(ref.id);
-		const inTree = ref.sessionFile
-			? Boolean(rootSessionFile) && isSessionTreeRef(ref, rootSessionFile)
-			: observed !== undefined;
+		const refRootSessionId = ref.history?.rootSessionId;
+		const inTree =
+			rootSessionId !== undefined && refRootSessionId !== undefined
+				? refRootSessionId === rootSessionId
+				: ref.sessionFile
+					? Boolean(rootSessionFile) && isSessionTreeRef(ref, rootSessionFile)
+					: observed !== undefined;
 		if (!inTree) continue;
 		rows.push(ref);
 		if (observed) observedById.set(ref.id, observed);

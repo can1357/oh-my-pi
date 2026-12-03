@@ -14,19 +14,20 @@ import {
 	formatKey,
 	formatKeys,
 	formatKeyTwice,
+	keyStyleOf,
 	type KeyStyle,
 	kbdKeys,
 	keyHintPlatform,
 } from "@oh-my-pi/pi-tui/theme/keys";
 
-/** The active theme's symbol preset on the key-hint platform. */
+/** The active theme's glyphs, overrides included, on the key-hint platform. */
 export function activeKeyStyle(): KeyStyle {
-	return { preset: currentTheme().symbols.preset, platform: keyHintPlatform() };
+	return keyStyleOf(currentTheme().symbols, keyHintPlatform());
 }
 
-/** One key as `theme`'s symbol preset draws it, for painters handed a theme (`alt+up` → `⌥↑` on macOS). */
+/** One key as `theme` draws it, for painters handed a theme (`alt+up` → `⌥↑` on macOS). */
 export function keyLabel(theme: Theme, key: string): string {
-	return formatKey(key, { preset: theme.symbols.preset, platform: keyHintPlatform() });
+	return formatKey(key, keyStyleOf(theme.symbols, keyHintPlatform()));
 }
 
 /** The primary tool expansion key in `theme`'s symbol preset. */

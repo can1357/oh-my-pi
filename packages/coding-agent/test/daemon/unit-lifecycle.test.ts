@@ -93,6 +93,11 @@ describe.skipIf(process.platform === "win32")("daemon unit lifecycle", () => {
 
 		const closedAt = Date.now();
 		await holder.close();
+		// The daemon sees the drop asynchronously; reconnect once it has, as a real client would after its socket closed.
+		await until(
+			async () => ((await observer.describe("rejoin")).leases === 0 ? true : undefined),
+			"the dropped rejoin lease",
+		);
 		const again = await observer.openProc("rejoin", proc, { policy: { idleMs: 0 } });
 		expect(again.created).toBe(false);
 		expect(again.unit).toMatchObject({ pids: opened.unit.pids, generation: opened.unit.generation, leases: 1 });

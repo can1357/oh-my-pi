@@ -367,13 +367,15 @@ behavior {
 
 `exclude-discovery-modes` takes one or more exact, case-sensitive upstream mode strings plus `provider=`; discovery mappers preserve missing, malformed, and unknown modes unless the provider policy explicitly lists them. Matcher properties on `route` / `exclude-models` / `tier` nodes are `exact=` / `prefix=` / `substring=` / `glob=`, repeatable. `strip-prefix=#true` on a prefix route strips the matched prefix off the wire id. Values are copied verbatim from the TS constants they replaced; runtime accessors live in `src/compat/behavior.ts`.
 
+`model-tokenizer "<family>" "<id>" …` assigns a raw-text tokenizer to exact wire IDs, compared case-insensitively after the last `/`. A nested gateway prefix does not change the tokenizer, but an unlisted variant or rolling alias does not inherit it. `ModelSpec.tokenizer` takes precedence, followed by `requestModelId` when it differs from the catalog ID.
+
 `append-only-context-providers` names hosts whose prefix caches benefit from append-only message history. The coding agent uses this list for `provider.appendOnlyContext: auto`; user `on`/`off` always takes precedence, and URL/explicit stored-request signals remain separate.
 
 `role-defaults "<role>"` declares one agent role's built-in default model selector chain, one `model "<selector>"` child per entry, most preferred first. Selectors are copied verbatim (`provider/id`, bare ids, fuzzy fragments such as `-mini`, and `@role` references); duplicates within a role and repeated roles are compile errors. `roleDefaultModels()` returns every chain keyed by role in declaration order.
 
 ## Auth grammar
 
-Every provider has exactly one `auth "<id>" { … }` node under `auth/`; `auth/_order.kdl` holds a single `login-order "id" …` node pinning the `/login` roster order (every provider with a `login` and `show-in-login-list` unset/true must appear; providers without a login sort alphabetically after it). Runtime accessors live in `src/compat/auth.ts`. Every catalog provider (a `providers/<id>.kdl` with `default-model`) needs an auth node; `gen:compat` rejects one without.
+Every provider has exactly one `auth "<id>" { … }` node under `auth/`; `auth/_order.kdl` holds a single `login-order "id" …` node pinning the `/login` roster order (every provider with a `login` and `show-in-login-list` unset/true must appear; providers without a login sort alphabetically after it) and the `login-group` menus described below. Runtime accessors live in `src/compat/auth.ts`. Every catalog provider (a `providers/<id>.kdl` with `default-model`) needs an auth node; `gen:compat` rejects one without.
 
 ```kdl
 auth "anthropic" {
@@ -425,9 +427,10 @@ auth "anthropic" {
     native-auth-api "bedrock-converse-stream"     // provider transport resolves auth; scan plans pin this API without secrets
     available #false
     show-in-login-list #false
+    listed-from "2026-12-02T18:00:00Z"           // login pickers leave it out until this ISO UTC instant
     disabled "Why it is paused, shown to users"  // turns the provider off: no login, no credential reaches it
     login-warning "Account risk to accept"       // a new login asks the user to type "yes" first
-    login-group "Acme" "Acme (plan or API key)" order=1 // group related sign-in methods
+    logo "acme"                                  // show another provider's brand logo (regional or alternate deployment)
     connected-name "Acme Pro plan"               // what linked-account surfaces call the provider; `name` stays the `/login` label
     active-notice "Using your Acme Pro plan"     // transcript line when a session starts using one of the provider's models
     login-notice "Requests follow Acme's terms"  // shown once after each successful sign-in
@@ -444,7 +447,11 @@ auth "anthropic" {
 
 `login-warning "<text>"` keeps a provider usable but makes every new login accept a risk first: the login list marks it "(at your own risk)", and `login` shows the text and starts the flow only after the user types `yes`; any other answer or a cancel stores nothing. Stored logins, token refresh and requests are not asked again. An extension that registers its own OAuth login under the id owns that prompt instead.
 
-`login-group "<menu title>" "<parent row label>" order=<positive integer>` puts related sign-in methods under one row in the interactive picker. Members share the same menu title and parent label and appear in ascending `order`. A linked member uses its `connected-name`; before sign-in it uses `name`.
+`listed-from "<instant>"` (ISO UTC, `YYYY-MM-DDTHH:mm:ssZ` or with three fractional-second digits) holds a launch: until that instant the provider is left out of every login picker — `/login`, setup, `omp login`, `omp auth-broker login`/`list` and RPC `get_login_providers`. A machine that already holds a login for it lists it as before. Nothing else waits: `/login <id>` still reaches it, and stored logins, token refresh, requests and `/logout` work as usual. An extension that registers its own OAuth login under the id is listed at once. A login group left with one listed member shows that member in its place.
+
+`login-group "<id>" "<id>" … title="<menu title>" label="<row label>"` in `auth/_order.kdl` puts one vendor's sign-in methods, regions and plans under one row of the interactive picker, placed where the first member sits in `login-order`; opening it lists the members in the order given under `title`. The row shows the first member's logo and the first configured member's credential state. Members must have a listed login and belong to one group; a group needs two. A linked member uses its `connected-name`; before sign-in it uses `name`. A group left with one listed member shows that member in its place.
+
+`logo "<provider id>"` makes the provider show another provider's brand logo wherever provider marks appear (pickers, the composer chip, notices), for a regional or alternate deployment whose own id has no logo (`kimi-code-global` → `kimi-code`, `siliconflow-cn` → `siliconflow`). Absent, the provider's own id names its logo.
 
 `connected-name "<text>"` names the provider on every surface after an account is linked — login success lines, model picker provider scopes, logout and account rows, usage and status output — while `name` stays the pre-sign-in label in the `/login` list. Absent, those surfaces keep showing the provider id (title-cased where they already did). `active-notice "<text>"` adds one dim transcript line, `<text> · <model name>`, when the session switches to one of the provider's models or first runs a turn on one; it shows once per model per session.
 

@@ -12,15 +12,31 @@
 
 ### Added
 
-- Added `prompt.fragment`, `prompt.doc` and named `{% block %}` anchors for composing prompts from fragments, plus `prompt.filter` for custom template filters.
-- Added the `convertEol` option to the `vterm` terminal, as in xterm: each `\n` also returns the cursor to column 0, and `discardScrollback()` for readers that copy rows out as they scroll off the screen.
-- Added `sep` for separators between rendered loop items, `??` for missing-value fallbacks that preserve `0`, `false` and `""`, and `{% slot name %}` for empty prompt anchors.
+- Added `getForeignConfigReviewedPath()` and `getTaskAgentsCachePath()` to locate the migration review marker and task-agent cache, respectively, in their XDG directories ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
 
-- Added `initializeSqliteSchema(db, apply)` for repeatable SQLite schema initialization. It acquires a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+## [19.4.1] - 2026-12-01
 
 ### Fixed
 
-- Fixed `readSalvageableRows()` so recovery from a damaged store preserves readable input history, session titles, and recaps even when those records lie between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
+- Fixed HTTP retry hint parsing: `Retry-After` HTTP-date values and delimited numeric values in response bodies are now recognized, and `asctime` headers without a timezone are no longer read as local time ([#21184](https://github.com/can1357/oh-my-pi/pull/21184) by [@b0r1sOm4g0](https://github.com/b0r1sOm4g0)).
+- Fixed bash commands on the main session thread picking up dotenv-only values from the launch directory after `omp --cwd`, a resume, or a `/move` before the first command. Launching from the home directory works the same as before ([#21059](https://github.com/can1357/oh-my-pi/pull/21059) by [@Dangerboi](https://github.com/Dangerboi)).
+- Fixed `resolveEquivalentPath` so it expands Windows 8.3 short-name aliases. Short and long spellings of the same path are now treated as the same path ([#18305](https://github.com/can1357/oh-my-pi/issues/18305), [#21127](https://github.com/can1357/oh-my-pi/pull/21127) by [@koeria](https://github.com/koeria)).
+
+## [19.4.0] - 2026-11-30
+
+### Breaking Changes
+
+- Replaced the Handlebars-style prompt template engine with a strict Jinja2-subset engine that supports `{% if %}`, `{% for %}` and `{{ value | filter }}`. `prompt.registerHelper`, partials and `{{{ }}}` have been removed. Rendering an `undefined` value now throws unless the render is lenient. Interpolated values are no longer reformatted.
+
+### Added
+
+- Added prompt composition tools: `prompt.fragment`, `prompt.doc`, named `{% block %}` anchors, empty `{% slot name %}` anchors and `prompt.filter` for custom template filters. Templates also support `sep` for separators between loop items and `??` for missing-value fallbacks. The `??` fallback treats `0`, `false` and `""` as real values.
+- Added an xterm-style `convertEol` option to the `vterm` terminal. With it on, each `\n` also returns the cursor to column 0. Also added `discardScrollback()` for readers that copy rows out as they scroll off the screen.
+- Added `initializeSqliteSchema(db, apply)` for SQLite schema initialization that is safe to run repeatedly. It takes a write lock only when the schema needs to change ([#17968](https://github.com/can1357/oh-my-pi/pull/17968) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- Fixed recovery from a damaged store so that readable input history, session titles and recaps are kept, including records between two damaged regions ([#16144](https://github.com/can1357/oh-my-pi/pull/16144) by [@jchanghong023](https://github.com/jchanghong023)).
 
 ## [19.3.0] - 2026-11-28
 

@@ -7,7 +7,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool, CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
-import { MCPManager, type MCPToolGrant } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { MCPManager, type MCPToolGrant, type MCPToolScope } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -22,9 +22,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { RemoteAgentSession } from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
+import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import { type McpManagerProtocol, RemoteMCPManager } from "@oh-my-pi/pi-coding-agent/thread/services/mcp-remote";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries } from "@oh-my-pi/pi-utils";
-import { LATE_LOADER_TOOL, LIST_DELAY_ENV, LOADED_TOOL, LOADER_TOOL } from "./fixtures/lazy-loader-mcp";
+import { LATE_LOADER_TOOL, LIST_DELAY_ENV, LOADED_TOOL, LOADER_TOOL, UNLOADER_TOOL } from "./fixtures/lazy-loader-mcp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "lazy-loader-mcp.ts");
@@ -72,6 +74,67 @@ async function releaseAll(releases: Array<() => unknown>): Promise<void> {
 		}
 	}
 	if (failures.length > 0) throw new AggregateError(failures, "a test release failed");
+}
+
+/**
+ * A worker's link to main's manager inside one thread: each call runs on `target` at once, as a
+ * synchronous call does. It keeps the scope of every `tools` fetch, and can deliver a change of
+ * main's tools to the listeners the worker subscribed.
+ */
+class InThreadManagerLink implements RemoteObject<McpManagerProtocol> {
+	readonly id = 1;
+	/** The scope each `tools` fetch named, in order. */
+	readonly toolsFetches: Array<MCPToolScope | undefined> = [];
+	readonly #listeners = new Set<() => void>();
+	readonly #serve: {
+		[K in keyof McpManagerProtocol]?: (...args: McpManagerProtocol[K]["args"]) => McpManagerProtocol[K]["result"];
+	};
+
+	constructor(target: MCPManager) {
+		this.#serve = {
+			tools: (knownVersion, scope) => {
+				this.toolsFetches.push(scope);
+				const version = target.toolViewsRevision;
+				return version === knownVersion ? { version } : { version, tools: target.getTools(scope) };
+			},
+			openToolScope: (scope, seed) => target.openToolScope(scope, seed),
+			closeToolScope: scope => target.closeToolScope(scope),
+			grantToolScope: (scope, tools) => target.grantToolScope(scope, tools),
+			onToolsChanged: listener => {
+				this.#listeners.add(listener);
+				const unsubscribe = target.addToolsChangedListener(listener);
+				return () => {
+					this.#listeners.delete(listener);
+					unsubscribe();
+				};
+			},
+		};
+	}
+
+	/** Deliver a change of main's tools to every listener still subscribed. */
+	fireToolsChanged(): void {
+		for (const listener of this.#listeners) listener();
+	}
+
+	callSync<K extends keyof McpManagerProtocol & string>(
+		method: K,
+		...args: McpManagerProtocol[K]["args"]
+	): McpManagerProtocol[K]["result"] {
+		const serve = this.#serve[method];
+		if (!serve) throw new Error(`the in-thread link serves no ${method}`);
+		return serve(...args);
+	}
+
+	async call<K extends keyof McpManagerProtocol & string>(
+		method: K,
+		...args: McpManagerProtocol[K]["args"]
+	): Promise<McpManagerProtocol[K]["result"]> {
+		return this.callSync(method, ...args);
+	}
+
+	notify<K extends keyof McpManagerProtocol & string>(method: K, ...args: McpManagerProtocol[K]["args"]): void {
+		this.callSync(method, ...args);
+	}
 }
 
 describe("per-session MCP tool views", () => {
@@ -150,7 +213,7 @@ describe("per-session MCP tool views", () => {
 
 		// S's session is disposed: its close hands over exactly the tools S saw.
 		for (const dispose of disposers.splice(0)) dispose();
-		expect(closes).toEqual([[{ server: "alpha", tool: LOADED_TOOL }]]);
+		expect(closes).toEqual([[expect.objectContaining({ server: "alpha", tool: LOADED_TOOL })]]);
 		// The tool S alone saw keeps its set, now empty: no other view sees it, not even one opened since.
 		manager.openToolScope("later");
 		expect([sees("sibling"), sees(), sees("later")]).toEqual([false, false, false]);
@@ -209,6 +272,106 @@ describe("per-session MCP tool views", () => {
 			await callLoader(manager, undefined, callId, server);
 			expect(sees(undefined, server)).toBe(true);
 		}
+	}, 30_000);
+
+	it("a call of a view that closes and reopens while it runs grants the reopened view nothing", async () => {
+		await connect();
+		// The view opens with no seed, so it holds no grant before its call.
+		manager.openToolScope("reopened", null);
+		const alpha = manager.getConnection("alpha")?.transport;
+		const deliver = alpha?.onNotification;
+		if (!alpha || !deliver) throw new Error("expected alpha's transport onNotification to be wired");
+		const reopenedMidCall: Array<readonly MCPToolGrant[]> = [];
+		const notices = vi.spyOn(alpha, "onNotification").mockImplementation((method, params) => {
+			// The load announces its tool while its call runs: before the manager hears of it, the view's
+			// session is disposed and a revive opens the view again under the same id.
+			if (method === TOOLS_LIST_CHANGED) {
+				reopenedMidCall.push(manager.closeToolScope("reopened"));
+				manager.openToolScope("reopened", null);
+			}
+			deliver.call(alpha, method, params);
+		});
+		releases.push(() => notices.mockRestore());
+		await callLoader(manager, "reopened", "reopened-load");
+		expect(reopenedMidCall).toEqual([[]]);
+		// The call belongs to the view that closed: the reopened view sees only what its revive gave it.
+		expect([sees("reopened"), sees()]).toEqual([false, false]);
+	}, 30_000);
+
+	it("a revived view takes back no grant for a tool its server dropped and another session's call added again", async () => {
+		await connect();
+		const closes: Array<readonly MCPToolGrant[]> = [];
+		const disposers: Array<() => void> = [];
+		const follower = followMCPTools(manager, { scope: "S", onClose: grants => closes.push(grants) });
+		releases.push(() => follower.dispose());
+		follower.bind({ refreshMCPTools: async () => {}, addDisposer: dispose => void disposers.push(dispose) });
+		manager.openToolScope("sibling");
+
+		// S's call loads the tool into S's view alone; S's session is then disposed, and S's grant is kept.
+		await callLoader(manager, "S", "s-load");
+		expect([sees("S"), sees("sibling")]).toEqual([true, false]);
+		for (const dispose of disposers.splice(0)) dispose();
+		expect(closes).toMatchObject([[{ server: "alpha", tool: LOADED_TOOL }]]);
+
+		// While S is parked, the server drops the tool, and the sibling's call makes it add one of that name again.
+		await findTool(manager.getTools(), UNLOADER_TOOL).execute!("owner-unload", {}, undefined, ctx);
+		await callLoader(manager, "sibling", "sibling-load");
+		expect(sees("sibling")).toBe(true);
+
+		// S's revive gets back none of it: the tool S was granted is gone, and the one served now is the sibling's.
+		const revived = followMCPTools(manager, { scope: "S", grants: closes[0] });
+		releases.push(() => revived.dispose());
+		expect([sees("S"), sees("sibling")]).toEqual([false, true]);
+	}, 30_000);
+
+	it("a manager takes back no grant another manager issued, though it names an entry of the same number", async () => {
+		// On manager A, S's call loads the tool into S's view alone; S's session is then disposed, and S's grant is kept.
+		await connect();
+		const issuing = manager;
+		issuing.openToolScope("S");
+		await callLoader(issuing, "S", "s-load");
+		const grants = issuing.closeToolScope("S");
+		expect(grants).toMatchObject([{ server: "alpha", tool: LOADED_TOOL }]);
+
+		// Manager B, installed since, serves a server of the same name, and a sibling's call loads the tool of that
+		// name into the sibling's view alone: B's first scoped entry, as the one S was granted was A's.
+		await connect();
+		manager.openToolScope("sibling");
+		await callLoader(manager, "sibling", "sibling-load");
+
+		// S's revive on B, given A's grant, sees none of it: the tool B serves is the sibling's alone.
+		manager.openToolScope("S", null);
+		manager.grantToolScope("S", grants);
+		expect([sees("S"), sees("sibling")]).toEqual([false, true]);
+
+		// B ignored the grant for its issuer alone: B's own grant of that tool names the same server, tool, and entry.
+		manager.openToolScope("probe", "sibling");
+		const [own] = manager.closeToolScope("probe");
+		const [foreign] = grants;
+		expect(own).toEqual({ ...foreign, issuer: expect.any(String) });
+		expect(own.issuer).not.toBe(foreign.issuer);
+	}, 30_000);
+
+	it("a tools change queued at dispose fetches no tools for the closed view", async () => {
+		await connect();
+		// The follower runs in a worker: its manager reaches main's over the link.
+		const link = new InThreadManagerLink(manager);
+		const disposers: Array<() => void> = [];
+		const follower = followMCPTools(new RemoteMCPManager(link), { scope: "S" });
+		releases.push(() => follower.dispose());
+		// The spawn mints the session's tools from its view, then binds the session.
+		follower.proxyTools();
+		follower.bind({ refreshMCPTools: async () => {}, addDisposer: dispose => void disposers.push(dispose) });
+		expect(link.toolsFetches).toEqual(["S"]);
+
+		// A change reaches the worker, and the session is disposed before the rebind it queued runs.
+		link.fireToolsChanged();
+		for (const dispose of disposers.splice(0)) dispose();
+		// The rebind is a queued microtask, and no signal says it ran: each zero-delay turn drains the queue.
+		for (let turn = 0; turn < 3; turn++) await Bun.sleep(0);
+
+		// The queued rebind found no session: nothing fetched the closed view's tools into the worker again.
+		expect(link.toolsFetches).toEqual(["S"]);
 	}, 30_000);
 
 	it("scopes a load whose notice lands while an unrelated refresh is still listing", async () => {
@@ -463,7 +626,9 @@ describe("a parked subagent's MCP tool view", () => {
 			await AgentLifecycleManager.global().park(AGENT_ID);
 			const parked = AgentRegistry.global().get(AGENT_ID);
 			expect(parked?.status).toBe("parked");
-			expect(parked?.history?.mcpToolGrants).toEqual([{ server: "alpha", tool: LOADED_TOOL }]);
+			expect(parked?.history?.mcpToolGrants).toEqual([
+				expect.objectContaining({ server: "alpha", tool: LOADED_TOOL }),
+			]);
 
 			// While it is parked, the owner loads a tool only the owner sees.
 			await callLoader(manager, undefined, "owner-load", "beta");

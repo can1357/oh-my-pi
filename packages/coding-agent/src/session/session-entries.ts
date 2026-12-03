@@ -11,6 +11,7 @@ import type {
 	TextContent,
 	Usage,
 } from "@oh-my-pi/pi-ai";
+import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction-methods";
@@ -109,6 +110,15 @@ export interface SessionHeader {
 	 * readers that see both transcripts leave them to the parent. Kept by sessions derived from the fork.
 	 */
 	inheritedThroughEntryId?: string;
+	/** Spend this session already held when it was forked: its counters start from zero above it. */
+	forkBaseline?: SessionSpend;
+}
+
+/** A session's spend as the status line bills it: its own calls, its subagent tree's, and their AI credits. */
+export interface SessionSpend {
+	own: number;
+	subagents: number;
+	aiu?: AiuTotals;
 }
 
 export interface NewSessionOptions {
@@ -125,6 +135,11 @@ export interface NewSessionOptions {
 	additionalDirectories?: string[];
 	/** Directory for the new session file (and later `/new` sessions); defaults to the current session directory. */
 	sessionDir?: string;
+	/**
+	 * Id of the new session in place of a minted one. A lowercase UUID no other session carries: callers taking it
+	 * from outside check it with `SessionManager.assertSessionIdAvailable` first.
+	 */
+	sessionId?: string;
 }
 
 export interface SessionEntryBase {
@@ -187,6 +202,11 @@ export interface CompletionRecord {
 	prompt?: string;
 	/** Reply text as the model produced it, before parsing. */
 	reply?: string;
+	/**
+	 * Composer predictions: whether the reply was offered as the composer's suggestion. Absent on other side
+	 * channels and on records written before it existed.
+	 */
+	offered?: boolean;
 }
 
 /** Usage from a model call that does not belong in the conversation transcript. */
@@ -398,6 +418,11 @@ export interface PersistedSessionInit {
 	isolated?: boolean;
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/**
+	 * Id of the parent's `task` call that spawned this subagent. `omp --restore` reads it to tell
+	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
+	 */
+	parentToolCallId?: string;
 }
 
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */

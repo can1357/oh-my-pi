@@ -192,6 +192,69 @@ test("undo: typing is one step per word and its blanks; ctrl+- undoes it", () =>
 	expect(composer.text()).toBe("");
 });
 
+test.each(["\x1e", "\x1b[54:94;6u"])("redo: %j restores an undone edit until a new edit replaces it", redo => {
+	const { composer, type } = make({ text: "ac" });
+	type("\x1b[D", "b", "\x1f", "\x1b[D", redo);
+	expect([composer.text(), composer.cursor()]).toEqual(["abc", 1]);
+	type("\x1f", "x", redo);
+	expect([composer.text(), composer.cursor()]).toEqual(["axc", 2]);
+});
+
+test("redo: keeps the caret within the draft after redoing a deletion", () => {
+	const { composer, type } = make({ text: "abc" });
+	type("\x7f", "\x1f", "\x1e");
+	expect([composer.text(), composer.cursor()]).toEqual(["ab", 2]);
+});
+
+test("undo and redo keep live dictation out of history", () => {
+	const { composer, type } = make();
+	type("one two", "\x1f");
+	composer.setVolatileText("preview");
+	type("\x1e", "\x1f");
+	expect(composer.text()).toBe("one preview");
+	composer.clearVolatileText();
+	type("\x1e");
+	expect(composer.text()).toBe("one two");
+});
+
+describe("the space a Tab word accept adds", () => {
+	/** Tab-accept `er` after `The weath`, then type `keys`; `setup` runs on the composer first. */
+	const accept = (keys: string[], setup?: (composer: Composer) => void): Composer => {
+		const { composer, type } = make();
+		setup?.(composer);
+		composer.setWordCompletion({
+			revision: () => 0,
+			getWordCompletion: (lines, line, col) => ((lines[line] ?? "").slice(0, col).endsWith("weath") ? "er" : null),
+			wordCompletionFeedback: () => {},
+		});
+		composer.setText("The weath");
+		type("\t", ...keys);
+		return composer;
+	};
+
+	test.each([
+		[["?"], "The weather?"],
+		[["\n"], "The weather\n"],
+		[[" ", " "], "The weather  "],
+		[["i"], "The weather i"],
+		[['"'], 'The weather "'],
+		[["\x1b[D", "\x1b[C", "?"], "The weather ?"],
+	])("settles against the next keystroke: %j", (keys, text) => {
+		expect(accept(keys).text()).toBe(text);
+	});
+
+	test("undo after punctuation took its place restores the word and the space", () => {
+		expect(accept(["?", "\x1f"]).text()).toBe("The weather ");
+	});
+
+	test("a space typed through push-to-talk's key is dropped too", () => {
+		const composer = accept([" ", "i"], composer =>
+			composer.setSpaceHold(["space"], { enabled: () => true, onStart() {}, onEnd() {} }),
+		);
+		expect(composer.text()).toBe("The weather i");
+	});
+});
+
 describe("vim", () => {
 	const vim = (text: string, keys: string): Composer => {
 		const { composer, type } = make({ vim: true, text });

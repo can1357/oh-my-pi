@@ -28,6 +28,8 @@ export interface LoadMCPConfigsOptions {
 	 * the servers it makes redundant. Omitted: no built-in transform applies.
 	 */
 	builtinTransforms?: MCPTransformContext;
+	/** Server to load even while inactive (`enabled: false`, user `disabledServers`, built-in drop); config is not changed. */
+	activate?: string;
 }
 
 /** Result of loading MCP configs */
@@ -183,6 +185,7 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 	const suppressServer = (server: MCPServer & { _source: SourceMeta }): boolean => {
 		const owner = !claimed.has(server.name);
 		claimed.add(server.name);
+		if (server.name === options?.activate) return false;
 		if (!isMcpServerEnabled(server.name, server, overrideLists)) return true;
 		if (!transformContext || overrideLists.enabledServers.has(server.name) || server.enabled === true) return false;
 		const drop = builtinDropFor(server, transformContext);

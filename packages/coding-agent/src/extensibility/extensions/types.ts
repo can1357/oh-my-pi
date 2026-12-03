@@ -44,6 +44,7 @@ import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
 import type {
 	AgentMessage,
+	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ThinkingLevel,
@@ -204,6 +205,9 @@ export interface ExtensionFormDialogResult {
 	notes?: OptionNote[];
 	timedOut?: boolean;
 }
+
+/** How a {@link ExtensionUIContext.declinableFormDialog} ended without a submit: refused, or closed without a choice. */
+export type ExtensionFormDismissal = "decline" | "cancel";
 
 export function getExtensionUISelectOptionLabel(option: ExtensionUISelectItem): string {
 	return typeof option === "string" ? option : option.label;
@@ -420,6 +424,16 @@ export interface ExtensionUIContext {
 	 * cannot draw a form; callers then fall back to field-by-field `select`/`input`/`editor`.
 	 */
 	formDialog?(html: string, dialogOptions?: ExtensionUIDialogOptions): Promise<ExtensionFormDialogResult | undefined>;
+
+	/**
+	 * {@link formDialog} for a caller that tells refusing from not answering (an MCP elicitation): the
+	 * form also offers Decline, which resolves `"decline"`; closing it resolves `"cancel"`. Absent on
+	 * hosts that only see a form closed; callers then use {@link formDialog} and read `undefined` as `"cancel"`.
+	 */
+	declinableFormDialog?(
+		html: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal>;
 
 	/**
 	 * Show a tool-approval prompt; anything but an explicit approval is `deny`, `session` only when
@@ -909,7 +923,11 @@ export interface ExtensionContext {
 	 * only: `undefined` in print, JSON, RPC, and ACP modes and in subagents.
 	 */
 	sessionModes?: ExtensionSessionModes;
-	/** Identity of the agent this session runs: the top-level session or a subagent. */
+	/**
+	 * Identity of the agent this session runs: the top-level session or a subagent. Always
+	 * populated on every context (`tool_call`/`tool_result` and other handlers, commands, tool
+	 * execution) in every session kind, so security gates may rely on `agent.kind`.
+	 */
 	agent: ExtensionAgentIdentity;
 	/**
 	 * Whether the current project/workspace is trusted. OMP performs no
@@ -965,6 +983,12 @@ export interface ExtensionContext {
 	 * must stay in the ordinary tool result.
 	 */
 	addAdditionalContext?(context: string): void;
+	/**
+	 * The user reach of the tool call this context serves, present only while
+	 * a registered tool is executing. It can differ from {@link ui}/{@link hasUI}:
+	 * plain RPC mode gives extensions a UI but tools none.
+	 */
+	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
 	/**
 	 * Run the NATIVE built-in implementation of the tool this handler re-registered, with `params`,
 	 * and return its result. Lets a tool that re-registers a built-in (e.g. wrapping `write` to add
@@ -2258,7 +2282,11 @@ export interface ExtensionAPI {
 	/** Get all configured tools (built-in + extension tools) with schema and source metadata. */
 	getAllTools(): ToolInfo[];
 
-	/** Set the active tools by name. */
+	/**
+	 * Set the active tools by name; names absent from the session's registry are ignored.
+	 * Available from `session_start` on (every session, subagents included, activates its
+	 * initial tools first), so a `session_start` handler can shape the first turn's tools.
+	 */
 	setActiveTools(toolNames: string[]): Promise<void>;
 
 	/** Get available slash commands in the current session. */

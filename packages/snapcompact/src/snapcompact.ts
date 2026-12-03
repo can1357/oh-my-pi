@@ -485,8 +485,12 @@ export interface ShapeScan extends RenderabilityScan {
 }
 
 /** Select grid geometry and check that a single installed font can cover the text. */
-export function resolveShapeAndScan(text: string, model?: ShapeTarget, variant?: ShapeVariantName | "auto"): ShapeScan {
-	return { shape: resolveShapeForText(text, model, variant), ...scanRenderability(text) };
+export async function resolveShapeAndScan(
+	text: string,
+	model?: ShapeTarget,
+	variant?: ShapeVariantName | "auto",
+): Promise<ShapeScan> {
+	return { shape: resolveShapeForText(text, model, variant), ...(await scanRenderability(text)) };
 }
 
 // ============================================================================
@@ -1331,7 +1335,7 @@ export function normalize(text: string): string {
 }
 
 /** The renderer lays out by code point, so uncomposed marks cannot be drawn on their base glyph. */
-function fontForText(normalized: string): number | null | undefined {
+async function fontForText(normalized: string): Promise<number | null> {
 	const chars = new Set<string>();
 	for (const ch of normalized) {
 		if (ch === " " || ch === "\n" || ch === DIM_ON || ch === DIM_OFF || ch === NEWLINE_GLYPH) continue;
@@ -1341,18 +1345,120 @@ function fontForText(normalized: string): number | null | undefined {
 	return resolveSnapcompactFont([...chars].join(""));
 }
 
-/** Whether all printable text fits in one installed face. */
+/** Glyph printed in place of a character that no single face shares with the rest of the transcript. */
+const FALLBACK_GLYPH = "?";
+
+/** Largest share of graphic characters that may degrade to {@link FALLBACK_GLYPH} before the transcript stays text. */
+const MAX_FALLBACK_RATIO = 0.05;
+
+/** Layout and ink-toggle characters: they take no glyph from the face. */
+const LAYOUT_CHARS: ReadonlySet<string> = new Set([" ", "\n", DIM_ON, DIM_OFF, NEWLINE_GLYPH]);
+
+/** One installed face for a transcript, and the characters it cannot draw. Built by {@link fitToSingleFont}; applied to text by {@link applyFit}. */
+interface FontFit {
+	fontId: number;
+	/** Characters printed as {@link FALLBACK_GLYPH}. */
+	dropped: ReadonlySet<string>;
+	/** Whether {@link applyFit} changes text: a character falls back, or an undrawable scalar is removed. */
+	rewrites: boolean;
+	/** Share of graphic characters that fell back to {@link FALLBACK_GLYPH}. */
+	fallbackRatio: number;
+}
+
+/**
+ * Pick one installed face for normalized text. A face that covers every character
+ * is used as is. Otherwise ASCII is admitted first, then the other characters most
+ * frequent first, each only while some face still covers the admitted set; the rest
+ * fall back to `?`, so a handful of stray glyphs must not veto the whole transcript.
+ * Noncharacters and other scalars the renderer cannot draw are removed without
+ * counting (`normalize` already folds combining marks away). Null when no face
+ * covers even plain ASCII. Face lookups run on a native worker: the first one in a
+ * process reads every installed font.
+ */
+async function fitToSingleFont(normalized: string): Promise<FontFit | null> {
+	const counts = new Map<string, number>();
+	let graphics = 0;
+	let undrawable = false;
+	for (const ch of normalized) {
+		if (LAYOUT_CHARS.has(ch)) continue;
+		if (UNRENDERABLE.test(ch)) {
+			undrawable = true;
+			continue;
+		}
+		graphics++;
+		counts.set(ch, (counts.get(ch) ?? 0) + 1);
+	}
+
+	let admitted = FALLBACK_GLYPH;
+	const rest: string[] = [];
+	for (const ch of counts.keys()) {
+		if (ch.codePointAt(0)! < 0x80) admitted += ch;
+		else rest.push(ch);
+	}
+	let fontId = await resolveSnapcompactFont(admitted);
+	if (fontId == null) return null;
+	rest.sort((a, b) => counts.get(b)! - counts.get(a)!);
+
+	// Coverable sets are closed under subsets, so admitting a whole chunk at once
+	// picks exactly what one-by-one admission would; only a chunk that fails is split.
+	const dropped = new Set<string>();
+	const pending: string[][] = rest.length > 0 ? [rest] : [];
+	for (let chunk = pending.pop(); chunk; chunk = pending.pop()) {
+		const covering = await resolveSnapcompactFont(admitted + chunk.join(""));
+		if (covering != null) {
+			admitted += chunk.join("");
+			fontId = covering;
+		} else if (chunk.length === 1) {
+			dropped.add(chunk[0]);
+		} else {
+			const mid = chunk.length >> 1;
+			pending.push(chunk.slice(mid), chunk.slice(0, mid));
+		}
+	}
+
+	let fallbackCount = 0;
+	for (const ch of dropped) fallbackCount += counts.get(ch)!;
+	return {
+		fontId,
+		dropped,
+		rewrites: dropped.size > 0 || undrawable,
+		fallbackRatio: graphics > 0 ? fallbackCount / graphics : 0,
+	};
+}
+
+/** {@link fitToSingleFont} that also refuses a transcript too degraded to read. */
+async function fitForFrames(normalized: string): Promise<FontFit | null> {
+	const fit = await fitToSingleFont(normalized);
+	return fit && fit.fallbackRatio <= MAX_FALLBACK_RATIO ? fit : null;
+}
+
+/** Text as the fit's face will draw it. Only for text headed into a frame: stored and plain text keeps every character. */
+function applyFit(text: string, fit: FontFit): string {
+	if (!fit.rewrites) return text;
+	const out: string[] = [];
+	for (const ch of text) {
+		if (LAYOUT_CHARS.has(ch)) out.push(ch);
+		else if (UNRENDERABLE.test(ch)) continue;
+		else out.push(fit.dropped.has(ch) ? FALLBACK_GLYPH : ch);
+	}
+	return out.join("");
+}
+
+/** Whether the printable text can be drawn with one installed face. */
 export interface RenderabilityScan {
+	/** At most 5% of graphic characters would hit the `?` fallback. */
 	isSafe: boolean;
-	/** 1 when the whole transcript must stay text, otherwise 0. */
+	/** Share of graphic characters the chosen face cannot draw; 1 when no face covers even ASCII. */
 	unrenderableRatio: number;
 }
 
-/** Check whether the normalized transcript can become PNGs without losing glyphs. */
-export function scanRenderability(text: string): RenderabilityScan {
+/** Check whether the normalized transcript can become PNGs without losing more than a few glyphs. */
+export async function scanRenderability(text: string): Promise<RenderabilityScan> {
 	const normalized = normalize(text);
-	const isSafe = normalized.length === 0 || fontForText(normalized) != null;
-	return { isSafe, unrenderableRatio: isSafe ? 0 : 1 };
+	if (normalized.length === 0) return { isSafe: true, unrenderableRatio: 0 };
+	const fit = await fitToSingleFont(normalized);
+	if (!fit) return { isSafe: false, unrenderableRatio: 1 };
+	return { isSafe: fit.fallbackRatio <= MAX_FALLBACK_RATIO, unrenderableRatio: fit.fallbackRatio };
 }
 
 // ============================================================================
@@ -1608,10 +1714,11 @@ function renderedChars(text: string, shape: Shape, geo: Geometry): number {
 	return count;
 }
 
-/** Render one snapcompact frame from already-normalized text. Doc shapes
- *  (`columns === 2`) expect one page of `\n`-joined pre-wrapped lines. */
+/** Render one snapcompact frame from already-normalized text. Unlike {@link renderMany} and
+ *  {@link compact}, nothing falls back to `?` here: the text must be covered by one installed
+ *  face as is. Doc shapes (`columns === 2`) expect one page of `\n`-joined pre-wrapped lines. */
 export async function render(text: string, shape: Shape, size: number = shape.frameSize): Promise<RenderedFrame> {
-	const fontId = fontForText(text);
+	const fontId = await fontForText(text);
 	if (fontId == null) throw new Error("No installed font covers the snapcompact text");
 	return renderWithFont(text, shape, size, fontId);
 }
@@ -1656,10 +1763,12 @@ export async function renderMany(text: string, options?: RenderManyOptions): Pro
 	const shape = options?.shape ?? resolveShapeForText(text, options?.model);
 	const frameSize = options?.frameSize ?? shape.frameSize;
 	const geo = geometry(shape, frameSize);
-	const normalized = normalize(text);
+	const normalizedText = normalize(text);
+	const fit = normalizedText ? await fitForFrames(normalizedText) : null;
+	if (!fit) return [];
+	const normalized = applyFit(normalizedText, fit);
 	if (!normalized) return [];
-	const fontId = fontForText(normalized);
-	if (fontId == null) return [];
+	const { fontId } = fit;
 	const cap = options?.maxFrames;
 	// Build the per-frame texts in order first (cheap, synchronous), then fan
 	// the native PNG renders out concurrently — render() is async/off-thread,
@@ -1690,11 +1799,17 @@ export async function renderMany(text: string, options?: RenderManyOptions): Pro
 /** Frames needed to hold `text` at the given shape/size, without rendering.
  *  For doc shapes this wraps the text once and counts pages of `2 * rows`
  *  lines; for grid shapes it divides by the frame capacity. */
-export function frames(text: string, options?: Pick<RenderManyOptions, "shape" | "model" | "frameSize">): number {
+export async function frames(
+	text: string,
+	options?: Pick<RenderManyOptions, "shape" | "model" | "frameSize">,
+): Promise<number> {
 	const shape = options?.shape ?? resolveShapeForText(text, options?.model);
 	const geo = geometry(shape, options?.frameSize ?? shape.frameSize);
-	const normalized = normalize(text);
-	if (!normalized || fontForText(normalized) == null) return 0;
+	const normalizedText = normalize(text);
+	const fit = normalizedText ? await fitForFrames(normalizedText) : null;
+	if (!fit) return 0;
+	const normalized = applyFit(normalizedText, fit);
+	if (!normalized) return 0;
 	const wideCells = usesWideCells(shape);
 	if (shape.columns === 2) return Math.ceil(wrap(normalized, geo.cols, wideCells).length / (2 * geo.rows));
 	return paginateCells(normalized, geo.capacity, geo.cols, wideCells).length;
@@ -2471,7 +2586,8 @@ const COMPACT_LOOP_PHASE = "compaction.snapcompact";
  * of the archive as `[Summary of earlier history]` so no continuity is lost.
  *
  * Building the source and planning the layout run as separate
- * `compaction.snapcompact` loop phases with an event-loop turn between them.
+ * `compaction.snapcompact` loop phases with an event-loop turn between them;
+ * the font lookup between planning and rendering runs on a native worker.
  */
 export async function compact<TMessage = Message>(
 	preparation: CompactionPreparation<TMessage>,
@@ -2516,47 +2632,54 @@ export async function compact<TMessage = Message>(
 	});
 	await Bun.sleep(0);
 
-	const { high, includedPreviousSummary } = source;
-	const planned = withLoopPhase(COMPACT_LOOP_PHASE, () => {
-		const { archiveText } = source;
-		const fontId = archiveText ? fontForText(archiveText) : null;
-		const newFrames: Promise<Frame>[] = [];
-		if (fontId == null) {
-			const layout: ArchiveLayout = {
-				frames: [],
-				textHead: archiveText,
-				textTail: "",
-				keptText: archiveText,
-				truncatedChars: 0,
-			};
-			return { layout, newFrames, dimOpen: false };
-		}
-		const layout = planArchive(archiveText, high, source.low, source.maxFrames);
-		// Re-render the planned frames, carrying any open dim span across every
-		// boundary: textHead → frames → textTail.
-		let dimOpen = layout.textHead.lastIndexOf(DIM_ON) > layout.textHead.lastIndexOf(DIM_OFF);
-		for (const planned of layout.frames) {
-			let pageText: string = dimOpen ? DIM_ON + planned.text : planned.text;
-			dimOpen = pageText.lastIndexOf(DIM_ON) > pageText.lastIndexOf(DIM_OFF);
-			if (planned.shape.stopwordDim) pageText = dimStopwords(pageText);
-			newFrames.push(
-				renderWithFont(pageText, planned.shape, planned.shape.frameSize, fontId).then(rendered => ({
-					data: rendered.data,
-					mimeType: "image/png",
-					cols: rendered.cols,
-					rows: rendered.rows,
-					chars: rendered.chars,
-					variant: planned.shape.variant,
-					lineRepeat: planned.shape.lineRepeat,
-					...(planned.shape.columns === 2 ? { columns: 2 } : {}),
-					...(planned.shape.stopwordDim ? { stopwordDim: true } : {}),
-					...(planned.shape.imageDetail ? { detail: planned.shape.imageDetail } : {}),
-				})),
-			);
-		}
-		return { layout, newFrames, dimOpen };
-	});
-	const { layout, newFrames, dimOpen } = planned;
+	const { archiveText, high, includedPreviousSummary } = source;
+	const planned = archiveText
+		? withLoopPhase(COMPACT_LOOP_PHASE, () => planArchive(archiveText, high, source.low, source.maxFrames))
+		: undefined;
+	// Only the imaged middle needs a face. The text edges and the stored source keep every
+	// character, so a later compaction on a machine with more fonts still sees the original.
+	const fit = planned ? await fitForFrames(planned.frames.map(frame => frame.text).join("")) : null;
+	const { layout, newFrames, dimOpen } = withLoopPhase(
+		COMPACT_LOOP_PHASE,
+		(): { layout: ArchiveLayout; newFrames: Promise<Frame>[]; dimOpen: boolean } => {
+			const newFrames: Promise<Frame>[] = [];
+			if (!planned || !fit) {
+				const layout = {
+					frames: [],
+					textHead: archiveText,
+					textTail: "",
+					keptText: archiveText,
+					truncatedChars: 0,
+				};
+				return { layout, newFrames, dimOpen: false };
+			}
+			// Re-render the planned frames, carrying any open dim span across every
+			// boundary: textHead → frames → textTail.
+			let dimOpen = planned.textHead.lastIndexOf(DIM_ON) > planned.textHead.lastIndexOf(DIM_OFF);
+			for (const frame of planned.frames) {
+				let pageText: string = dimOpen ? DIM_ON + frame.text : frame.text;
+				dimOpen = pageText.lastIndexOf(DIM_ON) > pageText.lastIndexOf(DIM_OFF);
+				if (frame.shape.stopwordDim) pageText = dimStopwords(pageText);
+				newFrames.push(
+					renderWithFont(applyFit(pageText, fit), frame.shape, frame.shape.frameSize, fit.fontId).then(
+						rendered => ({
+							data: rendered.data,
+							mimeType: "image/png",
+							cols: rendered.cols,
+							rows: rendered.rows,
+							chars: rendered.chars,
+							variant: frame.shape.variant,
+							lineRepeat: frame.shape.lineRepeat,
+							...(frame.shape.columns === 2 ? { columns: 2 } : {}),
+							...(frame.shape.stopwordDim ? { stopwordDim: true } : {}),
+							...(frame.shape.imageDetail ? { detail: frame.shape.imageDetail } : {}),
+						}),
+					),
+				);
+			}
+			return { layout: planned, newFrames, dimOpen };
+		},
+	);
 	const truncatedChars = source.droppedChars + layout.truncatedChars;
 
 	const textHead = layout.textHead;

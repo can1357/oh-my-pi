@@ -36,6 +36,7 @@ import { kNoAuth, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-r
 import { resolveCliModel } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { ProviderDiscoverySchema } from "@oh-my-pi/pi-coding-agent/config/models-config-schema";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveDialect } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
@@ -302,6 +303,37 @@ describe("ModelRegistry runtime discovery", () => {
 		],
 	});
 	const requests = (fetch: RoutedFetch) => fetch.calls.map(call => [call.url, call.headers.get("authorization")]);
+
+	test("a Vertex row whose address no variable fills is not offered", () => {
+		// A partner-model row on Vertex carries its address as a template. The
+		// request path fills it from the environment alone; with nothing to fill
+		// it, the request goes to the host `{location}-aiplatform.googleapis.com`,
+		// which resolves to no address, so the row cannot be used.
+		const templated = getBundledModels("google-vertex").find(
+			model => model.api === "anthropic-messages" && model.baseUrl.includes("{location}"),
+		);
+		expect(templated).toBeDefined();
+		const credentials = { ["api" + "Key"]: "vertex-token" };
+		writeRawModelsJson({ "google-vertex": { ...credentials } });
+		const newRegistry = () =>
+			new ModelRegistry(authStorage, modelsJsonPath, { fetch: async () => Response.json({}) });
+
+		using _project = withEnv("GOOGLE_CLOUD_PROJECT", undefined);
+		using _gcpProject = withEnv("GCP_PROJECT", undefined);
+		using _gcloudProject = withEnv("GCLOUD_PROJECT", undefined);
+		using _vertexLocation = withEnv("GOOGLE_VERTEX_LOCATION", undefined);
+		using _cloudLocation = withEnv("GOOGLE_CLOUD_LOCATION", undefined);
+		using _location = withEnv("VERTEX_LOCATION", undefined);
+		expect(newRegistry().find("google-vertex", templated!.id)).toBeUndefined();
+		// Gemini rows address Vertex without the template: their api composes the
+		// URL, and an API key reaches the global endpoint with no project at all.
+		expect(newRegistry().find("google-vertex", "gemini-3.1-pro-preview")).toBeDefined();
+
+		// Control: the two variables the request path reads make the same row usable, so it is offered.
+		using _setProject = withEnv("GOOGLE_CLOUD_PROJECT", "a-project");
+		using _setLocation = withEnv("GOOGLE_CLOUD_LOCATION", "global");
+		expect(newRegistry().find("google-vertex", templated!.id)).toBeDefined();
+	});
 
 	test("scoped discovery coalesces with an in-flight background refresh", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
@@ -901,6 +933,31 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(models[0]?.reasoning).toBe(true);
 			expect(models[0]?.thinking).toMatchObject({ unverified: true, efforts: THINKING_EFFORTS });
 		}
+	});
+
+	test("ollama tools capability selects native tool calling or the text dialect under auto", async () => {
+		const shows: Record<string, Json> = {
+			"no-tools": { capabilities: ["completion", "thinking"] },
+			"with-tools": { capabilities: ["completion", "tools"] },
+			"record-no-tools": { capabilities: { completion: true, tools: false } },
+			"no-capabilities": { model_info: { "llama.context_length": 8192 } },
+		};
+		const models = await discoverOllamaModels(
+			{ provider: "ollama", api: "openai-responses", baseUrl: OLLAMA, discovery: { type: "ollama" } },
+			noKeyCtx(routes(ollamaRoutes(Object.keys(shows), OLLAMA, call => shows[String(call.body?.model)]))),
+		);
+		const byId = new Map(models.map(model => [model.id, model]));
+		const dialect = (id: string) => resolveDialect("auto", byId.get(id));
+
+		expect(byId.get("no-tools")?.supportsTools).toBe(false);
+		expect(dialect("no-tools")).toBeDefined();
+		expect(byId.get("record-no-tools")?.supportsTools).toBe(false);
+		expect(dialect("record-no-tools")).toBeDefined();
+		expect(byId.get("with-tools")?.supportsTools).toBe(true);
+		expect(dialect("with-tools")).toBeUndefined();
+		// Older Ollama without `capabilities` keeps native mode.
+		expect(byId.get("no-capabilities")?.supportsTools).toBeUndefined();
+		expect(dialect("no-capabilities")).toBeUndefined();
 	});
 
 	test("loads cached local models before live refresh and preserves them when discovery fails", async () => {
@@ -2547,7 +2604,7 @@ describe("ModelRegistry runtime discovery", () => {
 	});
 
 	function copilotBase() {
-		const base = getBundledModel("github-copilot", "gpt-5.6-sol");
+		const base = getBundledModel("github-copilot", "gpt-5.6-terra");
 		if (!base?.headers) throw new Error("Expected bundled Copilot base to carry transport headers");
 		return base;
 	}
@@ -2556,9 +2613,9 @@ describe("ModelRegistry runtime discovery", () => {
 	function copilotLongContextVariant(base: Model) {
 		return buildModel({
 			...(base as ModelSpec<"openai-responses">),
-			id: "gpt-5.6-sol-1m",
-			name: "GPT-5.6 Sol (1M)",
-			requestModelId: "gpt-5.6-sol",
+			id: "gpt-5.6-terra-1m",
+			name: "GPT-5.6 Terra (1M)",
+			requestModelId: "gpt-5.6-terra",
 			contextWindow: 1_050_000,
 		});
 	}
@@ -2577,7 +2634,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const registry = newRegistry();
 		await registry.hydrateCredentialScopedModelCaches();
 
-		expect(registry.find("github-copilot", "gpt-5.6-sol-1m")?.headers).toEqual(base.headers);
+		expect(registry.find("github-copilot", "gpt-5.6-terra-1m")?.headers).toEqual(base.headers);
 	});
 
 	test("repeated Copilot cache hydration keeps the cached catalog with two signed-in accounts", async () => {
@@ -2598,7 +2655,7 @@ describe("ModelRegistry runtime discovery", () => {
 		await registry.hydrateCredentialScopedModelCaches();
 		await registry.hydrateCredentialScopedModelCaches();
 
-		expect(registry.find("github-copilot", "gpt-5.6-sol-1m")?.headers).toEqual(base.headers);
+		expect(registry.find("github-copilot", "gpt-5.6-terra-1m")?.headers).toEqual(base.headers);
 	});
 
 	test("launch cache hydration shares overlapping scopes and rechecks fresh inputs after settling", async () => {

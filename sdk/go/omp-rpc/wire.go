@@ -728,6 +728,7 @@ type ToolResultMessage struct {
 	Attribution *Attribution    `json:"attribution,omitempty"`
 	PrunedAt    *float64        `json:"prunedAt,omitempty"`
 	Useless     *bool           `json:"useless,omitempty"`
+	Noop        *bool           `json:"noop,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -750,6 +751,7 @@ func (v *ToolResultMessage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("attribution", &out.Attribution)
 	d.optional("prunedAt", &out.PrunedAt)
 	d.optional("useless", &out.Useless)
+	d.optional("noop", &out.Noop)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -2655,8 +2657,10 @@ type BashResult struct {
 	// The command ended in another directory than it started in; the next command starts in its own cwd.
 	MovedCwd *bool `json:"movedCwd,omitempty"`
 	// The command ended with `set -e` on; the next command starts with it off.
-	Errexit *bool          `json:"errexit,omitempty"`
-	Images  []ImageContent `json:"images,omitempty"`
+	Errexit *bool `json:"errexit,omitempty"`
+	// The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too.
+	Exited *bool          `json:"exited,omitempty"`
+	Images []ImageContent `json:"images,omitempty"`
 	// The embedded shell's final `ShellTrace` of the run; only when the caller asked for one.
 	Trace map[string]json.RawMessage `json:"trace,omitempty"`
 	// Set when the command overlapped another one on the session's persistent shell and ran in a fork of it.
@@ -2692,6 +2696,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("workingDir", &out.WorkingDir)
 	d.optional("movedCwd", &out.MovedCwd)
 	d.optional("errexit", &out.Errexit)
+	d.optional("exited", &out.Exited)
 	d.optional("images", &out.Images)
 	d.optional("trace", &out.Trace)
 	d.optional("fork", &out.Fork)
@@ -6663,6 +6668,7 @@ type HostToolResultPayload struct {
 	Details          json.RawMessage            `json:"details,omitempty"`
 	IsError          *bool                      `json:"isError,omitempty"`
 	Useless          *bool                      `json:"useless,omitempty"`
+	Noop             *bool                      `json:"noop,omitempty"`
 	ProviderMetadata map[string]json.RawMessage `json:"providerMetadata,omitempty"`
 }
 
@@ -6677,6 +6683,7 @@ func (v *HostToolResultPayload) decodeFrom(raw map[string]json.RawMessage) error
 	d.optional("details", &out.Details)
 	d.optional("isError", &out.IsError)
 	d.optional("useless", &out.Useless)
+	d.optional("noop", &out.Noop)
 	d.optional("providerMetadata", &out.ProviderMetadata)
 	if d.err != nil {
 		return d.err
@@ -8238,9 +8245,10 @@ func (c Commands) Resume(ctx context.Context) error {
 // NewSessionCommand holds the parameters of "new_session".
 type NewSessionCommand struct {
 	ParentSession *string `json:"parentSession,omitempty"`
+	SessionID     *string `json:"sessionId,omitempty"`
 }
 
-// NewSession sends "new_session": Start a new session.
+// NewSession sends "new_session": Start a new session. `sessionId` names it in place of a minted id: a lowercase UUID no other session carries, else the request fails and the current session stays.
 func (c Commands) NewSession(ctx context.Context, p NewSessionCommand) (CancellationResult, error) {
 	var out CancellationResult
 	err := c.call(ctx, "new_session", p, 0, &out)
@@ -8256,12 +8264,13 @@ func (c Commands) ClearContext(ctx context.Context) (ClearContextResult, error) 
 
 // OpenSessionCommand holds the parameters of "open_session".
 type OpenSessionCommand struct {
-	SessionDir string  `json:"sessionDir"`
+	SessionDir *string `json:"sessionDir,omitempty"`
+	SessionID  *string `json:"sessionId,omitempty"`
 	Provider   *string `json:"provider,omitempty"`
 	ModelID    *string `json:"modelId,omitempty"`
 }
 
-// OpenSession sends "open_session": Continue the newest non-empty session in a directory, or start a fresh one there. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
+// OpenSession sends "open_session": Open a session, or start it when none exists: with `sessionDir` alone, the newest non-empty session in that directory; with `sessionId` (a lowercase UUID), the session carrying it, looked up as `switch_session` does (only in `sessionDir` when given), else a fresh session under that id. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request.
 func (c Commands) OpenSession(ctx context.Context, p OpenSessionCommand) (OpenSessionResult, error) {
 	var out OpenSessionResult
 	err := c.call(ctx, "open_session", p, 0, &out)
@@ -8717,12 +8726,13 @@ func (c Commands) ExportHTML(ctx context.Context, p ExportHTMLCommand) (string, 
 
 // SwitchSessionCommand holds the parameters of "switch_session".
 type SwitchSessionCommand struct {
-	SessionPath string  `json:"sessionPath"`
+	SessionPath *string `json:"sessionPath,omitempty"`
+	SessionID   *string `json:"sessionId,omitempty"`
 	Provider    *string `json:"provider,omitempty"`
 	ModelID     *string `json:"modelId,omitempty"`
 }
 
-// SwitchSession sends "switch_session": Switch to another session file. Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.
+// SwitchSession sends "switch_session": Switch to another session, named by exactly one of `sessionPath` (its file) or `sessionId` (resolved as `--resume <id>` resolves it: this session's directory first, then every project's, following a conversation that went on in another file). Give provider and modelId together to override the saved model; otherwise an unavailable saved model fails the request and keeps the current session.
 func (c Commands) SwitchSession(ctx context.Context, p SwitchSessionCommand) (CancellationResult, error) {
 	var out CancellationResult
 	err := c.call(ctx, "switch_session", p, 0, &out)

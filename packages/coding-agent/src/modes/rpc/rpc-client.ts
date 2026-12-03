@@ -825,13 +825,16 @@ export class RpcClient {
 	}
 
 	/**
-	 * Continue the newest session in `sessionDir`, or start a fresh one there.
-	 * Lets a pre-spawned process bind to a host-keyed conversation. With `model`,
-	 * the session uses it instead of its saved model; otherwise a saved model that
-	 * cannot be restored rejects with `Could not restore model <provider/id>`.
+	 * Open a host-keyed conversation, or start it when none exists: the newest session in `sessionDir`, or the
+	 * session carrying `sessionId` (only in `sessionDir` when given). Lets a pre-spawned process bind to it. With
+	 * `model`, the session uses it instead of its saved model; otherwise a saved model that cannot be restored
+	 * rejects with `Could not restore model <provider/id>`.
 	 */
-	async openSession(sessionDir: string, model?: { provider: string; modelId: string }): Promise<RpcOpenSessionResult> {
-		const response = await this.#send({ type: "open_session", sessionDir, ...model });
+	async openSession(
+		target: { sessionDir: string; sessionId?: string } | { sessionDir?: string; sessionId: string },
+		model?: { provider: string; modelId: string },
+	): Promise<RpcOpenSessionResult> {
+		const response = await this.#send({ type: "open_session", ...target, ...model });
 		return this.#getData(response);
 	}
 
@@ -845,12 +848,13 @@ export class RpcClient {
 	}
 
 	/**
-	 * Start a new session, optionally with parent tracking.
-	 * @param parentSession - Optional parent session path for lineage tracking
+	 * Start a new session: `parentSession` records the parent's path for lineage, `sessionId` names it in place
+	 * of a minted id.
 	 * @returns Object with `cancelled: true` if an extension cancelled the new session
+	 * @throws when `sessionId` is not a lowercase UUID or another session carries it
 	 */
-	async newSession(parentSession?: string): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "new_session", parentSession });
+	async newSession(options?: { parentSession?: string; sessionId?: string }): Promise<{ cancelled: boolean }> {
+		const response = await this.#send({ type: "new_session", ...options });
 		return this.#getData(response);
 	}
 
@@ -1244,14 +1248,16 @@ export class RpcClient {
 	}
 
 	/**
-	 * Switch to a different session file, optionally with `model` instead of its saved one.
+	 * Switch to another session, named by its file or its id (resolved as `--resume <id>` resolves it), optionally
+	 * with `model` instead of its saved one.
 	 * @returns Object with `cancelled: true` if an extension cancelled the switch
+	 * @throws when no session matches `sessionId`
 	 */
 	async switchSession(
-		sessionPath: string,
+		target: { sessionPath: string } | { sessionId: string },
 		model?: { provider: string; modelId: string },
 	): Promise<{ cancelled: boolean }> {
-		const response = await this.#send({ type: "switch_session", sessionPath, ...model });
+		const response = await this.#send({ type: "switch_session", ...target, ...model });
 		return this.#getData(response);
 	}
 

@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { heapStats } from "bun:jsc";
-import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,7 +10,7 @@ import {
 	commitSelection,
 } from "@oh-my-pi/pi-coding-agent/commit/selective/apply";
 import { createDraft, type Draft, type DraftSource } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
-import { ChangeJournal, type JournalRecord } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
+import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -92,11 +91,7 @@ async function emptyRepo() {
 		},
 		draft: (source: Partial<DraftSource> = {}) => createDraft({ cwd: root, journal, caller: "Main", ...source }),
 		commit: (draft: Draft, request: CommitRequest | string, signal?: AbortSignal) =>
-			commitSelection(draft, typeof request === "string" ? { subject: request } : request, {
-				journal,
-				agent: { agent: "Main" },
-				signal,
-			}),
+			commitSelection(draft, typeof request === "string" ? { subject: request } : request, { signal }),
 		git: (...args: string[]) => git(root, args),
 		head: async () => (await git(root, ["rev-parse", "HEAD"])).trim(),
 		read: (file: string) => Bun.file(at(file)).text(),
@@ -195,11 +190,7 @@ describe("selective commit flow", () => {
 		expect(replay.selection()).toEqual([]);
 		expect(replay.summary()).not.toContain("Review:");
 		const remaining = await repo.draft({ caller: "Other" });
-		await commitSelection(
-			remaining,
-			{ subject: "test: update return" },
-			{ journal: repo.journal, agent: { agent: "Other" } },
-		);
+		await commitSelection(remaining, { subject: "test: update return" }, {});
 		expect(await repo.git("show", "HEAD:value.luau")).toBe(insert(foreign));
 		expect(await repo.git("status", "--porcelain")).toBe("");
 	});
@@ -283,6 +274,29 @@ describe("selective commit flow", () => {
 		await submit("commit-accepted");
 		expect(await observed.text()).toBe("session-active||commit-accepted\n");
 		expect(await repo.git("show", "HEAD:sample.txt")).toBe("after\n");
+	});
+
+	posixOnly("gives every hook git's editor-less env and the shell tool's agent markers", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "sample.txt": "before\n" });
+		const names = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"];
+		for (const name of names) {
+			await installHook(repo.root, name, [
+				`printf '%s|%s|%s|%s|%s\\n' "$0" "$GIT_EDITOR" "$OMPCODE" "$CLAUDECODE" "$PI_SESSION_ID" >> "$GIT_DIR/hook-log"`,
+			]);
+		}
+		await repo.edit({ "sample.txt": "after\n" });
+		const session = preludeSession(repo, { getSessionId: () => "session-env" });
+		const commit = createCommitPrelude(session);
+		const call = (parameters: object) => commit.invoke(parameters, { session, toolCallId: "markers" });
+		const { id } = type({ id: "string" }).assert((await call({ action: "draft" })).details);
+
+		await call({ action: "commit", draft: id, subject: "test: hook markers" });
+
+		const lines = (await Bun.file(repo.at(".git/hook-log")).text()).trim().split("\n");
+		expect(lines.map(line => `${path.basename(line.split("|")[0])}|${line.split("|").slice(1).join("|")}`)).toEqual(
+			names.map(name => `${name}|:|1|1|session-env`),
+		);
 	});
 
 	describe("gitlinks", () => {
@@ -864,7 +878,7 @@ describe("selective commit flow", () => {
 			await journal.flush();
 
 			const draft = await createDraft({ cwd: root, journal, caller: "Main" });
-			const committing = commitSelection(draft, { subject: "fix: agent" }, { journal, agent: { agent: "Main" } });
+			const committing = commitSelection(draft, { subject: "fix: agent" }, {});
 			await expect(committing).rejects.toThrow(error);
 			expect(await git(root, ["rev-parse", "HEAD"])).toBe(head);
 			expect(await git(root, ["ls-files", "--stage"])).toBe(index);
@@ -1143,9 +1157,8 @@ describe("selective commit flow", () => {
 		});
 	});
 
-	it("remembers a saved commit when the caller stops while its subject is read", async () => {
-		// Stopping while the subject was read back used to happen before the session recorded the commit, so a
-		// later amend was refused. The record is on disk when that read starts and the read is not cancelled.
+	it("reads a saved commit's subject back when the caller stops meanwhile", async () => {
+		// The commit exists once that read starts, so the read is not cancelled.
 		const repo = await emptyRepo();
 		await installSubjectRewriteHook(repo.root);
 		await repo.edit({ "notes.txt": "notes\n" });
@@ -1153,21 +1166,7 @@ describe("selective commit flow", () => {
 		const draft = await repo.draft();
 		const controller = new AbortController();
 		const requireGit = vcs.requireGit.bind(vcs);
-		const journalFile = path.join(repo.journal.dir, "changes.jsonl");
-		const commitIsRecorded = (sha: string) => {
-			try {
-				return fsSync
-					.readFileSync(journalFile, "utf8")
-					.split("\n")
-					.some(line => {
-						const record = line ? (JSON.parse(line) as JournalRecord) : undefined;
-						return record?.type === "commit" && record.sha === sha;
-					});
-			} catch {
-				return false;
-			}
-		};
-		const read: { recorded?: boolean; signal?: AbortSignal } = {};
+		const read: { signal?: AbortSignal } = {};
 		const spy = vi.spyOn(vcs, "requireGit").mockImplementation((dir: string) => {
 			const target = requireGit(dir);
 			if (path.resolve(target.info().repoRoot) !== path.resolve(draft.root)) return target;
@@ -1175,7 +1174,6 @@ describe("selective commit flow", () => {
 				get(inner, prop) {
 					if (prop === "commitDetails") {
 						return (rev: string, signal?: AbortSignal) => {
-							read.recorded = commitIsRecorded(rev);
 							read.signal = signal;
 							controller.abort();
 							return signal === undefined ? inner.commitDetails(rev) : inner.commitDetails(rev, signal);
@@ -1192,7 +1190,7 @@ describe("selective commit flow", () => {
 			{ subject: "chore: original subject", body: ["- Original body."] },
 			controller.signal,
 		);
-		expect(read).toEqual({ recorded: true, signal: undefined });
+		expect(read).toEqual({ signal: undefined });
 		expect(controller.signal.aborted).toBe(true);
 		// Callers see the subject the commit-msg hook stored, not the one they submitted.
 		expect(outcome.subject).toBe("fix(notes): kept the rewritten subject");
@@ -1203,13 +1201,36 @@ describe("selective commit flow", () => {
 		spy.mockRestore();
 		await repo.edit({ "notes.txt": "notes\nrevised\n" });
 		const amended = await repo.commit(await repo.draft(), {
-			subject: "fix(notes): amended after a stop",
+			subject: "fix(notes): amended the root commit",
 			amend: true,
 		});
 		expect(await repo.head()).toBe(amended.sha);
 		// The amend replaced the root commit: no parent, the replaced commit named, its paths kept.
 		expect(amended).toMatchObject({ amended: outcome.sha, parent: null, paths: ["notes.txt"] });
 		expect(await repo.git("rev-list", "--count", "HEAD")).toBe("1\n");
+	});
+
+	it("amends a commit made outside the flow, but only the one the draft was made on", async () => {
+		const unborn = await emptyRepo();
+		await unborn.edit({ "a.txt": "a\n" });
+		await expect(unborn.commit(await unborn.draft(), { subject: "feat: a", amend: true })).rejects.toThrow(
+			"Nothing to amend",
+		);
+
+		const repo = await emptyRepo();
+		await repo.seed({ "seed.txt": "seed\n" });
+		const seed = await repo.head();
+		await repo.seed({ "a.txt": "a\n" }, "feat: a");
+		const user = await repo.head();
+		await repo.edit({ "a.txt": "a\nmore\n" });
+		const stale = await repo.draft();
+		const amended = await repo.commit(await repo.draft(), { subject: "feat: a", amend: true });
+		expect(amended).toMatchObject({ amended: user, parent: seed, paths: ["a.txt"] });
+		expect(await repo.git("rev-list", "--count", "HEAD")).toBe("2\n");
+		// The stale draft names the replaced commit; amending now would rewrite the amend instead.
+		await expect(repo.commit(stale, { subject: "feat: a", amend: true })).rejects.toThrow(
+			/HEAD moved from .* since the draft/,
+		);
 	});
 
 	it("reports an amend against the replaced commit's parent with all of its paths", async () => {

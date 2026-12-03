@@ -1,8 +1,7 @@
 //! Universal offline tokenizer.
 //!
-//! Exact token counting (and, where meaningful, encoding) for six model
-//! families, with all vocabulary data zstd-compressed and embedded in the
-//! binary. No network, no files, no external tokenizer runtimes.
+//! Token counting (and, where meaningful, encoding) with vocabularies
+//! zstd-compressed and embedded in the binary. No network or external files.
 //!
 //! | [`Encoding`] | family | mechanism |
 //! |---|---|---|
@@ -13,24 +12,31 @@
 //! | `DeepSeekV3` | `DeepSeek` V3 … V4 | byte-level BPE, 3-stage split chain |
 //! | `KimiK2` | Kimi K2 … K3 | byte-level BPE (tiktoken ranks) |
 //! | `Glm5` | GLM-5.x (exact), GLM-4.x (near-exact) | byte-level BPE, `ignore_merges` |
+//! | `Qwen2` | Qwen 2 / 2.5 / 3.0, Xiaomi `MiMo` (151k vocab) | byte-level BPE + NFC, cl100k split with single digits |
+//! | `MiniMax` | `MiniMax` Text-01 / M1 / M2.x / M3.x | byte-level BPE + NFC, o200k split |
+//! | `Llama4` | Llama 4, Meta Muse Spark / Wonder / Ember / Glimmer | byte-level BPE, o200k split |
+//! | `Gemma3` / `Gemma4` | select Gemini models | Google's local text vocabularies (Gemma 3 / Gemma 4 E4B) |
+//! | `Gemini4` | Gemini 4 Argon / Hydrogen / Carbon / Neon | `SentencePiece` reconstructed from billed counts (count-only, approximate) |
 //! | `Jev` | `TypeSafe` Jev 1.13 | measured whole-word vocab + restricted o200k BPE (count-only) |
 //!
-//! Semantics are `encode_ordinary`: plain content, no special tokens, no
-//! chat-template frame. This matches budget-estimation use where fragments
-//! are summed.
+//! Counts plain content without applying a chat template or adding BOS/EOS.
+//! Literal special-token spellings follow the selected tokenizer's text rules.
 //!
 //! Input is any [`xutf::Text`]: `&str` (UTF-8), `&[u16]` (UTF-16, e.g. a JS
-//! string over napi) or `&[u32]` (UTF-32), tokenized natively in its own code
-//! units: the scanners [`decode`] codepoints straight off them, and rank
-//! tables lazily expand per-flavor lookup views (`bpe.rs`). Valid text yields
-//! flavor-invariant ids/counts; lone surrogates decode as U+FFFD (matching a
-//! lossy JS crossing).
+//! string over napi) or `&[u32]` (UTF-32). The Gemma engines consume UTF-8;
+//! the byte-BPE scanners [`decode`] codepoints straight off the original code
+//! units. Valid text yields flavor-invariant ids/counts; lone surrogates
+//! decode as U+FFFD (matching a lossy JS crossing).
 
 mod bpe;
 mod claude;
+mod gemini4;
+mod gemma3;
+mod gemma4;
 pub(crate) mod jev;
 mod pretoken;
 mod scan;
+mod spm;
 mod tables;
 use std::{borrow::Cow, iter, slice};
 
@@ -39,7 +45,7 @@ use xutf::{Kind, Text, Unit};
 pub use self::bpe::RankTable;
 
 /// A tokenizer family. Copy-cheap; all state is in lazily-initialized
-/// process-wide tables (first use pays one zstd decode of ~0.5–1 MB).
+/// process-wide tables (loaded on first use).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Encoding {
 	/// GPT-4o / o1 / GPT-5 (`OpenAI` default).
@@ -62,12 +68,27 @@ pub enum Encoding {
 	KimiK2,
 	/// GLM-5 (154,820-token vocabulary; ID-preserving superset of GLM-4.x).
 	Glm5,
+	/// Qwen 2 / 2.5 / 3.0 and Xiaomi `MiMo` (151,643-token vocabulary, NFC
+	/// input).
+	Qwen2,
+	/// `MiniMax` Text-01 through M3.x (200,000-token vocabulary, NFC input).
+	MiniMax,
+	/// Llama 4 and Meta's Muse Spark, Wonder, Ember and Glimmer
+	/// (200,000-token vocabulary).
+	Llama4,
+	/// Gemma 3 `SentencePiece` tokenizer used by Google's local Gemini SDK.
+	Gemma3,
+	/// Gemma 4 E4B tokenizer used by Google's local Gemini SDK.
+	Gemma4,
+	/// Gemini 4 Argon / Hydrogen / Carbon / Neon, reconstructed from billed
+	/// prompt counts; approximate.
+	Gemini4,
 	/// `TypeSafe` Jev 1.13 `state` input tokens (measured reconstruction).
 	Jev,
 }
 
 impl Encoding {
-	/// Exact content token count of `text` (no specials, no message frame),
+	/// Content token count of `text` (no added specials or message frame),
 	/// in any UTF flavor.
 	pub fn count<T: Text + ?Sized>(self, text: &T) -> u32 {
 		let units = text.as_units();
@@ -76,6 +97,9 @@ impl Encoding {
 			Self::ClaudeV47 => claude::content_token_count(units, claude::Family::V47),
 			Self::ClaudeV5 => claude::content_token_count(units, claude::Family::V5),
 			Self::ClaudeV5Sonnet => claude::content_token_count(units, claude::Family::V5Sonnet),
+			Self::Gemma3 => gemma3::count(&lossy(units)),
+			Self::Gemma4 => gemma4::count(&lossy(units)),
+			Self::Gemini4 => gemini4::count(&lossy(units)),
 			Self::Jev => jev::content_token_count(units),
 			_ => tables::bpe_for(self).count(units),
 		}
@@ -83,14 +107,19 @@ impl Encoding {
 
 	/// Token ids for `text`, in any UTF flavor.
 	///
-	/// `None` for the Claude families and Jev: both are reconstructed from
-	/// counts, not boundaries, so no id sequence exists.
+	/// `None` for count-only reconstructions and estimates.
 	pub fn encode<T: Text + ?Sized>(self, text: &T) -> Option<Vec<u32>> {
+		let units = text.as_units();
 		match self {
-			Self::ClaudeV3 | Self::ClaudeV47 | Self::ClaudeV5 | Self::ClaudeV5Sonnet | Self::Jev => {
-				None
-			},
-			_ => Some(tables::bpe_for(self).encode(text.as_units())),
+			Self::ClaudeV3
+			| Self::ClaudeV47
+			| Self::ClaudeV5
+			| Self::ClaudeV5Sonnet
+			| Self::Gemini4
+			| Self::Jev => None,
+			Self::Gemma3 => Some(gemma3::encode(&lossy(units))),
+			Self::Gemma4 => Some(gemma4::encode(&lossy(units))),
+			_ => Some(tables::bpe_for(self).encode(units)),
 		}
 	}
 }
@@ -160,16 +189,24 @@ mod tests {
 	mod claude;
 	#[path = "deepseek.rs"]
 	mod deepseek;
+	#[path = "fixture.rs"]
+	mod fixture;
 	#[path = "glm.rs"]
 	mod glm;
 	#[path = "jev.rs"]
 	mod jev;
 	#[path = "kimi.rs"]
 	mod kimi;
+	#[path = "llama4.rs"]
+	mod llama4;
+	#[path = "minimax.rs"]
+	mod minimax;
 	#[path = "openai.rs"]
 	mod openai;
 	#[path = "qwen.rs"]
 	mod qwen;
+	#[path = "qwen2.rs"]
+	mod qwen2;
 	#[path = "rank_table.rs"]
 	mod rank_table;
 }

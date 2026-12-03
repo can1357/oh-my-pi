@@ -10,6 +10,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -160,7 +161,10 @@ describe("runSubprocess soft request budget", () => {
 
 	let spawned: CreateAgentSessionOptions | undefined;
 
-	/** Mock the spawn, register `id` as running, and return the run. */
+	/**
+	 * Mock the spawn, whose session creation registers `id` as running (a revive passes the parked ref it reuses), and
+	 * return the run.
+	 */
 	function runScout(
 		id: string,
 		fake: FakeSession,
@@ -169,15 +173,17 @@ describe("runSubprocess soft request budget", () => {
 	) {
 		mockCreateAgentSession(options => {
 			spawned = options;
+			if (options.expectedAgentRef === null) {
+				AgentRegistry.global().register({
+					id,
+					displayName: id,
+					kind: "sub",
+					session: fake.session,
+					sessionFile,
+					status: "running",
+				});
+			}
 			return fake.session;
-		});
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session: fake.session,
-			sessionFile,
-			status: "running",
 		});
 		return runSubprocess(budgetOptions(id, overrides));
 	}
@@ -365,6 +371,31 @@ describe("runSubprocess soft request budget", () => {
 		expect(await restoredStatus(rootSessionFile, id)).toBe("parked");
 	});
 
+	it("a foreground run its owner's process exit cuts off is released for restore like a manager shutdown", async () => {
+		const id = "ForegroundScout";
+		const { rootSessionFile, workerSessionFile } = await writeWorkerSession(tempDir.path(), id);
+		const promptStarted = Promise.withResolvers<void>();
+		const promptStopped = Promise.withResolvers<void>();
+		const fake = scoutSession(
+			async (_handle, index) => {
+				if (index !== 1) return;
+				promptStarted.resolve();
+				await promptStopped.promise;
+			},
+			() => promptStopped.resolve(),
+		);
+		// The owner's process-exit dispose aborts its turn, and so the task call's signal, with this reason.
+		const controller = new AbortController();
+		const run = runScout(id, fake, { signal: controller.signal }, workerSessionFile);
+		await promptStarted.promise;
+		controller.abort(INTERRUPTED_TURN_ERROR);
+
+		expect((await run).aborted).toBe(true);
+		expect(await Bun.file(`${workerSessionFile}.tombstone`).exists()).toBe(false);
+		expect(AgentRegistry.global().get(id)).toBeUndefined();
+		expect(await restoredStatus(rootSessionFile, id)).toBe("parked");
+	});
+
 	it("a nested spawn reaches the root RPC surface through the inherited observability bus", async () => {
 		const id = "WiringScout";
 		// Separate session and observability buses, the way the CLI wires them.
@@ -384,9 +415,16 @@ describe("runSubprocess soft request budget", () => {
 			});
 			handle.say(assistantText("settling"));
 		});
-		AgentRegistry.global().register({ id, displayName: id, kind: "sub", session: fake.session, status: "running" });
 		mockCreateAgentSession(options => {
 			inheritedBus = options.subagentEventBus;
+			// Session creation registers the spawned agent.
+			AgentRegistry.global().register({
+				id,
+				displayName: id,
+				kind: "sub",
+				session: fake.session,
+				status: "running",
+			});
 			return fake.session;
 		});
 

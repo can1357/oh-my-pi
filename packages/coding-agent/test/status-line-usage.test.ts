@@ -64,6 +64,28 @@ function lim(windowId: string, usedFraction: number, scope: object = {}, rest: o
 	return { ...rest, scope: { windowId, ...scope }, amount: { usedFraction } };
 }
 
+/** A block-derived account report: `gemini-4-neon` refused for `blockedForMs`, else free. */
+function retryAfterReport(accountId: string, blockedForMs?: number) {
+	const blocked = blockedForMs !== undefined;
+	return {
+		metadata: { accountId },
+		limits: [
+			{
+				id: "retry-after:gemini-4-neon",
+				label: "gemini-4-neon",
+				scope: { accountId, modelId: "gemini-4-neon" },
+				window: {
+					id: "retry-after",
+					label: "Retry-after",
+					...(blocked ? { resetsAt: Date.now() + blockedForMs } : {}),
+				},
+				amount: { usedFraction: blocked ? 1 : 0, unit: "unknown" },
+				status: blocked ? "exhausted" : "ok",
+			},
+		],
+	};
+}
+
 const spark = { tier: "spark", modelId: "GPT-5.3-Codex-Spark" };
 const codexSparkReports = [
 	{
@@ -95,6 +117,18 @@ describe("usage status-line segment", () => {
 		});
 		for (const part of ["5h", "24%", "30m", "7d", "8%", "5d 21h"]) expect(content).toContain(part);
 		expect(quotaText({ fiveHour: { percent: 80 } })).not.toContain("7d");
+	});
+
+	it("hides only the saved-reset badge when showResetCredits is off", () => {
+		const resetCredits = { bankedCount: 2, redeemableCount: 2, expiryHours: 293 };
+		const quota: StatusQuota = { sevenDay: { percent: 98, resetHours: 80 }, resetCredits };
+		const hidden = { preset: "custom" as const, segmentOptions: { usage: { showResetCredits: false } } };
+		expect(segmentText("usage", statusFacts({ quota }))).toContain("✦ 2 exp 12d 5h");
+		const content = segmentText("usage", statusFacts({ quota }), hidden);
+		expect(content).toContain("7d 98% (3d 8h)");
+		expect(content).not.toContain("✦");
+		expect(content).not.toContain("exp");
+		expect(segmentText("usage", statusFacts({ quota: { resetCredits } }), hidden)).toBeNull();
 	});
 
 	it("hides null usage and usage without visible windows", () => {
@@ -294,6 +328,19 @@ describe("usage status-line segment", () => {
 			has: [],
 			lacks: ["100%", "7d", "mo"],
 		},
+		{
+			name: "counts every pool account a retry-after refusal stopped, not just the active one",
+			reports: [retryAfterReport("a", 10 * HOUR), retryAfterReport("b")],
+			options: { modelId: "gemini-4-neon", activeIdentity: { accountId: "b" } },
+			has: ["limited", "1/2", "(10h)"],
+		},
+		{
+			name: "ignores retry-after refusals of another model",
+			reports: [retryAfterReport("a", 10 * HOUR), retryAfterReport("b")],
+			options: { modelId: "gemini-4-argon" },
+			has: [],
+			lacks: ["limited", "1/2"],
+		},
 	])("$name", ({ reports, options, has, lacks = [] }) => {
 		const content = usageText(reports, options);
 		for (const part of has) expect(content).toContain(part);
@@ -306,11 +353,12 @@ describe("usage status-line segment", () => {
 			model: { id: string; provider: string },
 			reports: object[],
 			identity: (provider: string) => unknown,
+			messages: object[] = [],
 		) {
 			vi.useFakeTimers();
 			return statusLine(
 				statusSession({
-					state: { messages: [], model },
+					state: { messages, model },
 					model,
 					fetchUsageReports: async () => reports,
 					modelRegistry: { isUsingSubscription: () => false, authStorage: { oauth: { identity } } },
@@ -353,6 +401,23 @@ describe("usage status-line segment", () => {
 			expect(await settle(line)).toContain("24%");
 		});
 
+		it("right after a failed turn, without waiting out the TTL", async () => {
+			const model = { id: "gemini-4-neon", contextWindow: 1000, provider: "gemini", input: ["text"] };
+			const reports: object[] = [];
+			const messages: object[] = [];
+			const line = liveLine(model, reports, () => undefined, messages);
+			lineText(line);
+			expect(await settle(line)).not.toContain("limited");
+			reports.push(
+				{ provider: "gemini", ...retryAfterReport("a", 10 * HOUR) },
+				{ provider: "gemini", ...retryAfterReport("b", 9 * HOUR) },
+			);
+			messages.push({ role: "assistant", stopReason: "error", timestamp: Date.now(), content: [] });
+			await repaint(line);
+			const content = await settle(line);
+			for (const part of ["limited", "2/2", "(9h)"]) expect(content).toContain(part);
+		});
+
 		it("when the active model changes within a provider", async () => {
 			const model = { id: "gpt-5.6-sol", contextWindow: 1000, provider: "openai-codex", input: ["text"] };
 			const reports = [
@@ -375,5 +440,16 @@ describe("usage status-line segment", () => {
 			const sparkContent = await settle(line);
 			for (const part of ["spark", "5h", "42%"]) expect(sparkContent).toContain(part);
 		});
+	});
+});
+
+describe("cost segment after a fork", () => {
+	const usage = (cost: number) => ({ ...statusFacts().usage, cost });
+	const forkBaseline = { own: 4, subagents: 1 };
+	it.each([
+		["right after the fork", 4, 1, "$0.00 [$5.00]"],
+		["after more spend", 4.5, 1.5, "$0.50 (+0.50) [$5.00]"],
+	])("counts from zero above what it held %s", (_, cost, subagentTreeCost, text) => {
+		expect(segmentText("cost", statusFacts({ usage: usage(cost), subagentTreeCost, forkBaseline }))).toBe(text);
 	});
 });

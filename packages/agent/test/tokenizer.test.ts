@@ -91,6 +91,9 @@ describe("tokenizerEncodingForModel", () => {
 		["deepseek-v3", natives.Encoding.DeepSeekV3],
 		["kimi-k2", natives.Encoding.KimiK2],
 		["glm5", natives.Encoding.Glm5],
+		["qwen2", natives.Encoding.Qwen2],
+		["minimax", natives.Encoding.MiniMax],
+		["llama4", natives.Encoding.Llama4],
 		["o200k", natives.Encoding.O200kBase],
 	] as const)("maps catalog tokenizer %s to its native counter", (tokenizer, encoding) => {
 		expect(tokenizerEncodingForModel({ tokenizer })).toBe(encoding);
@@ -148,6 +151,23 @@ describe("countTokens", () => {
 		const counted = new Tokenizer(bundled("openai", "gpt-4")).countTokens(text, "strict");
 		expect(counted).toBe(natives.countTokens(text, natives.Encoding.Cl100kBase));
 		expect(counted).toBeGreaterThan(natives.countTokens(text, natives.Encoding.O200kBase));
+	});
+
+	test("uses the bundled Gemini model's raw-text vocabulary, not a family-wide guess", () => {
+		const legacy = new Tokenizer(getBundledModel("google", "gemini-2.5-flash"));
+		const flash = new Tokenizer(getBundledModel("google", "gemini-3.5-flash"));
+		// Control spellings are ordinary text in the cleaned SentencePiece model,
+		// but explicit added tokens in Gemma 4 E4B's tokenizer.json.
+		const text = "<bos><eos>";
+		expect(legacy.countTokens(text, "strict")).toBe(5);
+		expect(flash.countTokens(text, "strict")).toBe(2);
+		expect(flash.countTokens(["<bos>", "", "<eos>"], "strict")).toBe(2);
+		for (const id of ["gemini-4-argon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon"]) {
+			const estimated = new Tokenizer(getBundledModel("google", id));
+			expect(estimated.countTokens(text, "strict")).toBe(natives.countTokens(text, natives.Encoding.Gemini4));
+			expect(estimated.checkTokenBudget(text, 9)).toEqual({ fits: false, tokens: 10, exact: false });
+			expect(estimated.checkTokenBudget(text, 10)).toEqual({ fits: true, tokens: 10, exact: false });
+		}
 	});
 
 	test("counts current fragment values without merging boundaries or retaining mutable arrays", () => {
@@ -368,6 +388,13 @@ describe("chat-completions history estimate", () => {
 
 	const dropping = completionsModel({ replayReasoningContent: false });
 	const replaying = completionsModel({ replayReasoningContent: true });
+	const copilotGemini = buildModel({
+		...dropping,
+		id: "gemini-4-neon",
+		provider: "github-copilot",
+		baseUrl: "https://api.githubcopilot.com",
+		compat: { replayReasoningContent: false },
+	});
 	const toolCallOnly = new Tokenizer(dropping).countMessage({ ...thinkingTurn(dropping, "x"), content: [toolCall] });
 	const off = { replayReasoningContent: false } as const;
 
@@ -430,6 +457,161 @@ describe("chat-completions history estimate", () => {
 			expect(tokenizer.countMessage(turn)).toBe(toolCallOnly);
 			expect(tokenizer.countMessage(turn, floored)).toBe(toolCallOnly);
 		}
+	});
+
+	test("counts all replayed Copilot summary text but not its opaque state", () => {
+		const first = "Start with the README. ".repeat(120);
+		const second = "Then check the manifest. ".repeat(120);
+		const opaque = "opaque-state".repeat(300);
+		const turn: AssistantMessage = {
+			...thinkingTurn(copilotGemini, "reasoning_text"),
+			content: [
+				{
+					type: "thinking",
+					thinking: first,
+					thinkingSignature: JSON.stringify({ field: "reasoning_text", reasoningOpaque: opaque }),
+				},
+				{ type: "thinking", thinking: second, thinkingSignature: "reasoning_text" },
+				toolCall,
+			],
+		};
+		const messages = convertMessages(copilotGemini, { messages: [turn] }, copilotGemini.compat);
+		expect(messages[0]).toMatchObject({
+			role: "assistant",
+			reasoning_text: first + second,
+			reasoning_opaque: opaque,
+		});
+
+		const tokenizer = new Tokenizer(copilotGemini);
+		const expected = tokenizer.countMessage({ ...turn, content: [toolCall] }) + tokenizer.countTokens(first + second);
+		expect(tokenizer.countMessage(turn)).toBe(expected);
+		expect(tokenizer.countMessage(turn, floored)).toBe(expected);
+
+		const disabled = { ...copilotGemini, compat: { ...copilotGemini.compat, reasoningOpaqueReplay: false } };
+		expect(tokenizer.countsAlike(disabled)).toBe(false);
+		const withoutReplay = new Tokenizer(disabled);
+		expect(withoutReplay.countMessage(turn)).toBe(withoutReplay.countMessage({ ...turn, content: [toolCall] }));
+	});
+
+	test("counts a foreign Copilot turn like its unsigned equivalent", () => {
+		const foreign = { ...copilotGemini, id: "other-copilot-model" };
+		const signature = JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-state".repeat(300) });
+		const turn = thinkingTurn(foreign, signature);
+		const [assistant] = convertMessages(copilotGemini, { messages: [turn] }, copilotGemini.compat);
+		expect(assistant?.role).toBe("assistant");
+		expect(assistant).not.toHaveProperty("reasoning_opaque");
+
+		const tokenizer = new Tokenizer(copilotGemini);
+		const unsigned = { ...turn, content: [{ type: "thinking", thinking: THINKING } as const, toolCall] };
+		expect(tokenizer.countMessage(turn)).toBe(tokenizer.countMessage(unsigned));
+	});
+
+	test.each([{ base: true }, { base: false }])(
+		"reserves opaque replay enabled in only one view (base: $base)",
+		({ base }) => {
+			const model = buildModel({
+				...copilotGemini,
+				compat: {
+					replayReasoningContent: false,
+					reasoningOpaqueReplay: base,
+					whenThinking: { reasoningOpaqueReplay: !base },
+				},
+			});
+			const turn = thinkingTurn(model, '{"reasoningOpaque":"prior-state","field":"reasoning_text"}');
+			const tokenizer = new Tokenizer(model);
+			const withoutSummary = tokenizer.countMessage({ ...turn, content: [toolCall] });
+			expect(tokenizer.countMessage(turn)).toBe(withoutSummary + tokenizer.countTokens(THINKING));
+			expect(tokenizer.countMessage(turn, floored)).toBe(withoutSummary);
+			const alwaysReplays = {
+				...model,
+				compat: { ...model.compat, reasoningOpaqueReplay: true, whenThinking: undefined },
+			};
+			expect(tokenizer.countsAlike(alwaysReplays)).toBe(false);
+		},
+	);
+
+	test.each([
+		{ stopReason: "length", replays: false },
+		{ stopReason: "stop", replays: true },
+	] as const)("counts Copilot thinking-only turns as replayed after $stopReason", ({ stopReason, replays }) => {
+		const opaque = "opaque-state".repeat(300);
+		const signature = JSON.stringify({ field: "reasoning_text", reasoningOpaque: opaque });
+		const turn: AssistantMessage = {
+			...thinkingTurn(copilotGemini, signature),
+			content: [{ type: "thinking", thinking: THINKING, thinkingSignature: signature }],
+			stopReason,
+		};
+		const messages = convertMessages(copilotGemini, { messages: [turn] }, copilotGemini.compat);
+		if (replays) {
+			expect(messages).toHaveLength(1);
+			expect(messages[0]).toMatchObject({
+				role: "assistant",
+				reasoning_text: THINKING,
+				reasoning_opaque: opaque,
+			});
+		} else {
+			expect(messages).toEqual([]);
+		}
+		const tokenizer = new Tokenizer(copilotGemini);
+		const expected = replays ? tokenizer.countTokens(THINKING) : 0;
+		expect(tokenizer.countMessage(turn)).toBe(expected);
+		expect(tokenizer.countMessage(turn, floored)).toBe(expected);
+	});
+
+	test("does not charge tokens for a Copilot turn carrying opaque state alone", () => {
+		const opaque = "opaque-state".repeat(300);
+		const turn = turnFrom(
+			copilotGemini,
+			[{ type: "thinking", thinking: "", thinkingSignature: JSON.stringify({ reasoningOpaque: opaque }) }],
+			{ stopReason: "stop" },
+		);
+		const [assistant] = convertMessages(copilotGemini, { messages: [turn] }, copilotGemini.compat);
+		expect(assistant).toMatchObject({ role: "assistant", reasoning_opaque: opaque });
+		expect(assistant).not.toHaveProperty("reasoning_text");
+
+		const tokenizer = new Tokenizer(copilotGemini);
+		expect(tokenizer.countMessage(turn)).toBe(0);
+		expect(tokenizer.countMessage(turn, floored)).toBe(0);
+	});
+
+	test.each(["error", "aborted"] as const)("does not budget an opaque summary after %s", stopReason => {
+		const signature = JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-state".repeat(300) });
+		const turn: AssistantMessage = {
+			...thinkingTurn(copilotGemini, signature),
+			content: [
+				{ type: "thinking", thinking: THINKING, thinkingSignature: signature },
+				{ type: "text", text: "Partial answer" },
+			],
+			stopReason,
+		};
+		const tokenizer = new Tokenizer(copilotGemini);
+		const textOnly = tokenizer.countMessage({ ...turn, content: [{ type: "text", text: "Partial answer" }] });
+		expect(tokenizer.countMessage(turn)).toBe(textOnly);
+		expect(tokenizer.countMessage(turn, floored)).toBe(textOnly);
+	});
+
+	test("preserves signed reasoning_details pricing alongside a replayed opaque summary", () => {
+		const signedDetails = [{ type: "reasoning.text", text: THINKING, signature: "sig".repeat(400) }];
+		const summaryOnly = thinkingTurn(
+			copilotGemini,
+			JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-small" }),
+		);
+		const mixedSmallOpaque = thinkingTurn(
+			copilotGemini,
+			JSON.stringify({ field: "reasoning_text", reasoningOpaque: "opaque-small", reasoningDetails: signedDetails }),
+		);
+		const mixedLargeOpaque = thinkingTurn(
+			copilotGemini,
+			JSON.stringify({
+				field: "reasoning_text",
+				reasoningOpaque: "opaque-large".repeat(300),
+				reasoningDetails: signedDetails,
+			}),
+		);
+		const tokenizer = new Tokenizer(copilotGemini);
+		expect(tokenizer.countMessage(mixedSmallOpaque)).toBeGreaterThan(tokenizer.countMessage(summaryOnly));
+		expect(tokenizer.countMessage(mixedLargeOpaque)).toBe(tokenizer.countMessage(mixedSmallOpaque));
+		expect(tokenizer.countMessage(mixedLargeOpaque, floored)).toBe(tokenizer.countMessage(summaryOnly, floored));
 	});
 
 	test("recounts after the replay policy changes", () => {

@@ -25,6 +25,68 @@ use super::{
 	gguf::{Q8_BLOCK as BLOCK, Q8Blocks},
 };
 
+/// Instruction set of a forward pass's vector kernels, detected once per pass.
+/// x64 builds target the x86-64-v2 floor (128-bit SSE); AVX2 doubles the
+/// lanes. The kernels fix the rounding order per lane and never fuse
+/// multiply-add, so every ISA computes bit-identical results.
+#[derive(Clone, Copy)]
+enum Isa {
+	Portable,
+	#[cfg(target_arch = "x86_64")]
+	Avx2,
+}
+
+impl Isa {
+	#[cfg_attr(
+		not(target_arch = "x86_64"),
+		expect(clippy::missing_const_for_fn, reason = "runtime detection on x86_64 only")
+	)]
+	fn detect() -> Self {
+		#[cfg(target_arch = "x86_64")]
+		if std::is_x86_feature_detected!("avx2") {
+			return Self::Avx2;
+		}
+		Self::Portable
+	}
+}
+
+/// `fn name(isa, args..) -> ret` runs the `#[inline(always)]` kernel `imp`
+/// compiled for `isa`. Dispatching per kernel rather than compiling the whole
+/// worker body per ISA keeps the kernels out of that body, where they compile
+/// worse.
+macro_rules! dispatched {
+	($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $imp:path;)*) => {$(
+		#[inline]
+		pub(super) fn $name(isa: Isa, $($arg: $ty),*) -> $ret {
+			fn portable($($arg: $ty),*) -> $ret {
+				$imp($($arg),*)
+			}
+			#[cfg(target_arch = "x86_64")]
+			#[target_feature(enable = "avx2")]
+			fn avx2($($arg: $ty),*) -> $ret {
+				$imp($($arg),*)
+			}
+			match isa {
+				Isa::Portable => portable($($arg),*),
+				#[cfg(target_arch = "x86_64")]
+				// SAFETY: `Isa::detect` picks AVX2 only on CPUs that have it.
+				Isa::Avx2 => unsafe { avx2($($arg),*) },
+			}
+		}
+	)*};
+}
+
+/// The hot kernels, compiled per [`Isa`].
+mod kernel {
+	use super::{Isa, Q8};
+
+	dispatched! {
+		fn q8_dot(w: &Q8, j: usize, x: &[f32]) -> f32 = Q8::dot;
+		fn dot4(a: &[f32], b: [&[f32]; 4]) -> [f32; 4] = super::dot4;
+		fn dot_f32(a: &[f32], b: &[f32]) -> f32 = super::dot_f32;
+	}
+}
+
 /// Row-major matrix of 8-bit blocks with one f32 scale per block.
 struct Q8 {
 	rows:   usize,
@@ -44,7 +106,7 @@ impl Q8 {
 	}
 
 	/// `row_j · x`.
-	#[inline]
+	#[inline(always)]
 	#[allow(
 		clippy::suboptimal_flops,
 		reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
@@ -83,7 +145,7 @@ impl Q8 {
 }
 
 /// `a · b` with lane-wise accumulators.
-#[inline]
+#[inline(always)]
 #[allow(
 	clippy::suboptimal_flops,
 	reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
@@ -101,7 +163,7 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 /// `a · b[t]` for four rows of `b` at once: independent accumulator chains
 /// keep the multiply and add pipes busy (the multi-token path is
 /// compute-bound).
-#[inline]
+#[inline(always)]
 #[allow(
 	clippy::suboptimal_flops,
 	reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
@@ -118,13 +180,22 @@ fn dot4(a: &[f32], b: [&[f32]; 4]) -> [f32; 4] {
 			}
 		}
 	}
-	acc.map(|lanes| lanes.iter().sum())
+	acc.map(|lanes| lane_sum(&lanes))
+}
+
+/// `lanes` summed in order. Out of line on purpose: [`dot4`]'s four inlined
+/// sums lead the SLP vectorizer to lay its vectors across the rows instead of
+/// along them, a shuffle per load that halves prefill throughput.
+#[inline(never)]
+fn lane_sum(lanes: &[f32; 8]) -> f32 {
+	lanes.iter().sum()
 }
 
 /// `w_j · input[l]` for every token row `l < n` of `input`, reported through
 /// `emit(l, value)`. One token uses the 8-bit dot directly; more tokens
 /// dequantize the row once into `scratch` and reuse it.
 fn row_times(
+	isa: Isa,
 	w: &Q8,
 	j: usize,
 	input: &Shared<'_>,
@@ -136,21 +207,21 @@ fn row_times(
 	// SAFETY: every caller reads a step input written before the last barrier.
 	let token = |l: usize| unsafe { input.get(l * cols..(l + 1) * cols) };
 	if n == 1 {
-		emit(0, w.dot(j, token(0)));
+		emit(0, kernel::q8_dot(isa, w, j, token(0)));
 		return;
 	}
 	let weights = &mut scratch[..cols];
 	w.dequantize_row(j, weights);
 	let mut l = 0;
 	while l + 4 <= n {
-		let values = dot4(weights, [token(l), token(l + 1), token(l + 2), token(l + 3)]);
+		let values = kernel::dot4(isa, weights, [token(l), token(l + 1), token(l + 2), token(l + 3)]);
 		for (t, value) in values.into_iter().enumerate() {
 			emit(l + t, value);
 		}
 		l += 4;
 	}
 	for l in l..n {
-		emit(l, dot_f32(weights, token(l)));
+		emit(l, kernel::dot_f32(isa, weights, token(l)));
 	}
 }
 
@@ -307,6 +378,7 @@ fn rope(x: &mut [f32], head_dim: usize, cos: &[f32], sin: &[f32]) {
 /// Dimensions of one forward pass.
 #[derive(Clone, Copy)]
 struct Pass {
+	isa:       Isa,
 	pos:       usize,
 	n:         usize,
 	keep_from: usize,
@@ -421,7 +493,7 @@ impl CpuLlama {
 			keys:     self.keys.iter_mut().map(|k| Shared::new(k)).collect(),
 			values:   self.values.iter_mut().map(|v| Shared::new(v)).collect(),
 		};
-		let pass = Pass { pos, n, keep_from, threads };
+		let pass = Pass { isa: Isa::detect(), pos, n, keep_from, threads };
 		let barrier = Barrier::new(threads);
 		let weights = &self.weights;
 		self
@@ -438,7 +510,7 @@ impl Weights {
 	#[allow(clippy::many_single_char_names, reason = "q/k/v/n/c follow the transformer notation")]
 	fn work(&self, tid: usize, pass: Pass, b: &Buffers<'_>, barrier: &Barrier) {
 		let c = &self.config;
-		let Pass { pos, n, keep_from, threads } = pass;
+		let Pass { isa, pos, n, keep_from, threads } = pass;
 		let (hidden, inter, vocab) = (c.hidden_size, c.intermediate_size, c.vocab_size);
 		let (heads, kv_heads, head_dim) =
 			(c.num_attention_heads, c.num_key_value_heads, c.head_dim());
@@ -454,7 +526,7 @@ impl Weights {
 		// `out[l][j] = w_j · input[l]` for this worker's rows of `w`.
 		let matmul = |w: &Q8, input: &Shared<'_>, out: &Shared<'_>, row: &mut [f32]| {
 			for j in share(w.rows, tid, threads) {
-				row_times(w, j, input, n, row, |l, value| {
+				row_times(isa, w, j, input, n, row, |l, value| {
 					// SAFETY: element (l, j) belongs to this worker's rows.
 					unsafe { out.set(l * w.rows + j, value) }
 				});
@@ -515,7 +587,7 @@ impl Weights {
 				scores.extend(
 					keys
 						.chunks_exact(kv_width)
-						.map(|k| dot_f32(q, &k[offset..offset + head_dim]) * scale),
+						.map(|k| kernel::dot_f32(isa, q, &k[offset..offset + head_dim]) * scale),
 				);
 				let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
 				let mut sum = 0f32;
@@ -554,8 +626,8 @@ impl Weights {
 			// finishes its activations without another step.
 			let (gate_row, up_row) = row.split_at_mut(hidden);
 			for i in share(inter, tid, threads) {
-				row_times(&layer.gate, i, &b.h, n, gate_row, |l, value| gates[l] = value);
-				row_times(&layer.up, i, &b.h, n, up_row, |l, u| {
+				row_times(isa, &layer.gate, i, &b.h, n, gate_row, |l, value| gates[l] = value);
+				row_times(isa, &layer.up, i, &b.h, n, up_row, |l, u| {
 					let g = gates[l];
 					// SAFETY: activation (l, i) belongs to this worker's rows.
 					unsafe { b.act.set(l * inter + i, g / (1.0 + (-g).exp()) * u) };
@@ -599,7 +671,7 @@ impl Weights {
 				)
 			};
 			for (o, j) in out.iter_mut().zip(rows.clone()) {
-				*o = self.embed.dot(j, h);
+				*o = kernel::q8_dot(isa, &self.embed, j, h);
 			}
 			let max = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
 			part[0] = max;

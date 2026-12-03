@@ -16,11 +16,11 @@ import {
 	assistantStop,
 	childSessionDefaults,
 	executorOptions,
-	mockCreateAgentSession,
 	sessionEvents,
 	testAgent,
 	yieldEnd,
 } from "../helpers/Ucodingagen10";
+import { mockCreateAgentSession } from "../helpers/ucodingagen9";
 
 /**
  * Contracts under test — a subagent that answers with nothing but incremental
@@ -80,6 +80,7 @@ function createMockSession(onPrompt: OnPrompt): MockSessionHandle {
 		get isRunActive() {
 			return asyncPending.value;
 		},
+		hasQueuedSteering: () => false,
 		get wakeSources() {
 			return asyncPending.value ? { jobs: ["bg_1"], agents: [], queued: false } : undefined;
 		},
@@ -136,16 +137,24 @@ describe("runSubprocess incremental yield loops", () => {
 		});
 	}
 
+	/**
+	 * A mock session for a spawn of `id`, whose session creation registers `id` as running (a revive passes the parked
+	 * ref it reuses).
+	 */
 	function runningSession(id: string, onPrompt: OnPrompt) {
 		const handle = createMockSession(onPrompt);
-		mockCreateAgentSession(handle.session);
-		AgentRegistry.global().register({
-			id,
-			displayName: id,
-			kind: "sub",
-			session: handle.session,
-			sessionFile: null,
-			status: "running",
+		mockCreateAgentSession(options => {
+			if (options.expectedAgentRef === null) {
+				AgentRegistry.global().register({
+					id,
+					displayName: id,
+					kind: "sub",
+					session: handle.session,
+					sessionFile: null,
+					status: "running",
+				});
+			}
+			return handle.session;
 		});
 		return handle;
 	}

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -33,6 +33,42 @@ describe("AssistantMessageEventStream", () => {
 		expect(stream.queue).toHaveLength(2);
 		expect(stream.queue[0]).toMatchObject({ type: "text_delta", delta: "a" });
 		expect(stream.queue[1]).toMatchObject({ type: "text_delta", delta: "b" });
+	});
+
+	it("stamps each ended thinking block's duration, on the final message's fresh blocks too", async () => {
+		let now = 1_000;
+		const clock = spyOn(performance, "now").mockImplementation(() => now);
+		try {
+			const stream = new AssistantMessageEventStream();
+			const partial = createPartial();
+			partial.content = [
+				{ type: "thinking", thinking: "" },
+				{ type: "thinking", thinking: "" },
+			];
+			stream.push({ type: "thinking_start", contentIndex: 0, partial });
+			now = 3_500;
+			stream.push({ type: "thinking_end", contentIndex: 0, content: "plan", partial });
+			expect(partial.content[0]).toMatchObject({ duration: 2_500 });
+			// The second is cut off before it ends: no time.
+			stream.push({ type: "thinking_start", contentIndex: 1, partial });
+			now = 9_000;
+			// A provider that builds its final message from fresh blocks still gets the stamps.
+			const final: AssistantMessage = {
+				...partial,
+				content: [
+					{ type: "thinking", thinking: "plan" },
+					{ type: "thinking", thinking: "more" },
+				],
+			};
+			stream.push({ type: "done", reason: "stop", message: final });
+			const result = await stream.result();
+			expect(result.content.map(block => (block.type === "thinking" ? block.duration : null))).toEqual([
+				2_500,
+				undefined,
+			]);
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	it("rejects result() when ended without a terminal value", async () => {

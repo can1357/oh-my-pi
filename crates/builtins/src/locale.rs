@@ -58,6 +58,82 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
+/// Whether the shell's locale is a UTF-8 one as GNU grep reads it. GNU sets
+/// its locale once with `setlocale(LC_ALL, "")`, which changes nothing when
+/// any category the environment names fails to load: the process then stays
+/// in the C locale whatever `LC_CTYPE` names.
+pub(crate) fn locale_is_utf8(host: &Host) -> bool {
+	ctype_is_utf8(host) && named_categories_load(host)
+}
+
+/// The categories `setlocale(LC_ALL, "")` loads, with their `newlocale` masks.
+#[cfg(unix)]
+const LOCALE_CATEGORIES: &[(&str, libc::c_int)] = &[
+	("LC_CTYPE", libc::LC_CTYPE_MASK),
+	("LC_NUMERIC", libc::LC_NUMERIC_MASK),
+	("LC_TIME", libc::LC_TIME_MASK),
+	("LC_COLLATE", libc::LC_COLLATE_MASK),
+	("LC_MONETARY", libc::LC_MONETARY_MASK),
+	("LC_MESSAGES", libc::LC_MESSAGES_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_PAPER", libc::LC_PAPER_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_NAME", libc::LC_NAME_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_ADDRESS", libc::LC_ADDRESS_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_TELEPHONE", libc::LC_TELEPHONE_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_MEASUREMENT", libc::LC_MEASUREMENT_MASK),
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	("LC_IDENTIFICATION", libc::LC_IDENTIFICATION_MASK),
+];
+
+/// Whether every locale the shell names for a category loads. Categories
+/// naming one locale share one `newlocale` call. `newlocale` searches the
+/// process's `LOCPATH`, not the shell's; where the two differ, only
+/// `LC_CTYPE` (already checked by [`ctype_is_utf8`]) is trusted, so a locale
+/// only the shell's `LOCPATH` holds is not taken for a missing one.
+#[cfg(unix)]
+fn named_categories_load(host: &Host) -> bool {
+	if !newlocale_searches_shells_locpath(host) {
+		return true;
+	}
+	let mut groups: [(&str, libc::c_int); LOCALE_CATEGORIES.len()] = [("", 0); LOCALE_CATEGORIES.len()];
+	let mut used = 0;
+	for &(category, mask) in LOCALE_CATEGORIES {
+		let Some(name) = shell_locale(host, category) else {
+			continue;
+		};
+		match groups[..used].iter_mut().find(|(group, _)| *group == name) {
+			Some((_, masks)) => *masks |= mask,
+			None => {
+				groups[used] = (name, mask);
+				used += 1;
+			},
+		}
+	}
+	groups[..used].iter().all(|&(name, mask)| locale_loadable(name, mask))
+}
+
+/// Whether the shell's `LOCPATH` is the one `newlocale` searches (the
+/// process's). Only glibc reads `LOCPATH`.
+#[cfg(unix)]
+fn newlocale_searches_shells_locpath(host: &Host) -> bool {
+	if !cfg!(all(target_os = "linux", target_env = "gnu")) {
+		return true;
+	}
+	let process = std::env::var_os("LOCPATH").filter(|path| !path.is_empty());
+	let shell = host.var("LOCPATH").filter(|path| !path.is_empty());
+	shell.map(std::ffi::OsStr::new) == process.as_deref()
+}
+
+/// Windows has no system locale to load.
+#[cfg(not(unix))]
+fn named_categories_load(_: &Host) -> bool {
+	true
+}
+
 /// Parses a locale name the way uucore parses the process one:
 /// `language_TERRITORY[.codeset][@modifier]` becomes a BCP 47 locale plus
 /// whether the codeset is UTF-8. `None` means the C locale: C/POSIX, or a name
@@ -124,6 +200,11 @@ pub(crate) fn collation_locale_failed(host: &Host) -> bool {
 /// of the whole host process.
 #[cfg(unix)]
 pub(crate) fn locale_loadable(locale: &str, mask: libc::c_int) -> bool {
+	// `newlocale` reads a name with `;` as `CATEGORY=name` pairs, copying it
+	// onto the stack first: no single locale is named that way.
+	if locale.contains(';') {
+		return false;
+	}
 	let Ok(locale) = std::ffi::CString::new(locale) else {
 		return false;
 	};
@@ -210,6 +291,39 @@ mod tests {
 		}
 		for name in ["en_US", "en_US.ISO-8859-1", "de_DE@euro"] {
 			assert!(!codeset_is_utf8(name), "{name}");
+		}
+	}
+
+	/// `grep` stays in the C locale when any category the shell names cannot
+	/// load, as GNU's `setlocale(LC_ALL, "")` does; `LC_ALL` overrides every
+	/// category, and an empty variable is unset. Failure mode: `é` counted as
+	/// a letter where GNU grep counts it as two bytes.
+	#[cfg(unix)]
+	#[test]
+	fn an_unloadable_category_leaves_the_c_locale() {
+		use super::{locale_is_utf8, locale_loadable};
+		use crate::host::Host;
+
+		const MISSING: &str = "xx_YY.UTF-8";
+		let ask = |env: &[(&str, &str)]| {
+			let (mut host, _) = Host::for_test("probe", "", "/");
+			for (key, value) in env {
+				host.set_test_var(key, value);
+			}
+			locale_is_utf8(&host)
+		};
+		if !ask(&[("LC_ALL", "C.UTF-8")]) || locale_loadable(MISSING, libc::LC_COLLATE_MASK) {
+			eprintln!("skipping: needs C.UTF-8 and a C library that refuses {MISSING}");
+			return;
+		}
+		for (env, expected) in [
+			(&[("LC_CTYPE", "C.UTF-8")][..], true),
+			(&[("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING)], false),
+			(&[("LC_CTYPE", "C.UTF-8"), ("LANG", MISSING)], false),
+			(&[("LC_ALL", "C.UTF-8"), ("LC_COLLATE", MISSING)], true),
+			(&[("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "")], true),
+		] {
+			assert_eq!(ask(env), expected, "{env:?}");
 		}
 	}
 }
