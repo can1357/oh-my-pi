@@ -635,6 +635,7 @@ export async function executeWithKernelBase<
 					shieldedSignal: abortShield.signal,
 					emitStatus,
 					onReply: options.onReply,
+					onText: text => sink.push(text),
 					onFileChange: options.onFileChange,
 					syncFileChanges: options.syncFileChanges,
 					abortRequested: () => {
@@ -666,9 +667,11 @@ export async function executeWithKernelBase<
 			const timedOut = result.timedOut || abortShield.timedOut;
 			const annotation = timedOut
 				? formatKernelTimeoutAnnotation(executionTimeoutMs ?? options?.idleTimeoutMs, result.kernelKilled ?? false)
-				: result.kernelKilled && !abortShield.abortRequested
-					? "kernel died mid-cell; completion uncertain, not replayed"
-					: undefined;
+				: !result.kernelKilled
+					? undefined
+					: abortShield.abortRequested
+						? "interrupted; kernel killed, state gone"
+						: "kernel died mid-cell; completion uncertain, not replayed";
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,
