@@ -1,6 +1,7 @@
 // A snapcompact archive rendered under GPT keeps its `¶think:` reasoning, which Claude refuses to replay
 // (`reasoning_extraction`): a switch, resume, or side request bringing Claude to it must send its no-reasoning view.
-// A model without image input must get the archive's kept text in place of frames. The original stays intact.
+// A model without image input must get the archive's kept text in place of frames, as must one whose catalog rule says
+// it reads that text better (DeepSeek V4.1 Flash). The original stays intact.
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -24,7 +25,14 @@ const EXTENSION_SUMMARY = `Earlier work, summarized by an extension: ${EXTENSION
 const gpt = getBundledModel("openai", "gpt-5.4")!;
 const claude = getBundledModel("anthropic", "claude-opus-5-5")!;
 const deepseek = getBundledModel("fireworks", "deepseek-v4-flash")!; // No image input.
+// Takes image input, but reads an archive's text better than its frames (catalog `snapcompact-text-archive`).
+const deepseekFlash = getBundledModel("opencode-go", "deepseek-v4.1-flash")!;
 const textOnlyClaude: Model = { ...claude, input: ["text"] };
+const IMAGE = {
+	type: "image",
+	mimeType: "image/png",
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+} as const;
 
 interface Reader extends Pick<harness.TestSession, "session" | "mock" | "sessionManager"> {
 	original: snapcompact.CompactionResult;
@@ -114,15 +122,20 @@ async function turn(reader: Reader, model: Model | undefined, expected: Expected
 	return { text, images };
 }
 
-function startSession(sessionManager: SessionManager, model: Model): harness.TestSession {
+function startSession(
+	sessionManager: SessionManager,
+	model: Model,
+	settings?: Record<string, unknown>,
+): harness.TestSession {
 	const registry = harness.createTestRegistry();
-	for (const provider of ["openai", "fireworks"]) registry.authStorage.keys.setRuntime(provider, "test-key");
+	for (const provider of ["openai", "fireworks", "opencode-go"])
+		registry.authStorage.keys.setRuntime(provider, "test-key");
 	const mock = { handler: { content: ["ok"] } };
-	return harness.createTestSession({ model, sessionManager, registry, mock, agent: { convertToLlm } });
+	return harness.createTestSession({ model, sessionManager, registry, mock, settings, agent: { convertToLlm } });
 }
 
-/** Seeds a GPT-rendered archive (`summary` replaces its summary, as an extension may) and starts `model` on it. */
-async function setup(model: Model, summary?: string, sessionManager = SessionManager.inMemory()): Promise<Reader> {
+/** Seeds a GPT-rendered archive into `sessionManager` (`summary` replaces its summary, as an extension may). */
+async function seedArchive(sessionManager: SessionManager, summary?: string) {
 	const keptId = sessionManager.appendMessage({ role: "user", content: "Kept turn.", timestamp: Date.now() });
 	const filler = "the quick brown fox jumps over the lazy dog. ".repeat(20);
 	const messagesToSummarize = Array.from({ length: 40 }, (_, i): Message[] => [
@@ -147,7 +160,13 @@ async function setup(model: Model, summary?: string, sessionManager = SessionMan
 		method: "snapcompact",
 	});
 	sessionManager.appendMessage(gptReply([{ type: "text", text: "Kept reply." }]));
-	return { ...startSession(sessionManager, model), original, archive };
+	return { original, archive };
+}
+
+/** Seeds a GPT-rendered archive (`summary` replaces its summary, as an extension may) and starts `model` on it. */
+async function setup(model: Model, summary?: string, sessionManager = SessionManager.inMemory()): Promise<Reader> {
+	const seeded = await seedArchive(sessionManager, summary);
+	return { ...startSession(sessionManager, model), ...seeded };
 }
 
 describe("snapcompact archive read by another model", () => {
@@ -264,5 +283,33 @@ describe("snapcompact archive read by another model", () => {
 		expect(text.length).toBeLessThan(reader.archive.text!.length);
 
 		await turn(reader, deepseek, { contains: [imagedReply(reader.archive)], absent: [OMITTED], frames: "none" });
+	});
+
+	it("sends DeepSeek V4.1 Flash the archive's text in place of its frames, and the user's image as an image", async () => {
+		const reader = await setup(gpt);
+
+		await reader.session.setModel(deepseekFlash);
+		await reader.session.prompt("What is in this image?", { images: [IMAGE] });
+		const { text, images } = requestContent(reader.mock.calls.at(-1)?.context.messages);
+		// The image the user attached; no archive frames beside it.
+		expect(images).toHaveLength(1);
+		expectText(text, [...TEXT_WITH_REASONING.contains!, imagedReply(reader.archive)], TEXT_WITH_REASONING.absent);
+		expectOriginalIntact(reader);
+	});
+
+	it("judges DeepSeek V4.1 Flash's first pass after a resume against the archive text it reads", async () => {
+		const sessionManager = SessionManager.inMemory();
+		await seedArchive(sessionManager);
+		sessionManager.appendMessage({ role: "user", content: "A newer task. ".repeat(100), timestamp: Date.now() });
+		sessionManager.appendMessage(gptReply([{ type: "text", text: "New task done." }]));
+		sessionManager.appendMessage({ role: "user", content: "Current turn.", timestamp: Date.now() });
+		// No model call yet, so the live summary still carries GPT's frames.
+		const { session } = startSession(sessionManager, deepseekFlash, {
+			"compaction.keepRecentTokens": 1,
+			"compaction.thresholdTokens": 60_000,
+		});
+
+		await session.compact(undefined, { mode: "snapcompact" });
+		expect(sessionManager.getBranch().filter(entry => entry.type === "compaction")).toHaveLength(2);
 	});
 });

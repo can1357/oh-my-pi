@@ -191,6 +191,42 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(atPrice.frames).toBeLessThan(SEEDED);
 	});
 
+	it("rebuilds a reader of the archive's text at the text each frame holds", async () => {
+		// DeepSeek V4.1 Flash reads the archive's text in place of its frames (catalog `snapcompact-text-archive`).
+		const model = pinnedModel("opencode-go", "deepseek-v4.1-flash");
+		const shape = snapcompact.resolveShape(model);
+		const textPerFrame = Math.ceil((snapcompact.geometry(shape).capacity * 1.15) / 4);
+		// A kept tool result before the archive leaves room for fewer text-priced frames than the
+		// host's image budget (5) allows, so the frame price, not that cap, decides the count.
+		const { session, userId, compact } = await setup({
+			model,
+			kept: { text: "kept output line\n".repeat(5_000), beforeArchive: true },
+		});
+		const keptTokens = session.sessionManager
+			.getBranch()
+			.reduce(
+				(sum, entry) =>
+					entry.type === "message" ? sum + session.agent.tokenizer.countMessage(entry.message) : sum,
+				0,
+			);
+		// The 80% band of the 60k trigger, less fixed context, the kept entries, text edges and summary template.
+		const budget =
+			Math.floor(60_000 * 0.8) -
+			computeNonMessageTokens(session, session.agent.tokenizer, session.settings.revision) -
+			keptTokens -
+			Math.ceil((2 * snapcompact.geometry(shape).capacity * 1.15) / 4) -
+			2000;
+		compact.mockResolvedValue(archiveResult(userId, 1));
+		await maintain(session);
+
+		const frames = compact.mock.calls.at(-1)?.[1]?.maxFrames ?? 0;
+		expect(frames).toBe(Math.floor(budget / textPerFrame));
+		expect(frames).toBeGreaterThan(0);
+		expect(frames).toBeLessThan(
+			Math.min(snapcompact.providerFrameBudget(model), budget / snapcompact.plannedFrameTokens(shape)),
+		);
+	});
+
 	it("rebuilds the just-written archive when a completed pass dead-ends on its own frames", async () => {
 		// POST-PASS shape (seen live on 17.0.8): the archive the pass just wrote is itself the over-budget cost.
 		const { session, userId, shake, compact, noticesWith } = await setup({ hookArchive: true });
