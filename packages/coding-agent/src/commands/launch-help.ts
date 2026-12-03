@@ -76,7 +76,7 @@ export const launchHelp = {
 		"from-codex": Flags.boolean({ description: "Import a Codex session into OMP" }),
 		"session-dir": Flags.string({ description: "Directory for session storage and lookup" }),
 		"session-id": Flags.string({
-			description: "Start a new session with this ID (a lowercase UUID no other session uses)",
+			description: "Open the session with this ID (a lowercase UUID), or start one under it",
 		}),
 		"no-session": Flags.boolean({ description: "Don't save session (ephemeral)" }),
 		models: Flags.string({

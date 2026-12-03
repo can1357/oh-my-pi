@@ -122,7 +122,9 @@ import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import {
 	assertSessionIdAvailable,
+	assertSessionIdFormat,
 	findSessionContinuation,
+	hasSessionFile,
 	type PickerListing,
 	readSessionInfo,
 	resolveResumeTarget,
@@ -992,16 +994,21 @@ function sessionNotFound(sessionArg: string): SessionResolutionError {
 	return new SessionResolutionError(`Session "${sessionArg}" not found.`, SESSION_NOT_FOUND_HINT);
 }
 
-const SESSION_ID_HINT = "--session-id starts a new session; resume an existing one with `omp --resume <id>`.";
+const SESSION_ID_HINT =
+	"--session-id opens the session carrying a lowercase UUID, or starts one under it; `--fork` and `--no-session` only start one.";
 
 /**
- * Refuses `--session-id` beside a flag that resumes a session, or naming an id that is not a lowercase UUID or
- * that a session already carries.
+ * Makes `--session-id <id>` naming a saved session a `--resume <id>`, so the launch opens that session as `--resume`
+ * does: only in `--session-dir` when given, else this project's sessions, then every project's. An unused id stays
+ * to start a new session under it, as it always does with `--fork` and `--no-session`. Runs before startup reads
+ * which session the launch selects; repeated calls change nothing.
+ * @throws SessionResolutionError beside `--continue`, `--resume` or `--restore`, or for an id that is not a
+ *   lowercase UUID or that it cannot start: a session outside `--session-dir`, the `--fork`/`--no-session` target,
+ *   or a running process before its first write already carries it.
  */
-async function assertSessionIdArg(
-	parsed: Pick<Args, "continue" | "noSession" | "resume" | "sessionDir">,
-	sessionId: string,
-): Promise<void> {
+export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<void> {
+	const { sessionId } = parsed;
+	if (sessionId === undefined) return;
 	if (parsed.continue || parsed.resume !== undefined) {
 		throw new SessionResolutionError(
 			"--session-id cannot be combined with --continue, --resume, or --restore",
@@ -1009,7 +1016,14 @@ async function assertSessionIdArg(
 		);
 	}
 	try {
-		await assertSessionIdAvailable(sessionId, parsed.noSession ? undefined : parsed.sessionDir);
+		assertSessionIdFormat(sessionId);
+		const opens = !parsed.fork && !parsed.noSession;
+		if (opens && (await hasSessionFile(sessionId, parsed.sessionDir))) {
+			parsed.resume = sessionId;
+			parsed.sessionId = undefined;
+			return;
+		}
+		await assertSessionIdAvailable(sessionId, parsed.sessionDir);
 	} catch (err) {
 		if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
 		throw err;
@@ -1294,8 +1308,8 @@ export async function createSessionManager(
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
+	await normalizeSessionIdArg(parsed, cwd);
 	const { sessionDir, sessionId } = parsed;
-	if (sessionId !== undefined) await assertSessionIdArg(parsed, sessionId);
 	if (parsed.fork) {
 		if (parsed.noSession) throw new SessionResolutionError("--fork requires session persistence");
 		const forkSource = parsed.fork;
@@ -1949,6 +1963,7 @@ export async function runRootCommand(
 		let scopedModels = await logger.time("resolveModelScope", resolveStartupScopedModels);
 
 		normalizeContinueSessionArgs(parsedArgs, rawArgs);
+		await exitOnSessionResolutionError(() => normalizeSessionIdArg(parsedArgs, cwd));
 
 		const explicitSessionSelection = Boolean(
 			parsedArgs.continue ||

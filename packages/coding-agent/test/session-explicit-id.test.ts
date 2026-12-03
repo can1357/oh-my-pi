@@ -62,13 +62,17 @@ async function launch(overrides: Partial<Args>): Promise<SessionManager> {
 }
 
 describe("--session-id", () => {
-	it("starts a new session under the id, which --resume <id> reopens", async () => {
+	it("starts a new session under an unused id, and opens it when launched with the id again", async () => {
 		const file = await persistAndClose(await launch({ sessionId: ID }));
 		expect(path.basename(file)).toEndWith(`_${ID}.jsonl`);
 
-		const resumed = await launch({ resume: ID });
-		expect(resumed.getSessionId()).toBe(ID);
-		expect(resumed.getSessionFile()).toBe(file);
+		const parsed = args({ sessionDir, sessionId: ID });
+		const reopened = await createSessionManager(parsed, cwd, stubSettings);
+		if (reopened) opened.push(reopened);
+		expect(reopened?.getSessionFile()).toBe(file);
+		expect(reopened?.getEntries()).toHaveLength(1);
+		// Startup then carries on as `--resume <id>`: it restores the session's model and project.
+		expect(parsed).toMatchObject({ resume: ID, sessionId: undefined });
 	});
 
 	it("names the --fork copy, keeping the source as its parent", async () => {
@@ -84,39 +88,57 @@ describe("--session-id", () => {
 		expect(manager.getSessionId()).toBe(ID);
 	});
 
-	it.each<{ label: string; arrange: () => Promise<unknown>; sessionId: string; message: string }>([
-		{
-			label: "an id a saved session carries",
-			arrange: () => persistAndClose(SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID })),
-			sessionId: ID,
-			message: `Session id ${ID} is already in use.`,
-		},
+	const saveUnder = (sessionId: string) =>
+		persistAndClose(SessionManager.create(cwd, sessionDir, undefined, { sessionId }));
+	const taken = `Session id ${ID} is already in use.`;
+	it.each<{ label: string; arrange: () => Promise<Partial<Args>>; sessionId: string; message: string }>([
 		{
 			label: "an id a live session holds before writing anything",
-			arrange: async () => opened.push(SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID })),
+			arrange: async () => {
+				opened.push(SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID }));
+				return {};
+			},
 			sessionId: ID,
-			message: `Session id ${ID} is already in use.`,
+			message: taken,
+		},
+		{
+			label: "a --fork into an id a saved session carries",
+			arrange: async () => {
+				await saveUnder(ID);
+				return { fork: await saveUnder(OTHER_ID) };
+			},
+			sessionId: ID,
+			message: taken,
+		},
+		{
+			label: "a --no-session session under an id a saved session carries",
+			arrange: async () => {
+				await saveUnder(ID);
+				return { noSession: true };
+			},
+			sessionId: ID,
+			message: taken,
 		},
 		{
 			label: "an id that is not a lowercase UUID",
-			arrange: async () => {},
+			arrange: async () => ({}),
 			sessionId: ID.toUpperCase(),
 			message: `Session id "${ID.toUpperCase()}" is not a lowercase UUID.`,
 		},
 		{
 			label: "a path-like id",
-			arrange: async () => {},
+			arrange: async () => ({}),
 			sessionId: "../escape",
 			message: 'Session id "../escape" is not a lowercase UUID.',
 		},
 	])("refuses $label as a hinted CLI error, writing no session", async ({ arrange, sessionId, message }) => {
-		await arrange();
+		const overrides = await arrange();
 		const before = await fsp.readdir(sessionDir).catch(() => []);
-		const caught = await createSessionManager(args({ sessionDir, sessionId }), cwd, stubSettings).catch(
+		const caught = await createSessionManager(args({ sessionDir, sessionId, ...overrides }), cwd, stubSettings).catch(
 			(err: unknown) => err,
 		);
 		expect(caught).toBeInstanceOf(SessionResolutionError);
-		expect(caught).toMatchObject({ message, hint: expect.stringContaining("omp --resume <id>") });
+		expect(caught).toMatchObject({ message, hint: expect.stringContaining("--session-id") });
 		expect(await fsp.readdir(sessionDir).catch(() => [])).toEqual(before);
 	});
 
