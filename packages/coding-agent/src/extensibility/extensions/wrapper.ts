@@ -24,6 +24,7 @@ import {
 	truncateForPrompt,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
+import { earlierCalls, OBSERVED_BY } from "../../tools/earlier-calls";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
@@ -580,7 +581,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		if (!approvalCheck.required && !(acpBypass && context?.acpPrompted === true)) {
 			let refusal: string | undefined;
 			try {
-				refusal = await this.runner.runToolGuard?.(this.tool, resolvedArgs, resolved.tier, signal);
+				// The calls of one message start together: the guard judges this one only once the earlier calls
+				// it observes have run, against the files and links they leave.
+				refusal = await this.runner.runToolGuard?.(this.tool, resolvedArgs, resolved.tier, signal, () =>
+					earlierCalls(context, signal, OBSERVED_BY[resolved.tier]),
+				);
 			} catch (err) {
 				cancelPreflight();
 				throw err;

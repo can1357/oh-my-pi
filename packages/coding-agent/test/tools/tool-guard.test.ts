@@ -205,6 +205,23 @@ describe("tool guard", () => {
 		]);
 	});
 
+	it("judges a call only once the batch's earlier calls it observes have run", async () => {
+		const judge = fakeJudge({ destroys_data: 1 }, 0);
+		const { guard } = guardWith(judge);
+		const link = path.join(cwd, "up");
+		const { promise: settled, resolve } = Promise.withResolvers<void>();
+		// An earlier call of the batch links `up` out of the working directory.
+		const earlier = () => settled.then(() => fs.symlinkSync(os.tmpdir(), link));
+
+		const refusal = guard.check(write, { path: path.join(link, "hook.sh") }, "write", undefined, earlier);
+		await Bun.sleep(0);
+		expect(judge.requests).toHaveLength(0);
+		resolve();
+
+		// Read after the link exists, the write lands outside the working directory and is judged.
+		expect(await refusal).toContain("`destroys_data`");
+	});
+
 	it("never asks the judge about calls that cannot do harm", async () => {
 		const judge = fakeJudge({ destroys_data: 1 }, 0);
 		const { guard } = guardWith(judge);

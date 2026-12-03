@@ -168,7 +168,14 @@ export interface ToolCallPreflight {
  * refusal shown to the model in place of the result, or undefined to run the call.
  */
 export interface ToolCallGuard {
-	check(tool: AgentTool, args: unknown, tier: ToolTier, signal?: AbortSignal): Promise<string | undefined>;
+	/** `earlier` waits for the batch's earlier calls this call observes; a guard that judges awaits it first. */
+	check(
+		tool: AgentTool,
+		args: unknown,
+		tier: ToolTier,
+		signal?: AbortSignal,
+		earlier?: () => Promise<void> | undefined,
+	): Promise<string | undefined>;
 }
 
 export const EXTENSION_HANDLER_TIMEOUT_MS = 30_000;
@@ -860,8 +867,9 @@ export class ExtensionRunner {
 		args: unknown,
 		tier: ToolTier,
 		signal?: AbortSignal,
+		earlier?: () => Promise<void> | undefined,
 	): Promise<string | undefined> {
-		return this.#toolGuard?.check(tool, args, tier, signal);
+		return this.#toolGuard?.check(tool, args, tier, signal, earlier);
 	}
 
 	async runToolCallPreflightBefore(

@@ -882,9 +882,17 @@ export class ToolGuard {
 	}
 
 	/** The refusal shown to the model in place of the call's result; undefined lets the call run. */
-	async check(tool: AgentTool, args: unknown, tier: ToolTier, signal?: AbortSignal): Promise<string | undefined> {
+	async check(
+		tool: AgentTool,
+		args: unknown,
+		tier: ToolTier,
+		signal?: AbortSignal,
+		earlier?: () => Promise<void> | undefined,
+	): Promise<string | undefined> {
 		const settings = this.#host.settings;
 		if (!guardEnabled(settings)) return undefined;
+		// Targets, links and scripts are read as the batch's earlier calls leave them.
+		await earlier?.();
 		const cwd = this.#host.cwd();
 		let targets: readonly string[] | undefined;
 		try {
