@@ -124,7 +124,7 @@ export function providerRoleCandidatePool(
  * entries across settings.
  */
 export function getKnownRoleIds(settings: Settings): string[] {
-	const roles: string[] = MODEL_ROLE_IDS.filter(role => !MODEL_ROLES[role].hidden);
+	const roles: string[] = [...MODEL_ROLE_IDS];
 	const seen = new Set<string>(roles);
 	const addRole = (role: string) => {
 		if (seen.has(role)) return;
@@ -153,7 +153,7 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 			tag: builtIn?.tag,
 			name: configured.name || builtIn?.name || role,
 			color: configured.color && isForegroundKey(configured.color) ? configured.color : builtIn?.color,
-			hidden: configured.hidden ?? builtIn?.hidden,
+			hidden: configured.hidden,
 			accepts: builtIn?.accepts ?? acceptsChat,
 			section: builtIn?.section ?? "chat",
 		};
