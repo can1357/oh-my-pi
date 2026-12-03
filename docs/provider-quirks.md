@@ -538,7 +538,7 @@ Cursor's integration in `packages/ai` operates over an HTTP/2 Connect RPC transp
 ### Auth & usage
 
 - **Credentials & Headers**:
-   - Authenticates via `CURSOR_ACCESS_TOKEN` sent in `Authorization: Bearer <token>`.
+   - Authenticates via `CURSOR_ACCESS_TOKEN` sent in `Authorization: Bearer <token>`. The value must be a session access token (from `/login`, or the `accessToken` of a `POST https://api2.cursor.sh/auth/exchange_user_api_key` response); a raw dashboard user API key gets `NOT_LOGGED_IN`, and an env-supplied token is never refreshed.
    - Client headers: `x-ghost-mode: true`, `x-cursor-client-version: cli-2026.07.23-e383d2b`, `x-cursor-client-type: cli`, `x-request-id`.
 - **PKCE OAuth & Polling**:
    - Deep-link PKCE login generates verifier/challenge and redirects to `https://cursor.com/loginDeepControl`.
@@ -554,7 +554,7 @@ Cursor's integration in `packages/ai` operates over an HTTP/2 Connect RPC transp
 
 ### Catalog model handling
 
-- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-high`. Environment keys: `CURSOR_ACCESS_TOKEN`.
+- **Provider entry (`cursor`)**: `packages/catalog/src/compat/rules/providers/cursor.kdl` declares default model `claude-opus-5-high`. Environment keys: `CURSOR_ACCESS_TOKEN`. The `discovery` block's `CURSOR_API_KEY` is read only by `packages/catalog/scripts/generate-models.ts` when regenerating the bundled catalog, never at runtime.
 - **Cache Provider ID (`packages/catalog/src/provider-models/cache-provider-id.ts`)**:
    - Returns `"cursor:max-mode-v3"` to ensure context window cache invalidation.
 - **Model Discovery (`packages/catalog/src/discovery/cursor.ts`)**:
