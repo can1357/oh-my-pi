@@ -362,7 +362,25 @@ describe("YieldTool", () => {
 			const section = await tool.execute("call-section", { type: ["findings"], data: "one finding" } as never);
 			expect(section.details?.status).toBe("success");
 			const finalize = await tool.execute("call-finalize", { type } as never);
-			expect(finalize.details).toEqual({ data: undefined, status: "success", error: undefined, type: "result" });
+			expect(finalize.details).toMatchObject({
+				data: undefined,
+				assembledData: { findings: ["one finding"] },
+				status: "success",
+				type: "result",
+			});
+		});
+
+		it("keeps data-less finalize snapshots separate from later accepted sections", async () => {
+			const tool = makeTool();
+			const first = await tool.execute("notes-1", { type: ["notes"], data: ["first"] } as never);
+			await tool.execute("notes-2", { type: ["notes"], data: "second" } as never);
+			const snapshot = await tool.execute("result-1", { type: "result" } as never);
+			await tool.execute("notes-3", { type: ["notes"], data: "third" } as never);
+			const latest = await tool.execute("result-2", { type: "result" } as never);
+			expect(first.details?.data).toEqual(["first"]);
+			expect(snapshot.details?.assembledData).toEqual({ notes: ["first", "second"] });
+			expect(latest.details?.assembledData).toEqual({ notes: ["first", "second", "third"] });
+			expect(latest.details?.data).toBeUndefined();
 		});
 	});
 

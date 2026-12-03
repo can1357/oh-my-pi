@@ -1220,7 +1220,7 @@ export async function finishChatSpan(
 			serviceTier: options.serviceTier,
 			stepNumber: options.stepNumber,
 			usage: message.usage,
-			applied: cost,
+			cost,
 			headers: options.responseHeaders,
 		}).catch(err => {
 			emitTelemetryWarning(telemetry, {
@@ -1436,15 +1436,6 @@ function applyGatewayAttributes(
 	}
 }
 
-interface AppliedCostEstimate {
-	readonly costUsd: number | undefined;
-	readonly inputUsd: number | undefined;
-	readonly outputUsd: number | undefined;
-	readonly cacheReadUsd?: number;
-	readonly cacheWriteUsd?: number;
-	readonly costUnavailableReason: string | undefined;
-}
-
 function applyCostEstimate(
 	telemetry: AgentTelemetry | undefined,
 	span: Span,
@@ -1452,8 +1443,8 @@ function applyCostEstimate(
 	serviceTier: ServiceTier | undefined,
 	stepNumber: number | undefined,
 	modelId: string | undefined,
-): AppliedCostEstimate {
-	if (!telemetry) return EMPTY_COST;
+): CostEstimate | undefined {
+	if (!telemetry) return;
 	return applyCostEstimateForUsage(telemetry, span, {
 		model: message.model,
 		modelId,
@@ -1475,11 +1466,11 @@ function applyCostEstimateForUsage(
 		readonly stepNumber: number | undefined;
 		readonly usage: Usage | undefined;
 	},
-): AppliedCostEstimate {
+): CostEstimate | undefined {
 	const estimator = telemetry.config.costEstimator;
-	if (!estimator || !input.usage) return EMPTY_COST;
+	if (!estimator || !input.usage) return;
 	const provider = normalizeProviderName(telemetry, input.provider);
-	if (!provider) return EMPTY_COST;
+	if (!provider) return;
 	const usage = buildUsageSnapshot(input.usage);
 	let result: CostEstimate | undefined;
 	try {
@@ -1498,69 +1489,45 @@ function applyCostEstimateForUsage(
 			message: "costEstimator threw; omitting cost telemetry",
 			error: err,
 		});
-		return EMPTY_COST;
+		return;
 	}
-	if (!result) return EMPTY_COST;
-	if ("unavailable" in result) {
-		span.setAttribute(OmpGenAIAttr.CostUnavailableReason, result.unavailable);
-		const cost: AppliedCostEstimate = {
-			costUsd: undefined,
-			inputUsd: undefined,
-			outputUsd: undefined,
-			costUnavailableReason: result.unavailable,
-		};
-		emitCostDelta(telemetry, {
-			agent: normalizedTelemetryAgent(telemetry),
-			conversationId: telemetry.conversationId,
-			costUsd: undefined,
-			costUnavailableReason: result.unavailable,
-			inputUsd: undefined,
-			model: input.model,
-			outputUsd: undefined,
-			provider,
-			serviceTier: input.serviceTier,
-			stepNumber: input.stepNumber,
-			usage,
-		});
-		return cost;
+	if (!result) return;
+
+	const estimate = "usd" in result ? result : undefined;
+	const unavailable = "unavailable" in result ? result.unavailable : undefined;
+	if (estimate) {
+		span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, estimate.usd);
+		if (estimate.inputUsd !== undefined) span.setAttribute(OmpGenAIAttr.CostInputUsd, estimate.inputUsd);
+		if (estimate.outputUsd !== undefined) span.setAttribute(OmpGenAIAttr.CostOutputUsd, estimate.outputUsd);
+		applyOpenInferenceCost(span, estimate);
+	} else if (unavailable !== undefined) {
+		span.setAttribute(OmpGenAIAttr.CostUnavailableReason, unavailable);
 	}
-	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, result.usd);
-	if (result.inputUsd != null) span.setAttribute(OmpGenAIAttr.CostInputUsd, result.inputUsd);
-	if (result.outputUsd != null) span.setAttribute(OmpGenAIAttr.CostOutputUsd, result.outputUsd);
-	applyOpenInferenceCost(span, result);
-	const cost: AppliedCostEstimate = {
-		costUsd: result.usd,
-		inputUsd: result.inputUsd,
-		outputUsd: result.outputUsd,
-		cacheReadUsd: result.cacheReadUsd,
-		cacheWriteUsd: result.cacheWriteUsd,
-		costUnavailableReason: undefined,
-	};
 	emitCostDelta(telemetry, {
 		agent: normalizedTelemetryAgent(telemetry),
 		conversationId: telemetry.conversationId,
-		costUsd: result.usd,
-		costUnavailableReason: undefined,
-		inputUsd: result.inputUsd,
+		costUsd: estimate?.usd,
+		costUnavailableReason: unavailable,
+		inputUsd: estimate?.inputUsd,
 		model: input.model,
-		outputUsd: result.outputUsd,
+		outputUsd: estimate?.outputUsd,
 		provider,
 		serviceTier: input.serviceTier,
 		stepNumber: input.stepNumber,
 		usage,
 	});
-	return cost;
+	return result;
 }
 
 function applyOpenInferenceCost(span: Span, cost: Extract<CostEstimate, { usd: number }>): void {
 	const { usd, inputUsd, outputUsd, cacheReadUsd, cacheWriteUsd } = cost;
 	span.setAttribute("llm.cost.total", usd);
-	if (inputUsd != null) {
+	if (inputUsd !== undefined) {
 		span.setAttribute("llm.cost.prompt", inputUsd + (cacheReadUsd ?? 0) + (cacheWriteUsd ?? 0));
 	}
-	if (outputUsd != null) span.setAttribute("llm.cost.completion", outputUsd);
-	if (cacheReadUsd != null) span.setAttribute("llm.cost.prompt_details.cache_read", cacheReadUsd);
-	if (cacheWriteUsd != null) span.setAttribute("llm.cost.prompt_details.cache_write", cacheWriteUsd);
+	if (outputUsd !== undefined) span.setAttribute("llm.cost.completion", outputUsd);
+	if (cacheReadUsd !== undefined) span.setAttribute("llm.cost.prompt_details.cache_read", cacheReadUsd);
+	if (cacheWriteUsd !== undefined) span.setAttribute("llm.cost.prompt_details.cache_write", cacheWriteUsd);
 }
 
 function buildUsageSnapshot(usage: Usage): ChatUsageSnapshot {
@@ -1600,7 +1567,7 @@ async function emitChatUsage(
 		readonly serviceTier: ServiceTier | undefined;
 		readonly stepNumber: number | undefined;
 		readonly usage: Usage | undefined;
-		readonly applied: AppliedCostEstimate;
+		readonly cost: CostEstimate | undefined;
 		readonly headers: Readonly<Record<string, string>> | undefined;
 	},
 ): Promise<void> {
@@ -1616,7 +1583,7 @@ async function emitChatUsage(
 		provider: normalizeProviderName(telemetry, input.provider),
 		serviceTier: input.serviceTier,
 		usage: buildUsageSnapshot(input.usage),
-		cost: costEstimateFromApplied(input.applied),
+		cost: input.cost,
 		attributes: resolveDynamicAttributes(
 			telemetry,
 			buildTelemetryAttributeContext(telemetry, input.operation === GenAIOperation.Judgment ? "judgment" : "chat", {
@@ -1635,29 +1602,6 @@ async function emitChatUsage(
 		});
 	}
 }
-
-function costEstimateFromApplied(applied: AppliedCostEstimate): CostEstimate | undefined {
-	if (applied.costUsd != null) {
-		return {
-			usd: applied.costUsd,
-			inputUsd: applied.inputUsd,
-			outputUsd: applied.outputUsd,
-			...(applied.cacheReadUsd != null ? { cacheReadUsd: applied.cacheReadUsd } : {}),
-			...(applied.cacheWriteUsd != null ? { cacheWriteUsd: applied.cacheWriteUsd } : {}),
-		};
-	}
-	if (applied.costUnavailableReason != null) {
-		return { unavailable: applied.costUnavailableReason };
-	}
-	return undefined;
-}
-
-const EMPTY_COST: AppliedCostEstimate = Object.freeze({
-	costUsd: undefined,
-	inputUsd: undefined,
-	outputUsd: undefined,
-	costUnavailableReason: undefined,
-});
 
 function mapStopReason(reason: StopReason | undefined): string | undefined {
 	switch (reason) {
@@ -1736,7 +1680,7 @@ export async function recordManualChatTelemetry(
 	applyUsageAttributes(span, options.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.model.baseUrl);
 	if (telemetry) {
-		const applied = applyCostEstimateForUsage(telemetry, span, {
+		const cost = applyCostEstimateForUsage(telemetry, span, {
 			model: options.responseModel ?? options.model.id,
 			modelId: options.model.id,
 			provider: options.model.provider,
@@ -1751,7 +1695,7 @@ export async function recordManualChatTelemetry(
 			serviceTier: options.serviceTier,
 			stepNumber: options.stepNumber,
 			usage: options.usage,
-			applied,
+			cost,
 			headers: options.responseHeaders,
 		}).catch(err => {
 			emitTelemetryWarning(telemetry, {
@@ -1842,20 +1786,15 @@ export async function recordJudgmentTelemetry(
 	span.setAttribute(OmpGenAIAttr.CostEstimatedUsd, cost.total);
 	span.setAttribute(OmpGenAIAttr.CostInputUsd, cost.input);
 	span.setAttribute(OmpGenAIAttr.CostOutputUsd, cost.output);
-	applyOpenInferenceCost(span, {
+	const estimate = {
 		usd: cost.total,
 		inputUsd: cost.input,
 		outputUsd: cost.output,
 		cacheReadUsd: cost.cacheRead,
 		cacheWriteUsd: cost.cacheWrite,
-	});
+	};
+	applyOpenInferenceCost(span, estimate);
 	if (options.usage.totalTokens > 0 || cost.total > 0) {
-		const applied: AppliedCostEstimate = {
-			costUsd: cost.total,
-			inputUsd: cost.input,
-			outputUsd: cost.output,
-			costUnavailableReason: undefined,
-		};
 		emitCostDelta(telemetry, {
 			agent: normalizedTelemetryAgent(telemetry),
 			conversationId: telemetry.conversationId,
@@ -1864,9 +1803,9 @@ export async function recordJudgmentTelemetry(
 			model,
 			serviceTier: undefined,
 			usage: buildUsageSnapshot(options.usage),
-			costUsd: applied.costUsd,
-			inputUsd: applied.inputUsd,
-			outputUsd: applied.outputUsd,
+			costUsd: cost.total,
+			inputUsd: cost.input,
+			outputUsd: cost.output,
 			costUnavailableReason: undefined,
 		});
 		await emitChatUsage(telemetry, span, {
@@ -1876,7 +1815,7 @@ export async function recordJudgmentTelemetry(
 			serviceTier: undefined,
 			stepNumber: undefined,
 			usage: options.usage,
-			applied,
+			cost: estimate,
 			headers: undefined,
 		});
 	}
@@ -2206,7 +2145,12 @@ export function finishInvokeAgentSpan(
 				const value = summary ? summarizeTelemetryValue(terminalResult.output) : terminalResult.output;
 				setSpanValue(span, "output", stringifyJsonAttribute(value), "application/json");
 			}
-		} else if (message && !(summary && serializer?.responseText)) {
+		} else if (
+			message &&
+			message.stopReason !== "error" &&
+			message.stopReason !== "aborted" &&
+			!(summary && serializer?.responseText)
+		) {
 			let text = "";
 			for (const part of message.content) {
 				if (part.type === "text") text += part.text;

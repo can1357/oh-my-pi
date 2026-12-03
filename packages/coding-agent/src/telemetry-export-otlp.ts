@@ -21,7 +21,16 @@ import type {
 	CostEstimatorContext,
 	ToolStatus,
 } from "@oh-my-pi/pi-agent-core";
-import { $env, $otelEnv, logger, postmortem, untilAborted, withOmpOtelEnv } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	$otelEnv,
+	logger,
+	parseJsonStringArray,
+	postmortem,
+	tryParseJson,
+	untilAborted,
+	withOmpOtelEnv,
+} from "@oh-my-pi/pi-utils";
 import {
 	type Attributes,
 	type Counter,
@@ -83,38 +92,35 @@ let meterProvider: MeterProvider | undefined;
 let metricRecorder: AgentMetricRecorder | undefined;
 let otelLogger: OtelLogger | undefined;
 let unregisterLogSink: (() => void) | undefined;
-let startupParent: Context | undefined;
-let startupAttributes: Attributes | undefined;
-let startupAgentName: string | undefined;
+let traceStartup: TraceStartup | undefined;
 
-function parseTraceJson(value: string | undefined): unknown {
-	if (!value) return undefined;
-	try {
-		return JSON.parse(value);
-	} catch {
-		return undefined;
-	}
+interface TraceStartup {
+	readonly parentContext?: Context;
+	readonly attributes: Attributes;
+	readonly agentName: string;
 }
 
-function readTraceStartupContext(): void {
+function readTraceStartup(): TraceStartup {
 	const extracted = new W3CTraceContextPropagator().extract(
 		ROOT_CONTEXT,
 		{ traceparent: $env.TRACEPARENT, tracestate: $env.TRACESTATE },
 		defaultTextMapGetter,
 	);
-	if (trace.getSpanContext(extracted)) startupParent = extracted;
-
 	const attributes: Attributes = {};
-	const metadata = parseTraceJson($env.OMP_TRACE_METADATA);
-	if (metadata !== null && typeof metadata === "object" && !Array.isArray(metadata)) {
-		attributes.metadata = $env.OMP_TRACE_METADATA;
+	const metadataText = $env.OMP_TRACE_METADATA;
+	if (metadataText) {
+		const metadata = tryParseJson(metadataText);
+		if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) attributes.metadata = metadataText;
 	}
-	const tags = parseTraceJson($env.OMP_TRACE_TAGS);
-	if (Array.isArray(tags) && tags.every(tag => typeof tag === "string")) attributes["tag.tags"] = tags;
+	const tags = parseJsonStringArray($env.OMP_TRACE_TAGS ?? "");
+	if (tags) attributes["tag.tags"] = tags;
 	const userId = $env.OMP_TRACE_USER_ID?.trim();
 	if (userId) attributes["user.id"] = userId;
-	if (Object.keys(attributes).length > 0) startupAttributes = attributes;
-	startupAgentName = $env.OMP_TRACE_AGENT_NAME?.trim() || "omp";
+	return {
+		parentContext: trace.getSpanContext(extracted) ? extracted : undefined,
+		attributes,
+		agentName: $env.OMP_TRACE_AGENT_NAME?.trim() || "omp",
+	};
 }
 
 /** Whether {@link registerProviders} registered any real OTLP signal provider. */
@@ -170,9 +176,9 @@ export function createTelemetryExportConfig(
 			: undefined);
 	return {
 		...config,
-		...(startupParent && !config?.parentContext ? { parentContext: startupParent } : {}),
-		...(startupAttributes ? { attributes: { ...startupAttributes, ...config?.attributes } } : {}),
-		...(startupAgentName && !config?.agent?.name ? { agent: { ...config?.agent, name: startupAgentName } } : {}),
+		parentContext: config?.parentContext ?? traceStartup?.parentContext,
+		attributes: traceStartup ? { ...traceStartup.attributes, ...config?.attributes } : config?.attributes,
+		agent: traceStartup && !config?.agent?.name ? { ...config?.agent, name: traceStartup.agentName } : config?.agent,
 		...(costEstimator ? { costEstimator } : {}),
 		onChatUsage: async event => {
 			await config?.onChatUsage?.(event);
@@ -212,7 +218,7 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 		);
 
 		if (signalConfig.trace) {
-			readTraceStartupContext();
+			traceStartup = readTraceStartup();
 			const exporter = new OTLPTraceExporter();
 			// sdk-trace's standalone processor doesn't load batch settings from the environment.
 			const batchSize = Number($otelEnv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE"));

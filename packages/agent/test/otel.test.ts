@@ -2,7 +2,7 @@
  * OpenTelemetry instrumentation in the agent loop, captured synchronously with
  * an InMemorySpanExporter.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop, TerminalToolResult } from "@oh-my-pi/pi-agent-core/agent-loop";
 import {
@@ -338,17 +338,69 @@ describe("agent-loop OTEL instrumentation", () => {
 		expect(findSpan("invoke_agent")?.attributes[GenAIAttr.ErrorType]).toBe("deadline_exceeded");
 	});
 
+	it("reports a deadline that closes a pending pre-model gate", async () => {
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		const deadline = now + 60;
+		let enteredGate = false;
+		try {
+			await run([], {
+				deadline,
+				beforeModelCall: async (_context, signal) => {
+					enteredGate = true;
+					clock.mockReturnValue(deadline);
+					const { promise, resolve } = Promise.withResolvers<void>();
+					signal?.addEventListener("abort", () => resolve(), { once: true });
+					await promise;
+				},
+			});
+		} finally {
+			clock.mockRestore();
+		}
+		expect(enteredGate).toBe(true);
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.status.code).toBe(SpanStatusCode.ERROR);
+		expect(invoke?.attributes[GenAIAttr.ErrorType]).toBe("deadline_exceeded");
+	});
+
+	it("keeps a completed reply successful when the deadline passes during the final queue drain", async () => {
+		const now = Date.now();
+		const clock = spyOn(Date, "now").mockReturnValue(now);
+		try {
+			await run([{ content: ["done"] }], {
+				deadline: now + 60_000,
+				getFollowUpMessages: async () => {
+					clock.mockReturnValue(now + 60_001);
+					return [];
+				},
+				telemetry: { captureMessageContent: true },
+			});
+		} finally {
+			clock.mockRestore();
+		}
+		const invoke = findSpan("invoke_agent");
+		expect(invoke?.status.code).toBe(SpanStatusCode.OK);
+		expect(invoke?.attributes["input.value"]).toBe("hi");
+		expect(invoke?.attributes["output.value"]).toBe("done");
+	});
+
 	it("records an uncaught loop exception without losing its status or event", async () => {
 		await expect(
-			run([], {
-				getSteeringMessages: async () => {
-					throw new Error("queue unavailable");
+			run(
+				[{ content: ["working", { type: "toolCall", id: "tc-1", name: "lookup", arguments: { value: "x" } }] }],
+				{
+					telemetry: { captureMessageContent: true },
+					beforeModelCall: async ({ messages }) => {
+						if (messages.some(message => message.role === "toolResult")) throw new Error("queue unavailable");
+					},
 				},
-			}),
+				{ tools: [tool("lookup")] },
+			),
 		).rejects.toThrow("queue unavailable");
 		const invoke = findSpan("invoke_agent");
 		expect(invoke?.status).toEqual({ code: SpanStatusCode.ERROR, message: "queue unavailable" });
 		expect(invoke?.events.map(event => event.name)).toContain("exception");
+		expect(invoke?.attributes["output.value"]).toBeUndefined();
 	});
 
 	it.each([true, false])("uses terminal tool output instead of intermediate text (capture=%s)", async capture => {
