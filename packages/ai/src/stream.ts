@@ -5,6 +5,7 @@ import {
 	hasVertexUrlTemplate,
 	isVertexAnthropicRawPredictUrl,
 	isVertexExpressOpenAIUrl,
+	isVertexPublisherResponsesUrl,
 	isVertexRawPredictUrl,
 	resolveVertexEndpointHost,
 	vertexUrlTemplateValues,
@@ -104,7 +105,8 @@ function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 		model.provider === "google-vertex" &&
 		((model.api === "openai-completions" &&
 			(isVertexExpressOpenAIUrl(model.baseUrl) || isVertexRawPredictUrl(model.baseUrl))) ||
-			(model.api === "anthropic-messages" && isVertexRawPredictUrl(model.baseUrl)))
+			(model.api === "anthropic-messages" && isVertexRawPredictUrl(model.baseUrl)) ||
+			(model.api === "openai-responses" && isVertexPublisherResponsesUrl(model.baseUrl)))
 	);
 }
 

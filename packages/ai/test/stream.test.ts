@@ -470,6 +470,28 @@ describe("google-vertex env auth", () => {
 		}
 	});
 
+	it("attaches ADC auth to openai-responses on a Vertex publisher Responses URL (#19009)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const { url, headers } = await captureVertexRequest(model, hello);
+			expect(url).toBe(
+				"https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+			);
+			expect(headers.get("authorization")).toBe("Bearer vertex-token");
+		});
+	});
+
 	it("routes Vertex Mistral rawPredict with ADC auth and an OpenAI-shaped body (#19010)", async () => {
 		const model = buildModel({
 			id: "mistral-small-2503",

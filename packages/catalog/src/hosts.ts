@@ -220,6 +220,11 @@ export function isVertexRawPredictUrl(baseUrl: string): boolean {
 	return baseUrl.includes(":streamRawPredict") || baseUrl.includes(":rawPredict");
 }
 
+/** Vertex AI partner-publisher Responses endpoints (`/publishers/meta/v1`, `/publishers/openai/v1`) speaking the OpenAI Responses wire. */
+export function isVertexPublisherResponsesUrl(baseUrl: string): boolean {
+	return baseUrl.includes("/publishers/meta/v1") || baseUrl.includes("/publishers/openai/v1");
+}
+
 /**
  * Vertex AI Anthropic raw-predict endpoints: the only publisher whose body is the
  * Messages shape, carrying `anthropic_version` instead of `model`.
