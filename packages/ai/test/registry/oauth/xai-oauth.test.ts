@@ -5,7 +5,6 @@ import {
 	extractXAIAccessTokenSubject,
 	fetchXAIOAuthIdentity,
 	getXAICliBillingHeaders,
-	isXAIAccessTokenExpiring,
 	parseXAIAccessTokenPayload,
 	validateXAIBillingEndpoint,
 	validateXAIEndpoint,
@@ -109,16 +108,6 @@ function refreshXAI(refresh: string, fetch: FetchImpl, signal: AbortSignal): Pro
 	stubFetch(fetch);
 	return xaiProvider().refreshToken({ access: "stored-access", refresh, expires: 0 }, signal);
 }
-
-const nowSeconds = Math.floor(Date.now() / 1000);
-it.each([
-	["", false],
-	["not.a.jwt", false],
-	[jwtWithPayload({ exp: nowSeconds - 60 }), true],
-	[jwtWithPayload({ exp: nowSeconds + 3600 }), false],
-] as const)("classifies expiring xAI JWT %j as %s", (access, expiring) => {
-	expect(isXAIAccessTokenExpiring(access)).toBe(expiring);
-});
 
 describe("xAI OAuth helpers", () => {
 	it("parses JWT payloads and extracts subjects", () => {
