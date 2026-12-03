@@ -72,6 +72,12 @@ pub(super) fn encode(rgba: &[u8], width: usize, height: usize) -> String {
 				}
 			}
 		}
+		if y0 == 0 && !used.contains(&true) {
+			// Zellij sizes a transparent-background image from its first pixel
+			// row, ignoring the raster attributes; an empty first band reads as
+			// width 0.
+			write!(output, "!{width}?$").unwrap();
+		}
 		for (color, &used) in used.iter().enumerate().take(palette.len()) {
 			if !used {
 				continue;
