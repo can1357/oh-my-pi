@@ -19,6 +19,67 @@ import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
+interface FakeAcpBuiltinSession {
+	fastMode: boolean;
+	forcedToolChoice: string | undefined;
+	isStreaming: boolean;
+	sessionFile: string | undefined;
+	sessionId: string;
+	sessionName: string;
+	titleGenerationSignal: AbortSignal;
+	renameTitle(title?: string): Promise<string | null | undefined>;
+	_todoPhases: Array<{ name: string; tasks: Array<{ content: string; status: string }> }>;
+	_switchedTo: string | undefined;
+	_movedFromEmptySessionFile: string | undefined;
+	toggleFastMode(): boolean;
+	setFastMode(enabled: boolean): boolean;
+	isFastModeEnabled(): boolean;
+	isUltrafastModeEnabled(): boolean;
+	setForcedToolChoice(toolName: string): void;
+	fetchUsageReports?: () => Promise<unknown>;
+	getAsyncJobSnapshot: (opts?: { recentLimit?: number }) => { running: unknown[]; recent: unknown[] } | null;
+	getAsyncJobTree: () => AsyncJobTree | null;
+	requestJobCaptions: () => void;
+	cancelAsyncJob: (id: string) => boolean;
+	formatSessionAsText: () => string;
+	dumpLlmRequestToTmpDir: () => Promise<string | undefined>;
+	dumpSessionArchiveToTmpDir: () => Promise<SessionDumpArchive | undefined>;
+	getLastAssistantText: () => string | undefined;
+	messages: unknown[];
+	settings: Settings;
+	model: { provider: string; id: string } | undefined;
+	newSession(opts?: { drop?: boolean; parentSession?: string }): Promise<boolean>;
+	switchSession(sessionPath: string): Promise<boolean>;
+	moveSession(newCwd: string, targetSessionDir?: string): Promise<void>;
+	markMovedFromEmptySessionFile(sessionFile: string): void;
+	fork(): Promise<boolean>;
+	dispose(): Promise<void>;
+	exportToHtml(outputPath?: string): Promise<string>;
+	effectiveExtensionRoots: unknown;
+	setTitleSystemPrompt(prompt: string | undefined): void;
+	setSlashCommands(commands: unknown[]): void;
+	refreshSkillsAndCommands(): Promise<void>;
+	refreshProjectScope(): Promise<void>;
+	getTodoPhases(): Array<{ name: string; tasks: Array<{ content: string; status: string }> }>;
+	agent: { appendMessage(message: unknown): void };
+	commitTodoPhases(phases: Array<{ name: string; tasks: Array<{ content: string; status: string }> }>): void;
+	refreshBaseSystemPrompt(): Promise<void>;
+	getHindsightSessionState(): undefined;
+	applyMemoryBackend(): Promise<void>;
+	getToolByName(name: string): unknown;
+	compact(args?: string): Promise<void>;
+	getContextUsage(): { tokens?: number; contextWindow: number } | undefined;
+	getAvailableModels(): Array<{ provider: string; id: string; contextWindow?: number }>;
+	scopedModels: Array<{ model: { provider: string; id: string } }>;
+	modelRegistry: {
+		getAll(): Array<{ provider: string; id: string; contextWindow?: number }>;
+		getAvailable(): Array<{ provider: string; id: string; contextWindow?: number }>;
+	};
+	setModel(model: unknown): Promise<void>;
+	setModelTemporary(model: unknown, thinkingLevel?: string): Promise<void>;
+	listResetCredits: () => Promise<ResetCreditAccountStatus[]>;
+	redeemResetCredit: (target: ResetCreditTarget) => Promise<ResetCreditRedeemOutcome>;
+}
 type TodoPhase = { name: string; tasks: Array<{ content: string; status: string }> };
 type FakeModel = { provider: string; api?: string; id: string; contextWindow?: number };
 
@@ -101,6 +162,14 @@ function createRuntime() {
 			session._todoPhases = phases;
 			fakeSessionManager.appendCustomEntry("user_todo_edit", { phases });
 		},
+		agent: {
+			appendMessage(_message: unknown) {},
+		},
+		async refreshBaseSystemPrompt() {},
+		// Headless `/move` and `/wt` rebind memory for the destination project.
+		getHindsightSessionState: () => undefined,
+		async applyMemoryBackend() {},
+		getAsyncJobSnapshot: () => null,
 		getAsyncJobTree: () => null,
 		requestJobCaptions: () => {},
 		formatSessionAsText: () => "",
@@ -112,6 +181,78 @@ function createRuntime() {
 		getAvailableModels: (): FakeModel[] => [],
 		scopedModels: [],
 		modelRegistry: {
+			getAll: () => session.getAvailableModels(),
+			getAvailable: () => session.getAvailableModels(),
+		},
+		async setModel(_model: unknown) {},
+		async setModelTemporary(_model: unknown, _thinkingLevel?: string) {},
+	};
+	const typedSession = session as unknown as AgentSession & FakeAcpBuiltinSession;
+	const fakeSessionManager = {
+		_sessionFile: undefined as string | undefined,
+		_cwd: "/tmp/project",
+		_entries: [] as { type: string }[],
+		_customEntries: [] as Array<{ customType: string; data: unknown }>,
+		_movedTo: undefined as string | undefined,
+		_flushed: false,
+		_droppedSessions: [] as string[],
+		_sessionName: undefined as string | undefined,
+		getSessionId(): string {
+			return "fake-session-id";
+		},
+		getSessionFile(): string | undefined {
+			return this._sessionFile;
+		},
+		getEntries(): { type: string }[] {
+			return this._entries;
+		},
+		getBranch(): { type: string }[] {
+			return this._entries;
+		},
+		appendCustomEntry(customType: string, data?: unknown): string {
+			this._customEntries.push({ customType, data });
+			return "fake-entry-id";
+		},
+		appendMessage(_message: unknown): string {
+			return "fake-message-id";
+		},
+		async flush() {
+			this._flushed = true;
+		},
+		async moveTo(newCwd: string) {
+			this._cwd = newCwd;
+			this._movedTo = newCwd;
+		},
+		captureState() {
+			return { cwd: this._cwd, sessionDir: "/tmp/fake-sessions", movedTo: this._movedTo };
+		},
+		restoreState(snapshot: { cwd: string }) {
+			this._cwd = snapshot.cwd;
+			this._movedTo = snapshot.cwd;
+		},
+		async rollbackMove(snapshot: { cwd: string; sessionDir: string }) {
+			await this.moveTo(snapshot.cwd);
+			this.restoreState(snapshot);
+		},
+		async setSessionFile(sessionFile: string) {
+			this._sessionFile = path.resolve(sessionFile);
+			const headerLine = (await Bun.file(this._sessionFile).text()).split("\n", 1)[0] ?? "{}";
+			const header = JSON.parse(headerLine) as { cwd?: string };
+			if (header.cwd) {
+				this._cwd = path.resolve(header.cwd);
+				this._movedTo = this._cwd;
+			}
+		},
+		async dropSession(sessionPath: string) {
+			this._droppedSessions.push(path.resolve(sessionPath));
+			await fs.rm(sessionPath, { force: true });
+		},
+		getCwd(): string {
+			return this._cwd;
+		},
+		async setSessionName(name: string, _source: string): Promise<boolean> {
+			this._sessionName = name;
+			return true;
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
 			awaitBackgroundRefresh: async () => {},
