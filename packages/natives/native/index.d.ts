@@ -924,7 +924,10 @@ export declare class ShellDeadline {
   constructor(timeoutMs: number)
   /** Stop the clock until the matching `resume()`. */
   pause(): void
-  /** End one `pause()`; the last one restarts the clock with the time that was left. */
+  /**
+   * End one `pause()`; the last one restarts the clock with the time that was
+   * left.
+   */
   resume(): void
   /** Milliseconds left before the deadline elapses; `null` while paused. */
   remainingMs(): number | null
@@ -986,30 +989,42 @@ export declare class TextPredictor {
   persist(): Promise<void>
 }
 
+export declare class TouchBroker {
+  static listen(endpoint: string, token: string, onLivenessChange: () => void): Promise<TouchBroker>
+  get active(): boolean
+  stopIfIdle(): boolean
+  stopAccepting(): void
+  close(): Promise<void>
+}
+
+/** Authenticated owner of routes whose writers report to this process. */
+export declare class TouchOwner {
+  /**
+   * Connect to a local broker and complete the versioned hello before
+   * exposing the session.
+   */
+  static connect(endpoint: string, token: string): Promise<TouchOwner>
+  get closed(): boolean
+  /** Reserve one route for a step; the returned opaque ID goes to its writers. */
+  open(step: string): Promise<string>
+  revoke(id: string): void
+  close(): void
+}
+
 /**
- * The touch channel of an eval cell (a Unix socket, or a named pipe on
- * Windows): the hooks in the cell's processes send each path before
- * changing it, the host snapshots the ones git would track, and `flush()`
- * (a mid-cell sync) or `close()` (the cell's end) returns what they became,
- * as `ShellFilesystem.onFileChange` reports a command's changes.
+ * Tracks pre-write touches and committed splices for an eval cell. `flush()`
+ * (a mid-cell sync) or `close()` (the cell's end) returns the changes git
+ * would track, as `ShellFilesystem.onFileChange` reports a command's changes.
  */
 export declare class TouchSession {
+  /** Registers the eval collector for a daemon-assigned touch route. */
+  static open(id: string): TouchSession
   /**
-   * Binds a fresh touch channel: a socket in the temp directory, or a
-   * named pipe on Windows.
-   */
-  static open(): TouchSession
-  /** The channel path, for `PI_TOUCH_SOCK`. */
-  get socketPath(): string
-  /**
-   * What the paths heard so far became, in files git would track; the
-   * channel stays open, and a path heard again is snapshotted afresh.
+   * Returns tracked changes so far without closing the route. A path
+   * reported again is snapshotted afresh.
    */
   flush(): Promise<Array<ShellFileChange>>
-  /**
-   * Unbinds the channel, then returns what the paths heard since the last
-   * flush became, in files git would track.
-   */
+  /** Unregisters the route and returns tracked changes since the last flush. */
   close(): Promise<Array<ShellFileChange>>
 }
 
@@ -4294,10 +4309,13 @@ export interface ReplayPlan {
 }
 
 /**
- * Select one installed face covering every supplied printable character. The
- * caller supplies distinct scalars, without synthetic markers or controls.
+ * Select one installed face covering every supplied printable character.
+ *
+ * Runs on a worker: the first call reads every installed face's `cmap` and
+ * parses covering faces' outlines. The caller supplies distinct scalars,
+ * without synthetic markers or controls.
  */
-export declare function resolveSnapcompactFont(chars: string): number | null
+export declare function resolveSnapcompactFont(chars: string): Promise<number | null>
 
 /**
  * Resolves the git worktree scope for `cwd` so child hooks skip out-of-repo
@@ -4494,12 +4512,9 @@ export interface ShellFilesystem {
    * write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
    * target of a redirection, once the command is done with it. Only files
    * git would track are reported (in a work tree, not ignored), at most
-   * 4 MiB each. What a spawned program writes on its own is not, except
-   * while the environment names a touch channel (`PI_TOUCH_SOCK`: a Unix
-   * socket, or a named pipe on Windows) with the coding agent's hooks
-   * preloaded: then what any Python, Node or Bun in its process tree
-   * changed (`python3`, `uv run`, `bun x.ts`, `npm run`) is reported once
-   * it exits.
+   * 4 MiB each. Spawned programs report writes through Linux syscall
+   * tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
+   * exposed to interpreter hooks and cooperative commands such as ovnfs.
    */
   onFileChange?: (error: Error | null, change: ShellFileChange) => void
   /**

@@ -224,10 +224,14 @@ provider "openai" {
 			cache-write 25.0
 		}
 	}
-	// GPT-6 Sol, GPT-6 Luna, GPT-6.1 Terra, and GPT-6.2 Astra and Sol use the
-	// same >272K whole-request multipliers as Astra. Derive the tier from each
-	// API card so upstream price changes carry through.
-	models "gpt-6-sol" "gpt-6-luna" "gpt-6.1-terra" "gpt-6.2-astra" "gpt-6.2-sol" {
+	// GPT-6 Sol, GPT-6 Luna, GPT-6.1 Terra, GPT-6.2 Astra and Sol, and the
+	// healthcare configurations use the same >272K whole-request multipliers as
+	// Astra. Derive the tier from each API card so upstream price changes carry
+	// through; the exact healthcare id also replaces the explicit `gpt-6-astra*`
+	// tier, whose cache-write rate the healthcare card does not offer.
+	// https://developers.openai.com/api/docs/pricing#healthcare-model-configurations
+	models "gpt-6-sol" "gpt-6-luna" "gpt-6.1-terra" "gpt-6.2-astra" "gpt-6.2-sol" "gpt-6-astra-healthcare" \
+		"gpt-6.1-sol-healthcare" "gpt-6.2-astra-healthcare" "gpt-6.2-sol-healthcare" {
 		long-context-cost {
 			input-threshold 272000
 			multiplier 2.0
