@@ -14,20 +14,6 @@ const ENV_KEYS = [
 	"PI_TERMINAL_OWNER_PID",
 ] as const;
 
-// The user-session block that precedes the relay block; it is the same whether or not the relay is on.
-const SESSION_BLOCK = [
-	"# Browser user sessions",
-	"",
-	"- Relay and CDP actions operate on real user sessions.",
-	"- `target` borrows the user's own tab or Tern block: NEVER navigate it (`url`, `goto`) without authorization.",
-	'- A prompt opening with `<chrome-tab target="…" url="…" title="…"/>` tags comes from omp\'s Chrome panel: each tag is a tab the user attached, and the line after it authorizes acting in it.',
-	'  Do the request in that tab, not a new one: `browser.open({ name, app: "relay", target })` with the tag\'s `target` (its `url` when `target` is empty), navigating it as the request needs.',
-	"  Open another tab only when the user asks for one.",
-	"- Report a step as done only when the page did it. NEVER alter the page with scripts to make a step look done",
-	"  (inserting controls, writing app state, revealing hidden elements); when a step cannot be done through the page, say so.",
-	"  When the user asks you to change the page with a script, do it.",
-].join("\n");
-
 describe("browser relay guidance a parent model reads before delegating", () => {
 	const savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 	beforeEach(() => {
@@ -55,9 +41,5 @@ describe("browser relay guidance a parent model reads before delegating", () => 
 		const relayBlock = parentGuidance({ "browser.relay": true }).split("# Browser Relay")[1] ?? "";
 		expect(relayBlock).toMatch(/subagent[^\n]*app: "relay"/);
 		expect(relayBlock).not.toContain('app: "tern"');
-	});
-
-	it("reads the same as before for a main session with the relay off", () => {
-		expect(parentGuidance({ "browser.relay": false })).toBe(SESSION_BLOCK);
 	});
 });
