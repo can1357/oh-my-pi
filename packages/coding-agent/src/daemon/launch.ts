@@ -47,23 +47,33 @@ export async function liveHandover(): Promise<Handover | undefined> {
  */
 export async function claimDaemonLaunch(holdMs: number): Promise<boolean> {
 	const file = daemonLaunchClaimPath();
+	let entered = false;
 	try {
 		// The check and the takeover run under one OS-backed lock (released if this process dies),
 		// so of the callers that see the same stale claim exactly one replaces it.
-		return await withFileLock(file, async () => {
-			let age: number | undefined;
-			try {
-				age = Date.now() - (await fs.stat(file)).mtimeMs;
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
-			}
-			// The mtime may run a fraction of a millisecond ahead of `Date.now()`; a claim
-			// further in the future than `holdMs` (the clock stepped back) is stale as well.
-			if (age !== undefined && Math.abs(age) < holdMs) return false;
-			await fs.writeFile(file, String(process.pid), { mode: 0o600 });
-			return true;
-		});
+		return await withFileLock(
+			file,
+			async () => {
+				entered = true;
+				let age: number | undefined;
+				try {
+					age = Date.now() - (await fs.stat(file)).mtimeMs;
+				} catch (error) {
+					if (!isEnoent(error)) throw error;
+				}
+				// The mtime may run a fraction of a millisecond ahead of `Date.now()`; a claim
+				// further in the future than `holdMs` (the clock stepped back) is stale as well.
+				if (age !== undefined && Math.abs(age) < holdMs) return false;
+				await fs.writeFile(file, String(process.pid), { mode: 0o600 });
+				return true;
+			},
+			// About half a second: holders keep the lock for one stat and one write.
+			{ retries: 25, retryDelayMs: 20 },
+		);
 	} catch (error) {
+		// Still locked after the wait: another client is claiming, so this one does not launch now;
+		// the caller retries its dial and rechecks on the next launch window.
+		if (!entered) return false;
 		// Without a claim this caller still launches: coordination must never block recovery.
 		logger.debug("Could not take the daemon launch claim", { error: errorMessage(error) });
 		return true;

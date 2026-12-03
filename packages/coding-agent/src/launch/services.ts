@@ -217,7 +217,16 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 		for (const [key, scope] of serviceState(session).unownedLeases) {
 			client
 				.open({ kind: SERVICE_KIND, scope, key, awaitReady: false })
-				.then(result => trackUnownedLease(session, result.unit))
+				.then(result => {
+					trackUnownedLease(session, result.unit);
+					// The name now holds another session's service or no longer lives on leases: give the lease back.
+					if (
+						result.lease !== undefined &&
+						(result.unit.owner !== undefined || result.unit.policy.hold !== "leases")
+					) {
+						void client.request({ op: "release", lease: result.lease }).catch(() => undefined);
+					}
+				})
 				.catch(error => {
 					logger.warn("Failed to retake a service lease after a daemon reconnect", {
 						service: key,
