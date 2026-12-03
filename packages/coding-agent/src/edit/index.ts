@@ -397,10 +397,10 @@ interface InspectedArgs {
 let warnedMissingSections = false;
 
 /**
- * Coerce a native inspection to the declared shape. The addon a process loads
- * can predate a field the TypeScript side reads: the upstream npm prebuilt of
- * the same release has no `sections`. A missing array reads as empty, so per-file
- * gating degrades to whole-call gating instead of throwing inside the gate.
+ * Coerce a native inspection to the declared shape. The loaded native addon can
+ * predate a field the TypeScript side reads: one built before
+ * `EditInspection.sections` existed reports none. A missing array reads as empty,
+ * so per-file gating degrades to whole-call gating instead of throwing inside the gate.
  */
 function normalizeInspection(raw: Partial<EditInspection> | null | undefined): EditInspection {
 	const sections = raw?.sections;
@@ -664,9 +664,9 @@ export class EditTool implements AgentTool<TInput> {
 	}
 
 	/**
-	 * Each file's section of the payload, for per-file gating. Addons built
-	 * without `EditInspection.sections` (the upstream npm prebuilt shares the
-	 * fork's release stamp) report none, and the gate judges the whole call.
+	 * Each file's section of the payload, for per-file gating. A native addon
+	 * built before `EditInspection.sections` existed reports none, and the gate
+	 * judges the whole call.
 	 */
 	matcherSections(args: unknown): readonly { path: string; text: string }[] | undefined {
 		const sections = this.#inspect(args).sections;
