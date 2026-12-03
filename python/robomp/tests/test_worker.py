@@ -749,6 +749,60 @@ async def test_run_rpc_records_host_tool_call_rejected_before_execute(
 
 
 @pytest.mark.asyncio
+async def test_run_rpc_records_host_tool_call_rejected_inside_bash_command(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host-tool command rejected inside a `bash` call still leaves a `tool_calls` row."""
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    monkeypatch.setattr("robomp.worker.host_tools.build", build_host_tools)
+
+    def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        # omp runs a mounted tool command inside `bash`: start and end both name the
+        # transport tool, and no `host_tool_call` frame is sent for a rejected command.
+        start = SimpleNamespace(tool_call_id="bash-1", tool_name="bash", args={"command": "classify_pr --rank urgent"})
+        for cb in client.tool_start_listeners:
+            cb(start)
+        end = SimpleNamespace(
+            tool_call_id="bash-1",
+            tool_name="bash",
+            result={
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Invalid arguments for classify_pr: rank must be one of: low, medium, high",
+                    }
+                ],
+                "details": {"toolCommands": [{"tool": "classify_pr", "mode": "execute", "exitCode": 1}]},
+            },
+            is_error=True,
+        )
+        for cb in client.tool_end_listeners:
+            cb(end)
+
+    _install_prompt_hook(monkeypatch, _on_prompt)
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="triage_issue",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
+    finally:
+        loop.close()
+
+    rows = inputs.db._conn.execute("SELECT tool, args_json, error FROM tool_calls").fetchall()
+    assert [tuple(row) for row in rows] == [
+        (
+            "classify_pr",
+            '{"command":"classify_pr --rank urgent"}',
+            "rejected before execute(); Invalid arguments for classify_pr: rank must be one of: low, medium, high",
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_run_rpc_skips_reminder_for_non_pr_classification(tmp_path: Path, settings: Settings) -> None:
     """`question` classified turns are not enforced — no reminder."""
     inputs, bindings = _make_inputs_with_classification(tmp_path, settings, classification="question")

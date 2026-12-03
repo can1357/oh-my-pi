@@ -558,6 +558,26 @@ def _rejection_error(result: Any) -> str:
     return "; ".join(["rejected before execute()", *texts])
 
 
+def _rejected_tool_commands(result: Any, host_tool_names: set[str]) -> list[str]:
+    """Host tools a `bash` call ran as tool commands that omp rejected before `execute()`.
+
+    A dispatch record carries `args` only once its arguments validated, so a failed record
+    without them never reached `execute()`.
+    """
+    details = result.get("details") if isinstance(result, dict) else None
+    commands = details.get("toolCommands") if isinstance(details, dict) else None
+    if not isinstance(commands, list):
+        return []
+    return [
+        command["tool"]
+        for command in commands
+        if isinstance(command, dict)
+        and command.get("tool") in host_tool_names
+        and command.get("exitCode") != 0
+        and "args" not in command
+    ]
+
+
 def _run_rpc_blocking(
     inputs: TaskInputs,
     *,
@@ -609,6 +629,15 @@ def _run_rpc_blocking(
                     args=args if isinstance(args, dict) else {"raw": args},
                     error=_rejection_error(event.result),
                 )
+        # Inside a `bash` call the events name `bash` and no `host_tool_call` frame
+        # arrives, so the rejected host tool is only visible in the bash result's dispatch records.
+        for rejected in _rejected_tool_commands(event.result, host_tool_names):
+            inputs.db.log_tool_call(
+                issue_key=bindings.issue_key,
+                tool=rejected,
+                args=args if isinstance(args, dict) else {"raw": args},
+                error=_rejection_error(event.result),
+            )
 
     def _on_host_tool_completed(event: HostToolCompletedEvent) -> None:
         # Fires for every dispatch path (top-level, a tool command run inside a
