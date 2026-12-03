@@ -1335,6 +1335,8 @@ function recordAnthropic(reply: (index: number, body: RecordedAnthropicRequest) 
 describe("Claude judgment first-attempt structured output (#21003)", () => {
 	const claude = (extra: Partial<ModelSpec<Api>> = {}) =>
 		model("claude-haiku-5-5", "anthropic-messages", "anthropic", "https://api.anthropic.com", extra);
+	// Schema rejections are remembered per host, so each rejection test owns one host to keep the others isolated.
+	const claudeAt = (baseUrl: string) => model("claude-haiku-5-5", "anthropic-messages", "anthropic", baseUrl, {});
 	const tier = { type: "choice", instructions: "Pick a tier.", criteria: { low: null, high: null } } as const;
 	const ok = { type: "noul", instructions: "Is it ok?" } as const;
 	const risk = { type: "score", instructions: "Rate the risk.", criteria: ["none", "some", "severe"] } as const;
@@ -1432,7 +1434,7 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 				: anthropicReply([{ type: "text", text: "high" }]),
 		);
 		const result = await new TextJudge(
-			chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }),
+			chatTextBackend(claudeAt("https://schema-fallback.example"), { apiKey: "test-key", fetch: transport.fetch }),
 		).judge({ state: { text: "a request" }, questions: { tier } });
 		expect(transport.requests).toHaveLength(2);
 		expect(transport.requests[0].tools).toHaveLength(1);
@@ -1474,13 +1476,26 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 					)
 				: anthropicReply([{ type: "text", text: "high" }]),
 		);
-		const judge = new TextJudge(chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }));
+		const host = "https://schema-memory.example";
+		const judge = new TextJudge(chatTextBackend(claudeAt(host), { apiKey: "test-key", fetch: transport.fetch }));
 		await judge.judge({ state: { text: "a request" }, questions: { tier } });
-		const second = await judge.judge({ state: { text: "another request" }, questions: { tier } });
+		// coding-agent builds a new backend for every judgment, so the rejection must outlive this backend.
+		const second = await new TextJudge(chatTextBackend(claudeAt(host), { apiKey: "test-key", fetch: transport.fetch })).judge({
+			state: { text: "another request" },
+			questions: { tier },
+		});
 		expect(second.answers.tier).toMatchObject({ type: "choice", choice: "high" });
 		// Request 0 is the rejected schema, request 1 its keyword fallback; the second judgment sends no schema.
 		expect(transport.requests).toHaveLength(3);
 		expect(transport.requests[2].tools).toBeUndefined();
+		// The same model id on another host is a different endpoint and still gets the schema first.
+		await new TextJudge(
+			chatTextBackend(model("claude-haiku-5-5", "anthropic-messages", "anthropic", "https://proxy.example", {}), {
+				apiKey: "test-key",
+				fetch: transport.fetch,
+			}),
+		).judge({ state: { text: "a third request" }, questions: { tier } });
+		expect(transport.requests[3].tools?.[0]?.name).toBe("submit_judgment_answers");
 	});
 
 	it("surfaces a context-length 400 from the first request without sending a second request", async () => {

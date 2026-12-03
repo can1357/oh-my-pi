@@ -72,11 +72,16 @@ export type ChatTextBackendOptions = Pick<SimpleStreamOptions, "apiKey" | "sessi
 	onAttempt?: (message: AssistantMessage) => void;
 };
 
+/**
+ * Models whose provider refused the answer schema. Process-wide, because coding-agent builds a new backend per judgment.
+ * Keyed by provider, model id and base URL.
+ */
+const schemaRejectedFor = new Set<string>();
+
 /** Chat completions with reasoning disabled, temperature 0, and transient-failure retry. */
 export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptions): TextBackend {
 	const supportsImages = sendsImageInputOnWire(model);
-	// Per backend instance: once the provider refuses the schema, later judgments on this backend stay on the keyword path.
-	let schemaRejected = false;
+	const schemaKey = `${model.provider}/${model.id}/${model.baseUrl ?? ""}`;
 	return {
 		api: model.api,
 		provider: model.provider,
@@ -128,7 +133,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl },
 				);
 			const schema =
-				prompt.answerSchema && !schemaRejected && sendsAnswerSchema(model) ? prompt.answerSchema : undefined;
+				prompt.answerSchema && !schemaRejectedFor.has(schemaKey) && sendsAnswerSchema(model) ? prompt.answerSchema : undefined;
 			let answerSchema = schema;
 			let response: AssistantMessage | undefined;
 			try {
@@ -149,7 +154,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 					response.errorStatus === 400 &&
 					SCHEMA_REJECTION.test(response.errorMessage ?? ""))
 			) {
-				schemaRejected = true;
+				schemaRejectedFor.add(schemaKey);
 				answerSchema = undefined;
 				response = await attempt(undefined);
 			}
