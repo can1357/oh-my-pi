@@ -7,7 +7,6 @@ import {
 	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	type ToolLoadMode,
-	type ToolCallContext,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
@@ -28,7 +27,8 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { EditTool } from "../../edit";
-import { buildToolCallStartUpdate, isInternalAgentMessageTool } from "../../modes/acp/acp-event-mapper";
+import { buildToolCallStartUpdate } from "../../modes/acp/acp-event-mapper";
+import { isAgentCall } from "../../tools/output-meta";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -40,12 +40,6 @@ import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/ac
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
-
-/** Whether this tool owns the loop-published call, including its custom wire alias. */
-function ownsToolCall(call: ToolCallContext | undefined, toolCallId: string, tool: AgentTool): boolean {
-	const scheduled = call?.toolCalls[call.index];
-	return scheduled?.id === toolCallId && (scheduled.name === tool.name || scheduled.name === tool.customWireName);
-}
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -464,7 +458,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		if (approvalCheck.required) {
-			if (ownsToolCall(context?.toolCall, toolCallId, this.tool)) {
+			if (
+				context &&
+				isAgentCall(this.tool, toolCallId, context) &&
+				context.toolCall?.toolCalls[context.toolCall.index]?.id === toolCallId
+			) {
 				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 			}
 
@@ -570,8 +568,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							? extractPermissionLocations(effectiveParams, this.runner.cwd, [...editTargets])
 							: [];
 						const call = context?.toolCall;
-						const isLoopCall = ownsToolCall(call, toolCallId, this.tool);
-						const published = isLoopCall && !isInternalAgentMessageTool(this.tool.name, params);
+						const isLoopCall =
+							context &&
+							isAgentCall(this.tool, toolCallId, context) &&
+							call?.toolCalls[call.index]?.id === toolCallId;
+						const published =
+							(await bridge.isToolCallPublished?.(toolCallId, this.tool.name, this.tool.customWireName)) ??
+							false;
 						const fallback = published
 							? undefined
 							: buildToolCallStartUpdate({
@@ -600,6 +603,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									status: "pending",
 									rawInput: effectiveParams,
 									...fallbackMetadata,
+									...(this.tool instanceof EditTool ? { kind: "edit" } : {}),
 									...(editLocations.length ? { locations: editLocations } : {}),
 									...(editTitle !== undefined ? { title: editTitle } : {}),
 								},

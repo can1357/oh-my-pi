@@ -40,6 +40,7 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import * as utils from "@oh-my-pi/pi-utils";
 
 let tempDir: TempDir;
@@ -276,6 +277,7 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 	const requests: Array<{ call: ClientBridgePermissionToolCall; options: ClientBridgePermissionOption[] }> = [];
 	const bridge: ClientBridge = {
 		capabilities: { requestPermission: true },
+		isToolCallPublished: id => id === "write-1" || id === "write-2",
 		async requestPermission(call, options) {
 			requests.push({ call, options });
 			return selected("allow_always");
@@ -370,6 +372,57 @@ it("includes title and kind for a coordination write suppressed from the ACP too
 		kind: "edit",
 		rawInput: { path: "agent://peer", content: "hello" },
 	});
+});
+
+it("includes fallback metadata for an unpublished advisor-loop call", async () => {
+	const bridge = makeBridge();
+	bridge.isToolCallPublished = () => false;
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	auth.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		"tools.approval": { read: "prompt" },
+		"compaction.enabled": false,
+	});
+	const registry = new ModelRegistry(auth, tempDir.join("models.yml"));
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		registry,
+		undefined,
+		settings,
+	);
+	const read = { ...makeFakeTool("read"), parameters: type({ path: "string" }) };
+	const wrapped = new ExtensionToolWrapper(read, runner) as AgentTool;
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Missing test model");
+	const advisorMock = createMockModel({
+		provider: "anthropic",
+		responses: [toolCallResponse("advisor-read", "read", { path: "Advisor.txt" }), { content: ["done"] }],
+	});
+	session = new AgentSession({
+		agent: new Agent({ getApiKey: () => "test-key", initialState: { model, systemPrompt: [], tools: [] } }),
+		sessionManager: manager,
+		settings,
+		modelRegistry: registry,
+		extensionRunner: runner,
+		advisorTools: fixedAdvisorTools(wrapped),
+		advisorStreamFn: advisorMock.stream,
+		advisorGetToolContext: toolCall => ({ toolCall, settings }) as never,
+	});
+	session.setClientBridge(bridge);
+	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
+	expect(session.setAdvisorEnabled(true)).toBe(true);
+	const advisor = session.getAdvisorAgent();
+	if (!advisor) throw new Error("Missing advisor");
+	await Bun.write(tempDir.join("Advisor.txt"), "contents");
+	await advisor.prompt("Read the file");
+	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]).toMatchObject({ toolCallId: "advisor-read", title: "read: Advisor.txt", kind: "read" });
 });
 
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
@@ -492,6 +545,7 @@ it.each([
 	["Fix the typo", false, "apply_patch"],
 ])("preserves any published edit intent: %s", async (intent, expectsTitle, toolName) => {
 	const bridge = makeBridge();
+	bridge.isToolCallPublished = () => true;
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
 	authStorages.push(auth);
@@ -520,6 +574,7 @@ it.each([
 	await session!.prompt("Edit the file");
 	expect(await Bun.file(target).text()).toBe("new\n");
 	expect(bridge.requests).toHaveLength(1);
+	expect(bridge.requests[0]!.kind).toBe("edit");
 	expect(bridge.requests[0]!.locations).toEqual([
 		expect.objectContaining({ path: expect.stringContaining("approval-intent.txt") }),
 	]);

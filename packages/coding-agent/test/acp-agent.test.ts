@@ -713,6 +713,58 @@ const modeIds = (harness: AgentHarness, from = 0) =>
 	updatesOf(harness, "current_mode_update", undefined, from).map(update => update.currentModeId);
 
 describe("ACP agent", () => {
+	it("reports only delivered tool starts during their owning turn", async () => {
+		const release = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const { harness, sessionId, session } = await openSession({
+			sessionUpdateHook: async notification => {
+				if (notification.update.sessionUpdate === "tool_call" && notification.update.toolCallId === "failed") {
+					throw new Error("delivery failed");
+				}
+				if (notification.update.sessionUpdate === "tool_call" && notification.update.toolCallId === "call-1") {
+					started.resolve();
+					await release.promise;
+				}
+			},
+		});
+		session.prompt = async () => {
+			session.isStreaming = true;
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "call-1",
+				toolName: "write",
+				args: { path: "hello.txt" },
+			});
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "failed",
+				toolName: "write",
+				args: { path: "failed.txt" },
+			});
+			session.emit({
+				type: "tool_execution_start",
+				toolCallId: "secret",
+				toolName: "write",
+				args: { path: "agent://peer" },
+			});
+			return true;
+		};
+		const prompt = promptText(harness, sessionId, "write");
+		await started.promise;
+		const check = session.clientBridge!.isToolCallPublished!;
+		const delivered = Promise.resolve(check("call-1", "write"));
+		expect(await settlesThisTick(delivered)).toBe(false);
+		expect(await check("call-1", "bash")).toBe(false);
+		expect(await check("secret", "write")).toBe(false);
+		expect(await check("failed", "write")).toBe(false);
+		release.resolve();
+		expect(await delivered).toBe(true);
+		session.isStreaming = false;
+		session.finishTurn();
+		await prompt;
+		expect(await check("call-1", "write")).toBe(false);
+	});
+
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];

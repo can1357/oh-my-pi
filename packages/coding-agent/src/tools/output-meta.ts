@@ -815,7 +815,7 @@ async function wrappedExecute(
  * dispatched under another tool's call (a tool command inside `bash`) or outside the loop (eval's tool bridge, an
  * advisor) are not.
  */
-function isAgentCall(tool: AgentTool, toolCallId: string, context: AgentToolContext): boolean {
+export function isAgentCall(tool: AgentTool, toolCallId: string, context: AgentToolContext): boolean {
 	const calls = context.toolCall?.toolCalls;
 	if (!calls) return false;
 	for (const call of calls) {
