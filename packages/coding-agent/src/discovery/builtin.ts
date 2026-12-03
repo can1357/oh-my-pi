@@ -36,6 +36,7 @@ import {
 	isUserConfigRoot,
 	loadFilesFromDir,
 	mergeLoadResults,
+	parseMcpPlatforms,
 	parseRequestIdFormat,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
@@ -195,12 +196,20 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				);
 			}
 
+			const platforms = parseMcpPlatforms(serverConfig.platforms);
+			if (platforms === undefined && serverConfig.platforms != null) {
+				logger.warn(
+					`MCP server "${serverName}": invalid platforms ${JSON.stringify(serverConfig.platforms)}, ignoring`,
+				);
+			}
+
 			result.push({
 				name: serverName,
 				enabled,
 				timeout,
 				requestIdFormat,
 				instructions,
+				platforms,
 				command: serverConfig.command as string | undefined,
 				args: serverConfig.args as string[] | undefined,
 				env: serverConfig.env as Record<string, string> | undefined,
