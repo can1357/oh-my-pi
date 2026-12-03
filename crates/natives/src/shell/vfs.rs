@@ -460,7 +460,7 @@ pub struct ShellFilesystem {
 	/// Called for each host text file a command changed itself: a builtin's
 	/// write, rename or removal (`sed -i`, `cp`, `mv`, `rm`, `tee`) and the
 	/// target of a redirection, once the command is done with it. Eligible
-	/// host text files inside and outside worktrees are reported, at most
+	/// non-ignored host text files in Git worktrees are reported, at most
 	/// 4 MiB each. Spawned programs report writes through Linux syscall
 	/// tracking or the shared daemon route (`PI_TOUCH_SOCK`, `PI_TOUCH_ID`)
 	/// exposed to interpreter hooks and cooperative commands such as ovnfs.
