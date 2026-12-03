@@ -39,7 +39,7 @@ from robomp import host_tools, persona, pragmas
 from robomp.cancellation import register_cancel_hook, unregister_cancel_hook
 from robomp.config import Settings
 from robomp.db import Database, issue_key
-from robomp.git_ops import DirtyState, inspect_dirty_state
+from robomp.git_ops import DirtyState, inspect_dirty_state, redact_credentials
 from robomp.github_backend import GitHubBackend
 from robomp.github_client import CommentInfo, IssueInfo, PullRequestInfo, RepoInfo
 from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings, _git_identity_env
@@ -560,6 +560,17 @@ def _rejection_error(result: Any) -> str:
     return "; ".join(["rejected before execute()", *texts])
 
 
+def _redact_value(value: Any) -> Any:
+    """`value` with credentialed URLs stripped from every string inside it."""
+    if isinstance(value, str):
+        return redact_credentials(value)
+    if isinstance(value, dict):
+        return {key: _redact_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    return value
+
+
 def _recording_entry(tools: list[HostTool[Any, Any]], entered: set[str]) -> list[HostTool[Any, Any]]:
     """Copies of `tools` that add each call's `tool_call_id` to `entered` when `execute()` starts."""
 
@@ -642,12 +653,15 @@ def _run_rpc_blocking(
         args = call_args.pop(event.tool_call_id)
         executed = event.tool_call_id in executed_calls
         executed_calls.discard(event.tool_call_id)
+        # Both the raw start args and the omp rejection text can carry credentialed URLs.
+        audit_args = _redact_value(args if isinstance(args, dict) else {"raw": args})
+        audit_error = redact_credentials(_rejection_error(event.result))
         if event.is_error and tool_name in host_tool_names and not executed:
             inputs.db.log_tool_call(
                 issue_key=bindings.issue_key,
                 tool=tool_name,
-                args=args if isinstance(args, dict) else {"raw": args},
-                error=_rejection_error(event.result),
+                args=audit_args,
+                error=audit_error,
             )
         # Inside a `bash` call the events name `bash` and no `host_tool_call` frame
         # arrives, so the rejected host tool is only visible in the bash result's dispatch records.
@@ -655,8 +669,8 @@ def _run_rpc_blocking(
             inputs.db.log_tool_call(
                 issue_key=bindings.issue_key,
                 tool=rejected,
-                args=args if isinstance(args, dict) else {"raw": args},
-                error=_rejection_error(event.result),
+                args=audit_args,
+                error=audit_error,
             )
 
     def _on_host_tool_completed(event: HostToolCompletedEvent) -> None:

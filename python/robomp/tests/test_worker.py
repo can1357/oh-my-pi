@@ -817,6 +817,50 @@ async def test_run_rpc_records_host_tool_call_rejected_inside_bash_command(
 
 
 @pytest.mark.asyncio
+async def test_run_rpc_redacts_credentials_in_rejected_host_tool_row(
+    tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rejected host-tool call's args and error text persist with credentialed URLs redacted."""
+    inputs, bindings = _make_inputs(tmp_path, settings, session_has_jsonl=False)
+    monkeypatch.setattr("robomp.worker.host_tools.build", build_host_tools)
+    secret_url = "https://user:s3cret@example.com/repo.git"
+
+    def _on_prompt(client: _FakeRpcClient, _prompt: str) -> None:
+        start = SimpleNamespace(tool_call_id="call-1", tool_name="classify_pr", args={"url": secret_url})
+        for cb in client.tool_start_listeners:
+            cb(start)
+        end = SimpleNamespace(
+            tool_call_id="call-1",
+            tool_name="classify_pr",
+            result={"content": [{"type": "text", "text": f"cannot fetch {secret_url}"}], "details": {}},
+            is_error=True,
+        )
+        for cb in client.tool_end_listeners:
+            cb(end)
+
+    _install_prompt_hook(monkeypatch, _on_prompt)
+    loop = asyncio.new_event_loop()
+    try:
+        worker._run_rpc_blocking(
+            inputs,
+            task_kind="triage_issue",
+            prompt="kickoff",
+            loop=loop,
+            bindings=bindings,  # type: ignore[arg-type]
+        )
+    finally:
+        loop.close()
+
+    rows = inputs.db._conn.execute("SELECT tool, args_json, error FROM tool_calls").fetchall()
+    assert len(rows) == 1
+    tool, args_json, error = tuple(rows[0])
+    assert tool == "classify_pr"
+    assert "s3cret" not in args_json
+    assert "s3cret" not in error
+    assert "user:" not in args_json and "***@example.com" in args_json
+
+
+@pytest.mark.asyncio
 async def test_run_rpc_writes_no_rejection_row_for_host_tool_raised_in_execute(
     tmp_path: Path, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
