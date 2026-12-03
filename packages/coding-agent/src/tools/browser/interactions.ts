@@ -939,6 +939,8 @@ async function focusTextEntryTarget(
 					focus?: () => void;
 					matches(selector: string): boolean;
 					contains(other: unknown): boolean;
+					addEventListener(type: "focus", listener: () => void): void;
+					removeEventListener(type: "focus", listener: () => void): void;
 					getRootNode(): {
 						activeElement?: {
 							isContentEditable?: boolean;
@@ -963,7 +965,14 @@ async function focusTextEntryTarget(
 					selection?.removeAllRanges();
 					selection?.addRange(range);
 				}
+				// Whether the field itself took focus, even if its focus handler then moved it on.
+				let tookFocus = false;
+				const onFocus = () => {
+					tookFocus = true;
+				};
+				node.addEventListener("focus", onFocus);
 				node.focus?.();
+				node.removeEventListener("focus", onFocus);
 				if (node.isConnected === false) return { refusal: "detached" as const };
 				if (node.matches(":disabled")) return { refusal: "disabled" as const };
 				if (node.readOnly) return { refusal: "read-only" as const };
@@ -985,9 +994,11 @@ async function focusTextEntryTarget(
 				if (!focused) {
 					// A field whose focus handler moves focus on to another text field (a picker opening its own
 					// input over it) takes typed keys there, the way a user's keys go: nothing to verify on this one.
+					// Focus some other field already held while this one never took it is no handoff.
 					const handedOff =
 						kind &&
 						!replacing &&
+						tookFocus &&
 						!!active &&
 						!active.contains(node) &&
 						active.namespaceURI === namespace &&
