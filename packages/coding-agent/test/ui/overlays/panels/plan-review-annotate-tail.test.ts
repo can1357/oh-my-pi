@@ -74,6 +74,29 @@ function contextOf(annotation: PlanReviewAnnotationState["annotations"][number] 
 	return annotation?.target.kind === "line" ? annotation.target.context : undefined;
 }
 
+/**
+ * The body-region row indexes painted with the selected-row background (the style the annotation cursor uses).
+ * Body rows are frame rows 1 … regionRows: row 0 is the frame's top border.
+ */
+function markedBodyRows(model: PlanReviewModel): number[] {
+	ensureTheme();
+	const probe = currentTheme().bg("selectedBg", "\u0001");
+	const prefix = probe.slice(0, probe.indexOf("\u0001"));
+	expect(prefix.length).toBeGreaterThan(0);
+	const frame = model.reference();
+	const marked: number[] = [];
+	frame.rows.slice(1, 1 + frame.regionRows).forEach((row, index) => {
+		if (row.includes(prefix)) marked.push(index);
+	});
+	return marked;
+}
+
+/** The cursor's index in the body region: its row in the view, which is where the marker must be painted. */
+function cursorBodyRow(model: PlanReviewModel): number {
+	const frame = model.reference();
+	return model.cursorRow(frame) - model.offsetIn(frame);
+}
+
 describe("plan review body annotation reaches the tail", () => {
 	it("annotates the final plan line after End", () => {
 		const model = openReview();
@@ -209,21 +232,36 @@ describe("plan review body annotation reaches the tail", () => {
 	});
 });
 
-describe("plan review annotation cursor is drawn", () => {
-	it("draws the row the next note attaches to when the cursor walks a plan that fits the view", () => {
+describe("plan review annotation cursor is marked in the body", () => {
+	it("(a) marks the cursor row after Down on a plan that scrolls", () => {
+		const model = openReview();
+		press(model, "up"); // Actions → body
+		press(model, "down");
+		expect(markedBodyRows(model)).toEqual([cursorBodyRow(model)]);
+	});
+
+	it("(b) marks the cursor row after End, after Up, and on the top row", () => {
+		const model = openReview();
+		press(model, "up"); // Actions → body
+		press(model, "end");
+		expect(markedBodyRows(model)).toEqual([cursorBodyRow(model)]);
+		press(model, "up");
+		press(model, "up");
+		expect(markedBodyRows(model)).toEqual([cursorBodyRow(model)]);
+		while (cursorBodyRow(model) > 0) press(model, "up");
+		expect(markedBodyRows(model)).toEqual([0]);
+	});
+
+	it("(c) on a plan that fits, Down leaves the annotation target on the same plan line", () => {
 		const model = openReview(SHORT_PLAN);
 		press(model, "up"); // Actions → body
-		const before = model.reference().rows;
+		const before = markedBodyRows(model);
+		expect(before).toEqual([0]);
 		press(model, "down");
-		press(model, "down");
-		const after = model.reference().rows;
-		const drawn = after.filter((row, i) => row !== before[i]);
-
-		press(model, "a");
-		const context = model.target?.row === null ? undefined : model.target?.context;
-
-		expect(drawn).toHaveLength(1);
-		expect(context).toBeTruthy();
-		expect(Bun.stripANSI(drawn[0]!)).toContain(context!);
+		expect(model.focus).toBe("actions");
+		press(model, "up");
+		expect(model.focus).toBe("body");
+		expect(model.cursorRow(model.reference())).toBe(0);
+		expect(markedBodyRows(model)).toEqual(before);
 	});
 });
