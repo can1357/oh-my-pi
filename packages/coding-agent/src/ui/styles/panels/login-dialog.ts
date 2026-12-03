@@ -14,15 +14,19 @@ const link = (url: string, text: string) => `\x1b]8;;${url}\x07${text}\x1b]8;;\x
 
 defineRolePainter("col", "omp.login", (node, cx): Block => {
 	const theme = cx.theme;
-	if (cx.width < 6) return EMPTY_BLOCK;
+	if (cx.width < 6 || cx.height === 0) return EMPTY_BLOCK;
 	const inner = cx.width - 4;
 	const term = termOf<{ title: string; pieces: readonly LoginPiece[]; caret: boolean }>(node);
 	const content: string[] = [];
 	const links: string[] = [];
+	let sectionStart = 0;
+	let promptStart = 0;
+	let fieldEnd = 0;
 	for (const piece of term.pieces ?? []) {
 		switch (piece.kind) {
 			case "spacer":
 				content.push("");
+				sectionStart = content.length;
 				break;
 			case "url":
 				for (const row of wrap((cx.hyperlinks ? piece.label : undefined) ?? piece.url, cx.width)) {
@@ -43,11 +47,29 @@ defineRolePainter("col", "omp.login", (node, cx): Block => {
 				const text = piece.field.secret ? "•".repeat([...raw].length) : raw;
 				const cursor = piece.field.cursor();
 				content.push(term.caret ? `> ${inputLine(text, cursor, inner - 2, "").trimEnd()}` : `> ${text}`);
+				promptStart = sectionStart;
+				fieldEnd = content.length;
 				const error = piece.field.error();
 				if (error) content.push(...wrap(theme.fg("error", error), inner));
 				break;
 			}
 		}
 	}
-	return { rows: [...boxRows(theme, term.title ?? "", content, cx.width), ...links] };
+	let visible = content;
+	let borders = 2;
+	const max = cx.height;
+	if (max !== undefined && content.length + borders + links.length > max) {
+		// Keep the prompt through its input ahead of progress and links. Never display a partial URL.
+		const required = fieldEnd ? fieldEnd - promptStart : Math.min(1, content.length);
+		borders = Math.min(borders, Math.max(0, max - required));
+		if (required + borders + links.length > max) links.length = 0;
+		const room = max - borders - links.length;
+		const end = fieldEnd ? Math.max(fieldEnd, Math.min(content.length, promptStart + room)) : content.length;
+		visible = content.slice(Math.max(0, end - room), end);
+	}
+	const rows = boxRows(theme, term.title ?? "", visible, cx.width);
+	if (borders < 2) rows.shift();
+	if (borders === 0) rows.pop();
+	rows.push(...links);
+	return { rows };
 });
