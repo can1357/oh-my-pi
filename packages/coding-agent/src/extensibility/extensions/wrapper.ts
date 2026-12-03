@@ -35,7 +35,7 @@ import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } f
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
-import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import type { ExtensionAgentIdentity, RegisteredTool, SourceInfo, ToolCallEventResult } from "./types";
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -86,6 +86,10 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 	renderCall?: (args: any, options: any, theme: any) => any;
 	renderResult?: (result: any, options: any, theme: any, args?: any) => any;
 	readonly loadMode: ToolLoadMode;
+	/** Where the adapted tool came from; `source` is `"builtin"` only for a settings-gated built-in the SDK adapts. */
+	get sourceInfo(): SourceInfo {
+		return this.registeredTool.sourceInfo;
+	}
 
 	constructor(
 		private registeredTool: RegisteredTool,

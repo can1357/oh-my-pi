@@ -1,6 +1,6 @@
 /**
  * The edit tool's gate hooks read native `editInspect` fields the loaded addon may
- * predate: the upstream npm prebuilt of the same release stamp has no `sections`.
+ * predate: an addon built before `EditInspection.sections` existed reports none.
  * Gating such an edit must judge the whole call, never throw out of the gate.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
@@ -11,7 +11,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as natives from "@oh-my-pi/pi-natives";
 import { fakeJudge, judgedRule, setup } from "./helpers/ttsr-judged-rules";
 
-// An addon without `EditInspection.sections`, as the npm 19.2.1 prebuilt reports.
+// A native addon built before `EditInspection.sections` existed.
 const { editInspect } = natives;
 beforeEach(() => {
 	vi.spyOn(natives, "editInspect").mockImplementation((mode, argsJson) => {
