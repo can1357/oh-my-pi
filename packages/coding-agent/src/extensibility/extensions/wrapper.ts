@@ -574,9 +574,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		// 3. The tool guard screens calls the approval gate let through on its own. A call the user just
-		// approved in a prompt was asked for and skips it; a tool command run inside `bash` passes its own
-		// approval above, so only its own prompt counts.
-		if (!approvalCheck.required) {
+		// approved in a prompt (here, or in this call's ACP permission dialog for the input that runs) was asked
+		// for and skips it; a tool command run inside `bash` passes its own approval above, so only its own
+		// prompt counts.
+		if (!approvalCheck.required && !(acpBypass && context?.acpPrompted === true)) {
 			let refusal: string | undefined;
 			try {
 				refusal = await this.runner.runToolGuard?.(this.tool, resolvedArgs, resolved.tier, signal);

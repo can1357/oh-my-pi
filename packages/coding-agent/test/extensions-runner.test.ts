@@ -1969,6 +1969,30 @@ describe("ExtensionRunner", () => {
 			expect(executed).toEqual([]);
 		});
 
+		it("skips the tool guard for input the user approved in this call's ACP dialog, not a remembered answer", async () => {
+			const { runner } = await setup({});
+			const guarded: unknown[] = [];
+			runner.setToolGuard({
+				check: async (_tool, args) => {
+					guarded.push(args);
+					return "refused by the guard";
+				},
+			});
+			const executed: unknown[] = [];
+			const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+			const args = { command: "echo approved" };
+
+			await exec(bashTool(executed), runner, args, { settings, acpApprovedArgs: args, acpPrompted: true } as never);
+			expect(executed).toEqual([args]);
+			expect(guarded).toEqual([]);
+
+			// A remembered Always allow is judged like a native session grant.
+			await expect(
+				exec(bashTool(executed), runner, args, { settings, acpApprovedArgs: args } as never),
+			).rejects.toThrow("refused by the guard");
+			expect(guarded).toEqual([args]);
+		});
+
 		it("reports the effective tier after a tool_call handler revises the input", async () => {
 			const { runner } = await setup({ "tier.ts": revise("echo revised") });
 			const executed: unknown[] = [];
