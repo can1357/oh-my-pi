@@ -438,7 +438,7 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
-	/** Fallback candidates the context-fit guard skipped in the latest `#tryRetryModelFallback` call. */
+	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
 	/**
@@ -2516,7 +2516,6 @@ export class TurnRecovery {
 			sameModelRetryAvailable?: boolean;
 		},
 	): Promise<boolean> {
-		this.#contextFitRejections = [];
 		const ceiling = this.#host.thinkingLevelCeiling();
 		const latestAssistant = options?.preserveFailedTurn
 			? failedMessage
@@ -3005,6 +3004,7 @@ export class TurnRecovery {
 		let switchedCredential = false;
 		let poolUnavailableReason: string | undefined;
 		let switchedModel = false;
+		this.#contextFitRejections = [];
 		// Set when a usage-limit error pinned the wait to credential
 		// availability — suppresses the generic retry-after bump below.
 		let usageLimitWaitMs: number | undefined;
