@@ -252,16 +252,15 @@ describe("plan review annotation cursor is marked in the body", () => {
 		expect(markedBodyRows(model)).toEqual([0]);
 	});
 
-	it("(c) on a plan that fits, Down leaves the annotation target on the same plan line", () => {
+	it("(c) on a plan that fits, Down moves the marker to the next visible row and Up brings it back", () => {
 		const model = openReview(SHORT_PLAN);
 		press(model, "up"); // Actions → body
-		const before = markedBodyRows(model);
-		expect(before).toEqual([0]);
+		expect(markedBodyRows(model)).toEqual([0]);
 		press(model, "down");
-		expect(model.focus).toBe("actions");
-		press(model, "up");
 		expect(model.focus).toBe("body");
-		expect(model.cursorRow(model.reference())).toBe(0);
-		expect(markedBodyRows(model)).toEqual(before);
+		expect(model.cursorRow(model.reference())).toBe(1);
+		expect(markedBodyRows(model)).toEqual([1]);
+		press(model, "up");
+		expect(markedBodyRows(model)).toEqual([0]);
 	});
 });
