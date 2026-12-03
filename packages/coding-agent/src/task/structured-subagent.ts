@@ -807,6 +807,8 @@ function buildExecutorOptions(
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		inheritedSessionAgents: session.getSessionAgents?.(),
+		inheritedNamedSecrets: session.getNamedSecrets?.(),
+		inheritedSecretKeyDir: session.secretKeyDir,
 		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,
 		mcpToolScope: session.mcpToolScope,
 		enableMCP,
