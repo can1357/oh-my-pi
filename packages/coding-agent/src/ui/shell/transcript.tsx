@@ -151,6 +151,19 @@ export class Transcript {
 	#wrappers = new Map<UiNode, CompactRun>();
 	#host: TranscriptHost | undefined;
 	#insertionPoint: TranscriptBlock | undefined;
+	/**
+	 * What a live fold group does when an operation is about to drop a block
+	 * ({@link unfoldBeforeDrop}): a group's row reinserts its stowed members
+	 * before it, so the drop takes them too; a member leaves its group and a
+	 * stowed one returns to the list, so its removal disposes it. A member never
+	 * outlives the transcript entry it belongs to this way.
+	 */
+	#dropHandler: ((block: TranscriptBlock) => void) | undefined;
+
+	/** The handler fold groups register (one transcript has one presenter folding it). */
+	setDropHandler(handler: ((block: TranscriptBlock) => void) | undefined): void {
+		this.#dropHandler = handler;
+	}
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
@@ -191,6 +204,13 @@ export class Transcript {
 	commit(options?: { preserve?: boolean; history?: boolean }): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
+		if (!options?.preserve) {
+			// The members of a dropped fold group return before the drop reads the list: they
+			// reinsert into the shown blocks, so the retargeting comes first (while staged, edits
+			// would land in the staged list). After it every edit is the commit's own.
+			this.#target.set(this.#shown);
+			for (const block of this.#shown.entries()) if (!block.head) this.unfoldBeforeDrop(block);
+		}
 		const shown = this.#shown.take();
 		const built = staged.take();
 		this.#target.set(this.#shown);
@@ -206,6 +226,8 @@ export class Transcript {
 	abort(): void {
 		const staged = this.#target.peek();
 		if (staged === this.#shown) return;
+		// A fold group in the staged list hands its members back first, so the drop takes them too.
+		for (const block of staged.entries()) this.unfoldBeforeDrop(block);
 		this.#target.set(this.#shown);
 		staged.clear();
 	}
@@ -237,14 +259,54 @@ export class Transcript {
 	}
 
 	/**
+	 * Mount a block without listing it: the caller places it with {@link insertAt}
+	 * (a fold group's row mounts before its members make room for it). `factory`
+	 * must build exactly one node.
+	 */
+	mount(factory: () => JSXNode, options?: BlockOptions): TranscriptBlock {
+		return this.#mount(factory, options);
+	}
+
+	/**
 	 * Remove every block but `keep`, in one pass; scrollback is rebuilt once when any removed
 	 * block had rows there.
 	 */
 	retain(keep: ReadonlySet<TranscriptBlock>): void {
+		for (const block of this.#blocks.peek()) if (!keep.has(block)) this.unfoldBeforeDrop(block);
 		// Asked before the removed blocks are disposed.
 		const retired = this.#blocks.peek().some(block => !keep.has(block) && this.retired(block));
 		this.#blocks.retain(block => keep.has(block));
 		if (retired) this.#host?.replayHistory({ preserveDock: true });
+	}
+
+	/**
+	 * Take `block` out of the list without disposing it: its node leaves the
+	 * terminal while the block itself stays live ({@link insertAt} returns it).
+	 * A fold group stows its members this way. False when the block is not listed.
+	 */
+	detach(block: TranscriptBlock): boolean {
+		return this.#blocks.detach(block);
+	}
+
+	/** Return a detached block at `index`, before whatever holds it now. */
+	insertAt(index: number, block: TranscriptBlock): void {
+		this.#blocks.insertAt(index, block);
+	}
+
+	/** `block`'s position in the list, -1 when it is not listed (a stowed fold member). */
+	indexOf(block: TranscriptBlock): number {
+		return this.#blocks.peek().indexOf(block);
+	}
+
+	/**
+	 * Let a fold group hand its stowed members back before an operation drops
+	 * its row ({@link retain}, {@link truncate}, {@link commit}, {@link clear},
+	 * {@link remove}), so the members go or stay with it instead of leaking
+	 * live blocks nothing draws; a member about to go ({@link remove}) leaves
+	 * its group first, stowed or not. No-op for any other block.
+	 */
+	unfoldBeforeDrop(block: TranscriptBlock): void {
+		this.#dropHandler?.(block);
 	}
 
 	/** Mount a block before `anchor` (at the end when it is gone). */
@@ -290,6 +352,7 @@ export class Transcript {
 
 	/** Remove `block`; scrollback is rebuilt when it had rows there. */
 	remove(block: TranscriptBlock): void {
+		this.unfoldBeforeDrop(block);
 		const retired = this.retired(block);
 		// A shown block may go while a rebuild is staged (a notice, a displaced card).
 		const removed = this.#blocks.remove(block) || (this.staged && this.#shown.remove(block));
@@ -299,7 +362,8 @@ export class Transcript {
 	/**
 	 * Remove `block` and every block after it. Scrollback is rebuilt when any
 	 * of them had rows there; `replay: false` reports that instead (returns
-	 * false) so the caller can choose a full rebuild.
+	 * false) so the caller can choose a full rebuild. Fold groups stowed under
+	 * `block` hand their members back first, so the cut drops them too.
 	 */
 	truncate(block: TranscriptBlock, options?: { replay?: boolean }): boolean {
 		const index = this.#blocks.peek().indexOf(block);
@@ -309,6 +373,7 @@ export class Transcript {
 			.slice(index)
 			.some(entry => this.retired(entry));
 		if (retired && options?.replay === false) return false;
+		for (const entry of this.#blocks.peek().slice(index)) this.unfoldBeforeDrop(entry);
 		this.#blocks.truncate(index);
 		if (retired) this.#host?.replayHistory();
 		return true;
@@ -328,6 +393,7 @@ export class Transcript {
 	/** Remove every block; `history` also clears terminal scrollback (session switch, `/clear`). */
 	clear(options?: { history?: boolean }): void {
 		this.abort();
+		for (const block of this.#blocks.peek()) this.unfoldBeforeDrop(block);
 		this.#blocks.clear();
 		for (const run of this.#wrappers.values()) run.dispose();
 		this.#wrappers.clear();
@@ -346,7 +412,9 @@ export class Transcript {
 	 * The main region as Tern receives it: runs of two or more consecutive
 	 * compact blocks wrapped in one gapless `col` (reactive). A wrapper is
 	 * reused while its run starts with the same block and settles with its
-	 * last member.
+	 * last member. A call never goes into a wrapper: Tern's work fold reads
+	 * only main's own children (it never folds a nested tool), so a compact
+	 * call (tucked, or a one-row presentation) stays one of them.
 	 */
 	readonly nativeNodes: Accessor<readonly UiNode[]> = () => {
 		const out: UiNode[] = [];
@@ -358,10 +426,19 @@ export class Transcript {
 			run = [];
 		};
 		for (const block of this.#shown.entries()) {
-			if (block.compact()) run.push(block);
+			const native = block.native();
+			// A call: a `tool` node, or a block in a call's role (`omp.tool.read`, a read group's column).
+			const call = native.some(node => {
+				const props: object = node.props();
+				return (
+					node.kind === "tool" ||
+					("role" in props && typeof props.role === "string" && props.role.startsWith("omp.tool."))
+				);
+			});
+			if (block.compact() && !call) run.push(block);
 			else {
 				flush();
-				out.push(...block.native());
+				out.push(...native);
 			}
 		}
 		flush();

@@ -74,7 +74,7 @@ export interface ToolView {
 	readonly inline?: boolean;
 	/** Head actions offered on hover (`copy`, `retry`). */
 	readonly tools?: readonly TspPickerAction[];
-	/** What a shell call did through its filesystem (the `tool` node's `access`). */
+	/** What the call did through the filesystem (the `tool` node's `access`); absent when it touched nothing. */
 	readonly access?: TspToolProps["access"];
 	/**
 	 * Facts only the terminal look needs (a bash timeout, a grep scope): the
