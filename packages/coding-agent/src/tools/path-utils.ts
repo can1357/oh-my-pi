@@ -1305,7 +1305,7 @@ export async function partitionExistingPaths(
  * The variants apply on every platform: a file copied from macOS keeps its
  * NFD/curly bytes wherever it lands.
  */
-function* readPathCandidates(resolved: string): Generator<string> {
+export function* readPathCandidates(resolved: string): Generator<string> {
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
 	yield* baseCandidates;
