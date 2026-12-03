@@ -1,5 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { signal } from "@oh-my-pi/pi-tui";
+import { describe, expect, it } from "bun:test";
+import { createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { ApprovalDialog, type ApprovalDialogOptions } from "../../../../src/ui/overlays/panels/approval-dialog";
 import { type Driver, panelSuite } from "./harness";
 
@@ -23,8 +24,8 @@ const FULL = [
 	...Array.from({ length: 20 }, (_, i) => `full ${i} ${"日本語 text ".repeat(i % 5)}`),
 ].join("\n");
 const GRANTS = [
-	{ label: "Allow src/ this session", alwaysLabel: "Always allow src/" },
-	{ label: "Allow this file this session", alwaysLabel: "Always allow this file" },
+	{ id: "folder", label: "Allow src/ this session", alwaysLabel: "Always allow src/" },
+	{ id: "target", label: "Allow this file this session", alwaysLabel: "Always allow this file" },
 ];
 
 const noop = (): void => {};
@@ -40,7 +41,7 @@ panelSuite({
 			"long-full": [LONG, { ...base, fullPrompt: FULL }],
 			grants: [
 				"Allow tool: write\nPath: a.ts",
-				{ ...base, grants: GRANTS, session: { label: "Approve for session" } },
+				{ ...base, options: [...GRANTS, { id: "session", label: "Approve for session" }] },
 			],
 			draft: [
 				"Allow tool: bash\nCommand: ls",
@@ -67,4 +68,45 @@ panelSuite({
 			},
 		};
 	},
+});
+
+/** The terminal title the dialog advertises for `options`. */
+function dialogTitle(options: ApprovalDialogOptions): unknown {
+	return createRoot(dispose => {
+		try {
+			const [node] = resolveChildren(() => (
+				<ApprovalDialog prompt={"Allow tool: bash\nCommand: ls"} options={options} onApprove={noop} onDeny={noop} />
+			))();
+			return (node?.props() as { term?: { title?: unknown } } | undefined)?.term?.title;
+		} finally {
+			dispose();
+		}
+	});
+}
+
+/** Whether the dialog for `options` renders a countdown `<elapsed>` widget anywhere in its tree. */
+function hasElapsedWidget(options: ApprovalDialogOptions): boolean {
+	const contains = (node: UiNode): boolean => node.kind === "elapsed" || node.children().some(contains);
+	return createRoot(dispose => {
+		try {
+			const nodes = resolveChildren(() => (
+				<ApprovalDialog prompt={"Allow tool: bash\nCommand: ls"} options={options} onApprove={noop} onDeny={noop} />
+			))();
+			return nodes.some(contains);
+		} finally {
+			dispose();
+		}
+	});
+}
+
+describe("ApprovalDialog countdown title", () => {
+	it("shows no countdown for a disabled (0 ms) timeout", () => {
+		expect(dialogTitle({ timeout: 0 })).toBe("Allow tool: bash");
+		expect(dialogTitle({ timeout: 60_000 })).toBe("Allow tool: bash (60s)");
+	});
+
+	it("renders no elapsed widget for a disabled (0 ms) timeout", () => {
+		expect(hasElapsedWidget({ timeout: 0 })).toBe(false);
+		expect(hasElapsedWidget({ timeout: 60_000 })).toBe(true);
+	});
 });

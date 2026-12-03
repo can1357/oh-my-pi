@@ -511,6 +511,14 @@
 			"types": "./src/task/*.ts",
 			"import": "./src/task/*.ts"
 		},
+		"./permissions": {
+			"types": "./src/permissions/index.ts",
+			"import": "./src/permissions/index.ts"
+		},
+		"./permissions/*": {
+			"types": "./src/permissions/*.ts",
+			"import": "./src/permissions/*.ts"
+		},
 		"./tools": {
 			"types": "./src/tools/index.ts",
 			"import": "./src/tools/index.ts"

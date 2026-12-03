@@ -603,13 +603,18 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const { answer, by } = outcome;
-			if (answer === "deny") {
+			if (answer.kind !== "once" && answer.kind !== "option") {
 				cancelPreflight();
 				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
 			}
-			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
-			if (typeof answer === "object" && approvalGrants) {
-				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
+			if (answer.kind === "option" && answer.id === "session" && sessionScope) {
+				this.runner.grantSessionApproval(sessionScope.key);
+			}
+			if (answer.kind === "option" && (answer.id === "folder" || answer.id === "target") && approvalGrants) {
+				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, {
+					grant: answer.id,
+					always: answer.always,
+				});
 			}
 			if (pendingSafetyChecks.length > 0) {
 				if (!context) {

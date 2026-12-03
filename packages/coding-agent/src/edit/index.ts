@@ -50,8 +50,7 @@ import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
 import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
-import { approvalTargetKey } from "../tools/approval-targets";
-import { strictestApproval, truncateForPrompt } from "../tools/approval";
+import { approvalTargetKey, strictestApproval, truncateForPrompt } from "../permissions";
 import {
 	deleteFileWithFallback,
 	hasFileWriteFallback,

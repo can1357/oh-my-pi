@@ -34,7 +34,7 @@ import taskFollowUpTemplate from "../prompts/tools/task-follow-up.md" with { typ
 import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" with { type: "text" };
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
-import { truncateForPrompt } from "../tools/approval";
+import { truncateForPrompt } from "../permissions";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";

@@ -237,7 +237,7 @@ async function approvePreludeInvocation(
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
-	if (answer === "deny") {
+	if (answer.kind !== "once" && answer.kind !== "option") {
 		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
 	}
 }
