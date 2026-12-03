@@ -63,6 +63,31 @@ pub use crate::sys::{
 };
 pub(crate) use crate::sys::{pump::End, relay::Relays};
 
+/// The error that ends `execvp`'s `PATH` search at a candidate whose `stat`
+/// failed with it: glibc goes on to the next entry after a missing file
+/// (`ENOENT`, `ENOTDIR`, `ESTALE`, `ENODEV`, `ETIMEDOUT`) or `EACCES`, and
+/// stops at any other (`ELOOP`, `ENAMETOOLONG`), which `execvp` returns.
+#[cfg(unix)]
+pub(crate) fn execvp_fatal(err: &std::io::Error) -> Option<i32> {
+	err.raw_os_error().filter(|&errno| {
+		!matches!(
+			errno,
+			libc::ENOENT
+				| libc::ENOTDIR
+				| libc::ESTALE
+				| libc::ENODEV
+				| libc::ETIMEDOUT
+				| libc::EACCES
+		)
+	})
+}
+
+/// No search stands for `execvp`'s off Unix.
+#[cfg(not(unix))]
+pub(crate) const fn execvp_fatal(_err: &std::io::Error) -> Option<i32> {
+	None
+}
+
 /// The C library's `PATH_MAX`, which zsh sizes path buffers by. Windows has
 /// no such limit for the engine's paths, so it takes Linux's.
 #[cfg(unix)]

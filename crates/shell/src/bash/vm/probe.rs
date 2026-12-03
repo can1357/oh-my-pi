@@ -235,6 +235,7 @@ pub fn perform(
 					checking_exec: false,
 					nonexec:       None,
 					denied:        false,
+					execvp:        false,
 				});
 			}
 			match path_search(&mut tcx, cx, sc, false) {
@@ -253,7 +254,7 @@ pub fn perform(
 						.map_or(0, |s| s.idx);
 					ProbeResult::Path(shown_candidate(path, name, idx))
 				},
-				Search::NotFound { .. } => ProbeResult::Path(None),
+				Search::NotFound { .. } | Search::Refused(_) => ProbeResult::Path(None),
 				Search::Pending(key) => return Err(key),
 			}
 		},
@@ -852,7 +853,12 @@ pub const fn is_windows_absolute(name: &[u8]) -> bool {
 
 pub enum Search {
 	Found(BString),
-	NotFound { denied: bool },
+	NotFound {
+		denied: bool,
+	},
+	/// An `execvp` search ([`PathSearch::execvp`]) ended at a candidate whose
+	/// search failed with this error: what `execvp` reports (126).
+	Refused(i32),
 	Pending(WaitKey),
 }
 
@@ -938,6 +944,10 @@ pub fn path_search(
 						Err(err) => {
 							if err.kind() == std::io::ErrorKind::PermissionDenied {
 								search.denied = true;
+							} else if search.execvp
+								&& let Some(errno) = crate::sys::execvp_fatal(&err)
+							{
+								return Search::Refused(errno);
 							}
 							search.idx += 1;
 						},

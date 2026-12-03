@@ -1734,6 +1734,11 @@ pub struct PathSearch {
 	/// non-regular file, or an entry whose search failed with `EACCES`):
 	/// `execvp` reports `EACCES` (126) when nothing else matches.
 	pub denied:        bool,
+	/// The search stands for `execvp`'s, for a host that reports the
+	/// refusal ([`Run::refusal_to_host`]): it ends at a candidate
+	/// whose search fails with an error other than a missing file or
+	/// `EACCES` (`ELOOP`, `ENAMETOOLONG`), where bash's goes on.
+	pub execvp:        bool,
 }
 
 /// What an `Exec` waits for in `Stage::Await`.

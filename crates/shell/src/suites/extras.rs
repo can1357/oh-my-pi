@@ -610,6 +610,53 @@ async fn timeout_and_nohup_derive_refusal_from_searched_path() {
 	}
 }
 
+/// `timeout`, `nohup` and `env` end their `PATH` search where `execvp` does,
+/// at a candidate whose search fails with an error other than a missing file
+/// or `EACCES`, and report that error (126): a `PATH` entry that is a symlink
+/// loop (`ELOOP`), also when a later entry holds the program, and a name
+/// longer than a file name can be (`ENAMETOOLONG`). A name with a slash is
+/// not searched: they report its own error, `ENOTDIR` for `/etc/passwd/x`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_and_nohup_report_the_error_that_ends_the_path_search() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	std::os::unix::fs::symlink("loop", p.join("loop")).unwrap();
+	std::fs::create_dir(p.join("late")).unwrap();
+	let both = p.join("late/both");
+	std::fs::write(&both, "#!/bin/sh\necho LATER\n").unwrap();
+	std::fs::set_permissions(&both, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+	let looped = p.join("loop").display().to_string();
+	let path_loop = [("PATH", looped.as_str())];
+	let loop_then_late = format!("{looped}:{}", p.join("late").display());
+	let path_loop_then_file = [("PATH", loop_then_late.as_str())];
+	let path_only_bin = [("PATH", "/bin")];
+	let long = "n".repeat(300);
+
+	for (wrapper, prefix) in [
+		("timeout 5", "timeout: failed to run command "),
+		("nohup", "nohup: failed to run command "),
+		("env", "env: "),
+	] {
+		let eloop = |name: &str| format!("{prefix}'{name}': Too many levels of symbolic links\n");
+		let (foo, both) = (eloop("foo"), eloop("both"));
+		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path_loop, (126, "", &foo)).await;
+		assert_wrapper_as_coreutils(p, wrapper, "both", "C", &path_loop_then_file, (126, "", &both))
+			.await;
+
+		let too_long = format!("{prefix}'{long}': File name too long\n");
+		assert_wrapper_as_coreutils(p, wrapper, &long, "C", &path_only_bin, (126, "", &too_long))
+			.await;
+
+		let not_dir = format!("{prefix}'/etc/passwd/x': Not a directory\n");
+		let expected = (126, "", not_dir.as_str());
+		assert_wrapper_as_coreutils(p, wrapper, "/etc/passwd/x", "C", &path_only_bin, expected).await;
+	}
+}
+
 /// A configured pi command whose arguments defer to `PATH` (such as
 /// `ps -eo pid,args --forest`) is treated as a program under `timeout`,
 /// `nohup` and `env`: `set -x` does not trace it a second time, and a

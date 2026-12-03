@@ -2083,6 +2083,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 			.assigns
 			.iter()
 			.any(|(n, _)| n.as_slice() == b"PATH" || (windows && n.as_slice() == b"PATHEXT"));
+		let execvp = refusal_to_host(vp);
 		let mut sc = exec::take_scratch(vp);
 		let name = sc.exec.as_ref().map_or_default(|e| e.argv[0].clone());
 		if sc.io.as_ref().is_none_or(|io| io.search.is_none()) {
@@ -2144,6 +2145,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						checking_exec: false,
 						nonexec: None,
 						denied: false,
+						execvp,
 					});
 				},
 			}
@@ -2223,6 +2225,19 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					Target::NotFound
 				};
 				exec.target = Some(target);
+				None
+			},
+			Some(Search::Refused(errno)) => {
+				sc.io().search = None;
+				// `execvp`'s search ended at an entry it does not pass over
+				// (`ELOOP`, `ENAMETOOLONG`): the host reports that error (126).
+				#[cfg(unix)]
+				if let Some(run) = vp.runs.front() {
+					k.exec_refusals.insert(run.id, errno);
+				}
+				#[cfg(not(unix))]
+				let _ = errno;
+				sc.exec.as_mut().expect("exec").target = Some(Target::NotFound);
 				None
 			},
 			Some(Search::Pending(key)) => Some(Flow::Block(key)),
@@ -2351,10 +2366,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 		},
 		Target::NotFound | Target::Search if st(vp).exec_as.is_some() => {
 			// A host that reports what it cannot run (`timeout`, `nohup`,
-			// `env`) hears of it as `execvp` fails: `EACCES` (126) when the
-			// PATH search met a candidate it could not execute (a directory,
-			// an unsearchable entry), else `ENOENT` (127), with no diagnostic
-			// and without probing `cwd/name`.
+			// `env`) hears of it as `execvp` fails: with the error that ended
+			// the PATH search (`ELOOP`, `ENAMETOOLONG`: 126), else `EACCES`
+			// (126) when it met a candidate it could not execute (a
+			// directory, an unsearchable entry), else `ENOENT` (127), with no
+			// diagnostic and without probing `cwd/name`.
 			#[cfg(unix)]
 			if refusal_to_host(vp) {
 				let errno = vp
