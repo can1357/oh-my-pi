@@ -36,15 +36,19 @@ describe("readPathCandidates shell-unescaped fallback", () => {
 		expect([...readPathCandidates(pasted, resolvePosix)].slice(0, 2)).toEqual([resolvePosix(pasted), unescaped]);
 	});
 
-	test("finds a file whose escaped name would unescape into an internal URL", async () => {
-		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-read-candidates-"));
-		try {
-			const image = path.join(cwd, "local\\:", "image.png");
-			await fs.mkdir(path.dirname(image));
-			await fs.writeFile(image, "");
-			expect(await resolveReadPath("local\\:/image.png", cwd)).toBe(image);
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
-	});
+	// Windows forbids `:` in a file name, so the `local\:` directory exists only on POSIX.
+	test.skipIf(process.platform === "win32")(
+		"finds a file whose escaped name would unescape into an internal URL",
+		async () => {
+			const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-read-candidates-"));
+			try {
+				const image = path.join(cwd, "local\\:", "image.png");
+				await fs.mkdir(path.dirname(image));
+				await fs.writeFile(image, "");
+				expect(await resolveReadPath("local\\:/image.png", cwd)).toBe(image);
+			} finally {
+				await fs.rm(cwd, { recursive: true, force: true });
+			}
+		},
+	);
 });
