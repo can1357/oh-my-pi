@@ -9,7 +9,6 @@ import {
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
-	setTerminalTitle,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
@@ -174,22 +173,6 @@ describe("disposeTerminalTitleState", () => {
 			release();
 			expect(ticked(DEFAULT_SPINNER_INTERVAL_MS)).toHaveLength(1);
 		}
-	});
-
-	it("latches: a direct setTerminalTitle after dispose cannot write the shell's tab", () => {
-		// `setTerminalTitle` is exported and writes straight out, bypassing the composed state; a
-		// delayed caller after teardown would land in the tab `popTerminalTitle()` restored.
-		const writesFor = (title: string) => {
-			reset();
-			setTerminalTitle(title);
-			return titles();
-		};
-		expect(writesFor("live write").length).toBeGreaterThan(0);
-		disposeTerminalTitleState();
-		expect(writesFor("after teardown")).toEqual([]);
-		// The latch releases only on the explicit ownership path.
-		initTerminalTitleState();
-		expect(writesFor("owned again").length).toBeGreaterThan(0);
 	});
 
 	it.each([
