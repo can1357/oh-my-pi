@@ -1,8 +1,15 @@
-import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, AgentToolResult, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
 import type { CalledToolShaper } from "../spotlight";
+
+export interface ToolSecretBoundary {
+	prepareArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
+	sanitizeArguments(args: Record<string, unknown>, toolName: string): Record<string, unknown>;
+	transformResult(result: AgentToolResult<unknown>, toolName: string): AgentToolResult<unknown>;
+	sanitizeText(text: string): string;
+}
 
 declare module "@oh-my-pi/pi-agent-core" {
 	interface AgentToolContext extends CustomToolContext {
@@ -26,17 +33,18 @@ declare module "@oh-my-pi/pi-agent-core" {
 		providerSafetyApproved?: boolean;
 		/** Cursor exec bridge: `:raw` reads still return images as images, not decoded bytes Cursor rejects (#15630). */
 		rawImages?: boolean;
-		/** Eval's tool bridge: a program consumes the result, so no artifact spill or display notices; `:raw` reads whole. */
+		/** A program consumes the result (eval's tool bridge, tool commands): no artifact spill or display notices; `:raw` reads whole. */
 		programmatic?: boolean;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;
 		/** Spotlight experiment: shapes the final result of each of the agent's own calls. */
 		spotlightShape?: CalledToolShaper;
+		toolSecrets?: ToolSecretBoundary;
 	}
 }
 
 /** What every tool context of a session starts from: the custom-tool context and the session-wide hooks. */
-export type ToolBaseContext = CustomToolContext & Pick<AgentToolContext, "spotlightShape">;
+export type ToolBaseContext = CustomToolContext & Pick<AgentToolContext, "spotlightShape" | "toolSecrets">;
 
 export class ToolContextStore {
 	#uiContext: ExtensionUIContext | undefined;

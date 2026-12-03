@@ -7,7 +7,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $env, $whichAll, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { $env, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { systemPythonCandidates } from "./venv";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
 	"PATH",
@@ -34,6 +35,7 @@ const DEFAULT_ENV_ALLOWLIST = new Set([
 	"CONDA_PREFIX",
 	"CONDA_DEFAULT_ENV",
 	"VIRTUAL_ENV",
+	"PROTO_HOME",
 	"PYTHONPATH",
 	"LD_LIBRARY_PATH",
 ]);
@@ -263,7 +265,7 @@ export function enumeratePythonRuntimes(cwd: string, baseEnv: Record<string, str
 		});
 	}
 
-	for (const systemPath of [...$whichAll("python3"), ...$whichAll("python")]) {
+	for (const systemPath of systemPythonCandidates()) {
 		push({ pythonPath: systemPath, env: { ...baseEnv } });
 	}
 

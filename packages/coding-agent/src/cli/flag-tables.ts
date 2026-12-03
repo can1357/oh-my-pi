@@ -56,6 +56,8 @@ const STRING_FIELDS = {
 	"--provider-session-id": "providerSessionId",
 	"--prompt-cache-key": "providerPromptCacheKey",
 	"--session-dir": "sessionDir",
+	/** Open the session carrying this id (a lowercase UUID), or start one under it instead of a minted id. */
+	"--session-id": "sessionId",
 	"--export": "export",
 } as const;
 
@@ -310,17 +312,21 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--from-claude": true,
 	"--from-codex": true,
 	"--goal": true,
+	// The relaunch reopens its session with `--restore`, which `--session-id` cannot accompany.
+	"--session-id": true,
 };
 
 /**
  * Rewrite the launch argv for a relaunch of this session (`/restart`, `/fork pane|window`): keeps
  * configuration flags, drops one-shot selectors, flags in `drop` (re-supplied by the caller), and
  * positionals (already in the transcript), then reopens `restoreSessionSource` with `--restore`.
+ * When `droppedValues` is supplied, records the last value supplied to each dropped `drop` flag.
  */
 export function restartArgv(
 	argv: string[],
 	restoreSessionSource: string | undefined,
 	drop?: Readonly<Record<string, true>>,
+	droppedValues?: Map<string, string>,
 ): string[] {
 	const kept: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
@@ -328,13 +334,14 @@ export function restartArgv(
 		if (arg === "--") break; // end-of-options: the rest is literal prompt text
 		if (!arg.startsWith("-")) continue; // positional: prompt message, @file, or subcommand
 		const consumesNext = flagConsumesValue(arg, argv[i + 1]);
-		const flag = arg.startsWith("--") ? arg.split("=", 1)[0] : arg;
-		if (
-			Object.hasOwn(OPTIONAL_FLAGS, flag) ||
-			Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) ||
-			(drop !== undefined && Object.hasOwn(drop, flag))
-		) {
-			if (consumesNext) i++;
+		const eqIdx = arg.startsWith("--") ? arg.indexOf("=") : -1;
+		const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+		const isCallerDrop = drop !== undefined && Object.hasOwn(drop, flag);
+		if (Object.hasOwn(OPTIONAL_FLAGS, flag) || Object.hasOwn(ONE_SHOT_LAUNCH_FLAGS, flag) || isCallerDrop) {
+			const value = eqIdx !== -1 ? arg.slice(eqIdx + 1) : consumesNext ? argv[++i] : undefined;
+			if (isCallerDrop && droppedValues !== undefined && value !== undefined) {
+				droppedValues.set(flag, value);
+			}
 			continue;
 		}
 		kept.push(arg);
