@@ -1101,6 +1101,26 @@ mod tests {
 		}
 	}
 
+	/// A label whose run would need a node's center column widened ranks below
+	/// a gap it can widen instead: here the wider gap is what keeps two
+	/// arrowheads off one cell.
+	#[test]
+	fn labels_rank_fits_with_the_margin_they_get() {
+		let options = RenderOptions {
+			color_mode: Some(ColorMode::None),
+			padding_x: 1,
+			padding_y: 5,
+			..RenderOptions::default()
+		};
+		let art = render(
+			"flowchart LR\nA --- D\nB --> D\nA --> B\nD -->|xxx| C\nD --> B\nA ==> E",
+			&options,
+		)
+		.unwrap();
+		assert_eq!(art.matches(['▲', '▼', '◄', '►']).count(), 5, "{art}");
+		assert!(art.contains("xxx"), "{art}");
+	}
+
 	/// At a padding of 1, a subgraph frame keeps off a box beside it and off
 	/// the frame next to it, and keeps all four corners.
 	#[test]

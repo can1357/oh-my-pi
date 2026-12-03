@@ -363,6 +363,9 @@ pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers
 		return;
 	}
 	let (label_width, rows) = edge_label_size(&edge_data.text);
+	// The span a label asks of its run: the label plus a cell each side. An
+	// endpoint column may need more cells than this to give it.
+	let span = label_width.saturating_add(2);
 	// Measured where the drawing puts the segments, so a short stem in a
 	// column widened for another label holds no label over its arrowhead.
 	let drawn = edge_drawing_path(graph, edge_data);
@@ -372,8 +375,8 @@ pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers
 		});
 	let taken = parallel.then(|| all_route_cells(graph, edge));
 	// Prefer a visible (unshared) run, then one with a widenable column. Among
-	// those, the last fit wins; otherwise prefer a gap, more room, then the
-	// first run.
+	// those, the last fit wins; a run that needs a node's center column widened
+	// does not fit. Otherwise prefer a gap, more room, then the first run.
 	#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 	enum Fit {
 		Grow(bool, i32, Reverse<usize>),
@@ -393,12 +396,20 @@ pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers
 				.is_none_or(|cells| path_cells(&line).any(|p| !cells.contains(&p)));
 			let head = edge_data.has_arrow_end && i + 2 == drawn.len();
 			let room = label_room(graph, line, points, rows, head);
-			let fit = if room >= label_width {
+			let grows_center = column.is_some_and(|x| {
+				centers.contains(&x)
+					&& required_column_width(graph, lo, hi, x, span)
+						> graph.column_width.get(&x).copied().unwrap_or(0)
+			});
+			// A run already wide enough keeps its node's center as it is.
+			let roomy = room >= span;
+			let fit = if room >= label_width && (roomy || !grows_center) {
 				Fit::Fits(i)
 			} else {
 				Fit::Grow(column.is_some_and(|x| !centers.contains(&x)), room, Reverse(i))
 			};
-			((visible, column.is_some(), fit), i, column)
+			let grown = column.filter(|_| !(roomy && grows_center));
+			((visible, column.is_some(), fit), i, grown)
 		})
 		.max_by_key(|&(rank, ..)| rank);
 	let Some((_, index, column)) = best else {
@@ -407,13 +418,7 @@ pub(super) fn determine_label_line(graph: &mut AsciiGraph, edge: EdgeId, centers
 	let [a, b] = [edge_data.path[index], edge_data.path[index + 1]];
 	graph.edges[edge].label_segment = Some(index);
 	if let Some(col) = column {
-		let required = required_column_width(
-			graph,
-			a.x.min(b.x),
-			a.x.max(b.x),
-			col,
-			label_width.saturating_add(2),
-		);
+		let required = required_column_width(graph, a.x.min(b.x), a.x.max(b.x), col, span);
 		let width = graph.column_width.entry(col).or_default();
 		*width = (*width).max(required);
 	}
