@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Batch `task` calls take `wake: "all"` (call-wide or per item) to deliver their background results together in one follow-up once the last finishes ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix))
+- `task` calls and `bash` background jobs take `deliver: "idle"` so their results never wake the agent: they arrive with the next prompt or turn, or `wait` returns them ([#21512](https://github.com/can1357/oh-my-pi/pull/21512) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

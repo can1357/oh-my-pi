@@ -213,6 +213,19 @@ export interface AsyncJob {
 	 */
 	foreground?: boolean;
 	/**
+	 * Wave key shared by the jobs one `task` call started with `wake: "all"`.
+	 * While any job of the same owner and key is still running, the completion
+	 * push of every settled one is held. The last to settle, or to be cancelled
+	 * (a cancelled job delivers nothing, so its run need not finish unwinding),
+	 * releases them all in registration order, so the owner wakes once for the wave.
+	 */
+	deliveryGroup?: string;
+	/**
+	 * `"idle"`: the completion push never wakes the owner. Its session holds the result until a turn runs anyway
+	 * (the next prompt, another wake) or a `wait` takes it, and keeps the row until then. Default: wake now.
+	 */
+	deliver?: "now" | "idle";
+	/**
 	 * Disposal closure for a detached spawn's temporary artifacts directory
 	 * that `runStructuredSubagent()` retained past completion (so a
 	 * delayed `agent://<id>` handle in an `async-result` delivery still
@@ -353,6 +366,10 @@ export interface AsyncJobRegisterOptions {
 	request?: string;
 	/** See {@link AsyncJob.widgetInputs}. */
 	widgetInputs?: JobWidgetInputs;
+	/** See {@link AsyncJob.deliveryGroup}. */
+	deliveryGroup?: string;
+	/** See {@link AsyncJob.deliver}. */
+	deliver?: "now" | "idle";
 }
 
 /**
@@ -646,6 +663,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
+			...(options?.deliver === "idle" ? { deliver: "idle" as const } : {}),
+			...(options?.deliveryGroup ? { deliveryGroup: options.deliveryGroup } : {}),
 		};
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
@@ -687,7 +706,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					job.status = "completed";
 					job.resultText = text;
 					this.#recordAgentReply(job);
-					this.#enqueueDelivery(id, text);
+					if (!job.deliveryGroup) this.#enqueueDelivery(id, text);
 				}
 			} catch (error) {
 				job.endTime = Date.now();
@@ -697,9 +716,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				if (job.status !== "cancelled") {
 					job.status = "failed";
 					this.#recordAgentReply(job);
-					this.#enqueueDelivery(id, errorText);
+					if (!job.deliveryGroup) this.#enqueueDelivery(id, errorText);
 				}
 			}
+			// A cancelled job released its wave when it was cancelled.
+			if (job.deliveryGroup && job.status !== "cancelled") this.#releaseWave(job);
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
 			for (const listener of this.#settleListeners) {
@@ -812,6 +833,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.status = "cancelled";
 		job.abortController.abort();
 		this.#notifyJobsChanged(id);
+		if (job.deliveryGroup) this.#releaseWave(job);
 		return true;
 	}
 
@@ -917,6 +939,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 			}
 		}
+		// Wave rows stayed for this watch (see #waveRowOwed); arm the eviction of those nothing else takes now.
+		for (const jobId of uniqueJobIds) this.#armWaveEviction(jobId);
 		return removed;
 	}
 
@@ -987,6 +1011,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			job.status = "cancelled";
 			job.abortController.abort(reason);
 			this.#notifyJobsChanged(job.id);
+			if (job.deliveryGroup) this.#releaseWave(job);
 		}
 	}
 
@@ -1417,6 +1442,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
+		const row = this.#jobs.get(jobId);
+		if (row && this.#waveRowOwed(row)) return;
 		if (this.#retentionMs <= 0) {
 			this.#evictJob(jobId, "expired");
 			return;
@@ -1424,6 +1451,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const delay = Math.max(0, Math.min(this.#retentionMs, delayMs));
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
+			const current = this.#jobs.get(jobId);
+			if (current && this.#waveRowOwed(current)) {
+				// Owed again since this timer was armed: whoever takes the result arms it anew.
+				this.#evictionTimers.delete(jobId);
+				return;
+			}
 			const inFlight = this.#inFlightDeliveries.find(delivery => delivery.jobId === jobId)?.promise;
 			if (!inFlight || !this.isDeliverySuppressed(jobId)) {
 				this.#evictJob(jobId, "expired");
@@ -1447,14 +1480,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	#filterDeliveries(filter?: AsyncJobFilter): AsyncJobDelivery[] {
-		return this.#deliveries.filter(
-			delivery => (!filter || delivery.ownerId === filter.ownerId) && !this.isDeliverySuppressed(delivery.jobId),
-		);
+		return this.#deliveries.filter(delivery => this.#drainable(delivery, filter));
 	}
 
 	#filterInFlightDeliveries(filter?: AsyncJobFilter): AsyncJobDelivery[] {
-		return this.#inFlightDeliveries.filter(
-			delivery => (!filter || delivery.ownerId === filter.ownerId) && !this.isDeliverySuppressed(delivery.jobId),
+		return this.#inFlightDeliveries.filter(delivery => this.#drainable(delivery, filter));
+	}
+
+	/**
+	 * Whether a drain or wake waits on this delivery. A held push (see AsyncJob.deliver) does not: its sink receipt
+	 * stays parked until the owner's next turn or a `wait` takes it.
+	 */
+	#drainable(delivery: AsyncJobDelivery, filter?: AsyncJobFilter): boolean {
+		return (
+			(!filter || delivery.ownerId === filter.ownerId) &&
+			!this.isDeliverySuppressed(delivery.jobId) &&
+			this.#jobs.get(delivery.jobId)?.deliver !== "idle"
 		);
 	}
 
@@ -1462,8 +1503,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		while (true) {
 			let selected: AsyncJobDelivery | undefined;
 			for (const delivery of this.#deliveries) {
-				if (delivery.ownerId !== filter.ownerId) continue;
-				if (this.isDeliverySuppressed(delivery.jobId)) continue;
+				if (!this.#drainable(delivery, filter)) continue;
 				if (!selected || delivery.nextAttemptAt < selected.nextAttemptAt) {
 					selected = delivery;
 				}
@@ -1524,12 +1564,42 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#supersededDeliveries.has(jobId);
 	}
 
+	/** Whether a job of `job`'s wave and owner is still running, holding the wave's completion pushes. */
+	#waveOpen(job: AsyncJob): boolean {
+		if (job.deliveryGroup === undefined) return false;
+		for (const member of this.#jobs.values()) {
+			if (member.status !== "running" || member.ownerId !== job.ownerId) continue;
+			if (member.deliveryGroup === job.deliveryGroup) return true;
+		}
+		return false;
+	}
+
+	/** Once no job of `settled`'s wave runs, queue every held push back to back and re-arm eviction. */
+	#releaseWave(settled: AsyncJob): void {
+		if (this.#waveOpen(settled)) return;
+		for (const member of this.#jobs.values()) {
+			if (member.deliveryGroup !== settled.deliveryGroup || member.ownerId !== settled.ownerId) continue;
+			const consumed = this.#consumedJobResults.has(member.id);
+			const deliverable = (member.status === "completed" || member.status === "failed") && !consumed;
+			if (deliverable && !this.isDeliveryPending(member.id)) {
+				this.#enqueueDelivery(
+					member.id,
+					member.status === "completed" ? (member.resultText ?? "") : (member.errorText ?? ""),
+				);
+			}
+			// A job whose run has not settled (`settled` itself, or one still unwinding a cancel) arms its own eviction.
+			if (member === settled || member.endTime === undefined) continue;
+			this.#scheduleEviction(member.id, consumed ? this.#consumedResultEvictionMs : undefined);
+		}
+	}
+
 	#enqueueDelivery(jobId: string, text: string): void {
 		// Skip delivery if already acknowledged
 		if (this.isDeliverySuppressed(jobId)) {
 			return;
 		}
 		const job = this.#jobs.get(jobId);
+		if (job && this.#waveOpen(job)) return;
 		this.#queueDelivery({
 			jobId,
 			text,
@@ -1621,17 +1691,22 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
+			this.#armWaveEviction(delivery.jobId);
 			return delivery.promise;
 		}
 		const promise = (async () => {
 			this.#inFlightDeliveries.push(delivery);
 			let delivered = false;
 			try {
-				await sink(
+				const receipt = sink(
 					delivery.jobId,
 					delivery.text,
 					this.#jobs.get(delivery.jobId) ?? this.#reconstructEvictedJob(delivery),
 				);
+				// The sink took this push, so a wave row is no longer owed for it: retention bounds the receipt. A held
+				// row stays owed until its parked receipt settles (see #waveRowOwed).
+				this.#armWaveEviction(delivery.jobId);
+				await receipt;
 				delivered = true;
 				// A foreground snapshot may have consumed this result while the
 				// sink receipt was parked. The receipt has now settled, so the
@@ -1669,9 +1744,43 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (delivered && !this.#consumedJobResults.has(delivery.jobId)) {
 				this.#consumeJobResult(delivery.jobId);
 			}
+			this.#armWaveEviction(delivery.jobId);
 		})();
 		delivery.promise = promise;
 		return promise;
+	}
+
+	/**
+	 * Whether a wave member's or held job's row must stay: the owner's session batches a released wave from these
+	 * rows when the first of its pushes reaches the sink, and a watching `wait` reports from them. A row outlives its
+	 * open wave, then its result until something takes it: a snapshot consumes it, the `wait` watching it ends, or its
+	 * delivery moves on. A wave member's first delivery attempt starting is enough (retention then bounds the receipt,
+	 * as for any job); a held push stays parked in the sink until a turn takes it, so its row stays until it settles.
+	 */
+	#waveRowOwed(row: AsyncJob): boolean {
+		if (row.deliveryGroup === undefined && row.deliver !== "idle") return false;
+		if (this.#waveOpen(row)) return true;
+		if (this.#consumedJobResults.has(row.id)) return false;
+		if (this.#watchedJobs.has(row.id)) return true;
+		if (row.deliver === "idle") return this.isDeliveryPending(row.id);
+		return this.#deliveries.some(delivery => delivery.jobId === row.id && delivery.attempt === 0);
+	}
+
+	/**
+	 * Arm the eviction {@link #scheduleEviction} put off while a wave member's or held job's row was owed. A job whose
+	 * run has not ended arms its own as it settles: the end of a `wait` watching a running held job must not start it.
+	 */
+	#armWaveEviction(jobId: string): void {
+		const row = this.#jobs.get(jobId);
+		if (
+			!row ||
+			row.endTime === undefined ||
+			(row.deliveryGroup === undefined && row.deliver !== "idle") ||
+			this.#evictionTimers.has(jobId)
+		) {
+			return;
+		}
+		this.#scheduleEviction(jobId, this.#consumedJobResults.has(jobId) ? this.#consumedResultEvictionMs : undefined);
 	}
 
 	/**
