@@ -24,6 +24,7 @@ import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/se
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { getRestorableSessionModels } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	account,
 	applied,
@@ -607,6 +608,25 @@ describe("AgentSession retry fallback", () => {
 		expect(events("retry_fallback_succeeded")).toEqual([
 			{ type: "retry_fallback_succeeded", model: GPT4O, role: "default" },
 		]);
+	});
+
+	it("records the primary, not the serving fallback, in a /new transcript so resume restores the primary", async () => {
+		const { session, sessionManager } = h.fallback({
+			chains: [MINI],
+			respond: { [SONNET]: { throw: "overloaded_error: provider returned error 503" } },
+		});
+		await turn(session, "Recover on the fallback");
+		expect(sel(session.model!)).toBe(MINI);
+
+		for (const _ of [1, 2]) {
+			expect(await session.newSession()).toBe(true);
+			const restorable = getRestorableSessionModels(
+				sessionManager.buildSessionContext().models,
+				sessionManager.getLastModelChangeRole(),
+			);
+			expect(restorable).toEqual([SONNET]);
+			expect(sessionManager.getLastModelChangeRole()).toBe("default");
+		}
 	});
 
 	const SOFT_TOOL_ABORT =

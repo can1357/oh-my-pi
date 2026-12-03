@@ -13627,9 +13627,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// The model carries into the fresh transcript, and with it the role it was switched to: record both,
 			// as launch records the initial model, so the next `/new`, a live role-fast edit, retry-role lookup,
-			// role cycling and a later resume read the same role instead of falling back to `default`.
-			if (this.model)
-				this.sessionManager.appendModelChange(formatModelStringWithRouting(this.model), newSessionRole);
+			// role cycling and a later resume read the same role instead of falling back to `default`. A retry
+			// fallback is still serving: record the primary it stands in for, which resume goes back to, while
+			// the live fallback keeps reverting by its own policy.
+			const carriedModel = this.#recovery.retryFallbackPrimary() ?? this.model;
+			if (carriedModel)
+				this.sessionManager.appendModelChange(formatModelStringWithRouting(carriedModel), newSessionRole);
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
 			// A fresh main-session transcript starts on its role's fast preference, as launch does, unless an
 			// explicit tier option pins the active model's family.
