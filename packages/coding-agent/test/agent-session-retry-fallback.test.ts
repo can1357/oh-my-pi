@@ -75,6 +75,7 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { TempDir, withTimeout, setAgentDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -820,6 +821,81 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([...expected]);
 		expect(lastAssistant(session).stopReason).toBe(stopReason);
 		expect(requested.at(-1)).toBe(sel(session.model!));
+	});
+
+	describe("cooldown-expiry revert while the fallback's prompt cache is warm", () => {
+		/** The fallback's entry lifetime: Anthropic's 5-minute tier under `providers.cacheRetention: short`. */
+		const FALLBACK_CACHE_TTL_MS = 300_000;
+
+		/**
+		 * A session that fell back off a rate-limited primary onto a fallback whose reply wrote the prompt
+		 * cache, with the primary recovered afterwards. Warming is off, so only served turns move the entry's
+		 * lifetime, and the clock moves only through the returned `advance`.
+		 */
+		async function fallBackWithCachedPrompt() {
+			const advance = frozenClock();
+			let primaryDown = true;
+			const run = h.fallback({
+				model: MINI,
+				chains: [SONNET],
+				settings: { ...COOLDOWN_REVERT, "providers.cacheRetention": "short" },
+				respond: (model, { context }) => {
+					if (sel(model) === MINI && primaryDown) return RATE_LIMITED;
+					// What the SDK's main-loop stream wrapper does for every request.
+					run.session.startCacheWarming(model, context, {});
+					// A reply that names the model that served it confirms that model's cache entry.
+					const mock = createMockModel({
+						provider: model.provider,
+						id: model.id,
+						handler: () => ({ content: [`ok:${sel(model)}`], usage: { input: 10, cacheWrite: 1_000 } }),
+					});
+					return mock.stream(model, context, {});
+				},
+				session: {
+					cacheWarmer: new CacheWarmer({
+						getMode: () => "off",
+						getPromptTokens: () => 0,
+						stream: () => {
+							throw new Error("No warm refresh is expected while warming is off");
+						},
+					}),
+				},
+			});
+
+			await turn(run.session, "Fall back off the rate-limited primary");
+			expect(sel(run.session.model!)).toBe(SONNET);
+			expect(run.session.getPromptCacheStatus()).toMatchObject({ state: "warm", ttlMs: FALLBACK_CACHE_TTL_MS });
+			primaryDown = false;
+			return {
+				session: run.session,
+				/** Models requested by the latest `promptAfter`. */
+				async promptAfter(elapsedMs: number, text: string): Promise<string[]> {
+					advance(elapsedMs);
+					const before = run.requested.length;
+					await turn(run.session, text);
+					return run.requested.slice(before);
+				},
+			};
+		}
+
+		it("stays on the fallback while its prompt cache is warm, each turn there keeping it warm", async () => {
+			const run = await fallBackWithCachedPrompt();
+
+			// The primary's cooldown is long over, but the fallback's entry is still live.
+			expect(await run.promptAfter(FALLBACK_CACHE_TTL_MS - 1, "Cooldown over, cache warm: stay")).toEqual([SONNET]);
+			// Past the first write's lifetime, but the turn just served on the fallback re-wrote the entry.
+			expect(await run.promptAfter(FALLBACK_CACHE_TTL_MS - 1, "Still warm from the last turn: stay")).toEqual([
+				SONNET,
+			]);
+			expect(sel(run.session.model!)).toBe(SONNET);
+		});
+
+		it("reverts to the recovered primary once the fallback's prompt cache has expired", async () => {
+			const run = await fallBackWithCachedPrompt();
+
+			expect(await run.promptAfter(FALLBACK_CACHE_TTL_MS, "Cache expired: revert")).toEqual([MINI]);
+			expect(sel(run.session.model!)).toBe(MINI);
+		});
 	});
 
 	describe("a 503 the transport already retried to its budget", () => {

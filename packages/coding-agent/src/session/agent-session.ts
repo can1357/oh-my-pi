@@ -2784,6 +2784,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
+			// Only the state and lifetime are read; a zero `nextTokens` skips counting the context.
+			getPromptCacheStatus: () => this.getPromptCacheStatus(Date.now(), 0),
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
