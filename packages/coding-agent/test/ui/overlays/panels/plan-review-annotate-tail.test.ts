@@ -14,7 +14,7 @@ const PLAN = [
 	...Array.from({ length: STEPS }, (_, i) => `- step ${String(i + 1).padStart(2, "0")}`),
 ].join("\n");
 
-const RAW: Record<string, string> = { end: "\x1b[F", up: "\x1b[A", enter: "\r" };
+const RAW: Record<string, string> = { end: "\x1b[F", up: "\x1b[A", enter: "\r", pageDown: "\x1b[6~" };
 
 function openReview(): PlanReviewModel {
 	ensureTheme();
@@ -61,6 +61,22 @@ describe("plan review body annotation reaches the tail", () => {
 		expect(annotations).toHaveLength(1);
 		expect(annotations[0]!.note).toBe("last line");
 		expect(contextOf(annotations[0])).toContain(`step ${STEPS}`);
+	});
+
+	it("a page scroll puts the annotation back on the visible top row", () => {
+		const model = openReview();
+		press(model, "up"); // Actions → body
+		press(model, "pageDown");
+		press(model, "pageDown");
+		const frame = model.reference();
+		const top = frame.body.anchors[model.offsetIn(frame)]!.context;
+		press(model, "a");
+		type(model, "paged");
+		press(model, "enter");
+
+		const annotations = model.annotationState().annotations;
+		expect(annotations).toHaveLength(1);
+		expect(contextOf(annotations[0])).toBe(top);
 	});
 
 	it("an external plan edit puts the annotation back on the top row", () => {

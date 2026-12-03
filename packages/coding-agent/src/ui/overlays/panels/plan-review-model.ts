@@ -963,20 +963,21 @@ export class PlanReviewModel {
 	/** Paging and fast keys shared by the body and the options. */
 	#scrollKey(id: string, text: string | undefined): void {
 		const frame = this.reference();
+		const offset = this.offsetIn(frame);
 		const page = Math.max(1, frame.regionRows - 1);
 		switch (id) {
 			case "shift+up":
-				return this.#moveBody(-FAST_ROWS);
+				return this.#scrollTo(frame, offset - FAST_ROWS);
 			case "shift+down":
-				return this.#moveBody(FAST_ROWS);
+				return this.#scrollTo(frame, offset + FAST_ROWS);
 			case "up":
 				return this.#moveBody(-1);
 			case "down":
 				return this.#moveBody(1);
 			case "pageUp":
-				return this.#moveBody(-page);
+				return this.#scrollTo(frame, offset - page);
 			case "pageDown":
-				return this.#moveBody(page);
+				return this.#scrollTo(frame, offset + page);
 			case "home":
 				return this.#jumpBody(frame, false);
 			case "end":
