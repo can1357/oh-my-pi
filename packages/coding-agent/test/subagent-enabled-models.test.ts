@@ -161,6 +161,28 @@ test.each([
 	},
 );
 
+test("defers preflight for a bare selector a child extension may still resolve inside the scope", async () => {
+	registerModels("late-provider", ["bar"]);
+	registerModels("scope-disc", ["foo"]);
+	cfgEnabledModels.override(settings, ["late-provider/*"]);
+	const policy = await resolveEffectiveSubagentPolicy({
+		session: session(),
+		invocationKind: "task",
+		assignment: "Inspect the target.",
+		agent: "worker",
+		model: "foo",
+	});
+	registry.unregisterProvider("late-provider");
+	registerModels("late-provider", ["bar", "foo"]);
+	const result = await resolveModelOverrideWithAuthFallback(
+		normalizeModelPatternList(policy.modelOverride),
+		policy.parentActiveModelPattern,
+		registry,
+		settings,
+	);
+	expect(result.model && `${result.model.provider}/${result.model.id}`).toBe("late-provider/foo");
+});
+
 test("reports a direct catalog refresh as pending discovery until it settles", async () => {
 	const refresh = registry.refresh("offline");
 	expect(registry.isDiscoveryPending()).toBe(true);

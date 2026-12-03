@@ -608,16 +608,20 @@ export async function resolveEffectiveSubagentPolicy(
 	if (enabledPatterns.length > 0 && modelOverride.length > 0 && modelRegistry) {
 		const available = modelRegistry.getAvailable();
 		const scopedModels = filterAvailableModelsByEnabledPatterns(available, enabledPatterns, settings);
-		// Reject only what the registry can already decide: discovery has settled, the
-		// selection resolves, every enabledModels pattern matches something, and none of
-		// it is in scope. While discovery runs, a model matching both the selection and
-		// the scope may still arrive. A selection or scoped model that extensions may
-		// still register is left to execution, which resolves the same scope once models
-		// are loaded.
+		// Reject only what the registry can already decide: discovery has settled, every
+		// selector is an exact `provider/id` that already resolves, every enabledModels
+		// pattern matches something, and none of it is in scope. While discovery runs, a
+		// model matching both the selection and the scope may still arrive, and a bare or
+		// fuzzy selector may still resolve to an in-scope model a child extension registers.
+		// Those are left to execution, which resolves the same scope once models are loaded.
+		const availableLookup = { getAvailable: () => available };
 		const decidable =
 			!modelRegistry.isBackgroundRefreshPending() &&
 			!modelRegistry.isDiscoveryPending() &&
-			resolveModelOverride(modelOverride, { getAvailable: () => available }, settings).model !== undefined &&
+			modelOverride.every(
+				pattern =>
+					resolveModelOverride([pattern], availableLookup, settings, { exactOnly: true }).model !== undefined,
+			) &&
 			enabledPatterns.every(
 				pattern => filterAvailableModelsByEnabledPatterns(available, [pattern], settings).length > 0,
 			);
