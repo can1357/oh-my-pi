@@ -3,8 +3,10 @@ import {
 	parseThinkingSuffix,
 	splitThinkingSuffix,
 	parseModelString,
+	splitSpeedSuffix,
 	splitUpstreamRouting,
 } from "./model-selector";
+import type { ModelSpeed } from "./service-tier";
 /**
  * Model resolution, scoping, and initial selection.
  *
@@ -192,6 +194,24 @@ export function findScopedModelIndex(scoped: ReadonlyArray<{ model: Model }>, mo
 	const exact = scoped.findIndex(entry => routedModelsAreEqual(entry.model, model));
 	if (exact !== -1) return exact;
 	return scoped.findIndex(entry => modelsAreEqual(entry.model, model) && getUpstreamPin(entry.model) === undefined);
+}
+
+/**
+ * Split a `:<speed>` suffix off a `--model`/`/model` selector (see {@link splitSpeedSuffix}) unless the
+ * whole selector is the id or `provider/id` of one of `models`: a literal id wins over a speed as it
+ * does over a thinking level.
+ */
+export function splitCliModelSpeed(
+	selector: string,
+	models: readonly Model<Api>[],
+): { base: string; speed?: ModelSpeed } {
+	const split = splitSpeedSuffix(selector);
+	if (!split.speed) return split;
+	const lowered = selector.toLowerCase();
+	const literal = models.some(
+		model => model.id.toLowerCase() === lowered || formatModelString(model).toLowerCase() === lowered,
+	);
+	return literal ? { base: selector } : split;
 }
 
 export function formatModelStringWithRouting(model: Model<Api>): string {
