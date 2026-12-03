@@ -11,9 +11,7 @@
  * and Tern receives a bare folding card. The members stay mounted while stowed
  * (detached, never disposed), so unfolding returns them exactly as they were.
  */
-import { type Accessor, type JSXNode, type Signal, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
-import { truncate } from "@oh-my-pi/pi-tui/text/width";
+import { type Accessor, computed, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { Transcript, TranscriptBlock } from "../shell";
 
@@ -34,9 +32,8 @@ export interface FoldMember {
 	/** The run's own reply (a request drawing no prose): stowed and timed, but no activity the breakdown counts. */
 	readonly reply?: true;
 }
-
 /** Terminal-only facts of a fold group row (`term`). */
-export interface FoldGroupTerm {
+export type FoldGroupTerm = {
 	readonly look: "fold-group";
 	readonly count: number;
 	/** The span's true wall time: the first member's start to the last member's settle. */
@@ -45,16 +42,15 @@ export interface FoldGroupTerm {
 	readonly kinds?: string;
 	/** Members without a label, `+N more` shaped; undefined when everything is labeled. */
 	readonly rest?: string;
-	readonly [fact: string]: unknown;
-}
+};
 
 /** `Worked for 9.3s`: the head, Tern's own fold idiom; `Folded` when nothing carries a time. */
-export function foldGroupLabel(term: FoldGroupTerm): string {
+export function foldGroupLabel(term: Pick<FoldGroupTerm, "elapsedMs">): string {
 	return term.elapsedMs !== undefined ? `Worked for ${formatDuration(term.elapsedMs)}` : "Folded";
 }
 
 /** `Bash ×5 · 1 read · +2 more`: the muted meta after the head, Tern's own fold idiom. */
-export function foldGroupMeta(term: FoldGroupTerm): string | undefined {
+export function foldGroupMeta(term: Pick<FoldGroupTerm, "kinds" | "rest">): string | undefined {
 	const parts: string[] = [];
 	if (term.kinds !== undefined) parts.push(term.kinds);
 	if (term.rest !== undefined) parts.push(term.rest);
@@ -75,8 +71,8 @@ export interface FoldGroupDisplay {
 function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 	const term = display.term;
 	// No text child: the terminal row is the painter's alone, and natively the
-	// head and meta already carry the summary — a child repeating it painted a
-	// second, dotted line inside the card.
+	// head and meta already carry the summary (a child repeating it painted a
+	// second, dotted line inside the card).
 	return (
 		<card
 			role="omp.fold-group"
@@ -86,30 +82,35 @@ function foldGroupNode(display: FoldGroupDisplay): JSXNode {
 			head={() => [{ t: foldGroupLabel(term()), s: "muted" }]}
 			meta={() => foldGroupMeta(term())}
 			onToggle={collapsed => display.toggle(collapsed)}
-			term={term()}
+			term={term}
 		/>
 	);
 }
 
-/** The display state and node factory of one fold group row. */
-export function foldGroupFactory(
-	count: number,
+/** The display state and node factory of one fold group row; its facts follow `members`. */
+function foldGroupFactory(
+	members: Accessor<readonly FoldMember[]>,
 	elapsedMs: number | undefined,
 	folded: Signal<boolean>,
-	facts?: { readonly kinds?: string; readonly rest?: string },
 ): {
 	readonly display: FoldGroupDisplay;
 	factory(): JSXNode;
 } {
+	const term = computed((): FoldGroupTerm => {
+		const current = members();
+		const kinds = kindBreakdown(current);
+		const rest = restCount(current);
+		return {
+			look: "fold-group",
+			count: current.length,
+			...(elapsedMs !== undefined ? { elapsedMs } : {}),
+			...(kinds !== undefined ? { kinds } : {}),
+			...(rest !== undefined ? { rest } : {}),
+		};
+	});
 	const display: FoldGroupDisplay = {
 		folded,
-		term: () => ({
-			look: "fold-group",
-			count,
-			...(elapsedMs !== undefined ? { elapsedMs } : {}),
-			...(facts?.kinds !== undefined ? { kinds: facts.kinds } : {}),
-			...(facts?.rest !== undefined ? { rest: facts.rest } : {}),
-		}),
+		term,
 		toggle(collapsed) {
 			// The row asks; the presenter answers by folding or expanding the group.
 			if (collapsed !== folded.peek()) display.onToggleRequest?.(collapsed);
@@ -150,7 +151,7 @@ function restCount(members: readonly FoldMember[]): string | undefined {
 export interface FoldGroupHandle {
 	readonly block: TranscriptBlock;
 	readonly display: FoldGroupDisplay;
-	/** The group's members, in transcript order. */
+	/** The group's members, in transcript order (a released one is no longer among them). */
 	readonly members: readonly FoldMember[];
 	/** The members stowed while folded; drawn under the row while expanded. */
 	readonly folded: Accessor<boolean>;
@@ -163,6 +164,12 @@ export interface FoldGroupHandle {
 	 * takes them too, expanded ones are already in it. The group ends either way.
 	 */
 	dissolve(): void;
+	/**
+	 * Member `block` is about to be removed: it leaves the group (the row's facts follow). A stowed
+	 * one first returns to the list right under the row, so the removal finds and disposes it; a
+	 * group left with nothing stowed goes. Returns whether `block` was a member.
+	 */
+	release(block: TranscriptBlock): boolean;
 	/** Whether the group still stands (its row live in the transcript). */
 	readonly live: Accessor<boolean>;
 }
@@ -181,16 +188,12 @@ export function foldGroupBlock(
 	onListChange?: () => void,
 ): FoldGroupHandle {
 	const folded = signal(true);
-	const kinds = kindBreakdown(members);
-	const rest = restCount(members);
-	const { display, factory } = foldGroupFactory(members.length, elapsedMs, folded, {
-		...(kinds !== undefined ? { kinds } : {}),
-		...(rest !== undefined ? { rest } : {}),
-	});
+	const current = signal(members);
+	const { display, factory } = foldGroupFactory(current, elapsedMs, folded);
 	const block = transcript.mount(factory, { compact: () => true });
 	const live = signal(true);
 	const replayIfRetired = (): void => {
-		if (members.some(member => transcript.retired(member.block))) onListChange?.();
+		if (current.peek().some(member => transcript.retired(member.block))) onListChange?.();
 	};
 
 	const reinsert = (): void => {
@@ -198,7 +201,7 @@ export function foldGroupBlock(
 		// lifecycle restore) is left where it is.
 		let at = transcript.indexOf(block);
 		at = at < 0 ? transcript.blocks().length : at + 1;
-		for (const member of members) {
+		for (const member of current.peek()) {
 			if (transcript.indexOf(member.block) >= 0) continue;
 			transcript.insertAt(at, member.block);
 			at++;
@@ -207,10 +210,15 @@ export function foldGroupBlock(
 	const stow = (): void => {
 		// Members dropped while the group stood open (a rewind, a rebuild) are
 		// gone for good: nothing stows a dead or missing block.
-		for (const member of members) {
+		for (const member of current.peek()) {
 			if (member.block.node.disposed) continue;
 			if (transcript.indexOf(member.block) >= 0) transcript.detach(member.block);
 		}
+	};
+	/** The group goes: its row leaves the transcript. */
+	const end = (): void => {
+		live.set(false);
+		transcript.remove(block);
 	};
 	const expand = (): void => {
 		if (!live() || !folded.peek()) return;
@@ -222,10 +230,9 @@ export function foldGroupBlock(
 		if (!live() || folded.peek()) return;
 		// A group every member of which was dropped while open has nothing left
 		// to stand for: it goes quietly instead of toggling an empty span.
-		const remaining = members.filter(member => !member.block.node.disposed);
+		const remaining = current.peek().filter(member => !member.block.node.disposed);
 		if (remaining.length === 0) {
-			live.set(false);
-			transcript.remove(block);
+			end();
 			return;
 		}
 		stow();
@@ -237,36 +244,44 @@ export function foldGroupBlock(
 		live.set(false);
 		if (folded.peek()) reinsert();
 	};
+	const release = (target: TranscriptBlock): boolean => {
+		const list = current.peek();
+		const at = list.findIndex(member => member.block === target);
+		if (!live() || at < 0) return false;
+		const remaining = list.toSpliced(at, 1);
+		current.set(remaining);
+		// An open group's members are listed (shown, even while a rebuild is staged): the
+		// removal finds the member there, and the open row stays the span's toggle. A stowed
+		// one returns under the row for the removal to dispose; a group left with nothing goes.
+		if (folded.peek()) {
+			const row = transcript.indexOf(block);
+			transcript.insertAt(row < 0 ? transcript.blocks().length : row + 1, target);
+			if (remaining.every(member => member.block.node.disposed)) {
+				end();
+				return true;
+			}
+		}
+		// The row's facts changed: a row already in scrollback is drawn there again.
+		if (transcript.retired(block)) onListChange?.();
+		return true;
+	};
 
 	transcript.insertAt(index, block);
 	for (const member of members) transcript.detach(member.block);
 	// The row stands for finished work: it settles at once, so it retires to scrollback
 	// like the blocks it replaces. Its members keep their own settle state.
 	transcript.settle(block);
-	return { block, display, members, folded, expand, refold, dissolve, live };
+	return {
+		block,
+		display,
+		get members() {
+			return current.peek();
+		},
+		folded,
+		expand,
+		refold,
+		dissolve,
+		release,
+		live,
+	};
 }
-
-/** The terminal row of `omp.fold-group`: the dim bullet and summary tucked cards share. */
-function paintFoldGroup(node: UiNode, cx: PaintContext): Block {
-	const theme = cx.theme;
-	const term = readTerm(node);
-	const label = theme.fg("muted", foldGroupLabel(term ?? { look: "fold-group", count: 0 }));
-	const meta = term !== undefined ? foldGroupMeta(term) : undefined;
-	const rest = meta !== undefined ? theme.fg("dim", ` · ${meta}`) : "";
-	return { rows: [truncate(`${theme.fg("dim", "•")} ${label}${rest}`, cx.width)] };
-}
-
-/** The `term` prop the row carries for the terminal painter (stripped from the wire). */
-function readTerm(node: UiNode): FoldGroupTerm | undefined {
-	const own = node.props() as { term?: unknown };
-	if (own.term && typeof own.term === "object" && (own.term as FoldGroupTerm).look === "fold-group")
-		return own.term as FoldGroupTerm;
-	for (const child of node.children()) {
-		const props = child.props() as { term?: unknown };
-		if (props.term && typeof props.term === "object" && (props.term as FoldGroupTerm).look === "fold-group")
-			return props.term as FoldGroupTerm;
-	}
-	return undefined;
-}
-
-defineRolePainter("card", "omp.fold-group", paintFoldGroup);
