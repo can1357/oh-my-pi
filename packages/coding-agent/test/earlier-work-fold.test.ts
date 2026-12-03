@@ -223,6 +223,43 @@ describe("earlier work", () => {
 		expect(at("prompt-two")).toBeGreaterThan(at("out-one-line-0"));
 	});
 
+	it("folding the row again also closes a span row the user opened inside it", () => {
+		const ctx = autoCtx(1);
+		ctx.presentMessage(prompt("prompt-one"));
+		const card = bash(ctx, "one");
+		ctx.presentAssistant(reply("answer-one")).finalized.set(true);
+		const drawn = () => ctx.shell.transcript.indexOf(card.block) >= 0;
+		ctx.presentMessage(prompt("prompt-two"));
+		toggle(earlierNodes(ctx)[0]!, false);
+		// The span row of turn one, now drawn under the open Earlier work row.
+		const foldNodes: UiNode[] = [];
+		for (const block of ctx.shell.transcript.blocks()) {
+			const stack = [block.node];
+			while (stack.length > 0) {
+				const node = stack.pop()!;
+				const props = node.props();
+				if ("role" in props && props.role === "omp.fold-group") foldNodes.push(node);
+				stack.push(...node.children());
+			}
+		}
+		const span = foldNodes.find(node => !earlierNodes(ctx).includes(node));
+		expect(span).toBeDefined();
+		toggle(span!, false);
+		expect(drawn()).toBe(true);
+
+		toggle(earlierNodes(ctx)[0]!, true);
+		expect(shows(ctx, "prompt-one")).toBe(false);
+		expect(drawn()).toBe(false);
+		// Reopened, the turn comes back in order with its span folded again.
+		toggle(earlierNodes(ctx)[0]!, false);
+		const rows = renderTranscript(ctx);
+		const at = (text: string) => rows.findIndex(row => row.includes(text));
+		expect(at("prompt-one")).toBeGreaterThan(at("Earlier work"));
+		expect(at("answer-one")).toBeGreaterThan(at("prompt-one"));
+		expect(at("prompt-two")).toBeGreaterThan(at("answer-one"));
+		expect(drawn()).toBe(false);
+	});
+
 	it.each([
 		["a rebuild", (ctx: InteractiveModeContext) => ctx.shell.transcript.retain(new Set())],
 		["a session clear", (ctx: InteractiveModeContext) => ctx.shell.transcript.clear()],

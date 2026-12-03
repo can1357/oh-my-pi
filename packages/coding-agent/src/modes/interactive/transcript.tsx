@@ -467,11 +467,24 @@ export class TranscriptPresenter {
 		this.#foldGroups.push(group);
 		this.#earlier.set(group.block, { group, turns, workedMs });
 		group.display.onToggleRequest = collapsed => {
-			if (collapsed) group.refold();
+			if (collapsed) this.#refoldWithin(group);
 			else group.expand();
 		};
 		if (members.some(member => transcript.retired(member.block))) replay();
 		return loose + 1;
+	}
+
+	/**
+	 * Fold `group` again, closing first every group among its members the user opened (a span
+	 * row inside `Earlier work`): their own members would otherwise stay drawn under the
+	 * folded row.
+	 */
+	#refoldWithin(group: FoldGroupHandle): void {
+		const rows = new Set(group.members.map(member => member.block));
+		for (const inner of this.#foldGroups.slice()) {
+			if (inner !== group && rows.has(inner.block) && inner.live() && !inner.folded()) this.#refoldWithin(inner);
+		}
+		group.refold();
 	}
 
 	/**
