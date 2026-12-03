@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed each finished or parked subagent leaving a settings-change forwarder behind in its parent's settings for the rest of the session.
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
