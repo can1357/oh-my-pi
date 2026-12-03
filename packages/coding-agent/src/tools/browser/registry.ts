@@ -25,6 +25,7 @@ import {
 } from "./launch";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
 import type { RelayKind } from "./relay/kind";
+import { relayNativeHostLauncher } from "./relay/native-host-manifest";
 import {
 	type RelayWaitOutcome,
 	requestRelayRestart,
@@ -351,8 +352,13 @@ const RELAY_FAILURES: Partial<Record<RelayWaitOutcome, (cdpUrl: string) => strin
 
 async function openRelayHandle(kind: RelayKind, opts: AcquireBrowserOptions): Promise<PuppeteerBrowserHandle> {
 	if (!kind.cdpUrl) {
+		// No live relay published an endpoint. Only the native host launcher that `omp browser-relay install` writes
+		// tells a relay never set up from one whose browser is closed or not linked.
+		const launcher = relayNativeHostLauncher();
 		throw new ToolError(
-			"No local omp browser relay found. Open Chrome with the omp extension, or configure browser.relayUrl.",
+			(await Bun.file(launcher).exists())
+				? "No omp browser relay found: none has published an endpoint here, though its native host is installed. Chrome may be closed, the omp extension off, or its native host failing to start. If Chrome is open with the extension on, run `omp browser-relay install --no-chrome` to re-register the native host, then reload the omp extension in Chrome; or configure browser.relayUrl."
+				: `No omp browser relay found: none has published an endpoint here, and there is no native host at ${launcher} for Chrome to start one with. \`omp browser-relay install\` sets the relay up and loads the omp extension into Chrome, restarting Chrome if it is running; or configure browser.relayUrl.`,
 		);
 	}
 	const cdpUrl = normalizeConnectedCdpUrl(kind.cdpUrl);
