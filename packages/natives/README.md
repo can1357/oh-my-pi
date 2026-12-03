@@ -73,6 +73,24 @@ The addon loads only when a helper is called on Windows; other platforms preserv
 the input path without loading it. These helpers change long/8.3 spellings without
 resolving symlinks or junctions.
 
+## Tests without a Rust toolchain
+
+Workspace loads try local native builds first, then the prebuilt cache for the
+checkout's exact `packages/natives/package.json` version. The default cache is
+`~/.omp/natives/<version>/`, including `embedded-<hash>/` children created by
+standalone omp installs. Only compatible platform and CPU variants are tried;
+other release directories are not searched. Cached addons must pass the same
+release validation as installed addons.
+
+`PI_NATIVES_DIR=/absolute/cache/root` selects another cache root (the loader
+appends `<version>/`). An initialized `$XDG_DATA_HOME/omp/natives` cache takes
+precedence over `~/.omp/natives` when no override is set. With a matching prebuilt
+addon present, run tests normally, without copying binaries or adding a preload:
+
+```bash
+bun test packages/ai/test/thinking-loop.test.ts
+```
+
 ## Building
 
 ```bash

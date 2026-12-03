@@ -889,6 +889,25 @@ function configureGrammarDir(bindings, nativesDir) {
 }
 
 
+// Standalone installs may extract into a content-addressed embedded-* child.
+// Never search other releases or arbitrary descendants of the cache root.
+function workspaceCacheCandidates(versionedDir, addonFilenames) {
+	let entries;
+	try {
+		entries = fs.readdirSync(versionedDir, { withFileTypes: true });
+	} catch {
+		// The cache is optional; diagnostics still name its expected location.
+		return addonFilenames.map(filename => path.join(versionedDir, filename));
+	}
+	const directories = [
+		versionedDir,
+		...entries
+			.filter(entry => entry.isDirectory() && /^embedded-[a-f0-9]+$/.test(entry.name))
+			.map(entry => path.join(versionedDir, entry.name))
+			.sort(),
+	];
+	return addonFilenames.flatMap(filename => directories.map(directory => path.join(directory, filename)));
+}
 function buildHelpMessage(ctx) {
 	if (ctx.isCompiledBinary) {
 		const expectedPaths = ctx.addonFilenames.map(filename => `  ${path.join(ctx.versionedDir, filename)}`).join("\n");
@@ -907,7 +926,9 @@ function buildHelpMessage(ctx) {
 	return (
 		"If installed via npm/bun, try reinstalling: bun install @oh-my-pi/pi-natives\n" +
 		"If developing locally, build with: bun --cwd=packages/natives run build\n" +
-		"Explicit targets: bun scripts/bazel-natives.ts <target> --dest packages/natives/native"
+		"Explicit targets: bun scripts/bazel-natives.ts <target> --dest packages/natives/native\n" +
+		`Prebuilt addons for this release: ${ctx.versionedDir} (including embedded-* subdirectories).\n` +
+		"Set PI_NATIVES_DIR to an absolute cache root containing <version>/; other releases are not searched."
 	);
 }
 
@@ -972,6 +993,8 @@ export function initLoaderContext(overrides = {}) {
 		userDataDir,
 	});
 
+	const cacheCandidates = isWorkspaceLoad ? workspaceCacheCandidates(versionedDir, addonFilenames) : [];
+	candidates.push(...cacheCandidates);
 	// Release validation compares `__piNativesBuildVersion()` — the version the
 	// build pipeline stamps into the addon after linking
 	// (`scripts/stamp-native-version.ts`) — with `package.json#version`, so a
@@ -991,6 +1014,7 @@ export function initLoaderContext(overrides = {}) {
 		addonFilenames,
 		addonLabel,
 		candidates,
+		cacheCandidates,
 		isWorkspaceLoad,
 		nativesDir,
 	};
@@ -1019,7 +1043,12 @@ export function loadNative() {
 		try {
 			startupMarker(`native:require:${path.basename(candidate)}`);
 			const bindings = require_(candidate);
-			validateLoadedBindings(ctx, bindings, candidate);
+			// Local development builds may be stale; cache loads use release validation.
+			validateLoadedBindings(
+				ctx.cacheCandidates.includes(candidate) ? { ...ctx, isWorkspaceLoad: false } : ctx,
+				bindings,
+				candidate,
+			);
 			installNativeTokioRuntime(bindings);
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);

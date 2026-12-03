@@ -71,6 +71,7 @@ export interface NativeLoaderContext {
 	addonFilenames: string[];
 	addonLabel: string;
 	candidates: string[];
+	cacheCandidates: string[];
 	isWorkspaceLoad: boolean;
 	nativesDir: string;
 }
