@@ -170,6 +170,9 @@ const PAYLOAD_REJECTION_PATTERNS = [
 	/request_too_large/i,
 	/(?:payload|entity) too large/i,
 	/request exceeds the maximum (?:size|number of bytes)/i,
+	// Vertex AI's 30 MB request cap, a 400 also relayed by gateways routing there (OpenRouter's Muse and Claude):
+	// "The message size (30037042 bytes) exceeds 30.000MB limit."
+	/\bmessage size \(\d+ bytes\) exceeds [\d.]+\s*MB limit/i,
 ] as const;
 
 function matchesPayloadRejectionText(text: string): boolean {

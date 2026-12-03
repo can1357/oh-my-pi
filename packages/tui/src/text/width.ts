@@ -20,7 +20,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { DEFAULT_TAB_WIDTH } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
-import { escapeLength, forEachEscape, SgrState, stripEscapes, tokens } from "./ansi";
+import { escapeLength, forEachEscape, SgrState, tokens } from "./ansi";
 
 /** Cells one tab occupies. */
 export const TAB_WIDTH = DEFAULT_TAB_WIDTH;
@@ -345,51 +345,4 @@ export function wrapChars(text: string, width: number): string[] {
 		}
 	}
 	return rows;
-}
-
-/** Leading spaces and tabs of styled text, in cells. */
-function indentWidth(text: string): number {
-	const plain = stripEscapes(text);
-	let cells = 0;
-	for (const char of plain) {
-		if (char === " ") cells++;
-		else if (char === "\t") cells += TAB_WIDTH;
-		else break;
-	}
-	return cells;
-}
-
-/**
- * Wrap with a hanging indent: continuation rows line up under the first row's
- * text after its first `hang` cells (default: the line's own leading
- * whitespace). A hang wider than half the row falls back to `wrap`.
- */
-export function wrapHanging(text: string, width: number, hang?: number): string[] {
-	if (width <= 0) return [];
-	const rows: string[] = [];
-	for (const line of text.split("\n")) {
-		const indent = hang ?? indentWidth(line);
-		const lineWidth = indent > 0 ? visibleWidth(line) : 0;
-		if (indent <= 0 || indent * 2 > width || lineWidth <= width) {
-			rows.push(...wrap(line, width));
-			continue;
-		}
-		const prefix = sliceCells(line, 0, indent, false);
-		const body = sliceCells(line, prefix.width, lineWidth - prefix.width, false).text;
-		rows.push(...wrapBeside(prefix.text, body, width));
-	}
-	return rows;
-}
-
-/**
- * `content` wrapped beside `prefix`: the first row starts with `prefix`, the
- * others with `continuation` (default: blank cells as wide as `prefix`).
- * Content gets the width the prefix leaves (at least one cell).
- */
-export function wrapBeside(prefix: string, content: string, width: number, continuation?: string): string[] {
-	const prefixWidth = visibleWidth(prefix);
-	const next = continuation ?? spaces(prefixWidth);
-	const rows = wrap(content, Math.max(1, width - Math.max(prefixWidth, visibleWidth(next))));
-	if (rows.length === 0) return [prefix];
-	return rows.map((row, index) => `${index === 0 ? prefix : next}${row}`);
 }

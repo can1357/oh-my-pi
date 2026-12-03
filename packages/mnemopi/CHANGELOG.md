@@ -6,6 +6,7 @@
 
 - Fixed gist participants leaving out names used mid-sentence when sentence openers like `The` or `It` filled the five slots first ([#16725](https://github.com/can1357/oh-my-pi/issues/16725), [#19979](https://github.com/can1357/oh-my-pi/pull/19979) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Fixed one memory that a hosted embedding provider refuses (e.g. NVIDIA NIM rejecting any text containing `<img`) leaving every other memory in its batch without a vector, blocking embedding-model switches, and being re-sent on every start. The other memories now embed, and the refused one stays on keyword recall until its text or the embedding model changes ([#21162](https://github.com/can1357/oh-my-pi/issues/21162)).
+- Fixed an issue where a single memory rejected by a hosted embedding provider could prevent other memories in the batch from being embedded and block switching embedding models. Rejected memories remain searchable by keyword and are retried only when their text or the embedding model changes ([#21162](https://github.com/can1357/oh-my-pi/issues/21162)).
 
 ## [19.4.1] - 2026-12-01
 

@@ -321,11 +321,6 @@ export class FrameWriter {
 		return this.#recovery;
 	}
 
-	/** Whether the alternate screen is active (fullscreen frame or resize borrow). */
-	get alternateScreen(): boolean {
-		return this.#alt;
-	}
-
 	/**
 	 * Start writing below the cursor. `cursor` is its 0-based position when
 	 * known (CPR at startup); otherwise the viewport top stays unknown until
