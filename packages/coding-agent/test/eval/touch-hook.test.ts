@@ -10,13 +10,20 @@ import { touchHookDir } from "@oh-my-pi/pi-coding-agent/eval/touch-hook/stage";
 // Probe a missing byte name: even Unix filesystems that forbid non-UTF-8 names can run this.
 const js = `const fs = require("node:fs");
 try { fs.unlinkSync(Buffer.from([0xff])); } catch {}
-fs.writeFileSync(Buffer.from("é.txt"), "after");
-fs.appendFileSync("é.txt", "!");`;
+for (const dir of ["node_modules", ".jj", "site-packages"]) fs.writeFileSync(dir + "/bulk", "ignored");
+const fd = fs.openSync(Buffer.from("link/../é.txt"), "w");
+fs.writeSync(fd, "after");
+fs.closeSync(fd);
+const appended = fs.openSync("link/../é.txt", "a");
+fs.writeSync(appended, "!");
+fs.closeSync(appended);`;
 const py = String.raw`import os
 try: os.unlink(b"\xff")
 except OSError: pass
-with open(b"\xc3\xa9.txt", "wb") as f: f.write(b"after")
-with open(u"\u00e9.txt", "ab") as f: f.write(b"!")`;
+for directory in ("node_modules", ".jj", "site-packages"):
+    with open(directory + "/bulk", "wb") as f: f.write(b"ignored")
+with open(b"link/../\xc3\xa9.txt", "wb") as f: f.write(b"after")
+with open(u"link/../\u00e9.txt", "ab") as f: f.write(b"!")`;
 
 const targetName = "é.txt";
 
@@ -27,9 +34,15 @@ function touchFrame(root: string, name: string | Buffer) {
 	]);
 }
 
-async function runHook(runtime: string, flag: string, code: string, options?: { interruptFirst?: boolean }) {
+async function runHook(
+	runtime: string,
+	flag: string,
+	code: string,
+	options?: { interruptFirst?: boolean; crossDirectory?: boolean; sync?: boolean },
+) {
 	const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "th-")));
 	const target = path.join(root, targetName);
+	const cwd = options?.crossDirectory ? path.join(root, "start") : root;
 	const sock = process.platform === "win32" ? `\\\\.\\pipe\\omp-touch-${crypto.randomUUID()}` : path.join(root, "s");
 	const frames: { body: Buffer; connection: number; before: string }[] = [];
 	let connections = 0;
@@ -52,17 +65,23 @@ async function runHook(runtime: string, flag: string, code: string, options?: { 
 	});
 	try {
 		fs.writeFileSync(target, "before");
+		if (options?.crossDirectory) {
+			for (const name of ["node_modules", ".jj", "site-packages"])
+				fs.mkdirSync(path.join(cwd, name), { recursive: true });
+			const nested = path.join(root, "nested");
+			fs.mkdirSync(nested);
+			// `link/../é.txt` changes the file in root, not one under the process's cwd.
+			fs.symlinkSync(nested, path.join(cwd, "link"));
+		}
 		const listening = once(server, "listening");
 		server.listen(sock);
 		await listening;
 		const child = Bun.spawn([runtime, flag, code], {
-			cwd: root,
+			cwd,
 			env: {
 				...process.env,
 				...touchHookEnv(await touchHookDir(), process.env),
-				PI_TOUCH_ROOTS: root,
-				PI_TOUCH_SKIP: "",
-				PI_TOUCH_SYNC: "0",
+				PI_TOUCH_SYNC: options?.sync ? "1" : "0",
 				PI_TOUCH_SOCK: sock,
 				PI_TOUCH_ID: "h",
 				PYTHONDONTWRITEBYTECODE: "1",
@@ -70,7 +89,7 @@ async function runHook(runtime: string, flag: string, code: string, options?: { 
 		});
 		pid = child.pid;
 		expect(await child.exited).toBe(0);
-		return { root, frames, after: fs.readFileSync(target, "utf8") };
+		return { cwd, frames, after: fs.readFileSync(target, "utf8") };
 	} finally {
 		if (server.listening) {
 			const closed = once(server, "close");
@@ -88,14 +107,21 @@ describe.skipIf(process.platform === "win32")("Unix touch hooks", () => {
 		["python3", "-c", py],
 		["python2.7", "-c", py],
 	] as const) {
-		it.skipIf(!Bun.which(runtime))(`${runtime}: snapshots exact path bytes before mutation`, async () => {
-			const { root, frames, after } = await runHook(runtime, flag, code);
-			expect(frames).toEqual([
-				{ body: touchFrame(root, Buffer.from([0xff])), connection: 1, before: "before" },
-				{ body: touchFrame(root, targetName), connection: 1, before: "before" },
-			]);
-			expect(after).toBe("after!");
-		});
+		for (const sync of [false, true]) {
+			it.skipIf(!Bun.which(runtime))(
+				`${runtime}: reports cross-directory writes before mutation (${sync ? "sync" : "dedup"})`,
+				async () => {
+					const { cwd, frames, after } = await runHook(runtime, flag, code, { crossDirectory: true, sync });
+					const body = touchFrame(cwd, `link/../${targetName}`);
+					expect(frames).toEqual([
+						{ body: touchFrame(cwd, Buffer.from([0xff])), connection: 1, before: "before" },
+						{ body, connection: 1, before: "before" },
+						...(sync ? [{ body, connection: 1, before: "after" }] : []),
+					]);
+					expect(after).toBe("after!");
+				},
+			);
+		}
 	}
 
 	for (const runtime of ["python3", "python2.7"]) {
@@ -109,8 +135,8 @@ else:
     raise AssertionError("SIGINT did not abort the open")
 with open(p, "wb") as f: f.write(b"retried")
 with open(p, "ab") as f: f.write(b"!")`;
-			const { root, frames, after } = await runHook(runtime, "-c", code, { interruptFirst: true });
-			const body = touchFrame(root, targetName);
+			const { cwd, frames, after } = await runHook(runtime, "-c", code, { interruptFirst: true });
+			const body = touchFrame(cwd, targetName);
 			expect(frames).toEqual([
 				{ body, connection: 1, before: "before" },
 				{ body, connection: 2, before: "before" },
@@ -127,8 +153,8 @@ it.skipIf(process.platform !== "win32" || !Bun.which(windowsPython))(
 		const code = String.raw`import os
 drive, rooted = os.path.splitdrive(os.path.abspath(u"\u00e9.txt"))
 with open(rooted, "wb") as f: f.write(b"written")`;
-		const { root, frames, after } = await runHook(windowsPython, "-c", code);
-		expect(frames).toEqual([{ body: touchFrame(root, targetName), connection: 1, before: "before" }]);
+		const { cwd, frames, after } = await runHook(windowsPython, "-c", code);
+		expect(frames).toEqual([{ body: touchFrame(cwd, targetName), connection: 1, before: "before" }]);
 		expect(after).toBe("written");
 	},
 );
