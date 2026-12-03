@@ -10,6 +10,7 @@ import {
 	isCancellationError,
 	isTimedOutCancellation,
 	type SessionOwners,
+	settleSessionReset,
 	waitForPromiseWithCancellation,
 } from "./executor-base";
 
@@ -441,26 +442,17 @@ export function createKernelSessionRegistry<
 		if (options.bridge && !options.bridgeSessionId) {
 			options.bridgeSessionId = sessionId;
 		}
-		if (options.reset) {
-			const inFlight = resettingSessions.get(sessionKey);
-			if (inFlight) await inFlight.catch(() => undefined);
-			else {
-				servedKernelIds.delete(sessionKey);
-				const resetPromise = resetSession(sessionKey);
-				resettingSessions.set(
-					sessionKey,
-					resetPromise.then(() => undefined),
-				);
-				try {
-					await resetPromise;
-				} finally {
-					resettingSessions.delete(sessionKey);
-				}
-			}
-		} else {
-			const inFlight = resettingSessions.get(sessionKey);
-			if (inFlight) await inFlight.catch(() => undefined);
-		}
+		const resetting = settleSessionReset(
+			resettingSessions,
+			sessionKey,
+			options.reset
+				? () => {
+						servedKernelIds.delete(sessionKey);
+						return resetSession(sessionKey);
+					}
+				: undefined,
+		);
+		if (resetting) await resetting;
 		const session = await acquireSession(sessionKey, sessionId, cwd, options);
 		throwIfCallerCancelled(options);
 		const kernel = await acquireLiveSessionKernel(session, cwd, options);

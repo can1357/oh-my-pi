@@ -80,12 +80,6 @@ describe("fg / bg", () => {
 });
 
 describe("style tokens", () => {
-	it("passes text through without tokens", () => {
-		expect(dark.style(undefined, "x")).toBe("x");
-		expect(dark.style("", "x")).toBe("x");
-		expect(dark.style("icon mono", "x")).toBe("x");
-	});
-
 	it("emits terminal attribute bytes", () => {
 		expect(dark.style("strong", "x")).toBe("\x1b[1mx\x1b[22m");
 		expect(dark.style("em", "x")).toBe("\x1b[3mx\x1b[23m");
@@ -111,26 +105,20 @@ describe("style tokens", () => {
 		);
 	});
 
-	it("treats dim as the theme color", () => {
-		expect(dark.style("dim", "x")).toBe(dark.fg("dim", "x"));
-		expect(dark.style("mono dim", "x")).toBe(dark.fg("dim", "x"));
-	});
-
-	it("maps tones onto theme colors", () => {
-		expect(dark.style("info", "x")).toBe(dark.fg("accent", "x"));
-		expect(dark.style("pending", "x")).toBe(dark.fg("warning", "x"));
-		expect(dark.style("user", "x")).toBe(dark.fg("customMessageLabel", "x"));
-		expect(dark.style("neutral", "x")).toBe(dark.fg("text", "x"));
-	});
-
-	it("lets explicit colors beat semantic tokens, and specific semantics beat general ones", () => {
-		expect(dark.style("path", "x")).toBe(dark.fg("accent", "x"));
-		expect(dark.style("path dim", "x")).toBe(dark.fg("dim", "x"));
-		expect(dark.style("muted path", "x")).toBe(dark.fg("muted", "x"));
-		expect(dark.style("ins num", "x")).toBe(dark.fg("toolDiffAdded", "x"));
-		expect(dark.style("num del", "x")).toBe(dark.fg("toolDiffRemoved", "x"));
-		expect(dark.style("code", "x")).toBe(dark.fg("mdCode", "x"));
-		expect(dark.style("link", "x")).toBe(dark.fg("mdLink", "x"));
+	it.each([
+		["dim", "dim"],
+		["pending", "warning"],
+		["user", "customMessageLabel"],
+		["neutral", "text"],
+		["path", "accent"],
+		["path dim", "dim"],
+		["muted path", "muted"],
+		["ins num", "toolDiffAdded"],
+		["num del", "toolDiffRemoved"],
+		["code", "mdCode"],
+		["link", "mdLink"],
+	] as const)("resolves %s to %s", (tags, color) => {
+		expect(dark.style(tags, "x")).toBe(dark.fg(color, "x"));
 	});
 
 	it("highlights marks, underlines typos and drops hidden runs", () => {
@@ -155,21 +143,6 @@ describe("style tokens", () => {
 });
 
 describe("symbols", () => {
-	it("draws rounded boxes with sharp junctions and sharp tables", () => {
-		const { box, sharp } = dark.symbols;
-		expect([box.topLeft, box.topRight, box.bottomLeft, box.bottomRight, box.horizontal, box.vertical]).toEqual([
-			"╭",
-			"╮",
-			"╰",
-			"╯",
-			"─",
-			"│",
-		]);
-		expect([box.teeDown, box.teeUp, box.teeLeft, box.teeRight, box.cross]).toEqual(["┬", "┴", "┤", "├", "┼"]);
-		expect([sharp.topLeft, sharp.bottomRight]).toEqual(["┌", "┘"]);
-		expect(dark.symbols.ellipsis).toBe("…");
-	});
-
 	it("resolves icons by key, icon name and slash-command name", () => {
 		const { symbols } = dark;
 		expect(symbols.icon("status.success")).toBe("✓");

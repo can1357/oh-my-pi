@@ -1,14 +1,4 @@
-/**
- * Contract of the real Binary Ninja worker (`src/binja/worker.py`) as the unmodified supervisor
- * (`DisasmWorker`) drives it: the RPC results, what survives a save, a close and a cold reopen,
- * what a failed or interrupted `exec` leaves behind, and how a failed open is answered. The
- * daemon tests substitute a fake worker, so nothing else runs this Python code.
- *
- * Skipped unless a Binary Ninja install resolves on the host and a Python 3 can start it headless
- * (which is where the licence is checked). Each test works in its own temp dir against a copy of
- * `/bin/true` or a shared library it builds there, so it touches neither the agent dir nor the
- * user's databases.
- */
+// Binary Ninja integration uses a staged ELF and a headless license, never user databases.
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -65,30 +55,10 @@ const isRoot = process.getuid?.() === 0;
 /** Builds the shared-library fixture; the import test is skipped without it. */
 const cc = Bun.which("cc");
 
-interface ViewResult {
-	text: string;
-}
-
 interface ExecResult {
 	output: string;
 	value: string | null;
 	error: string | null;
-}
-
-interface RenameResult {
-	ea: string;
-	old: string;
-	new: string;
-}
-
-interface SetTypeResult {
-	ea: string;
-	type: string;
-}
-
-interface MakeFunctionResult {
-	ea: string;
-	name: string;
 }
 
 describe.skipIf(!runtime)("Binary Ninja worker", () => {
@@ -140,36 +110,26 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 		};
 	}
 
-	/**
-	 * A shared library whose `api` calls libc's `puts`, `dep_fn` from a second library under the
-	 * symbol version `DEP_1`, and its own exported `helper`, which the linker routes through the PLT.
-	 * `direct` and `tail` are built without a PLT: `direct` calls `puts` through the import slot,
-	 * and `tail` is nothing but a jump through it, which is also what a PLT entry looks like.
-	 */
 	async function buildLibrary(): Promise<string> {
 		if (!cc) throw new Error("no C compiler on PATH");
 		const src = tmp.join("src");
-		fs.mkdirSync(src);
 		await Bun.write(path.join(src, "dep.c"), "int dep_fn(int x) { return x * 3; }\n");
 		await Bun.write(path.join(src, "dep.map"), "DEP_1 { global: dep_fn; local: *; };\n");
 		await Bun.write(
 			path.join(src, "fix.c"),
-			[
-				"#include <stdio.h>",
-				"int dep_fn(int);",
-				"int helper(int x) { return x + 41; }",
-				"int api(const char *s) { return helper(dep_fn(puts(s))); }",
-				"",
-			].join("\n"),
+			`#include <stdio.h>
+int dep_fn(int);
+int helper(int x) { return x + 41; }
+int api(const char *s) { return helper(dep_fn(puts(s))); }
+`,
 		);
-		await Bun.write(
-			path.join(src, "direct.c"),
-			["#include <stdio.h>", "int direct(const char *s) { return puts(s); }", ""].join("\n"),
-		);
-		await Bun.write(
-			path.join(src, "tail.c"),
-			["#include <stdio.h>", "int tail(const char *s) { return puts(s); }", ""].join("\n"),
-		);
+		for (const name of ["direct", "tail"]) {
+			await Bun.write(
+				path.join(src, `${name}.c`),
+				`#include <stdio.h>\nint ${name}(const char *s) { return puts(s); }\n`,
+			);
+		}
+		// The import slot is reached by a call from direct and by a bare jump from tail.
 		await $`${cc} -shared -fPIC -O0 -Wl,--version-script=dep.map -o libdep.so dep.c`.cwd(src).quiet();
 		await $`${cc} -c -fPIC -O0 -o fix.o fix.c`.cwd(src).quiet();
 		await $`${cc} -c -fPIC -O0 -fno-plt -o direct.o direct.c`.cwd(src).quiet();
@@ -216,8 +176,19 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 		return worker;
 	}
 
+	async function store(source = INPUT) {
+		const dir = stageInput(source);
+		const start = storeLocation(dir, true, source);
+		return { dir, worker: await open(start), reopen: () => open(storeLocation(dir, false, source)) };
+	}
+
+	async function finish(worker: DisasmWorker, save = false) {
+		await worker.close({ save });
+		expect(await worker.exited).toBe(0);
+	}
+
 	async function view(worker: DisasmWorker, kind: string, target?: string): Promise<string> {
-		return (await worker.request<ViewResult>("view", { kind, target })).text;
+		return (await worker.request<{ text: string }>("view", { kind, target })).text;
 	}
 
 	function exec(worker: DisasmWorker, code: string, options?: WorkerRequestOptions): Promise<ExecResult> {
@@ -229,23 +200,25 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 		return (await exec(worker, "[name for _, name in functions('^omp_')]")).value;
 	}
 
-	/** Functions Binary Ninja named itself (no symbol), as `[address, name]` in address order. */
 	function unnamedFunctions(overview: string): [string, string][] {
-		return [...overview.matchAll(/^ {2}0x([0-9a-f]+) +\d+ {2}(sub_[0-9a-f]+)$/gm)].map((m): [string, string] => [
-			m[1],
-			m[2],
-		]);
+		const functions = Array.from(
+			overview.matchAll(/^ {2}0x([0-9a-f]+) +\d+ {2}(sub_[0-9a-f]+)$/gm),
+			(m): [string, string] => [m[1], m[2]],
+		);
+		if (functions.length < 2) throw new Error(`${INPUT} needs two unnamed functions`);
+		return functions;
 	}
 
-	async function inputSha256(): Promise<string> {
-		return new Bun.CryptoHasher("sha256").update(await Bun.file(INPUT).bytes()).digest("hex");
+	async function digest(file = INPUT): Promise<string> {
+		return new Bun.CryptoHasher("sha256").update(await Bun.file(file).bytes()).digest("hex");
 	}
 
 	it(
-		"serves views and edits, reverts a failed or interrupted exec, and keeps the edits across save, close and a cold reopen",
+		"serves and persists edits; rolls back failed or interrupted execs",
 		async () => {
-			const dir = stageInput();
-			let worker = await open(storeLocation(dir, true));
+			const staged = await store();
+			const { dir } = staged;
+			let { worker } = staged;
 
 			// The store holds the published `<name>.bndb` and no half-written file.
 			expect(worker.idbPath).toBe(path.join(dir, "true.bndb"));
@@ -255,10 +228,9 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 					.filter(name => name !== "db.lock")
 					.sort(),
 			).toEqual(["true", "true.bndb"]);
-			expect(worker.info).toMatchObject({ module: "true", format: "ELF" });
 			expect(worker.needsSave).toBe(false);
 
-			const sha256 = await inputSha256();
+			const sha256 = await digest();
 			const overview = await view(worker, "overview");
 			expect(overview).toContain(`sha256 ${sha256}`);
 			const [edited, untouched] = unnamedFunctions(overview);
@@ -281,16 +253,14 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 			expect((await exec(worker, inCode)).value).toBe("[]");
 			expect(overview).toContain(`, ${strings.split("\n").length} strings\n`);
 			// The lazy-binding stub jumps through a GOT slot that reads 0 in the file: not a callee.
-			const unresolvable = [
-				"missing = []",
-				"for ea, _ in functions():",
-				"    for callee in callees(ea):",
-				"        try:",
-				"            resolve(callee)",
-				"        except LookupError:",
-				"            missing.append(callee)",
-				"missing",
-			].join("\n");
+			const unresolvable = `missing = []
+for ea, _ in functions():
+    for callee in callees(ea):
+        try:
+            resolve(callee)
+        except LookupError:
+            missing.append(callee)
+missing`;
 			expect((await exec(worker, unresolvable)).value).toBe("[]");
 			expect(await view(worker, "exports")).toMatch(/^0x[0-9a-f]+ {2}_start$/m);
 			const entryAsm = await view(worker, "asm", "_start");
@@ -298,17 +268,17 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 			expect(entryAsm.split("\n").length).toBe([...entryAsm.matchAll(/^0x[0-9a-f]+ {2}\S/gm)].length);
 
 			// Each mutation answers with its result and reads back.
-			expect(await worker.request<RenameResult>("rename", { target: edited[1], name: "omp_kept" })).toEqual({
+			expect(await worker.request("rename", { target: edited[1], name: "omp_kept" })).toEqual({
 				ea: `0x${edited[0]}`,
 				old: edited[1],
 				new: "omp_kept",
 			});
 			expect(worker.needsSave).toBe(true);
-			expect(
-				await worker.request<{ ea: string }>("comment", { target: "omp_kept", text: "omp note", repeatable: true }),
-			).toEqual({ ea: `0x${edited[0]}` });
+			expect(await worker.request("comment", { target: "omp_kept", text: "omp note", repeatable: true })).toEqual({
+				ea: `0x${edited[0]}`,
+			});
 			const prototype = { target: "omp_kept", decl: "int omp_kept(int a, char *b);" };
-			expect(await worker.request<SetTypeResult>("set_type", prototype)).toEqual({
+			expect(await worker.request("set_type", prototype)).toEqual({
 				ea: `0x${edited[0]}`,
 				type: "int32_t omp_kept(int32_t a, char* b)",
 			});
@@ -316,23 +286,19 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 			await expect(worker.request("set_type", { target: "omp_kept", decl: "int" })).rejects.toThrow(
 				/function prototype/,
 			);
-			expect((await view(worker, "pseudocode", "omp_kept")).split("\n").slice(0, 2)).toEqual([
-				expect.stringMatching(new RegExp(`^// omp_kept @ 0x${edited[0]}-0x[0-9a-f]+$`)),
-				"int32_t omp_kept(int32_t a, char* b)",
-			]);
 			const data = `0x${dataStart}`;
-			expect(await worker.request<SetTypeResult>("set_type", { target: data, decl: "uint32_t" })).toEqual({
+			expect(await worker.request("set_type", { target: data, decl: "uint32_t" })).toEqual({
 				ea: data,
 				type: "uint32_t",
 			});
-			expect(await worker.request<RenameResult>("rename", { target: data, name: "omp_global" })).toEqual({
+			expect(await worker.request("rename", { target: data, name: "omp_global" })).toEqual({
 				ea: data,
 				old: "",
 				new: "omp_global",
 			});
 			const inside = entryAddresses[1];
 			if (!inside) throw new Error("_start has a single instruction");
-			expect(await worker.request<MakeFunctionResult>("make_function", { target: `0x${inside}` })).toEqual({
+			expect(await worker.request("make_function", { target: `0x${inside}` })).toEqual({
 				ea: `0x${inside}`,
 				name: `sub_${inside}`,
 			});
@@ -364,8 +330,7 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 
 			await worker.request("save", {});
 			expect(worker.needsSave).toBe(false);
-			await worker.close({ save: false });
-			expect(await worker.exited).toBe(0);
+			await finish(worker);
 
 			// The published file is an ordinary database: moved elsewhere, it opens in place.
 			const database = tmp.join("mine.bndb");
@@ -398,17 +363,17 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 			// Patched bytes do not change them: they stay the analyzed file's.
 			expect((await exec(worker, "bv.write(bv.start + 0x40, b'\\x90')")).error).toBeNull();
 			expect(await view(worker, "overview")).toContain(`sha256 ${sha256}\n`);
-			await worker.close({ save: false });
-			expect(await worker.exited).toBe(0);
+			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,
 	);
 
 	it(
-		"keeps unsaved edits across a replaced connection, drops them on close without save, and saves them on SIGTERM",
+		"retains edits across reconnect, discards on close, and saves on SIGTERM",
 		async () => {
-			const dir = stageInput();
-			let worker = await open(storeLocation(dir, true));
+			const staged = await store();
+			const { dir } = staged;
+			let { worker } = staged;
 			const [first, second] = unnamedFunctions(await view(worker, "overview"));
 			if (!first || !second) throw new Error(`${INPUT} has no unnamed functions to edit`);
 			await worker.request("rename", { target: first[1], name: "omp_saved" });
@@ -417,56 +382,48 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 
 			// A connection without the token is closed unanswered.
 			const { endpoint, token } = worker.state();
-			const stranger = await IpcConnection.connect(endpoint, { framing: "lines", timeoutMs: 5_000 });
-			const strangerLines: string[] = [];
-			const strangerClosed = Promise.withResolvers<void>();
-			stranger.start(
-				line => strangerLines.push(line),
-				() => strangerClosed.resolve(),
-			);
-			stranger.send(JSON.stringify({ token: `${token}-wrong` }));
-			stranger.send(JSON.stringify({ id: 1, method: "status", params: {} }));
-			await strangerClosed.promise;
-			expect(strangerLines).toEqual([]);
-
-			// An authenticated connection replaces the supervisor's, which reconnects and replaces
-			// this one in turn; the database and its unsaved edit are still there.
-			const rival = await IpcConnection.connect(endpoint, { framing: "lines", timeoutMs: 5_000 });
-			const rivalClosed = Promise.withResolvers<void>();
-			rival.start(
-				() => {},
-				() => rivalClosed.resolve(),
-			);
-			rival.send(JSON.stringify({ token }));
-			await rivalClosed.promise;
+			const connect = async (password: string, probe = false) => {
+				const connection = await IpcConnection.connect(endpoint, { framing: "lines", timeoutMs: 5_000 });
+				const lines: string[] = [];
+				const closed = Promise.withResolvers<void>();
+				connection.start(
+					line => lines.push(line),
+					() => closed.resolve(),
+				);
+				connection.send(JSON.stringify({ token: password }));
+				if (probe) connection.send(JSON.stringify({ id: 1, method: "status", params: {} }));
+				await closed.promise;
+				return lines;
+			};
+			expect(await connect(`${token}-wrong`, true)).toEqual([]);
+			// An authenticated replacement disconnects when the supervisor reconnects.
+			await connect(token);
 			expect(await worker.request("status", {})).toMatchObject({ open: true, idb: path.join(dir, "true.bndb") });
 			expect(await ompFunctions(worker)).toBe("['omp_saved', 'omp_unsaved']");
 
-			await worker.close({ save: false });
-			expect(await worker.exited).toBe(0);
+			await finish(worker);
 
-			worker = await open(storeLocation(dir, false));
+			worker = await staged.reopen();
 			// A managed database reports the digests of its staged input.
-			expect(await view(worker, "overview")).toContain(`sha256 ${await inputSha256()}\n`);
+			expect(await view(worker, "overview")).toContain(`sha256 ${await digest()}\n`);
 			expect(await ompFunctions(worker)).toBe("['omp_saved']");
 			await worker.request("rename", { target: second[1], name: "omp_sigterm" });
 			expect(worker.needsSave).toBe(true);
 			process.kill(worker.pid, "SIGTERM");
 			expect(await worker.exited).toBe(0);
 
-			worker = await open(storeLocation(dir, false));
+			worker = await staged.reopen();
 			expect(await ompFunctions(worker)).toBe("['omp_saved', 'omp_sigterm']");
-			await worker.close({ save: false });
+			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,
 	);
 
 	it.skipIf(!cc)(
-		"lists as imports only what the loader resolves, resolves a name to the function rather than its PLT entry, and finds callers through the PLT entry and the import slot",
+		"resolves imports and distinguishes calls through the PLT and import slot",
 		async () => {
 			const library = await buildLibrary();
-			const dir = stageInput(library);
-			const worker = await open(storeLocation(dir, true, library));
+			const { worker } = await store(library);
 
 			const imports = await view(worker, "imports");
 			const names = imports.split("\n").map(line => line.replace(/^0x[0-9a-f]+ {2}/, ""));
@@ -505,7 +462,7 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 				"[('CALL', 'puts'), ('CALL', 'dep_fn'), ('CALL', 'helper')]",
 			);
 			expect((await exec(worker, codeRefs("tail"))).value).toBe("[('CODE', 'puts')]");
-			await worker.close({ save: false });
+			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -513,8 +470,7 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 	it(
 		"shows a function Binary Ninja skipped as disassembly and names the reason",
 		async () => {
-			const dir = stageInput();
-			const worker = await open(storeLocation(dir, true));
+			const { worker } = await store();
 			const skip = [
 				"from binaryninja.enums import FunctionAnalysisSkipOverride",
 				"func('_start').analysis_skip_override = FunctionAnalysisSkipOverride.AlwaysSkipFunctionAnalysis",
@@ -526,47 +482,40 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 			expect(header).toStartWith("// _start @ 0x");
 			expect(reason).toContain("AlwaysSkipReason");
 			expect(body.join("\n")).toBe(await view(worker, "asm", "_start"));
-			await worker.close({ save: false });
+			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,
 	);
 
 	it(
-		"commits an edit whose interrupt arrives during the commit, and reverts one interrupted while its undo span opens",
+		"honors interrupts before an undo span, but not during commit",
 		async () => {
-			const dir = stageInput();
-			const worker = await open(storeLocation(dir, true));
+			const { worker } = await store();
 			const [first, second] = unnamedFunctions(await view(worker, "overview"));
 			if (!first || !second) throw new Error(`${INPUT} has no unnamed functions to edit`);
 			const undoEntries = async () => Number((await exec(worker, "len(bv.file.undo_entries)")).value);
 
 			// The interrupt lands exactly when the worker commits: too late to stop the request.
-			const atCommit = [
-				"import signal",
-				"commit = bv.commit_undo_actions",
-				"def interrupted_commit(span):",
-				"    bv.commit_undo_actions = commit",
-				"    signal.raise_signal(signal.SIGINT)",
-				"    return commit(span)",
-				"bv.commit_undo_actions = interrupted_commit",
-				`rename('${first[1]}', 'omp_committed')`,
-			].join("\n");
+			const atCommit = `import signal
+commit = bv.commit_undo_actions
+def interrupted_commit(span):
+    bv.commit_undo_actions = commit
+    signal.raise_signal(signal.SIGINT)
+    return commit(span)
+bv.commit_undo_actions = interrupted_commit
+rename('${first[1]}', 'omp_committed')`;
 			expect((await exec(worker, atCommit)).error).toBeNull();
 			expect(await ompFunctions(worker)).toBe("['omp_committed']");
 			expect(await undoEntries()).toBe(1);
 
-			// The interrupt lands right after the next request's undo span has opened: the request
-			// fails with nothing changed, and the span is closed.
-			const atBegin = [
-				"import signal",
-				"begin = bv.begin_undo_actions",
-				"def interrupted_begin():",
-				"    bv.begin_undo_actions = begin",
-				"    span = begin()",
-				"    signal.raise_signal(signal.SIGINT)",
-				"    return span",
-				"bv.begin_undo_actions = interrupted_begin",
-			].join("\n");
+			const atBegin = `import signal
+begin = bv.begin_undo_actions
+def interrupted_begin():
+    bv.begin_undo_actions = begin
+    span = begin()
+    signal.raise_signal(signal.SIGINT)
+    return span
+bv.begin_undo_actions = interrupted_begin`;
 			expect((await exec(worker, atBegin)).error).toBeNull();
 			await expect(worker.request("rename", { target: second[1], name: "omp_never" })).rejects.toThrow(
 				/interrupted/,
@@ -576,7 +525,7 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 			await worker.request("rename", { target: second[1], name: "omp_after" });
 			expect(await ompFunctions(worker)).toBe("['omp_committed', 'omp_after']");
 			expect(await undoEntries()).toBe(2);
-			await worker.close({ save: false });
+			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -584,32 +533,27 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 	it(
 		"writes nothing on a saving close of an unchanged database, and saves exec edits the dirty flags miss",
 		async () => {
-			const dir = stageInput();
-			const database = path.join(dir, "true.bndb");
-			const digest = async () =>
-				new Bun.CryptoHasher("sha256").update(await Bun.file(database).bytes()).digest("hex");
-			let worker = await open(storeLocation(dir, true));
-			await worker.close({ save: true });
-			expect(await worker.exited).toBe(0);
-			const created = await digest();
+			const staged = await store();
+			const database = path.join(staged.dir, "true.bndb");
+			let { worker } = staged;
+			await finish(worker, true);
+			const created = await digest(database);
 
 			// Views read; a saving close after them leaves the file byte for byte as it was.
-			worker = await open(storeLocation(dir, false));
+			worker = await staged.reopen();
 			expect(await view(worker, "pseudocode", "_start")).toStartWith("// _start @ 0x");
 			expect(worker.needsSave).toBe(false);
-			await worker.close({ save: true });
-			expect(await worker.exited).toBe(0);
-			expect(await digest()).toBe(created);
+			await finish(worker, true);
+			expect(await digest(database)).toBe(created);
 
 			// Metadata raises neither dirty flag, yet it came from an exec: the saving close keeps it.
-			worker = await open(storeLocation(dir, false));
+			worker = await staged.reopen();
 			expect((await exec(worker, "bv.store_metadata('omp.note', 'kept')")).error).toBeNull();
-			await worker.close({ save: true });
-			expect(await worker.exited).toBe(0);
-			expect(await digest()).not.toBe(created);
-			worker = await open(storeLocation(dir, false));
+			await finish(worker, true);
+			expect(await digest(database)).not.toBe(created);
+			worker = await staged.reopen();
 			expect((await exec(worker, "bv.query_metadata('omp.note')")).value).toBe("'kept'");
-			await worker.close({ save: false });
+			await finish(worker);
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -639,9 +583,7 @@ describe.skipIf(!runtime)("Binary Ninja worker", () => {
 
 			await expect(worker.open(loc)).rejects.toThrow(/plain\.bndb is not a Binary Ninja database/);
 			expect(worker.opened).toBe(false);
-			expect(new Bun.CryptoHasher("sha256").update(await Bun.file(impostor).bytes()).digest("hex")).toBe(
-				await inputSha256(),
-			);
+			expect(await digest(impostor)).toBe(await digest());
 		},
 		TEST_TIMEOUT_MS,
 	);

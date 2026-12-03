@@ -7,12 +7,14 @@
  */
 
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import {
 	isRecord,
 	logger,
@@ -34,7 +36,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import { ModelRegistry } from "../config/model-registry";
 import { formatModelSelectorValue } from "../config/model-selector";
 import { previewLine, shortenToolArgumentPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
-import { replaceTabs } from "../utils/text-width";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { diffStats, type EditMode, getEditInputPaths } from "../tools/details/edit";
 import {
 	formatModelStringWithRouting,
@@ -139,6 +141,7 @@ import {
 	MAX_OUTPUT_BYTES,
 	MAX_OUTPUT_LINES,
 	TASK_SUBAGENT_EVENT_CHANNEL,
+	type SubagentLifecyclePayload,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "./types";
@@ -745,7 +748,7 @@ function resolveFallbackCompletion(rawOutput: string, outputSchema: unknown): { 
 	return { data: candidate };
 }
 
-interface FinalizeSubprocessOutputArgs {
+export interface FinalizeSubprocessOutputArgs {
 	rawOutput: string;
 	exitCode: number;
 	stderr: string;
@@ -972,9 +975,44 @@ function editResultStats(result: unknown): { added: number; removed: number } | 
 	return isRecord(details) && typeof details.diff === "string" && details.diff ? diffStats(details.diff) : undefined;
 }
 
+/** Raw characters a long argument's preview reads first; it reads further only while that cannot fill the row. */
+const PREVIEW_PREFIX_CHARS = 256;
+/** Cells past the row a prefix's preview must reach, so the cell clusters shown end well before the cut. */
+const PREVIEW_PREFIX_MARGIN = 8;
+/** Characters sanitizing removes or that start an escape sequence: C0/C1 controls (tab and line feed aside) and U+FFFD. */
+const PREVIEW_UNSAFE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffd]/;
+
+/**
+ * One-row preview of a streamed argument, re-derived on every progress emit while the call streams.
+ * A long value is previewed from a prefix ending at a space when that gives the same row, so the cost
+ * stays bounded as the argument grows: with no control character, U+FFFD or lone surrogate before the
+ * cut, sanitizing leaves the prefix as is; a POSIX home without whitespace cannot span the space, so
+ * tab expansion, home shortening (matched up to whitespace, by space-separated segment) and whitespace
+ * collapsing treat the text before the cut as in the whole value; a prefix row reaching past the width
+ * then truncates exactly as the whole value does. A `url` argument is parsed whole.
+ */
 function formatToolArgsPreview(value: string, key: string): { value: string; key: string } {
+	const width = TRUNCATE_LENGTHS.CONTENT;
+	if (key !== "url" && homeCannotSpanSpaces()) {
+		for (let from = PREVIEW_PREFIX_CHARS; from * 2 <= value.length; from *= 4) {
+			const cut = value.indexOf(" ", from);
+			if (cut < 0) break;
+			const prefix = value.slice(0, cut + 1);
+			if (PREVIEW_UNSAFE.test(prefix) || !prefix.isWellFormed()) break;
+			const row = flattenLine(shortenToolArgumentPaths(replaceTabs(prefix), key));
+			if (truncateToWidth(row, width + PREVIEW_PREFIX_MARGIN) !== row) {
+				return { value: truncateToWidth(row, width), key };
+			}
+		}
+	}
 	const safe = shortenToolArgumentPaths(replaceTabs(sanitizeText(value)), key);
-	return { value: previewLine(safe, TRUNCATE_LENGTHS.CONTENT), key };
+	return { value: previewLine(safe, width), key };
+}
+
+/** Whether every spelling of home is free of whitespace: a POSIX home without any (a Windows home also matches aliases). */
+function homeCannotSpanSpaces(): boolean {
+	const home = os.homedir();
+	return !/\s/.test(home) && !/^[A-Za-z]:[\\/]/.test(home) && !home.startsWith("\\\\");
 }
 
 /**
@@ -1824,6 +1862,20 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// clock-only snapshot still holds the next one back a full window instead of re-running every event.
 	let lastProgressCheckMs = 0;
 	let progressTimeoutId: NodeJS.Timeout | null = null;
+	// An unchanged activity gist is re-reported this often, so the registry's `lastActivity` (whose
+	// readers show whole seconds) stays current. From a worker each report is a cross-thread notify.
+	const ACTIVITY_REFRESH_MS = 1_000;
+	let reportedGist: string | undefined;
+	let reportedSession: AgentSession | undefined;
+	let reportedAtMs = 0;
+	/** Tell the registry what `session` is working on, unless it heard exactly that within the refresh window. */
+	const reportActivity = (gist: string, session: AgentSession, now: number) => {
+		if (gist === reportedGist && session === reportedSession && now - reportedAtMs < ACTIVITY_REFRESH_MS) return;
+		reportedGist = gist;
+		reportedSession = session;
+		reportedAtMs = now;
+		AgentRegistry.global().setActivity(id, gist, session);
+	};
 	// Shallow copy of the last emitted progress: a snapshot that differs from it only in `durationMs` is dropped.
 	// Sound because every progress field is replaced, never mutated in place, and only when its value changes.
 	let lastEmittedProgress: AgentProgress | undefined;
@@ -1912,7 +1964,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// agent whose snapshots are dropped is still active now.
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
-		if (activityGist && activeSession) AgentRegistry.global().setActivity(id, activityGist, activeSession);
+		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
 		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };
@@ -2863,23 +2915,7 @@ async function driveSessionToResult(
 			throw new ToolAbortError();
 		}
 	};
-	const awaitAbortable = async <T>(promise: Promise<T>): Promise<T> => {
-		checkAbort();
-		const { promise: abortPromise, reject } = Promise.withResolvers<never>();
-		const onAbort = () => {
-			try {
-				checkAbort();
-			} catch (err) {
-				reject(err);
-			}
-		};
-		abortSignal.addEventListener("abort", onAbort, { once: true });
-		try {
-			return await Promise.race([promise, abortPromise]);
-		} finally {
-			abortSignal.removeEventListener("abort", onAbort);
-		}
-	};
+	const awaitAbortable = <T>(promise: Promise<T>): Promise<T> => raceAbort(promise, abortSignal, checkAbort);
 	/**
 	 * Send a headless prompt, retrying pre-provider drops (`PromptDroppedError`).
 	 * Local slash commands are disabled so an assignment always reaches the
@@ -3677,6 +3713,54 @@ function extractIrcRecordText(content: string | ReadonlyArray<{ type: string; te
 }
 
 /**
+ * Await `promise`, but reject as soon as `signal` aborts with whatever `checkAbort` throws, so the
+ * caller's abort bookkeeping runs and the run unwinds instead of waiting on a dead promise.
+ */
+async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, checkAbort: () => void): Promise<T> {
+	checkAbort();
+	const { promise: abortPromise, reject } = Promise.withResolvers<never>();
+	const onAbort = () => {
+		try {
+			checkAbort();
+		} catch (err) {
+			reject(err);
+		}
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		return await Promise.race([promise, abortPromise]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
+/** Publish a subagent's `started` lifecycle frame on both buses; returns it so a later turn can republish it. */
+function emitSubagentStarted(
+	options: {
+		eventBus?: EventBus;
+		subagentEventBus?: EventBus;
+		parentToolCallId?: string;
+		description?: string;
+	},
+	agent: Pick<AgentDefinition, "name" | "source">,
+	start: { id: string; detached?: boolean; sessionFile?: string; index: number },
+): SubagentLifecyclePayload {
+	const payload: SubagentLifecyclePayload = {
+		id: start.id,
+		agent: agent.name,
+		parentToolCallId: options.parentToolCallId,
+		detached: start.detached,
+		agentSource: agent.source,
+		description: options.description,
+		status: "started",
+		sessionFile: start.sessionFile,
+		index: start.index,
+	};
+	emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload);
+	return payload;
+}
+
+/**
  * Bracket a kept-alive subagent's undriven turns — autonomous IRC wakes,
  * focused-session prompts and bare queued/async continuations — with a task
  * run monitor so RPC/collab subscribers see lifecycle/progress frames and
@@ -3798,18 +3882,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onYieldAccepted: registerWakeJob,
 		});
 
-		const startedPayload = {
-			id,
-			agent: agent.name,
-			parentToolCallId: options.parentToolCallId,
-			detached: true,
-			agentSource: agent.source,
-			description: options.description,
-			status: "started",
-			sessionFile,
-			index,
-		} as const;
-		emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, startedPayload);
+		emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
@@ -4310,18 +4383,7 @@ async function driveFollowUpTurn(
 		completionProbe: options.completionProbe ?? false,
 	});
 
-	const startedPayload = {
-		id,
-		agent: agent.name,
-		parentToolCallId: options.parentToolCallId,
-		detached: true,
-		agentSource: agent.source,
-		description: options.description,
-		status: "started",
-		sessionFile,
-		index,
-	} as const;
-	emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, startedPayload);
+	const startedPayload = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
 
 	monitor.setActiveSession(session);
 	// The batch monitor attaches per attempt; the hook below detaches before each
@@ -5034,23 +5096,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				throw new ToolAbortError();
 			}
 		};
-		const awaitAbortable = async <T>(promise: Promise<T>): Promise<T> => {
-			checkAbort();
-			const { promise: abortPromise, reject } = Promise.withResolvers<never>();
-			const onAbort = () => {
-				try {
-					checkAbort();
-				} catch (err) {
-					reject(err);
-				}
-			};
-			abortSignal.addEventListener("abort", onAbort, { once: true });
-			try {
-				return await Promise.race([promise, abortPromise]);
-			} finally {
-				abortSignal.removeEventListener("abort", onAbort);
-			}
-		};
+		const awaitAbortable = <T>(promise: Promise<T>): Promise<T> => raceAbort(promise, abortSignal, checkAbort);
 		// Launch-latency phase marks (performance.now()); read by the debug log
 		// emitted before this closure returns. Left undefined when setup throws
 		// before reaching the phase, which itself localizes the cost.
@@ -5584,18 +5630,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 
 			// Emit lifecycle start event
-			const startedPayload = {
+			emitSubagentStarted(options, agent, {
 				id,
-				agent: agent.name,
-				parentToolCallId: options.parentToolCallId,
 				detached: options.detached,
-				agentSource: agent.source,
-				description: options.description,
-				status: "started" as const,
 				sessionFile: subtaskSessionFile,
 				index,
-			};
-			emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, startedPayload);
+			});
 
 			const subagentToolNames = session.getEnabledToolNames();
 			const filteredSubagentTools = subagentToolNames.filter(name => !isParentOwnedTool(name));

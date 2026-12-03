@@ -15,6 +15,7 @@ import { fuzzyFind } from "@oh-my-pi/pi-natives";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { subsequenceMatch } from "../../tokens";
 import {
+	bestMatchTier,
 	MATCH_TIER,
 	type MatchTier,
 	type MentionItem,
@@ -380,7 +381,7 @@ export class FilesMentionSource implements MentionSource {
 		}
 
 		items.sort((a, b) => a.tier - b.tier);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+		const bestTier = bestMatchTier(items);
 		const needsAsync = trimmed.length > 0 || cachedDir === undefined || Date.now() - cachedDir.at >= DIR_CACHE_TTL_MS;
 
 		return {
@@ -428,10 +429,7 @@ export class FilesMentionSource implements MentionSource {
 				merged.push(item);
 				if (merged.length >= MAX_DIR_ITEMS) break;
 			}
-			const bestTier = merged.reduce<MatchTier>(
-				(best, item) => (item.tier < best ? item.tier : best),
-				MATCH_TIER.None,
-			);
+			const bestTier = bestMatchTier(merged);
 			return {
 				category: "files",
 				items: merged,
@@ -493,7 +491,7 @@ export class FilesMentionSource implements MentionSource {
 					onPartial({
 						category: "files",
 						items: interim,
-						bestTier: interim.reduce<MatchTier>((b, i) => (i.tier < b ? i.tier : b), MATCH_TIER.None),
+						bestTier: bestMatchTier(interim),
 						total: interim.length,
 						loading: true,
 						available: true,
@@ -551,7 +549,7 @@ export class FilesMentionSource implements MentionSource {
 			return aBoost - bBoost;
 		});
 
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+		const bestTier = bestMatchTier(items);
 		return {
 			category: "files",
 			items,

@@ -113,8 +113,8 @@ import {
 	parseSymbolSpec,
 	resolveDiagnosticTargets,
 	resolveSymbolColumn,
-	sortDiagnostics,
 	symbolKindToIcon,
+	uniqueSortedDiagnostics,
 } from "./utils";
 import { formatGroupedDiagnosticMessages } from "../tools/output-meta-format";
 import { fileToUri, uriToFile } from "./uri";
@@ -641,18 +641,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					}
 				}
 
-				// Deduplicate diagnostics
-				const seen = new Set<string>();
-				const uniqueDiagnostics: Diagnostic[] = [];
-				for (const d of allDiagnostics) {
-					const key = `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.message}`;
-					if (!seen.has(key)) {
-						seen.add(key);
-						uniqueDiagnostics.push(d);
-					}
-				}
-
-				sortDiagnostics(uniqueDiagnostics);
+				const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
 
 				const notes: string[] = [];
 				if (unreportedServers.length > 0) {

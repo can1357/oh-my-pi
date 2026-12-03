@@ -20,6 +20,7 @@ import {
 	type MentionQuery,
 	type MentionPart,
 	type MentionSourceResult,
+	rankedSourceResult,
 } from "../types";
 
 const MAX_PEER_ITEMS = 25;
@@ -185,14 +186,6 @@ export class PeerMentions implements MentionPart {
 				a.item.tier - b.item.tier || a.distance - b.distance || a.statusRank - b.statusRank || a.score - b.score,
 		);
 
-		const items = rows.slice(0, MAX_PEER_ITEMS).map(row => row.item);
-		const bestTier = items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
-		return {
-			category: "chat",
-			items,
-			bestTier,
-			total: rows.length,
-			available: true,
-		};
+		return rankedSourceResult("chat", rows, MAX_PEER_ITEMS, { available: true });
 	}
 }

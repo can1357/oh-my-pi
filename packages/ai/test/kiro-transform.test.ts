@@ -2,16 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { transformKiroRequest } from "@oh-my-pi/pi-ai/providers/kiro/transform";
-import type { AssistantMessage, Context, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { AssistantMessage, Context, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { assistantMessage } from "./helpers/tai8";
+import { testModel, userMessage as user } from "./helpers/uai7";
 
 const lookupTool = { name: "lookup", description: "Look up a path.", parameters: type({ path: "string" }) };
-const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-const zeroUsage: Usage = { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } };
-
 function createModel(options: { thinking?: Model["thinking"]; contextWindow?: number } = {}) {
-	return buildModel({
+	return testModel({
 		id: "kiro-test-model",
 		name: "Kiro test model",
 		api: "kiro-api",
@@ -20,35 +18,17 @@ function createModel(options: { thinking?: Model["thinking"]; contextWindow?: nu
 		reasoning: options.thinking !== undefined,
 		...(options.thinking ? { thinking: options.thinking } : {}),
 		input: ["text", "image"],
-		cost: zero,
 		contextWindow: options.contextWindow ?? 32_000,
 		maxTokens: 4_096,
-	}) as Model<"kiro-api">;
+	});
 }
 
-function assistant(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop") {
-	return {
-		role: "assistant",
-		content,
-		stopReason,
-		api: "kiro-api",
-		provider: "kiro",
-		model: "kiro-test-model",
-		usage: zeroUsage,
-		timestamp: 1,
-	} satisfies AssistantMessage;
+function assistant(content: AssistantMessage["content"]) {
+	return assistantMessage(content, { api: "kiro-api", provider: "kiro", model: "kiro-test-model", timestamp: 1 });
 }
 const toolCalls = (ids: string[]) =>
-	assistant(
-		ids.map(id => ({ type: "toolCall" as const, id, name: "lookup", arguments: { path: id } })),
-		"toolUse",
-	);
+	assistant(ids.map(id => ({ type: "toolCall", id, name: "lookup", arguments: { path: id } })));
 const text = (t: string) => assistant([{ type: "text", text: t }]);
-const user = (content: Extract<Message, { role: "user" }>["content"]): Message => ({
-	role: "user",
-	content,
-	timestamp: 0,
-});
 const png = (data = "aGVsbG8=") => ({ type: "image" as const, data, mimeType: "image/png" });
 function toolResult(
 	toolCallId: string,

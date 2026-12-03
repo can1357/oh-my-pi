@@ -1,26 +1,20 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The `/btw` side-answer sheet: the question as its head (a spinner while
- * the answer streams or branches), the answer (its `<inject>` block apart
- * when the panel can inject), and a footer of status and key hints.
- *
- * {@link BtwPanelState} holds what the controller drives (answer deltas,
- * completion, copy, inject, branch, cancel, error). Capability checks
- * (`canFollowUp`, `canBranch`, `canInject`) are asked whenever the state
- * changes, not continuously.
+ * The `/btw` side-answer sheet: the question as head (spinner while streaming or branching), the answer, and a
+ * footer of status and key hints. Capability checks (`canFollowUp`, …) are asked when the state changes.
  */
 import { type JSXNode, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { BtwAnswerBody, flatError } from "./btw-answer";
+import { BtwAnswerBody } from "./btw-answer";
 import { Hints, type KeyHint } from "./common";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
+import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import { interruptKbd } from "../../keys/hints";
 
-/** Where the side answer stands. */
 export type BtwPanelStatus = "streaming" | "complete" | "branching" | "aborted" | "error";
 
-/** The panel's live state, driven by the btw controller. */
+/** The panel's live state, driven by the btw controller; frozen once closed. */
 export class BtwPanelState {
 	readonly answer = signal("");
 	readonly status = signal<BtwPanelStatus>("streaming");
@@ -35,36 +29,25 @@ export class BtwPanelState {
 		this.title = signal(title);
 	}
 
+	#set<T>(target: Signal<T>, value: T): void {
+		if (!this.#closed) target.set(value);
+	}
 	appendText(delta: string): void {
 		if (this.#closed) return;
 		this.answer.set(this.answer() + delta);
 		this.copied.set(false);
 	}
-	setAnswer(text: string): void {
-		if (this.#closed) return;
-		this.answer.set(text);
-	}
-	markComplete(): void {
-		if (!this.#closed) this.status.set("complete");
-	}
-	markCopied(): void {
-		if (!this.#closed) this.copied.set(true);
-	}
-	setInjected(injected: boolean): void {
-		if (!this.#closed) this.injected.set(injected);
-	}
-	markBranching(): void {
-		if (!this.#closed) this.status.set("branching");
-	}
-	markAborted(): void {
-		if (!this.#closed) this.status.set("aborted");
-	}
+	setAnswer = (text: string): void => this.#set(this.answer, text);
+	markComplete = (): void => this.#set(this.status, "complete");
+	markCopied = (): void => this.#set(this.copied, true);
+	setInjected = (injected: boolean): void => this.#set(this.injected, injected);
+	markBranching = (): void => this.#set(this.status, "branching");
+	markAborted = (): void => this.#set(this.status, "aborted");
 	markError(message: string): void {
 		if (this.#closed) return;
 		this.error.set(message);
 		this.status.set("error");
 	}
-	/** Freeze the panel: later updates are ignored. */
 	close(): void {
 		this.#closed = true;
 	}
@@ -86,13 +69,20 @@ export interface BtwPanelProps {
 	onFollowUp?(): void;
 }
 
-/** What the footer says beside its hints. */
+/** What the footer says beside its hints; `note` replaces both (branching). */
 interface Footer {
 	readonly status?: TspSpan;
 	readonly hints: readonly KeyHint[];
-	/** Replaces status and hints (branching). */
 	readonly note?: TspSpan;
 }
+
+/** Keys that act on a complete answer. */
+const COMPLETE_KEYS: Readonly<Record<string, "onCopy" | "onBranch" | "onFollowUp" | "onInject">> = {
+	c: "onCopy",
+	b: "onBranch",
+	f: "onFollowUp",
+	"alt+i": "onInject",
+};
 
 function footerOf(props: BtwPanelProps): Footer {
 	const { state } = props;
@@ -101,29 +91,24 @@ function footerOf(props: BtwPanelProps): Footer {
 	const hasText = state.answer().trim() !== "";
 	const symbols = currentTheme().symbols;
 	return untrack(() => {
+		const close: KeyHint = { keys: interruptKbd(), label: "to close" };
 		switch (status) {
 			case "streaming":
 				return { hints: [{ keys: interruptKbd(), label: "to cancel" }] };
 			case "branching":
 				return { hints: [], note: { s: "muted", t: `${symbols.symbol("status.pending")} Branching to chat…` } };
 			case "aborted":
-				return {
-					status: { s: "warning", t: `${symbols.symbol("status.warning")} Cancelled` },
-					hints: [{ keys: interruptKbd(), label: "to close" }],
-				};
+				return { status: { s: "warning", t: `${symbols.symbol("status.warning")} Cancelled` }, hints: [close] };
 			case "error":
-				return {
-					status: { s: "error", t: `${symbols.symbol("status.error")} Error` },
-					hints: [{ keys: interruptKbd(), label: "to close" }],
-				};
+				return { status: { s: "error", t: `${symbols.symbol("status.error")} Error` }, hints: [close] };
 		}
-		if (!hasText) return { hints: [{ keys: interruptKbd(), label: "to close" }] };
+		if (!hasText) return { hints: [close] };
 		const hints: KeyHint[] = [];
 		if (props.canInject?.()) hints.push({ keys: ["alt", "i"], label: "to inject" });
 		hints.push({ keys: ["c"], label: copied ? "to copy again" : "to copy" });
 		if (props.canBranch?.() ?? true) hints.push({ keys: ["b"], label: "to branch" });
 		if (props.canFollowUp()) hints.push({ keys: ["f"], label: "to follow up" });
-		hints.push({ keys: interruptKbd(), label: "to close" });
+		hints.push(close);
 		return copied ? { status: { s: "success", t: "✓ Copied to clipboard" }, hints } : { hints };
 	});
 }
@@ -140,16 +125,11 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 	const { state } = props;
 	// The native head keeps the title the panel opened with.
 	const head = headSpans(untrack(state.title), props.question);
-	const busy = () => state.status() === "streaming" || state.status() === "branching";
-	const tone = () => (state.status() === "aborted" ? "warning" : state.status() === "error" ? "error" : undefined);
-	const footer = () => footerOf(props);
 	const body = (): JSXNode => {
 		const status = state.status();
 		const answer = state.answer();
-		if (status === "error") {
-			const message = flatError(state.error());
-			return <text wrap="word" spans={[{ s: "error", t: message }]} />;
-		}
+		if (status === "error")
+			return <text wrap="word" spans={[{ s: "error", t: sanitizeErrorLine(state.error() ?? "") }]} />;
 		if (answer.trim() === "") {
 			const text =
 				status === "streaming"
@@ -164,7 +144,7 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 		<col
 			role="omp.overlay.btw"
 			gap="sm"
-			tone={tone}
+			tone={() => (state.status() === "aborted" ? "warning" : state.status() === "error" ? "error" : undefined)}
 			term={() => {
 				const title = state.title();
 				// Only the default title carries the copy badge.
@@ -178,34 +158,19 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 					else props.onClose?.();
 					return true;
 				}
-				switch (key.id) {
-					case "c":
-						if (status !== "complete") return false;
-						props.onCopy?.();
-						return true;
-					case "b":
-						if (status !== "complete") return false;
-						props.onBranch?.();
-						return true;
-					case "f":
-						if (status !== "complete") return false;
-						props.onFollowUp?.();
-						return true;
-					case "alt+i":
-						if (status !== "complete") return false;
-						props.onInject?.();
-						return true;
-				}
-				return false;
+				const hook = COMPLETE_KEYS[key.id];
+				if (!hook || status !== "complete") return false;
+				props[hook]?.();
+				return true;
 			}}
 		>
 			<row role="omp.sheet.head" align="center" gap="sm">
-				{() => busy() && <spinner />}
+				{() => (state.status() === "streaming" || state.status() === "branching") && <spinner />}
 				<text lines={1} truncate="end" spans={head} />
 			</row>
 			{body}
 			{() => {
-				const { status, hints, note } = footer();
+				const { status, hints, note } = footerOf(props);
 				if (note) return <text spans={[note]} />;
 				if (!status) return <Hints hints={hints} />;
 				return (

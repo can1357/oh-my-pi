@@ -9,6 +9,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { $flag, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
@@ -27,8 +28,10 @@ import {
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
 	formatPersistenceNotice,
+	writeStderrLineFlushed,
 } from "./persistence-failure";
 import { initializeExtensions } from "./runtime-init";
+import { submitCliPrompt } from "./skill-command";
 
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgAsyncPrintWake } from "../tools/settings";
@@ -45,6 +48,8 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+	/** Offset in `initialMessage` where the positional prompt starts, after stdin and `@file` text. */
+	initialCommandStart?: number;
 	/** If true, include thinking blocks in text output */
 	printThoughts?: boolean;
 	/** Whether the caller explicitly started the headless plan flow. */
@@ -191,7 +196,15 @@ async function runPrintModeCore(
 	stdout: SerialStdout,
 	signalTeardownActive: () => boolean,
 ): Promise<number> {
-	const { mode, messages = [], initialMessage, initialImages, printThoughts, planYolo = false } = options;
+	const {
+		mode,
+		messages = [],
+		initialMessage,
+		initialImages,
+		initialCommandStart,
+		printThoughts,
+		planYolo = false,
+	} = options;
 	session.disableStopTimeTodoReminders();
 
 	// Emit session header for JSON mode
@@ -241,22 +254,7 @@ async function runPrintModeCore(
 	let stderrTail: Promise<void> = Promise.resolve();
 	const writeStderrLine = (line: string): void => {
 		stderrTail = stderrTail
-			.then(async () => {
-				if (process.stderr.write(`${line}\n`)) return;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				// A closed stream never emits `drain`; resolve on error/close too so
-				// an undeliverable diagnostic cannot strand the tail.
-				const settle = (): void => {
-					process.stderr.off("drain", settle);
-					process.stderr.off("error", settle);
-					process.stderr.off("close", settle);
-					resolve();
-				};
-				process.stderr.on("drain", settle);
-				process.stderr.on("error", settle);
-				process.stderr.on("close", settle);
-				await promise;
-			})
+			.then(() => writeStderrLineFlushed(line))
 			// A stderr that throws (EPIPE) must not poison the tail: it would skip
 			// every later diagnostic and reject the awaited tail below.
 			.catch(() => {});
@@ -485,20 +483,36 @@ async function runPrintModeCore(
 		if (mode === "text") session.setTextOutputCommitted(false);
 		return true;
 	};
-	/** Prompt the model with one input, gated on strict MCP readiness. */
-	const promptTurn = async (text: string, images?: PrintModeOptions["initialImages"]): Promise<void> => {
+	// Read only once a prompt parses as `/skill:<name>`.
+	const cliPromptHost = {
+		session,
+		get skillCommands() {
+			return new Map(
+				session.skillsSettings?.enableSkillCommands === false
+					? []
+					: session.skills.map(skill => [getSkillSlashCommandName(skill), skill] as const),
+			);
+		},
+	};
+	/**
+	 * Prompt the model with one input, gated on strict MCP readiness. A `/skill:<name>` in the positional text (from
+	 * `commandStart`) runs that skill; stdin and `@file` text never select one.
+	 */
+	const promptTurn = async (
+		text: string,
+		images?: PrintModeOptions["initialImages"],
+		commandStart?: number,
+	): Promise<void> => {
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
-		await logger.time("print:prompt", () =>
-			images !== undefined ? session.prompt(text, { images }) : session.prompt(text),
-		);
+		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
 	// (see dispatchCliMessage): it always prompts the model with its text.
 	if (initialMessage !== undefined) {
-		await promptTurn(initialMessage, initialImages);
+		await promptTurn(initialMessage, initialImages, initialCommandStart);
 	}
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.

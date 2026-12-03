@@ -3,6 +3,7 @@
  * the working row, compaction progress and jump-to-latest. Laid out for a narrow column at every width.
  */
 import { Markdown, StreamingMarkdown } from "@oh-my-pi/collab-web/src/components/transcript/Markdown";
+import { ThinkingBlock } from "@oh-my-pi/collab-web/src/components/transcript/ThinkingBlock";
 import type { Notice } from "@oh-my-pi/collab-web/src/lib/client";
 import { messageText } from "@oh-my-pi/collab-web/src/lib/format";
 import { ToolView } from "@oh-my-pi/collab-web/src/tool-render";
@@ -311,19 +312,6 @@ const Reply = memo(function Reply(props: {
 		</div>
 	);
 });
-
-function ThinkingBlock({ text, redacted }: { text: string; redacted: boolean }): ReactNode {
-	const [open, setOpen] = useState(false);
-	return (
-		<div className="tr-think pn-think">
-			<button type="button" className="tr-think-head" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-				<ChevronRight size={11} className={`tr-chev${open ? " tr-chev--open" : ""}`} />
-				thinking{redacted ? " · redacted" : ""}
-			</button>
-			{open && <div className="tr-think-body">{redacted ? "(redacted by provider)" : text}</div>}
-		</div>
-	);
-}
 
 function stepImage(step: Step): LightboxImage | null {
 	const images = resultImages(step.result);
@@ -677,7 +665,9 @@ export function Transcript(props: TranscriptProps): ReactNode {
 									/>
 								);
 							case "thinking":
-								return <ThinkingBlock key={item.key} text={item.text} redacted={item.redacted} />;
+								return (
+									<ThinkingBlock key={item.key} text={item.text} redacted={item.redacted} className="pn-think" />
+								);
 							case "steps":
 								return (
 									<StepGroup

@@ -10,6 +10,7 @@ import {
 	releaseAllTabs,
 	releaseTab,
 	runInTab,
+	type WorkerTabSession,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { WorkerInbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
@@ -59,26 +60,65 @@ const UNOWNED_REJECTION = `
 	await Promise.withResolvers().promise;
 `;
 
-/** Crash `name`'s worker and hold its reattachment until the returned `release` is called. */
-async function crashAndHoldRecovery(name: string): Promise<{ crash: string; release: () => void }> {
+function workerTab(name: string): WorkerTabSession {
 	const tab = getTab(name);
 	if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-	const gate = Promise.withResolvers<void>();
+	return tab;
+}
+
+/**
+ * The reattach starts by terminating the exited worker: resolves once it gets there, parking it until `gate` settles
+ * so the recovery stays in flight.
+ */
+function interceptTerminate(worker: { terminate(): Promise<void> }, gate?: Promise<void>): Promise<void> {
 	const entered = Promise.withResolvers<void>();
-	const worker = tab.worker;
 	const terminate = worker.terminate.bind(worker);
-	// The reattach starts by terminating the exited worker; parking it there keeps the recovery in flight.
 	let calls = 0;
 	worker.terminate = async () => {
 		if (calls++ === 0) {
 			entered.resolve();
-			await gate.promise;
+			await gate;
 		}
 		await terminate();
 	};
+	return entered.promise;
+}
+
+/**
+ * Records `name`'s runs and returns a trigger replaying the last one as a run the supervisor never registered: its
+ * rejection ends the worker with nothing pending.
+ */
+async function armUnownedCrash(name: string): Promise<() => void> {
+	const { worker } = workerTab(name);
+	let lastRun: Extract<WorkerInbound, { type: "run" }> | undefined;
+	const send = worker.send.bind(worker);
+	worker.send = (msg, transferList) => {
+		if (msg.type === "run") lastRun = msg;
+		send(msg, transferList);
+	};
+	expect(await run(name, "return 1;")).toBe(1);
+	return () => send({ ...lastRun!, id: `${lastRun!.id}-crash`, code: UNOWNED_REJECTION });
+}
+
+/** Crash `name`'s worker and hold its reattachment until the returned `release` is called. */
+async function crashAndHoldRecovery(name: string): Promise<{ crash: string; release: () => void }> {
+	const gate = Promise.withResolvers<void>();
+	const entered = interceptTerminate(workerTab(name).worker, gate.promise);
 	const crash = await messageOf(run(name, UNOWNED_REJECTION));
-	await entered.promise;
+	await entered;
 	return { crash, release: () => gate.resolve() };
+}
+
+/** Make the next resume's first CDP roundtrip run `during` first, as if the worker crashed mid-resume. */
+function crashOnResume(tab: WorkerTabSession, marker: string, during: () => Promise<void>): void {
+	const target = tab.browser.browser.targets().find(t => t.type() === "page" && t.url().includes(marker))!;
+	const createCDPSession = target.createCDPSession.bind(target);
+	target.createCDPSession = async () => {
+		target.createCDPSession = createCDPSession;
+		await during();
+		return await createCDPSession();
+	};
+	tab.frozen = true;
 }
 
 /**
@@ -115,27 +155,11 @@ function textOf(parts: ReadonlyArray<TextContent | ImageContent>): string {
 
 /** End `name`'s worker while no run is in flight, as a late Puppeteer event rejection would, and wait out the reattach. */
 async function crashWhileIdle(name: string): Promise<void> {
-	const tab = getTab(name);
-	if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-	const worker = tab.worker;
-	let lastRun: Extract<WorkerInbound, { type: "run" }> | undefined;
-	const send = worker.send.bind(worker);
-	worker.send = (msg, transferList) => {
-		if (msg.type === "run") lastRun = msg;
-		send(msg, transferList);
-	};
-	expect(await run(name, "return 1;")).toBe(1);
-	if (!lastRun) throw new Error("expected a recorded run");
-	// The reattach starts by terminating the exited worker.
-	const replacing = Promise.withResolvers<void>();
-	const terminate = worker.terminate.bind(worker);
-	worker.terminate = async () => {
-		replacing.resolve();
-		await terminate();
-	};
-	// A run the supervisor never registered: its rejection ends the worker with nothing pending.
-	send({ ...lastRun, id: `${lastRun.id}-idle-crash`, code: UNOWNED_REJECTION });
-	await replacing.promise;
+	const tab = workerTab(name);
+	const crash = await armUnownedCrash(name);
+	const replacing = interceptTerminate(tab.worker);
+	crash();
+	await replacing;
 	await tab.workerRecovery;
 	expect(tab.state).toBe("alive");
 }
@@ -269,8 +293,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 		const name = "worker-exit-reuse";
 		await open(name, "original");
 		await run(name, `await tab.evaluate(() => { document.body.dataset.mark = "kept"; });`);
-		const before = getTab(name);
-		if (before?.backend !== "worker") throw new Error("expected a worker tab");
+		const before = workerTab(name);
 		const oldWorker = before.worker;
 		const { release } = await crashAndHoldRecovery(name);
 		const waiting = reattachAwaited(before);
@@ -291,8 +314,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 	it("opens a fresh tab when the tab is closed while an open waits on its reattach", async () => {
 		const name = "worker-exit-reuse-closed";
 		await open(name, "original");
-		const before = getTab(name);
-		if (before?.backend !== "worker") throw new Error("expected a worker tab");
+		const before = workerTab(name);
 		const { release } = await crashAndHoldRecovery(name);
 		const waiting = reattachAwaited(before);
 		const reopened = prelude.invoke({ action: "open", name }, context);
@@ -310,36 +332,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 	it("does not run a call on the new worker when the old one exits while the tab is being resumed", async () => {
 		const name = "worker-exit-during-resume";
 		await open(name, "resume-target");
-		const tab = getTab(name);
-		if (tab?.backend !== "worker") throw new Error("expected a worker tab");
+		const tab = workerTab(name);
 		const oldWorker = tab.worker;
-		let lastRun: Extract<WorkerInbound, { type: "run" }> | undefined;
-		const send = oldWorker.send.bind(oldWorker);
-		oldWorker.send = (msg, transferList) => {
-			if (msg.type === "run") lastRun = msg;
-			send(msg, transferList);
-		};
-		await run(name, "return 1;");
-		const target = tab.browser.browser.targets().find(t => t.type() === "page" && t.url().includes("resume-target"));
-		if (!target) throw new Error("expected the tab's target");
-		const createCDPSession = target.createCDPSession.bind(target);
+		const crash = await armUnownedCrash(name);
 		// The resume's first CDP roundtrip crashes the old worker and returns once its replacement took over.
-		target.createCDPSession = async () => {
-			target.createCDPSession = createCDPSession;
-			if (!lastRun) throw new Error("expected a recorded run");
-			// The reattach starts by terminating the exited worker, which also mutes that worker's exit listeners.
-			const replacing = Promise.withResolvers<void>();
-			const terminate = oldWorker.terminate.bind(oldWorker);
-			oldWorker.terminate = async () => {
-				replacing.resolve();
-				await terminate();
-			};
-			send({ ...lastRun, id: `${lastRun.id}-crash`, code: UNOWNED_REJECTION });
-			await replacing.promise;
+		crashOnResume(tab, "resume-target", async () => {
+			const replacing = interceptTerminate(oldWorker);
+			crash();
+			await replacing;
 			await tab.workerRecovery;
-			return await createCDPSession();
-		};
-		tab.frozen = true;
+		});
 
 		const failed = await messageOf(run(name, `await tab.evaluate(() => { document.body.dataset.ran = "yes"; });`));
 		expect(failed).toContain("Browser tab worker exited unexpectedly");
@@ -370,39 +372,16 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 	it("waits for a reattach that starts while an open resumes the tab", async () => {
 		const name = "worker-exit-open-resume";
 		await open(name, "open-resume-target");
-		const tab = getTab(name);
-		if (tab?.backend !== "worker") throw new Error("expected a worker tab");
+		const tab = workerTab(name);
 		const oldWorker = tab.worker;
-		let lastRun: Extract<WorkerInbound, { type: "run" }> | undefined;
-		const send = oldWorker.send.bind(oldWorker);
-		oldWorker.send = (msg, transferList) => {
-			if (msg.type === "run") lastRun = msg;
-			send(msg, transferList);
-		};
-		await run(name, "return 1;");
-		// The reattach starts by terminating the exited worker; parking it there keeps the reattach in flight.
-		const entered = Promise.withResolvers<void>();
+		const crash = await armUnownedCrash(name);
 		const gate = Promise.withResolvers<void>();
-		const terminate = oldWorker.terminate.bind(oldWorker);
-		oldWorker.terminate = async () => {
-			entered.resolve();
-			await gate.promise;
-			await terminate();
-		};
-		const target = tab.browser.browser
-			.targets()
-			.find(t => t.type() === "page" && t.url().includes("open-resume-target"));
-		if (!target) throw new Error("expected the tab's target");
-		const createCDPSession = target.createCDPSession.bind(target);
+		const entered = interceptTerminate(oldWorker, gate.promise);
 		// The resume's first CDP roundtrip crashes the worker and returns while its reattach is still held.
-		target.createCDPSession = async () => {
-			target.createCDPSession = createCDPSession;
-			if (!lastRun) throw new Error("expected a recorded run");
-			send({ ...lastRun, id: `${lastRun.id}-crash`, code: UNOWNED_REJECTION });
-			await entered.promise;
-			return await createCDPSession();
-		};
-		tab.frozen = true;
+		crashOnResume(tab, "open-resume-target", async () => {
+			crash();
+			await entered;
+		});
 
 		// The open reads the reattach once the resume brought it about; one returning early never waits on it.
 		const waiting = reattachAwaited(tab);
@@ -413,8 +392,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 		await Promise.race([waiting, reopened]);
 		expect(settled).toBe(false);
 		gate.resolve();
-		const text = textOf((await reopened).content);
-		expect(text).toContain("since the last call; omp reattached the tab");
+		expect(textOf((await reopened).content)).toContain("since the last call; omp reattached the tab");
 		expect(getTab(name)).toBe(tab);
 		expect(tab.worker).not.toBe(oldWorker);
 		expect(await run(name, "return 4;")).toBe(4);

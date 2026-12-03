@@ -60,6 +60,7 @@ fn session_with(dir: &Path, extra: &[(&str, &str)], vfs: Option<VfsFs>) -> Sessi
 		fs,
 		vfs,
 		runtime: tokio::runtime::Handle::current(),
+		extras: None,
 		output_decoding: None,
 	})
 	.unwrap()

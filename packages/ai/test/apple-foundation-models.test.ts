@@ -1,23 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamAppleFoundationModels } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
 import type { Context } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as natives from "@oh-my-pi/pi-natives";
+import { modelFixture, userContext } from "./helpers/uai9";
 
-const model = buildModel({
+const model = modelFixture({
 	id: "on-device",
 	name: "On-device",
 	api: "apple-foundation-models",
 	provider: "apple",
 	baseUrl: "",
-	reasoning: false,
-	input: ["text"],
 	contextWindow: 8192,
 	maxTokens: 1024,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 });
 
-const context: Context = { messages: [{ role: "user", content: "Count from 1 to 50.", timestamp: 0 }] };
+const context: Context = userContext("Count from 1 to 50.");
 
 /** Replays bridge events for every generation request. */
 function bridge(events: object[]): void {

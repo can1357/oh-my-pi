@@ -334,21 +334,12 @@ export class BrowserNetworkManager {
 
 	/** Return JSON-safe descriptions of every registered route. */
 	routes(): NetworkRouteDescription[] {
-		return this.#routes.map(route => ({
-			pattern:
-				typeof route.pattern === "string"
-					? route.pattern
-					: { source: route.pattern.source, flags: route.pattern.flags },
-			options: cloneRouteOptions(route.options),
-		}));
+		return this.#routes.map(describeRoute);
 	}
 
 	/** Query the bounded request log. */
 	requests(options: NetworkRequestsOptions = {}): NetworkRequestRecord[] {
-		const limit = normalizeLimit(options.limit);
-		let records = this.#records.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
-		const result = records.map(record => toPublicRecord(record, true));
+		const result = listRequests(this.#records, options);
 		if (options.clear) this.clearRequests();
 		return result;
 	}
@@ -388,10 +379,7 @@ export class BrowserNetworkManager {
 
 	/** Begin collecting subsequent request-log entries for a HAR file. */
 	harStart(content: HarContentPolicy = "none"): void {
-		if (content !== "none" && content !== "text" && content !== "all") {
-			throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
-		}
-		if (this.#harSession) throw new ToolError("A HAR recording is already active on this tab");
+		assertHarStartable(content, this.#harSession !== undefined);
 		this.#harSession = { content, startSeq: this.#nextSeq, startedAt: Date.now() };
 	}
 
@@ -623,7 +611,7 @@ export function normalizeRouteOptions(options: NetworkRouteOptions): NetworkRout
 }
 
 /** Deep-enough copy of route options for JSON-safe reporting. */
-export function cloneRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
+function cloneRouteOptions(options: NetworkRouteOptions): NetworkRouteOptions {
 	return {
 		...options,
 		headers: options.headers ? { ...options.headers } : undefined,
@@ -661,6 +649,28 @@ export function routeResponse(options: NetworkRouteOptions): {
 		contentType,
 		body,
 	};
+}
+
+/** JSON-safe description of a registered route, as `tab.routes()` lists it on every backend. */
+export function describeRoute(route: {
+	pattern: NetworkPattern;
+	options: NetworkRouteOptions;
+}): NetworkRouteDescription {
+	return {
+		pattern:
+			typeof route.pattern === "string"
+				? route.pattern
+				: { source: route.pattern.source, flags: route.pattern.flags },
+		options: cloneRouteOptions(route.options),
+	};
+}
+
+/** Throw unless `tab.harStart()` may begin: `content` is a known policy and no recording is `active`. */
+export function assertHarStartable(content: HarContentPolicy, active: boolean): void {
+	if (content !== "none" && content !== "text" && content !== "all") {
+		throw new ToolError('tab.harStart() content must be "text", "all", or "none"');
+	}
+	if (active) throw new ToolError("A HAR recording is already active on this tab");
 }
 
 /** Reject empty glob strings and non-RegExp patterns, naming `label` (e.g. `tab.route`) in the error. */
@@ -741,6 +751,17 @@ function statusMatches(status: number | undefined, filter: number | string): boo
 function normalizeStringList(value: string | string[] | undefined): string[] | undefined {
 	if (value === undefined) return undefined;
 	return (Array.isArray(value) ? value : [value]).map(item => String(item));
+}
+
+/** The `tab.requests()` listing of `records`: filtered, the last `limit` kept, credential headers redacted. */
+export function listRequests(
+	records: readonly NetworkRequestRecord[],
+	options: NetworkRequestsOptions,
+): NetworkRequestRecord[] {
+	const limit = normalizeLimit(options.limit);
+	let matched = records.filter(record => matchesRequest(record, options));
+	if (limit !== undefined) matched = matched.slice(-limit);
+	return matched.map(record => toPublicRecord(record, true));
 }
 
 /** Validate the `tab.requests()` limit: `undefined` or a non-negative integer. */

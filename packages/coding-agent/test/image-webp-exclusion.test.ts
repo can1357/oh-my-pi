@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { Api, Message, Model } from "@oh-my-pi/pi-ai";
+import type { Api, ImageContent, Message, Model, UserMessage } from "@oh-my-pi/pi-ai";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -47,45 +47,45 @@ function buildStbVisionModel(provider: string, api: Api = "openai-completions"):
 	});
 }
 
+const stb = buildStbVisionModel("managed-primary");
+const corrupt = {
+	type: "image",
+	data: Buffer.from("RIFF0000WEBPcorrupt").toBase64(),
+	mimeType: "image/webp",
+} satisfies ImageContent;
+
+function persistedToolResult(content: unknown[]): Message {
+	return {
+		role: "toolResult",
+		toolCallId: "read-1",
+		toolName: "read",
+		content,
+		isError: false,
+		timestamp: 1,
+	} as Message;
+}
+
 describe("modelLacksWebpSupport", () => {
-	test("flags the local + cloud Ollama providers", () => {
-		expect(modelLacksWebpSupport({ provider: "ollama", api: "openai-responses" })).toBe(true);
-		expect(modelLacksWebpSupport({ provider: "ollama-cloud", api: "ollama-chat" })).toBe(true);
+	test.each([
+		{ provider: "ollama", api: "openai-responses" },
+		{ provider: "ollama-cloud", api: "ollama-chat" },
+		{ provider: "custom-ollama", api: "ollama-chat" },
+		...["llama.cpp", "lm-studio", "local-server"].map(provider => ({ provider, api: "openai-completions" as const })),
+		{ provider: "custom-stb", api: "openai-completions", imageInputDecoder: "stb" },
+	] satisfies NonNullable<Parameters<typeof modelLacksWebpSupport>[0]>[])("excludes WebP for $provider", model => {
+		expect(modelLacksWebpSupport(model)).toBe(true);
+		expect(webpExclusionForModel(model)).toBe(true);
 	});
 
-	test("flags the ollama-chat api even behind a custom provider id", () => {
-		// A proxy/custom provider still routes images through Ollama's STB decoder.
-		expect(modelLacksWebpSupport({ provider: "my-local-ollama", api: "ollama-chat" })).toBe(true);
-	});
-
-	test("flags local model provider ids", () => {
-		for (const provider of ["llama.cpp", "lm-studio", "local-server"]) {
-			expect(modelLacksWebpSupport({ provider, api: "openai-completions" })).toBe(true);
+	test("leaves the environment fallback active for capable APIs and unknown models", () => {
+		for (const model of [
+			{ provider: "anthropic", api: "anthropic-messages" },
+			{ provider: "openai", api: "openai-responses" },
+			undefined,
+		] as const) {
+			expect(modelLacksWebpSupport(model)).toBe(false);
+			expect(webpExclusionForModel(model)).toBeUndefined();
 		}
-	});
-
-	test("flags discovered STB-backed models even behind a custom provider id", () => {
-		expect(
-			modelLacksWebpSupport({
-				provider: "my-renamed-llama",
-				api: "openai-completions",
-				imageInputDecoder: "stb",
-			}),
-		).toBe(true);
-	});
-
-	test("leaves WebP-capable providers and undefined untouched", () => {
-		expect(modelLacksWebpSupport({ provider: "anthropic", api: "anthropic-messages" })).toBe(false);
-		expect(modelLacksWebpSupport({ provider: "openai", api: "openai-responses" })).toBe(false);
-		expect(modelLacksWebpSupport(undefined)).toBe(false);
-	});
-
-	test("webpExclusionForModel yields true|undefined so the OMP_NO_WEBP fallback survives", () => {
-		// `true` forces exclusion for Ollama...
-		expect(webpExclusionForModel({ provider: "ollama", api: "openai-responses" })).toBe(true);
-		// ...but a capable model returns `undefined` (NOT `false`), so resizeImage's
-		// env fallback still applies instead of being overridden off.
-		expect(webpExclusionForModel({ provider: "openai", api: "openai-responses" })).toBeUndefined();
 	});
 });
 
@@ -101,31 +101,18 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 		else Bun.env.OMP_NO_WEBP = prior;
 	});
 
-	test("re-encodes a WebP image out of WebP for an Ollama-family model", async () => {
-		const [ollama] = getBundledModels("ollama-cloud");
-		expect(ollama).toBeDefined();
+	test.each(["ollama-cloud", "anthropic"] as const)("normalizes image encoding for %s", async provider => {
+		const [model] = getBundledModels(provider);
 		const webp = { type: "image" as const, data: await makeRedWebP(200, 200), mimeType: "image/webp" };
-
-		const result = await normalizeModelContextImages([webp], { model: ollama });
+		const result = await normalizeModelContextImages([webp], { model });
+		const expected = provider === "anthropic" ? ["image/webp"] : ["image/png", "image/jpeg"];
 		expect(result).toHaveLength(1);
-		const mime = result![0]!.mimeType;
-		expect(mime).not.toBe("image/webp");
-		expect(["image/png", "image/jpeg"]).toContain(mime);
-	});
-
-	test("keeps WebP for a WebP-capable model when OMP_NO_WEBP is unset", async () => {
-		const [anthropic] = getBundledModels("anthropic");
-		expect(anthropic).toBeDefined();
-		const webp = { type: "image" as const, data: await makeRedWebP(200, 200), mimeType: "image/webp" };
-
-		const result = await normalizeModelContextImages([webp], { model: anthropic });
-
-		expect(result?.[0]?.mimeType).toBe("image/webp");
+		expect(expected).toContain(result![0]!.mimeType);
 	});
 
 	test("honors resize options when caching STB image normalization", async () => {
 		const webp = { type: "image" as const, data: await makeRedWebP(400, 400), mimeType: "image/webp" };
-		const model = buildStbVisionModel("managed-primary");
+		const model = stb;
 
 		const first = await normalizeModelContextImages([webp], {
 			model,
@@ -143,25 +130,14 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 	});
 
 	test("preserves an undecodable WebP attachment slot for provider-boundary omission", async () => {
-		const corrupt = {
-			type: "image" as const,
-			data: Buffer.from("RIFF0000WEBPcorrupt").toBase64(),
-			mimeType: "image/webp",
-		};
-
 		const result = await normalizeModelContextImages([corrupt], {
-			model: buildStbVisionModel("managed-primary"),
+			model: stb,
 		});
 
 		expect(result).toEqual([corrupt]);
 	});
 
 	test("keeps custom-message image slots aligned when one WebP is undecodable", async () => {
-		const corrupt = {
-			type: "image" as const,
-			data: Buffer.from("RIFF0000WEBPbad-custom-message").toBase64(),
-			mimeType: "image/webp",
-		};
 		const validPng = {
 			type: "image" as const,
 			data: RED_1X1_PNG_BASE64,
@@ -175,7 +151,7 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 			timestamp: 1,
 		};
 		const boundary = new SessionProviderBoundary({
-			model: () => buildStbVisionModel("managed-primary"),
+			model: () => stb,
 		} as never);
 
 		const normalized = await boundary.normalizeAgentMessageImages(message);
@@ -194,18 +170,8 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 			mimeType: "image/png",
 			detail: "original" as const,
 		};
-		const messages = [
-			{
-				role: "toolResult" as const,
-				toolCallId: "read-1",
-				toolName: "read",
-				content: [{ type: "text" as const, text: "screenshot" }, original],
-				isError: false,
-				timestamp: 1,
-			},
-		];
-
-		const result = await normalizeModelContextMessages(messages, buildStbVisionModel("managed-primary"));
+		const messages = [persistedToolResult([{ type: "text", text: "screenshot" }, original])];
+		const result = await normalizeModelContextMessages(messages, stb);
 		const resultMessage = result[0]!;
 		expect(resultMessage.role).toBe("toolResult");
 		if (resultMessage.role !== "toolResult") throw new Error("Expected tool result message");
@@ -218,16 +184,12 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 		expect(Buffer.from(image.data.slice(0, 16), "base64").toString("ascii", 8, 12)).not.toBe("WEBP");
 		expect(image.detail).toBe("original");
 		// Provider-boundary normalization is ephemeral; persisted history is not mutated.
-		expect(messages[0]!.content[1]).toBe(original);
+		expect(messages[0]).toMatchObject({ content: [{ type: "text", text: "screenshot" }, original] });
 	});
 
-	test("rewrites native Responses history alongside generic image content", async () => {
+	test.each([false, true])("rewrites native Responses replay WebP (also in generic content: %s)", async shared => {
 		const model = buildStbVisionModel("managed-primary", "openai-responses");
-		const original = {
-			type: "image" as const,
-			data: await makeRedWebP(200, 200),
-			mimeType: "image/webp",
-		};
+		const webp: ImageContent = { type: "image", data: await makeRedWebP(200, 200), mimeType: "image/webp" };
 		const providerPayload = {
 			type: "openaiResponsesHistory" as const,
 			provider: model.provider,
@@ -236,154 +198,56 @@ describe("normalizeModelContextImages model-aware WebP exclusion", () => {
 				{
 					type: "message",
 					role: "user",
-					content: [{ type: "input_image", image_url: `data:image/webp;base64,${original.data}` }],
+					content: [{ type: "input_image", image_url: `data:image/webp;base64,${webp.data}` }],
 				},
 			],
 		};
-		const message: Message = {
+		const message: UserMessage = {
 			role: "user",
-			content: [{ type: "text", text: "inspect" }, original],
+			content: shared ? [webp] : "inspect native image",
 			providerPayload,
 			timestamp: 1,
 		};
-
 		const messages = await normalizeModelContextMessages([message], model);
-		const normalizedMessage = messages[0]!;
-		expect(normalizedMessage.role).toBe("user");
-		if (normalizedMessage.role !== "user") throw new Error("Expected user message");
-		expect(normalizedMessage.providerPayload).not.toBe(providerPayload);
-		expect(JSON.stringify(normalizedMessage.providerPayload)).not.toContain("image/webp");
-		expect(JSON.stringify(normalizedMessage.providerPayload)).not.toContain(original.data);
+		const normalized = messages[0];
+		if (normalized?.role !== "user") throw new Error("Expected user message");
+		expect(normalized.providerPayload).not.toBe(providerPayload);
+		expect(JSON.stringify(normalized.providerPayload)).not.toContain(webp.data);
 		expect(message.providerPayload).toBe(providerPayload);
+		if (!shared) expect(normalized.content).toBe(message.content);
 
-		const wire = buildResponsesInput({
-			model,
-			context: { messages },
-			strictResponsesPairing: false,
-			supportsImageDetailOriginal: true,
-			nativeHistory: { replay: true, filterReasoning: false },
+		const wire = JSON.stringify(
+			buildResponsesInput({
+				model,
+				context: { messages },
+				strictResponsesPairing: false,
+				supportsImageDetailOriginal: true,
+				nativeHistory: { replay: true, filterReasoning: false },
+			}),
+		);
+		expect(wire).toContain("input_image");
+		expect(wire).not.toContain("image/webp");
+		expect(wire).not.toContain(webp.data);
+	});
+
+	test("replaces undecodable historical WebP with an omission even with malformed MIME metadata", async () => {
+		const images = [corrupt, ...[undefined, null, 42].map(mimeType => ({ ...corrupt, mimeType }))];
+		const messages = [persistedToolResult(images)];
+		const result = await normalizeModelContextMessages(messages, stb);
+		expect(result[0]).toMatchObject({
+			role: "toolResult",
+			content: images.map(() => ({
+				type: "text",
+				text: "[image omitted: WebP could not be decoded for this model]",
+			})),
 		});
-		const serializedWire = JSON.stringify(wire);
-		expect(serializedWire).toContain("input_image");
-		expect(serializedWire).not.toContain("image/webp");
-		expect(serializedWire).not.toContain(original.data);
+		expect<unknown>(messages[0]?.content).toBe(images);
 	});
 
-	test("rewrites WebP retained only in native Responses history", async () => {
-		const model = buildStbVisionModel("managed-primary", "openai-responses");
-		const webp = await makeRedWebP(200, 200);
-		const providerPayload = {
-			type: "openaiResponsesHistory" as const,
-			provider: model.provider,
-			dt: true,
-			items: [
-				{
-					type: "message",
-					role: "user",
-					content: [{ type: "input_image", image_url: `data:image/webp;base64,${webp}` }],
-				},
-			],
-		};
-		const message: Message = { role: "user", content: "inspect native image", providerPayload, timestamp: 1 };
-
-		const messages = await normalizeModelContextMessages([message], model);
-		const normalizedMessage = messages[0]!;
-		expect(normalizedMessage.role).toBe("user");
-		if (normalizedMessage.role !== "user") throw new Error("Expected user message");
-		expect(normalizedMessage.content).toBe("inspect native image");
-		expect(normalizedMessage.providerPayload).not.toBe(providerPayload);
-		expect(message.providerPayload).toBe(providerPayload);
-
-		const wire = buildResponsesInput({
-			model,
-			context: { messages },
-			strictResponsesPairing: false,
-			supportsImageDetailOriginal: true,
-			nativeHistory: { replay: true, filterReasoning: false },
-		});
-		const serializedWire = JSON.stringify(wire);
-		expect(serializedWire).toContain("input_image");
-		expect(serializedWire).not.toContain("image/webp");
-		expect(serializedWire).not.toContain(webp);
-	});
-
-	test("replaces an undecodable historical WebP with an omission note", async () => {
-		const corrupt = {
-			type: "image" as const,
-			data: Buffer.from("RIFF0000WEBPbad-history").toBase64(),
-			mimeType: "image/webp",
-		};
-		const messages = [
-			{
-				role: "toolResult" as const,
-				toolCallId: "read-corrupt",
-				toolName: "read",
-				content: [corrupt],
-				isError: false,
-				timestamp: 1,
-			},
-		];
-
-		const result = await normalizeModelContextMessages(messages, buildStbVisionModel("managed-primary"));
-		const resultMessage = result[0]!;
-		expect(resultMessage.role).toBe("toolResult");
-		if (resultMessage.role !== "toolResult") throw new Error("Expected tool result message");
-
-		expect(resultMessage.content).toEqual([
-			{ type: "text", text: "[image omitted: WebP could not be decoded for this model]" },
-		]);
-		expect(messages[0]!.content[0]).toBe(corrupt);
-	});
-
-	test("normalizes persisted WebP blocks with malformed MIME metadata", async () => {
-		for (const mimeType of [undefined, null, 42]) {
-			const malformedImage = {
-				type: "image",
-				data: Buffer.from("RIFF0000WEBPbad-persisted-image").toBase64(),
-				...(mimeType === undefined ? {} : { mimeType }),
-			};
-			const messages = [
-				{
-					role: "toolResult",
-					toolCallId: "read-malformed",
-					toolName: "read",
-					content: [malformedImage],
-					isError: false,
-					timestamp: 1,
-				},
-			] as unknown as Message[];
-
-			const result = await normalizeModelContextMessages(messages, buildStbVisionModel("managed-primary"));
-			const resultMessage = result[0]!;
-			expect(resultMessage.role).toBe("toolResult");
-			if (resultMessage.role !== "toolResult") throw new Error("Expected tool result message");
-			expect(resultMessage.content).toEqual([
-				{ type: "text", text: "[image omitted: WebP could not be decoded for this model]" },
-			]);
-		}
-	});
-
-	test("does not throw on persisted image blocks with malformed data", async () => {
-		for (const data of [undefined, null, 42]) {
-			const malformedImage = {
-				type: "image",
-				mimeType: "image/webp",
-				...(data === undefined ? {} : { data }),
-			};
-			const messages = [
-				{
-					role: "toolResult",
-					toolCallId: "read-malformed-data",
-					toolName: "read",
-					content: [malformedImage],
-					isError: false,
-					timestamp: 1,
-				},
-			] as unknown as Message[];
-
-			const result = await normalizeModelContextMessages(messages, buildStbVisionModel("managed-primary"));
-			expect(result).toBe(messages);
-			expect((result[0]!.content as unknown[])[0]).toBe(malformedImage);
-		}
+	test("does not throw or modify persisted blocks with nonstring data", async () => {
+		const images = [undefined, null, 42].map(data => ({ ...corrupt, data }));
+		const messages = [persistedToolResult(images)];
+		expect(await normalizeModelContextMessages(messages, stb)).toBe(messages);
+		expect<unknown>(messages[0]?.content).toBe(images);
 	});
 });

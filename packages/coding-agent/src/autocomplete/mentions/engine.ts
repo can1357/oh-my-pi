@@ -16,8 +16,8 @@ import { ModelsMentionSource, type ModelsMentionHost } from "./sources/models";
 import { SshMentionSource } from "./sources/ssh";
 import { GitRefsMentionPart } from "./sources/vcs";
 import {
+	bestMatchTier,
 	MATCH_TIER,
-	type MatchTier,
 	type MentionCategoryId,
 	type MentionItem,
 	type MentionPaletteView,
@@ -316,7 +316,7 @@ export class UnifiedMentionEngine {
 						res = {
 							...res,
 							items: narrowed,
-							bestTier: narrowed.reduce<MatchTier>((b, i) => (i.tier < b ? i.tier : b), MATCH_TIER.None),
+							bestTier: bestMatchTier(narrowed),
 							total: narrowed.length,
 						};
 					}

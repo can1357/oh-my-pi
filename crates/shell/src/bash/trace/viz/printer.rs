@@ -262,7 +262,8 @@ pub fn render(source: &impl VizSource, runtime: &Runtime<'_>, options: &Options)
 		p.root_units();
 		// What no drawn command stands for stays explicitly unlocated: a
 		// script whose command was not drawn, or one no command ran (a trap
-		// action). A callout's script is drawn by its calling command.
+		// action). A callout's script or an executed script file is drawn by
+		// its calling command.
 		let mut framed = HashSet::new();
 		for index in 0..source.unit_count() {
 			let Some(unit) = source.unit(index) else {

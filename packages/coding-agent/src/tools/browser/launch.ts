@@ -336,6 +336,25 @@ export function privateTargetId(target: Target): string | undefined {
 	return typeof raw._targetId === "string" ? raw._targetId : undefined;
 }
 
+/** CDP target id of `target`: Puppeteer's private field when present, else `Target.getTargetInfo`. */
+export async function targetIdForTarget(target: Target, options?: { allowEmpty?: boolean }): Promise<string> {
+	const fastTargetId = privateTargetId(target);
+	if (fastTargetId || (fastTargetId === "" && options?.allowEmpty)) return fastTargetId;
+	const session = await target.createCDPSession();
+	try {
+		const info = (await session.send("Target.getTargetInfo")) as { targetInfo?: { targetId?: string } };
+		if (info.targetInfo?.targetId) return info.targetInfo.targetId;
+		throw new ToolError("Target id unavailable from CDP target info");
+	} finally {
+		await session.detach().catch(() => undefined);
+	}
+}
+
+/** CDP target id of `page`'s target. */
+export async function targetIdForPage(page: Page): Promise<string> {
+	return await targetIdForTarget(page.target(), { allowEmpty: true });
+}
+
 /** Return device descriptors from the already-loaded Puppeteer module. */
 export function loadedKnownDevices(): Readonly<Record<string, Device>> {
 	if (!knownDevices) throw new ToolError("Puppeteer device descriptors are not loaded");

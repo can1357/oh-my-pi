@@ -81,19 +81,45 @@ export class RateLimits implements LimitsApi {
 		this.#deps = deps;
 	}
 
+	/** Replaces the provider's pool entries with the store's current rows. */
+	#resyncPool(provider: string): void {
+		const latestRows = this.#deps.store.listAuthCredentials(provider);
+		this.#deps.pool.replace(
+			provider,
+			latestRows.map(row => ({ id: row.id, credential: row.credential })),
+		);
+	}
+
+	/** Marks a credential suspect through the broker hook (reloading the pool when none is wired), then resyncs the pool. */
+	async #markSuspectAndResync(provider: string, credentialId: number, signal: AbortSignal | undefined): Promise<void> {
+		const markSuspect = this.#deps.store.markCredentialSuspect?.bind(this.#deps.store);
+		if (markSuspect) {
+			await markSuspect(credentialId, { signal });
+		} else {
+			await this.#deps.pool.reload();
+		}
+		this.#resyncPool(provider);
+	}
+
+	/** Drops the session's sticky pin when rotation targeted it implicitly or the pin still names the failed credential. */
+	#releaseAffinity(
+		provider: string,
+		sessionId: string | undefined,
+		failed: { type: AuthCredential["type"]; index: number; explicit: boolean },
+	): void {
+		const sticky = this.#deps.affinity.get(provider, sessionId);
+		if (!failed.explicit || (sticky?.type === failed.type && sticky.index === failed.index)) {
+			this.#deps.affinity.clear(provider, sessionId);
+		}
+	}
+
 	async #resolveCredentialTarget(
 		provider: string,
 		sessionId: string | undefined,
 		options?: { credentialId?: number; apiKey?: string; allowStaleOAuthBearer?: boolean },
 	): Promise<{ type: AuthCredential["type"]; index: number; explicit: boolean } | undefined> {
 		const explicit = options?.credentialId !== undefined || options?.apiKey !== undefined;
-		if (explicit) {
-			const latestRows = this.#deps.store.listAuthCredentials(provider);
-			this.#deps.pool.replace(
-				provider,
-				latestRows.map(row => ({ id: row.id, credential: row.credential })),
-			);
-		}
+		if (explicit) this.#resyncPool(provider);
 		if (options?.credentialId !== undefined) {
 			const stored = this.#deps.pool.entries(provider);
 			const index = stored.findIndex(entry => entry.id === options.credentialId);
@@ -477,18 +503,7 @@ export class RateLimits implements LimitsApi {
 			AUTH_BLOCK_SCOPE,
 		);
 
-		const markSuspect = this.#deps.store.markCredentialSuspect?.bind(this.#deps.store);
-		if (markSuspect) {
-			await markSuspect(matched.id, { signal });
-		} else {
-			await this.#deps.pool.reload();
-		}
-
-		const latestRows = this.#deps.store.listAuthCredentials(provider);
-		this.#deps.pool.replace(
-			provider,
-			latestRows.map(row => ({ id: row.id, credential: row.credential })),
-		);
+		await this.#markSuspectAndResync(provider, matched.id, signal);
 		return true;
 	}
 	/**
@@ -576,13 +591,7 @@ export class RateLimits implements LimitsApi {
 				AIError.isAnthropicOAuthOrganizationDenial(provider, error);
 			routing.blockScope =
 				modelPolicyScope ?? (orgPolicy ? OAUTH_ORG_POLICY_BLOCK_SCOPE : ACCOUNT_POLICY_BLOCK_SCOPE);
-			const sticky = this.#deps.affinity.get(provider, sessionId);
-			if (
-				!sessionCredential.explicit ||
-				(sticky?.type === sessionCredential.type && sticky.index === sessionCredential.index)
-			) {
-				this.#deps.affinity.clear(provider, sessionId);
-			}
+			this.#releaseAffinity(provider, sessionId, sessionCredential);
 			const mark = await this.#blockCredentialForRotation(
 				provider,
 				sessionId,
@@ -612,13 +621,7 @@ export class RateLimits implements LimitsApi {
 					this.#deps.affinity.allows(provider, sessionId, credential),
 			);
 		const target = this.#deps.pool.entries(provider)[sessionCredential.index];
-		const sticky = this.#deps.affinity.get(provider, sessionId);
-		if (
-			!sessionCredential.explicit ||
-			(sticky?.type === sessionCredential.type && sticky.index === sessionCredential.index)
-		) {
-			this.#deps.affinity.clear(provider, sessionId);
-		}
+		this.#releaseAffinity(provider, sessionId, sessionCredential);
 		this.#deps.blocks.mark(
 			provider,
 			providerKey,
@@ -630,29 +633,11 @@ export class RateLimits implements LimitsApi {
 		if (target && AIError.isInvalidatedOAuthTokenError(error)) {
 			const disabledCause = message ?? "upstream reported invalidated OAuth token";
 			const deleted = await this.#deps.pool.disable(target.id, disabledCause);
-			if (deleted) {
-				const latestRows = this.#deps.store.listAuthCredentials(provider);
-				this.#deps.pool.replace(
-					provider,
-					latestRows.map(row => ({ id: row.id, credential: row.credential })),
-				);
-			}
+			if (deleted) this.#resyncPool(provider);
 			return { switched: deleted && hasSibling };
 		}
 
-		if (target) {
-			const markSuspect = this.#deps.store.markCredentialSuspect?.bind(this.#deps.store);
-			if (markSuspect) {
-				await markSuspect(target.id, { signal: options?.signal });
-			} else {
-				await this.#deps.pool.reload();
-			}
-			const latestRows = this.#deps.store.listAuthCredentials(provider);
-			this.#deps.pool.replace(
-				provider,
-				latestRows.map(row => ({ id: row.id, credential: row.credential })),
-			);
-		}
+		if (target) await this.#markSuspectAndResync(provider, target.id, options?.signal);
 
 		return { switched: hasSibling };
 	}

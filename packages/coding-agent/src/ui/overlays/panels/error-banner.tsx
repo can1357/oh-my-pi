@@ -1,11 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * The error banner over the composer: a strip with the error's headline,
- * `Details` (unfolds the whole message in place, `Less` folds it) when the
- * message has more to show, and `Dismiss` when the caller can dismiss it.
- *
- * The terminal draws it as a red-ruled block: the message (first line bold,
- * at most four rows, then a `… +N more lines` hint) and the dismissal note.
+ * The error banner over the composer: the headline, `Details`/`Less` (unfold the whole message in place) when it
+ * has more to show, `Dismiss` when dismissable, and recovery buttons. The terminal draws a red-ruled block.
  */
 import { type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
@@ -19,13 +15,11 @@ export interface ErrorBannerAction {
 	readonly run: () => void;
 }
 
-/** The pinned error above the composer and any actions that can resolve it. */
 export interface ErrorBannerProps {
 	/** The error text (may carry ANSI styling). */
 	readonly message: string;
-	/** Recovery choices rendered below the error. */
 	readonly actions?: readonly ErrorBannerAction[];
-	/** Dismiss the banner; absent: no Dismiss button. */
+	/** Absent: no Dismiss button. */
 	readonly onDismiss?: () => void;
 }
 

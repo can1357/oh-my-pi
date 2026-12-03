@@ -4,6 +4,7 @@ import type * as MnemopiNs from "@oh-my-pi/pi-mnemopi";
 import type {
 	MemoryFacadeStats,
 	Mnemopi,
+	MnemopiOptions,
 	RecallResult,
 	RememberFacadeOptions,
 	RememberInput,
@@ -1235,7 +1236,14 @@ function createScopedResources(config: MnemopiBackendConfig): MnemopiScopedResou
 	const open = (bank: string): MnemopiScopedMemory => {
 		const existing = memories.get(bank);
 		if (existing) return existing;
-		const scoped = { bank, memory: createMemory(config, bank) };
+		const scoped = {
+			bank,
+			memory: openBankMemory(config, bank, {
+				proactiveLinking: config.proactiveLinking,
+				polyphonicRecall: config.polyphonicRecall,
+				enhancedRecall: config.enhancedRecall,
+			}),
+		};
 		memories.set(bank, scoped);
 		return scoped;
 	};
@@ -1345,7 +1353,8 @@ function normalizeRecallQuery(query: string): string {
 		.trim();
 }
 
-function createMemory(config: MnemopiBackendConfig, bank: string): Mnemopi {
+/** Open the coding agent's Mnemopi instance on `bank`; `options` are applied over the configured provider options. */
+export function openBankMemory(config: MnemopiBackendConfig, bank: string, options: MnemopiOptions): Mnemopi {
 	const providerOptions = config.providerOptions as Record<string, unknown>;
 	const { Mnemopi } = requireMnemopi();
 	return new Mnemopi({
@@ -1356,9 +1365,7 @@ function createMemory(config: MnemopiBackendConfig, bank: string): Mnemopi {
 		authorType: "agent",
 		channelId: bank,
 		...providerOptions,
-		proactiveLinking: config.proactiveLinking,
-		polyphonicRecall: config.polyphonicRecall,
-		enhancedRecall: config.enhancedRecall,
+		...options,
 	} as ConstructorParameters<typeof Mnemopi>[0]);
 }
 

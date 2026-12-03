@@ -7,6 +7,7 @@ import composerPredictionPrompt from "../../prompts/system/composer-prediction-u
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
+import { shouldDisableReasoning, takesPerMessageEffort } from "../../thinking/levels";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
@@ -25,10 +26,10 @@ export const MAX_PREDICTION_CHOICES = 4;
 /**
  * Output cap for the side turn. Providers key prompt caches on reasoning parameters, so the
  * prediction runs at the lowest effort only where that change rides a per-message control (see
- * `minimizeEffort`), keeps the session's reasoning elsewhere, and sends this cap only where it
- * leaves reasoning unchanged. Leaves room for a short reasoning pass on effort models.
+ * `minimizeEffort`) and keeps the session's reasoning elsewhere; the cap goes out only where it
+ * cannot starve the reply ({@link capFits}). Leaves room for a short reasoning pass.
  */
-const PREDICTION_MAX_TOKENS = 1024;
+const PREDICTION_MAX_TOKENS = 4096;
 /** A prediction that has not arrived by then is no longer worth paying for or showing. */
 const PREDICTION_DEADLINE_MS = 15_000;
 /** Usage-ledger purpose, so session totals and `/stats` include prediction requests. */
@@ -120,6 +121,18 @@ export function parseComposerPredictions(reply: string, max: number): string[] |
 		choices.push(text);
 	}
 	return choices.length > 0 ? choices : undefined;
+}
+
+/**
+ * Whether the side turn takes {@link PREDICTION_MAX_TOKENS}: the cap reaches the provider without changing
+ * the request, and reasoning runs at the lowest effort or not at all. At the session's own effort (a model
+ * without per-message effort, e.g. Gemini through OpenRouter) thinking alone can spend the cap and end
+ * the turn with no reply.
+ */
+function capFits(session: AgentViewSession): boolean {
+	const model = session.model;
+	if (!model || !session.ephemeralMaxTokensPreservesRequest()) return false;
+	return !model.reasoning || shouldDisableReasoning(session.thinkingLevel) || takesPerMessageEffort(model);
 }
 
 /** The reply's alternatives, or its single prediction as the only one when alternatives are off. */
@@ -240,17 +253,23 @@ export class ComposerPredictionController {
 		let outcome: PredictionOutcome;
 		let offered: number | undefined;
 		try {
-			const { replyText } = await source.session.runEphemeralTurn({
+			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
 				promptText: prompt.render(composerPredictionPrompt, {
 					skip: SKIP_REPLY,
 					choices: alternatives ? MAX_PREDICTION_CHOICES : undefined,
 				}),
-				maxTokens: source.session.ephemeralMaxTokensPreservesRequest() ? PREDICTION_MAX_TOKENS : undefined,
+				maxTokens: capFits(source.session) ? PREDICTION_MAX_TOKENS : undefined,
 				minimizeEffort: true,
 				signal: AbortSignal.any([abort.signal, deadline]),
 				onUsage: message => this.#recordUsage(source, message),
 			});
 			const choices = parseReply(replyText, alternatives);
+			if (!choices && assistantMessage.stopReason === "length") {
+				logger.debug("Composer prediction ran out of output tokens before a usable reply", {
+					model: source.model,
+					outputTokens: assistantMessage.usage.output,
+				});
+			}
 			outcome = this.#offer(source, abort, choices);
 			if (outcome === "offered") offered = choices?.length;
 		} catch (error) {

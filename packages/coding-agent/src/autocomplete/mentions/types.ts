@@ -165,3 +165,22 @@ export interface MentionPaletteView {
 	readonly prefix: string;
 	readonly trigger: "@" | "^" | "#";
 }
+
+/** The strongest match tier among `items` (`MATCH_TIER.None` when empty): a source result's `bestTier`. */
+export function bestMatchTier(items: readonly MentionItem[]): MatchTier {
+	return items.reduce<MatchTier>((best, item) => (item.tier < best ? item.tier : best), MATCH_TIER.None);
+}
+
+/**
+ * Build a source result from matches already ranked best-first: shows the first `limit`, takes
+ * `bestTier` from the shown items, and counts every match in `total`.
+ */
+export function rankedSourceResult(
+	category: MentionCategoryId,
+	ranked: readonly { readonly item: MentionItem }[],
+	limit: number,
+	status: { readonly loading?: boolean; readonly available: boolean },
+): MentionSourceResult {
+	const items = ranked.slice(0, limit).map(entry => entry.item);
+	return { category, items, bestTier: bestMatchTier(items), total: ranked.length, ...status };
+}

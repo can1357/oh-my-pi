@@ -1,8 +1,3 @@
-/**
- * The HTML form dialog's model driven by keys and pastes: clipboard text into
- * its text boxes, the submit held behind a pending paste, and Vim mode in its
- * text boxes and rows.
- */
 import { describe, expect, it, vi } from "bun:test";
 import type { HtmlFormData, OptionNote } from "../../../src/tools/html-form/data";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
@@ -33,16 +28,24 @@ function dialog(html: string, callbacks: Partial<HtmlFormCallbacks> = {}, vim?: 
 	return { model, press, onSubmit, onCancel };
 }
 
-/** A host clipboard read the test settles: `true` once its text was pasted. */
-function clipboardRead() {
+function clipboardDialog(html = ONE_FIELD, callbacks: Partial<HtmlFormCallbacks> = {}) {
 	const reads: PromiseWithResolvers<boolean>[] = [];
 	const onPasteClipboard = vi.fn(() => {
 		const read = Promise.withResolvers<boolean>();
 		reads.push(read);
 		return read.promise;
 	});
-	return { onPasteClipboard, reads };
+	const form = dialog(html, { onPasteClipboard, ...callbacks });
+	const settle = (text?: string) => {
+		if (text !== undefined) form.model.paste(text);
+		reads[0]!.resolve(text !== undefined);
+		return reads[0]!.promise;
+	};
+	return { ...form, settle, onPasteClipboard };
 }
+
+const textarea = `<form><label>Notes <textarea name="notes"></textarea></label></form>`;
+const twoFields = `<form><label>A <input name="a"></label><label>B <input name="b"></label></form>`;
 
 describe("html form model", () => {
 	it("flags rule breaks without blocking Submit, an empty required field once passed over", () => {
@@ -59,20 +62,8 @@ describe("html form model", () => {
 	});
 
 	describe("text paste", () => {
-		it("asks the host for clipboard text on the paste key and pastes it into a one-line answer without submitting", async () => {
-			const { onPasteClipboard, reads } = clipboardRead();
-			const { model, press, onSubmit } = dialog(ONE_FIELD, { onPasteClipboard });
-			press("ctrl+v");
-			expect(onPasteClipboard).toHaveBeenCalledTimes(1);
-			model.paste("hello");
-			reads[0]!.resolve(true);
-			await reads[0]!.promise;
-			expect(model.data()).toEqual({ answer: "hello" });
-			expect(onSubmit).not.toHaveBeenCalled();
-		});
-
-		it("preserves newlines in a textarea", () => {
-			const { model } = dialog(`<form><label>Notes <textarea name="notes"></textarea></label></form>`);
+		it("preserves normalized newlines in a textarea", () => {
+			const { model } = dialog(textarea);
 			model.paste("line1\r\nline2");
 			expect(model.data()).toEqual({ notes: "line1\nline2" });
 		});
@@ -84,85 +75,53 @@ describe("html form model", () => {
 			expect(model.data()).toMatchObject({ db: "duckdb" });
 		});
 
-		it("delivers a reserved paste once to the original field after Tab", async () => {
-			const { onPasteClipboard, reads } = clipboardRead();
-			const { model, press } = dialog(
-				`<form><label>A <input name="a"></label><label>B <input name="b"></label></form>`,
-				{
-					onPasteClipboard,
-				},
-			);
+		it("pastes to the original field after Tab without submitting, then returns to the focused field", async () => {
+			const { model, press, settle, onSubmit } = clipboardDialog(twoFields);
 			press("ctrl+v", "tab");
-			model.paste("clip");
-			reads[0]!.resolve(true);
-			await reads[0]!.promise;
+			await settle("clip");
 			model.paste("again");
 			expect(model.data()).toEqual({ a: "clip", b: "again" });
+			expect(onSubmit).not.toHaveBeenCalled();
 		});
 
-		it("pastes clipboard text into an open option note", () => {
-			const { onPasteClipboard } = clipboardRead();
-			const { model, press } = dialog(DB_FORM, { onPasteClipboard });
-			model.startNote();
-			press("ctrl+v");
-			expect(onPasteClipboard).toHaveBeenCalledTimes(1);
-			model.paste("why sqlite");
-			press("enter");
-			expect(model.notes()).toMatchObject([{ text: "why sqlite" }]);
-		});
-
-		it("leaves the paste key to the host's image paste in a note that takes images", () => {
+		it.each(["text note", "image note", "radio row"])("routes the paste key on a %s", place => {
 			const onPasteImage = vi.fn();
-			const { onPasteClipboard } = clipboardRead();
-			const { model, press } = dialog(DB_FORM, { onPasteClipboard, onPasteImage });
-			model.startNote();
+			const { model, press, onPasteClipboard } = clipboardDialog(
+				DB_FORM,
+				place === "image note" ? { onPasteImage } : {},
+			);
+			if (place !== "radio row") model.startNote();
 			press("ctrl+v");
-			expect(onPasteImage).toHaveBeenCalledTimes(1);
-			expect(onPasteClipboard).not.toHaveBeenCalled();
+			expect(onPasteImage).toHaveBeenCalledTimes(place === "image note" ? 1 : 0);
+			expect(onPasteClipboard).toHaveBeenCalledTimes(place === "text note" ? 1 : 0);
+			if (place === "text note") {
+				model.paste("why sqlite");
+				press("enter");
+				expect(model.notes()).toMatchObject([{ text: "why sqlite" }]);
+			}
 		});
 
-		it("asks for nothing on a row that takes no text", () => {
-			const { onPasteClipboard } = clipboardRead();
-			const { press } = dialog(DB_FORM, { onPasteClipboard });
-			press("ctrl+v");
-			expect(onPasteClipboard).not.toHaveBeenCalled();
-		});
-
-		it("holds a one-field submit until the reserved paste arrives", async () => {
-			const { onPasteClipboard, reads } = clipboardRead();
-			const { model, press, onSubmit } = dialog(ONE_FIELD, { onPasteClipboard });
+		it.each(["clipboard", undefined])("holds submit pending paste result %p", async text => {
+			const { press, settle, onSubmit } = clipboardDialog();
 			press("ctrl+v", "enter");
 			expect(onSubmit).not.toHaveBeenCalled();
-			model.paste("clipboard");
-			reads[0]!.resolve(true);
-			await reads[0]!.promise;
-			expect(onSubmit).toHaveBeenCalledWith({ answer: "clipboard" }, []);
+			await settle(text);
+			if (text === undefined) {
+				expect(onSubmit).not.toHaveBeenCalled();
+				press("enter");
+			}
+			expect(onSubmit).toHaveBeenCalledWith({ answer: text ?? "" }, []);
 		});
 
-		it("cancels the held submit when the reserved paste fails", async () => {
-			const { onPasteClipboard, reads } = clipboardRead();
-			const { press, onSubmit } = dialog(ONE_FIELD, { onPasteClipboard });
-			press("ctrl+v", "enter");
-			reads[0]!.resolve(false);
-			await reads[0]!.promise;
-			expect(onSubmit).not.toHaveBeenCalled();
-			press("enter");
-			expect(onSubmit).toHaveBeenCalledWith({ answer: "" }, []);
-		});
-
-		it("delivers a text paste reserved before hiding, while refusing new ones", async () => {
-			const { onPasteClipboard, reads } = clipboardRead();
-			const { model, press } = dialog(`<form><label>A <input name="a"></label></form>`, { onPasteClipboard });
-			press("ctrl+v", "alt+h");
+		it("delivers paste reserved before hiding while refusing new ones", async () => {
+			const { model, press, settle, onPasteClipboard } = clipboardDialog();
+			press("ctrl+v", "alt+h", "ctrl+v");
 			expect(model.hidden.peek()).toBe(true);
-			press("ctrl+v");
 			expect(onPasteClipboard).toHaveBeenCalledTimes(1);
-			model.paste("clipboard");
-			reads[0]!.resolve(true);
-			await reads[0]!.promise;
-			expect(model.data()).toEqual({ a: "clipboard" });
+			await settle("clipboard");
+			expect(model.data()).toEqual({ answer: "clipboard" });
 			model.paste("later");
-			expect(model.data()).toEqual({ a: "clipboard" });
+			expect(model.data()).toEqual({ answer: "clipboard" });
 		});
 	});
 
@@ -181,11 +140,7 @@ describe("html form model", () => {
 
 		it("Esc in a textarea leaves Insert first; only a quiet Normal mode hands the keys back", () => {
 			const releaseKeys = vi.fn();
-			const { model, press } = dialog(
-				`<form><label>Notes<textarea name="notes"></textarea></label></form>`,
-				{ releaseKeys },
-				VIM,
-			);
+			const { model, press } = dialog(textarea, { releaseKeys }, VIM);
 			press('"draft"', "escape");
 			expect(releaseKeys).not.toHaveBeenCalled();
 			press('"x"');
@@ -264,11 +219,7 @@ describe("html form model", () => {
 		});
 
 		it("text boxes starting in Normal mode: j/k on the box's edge line step to the next or previous field", () => {
-			const { model, press } = dialog(
-				`<form><label>First <input type="text" name="a"></label><label>Second <input type="text" name="b"></label></form>`,
-				{},
-				{ startMode: () => "normal" },
-			);
+			const { model, press } = dialog(twoFields, {}, { startMode: () => "normal" });
 			// Normal mode: the letters are commands, so nothing is typed, and `j` leaves the one-line box.
 			press("j", "i", '"two"', "escape", "k", "a", '"one"');
 			expect(model.data()).toEqual({ a: "one", b: "two" });

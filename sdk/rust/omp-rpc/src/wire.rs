@@ -4910,7 +4910,7 @@ pub struct AnswersUiResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataUiResponse {
 	pub id: String,
-	/// Submitted values by control `name`: a string, a number, or a string array.
+	/// Submitted values by control `name`: a string, a number, a string array, or a `<booldeck>` card's boolean (skipped cards omitted).
 	pub data: Map<String, Value>,
 }
 

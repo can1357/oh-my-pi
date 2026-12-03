@@ -225,6 +225,34 @@ export interface DiscoveryContext {
 	getBearerApiKeyResolver(provider: string): Promise<ApiKey | undefined>;
 }
 
+/**
+ * Run a discovery `attempt` with `baseHeaders` plus `apiKey` as a bearer (re-resolved by the shared auth-retry policy
+ * on auth failures), or with `baseHeaders` alone when the provider has no key.
+ */
+async function withBearerKey<T>(
+	apiKey: ApiKey | undefined,
+	baseHeaders: Record<string, string>,
+	attempt: (headers: Record<string, string>) => Promise<T>,
+): Promise<T> {
+	return apiKey
+		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
+		: await attempt(baseHeaders);
+}
+
+/** GET `url` as JSON for a discovery probe, throwing {@link DiscoveryHttpError} on a non-2xx status. */
+async function fetchDiscoveryJson(
+	ctx: DiscoveryContext,
+	url: string,
+	headers: Record<string, string>,
+	signal: AbortSignal,
+): Promise<unknown> {
+	const response = await ctx.fetch(url, { headers, signal });
+	if (!response.ok) {
+		throw new DiscoveryHttpError(response.status, url);
+	}
+	return await response.json();
+}
+
 type OllamaDiscoveredModelMetadata = {
 	reasoning?: boolean;
 	input: ("text" | "image")[];
@@ -648,16 +676,13 @@ export async function discoverOllamaModels(
 	const tagsUrl = `${endpoint}/api/tags`;
 	const headers = { ...providerConfig.headers };
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
-	const payload = await withTimeoutSignal(discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs), async signal => {
-		const response = await ctx.fetch(tagsUrl, {
-			headers,
-			signal,
-		});
-		if (!response.ok) {
-			throw new DiscoveryHttpError(response.status, tagsUrl);
-		}
-		return (await response.json()) as { models?: Array<{ name?: string; model?: string }> };
-	});
+	const payload = await withTimeoutSignal(
+		discoveryProbeTimeoutMs(endpoint, 250, customTimeoutMs),
+		async signal =>
+			(await fetchDiscoveryJson(ctx, tagsUrl, headers, signal)) as {
+				models?: Array<{ name?: string; model?: string }>;
+			},
+	);
 	const entries = (payload.models ?? []).flatMap(item => {
 		const id = item.model || item.name;
 		return id ? [{ id, name: item.name || id }] : [];
@@ -762,24 +787,18 @@ async function discoverLlamaCppModelsAt(
 	const customTimeoutMs = providerConfig.discovery.timeoutMs;
 	const attempt = async (h: Record<string, string>) => {
 		const [payload, metadata] = await Promise.all([
-			withTimeoutSignal(discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs), async signal => {
-				const response = await ctx.fetch(modelsUrl, {
-					headers: h,
-					signal,
-				});
-				if (!response.ok) {
-					throw new DiscoveryHttpError(response.status, modelsUrl);
-				}
-				return (await response.json()) as unknown;
-			}),
+			withTimeoutSignal(discoveryProbeTimeoutMs(baseUrl, 250, customTimeoutMs), signal =>
+				fetchDiscoveryJson(ctx, modelsUrl, h, signal),
+			),
 			discoverLlamaCppServerMetadata(ctx, baseUrl, h, customTimeoutMs),
 		]);
 		return [payload, metadata] as const;
 	};
-	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
-	const [payload, serverMetadata] = apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-		: await attempt(baseHeaders);
+	const [payload, serverMetadata] = await withBearerKey(
+		await ctx.getBearerApiKeyResolver(providerConfig.provider),
+		baseHeaders,
+		attempt,
+	);
 	const models = parseLlamaCppModelList(payload);
 	const discovered: Model<Api>[] = [];
 	for (const item of models) {
@@ -862,10 +881,7 @@ export async function discoverLlamaCppModelRuntimeMetadata(
 		};
 	};
 	try {
-		const apiKey = await ctx.getBearerApiKeyResolver(model.provider);
-		return apiKey
-			? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-			: await attempt(baseHeaders);
+		return await withBearerKey(await ctx.getBearerApiKeyResolver(model.provider), baseHeaders, attempt);
 	} catch {
 		return undefined;
 	}
@@ -919,10 +935,7 @@ export async function discoverLmStudioModelRuntimeMetadata(
 		};
 	};
 	try {
-		const apiKey = await ctx.getBearerApiKeyResolver(model.provider);
-		return apiKey
-			? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-			: await attempt(baseHeaders);
+		return await withBearerKey(await ctx.getBearerApiKeyResolver(model.provider), baseHeaders, attempt);
 	} catch {
 		return undefined;
 	}
@@ -1189,14 +1202,7 @@ export async function discoverOpenAIModelsList(
 				: Promise.resolve(null);
 		const [payload, nativeMetadata] = await Promise.all([
 			withTimeoutSignal(timeoutMs, async signal => {
-				const res = await ctx.fetch(modelsUrl, {
-					headers: h,
-					signal,
-				});
-				if (!res.ok) {
-					throw new DiscoveryHttpError(res.status, modelsUrl);
-				}
-				return (await res.json()) as {
+				return (await fetchDiscoveryJson(ctx, modelsUrl, h, signal)) as {
 					data?: Array<{
 						id?: string;
 						max_model_len?: unknown;
@@ -1227,10 +1233,11 @@ export async function discoverOpenAIModelsList(
 		]);
 		return [payload, nativeMetadata] as const;
 	};
-	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
-	const [payload, nativeMetadata] = apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-		: await attempt(baseHeaders);
+	const [payload, nativeMetadata] = await withBearerKey(
+		await ctx.getBearerApiKeyResolver(providerConfig.provider),
+		baseHeaders,
+		attempt,
+	);
 	const models = payload.data ?? [];
 	const references = getBundledModelReferenceIndex();
 	const specs: ModelSpec<Api>[] = [];
@@ -1425,9 +1432,7 @@ export async function discoverLiteLLMModels(
 	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
 	let richModels: ModelSpec<Api>[] | null;
 	try {
-		richModels = apiKey
-			? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-			: await attempt(baseHeaders);
+		richModels = await withBearerKey(apiKey, baseHeaders, attempt);
 	} catch {
 		// The rich-metadata probes failed (auth, timeout, or network). The cheap
 		// `/v1/models` fallback runs under its own independent budget and usually
@@ -1475,14 +1480,7 @@ export async function discoverProxyModels(
 	const timeoutMs = providerConfig.discovery.timeoutMs ?? 10_000;
 	const attempt = async (h: Record<string, string>) =>
 		withTimeoutSignal(timeoutMs, async signal => {
-			const res = await ctx.fetch(modelsUrl, {
-				headers: h,
-				signal,
-			});
-			if (!res.ok) {
-				throw new DiscoveryHttpError(res.status, modelsUrl);
-			}
-			return (await res.json()) as {
+			return (await fetchDiscoveryJson(ctx, modelsUrl, h, signal)) as {
 				data?: Array<{
 					id?: string;
 					name?: string;
@@ -1505,10 +1503,11 @@ export async function discoverProxyModels(
 				}>;
 			};
 		});
-	const apiKey = await ctx.getBearerApiKeyResolver(providerConfig.provider);
-	const payload = apiKey
-		? await withAuth(apiKey, key => attempt({ ...baseHeaders, Authorization: `Bearer ${key}` }))
-		: await attempt(baseHeaders);
+	const payload = await withBearerKey(
+		await ctx.getBearerApiKeyResolver(providerConfig.provider),
+		baseHeaders,
+		attempt,
+	);
 	const items = payload.data ?? [];
 	const discovered: Model<Api>[] = [];
 	for (const item of items) {

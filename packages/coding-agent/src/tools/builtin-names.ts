@@ -35,18 +35,12 @@ export const BUILTIN_TOOL_NAMES = [
 
 export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number];
 
-/**
- * CLI help entry for a built-in: its summary and whether default settings activate it. A
- * `detected` tool needs no setting change but appears only when `detectedWhen` holds.
- */
+/** CLI help entry: summary and whether default settings activate the tool (`detected`: only when `detectedWhen` holds). */
 export type BuiltinToolHelp =
 	| { summary: string; defaultState: "on" | "off" }
 	| { summary: string; defaultState: "detected"; detectedWhen: string };
 
-/**
- * Keyed by name so a new tool cannot ship without help; `test/tools/builtin-defaults.test.ts` checks
- * `defaultState`. Entry order is CLI help order: most-used tools first, specialized ones last.
- */
+/** Keyed by name so no tool ships without help; entry order is CLI help order (most-used first). */
 export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	read: { summary: "Read files, directories, URLs, archives, and databases", defaultState: "on" },
 	edit: { summary: "Edit files in place", defaultState: "on" },
@@ -88,23 +82,17 @@ export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think"] as const;
 
 export type HiddenToolName = (typeof HIDDEN_TOOL_NAMES)[number];
 
-const LEGACY_BUILTIN_TOOL_NAME_ALIASES: ReadonlyMap<string, BuiltinToolName> = new Map([["search", "grep"]]);
-
-const CANONICAL_TOOL_NAMES: Record<string, true> = Object.fromEntries(
-	[...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES].map(name => [name, true]),
-);
+const CANONICAL_TOOL_NAMES: ReadonlySet<string> = new Set([...BUILTIN_TOOL_NAMES, ...HIDDEN_TOOL_NAMES]);
 
 /** Canonicalize built-in IDs and legacy aliases. Leave plugin names unchanged. */
 export function normalizeToolName(name: string): string {
 	const lower = name.toLowerCase();
-	return LEGACY_BUILTIN_TOOL_NAME_ALIASES.get(lower) ?? (Object.hasOwn(CANONICAL_TOOL_NAMES, lower) ? lower : name);
+	if (lower === "search") return "grep";
+	return CANONICAL_TOOL_NAMES.has(lower) ? lower : name;
 }
 
-/**
- * Claude Code tool names (lowercased) and the omp built-in that covers each. Only names with a real
- * equivalent are listed; Claude-only tools such as `ExitPlanMode` or `KillShell` have none.
- */
-export const CLAUDE_CODE_TOOL_NAMES: ReadonlyMap<string, BuiltinToolName> = new Map([
+/** Lowercased Claude Code tool names with an omp equivalent; Claude-only tools (`ExitPlanMode`, `KillShell`) have none. */
+const CLAUDE_CODE_TOOL_NAMES: ReadonlyMap<string, BuiltinToolName> = new Map([
 	["task", "task"],
 	["agent", "task"],
 	["bash", "bash"],
@@ -132,23 +120,13 @@ export function normalizeClaudeCodeToolName(name: string): string {
 
 /** Normalize and deduplicate tool names while preserving first-seen order. */
 export function normalizeToolNames(names: Iterable<string>): string[] {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const name of names) {
-		const normalized = normalizeToolName(name);
-		if (seen.has(normalized)) continue;
-		seen.add(normalized);
-		out.push(normalized);
-	}
-	return out;
+	return [...new Set(Array.from(names, normalizeToolName))];
 }
 
 /**
- * Presentation order of an enabled tool set: built-ins keep their given order, then every other
- * tool sorted by name. MCP servers connect and extensions register tools at arbitrary times, so
- * arrival order would otherwise reach the provider tool array, `eval`'s tool-name list and the
- * tool-command docs, and change the cached request prefix between launches (issue #20327).
- * Applied by `SessionTools` on every tool-set change and by the SDK's initial presentation.
+ * Presentation order of an enabled tool set: built-ins keep their given order, then every other tool
+ * sorted by name, so tool arrival order (MCP connects, extension registration) cannot change the
+ * cached request prefix between launches (issue #20327).
  */
 export function presentationOrder(names: readonly string[], builtIns: ReadonlySet<string>): string[] {
 	const others = names.filter(name => !builtIns.has(name)).sort();

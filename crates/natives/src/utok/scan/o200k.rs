@@ -11,8 +11,9 @@
 //! |\s+
 //! ```
 
+use xutf::Unit;
+
 use super::{cls, contraction_end, decode_at, digits_end, punct_end, ws_end};
-use crate::utok::utf::Unit;
 
 /// End of the piece starting at `pos` (`pos < units.len()`).
 pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {

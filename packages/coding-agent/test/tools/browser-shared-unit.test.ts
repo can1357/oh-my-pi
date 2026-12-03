@@ -306,89 +306,46 @@ describe("ensureSharedBrowser", () => {
 	});
 });
 
-describe("shared browser lease across daemon reconnects", () => {
-	it("retakes the lease without replacing or waiting when the same generation is still live", async () => {
-		seedLiveUnit(9301, "g-same");
-		answering.add(9301);
-		const endpoint = await attachShared();
-		const describes = stub.describes;
+it.each(["same", "different", "exited"])("handles daemon reconnect when the browser generation is %s", async state => {
+	const unit = seedLiveUnit(9301, "g-before");
+	answering.add(9301);
+	const endpoint = await attachShared();
+	if (state === "different") seedLiveUnit(9302, "g-after");
+	if (state === "exited") unit.state = "exited";
+	const describes = stub.describes;
+	stub.restart();
+	await settleRetake(stub, describes);
 
-		stub.restart();
-		await settleRetake(stub, describes);
-
-		const retake = stub.opens.at(-1)!;
-		expect(stub.opens).toHaveLength(2);
-		expect(retake).toMatchObject({ key: NAME, replace: false, awaitReady: false, lease: true });
-		const [retaken] = [...stub.leases.keys()];
-		expect(retaken).toBeDefined();
-		// Dispose now releases the retaken lease, so Chrome can idle-stop.
-		await endpoint.lease.release();
-		expect(stub.released).toEqual([retaken!]);
-	});
-
-	it("does not lease a different generation that replaced the browser while the daemon was away", async () => {
-		seedLiveUnit(9401, "g-before");
-		answering.add(9401);
-		const endpoint = await attachShared();
-		seedLiveUnit(9402, "g-after");
-		const describes = stub.describes;
-
-		stub.restart();
-		await settleRetake(stub, describes);
-
+	if (state !== "same") {
 		expect(stub.opens).toHaveLength(1);
 		expect(stub.leases.size).toBe(0);
 		await endpoint.lease.release();
 		expect(stub.released).toEqual([]);
-	});
-
-	it("does not restart a browser that exited while the daemon was away", async () => {
-		seedLiveUnit(9501, "g-gone");
-		answering.add(9501);
-		await attachShared();
-		stub.units.get(NAME)!.state = "exited";
-		const describes = stub.describes;
-
-		stub.restart();
-		await settleRetake(stub, describes);
-
-		expect(stub.opens).toHaveLength(1);
-	});
+		return;
+	}
+	expect(stub.opens).toHaveLength(2);
+	expect(stub.opens.at(-1)).toMatchObject({ key: NAME, replace: false, awaitReady: false, lease: true });
+	const retaken = [...stub.leases.keys()];
+	expect(retaken).toHaveLength(1);
+	await endpoint.lease.release();
+	expect(stub.released).toEqual(retaken);
 });
 
-describe("stopSharedBrowserIfUnreachable", () => {
-	it("stops a browser whose endpoint stayed silent on both probes", async () => {
-		seedLiveUnit(9601, "g-wedged");
-		const probes: string[] = [];
-
-		const stopped = await stopSharedBrowserIfUnreachable(
-			{ projectDir, daemonName: NAME },
-			{ client: stub, probe: async endpoint => (probes.push(endpoint), false) },
-		);
-
-		expect(stopped).toBe(true);
-		expect(probes).toHaveLength(2);
-		expect(stub.stops).toEqual([{ unit: `unit-${NAME}`, generation: "g-wedged" }]);
-	});
-
-	it("leaves alone a browser another session replaced between the failed probes and the stop", async () => {
-		seedLiveUnit(9701, "g-stale");
-		let probes = 0;
-
-		const stopped = await stopSharedBrowserIfUnreachable(
-			{ projectDir, daemonName: NAME },
-			{
-				client: stub,
-				probe: async () => {
-					// Another session's replacement lands while this check still holds the old snapshot.
-					if (++probes === 2) seedLiveUnit(9702, "g-fresh");
-					return false;
-				},
+it.each([false, true])("stops a silent endpoint only if its generation is unchanged (replaced: %p)", async replaced => {
+	seedLiveUnit(9601, "g-wedged");
+	let probes = 0;
+	const stopped = await stopSharedBrowserIfUnreachable(
+		{ projectDir, daemonName: NAME },
+		{
+			client: stub,
+			probe: async () => {
+				if (++probes === 2 && replaced) seedLiveUnit(9602, "g-fresh");
+				return false;
 			},
-		);
-
-		expect(stopped).toBe(false);
-		expect(stub.stops).toEqual([{ unit: `unit-${NAME}`, generation: "g-stale" }]);
-		expect(stub.units.get(NAME)).toMatchObject({ generation: "g-fresh", state: "running" });
-	});
+		},
+	);
+	expect(stopped).toBe(!replaced);
+	expect(probes).toBe(2);
+	expect(stub.stops).toEqual([{ unit: `unit-${NAME}`, generation: "g-wedged" }]);
+	if (replaced) expect(stub.units.get(NAME)).toMatchObject({ generation: "g-fresh", state: "running" });
 });

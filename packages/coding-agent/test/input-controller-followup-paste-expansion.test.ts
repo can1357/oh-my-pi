@@ -1,77 +1,34 @@
 /**
- * Regression: queuing a follow-up message (Ctrl+Q / Ctrl+Enter → `app.message.followUp`)
- * with a collapsed paste (a text chip) must expand the chip to its stored text before
- * dispatch, identical to the Enter path. Previously `handleFollowUp` read the raw draft text
- * so the model received the chip's literal label and the paste was silently dropped
- * (issue #3737).
+ * Regression (#3737): queuing a follow-up (`app.message.followUp`) with a collapsed paste (a
+ * text chip) must expand the chip to its stored text before dispatch, like the Enter path;
+ * `handleFollowUp` once sent the chip's literal label and dropped the paste.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { chipLabel } from "../src/ui/composer/attachments";
-import { Composer } from "../src/ui/composer/composer";
-
-interface PromptOptionsLike {
-	streamingBehavior?: "steer" | "followUp";
-}
-
-function createContext(isStreaming: boolean, pasted: string) {
-	const composer = new Composer();
-	// A paste over the collapse threshold lands as a text chip.
-	expect(composer.field.handlers.onPaste?.({ text: pasted })).toBe(true);
-	expect(composer.text()).toBe(`${chipLabel("paste", 1)} `);
-	const prompt = vi.fn(async (_text: string, _options?: PromptOptionsLike) => {});
-	const ctx = {
-		composer,
-		skillCommands: new Map<string, string>(),
-		session: {
-			isStreaming,
-			isCompacting: false,
-			isBashRunning: false,
-			isEvalRunning: false,
-			extensionRunner: undefined,
-			prompt,
-		},
-		loopModeEnabled: false,
-		compactionQueuedMessages: [],
-		locallySubmittedUserSignatures: new Set<string>(),
-		updatePendingMessagesDisplay: vi.fn(),
-		showError: vi.fn(),
-		withLocalSubmission: async (_text: string, fn: () => unknown) => fn(),
-		sessionManager: { getSessionId: () => "session", getLeafId: () => null },
-	} as unknown as InteractiveModeContext;
-	return { ctx, prompt };
-}
+import { createInputContext } from "./helpers/tcodingagen16";
 
 const LINES = Array.from({ length: 12 }, (_, i) => `line${i + 1}`).join("\n");
 
 describe("InputController.handleFollowUp collapsed-paste expansion", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+	it.each([
+		[true, "followUp"],
+		[false, undefined],
+	] as const)(
+		"expands a collapsed paste to its stored text before dispatch (streaming=%p)",
+		async (isStreaming, behavior) => {
+			const t = createInputContext({ ctx: { loopModeEnabled: false }, session: { isStreaming } });
+			// A paste over the collapse threshold lands as a text chip.
+			expect(t.editor.field.handlers.onPaste?.({ text: LINES })).toBe(true);
+			expect(t.editor.text()).toBe(`${chipLabel("paste", 1)} `);
 
-	it("expands a collapsed paste to its stored text before dispatch while streaming", async () => {
-		const { ctx, prompt } = createContext(true, LINES);
+			await new InputController(t.ctx).handleFollowUp();
 
-		await new InputController(ctx).handleFollowUp();
-
-		expect(prompt).toHaveBeenCalledTimes(1);
-		const call = prompt.mock.calls[0];
-		if (!call) throw new Error("expected session.prompt to be called");
-		expect(call[0]).toBe(LINES);
-		expect(call[1]?.streamingBehavior).toBe("followUp");
-		expect(ctx.composer.text()).toBe("");
-	});
-
-	it("expands a collapsed paste when idle (not streaming)", async () => {
-		const { ctx, prompt } = createContext(false, LINES);
-
-		await new InputController(ctx).handleFollowUp();
-
-		expect(prompt).toHaveBeenCalledTimes(1);
-		const call = prompt.mock.calls[0];
-		if (!call) throw new Error("expected session.prompt to be called");
-		expect(call[0]).toBe(LINES);
-		expect(call[1]?.streamingBehavior).toBeUndefined();
-	});
+			expect(t.session.prompt).toHaveBeenCalledTimes(1);
+			const [text, options] = t.session.prompt.mock.calls[0]!;
+			expect(text).toBe(LINES);
+			expect(options?.streamingBehavior).toBe(behavior);
+			expect(t.editor.text()).toBe("");
+		},
+	);
 });

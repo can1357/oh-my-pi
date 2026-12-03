@@ -1,4 +1,4 @@
-import type { Database } from "bun:sqlite";
+import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { generateId as generateTimedId, sha256Hex16, stableMemoryId } from "../../util/ids";
 import { cjkFtsTerms, containsSpacelessCjk, ftsQueryTerms, hasCjk, isCjkChar, recallTokens } from "../../util/regex";
@@ -838,4 +838,27 @@ export function scheduleEmbedding(beam: BeamMemoryState, items: readonly EmbedIt
 		pending.add(task);
 		void task.finally(() => pending.delete(task));
 	}
+}
+
+/** `WHERE` clause and bindings filtering memory rows by author id, author type and channel; empty when none is set. */
+export function authorFilter(
+	authorId: string | null,
+	authorType: string | null,
+	channelId: string | null,
+): { where: string; params: SQLQueryBindings[] } {
+	const clauses: string[] = [];
+	const params: SQLQueryBindings[] = [];
+	if (authorId) {
+		clauses.push("author_id = ?");
+		params.push(authorId);
+	}
+	if (authorType) {
+		clauses.push("author_type = ?");
+		params.push(authorType);
+	}
+	if (channelId) {
+		clauses.push("channel_id = ?");
+		params.push(channelId);
+	}
+	return { where: clauses.length === 0 ? "" : ` WHERE ${clauses.join(" AND ")}`, params };
 }
