@@ -66,7 +66,8 @@ async function runInstall(args: BrowserRelayCommandArgs): Promise<void> {
 	const profiles = await findUnpackedInstalls(extensionId);
 
 	if (args.chrome !== false) {
-		const alreadyLoaded = profiles.some(profile => profile.loaded);
+		// A named profile is an explicit request for that profile; another profile already loading the extension does not satisfy it.
+		const alreadyLoaded = args.profile === undefined && profiles.some(profile => profile.loaded);
 		if (!alreadyLoaded) {
 			const report = await installRelayInChrome({
 				dir,
