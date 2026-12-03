@@ -424,4 +424,60 @@ describe("artifact cache", () => {
 		expect(await Bun.file(outsideSpill).text()).toBe("Spilled tool output");
 		expect((await fs.lstat(linked)).isSymbolicLink()).toBe(true);
 	});
+
+	/** A recent subagent transcript keeps the whole session fresh for clearing and stats. */
+	it("keeps a session whose resumed subagent wrote its transcript recently", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const stale = path.join(root, "-project", "stale");
+		const transcript = `${stale}.jsonl`;
+		const spill = path.join(stale, "local", "1.log");
+
+		await Bun.write(transcript, "{}\n");
+		await Bun.write(spill, "hello");
+		await Bun.write(path.join(stale, "Explore.jsonl"), '{"id":"Explore"}\n');
+		await age(transcript, 60);
+		await age(stale, 60);
+
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 0 });
+		expect(await exists(spill)).toBe(true);
+		const stats = await getArtifactCacheStats(root);
+		expect(stats.count).toBe(1);
+		expect(stats.oldestDate?.getTime() ?? 0).toBeGreaterThan(Date.now() - DAY_MS);
+	});
+
+	/** Clearing a stale session leaves files in the folder beside an advisor transcript untouched. */
+	it("does not take an advisor transcript's folder for a spill root", async () => {
+		const root = await tempDir("omp-artifact-cache-");
+		const stale = path.join(root, "-project", "stale");
+		const transcript = `${stale}.jsonl`;
+		const advisorTranscript = path.join(stale, "__advisor.jsonl");
+		const advisorDir = path.join(stale, "__advisor");
+		const advisorLocal = path.join(advisorDir, "local");
+		const advisorOutput = path.join(advisorLocal, "1.log");
+		const advisorContent = "Advisor notes";
+		const local = path.join(stale, "local");
+		const spill = path.join(local, "2.log");
+
+		await Bun.write(transcript, "{}\n");
+		await Bun.write(advisorTranscript, "{}\n");
+		await Bun.write(advisorOutput, advisorContent);
+		await Bun.write(spill, "Tool output");
+		for (const target of [
+			advisorTranscript,
+			advisorOutput,
+			spill,
+			advisorLocal,
+			advisorDir,
+			local,
+			transcript,
+			stale,
+		]) {
+			await age(target, 60);
+		}
+
+		expect(await clearArtifactCache(root, 30)).toEqual({ removed: 1 });
+		expect(await exists(spill)).toBe(false);
+		expect(await exists(advisorOutput)).toBe(true);
+		expect(await Bun.file(advisorOutput).text()).toBe(advisorContent);
+	});
 });
