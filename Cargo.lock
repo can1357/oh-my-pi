@@ -5871,6 +5871,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tree-sitter-lua",
+ "uuid",
  "xutf",
  "xxhash-rust",
 ]
