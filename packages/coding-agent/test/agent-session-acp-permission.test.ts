@@ -3,6 +3,8 @@
  * behind `ClientBridge.requestPermission`; regular file-editing tools keep their TUI no-approval behavior.
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -34,6 +36,7 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
@@ -542,6 +545,40 @@ it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persi
 	);
 	expect(bridge.requests).toHaveLength(3);
 	expect(editTool.executeCalls).toBe(0);
+});
+
+it("ACP bash asks on every call for a guard rule its probe confirms when yolo is only the default", async () => {
+	const repo = tempDir.join("discard-repo");
+	fs.mkdirSync(repo);
+	fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+	await $`git init -q && git add a.txt && git -c user.email=t@example.com -c user.name=t commit -qm init`
+		.cwd(repo)
+		.quiet();
+	fs.writeFileSync(path.join(repo, "a.txt"), "uncommitted\n");
+	// No `tools.approvalMode`: the schema-default yolo, which the ACP gate resolves bash under as always-ask.
+	const settingsOverrides = {
+		"tools.guardRules": true,
+		"bash.patterns": [{ match: "git *", approval: "allow" }],
+	};
+	const settings = Settings.isolated(settingsOverrides);
+	const bridge = makeBridge(selected("allow_always"));
+	const bashTool = makeFakeTool("bash");
+	bashTool.approval = new BashTool({ ...makeToolSession(bridge), cwd: repo, settings }).approval;
+	await gate([wrapWithoutUi(bashTool)], bridge, settingsOverrides);
+	const ctx = { settings } as never;
+	const bash = (command: string) => run("bash", { command }, { ctx });
+	const asked = () =>
+		bridge.requests.map(({ rawInput }) =>
+			rawInput && typeof rawInput === "object" && "command" in rawInput ? rawInput.command : undefined,
+		);
+
+	await bash("git status");
+	expect(asked()).toEqual([]);
+	await bash("git reset --hard");
+	await bash("git reset --hard");
+	// `discard_changes` outranks the `git *` allow, and an Always allow answer does not cover it.
+	expect(asked()).toEqual(["git reset --hard", "git reset --hard"]);
+	expect(bashTool.executeCalls).toBe(3);
 });
 
 // Destructive operations: request shape and delete-over-move precedence
