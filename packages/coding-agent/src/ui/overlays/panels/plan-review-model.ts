@@ -163,10 +163,12 @@ export class PlanReviewModel {
 	/** Where the body is scrolled, as a share of its range. */
 	progress = 0;
 	/**
-	 * The annotation cursor: the plan row it is on and how many rows below the scroll top it sits. The row is kept by
-	 * identity, so a resize reflow finds the same plan line again (see {@link #followNote}).
+	 * The annotation cursor: how many rows below the scroll top it sits (0 is the top row). Any change to the body
+	 * geometry resets it to the top row (see {@link #geometry}).
 	 */
-	#note: { anchor: BodyAnchor; inView: number } | undefined;
+	#inView = 0;
+	/** The body geometry the cursor was last placed in (view size and row count). */
+	#geometry = "";
 	hovered: number | undefined;
 	committed = false;
 	committedLabel: string | undefined;
@@ -228,7 +230,14 @@ export class PlanReviewModel {
 	/** The terminal face at `width` × `height`. */
 	frame(width: number, height: number, theme: Theme): PlanFrame {
 		this.#settle();
-		return planFrame(this, width, height, theme);
+		const frame = planFrame(this, width, height, theme);
+		// A resize or reflow moves the rows the cursor counted from: the annotation goes back to the top visible row.
+		const geometry = `${width}x${height}x${frame.body.anchors.length}`;
+		if (geometry !== this.#geometry) {
+			this.#geometry = geometry;
+			this.#inView = 0;
+		}
+		return frame;
 	}
 
 	/** Run the pending scroll to the Contents cursor (deletes and undos made since the last draw). */
@@ -259,7 +268,7 @@ export class PlanReviewModel {
 	#scrollTo(frame: PlanFrame, offset: number): void {
 		const clamped = Math.max(0, Math.min(Math.trunc(offset), frame.maxOffset));
 		if (frame.maxOffset > 0) this.progress = clamped / frame.maxOffset;
-		this.#note = undefined;
+		this.#inView = 0;
 	}
 
 	#scrollBy(delta: number): void {
@@ -277,53 +286,13 @@ export class PlanReviewModel {
 	 * stops at the last page, so the cursor walks the rows below the top to reach the plan's final lines.
 	 */
 	#cursorRow(frame: PlanFrame): number {
-		this.#followNote(frame);
 		const top = this.offsetIn(frame);
-		return Math.max(top, Math.min(this.#viewBottom(frame, top), top + (this.#note?.inView ?? 0)));
-	}
-
-	/**
-	 * A resize reflows the body, so the annotation's plan row can move. Find it again among the rows of its section,
-	 * then scroll so the cursor keeps its place in the view.
-	 */
-	#followNote(frame: PlanFrame): void {
-		const note = this.#note;
-		if (!note) return;
-		const anchors = frame.body.anchors;
-		const top = this.offsetIn(frame);
-		const at = anchors[top + note.inView];
-		if (
-			at?.sectionIndex === note.anchor.sectionIndex &&
-			at.row === note.anchor.row &&
-			at.context === note.anchor.context
-		)
-			return;
-		const section: number[] = [];
-		anchors.forEach((anchor, index) => {
-			if (anchor.sectionIndex === note.anchor.sectionIndex) section.push(index);
-		});
-		const k = resolveLineRow(
-			note.anchor.row,
-			{ text: note.anchor.context, truncated: note.anchor.contextTruncated },
-			section.map(index => ({ text: anchors[index]!.context, truncated: anchors[index]!.contextTruncated })),
-		);
-		if (k < 0) {
-			this.#note = undefined;
-			return;
-		}
-		const row = section[k]!;
-		// Keep the plan row inside the view: the scroll moves to reach it, however tall the view is now.
-		let newTop = Math.min(Math.max(row - note.inView, 0), frame.maxOffset);
-		newTop = Math.min(Math.max(newTop, row - Math.max(0, frame.regionRows - 1)), row);
-		if (frame.maxOffset > 0) this.progress = newTop / frame.maxOffset;
-		this.#setNote(frame, newTop, row);
+		return Math.max(top, Math.min(this.#viewBottom(frame, top), top + this.#inView));
 	}
 
 	/** Put the annotation cursor on body row `row` while the view's top row is `top`. */
 	#setNote(frame: PlanFrame, top: number, row: number): void {
-		const clamped = Math.max(top, Math.min(this.#viewBottom(frame, top), row));
-		const anchor = frame.body.anchors[clamped];
-		this.#note = anchor ? { anchor, inView: clamped - top } : undefined;
+		this.#inView = Math.max(top, Math.min(this.#viewBottom(frame, top), row)) - top;
 	}
 
 	/** Scroll the body by `delta` rows and move the annotation cursor by the same amount, kept inside the view. */
@@ -456,7 +425,7 @@ export class PlanReviewModel {
 				const anchor =
 					target.kind === "quote"
 						? { quote: target.quote, at: starts[index]! + target.at }
-						: this.#noteAnchor(index, starts[index]!, target);
+						: this.#commentAnchor(index, starts[index]!, target);
 				let at = anchor.at;
 				if (title && at >= title.start)
 					at = at < title.start + title.line.length ? title.start : at - title.line.length;
@@ -471,7 +440,7 @@ export class PlanReviewModel {
 	 * the source has it verbatim, else the section's heading title (or its
 	 * first line of text under the title heading or in the preamble).
 	 */
-	#noteAnchor(index: number, start: number, target: AnnotationTarget): { quote: string; at: number } {
+	#commentAnchor(index: number, start: number, target: AnnotationTarget): { quote: string; at: number } {
 		const raw = this.sections[index]!.raw;
 		if (target.kind === "line") {
 			const line =
@@ -820,7 +789,7 @@ export class PlanReviewModel {
 		this.#setSections(plan);
 		this.#restore(state);
 		this.progress = 0;
-		this.#note = undefined;
+		this.#inView = 0;
 		this.tocCursor = 0;
 		this.deleted = [];
 		this.#undo = [];
@@ -1041,7 +1010,7 @@ export class PlanReviewModel {
 	#jumpBody(frame: PlanFrame, end: boolean): void {
 		this.progress = end ? 1 : 0;
 		if (end) this.#setNote(frame, this.offsetIn(frame), frame.body.anchors.length - 1);
-		else this.#note = undefined;
+		else this.#inView = 0;
 	}
 
 	#tocKey(id: string, text: string | undefined): void {
