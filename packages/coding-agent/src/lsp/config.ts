@@ -533,22 +533,26 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 }
 
 /**
- * The nearest directory from `filePath` up to (not including) `cwd` that holds
- * one of `markers`, or null when the file is outside `cwd` or none does.
+ * The nearest directory from `filePath` upward that holds one of `markers`, or
+ * null when none does. Files inside `cwd` stop below it (it lacks the markers,
+ * or the server would not be nested); files outside it search to the filesystem root.
  */
 function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): string | null {
 	const root = path.resolve(cwd);
 	let dir = path.dirname(path.resolve(filePath));
-	while (dir !== root && dir.startsWith(root + path.sep)) {
+	const stop = dir === root || dir.startsWith(root + path.sep) ? root : null;
+	while (dir !== stop) {
 		if (hasRootMarkers(dir, markers)) return dir;
-		dir = path.dirname(dir);
+		const parent = path.dirname(dir);
+		if (parent === dir) return null;
+		dir = parent;
 	}
 	return null;
 }
 
 /**
- * Enable the nested servers that claim `filePath` and have a root marker between
- * it and the session cwd, resolving their binary from that project first.
+ * Enable the nested servers that claim `filePath` and have a root marker above it
+ * (see {@link nestedRootMarkerDir}), resolving their binary from that project first.
  */
 function activateNestedServers(config: LspConfig, filePath: string): void {
 	const nested = config.nested;
@@ -667,8 +671,7 @@ export function getServersForFile(config: LspConfig, filePath: string): Array<[s
 
 /**
  * Why no server handles `filePath`: each server that claims its file type and
- * what it lacks (a binary on PATH, or a root marker between the file and the
- * session cwd).
+ * what it lacks (a binary on PATH, or a root marker above the file).
  */
 export function describeMissingServers(config: LspConfig, filePath: string): string {
 	const ext = path.extname(filePath) || path.basename(filePath);

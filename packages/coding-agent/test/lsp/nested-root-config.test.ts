@@ -46,4 +46,15 @@ describe("nested project roots", () => {
 		expect(getServersForFile(config, loose)).toEqual([]);
 		expect(describeMissingServers(config, loose)).toContain("xyz-ls: no xyz.project");
 	});
+
+	test("enables a server for a file in a project outside the cwd", async () => {
+		const root = await project();
+		const config = loadConfig(root);
+		using external = TempDir.createSync("@omp-lsp-external-root-");
+		const file = external.join("pkg", "main.xyz");
+		await Bun.write(external.join("xyz.project"), "");
+		await Bun.write(file, "");
+
+		expect(getServersForFile(config, file).map(([name]) => name)).toEqual(["xyz-ls"]);
+	});
 });
