@@ -40,6 +40,10 @@ export interface FleetView {
 	openMention(ref: string): void;
 	/** Job `id`'s run as the session's job manager holds it now (reactive); undefined once it is gone. */
 	job(id: string): JobRun | undefined;
+	/** Whether agent `id`'s last run left a receipt in this transcript (its result card). */
+	receipted(id: string): boolean;
+	/** A replayed transcript holds agent `id`'s receipt. */
+	noteReceipt(id: string): void;
 }
 
 /** The custom message type of a finished item's receipt (display only, never in context). */
@@ -69,6 +73,13 @@ export interface Receipt {
 	readonly exitCode?: number;
 	/** One line: an agent's outcome or failure, a job's purpose; empty when there is none. */
 	readonly summary: string;
+	/** The model an agent ran on, when known. */
+	readonly model?: string;
+	/**
+	 * An agent's whole report: its output as Markdown, or its structured output as JSON; the
+	 * result card shows its summary and folds the rest. Absent on receipts recorded before.
+	 */
+	readonly report?: string;
 }
 
 /** What a sent row shows (`omp.fleet.sent`). */

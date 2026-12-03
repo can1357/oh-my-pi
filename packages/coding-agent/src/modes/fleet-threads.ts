@@ -23,6 +23,7 @@ import { isTaskToolDetails, type TaskToolDetails } from "../task/task-details";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, trayDoingText } from "../ui/dock/tray";
 import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
+import { structuredReport, structuredSummary } from "../ui/transcript/messages/result-card";
 import {
 	type AgentThread,
 	FLEET_RECEIPT_MESSAGE_TYPE,
@@ -176,6 +177,8 @@ export class FleetThreads implements FleetView {
 	readonly #items: Accessor<readonly TrayItem[]>;
 	/** Background jobs seen running, by id: they get a receipt once they settle. */
 	readonly #running = new Set<string>();
+	/** Agents with a receipt in this transcript: recorded here, or met while a transcript replays. */
+	readonly #receipted = new Set<string>();
 	readonly #edits = new Map<string, EditTally>();
 	readonly #disposers: (() => void)[] = [];
 
@@ -240,6 +243,14 @@ export class FleetThreads implements FleetView {
 
 	openMention(ref: string): void {
 		this.#host.act("fleet.open", ref);
+	}
+
+	receipted(id: string): boolean {
+		return this.#receipted.has(id);
+	}
+
+	noteReceipt(id: string): void {
+		this.#receipted.add(id);
 	}
 
 	job(id: string): JobRun | undefined {
@@ -420,10 +431,20 @@ export class FleetThreads implements FleetView {
 		// Its report leads with what it did; the newest output lines (newest first) stand in without one.
 		const text = sanitizeText(job.resultText ?? job.errorText ?? "");
 		const report = envelope(text, ["output", "preview"]);
+		const error = envelope(text, ["error"]);
+		// Structured output reads as JSON: the summary names its fields, the card pretty-prints it.
+		const data = job.structured?.data;
+		const structured = typeof data === "object" && data !== null ? data : structuredReport(report.join("\n"));
 		const summary =
 			status === "failed"
-				? why || summaryLine(envelope(text, ["error"])) || summaryLine(report) || summaryLine(text.split("\n"))
-				: summaryLine(report) || plainLine(session?.progress?.recentOutput ?? []) || summaryLine(text.split("\n"));
+				? why || summaryLine(error) || summaryLine(report) || summaryLine(text.split("\n"))
+				: (structured ? structuredSummary(structured) : summaryLine(report)) ||
+					plainLine(session?.progress?.recentOutput ?? []) ||
+					summaryLine(text.split("\n"));
+		const body = structured
+			? JSON.stringify(structured, null, 2)
+			: (status === "failed" && error.length > 0 ? error : report).join("\n").trim() || text.trim();
+		const model = session?.progress?.resolvedModelIdentity ?? session?.progress?.resolvedModel;
 		const details: Receipt = {
 			ref: agent,
 			kind: "agent",
@@ -433,12 +454,15 @@ export class FleetThreads implements FleetView {
 			...(job.endTime !== undefined ? { durationMs: Math.max(0, job.endTime - job.startTime) } : {}),
 			...(session?.progress?.cost ? { cost: session.progress.cost } : {}),
 			summary: receiptLine(summary),
+			...(model ? { model } : {}),
+			...(body ? { report: body } : {}),
 		};
 		// The next run's receipt counts its own edits.
 		if (tally) {
 			tally.added = 0;
 			tally.removed = 0;
 		}
+		this.#receipted.add(agent);
 		this.#host.record({ customType: FLEET_RECEIPT_MESSAGE_TYPE, content: receiptText(details), details });
 	}
 }

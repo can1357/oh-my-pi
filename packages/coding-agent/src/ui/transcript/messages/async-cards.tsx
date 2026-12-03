@@ -65,6 +65,8 @@ function ActivityRows(props: { rows: readonly StatusRow[]; visible: Reactive<boo
 export interface AsyncResultJob {
 	readonly jobId?: string;
 	readonly type?: string;
+	/** A subagent job's agent id (its receipt's ref); the job id when absent. */
+	readonly agentId?: string;
 	/** How it ended (`completed`, `failed`, `cancelled`); older sessions did not record it. */
 	readonly status?: string;
 	readonly label?: string;
@@ -128,11 +130,19 @@ const JOB_OUTCOMES: Readonly<Record<string, JobOutcome>> = {
 	cancelled: { tone: "warning", symbol: "status.warning", label: "Background job cancelled" },
 };
 
-/** Rows of an `async-result` message; `indent` pads them (default 1). */
-export function asyncResultRows(details: AsyncResultDetails | undefined, indent?: number): StatusRow[] {
+/**
+ * Rows of an `async-result` message; `indent` pads them (default 1). A subagent whose receipt is in
+ * the transcript (`receipted`: its result card) draws no rows here.
+ */
+export function asyncResultRows(
+	details: AsyncResultDetails | undefined,
+	indent?: number,
+	receipted?: (agentId: string) => boolean,
+): StatusRow[] {
 	const symbols = currentTheme().symbols;
 	const rows: StatusRow[] = [];
 	for (const job of asyncResultJobs(details)) {
+		if (receipted && job.type === "task" && receipted(job.agentId ?? job.jobId ?? "")) continue;
 		const jobId = job.jobId ?? "unknown";
 		const type = job.type ?? "job";
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
@@ -181,20 +191,23 @@ function NoteRow(props: { row: StatusRow }): JSXNode {
  * Finished background jobs, hidden with tool activity: the terminal draws {@link asyncResultRows}
  * (`indent` pads them). Natively each job is a receipt with its notes under it, but a task job,
  * whose task card already settled its agent (and whose agent left a receipt where the tray draws),
- * draws nothing; a delivery with nothing else is hidden.
+ * draws nothing; a delivery with nothing else is hidden. The terminal skips a subagent whose
+ * receipt is in the transcript as well: that receipt is its one result card.
  */
 function AsyncResultBlock(props: {
 	details: AsyncResultDetails | undefined;
 	indent?: number;
 	visible: Reactive<boolean>;
+	receipted?: (agentId: string) => boolean;
 }): JSXNode {
 	const { details, indent } = props;
 	const jobs = asyncResultJobs(details).filter(job => job.type !== "task");
 	const note = deliveryNote(details, indent);
 	const empty = jobs.length === 0 && note === undefined;
+	const rows = asyncResultRows(details, indent, props.receipted);
 	return (
-		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())}>
-			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
+		<ToolActivity visible={() => read(props.visible) && !(nativeRendering() ? empty : rows.length === 0)}>
+			<col role="omp.status-block" term={{ rows }}>
 				{jobs.map(job => [
 					<FleetReceipt details={jobReceipt(job)} />,
 					...jobNotes(job, indent).map(row => <NoteRow row={row} />),
@@ -215,6 +228,8 @@ export interface AsyncResultProps {
 	/** The extension renderer registered for `async-result`: it owns the card. */
 	readonly renderer?: FrameRenderer;
 	readonly onToggle?: (expanded: boolean) => void;
+	/** Whether a subagent's receipt (its result card) is in the transcript. */
+	readonly receipted?: (agentId: string) => boolean;
 }
 
 /**
@@ -225,8 +240,10 @@ export interface AsyncResultProps {
 export function AsyncResult(props: AsyncResultProps): JSXNode {
 	const details = props.message.details as AsyncResultDetails | undefined;
 	const custom = props.renderer;
-	if (!custom) return <AsyncResultBlock details={details} visible={props.visible} />;
-	const fallback = (): JSXNode => <AsyncResultBlock details={details} indent={0} visible={props.visible} />;
+	if (!custom) return <AsyncResultBlock details={details} visible={props.visible} receipted={props.receipted} />;
+	const fallback = (): JSXNode => (
+		<AsyncResultBlock details={details} indent={0} visible={props.visible} receipted={props.receipted} />
+	);
 	const renderer: FrameRenderer = expanded => {
 		try {
 			return custom(expanded) ?? fallback();
