@@ -715,7 +715,7 @@ const HANDLE_ACTION_SCOPE = new AsyncLocalStorage<AbortSignal>();
  * run that last enriched it, whose signal is gone once that run ends.
  */
 function rawHandleEvaluate(handle: ElementHandle): ElementHandle["evaluate"] {
-	const raw = (handle as HandleWithRawMethods)[RAW_HANDLE_METHODS]?.reads?.evaluate;
+	const raw = (handle as unknown as HandleWithRawMethods)[RAW_HANDLE_METHODS]?.reads?.evaluate;
 	return (raw ?? handle.evaluate.bind(handle)) as ElementHandle["evaluate"];
 }
 
