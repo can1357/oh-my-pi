@@ -127,7 +127,7 @@ describe("restartArgv", () => {
 		["drops prompt text and attachments", ["--model", "gpt-5", "fix this", "@notes.md"], ["--model", "gpt-5"]],
 		[
 			"drops session sources",
-			["--resume=old", "-r", "old2", "--continue", "-c", "--fork", "xyz", "--from-claude"],
+			["--resume=old", "-r", "old2", "--continue", "-c", "--fork", "xyz", "--from-claude", "--session-id", "sid"],
 			[],
 		],
 		["keeps unknown extension values", ["--myext-flag", "val", "--no-tools"], ["--myext-flag", "val", "--no-tools"]],

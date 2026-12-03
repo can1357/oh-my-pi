@@ -7,10 +7,6 @@
 //! same collector. When the last external exits the host flushes the changes,
 //! so a pipeline never reports mid-write. The route stays registered for later
 //! commands until the host retires it and any running externals exit.
-//!
-//! [`ROOTS`] confines the writers to the run's repository and [`SKIP`] names
-//! directories in it they ignore. An external starting outside every root
-//! launches without either, so its writers track the repository it works in.
 
 use std::{
 	collections::HashMap,
@@ -27,12 +23,6 @@ use crate::bash::{EnvView, ExitStatus, ExtProc, ProcEvent, ProcUsage, Signal, Sp
 
 /// The run's daemon-assigned route id.
 const ID: &[u8] = b"PI_TOUCH_ID";
-/// The run's repository roots; writers ignore paths outside all of them.
-const ROOTS: &[u8] = b"PI_TOUCH_ROOTS";
-/// Directory names under the roots writers ignore.
-const SKIP: &[u8] = b"PI_TOUCH_SKIP";
-/// The separator of [`ROOTS`] and [`SKIP`] entries.
-const SEPARATOR: u8 = if cfg!(windows) { b';' } else { b':' };
 
 /// Routes and their running externals, shared by a host's spawns.
 #[derive(Default)]
@@ -134,32 +124,12 @@ pub(super) struct TouchLog {
 }
 
 impl TouchLog {
-	/// Tracks `spec` when its touch route (`PI_TOUCH_ID`) has a collector
-	/// or `fs` can supply one. Returns a replacement environment when
-	/// `spec.cwd` lies outside every [`ROOTS`] entry.
-	pub(super) fn start(
-		spec: &SpawnSpec<'_>,
-		fs: omp_vfs::Fs,
-		active: &Arc<TouchActive>,
-	) -> Option<(Self, Option<EnvView>)> {
-		let id = spec
-			.env
-			.get(ID)
-			.filter(|id| !id.is_empty())?
-			.to_str()
-			.ok()?;
+	/// Tracks this launch when its touch route (`PI_TOUCH_ID`) has a collector
+	/// or `fs` can supply one.
+	pub(super) fn start(env: &EnvView, fs: omp_vfs::Fs, active: &Arc<TouchActive>) -> Option<Self> {
+		let id = env.get(ID).filter(|id| !id.is_empty())?.to_str().ok()?;
 		let id = active.enter_route(id, || fs.change_collector())?;
-		let env = spec
-			.env
-			.get(ROOTS)
-			.filter(|roots| {
-				!roots.is_empty()
-					&& !roots
-						.split(|&byte| byte == SEPARATOR)
-						.any(|root| within(spec.cwd, root))
-			})
-			.map(|_| untracked(spec.env));
-		Some((Self { id, active: Arc::clone(active) }, env))
+		Some(Self { id, active: Arc::clone(active) })
 	}
 
 	/// The route's collector, also used by Linux syscall tracking.
@@ -182,37 +152,6 @@ impl Drop for TouchLog {
 			None => {},
 		}
 	}
-}
-
-/// Whether `path` is `root` or lies below it; separators ending `root` do not
-/// count, and an empty entry names no root.
-fn within(path: &[u8], root: &[u8]) -> bool {
-	if root.is_empty() {
-		return false;
-	}
-	let end = root
-		.iter()
-		.rposition(|&byte| !is_separator(byte))
-		.map_or(0, |last| last + 1);
-	path
-		.strip_prefix(&root[..end])
-		.is_some_and(|rest| rest.first().is_none_or(|&byte| is_separator(byte)))
-}
-
-/// A path component separator.
-const fn is_separator(byte: u8) -> bool {
-	byte == b'/' || (cfg!(windows) && byte == b'\\')
-}
-
-/// `env` without [`ROOTS`] and [`SKIP`], for an external working outside the
-/// run's repository.
-fn untracked(env: &EnvView) -> EnvView {
-	EnvView::new(
-		env.iter()
-			.filter(|&(name, _)| name != ROOTS && name != SKIP)
-			.map(|(name, value)| (name.to_owned(), value.to_owned()))
-			.collect(),
-	)
 }
 
 /// An external whose touch route is released once it exits, or once the
@@ -267,11 +206,10 @@ impl ExtProc for Logged {
 mod tests {
 	use std::path::{Path, PathBuf};
 
-	use bstr::{BStr, BString};
+	use bstr::BString;
 	use omp_vfs::report_touch;
 
 	use super::*;
-	use crate::bash::{CmdTag, JobId, Lineage, PgroupSpec, RunId, SigSet, StdioSpec, Vpid};
 
 	fn env(pairs: &[(&str, &str)]) -> EnvView {
 		EnvView::new(
@@ -282,81 +220,12 @@ mod tests {
 		)
 	}
 
-	/// A launch of nothing in particular from `cwd` with `env`.
-	fn spec<'a>(env: &'a EnvView, cwd: &'a str) -> SpawnSpec<'a> {
-		SpawnSpec {
-			path: BStr::new("/bin/true"),
-			argv: &[],
-			env,
-			cwd: BStr::new(cwd),
-			stdio: [StdioSpec::Null, StdioSpec::Null, StdioSpec::Null],
-			extra_fds: Vec::new(),
-			pgroup: PgroupSpec::New(JobId(1)),
-			tag: CmdTag { run: RunId(1), vpid: Vpid(Vpid::BASE), seq: 1 },
-			vpid: Vpid(Vpid::BASE),
-			umask: 0o022,
-			sigmask_ign: SigSet::EMPTY,
-			rlimits: &[],
-			lineage: Lineage::default(),
-			redirs: None,
-			ctty: None,
-		}
-	}
-
-	/// A filesystem with a change sink, so a touch route registers.
-	fn sinking() -> omp_vfs::Fs {
-		omp_vfs::Fs::native().with_change_sink(Arc::new(Heard::default()))
-	}
-
-	fn roots(entries: &[&str]) -> String {
-		entries.join(char::from(SEPARATOR).to_string().as_str())
-	}
-
-	fn start(
-		command: &EnvView,
-		cwd: &str,
-		active: &Arc<TouchActive>,
-	) -> Option<(TouchLog, Option<EnvView>)> {
-		TouchLog::start(&spec(command, cwd), sinking(), active)
-	}
-
 	#[test]
 	fn socket_without_a_route_does_not_track_externals() {
 		let active = Arc::default();
 		let command = env(&[("PI_TOUCH_SOCK", "daemon-endpoint")]);
-		assert!(start(&command, "/repo", &active).is_none());
-	}
-
-	#[test]
-	fn keeps_the_environment_inside_the_roots() {
-		let id = "shell-test-inside";
-		let command =
-			env(&[("PI_TOUCH_ID", id), ("PI_TOUCH_ROOTS", &roots(&["/private/repo", "/repo/"]))]);
-		let active = Arc::default();
-		for cwd in ["/repo", "/repo/src", "/private/repo/a/b"] {
-			let (_, launch) = start(&command, cwd, &active).expect(cwd);
-			assert!(launch.is_none(), "{cwd}");
-		}
-	}
-
-	#[test]
-	fn drops_the_roots_outside_them() {
-		let id = "shell-test-outside";
-		let command = env(&[
-			("PI_TOUCH_SOCK", "daemon-endpoint"),
-			("PI_TOUCH_ID", id),
-			("PI_TOUCH_ROOTS", "/repo"),
-			("PI_TOUCH_SKIP", "target"),
-		]);
-		let active = Arc::default();
-		for outside in ["/elsewhere", "/repo2"] {
-			let (_touch, launch) = start(&command, outside, &active).expect("a touch route");
-			let launch = launch.expect("an environment without the roots");
-			assert_eq!(launch.get(b"PI_TOUCH_ROOTS"), None);
-			assert_eq!(launch.get(b"PI_TOUCH_SKIP"), None);
-			assert_eq!(launch.get(b"PI_TOUCH_ID"), Some(BStr::new(id)));
-			assert_eq!(launch.get(b"PI_TOUCH_SOCK"), Some(BStr::new("daemon-endpoint")));
-		}
+		let fs = omp_vfs::Fs::native().with_change_sink(Arc::new(Heard::default()));
+		assert!(TouchLog::start(&command, fs, &active).is_none());
 	}
 
 	/// Records every change it hears of.
@@ -387,11 +256,7 @@ mod tests {
 		let fs = omp_vfs::Fs::native().with_change_sink(heard.clone());
 		let command = env(&[("PI_TOUCH_ID", id)]);
 		let active: Arc<TouchActive> = Arc::default();
-		let launch = || {
-			TouchLog::start(&spec(&command, "/repo"), fs.clone(), &active)
-				.expect("a touch route")
-				.0
-		};
+		let launch = || TouchLog::start(&command, fs.clone(), &active).expect("a touch route");
 		let send = || report_touch(id, &file);
 		let take = || std::mem::take(&mut *heard.0.lock());
 		let change = |before: &str, after: &str| {

@@ -16,7 +16,12 @@ import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { parseSessionOrigin, type SessionOrigin } from "./session-entries";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
-import { FileSessionStorage, type SessionStorage, type SessionStorageStat } from "./session-storage";
+import {
+	FileSessionStorage,
+	isSessionLeaseHeld,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { overlapsWindow, type TimeWindow } from "./time-window";
 import { fillIndexedSessionCwds } from "./transcript-index";
@@ -1899,6 +1904,61 @@ export async function findSessionFiles(idPrefix: string, sessionsRoot: string = 
 	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`));
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
+}
+
+/** The one form a caller-chosen session id may take: a lowercase UUID. */
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A caller-chosen id for a new session that is not a lowercase UUID, or that a session already carries. */
+export class SessionIdError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "SessionIdError";
+	}
+}
+
+/**
+ * Fail unless `sessionId` is a lowercase UUID. Lookups that may also create the session check it first, so an id
+ * prefix never opens another session.
+ * @throws SessionIdError naming the malformed id.
+ */
+export function assertSessionIdFormat(sessionId: string): void {
+	if (!SESSION_ID_RE.test(sessionId)) {
+		throw new SessionIdError(`Session id ${JSON.stringify(sessionId)} is not a lowercase UUID.`);
+	}
+}
+
+/**
+ * Whether a session file is named for exactly `sessionId` (a lowercase UUID): only in `sessionDir`, listed through
+ * `storage`, when given, else under every project directory. Reads no file, so a launch that opens the session when
+ * it exists and starts it otherwise decides cheaply.
+ */
+export async function hasSessionFile(
+	sessionId: string,
+	sessionDir?: string,
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<boolean> {
+	if (sessionDir !== undefined) return storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0;
+	return (await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId);
+}
+
+/**
+ * Fail unless `sessionId` can name a new session: a lowercase UUID that no session file carries, in `sessionDir`
+ * (listed through `storage`) or under any project directory, and whose ownership lease no live process holds.
+ * Resume-by-id, the title index and the lease key on the id, so two sessions must never share one.
+ * @throws SessionIdError naming the malformed or taken id.
+ */
+export async function assertSessionIdAvailable(
+	sessionId: string,
+	sessionDir?: string,
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<void> {
+	assertSessionIdFormat(sessionId);
+	const taken =
+		isSessionLeaseHeld(sessionId) === true ||
+		(sessionDir !== undefined && (await hasSessionFile(sessionId, sessionDir, storage))) ||
+		(await hasSessionFile(sessionId));
+	if (taken) throw new SessionIdError(`Session id ${sessionId} is already in use.`);
 }
 
 /**

@@ -958,7 +958,6 @@ export class VibeSessionRegistry {
 			timeoutMs?: number;
 			signal?: AbortSignal;
 			toolCallId?: string;
-			hasActiveSpeculation?: () => boolean;
 		},
 	): Promise<VibeWaitOutcome> {
 		const scope = this.ownerScope(session);
@@ -1036,7 +1035,6 @@ export class VibeSessionRegistry {
 						toolCallId,
 						() =>
 							!args.signal?.aborted &&
-							!args.hasActiveSpeculation?.() &&
 							runningTurns.every(
 								({ record, job }) =>
 									record.turn?.jobId === job.id &&

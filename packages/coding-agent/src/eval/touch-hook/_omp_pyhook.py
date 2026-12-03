@@ -11,11 +11,9 @@ replies with one byte: 1 after the host snapshots the path, or 0 on refusal.
 Both variables are read at every change, so eval cells can use distinct IDs
 on the same connection. Nothing is reported unless both are set.
 
-``PI_TOUCH_ROOTS`` (the worktree roots, ``os.pathsep`` separated) and
-``PI_TOUCH_SKIP`` (directory names, besides the built-in ones) bound what is
-reported: a path outside every root, or below a skipped name within its root,
-is dropped before any I/O. With ``PI_TOUCH_SYNC=1`` (eval cells) the host may
-flush mid-run, so every change is sent, not only a path's first.
+Only cache, VCS and dependency directory names are filtered here. The host
+chooses which paths to snapshot. With ``PI_TOUCH_SYNC=1`` (eval cells) the
+host may flush mid-run, so every change is sent, not only a path's first.
 
 What is seen: writing ``open()``/``io.open``/``os.open``,
 ``os.rename``/``os.replace``, ``os.remove``/``os.unlink``, ``os.truncate``,
@@ -45,8 +43,6 @@ try:
 except ImportError:  # Python 2
     import __builtin__ as builtins
 
-_ROOTS_ENV = "PI_TOUCH_ROOTS"
-_SKIP_ENV = "PI_TOUCH_SKIP"
 _SYNC_ENV = "PI_TOUCH_SYNC"
 _SOCK_ENV = "PI_TOUCH_SOCK"
 _ID_ENV = "PI_TOUCH_ID"
@@ -55,10 +51,12 @@ _TIMEOUT = 2.0
 _MAX_PATH_BYTES = 65536
 _ROUTE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
-# Never commit material, and written by many runs: bytecode caches, git's own
-# files, and installed packages (`pip install` writes thousands). The Node/Bun
-# logger (`_omp_touch.cjs`) skips the same.
-_SKIPPED_PARTS = frozenset(("__pycache__", ".git", "node_modules", "site-packages", "dist-packages"))
+# Skip the same bulk-written directories as the Node/Bun hook.
+_SKIPPED_PART = re.compile(
+    r"(?:^|{0})(?:\.git|\.jj|__pycache__|node_modules|site-packages|dist-packages)(?:{0}|\Z)".format(re.escape(os.sep)),
+    re.I if os.name == "nt" else 0,
+)
+_POSIX_PARENT = re.compile(r"(?:^|/)\.\.(?:/|\Z)")
 
 if bytes is str:  # Python 2: use native bytes on Unix, Unicode on Windows.
     _MODES = (str, unicode)  # noqa: F821
@@ -85,7 +83,7 @@ def _writing(path, mode, flags, dir_fd):
     if (isinstance(flags, int) and flags & _WRITE_FLAGS) or (
         isinstance(mode, _MODES) and any(c in mode for c in "wax+")
     ):
-        return ((path, dir_fd, False),)
+        return ((path, dir_fd),)
     return ()
 
 
@@ -94,14 +92,14 @@ def _optional(args, index):
 
 
 # What each audited operation is about to change, from its audit arguments, as
-# `(path, dir_fd, whole directory)` triples. `shutil.rmtree` gained `dir_fd` in 3.11.
+# `(path, dir_fd)` pairs. `shutil.rmtree` gained `dir_fd` in 3.11.
 _AUDITED = {
     "open": lambda args: _writing(args[0], args[1], args[2], None),
-    "os.rename": lambda args: ((args[0], args[2], True), (args[1], args[3], True)),
-    "os.remove": lambda args: ((args[0], args[1], False),),
-    "os.truncate": lambda args: ((args[0], None, False),),
-    "os.link": lambda args: ((args[1], args[3], False),),
-    "shutil.rmtree": lambda args: ((args[0], _optional(args, 1), True),),
+    "os.rename": lambda args: ((args[0], args[2]), (args[1], args[3])),
+    "os.remove": lambda args: ((args[0], args[1]),),
+    "os.truncate": lambda args: ((args[0], None),),
+    "os.link": lambda args: ((args[1], args[3]),),
+    "shutil.rmtree": lambda args: ((args[0], _optional(args, 1)),),
 }
 
 
@@ -115,13 +113,13 @@ def _opened(args, kwargs):
 
 def _renamed(args, kwargs):
     return (
-        (_arg(args, kwargs, 0, "src"), kwargs.get("src_dir_fd"), True),
-        (_arg(args, kwargs, 1, "dst"), kwargs.get("dst_dir_fd"), True),
+        (_arg(args, kwargs, 0, "src"), kwargs.get("src_dir_fd")),
+        (_arg(args, kwargs, 1, "dst"), kwargs.get("dst_dir_fd")),
     )
 
 
 def _removed(args, kwargs):
-    return ((_arg(args, kwargs, 0, "path"), kwargs.get("dir_fd"), False),)
+    return ((_arg(args, kwargs, 0, "path"), kwargs.get("dir_fd")),)
 
 
 # The same, for interpreters without (complete) audit events: the functions
@@ -140,8 +138,8 @@ _WRAPPED = (
     (os, "replace", _renamed),
     (os, "remove", _removed),
     (os, "unlink", _removed),
-    (os, "truncate", lambda args, kwargs: ((_arg(args, kwargs, 0, "path"), None, False),)),
-    (os, "link", lambda args, kwargs: ((_arg(args, kwargs, 1, "dst"), kwargs.get("dst_dir_fd"), False),)),
+    (os, "truncate", lambda args, kwargs: ((_arg(args, kwargs, 0, "path"), None),)),
+    (os, "link", lambda args, kwargs: ((_arg(args, kwargs, 1, "dst"), kwargs.get("dst_dir_fd")),)),
 )
 
 
@@ -165,12 +163,6 @@ class _Channel(object):
 
 _lock = threading.Lock()
 _channel = None
-# The scope, parsed once per raw env value: `(root, root + sep)` pairs and the
-# skipped names, both `normcase`d.
-_roots_key = ""
-_roots = ()
-_skip_key = ""
-_skip = _SKIPPED_PARTS
 # Set while this thread reports, so the client's own I/O is not reported.
 _busy = threading.local()
 _installed = False
@@ -188,14 +180,10 @@ def install():
     else:
         import shutil
 
-        for owner, name, targets in _WRAPPED + ((shutil, "rmtree", _rmtree_targets),):
+        for owner, name, targets in _WRAPPED + ((shutil, "rmtree", _removed),):
             _wrap(owner, name, targets)
     if hasattr(os, "register_at_fork"):
         os.register_at_fork(after_in_child=_after_fork)
-
-
-def _rmtree_targets(args, kwargs):
-    return ((_arg(args, kwargs, 0, "path"), kwargs.get("dir_fd"), True),)
 
 
 def _wrap(owner, name, targets):
@@ -246,10 +234,9 @@ def _log_targets(targets, *args):
         found = targets(*args) if route else ()
         if found:
             with _lock:
-                scope = _scope()
                 sync = os.environ.get(_SYNC_ENV) == "1"
-                for path, dir_fd, _walk in found:
-                    _touch(channel, route, path, dir_fd, scope, sync)
+                for path, dir_fd in found:
+                    _touch(channel, route, path, dir_fd, sync)
     except Exception:
         # An audit hook's exception fails the audited operation; logging never may.
         pass
@@ -257,37 +244,19 @@ def _log_targets(targets, *args):
         _busy.on = False
 
 
-def _scope():
-    """`(roots, skip)` as the environment names them now."""
-    global _roots_key, _roots, _skip_key, _skip
-    raw = os.environ.get(_ROOTS_ENV) or ""
-    if raw != _roots_key:
-        roots = [os.path.normcase(os.path.abspath(_native(root))) for root in raw.split(os.pathsep) if root]
-        _roots = tuple((root, root if root.endswith(os.sep) else root + os.sep) for root in roots)
-        _roots_key = raw
-    raw = os.environ.get(_SKIP_ENV) or ""
-    if raw != _skip_key:
-        _skip = _SKIPPED_PARTS.union(os.path.normcase(_native(name)) for name in raw.split(os.pathsep) if name)
-        _skip_key = raw
-    return _roots, _skip
+def _skipped(path):
+    """A skipped basename before `..` need not contain the destination."""
+    if not _SKIPPED_PART.search(path):
+        return False
+    if os.name == "nt":
+        return True
+    if path.endswith("/.."):
+        return False
+    up = path.rfind("/../")
+    return up < 0 or _SKIPPED_PART.search(path, up + 3)
 
 
-def _in_scope(path, scope):
-    """Whether `path` is inside a root (any, with none) and below no skipped name within it."""
-    roots, skip = scope
-    key = os.path.normcase(path)
-    start = -1 if roots else 0
-    for root, prefix in roots:
-        if key == root:
-            start = len(key)
-            break
-        if key.startswith(prefix):
-            start = len(prefix)
-            break
-    return start >= 0 and skip.isdisjoint(key[start:].split(os.sep))
-
-
-def _touch(channel_path, route, path, dir_fd, scope, sync):
+def _touch(channel_path, route, path, dir_fd, sync):
     """Have the host snapshot `path` (a directory: every file below it, walked host-side) before it changes."""
     global _channel
     if isinstance(path, int):
@@ -295,13 +264,16 @@ def _touch(channel_path, route, path, dir_fd, scope, sync):
     path = _native(path)
     # Before Python 3.13, Windows isabs() also accepts paths rooted on an
     # unspecified drive. Resolve those against the cwd, never against a dir_fd.
-    if os.path.isabs(path) and (os.name != "nt" or os.path.splitdrive(path)[0]):
-        path = os.path.normpath(path)
-    elif dir_fd is None or dir_fd == -1:
-        path = os.path.abspath(path)
-    else:
+    absolute = os.path.isabs(path) and (os.name != "nt" or os.path.splitdrive(path)[0])
+    if not absolute and dir_fd not in (None, -1):
         return
-    if not _in_scope(path, scope):
+    if os.name != "nt" and _POSIX_PARENT.search(path):
+        # Resolve `..` host-side, after following any symlink that precedes it.
+        if not absolute:
+            path = os.path.join(os.getcwd(), path)
+    else:
+        path = os.path.normpath(path) if absolute else os.path.abspath(path)
+    if _skipped(path):
         return
     if _channel is None or _channel.path != channel_path:
         if _channel is not None:
