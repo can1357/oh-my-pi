@@ -73,8 +73,8 @@ export function PluginSelector(props: {
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	const shown = computed<readonly TspPickerItem[]>(() => {
 		const query = search().text.trim();
-		if (!query) return items;
-		// The "No plugins available" placeholder has no search text, so a query never matches it.
+		// With no plugins the list holds only its placeholder, which keeps explaining why (e.g. no marketplace).
+		if (!query || byId.size === 0) return items;
 		return fuzzyFilter(items, query, item => searchText.get(item.id) ?? "");
 	});
 	const selected = signal<string | null>(items[0]?.id ?? null);

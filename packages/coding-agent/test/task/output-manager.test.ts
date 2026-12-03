@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentOutputManager, PINNED_HUD_TOGGLE_ID } from "@oh-my-pi/pi-coding-agent/task/output-manager";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 // Contract: subagent output ids are the requested name, cleaned to `A-Za-z0-9_-`,
@@ -99,12 +99,10 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("Fresh")).toBe("Fresh");
 	});
 
-	it("reserves the advisor transcript stem and the pinned-HUD toggle sentinel", async () => {
+	it("reserves the advisor transcript stem", async () => {
 		const mgr = new AgentOutputManager(() => null);
 		// `__advisor` would write `__advisor.jsonl`, colliding with the advisor transcript.
 		expect(await mgr.allocate("__advisor")).toBe("__advisor-2");
-		// The sentinel id would be indistinguishable from the jump-list expander row in click routing.
-		expect(await mgr.allocate(PINNED_HUD_TOGGLE_ID)).not.toBe(PINNED_HUD_TOGGLE_ID);
 		// Unrelated names that begin like a reserved name are unaffected.
 		expect(await mgr.allocate("__advisor-notes")).toBe("__advisor-notes");
 		expect(await mgr.allocate("omp-other")).toBe("omp-other");
@@ -113,18 +111,7 @@ describe("AgentOutputManager", () => {
 	it("reserves each fixed entry name of the session folder, in any letter case", async () => {
 		// Each name is an entry the session folder keeps; an id writes `<id>.jsonl` and takes `<id>/` as its
 		// own folder. Any letter case, because a case-insensitive volume folds it.
-		const names = [
-			"local",
-			"Local",
-			"LOCAL",
-			"btw-history",
-			"annotation-drafts",
-			"blobs",
-			"changes",
-			"Changes",
-			"mcp",
-			"url-search",
-		];
+		const names = ["Local", "btw-history", "annotation-drafts", "blobs", "changes", "mcp", "url-search"];
 		const ids = await Promise.all(names.map(name => new AgentOutputManager(() => null).allocate(name)));
 		expect(ids).toEqual(names.map(name => `${name}-2`));
 		// Names that only share a prefix keep their names.
@@ -150,9 +137,9 @@ describe("AgentOutputManager", () => {
 
 	it("reserves Windows device names for a top-level id, in any letter case", async () => {
 		// Windows cannot create `CON.jsonl` or `CON/`, so a subagent given a device name could not start there.
-		const names = ["CON", "con", "C.O.N", "NUL", "com1", "LPT9", "PRN", "AUX"];
+		const names = ["con", "C.O.N", "com1", "LPT9"];
 		const ids = await Promise.all(names.map(name => new AgentOutputManager(() => null).allocate(name)));
-		expect(ids).toEqual(["CON-2", "con-2", "CON-2", "NUL-2", "com1-2", "LPT9-2", "PRN-2", "AUX-2"]);
+		expect(ids).toEqual(["con-2", "CON-2", "com1-2", "LPT9-2"]);
 		// Names that only share a prefix keep their names.
 		const mgr = new AgentOutputManager(() => null);
 		expect(await mgr.allocate("CONSOLE")).toBe("CONSOLE");

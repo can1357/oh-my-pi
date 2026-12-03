@@ -823,15 +823,10 @@ describe("runEvalCompletion model roles", () => {
 	const FALLBACK = makeModel("p", "fallback");
 
 	/** A session whose `fastrole` model role is `role`, with optional retry chains for it. */
-	function roleSession(
-		available: Model<Api>[],
-		role: string,
-		chains?: Record<string, string[]>,
-		extra: Partial<ToolSession> = {},
-	): ToolSession {
+	function roleSession(available: Model<Api>[], role: string, chains?: Record<string, string[]>): ToolSession {
 		const session = makeSession({ available, chains });
 		session.settings.setModelRole("fastrole", role);
-		return { ...session, ...extra } as ToolSession;
+		return session;
 	}
 
 	it("resolves the configured first available model and calls completeSimple with that model", async () => {
@@ -855,11 +850,13 @@ describe("runEvalCompletion model roles", () => {
 		expect(calledIds(spy)).toEqual(["fast1", "fallback"]);
 	});
 
-	it("rejects an unknown role with an error naming it", async () => {
-		mockCompletions(0);
-		const session = roleSession([FAST_1], "p/fast1");
+	it("rejects an unknown role instead of matching it against model ids that contain `@`", async () => {
+		const spy = mockCompletions(0);
+		// Vertex-style ids carry `@`: an unknown `@def` must not substring-match `claude-opus-4-8@default`.
+		const session = roleSession([FAST_1, makeModel("google-vertex", "claude-opus-4-8@default")], "p/fast1");
 
-		await expect(complete(session, { model: "@nosuchrole" })).rejects.toThrow("nosuchrole");
+		await expect(complete(session, { model: "@def" })).rejects.toThrow('model role "def"');
+		expect(spy).not.toHaveBeenCalled();
 	});
 });
 
