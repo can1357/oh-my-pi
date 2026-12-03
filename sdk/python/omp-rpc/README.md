@@ -213,7 +213,10 @@ file) or starts a fresh one there (`resumed=False`). Pass `provider=` and `model
 use that model instead of the session's saved one. With `session_id=` (a lowercase
 UUID) it opens the session carrying that id instead, or starts one under it when
 none exists, so the host can key conversations by its own ids; combined with
-`session_dir=`, it looks only in that directory. Without `provider=` and `model_id=`, a saved model
+`session_dir=`, it looks only in that directory. To bind at launch instead, pass
+`session_id=` (and optionally `session_dir=`) to `RpcClient`: the process starts with
+`--session-id`, which opens or starts that session the same way, and `get_state()`
+reports it. Without `provider=` and `model_id=`, a saved model
 that can no longer be restored fails the call with `RpcCommandError` and the
 previous session stays active. The event filter applies only to
 session events; responses, `prompt_result`, and UI/host frames always arrive,
