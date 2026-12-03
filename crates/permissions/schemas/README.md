@@ -37,6 +37,7 @@ Shape of `input` passed to `package omp.permissions` policies by `omp-permission
 | `input.has_ui` | `boolean` | yes | True when an interactive approval UI is attached. |
 | `input.auto_approve` | `boolean` | yes | True when non-interactive auto-approve is active. |
 | `input.acp_bypass` | `boolean` | yes | True when ACP implicit-yolo bypasses mode prompts. |
+| `input.acp_explicit_yolo` | `boolean` | no | True when the operator explicitly configured `tools.approvalMode: yolo` on an ACP session, keeping `yolo` on the operator layer while still allowing stricter project modes to tighten. |
 | `input.inherited_capabilities` | array of `string` | no | Project layer only: capability IDs detected by the operator layer. |
 | `input.operator_path_grant_approved` | `boolean` | no | Project layer only: true when the operator approved solely via a built-in path grant. |
 | `input.operator_offers_path_grants` | `boolean` | no | Project layer only: true when the operator prompt offers cached path-grant options. |

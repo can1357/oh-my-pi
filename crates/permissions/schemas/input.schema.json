@@ -186,6 +186,7 @@
     "has_ui": { "type": "boolean", "description": "True when an interactive approval UI is attached." },
     "auto_approve": { "type": "boolean", "description": "True when non-interactive auto-approve is active." },
     "acp_bypass": { "type": "boolean", "description": "True when ACP implicit-yolo bypasses mode prompts." },
+    "acp_explicit_yolo": { "type": "boolean", "description": "True when the operator explicitly configured `tools.approvalMode: yolo` on an ACP session, keeping `yolo` on the operator layer while still allowing stricter project modes to tighten." },
     "inherited_capabilities": {
       "type": "array",
       "items": { "type": "string" },

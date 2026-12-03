@@ -19,9 +19,6 @@ export const PERMISSION_OPTIONS: ClientBridgePermissionOption[] = [
 	{ optionId: "reject_always", name: "Always reject", kind: "reject_always" },
 ];
 
-/** Permission options indexed by their wire identifiers; unknown IDs miss and fail closed. */
-export const PERMISSION_OPTIONS_BY_ID = new Map(PERMISSION_OPTIONS.map(option => [option.optionId, option]));
-
 function getEditDestructiveIntent(args: unknown): { kind: "delete" | "move"; paths: string[] } | undefined {
 	if (!isRecord(args)) return undefined;
 

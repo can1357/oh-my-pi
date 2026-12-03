@@ -9,7 +9,7 @@ import {
 	type ApprovalAnswerer,
 	ApprovalBroker,
 	type ApprovalRequestSubject,
-} from "@oh-my-pi/pi-coding-agent/tools/approval";
+} from "@oh-my-pi/pi-coding-agent/permissions";
 
 const prompt: ExtensionApprovalPrompt = {
 	full: "Allow tool: probe",

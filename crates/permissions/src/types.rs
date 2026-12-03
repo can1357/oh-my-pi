@@ -579,6 +579,11 @@ pub struct PermissionRequest {
 	pub auto_approve:           bool,
 	#[serde(default)]
 	pub acp_bypass:             bool,
+	/// True when the operator explicitly configured `tools.approvalMode: yolo`
+	/// on an ACP session (opts out of ACP's implicit-yolo downgrade to
+	/// `always-ask` while still allowing stricter project modes to tighten).
+	#[serde(default)]
+	pub acp_explicit_yolo:      bool,
 	/// When true (named-secret expansion), local policy evaluates the real args
 	/// but cached/session grants are neither consulted nor offered.
 	#[serde(default)]
@@ -616,6 +621,7 @@ impl Default for PermissionRequest {
 			has_ui:                 false,
 			auto_approve:           false,
 			acp_bypass:             false,
+			acp_explicit_yolo:      false,
 			private_approval:       false,
 			project_args:           None,
 			project_command:        None,

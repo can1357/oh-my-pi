@@ -201,6 +201,7 @@ export interface PermissionRequest {
 	has_ui: boolean;
 	auto_approve: boolean;
 	acp_bypass: boolean;
+	acp_explicit_yolo?: boolean;
 	private_approval?: boolean;
 	project_args?: unknown;
 	project_command?: string;
@@ -277,20 +278,29 @@ export class PermissionDeniedError extends Error {
 	}
 }
 
+/** The model-facing message for a `nudge` decision. */
+export function formatNudgeMessage(decision: PermissionDecision, options?: { includeRepeatHint?: boolean }): string {
+	const reason = decision.reason?.trim() || "Please review this action.";
+	const lines: string[] = [`[Permission nudge] ${reason}`];
+	const directions = decision.directions?.trim();
+	if (directions && directions !== reason) {
+		lines.push(`Alternative approach: ${directions}`);
+	}
+	if (decision.suggested_tool && !mentionsTool(lines, decision.suggested_tool)) {
+		lines.push(`Suggested tool: \`${decision.suggested_tool}\``);
+	}
+	if (options?.includeRepeatHint !== false) {
+		lines.push("If this call is still necessary, repeat it to request user approval.");
+	}
+	return lines.join("\n");
+}
+
 export class PermissionNudgeError extends Error {
 	readonly decision: PermissionDecision;
 	readonly nudgeKey: string;
 
 	constructor(decision: PermissionDecision, nudgeKey: string) {
-		const lines: string[] = [`[Permission nudge] ${decision.reason ?? "Please review this action."}`];
-		if (decision.directions) {
-			lines.push(`Alternative approach: ${decision.directions}`);
-		}
-		if (decision.suggested_tool && !mentionsTool(lines, decision.suggested_tool)) {
-			lines.push(`Suggested tool: \`${decision.suggested_tool}\``);
-		}
-		lines.push("If this call is still necessary, repeat it to request user approval.");
-		super(lines.join("\n"));
+		super(formatNudgeMessage(decision));
 		this.name = "PermissionNudgeError";
 		this.decision = decision;
 		this.nudgeKey = nudgeKey;

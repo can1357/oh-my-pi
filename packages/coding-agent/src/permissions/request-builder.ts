@@ -397,6 +397,8 @@ export interface BuildToolRequestOptions {
 	hasUI?: boolean;
 	autoApprove?: boolean;
 	acpBypass?: boolean;
+	acpExplicitYolo?: boolean;
+	basePolicy?: ApprovalPolicy;
 	privateApproval?: boolean;
 	projectArgs?: unknown;
 	projectCommand?: string;
@@ -452,6 +454,7 @@ export function buildToolPermissionRequest(options: BuildToolRequestOptions): Pe
 		...(options.shell ? { shell: options.shell } : {}),
 		...(serviceName ? { service_name: serviceName } : {}),
 		...(options.toolCommands?.length ? { tool_commands: [...options.toolCommands] } : {}),
+		...(options.basePolicy ? { base_policy: options.basePolicy } : {}),
 	};
 
 	return {
@@ -469,6 +472,7 @@ export function buildToolPermissionRequest(options: BuildToolRequestOptions): Pe
 		has_ui: options.hasUI ?? false,
 		auto_approve: options.autoApprove ?? false,
 		acp_bypass: options.privateApproval ? false : (options.acpBypass ?? false),
+		...(options.acpExplicitYolo ? { acp_explicit_yolo: true } : {}),
 		...(options.privateApproval ? { private_approval: true } : {}),
 		...(options.projectArgs !== undefined ? { project_args: options.projectArgs } : {}),
 		...(options.projectCommand !== undefined ? { project_command: options.projectCommand } : {}),

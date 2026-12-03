@@ -568,7 +568,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (
 			(decision.action === "prompt" || decision.action === "nudge") &&
-			decision.rule_id !== "builtin.mode_default_prompt"
+			decision.rule_id !== "builtin.mode_default_prompt" &&
+			decision.rule_id !== "builtin.tools_approval_prompt"
 		) {
 			return {
 				tier,

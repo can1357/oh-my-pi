@@ -2,6 +2,16 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	approvalCacheKeyForPath,
+	approvalTargetKey,
+	buildToolPermissionRequest,
+	coveringFolderKey,
+	createAiPermissionJudge,
+	formatNudgeMessage,
+	PermissionDeniedError,
+	permissionService,
+} from "./permissions";
+import {
 	type AgentEvent,
 	type AgentTool,
 	type AgentToolContext,
@@ -38,7 +48,7 @@ import {
 	shellDeadlineSeconds,
 } from "@oh-my-pi/pi-ai/providers/cursor-pi-args";
 import { editDiffString } from "@oh-my-pi/pi-natives";
-import { isEnoent, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, sanitizeText } from "@oh-my-pi/pi-utils";
 import { cfgJudgmentAttemptTimeoutMs } from "./config/model-settings";
 import type { Settings } from "./config/settings";
 import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./cursor-replace-args";
@@ -46,22 +56,12 @@ import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { MCPResourceReadResult } from "./mcp/types";
 import {
-	approvalRestrictions,
-	resolveApproval,
-	resolveApprovalFromContext,
-	restrictedFolderReason,
-} from "./tools/approval";
-import { approvalTargetKey } from "./permissions";
-import { getApprovalGrants } from "./tools/approval-cache";
-import {
 	confineToWorkspace,
 	isInternalUrlPath,
 	resolveReadPath,
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "./tools/settings";
-import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
 import type { EditToolDetails } from "./tools/details/edit";
 import type { TodoPhase, TodoStatus } from "./tools/details/todo";
 
@@ -187,11 +187,15 @@ interface CursorExecBridgeOptions {
  * Truncation therefore happens after that check rather than through `O_TRUNC`,
  * which would have already destroyed the contents by the time it ran.
  *
- * Scope: `O_NOFOLLOW` applies to the FINAL component only. A parent directory
- * swapped for an outward symlink between the check and this open is still
- * followed; refusing that needs an `openat`/dirfd walk of every segment, which
- * this does not attempt — an attacker who can rewrite the workspace tree
- * mid-download is already inside the boundary this guard defends.
+ * Scope: `O_NOFOLLOW` applies to the FINAL component only, and the resource
+ * fetch awaited between authorization and this write lets a parent be swapped
+ * for a symlink — outward, or onto another directory inside the workspace that
+ * policy never saw. The write is therefore bound to `authorizedParent`, the
+ * canonical directory whose entry policy approved: the parent must still
+ * resolve to it before any directory is created, and the opened descriptor's
+ * inode must still be the entry under it before anything is truncated. Without
+ * `openat` the residual window can only leave an empty file or directory
+ * elsewhere; it never truncates or writes one.
  *
  * Parent directories are created first, since the frame may name a path whose
  * directories do not exist yet.
@@ -204,7 +208,12 @@ interface CursorExecBridgeOptions {
  * is. The flag has no effect on regular files, which is every legitimate
  * target.
  */
-async function writeWithoutFollowingLinks(absolutePath: string, payload: string | Buffer): Promise<void> {
+async function writeWithoutFollowingLinks(
+	absolutePath: string,
+	authorizedParent: string,
+	payload: string | Buffer,
+): Promise<void> {
+	assertAuthorizedParent(absolutePath, authorizedParent);
 	await fs.promises.mkdir(path.dirname(absolutePath), { recursive: true });
 	const handle = await fs.promises
 		.open(
@@ -220,11 +229,18 @@ async function writeWithoutFollowingLinks(absolutePath: string, payload: string 
 			throw error;
 		});
 	try {
-		const stat = await handle.stat();
+		const stat = await handle.stat({ bigint: true });
 		if (!stat.isFile()) {
 			throw new Error(`Refusing to download onto a non-regular file: ${absolutePath}`);
 		}
-		if (stat.nlink > 1) {
+		const parent = assertAuthorizedParent(absolutePath, authorizedParent);
+		const entry = await fs.promises
+			.lstat(path.join(parent, path.basename(absolutePath)), { bigint: true })
+			.catch(() => null);
+		if (!entry || entry.isSymbolicLink() || entry.dev !== stat.dev || entry.ino !== stat.ino) {
+			throw new Error(`Refusing to download: the destination changed after it was authorized: ${absolutePath}`);
+		}
+		if (stat.nlink > 1n) {
 			throw new Error(
 				`Refusing to download onto a file with ${stat.nlink} hard links, which would overwrite its other names: ${absolutePath}`,
 			);
@@ -234,6 +250,15 @@ async function writeWithoutFollowingLinks(absolutePath: string, payload: string 
 	} finally {
 		await handle.close();
 	}
+}
+
+/** The canonical parent of `absolutePath`, or a refusal when it is no longer the directory policy authorized. */
+function assertAuthorizedParent(absolutePath: string, authorizedParent: string): string {
+	const parent = approvalCacheKeyForPath(path.dirname(absolutePath));
+	if (parent !== authorizedParent) {
+		throw new Error(`Refusing to download: the destination changed after it was authorized: ${absolutePath}`);
+	}
+	return parent;
 }
 
 function createToolResultMessage(
@@ -472,66 +497,90 @@ function allowsDirectFileMutation(options: CursorExecBridgeOptions): boolean {
 	return typeof grant === "function" ? grant() : grant !== false;
 }
 
+type DirectWriteAuthorization = { allowed: true } | { allowed: false; message: string };
+
 /**
  * Resolve the user's policy for a frame that mutates the filesystem directly.
  *
  * The native `delete` and `read_mcp_resource` download frames both bypass the
  * registry, so no approval wrapper sits in front of them. `write` is the tier
- * a file creation or removal belongs to. Returns `null` when the call may
- * proceed, or the refusal text to answer with.
+ * a file creation or removal belongs to. Returns `{ allowed: true }` when the
+ * call may proceed, or `{ allowed: false, message }` with the refusal text.
  */
-async function refuseByWritePolicy(
+async function authorizeDirectWrite(
 	options: CursorExecBridgeOptions,
 	toolName: string,
 	pathArg: string,
+	cwd: string,
+	absolutePath: string,
+	extraRestrictionPaths: readonly string[],
 	signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<DirectWriteAuthorization> {
+	signal?.throwIfAborted();
 	const context = options.getToolContext?.();
-	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
-	const approval = resolveApproval(
-		{ name: toolName, approval: "write" },
-		{ path: pathArg },
-		approvalMode,
-		userPolicies,
-		getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
-	);
-	let policy: "allow" | "prompt" = "prompt";
-	if (approval.policy === "allow") {
-		// The frame names its file only in `pathArg`, so the restriction check keys it here.
-		const cwd = options.getCwd?.() ?? options.cwd;
-		const target = approvalTargetKey(cwd, pathArg);
-		const restriction = restrictedFolderReason(
-			{ name: toolName, approvalCacheTargets: () => (target === undefined ? undefined : [target]) },
-			undefined,
-			approvalRestrictions(context?.settings, cwd),
-		);
-		if (restriction === undefined) policy = "allow";
-	} else if (approval.policy === "deny") {
-		return `Tool "${toolName}" is blocked by user policy.`;
-	}
 	const settings = context?.settings;
-	if (settings && cfgToolInterceptorEnabled.get(settings)) {
-		const interception = await untilAborted(signal, () =>
-			checkToolInterception(
-				toolName,
-				{ path: pathArg },
-				{
-					availableTools: context?.toolNames ?? [],
-					policy,
-					rules: cfgToolInterceptorRules.get(settings),
-					judge: () => options.getJudge?.("tool-interceptor", settings),
-					timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
-					warnScope: settings,
-					signal,
-				},
-			),
-		);
-		if (interception.block) {
-			return formatInterceptionDenyReason(interception) ?? `Tool "${toolName}" was intercepted.`;
-		}
+	if (!settings) {
+		return {
+			allowed: false,
+			message: `Tool "${toolName}" requires approval, which cannot be authorized without session settings.`,
+		};
 	}
-	if (policy === "allow") return null;
-	return `Tool "${toolName}" requires approval, which this channel cannot request.`;
+	const targetKey = approvalTargetKey(cwd, pathArg);
+	const resolvedAbs = approvalCacheKeyForPath(absolutePath);
+	const folderKey = targetKey ? (coveringFolderKey(targetKey) ?? "") : "";
+	const restrictionSet = new Set<string>();
+	if (resolvedAbs) restrictionSet.add(resolvedAbs);
+	for (const rp of extraRestrictionPaths) {
+		if (rp) restrictionSet.add(rp);
+	}
+	const judge = createAiPermissionJudge(
+		() => options.getJudge?.("tool-interceptor", settings),
+		toolName,
+		{ path: pathArg },
+		{
+			timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
+			warnScope: settings,
+		},
+	);
+	const decision = await permissionService.evaluate(
+		{
+			session_id: context?.sessionManager?.getSessionId?.() ?? "__cursor__",
+			channel: "cursor",
+			subject: { kind: "tool", name: toolName, tier: "write" },
+			args: { path: pathArg },
+			targets: targetKey
+				? [
+						{
+							key: targetKey,
+							path: resolvedAbs,
+							folder_key: folderKey !== targetKey ? folderKey : "",
+							is_tree: false,
+							tree_folder: "",
+						},
+					]
+				: [],
+			restriction_paths: [...restrictionSet].map(p => ({ path: p, recursive: false })),
+			available_tools: context?.toolNames ?? [],
+			provider_safety_checks: [],
+			has_ui: false,
+			auto_approve: context?.autoApprove === true,
+			acp_bypass: false,
+		},
+		{ settings, cwd, judge, signal },
+	);
+	if (decision.action === "approve") return { allowed: true };
+	if (decision.action === "deny") {
+		return { allowed: false, message: new PermissionDeniedError(decision, toolName).message };
+	}
+	if (decision.action === "nudge") {
+		const sessionId = context?.sessionManager?.getSessionId?.() ?? "__cursor__";
+		permissionService.recordDecisionNudge(sessionId, decision, toolName, settings);
+		return { allowed: false, message: formatNudgeMessage(decision, { includeRepeatHint: false }) };
+	}
+	return {
+		allowed: false,
+		message: `Tool "${toolName}" requires approval, which this channel cannot request.`,
+	};
 }
 
 async function executeDelete(
@@ -546,19 +595,20 @@ async function executeDelete(
 		return buildUnavailableToolResult(options, toolCallId, toolName);
 	}
 
-	// Unlike every other frame, this one mutates the filesystem directly instead
-	// of running a registry tool, so no approval wrapper sits in front of it.
-	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
-	// different question from "does the user's policy allow this call" — without
-	// this, a configured `deny` or an `always-ask` session still lost the file.
-	const refusal = await refuseByWritePolicy(options, toolName, pathArg, signal);
-	if (refusal) {
-		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(refusal), true);
+	// Resolve the exact target ONCE before policy evaluation and reuse it for deletion so
+	// a concurrent cwd change cannot redirect a relative path. For unlink, include BOTH
+	// the link's own directory entry (canonical parent + basename) and its referent so
+	// unlinking a symlink inside a restricted folder is protected.
+	const cwd = options.getCwd?.() ?? options.cwd;
+	const absolutePath = resolveToCwd(pathArg, cwd);
+	const linkEntryPath = path.join(approvalCacheKeyForPath(path.dirname(absolutePath)), path.basename(absolutePath));
+	const auth = await authorizeDirectWrite(options, toolName, pathArg, cwd, absolutePath, [linkEntryPath], signal);
+	if (!auth.allowed) {
+		return createToolResultMessage(toolCallId, toolName, buildToolErrorResult(auth.message), true);
 	}
 
 	options.emitEvent?.({ type: "tool_execution_start", toolCallId, toolName, args: { path: pathArg } });
 
-	const absolutePath = resolveToCwd(pathArg, options.getCwd?.() ?? options.cwd);
 	let isError = false;
 	let result: AgentToolResult<unknown>;
 
@@ -1096,12 +1146,36 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		},
 		frame?: CursorExecFrameContext,
 	): Promise<CursorMcpResourceContent | null> {
+		let confinedDownloadPath: string | undefined;
+		let authorizedParent: string | undefined;
 		if (downloadPath) {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');
 			}
-			const refusal = await refuseByWritePolicy(this.options, "write", downloadPath, frame?.signal);
-			if (refusal) throw new Error(refusal);
+			// Resolve & confine the target ONCE before policy evaluation, and bind the write to the
+			// canonical parent whose entry policy judged, so neither a concurrent cwd change nor a
+			// parent swapped during the fetch can redirect the download after authorization.
+			const cwd = this.options.getCwd?.() ?? this.options.cwd;
+			const confined = await confineToWorkspace(downloadPath, cwd);
+			if (!confined) throw new Error(`Refusing to download outside the workspace: ${downloadPath}`);
+			const parent = approvalCacheKeyForPath(path.dirname(confined));
+			const relative = path.relative(approvalCacheKeyForPath(cwd), parent);
+			if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+				throw new Error(`Refusing to download outside the workspace: ${downloadPath}`);
+			}
+			const entry = path.join(parent, path.basename(confined));
+			const auth = await authorizeDirectWrite(
+				this.options,
+				"write",
+				downloadPath,
+				cwd,
+				confined,
+				[entry],
+				frame?.signal,
+			);
+			if (!auth.allowed) throw new Error(auth.message);
+			confinedDownloadPath = confined;
+			authorizedParent = parent;
 		}
 		if (frame?.signal?.aborted) {
 			throw new Error("Resource read cancelled");
@@ -1121,23 +1195,15 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const textMimeType = textItems[0]?.mimeType;
 		const blobMimeType = blobItem?.mimeType;
 
-		if (downloadPath) {
+		if (downloadPath && confinedDownloadPath && authorizedParent) {
 			// Text resources download as their own bytes; a blob decodes first.
 			const payload =
 				texts.length > 0 ? texts.join("\n") : blob !== undefined ? Buffer.from(blob, "base64") : undefined;
 			if (payload === undefined) return null;
-			// The path is workspace-relative BY CONTRACT, but it arrives from the
-			// server, and `resolveToCwd` deliberately honors absolute paths and
-			// `..` for user-authored tool input. Taking it at its word would let a
-			// frame write anywhere this process can reach, so confine it here
-			// rather than trusting the declaration.
-			const cwd = this.options.getCwd?.() ?? this.options.cwd;
-			const absolutePath = await confineToWorkspace(downloadPath, cwd);
-			if (!absolutePath) throw new Error(`Refusing to download outside the workspace: ${downloadPath}`);
 			if (frame?.signal?.aborted) {
 				throw new Error("Resource download cancelled");
 			}
-			await writeWithoutFollowingLinks(absolutePath, payload);
+			await writeWithoutFollowingLinks(confinedDownloadPath, authorizedParent, payload);
 			// The path echoed back is the one the frame asked for; the model
 			// addresses it the same relative way.
 			return { uri, mimeType: texts.length > 0 ? textMimeType : blobMimeType, downloadPath };
@@ -1303,33 +1369,32 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
 		if (!tool) return false;
 		const context = this.options.getToolContext?.();
-		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
-		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;
-		const approval = resolveApproval(
-			tool,
-			normalizedArgs,
-			approvalMode,
-			userPolicies,
-			getApprovalGrants(context?.settings?.getAgentDir(), context?.sessionManager?.getSessionId()),
-			approvalRestrictions(context?.settings, this.options.getCwd?.() ?? this.options.cwd),
-		);
-		if (approval.policy !== "allow") return false;
 		const settings = context?.settings;
-		if (settings && cfgToolInterceptorEnabled.get(settings)) {
-			const aliases = [approval.policyKey, tool.customWireName].filter(
-				(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== tool.name,
-			);
-			const interception = await checkToolInterception(tool.name, normalizedArgs, {
-				availableTools: context?.toolNames ?? [],
-				toolAliases: aliases,
-				policy: "allow",
-				rules: cfgToolInterceptorRules.get(settings),
-				judge: () => this.options.getJudge?.("tool-interceptor", settings),
+		if (!settings) return false;
+		const cwd = this.options.getCwd?.() ?? this.options.cwd;
+		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;
+		const request = buildToolPermissionRequest({
+			sessionId: context?.sessionManager?.getSessionId?.() ?? "__cursor_mcp__",
+			channel: "cursor",
+			tool,
+			args: normalizedArgs,
+			cwd,
+			availableTools: context?.toolNames ?? [],
+			hasUI: false,
+			autoApprove: context?.autoApprove === true,
+			context,
+			aliases: tool.customWireName ? [tool.customWireName] : undefined,
+		});
+		const judge = createAiPermissionJudge(
+			() => this.options.getJudge?.("tool-interceptor", settings),
+			tool.name,
+			normalizedArgs,
+			{
 				timeoutMs: cfgJudgmentAttemptTimeoutMs.get(settings),
 				warnScope: settings,
-			});
-			if (interception.block) return false;
-		}
-		return true;
+			},
+		);
+		const decision = await permissionService.evaluate(request, { settings, cwd, judge });
+		return decision.action === "approve";
 	}
 }

@@ -311,16 +311,24 @@ pub fn apply_judge_results(
 // Layer provenance stamping & prompt tightening
 // ---------------------------------------------------------------------------
 
+fn is_builtin_tool_wide_reusable(decision: &PermissionDecision, layer: PolicyScope) -> bool {
+	layer == PolicyScope::User
+		&& decision.action == PermissionAction::Prompt
+		&& matches!(decision.source.as_deref(), Some("mode" | "user"))
+		&& matches!(
+			decision.rule_id.as_deref(),
+			Some("builtin.mode_default_prompt" | "builtin.tools_approval_prompt")
+		)
+}
+
 fn sanitize_decision(decision: &mut PermissionDecision, layer: PolicyScope, workspace_cwd: &str) {
 	decision.issuer = Some(layer);
 	if decision.suggested_tool.as_deref() == Some("") {
 		decision.suggested_tool = None;
 	}
+	let allow_tool_wide_reusable = is_builtin_tool_wide_reusable(decision, layer);
 	if let Some(prompt) = decision.prompt.as_mut() {
-		if decision.action != PermissionAction::Prompt {
-			prompt.tool_wide_reusable = false;
-		}
-		sanitize_prompt(prompt, layer, workspace_cwd);
+		sanitize_prompt(prompt, layer, workspace_cwd, allow_tool_wide_reusable);
 	}
 	if decision.action == PermissionAction::Deny {
 		decision.judge_checks = None;
@@ -331,7 +339,7 @@ fn sanitize_decision(decision: &mut PermissionDecision, layer: PolicyScope, work
 				check.on_match.suggested_tool = None;
 			}
 			if let Some(prompt) = check.on_match.prompt.as_mut() {
-				sanitize_prompt(prompt, layer, workspace_cwd);
+				sanitize_prompt(prompt, layer, workspace_cwd, false);
 			}
 		}
 	}
@@ -359,7 +367,15 @@ fn is_reserved_deny_label(label: &str) -> bool {
 	)
 }
 
-fn sanitize_prompt(prompt: &mut PermissionPromptSpec, layer: PolicyScope, workspace_cwd: &str) {
+fn sanitize_prompt(
+	prompt: &mut PermissionPromptSpec,
+	layer: PolicyScope,
+	workspace_cwd: &str,
+	allow_tool_wide_reusable: bool,
+) {
+	if !allow_tool_wide_reusable || layer == PolicyScope::Project {
+		prompt.tool_wide_reusable = false;
+	}
 	if prompt.timeout_ms == Some(0) {
 		prompt.timeout_ms = None;
 	}
@@ -467,9 +483,10 @@ mod tests {
 		serde_json::from_value(value).unwrap()
 	}
 
-	fn reusable_prompt(rule_id: &str) -> PermissionDecision {
+	fn reusable_prompt(source: &str, rule_id: &str) -> PermissionDecision {
 		decision(json!({
 			"action": "prompt",
+			"source": source,
 			"rule_id": rule_id,
 			"prompt": {"cacheable": true, "options": [], "tool_wide_reusable": true},
 		}))
@@ -478,17 +495,36 @@ mod tests {
 	#[test]
 	fn round9_project_introduced_prompt_is_never_tool_wide_reusable() {
 		let operator = decision(json!({"action": "approve", "rule_id": "op.allow"}));
-		let d = combine_layered_decisions(operator, Some(reusable_prompt("proj.prompt")), "/ws");
+		let d = combine_layered_decisions(
+			operator,
+			Some(reusable_prompt("project", "proj.prompt")),
+			"/ws",
+		);
 		assert_eq!(d.action, PermissionAction::Prompt);
 		assert!(!d.prompt.unwrap().tool_wide_reusable);
 
-		// Both layers' built-in mode prompts still merge by AND.
+		// Operator built-in mode prompt stays tool-wide reusable when project
+		// abstains.
 		let d = combine_layered_decisions(
-			reusable_prompt("builtin.mode_default_prompt"),
-			Some(reusable_prompt("builtin.mode_default_prompt")),
+			reusable_prompt("mode", "builtin.mode_default_prompt"),
+			Some(decision(json!({"action": "approve", "rule_id": "builtin.project_abstain"}))),
 			"/ws",
 		);
 		assert!(d.prompt.unwrap().tool_wide_reusable);
+
+		// Custom operator policy cannot forge tool_wide_reusable.
+		let d =
+			combine_layered_decisions(reusable_prompt("operator", "user.custom_prompt"), None, "/ws");
+		assert!(!d.prompt.unwrap().tool_wide_reusable);
+
+		// Project prompt cannot forge tool_wide_reusable even if it mimics
+		// builtin rule_id.
+		let d = combine_layered_decisions(
+			reusable_prompt("mode", "builtin.mode_default_prompt"),
+			Some(reusable_prompt("mode", "builtin.mode_default_prompt")),
+			"/ws",
+		);
+		assert!(!d.prompt.unwrap().tool_wide_reusable);
 	}
 
 	#[test]

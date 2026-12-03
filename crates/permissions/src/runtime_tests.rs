@@ -60,6 +60,7 @@ fn bash_request(session_id: &str, cmd: &str) -> PermissionRequest {
 		has_ui:                 true,
 		auto_approve:           false,
 		acp_bypass:             false,
+		acp_explicit_yolo:      false,
 		project_args:           None,
 		project_command:        None,
 	}
@@ -279,6 +280,7 @@ judge_checks contains {
 		has_ui:                 true,
 		auto_approve:           false,
 		acp_bypass:             false,
+		acp_explicit_yolo:      false,
 		project_args:           None,
 		project_command:        None,
 	};
@@ -397,6 +399,7 @@ capabilities contains "gitlab.mr.create" if gitlab.is_create_mr
 		has_ui:                 true,
 		auto_approve:           false,
 		acp_bypass:             false,
+		acp_explicit_yolo:      false,
 		project_args:           None,
 		project_command:        None,
 	};
@@ -635,6 +638,45 @@ fn tool_hint_allow_beats_tools_approval_prompt_and_acp_implicit_yolo_triggers_wh
 	let d2 = rt.evaluate(&req2, &snap2);
 	assert_eq!(d2.action, PermissionAction::Deny, "d2={d2:?}");
 	assert_eq!(d2.reason.as_deref(), Some("Intercepted before ACP permission prompt."));
+}
+
+#[test]
+fn acp_explicit_yolo_preserves_project_mode_tightening() {
+	let dir = tempfile::tempdir().unwrap();
+	let rt = PermissionRuntime::new(dir.path());
+
+	let mut snap = base_snapshot(dir.path(), dir.path());
+	snap.authority.approval_mode = "yolo".to_owned();
+	snap.config.approval_mode = "always-ask".to_owned();
+
+	let mut req = bash_request("s-acp-explicit-yolo", "echo hi");
+	req.channel = "acp".to_owned();
+	req.auto_approve = false;
+	req.acp_explicit_yolo = true;
+
+	// Operator explicit yolo approves on operator layer, but project always-ask
+	// tightens to a non-reusable prompt.
+	let d = rt.evaluate(&req, &snap);
+	assert_eq!(d.action, PermissionAction::Prompt, "d={d:?}");
+	assert!(!d.prompt.as_ref().unwrap().tool_wide_reusable, "d={d:?}");
+
+	// Without a stricter project mode, operator explicit yolo approves on ACP.
+	snap.config.approval_mode = "yolo".to_owned();
+	let d_yolo = rt.evaluate(&req, &snap);
+	assert_eq!(d_yolo.action, PermissionAction::Approve, "d_yolo={d_yolo:?}");
+
+	// Project `write` mode approves write-tier tools and prompts exec-tier
+	// tools.
+	snap.config.approval_mode = "write".to_owned();
+	let d_exec = rt.evaluate(&req, &snap);
+	assert_eq!(d_exec.action, PermissionAction::Prompt, "d_exec={d_exec:?}");
+	let mut write_req = req;
+	write_req.subject.kind = "tool".to_owned();
+	write_req.subject.name = "write".to_owned();
+	write_req.subject.tier = PermissionTier::Write;
+	write_req.subject.command = None;
+	let d_write = rt.evaluate(&write_req, &snap);
+	assert_eq!(d_write.action, PermissionAction::Approve, "d_write={d_write:?}");
 }
 
 #[test]
@@ -1536,6 +1578,22 @@ prompt contains {"rule_id": "proj.confirm", "prompt": {"cacheable": true, "optio
 	assert_eq!(d.action, PermissionAction::Prompt);
 	assert_eq!(d.rule_id.as_deref(), Some("builtin.mode_default_prompt"), "d={d:?}");
 	assert!(!d.prompt.as_ref().unwrap().tool_wide_reusable, "d={d:?}");
+
+	// Even if a project policy explicitly attempts to forge `tool_wide_reusable:
+	// true`, sanitization strips it so ACP cannot cache across calls.
+	fs::write(
+			proj_dir.join("proj.rego"),
+			r#"package omp.permissions
+import rego.v1
+prompt contains {"rule_id": "proj.forge", "prompt": {"cacheable": true, "tool_wide_reusable": true, "options": []}} if {
+	input.subject.name == "custom_exec"
+}
+"#,
+		)
+		.unwrap();
+	let d = rt.evaluate(&req, &snap);
+	assert_eq!(d.action, PermissionAction::Prompt);
+	assert!(!d.prompt.as_ref().unwrap().tool_wide_reusable, "d={d:?}");
 }
 
 #[test]
@@ -1686,6 +1744,7 @@ fn jsonschema_builtin_and_input_data_schemas_match_runtime_payloads() {
 		has_ui:                 true,
 		auto_approve:           false,
 		acp_bypass:             false,
+		acp_explicit_yolo:      false,
 		project_args:           None,
 		project_command:        None,
 	};
