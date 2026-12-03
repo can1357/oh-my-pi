@@ -144,6 +144,7 @@ const PARSE_DEPS: ParseDeps = {
 const REQUIRED_VALUE_ERRORS: Readonly<Record<string, string>> = {
 	"--goal": "--goal requires an objective.",
 	"--preset": "--preset requires a preset name.",
+	"--session-id": "--session-id requires a session id.",
 };
 
 const WINDOWS_PATH_VALUE_FLAGS: Readonly<Record<string, true>> = {

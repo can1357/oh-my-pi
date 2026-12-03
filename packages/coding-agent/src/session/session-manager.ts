@@ -116,6 +116,7 @@ import {
 	type PickerListing,
 	resolveExplicitSessionId,
 	type SessionContinuation,
+	SessionIdError,
 	type SessionInfo,
 } from "./session-listing";
 import {
@@ -2388,7 +2389,17 @@ export class SessionManager {
 		}
 	}
 
-	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
+	/**
+	 * Start a new, empty session. `refuseHeldId` is for the constructors that take a caller-chosen
+	 * `options.sessionId`: the caller checked the id, but another process may have claimed it since.
+	 * @throws SessionIdError when `refuseHeldId` is set and another live process holds the id, before anything is
+	 *   written.
+	 */
+	#resetToNewSession(
+		options?: NewSessionOptions,
+		forcedSessionFile?: string,
+		refuseHeldId = false,
+	): string | undefined {
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
@@ -2447,6 +2458,10 @@ export class SessionManager {
 				forcedSessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 			this.#claimSession({ draftCwd: this.#cwd, draftDirectories: this.#additionalDirectories });
+			// Refused as the check refuses a held id, rather than moved to a new id at the first write.
+			if (refuseHeldId && this.#sessionClaim && !this.#sessionClaim.release) {
+				throw new SessionIdError(`Session id ${this.#sessionId} is already in use.`);
+			}
 			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;
@@ -4704,6 +4719,7 @@ export class SessionManager {
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
 	 * @param options.sessionId Id in place of a minted one (see {@link NewSessionOptions.sessionId}).
+	 * @throws SessionIdError when another live process holds `options.sessionId`.
 	 */
 	static create(
 		cwd: string,
@@ -4713,7 +4729,7 @@ export class SessionManager {
 	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#resetToNewSession(options);
+		manager.#resetToNewSession(options, undefined, options?.sessionId !== undefined);
 		return manager;
 	}
 
@@ -4747,6 +4763,7 @@ export class SessionManager {
 	 * auto-named `<timestamp>_<id>.jsonl` in `sessionDir`). Artifacts are copied
 	 * recursively by default; nested agents that deliberately share their parent's
 	 * artifact root may disable this with `copyArtifacts: false`.
+	 * @throws SessionIdError when another live process holds `options.sessionId`, before the fork is written.
 	 */
 	static async forkFrom(
 		sourcePath: string,
@@ -4791,6 +4808,7 @@ export class SessionManager {
 				sessionId: options?.sessionId,
 			},
 			options?.sessionFile,
+			options?.sessionId !== undefined,
 		);
 		manager.#header.title = sourceHeader?.title;
 		manager.#header.titleSource = sourceHeader?.titleSource;

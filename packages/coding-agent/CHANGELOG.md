@@ -9,6 +9,8 @@
 ### Fixed
 
 - Tool approvals answered in an ACP client are now saved in the session file like terminal approvals, so `omp stats` and session observers can see them and tell when a session is waiting on the client's permission dialog
+- `--session-id` now exits with a usage error when given without a value or a flag-looking value, when paired with `--mode acp` / `omp acp`, or when paired with `--goal` for an already-stored session ID
+- A launch with a new `--session-id` (also with `--fork`) that another omp process claims first while it starts now fails with `Session id <id> is already in use.`, as a launch that finds the ID claimed does, instead of saving the conversation under a random ID
 
 ## [19.4.2] - 2026-12-03
 

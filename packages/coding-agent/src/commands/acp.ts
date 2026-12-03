@@ -30,6 +30,13 @@ export default class Acp extends Command {
 		if (!terminalAuth) {
 			parsed.mode = "acp";
 		}
-		await runRootCommand(parsed, args);
+		try {
+			await runRootCommand(parsed, args);
+		} catch (error) {
+			if (reportCliUsageError(error)) {
+				process.exit(2);
+			}
+			throw error;
+		}
 	}
 }
