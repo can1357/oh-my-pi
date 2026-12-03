@@ -1,4 +1,5 @@
 import * as url from "node:url";
+import { isFullyQualifiedPath } from "@oh-my-pi/pi-utils";
 import { isVideoPath } from "../../../utils/video-preview";
 
 /** Live composer state the TSP layout shows; the interactive host wires {@link CustomEditor.composerState}. */
@@ -43,12 +44,6 @@ const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
  * e.g. macOS's `Screenshot 2026-12-02\, at 1.28.04 PM.png`). `\` before anything else is kept.
  */
 const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
-
-/**
- * Drive-letter or UNC root: every `\` is a separator, even after a `/` root (`C:/Photos\#2026\shot.png`),
- * never a shell escape.
- */
-const WINDOWS_ROOTED_PATH_REGEX = /^(?:[A-Za-z]:[\\/]|\\\\)/;
 
 const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 
@@ -116,7 +111,10 @@ function normalizePastedPath(path: string): string {
 			}
 		}
 	}
-	if (WINDOWS_ROOTED_PATH_REGEX.test(unquoted)) return unquoted;
+	// Drive-letter or UNC root (`C:\`, `C:/`, `\\server`, `//server`): every `\` is a separator, even after a
+	// `/` root (`C:/Photos\#2026\shot.png`), so the path stays literal. Unless shell-escaped: `printf %q`
+	// doubles every `\` (`C:\\Photos\\My\ Shot.png`), and a literal path never holds `\\` past its root.
+	if (isFullyQualifiedPath(unquoted, "win32") && !unquoted.includes("\\\\", 2)) return unquoted;
 	return (unquoted.startsWith("\\~/") ? unquoted.slice(1) : unquoted).replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1");
 }
 
