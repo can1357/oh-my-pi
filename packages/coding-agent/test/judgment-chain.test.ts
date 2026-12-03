@@ -1017,6 +1017,24 @@ describe("ChainJudge", () => {
 			expect(result.usage.cost.total).toBeCloseTo(ROUTED_JUDGE.cost.input);
 		});
 
+		it("is priced at the served model's declared free rates", async () => {
+			const free = {
+				...ONLINE,
+				provider: "bifrost",
+				id: "free/free-model",
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				pricingStatus: "free",
+			} as Model<Api>;
+			const find = ModelRegistry.prototype.find;
+			vi.spyOn(ModelRegistry.prototype, "find").mockImplementation(function (this: ModelRegistry, provider, id) {
+				return provider === free.provider && id === free.id ? free : find.call(this, provider, id);
+			});
+			servedBy("free-model", { provider: "free", model: "free-model" });
+			const result = await judgeRouted();
+			expect(result.gatewayRoute).toEqual({ provider: "free", model: "free-model" });
+			expect(result.usage.cost.total).toBe(0);
+		});
+
 		it("is priced at the requested model's rates when the gateway reports no route", async () => {
 			servedBy("judge");
 			const result = await judgeRouted();
