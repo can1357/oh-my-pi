@@ -275,9 +275,13 @@ afterAll(async () => {
 
 it("routes always-ask write approval to ACP and remembers allow_always for the session", async () => {
 	const requests: Array<{ call: ClientBridgePermissionToolCall; options: ClientBridgePermissionOption[] }> = [];
+	const terminals: string[] = [];
 	const bridge: ClientBridge = {
 		capabilities: { requestPermission: true },
 		isToolCallPublished: id => id === "write-1" || id === "write-2",
+		async finishPermissionToolCall(id) {
+			terminals.push(id);
+		},
 		async requestPermission(call, options) {
 			requests.push({ call, options });
 			return selected("allow_always");
@@ -324,6 +328,7 @@ it("routes always-ask write approval to ACP and remembers allow_always for the s
 		"Always allow in this session",
 	);
 	expect(waitForUser).toHaveBeenCalledTimes(1);
+	expect(terminals).toEqual([]);
 });
 
 it("includes title and kind for a coordination write suppressed from the ACP tool stream", async () => {
@@ -423,6 +428,164 @@ it("includes fallback metadata for an unpublished advisor-loop call", async () =
 	await advisor.prompt("Read the file");
 	expect(bridge.requests).toHaveLength(1);
 	expect(bridge.requests[0]).toMatchObject({ toolCallId: "advisor-read", title: "read: Advisor.txt", kind: "read" });
+});
+
+it.each([
+	["coordination", "allow_once", "completed"],
+	["coordination", "reject_once", "failed"],
+	["nested", "allow_once", "completed"],
+	["nested", "reject_once", "failed"],
+	["nested", "cancelled", "failed"],
+] as const)("finishes a permission-only %s call after %s", async (kind, decision, status) => {
+	const updates: Array<{ id: string; status: string }> = [];
+	const bridge = makeBridge(decision === "cancelled" ? { outcome: "cancelled" } : selected(decision));
+	bridge.finishPermissionToolCall = async (id, value) => {
+		updates.push({ id, status: value });
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const nativeWrite = new WriteTool(makeToolSession(bridge));
+	const execute = spyOn(nativeWrite, "execute").mockResolvedValue({
+		content: [{ type: "text", text: "hidden output" }],
+		details: {},
+	});
+	const fakeWrite = Object.assign(makeFakeTool("write"), {
+		parameters: type({ path: "string", content: "string" }),
+		loadMode: "discoverable" as const,
+	});
+	const wrapped = new ExtensionToolWrapper(
+		kind === "coordination" ? (nativeWrite as AgentTool) : (fakeWrite as AgentTool),
+		runner,
+	);
+	if (kind === "coordination") {
+		await createSession([wrapped], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+			loopSteeringSignal: new AbortController().signal,
+			toolContextSettings: settings,
+			responses: [
+				toolCallResponse("hidden", "write", { path: "agent://peer", content: "hello" }),
+				{ content: ["done"] },
+			],
+		});
+		await session!.setActiveToolsByName(["write"]);
+		await session!.prompt("Write to peer");
+	} else {
+		const commands = commandState([wrapped as AgentTool], () => false);
+		commands.mountedNames.add("write");
+		await createSession([], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "yolo", "tools.approval": { write: "prompt" } },
+		});
+		const call = dispatchToolCommand(commands, "write", { path: "Nested.txt", content: "hello" }, "outer:cmd:0");
+		if (decision === "cancelled") await expect(call).rejects.toThrow("Permission request cancelled");
+		else await call;
+	}
+	expect(bridge.requests).toHaveLength(1);
+	expect(updates).toEqual([{ id: kind === "coordination" ? "hidden" : "outer:cmd:0", status }]);
+	if (kind === "coordination") expect(execute).toHaveBeenCalledTimes(decision === "allow_once" ? 1 : 0);
+	else expect(fakeWrite.executeCalls).toBe(decision === "allow_once" ? 1 : 0);
+	execute.mockRestore();
+});
+
+it("finishes an approved permission-only call only after execution fails", async () => {
+	const bridge = makeBridge();
+	const updates: string[] = [];
+	bridge.finishPermissionToolCall = async (_id, status) => {
+		updates.push(status);
+	};
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const held = Promise.withResolvers<void>();
+	const opened = Promise.withResolvers<void>();
+	const write = {
+		...makeFakeTool("write"),
+		async execute() {
+			opened.resolve();
+			await held.promise;
+			return { content: [{ type: "text" as const, text: "private error" }], isError: true };
+		},
+	};
+	await createSession([new ExtensionToolWrapper(write, runner)], {
+		bridge,
+		extensionRunner: runner,
+		settings: { "tools.approvalMode": "always-ask" },
+	});
+	await session!.setActiveToolsByName(["write"]);
+	const call = run("write", { path: "test.txt" });
+	await withTimeout(opened.promise, 1000, "tool did not start");
+	expect(updates).toEqual([]);
+	held.resolve();
+	await call;
+	expect(updates).toEqual(["failed"]);
+});
+
+it("does not wait for ACP approval observers before opening the card or running write", async () => {
+	const bridge = makeBridge();
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const held = Promise.withResolvers<void>();
+	const seen: string[] = [];
+	const hasHandlers = spyOn(runner, "hasHandlers").mockImplementation(
+		type => type === "tool_approval_requested" || type === "tool_approval_resolved",
+	);
+	const emit = spyOn(runner, "emit").mockImplementation(async event => {
+		seen.push(event.type);
+		await held.promise;
+		return undefined as never;
+	});
+	try {
+		const write = makeFakeTool("write");
+		await createSession([new ExtensionToolWrapper(write, runner)], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "always-ask" },
+		});
+		await session!.setActiveToolsByName(["write"]);
+		await withTimeout(run("write", { path: "slow.txt" }), 1000, "approval observer blocked execution");
+		expect(bridge.requests).toHaveLength(1);
+		expect(write.executeCalls).toBe(1);
+		expect(seen).toEqual(["tool_approval_requested", "tool_approval_resolved"]);
+	} finally {
+		held.resolve();
+		emit.mockRestore();
+		hasHandlers.mockRestore();
+	}
 });
 
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {

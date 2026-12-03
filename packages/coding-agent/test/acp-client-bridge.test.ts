@@ -65,3 +65,22 @@ it("cancels an ACP permission request on steer and preserves the pending tool-ca
 	await requestPermission(sparse, options);
 	expect(requests.at(-1)?.toolCall).toEqual(sparse);
 });
+
+it("finishes permission-only calls without exposing their output", async () => {
+	const updates: unknown[] = [];
+	const connection = {
+		sessionUpdate: async (value: unknown) => {
+			updates.push(value);
+		},
+	} as unknown as AgentSideConnection;
+	const bridge = createAcpClientBridge(connection, "session-1", {});
+	await bridge.finishPermissionToolCall!("nested", "completed");
+	await bridge.finishPermissionToolCall!("hidden", "failed");
+	expect(updates).toEqual([
+		{
+			sessionId: "session-1",
+			update: { sessionUpdate: "tool_call_update", toolCallId: "nested", status: "completed" },
+		},
+		{ sessionId: "session-1", update: { sessionUpdate: "tool_call_update", toolCallId: "hidden", status: "failed" } },
+	]);
+});

@@ -38,7 +38,12 @@ export function createAcpClientBridge(
 		requestPermission: true,
 	};
 
-	const bridge: ClientBridge = { capabilities, deferAgentInitiatedTurns: true };
+	const bridge: ClientBridge = {
+		capabilities,
+		deferAgentInitiatedTurns: true,
+		finishPermissionToolCall: (toolCallId, status) =>
+			connection.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call_update", toolCallId, status } }),
+	};
 
 	if (capabilities.readTextFile) {
 		bridge.readTextFile = async params => {

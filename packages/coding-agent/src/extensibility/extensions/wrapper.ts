@@ -9,7 +9,7 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { logger, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
@@ -37,6 +37,7 @@ import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { extractPermissionLocations, PERMISSION_OPTIONS } from "../../session/acp-permission-gate";
+import type { ClientBridge } from "../../session/client-bridge";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
@@ -261,15 +262,32 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
-		return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
+		const permissionOnly: { bridge?: ClientBridge } = {};
+		let status: "completed" | "failed" = "failed";
+		try {
+			const result = await withToolApprovalScope(() =>
+				this.#execute(toolCallId, params, signal, onUpdate, context, permissionOnly),
+			);
+			status = result.isError ? "failed" : "completed";
+			return result;
+		} finally {
+			if (permissionOnly.bridge?.finishPermissionToolCall) {
+				try {
+					await permissionOnly.bridge.finishPermissionToolCall(toolCallId, status);
+				} catch (error) {
+					logger.warn("Failed to finish ACP permission-only tool call", { toolCallId, error: String(error) });
+				}
+			}
+		}
 	}
 
 	async #execute(
 		toolCallId: string,
 		params: Static<TParameters>,
-		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
-		context?: AgentToolContext,
+		signal: AbortSignal | undefined,
+		onUpdate: AgentToolUpdateCallback<TDetails, TParameters> | undefined,
+		context: AgentToolContext | undefined,
+		permissionOnly: { bridge?: ClientBridge },
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		// The agent loop emits `tool_call` at arg-prep time (session
 		// `beforeToolCall` wiring) so a handler revision lands before concurrency
@@ -466,6 +484,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				await untilAborted(signal, () => this.runner.waitForToolApprovalPreview(toolCallId));
 			}
 
+			// Provider safety checks fail closed without an interactive prompt. Unlike
+			// ordinary tier approval, no setting or yolo mode may bypass this gate.
+			const bridge = this.runner.clientBridge;
+			const usePermission =
+				bridge?.capabilities.requestPermission &&
+				bridge.requestPermission &&
+				approvalMode !== "always-ask-cached" &&
+				resolved.source !== "restriction" &&
+				pendingSafetyChecks.length === 0;
 			const hasApprovalHandlers =
 				this.runner.hasHandlers("tool_approval_requested") || this.runner.hasHandlers("tool_approval_resolved");
 			const sessionId = context?.sessionManager?.getSessionId() ?? "";
@@ -477,7 +504,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 			});
 			if (hasApprovalHandlers) {
-				await this.runner.emit({
+				const requested = this.runner.emit({
 					type: "tool_approval_requested",
 					sessionId,
 					toolName: this.tool.name,
@@ -485,6 +512,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 					approvalMode,
 				});
+				if (usePermission)
+					void requested.catch(error =>
+						logger.warn("Failed to emit ACP approval event", { toolCallId, error: String(error) }),
+					);
+				else await requested;
 			}
 
 			const emitApprovalResolved = async (approved: boolean, reason?: string) => {
@@ -495,7 +527,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					...(reason ? { reason } : {}),
 				});
 				if (!hasApprovalHandlers) return;
-				await this.runner.emit({
+				const resolution = this.runner.emit({
 					type: "tool_approval_resolved",
 					sessionId,
 					toolName: this.tool.name,
@@ -503,17 +535,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					approved,
 					...(reason ? { reason } : {}),
 				});
+				if (usePermission)
+					void resolution.catch(error =>
+						logger.warn("Failed to emit ACP approval event", { toolCallId, error: String(error) }),
+					);
+				else await resolution;
 			};
 
-			// Provider safety checks fail closed without an interactive prompt. Unlike
-			// ordinary tier approval, no setting or yolo mode may bypass this gate.
-			const bridge = this.runner.clientBridge;
-			const usePermission =
-				bridge?.capabilities.requestPermission &&
-				bridge.requestPermission &&
-				approvalMode !== "always-ask-cached" &&
-				resolved.source !== "restriction" &&
-				pendingSafetyChecks.length === 0;
 			if (!this.runner.hasUI() && !usePermission) {
 				const reason = "no interactive UI available";
 				await emitApprovalResolved(false, reason);
@@ -596,8 +624,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							editTargets?.length && !(published && call?.intent?.trim())
 								? `edit: ${editTargets.join(", ")}`
 								: undefined;
-						const request = (steeringSignal: AbortSignal | undefined) =>
-							bridge.requestPermission!(
+						const request = (steeringSignal: AbortSignal | undefined) => {
+							if (!published) permissionOnly.bridge = bridge;
+							return bridge.requestPermission!(
 								{
 									toolCallId,
 									status: "pending",
@@ -611,6 +640,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								signal,
 								steeringSignal,
 							);
+						};
 						const outcome = this.runner.requestAcpPermission
 							? await this.runner.requestAcpPermission(signal, context, request)
 							: await this.runner.waitForUser(() => request(undefined));
