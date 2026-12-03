@@ -373,7 +373,8 @@ export class TranscriptPresenter {
 	/**
 	 * Under the automatic rule (`display.autoCollapseToolActivity`), fold the settled turns above
 	 * the `display.autoCollapseKeepTurns` most recent prompts into one `Worked for … · N turns` row: their
-	 * prompts, span rows and replies stow behind it, and an earlier row the run reaches gives way
+	 * prompts, span rows and replies stow behind it (a subagent's assignment stays drawn and the
+	 * row starts under it), and an earlier row the run reaches gives way
 	 * to one standing for all of it. A span row the user opened folds again with its turn. A turn
 	 * still running work or ended by an error stays drawn and splits the run; a folded-turns
 	 * row the user opened leaves the history as it is.
@@ -394,6 +395,8 @@ export class TranscriptPresenter {
 		interface Turn {
 			readonly blocks: TranscriptBlock[];
 			readonly row?: EarlierRow;
+			/** Opened by a subagent's assignment, which stays drawn: the fold starts under it. */
+			readonly assignment?: boolean;
 			stays: boolean;
 		}
 		const turns: Turn[] = [];
@@ -404,7 +407,10 @@ export class TranscriptPresenter {
 				current = undefined;
 				turns.push({ blocks: [block], row, stays: false });
 			} else if (isPrompt(block)) {
-				current = { blocks: [block], stays: false };
+				const entry = this.transcriptEntry(block);
+				const assignment =
+					entry?.kind === "message" && entry.message.role === "user" && entry.message.attribution === "agent";
+				current = { blocks: assignment ? [] : [block], assignment, stays: false };
 				turns.push(current);
 			} else if (current !== undefined) {
 				current.blocks.push(block);
@@ -425,8 +431,10 @@ export class TranscriptPresenter {
 			run = [];
 		};
 		for (const turn of turns) {
-			if (turn.stays) finish();
-			else run.push(turn);
+			// An assignment drawn in the middle splits the run, so no row stands above it. One whose
+			// turn a row below it already stands for adds no turn.
+			if (turn.stays || turn.assignment) finish();
+			if (!turn.stays && (!turn.assignment || turn.blocks.length > 0)) run.push(turn);
 		}
 		finish();
 		return units;

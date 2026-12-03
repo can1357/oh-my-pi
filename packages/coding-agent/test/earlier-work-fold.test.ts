@@ -13,6 +13,8 @@ import { YAML } from "bun";
 import { Settings } from "../src/config/settings";
 import { cfgDisplayAutoCollapseKeepTurns } from "../src/modes/settings";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
+import { UiHelpers } from "../src/modes/utils/ui-helpers";
+import type { SessionContext } from "../src/session/session-context";
 import { initTheme } from "../src/ui/theme/service";
 import { nativeShell } from "./helpers/native-shell";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
@@ -422,5 +424,34 @@ describe("folded turns", () => {
 			typeof node.p.meta === "string" && /^\d+ turns?$/.test(node.p.meta) ? [node.p.meta] : [],
 		);
 		expect(metas).toEqual([expect.stringContaining("3 turns")]);
+	});
+
+	it("keeps a subagent's assignment drawn above the row when its view replays", () => {
+		const ctx = autoCtx(3);
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		const assignment = {
+			role: "user",
+			content: Array.from({ length: 40 }, (_, i) => `assignment-line-${i}`).join("\n"),
+			attribution: "agent",
+			timestamp: 1,
+		} as AgentMessage;
+		const turns = ["one", "two", "three", "four"].flatMap(name => [
+			prompt(`prompt-${name}`),
+			reply(`answer-${name}`),
+		]);
+		// Opening a subagent's view replays its session, folding turn by turn.
+		helpers.renderSessionContext({ messages: [assignment, reply("answer-input"), ...turns] } as SessionContext);
+
+		const rows = renderTranscript(ctx);
+		const input = rows.findIndex(row => row.includes("assignment-line-0"));
+		expect(earlierRows(ctx)).toHaveLength(1);
+		expect(earlierRows(ctx)[0]).toContain("2 turns");
+		expect(input).toBeGreaterThanOrEqual(0);
+		expect(input).toBeLessThan(rows.findIndex(row => TURNS_ROW.test(row)));
+		expect(shows(ctx, "answer-input")).toBe(false);
+		expect(shows(ctx, "prompt-one")).toBe(false);
+		// The kept turns count from the end, the open one included.
+		for (const name of ["two", "three", "four"]) expect(shows(ctx, `answer-${name}`)).toBe(true);
 	});
 });
