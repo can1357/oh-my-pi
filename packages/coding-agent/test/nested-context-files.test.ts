@@ -43,6 +43,9 @@ describe("Nested context files", () => {
 			"pkg/src/a.ts": "export const a = 1;\n",
 			"pkg/node_modules/dep/AGENTS.md": "DEP-RULES",
 			"pkg/node_modules/dep/index.js": "module.exports = 1;\n",
+			"cased/AGENTS.md": "CASED-RULES",
+			"cased/Node_Modules/dep/AGENTS.md": "CASED-DEP-RULES",
+			"cased/Node_Modules/dep/index.js": "module.exports = 1;\n",
 			".hidden/AGENTS.md": "HIDDEN-RULES",
 			".hidden/notes.txt": "hidden\n",
 			"imports/AGENTS.md": "IMPORTS-RULES\n@notes.md\n",
@@ -201,8 +204,11 @@ describe("Nested context files", () => {
 
 	it("skips dependency and hidden directories but not their parents", async () => {
 		const session = await open();
-		const contexts = await drive(session, [[read("pkg/node_modules/dep/index.js"), read(".hidden/notes.txt")]]);
+		const contexts = await drive(session, [
+			[read("pkg/node_modules/dep/index.js"), read("cased/Node_Modules/dep/index.js"), read(".hidden/notes.txt")],
+		]);
 		expect(contexts[1]).toContain("PKG-RULES");
+		expect(contexts[1]).toContain("CASED-RULES");
 		expect(contexts[1]).not.toContain("DEP-RULES");
 		expect(contexts[1]).not.toContain("HIDDEN-RULES");
 	});

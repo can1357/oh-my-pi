@@ -199,6 +199,7 @@ async function governingDir(target: string): Promise<string> {
 /**
  * Directories strictly below `cwd`, from the shallowest down to `dir`. Stops at a dependency
  * (`node_modules`) or hidden directory: files at or below one are not the project's instructions.
+ * `node_modules` matches in any case, since a case-insensitive filesystem resolves any spelling.
  */
 function governingScopes(cwd: string, dir: string): string[] {
 	const relative = relativePathWithinNormalizedRoot(cwd, dir);
@@ -206,7 +207,7 @@ function governingScopes(cwd: string, dir: string): string[] {
 	const scopes: string[] = [];
 	let scope = cwd;
 	for (const segment of relative.split(path.sep)) {
-		if (segment === "node_modules" || segment.startsWith(".")) break;
+		if (segment.toLowerCase() === "node_modules" || segment.startsWith(".")) break;
 		scope = path.join(scope, segment);
 		scopes.push(scope);
 	}
