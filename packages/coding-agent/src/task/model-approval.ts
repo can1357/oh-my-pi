@@ -342,8 +342,9 @@ const advertisementCache = new WeakMap<Settings, ApprovalCacheKey & AdvertisedGr
 
 /**
  * Each granting role value as a selector a caller can send; globs and `@default` are omitted.
- * Provider-qualified values are shown as written. Only bare values or role-valued allowlists
- * need the full catalog, and their cached expansion is invalidated with that catalog.
+ * Provider-qualified values are shown as written. Only bare values, values ending in a level
+ * suffix (which may be a catalog literal) or role-valued allowlists need the full catalog, and
+ * their cached expansion is invalidated with that catalog.
  */
 function advertisedGrants(
 	settings: Settings,

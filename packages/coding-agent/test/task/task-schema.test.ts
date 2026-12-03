@@ -232,16 +232,16 @@ describe("task spawn validation", () => {
 		}
 	});
 
-	it("advertises provider-qualified role values as written and omits globs, without consulting the model registry", async () => {
+	it("advertises unsuffixed provider-qualified role values as written and omits globs, without consulting the model registry", async () => {
 		mockDiscovery([]);
 		const session = createSession({
 			"task.perCallModel": "on",
-			modelRoles: { review: " mock/second:high, mock/*, mock/first, mock/* ", onlyGlobs: "mock/*" },
+			modelRoles: { review: " mock/second, mock/*, mock/first, mock/* ", onlyGlobs: "mock/*" },
 		});
 		const catalogLookup = vi.fn(() => [{ provider: "mock", id: "registry-expanded" }]);
 		Object.assign(session, { modelRegistry: { getAll: catalogLookup, getAvailable: catalogLookup } });
 		const text = (await TaskTool.create(session)).description;
-		expect(text).toContain("`@review` → `mock/second:high`, `mock/first`");
+		expect(text).toContain("`@review` → `mock/second`, `mock/first`");
 		expect(text).not.toContain("mock/*");
 		expect(text).not.toContain("`@onlyGlobs`");
 		expect(catalogLookup).not.toHaveBeenCalled();
