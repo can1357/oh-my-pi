@@ -60,7 +60,7 @@ function tryCurlyQuoteVariant(filePath: string): string {
  * Characters a terminal backslash-escapes when it pastes or drops a path (bash `printf %q`'s set,
  * e.g. macOS's `Screenshot 2026-12-02\, at 1.28.04 PM.png`). `\` before anything else is kept.
  */
-export const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
+const SHELL_ESCAPED_PATH_CHAR_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`,#=^~:])/g;
 
 /**
  * Shell-unescaped form of the raw `filePath` (`\\Shot\,draft.png` → `\Shot,draft.png`), read before

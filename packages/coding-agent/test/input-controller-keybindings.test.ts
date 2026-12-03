@@ -259,6 +259,7 @@ describe("InputController keybinding setup", () => {
 			"/shots\\#draft\\image.png",
 			"shots\\,draft\\image.png",
 			"\\shots\\,draft\\image.png",
+			"shots\\,draft.png",
 		]) {
 			const t = createContext();
 			deliverPastesToComposer(t);

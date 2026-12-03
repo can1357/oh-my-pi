@@ -1,5 +1,4 @@
 import * as url from "node:url";
-import { SHELL_ESCAPED_PATH_CHAR_REGEX } from "../../../tools/path-utils";
 import { isVideoPath } from "../../../utils/video-preview";
 
 const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
@@ -7,6 +6,13 @@ const BRACKETED_IMAGE_PATH_REGEX = /\.(?:png|jpe?g|gif|webp)$/i;
 const URI_SCHEME_REGEX = /^[a-z][a-z0-9+.-]*:/i;
 
 const FILE_URI_REGEX = /^file:\/\//i;
+
+/**
+ * Shell escapes before whitespace, quotes, brackets and shell metacharacters. `,`, `#`, `=`, `^`, `~` and `:`
+ * are left out: a Windows path component may start with them (`shots\,draft.png`), so a `\` before one counts
+ * as a separator here, and lookup tries the path both ways.
+ */
+const SHELL_METACHAR_ESCAPE_REGEX = /\\([\\\s'"()[\]{}&;<>|?*!$`])/g;
 
 /**
  * Alternation of the filesystem prefixes that make a path unambiguously
@@ -79,8 +85,9 @@ function normalizePastedPath(path: string): string {
 function isExplicitPastedPath(path: string): boolean {
 	if (ABSOLUTE_PATH_PREFIX_REGEX.test(path) || /^\.\.?[\\/]/.test(path)) return true;
 	if (URI_SCHEME_REGEX.test(path)) return false;
-	// A `\` left after shell unescaping is a Windows separator (`shots\draft.png`); `Shot\ 1.png` is an escaped name.
-	return path.replace(SHELL_ESCAPED_PATH_CHAR_REGEX, "$1").includes("\\");
+	// A `\` left after unescaping shell metacharacters is a Windows separator (`shots\,draft.png`);
+	// `Shot\ 1.png` is an escaped name.
+	return path.replace(SHELL_METACHAR_ESCAPE_REGEX, "$1").includes("\\");
 }
 
 /** A pasted local image or video can become a vision-ready image attachment. */
