@@ -4,8 +4,8 @@
 
 ### Added
 
-- In a Tern pane, Stencil services (Spotlight, `omp stream`, `omp clip`, `omp skill`) use the Stencil account Tern is signed in to when omp has no Stencil `/login` or `STENCIL_API_KEY`; Tern keeps the refresh token and hands omp short-lived access tokens.
 - New `tui.vimDeleteToClipboard` setting copies unnamed Vim deletes, changes and Visual puts to the system clipboard, as in Vim with `clipboard=unnamed`; named and black-hole deletes still don't ([#21274](https://github.com/can1357/oh-my-pi/pull/21274) by [@piqusy](https://github.com/piqusy))
+- In a Tern pane, Stencil services (Spotlight, `omp stream`, `omp clip`, `omp skill`) use the Stencil account Tern is signed in to when omp has no Stencil `/login` or `STENCIL_API_KEY`; Tern keeps the refresh token and hands omp short-lived access tokens.
 
 ### Fixed
 
