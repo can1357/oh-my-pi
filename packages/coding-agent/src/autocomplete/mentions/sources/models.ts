@@ -9,7 +9,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
-import { resolveConfiguredModelPatterns } from "../../../config/model-resolver";
+import { bindConfiguredLeaf, resolveRoleChainLeaves } from "../../../config/model-resolver";
 import {
 	buildSearchAffinity,
 	buildSessionModelScope,
@@ -30,7 +30,6 @@ import {
 	type ModelMentionModifiers,
 	modelMentionDisplayName,
 	modelMentionName,
-	parseModelMentionModifier,
 	withMentionModifiers,
 } from "../../../session/model-mention-syntax";
 import { AUTO_THINKING } from "../../../thinking/levels";
@@ -235,22 +234,21 @@ function roleTypedSuffix(q: MentionQuery): string | undefined {
 	return q.modelSuffix.literal.slice(q.query.trim().length) || undefined;
 }
 
-/** Find the first configured exact model identity, peeling recognized modifier tails as the registry does. */
+/**
+ * Find the display model for a `^@role` row by walking the chain from the role alias
+ * itself — the same root `ModelMentionRegistry` uses when the mention resolves, so a
+ * cycle in the role graph substitutes the same priority defaults in both places.
+ * Leaves bind through the shared configured-leaf binder, so the row can never
+ * advertise a model strict parsing would reject at accept time.
+ */
 function roleTarget(
-	value: string,
+	role: string,
 	source: ModelBrowserSource,
 	items: ReadonlyMap<string, ModelBrowserItem>,
 ): ModelBrowserItem | undefined {
-	for (const pattern of resolveConfiguredModelPatterns(value, source)) {
-		let base = pattern;
-		for (let round = 0; round <= 4; round++) {
-			const item = items.get(base);
-			if (item) return item;
-			if (round === 4) break;
-			const colon = base.lastIndexOf(":");
-			if (colon <= 0 || !parseModelMentionModifier(base.slice(colon + 1))) break;
-			base = base.slice(0, colon);
-		}
+	for (const leaf of resolveRoleChainLeaves(`@${role}`, source) ?? []) {
+		const binding = bindConfiguredLeaf(leaf.pattern, selector => items.get(selector));
+		if (binding) return binding.target;
 	}
 	return undefined;
 }
@@ -430,7 +428,7 @@ export class ModelsMentionSource implements MentionSource {
 			const configured = roleMention ? this.#host.source.getModelRole(role) : undefined;
 			const assignment = roleMention ? undefined : scope.roles[role];
 			const browserItem = roleMention
-				? configured && roleTarget(configured, this.#host.source, roleItemBySelector)
+				? configured && roleTarget(role, this.#host.source, roleItemBySelector)
 				: assignment && itemBySelector.get(`${assignment.model.provider}/${assignment.model.id}`);
 			if (!browserItem) continue;
 			const selector = browserItem.selector;

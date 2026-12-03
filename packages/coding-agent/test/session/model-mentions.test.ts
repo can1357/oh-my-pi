@@ -431,4 +431,14 @@ describe("model mentions", () => {
 		expect(projectMentions(roleRegistry, "^@worker")).toBe("^@worker");
 		expect(projectMentions(roleRegistry, "^@worker:high")).toBe(tag("m1", "R One · high"));
 	});
+
+	test("leaves bind in the configured-selector grammar before any override settles", () => {
+		// `off` is a valid configured thinking level but no mention modifier: the leaf must
+		// still bind its base model. Typing `:high` then settles the effort on `d/r` rather
+		// than skipping to the fallback model the user ordered second; the bare mention
+		// stays literal because `off` cannot be represented, never switching models either.
+		const roleRegistry = mentionRegistry(session, () => [], { worker: "d/r:off,openai/g:high" });
+		expect(projectMentions(roleRegistry, "^@worker")).toBe("^@worker");
+		expect(projectMentions(roleRegistry, "^@worker:high")).toBe(tag("m1", "R One · high"));
+	});
 });
