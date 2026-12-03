@@ -11,6 +11,7 @@ import {
 	type TabSnapshot,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
+import { relayNativeHostLauncher } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-host-manifest";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as windowsDiscovery from "@oh-my-pi/pi-coding-agent/tools/browser/relay/windows-discovery";
 import * as networking from "@oh-my-pi/pi-coding-agent/tools/browser/relay/wsl-networking";
@@ -20,6 +21,7 @@ import { getTab, releaseTab, type TabSession } from "@oh-my-pi/pi-coding-agent/t
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { getBrowserRelayInstallRegistryFile } from "@oh-my-pi/pi-utils/dirs";
+import { rejectionOf } from "../helpers/rejection";
 import { type FakeAnswer, type FakeDaemon, startFakeDaemon } from "./tern-fake-daemon";
 
 const PANE = 3;
@@ -347,10 +349,33 @@ describe("browser targets with the relay", () => {
 				/configure browser\.relayUrl/,
 			);
 			mode.mockReturnValue("nat");
-			await expect(invoke(tool, { action: "targets", app: "relay" })).rejects.toThrow(/No local omp browser relay/);
+			await expect(invoke(tool, { action: "targets", app: "relay" })).rejects.toThrow(/No omp browser relay found/);
 			expect(windows).toHaveBeenCalledTimes(2);
 		} finally {
 			for (const host of hosts) host.stop();
+		}
+	});
+
+	it("says whether the relay's native host is installed when no relay is found", async () => {
+		const home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-absent-"));
+		spyOn(os, "homedir").mockReturnValue(home);
+		// Mirrored WSL would look for a Windows relay instead.
+		spyOn(networking, "getWslNetworkingMode").mockReturnValue(undefined);
+		try {
+			const tool = session();
+			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
+				message: expect.stringMatching(/ no native host at .* `omp browser-relay install` sets the relay up/),
+			});
+			const launcher = relayNativeHostLauncher();
+			await fs.mkdir(path.dirname(launcher), { recursive: true });
+			await Bun.write(launcher, "");
+			expect(await rejectionOf(invoke(tool, { action: "open", app: "relay" }))).toMatchObject({
+				message: expect.stringMatching(
+					/ its native host is installed\. .* run `omp browser-relay install --no-chrome` to re-register the native host, then reload the omp extension in Chrome/,
+				),
+			});
+		} finally {
+			await fs.rm(home, { recursive: true, force: true });
 		}
 	});
 

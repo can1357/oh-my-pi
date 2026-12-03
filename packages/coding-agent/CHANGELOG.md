@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the browser relay's "No local omp browser relay found" error sending agents to open Chrome when it was already open; it now says whether the relay's native host is installed and how to re-register it without restarting Chrome
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

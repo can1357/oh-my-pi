@@ -27,6 +27,11 @@ function launcherPath(dir: string, platform: NodeJS.Platform): string {
 	return path.join(dir, platform === "win32" ? "native-host.cmd" : "native-host");
 }
 
+/** The launcher every native host manifest names, written by `omp browser-relay install`. */
+export function relayNativeHostLauncher(): string {
+	return launcherPath(hostDir(), process.platform);
+}
+
 function manifestPaths(platform: NodeJS.Platform, options: RelayNativeHostOptions, dir: string): string[] {
 	const file = `${NATIVE_HOST}.json`;
 	if (platform === "win32") return [path.join(dir, file)];
