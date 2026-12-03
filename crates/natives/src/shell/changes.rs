@@ -209,7 +209,7 @@ impl Tracked {
 struct Policy {
 	privacy: Privacy,
 	tracked: Mutex<Tracked>,
-	/// Repositories [`Policy::committed`] opened, by checkout root.
+	/// Repositories [`Policy::checked_out`] opened, by checkout root.
 	repos:   Mutex<HashMap<PathBuf, GitRepo>>,
 }
 
@@ -233,18 +233,19 @@ impl Policy {
 	/// rule change invalidates its branch (including cached absences).
 	/// Preserve the pre-removal policy for reporting deletions of a whole
 	/// checkout. Unobserved topology changes are rechecked next run.
-	fn changed(&self, path: &Path, after: Option<&[u8]>) -> bool {
+	fn changed(&self, path: &Path, before: Option<&[u8]>, after: Option<&[u8]>) -> bool {
 		if path.file_name().is_some_and(|name| name == ".gitignore") {
 			self.tracked.lock().invalidate_rules(path);
 		}
-		!after.is_some_and(|after| self.committed(path, after))
+		!self.checked_out(path, before, after)
 	}
 
-	/// Whether `path` now holds exactly the blob its worktree's HEAD records:
-	/// content Git materialized (`worktree add`, clone, checkout, switch,
+	/// Whether the change left `path` as its worktree's HEAD records it: content
+	/// Git materialized or removed (`worktree add`, clone, checkout, switch,
 	/// reset, merge), not an edit, and with nothing to commit. A failed probe
 	/// counts as an edit.
-	fn committed(&self, path: &Path, after: &[u8]) -> bool {
+	fn checked_out(&self, path: &Path, before: Option<&[u8]>, after: Option<&[u8]>) -> bool {
+		// A deletion may have taken the directory with it; discovery walks up.
 		let Some(Ok(Some(found))) = path.parent().map(GitRepo::discover) else {
 			return false;
 		};
@@ -258,7 +259,7 @@ impl Policy {
 		else {
 			return false;
 		};
-		repo.head_holds(&relative, after).unwrap_or(false)
+		repo.checked_out(&relative, before, after).unwrap_or(false)
 	}
 }
 
@@ -358,7 +359,10 @@ impl ChangeSink for FileChangeSink {
 		let Some(handler) = &self.handler else {
 			return;
 		};
-		if !self.policy.changed(&path, after.as_deref()) {
+		if !self
+			.policy
+			.changed(&path, before.as_deref(), after.as_deref())
+		{
 			return;
 		}
 		let bytes = before.as_ref().map_or(0, Vec::len) + after.as_ref().map_or(0, Vec::len);
@@ -418,7 +422,10 @@ impl ChangeSink for Collected {
 	}
 
 	fn changed(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
-		if self.policy.changed(&path, after.as_deref()) {
+		if self
+			.policy
+			.changed(&path, before.as_deref(), after.as_deref())
+		{
 			self.changes.lock().extend(file_change(path, before, after));
 		}
 	}
