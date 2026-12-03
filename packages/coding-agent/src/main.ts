@@ -167,7 +167,7 @@ import {
 	cfgAutoResume,
 	cfgColorBlindMode,
 	cfgComposerShape,
-	cfgImagesAutoResize,
+	cfgImagesNoAutoResize,
 	cfgMarketplaceAutoUpdate,
 	cfgMotionResolved,
 	cfgSetupVersion,
@@ -2288,7 +2288,7 @@ export async function runRootCommand(
 				? await logger.time("processFileArguments", () => {
 						const { processFileArguments } = require("./cli/file-processor") as typeof FileProcessor;
 						return processFileArguments(initialArgs.fileArgs, {
-							autoResizeImages: cfgImagesAutoResize.get(settingsInstance),
+							autoResizeImages: !cfgImagesNoAutoResize.get(settingsInstance),
 						});
 					})
 				: undefined;
