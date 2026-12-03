@@ -606,6 +606,10 @@ remove_state() {
         # resolve it so the guard below refuses the true root instead of
         # deleting a $HOME/~ directory the install does not use.
         "~") state_root="$HOME" ;;
+        # A `~\...` prefix names a path under home with a literal backslash
+        # (CLI expandTilde rule): concatenate home with the text after `~`,
+        # before the relative-path fallback would join it as `$HOME/~\...`.
+        "~"\\*) state_root="$HOME${PI_CONFIG_DIR#"~"}" ;;
         "~"/*) state_root="$HOME/${PI_CONFIG_DIR#"~/"}" ;;
         # ~user/... is a sibling of $HOME, mirroring the CLI's expandTilde rule.
         "~"*/*) state_root="$(dirname "$HOME")/${PI_CONFIG_DIR#?}" ;;

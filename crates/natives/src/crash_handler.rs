@@ -658,14 +658,14 @@ fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
 	if let Some(rest) = config_dir.to_str().filter(|s| s.starts_with("~\\")) {
 		let mut base = home.as_os_str().to_os_string();
 		base.push(&rest[1..]);
-		return PathBuf::from(base);
+		return normalize_absolute(&PathBuf::from(base));
 	}
 	if let Ok(rest) = path.strip_prefix("~") {
-		return home.join(rest);
+		return normalize_absolute(&home.join(rest));
 	}
 	// `~user/...`: sibling of home (JS `expandTilde` rule).
 	if let Some(sibling) = tilde_user_dir(home, config_dir) {
-		return sibling;
+		return normalize_absolute(&sibling);
 	}
 	// Everything else (bare names, `~name` literals, drive-relative Windows
 	// paths): resolve against home, exactly as before.
@@ -940,6 +940,29 @@ mod tests {
 			None,
 		);
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home\\state/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_normalizes_dotdot_after_tilde_expansion() {
+		// JS `path.join` normalizes lexically: `~/link/../state` is
+		// `$HOME/state`, never `$HOME/link/../state` (which would follow a
+		// symlinked `link` outside home at write time).
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~/link/../state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/state/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_normalizes_dotdot_after_tilde_user_expansion() {
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~other/link/../state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/other/state/logs"));
 	}
 
 	#[cfg(windows)]

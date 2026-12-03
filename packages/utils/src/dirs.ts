@@ -742,7 +742,7 @@ export function getLogPath(date = new Date(), pid = process.pid): string {
  */
 export function getPluginsDir(home?: string): string {
 	if (home !== undefined && home !== RESOLVER_HOME) {
-		const expanded = expandTilde(getConfigDirName());
+		const expanded = expandTilde(getConfigDirName(), home);
 		// A qualified absolute PI_CONFIG_DIR is a full root, not a name under the home.
 		return isFullyQualifiedPath(expanded) ? path.join(expanded, "plugins") : path.join(home, expanded, "plugins");
 	}
