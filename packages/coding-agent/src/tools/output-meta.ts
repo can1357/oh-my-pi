@@ -69,13 +69,6 @@ export interface TruncationSummaryOptions {
 	totalFileLines?: number;
 }
 
-export interface TruncationTextOptions {
-	direction: "head" | "tail" | "middle";
-	totalLines?: number;
-	totalBytes?: number;
-	maxBytes?: number;
-}
-
 /**
  * Fluent builder for OutputMeta.
  *
@@ -271,51 +264,6 @@ export class OutputMetaBuilder {
 			artifactId,
 			...(artifactElidedBytes ? { artifactElidedBytes } : {}),
 			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
-		};
-
-		return this;
-	}
-
-	/** Add truncation info from truncated output text. No-op if truncation not detected. */
-	truncationFromText(text: string, options: TruncationTextOptions): this {
-		const outputLines = text.length > 0 ? text.split("\n").length : 0;
-		const outputBytes = Buffer.byteLength(text, "utf-8");
-		const totalLines = options.totalLines ?? outputLines;
-		const totalBytes = options.totalBytes ?? outputBytes;
-
-		const truncated = totalLines > outputLines || totalBytes > outputBytes || false;
-		if (!truncated) return this;
-
-		const truncatedBy: "lines" | "bytes" =
-			options.maxBytes && outputBytes >= options.maxBytes
-				? "bytes"
-				: totalBytes > outputBytes
-					? "bytes"
-					: totalLines > outputLines
-						? "lines"
-						: "bytes";
-
-		let shownStart: number;
-		let shownEnd: number;
-
-		if (options.direction === "tail") {
-			shownStart = totalLines - outputLines + 1;
-			shownEnd = totalLines;
-		} else {
-			shownStart = 1;
-			shownEnd = outputLines;
-		}
-
-		this.#meta.truncation = {
-			direction: options.direction,
-			truncatedBy,
-			totalLines,
-			totalBytes,
-			outputLines,
-			outputBytes,
-			maxBytes: options.maxBytes,
-			shownRange: { start: shownStart, end: shownEnd },
-			nextOffset: options.direction === "head" ? shownEnd + 1 : undefined,
 		};
 
 		return this;

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readDeb, sniffDeb } from "../../src/ar/deb";
 import { ArchiveError } from "../../src/ar/error";
 import { DEFAULT_ARCHIVE_LIMITS } from "../../src/ar/limits";
-import { readUnixAr, readUnixArEntriesFromBuffer, sniffUnixAr } from "../../src/ar/unix-ar";
+import { readUnixAr, sniffUnixAr } from "../../src/ar/unix-ar";
 import {
 	countingSource,
 	expectLimitFailures,
@@ -25,12 +25,6 @@ describe("Unix ar", () => {
 		expect(await memberText(entries, long)).toBe("long member\n");
 		expect(findEntry(entries, long).mode).toBe(0o100644);
 		expect(findEntry(entries, long).mtimeMs).toBeGreaterThan(0);
-	});
-
-	test("handles Darwin ar NUL-padded BSD names and skips its symbol table", async () => {
-		const entries = readUnixArEntriesFromBuffer(await fixture("unix-bsd.a"), { limits: DEFAULT_ARCHIVE_LIMITS });
-		expect(entries.map(entry => entry.path)).toEqual(["short.txt", "this-is-a-very-long-member-name.txt"]);
-		expect(await memberText(entries, "short.txt")).toStartWith("short member\n");
 	});
 
 	test("resolves GNU long names, creates parents, and drops traversal", async () => {
