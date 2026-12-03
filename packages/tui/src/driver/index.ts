@@ -14,6 +14,7 @@ import { resolveJamoWidth } from "./caps/identity";
 import type { FramePlan, InputEvent, ReplayListener, TerminalCapabilities, TerminalDriver } from "./contract";
 import { kittyPlaceholdersSupported, TerminalImages } from "./images";
 import type { CursorShape, MouseTracking, TerminalIdentity, TerminalInput, TerminalPort } from "./io";
+import { isHerdrDesktopTerminal } from "./mux/detect";
 import {
 	FrameWriter,
 	type OutputSink,
@@ -251,9 +252,12 @@ export function createTerminalDriver(
 		warp,
 		// Herdr: an alt-screen switch toggles its scrollbar gutter (#8433), changing pane width by one
 		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.
+		// Herdr desktop (herdr-core) panes set HC_TERMINAL_ID without a multiplexer identity (#21099).
 		inPlaceResize: () =>
 			forcedInPlace ??
-			((warp() && !multiplexed() && !terminal.identity.conpty) || terminal.identity.multiplexer === "herdr"),
+			((warp() && !multiplexed() && !terminal.identity.conpty) ||
+				terminal.identity.multiplexer === "herdr" ||
+				(isHerdrDesktopTerminal(env) && !multiplexed())),
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
 			resizeScrollback === "rebuild" &&
