@@ -260,6 +260,8 @@ export function defineAskCardLook(look: string, painter: Painter): void {
 defineRolePainter("col", "omp.ask.card", (node, cx): Block => ({ ...paintAskCard(node, cx), fittable: true }));
 
 function paintAskCard(node: UiNode, cx: PaintContext): Block {
+	// No free row in the dock: every look (the html form and swipe deck too) draws nothing.
+	if (cx.height === 0) return EMPTY_BLOCK;
 	const theme = cx.theme;
 	const term = termOf<{ model: AskDialogModel; look: string }>(node);
 	const look = term.look === undefined ? undefined : looks.get(term.look);
