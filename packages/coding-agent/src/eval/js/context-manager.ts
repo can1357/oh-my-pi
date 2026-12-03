@@ -37,6 +37,7 @@ import {
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
 import { updateEvalState } from "../state";
+import type { CellTouchLog } from "../touch-log";
 import {
 	type EvalDisplayOutput,
 	type EvalToolDescriptor,
@@ -72,8 +73,8 @@ export interface VmRunState {
 	onReply?: (text: string) => void;
 	/** Each file the run's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
-	/** Journal the run's own file I/O so far ({@link EvalPreludeContext.syncFileChanges}). */
-	syncFileChanges?: () => Promise<void>;
+	/** Host-side collector, never serialized into the worker. */
+	touchLog?: CellTouchLog;
 }
 
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
@@ -809,7 +810,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			onReply: pending.runState.onReply,
 			onText: pending.runState.onText,
 			onFileChange: pending.runState.onFileChange,
-			syncFileChanges: pending.runState.syncFileChanges,
+			touchLog: pending.runState.touchLog,
 			emitStatus: (event: JsStatusEvent) => {
 				trackDeferPhase(pending, event);
 				pending.runState.onDisplay?.({ type: "status", event });

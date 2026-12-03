@@ -410,7 +410,7 @@ function g4(expected: string, off: Replay, on: Replay, gold: GoldFile): boolean 
 	const embedded = ({ output }: Replay) =>
 		expected === "js-shell" &&
 		output.verdict === "js-shell" &&
-		output.strategy?.includes("embedded") &&
+		(output.strategy?.includes("embedded") ?? false) &&
 		goldPasses(output, gold.browser?.must.length ? gold.browser : gold);
 	return (
 		!off.browsed &&

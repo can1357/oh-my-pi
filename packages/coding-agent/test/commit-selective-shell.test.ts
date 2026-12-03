@@ -17,11 +17,12 @@ import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { initWorktreeFixture } from "./helpers/git-worktree";
 import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "./helpers/tcodingagen38";
+import { trackedFilesPrefix } from "./helpers/tracked-files";
 import { touchFrame } from "./fixtures/touch-wire";
 
 /** A repository with `files` committed; real path, as the shell reports paths as the kernel resolves them. */
 async function repoWith(files: Record<string, string>): Promise<string> {
-	const root = await tempDir("omp-shell-journal-repo-");
+	const root = await tempDir(trackedFilesPrefix("omp-shell-journal-repo-"));
 	await initRepo(root);
 	await commitFiles(root, files);
 	return root;
@@ -84,7 +85,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 				// The shell opened `late.txt`; the program it spawned opened `external.txt` itself.
 				"/bin/sh -c 'sleep 0.2; echo late' > late.txt",
 				"/bin/sh -c 'echo own > external.txt'",
-				// Loose files are journaled but not selected for this repo; ignored files are not journaled.
+				// Neither system scratch nor the repository's ignored files are journaled.
 				`echo scratch > '${outside}/scratch.txt'`,
 				"echo noise > build.log",
 				"echo end > zz.end",
@@ -120,9 +121,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		}
 
 		const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
-		expect(
-			await journal.snapshots(records.filter(entry => entry.path === path.join(outside, "scratch.txt"))),
-		).toEqual([{ agent: "Main", before: null, after: "scratch\n" }]);
+		expect(records.filter(entry => entry.path === path.join(outside, "scratch.txt"))).toEqual([]);
 		expect(records.filter(entry => entry.path.endsWith(".log"))).toEqual([]);
 		// The redirection's file is compared once the spawned program is done writing through it.
 		const late = records.filter(entry => entry.path === path.join(root, "late.txt"));
@@ -195,7 +194,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 				"pkg/m.py": "m\n",
 				".gitignore": "out/\n",
 			});
-			const outside = await tempDir("omp-shell-journal-outside-");
+			const outside = await tempDir(trackedFilesPrefix("omp-shell-journal-outside-"));
 			const journal = new ChangeJournal(await tempDir("omp-shell-journal-artifacts-"));
 			const script = [
 				"import os, pathlib, subprocess, sys",
@@ -242,9 +241,8 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 			expect(draft.summary()).not.toContain("Review:");
 			expect(draft.summary()).not.toContain("Unrecorded");
 			const records = (await journal.read()).filter((entry): entry is ChangeRecord => entry.type === "change");
-			expect(
-				await journal.snapshots(records.filter(entry => entry.path === path.join(outside, "scratch.txt"))),
-			).toEqual([{ agent: "Main", before: null, after: "scratch\n" }]);
+			expect(records.some(entry => entry.path === path.join(outside, "scratch.txt"))).toBe(false);
+			expect(await Bun.file(path.join(outside, "scratch.txt")).text()).toBe("scratch\n");
 			expect(records.filter(entry => entry.path.includes("/out/"))).toEqual([]);
 			const notes = records.filter(entry => entry.path === path.join(root, "notes.md"));
 			expect(await journal.snapshots(notes)).toEqual([
@@ -362,7 +360,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 	);
 
 	it("uses the destination worktree's ignore rules for writes from the main checkout", async () => {
-		await using temp = await TempDir.create("omp-shell-linked-");
+		await using temp = await TempDir.create(trackedFilesPrefix("omp-shell-linked-"));
 		const fixture = await initWorktreeFixture(temp, [{ name: "sibling", branch: "topic" }], {
 			files: { ".gitignore": "result.csv\n" },
 		});
