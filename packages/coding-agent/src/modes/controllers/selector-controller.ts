@@ -343,7 +343,7 @@ export class SelectorController {
 	 * whatever `tui.mouse` says for the session underneath.
 	 */
 	#showScreen(view: () => JSXNode, options: OverlayOptions = {}): OverlayHandle {
-		return this.ctx.shell.overlays.show(view, { ...options, mouse: "any" });
+		return this.ctx.shell.overlays.show(view, { ...options, mouse: "any", blockUnderlyingFocus: true });
 	}
 
 	/**
@@ -411,12 +411,6 @@ export class SelectorController {
 
 	#releaseMenu(kind: MenuKind, menu: OpenMenu): void {
 		if (this.#openMenus.get(kind) === menu) this.#openMenus.delete(kind);
-	}
-
-	/** Close `kind`'s menu and give the keys back to the editor area. */
-	#closeMenu(menu: OpenMenu): void {
-		menu.handle?.close();
-		this.focusActiveEditorArea();
 	}
 
 	/**
@@ -509,7 +503,6 @@ export class SelectorController {
 			.then(availableThemes => {
 				if (this.#openMenus.get("settings") !== menu) return;
 				// Fullscreen settings editor on the alternate screen: the transcript stays untouched underneath.
-				const done = () => this.#closeMenu(menu);
 				this.#showFullscreenMenu(
 					"settings",
 					menu,
@@ -562,7 +555,7 @@ export class SelectorController {
 									await this.ctx.refreshSlashCommandState();
 									resetCapabilities();
 								},
-								onCancel: done,
+								onCancel: () => menu.handle?.close(),
 							},
 						}),
 					{
@@ -653,7 +646,7 @@ export class SelectorController {
 				return refreshed && dashboardData(refreshed);
 			},
 			terminalRows: () => size().rows,
-			onClose: () => this.#closeMenu(menu),
+			onClose: () => menu.handle?.close(),
 		});
 		// Keep focus on the stable layer when the dashboard rebuilds its body.
 		menu.handle = this.#showScreen(
@@ -690,10 +683,6 @@ export class SelectorController {
 			}
 			// Fullscreen editor on the alternate screen (the /settings idiom): the
 			// overlay holds the alt buffer + mouse tracking; the transcript stays put.
-			const done = () => {
-				overlayHandle?.close();
-				this.focusActiveEditorArea();
-			};
 			// Label the seeded implicit-default row with the actual advisor-role model
 			// (NOT the first live advisor, which may be a named advisor from another scope).
 			const advisorRoleSel = resolveAdvisorRoleSelection(
@@ -733,7 +722,7 @@ export class SelectorController {
 							: `Saved ${scope} WATCHDOG.yml. Run /advisor on to activate the configured advisors.`,
 					);
 				},
-				close: done,
+				close: () => overlayHandle?.close(),
 				notify: message => this.ctx.showStatus(message),
 				// Scope switches happen inside the overlay; the initial file's warnings
 				// were already shown above, so only newly activated files arrive here.
@@ -806,10 +795,7 @@ export class SelectorController {
 				listLiveTools: () => listLiveToolRecords(this.ctx.session),
 			},
 			expandKey: this.ctx.keybindings.keysFor("app.tools.expand")[0],
-			onClose: () => {
-				overlay?.close();
-				this.focusActiveEditorArea();
-			},
+			onClose: () => overlay?.close(),
 		});
 		// Fullscreen dashboard on the alternate screen (the /settings idiom): the transcript stays untouched underneath.
 		const overlay = this.#showScreen(
@@ -864,7 +850,7 @@ export class SelectorController {
 				AgentsHub({
 					deps,
 					rows: () => size().rows,
-					onCancel: () => this.#closeMenu(menu),
+					onCancel: () => menu.handle?.close(),
 					ref: instance => {
 						hub = instance;
 					},
@@ -1038,7 +1024,8 @@ export class SelectorController {
 		const menu = this.#claimMenu(menuKind);
 		const done = () => {
 			if (this.#openMenus.get(menuKind) !== menu) return;
-			this.#closeMenu(menu);
+			menu.handle?.close();
+			this.focusActiveEditorArea();
 		};
 		const isCurrent = () => this.#openMenus.get(menuKind) === menu;
 		// One pick per target: an Enter repeated while that pick applies is dropped, but a
@@ -1164,7 +1151,7 @@ export class SelectorController {
 			// the overlay must close exactly once.
 			if (closed) return;
 			closed = true;
-			this.#closeMenu(menu);
+			menu.handle?.close();
 		};
 		let hub: ModelHubState | undefined;
 		const callbacks: ModelHubProps["callbacks"] = {
@@ -1618,10 +1605,7 @@ export class SelectorController {
 		}
 
 		return this.#openHistoryPicker(entries.length >= SLOW_TRANSCRIPT_PICKER_ENTRIES, () => {
-			const done = () => {
-				overlay?.close();
-				this.focusActiveEditorArea();
-			};
+			const done = () => overlay?.close();
 			// Fullscreen alternate-screen overlay: the replica draws over the live
 			// transcript, and the normal screen stays untouched until the rewind
 			// itself rewrites it.
@@ -1895,10 +1879,7 @@ export class SelectorController {
 		}
 
 		return this.#openHistoryPicker(entries.length >= SLOW_TRANSCRIPT_PICKER_ENTRIES, () => {
-			const done = () => {
-				overlay?.close();
-				this.focusActiveEditorArea();
-			};
+			const done = () => overlay?.close();
 			const overlay = this.#showScreen(
 				() =>
 					fullscreenMenuView(
@@ -2301,10 +2282,7 @@ export class SelectorController {
 
 		// Keep the fullscreen picker on the alternate buffer while a selected
 		// session is loaded and its transcript is rebuilt.
-		const done = () => {
-			overlay?.close();
-			this.focusActiveEditorArea();
-		};
+		const done = () => overlay?.close();
 		const locked = signal(false);
 		const overlay = this.#showScreen(
 			() =>
@@ -2959,7 +2937,7 @@ export class SelectorController {
 			let viewer: OverlayHandle | undefined;
 			const done = () => {
 				viewer?.close();
-				this.#closeMenu(menu);
+				menu.handle?.close();
 			};
 			const openTranscript = (agentId: string, entryId?: string): void => {
 				viewer?.close();
