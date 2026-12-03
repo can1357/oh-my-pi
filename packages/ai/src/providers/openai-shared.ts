@@ -359,6 +359,20 @@ export function resolveOpenAIRequestSetup(
 		}
 	}
 
+	if (model.provider === "vllm") {
+		try {
+			const parsed = JSON.parse(rawApiKey);
+			if (typeof parsed?.token === "string") {
+				apiKey = parsed.token;
+			}
+			if (typeof parsed?.baseUrl === "string") {
+				baseUrl = parsed.baseUrl;
+			}
+		} catch {
+			// Not JSON — a plain key from before the endpoint prompt; use it with the catalog baseUrl.
+		}
+	}
+
 	let query: Record<string, string> | undefined;
 	if (options.azureChatCompletions && baseUrl?.includes(".openai.azure.com")) {
 		if (!baseUrl.includes("/deployments/")) {
