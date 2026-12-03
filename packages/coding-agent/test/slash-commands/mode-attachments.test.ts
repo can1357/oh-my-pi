@@ -24,7 +24,6 @@ function createHarness(inputResult: InputResult | Promise<InputResult>) {
 	const ctx = {
 		composer: editor,
 		planModeEnabled: false,
-		planModePaused: false,
 		vibeModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,

@@ -199,6 +199,23 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(events).toHaveLength(2);
 	});
 
+	it.each(["vibe", "goal"] as const)("unblocks /%s after a single /plan exit", async target => {
+		const { mode, modes } = await tui();
+		// Use the slash path so the test covers both the mode transition and the slash command's guard.
+		const enter = () =>
+			target === "vibe" ? mode.handleVibeModeCommand() : mode.handleGoalModeCommand("set Ship the release");
+
+		await mode.handlePlanModeCommand();
+		await enter();
+		expect(modes.getState()[target].status).toBe("inactive");
+
+		await mode.handlePlanModeCommand();
+		await enter();
+
+		expect(modes.getState().plan.status).toBe("inactive");
+		expect(modes.getState()[target].status).toBe("active");
+	});
+
 	it("refuses a transition during a turn without touching it, then applies once idle", async () => {
 		const { session, provider, modes } = await tui();
 		const started = Promise.withResolvers<void>();
