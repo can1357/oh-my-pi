@@ -3535,7 +3535,11 @@ export class AcpAgent implements Agent {
 			if (sessionPath) await manager.dropSession(sessionPath);
 			return {};
 		}
-		const stored = await this.#findStoredSessionById(sessionId);
+		await this.#handleWrites;
+		const moved = (await readAcpSessionHandles())[sessionId];
+		const stored =
+			(moved ? await this.#findStoredSessionById(moved) : undefined) ??
+			(await this.#findStoredSessionById(sessionId));
 		if (!stored) throw RequestError.resourceNotFound(sessionId);
 		try {
 			await new FileSessionStorage().deleteSessionWithArtifacts(stored.path);

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { getTerminalSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAcpConnection, type AcpSessionFactory } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
@@ -160,6 +160,37 @@ describe("ACP session/delete (#19864)", () => {
 			expect(deleted.error).toBeUndefined();
 			expect(fs.existsSync(transcript)).toBe(false);
 			expect(fs.existsSync(artifactsDir)).toBe(false);
+		} finally {
+			await peer.close();
+		}
+	});
+
+	it("session/delete of a handle an extension moved deletes the session it now maps to", async () => {
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: "persisted" });
+		const stale = await SessionManager.create(cwd);
+		await stale.ensureOnDisk();
+		await stale.appendMessage({ role: "user", content: "before", timestamp: Date.now() } as never);
+		await stale.flush();
+		const staleTranscript = stale.getSessionFile()!;
+		const handle = (stale.getHeader() as { id: string }).id;
+		const current = await SessionManager.create(cwd);
+		await current.ensureOnDisk();
+		await current.appendMessage({ role: "user", content: "after", timestamp: Date.now() } as never);
+		await current.flush();
+		const currentTranscript = current.getSessionFile()!;
+		const currentId = (current.getHeader() as { id: string }).id;
+		await fs.promises.writeFile(
+			path.join(getAgentDir(), "acp-session-handles.json"),
+			JSON.stringify({ [handle]: currentId }),
+		);
+		const peer = await connectRawPeer(async () => session);
+		try {
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const deleted = await peer.request("session/delete", { sessionId: handle });
+			expect(deleted.error).toBeUndefined();
+			expect(fs.existsSync(currentTranscript)).toBe(false);
+			expect(fs.existsSync(staleTranscript)).toBe(true);
 		} finally {
 			await peer.close();
 		}
