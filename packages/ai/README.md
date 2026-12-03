@@ -70,6 +70,7 @@ Unified LLM API with automatic model discovery, provider configuration, token an
 - **LiteLLM** (requires `LITELLM_API_KEY`)
 - **zAI** (requires `ZAI_API_KEY`)
 - **Umans AI Coding Plan** (supports `/login umans` or `UMANS_AI_CODING_PLAN_API_KEY`)
+- **MiniMax** (requires `MINIMAX_API_KEY` or `MINIMAX_CN_API_KEY`)
 - **MiniMax Token Plan** (requires `MINIMAX_CODE_API_KEY` or `MINIMAX_CODE_CN_API_KEY`)
 - **Xiaomi MiMo** (requires `XIAOMI_API_KEY`)
 - **ZenMux** (requires `ZENMUX_API_KEY`)
@@ -957,6 +958,7 @@ In Node.js environments, you can set environment variables to avoid passing API 
 | QwenCloud Token Plan  | `ALIBABA_TOKEN_PLAN_API_KEY` or `BAILIAN_TOKEN_PLAN_API_KEY`                                                        |
 | zAI                   | `ZAI_API_KEY`                                                                                                       |
 | Umans AI Coding Plan  | `UMANS_AI_CODING_PLAN_API_KEY`                                                                                      |
+| MiniMax               | `MINIMAX_API_KEY` (international) or `MINIMAX_CN_API_KEY` (China)                                                   |
 | MiniMax Code          | `MINIMAX_CODE_API_KEY` (international) or `MINIMAX_CODE_CN_API_KEY` (China)                                         |
 | Xiaomi MiMo           | `XIAOMI_API_KEY`                                                                                                    |
 | ZenMux                | `ZENMUX_API_KEY`                                                                                                    |
