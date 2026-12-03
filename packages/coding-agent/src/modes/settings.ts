@@ -1230,6 +1230,31 @@ export const cfgLoopMode = register({
 	},
 });
 
+export const cfgLoopActiveInput = register({
+	id: "loop.activeInput",
+	type: "enum",
+	values: ["steer", "replace"] as const,
+	default: "steer",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Loop Active Input",
+		description: "What typed input does while a loop has a captured prompt",
+		options: [
+			{
+				value: "steer",
+				label: "Steer",
+				description: "Deliver the input once and keep the recurring loop prompt",
+			},
+			{
+				value: "replace",
+				label: "Replace",
+				description: "Deliver the input and use it as the recurring loop prompt",
+			},
+		],
+	},
+});
+
 export const cfgLoopConditionTimeoutMs = register({
 	id: "loop.conditionTimeoutMs",
 	type: "number",

@@ -80,6 +80,7 @@ import {
 	cfgDoubleEscapeAction,
 	cfgEmojiAutocomplete,
 	cfgImagesNoAutoResize,
+	cfgLoopActiveInput,
 	cfgMotionResolved,
 	cfgPasteLargeMenuThreshold,
 	cfgSpellingAutocorrect,
@@ -343,6 +344,17 @@ export class InputController {
 			pasteText: text => this.#pasteIntoComposer(text),
 			attachVideo: path => this.#attachPastedVideo(path, hold),
 		};
+	}
+
+	/**
+	 * Whether typed input may set the loop prompt. A captured prompt belongs to the loop:
+	 * input steers it and keeps it (`loop.activeInput: steer`), and only `replace` overwrites it.
+	 * A paused loop has no prompt to capture, and input never resumes it.
+	 */
+	#capturesLoopPrompt(): boolean {
+		if (!this.ctx.loopModeEnabled || this.ctx.loopModePaused) return false;
+		if (!this.ctx.loopPrompt) return true;
+		return cfgLoopActiveInput.get(this.ctx.settings) === "replace";
 	}
 
 	#abortStreamingTurn(): void {
@@ -1448,7 +1460,7 @@ export class InputController {
 			if (text && isKnownSkillCommand(this.ctx, text)) {
 				// Capture here too: this branch's own early returns below would
 				// otherwise skip the non-skill capture further down.
-				if (this.ctx.loopModeEnabled) {
+				if (this.#capturesLoopPrompt()) {
 					this.ctx.setLoopPrompt(text);
 				}
 				if (this.ctx.session.isCompacting) {
@@ -1568,7 +1580,7 @@ export class InputController {
 			// reschedule timer and strand the waiter. Non-forward outcomes (local
 			// consume, rejection) park the loop at their own dispatch sites, so a
 			// failed body degrades to idle instead of looping errors.
-			if (this.ctx.loopModeEnabled) {
+			if (this.#capturesLoopPrompt()) {
 				this.ctx.setLoopPrompt(text);
 			}
 			// First, move any pending bash components to chat
