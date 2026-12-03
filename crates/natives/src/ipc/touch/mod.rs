@@ -1,5 +1,5 @@
 //! Length-prefixed touch IPC. Writers get one raw ACK byte: 0 refused, 1
-//! handled; only FILTERED_TOUCH may receive 3 to skip its immediate parent.
+//! handled; only [`FILTERED_TOUCH`] may receive 3 to skip its immediate parent.
 //! Owners multiplex route control and deliveries; a delivery wraps the
 //! untouched writer payload so the relay never decodes paths or splice records.
 
@@ -30,7 +30,7 @@ const CLOSE: u8 = 7;
 const DELIVERY: u8 = 8;
 const RECEIPT: u8 = 9;
 const FILTERED_TOUCH: u8 = 10;
-/// Writer ACK / owner receipt, valid only for a delivered FILTERED_TOUCH.
+/// Writer ACK / owner receipt, valid only for a delivered [`FILTERED_TOUCH`].
 const SKIP_PARENT: u8 = 3;
 const ENVELOPE: usize = 3 + size_of::<u64>();
 
