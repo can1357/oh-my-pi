@@ -13,6 +13,16 @@ describe("browser readable extraction", () => {
 		expect(result?.[format]).toContain(body);
 	});
 
+	it.each([
+		["text", "Sign in\nEmail Password Sign in"],
+		["markdown", "# Sign in\n\nEmail Password Sign in"],
+	] as const)("falls back to the shown page %s when Readability finds no article", async (format, expected) => {
+		const html = `<!doctype html><html><head><title>Sign in</title></head><body><h1>Sign in</h1><form><label>Email <input name="email"></label><label>Password <input type="password"></label><p hidden>Wrong password.</p><div style="display: none">Locked.</div><button>Sign in</button></form><script type="application/json">{"state":"ready"}</script></body></html>`;
+		const result = await extractReadableFromHtml(html, "https://example.com/login", format);
+		expect(result?.title).toBe("Sign in");
+		expect(result?.[format]).toBe(expected);
+	});
+
 	it("scopes extraction to a selector", async () => {
 		const html = `<main>
 			<section id="first"><h1>First</h1><p>Keep me.</p></section>
