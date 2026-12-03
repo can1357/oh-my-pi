@@ -82,6 +82,7 @@ import {
 	PERMISSION_REQUIRED_TOOLS,
 } from "./acp-permission-gate";
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
+import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveToolWireName } from "../utils/tool-wire-name";
 import type { CustomMessage } from "./messages";
@@ -795,8 +796,10 @@ export class SessionTools {
 	/**
 	 * Discovers this session's skills again and adopts them when they differ from the list (a skill
 	 * added, or one removed, which a stale-skill miss joining this pass must see gone); otherwise the
-	 * list, the prompt and the process snapshot stay as they were. The process snapshot follows only
-	 * while it is this session's list, so another session's stays published.
+	 * list and the process snapshot stay as they were. The base prompt is not rebuilt here: a rebuild
+	 * re-reads rules and context files, and a read-only miss must not invalidate the prompt cache.
+	 * The process snapshot follows only while it is this session's list, so another session's stays
+	 * published.
 	 */
 	#adoptNewSkills(): Promise<readonly Skill[]> {
 		return this.runToolRegistryMutation(async () => {
@@ -815,7 +818,6 @@ export class SessionTools {
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
 			if (published) setActiveSkills(this.#skills);
-			await this.refreshBaseSystemPrompt();
 			this.#host.notifyCommandMetadataChanged();
 			return this.#skills;
 		});
@@ -1551,7 +1553,14 @@ export class SessionTools {
 					} else {
 						arrivalSignal.addEventListener("abort", onArrival);
 					}
-					const settleApproval = this.#announceAcpApproval(toolCallId, target.name, mode, acpResolved.reason);
+					const settleApproval = await this.#announceAcpApproval(
+						toolCallId,
+						target.name,
+						mode,
+						acpResolved.reason,
+						permissionIntent.title,
+						ctx,
+					);
 					try {
 						let raced: PermissionRaceResult;
 						try {
@@ -1615,10 +1624,10 @@ export class SessionTools {
 							throw new ToolError(`Tool call rejected by user (${target.name})`);
 						}
 					} catch (error) {
-						settleApproval(false, error instanceof Error ? error.message : String(error));
+						await settleApproval(false, error instanceof Error ? error.message : String(error));
 						throw error;
 					}
-					settleApproval(true);
+					await settleApproval(true);
 					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
 				};
 			},
@@ -1634,23 +1643,51 @@ export class SessionTools {
 	}
 
 	/**
-	 * Reports an ACP permission wait to extensions as `tool_approval_requested` and returns the
-	 * reporter for its `tool_approval_resolved`, so status/hook extensions see the wait the same way
-	 * they see the interactive gate in `ExtensionToolWrapper`. Neither emission is awaited: a handler
-	 * that holds its turn must not delay the client's dialog or the approved call. The runner's
-	 * per-extension delivery order still hands each extension the resolution after the request.
+	 * Records an ACP permission wait in the session journal and reports it to extensions as
+	 * `tool_approval_requested`, returning the reporter for its resolution, so journal readers and
+	 * status/hook extensions see the wait the same way they see the interactive gate in
+	 * `ExtensionToolWrapper`. The requested record is on disk before this returns, so before the
+	 * client's dialog opens; journal reasons are redacted like the interactive gate's. Neither event
+	 * emission is awaited: a handler that holds its turn must not delay the client's dialog or the
+	 * approved call. The runner's per-extension delivery order still hands each extension the
+	 * resolution after the request. The ACP client owns the dialog, so the event is not `answerable`
+	 * and its prompt is the client's title.
 	 */
-	#announceAcpApproval(
+	async #announceAcpApproval(
 		toolCallId: string,
 		toolName: string,
 		approvalMode: ApprovalMode,
 		reason: string | undefined,
-	): (approved: boolean, reason?: string) => void {
+		title: string,
+		ctx: AgentToolContext | undefined,
+	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
+		const records = this.#host.sessionManager;
+		const secrets = ctx?.toolSecrets;
+		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
+		await recordToolApprovalRequested(records, {
+			toolCallId,
+			...(ctx?.parentToolCallId !== undefined && { parentToolCallId: ctx.parentToolCallId }),
+			toolName,
+			approvalMode,
+			...(requestedReason ? { reason: requestedReason } : {}),
+		});
+		const recordResolved = async (approved: boolean, resolvedReason: string | undefined): Promise<void> => {
+			const journalReason =
+				resolvedReason === undefined ? undefined : (secrets?.sanitizeText(resolvedReason) ?? resolvedReason);
+			await recordToolApprovalResolved(records, {
+				toolCallId,
+				toolName,
+				approved,
+				...(journalReason ? { reason: journalReason } : {}),
+				by: "local",
+			});
+		};
 		const runner = this.#host.extensionRunner();
 		if (!runner?.hasHandlers("tool_approval_requested") && !runner?.hasHandlers("tool_approval_resolved")) {
-			return () => {};
+			return recordResolved;
 		}
 		const sessionId = this.#host.sessionManager.getSessionId();
+		const approvalId = crypto.randomUUID();
 		const report = (event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): void => {
 			runner.emit(event).catch(error => {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
@@ -1659,20 +1696,28 @@ export class SessionTools {
 		report({
 			type: "tool_approval_requested",
 			sessionId,
+			approvalId,
 			toolCallId,
 			toolName,
 			...(reason ? { reason } : {}),
 			approvalMode,
+			prompt: { full: title, compact: title },
+			safetyChecks: false,
+			answerable: false,
 		});
-		return (approved, resolvedReason) =>
+		return async (approved, resolvedReason) => {
 			report({
 				type: "tool_approval_resolved",
 				sessionId,
+				approvalId,
 				toolCallId,
 				toolName,
 				approved,
 				...(resolvedReason ? { reason: resolvedReason } : {}),
+				by: "local",
 			});
+			await recordResolved(approved, resolvedReason);
+		};
 	}
 
 	/** Applies an enabled tool set and reconciles its tool command partition. */

@@ -134,8 +134,8 @@ export function isLowSignalTitleInput(message: string): boolean {
 	return tokens.every(token => FILLER_TITLE_TOKENS.has(token) || /^\d+$/.test(token));
 }
 
-/** `[Image #1, 640x480]` / `[Video #2, …]` placeholders the composer inserts for attachments. */
-const ATTACHMENT_PLACEHOLDER = /\[(?:Image|Video) #\d+[^\]]*\]/g;
+/** Attachment definitions and references (`<IMG id="1" .../>`, `$$IMG1$$`, legacy `[Image #1]`). */
+const ATTACHMENT_PLACEHOLDER = /<(?:IMG|VID)\s+id="\d+"[^>]*\/>|\$\$(?:IMG|VID)\d+\$\$|\[(?:Image|Video) #\d+[^\]]*\]/g;
 /** Words that only point at, or ask about, something the title model cannot see. */
 const ATTACHMENT_POINTER_TOKENS = new Set<string>([
 	"fix",
