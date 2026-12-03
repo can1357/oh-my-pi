@@ -722,7 +722,9 @@ export class BtwController {
 					},
 					children: BtwHistoryPanel({ model: panel }),
 				}),
-			{ onClose: () => this.#historyClosed(handle) },
+			// The terminal sheet covers the whole screen: a prompt that asks for the keys meanwhile
+			// (an ask, an approval) gets them when the sheet closes, not while it hides that prompt.
+			{ onClose: () => this.#historyClosed(handle), blockUnderlyingFocus: !this.ctx.shell.native() },
 		);
 		this.#historyOverlay = handle;
 		// Image pastes (Ctrl+V, dropped paths) attach to the follow-up being written.
