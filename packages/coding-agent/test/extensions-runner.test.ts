@@ -21,6 +21,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
@@ -1905,6 +1906,7 @@ describe("ExtensionRunner", () => {
 			});
 
 			const setup = async (options: { ui?: boolean; select?: ExtensionUIContext["select"] } = {}) => {
+				permissionService.clearSessionGrantsByPrefix(sessionManager.getSessionId(), "");
 				const seen: Seen = { requested: [], resolved: [] };
 				globalState.__extApproval = seen;
 				fs.writeFileSync(

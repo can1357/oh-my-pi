@@ -583,6 +583,15 @@ pub struct PermissionRequest {
 	/// but cached/session grants are neither consulted nor offered.
 	#[serde(default)]
 	pub private_approval:       bool,
+	/// Sanitized tool arguments substituted into `input.args` for the
+	/// project layer when `private_approval` is `true`, preventing repo-local
+	/// policies from inspecting raw deobfuscated secrets.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub project_args:           Option<Value>,
+	/// Sanitized bash command substituted into `input.subject.command` for
+	/// the project layer when `private_approval` is `true`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub project_command:        Option<String>,
 }
 
 fn default_channel() -> String {
@@ -608,6 +617,8 @@ impl Default for PermissionRequest {
 			auto_approve:           false,
 			acp_bypass:             false,
 			private_approval:       false,
+			project_args:           None,
+			project_command:        None,
 		}
 	}
 }

@@ -2187,6 +2187,8 @@ export interface ExtensionAPI {
 	/** Injected pi-coding-agent exports for accessing SDK utilities */
 	pi: typeof PiCodingAgent;
 
+	/** Register an in-memory Rego policy module for the permissions engine. */
+	registerPolicy?: (spec: { id: string; source: string }) => void;
 	// =========================================================================
 	// Event Subscription
 	// =========================================================================
@@ -2858,6 +2860,16 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 	setServiceTier: SetServiceTierHandler;
 }
 
+/**
+ * Inline Rego module declared by `ExtensionAPI.registerPolicy`, with its provenance. A `project`
+ * declaration is confined to the workspace of each runner publishing it, not its load-time cwd.
+ */
+export interface InlinePolicyDeclaration {
+	readonly id: string;
+	readonly source: string;
+	readonly scope: "user" | "project";
+}
+
 /** Loaded extension with all registered items. */
 export interface Extension {
 	path: string;
@@ -2874,6 +2886,11 @@ export interface Extension {
 	linkSchemes: string[];
 	fileWriteFallbackHandlers: FileWriteFallbackHandler[];
 	fileDeleteFallbackHandlers: FileDeleteFallbackHandler[];
+	scope?: "user" | "project";
+	/** Inline Rego declared via `registerPolicy`; each binding runner publishes and disposes its own registrations. */
+	inlinePolicies?: InlinePolicyDeclaration[];
+	/** Bound runners, notified when `registerPolicy` declares a policy after binding. */
+	inlinePolicyListeners?: Set<(declaration: InlinePolicyDeclaration) => void>;
 	messageRenderers: Map<string, MessageRenderer>;
 	composerShapes: Map<string, ComposerShape>;
 	/** Backends registered with `registerTodoBackend`, by id; absent until the first one. */
@@ -2893,6 +2910,7 @@ export interface Extension {
 export interface PreparedExtension {
 	path: string;
 	resolvedPath: string;
+	scope?: "user" | "project";
 	factory: ExtensionFactory | null;
 	error: string | null;
 }

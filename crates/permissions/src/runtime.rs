@@ -468,6 +468,7 @@ impl PermissionRuntime {
 		static EMPTY_CAPS: std::sync::LazyLock<
 			std::collections::BTreeMap<String, crate::engine::EffectiveCapabilityPolicy>,
 		> = std::sync::LazyLock::new(std::collections::BTreeMap::new);
+		static EMPTY_ARGS: std::sync::LazyLock<JsonValue> = std::sync::LazyLock::new(|| json!({}));
 		let op_input = RegoInput {
 			session_id: &request.session_id,
 			channel: &request.channel,
@@ -503,7 +504,29 @@ impl PermissionRuntime {
 		let operator_input = RegoValue::from_json_str(&op_json).map_err(|e| e.to_string())?;
 
 		let project_ctx = need_project_input.then(|| {
-			let base = op_input;
+			let mut base = op_input;
+			if request.private_approval {
+				let proj_args = request.project_args.as_ref().unwrap_or(&EMPTY_ARGS);
+				base.args = proj_args;
+				if is_bash {
+					let proj_cmd = request
+						.project_command
+						.as_deref()
+						.or_else(|| {
+							proj_args
+								.as_object()
+								.and_then(|o| o.get("command"))
+								.and_then(JsonValue::as_str)
+						})
+						.unwrap_or("");
+					base.subject.command = Some(proj_cmd);
+				}
+				base.targets = &[];
+				base.restriction_paths = &[];
+				base.covering_folder = None;
+				base.target_label = None;
+				base.target_always_label = None;
+			}
 			let dynamic_proj = (!request.permitted_capabilities.is_empty()).then(|| {
 				bundle.project_capability_groups.expand_capability_policies(
 					&snapshot.config.capabilities,

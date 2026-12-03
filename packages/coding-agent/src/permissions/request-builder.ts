@@ -398,6 +398,8 @@ export interface BuildToolRequestOptions {
 	autoApprove?: boolean;
 	acpBypass?: boolean;
 	privateApproval?: boolean;
+	projectArgs?: unknown;
+	projectCommand?: string;
 	context?: AgentToolContext;
 	aliases?: readonly string[];
 	legacyPolicyName?: string;
@@ -468,5 +470,7 @@ export function buildToolPermissionRequest(options: BuildToolRequestOptions): Pe
 		auto_approve: options.autoApprove ?? false,
 		acp_bypass: options.privateApproval ? false : (options.acpBypass ?? false),
 		...(options.privateApproval ? { private_approval: true } : {}),
+		...(options.projectArgs !== undefined ? { project_args: options.projectArgs } : {}),
+		...(options.projectCommand !== undefined ? { project_command: options.projectCommand } : {}),
 	};
 }

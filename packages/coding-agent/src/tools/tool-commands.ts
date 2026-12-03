@@ -37,7 +37,8 @@ import { renderToolHelp } from "../exec/tool-cli";
 import toolCommandCatalogPrompt from "../prompts/system/tool-command-catalog.md" with { type: "text" };
 import toolCommandDescriptionCutPrompt from "../prompts/system/tool-command-description-cut.md" with { type: "text" };
 import { resolveToolWireName } from "../utils/tool-wire-name";
-import { resolveToolTier, type ToolTier } from "./approval";
+import type { ToolTier } from "@oh-my-pi/pi-agent-core";
+import { resolveToolTier } from "../permissions";
 import type { Tool } from "./index";
 import { renderError, ToolAbortError } from "./tool-errors";
 

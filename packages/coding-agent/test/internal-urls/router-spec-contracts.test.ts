@@ -10,8 +10,8 @@ import {
 	type SchemeSpec,
 } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { registerArtifactsDir } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
+import { buildToolPermissionRequest, permissionService } from "../../src/permissions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 
 const resolveNothing = async (): Promise<InternalResource> => {
@@ -134,22 +134,28 @@ describe("InternalUrlRouter write approval", () => {
 	});
 
 	it("denies writes to read-only schemes at the gate instead of prompting", () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "always-ask" });
 		const session: ToolSession = {
 			cwd: os.tmpdir(),
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
+			settings,
 		};
 		const tool = new WriteTool(session);
+		const evaluate = (args: { path: string; content: string }) =>
+			permissionService.evaluateSync(
+				buildToolPermissionRequest({ sessionId: "router-spec-test", tool, args, cwd: session.cwd }),
+				{ settings, cwd: session.cwd },
+			);
 		for (const target of ["history://Worker", "skill://docs/SKILL.md"]) {
-			expect(resolveApproval(tool, { path: target, content: "x" }, "always-ask")).toMatchObject({
-				policy: "deny",
+			expect(evaluate({ path: target, content: "x" })).toMatchObject({
+				action: "deny",
 				source: "tool",
 			});
 		}
 		// Declared policies still decide: local:// is session scratch, approved at read tier.
-		expect(resolveApproval(tool, { path: "local:/notes.md", content: "x" }, "always-ask").policy).toBe("allow");
-		expect(resolveApproval(tool, { path: "notes.md", content: "x" }, "always-ask").policy).toBe("prompt");
+		expect(evaluate({ path: "local:/notes.md", content: "x" }).action).toBe("approve");
+		expect(evaluate({ path: "notes.md", content: "x" }).action).toBe("prompt");
 	});
 });

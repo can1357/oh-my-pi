@@ -202,6 +202,8 @@ export interface PermissionRequest {
 	auto_approve: boolean;
 	acp_bypass: boolean;
 	private_approval?: boolean;
+	project_args?: unknown;
+	project_command?: string;
 }
 
 export interface BashSegmentStatus {

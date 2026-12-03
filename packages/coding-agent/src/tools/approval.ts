@@ -36,6 +36,7 @@ import {
 	type ApprovalMode,
 	type ApprovalPolicy,
 	TIER_RANK,
+	acceptedApprovalAnswer,
 	approvalAnswerForChoice,
 	approvalCacheKeyForPath,
 	approvalCacheTargets,
@@ -49,6 +50,7 @@ import {
 	coveringFolderKey,
 	formatApprovalArguments,
 	formatApprovalPrompt,
+	presentApproval,
 	strictestApproval,
 	truncateForPrompt,
 } from "../permissions";
@@ -59,6 +61,7 @@ import { expandTilde, resolveToCwd } from "./path-utils";
 export {
 	type ApprovalMode,
 	type ApprovalPolicy,
+	acceptedApprovalAnswer,
 	TIER_RANK,
 	approvalAnswerForChoice,
 	approvalChoiceLabels,
@@ -66,6 +69,7 @@ export {
 	approvalOnceLabel,
 	formatApprovalArguments,
 	formatApprovalPrompt,
+	presentApproval,
 	strictestApproval,
 	truncateForPrompt,
 };
@@ -696,59 +700,6 @@ export async function buildApprovalPrompt(
 	};
 }
 
-/**
- * Show `prompt` to the user: the host's approval dialog when it has one, else a select with the full
- * prompt (RPC, ACP, extension hosts). `signal` closes the prompt. Anything but an explicit approval
- * the prompt offers is `deny`.
- */
-export async function presentApproval(
-	ui: Pick<ExtensionUIContext, "select" | "approve">,
-	prompt: ExtensionApprovalPrompt,
-	signal?: AbortSignal,
-): Promise<ExtensionApprovalAnswer> {
-	const dialogOptions = signal ? { signal } : undefined;
-	if (ui.approve) return acceptedApprovalAnswer(prompt, await ui.approve(prompt, dialogOptions)) ?? { kind: "deny" };
-	return approvalAnswerForChoice(prompt, await ui.select(prompt.full, approvalChoiceLabels(prompt), dialogOptions));
-}
-
-/**
- * `answer` as `prompt` accepts it, or `undefined` when the prompt does not offer it.
- * Shared by the dialog and extension answers (also normalizes legacy extension answer shapes).
- */
-export function acceptedApprovalAnswer(
-	prompt: Pick<ExtensionApprovalPrompt, "options">,
-	answer: unknown,
-): ExtensionApprovalAnswer | undefined {
-	if (answer === "once") return { kind: "once" };
-	if (answer === "deny") return { kind: "deny" };
-	if (answer === "session") {
-		return prompt.options?.some(opt => opt.id === "session")
-			? { kind: "option", id: "session", always: false }
-			: undefined;
-	}
-	if (typeof answer !== "object" || answer === null) return undefined;
-	if ("kind" in answer) {
-		const kind = (answer as { kind?: unknown }).kind;
-		if (kind === "once" || kind === "deny" || kind === "timeout") return { kind };
-		if (kind === "option" && "id" in answer && typeof (answer as { id?: unknown }).id === "string") {
-			const id = (answer as { id: string }).id;
-			const matched = prompt.options?.find(opt => opt.id === id);
-			if (!matched) return undefined;
-			const always = Boolean(matched.alwaysLabel) && (answer as { always?: unknown }).always === true;
-			return { kind: "option", id, always };
-		}
-		return undefined;
-	}
-	if ("grant" in answer && typeof (answer as { grant?: unknown }).grant === "string") {
-		const id = (answer as { grant: string }).grant;
-		const matched = prompt.options?.find(opt => opt.id === id);
-		if (!matched) return undefined;
-		const always = Boolean(matched.alwaysLabel) && (answer as { always?: unknown }).always === true;
-		return { kind: "option", id, always };
-	}
-	return undefined;
-}
-
 /** Who settled an approval: `extension` through `ctx.resolveToolApproval`; `local` for the host's dialog, an abort or a refusal. */
 export type ApprovalAnswerer = "local" | "extension";
 
@@ -767,6 +718,8 @@ export interface ApprovalRequestOptions {
 	answerable: boolean;
 	/** The call's abort signal: aborting rejects the request, closes the dialog and turns later answers away. */
 	signal?: AbortSignal;
+	/** Optional dialog timeout in milliseconds. */
+	timeout?: number;
 	/** Redacts a resolution reason (an error message can quote a named secret) before it is reported. */
 	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
@@ -914,7 +867,7 @@ export class ApprovalBroker {
 			if (settled) return;
 			if (!ui) return finish({ answer: { kind: "deny" }, by: "local" });
 			options.onDialog?.();
-			finish({ answer: await presentApproval(ui, prompt, dialog.signal), by: "local" });
+			finish({ answer: await presentApproval(ui, prompt, dialog.signal, options.timeout), by: "local" });
 		})().catch(error => finish(toError(error)));
 		const outcome = await promise;
 		if (signal?.aborted) throw new AbortError(signal);

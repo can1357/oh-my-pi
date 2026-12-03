@@ -2,7 +2,7 @@ import { errorMessage } from "@oh-my-pi/pi-utils";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import { clearApprovalGrants } from "../tools/approval-cache";
+import { permissionService } from "../permissions";
 import { VibeSessionRegistry } from "../vibe/runtime";
 import { clearSubmittedText } from "./helpers/draft";
 import { shutdownHandlerTui } from "./builtin-lifecycle";
@@ -173,7 +173,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "trash",
 		description: "Forget every file and folder approval Ask and remember has recorded",
 		handle: async (_command, runtime) => {
-			clearApprovalGrants(runtime.settings.getAgentDir());
+			permissionService.clearAllGrants(runtime.settings.getAgentDir());
 			await runtime.output("Remembered approvals forgotten; the next read or write asks again.");
 			return commandConsumed();
 		},

@@ -16,17 +16,12 @@ import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
-	type ApprovalRestrictions,
-	resolveApproval,
-	sessionApprovalScope,
-} from "@oh-my-pi/pi-coding-agent/tools/approval";
-import {
 	approvalDirectoryKey,
-	approvalGrantKey,
 	approvalTargetKey,
 	approvalTreeSearchKey,
+	buildToolPermissionRequest,
+	permissionService,
 } from "../../src/permissions";
-import { getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const executed = async () => ({ content: [{ type: "text" as const, text: "executed" }] });
@@ -57,11 +52,13 @@ const bash: AgentTool = {
 
 let temp: TempDir;
 let cwd: string;
+let agentDir: string;
 let restricted: string;
 
 beforeEach(() => {
 	temp = TempDir.createSync("omp-restricted-folders-");
 	cwd = temp.path();
+	agentDir = path.join(cwd, "agent");
 	restricted = path.join(cwd, "restricted");
 	fs.mkdirSync(path.join(restricted, "nested"), { recursive: true });
 	fs.mkdirSync(path.join(cwd, "plain"));
@@ -69,34 +66,83 @@ beforeEach(() => {
 });
 afterEach(() => temp.removeSync());
 
-const restrictions = (): ApprovalRestrictions => ({ restrictedFolders: [restricted], cwd });
-const yolo = (tool: AgentTool, args: object, r: ApprovalRestrictions = restrictions()) =>
-	resolveApproval(tool, args, "yolo", {}, undefined, r);
+interface RestrictedEvalOptions {
+	mode?: "yolo" | "always-ask-cached";
+	restrictedFolders?: string[];
+	evalCwd?: string;
+	toolsApproval?: Record<string, string>;
+	sessionId?: string;
+}
+
+function evaluate(tool: AgentTool, args: object, opts: RestrictedEvalOptions = {}) {
+	const evalCwd = opts.evalCwd ?? cwd;
+	const settings = Settings.isolated({
+		"tools.approvalMode": opts.mode ?? "yolo",
+		...(opts.restrictedFolders !== undefined ? { "tools.restrictedFolders": opts.restrictedFolders } : {}),
+		...(opts.toolsApproval ? { "tools.approval": opts.toolsApproval } : {}),
+	});
+	const req = buildToolPermissionRequest({
+		sessionId: opts.sessionId ?? "restricted-test",
+		tool,
+		args,
+		cwd: evalCwd,
+	});
+	return permissionService.evaluateSync(req, { settings, cwd: evalCwd, agentDir });
+}
+
+const yolo = (
+	tool: AgentTool,
+	args: object,
+	r: { restrictedFolders: string[]; cwd: string } = { restrictedFolders: [restricted], cwd },
+) => evaluate(tool, args, { mode: "yolo", restrictedFolders: r.restrictedFolders, evalCwd: r.cwd });
 const secret = { path: "restricted/secret.txt" };
 
 describe("restricted folder resolution", () => {
 	it("prompts for a restricted target even in yolo, with a per-call reason", () => {
 		const read = pathTool("read", "read");
 		const resolved = yolo(read, secret);
-		expect(resolved).toMatchObject({ policy: "prompt", source: "restriction", override: true });
+		expect(resolved).toMatchObject({ action: "prompt", source: "restriction", override: true });
 		expect(resolved.reason).toStartWith("Restricted folder: ");
 		// Neither a session approval nor a remembered grant can be offered for it.
-		expect(sessionApprovalScope(resolved, "read")).toBeUndefined();
+		expect(resolved.prompt?.cacheable).toBe(false);
+		expect(resolved.prompt?.options ?? []).toEqual([]);
 		// The folder itself is restricted, not only what it holds.
-		expect(yolo(read, { path: "restricted" }).policy).toBe("prompt");
+		expect(yolo(read, { path: "restricted" }).action).toBe("prompt");
 	});
 
 	it("is not silenced by remembered grants or a user allow policy, but keeps deny denied", () => {
 		const read = pathTool("read", "read");
-		const grants = getApprovalGrants(path.join(cwd, "agent"), "s1");
-		grants.record(approvalGrantKey("read", approvalTargetKey(cwd, secret.path)!), "read", "session");
-		grants.record(approvalGrantKey("exec", approvalDirectoryKey(restricted)), "read", "session");
+		const secretKey = approvalTargetKey(cwd, secret.path)!;
+		permissionService.recordGrants(
+			"s1",
+			[
+				{
+					scope: "session",
+					key: `read\0${secretKey}`,
+					fact: { kind: "path_tier", tier: "read", target: secretKey },
+				},
+				{
+					scope: "session",
+					key: `exec\0${approvalDirectoryKey(restricted)}`,
+					fact: { kind: "path_tier", tier: "exec", target: approvalDirectoryKey(restricted) },
+				},
+			],
+			undefined,
+			agentDir,
+		);
 		// Without the restriction the grants allow the call; with it they do not.
-		expect(resolveApproval(read, secret, "always-ask-cached", {}, grants).policy).toBe("allow");
-		expect(resolveApproval(read, secret, "always-ask-cached", {}, grants, restrictions()).policy).toBe("prompt");
-		expect(resolveApproval(read, secret, "yolo", { read: "allow" }, undefined, restrictions()).policy).toBe("prompt");
-		expect(resolveApproval(read, secret, "yolo", { read: "deny" }, undefined, restrictions())).toMatchObject({
-			policy: "deny",
+		expect(evaluate(read, secret, { mode: "always-ask-cached", sessionId: "s1" }).action).toBe("approve");
+		expect(
+			evaluate(read, secret, { mode: "always-ask-cached", restrictedFolders: [restricted], sessionId: "s1" }).action,
+		).toBe("prompt");
+		expect(
+			evaluate(read, secret, { mode: "yolo", toolsApproval: { read: "allow" }, restrictedFolders: [restricted] })
+				.action,
+		).toBe("prompt");
+		expect(
+			evaluate(read, secret, { mode: "yolo", toolsApproval: { read: "deny" }, restrictedFolders: [restricted] }),
+		).toMatchObject({
+			action: "deny",
 			source: "user",
 		});
 	});
@@ -104,16 +150,16 @@ describe("restricted folder resolution", () => {
 	it("never restricts a sibling that only shares the folder's name prefix", () => {
 		const read = pathTool("read", "read");
 		fs.mkdirSync(path.join(cwd, "restricted-other"));
-		expect(yolo(read, { path: "restricted-other/file.txt" }).policy).toBe("allow");
-		expect(yolo(read, { path: "plain/open.txt" }).policy).toBe("allow");
+		expect(yolo(read, { path: "restricted-other/file.txt" }).action).toBe("approve");
+		expect(yolo(read, { path: "plain/open.txt" }).action).toBe("approve");
 	});
 
 	it("matches a tool that names no path by its working directory or its cwd argument", () => {
 		const inside = { restrictedFolders: [restricted], cwd: path.join(restricted, "nested") };
-		expect(yolo(bash, {}, inside)).toMatchObject({ policy: "prompt", source: "restriction" });
-		expect(yolo(bash, {}).policy).toBe("allow");
+		expect(yolo(bash, {}, inside)).toMatchObject({ action: "prompt", source: "restriction" });
+		expect(yolo(bash, {}).action).toBe("approve");
 		// A command run from outside, pointed into the folder by its own `cwd`, asks too.
-		expect(yolo(bash, { cwd: "restricted" }).policy).toBe("prompt");
+		expect(yolo(bash, { cwd: "restricted" }).action).toBe("prompt");
 	});
 
 	it("prompts for a recursive search rooted above a restricted folder, not a one-level listing", () => {
@@ -123,18 +169,18 @@ describe("restricted folder resolution", () => {
 			approval: "read",
 			approvalCacheTargets: () => [key],
 		});
-		expect(yolo(search(approvalTreeSearchKey(approvalDirectoryKey(cwd))), {}).policy).toBe("prompt");
-		expect(yolo(search(approvalDirectoryKey(cwd)), {}).policy).toBe("allow");
+		expect(yolo(search(approvalTreeSearchKey(approvalDirectoryKey(cwd))), {}).action).toBe("prompt");
+		expect(yolo(search(approvalDirectoryKey(cwd)), {}).action).toBe("approve");
 	});
 
 	it("names a folder through ~, a symlink, or (on Windows) different case", () => {
 		const read = pathTool("read", "read");
 		const home = path.join(os.homedir(), ".omp-restricted-probe", "file.txt");
 		const probe: AgentTool = { ...read, approvalCacheTargets: () => [approvalTargetKey(cwd, home)!] };
-		expect(yolo(probe, {}, { restrictedFolders: ["~/.omp-restricted-probe"], cwd }).policy).toBe("prompt");
+		expect(yolo(probe, {}, { restrictedFolders: ["~/.omp-restricted-probe"], cwd }).action).toBe("prompt");
 
 		if (process.platform === "win32") {
-			expect(yolo(read, secret, { restrictedFolders: [restricted.toUpperCase()], cwd }).policy).toBe("prompt");
+			expect(yolo(read, secret, { restrictedFolders: [restricted.toUpperCase()], cwd }).action).toBe("prompt");
 		}
 
 		try {
@@ -142,7 +188,7 @@ describe("restricted folder resolution", () => {
 		} catch {
 			return; // Symlinks unavailable on this host.
 		}
-		expect(yolo(read, { path: "link/secret.txt" }).policy).toBe("prompt");
+		expect(yolo(read, { path: "link/secret.txt" }).action).toBe("prompt");
 	});
 });
 
