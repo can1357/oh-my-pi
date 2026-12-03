@@ -202,6 +202,24 @@ test("keeps a pinned enabledModels route when an offline child is limited to its
 	expect(limited.model && getUpstreamPin(limited.model)).not.toBe("sambanova");
 });
 
+test("does not dispatch an exact per-call route outside a pinned enabledModels entry", async () => {
+	const row = getBundledModel("openrouter", "z-ai/glm-4.7");
+	if (!row) throw new Error("Expected the bundled OpenRouter GLM 4.7 model");
+	const lookup = { getAvailable: () => [row], getApiKey: async () => "openrouter-key" };
+	const resolve = (enabledModels: string[]) =>
+		resolveModelOverrideWithAuthFallback(
+			["openrouter/z-ai/glm-4.7@sambanova"],
+			undefined,
+			lookup,
+			Settings.isolated({ enabledModels }),
+			undefined,
+			{ exactOnly: true },
+		);
+	expect((await resolve(["openrouter/z-ai/glm-4.7@cerebras"])).model).toBeUndefined();
+	const allowed = (await resolve(["openrouter/z-ai/glm-4.7@sambanova"])).model;
+	expect(allowed && getUpstreamPin(allowed)).toBe("sambanova");
+});
+
 test.each([
 	["inside", ["scope-test/allowed", "scope-test/forbidden"], "forbidden"],
 	["outside", ["scope-test/allowed"], undefined],

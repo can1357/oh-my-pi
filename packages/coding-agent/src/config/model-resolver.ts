@@ -2078,6 +2078,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	const disabledProviders = disabledProviderIds(settings);
 	const enabledPatterns = settings ? cfgEnabledModels.get(settings) : [];
 	let lookupRegistry: ModelLookupRegistry = modelRegistry;
+	let inEnabledScope: ((model: Model<Api>) => boolean) | undefined;
 	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined || enabledPatterns.length > 0) {
 		const enabledModels = filterAvailableModelsByEnabledPatterns(
 			modelRegistry.getAvailable().filter(model => !disabledProviders.has(model.provider)),
@@ -2091,8 +2092,13 @@ export async function resolveModelOverrideWithAuthFallback(
 			if (isAllowList(enabledModels)) markAllowList(lookupModels);
 		}
 		lookupRegistry = { getAvailable: () => lookupModels };
+		inEnabledScope = enabledPatterns.length > 0 ? model => scopeAdmits(lookupModels, model) : undefined;
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
+	// An exact-only lookup re-applies the selector's `@upstream` pin, which can leave a pinned scope route.
+	if (primary.model && inEnabledScope && !inEnabledScope(primary.model)) {
+		return { explicitThinkingLevel: false, authFallbackUsed: false };
+	}
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
@@ -2387,12 +2393,16 @@ export function enabledModelScope(
 	const patterns = cfgEnabledModels.get(settings);
 	if (patterns.length === 0) return undefined;
 	const scoped = filterAvailableModelsByEnabledPatterns(models, patterns, settings);
-	return model =>
-		scoped.some(entry => {
-			if (!modelsAreEqual(entry, model)) return false;
-			const pin = getUpstreamPin(entry);
-			return pin === undefined || pin === getUpstreamPin(model);
-		});
+	return model => scopeAdmits(scoped, model);
+}
+
+/** A pinned scope entry admits only its upstream; an unpinned entry admits the model on any route. */
+function scopeAdmits(scoped: readonly Model<Api>[], model: Model<Api>): boolean {
+	return scoped.some(entry => {
+		if (!modelsAreEqual(entry, model)) return false;
+		const pin = getUpstreamPin(entry);
+		return pin === undefined || pin === getUpstreamPin(model);
+	});
 }
 function findExactCliModel(
 	selector: string,
