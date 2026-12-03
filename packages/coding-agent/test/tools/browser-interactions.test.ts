@@ -440,7 +440,10 @@ root.querySelector("#name").addEventListener("focus", () => { root.querySelector
 </script>`;
 		const code = `const refused = await tab.type("#host >>> #name", "abc").then(() => "", error => error.message);
 return { refused, code: await tab.evaluate(() => document.querySelector("#host").shadowRoot.querySelector("#code").value) };`;
-		expect(await runInTab(html, code, 25)).toEqual({ refused: expect.stringContaining("did not take focus"), code: "" });
+		expect(await runInTab(html, code, 25)).toEqual({
+			refused: expect.stringContaining("did not take focus"),
+			code: "",
+		});
 	}, 40_000);
 
 	test("refuses typing into a field behind a modal dialog whose own field holds focus", async () => {
