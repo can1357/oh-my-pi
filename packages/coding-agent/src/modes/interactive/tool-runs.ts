@@ -16,6 +16,8 @@ import { toolCallSummary } from "../view-model/overlays/agent-activity";
 
 /** One call as its run sees it; a stable handle for the life of its block. */
 export interface RunMember {
+	/** The call's wire id, when a sibling block (an assistant's read-image gallery) checks if it folded. */
+	readonly id?: string;
 	readonly tool: string;
 	readonly label: string;
 	readonly args: Accessor<unknown>;
@@ -159,11 +161,11 @@ export function runSummary(members: ToolRun, expandKey: string): CompactRow {
 	if (failed > 0) label.push({ t: ` · ${failed} failed`, s: "error" });
 	if (expandKey) label.push({ t: ` (${expandKey} to expand)`, s: "dim" });
 	const live = members.findLast((_, index) => isLive(statuses[index]!));
+	const liveTool = live ? sanitizeDisplaySingleLine(live.tool) : "";
+	const liveTarget = live ? truncate(target(live), TRUNCATE_LENGTHS.CONTENT) : "";
 	return {
 		label,
 		status,
-		...(live
-			? { rows: [[{ t: `└ ${live.tool} ${truncate(target(live), TRUNCATE_LENGTHS.CONTENT)}`, s: "muted" }]] }
-			: {}),
+		...(live ? { rows: [[{ t: `└ ${liveTool}${liveTarget ? ` ${liveTarget}` : ""}`, s: "muted" }]] } : {}),
 	};
 }

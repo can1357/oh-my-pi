@@ -304,27 +304,16 @@ describe("grouped tool activity", () => {
 	});
 
 	it("keeps the calls after a read opened by itself visible", async () => {
-		const ctx = context("detailed");
+		const ctx = context("grouped");
 		const controller = new EventController(ctx);
 		await using ui = await nativeShell(ctx.shell);
 		await turn(controller, [read("r", "src/a.ts")]);
-		await turn(controller, [bash("a", "one")], 2);
-		const tools = () =>
-			ui.surface().main.flatMap(found => {
-				const out: NativeNode[] = [];
-				const walk = (id: string): void => {
-					const node = ui.get(id);
-					if (node.k === "tool") out.push(node);
-					node.c.forEach(walk);
-				};
-				walk(found.id);
-				return out;
-			});
-		const opened = tools().find(node => node.p.name === "read")!;
+		const opened = shownTools(ui).find(node => node.p.name === "read")!;
 		ui.send({ ev: "toggle", sf: ui.sf, id: opened.id, collapsed: false });
-		contextDisplay(ctx).toolActivity.set("grouped");
-		const bashRow = tools().find(node => node.p.name === "bash")!;
-		expect(bashRow.p.hidden).not.toBe(true);
+		await turn(controller, [bash("a", "one")], 2);
+		const tools = shownTools(ui);
+		expect(tools.map(node => node.p.name)).toEqual(["read", "bash"]);
+		expect(tools.find(node => node.p.name === "bash")!.p.hidden).not.toBe(true);
 	});
 
 	it("counts the files a command changed apart from the calls", async () => {
@@ -428,6 +417,86 @@ describe("grouped tool activity", () => {
 		expect(drawn).toHaveLength(1);
 		expect(drawn[0]).toContain("2 tool calls");
 		expect(drawn[0]).not.toContain("\x07");
+	});
+
+	it("strips control characters from a live tool's name in the grouped detail row", async () => {
+		const ctx = context();
+		const controller = new EventController(ctx);
+		const evil: ToolCall = { type: "toolCall", id: "e", name: "evil\x1b]0;title\x07\ttool\nline2", arguments: {} };
+		const calls = [bash("a", "one"), evil];
+		await reply(controller, calls);
+		for (const call of calls) await start(controller, call);
+		await end(controller, calls[0]!);
+		const drawn = rows(ctx);
+		expect(drawn).toHaveLength(2);
+		expect(drawn[1]).toContain("evil");
+		expect(drawn[1]).toContain("tool");
+		expect(drawn[1]).not.toContain("\x07");
+		expect(drawn[1]).not.toContain("\x1b]0;");
+		expect(drawn[1]).not.toContain("\t");
+	});
+
+	it("folds individually opened cards and reads again after a mode switch", async () => {
+		const ctx = context();
+		const controller = new EventController(ctx);
+		await using ui = await nativeShell(ctx.shell);
+		await turn(controller, [bash("a", "one")]);
+		ui.send({ ev: "toggle", sf: ui.sf, id: shownTools(ui)[0]!.id, collapsed: false });
+		await turn(controller, [bash("b", "two")], 2);
+		expect(shownTools(ui)).toHaveLength(2);
+
+		// Switching modes while toolOutputExpanded stays false resets per-card folds too.
+		contextDisplay(ctx).toolActivity.set("concise");
+		contextDisplay(ctx).toolActivity.set("grouped");
+		expect(shownTools(ui)).toHaveLength(1);
+		expect(JSON.stringify(shownTools(ui)[0]!.p.target)).toContain("Ran 2 commands");
+	});
+
+	it("folds a read's image with its run and restores it when the run or read opens without Ctrl+O", async () => {
+		const PNG_1X1 =
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+		const ctx = context("detailed");
+		const controller = new EventController(ctx);
+		await using ui = await nativeShell(ctx.shell);
+		const hasImages = () => {
+			let found = false;
+			const walk = (id: string): void => {
+				const node = ui.get(id);
+				if (node.p.hidden === true) return;
+				if (node.k === "image" || node.k === "media") found = true;
+				node.c.forEach(walk);
+			};
+			ui.surface().main.forEach(node => walk(node.id));
+			return found;
+		};
+
+		await turn(controller, [bash("b", "echo before")]);
+		const imgRead = read("r", "shot.png");
+		await reply(controller, [imgRead], 2);
+		await start(controller, imgRead);
+		await send(controller, {
+			type: "tool_execution_end",
+			toolCallId: imgRead.id,
+			toolName: "read",
+			result: {
+				content: [
+					{ type: "text", text: "Read image file [image/png]" },
+					{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+				],
+			},
+			isError: false,
+		});
+		expect(hasImages()).toBe(true);
+
+		// Switching to grouped folds both calls and hides the read's image.
+		contextDisplay(ctx).toolActivity.set("grouped");
+		expect(shownTools(ui)).toHaveLength(1);
+		expect(hasImages()).toBe(false);
+
+		// Opening the grouped run in Tern without Ctrl+O restores the read's image.
+		ui.send({ ev: "toggle", sf: ui.sf, id: shownTools(ui)[0]!.id, collapsed: false });
+		expect(shownTools(ui)).toHaveLength(2);
+		expect(hasImages()).toBe(true);
 	});
 });
 
