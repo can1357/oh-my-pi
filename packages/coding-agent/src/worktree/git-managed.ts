@@ -62,22 +62,26 @@ export async function managedGitWorktrees(): Promise<ManagedWorktree[]> {
 async function removeEntry(entry: DiskEntry): Promise<void> {
 	const parent = entry.parentRepo ? vcs.git(entry.parentRepo) : null;
 	if (entry.kind === "pr-checkout" && !entry.orphanReason && (await parent?.worktreeRemove(entry.path, true))) return;
-	if (entry.kind === "task-isolation") {
-		await stopRetainedMount(entry.path);
-		await releaseOvnfsCheckout(entry.path);
-		// Delete the owner marker last: an interrupted removal (the process
-		// exits mid-way through a multi-GB sandbox) then still reads as the same
-		// dead-owner leftover, with its original age, on the next reclaim pass.
-		const names = await fs.readdir(entry.path).catch((err: unknown) => {
-			if (isEnoent(err)) return [];
-			throw err;
-		});
-		for (const name of names) {
-			if (name !== ISOLATION_OWNER_FILE) await fs.rm(path.join(entry.path, name), { recursive: true, force: true });
-		}
-	}
+	if (entry.kind === "task-isolation") return removeTaskIsolation(entry.path);
 	await fs.rm(entry.path, { recursive: true, force: true });
 	await parent?.worktreePrune().catch(() => {});
+}
+
+/** Remove task-isolation dir `dir`: native teardown of a retained mount, its ovnfs checkout, then its files. */
+export async function removeTaskIsolation(dir: string): Promise<void> {
+	await stopRetainedMount(dir);
+	await releaseOvnfsCheckout(dir);
+	// Delete the owner marker last: an interrupted removal (the process
+	// exits mid-way through a multi-GB sandbox) then still reads as the same
+	// dead-owner leftover, with its original age, on the next reclaim pass.
+	const names = await fs.readdir(dir).catch((err: unknown) => {
+		if (isEnoent(err)) return [];
+		throw err;
+	});
+	for (const name of names) {
+		if (name !== ISOLATION_OWNER_FILE) await fs.rm(path.join(dir, name), { recursive: true, force: true });
+	}
+	await fs.rm(dir, { recursive: true, force: true });
 }
 
 async function scanWorktrees(): Promise<DiskEntry[]> {

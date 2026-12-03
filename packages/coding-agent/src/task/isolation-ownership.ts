@@ -6,8 +6,10 @@
  * it. `omp worktree clear` consults the marker so it can distinguish a live
  * subagent's sandbox from a crashed run's leftover instead of deleting both.
  */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
+import { getWorktreesDir, withFileLock } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
 const { IsoBackendKind } = natives;
@@ -82,6 +84,36 @@ export async function writeIsolationOwner(baseDir: string, id: string): Promise<
 	const startToken = await ownStartToken;
 	const owner: IsolationOwner = { pid: process.pid, id, ...(startToken ? { startToken } : {}) };
 	await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify(owner));
+}
+
+/** Lock target in the worktrees dir serializing slot claims with automatic reclamation. */
+const ISOLATION_SLOT_LOCK = ".omp-isolation-slots";
+
+/**
+ * Run `fn` holding the lock that makes a deterministic slot's claim (old dir
+ * out, new owner marker in) atomic with respect to automatic reclamation's
+ * final check-and-move of that slot, so a sandbox claimed after the reclaimer
+ * classified the slot abandoned is never removed. Holders keep it briefly.
+ */
+export async function withIsolationSlotLock<T>(fn: () => Promise<T>): Promise<T> {
+	const root = getWorktreesDir();
+	await fs.mkdir(root, { recursive: true });
+	return withFileLock(path.join(root, ISOLATION_SLOT_LOCK), fn);
+}
+
+/**
+ * Empty task-isolation slot `baseDir` and claim it for run `id`: the dir is
+ * recreated with this process's owner marker. The bulk of a previous run's
+ * leftover is removed before taking {@link withIsolationSlotLock}, so the lock
+ * covers only the final, cheap swap.
+ */
+export async function claimIsolationSlot(baseDir: string, id: string): Promise<void> {
+	await fs.rm(baseDir, { recursive: true, force: true });
+	await withIsolationSlotLock(async () => {
+		await fs.rm(baseDir, { recursive: true, force: true });
+		await fs.mkdir(baseDir, { recursive: true });
+		await writeIsolationOwner(baseDir, id);
+	});
 }
 
 /**

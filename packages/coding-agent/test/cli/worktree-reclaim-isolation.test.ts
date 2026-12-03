@@ -2,8 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ISOLATION_OWNER_FILE, writeIsolationOwner } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import {
+	ISOLATION_OWNER_FILE,
+	withIsolationSlotLock,
+	writeIsolationOwner,
+} from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import {
+	reclaimAbandonedIsolation,
 	reclaimAbandonedIsolations,
 	scheduleIsolationReclaim,
 } from "@oh-my-pi/pi-coding-agent/worktree/isolation-reclaim";
@@ -88,6 +93,33 @@ describe("automatic task-isolation reclaim", () => {
 			true,
 			true,
 		]);
+	});
+
+	it("keeps a sandbox a new run claimed after the slot was classified abandoned", async () => {
+		const slot = await deadOwnedSandbox("tdead0001", 8 * DAY_MS);
+		let reclaim: Promise<boolean> | undefined;
+		// A new run with the same id swaps in its sandbox under the slot lock while the
+		// reclaimer, having classified the old one abandoned, goes to remove it.
+		await withIsolationSlotLock(async () => {
+			reclaim = reclaimAbandonedIsolation(slot, MIN_AGE_MS);
+			await fs.rm(slot, { recursive: true, force: true });
+			await fs.mkdir(path.join(slot, "m"), { recursive: true });
+			await writeIsolationOwner(slot, "tdead0001");
+			await Bun.write(path.join(slot, "m", "live.txt"), "in progress\n");
+		});
+
+		expect(await reclaim).toBe(false);
+		expect(await Bun.file(path.join(slot, "m", "live.txt")).text()).toBe("in progress\n");
+	});
+
+	it("finishes removing a sandbox whose earlier removal was interrupted", async () => {
+		const slot = await deadOwnedSandbox("tdead0001", 8 * DAY_MS);
+		const interrupted = await deadOwnedSandbox("tdead0002.reclaim-abc-1", 8 * DAY_MS);
+
+		expect(await reclaimAbandonedIsolations(MIN_AGE_MS)).toBe(2);
+
+		expect(await Promise.all([slot, interrupted].map(exists))).toEqual([false, false]);
+		expect((await fs.readdir(base)).filter(name => name.includes(".reclaim-"))).toEqual([]);
 	});
 
 	it("runs at most one pass per interval", async () => {
