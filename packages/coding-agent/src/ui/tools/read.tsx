@@ -307,7 +307,9 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 	const rawPath = rawPathOf(args);
 	const routed = routedScheme(rawPath, details);
 	if (routed) return routed.scheme.presenter.result?.(result, state, args);
-	if (details?.kind === "url" || isReadableUrlPath(rawPath))
+	// The URL card reads URL details; a URL-shaped path whose result carries other details (a `;` list
+	// starting with a URL) draws as a plain read. Without details only the URL card names the URL.
+	if (details?.kind === "url" || (isReadableUrlPath(rawPath) && (result.isError || !details)))
 		return readUrlPresenter.result?.(result as ToolResult<never>, state, {
 			path: rawPath,
 			raw: args?.raw,

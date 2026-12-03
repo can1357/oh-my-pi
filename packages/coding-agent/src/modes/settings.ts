@@ -1305,6 +1305,50 @@ export const cfgBareExitOnEmptySession = register({
 	},
 });
 
+export const cfgConfirmExit = register({
+	id: "input.confirmExit",
+	type: "enum",
+	values: ["off", "double", "confirm"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Exit Confirmation",
+		get description() {
+			return `What ${formatKeyHint("ctrl+d")} on an empty editor does before quitting: nothing (quit at once), require a second press within a moment, or ask for confirmation`;
+		},
+	},
+});
+
+export const cfgConfirmClear = register({
+	id: "input.confirmClear",
+	type: "enum",
+	values: ["off", "double", "confirm"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Clear Confirmation",
+		get description() {
+			return `What ${formatKeyHint("ctrl+c")} on a non-empty prompt does before clearing it: nothing (clear at once), require a second press within a moment, or ask for confirmation`;
+		},
+	},
+});
+
+export const cfgConfirmInterrupt = register({
+	id: "input.confirmInterrupt",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Confirm Stopping a Turn",
+		get description() {
+			return `${formatKeyHint("escape")} on a running main-agent turn asks before stopping it; the stop control still stops at once`;
+		},
+	},
+});
+
 export const cfgBareSlashCommands = register({
 	id: "input.bareSlashCommands",
 	type: "boolean",
