@@ -85,4 +85,38 @@ describe("chart label column", () => {
 		expect(labels(svg).find(label => label.content === name)?.bold).toBe(true);
 		expectClear(svg, label => (label.content === name ? 28 * 0.733 * 13 : 0));
 	});
+
+	it("keeps every grouped bar visible when bold group and member names would exceed the viewport", () => {
+		const group = "W".repeat(20);
+		const member = "W".repeat(28);
+		const table = analyzeTable(
+			["Name", "Count", "Errors"],
+			[
+				[`**${group} ${member}**`, "**30**", "60"],
+				[`${group} Short`, "20", "41"],
+				["Other Alpha", "4", "9"],
+				["Other Beta", "8", "12"],
+			],
+		);
+		const svg = renderChartSvg(buildChart(table, planChart(table)!)!);
+		const viewport = Number(/<svg[^>]* width="([\d.]+)"/.exec(svg)![1]);
+		const bars = [...svg.matchAll(/<rect x="(-?[\d.]+)" y="[\d.]+" width="([\d.]+)"[^>]*fill="var\(--c\d\)"/g)];
+		expect(bars).toHaveLength(8);
+		for (const [, x, width] of bars) {
+			expect(Number(x)).toBeGreaterThanOrEqual(0);
+			expect(Number(width)).toBeGreaterThan(0);
+			expect(Number(x) + Number(width)).toBeLessThan(viewport);
+		}
+		expect(Number(bars[1]![2])).toBeGreaterThan(Number(bars[0]![2]));
+
+		const shortened = labels(svg)
+			.filter(label => /^W+…$/.test(label.content))
+			.sort((a, b) => a.x - b.x);
+		expect(shortened).toHaveLength(2);
+		const [head, name] = shortened;
+		// DejaVu Sans Bold: W advances 1.103em and the ellipsis 1em.
+		const end = (x: number, content: string) => x + ((content.length - 1) * 1.103 + 1) * 13;
+		expect(end(head!.x, head!.content)).toBeLessThan(name!.x);
+		expect(end(name!.x, name!.content)).toBeLessThan(Number(bars[0]![1]));
+	});
 });
