@@ -161,6 +161,14 @@ function corruptStoreError(detail: string): Error {
 	return Object.assign(new Error(`database disk image is malformed (${detail})`), { code: "SQLITE_CORRUPT" });
 }
 
+/** Statements prepared on one connection; replaced together when the store is repaired. */
+interface HistoryStatements {
+	upsertRow: Statement;
+	recent: Statement;
+	search: Statement;
+	sessionMatches: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
+}
+
 /** Stores searchable prompts with only their latest project and session metadata. */
 export class HistoryStorage {
 	#db: Database;
@@ -179,22 +187,18 @@ export class HistoryStorage {
 	readonly #dbPath: string;
 
 	// Prepared statements, made by #attach for each connection
-	#upsertRowStmt!: Statement;
-	#recentStmt!: Statement;
-	#searchStmt!: Statement;
-	#sessionMatchesStmt!: Statement<{ id: number; session_id: string; created_at: number }, [string]>;
+	#stmts: HistoryStatements;
 	// Cache substring-fallback prepared statements keyed by token count.
 	#substringStmts = new Map<number, Statement>();
 
 	private constructor(db: Database, dbPath: string) {
 		this.#dbPath = dbPath;
-		this.#attach(db);
+		this.#db = db;
+		this.#stmts = this.#attach();
 	}
 
-	/** Initializes the schema on `db` and prepares this store's statements on it. */
-	#attach(db: Database): void {
-		this.#db = db;
-
+	/** Initializes the schema on the current connection and prepares this store's statements on it. */
+	#attach(): HistoryStatements {
 		// One-shot statements go through the query cache, which close() finalizes; a
 		// stray prepare() would turn close() into a zombie that keeps the files open.
 		const hadFts = this.#db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get();
@@ -228,20 +232,20 @@ END;
 			}
 		}
 		this.#assertRecentWindowReadable();
-		this.#recentStmt = this.#db.prepare(
+		const recent = this.#db.prepare(
 			`SELECT id, prompt, created_at, cwd, session_id, use_count FROM history WHERE ${readableRowClause("")} AND ${historyFilterClause("", 1)} ORDER BY created_at DESC, id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 1}`,
 		);
-		this.#searchStmt = this.#db.prepare(
+		const search = this.#db.prepare(
 			`SELECT h.id, h.prompt, h.created_at, h.cwd, h.session_id, h.use_count FROM history_fts f JOIN history h ON h.id = f.rowid WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")} AND ${historyFilterClause("h.", 2)} ORDER BY h.created_at DESC, h.id DESC LIMIT ?${HISTORY_FILTER_PARAMS + 2}`,
 		);
-		this.#sessionMatchesStmt = this.#db.prepare(`
+		const sessionMatches = this.#db.prepare<{ id: number; session_id: string; created_at: number }, [string]>(`
 			SELECT h.id, h.session_id, h.created_at
 			FROM history_fts JOIN history h ON h.id = history_fts.rowid
 			WHERE history_fts MATCH ?1 AND ${readableRowClause("h.")}
 				AND typeof(h.session_id) = 'text' AND h.session_id != ''
 			ORDER BY h.created_at DESC, h.id DESC
 		`);
-		this.#upsertRowStmt = this.#db.prepare(`
+		const upsertRow = this.#db.prepare(`
 INSERT INTO history (prompt, created_at, cwd, session_id)
 VALUES (?, ?, ?, ?)
 ON CONFLICT(prompt) DO UPDATE SET
@@ -250,6 +254,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	session_id = excluded.session_id,
 	use_count = history.use_count + 1
 		`);
+		return { upsertRow, recent, search, sessionMatches };
 	}
 
 	/**
@@ -311,17 +316,17 @@ ON CONFLICT(prompt) DO UPDATE SET
 	#closeConnection(): void {
 		for (const stmt of this.#substringStmts.values()) stmt.finalize();
 		this.#substringStmts.clear();
-		this.#upsertRowStmt.finalize();
-		this.#recentStmt.finalize();
-		this.#searchStmt.finalize();
-		this.#sessionMatchesStmt.finalize();
+		this.#stmts.upsertRow.finalize();
+		this.#stmts.recent.finalize();
+		this.#stmts.search.finalize();
+		this.#stmts.sessionMatches.finalize();
 		this.#db.close();
 	}
 
 	#insertBatch(rows: QueuedPrompt[]): void {
 		this.#db.transaction((rows: QueuedPrompt[]) => {
 			for (const row of rows) {
-				this.#upsertRowStmt.run(row.prompt, row.createdAt, row.cwd ?? null, row.sessionId ?? null);
+				this.#stmts.upsertRow.run(row.prompt, row.createdAt, row.cwd ?? null, row.sessionId ?? null);
 			}
 		})(rows);
 	}
@@ -370,7 +375,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 				db => {
 					const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 					if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
-					this.#attach(db);
+					this.#db = db;
+					this.#stmts = this.#attach();
 				},
 				{
 					recoverCorruption: true,
@@ -463,7 +469,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 		try {
 			const queued = this.#queuedEntries();
 			// Each queued prompt can displace its own stored row, so read that many more.
-			const rows = this.#recentStmt.all(...historyFilterParams(filter), safeLimit + queued.length) as HistoryRow[];
+			const rows = this.#stmts.recent.all(...historyFilterParams(filter), safeLimit + queued.length) as HistoryRow[];
 			return this.#withQueued(queued, rows, filter, safeLimit);
 		} catch (error) {
 			logger.error("HistoryStorage getRecent failed", { error: String(error) });
@@ -532,7 +538,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 	/** Stored rows matching `words` in the full-text index, newest first; a failed query yields none. */
 	#ftsRows(words: WordQuery, limit: number, filter: HistoryFilter): HistoryRow[] {
 		try {
-			return this.#searchStmt.all(words.match, ...historyFilterParams(filter), limit) as HistoryRow[];
+			return this.#stmts.search.all(words.match, ...historyFilterParams(filter), limit) as HistoryRow[];
 		} catch (error) {
 			logger.debug("HistoryStorage FTS query failed", { error: String(error) });
 			return [];
@@ -652,7 +658,7 @@ ON CONFLICT(prompt) DO UPDATE SET
 			}
 		};
 		try {
-			for (const row of this.#sessionMatchesStmt.iterate(words.match)) {
+			for (const row of this.#stmts.sessionMatches.iterate(words.match)) {
 				takeQueuedSince(row.created_at);
 				if (
 					winners.size < safeLimit &&
