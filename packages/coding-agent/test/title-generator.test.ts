@@ -708,9 +708,10 @@ describe("terminal title runtime", () => {
 		});
 	});
 
-	it("keeps the title prefix on the static title written after the native path fails on Windows (#20839)", () => {
+	it("keeps the title prefix, stripped of control characters, on the static title written after the native path fails on Windows (#20839)", () => {
 		withPlatform("win32", () => {
-			setTerminalTitlePrefix("🔵");
+			// BEL/ESC in the prefix would end the raw OSC title early and inject sequences.
+			setTerminalTitlePrefix("\u001b🔵\u0007");
 			try {
 				setSessionTerminalTitle("windows-project");
 				setTerminalTitleState("working");

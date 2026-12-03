@@ -210,6 +210,7 @@ import {
 	isSkillListed,
 	loadSkillPrompt,
 	parseSkillInvocation,
+	readonlySkillCopy,
 	renderSkillPromptMessage,
 	splitSkillDraft,
 	type Skill,
@@ -11080,7 +11081,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		// Frozen copies, as the extension runner hands out: extensions never edit the records `skill://` resolves.
-		const getSkills = () => this.skills.map(skill => Object.freeze({ ...skill }));
+		const getSkills = () => this.skills.map(readonlySkillCopy);
 		return {
 			ui: noOpUIContext,
 			mode: "print",

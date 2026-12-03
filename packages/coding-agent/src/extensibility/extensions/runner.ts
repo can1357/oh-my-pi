@@ -50,7 +50,7 @@ import {
 	buildAggregatedToolCallResult,
 	dropMalformedContextMessages,
 } from "../shared-events";
-import type { Skill } from "../skills";
+import { readonlySkillCopy, type Skill } from "../skills";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery } from "./model-api";
@@ -659,7 +659,7 @@ export class ExtensionRunner {
 
 	/** The session's skills as frozen copies: an extension can read them but never edit the records `skill://` resolves. */
 	#skillsView(): readonly Readonly<Skill>[] {
-		return this.#getSkillsFn().map(skill => Object.freeze({ ...skill }));
+		return this.#getSkillsFn().map(readonlySkillCopy);
 	}
 	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];

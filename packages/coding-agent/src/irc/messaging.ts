@@ -3,6 +3,7 @@ import type { CoordinationDetails } from "../tools/details/wait";
 import type { Settings } from "../config/settings";
 import { IrcBus } from "./bus";
 import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { ToolSession } from "../tools/registry";
 import { ensurePersistedRoster } from "../registry/persisted-agents";
 import { canSpawnAtDepth } from "../task/types";
 
@@ -20,6 +21,18 @@ export function isIrcEnabled(settings: Settings, taskDepth: number, subagent?: b
 	if (taskDepth > 0 || subagent) return cfgTaskPeerMessaging.get(settings);
 	const maxDepth = cfgTaskMaxRecursionDepth.get(settings);
 	return canSpawnAtDepth(maxDepth, taskDepth);
+}
+
+type SessionIdentity = Pick<ToolSession, "taskDepth" | "tanFork" | "advisor">;
+
+/** Whether a tool session acts as a subagent: nested, a `/tan` clone, or an advisor of the primary. */
+export function isSubagentToolSession(session: SessionIdentity): boolean {
+	return (session.taskDepth ?? 0) > 0 || session.tanFork === true || session.advisor === true;
+}
+
+/** {@link isIrcEnabled} for a tool session, recognizing every kind of subagent it may be. */
+export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession, "settings">): boolean {
+	return isIrcEnabled(session.settings, session.taskDepth ?? 0, isSubagentToolSession(session));
 }
 
 /** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */

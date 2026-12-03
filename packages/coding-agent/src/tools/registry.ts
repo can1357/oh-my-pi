@@ -66,7 +66,7 @@ import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
-import { isIrcEnabled } from "../irc/messaging";
+import { isSessionIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
@@ -327,6 +327,8 @@ export interface ToolSession {
 	 * from back-to-back waits like a top-level session.
 	 */
 	tanFork?: boolean;
+	/** This session belongs to an advisor: a subagent at the primary's depth, bound by subagent-only settings. */
+	advisor?: boolean;
 	/** Get this agent's eval executor session ID; keys its retained JS/Python/Ruby/Julia state. */
 	getEvalSessionId?: () => string | null;
 	/** Get session file */
@@ -854,7 +856,7 @@ async function buildBuiltinToolPlan(
 		if (name === "wait") {
 			return (
 				cfgAsyncEnabled.get(session.settings) ||
-				(session.enableIrc !== false && isIrcEnabled(session.settings, session.taskDepth ?? 0, session.tanFork)) ||
+				(session.enableIrc !== false && isSessionIrcEnabled(session)) ||
 				cfgLaunchEnabled.get(session.settings)
 			);
 		}
