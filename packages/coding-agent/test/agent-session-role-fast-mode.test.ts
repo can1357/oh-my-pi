@@ -300,6 +300,31 @@ describe("role model fast mode", () => {
 		});
 	});
 
+	it.each([
+		// A fast role stays fast across repeated `/new`; default's `false` must not clear it.
+		["keeps a fast role fast", { slow: true }, "priority"],
+		// A role without a preference stays standard; default's `true` must not bill it at priority.
+		["keeps a standard role standard", { default: true }, undefined],
+	] as const)("%s across a second /new after a role switch", async (_name, modelRoleFast, tier) => {
+		const settings = Settings.isolated({
+			modelRoles: { default: "openai/gpt-5.5", slow: "anthropic/claude-sonnet-4-5" },
+			modelRoleFast,
+		});
+		await startSession(
+			{ settings, seedRoleFast: true },
+			async started => {
+				expect((await started.cycleRoleModels(["default", "slow"]))?.role).toBe("slow");
+				for (const _ of [1, 2]) {
+					expect(await started.newSession()).toBe(true);
+					expect(started.model?.id).toBe(sonnet().id);
+					expect(started.sessionManager.getLastModelChangeRole()).toBe("slow");
+					expect(started.serviceTierByFamily.anthropic).toBe(tier);
+				}
+			},
+			gpt(),
+		);
+	});
+
 	it("starts a /new transcript of a main session on its role's preference, dropping a manual /fast", async () => {
 		const settings = Settings.isolated({
 			modelRoles: { default: "anthropic/claude-sonnet-4-5" },

@@ -13536,7 +13536,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
 		const previousSessionFile = this.sessionFile;
-		// The model carries into the fresh transcript, and with it the role it was switched to.
+		// The role the carried model was switched to (see the fresh transcript's model change below).
 		const newSessionRole = this.sessionManager.getLastModelChangeRole({ skipEphemeral: true }) ?? "default";
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
@@ -13625,6 +13625,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
 
+			// The model carries into the fresh transcript, and with it the role it was switched to: record both,
+			// as launch records the initial model, so the next `/new`, a live role-fast edit, retry-role lookup,
+			// role cycling and a later resume read the same role instead of falling back to `default`.
+			if (this.model)
+				this.sessionManager.appendModelChange(formatModelStringWithRouting(this.model), newSessionRole);
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
 			// A fresh main-session transcript starts on its role's fast preference, as launch does, unless an
 			// explicit tier option pins the active model's family.
