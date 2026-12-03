@@ -923,12 +923,18 @@ function buildHelpMessage(ctx) {
 			`If missing, delete ${ctx.versionedDir} and re-run, or download manually:\n${downloadHints}`
 		);
 	}
+	const cacheRootHint = "Set PI_NATIVES_DIR to an absolute cache root containing <version>/.";
+	const cacheHelp = ctx.isWorkspaceLoad
+		? `\nPrebuilt addons for this release: ${ctx.versionedDir} (including embedded-* subdirectories).\n` +
+			`${cacheRootHint} Other releases are not searched.`
+		: ctx.stageFromNodeModules
+			? `\nInstalled addons are staged in ${ctx.versionedDir} on Windows.\n${cacheRootHint}`
+			: "";
 	return (
 		"If installed via npm/bun, try reinstalling: bun install @oh-my-pi/pi-natives\n" +
 		"If developing locally, build with: bun --cwd=packages/natives run build\n" +
-		"Explicit targets: bun scripts/bazel-natives.ts <target> --dest packages/natives/native\n" +
-		`Prebuilt addons for this release: ${ctx.versionedDir} (including embedded-* subdirectories).\n` +
-		"Set PI_NATIVES_DIR to an absolute cache root containing <version>/; other releases are not searched."
+		"Explicit targets: bun scripts/bazel-natives.ts <target> --dest packages/natives/native" +
+		cacheHelp
 	);
 }
 
@@ -1044,15 +1050,12 @@ export function loadNative() {
 			startupMarker(`native:require:${path.basename(candidate)}`);
 			const bindings = require_(candidate);
 			// Local development builds may be stale; cache loads use release validation.
-			validateLoadedBindings(
-				ctx.cacheCandidates.includes(candidate) ? { ...ctx, isWorkspaceLoad: false } : ctx,
-				bindings,
-				candidate,
-			);
+			const candidateContext = ctx.cacheCandidates.includes(candidate) ? { ...ctx, isWorkspaceLoad: false } : ctx;
+			validateLoadedBindings(candidateContext, bindings, candidate);
 			installNativeTokioRuntime(bindings);
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
-			reportStaleWorkspaceAddon(ctx, loadedAddon);
+			reportStaleWorkspaceAddon(candidateContext, loadedAddon);
 	        cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
 			startupMarker("native:loadNative:done");
 			return bindings;
