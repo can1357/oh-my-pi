@@ -4,6 +4,7 @@
  */
 import { afterAll, afterEach, beforeAll, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { Database } from "bun:sqlite";
 import { Agent, type AgentTool, type AgentToolContext, type ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -479,20 +480,33 @@ it("uses container locations for compound write approval targets", async () => {
 	});
 	await session!.setActiveToolsByName(["write"]);
 	await Bun.write(tempDir.join("approval.zip"), "zip");
-	await Bun.write(tempDir.join("approval.sqlite"), "SQLite format 3\0");
-	for (const path of ["approval.zip:member", "approval.sqlite:table:key", "missing.zip:member", "plain-new.txt"])
+	using db = new Database(tempDir.join("approval.sqlite"), { create: true });
+	db.run("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, value TEXT)");
+	await Bun.write(tempDir.join("text.sqlite"), "plain text");
+	for (const path of [
+		"approval.zip:member",
+		"approval.sqlite:table:key",
+		"text.sqlite:table:key",
+		"[hashline.txt#ABCD]",
+		"plain-new.txt",
+		"https://example.com/file",
+	])
 		await run("write", { path, content: "hello" });
 	expect(bridge.requests.map(request => request.locations)).toEqual([
 		[{ path: tempDir.join("approval.zip") }],
 		[{ path: tempDir.join("approval.sqlite") }],
 		[],
+		[{ path: tempDir.join("hashline.txt") }],
 		[{ path: tempDir.join("plain-new.txt") }],
+		[],
 	]);
 	expect(bridge.requests.map(request => request.rawInput)).toEqual([
 		{ path: "approval.zip:member", content: "hello" },
 		{ path: "approval.sqlite:table:key", content: "hello" },
-		{ path: "missing.zip:member", content: "hello" },
+		{ path: "text.sqlite:table:key", content: "hello" },
+		{ path: "[hashline.txt#ABCD]", content: "hello" },
 		{ path: "plain-new.txt", content: "hello" },
+		{ path: "https://example.com/file", content: "hello" },
 	]);
 });
 

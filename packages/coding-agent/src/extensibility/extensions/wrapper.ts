@@ -26,6 +26,10 @@ import {
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
+import { resolveWriteTarget } from "../../tools/write";
+import { extractUriScheme } from "../../internal-urls/parse";
+import { resolveToCwd } from "../../tools/path-utils";
+import { unwrapHashlineHeaderPath } from "../../tools/hashline-header-path";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
@@ -561,6 +565,32 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						// The edit tool inspects free-form patches to find every affected path.
 						const editTargets =
 							this.tool.name === "edit" ? this.tool.approvalCacheTargets?.(resolvedArgs) : undefined;
+						let locations = (
+							editTargets?.length
+								? editTargets.flatMap(path => extractToolLocations({ path }, this.runner.cwd, this.tool.name))
+								: extractToolLocations(effectiveParams, this.runner.cwd, this.tool.name)
+						).map(({ path, line }) => ({ path, ...(line != null ? { line } : {}) }));
+						if (this.tool.name === "write") {
+							locations = [];
+							const input = effectiveParams as { path?: unknown };
+							if (typeof input?.path === "string" && !extractUriScheme(unwrapHashlineHeaderPath(input.path))) {
+								try {
+									const target = await resolveWriteTarget(input.path, async path =>
+										resolveToCwd(path, this.runner.cwd),
+									);
+									const path =
+										target.kind === "archive"
+											? target.archive.absolutePath
+											: target.kind === "sqlite"
+												? target.sqlite.absolutePath
+												: resolveToCwd(target.path, this.runner.cwd);
+									if (target.kind !== "file" || !target.sqliteFallback || (await Bun.file(path).exists()))
+										locations = [{ path }];
+								} catch {
+									// A non-local, malformed, or inaccessible target is not an editor location.
+								}
+							}
+						}
 						const request = (steeringSignal: AbortSignal | undefined) =>
 							bridge.requestPermission!(
 								{
@@ -574,12 +604,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 									kind: mapToolKind(this.tool.name, effectiveParams),
 									status: "pending",
 									rawInput: effectiveParams,
-									locations: (editTargets?.length
-										? editTargets.flatMap(path =>
-												extractToolLocations({ path }, this.runner.cwd, this.tool.name),
-											)
-										: extractToolLocations(effectiveParams, this.runner.cwd, this.tool.name)
-									).map(({ path, line }) => ({ path, ...(line != null ? { line } : {}) })),
+									locations,
 								},
 								options,
 								signal,

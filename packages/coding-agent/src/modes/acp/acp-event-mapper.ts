@@ -1,7 +1,5 @@
 import * as fs from "node:fs";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
-import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
-import { parseSqlitePathCandidates } from "../../tools/sqlite-reader";
 import type {
 	SessionNotification,
 	SessionUpdate,
@@ -660,28 +658,6 @@ function readLocationBasePath(
 	return existingFileLocationPath(candidate, cwd);
 }
 
-/** Resolve compound write targets with the same candidate grammar as WriteTool. */
-function writeLocationBasePath(
-	raw: string | undefined,
-	cwd: string | undefined,
-	toolName: string | undefined,
-): string | undefined {
-	if (raw === undefined || toolName !== "write" || INTERNAL_URL_SUBJECT.test(raw)) return raw;
-	const archive = parseArchivePathCandidates(raw).filter(candidate => candidate.archivePath !== raw);
-	const sqlite = parseSqlitePathCandidates(raw).filter(candidate => candidate.sqlitePath !== raw);
-	if (archive.length === 0 && sqlite.length === 0) return raw;
-	if (!cwd) return undefined;
-	const candidates =
-		archive.length > 0
-			? archive.map(candidate => candidate.archivePath)
-			: sqlite.map(candidate => candidate.sqlitePath);
-	for (const candidate of candidates) {
-		const file = existingFileLocationPath(candidate, cwd);
-		if (file) return file;
-	}
-	return undefined;
-}
-
 /** Resolve ACP navigation locations from tool arguments, including read selectors. */
 export function extractToolLocations(args: unknown, cwd?: string, toolName?: string): ToolCallLocation[] {
 	const locations: ToolCallLocation[] = [];
@@ -694,8 +670,7 @@ export function extractToolLocations(args: unknown, cwd?: string, toolName?: str
 		locations.push({ path });
 	};
 
-	const rawPath = extractStringProperty<PathContainer>(args, "path");
-	pushPath(writeLocationBasePath(readLocationBasePath(rawPath, cwd, toolName), cwd, toolName));
+	pushPath(readLocationBasePath(extractStringProperty<PathContainer>(args, "path"), cwd, toolName));
 	pushPath(extractStringProperty<OldPathContainer>(args, "oldPath"));
 	pushPath(extractStringProperty<NewPathContainer>(args, "newPath"));
 
