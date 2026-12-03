@@ -495,6 +495,7 @@ describe("a plugin upgrade that replaces the plugin's version directory under a 
 		fs.writeFileSync(path.join(tempDir, "AGENTS.md"), "Project note version two.");
 		writeProjectSkill(tempDir, "skill-added-since-start", "Added after the session started.");
 		expect(await readText(session, "skill://no-such-skill")).toContain("Unknown skill: no-such-skill");
+		expect(await readText(session, "skill://skill-added-since-start")).toContain("Added after the session started.");
 		expect(session.baseSystemPrompt).toEqual(basePrompt);
 	});
 
