@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An absolute or `~`-prefixed `PI_CONFIG_DIR` now resolves to the same config root everywhere (including project plugin discovery, which still finds installs left by older mangled-path builds) ([#21000](https://github.com/can1357/oh-my-pi/pull/21000) by [@HaleTom](https://github.com/HaleTom)).
+
 ### Breaking Changes
 
 - `/slow` now toggles slow mode without arguments and accepts `on` or `off`. Use `/session info` to check slow mode and the fast tier; `/slow status` was removed.
