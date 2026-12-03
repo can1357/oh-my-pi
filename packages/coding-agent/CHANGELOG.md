@@ -19,6 +19,7 @@
 - Added `lsp.projectConfig`, `lsp.localBinaries` and `lsp.workspaceDiagnostics` (user config only) to stop a project from supplying LSP config, server binaries, or workspace diagnostic commands ([#18204](https://github.com/can1357/oh-my-pi/issues/18204))
 - Added `task.maxEffortByModel` to cap subagent thinking effort per model, including retry fallbacks ([#16728](https://github.com/can1357/oh-my-pi/issues/16728))
 - The AutoQA consent prompt now shows the report it would send before you allow sharing ([#17217](https://github.com/can1357/oh-my-pi/issues/17217))
+- Added the `judgment.hedgeAfterMs` setting (default `0`, off): a judge candidate that has not answered after that many milliseconds keeps running while the next candidate starts beside it, when that one is a native judge you configured; the first answer wins and the other request is cancelled, its usage still recorded. A delay at or above `judgment.attemptTimeoutMs` logs a warning, since that deadline cancels a native candidate before it can be hedged ([#19051](https://github.com/can1357/oh-my-pi/pull/19051) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
