@@ -29,7 +29,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
-import { formatDuration, isRecord } from "@oh-my-pi/pi-utils";
+import { formatCount, formatElapsed, isRecord } from "@oh-my-pi/pi-utils";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type {
 	TranscriptBlock as PresentedTranscriptBlock,
@@ -473,8 +473,8 @@ export class TranscriptPresenter {
 		}
 		if (blocks.length === 0) return 0;
 		const members: FoldMember[] = blocks.map(block => ({ block }));
-		const detail = [`${turns} ${turns === 1 ? "turn" : "turns"}`];
-		if (workedMs !== undefined) detail.push(formatDuration(workedMs));
+		const detail = [formatCount("turn", turns)];
+		if (workedMs !== undefined) detail.push(formatElapsed(workedMs));
 		const summary = { title: "Earlier work", detail: detail.join(" · ") };
 		if (target !== undefined) {
 			target.group.grow(members, workedMs, summary);
@@ -614,7 +614,6 @@ export class TranscriptPresenter {
 					? { time: { mountedAt: time.mountedAt, settledAt: time.settledAt } }
 					: {}),
 				...(summary?.label !== undefined ? { label: summary.label } : {}),
-				...(this.transcriptEntry(block)?.kind === "assistant" ? { reply: true as const } : {}),
 			};
 		});
 		// The span's true wall time: the earliest member start to the latest member settle
