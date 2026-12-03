@@ -26,6 +26,7 @@ import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
+import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
 import { type ArtifactAllocator, OutputSink, type OutputSummary } from "../tools/streaming-output";
@@ -731,10 +732,13 @@ async function executeUserShellPty(run: {
 	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
 	// so that one query stays unanswered on Windows.
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
+	// A tool process: the command first sets the shell's OOM adjustment, which what it starts inherits.
+	// The user's rc files run before it, and processes they start keep this process's value.
+	const command = toolShellScript(run.command, shellBasename(run.shell).includes("fish") ? "fish" : "posix");
 	const result = await session.startArgv(
 		{
 			application: run.shell,
-			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
+			args: [...ensureInteractiveShellArgs(run.shell, run.args), command],
 			cwd: run.cwd,
 			env: run.env,
 			timeoutMs: run.timeoutMs,

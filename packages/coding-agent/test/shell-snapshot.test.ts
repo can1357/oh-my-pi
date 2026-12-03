@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { getOrCreateSnapshot } from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
 import { procmgr } from "@oh-my-pi/pi-utils";
 import fnEnvHelper from "../src/utils/shell-snapshot-fn-env.sh" with { type: "text" };
+import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
 
 // macOS ships bash at `/bin/bash`, not `/usr/bin/bash`; resolve a real bash as
 // `bash-executor.test.ts` does. Likewise `echo` (the stand-in for the mise binary a
@@ -234,6 +235,30 @@ describe("getOrCreateSnapshot", () => {
 		const snapshotPath = await snapshotOf([`alias ls='eza --icons'`, `alias lg='lazygit'`]);
 		expect((await replay(snapshotPath, "type -t ls; type -t lg")).stdout).toBe("file\nalias\n");
 	});
+
+	// Failure mode: the shell that sources the user's rc files for the snapshot, or what they start, keeps Oh My Pi's
+	// OOM adjustment, so Linux, picking one process to kill for lack of memory, may kill Oh My Pi in its place; or the
+	// spawn changes Oh My Pi's value.
+	const RC_SCORE = "runs the rc files in a shell and child with OOM score 1000 without changing the host";
+	it.skipIf(!BELOW_TOOL_SCORE || posixBash)(
+		RC_SCORE,
+		async () => {
+			await belowToolScore(import.meta.path, RC_SCORE, async before => {
+				// `snapshotOf` fails where no snapshot is made.
+				const snapshotPath = await snapshotOf([
+					"read -r score < /proc/self/oom_score_adj",
+					'alias omp_shell_score="echo $score"',
+					'alias omp_child_score="echo $(/bin/cat /proc/self/oom_score_adj)"',
+				]);
+				expect(await Bun.file("/proc/self/oom_score_adj").text()).toBe(before);
+				const content = await fs.readFile(snapshotPath, "utf8");
+				// bash on Ubuntu 24.04 lists `alias -- name='…'`; older versions leave out the `--`.
+				expect(content).toMatch(/^alias (-- )?omp_shell_score='echo 1000'$/m);
+				expect(content).toMatch(/^alias (-- )?omp_child_score='echo 1000'$/m);
+			});
+		},
+		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
 
 	it.each([
 		{ label: "exits with a non-zero code", shell: () => fakeShell("exit 1"), timeoutMs: undefined },

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, the kernel's OOM killer now prefers the external commands the shell runs, and the programs that its `rsync`, `sort`, `rg`, `sed`, `open` and `watchexec` utilities start, over the host process ([#20824](https://github.com/can1357/oh-my-pi/pull/20824) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
