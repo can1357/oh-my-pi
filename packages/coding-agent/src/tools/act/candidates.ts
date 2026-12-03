@@ -112,6 +112,38 @@ const SCOPE_ROLES: Readonly<Record<string, true>> = {
 	figure: true,
 };
 
+/** Containers a submenu hangs in, beside the item that opens it: `listitem: - link "Kart" - list: …`. */
+const MENU_HOLDERS: Readonly<Record<string, true>> = {
+	listitem: true,
+	menuitem: true,
+	menu: true,
+	menubar: true,
+	treeitem: true,
+	tree: true,
+	group: true,
+};
+
+/** Containers that are a submenu when a menu item precedes them in a {@link MENU_HOLDERS} node. */
+const SUBMENU_ROLES: Readonly<Record<string, true>> = {
+	list: true,
+	menu: true,
+	group: true,
+	generic: true,
+	tree: true,
+};
+
+/** Controls that hold their own submenu: AX `menubaritem "File"` around `menu` → `menuitem "Save"`. */
+const MENU_ITEM_ROLES: Readonly<Record<string, true>> = {
+	menuitem: true,
+	menubaritem: true,
+	menubutton: true,
+	popupbutton: true,
+	treeitem: true,
+};
+
+/** Separator of menu levels in a candidate's `menu` and in an observed element's `path`. */
+export const MENU_SEPARATOR = " › ";
+
 /** Roles of pictures: ARIA `img`, AX `image`. */
 const IMAGE_ROLES: Readonly<Record<string, true>> = { img: true, image: true };
 
@@ -151,6 +183,13 @@ export interface ActCandidate {
 	in?: string;
 	/** Last heading before the element in document order. */
 	under?: string;
+	/**
+	 * The menu items (and named menus) the element sits under, outermost first, joined by ` › `: `Kart › Kartlarım`
+	 * for a submenu link. A hidden item of a closed menu is revealed by hovering them.
+	 */
+	menu?: string;
+	/** An item of a closed menu: no ref reaches it until its menu opens, so only an intent naming it does. */
+	hidden?: true;
 	/** A link's destination. */
 	url?: string;
 	/** A field's placeholder. */
@@ -334,6 +373,8 @@ function describe(
 			break;
 		}
 	}
+	const menu = menuPath(node, ancestors, picked);
+	if (menu) candidate.menu = menu;
 	if (under && under !== candidate.label) candidate.under = under;
 	if (node.name && node.text && node.text !== node.name) candidate.value = clip(node.text, FIELD_MAX);
 	for (const child of node.children) {
@@ -352,6 +393,95 @@ function describe(
 		candidate.box = { x: box[0]!, y: box[1]!, width: box[2]!, height: box[3]! };
 	}
 	return candidate;
+}
+
+/** Whether `node` shows any text. */
+function holdsText(node: ActNode): boolean {
+	const texts: string[] = [];
+	collectText(node, texts, undefined, { left: 1 });
+	return texts.length > 0;
+}
+
+/**
+ * The menu items `node` sits under, outermost first: the named control just before each submenu holding it
+ * (`listitem: - link "Kart" - list: - … link "Kartlarım"`), menu-item controls around it (an AX `menubaritem`
+ * holding its `menu`), and named menus.
+ */
+function menuPath(node: ActNode, ancestors: readonly ActNode[], picked: ReadonlySet<ActNode>): string | undefined {
+	const levels: string[] = [];
+	const add = (name: string): void => {
+		const text = clip(name.replace(/\s+/g, " ").trim(), FIELD_MAX);
+		if (text && levels.at(-1) !== text) levels.push(text);
+	};
+	for (let level = ancestors.length - 1; level >= 0; level--) {
+		const holder = ancestors[level]!;
+		const branch = ancestors[level + 1] ?? node;
+		if (branch !== node && MENU_HOLDERS[holder.role] && SUBMENU_ROLES[branch.role]) {
+			const siblings = holder.children;
+			for (let index = siblings.indexOf(branch) - 1; index >= 0; index--) {
+				const sibling = siblings[index]!;
+				if (picked.has(sibling) && sibling.name) {
+					add(shownName(sibling));
+					break;
+				}
+				if (holdsText(sibling)) break;
+			}
+		}
+		if (picked.has(holder) && holder.name && MENU_ITEM_ROLES[holder.role]) add(shownName(holder));
+		else if (holder.role === "menu" && holder.name) add(holder.name);
+	}
+	return levels.length > 0 ? levels.reverse().join(MENU_SEPARATOR) : undefined;
+}
+
+/** Intent words that name a kind of container after its name: "under the Accounts menu". */
+const CONTAINER_WORDS =
+	"menu|submenu|sub-menu|dropdown|drop-down|nav|navigation|navbar|section|tab|panel|sidebar|header|footer|toolbar";
+const QUOTE = "[\"'“”‘’«»]";
+const NAMED = `(?:the\\s+)?(?:${QUOTE}(.+?)${QUOTE}|(.+?))`;
+const WORD_START = "(?<![\\p{L}\\p{N}])";
+const WORD_END = "(?![\\p{L}\\p{N}])";
+
+/** Ways an intent names the menu or section its element sits in, tried in order. */
+const PARENT_PATTERNS = [
+	new RegExp(`${WORD_START}(?:under|beneath|below)\\s+${NAMED}\\s+(?:${CONTAINER_WORDS})${WORD_END}`, "iu"),
+	new RegExp(`${WORD_START}(?:in|inside|within)\\s+${NAMED}\\s+(?:${CONTAINER_WORDS})${WORD_END}`, "iu"),
+	new RegExp(`${WORD_START}(?:under|beneath)\\s+${NAMED}\\s*(?:[,.;:!?]|$)`, "iu"),
+];
+
+/** Levels of a menu path in an intent: `Kart › Kredi Kartı`, `Kart > Kredi Kartı`, `Kart » Kredi Kartı`. */
+const PATH_LEVELS = /\s*[›»→]\s*|\s+>\s+/u;
+
+/**
+ * The menu, section or parent item `intent` places its element under, if it names one: `"click 'Hesap' under the
+ * Hesap ve Ürün menu"` → `Hesap ve Ürün`; a path `"Kart › Kredi Kartı"` (or `>`, `»`) → `Kart`.
+ */
+export function intentParent(intent: string): string | undefined {
+	const levels = intent.split(PATH_LEVELS);
+	const found =
+		levels.length > 1
+			? levels.slice(0, -1).join(" ")
+			: PARENT_PATTERNS.map(pattern => pattern.exec(intent))
+					.map(match => match?.[1] ?? match?.[2])
+					.find(parent => parent !== undefined);
+	return found && words(found).some(word => FILLER[word] !== true) ? found.trim() : undefined;
+}
+
+/**
+ * The candidates inside the parent `intent` names ({@link intentParent}): every word of it in their menu path,
+ * container, heading or surrounding text, so the parent item itself does not win. All of them when the intent names
+ * no parent, or none of them sits under it.
+ */
+export function withinParent(candidates: readonly ActCandidate[], intent: string): readonly ActCandidate[] {
+	const parent = intentParent(intent);
+	if (!parent) return candidates;
+	const meant = words(parent).filter(word => FILLER[word] !== true);
+	const inside = candidates.filter(candidate => {
+		const context = new Set(
+			words([candidate.menu, candidate.in, candidate.under, candidate.near].filter(Boolean).join(" ")),
+		);
+		return meant.every(word => context.has(word));
+	});
+	return inside.length > 0 ? inside : candidates;
 }
 
 /** Shortlist score of an intent naming every word of a candidate's label: more than word overlap reaches. */
@@ -446,6 +576,7 @@ export function shortlistCandidates(
 		[words(candidate.placeholder ?? ""), 3],
 		[words(candidate.near ?? ""), 2],
 		[words(candidate.under ?? ""), 1],
+		[words(candidate.menu ?? ""), 1],
 		[words(candidate.in ?? ""), 1],
 		[words(candidate.url ?? ""), 1],
 		[words(candidate.value ?? ""), 1],
@@ -491,7 +622,15 @@ export function shortlistCandidates(
 function distinctWords(candidate: ActCandidate): Set<string> {
 	return new Set(
 		words(
-			[candidate.label, candidate.near, candidate.in, candidate.under, candidate.url, candidate.placeholder]
+			[
+				candidate.label,
+				candidate.near,
+				candidate.in,
+				candidate.under,
+				candidate.menu,
+				candidate.url,
+				candidate.placeholder,
+			]
 				.filter(Boolean)
 				.join(" "),
 		),
@@ -554,7 +693,12 @@ export function unresolvedLookAlikes(
 	const namesContext = (text: string | undefined): boolean =>
 		namesAll(text) && words(text ?? "").some(word => !label.has(word) && FILLER[word] !== true);
 	// A container reads `role "name"`; only its name is something an intent says.
-	const contexts = ({ under, near, in: scope }: ActCandidate) => [under, near, scope?.slice(scope.indexOf(" ") + 1)];
+	const contexts = ({ under, near, in: scope, menu }: ActCandidate) => [
+		under,
+		near,
+		scope?.slice(scope.indexOf(" ") + 1),
+		menu,
+	];
 	const namesPickContext = contexts(pick).some(namesContext);
 	const pickWords = distinctWords(pick);
 	const pickRoleWords = ROLE_WORDS[pick.role] ?? [];

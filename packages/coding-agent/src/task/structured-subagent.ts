@@ -78,7 +78,6 @@ import type { AgentDefinition } from "./types";
 import type {
 	AgentProgress,
 	SingleResult,
-	StructuredSubagentOutput,
 	StructuredSubagentSchemaMode,
 	StructuredSubagentSchemaSource,
 } from "./task-details";
@@ -105,12 +104,6 @@ import {
 	PerCallModelError,
 	type PerCallModelGrants,
 } from "./model-approval";
-
-/** Final structured completion metadata returned for a schema-bearing run. */
-export type StructuredSubagentSchemaResult = StructuredSubagentOutput;
-
-/** A schema validation or extraction error attached to structured completion metadata. */
-export type StructuredSubagentSchemaError = NonNullable<StructuredSubagentOutput["error"]>;
 
 /** A selected schema paired with its source and enforcement mode. */
 export interface StructuredSubagentSchemaResolution {
@@ -223,7 +216,7 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
-	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
+	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
 	compactionThresholdOverride?: CompactionThresholdPair;
@@ -685,9 +678,9 @@ export async function resolveEffectiveSubagentPolicy(
 	const agentServiceTierOverrides = validateAgentServiceTierOverrides(
 		cfgTaskAgentServiceTierOverrides.get(request.session.settings),
 	);
-	const serviceTierOverride = Object.hasOwn(agentServiceTierOverrides, agentName)
-		? agentServiceTierOverrides[agentName]
-		: undefined;
+	const serviceTierOverride =
+		agent.serviceTier ??
+		(Object.hasOwn(agentServiceTierOverrides, agentName) ? agentServiceTierOverrides[agentName] : undefined);
 	const compactionThresholdOverrides = validateAgentCompactionThresholdOverrides(
 		cfgTaskAgentCompactionThresholdOverrides.get(request.session.settings),
 	);

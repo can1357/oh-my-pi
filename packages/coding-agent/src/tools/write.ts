@@ -49,6 +49,7 @@ import type { ToolSession } from "../sdk";
 import { shortenPath } from "../utils/render-utils";
 import { routeWriteThroughBridge, shouldRouteWriteThroughBridge } from "./acp-bridge";
 import { truncateForPrompt } from "./approval";
+import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "./earlier-calls";
 import { approvalTargetKey } from "./approval-targets";
 import { assertEditableFile } from "./auto-generated-guard";
 import { recoverConflictUriPrefix } from "./conflict-detect";
@@ -386,7 +387,7 @@ function writeSqliteRow(db: Database, table: string, key: string | undefined, co
 }
 
 /** Creates or overwrites files (and archive members / SQLite rows) with optional LSP formatting and diagnostics. */
-export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails> {
+export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails>, FileTouchingTool {
 	readonly name = "write";
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const rawPath = stringArg(args, "path");
@@ -406,6 +407,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const key = approvalTargetKey(this.session.cwd, unwrapHashlineHeaderPath(rawPath));
 		return key === undefined ? undefined : [key];
 	};
+	/** The file this call writes, keyed as {@link approvalCacheTargets} keys it. */
+	touchedFiles(args: unknown): readonly string[] | undefined {
+		return this.approvalCacheTargets(args);
+	}
 	readonly label = "Write";
 	get description(): string {
 		// The archive/SQLite target grammar lives in `help://read/sources`; inline it when that doc is unreachable.
@@ -413,7 +418,6 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 	readonly parameters = writeSchema;
 	readonly strict = true;
-	readonly concurrency = "exclusive";
 	readonly loadMode = "essential";
 
 	/** Stream matchers should see the real file content, not its JSON-escaped argument encoding. */
@@ -589,6 +593,15 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		onUpdate?: AgentToolUpdateCallback<WriteToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<WriteToolDetails>> {
+		// After the batch's earlier commands and its earlier calls on this file (or on files they cannot name);
+		// writes to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
+		// flush covers their files.
+		const earlier = earlierCalls(
+			context,
+			signal,
+			fileWriteOrder(this.touchedFiles({ path: rawPath }), context?.toolCall),
+		);
+		if (earlier) await earlier;
 		// Downstream decisions must see one target: unwrap a pasted `[path#TAG]` header, peel a read selector,
 		// and normalize `<file>:conflict://N` to its URL.
 		const router = InternalUrlRouter.instance();
