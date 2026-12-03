@@ -127,6 +127,17 @@ export interface JudgmentResult<Q extends Questions = Questions> {
 	model: string;
 	answers: { [K in keyof Q]: AnswerFor<Q[K]> };
 	usage: Usage;
+	/**
+	 * Provider and model a Bifrost gateway reports serving the judgment with in place of the one
+	 * requested (a routing rule rewrote it, or a fallback to another model answered).
+	 */
+	gatewayRoute?: JudgmentGatewayRoute;
+}
+
+/** Provider and model a gateway reports serving a judgment with, from its response headers. */
+export interface JudgmentGatewayRoute {
+	provider: string;
+	model: string;
 }
 
 export interface JudgeOptions {

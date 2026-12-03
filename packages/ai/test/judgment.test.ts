@@ -636,6 +636,50 @@ describe("NativeJudge", () => {
 		expect(partial.cost.total).toBeCloseTo((5 * rates.input) / 1_000_000);
 	});
 
+	describe("Bifrost routing headers", () => {
+		const routedBy = (model: string, headers: Record<string, string>) =>
+			native({
+				model,
+				fetch: async () =>
+					Response.json(
+						{ model: "claude-sonnet-4-6", answers: { urgent: { type: "noul", noul: 0.92 } } },
+						{ headers },
+					),
+			}).judge(request);
+
+		it("records the model Bifrost reports serving in place of the sent selector", async () => {
+			const bare = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			expect(bare.gatewayRoute).toEqual({ provider: "anthropic", model: "claude-sonnet-4-6" });
+
+			const qualified = await routedBy("openai/judge", {
+				"x-bifrost-routing-info-requested-provider": "openai",
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			expect(qualified.gatewayRoute).toEqual({ provider: "anthropic", model: "claude-sonnet-4-6" });
+		});
+
+		it("reports no route for another request's headers, a same-model route, or no headers", async () => {
+			const foreign = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "other-judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "claude-sonnet-4-6",
+			});
+			const resolvedOnly = await routedBy("judge", {
+				"x-bifrost-routing-info-requested-model": "judge",
+				"x-bifrost-routing-info-provider": "anthropic",
+				"x-bifrost-routing-info-model": "judge",
+			});
+			const direct = await routedBy("judge", {});
+			for (const result of [foreign, resolvedOnly, direct]) expect(result.gatewayRoute).toBeUndefined();
+		});
+	});
+
 	it("preserves OpenRouter state roots and appends validated image data URLs to state", async () => {
 		const details = ["auto", "low", "high", "original"] as const;
 		const images = details.map(detail => ({ type: "image" as const, data: JEV_PNG, mimeType: "image/png", detail }));
