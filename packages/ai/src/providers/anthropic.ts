@@ -4194,7 +4194,7 @@ function toWellFormedDeep(value: unknown): unknown {
 			// The compaction signature covers this opaque list; don't sanitize any nested values.
 			const sanitized = value.type === "compaction" && key === "tool_changes" ? entry : toWellFormedDeep(entry);
 			if (sanitized !== entry) changed = true;
-			next[key] = sanitized;
+			defineSchemaProperty(next, key, sanitized);
 		}
 		return changed ? next : value;
 	}
