@@ -81,6 +81,7 @@ it("parses streamed reasoning_content before the final text", async () => {
 			thinking: '1. The user asks "What is 2+2?"',
 			thinkingSignature: "reasoning_content",
 			summary: false,
+			duration: expect.any(Number),
 		},
 		{ type: "text", text: "4" },
 	]);

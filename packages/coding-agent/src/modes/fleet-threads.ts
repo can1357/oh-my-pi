@@ -1,10 +1,11 @@
 /**
  * The fleet's threads in the transcript (see `ui/fleet`):
  *
- * - **Unfold.** {@link FleetThreads.open} (the tray feed's `tray.thread`, a mention's
- *   `fleet.thread`) unfolds an agent at the row of the task card that spawned it (`open`,
- *   `reveal` and the thread children), or a background job's own tool card with its Cancel /
- *   Re-run; false when this transcript has neither, so the tray falls back to its peek.
+ * - **Unfold.** {@link FleetThreads.open} (the tray feed's `tray.thread`, and a mention's
+ *   `fleet.open` when its item has no chat to open) unfolds an agent at the row of the task
+ *   card that spawned it (`open`, `reveal` and the thread children), or a background job's own
+ *   tool card with its Cancel / Re-run; false when this transcript has neither, so the tray falls
+ *   back to its peek.
  * - **States.** What the tray knows of every agent and job it showed, remembered once its card
  *   goes: prose mentions become chips ({@link FleetThreads.marks}), the
  *   composer's address shows the addressee's state.
@@ -21,12 +22,14 @@ import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails, type TaskToolDetails } from "../task/task-details";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, trayDoingText } from "../ui/dock/tray";
-import { jobThreadButtons, receiptText } from "../ui/fleet/thread";
+import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
 import {
 	type AgentThread,
 	FLEET_RECEIPT_MESSAGE_TYPE,
-	type FleetReceiptDetails,
+	type FleetSentDetails,
+	type Receipt,
 	type FleetView,
+	type JobRun,
 } from "../ui/fleet/types";
 import type { ToolCall } from "../ui/transcript/tool-block";
 import { plainLine, trayAgentDetail } from "./tray";
@@ -46,7 +49,7 @@ interface Known {
 export interface FleetRow {
 	readonly customType: string;
 	readonly content: string;
-	readonly details: { readonly fleetId: string };
+	readonly details: Receipt | FleetSentDetails;
 }
 
 /** What the fleet's threads need from the interactive mode. */
@@ -81,7 +84,7 @@ function sameKnown(a: ReadonlyMap<string, Known>, b: ReadonlyMap<string, Known>)
 }
 
 /** How a settled job ended, as a receipt says it. */
-function settledStatus(job: AsyncJob): FleetReceiptDetails["status"] {
+function settledStatus(job: AsyncJob): Receipt["status"] {
 	return job.status === "completed" ? "done" : job.status === "failed" ? "failed" : "stopped";
 }
 
@@ -166,6 +169,8 @@ export class FleetThreads implements FleetView {
 	readonly #jobThreads = new Map<string, { readonly call: ToolCall; reveal: number }>();
 	/** Bumped while anything is unfolded, on every observer change: the threads read live sessions. */
 	readonly #tick = signal(0);
+	/** Bumped on every job manager change: {@link FleetThreads.job} reads live jobs. */
+	readonly #jobsTick = signal(0);
 	/** Every item the tray showed, as last seen. */
 	readonly #known: Signal<ReadonlyMap<string, Known>>;
 	readonly #items: Accessor<readonly TrayItem[]>;
@@ -173,7 +178,6 @@ export class FleetThreads implements FleetView {
 	readonly #running = new Set<string>();
 	readonly #edits = new Map<string, EditTally>();
 	readonly #disposers: (() => void)[] = [];
-	#seq = 0;
 
 	constructor(host: FleetThreadsHost) {
 		this.#host = host;
@@ -190,7 +194,12 @@ export class FleetThreads implements FleetView {
 		const jobs = host.jobs();
 		if (jobs) {
 			this.#syncJobs(jobs);
-			this.#disposers.push(jobs.onJobsChanged(() => this.#syncJobs(jobs)));
+			this.#disposers.push(
+				jobs.onJobsChanged(() => {
+					this.#jobsTick.update(n => n + 1);
+					this.#syncJobs(jobs);
+				}),
+			);
 		}
 	}
 
@@ -229,8 +238,23 @@ export class FleetThreads implements FleetView {
 		return fleetMarks(text, this.#known());
 	}
 
-	openThread(ref: string): void {
-		this.#host.act("tray.thread", ref);
+	openMention(ref: string): void {
+		this.#host.act("fleet.open", ref);
+	}
+
+	job(id: string): JobRun | undefined {
+		this.#jobsTick();
+		const job = this.#host.jobs()?.getJob(id);
+		if (!job) return undefined;
+		const output =
+			job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
+		const exitCode = job.latestDetails?.exitCode;
+		return {
+			status: job.status,
+			output: output ?? "",
+			...(typeof exitCode === "number" ? { exitCode } : {}),
+			durationMs: Math.max(0, (job.endTime ?? this.#host.now()) - job.startTime),
+		};
 	}
 
 	/**
@@ -400,8 +424,7 @@ export class FleetThreads implements FleetView {
 			status === "failed"
 				? why || summaryLine(envelope(text, ["error"])) || summaryLine(report) || summaryLine(text.split("\n"))
 				: summaryLine(report) || plainLine(session?.progress?.recentOutput ?? []) || summaryLine(text.split("\n"));
-		const details: FleetReceiptDetails = {
-			fleetId: `receipt:${job.id}:${++this.#seq}`,
+		const details: Receipt = {
 			ref: agent,
 			kind: "agent",
 			name: agent,
@@ -409,7 +432,7 @@ export class FleetThreads implements FleetView {
 			...(tally && (tally.added || tally.removed) ? { added: tally.added, removed: tally.removed } : {}),
 			...(job.endTime !== undefined ? { durationMs: Math.max(0, job.endTime - job.startTime) } : {}),
 			...(session?.progress?.cost ? { cost: session.progress.cost } : {}),
-			summary: summary.length > 240 ? `${summary.slice(0, 239)}…` : summary,
+			summary: receiptLine(summary),
 		};
 		// The next run's receipt counts its own edits.
 		if (tally) {

@@ -5,7 +5,7 @@ import { createContext, runInContext, runInNewContext } from "node:vm";
 import { HTMLElement, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { buildExportViewer, type ExportViewerMetadata, isExportViewerCheck } from "../scripts/build-export-viewer";
+import { buildExportViewer, type ExportViewerMetadata } from "../scripts/build-export-viewer";
 import { assistant, message, TIMESTAMP } from "./helpers/Ucollabweb1";
 
 const temp = TempDir.createSync("@omp-export-viewer-build-");
@@ -40,26 +40,6 @@ it("pins the exact uploaded bytes and removes only obsolete content-addressed fi
 	expect(await obsolete.exists()).toBe(false);
 	expect(await unrelated.text()).toBe("unrelated");
 	expect((await fs.stat(directory)).isDirectory()).toBe(true);
-});
-
-it.each(["correct", "file", "integrity", "size"])("checks a %s manifest without rewriting it", async field => {
-	const pin =
-		field === "correct" ? metadata : { ...metadata, [field]: field === "size" ? metadata.size + 1 : "stale" };
-	const original = JSON.stringify(pin);
-	const metadataPath = path.join(outDir, `check-${field}.json`);
-	await Bun.write(metadataPath, original);
-	const check = buildExportViewer({ outDir, metadataPath, check: true });
-	if (field === "correct") expect(await check).toEqual(metadata);
-	else await expect(check).rejects.toThrow("metadata is stale; run bun run gen:export-viewer --write");
-	expect(await Bun.file(metadataPath).text()).toBe(original);
-	expect(await output(metadata.file).bytes()).toEqual(bytes);
-});
-
-it("checks in CI unless --write is passed, but --check always wins", () => {
-	expect(isExportViewerCheck([], {})).toBe(false);
-	expect(isExportViewerCheck([], { CI: "true" })).toBe(true);
-	expect(isExportViewerCheck(["--write"], { CI: "true" })).toBe(false);
-	expect(isExportViewerCheck(["--check", "--write"], {})).toBe(true);
 });
 
 const highlight = (code: string) => ({ value: `<span class="shared-highlight">${code}</span>` });

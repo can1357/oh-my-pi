@@ -18,8 +18,10 @@ const TRY_AGAIN_PATTERN = /try again in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mi
 // remainders ("Resets in 3 days", "Resets in 2hr 15min", "Resets in 45min").
 const WILL_RESET_IN_PATTERN =
 	/(?:will\s+)?resets?\s+in\s+~?\s*([0-9.]+)\s*(ms|sec|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b/i;
-// OpenCode Go compound remainder: "Resets in 2hr 15min".
-const RESET_IN_HR_MIN_PATTERN = /resets?\s+in\s+~?\s*(\d+(?:\.\d+)?)\s*hr\s*(\d+(?:\.\d+)?)\s*min\b/i;
+// Compound hours-and-minutes remainder: OpenCode Go "Resets in 2hr 15min",
+// Devin "Your limit will reset in 9 hours 45 minutes" / "1 hour 1 minute".
+const RESET_IN_HR_MIN_PATTERN =
+	/resets?\s+in\s+~?\s*(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\s*(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b/i;
 // "Your limit will reset at 2026-09-01 09:44:51" / "reset at 2026-09-01T09:44:51Z" / "rests until 2026-11-25T14:30:00Z"
 const WILL_RESET_AT_PATTERN =
 	/\b(?:(?:will\s+)?reset at|rests until)\s+([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:?[0-9]{2})?)/i;
@@ -30,6 +32,25 @@ const CN_RESET_AT_PATTERN = /将在\s*([0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-
 const RESET_AT_PATTERNS: readonly RegExp[] = [WILL_RESET_AT_PATTERN, CN_RESET_AT_PATTERN];
 // "retry-after-ms=98497000" / "retry-after-ms: 7200000" / "retry-after-ms = 7200000"
 const RETRY_AFTER_MS_BODY_PATTERN = /\bretry-after-ms\s*[:=]\s*([0-9]+)\b/i;
+// "retry-after: <value>", "retry-after=<value>", or JSON `"retry-after": "<value>"`
+const RETRY_AFTER_BODY_LABEL_PATTERN = /\bretry-after['"]?[ \t]*[:=][ \t]*['"]?/gi;
+// Value patterns below are sticky: they match at `lastIndex`, right after a label, without slicing the body.
+// RFC 9110 §5.6.7 HTTP-date formats: IMF-fixdate, obsolete RFC 850, and asctime (zoneless, always GMT).
+const HTTP_DATE_PATTERN =
+	/(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),[ \t]+\d{1,2}[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{4}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+(?:GMT|UTC|[+-]\d{4})\b|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),[ \t]+\d{1,2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2,4}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+(?:GMT|UTC)\b/iy;
+const ASCTIME_DATE_PATTERN =
+	/(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[ \t]+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{1,2}[ \t]+\d{2}:\d{2}:\d{2}[ \t]+\d{4}\b/iy;
+// ISO-8601 timestamp (date-only, or date + time with `T`/space and optional offset).
+const ISO_RETRY_DATE_PATTERN =
+	/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?(?=$|[\s,;"')\]}]|\.(?:\s|$))/iy;
+// Plain delay-seconds value (integer or decimal, optionally negative for elapsed clamping).
+const RETRY_AFTER_SECONDS_PATTERN = /-?(?:\d+(?:\.\d+)?|\.\d+)(?=$|[\s,;"')\]}]|\.(?:\s|$))/y;
+
+/** `pattern` (sticky) matched at `at` in `text`. */
+function stickyMatch(pattern: RegExp, text: string, at: number): RegExpExecArray | null {
+	pattern.lastIndex = at;
+	return pattern.exec(text);
+}
 
 // A timezone-naive `reset at` stamp (no `Z`/offset) is the provider's
 // wall clock in an unknown zone: it cannot be converted to a delay without
@@ -87,7 +108,7 @@ export function extractRetryHint(
 		if (retryAfter) {
 			const seconds = Number(retryAfter);
 			if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
-			const parsedDate = Date.parse(retryAfter);
+			const parsedDate = parseHttpDateMs(retryAfter);
 			if (!Number.isNaN(parsedDate)) return Math.max(0, parsedDate - Date.now());
 		}
 		const rateLimitResetMs = headers.get("x-ratelimit-reset-ms");
@@ -189,15 +210,14 @@ export function extractRetryHint(
 			else considerNaive(parsed - Date.now());
 		}
 	}
-	// OpenCode Go compound remainder ("Resets in 2hr 15min"): the generic
-	// pattern only captures the leading "2hr", so add the trailing minutes.
+	// Compound remainder ("Resets in 2hr 15min", "reset in 9 hours 45 minutes"):
+	// the generic pattern only captures the leading hours, so add the minutes.
 	const compoundResetMatch = hasStructuredQuotaDelay ? null : RESET_IN_HR_MIN_PATTERN.exec(body);
 	if (compoundResetMatch?.[1] && compoundResetMatch[2]) {
 		const hours = Number.parseFloat(compoundResetMatch[1]);
 		const minutes = Number.parseFloat(compoundResetMatch[2]);
-		if (Number.isFinite(hours) && Number.isFinite(minutes) && hours >= 0 && minutes > 0) {
-			consider(hours * 60 * 60_000 + minutes * 60_000);
-		}
+		const totalMs = (hours * 60 + minutes) * 60_000;
+		if (Number.isFinite(totalMs) && hours >= 0 && minutes >= 0 && totalMs > 0) consider(totalMs);
 	}
 	const accountResetMatch = hasStructuredQuotaDelay ? null : WILL_RESET_IN_PATTERN.exec(body);
 	if (accountResetMatch?.[1]) {
@@ -226,21 +246,16 @@ export function extractRetryHint(
 	}
 
 	// Legacy text forms (also honored by older local parsers): a plain
-	// `retry-after` delta in seconds or as an HTTP date, and
+	// `retry-after` delta in seconds or as an HTTP/ISO date, and
 	// `x-ratelimit-reset[-ms]` counters. They compete in the same maximum —
 	// a longer legacy hint must not lose to a shorter reset phrase. Their
 	// non-positive readings (explicit zero, elapsed epoch/date) are the
 	// clamped retry-now signals above.
-	const retryAfterMatch = /retry-after\s*[:=]\s*([^\s,;]+)/i.exec(body);
-	if (retryAfterMatch) {
-		const value = retryAfterMatch[1]!;
-		const seconds = Number(value);
-		if (Number.isFinite(seconds)) {
-			considerClamped(seconds * 1000);
-		} else {
-			const dateMs = Date.parse(value);
-			if (!Number.isNaN(dateMs)) considerClamped(dateMs - Date.now());
-		}
+	for (const match of body.matchAll(RETRY_AFTER_BODY_LABEL_PATTERN)) {
+		const parsed = parseRetryAfterBodyValue(body, match.index + match[0].length, options);
+		if (!parsed) continue;
+		if (parsed.naive) considerNaive(parsed.delayMs);
+		else considerClamped(parsed.delayMs);
 	}
 
 	const resetMsMatch = /x-ratelimit-reset-ms\s*[:=]\s*(\d+)/i.exec(body);
@@ -261,6 +276,41 @@ export function extractRetryHint(
 	// Elapsed naive stamps were ignored before this change and stay ignored:
 	// only an explicit zero/expired relative signal is authoritative retry-now.
 	return longestMs ?? longestNaiveMs ?? (retryNow ? 0 : undefined);
+}
+
+function parseHttpDateMs(value: string): number {
+	const trimmed = value.trim();
+	// RFC 9110 §5.6.7: obsolete asctime dates omit the zone and always mean GMT.
+	const asctime = stickyMatch(ASCTIME_DATE_PATTERN, trimmed, 0);
+	return asctime?.[0].length === trimmed.length ? Date.parse(`${trimmed} GMT`) : Date.parse(trimmed);
+}
+
+/** The `retry-after` value starting at `at` in `body`, as a delay; `naive` for a zoneless ISO stamp. */
+function parseRetryAfterBodyValue(
+	body: string,
+	at: number,
+	options?: RetryHintOptions,
+): { delayMs: number; naive: boolean } | undefined {
+	let dateMs: number;
+	let naive = false;
+	const httpDate = stickyMatch(HTTP_DATE_PATTERN, body, at);
+	const asctime = httpDate ? null : stickyMatch(ASCTIME_DATE_PATTERN, body, at);
+	const iso = httpDate || asctime ? null : stickyMatch(ISO_RETRY_DATE_PATTERN, body, at);
+	if (httpDate) {
+		dateMs = Date.parse(httpDate[0]);
+	} else if (asctime) {
+		dateMs = Date.parse(`${asctime[0]} GMT`);
+	} else if (iso) {
+		const normalized = iso[0].replace(" ", "T");
+		const zoneless = normalized.includes("T") && iso[1] === undefined;
+		const configuredOffset = options?.naiveResetTimezoneOffset;
+		naive = zoneless && configuredOffset === undefined;
+		dateMs = Date.parse(zoneless ? `${normalized}${configuredOffset ?? "Z"}` : normalized);
+	} else {
+		const seconds = Number(stickyMatch(RETRY_AFTER_SECONDS_PATTERN, body, at)?.[0] ?? Number.NaN);
+		return Number.isFinite(seconds) ? { delayMs: seconds * 1000, naive: false } : undefined;
+	}
+	return Number.isNaN(dateMs) ? undefined : { delayMs: dateMs - Date.now(), naive };
 }
 
 function unitToMs(unit: string): number | undefined {

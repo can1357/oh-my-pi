@@ -138,7 +138,9 @@ function colorSgr(spec: ColorSpec, background: boolean, options: LatexOptions): 
 export function applyStyle(frame: Frame, style: StyleChange, options: LatexOptions): Frame {
 	let next: Frame = frame;
 	if (style.bold !== undefined) next = { ...next, bold: style.bold ? {} : undefined };
-	if (style.italic !== undefined) next = { ...next, italic: style.italic ? {} : undefined };
+	if (style.italic !== undefined && options.italics !== false) {
+		next = { ...next, italic: style.italic ? {} : undefined };
+	}
 	if (style.fg !== undefined) {
 		const fg = colorSgr(style.fg, false, options);
 		if (fg !== undefined) next = { ...next, fg };
