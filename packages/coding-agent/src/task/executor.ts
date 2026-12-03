@@ -103,12 +103,14 @@ import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
+import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { truncateTail } from "../tools/streaming-output";
 import {
 	AUTO_THINKING,
-	assertModelSupportsEffortCeiling,
+	assertModelFitsTaskEffortCeiling,
 	clampThinkingLevelToCeiling,
+	effortCeilingFor,
 	prewalkWouldBeNoop,
 	resolveTaskEffortLevel,
 	type TaskEffort,
@@ -148,6 +150,7 @@ import {
 	MAX_OUTPUT_LINES,
 	TASK_SUBAGENT_EVENT_CHANNEL,
 	type SubagentLifecyclePayload,
+	type SubagentRunEnd,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "./types";
@@ -168,7 +171,6 @@ import {
 	cfgTaskPrewalk,
 	cfgTaskAgentPrewalk,
 	cfgTaskAgentPrewalkAuto,
-	cfgTaskMaxEffort,
 	cfgTaskSoftRequestBudgetNotice,
 	cfgTaskSoftRequestBudget,
 	cfgTaskAgentSoftRequestBudget,
@@ -178,6 +180,7 @@ import {
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
 	cfgTaskEnableLsp,
+	taskEffortCeiling,
 } from "./settings";
 import {
 	cfgTierSubagent,
@@ -587,10 +590,18 @@ export interface ExecutorOptions {
 	 * tool, suppressing discovered and always-included capabilities.
 	 */
 	restrictToolNames?: boolean;
+	/** With {@link restrictToolNames}, admit tools registered by the child's bound extensions. */
+	allowRestrictedExtensionTools?: boolean;
 	signal?: AbortSignal;
 	onProgress?: (progress: AgentProgress) => void;
 	/** Receives each tool call the subagent finishes, with its result text; feeds the task job's widget. */
 	onToolResult?: (result: SubagentToolResult) => void;
+	/**
+	 * Receives the async job of each later turn of this kept-alive agent (a
+	 * parent message or IRC wake after the run ended): its progress, then its
+	 * outcome. Lets the `task` call that spawned the agent keep reporting it.
+	 */
+	onWakeJob?: (update: WakeJobUpdate) => void;
 	/**
 	 * Epochs (ms, `Date.now()`) bracketing the concurrency-semaphore wait:
 	 * `invokedAt` is stamped at the spawn boundary before `acquire()`,
@@ -637,6 +648,10 @@ export interface ExecutorOptions {
 	mcpToolScope?: MCPToolScope;
 	/** User-authorized model agents available to this child and its descendants. */
 	inheritedSessionAgents?: CreateAgentSessionOptions["inheritedSessionAgents"];
+	/** Secret tokens the spawning session has authorized for this child. */
+	inheritedNamedSecrets?: CreateAgentSessionOptions["inheritedNamedSecrets"];
+	/** Match the parent registry's keyed placeholder scope. */
+	inheritedSecretKeyDir?: string;
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -648,9 +663,10 @@ export interface ExecutorOptions {
 	 */
 	parentServiceTier?: ServiceTierByFamily | null;
 	/**
-	 * Exact-name `task.agentServiceTierOverrides` entry that task/eval dispatch
-	 * resolved for this agent, applied after model resolution. Spawns that keep
-	 * `tier.subagent` (Vibe workers) omit it.
+	 * Tier that task/eval dispatch resolved for this agent (its tagged
+	 * `serviceTier`, else its exact-name `task.agentServiceTierOverrides` entry),
+	 * applied after model resolution. Spawns that keep `tier.subagent` (Vibe
+	 * workers) omit it.
 	 */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name `task.agentCompactionThresholdOverrides` pair selected by dispatch. */
@@ -1474,7 +1490,7 @@ const MAX_YIELD_TOOL_ERRORS = 6;
 interface RunMonitorArgs {
 	index: number;
 	id: string;
-	agent: AgentDefinition;
+	agent: Pick<AgentDefinition, "name" | "source">;
 	task: string;
 	assignment?: string;
 	description?: string;
@@ -2394,6 +2410,27 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						}) === true;
 					const forcedFinalYield = event.toolName === "yield" && finalYieldForced && yieldCalled;
 					endsRun = wantsTerminate || forcedFinalYield;
+					if (
+						endsRun &&
+						event.toolName === "yield" &&
+						!forcedFinalYield &&
+						// An aborting run injects nothing more: keep the yield it already delivered.
+						!abortSignal.aborted &&
+						// A completed work pool has no item left to submit after a steer.
+						!(
+							isRecord(event.result) &&
+							isRecord(event.result.details) &&
+							event.result.details.complete === true
+						) &&
+						activeSession?.hasQueuedSteering() === true
+					) {
+						// A steer queued behind this yield is input the model has not seen. Ending the run would
+						// replay it after the abort as a turn nobody collects, while the owner sees a finished run on
+						// a still-streaming session (#16490). Let the loop inject it and settle on the next yield.
+						endsRun = false;
+						yieldCalled = false;
+						yieldAcceptedAt = undefined;
+					}
 					if (endsRun) {
 						if (
 							event.toolName === "yield" &&
@@ -3536,7 +3573,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			detached: args.detached,
 			agentSource: agent.source,
 			description: progress.description,
-			status: progress.status as "completed" | "failed" | "aborted",
+			status: progress.status as SubagentRunEnd,
 			sessionFile: args.sessionFile,
 			index,
 		};
@@ -3581,6 +3618,16 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	};
 }
 
+/** One report of the async job a kept-alive agent's later turn runs as; see {@link ExecutorOptions.onWakeJob}. */
+export interface WakeJobUpdate {
+	/** The turn's job, e.g. `<agentId>-2`. */
+	jobId: string;
+	state: "running" | "completed" | "failed";
+	/** Progress line while running; the delivered result or failure once settled. */
+	text: string;
+	progress: AgentProgress;
+}
+
 /** Inputs for {@link attachIrcWakeTurnMonitor}. */
 export interface IrcWakeTurnMonitorOptions {
 	/** Registry id of the kept-alive subagent whose undriven turns are monitored. */
@@ -3609,6 +3656,8 @@ export interface IrcWakeTurnMonitorOptions {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	outputSchemaSource?: StructuredSubagentSchemaSource;
 	artifactsDir?: string;
+	/** See {@link ExecutorOptions.onWakeJob}. */
+	onWakeJob?: (update: WakeJobUpdate) => void;
 }
 
 /** Sender + message id of one `irc:incoming` record that woke a turn. */
@@ -3824,6 +3873,73 @@ function emitSubagentStarted(
 	return payload;
 }
 
+/** Options for {@link observeSubagentRun}. */
+export interface ObserveSubagentRunOptions {
+	/** Registry id of the observed agent. */
+	id: string;
+	/** The name and source its frames carry. */
+	agent: Pick<AgentDefinition, "name" | "source">;
+	/** What it was asked to do: its frames' task and assignment. */
+	assignment: string;
+	eventBus?: EventBus;
+	subagentEventBus?: EventBus;
+	sessionFile?: string;
+}
+
+/** A run {@link observeSubagentRun} reports until {@link ObservedSubagentRun.end}. */
+export interface ObservedSubagentRun {
+	/** Publish the run's final progress and settled lifecycle frame, then stop reporting it. */
+	end(status: SubagentRunEnd): void;
+}
+
+/**
+ * Report an agent run the executor does not drive (a `/tan` fork's first run) as a spawned
+ * subagent's is reported: a `started` lifecycle frame, then progress frames and the
+ * registry's activity gist while it runs, so the tray, HUD and agent hub show what it does.
+ * Observation only: no budget, deadline or probe steers the run, and nothing delivers its
+ * result; the caller owns both.
+ */
+export function observeSubagentRun(session: AgentSession, options: ObserveSubagentRunOptions): ObservedSubagentRun {
+	const { id, agent, assignment, sessionFile } = options;
+	const monitor = createSubagentRunMonitor({
+		index: 0,
+		id,
+		agent,
+		task: assignment,
+		assignment,
+		eventBus: options.eventBus,
+		subagentEventBus: options.subagentEventBus,
+		detached: true,
+		sessionFile,
+		softRequestBudget: 0,
+		softRequestBudgetNotice: false,
+		maxRuntimeMs: 0,
+		completionProbe: false,
+	});
+	emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index: 0 });
+	monitor.setActiveSession(session);
+	const detach = monitor.attach(session);
+	return {
+		end: status => {
+			detach();
+			monitor.takeActiveSession();
+			monitor.finish();
+			monitor.progress.status = status;
+			monitor.scheduleProgress(true);
+			const settled: SubagentLifecyclePayload = {
+				id,
+				agent: agent.name,
+				agentSource: agent.source,
+				detached: true,
+				status,
+				sessionFile,
+				index: 0,
+			};
+			emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settled);
+		},
+	};
+}
+
 /**
  * Bracket a kept-alive subagent's undriven turns — autonomous IRC wakes,
  * focused-session prompts and bare queued/async continuations — with a task
@@ -3893,13 +4009,32 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				manager.register(
 					"task",
 					id,
-					({ signal, reportProgress }) => {
+					({ jobId, signal, reportProgress }) => {
 						signal.addEventListener("abort", () => jobCancel.abort(signal.reason), { once: true });
+						const report = (state: WakeJobUpdate["state"], text: string, progress: AgentProgress): void => {
+							try {
+								options.onWakeJob?.({ jobId, state, text, progress });
+							} catch (error) {
+								logger.warn("IRC wake-turn job report failed", {
+									id,
+									error: error instanceof Error ? error.message : String(error),
+								});
+							}
+						};
+						const runningText = `Running background task ${id}...`;
 						// The progress record is what `wait` reads the turn's stage and estimate from.
 						reportJobProgress = progress => {
-							void reportProgress(`Running background task ${id}...`, { progress: [progress] });
+							void reportProgress(runningText, { progress: [progress] });
+							report("running", runningText, progress);
 						};
-						return untilAborted(signal, outcome.promise);
+						report("running", runningText, turnMonitor.progress);
+						const settled = untilAborted(signal, outcome.promise);
+						settled.then(
+							result => report("completed", result.text, turnMonitor.progress),
+							(error: unknown) =>
+								report("failed", error instanceof Error ? error.message : String(error), turnMonitor.progress),
+						);
+						return settled;
 					},
 					{
 						id,
@@ -5136,6 +5271,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		eventBus: options.eventBus,
 		subagentEventBus: options.subagentEventBus,
 		parentToolCallId: options.parentToolCallId,
+		onWakeJob: options.onWakeJob,
 		sessionFile: subtaskSessionFile,
 		maxRuntimeMs,
 		softRequestBudget,
@@ -5261,8 +5397,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			if (options.perCallModelGrants && model) {
 				assertPerCallModelApproved(model, options.perCallModelGrants, modelRegistry);
 			}
-			// The exact-name `task.agentServiceTierOverrides` entry dispatch resolved
-			// for this agent. The session evaluates it against its final model —
+			// The tagged or exact-name override tier dispatch resolved for this
+			// agent. The session evaluates it against its final model —
 			// including patterns only it can resolve — so a concrete tier lands on
 			// exactly that model's family, and persists the result (even empty) so
 			// hot and cold revival restore it instead of re-deriving `tier.subagent`.
@@ -5310,9 +5446,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// A per-call `model` is caller-chosen too, so its `:level` is held to the same
 			// ceiling, and a model whose lowest effort is above it fails the spawn
 			// exactly as an `effort` hint does.
+			// `task.maxEffortByModel` lowers the ceiling per model, so the session keeps
+			// the resolver and re-derives it for whichever model a fallback lands on.
 			const spawnEffortCeiling =
-				options.effort !== undefined || options.perCallModelGrants ? cfgTaskMaxEffort.get(settings) : undefined;
-			if (model && spawnEffortCeiling) assertModelSupportsEffortCeiling(model, spawnEffortCeiling);
+				options.effort !== undefined || options.perCallModelGrants ? taskEffortCeiling(settings) : undefined;
+			const modelEffortCeiling = effortCeilingFor(spawnEffortCeiling, model);
+			if (model) assertModelFitsTaskEffortCeiling(model, spawnEffortCeiling);
 			// A per-call `model`'s explicit `:level` comes from the same caller as
 			// `effort` and is the more precise of the two, so it wins; `:auto`
 			// names no level and leaves the hint in charge.
@@ -5320,11 +5459,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				options.callerSelectedModel && explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING;
 			const effortLevel =
 				options.effort !== undefined && !perCallLevel
-					? resolveTaskEffortLevel(model, options.effort, spawnEffortCeiling)
+					? resolveTaskEffortLevel(model, options.effort, modelEffortCeiling)
 					: undefined;
 			const explicitLevel =
 				explicitThinkingLevel && resolvedThinkingLevel !== AUTO_THINKING
-					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, spawnEffortCeiling)
+					? clampThinkingLevelToCeiling(model, resolvedThinkingLevel, modelEffortCeiling)
 					: resolvedThinkingLevel;
 			if (model) {
 				const displayLevel = effortLevel ?? (explicitThinkingLevel ? explicitLevel : undefined);
@@ -5402,17 +5541,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// `prewalk.autoTarget`) asks the judge per assignment when nothing arms
 			// unconditionally. The judgment runs only after the target is known to be
 			// usable; a non-arming or failed judgment leaves the spawn without prewalk.
+			// A tool list without any hand-off tool (a read-only agent, a plan-mode
+			// spawn) never reaches the hand-off, so it never prewalks either.
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const unconditionalPattern = perCallModelGrants
+			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
 						settingsOverride: cfgTaskAgentPrewalk.get(settings)[agent.name],
 						agentPrewalk: resolveAgentPrewalkDefault(agent, cfgTaskPrewalk.get(settings)),
 					});
 			const autoEntry =
-				unconditionalPattern === undefined && !perCallModelGrants && !restrictToolNames
+				unconditionalPattern === undefined && canPrewalk && !restrictToolNames
 					? cfgTaskAgentPrewalkAuto.get(settings)[agent.name]?.trim()
 					: undefined;
 			const autoTarget = cfgPrewalkAutoTarget.get(settings);
@@ -5489,6 +5631,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					credentialSourceSessionId: options.credentialSourceSessionId,
 					oauthAccountPools: options.oauthAccountPools,
 					inheritedSessionAgents: options.inheritedSessionAgents,
+					inheritedNamedSecrets: options.inheritedNamedSecrets,
+					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:
@@ -5506,8 +5650,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 									}
 									if (perCallModelGrants) {
 										assertPerCallModelApproved(dispatchModel, perCallModelGrants, modelRegistry);
-										if (spawnEffortCeiling)
-											assertModelSupportsEffortCeiling(dispatchModel, spawnEffortCeiling);
+										assertModelFitsTaskEffortCeiling(dispatchModel, spawnEffortCeiling);
 									}
 								},
 								...(perCallModelGrants ? { disableModelFallback: true } : {}),
@@ -5522,6 +5665,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
+					allowRestrictedExtensionTools: options.allowRestrictedExtensionTools,
 					requireYieldTool: structured,
 					contextFiles: options.contextFiles,
 					noContextFiles: options.noContextFiles,

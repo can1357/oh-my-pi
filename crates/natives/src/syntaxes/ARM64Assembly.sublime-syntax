@@ -1,0 +1,143 @@
+%YAML 1.2
+---
+# Stencil's own ARM64 (AArch64) assembly grammar, for GNU as and Apple
+# (clang) syntax alike. A statement's first word, past its labels, is its
+# mnemonic (`b.ne` included) or directive. Registers (`x0`, `wzr`, `v1.4s`,
+# `tpidr_el0`) read as constants, `#` immediates as numbers, shifts and
+# extends (`lsl`, `uxtw`) as operators, a trailing condition (`csel …, lt`)
+# as a constant, relocations (`@PAGEOFF`, `:lo12:`) as modifiers, labels and
+# branch targets as functions. `//`, `;` (Apple) and a statement-leading `#`
+# start comments; C preprocessor lines (`.S` files) read as in C.
+name: ARM64 Assembly
+scope: source.asm.arm64
+
+variables:
+  sym: '[A-Za-z_.$][A-Za-z0-9_.$]*'
+  # With a vector arrangement or element size: `v0.16b`, `v1.s` (`[1]`).
+  register: '\b(?i:[xw](?:[12]?[0-9]|30)|w?sp|[xw]zr|lr|fp|ip[01]|[bhsdqvz](?:[12]?[0-9]|3[01])|p(?:1[0-5]|[0-9])|za|zt0|nzcv|fpcr|fpsr|daif|currentel|spsel|[a-z][a-z0-9_]*_el[0-3])(?:\.[0-9]*[bhsdq])?\b'
+  condition: '(?i:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv)'
+
+contexts:
+  main:
+    - include: preprocessor
+    - include: comments
+    # At a statement's start `#` begins a comment (`# 1 "a.c"`, `#APP`);
+    # within one it marks an immediate.
+    - match: '#.*'
+      scope: comment.line.number-sign.arm64
+    # Labels name the code and data other lines refer to: `_main:`,
+    # `LBB0_2:`, `1:`.
+    - match: '({{sym}}|[0-9]+)\s*(:)'
+      captures:
+        1: entity.name.function.arm64
+        2: punctuation.separator.label.arm64
+    - match: '\.[A-Za-z_][A-Za-z0-9_.]*'
+      scope: support.macro.directive.arm64
+      push: operands
+    - match: '\b(?i:b\.{{condition}}|bc\.{{condition}}|bl?|cbn?z|tbn?z)(?![\w.])'
+      scope: keyword.control.arm64
+      push: branch-operands
+    # A mnemonic, or a macro that stands for one (`SYM_FUNC_START(f)`).
+    - match: '\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9]+)*\b'
+      scope: keyword.other.arm64
+      push: operands
+
+  comments:
+    - match: '(?://|;).*'
+      scope: comment.line.arm64
+    - match: '/\*'
+      push: block-comment
+
+  block-comment:
+    - meta_scope: comment.block.arm64
+    - match: '\*/'
+      pop: true
+
+  preprocessor:
+    - match: '^\s*(#\s*include)\b\s*(<[^>]*>)?'
+      captures:
+        1: keyword.control.import.include.arm64
+        2: string.quoted.other.include.arm64
+      push: preprocessor-line
+    - match: '^\s*(#\s*define)\s+([A-Za-z_][A-Za-z0-9_]*)'
+      captures:
+        1: keyword.control.directive.define.arm64
+        2: entity.name.macro.arm64
+      push: preprocessor-line
+    - match: '^\s*(#\s*(?:undef|if|ifdef|ifndef|elif|else|endif|error|warning|pragma|line))\b'
+      captures:
+        1: keyword.control.directive.arm64
+      push: preprocessor-line
+
+  preprocessor-line:
+    - match: '(?=$)'
+      pop: true
+    - include: comments
+    - include: strings
+    - include: numbers
+
+  operands:
+    - include: operand
+    - match: '{{sym}}'
+      scope: variable.other.arm64
+
+  # A branch: its symbol is the code it goes to.
+  branch-operands:
+    # A numeric label, back or forward: `b.ne 1b`.
+    - match: '\b[0-9]+[bf]\b'
+      scope: variable.function.arm64
+    - include: operand
+    - match: '{{sym}}'
+      scope: variable.function.arm64
+
+  operand:
+    - match: '(?=$)'
+      pop: true
+    - include: comments
+    - include: strings
+    # Apple's (`@PAGEOFF`) and ELF's (`:lo12:`) relocations, ELF symbol
+    # types (`%function`).
+    - match: '@[A-Za-z_][A-Za-z0-9_]*|:[A-Za-z_][A-Za-z0-9_]*:|%[A-Za-z_][A-Za-z0-9_]*'
+      scope: storage.modifier.relocation.arm64
+    # A condition ends its statement: `csel w0, w1, w2, lt`.
+    - match: '(,)\s*({{condition}})\b(?=\s*(?:$|//|;))'
+      captures:
+        1: punctuation.separator.arm64
+        2: constant.language.condition.arm64
+    - match: '{{register}}'
+      scope: constant.language.register.arm64
+    - match: '\b(?i:lsl|lsr|asr|ror|msl|[su]xt[bhwx])\b'
+      scope: keyword.operator.shift.arm64
+    - include: numbers
+    - match: '#'
+      scope: punctuation.definition.immediate.arm64
+    # `!` writes the address back: `[sp, #-16]!`.
+    - match: '<<|>>|[-+*/~!&|^]'
+      scope: keyword.operator.arm64
+    - match: '[\[\]]'
+      scope: punctuation.section.brackets.arm64
+    - match: '[{}]'
+      scope: punctuation.section.braces.arm64
+    - match: '[()]'
+      scope: punctuation.section.parens.arm64
+    - match: '[,:]'
+      scope: punctuation.separator.arm64
+
+  strings:
+    - match: '"'
+      push: string
+
+  string:
+    - meta_scope: string.quoted.double.arm64
+    - match: '"'
+      pop: true
+    # An unterminated string ends with its line.
+    - match: '(?=$)'
+      pop: true
+    - match: '\\(?:[0-7]{1,3}|x[0-9A-Fa-f]+|.)'
+      scope: constant.character.escape.arm64
+
+  numbers:
+    # `#` immediates (`#16`, `#-4`, `#0x10`, `#1.5`) and bare numbers.
+    - match: '(?:#-?)?\b(?i:0x[0-9a-f]+|0b[01]+|[0-9]+(?:\.[0-9]+(?:e[-+]?[0-9]+)?)?)\b'
+      scope: constant.numeric.arm64

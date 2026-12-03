@@ -288,6 +288,29 @@ describe("MCP result rendering with structuredContent", () => {
 	});
 });
 
+describe("MCP bridge resource links", () => {
+	it("gives the model a link's type, title and description, not only its URI", async () => {
+		const text = await modelText({
+			content: [
+				{
+					type: "resource_link",
+					uri: "file:///project/docs/setup.md",
+					name: "setup.md",
+					title: "Setup guide",
+					description: "How to install and configure the project",
+					mimeType: "text/markdown",
+				},
+				{ type: "resource_link", uri: "file:///project/docs/api.md", name: "api.md" },
+			],
+		});
+
+		expect(text).toContain(
+			"[Resource: file:///project/docs/setup.md (text/markdown)]\nSetup guide\nHow to install and configure the project",
+		);
+		expect(text).toContain("[Resource: file:///project/docs/api.md]\napi.md");
+	});
+});
+
 // #14598: an embedded resource blob reached the model as `[Resource: uri]` only, and audio was dropped.
 describe("MCP bridge binary media", () => {
 	const ogg = Buffer.from("OggS fake opus payload").toString("base64");

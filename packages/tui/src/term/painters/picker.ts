@@ -11,13 +11,12 @@
  * Screen looks register role painters (`defineRolePainter("picker", role, …)`)
  * and compose the pieces exported here: entries/navigation order
  * ({@link pickerEntries}, {@link pickerNavIds}), the scroll window
- * ({@link pickerWindow}, {@link scrollWindow}, {@link scrollbar}), frame rows ({@link boxTop},
+ * ({@link scrollWindow}, {@link scrollbar}), frame rows ({@link boxTop},
  * {@link boxRow}, {@link boxRule}, {@link boxBottom}), list rows
  * ({@link selectRow}, {@link inlineRow}), the search row ({@link queryRow})
  * and the hint bar ({@link actionHintFor}, {@link keyCapsFor}). The `picker`
  * widget (`../widgets/picker`) navigates through {@link pickerNavIds} and
  * {@link pickerPage}, so it works whichever painter draws the node.
- * Custom looks can use {@link actionHint} and {@link keyCaps} for legacy Unicode hints.
  */
 import type {
 	TspPickerAction,
@@ -30,10 +29,9 @@ import type {
 import { flattenLine } from "../../text/sanitize";
 import type { UiNode } from "../../node";
 import type { Theme } from "../../theme/contract";
-import { formatKeyCaps, keyHintPlatform } from "../../theme/keys";
+import { formatKeyCaps, keyHintPlatform, keyStyleOf } from "../../theme/keys";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "../../text/width";
 import { type Block, definePainter, EMPTY_BLOCK, type Hit, type PaintContext, type Painter } from "../paint";
-import { nodeState } from "../widgets";
 import { stack, styledText } from "./layout";
 
 // ─── Term facts ─────────────────────────────────────────────────────────────
@@ -166,28 +164,6 @@ export function scrollWindow(
 export const PICKER_WINDOW = "window";
 
 /**
- * The list window of an edge-scrolling picker ({@link scrollWindow}): it
- * moves from the window drawn last only as far as the selection needs, and
- * centres the selection when the list opens or `key` changes (a new query, a
- * new scope; default the picker's `query`). The window is terminal-side
- * state of the node, kept by the painter (untracked: it is the painter's own
- * output).
- */
-export function pickerWindow(
-	node: UiNode,
-	total: number,
-	index: number,
-	visible: number,
-	key: string | undefined = (node.props() as TspPickerProps).query ?? undefined,
-): { start: number; end: number } {
-	const state = nodeState<{ start: number; key: string | undefined } | null>(node, PICKER_WINDOW, () => null);
-	const last = state.peek();
-	const window = scrollWindow(total, index, visible, last !== null && last.key === key ? last.start : undefined);
-	if (last === null || last.start !== window.start || last.key !== key) state.set({ start: window.start, key });
-	return window;
-}
-
-/**
  * A scrollbar of `height` cells for `visible` of `total` rows starting at
  * `start`: one glyph per row (thumb in `accent`, track in `muted`).
  */
@@ -309,62 +285,19 @@ export function queryRow(theme: Theme, query: string, width: number, placeholder
 
 // ─── Hints ──────────────────────────────────────────────────────────────────
 
-// Preserve the published Unicode output through the current major.
-const KEY_CAPS: Readonly<Record<string, string>> = {
-	enter: "⏎",
-	return: "⏎",
-	esc: "⎋",
-	escape: "⎋",
-	tab: "⇥",
-	backspace: "⌫",
-	delete: "⌦",
-	space: "␣",
-	up: "↑",
-	down: "↓",
-	left: "←",
-	right: "→",
-	ctrl: "⌃",
-	alt: "⌥",
-	shift: "⇧",
-	super: "⌘",
-	pageup: "PgUp",
-	pagedown: "PgDn",
-	home: "Home",
-	end: "End",
-};
-
-/**
- * Keycaps of a key chord (`["alt","enter"]` → `⌥⏎`).
- * @deprecated Use {@link keyCapsFor} to honor the theme's symbol preset.
- */
-export function keyCaps(keys: readonly string[]): string {
-	return keys.map(key => KEY_CAPS[key.toLowerCase()] ?? (key.length === 1 ? key.toUpperCase() : key)).join("");
-}
-
-/**
- * The hint row of `actions`: `⏎ select · ⎋ close` (actions without keys are skipped).
- * @deprecated Use {@link actionHintFor} to honor the theme's symbol preset.
- */
-export function actionHint(actions: readonly TspPickerAction[] | undefined): string {
-	const parts: string[] = [];
-	for (const action of actions ?? []) {
-		if (!action.keys || action.keys.length === 0 || action.disabled) continue;
-		parts.push(`${keyCaps(action.keys)} ${action.label.toLowerCase()}`);
-	}
-	return parts.join(" · ");
-}
-
-/** Draw keycaps in the theme's symbol preset, preserving chords and alternative keys. */
+/** Draw keycaps in the theme's glyphs, preserving chords and alternative keys. */
 export function keyCapsFor(theme: Theme, keys: readonly string[]): string {
-	return formatKeyCaps(keys, { preset: theme.symbols.preset, platform: keyHintPlatform() });
+	return formatKeyCaps(keys, keyStyleOf(theme.symbols, keyHintPlatform()));
 }
 
-/** Draw enabled picker action hints with keycaps in the theme's symbol preset. */
+/** Draw enabled picker action hints with keycaps in the theme's glyphs. */
 export function actionHintFor(theme: Theme, actions: readonly TspPickerAction[] | undefined): string {
 	const parts: string[] = [];
 	for (const action of actions ?? []) {
 		if (!action.keys || action.keys.length === 0 || action.disabled) continue;
-		parts.push(`${keyCapsFor(theme, action.keys)} ${action.label.toLowerCase()}`);
+		const keycaps = keyCapsFor(theme, action.keys);
+		const label = action.label.toLowerCase();
+		parts.push(keycaps === "" ? label : `${keycaps} ${label}`);
 	}
 	return parts.join(" · ");
 }

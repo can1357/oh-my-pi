@@ -54,7 +54,15 @@ function harness(draft = "") {
 		clearTransientSessionUi: () => {},
 		composer: {
 			text: () => editor.text,
+			richText: () => [editor.text],
 			pendingImages: [],
+			pendingImageLinks: [],
+			setRichText: (rich: unknown[]) => {
+				editor.text = rich
+					.flat(Infinity)
+					.filter(part => typeof part === "string")
+					.join("");
+			},
 			setDraft: (text: string) => {
 				editor.text = text;
 			},

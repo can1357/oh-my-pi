@@ -13,18 +13,21 @@
 import {
 	type Accessor,
 	computed,
+	createRoot,
+	effect,
 	type JSXNode,
 	nativeRendering,
 	type Signal,
 	signal,
 	type UiNode,
+	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { setSymbolPreset } from "../../ui/theme/service";
+import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
 import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
@@ -166,6 +169,8 @@ export class AppFrame {
 	readonly #rolls: { readonly nag: number; readonly tip: number };
 
 	readonly #terminal: AppFrameOptions["terminal"];
+	/** The symbol preset follows the shell's renderer (from the first {@link start} on, for the frame's life). */
+	#followsNative = false;
 
 	constructor(options: AppFrameOptions) {
 		this.#terminal = options.terminal;
@@ -262,8 +267,16 @@ export class AppFrame {
 			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
 			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
 		});
-		// Tern draws omp's icons with its own Nerd Font: a native surface always uses those symbols.
-		if (this.shell.native()) await setSymbolPreset("nerd");
+		// Tern draws omp's icons with its own Nerd Font: a native surface uses those symbols whatever the
+		// setting (startup re-applying it must not undo that), and a fallback to rows hands the setting back.
+		if (this.#followsNative) return;
+		this.#followsNative = true;
+		createRoot(() =>
+			effect(() => {
+				const preset = this.shell.native() ? "nerd" : undefined;
+				untrack(() => void setTerminalSymbolPreset(preset));
+			}),
+		);
 	}
 
 	/** The composer shape (`composer.shape`, or an extension's). */
@@ -459,17 +472,18 @@ export class AppFrame {
 	/** The microphone's loudness while dictation records, as the wave meter's value (0–1, in its steps). */
 	readonly dictationLevel: Signal<number> = signal(0);
 	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
-	#startupKeys: (() => void) | undefined;
+	#startupKeys: ((replay?: boolean) => void) | undefined;
 
 	/** Keep the prepaint's emergency keys (Ctrl+C / Ctrl+D exit) until {@link releaseStartupKeys}. */
-	holdStartupKeys(release: () => void): void {
+	holdStartupKeys(release: (replay?: boolean) => void): void {
 		this.#startupKeys = release;
 	}
 
-	/** Drop the prepaint's emergency keys (the interactive mode's key handlers took over). */
-	releaseStartupKeys(): void {
-		this.#startupKeys?.();
+	/** Drop the prepaint handler; only an initialized input pipeline may replay its buffered paste. */
+	releaseStartupKeys(options?: { replay: boolean }): void {
+		const release = this.#startupKeys;
 		this.#startupKeys = undefined;
+		release?.(options?.replay);
 	}
 	#statusPreview: ((attachment: StatusAttachment | undefined) => UiNode) | undefined;
 
