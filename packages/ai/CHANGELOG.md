@@ -2,8 +2,22 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `CursorExecHandlers`' MCP concurrency classifier is replaced by `mcpEffect(call)`, which returns the call's `ToolEffect` (`undefined` when it runs nothing)
+
+### Added
+
+- `ToolEffect` and `effectWaitsFor` exports: which earlier tool calls of a message a call waits for
+- `usage.reports()` reports providers without a usage endpoint from the retry-after deadlines of their usage-limit refusals: each stored account reads exhausted until its stated reset, or 0% while a sibling is blocked
+
+### Changed
+
+- Cursor exec frames are ordered by their effect, like local tool calls: reads run together, shells run together, a read waits for an earlier shell, and file writes wait for and hold back every other call
+
 ### Fixed
 
+- Unverified models whose thinking probe fails transiently on one effort tier now cache the tiers that worked for 30 minutes, instead of re-running all probes before every turn ([#21457](https://github.com/can1357/oh-my-pi/issues/21457))
 - Fixed Codex and OpenAI Responses usage recording cache writes as 0 when the provider reported only `cache_write_tokens_details` TTL buckets ([#20952](https://github.com/can1357/oh-my-pi/issues/20952), [#20955](https://github.com/can1357/oh-my-pi/pull/20955) by [@koeria](https://github.com/koeria))
 - Tool-call arguments on OpenAI-compatible chat completions hosts show as they stream, so tool cards fill in and speculative subagent launch can start early ([#17551](https://github.com/can1357/oh-my-pi/issues/17551), [#19960](https://github.com/can1357/oh-my-pi/pull/19960) by [@JamieJ5926](https://github.com/JamieJ5926))
 - Claude usage polling probes each account once per cycle whichever API URL form a caller passes, and a 429 holds every account on the endpoint (across sessions) for the server's `Retry-After` instead of letting each account collect its own ([#16950](https://github.com/can1357/oh-my-pi/issues/16950))
@@ -13,6 +27,9 @@
 - A Responses turn no longer fails with "encrypted reasoning was created for a different account or provider" from a gateway in front of Bedrock. omp now retries it once without the earlier encrypted reasoning, as it does for the other refused-reasoning errors ([#21372](https://github.com/can1357/oh-my-pi/pull/21372) by [@nick-maderight](https://github.com/nick-maderight)).
 - `auth.accountPolicies[].reservePct` now protects Anthropic Enterprise and Team usage-billed seats, whose only quota is Extra Usage: sessions move to a sibling account inside the reserve, and an account with exhausted Extra Usage is skipped before Anthropic refuses the request ([#21384](https://github.com/can1357/oh-my-pi/pull/21384) by [@thiefjim](https://github.com/thiefjim)).
 - With an auth broker, a failed OAuth refresh no longer disables an account another session has rotated, even when this client has not received the rotation yet; brokers older than this release still disable it in that case ([#21428](https://github.com/can1357/oh-my-pi/pull/21428) by [@H4vC](https://github.com/H4vC)).
+- Workers AI decision models (`workers-ai-systemone`, such as Clef) declared with a base URL that has no `<account>` placeholder, such as a proxy, no longer require `CLOUDFLARE_ACCOUNT_ID`, and accept the bare System One response such proxies return ([#21462](https://github.com/can1357/oh-my-pi/pull/21462) by [@asuffield](https://github.com/asuffield)).
+- Antigravity CLI sessions keep their live agy conversation when omp prunes stale or uneventful tool results, instead of replaying the whole history into a new conversation every turn, where agy could truncate away the latest prompt ([#21491](https://github.com/can1357/oh-my-pi/issues/21491)).
+- Google Vertex's 30 MB request-size rejection ("The message size (N bytes) exceeds 30.000MB limit"), including when relayed by OpenRouter, now triggers compaction recovery instead of ending the session
 
 ## [19.4.1] - 2026-12-01
 

@@ -5,19 +5,12 @@
 //! `ShellFilesystem.onFileChange` and `ShellFilesystem.onAccess`. For
 //! `onAccess` it keeps the most consequential [`FileAccess`] reported so far
 //! and calls the host only when a new one exceeds it, so a run costs at most
-//! three calls however many files it touches. For `onFileChange` it wants
-//! only what a commit could hold:
-//! files in a git work tree that git does not ignore and that are not part
-//! of a `.git` directory. Logs, build output and scratch files under the
-//! temp directory are never read. [`TouchSession`] applies the same rule
-//! to the paths a touch channel (Unix socket or Windows named pipe) hears.
-//! Paths are reported with each directory resolved to its real path, so a file
-//! reached through a symlink (macOS's `/var` for `/private/var`) is one file.
-//! [`resolve_touch_scope`] tells the hooks in programs a run launches which
-//! writes they can drop before any syscall.
+//! three calls however many files it touches. Change tracking covers small
+//! host text files inside and outside worktrees, respecting destination ignore
+//! rules and privacy boundaries. [`TouchSession`] applies the same policy.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
@@ -25,36 +18,36 @@ use std::{
 	},
 };
 
-use ignore::{
-	Match,
-	gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path},
-};
+use ignore::gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path};
 use napi::{bindgen_prelude::Buffer, threadsafe_function::ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use omp_vfs::{ChangeSink, FileAccess, Fs};
+use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute};
 use parking_lot::Mutex;
 
-use super::vfs::{ShellAccess, ShellAccessHandler, ShellFileChange, ShellFileChangeHandler};
+use super::{
+	change_privacy::{FileChangePrivacy, Privacy},
+	vfs::{ShellAccess, ShellAccessHandler, ShellFileChange, ShellFileChangeHandler},
+};
 use crate::task;
 
 /// Bytes of file content one sink reports. Changes past it go unreported, so
 /// a script rewriting files in a loop stops paying for the comparison.
 const MAX_REPORTED_BYTES: u64 = 64 << 20;
 
-/// Which paths git would track, cached per directory for one sink.
+/// Ignored folders do not cost a snapshot slot, so a walk can encounter
+/// more rule files or repositories than the collector's own path cap.
+const MAX_RULE_CACHE: usize = 1024;
+
+/// Ignore rules for the destination worktree, not the shell's starting cwd.
 #[derive(Default)]
 struct Tracked {
-	/// The work tree above each directory asked about, with its shared
-	/// rules; `None` outside any.
-	trees:     HashMap<PathBuf, Option<WorkTree>>,
-	/// Each directory's own `.gitignore`; empty where there is none.
-	local:     HashMap<PathBuf, Gitignore>,
-	/// Each existing directory asked about, and its real path.
-	canonical: HashMap<PathBuf, PathBuf>,
+	/// Shared excludes per discovered repository.
+	trees: HashMap<PathBuf, Arc<WorkTree>>,
+	/// Existing `.gitignore` files, invalidated on replacement/edit.
+	local: HashMap<PathBuf, (std::time::SystemTime, u64, Gitignore)>,
 }
 
 /// A checkout and the ignore rules that hold for all of it.
-#[derive(Clone)]
 struct WorkTree {
 	root:   PathBuf,
 	/// `info/exclude` and git's global excludes file, relative to `root`.
@@ -66,10 +59,10 @@ impl WorkTree {
 		let info = omp_vcs::git::discover_info(dir).ok()??;
 		let mut shared = GitignoreBuilder::new(&info.repo_root);
 		// A missing file adds no rule.
-		shared.add(info.common_dir.join("info").join("exclude"));
 		if let Some(global) = gitconfig_excludes_path() {
 			shared.add(global);
 		}
+		shared.add(info.common_dir.join("info").join("exclude"));
 		Some(Self {
 			shared: shared.build().unwrap_or_else(|_| Gitignore::empty()),
 			root:   info.repo_root,
@@ -77,127 +70,88 @@ impl WorkTree {
 	}
 }
 
-/// `path`'s real path, spelled as Windows programs spell it: without the
-/// `\\?\` prefix `canonicalize` puts before a drive.
-fn real_path(path: &Path) -> std::io::Result<PathBuf> {
-	let real = std::fs::canonicalize(path)?;
-	#[cfg(windows)]
-	if let Some(std::path::Component::Prefix(prefix)) = real.components().next()
-		&& let std::path::Prefix::VerbatimDisk(drive) = prefix.kind()
-	{
-		let mut plain = PathBuf::from(format!("{}:\\", char::from(drive)));
-		// Past the prefix and the root.
-		plain.extend(real.components().skip(2));
-		return Ok(plain);
-	}
-	Ok(real)
-}
-
-/// Whether `path` lies in a `.git` directory.
-fn in_git_dir(path: &Path) -> bool {
-	path.components().any(|part| part.as_os_str() == ".git")
-}
-
 impl Tracked {
-	/// `path` without doubled separators or `.` parts, and with each
-	/// directory above it resolved to its real path. The file itself stays as
-	/// spelled, so a symlink is reported as itself, not as its target. A
-	/// directory not created yet resolves through the nearest one that is.
-	fn canonicalize(&mut self, path: &Path) -> PathBuf {
-		let clean: PathBuf = path.components().collect();
-		let (Some(parent), Some(name)) = (clean.parent(), clean.file_name()) else {
-			return clean;
-		};
-		if parent.as_os_str().is_empty() {
-			return clean;
+	/// Discover the nearest worktree, even below an ignored directory in a
+	/// different repo. Never cache absence: a touched directory can subsequently
+	/// be populated with a repository (rename, checkout, etc.).
+	fn tree(&mut self, dir: &Path) -> Option<Arc<WorkTree>> {
+		for ancestor in dir.ancestors() {
+			if !ancestor.join(".git").exists() {
+				continue;
+			}
+			if let Some(tree) = self.trees.get(ancestor) {
+				return Some(tree.clone());
+			}
+			let tree = Arc::new(WorkTree::above(ancestor)?);
+			if self.trees.len() == MAX_RULE_CACHE {
+				self.trees.clear();
+			}
+			self.trees.insert(tree.root.clone(), tree.clone());
+			return Some(tree);
 		}
-		let mut real = self.canonicalize_dir(parent);
-		real.push(name);
-		real
+		None
 	}
 
-	/// `dir`'s real path, through its nearest existing parent when it does
-	/// not exist.
-	fn canonicalize_dir(&mut self, dir: &Path) -> PathBuf {
-		if let Some(real) = self.canonical.get(dir) {
-			return real.clone();
+	fn rules(&mut self, dir: &Path) -> Option<&Gitignore> {
+		let file = dir.join(".gitignore");
+		let meta = std::fs::symlink_metadata(&file).ok()?;
+		if !meta.is_file() {
+			return None;
 		}
-		if let Ok(real) = real_path(dir) {
-			self.canonical.insert(dir.to_path_buf(), real.clone());
-			return real;
+		let stamp = meta.modified().ok()?;
+		if self.local.len() == MAX_RULE_CACHE && !self.local.contains_key(dir) {
+			self.local.clear();
 		}
-		// Left uncached: a symlink created at `dir` later must be followed.
-		match (dir.parent(), dir.file_name()) {
-			(Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-				let mut real = self.canonicalize_dir(parent);
-				real.push(name);
-				real
-			},
-			_ => dir.to_path_buf(),
+		let entry = self
+			.local
+			.entry(dir.to_owned())
+			.or_insert_with(|| (stamp, meta.len(), Gitignore::new(&file).0));
+		if entry.0 != stamp || entry.1 != meta.len() {
+			*entry = (stamp, meta.len(), Gitignore::new(file).0);
 		}
+		Some(&entry.2)
 	}
 
-	/// Whether `path` names a file git would track: in a work tree, outside
-	/// `.git`, and not ignored. The nearest `.gitignore` with a rule for the
-	/// path decides, then the work tree's shared rules.
-	fn holds(&mut self, path: &Path) -> bool {
-		if in_git_dir(path) {
-			return false;
-		}
-		// Resolved, so a path reached through a symlink is matched against
-		// the rules of the work tree it lands in, and respelled as the work
-		// tree root is: the ignore matchers strip their root by bytes and
-		// panic on a path they cannot strip it from (`T//repo` under `T/repo`).
-		let path = self.canonicalize(path);
-		let path = path.as_path();
-		if in_git_dir(path) {
-			return false;
-		}
-		let Some(dir) = path.parent() else {
-			return false;
+	fn holds(&mut self, path: &Path, is_dir: bool) -> bool {
+		let Some(parent) = path.parent() else {
+			return is_dir;
 		};
-		let Some(tree) = self
-			.trees
-			.entry(dir.to_path_buf())
-			.or_insert_with(|| WorkTree::above(dir))
-			.clone()
-		else {
-			return false;
-		};
-		// Relative, under a directory that does not exist: its rules cannot be
-		// matched by path.
-		if !path.starts_with(&tree.root) {
+		let Some(tree) = self.tree(if is_dir { path } else { parent }) else {
 			return true;
-		}
-		for dir in dir.ancestors() {
-			let rules = self
-				.local
-				.entry(dir.to_path_buf())
-				.or_insert_with(|| Gitignore::new(dir.join(".gitignore")).0);
-			match rules.matched_path_or_any_parents(path, false) {
-				Match::Ignore(_) => return false,
-				Match::Whitelist(_) => return true,
-				Match::None => {},
+		};
+		// An ignored directory cannot be re-included by a nested .gitignore.
+		let mut whitelisted = HashSet::new();
+		for dir in parent.ancestors().take_while(|p| p.starts_with(&tree.root)) {
+			let Some(rules) = self.rules(dir) else {
+				continue;
+			};
+			for candidate in path.ancestors().take_while(|p| *p != dir) {
+				if whitelisted.contains(candidate) {
+					continue;
+				}
+				let matched = rules.matched(candidate, is_dir || candidate != path);
+				if matched.is_ignore() {
+					return false;
+				}
+				if matched.is_whitelist() {
+					whitelisted.insert(candidate);
+				}
 			}
-			if dir == tree.root {
-				break;
-			}
 		}
-		!tree
-			.shared
-			.matched_path_or_any_parents(path, false)
-			.is_ignore()
+		!path.ancestors().take_while(|p| *p != tree.root).any(|p| {
+			!whitelisted.contains(p) && tree.shared.matched(p, is_dir || p != path).is_ignore()
+		})
 	}
 }
 
-/// Sends the changed files git would track, and each escalation of the work
-/// done, to the host callbacks.
+/// Sends eligible changes, and each escalation of the work done, to the host.
 pub(super) struct FileChangeSink {
 	handler:   Option<ShellFileChangeHandler>,
 	on_access: Option<ShellAccessHandler>,
 	/// The most consequential access reported: 0 for none, else
 	/// [`access_rank`].
 	access:    AtomicU8,
+	privacy:   Privacy,
 	tracked:   Mutex<Tracked>,
 	/// Bytes of content sent so far, against [`MAX_REPORTED_BYTES`].
 	reported:  AtomicU64,
@@ -207,11 +161,13 @@ impl FileChangeSink {
 	pub(super) fn new(
 		handler: Option<ShellFileChangeHandler>,
 		on_access: Option<ShellAccessHandler>,
+		privacy: Option<FileChangePrivacy>,
 	) -> Self {
 		Self {
 			handler,
 			on_access,
 			access: AtomicU8::new(0),
+			privacy: privacy.unwrap_or_default().into(),
 			tracked: Mutex::default(),
 			reported: AtomicU64::new(0),
 		}
@@ -235,10 +191,27 @@ fn is_stream(path: &Path) -> bool {
 }
 
 impl ChangeSink for FileChangeSink {
+	fn resolve_path(&self, path: &Path) -> Option<PathBuf> {
+		self.handler.as_ref()?;
+		self.privacy.resolve(path)
+	}
+
 	fn wants(&self, path: &Path) -> bool {
 		self.handler.is_some()
 			&& self.reported.load(Ordering::Relaxed) < MAX_REPORTED_BYTES
-			&& self.tracked.lock().holds(path)
+			&& self.tracked.lock().holds(path, false)
+	}
+
+	fn wants_directory(&self, path: &Path) -> bool {
+		self.handler.is_some()
+			&& self.reported.load(Ordering::Relaxed) < MAX_REPORTED_BYTES
+			&& self.tracked.lock().holds(path, true)
+	}
+
+	fn public_subtrees(&self, path: &Path, visit: &mut dyn FnMut(&Path)) {
+		if self.handler.is_some() {
+			self.privacy.public_subtrees(path, visit);
+		}
 	}
 
 	fn accessed(&self, access: FileAccess, path: Option<&Path>) {
@@ -266,11 +239,19 @@ impl ChangeSink for FileChangeSink {
 			return;
 		};
 		let bytes = before.as_ref().map_or(0, Vec::len) + after.as_ref().map_or(0, Vec::len);
-		let path = self.tracked.lock().canonicalize(&path);
 		let Some(change) = file_change(path, before, after) else {
 			return;
 		};
-		self.reported.fetch_add(bytes as u64, Ordering::Relaxed);
+		if self
+			.reported
+			.try_update(Ordering::Relaxed, Ordering::Relaxed, |sum| {
+				let next = sum + bytes as u64;
+				(next <= MAX_REPORTED_BYTES).then_some(next)
+			})
+			.is_err()
+		{
+			return;
+		}
 		// Dropped when the callback's queue is closing: nothing is listening.
 		let _ = handler.call(Ok(change), ThreadsafeFunctionCallMode::NonBlocking);
 	}
@@ -286,68 +267,76 @@ fn file_change(
 	Some(ShellFileChange { path, before: before.map(Buffer::from), after: after.map(Buffer::from) })
 }
 
-/// Collects the changed files git would track, for [`TouchSession`].
+/// Collects eligible host text changes for [`TouchSession`].
 #[derive(Default)]
 struct Collected {
+	privacy: Privacy,
 	tracked: Mutex<Tracked>,
 	changes: Mutex<Vec<ShellFileChange>>,
 }
 
 impl ChangeSink for Collected {
+	fn resolve_path(&self, path: &Path) -> Option<PathBuf> {
+		self.privacy.resolve(path)
+	}
+
 	fn wants(&self, path: &Path) -> bool {
-		self.tracked.lock().holds(path)
+		self.tracked.lock().holds(path, false)
+	}
+
+	fn wants_directory(&self, path: &Path) -> bool {
+		self.tracked.lock().holds(path, true)
+	}
+
+	fn public_subtrees(&self, path: &Path, visit: &mut dyn FnMut(&Path)) {
+		self.privacy.public_subtrees(path, visit);
 	}
 
 	fn changed(&self, path: PathBuf, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
-		let path = self.tracked.lock().canonicalize(&path);
 		self.changes.lock().extend(file_change(path, before, after));
 	}
 }
 
-/// The touch channel of an eval cell (a Unix socket, or a named pipe on
-/// Windows): the hooks in the cell's processes send each path before
-/// changing it, the host snapshots the ones git would track, and `flush()`
-/// (a mid-cell sync) or `close()` (the cell's end) returns what they became,
+/// Tracks pre-write touches and committed splices for an eval cell. `flush()`
+/// (a mid-cell sync) or `close()` (the cell's end) returns eligible changes,
 /// as `ShellFilesystem.onFileChange` reports a command's changes.
 #[napi]
 pub struct TouchSession {
 	/// `None` once closed.
-	server:      Mutex<Option<omp_vfs::TouchServer>>,
-	/// The server's collector, flushed without the server.
-	collector:   omp_vfs::ChangeCollector,
-	sink:        Arc<Collected>,
-	socket_path: String,
+	route:     Mutex<Option<TouchRoute>>,
+	collector: ChangeCollector,
+	sink:      Arc<Collected>,
 }
 
 #[napi]
 impl TouchSession {
-	/// Binds a fresh touch channel: a socket in the temp directory, or a
-	/// named pipe on Windows.
+	/// Registers the eval collector for a daemon-assigned touch route.
 	#[napi(factory)]
-	pub fn open() -> napi::Result<Self> {
-		let sink = Arc::new(Collected::default());
-		let collector = Fs::native()
-			.with_change_sink(sink.clone())
-			.change_collector()
-			.ok_or_else(|| napi::Error::from_reason("Touch session without a change sink"))?;
-		let server = omp_vfs::TouchServer::start(collector.clone())
-			.map_err(|err| napi::Error::from_reason(format!("Failed to bind touch channel: {err}")))?;
-		let socket_path = server
-			.socket_path()
-			.to_str()
-			.ok_or_else(|| napi::Error::from_reason("Touch channel path is not UTF-8"))?
-			.to_owned();
-		Ok(Self { server: Mutex::new(Some(server)), collector, sink, socket_path })
+	pub fn open(id: String, privacy: Option<FileChangePrivacy>) -> napi::Result<Self> {
+		let session = Self::local(privacy)?;
+		let route = TouchRoute::register(id.into(), session.collector.clone()).map_err(|err| {
+			napi::Error::from_reason(format!("Failed to register touch route: {err}"))
+		})?;
+		*session.route.lock() = Some(route);
+		Ok(session)
 	}
 
-	/// The channel path, for `PI_TOUCH_SOCK`.
-	#[napi(getter)]
-	pub fn socket_path(&self) -> String {
-		self.socket_path.clone()
+	/// Snapshot a path before a host-side write, without registering a route.
+	#[napi(ts_return_type = "Promise<TouchSession>")]
+	#[allow(clippy::use_self, reason = "napi's generated wrapper needs the class name")]
+	pub fn snapshot(
+		path: String,
+		privacy: Option<FileChangePrivacy>,
+	) -> task::Promise<TouchSession> {
+		task::blocking("shell.touch_session.snapshot", (), move |_| {
+			let session = Self::local(privacy)?;
+			session.collector.touch(Path::new(&path));
+			Ok(session)
+		})
 	}
 
-	/// What the paths heard so far became, in files git would track; the
-	/// channel stays open, and a path heard again is snapshotted afresh.
+	/// Returns tracked changes so far without closing the route. A path
+	/// reported again is snapshotted afresh.
 	#[napi]
 	pub fn flush(&self) -> task::Promise<Vec<ShellFileChange>> {
 		let collector = self.collector.clone();
@@ -355,28 +344,37 @@ impl TouchSession {
 		task::blocking("shell.touch_session.flush", (), move |_| Ok(flushed(&collector, &sink)))
 	}
 
-	/// Unbinds the channel, then returns what the paths heard since the last
-	/// flush became, in files git would track.
+	/// Unregisters the route and returns tracked changes since the last flush.
 	#[napi]
 	pub fn close(&self) -> task::Promise<Vec<ShellFileChange>> {
-		let server = self.server.lock().take();
+		let route = self.route.lock().take();
 		let sink = Arc::clone(&self.sink);
-		task::blocking("shell.touch_session.close", (), move |_| Ok(closed(server, &sink)))
+		let collector = self.collector.clone();
+		task::blocking("shell.touch_session.close", (), move |_| {
+			drop(route);
+			Ok(flushed(&collector, &sink))
+		})
 	}
 }
 
 /// What the paths `collector` heard so far became.
-fn flushed(collector: &omp_vfs::ChangeCollector, sink: &Collected) -> Vec<ShellFileChange> {
+fn flushed(collector: &ChangeCollector, sink: &Collected) -> Vec<ShellFileChange> {
 	collector.flush();
 	std::mem::take(&mut *sink.changes.lock())
 }
 
-/// Unbinds `server` (which flushes it), then what the paths it heard became.
-fn closed(server: Option<omp_vfs::TouchServer>, sink: &Collected) -> Vec<ShellFileChange> {
-	if let Some(server) = server {
-		server.close();
+impl TouchSession {
+	fn local(privacy: Option<FileChangePrivacy>) -> napi::Result<Self> {
+		let sink = Arc::new(Collected {
+			privacy: privacy.unwrap_or_default().into(),
+			..Collected::default()
+		});
+		let collector = Fs::native()
+			.with_change_sink(sink.clone())
+			.change_collector()
+			.ok_or_else(|| napi::Error::from_reason("Touch session without a change sink"))?;
+		Ok(Self { route: Mutex::new(None), collector, sink })
 	}
-	std::mem::take(&mut *sink.changes.lock())
 }
 
 /// Whether the embedded shell traces external writes through Linux
@@ -387,117 +385,21 @@ pub fn has_seccomp_tracking() -> bool {
 	omp_shell::has_seccomp_tracking()
 }
 
-/// Directory basenames the hooks skip whatever the repository ignores.
-const BUILTIN_SKIP: [&str; 5] =
-	["__pycache__", ".git", "node_modules", "site-packages", "dist-packages"];
-
-/// Repository root(s) and provably gitignored directory basenames for
-/// fast-path hook filtering.
-#[napi(object)]
-pub struct TouchScope {
-	/// Absolute root path(s) of the git worktree (canonical root, plus
-	/// logical root if `cwd` uses a symlinked prefix).
-	pub roots: Vec<String>,
-	/// Directory basenames git ignores with no conflicting `!` whitelist
-	/// rules.
-	pub skip:  Vec<String>,
-}
-
-/// Resolves the git worktree scope for `cwd` so child hooks skip out-of-repo
-/// and ignored directory writes without syscalls.
-#[napi]
-pub fn resolve_touch_scope(cwd: String) -> Option<TouchScope> {
-	let cwd_path = Path::new(&cwd);
-	let info = omp_vcs::git::discover_info(cwd_path).ok()??;
-	let canonical_root = real_path(&info.repo_root).unwrap_or_else(|_| info.repo_root.clone());
-
-	let mut logical = vec![info.repo_root.components().collect::<PathBuf>()];
-	// `cwd` as spelled, less the parts below the root: the root as `cwd`
-	// reaches it through a symlink.
-	if let Ok(spelled) = std::path::absolute(cwd_path) {
-		let spelled: PathBuf = spelled.components().collect();
-		if let Ok(real_cwd) = real_path(&spelled)
-			&& let Ok(rel) = real_cwd.strip_prefix(&canonical_root)
-			&& spelled.ends_with(rel)
-			&& let Some(root) = spelled.ancestors().nth(rel.components().count())
-		{
-			logical.push(root.to_path_buf());
-		}
-	}
-	let mut roots = vec![canonical_root.to_str()?.to_owned()];
-	for root in logical {
-		if let Some(root) = root.to_str()
-			&& !roots.iter().any(|known| known == root)
-		{
-			roots.push(root.to_owned());
-		}
-	}
-
-	// Lowest precedence first: a later rule wins in one matcher, as the root
-	// `.gitignore` wins over `info/exclude` and the global excludes in git.
-	let sources = [
-		gitconfig_excludes_path(),
-		Some(info.common_dir.join("info").join("exclude")),
-		Some(canonical_root.join(".gitignore")),
-	];
-	let mut rules = GitignoreBuilder::new(&canonical_root);
-	let mut texts = Vec::new();
-	for source in sources.into_iter().flatten() {
-		let Ok(text) = std::fs::read_to_string(&source) else {
-			continue;
-		};
-		rules.add(&source);
-		texts.push(text);
-	}
-	let rules = rules.build().unwrap_or_else(|_| Gitignore::empty());
-	let lines = || texts.iter().flat_map(|text| text.lines());
-	// A directory these rules ignore is only re-included by a `!` rule in
-	// them: git never reads a `.gitignore` inside an ignored directory.
-	let negations: Vec<&str> = lines()
-		.filter_map(|line| line.trim().strip_prefix('!'))
-		.collect();
-	let mut skip: Vec<String> = lines()
-		.filter_map(skip_candidate)
-		.filter(|name| !BUILTIN_SKIP.iter().any(|builtin| builtin == name))
-		.filter(|name| {
-			!negations
-				.iter()
-				.any(|rule| rule.contains(['*', '?', '[', '\\']) || rule.contains(name))
-		})
-		.filter(|name| {
-			rules
-				.matched_path_or_any_parents(canonical_root.join(name), true)
-				.is_ignore()
-		})
-		.map(str::to_owned)
-		.collect();
-	skip.sort_unstable();
-	skip.dedup();
-	Some(TouchScope { roots, skip })
-}
-
-/// The directory basename ignore rule `line` names plainly, so ignored at
-/// any depth: `name` or `name/`. Rules anchored at the root (`/name`), with
-/// a path, wildcards or escapes are not plain.
-fn skip_candidate(line: &str) -> Option<&str> {
-	if line.starts_with(['#', '!', '/']) {
-		return None;
-	}
-	let name = line.trim_end_matches(' ');
-	let name = name.strip_suffix('/').unwrap_or(name);
-	(!name.is_empty()
-		&& name != "."
-		&& name != ".."
-		&& !name.contains(['/', '*', '?', '[', ']', '\\']))
-	.then_some(name)
-}
-
 #[cfg(test)]
 mod tests {
+	use omp_vfs::{canonical_host_path as real_path, change_path};
+
 	use super::*;
 
+	/// Check the same path spelling and resolved work tree rules as a collector.
+	fn wants(tracked: &mut Tracked, path: &Path) -> bool {
+		Privacy::default()
+			.resolve(path)
+			.is_some_and(|p| tracked.holds(&p, p.is_dir()))
+	}
+
 	#[test]
-	fn holds_only_what_git_would_track() {
+	fn excludes_ignored_paths_in_their_own_worktree() {
 		let outside = tempfile::tempdir().expect("temp dir");
 		let repo = tempfile::tempdir().expect("temp dir");
 		let root = repo.path();
@@ -525,10 +427,23 @@ mod tests {
 			"scratch/notes.md",
 			".git/config",
 		]
-		.map(|name| tracked.holds(&root.join(name)));
+		.map(|name| wants(&mut tracked, &root.join(name)));
 
 		assert_eq!(held, [true, true, true, true, false, false, false, false, false]);
-		assert!(!tracked.holds(&outside.path().join("file.rs")));
+		assert!(wants(&mut tracked, &outside.path().join("file.rs")));
+		std::fs::create_dir_all(outside.path().join(".git")).unwrap();
+		std::fs::write(outside.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+		std::fs::write(outside.path().join(".gitignore"), "src.rs\n").unwrap();
+		assert!(!wants(&mut tracked, &outside.path().join("src.rs")));
+		assert!(wants(&mut tracked, &outside.path().join("build/a.o")));
+		// Directory-only rules prune an ordinary build, but a direct touch
+		// inside a nested checkout belongs to that checkout's own rules.
+		assert!(!wants(&mut tracked, &root.join("build")));
+		write("build/.git/HEAD", "ref: refs/heads/main\n");
+		write("build/.gitignore", "*.bak\n");
+		assert!(wants(&mut tracked, &root.join("build")));
+		assert!(wants(&mut tracked, &root.join("build/nested.txt")));
+		assert!(!wants(&mut tracked, &root.join("build/nested.bak")));
 	}
 
 	#[test]
@@ -547,8 +462,8 @@ mod tests {
 			|name: &str| PathBuf::from(format!("{}//repo/{name}", outside.path().display()));
 
 		let mut tracked = Tracked::default();
-		assert!(tracked.holds(&spelled("dst/sub/a")));
-		assert!(!tracked.holds(&spelled("scratch/notes.md")));
+		assert!(wants(&mut tracked, &spelled("dst/sub/a")));
+		assert!(!wants(&mut tracked, &spelled("scratch/notes.md")));
 	}
 
 	#[cfg(unix)]
@@ -571,21 +486,18 @@ mod tests {
 		let real = real_path(&root).expect("real path");
 
 		let mut tracked = Tracked::default();
-		assert!(tracked.holds(&link.join("src.rs")));
-		assert!(!tracked.holds(&link.join("build/a.o")));
-		assert!(!tracked.holds(&link.join("build/new/a.o")));
-		assert_eq!(tracked.canonicalize(&link.join("new/dir/file.rs")), real.join("new/dir/file.rs"));
+		assert!(wants(&mut tracked, &link.join("src.rs")));
+		assert!(!wants(&mut tracked, &link.join("build/a.o")));
+		assert!(!wants(&mut tracked, &link.join("build/new/a.o")));
+		assert_eq!(change_path(&link.join("new/dir/file.rs")), real.join("new/dir/file.rs"));
 		// The file itself is not followed.
-		assert_eq!(tracked.canonicalize(&link.join("alias.rs")), real.join("alias.rs"));
+		assert_eq!(change_path(&link.join("alias.rs")), real.join("alias.rs"));
 	}
 
-	/// A cell's socket reports the tracked files its processes changed at each
-	/// flush, snapshots a file heard again after a flush afresh, and goes
-	/// once closed.
+	/// A cell's route reports the tracked files its processes changed at each
+	/// flush, then rejects reports after close.
 	#[test]
-	fn touch_session_reports_what_its_socket_heard() {
-		use std::io::{Read, Write};
-
+	fn touch_session_reports_tracked_changes_until_close() {
 		let temp = tempfile::tempdir().expect("temp dir");
 		let root = temp.path().join("repo");
 		let write = |name: &str, content: &str| {
@@ -599,24 +511,16 @@ mod tests {
 		write("build/out.txt", "a\n");
 		let real = real_path(&root).expect("real path").join("notes.md");
 
-		let session = TouchSession::open().expect("touch session");
-		let sock = PathBuf::from(session.socket_path());
-		#[cfg(unix)]
-		let mut stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect");
-		#[cfg(windows)]
-		let mut stream = std::fs::OpenOptions::new()
-			.read(true)
-			.write(true)
-			.open(&sock)
-			.expect("connect");
-		let mut send = |name: &str| {
-			stream
-				.write_all(root.join(name).to_str().expect("UTF-8 path").as_bytes())
-				.and_then(|()| stream.write_all(b"\0"))
-				.expect("send");
-			let mut ack = [0u8];
-			stream.read_exact(&mut ack).expect("ack");
-			assert_eq!(ack, [1]);
+		let id = "eval-test-tracked-changes";
+		let session = TouchSession::open(id.to_owned(), None).expect("touch session");
+		let send = |name: &str| omp_vfs::report_touch(id, &root.join(name));
+		let splice = |name: &str, old, new| {
+			omp_vfs::report_splice(id, &root.join(name), omp_vfs::TouchSplice {
+				prefix: 0,
+				suffix: 0,
+				old:    Some(old),
+				new:    Some(new),
+			})
 		};
 		let summary = |changes: Vec<ShellFileChange>| {
 			changes
@@ -633,57 +537,195 @@ mod tests {
 			vec![(real.clone(), Some(before.to_owned()), Some(after.to_owned()))]
 		};
 
-		send("notes.md");
-		send("build/out.txt");
+		assert!(send("notes.md"));
 		write("notes.md", "two\n");
 		write("build/out.txt", "b\n");
+		assert!(splice("build/out.txt", b"a\n", b"b\n"));
 		assert_eq!(summary(flushed(&session.collector, &session.sink)), change("one\n", "two\n"));
 
-		send("notes.md");
 		write("notes.md", "three\n");
+		assert!(splice("notes.md", b"two\n", b"three\n"));
 		assert_eq!(
-			summary(closed(session.server.lock().take(), &session.sink)),
+			{
+				drop(session.route.lock().take());
+				summary(flushed(&session.collector, &session.sink))
+			},
 			change("two\n", "three\n")
 		);
-		#[cfg(unix)]
-		assert!(!sock.exists());
+		assert!(!send("notes.md"));
 	}
 
 	#[test]
-	fn resolves_touch_scope_of_a_work_tree() {
-		let temp = tempfile::tempdir().expect("temp dir");
-		let root = temp.path().join("repo");
-		let write = |name: &str, content: &str| {
-			let path = root.join(name);
-			std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
-			std::fs::write(path, content).expect("write");
-		};
-		write(".git/HEAD", "ref: refs/heads/main\n");
-		write(".gitignore", "dist/\nbuild/\n!build/keep.txt\n*.log\ntarget\n");
-		std::fs::create_dir_all(root.join("sub")).expect("directory");
-		let text = |path: &Path| path.to_str().expect("utf-8").to_owned();
-		let real = text(&real_path(&root).expect("real path"));
-
-		assert!(resolve_touch_scope(text(temp.path())).is_none());
-
-		let scope = resolve_touch_scope(text(&root.join("sub"))).expect("work tree");
-		assert_eq!(scope.roots[0], real);
-		assert!(scope.skip.iter().any(|name| name == "dist"));
-		assert!(scope.skip.iter().any(|name| name == "target"));
-		assert!(
-			!scope
-				.skip
-				.iter()
-				.any(|name| name == "build" || name.contains('*'))
-		);
-
-		#[cfg(unix)]
-		{
-			let link = temp.path().join("link");
-			std::os::unix::fs::symlink(&root, &link).expect("symlink");
-			let scope = resolve_touch_scope(text(&link.join("sub"))).expect("work tree");
-			assert_eq!(scope.roots[0], real);
-			assert!(scope.roots.contains(&text(&link)));
+	fn nonrepo_csv_requires_small_text_on_both_sides() {
+		let temp = tempfile::tempdir().unwrap();
+		let session = TouchSession::local(None).unwrap();
+		let csv = b"a,b\n".repeat(2_500_000);
+		for (name, old, new) in [
+			("small.csv", 8, 12),
+			("shrink.csv", csv.len(), 12),
+			("grow.csv", 8, csv.len()),
+			("large.csv", csv.len(), csv.len() - 4),
+		] {
+			let path = temp.path().join(name);
+			std::fs::write(&path, &csv[..old]).unwrap();
+			session.collector.touch(&path);
+			std::fs::write(&path, &csv[..new]).unwrap();
 		}
+		let changes = flushed(&session.collector, &session.sink);
+		assert_eq!(changes.len(), 1);
+		let change = &changes[0];
+		assert!(change.path.ends_with("small.csv"));
+		assert_eq!(change.before.as_ref().map(|b| &b[..]), Some(b"a,b\na,b\n".as_slice()));
+		assert_eq!(change.after.as_ref().map(|b| &b[..]), Some(b"a,b\na,b\na,b\n".as_slice()));
+	}
+
+	#[test]
+	fn directory_creation_and_removal_prune_credentials_state_and_ignored_dirs() {
+		let temp = tempfile::tempdir().unwrap();
+		let dir = temp.path().join("tree");
+		let spell = |path: PathBuf| path.to_str().unwrap().to_owned();
+		let session = TouchSession::local(Some(FileChangePrivacy {
+			state_roots:   vec![
+				spell(dir.join("state")),
+				spell(dir.join("equal")),
+				spell(dir.join(".cache/managed")),
+			],
+			work_roots:    vec![
+				spell(dir.join("state/work")),
+				spell(dir.join("equal")),
+				spell(dir.join(".cache/managed/wt/repo")),
+				spell(dir.join(".cache/managed/masked")),
+				spell(temp.path().to_owned()),
+			],
+			private_paths: vec![
+				spell(dir.join("state/work/secret")),
+				spell(dir.join("private")),
+				spell(dir.join(".cache/managed/masked")),
+			],
+		}))
+		.unwrap();
+		let files = [
+			".git/HEAD",
+			".gitignore",
+			".env.private",
+			".env.example",
+			".ssh/key.txt",
+			".docker/config.json",
+			".config/gh/hosts.yml",
+			"build/nope",
+			"node_modules/private.js",
+			"state/nope",
+			"state/work/file",
+			"state/work/secret/private",
+			"state/workspace/nope",
+			"state-other/ok",
+			"equal/no",
+			"private",
+			"dist/ok",
+			".cache/managed/wt/repo/.git/HEAD",
+			".cache/managed/wt/repo/file",
+			".cache/managed/wt/repo/.cache/inner",
+			".cache/managed/masked/no",
+			".cache/scratch",
+		];
+		session.collector.touch(&dir);
+		for name in files {
+			let path = dir.join(name);
+			std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+			std::fs::write(
+				path,
+				if name == ".gitignore" {
+					"!*\nbuild/\n"
+				} else {
+					"text"
+				},
+			)
+			.unwrap();
+		}
+		let names = |changes: Vec<ShellFileChange>| {
+			let root = real_path(temp.path()).unwrap().join("tree");
+			let mut names = changes
+				.into_iter()
+				.map(|c| Path::new(&c.path).strip_prefix(&root).unwrap().to_owned())
+				.collect::<Vec<_>>();
+			names.sort();
+			names
+		};
+		let mut expected = [
+			".env.example",
+			".gitignore",
+			"dist/ok",
+			"state-other/ok",
+			"state/work/file",
+			".cache/managed/wt/repo/file",
+		]
+		.map(PathBuf::from);
+		expected.sort();
+		assert_eq!(names(flushed(&session.collector, &session.sink)), expected);
+		session.collector.touch(&dir);
+		std::fs::remove_dir_all(&dir).unwrap();
+		assert_eq!(names(flushed(&session.collector, &session.sink)), expected);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn aliases_cannot_move_a_snapshot_or_splice_across_privacy_boundaries() {
+		use std::os::unix::fs::symlink;
+		let temp = tempfile::tempdir().unwrap();
+		let root = temp.path();
+		let private = root.join("hidden");
+		let public = root.join("public");
+		std::fs::create_dir(&private).unwrap();
+		std::fs::create_dir(&public).unwrap();
+		symlink(&private, root.join("alias")).unwrap();
+		symlink(&private, root.join("other-alias")).unwrap();
+		symlink(public.join("later"), root.join("configured")).unwrap();
+		symlink(&public, private.join("exit")).unwrap();
+		symlink(private.join("secret"), root.join("leaf")).unwrap();
+		std::fs::write(private.join("secret"), "s").unwrap();
+		std::fs::write(public.join("ordinary"), "a").unwrap();
+		let id = "eval-test-private-aliases";
+		let session = TouchSession::open(
+			id.into(),
+			Some(FileChangePrivacy {
+				private_paths: ["alias", "configured"]
+					.map(|p| root.join(p).to_str().unwrap().into())
+					.into(),
+				..Default::default()
+			}),
+		)
+		.unwrap();
+		let splice = |p: &Path| {
+			assert!(omp_vfs::report_splice(id, p, omp_vfs::TouchSplice {
+				prefix: 0,
+				suffix: 0,
+				old:    Some(b"a"),
+				new:    Some(b"b"),
+			}))
+		};
+		for p in [
+			private.join("secret"),
+			root.join("leaf"),
+			root.join("alias/exit/ordinary"),
+			root.join("other-alias/exit/ordinary"),
+			public.join("later"),
+		] {
+			session.collector.touch(&p);
+			std::fs::write(&p, "b").unwrap();
+			splice(&p);
+		}
+		// A remembered key can itself acquire a symlinked parent before
+		// flush; it must not capture the newly accessible private postimage.
+		std::fs::write(public.join("cached"), "b").unwrap();
+		splice(&public.join("cached"));
+		std::fs::write(private.join("cached"), "b").unwrap();
+		let path = public.join("new");
+		session.collector.touch(&path);
+		std::fs::rename(&public, root.join("old")).unwrap();
+		symlink(&private, &public).unwrap();
+		std::fs::write(&path, "private after").unwrap();
+		session.collector.touch(&path);
+		splice(&path);
+		assert!(flushed(&session.collector, &session.sink).is_empty());
 	}
 }
