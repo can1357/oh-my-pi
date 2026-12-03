@@ -360,6 +360,12 @@ provider "devin" {
 			tokens 1089
 		}
 	}
+	// Gemini 4 Carbon and Hydrogen read snapcompact's 1568px pages back far more
+	// exactly than its 2048px Gemini pages, identifiers most; Neon was not shown
+	// to. residue: these lines have no family, so the rule names each id.
+	models "gemini-4-carbon" "gemini-4-hydrogen" {
+		snapcompact-frame-size 1568
+	}
 	// residue: Gemini 2.5 Pro's legacy uid carries no model identity.
 	models "MODEL_GOOGLE_GEMINI_2_5_PRO" {
 		long-context-cost {

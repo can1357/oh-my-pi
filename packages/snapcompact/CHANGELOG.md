@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `resolveShape()` takes a reader's frame size from its catalog `snapcompact-frame-size` rule when one applies, below a configured `snapcompactShape`
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
