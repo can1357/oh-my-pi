@@ -86,6 +86,8 @@ export class RemoteAgentRegistry
 		setHistory: "callSync",
 		setStatus: "callSync",
 		markResultAccepted: "callSync",
+		markRunEnded: "callSync",
+		startRun: "callSync",
 		staleAcceptedRuns: "callSync",
 		setActivity: "notify",
 		attachSession: "callSync",

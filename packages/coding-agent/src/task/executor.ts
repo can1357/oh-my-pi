@@ -4100,6 +4100,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		return async turnError => {
 			unsubscribeTurn();
 			unsubscribeParentSteer();
+			// The wake turn is this run, and its drive has ended, whatever the
+			// outcome: while the turn's end is processed below, the idle ref is
+			// not a subagent between two turns of a run a host can still reach.
+			AgentRegistry.global().markRunEnded(id, session);
 			const activeSession = turnMonitor.takeActiveSession();
 			if (activeSession) turnMonitor.captureSalvage(activeSession);
 			const lastAssistant = session.getLastAssistantMessage();
@@ -4543,6 +4547,9 @@ async function driveFollowUpTurn(
 	// already be streaming a wake, so ownership is reacquired every round.
 	for (let acquireAttempts = 0; ; acquireAttempts++) {
 		await session.setWorkPoolYieldItems(options.workPoolYieldItems ?? []);
+		// A kill that landed during the install ends this follow-up: confirming
+		// the session would reopen the killed agent.
+		if (AgentRegistry.global().get(id)?.status === "aborted") break;
 		const live = await ensureLocalLive(id);
 		if (live === session) break;
 		if (acquireAttempts >= 2) {
@@ -4582,6 +4589,24 @@ async function driveFollowUpTurn(
 		completionProbe: options.completionProbe ?? false,
 	});
 
+	// The ref still carries the previous run's milestones (its ended drive, its
+	// acceptance) until this run's first turn starts: drop them before the
+	// started frame lists the run, so a host can reach it in between.
+	AgentRegistry.global().startRun(id, session);
+	// As in a first run: a host's `cancel_subagent` (or an Agent Hub kill)
+	// publishes an `aborted` tombstone directly, also before this run's first
+	// turn, where aborting the session ends no prompt yet. Bridge that registry
+	// generation into the monitor so the run settles as aborted.
+	const registryAbortUnsubscribe = ref
+		? AgentRegistry.global().onChange(event => {
+				if (event.type === "status_changed" && event.ref === ref && event.ref.status === "aborted") {
+					monitor.requestAbort("signal");
+				}
+			})
+		: undefined;
+	// Close the subscribe-after-read race with a kill that landed while the
+	// session was being acquired above.
+	if (ref?.status === "aborted") monitor.requestAbort("signal");
 	const startedPayload = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
 
 	monitor.setActiveSession(session);
@@ -4635,6 +4660,8 @@ async function driveFollowUpTurn(
 				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
 			}
 		} finally {
+			// Every outcome ends the run's drive, a thrown one included.
+			AgentRegistry.global().markRunEnded(id, session);
 			try {
 				await untilAborted(AbortSignal.timeout(5000), () => monitor.waitForActiveSessionAbort());
 			} catch {
@@ -4669,6 +4696,7 @@ async function driveFollowUpTurn(
 			startTime,
 		});
 	} finally {
+		registryAbortUnsubscribe?.();
 		releaseIrcWakes();
 	}
 }
@@ -5975,17 +6003,25 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// last report turn, or a `yield`) as the run's result. Only a kept-alive
 			// agent has wake turns left to answer held messages in.
 			if (options.keepAlive !== false) releaseIrcWakes = session.holdIrcWakes();
-			const outcome = await driveSessionToResult(session, monitor, task, {
-				solutionSpace: options.solutionSpace,
-				structured,
-				steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
-				stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
-			});
-			// Acceptance boundary (#11079): the run's final result is settled, so
-			// stamp the lifecycle and terminalize a ref the run-state mirror left
-			// `running` before the (possibly slow) cleanup below.
-			if (resultDelivered(outcome, monitor, structured)) {
-				AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
+			let outcome: DriveOutcome;
+			try {
+				outcome = await driveSessionToResult(session, monitor, task, {
+					solutionSpace: options.solutionSpace,
+					structured,
+					steps: options.steps?.length ? { prompts: options.steps, sent: 1 } : undefined,
+					stepReports: options.parentAgentId ? { from: id, to: options.parentAgentId } : undefined,
+				});
+				// Acceptance boundary (#11079): the run's final result is settled, so
+				// stamp the lifecycle and terminalize a ref the run-state mirror left
+				// `running` before the (possibly slow) cleanup below.
+				if (resultDelivered(outcome, monitor, structured)) {
+					AgentRegistry.global().markResultAccepted(id, session, monitor.yieldAcceptedAt());
+				}
+			} finally {
+				// Every outcome ends the run's drive, a thrown one included: a failed
+				// or resumable run stays idle and holds its session through the
+				// cleanup below without being between two turns.
+				AgentRegistry.global().markRunEnded(id, session);
 			}
 			exitCode = outcome.exitCode;
 			error = outcome.error;
@@ -6070,6 +6106,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			const session = monitor.takeActiveSession();
 			if (session) {
+				// A run that threw in its setup, before the drive that stamps its end,
+				// ended there: stamped before the cleanup leaves the ref idle, so no host
+				// reaches a run that failed and is only being cleaned up.
+				if (readyAt === undefined) AgentRegistry.global().markRunEnded(id, session);
 				monitor.captureSalvage(session);
 				if (options.keepAlive !== false) {
 					attachIrcWakeTurnMonitor(session, wakeOptions);

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- RPC `cancel_subagent` and `steer_subagent` now reach every subagent `get_subagents` lists as running, also between two turns of its run: a follow-up before its first turn, or a structured run between its turn and the yield reminder. A steer that finds no run open waits on the subagent's queue for its next turn instead of starting one that the executor's next prompt would collide with, and `RpcClient.steerSubagent` sets no deadline unless `timeoutMs` asks for one. A subagent whose result the parent accepted, or whose run already ended, stays out of reach. The Python and Rust RPC SDKs no longer hand a late failure response, such as that of a steer whose deadline ended, to another pending call of the same command.
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

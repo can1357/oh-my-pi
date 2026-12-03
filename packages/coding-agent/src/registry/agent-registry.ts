@@ -42,6 +42,12 @@ export interface AgentRunLifecycle {
 	acceptedAt?: number;
 	/** When the ref last left `running` for a terminal status. */
 	terminalAt?: number;
+	/**
+	 * When the run's drive ended, with or without a result (a failure, an
+	 * aborted run kept for resuming): the run takes no further turn of its own,
+	 * though its cleanup may still hold the session until its terminal frame.
+	 */
+	endedAt?: number;
 }
 
 /** Historical identity and telemetry that remain available after the live session is disposed. */
@@ -176,6 +182,10 @@ export interface AgentRegistryApi {
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean;
 	/** Record that the current run handed over its final result. */
 	markResultAccepted(id: string, expected?: AgentRefExpectation, responseAt?: number): boolean;
+	/** Record that the current run's drive ended, whatever its outcome. */
+	markRunEnded(id: string, expected?: AgentRefExpectation): boolean;
+	/** Start a new run on an existing ref: drop the previous run's milestones. */
+	startRun(id: string, expected?: AgentRefExpectation): boolean;
 	/** Accepted-but-running refs whose run already finished. */
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a roster heartbeat for `id` when it still matches `expected`. */
@@ -424,6 +434,43 @@ export class AgentRegistry implements AgentRegistryApi {
 		} else {
 			this.#emit({ type: "metadata_changed", ref });
 		}
+		return true;
+	}
+
+	/**
+	 * Stamp `lifecycle.endedAt`: the current run's drive ended, whatever its
+	 * outcome, so the ref takes no further turn for this run even while its
+	 * cleanup still holds the session. Run-scoped like the other milestones:
+	 * {@link setStatus} clears it when the ref re-enters `running`, and
+	 * {@link startRun} when the next run starts before its first turn does.
+	 *
+	 * Returns false when the id is gone, aborted, or no longer owned by
+	 * `expected`.
+	 */
+	markRunEnded(id: string, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		ref.lifecycle = { ...ref.lifecycle, endedAt: Date.now() };
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	/**
+	 * Start a new run (a follow-up turn) on an existing ref: drop the previous
+	 * run's milestones (its acceptance, its ended drive), as re-entering
+	 * `running` does, but without a status change. The run announces itself
+	 * before its first turn starts; between those, the idle ref must read as this
+	 * run's, not as the previous run that ended or was accepted.
+	 *
+	 * Returns false when the id is gone, aborted, or no longer owned by
+	 * `expected`.
+	 */
+	startRun(id: string, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
+		if (ref.lifecycle === undefined) return true;
+		ref.lifecycle = undefined;
+		this.#emit({ type: "metadata_changed", ref });
 		return true;
 	}
 

@@ -2131,10 +2131,11 @@ class RpcClient(WireClient):
                 if pending.command == command
             ]
             target_id: str | None = None
-            if len(matching_ids) == 1:
-                target_id = matching_ids[0]
-            elif command == "parse" and len(self._pending) == 1:
-                target_id = next(iter(self._pending))
+            if payload.get("id") is None:
+                if len(matching_ids) == 1:
+                    target_id = matching_ids[0]
+                elif command == "parse" and len(self._pending) == 1:
+                    target_id = next(iter(self._pending))
 
             if target_id is None:
                 return False

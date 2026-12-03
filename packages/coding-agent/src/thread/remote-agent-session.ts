@@ -79,6 +79,7 @@ import type {
 	Prewalk,
 	PromptOptions,
 	QueueSnapshot,
+	QueuedMessageTarget,
 	ResolvedRoleModel,
 	RoleModelCycle,
 	RoleModelCycleResult,
@@ -881,6 +882,12 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
 		return this.#command("steer", text, images, options);
+	}
+
+	/** Take back a queued message on the home worker; a session that is already gone holds none. */
+	removeQueuedMessage(target: QueuedMessageTarget, queue: "steering" | "followUp"): Promise<boolean> {
+		if (this.#closed !== undefined) return Promise.resolve(false);
+		return this.#command("removeQueuedMessage", target, queue);
 	}
 
 	abort(options?: SessionAbortOptions): Promise<void> {

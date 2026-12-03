@@ -457,8 +457,9 @@ impl Shared {
 				}
 			}
 		}
-		if !response.success {
-			// An uncorrelated failure belongs to the only pending call of that command.
+		if !response.success && response.id.is_none() {
+			// A failure without an id belongs to the only pending call of that
+			// command.
 			let mut matching = state
 				.pending
 				.iter()

@@ -587,6 +587,11 @@ function localModel(session: AgentSession, model: Model): Model {
 export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol> = {
 	prompt: async (publisher, text, options) => settle(publisher, publisher.session.prompt(text, options)),
 	steer: async (publisher, text, images, options) => settle(publisher, publisher.session.steer(text, images, options)),
+	removeQueuedMessage: (publisher, target, queue) => {
+		const removed = publisher.session.removeQueuedMessage(target, queue);
+		publisher.schedule();
+		return removed;
+	},
 	abort: async (publisher, options) => settle(publisher, publisher.session.abort(options)),
 	dispose: async (publisher, options) => settle(publisher, publisher.session.dispose(options)),
 	deliverIrcMessage: async (publisher, msg) => settle(publisher, publisher.session.deliverIrcMessage(msg)),

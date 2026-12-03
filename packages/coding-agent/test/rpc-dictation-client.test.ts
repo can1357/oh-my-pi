@@ -1,52 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { type RpcAgentProcess, RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-
-interface Request {
-	id: string;
-	type: string;
-	captureId?: string;
-}
+import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import { fakeRpcAgent, withScaledDeadline } from "./helpers/fake-rpc-agent";
 
 async function startClient() {
-	const exited = Promise.withResolvers<number>();
-	const requests: Request[] = [];
-	const encoder = new TextEncoder();
-	let output!: ReadableStreamDefaultController<Uint8Array>;
-	const emit = (frame: unknown) => output.enqueue(encoder.encode(`${JSON.stringify(frame)}\n`));
-	const proc: RpcAgentProcess = {
-		stdin: {
-			write(data) {
-				requests.push(JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)) as Request);
-				return 0;
-			},
-		},
-		stdout: new ReadableStream<Uint8Array>({
-			start(controller) {
-				output = controller;
-				emit({ type: "ready" });
-			},
-		}),
-		peekStderr: () => "",
-		kill: () => exited.resolve(0),
-		exited: exited.promise,
-	};
-	const client = new RpcClient({ spawn: () => proc });
+	const agent = fakeRpcAgent();
+	const client = new RpcClient({ spawn: () => agent.proc });
 	await client.start();
-	const reply = (request: Request, data?: unknown) =>
-		emit({ type: "response", id: request.id, command: request.type, success: true, data });
-	return { client, requests, emit, reply };
-}
-
-// Only scale timers while issuing a request; restore the global before awaiting anything.
-function withScaledDeadline<T>(send: () => T): T {
-	const original = globalThis.setTimeout;
-	globalThis.setTimeout = ((callback: () => void, delay?: number) =>
-		original(callback, (delay ?? 0) / 300)) as typeof setTimeout;
-	try {
-		return send();
-	} finally {
-		globalThis.setTimeout = original;
-	}
+	return { client, requests: agent.requests, emit: agent.emit, reply: agent.reply };
 }
 
 describe("RpcClient dictation deadlines", () => {

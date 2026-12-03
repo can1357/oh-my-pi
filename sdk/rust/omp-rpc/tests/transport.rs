@@ -283,6 +283,40 @@ fn fatal_error_fails_a_pending_call() {
 	drop(probe.join().unwrap());
 }
 
+fn steer(message: &str) -> SteerSubagentCommand {
+	SteerSubagentCommand { subagent_id: "OmpWorker".to_owned(), message: message.to_owned() }
+}
+
+#[test]
+fn late_failure_of_a_timed_out_call_reaches_no_other_call() {
+	let (mut client, events, mut server) = connect(ready_v2(), Vec::new());
+	client.set_default_timeout(Duration::from_millis(300));
+	let script = thread::spawn(move || {
+		// Held: the first steer's call gives up before its answer comes.
+		let first = server.expect("steer_subagent");
+		let second = server.expect("steer_subagent");
+		// The first steer's late failure arrives just before the second steer's
+		// answer.
+		server.send(&json!({"type": "response", "id": first["id"], "command": "steer_subagent", "success": false, "error": "Subagent not running: OmpWorker"}));
+		server.respond(&second, Value::Null);
+		(server, first["id"].as_str().unwrap().to_owned())
+	});
+	let error = client.call(&steer("Drop the glob.")).unwrap_err();
+	assert!(
+		matches!(&error, Error::Timeout { command } if command == "steer_subagent"),
+		"{error:?}"
+	);
+	// The second steer gets its own answer, not the first steer's late failure.
+	let answer = client.call(&steer("Keep the direct path."));
+	assert!(answer.is_ok(), "{answer:?}");
+	let (_server, first_id) = script.join().unwrap();
+	let Event::UnmatchedResponse(late) = next_event(&events) else {
+		panic!("no unmatched response")
+	};
+	assert_eq!(late.id.as_deref(), Some(first_id.as_str()));
+	assert_eq!(late.error.as_deref(), Some("Subagent not running: OmpWorker"));
+}
+
 // ---- negotiation ----
 
 #[test]

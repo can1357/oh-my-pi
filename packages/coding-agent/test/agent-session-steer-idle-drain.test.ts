@@ -70,4 +70,73 @@ describe("AgentSession steer idle drain", () => {
 		await session.abort();
 		await running.catch(() => {});
 	});
+
+	it("keeps a next-run steer for the next prompt's request instead of starting a turn, and emits it when that run takes it", async () => {
+		vi.useFakeTimers();
+		try {
+			const { session, mock } = harness.create({
+				mock: { handler: { content: ["Done."] } },
+				messages: [userMessage("hello"), assistantMessage()],
+			});
+			const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+				session.agent.clearAllQueues();
+			});
+			const emitted: unknown[] = [];
+			session.subscribe(event => {
+				if (event.type === "message_end") emitted.push(event.message);
+			});
+			let queued: readonly unknown[] = [];
+
+			await session.steer("Also check the README.", undefined, {
+				holdUntilNextRun: true,
+				onPromptQueued: messages => {
+					queued = messages;
+				},
+			});
+			vi.advanceTimersByTime(200);
+			await session.waitForIdle();
+			expect(continueSpy).not.toHaveBeenCalled();
+			expect(mock.calls).toHaveLength(0);
+			expect(queued).toHaveLength(1);
+			expect(emitted.includes(queued[0])).toBe(false);
+
+			// Real timers: the prompt path awaits timers the fake clock would gate.
+			vi.useRealTimers();
+			await session.prompt("Submit your result.");
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
+			const request = mock.calls[0]!.context.messages.map(message =>
+				typeof message.content === "string"
+					? message.content
+					: message.content.map(part => (part.type === "text" ? part.text : "")).join(""),
+			);
+			expect(request.some(text => text.includes("Submit your result."))).toBe(true);
+			expect(request.some(text => text.includes("Also check the README."))).toBe(true);
+			// The run reports the queued message object itself as it takes it.
+			expect(emitted.includes(queued[0])).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("starts no turn for a next-run steer when the session aborts", async () => {
+		vi.useFakeTimers();
+		try {
+			const { session } = harness.create({ messages: [userMessage("hello"), assistantMessage()] });
+			const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+				session.agent.clearAllQueues();
+			});
+
+			await session.steer("Also check the README.", undefined, { holdUntilNextRun: true });
+			await session.abort();
+			vi.advanceTimersByTime(200);
+			await session.waitForIdle();
+
+			expect(continueSpy).not.toHaveBeenCalled();
+			// Still waiting for the next run, and its sender can take it back.
+			expect(session.removeQueuedMessage("Also check the README.", "steering")).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

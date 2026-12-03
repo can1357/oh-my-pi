@@ -115,6 +115,7 @@ export class RpcSubagentRegistry {
 	#observabilityBus: EventBus | undefined;
 	#output: RpcSubagentOutput;
 	#subscriptionLevel: RpcSubagentSubscriptionLevel = "off";
+	#changeListeners = new Set<() => void>();
 
 	constructor(observabilityBus: EventBus, output: RpcSubagentOutput) {
 		this.#observabilityBus = observabilityBus;
@@ -138,6 +139,8 @@ export class RpcSubagentRegistry {
 		this.#subagents.clear();
 		this.#transcriptSessionFilesBySubagentId.clear();
 		this.#staleSubagentIds.clear();
+		this.#notifyChange();
+		this.#changeListeners.clear();
 	}
 
 	clear(): void {
@@ -149,6 +152,21 @@ export class RpcSubagentRegistry {
 		}
 		this.#subagents.clear();
 		this.#transcriptSessionFilesBySubagentId.clear();
+		this.#notifyChange();
+	}
+
+	/**
+	 * Call `listener` after every change to the roster `getSubagents` returns: a
+	 * subagent starts, reports progress or finishes, or the roster is cleared or
+	 * disposed. Returns the unsubscribe function.
+	 */
+	onChange(listener: () => void): () => void {
+		this.#changeListeners.add(listener);
+		return () => this.#changeListeners.delete(listener);
+	}
+
+	#notifyChange(): void {
+		for (const listener of this.#changeListeners) listener();
 	}
 
 	setSubscriptionLevel(level: RpcSubagentSubscriptionLevel): void {
@@ -224,6 +242,7 @@ export class RpcSubagentRegistry {
 		if (this.#subscriptionLevel !== "off") {
 			this.#output({ type: "subagent_lifecycle", payload });
 		}
+		this.#notifyChange();
 	}
 
 	handleProgress(payload: SubagentProgressPayload): void {
@@ -251,6 +270,7 @@ export class RpcSubagentRegistry {
 		if (this.#subscriptionLevel !== "off") {
 			this.#output({ type: "subagent_progress", payload });
 		}
+		this.#notifyChange();
 	}
 
 	handleEvent(payload: SubagentEventPayload): void {
@@ -278,23 +298,34 @@ export class RpcSubagentRegistry {
 	}
 }
 
-/** A running subagent from this session's roster, bound to its live registry ref. */
+/** A subagent from this session's roster, bound to its live registry ref. */
 export interface RpcOwnedSubagent {
 	ref: AgentRef;
 	session: AgentSessionHandle;
 }
 
 /**
- * Resolve a `get_subagents` id to its running, live registry ref, or
- * `undefined` when the host must not reach it (unknown, finished, accepted,
- * parked, aborted, or another session's agent).
+ * Resolve a `get_subagents` id to its live registry ref, or `undefined` when
+ * the host must not reach it (unknown, finished, accepted, parked, aborted, or
+ * another session's agent).
  *
  * Agent ids are unique only within one parent session's artifacts scope, and
  * the process-global registry keeps the latest ref per id, so the ref must
  * carry the transcript file this session's roster recorded
- * (`<artifactsDir>/<id>.jsonl`). The ref must also still be `running`: it goes
- * `idle` once the parent accepts its result, before the terminal lifecycle
- * frame prunes the roster, and a running ref always holds a live session.
+ * (`<artifactsDir>/<id>.jsonl`) and still hold its live session. The ref must
+ * be `running`, or `idle` between two turns of a run still being driven: its
+ * run neither ended nor accepted. A follow-up run is idle there from its
+ * started frame until its first turn starts, and a run between two yield
+ * reminders until the next one starts, while `get_subagents` lists it running
+ * (a run paused on its own jobs stays `running`). The executor stamps
+ * `lifecycle.endedAt` once a run's drive ends (a first run, a follow-up turn
+ * or an IRC wake turn), whatever the outcome, a thrown drive included, and
+ * once a first run fails in its setup before its drive; acceptance also
+ * stamps `lifecycle.acceptedAt`; both happen before the cleanup and the
+ * terminal lifecycle frame that prunes the roster, so an accepted idle ref,
+ * and one whose run failed or stopped and is only being cleaned up, stay out
+ * of reach. A follow-up drops the previous run's milestones before its
+ * started frame. A ref still `running` is reachable either way.
  */
 export function resolveOwnedLiveSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
@@ -305,8 +336,9 @@ export function resolveOwnedLiveSubagent(
 	// lifecycle frame prunes the snapshot; treat that as not running.
 	if ((snapshot?.status !== "running" && snapshot?.status !== "pending") || !snapshot.sessionFile) return undefined;
 	const ref = AgentRegistry.global().get(subagentId);
-	if (ref?.kind !== "sub" || ref.status !== "running" || !ref.session || ref.sessionFile !== snapshot.sessionFile) {
-		return undefined;
-	}
-	return { ref, session: ref.session };
+	if (ref?.kind !== "sub" || !ref.session || ref.sessionFile !== snapshot.sessionFile) return undefined;
+	const reachable =
+		ref.status === "running" ||
+		(ref.status === "idle" && ref.lifecycle?.endedAt === undefined && ref.lifecycle?.acceptedAt === undefined);
+	return reachable ? { ref, session: ref.session } : undefined;
 }

@@ -234,6 +234,21 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		expect(active?.warning).toContain(IMAGE_REMEDY);
 	});
 
+	it("does not continue for a next-run steer alone after a frame rescue that frees too little", async () => {
+		const { session, userId, resume, compact } = await setup({ stuck: true });
+		compact.mockResolvedValue(archiveResult(userId, 4));
+		resume.mockImplementation(async () => {
+			session.agent.clearAllQueues();
+		});
+		await session.steer("Also check the README.", undefined, { holdUntilNextRun: true });
+
+		await maintain(session);
+
+		// The steer waits for the session's next run; no queued-message continuation starts one for it.
+		expect(resume).not.toHaveBeenCalled();
+		expect(session.removeQueuedMessage("Also check the README.", "steering")).toBe(true);
+	});
+
 	it("identifies irreducible fixed context instead of blaming tool output", async () => {
 		const { session, compact } = await setup();
 		session.agent.setSystemPrompt(["fixed instructions ".repeat(40_000)]);
