@@ -238,6 +238,8 @@ export class PlanReviewModel {
 		const geometry = `${width}x${height}x${first.body.anchors.length}x${first.regionRows}`;
 		if (geometry === this.#geometry) return first;
 		this.#geometry = geometry;
+		// Only a cursor below the top row was drawn somewhere the reset moves it from.
+		if (this.#inView === 0) return first;
 		this.#inView = 0;
 		return planFrame(this, width, height, theme);
 	}
@@ -427,7 +429,7 @@ export class PlanReviewModel {
 				const anchor =
 					target.kind === "quote"
 						? { quote: target.quote, at: starts[index]! + target.at }
-						: this.#commentAnchor(index, starts[index]!, target);
+						: this.#noteAnchor(index, starts[index]!, target);
 				let at = anchor.at;
 				if (title && at >= title.start)
 					at = at < title.start + title.line.length ? title.start : at - title.line.length;
@@ -442,7 +444,7 @@ export class PlanReviewModel {
 	 * the source has it verbatim, else the section's heading title (or its
 	 * first line of text under the title heading or in the preamble).
 	 */
-	#commentAnchor(index: number, start: number, target: AnnotationTarget): { quote: string; at: number } {
+	#noteAnchor(index: number, start: number, target: AnnotationTarget): { quote: string; at: number } {
 		const raw = this.sections[index]!.raw;
 		if (target.kind === "line") {
 			const line =
