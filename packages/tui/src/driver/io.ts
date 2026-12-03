@@ -33,8 +33,6 @@ export interface TerminalIdentity {
 	readonly notify: NotifyProtocol;
 	/** The terminal confirmed structured OSC 99 notifications (title/body) to the startup probe. */
 	readonly richNotifications: boolean;
-	/** The terminal took the bundled private-use icons over the Glyph Protocol (they render without a patched font). */
-	readonly glyphs: boolean;
 }
 
 /** Bytes the writer must emit around alternate-screen switches so key reporting survives them. */

@@ -113,6 +113,7 @@ function availabilityKey(cwd: string, interpreter?: string): string {
 		path.resolve(cwd),
 		interpreter ?? "",
 		$env.PATH,
+		$env.PROTO_HOME,
 		$env.VIRTUAL_ENV,
 		$env.CONDA_PREFIX,
 		$env.HOME,
@@ -403,7 +404,7 @@ export class PythonKernel extends BaseKernel {
 			if (typeof value === "string") spawnEnv[key] = value;
 		}
 		// Logs what each cell, and the Python, Node and Bun it starts, change once the cell names a touch channel
-		// (`PI_TOUCH_SOCK`; see ../touch-hook/env.ts).
+		// (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`; see ../touch-hook/env.ts).
 		Object.assign(spawnEnv, touchHookEnv(await touchHookDir(), spawnEnv));
 		spawnEnv.PYTHONUNBUFFERED = "1";
 		spawnEnv.PYTHONIOENCODING = "utf-8";
