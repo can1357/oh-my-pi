@@ -149,6 +149,11 @@ export function rememberCopilotTokenBilling(token: string, tokenBasedBilling: bo
 	learnedTokenBilling.set(tokenBillingKey(token), tokenBasedBilling);
 }
 
+/** Forget every billing mode learned this process. Tests use it to reset process-wide state. */
+export function clearCopilotTokenBilling(): void {
+	learnedTokenBilling.clear();
+}
+
 /** A request key's billing mode: the one it carries, else the one learned for its token, else unknown. */
 export function resolveCopilotTokenBilling(apiKey: ParsedGitHubCopilotApiKey): boolean | undefined {
 	return apiKey.tokenBasedBilling ?? learnedTokenBilling.get(tokenBillingKey(apiKey.accessToken));
