@@ -712,6 +712,11 @@ function isWithin(parent: string, child: string): boolean {
  * home directory's own copy as project context. A repository rooted at the
  * home directory itself is not "nested below" it, so the home-level file
  * remains project context.
+ *
+ * Files in a directory whose name starts with `.` are skipped: those are
+ * config directories (`repo/.agents/`, `~/.codex/`) owned by other providers.
+ * The project root itself (the repository root, or cwd without one) is exempt,
+ * so a repository cloned to `~/.dotfiles` still loads its own files.
  */
 export async function loadStandaloneContextFiles(
 	ctx: LoadContext,
@@ -731,12 +736,14 @@ export async function loadStandaloneContextFiles(
 	const boundary = scanToHome ? home : (repoRoot ?? (cwdIsUnderHome ? home : filesystemRoot));
 	const includeBoundary = repoRoot === null ? cwdIsUnderHome : !samePath(boundary, home) || repoIsHome;
 	const excludeHome = scanToHome;
+	const projectRoot = repoRoot ?? cwd;
 
 	let current = cwd;
 	while (true) {
 		const atBoundary = samePath(current, boundary);
 		const atHome = excludeHome && samePath(current, home);
-		if (!(atHome || (atBoundary && !includeBoundary))) {
+		const isConfigDir = path.basename(current).startsWith(".") && !samePath(current, projectRoot);
+		if (!(atHome || isConfigDir || (atBoundary && !includeBoundary))) {
 			const candidate = path.join(current, fileName);
 			const content = await readFile(candidate);
 
@@ -744,21 +751,13 @@ export async function loadStandaloneContextFiles(
 			// at a priority tie, an empty first-registered file would shadow a
 			// non-empty sibling (e.g. an empty AGENTS.md shadowing CLAUDE.md).
 			if (content !== null && content !== "") {
-				const parent = path.dirname(candidate);
-				const baseName = parent.split(path.sep).pop() ?? "";
-
-				if (!baseName.startsWith(".")) {
-					const fileDir = path.dirname(candidate);
-					const calculatedDepth = calculateDepth(cwd, fileDir, path.sep);
-
-					items.push({
-						path: candidate,
-						content,
-						level: "project",
-						depth: calculatedDepth,
-						_source: createSourceMeta(providerId, candidate, "project"),
-					});
-				}
+				items.push({
+					path: candidate,
+					content,
+					level: "project",
+					depth: calculateDepth(cwd, current, path.sep),
+					_source: createSourceMeta(providerId, candidate, "project"),
+				});
 			}
 		}
 		if (atBoundary) break;
