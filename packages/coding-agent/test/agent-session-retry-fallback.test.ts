@@ -2099,6 +2099,20 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([SONNET, MINI, MINI]);
 	});
 
+	it("keeps a scoped subagent on a Fireworks Fast model when its base model is outside enabledModels", async () => {
+		const fast = "fireworks/kimi-k3-fast";
+		const { session, requested } = h.fallback({
+			model: fast,
+			respond: { [fast]: [RATE_LIMITED] },
+			settings: { enabledModels: [fast] },
+			session: { retryFallbackScopedToEnabledModels: true },
+		});
+
+		await turn(session, "Retry on Fast instead of degrading to the excluded base model");
+
+		expect(requested).toEqual([fast, fast]);
+	});
+
 	describe("reasoning_extraction refusal of other models' reasoning", () => {
 		const reasoningRefusal = (demotedReasoningBlocks: number | undefined): MockResponse => ({
 			content: [{ type: "thinking", thinking: "Classifier evaluation before refusal." }],

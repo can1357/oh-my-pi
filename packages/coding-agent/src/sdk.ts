@@ -75,6 +75,7 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
+	filterAvailableModelsByEnabledPatterns,
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
@@ -2352,6 +2353,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		!hasExplicitModel && hasExistingSession
 			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
 			: [];
+	// A child reopening its transcript restores a saved model without a fresh selector;
+	// enabledModels may have narrowed since, so a subagent restores only in-scope models.
+	const restoreSessionModelSelector = (selector: string) => {
+		const restored = resolveSessionModelSelector(modelRegistry, selector);
+		if (!restored || !isSubagentSession) return restored;
+		const patterns = cfgEnabledModels.get(settings);
+		return patterns.length === 0 ||
+			filterAvailableModelsByEnabledPatterns([restored.model], patterns, settings).length > 0
+			? restored
+			: undefined;
+	};
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
 	const hasModelScope = cfgEnabledModels.get(settings).length > 0;
@@ -2424,7 +2436,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			let failedSessionModel: string | undefined;
 			for (let i = 0; i < sessionModelStrings.length; i++) {
 				const sessionModelStr = sessionModelStrings[i];
-				const restored = resolveSessionModelSelector(modelRegistry, sessionModelStr);
+				const restored = restoreSessionModelSelector(sessionModelStr);
 				if (restored) {
 					model = restored.model;
 					restoredSessionModelIndex = i;
@@ -3441,7 +3453,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (!hasExplicitModel && sessionRetryLimit > 0) {
 			const restoreSessionModel = (): boolean => {
 				for (let i = 0; i < sessionRetryLimit; i++) {
-					const restored = resolveSessionModelSelector(modelRegistry, sessionModelStrings[i]);
+					const restored = restoreSessionModelSelector(sessionModelStrings[i]);
 					if (restored) {
 						const restoredModel = restored.model;
 						model = restoredModel;
@@ -3511,6 +3523,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
 			const matchPreferences = getModelMatchPreferences(settings);
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+			const enabledPatterns = isSubagentSession ? cfgEnabledModels.get(settings) : [];
+			const scopedRuntimeModels =
+				enabledPatterns.length > 0
+					? filterAvailableModelsByEnabledPatterns(
+							modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
+							enabledPatterns,
+							settings,
+						)
+					: undefined;
 			const runtimeResolved = deferredModelPatterns.some(pattern =>
 				pattern.split(",").some(selector => {
 					const trimmedSelector = selector.trim();
@@ -3530,7 +3551,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// is unreachable, so a match on one likewise must not count: otherwise
 					// a disabled first selector suppresses the discovery refresh an enabled
 					// later selector still needs.
-					return resolved.model !== undefined && !disabledProviders.has(resolved.model.provider);
+					return (
+						resolved.model !== undefined &&
+						!disabledProviders.has(resolved.model.provider) &&
+						(scopedRuntimeModels === undefined ||
+							scopedRuntimeModels.some(
+								candidate =>
+									candidate.provider === resolved.model?.provider && candidate.id === resolved.model?.id,
+							))
+					);
 				}),
 			);
 			if (!runtimeResolved && modelRegistry.getDiscoverableProviders().length > 0) {
@@ -3538,14 +3567,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					modelRegistry.refresh("online-if-uncached"),
 				);
 			}
-			const allEnabledModels =
+			const allEnabledModels = filterAvailableModelsByEnabledPatterns(
 				disabledProviders.size === 0
 					? modelRegistry.getAll()
-					: modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider));
-			const availableModels =
+					: modelRegistry.getAll().filter(candidate => !disabledProviders.has(candidate.provider)),
+				enabledPatterns,
+				settings,
+			);
+			const availableModels = filterAvailableModelsByEnabledPatterns(
 				disabledProviders.size === 0
 					? modelRegistry.getAvailable()
-					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider));
+					: modelRegistry.getAvailable().filter(candidate => !disabledProviders.has(candidate.provider)),
+				enabledPatterns,
+				settings,
+			);
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
@@ -5675,6 +5710,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
+			retryFallbackScopedToEnabledModels: isSubagentSession,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
