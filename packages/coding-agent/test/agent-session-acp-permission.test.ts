@@ -40,6 +40,7 @@ import {
 	type ToolCommandState,
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import * as utils from "@oh-my-pi/pi-utils";
 
 let tempDir: TempDir;
 let session: AgentSession | undefined;
@@ -487,9 +488,9 @@ it("includes free-form edit targets in the ACP permission title and locations", 
 });
 
 it.each([
-	["Edit approval-intent.txt", false],
-	["Fix the typo", false],
-])("preserves any published edit intent: %s", async (intent, expectsTitle) => {
+	["Edit approval-intent.txt", false, "edit"],
+	["Fix the typo", false, "apply_patch"],
+])("preserves any published edit intent: %s", async (intent, expectsTitle, toolName) => {
 	const bridge = makeBridge();
 	const manager = SessionManager.inMemory(tempDir.path());
 	const auth = await AuthStorage.create(":memory:");
@@ -513,7 +514,7 @@ it.each([
 		extensionRunner: runner,
 		settings: { "tools.approvalMode": "always-ask", "tools.intentTracing": true },
 		loopSteeringSignal: new AbortController().signal,
-		responses: [toolCallResponse("edit-intent", "edit", { input, i: intent }), { content: ["done"] }],
+		responses: [toolCallResponse("edit-intent", toolName, { input, i: intent }), { content: ["done"] }],
 	});
 	await session!.setActiveToolsByName(["edit"]);
 	await session!.prompt("Edit the file");
@@ -613,6 +614,62 @@ it("gives an unpublished mounted write permission the mapper title and kind", as
 		kind: "edit",
 		locations: [{ path: tempDir.join("Nested.txt") }],
 	});
+});
+
+it("shows the edit card when bash dispatches apply_patch with its own call ID", async () => {
+	const bridge = makeBridge(selected("reject_once"));
+	const manager = SessionManager.inMemory(tempDir.path());
+	const auth = await AuthStorage.create(":memory:");
+	authStorages.push(auth);
+	const settings = Settings.isolated({
+		"edit.mode": "apply_patch",
+		"tools.approvalMode": "yolo",
+		"tools.approval": { edit: "prompt" },
+		"tools.intentTracing": true,
+	});
+	const runner = new ExtensionRunner(
+		[],
+		new ExtensionRuntime(),
+		tempDir.path(),
+		manager,
+		new ModelRegistry(auth),
+		undefined,
+		settings,
+	);
+	const toolSession = { ...makeToolSession(bridge), settings };
+	const edit = new ExtensionToolWrapper(new EditTool(toolSession) as AgentTool, runner);
+	toolSession.getToolForEvalBridge = name => (name === "apply_patch" ? edit : undefined);
+	const bash = new BashTool(toolSession);
+	const target = tempDir.join("FallbackEdit.txt");
+	await Bun.write(target, "old\n");
+	const input = "*** Begin Patch\n*** Update File: FallbackEdit.txt\n@@\n-old\n+new\n*** End Patch";
+	const command = `apply_patch <<'PATCH'\n${input}\nPATCH`;
+	const originalWhich = utils.$which;
+	const which = spyOn(utils, "$which").mockImplementation(name =>
+		name === "apply_patch" ? null : originalWhich(name),
+	);
+	try {
+		await createSession([bash as AgentTool], {
+			bridge,
+			extensionRunner: runner,
+			settings: { "tools.approvalMode": "yolo", "tools.approval": { edit: "prompt" }, "tools.intentTracing": true },
+			loopSteeringSignal: new AbortController().signal,
+			toolContextSettings: settings,
+			responses: [toolCallResponse("bash-patch", "bash", { command, i: "Run tests" }), { content: ["done"] }],
+		});
+		await session!.setActiveToolsByName(["bash"]);
+		await session!.prompt("Apply a patch");
+		expect(bridge.requests).toHaveLength(1);
+		expect(bridge.requests[0]).toMatchObject({
+			toolCallId: "bash-patch",
+			title: "edit: FallbackEdit.txt",
+			kind: "edit",
+			locations: [{ path: target }],
+		});
+		expect(await Bun.file(target).text()).toBe("old\n");
+	} finally {
+		which.mockRestore();
+	}
 });
 
 it("eval applies a custom-wire patch exactly once through the canonical tool's ACP gate", async () => {
