@@ -1,0 +1,21 @@
+// Provider-wire compat for the "sglang" serving engine. Rules-only: no catalog
+// entry; custom providers select it with `providerType: "sglang"` (models.yml
+// `type: sglang`).
+
+provider "sglang" {
+	endpoint-type "engine" {
+		detect owned-by="sglang"
+	}
+	on-api "openai-completions" {
+		sampling-parameters "temperature" "top_p" "top_k"
+		// Engine dialect: thinking and effort ride `chat_template_kwargs`;
+		// both `thinking` and `enable_thinking` are sent so DeepSeek- and
+		// Qwen-style templates read the same switch.
+		thinking-format "chat-template"
+	}
+
+	// Harmony reads top-level `reasoning_effort`, not template kwargs.
+	class "gpt-oss" priority=1 {
+		thinking-format "openai"
+	}
+}

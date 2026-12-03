@@ -3,8 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
-import { type SecretEntry, SecretObfuscator } from "./obfuscator";
-import { CREDENTIAL_PATTERNS } from "./patterns";
+import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
+import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
 import { sanitizeSecretFriendlyName, secretEntriesNeedPlaceholderKey } from "./placeholder";
 import { compileSecretRegex } from "./regex";
 import { regexHasUnresolvableShortMatchFallback } from "./replacement";
@@ -149,15 +149,19 @@ async function readPlaceholderKeyFile(keyPath: string, retry: boolean): Promise<
 
 type RawSecretEntry = Omit<SecretEntry, "friendlyName"> & { friendlyName?: unknown };
 
+export * from "./detect";
+export * from "./id";
 export {
-	deobfuscateSessionContext,
 	deobfuscateToolArguments,
 	obfuscateMessages,
 	obfuscateProviderContext,
+	obfuscateToolResult,
+	obfuscateToolArguments,
 } from "./message-transform";
-export { type SecretEntry, SecretObfuscator } from "./obfuscator";
+export { type NamedSecretEntry, type SecretEntry, SecretObfuscator, type SecretPlaceholderInfo } from "./obfuscator";
 export * from "./patterns";
 export { secretEntriesNeedPlaceholderKey, secretEntryNeedsPlaceholderKey } from "./placeholder";
+export * from "./store";
 
 /**
  * Load secrets from project-local and global secrets.yml files.
@@ -181,12 +185,6 @@ export async function loadSecrets(cwd: string, agentDir: string): Promise<Secret
 
 /** Minimum env var value length to consider as a secret. */
 const MIN_ENV_VALUE_LENGTH = 8;
-
-/** Env var name patterns that indicate secret values. */
-const SECRET_ENV_PATTERNS = /(?:KEY|SECRET|TOKEN|PASSWORD|PASS|AUTH|CREDENTIAL|PRIVATE|OAUTH)(?:_|$)/i;
-
-/** Extracts the password group from a `scheme://user:password@host` value. */
-const CONNECTION_URL_PASSWORD_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/:@?#\s]*:([^/?#\s]+)@/i;
 
 /** Collect environment variable values that look like secrets. */
 export function collectEnvSecrets(): SecretEntry[] {
@@ -247,48 +245,42 @@ export function builtinCredentialSecretEntries(): SecretEntry[] {
 	}));
 }
 
+export interface BuildSecretObfuscatorOptions {
+	cwd: string;
+	agentDir: string;
+	/** Explicit agent directory for the placeholder key; otherwise use the default state directory. */
+	keyDir?: string;
+	includeScanner: boolean;
+	/** Only secrets the user has introduced in this session. */
+	namedSecrets?: readonly NamedSecretEntry[];
+}
+
 /**
- * Build the session secret obfuscator from every configured source: secrets.yml
- * (project + global), secret-shaped environment variables, and the built-in
- * credential patterns. Callers gate on `secrets.enabled`.
- *
- * Only CONFIGURED entries force startup key creation: a configured
- * obfuscate-mode secret — or a default (no custom `replacement`) replace-mode
- * regex whose key-derived idempotent fallback marker needs a stable key across
- * restarts (see `secretEntryNeedsPlaceholderKey`) — mints placeholders as soon
- * as the obfuscator is built. The built-in credential-pattern entry matches
- * dynamically, so it resolves the persisted key lazily on first match instead
- * of creating the key file for every secrets-enabled session.
- *
- * When no configured entry produced an active secret but a persisted key
- * exists, returns a redaction-only obfuscator so a tool read of the key file
- * does not ship the reusable HMAC key to the provider. Returns undefined when
- * there is nothing to protect.
- *
- * `keyDir` is the explicit agent dir override for the placeholder-key file
- * (default XDG/agent location when omitted).
+ * Build a session's obfuscator without loading any other named secrets. Explicit
+ * entries that need stable tokens force key creation; built-in patterns resolve
+ * the key lazily.
  */
-export async function buildSecretObfuscator(
-	cwd: string,
-	agentDir: string,
-	keyDir?: string,
-): Promise<SecretObfuscator | undefined> {
-	const fileEntries = await logger.time("loadSecrets", loadSecrets, cwd, agentDir);
-	const envEntries = collectEnvSecrets();
-	// Built-in credential-pattern entries come last so user-configured entries
-	// (plain literals, custom regexes) take precedence in the scan order.
-	const allEntries = [...envEntries, ...fileEntries, ...builtinCredentialSecretEntries()];
-	const needsPlaceholderKey = secretEntriesNeedPlaceholderKey([...envEntries, ...fileEntries]);
-	const placeholderKey = needsPlaceholderKey
-		? await getSecretPlaceholderKey(keyDir)
-		: await getExistingSecretPlaceholderKey(keyDir);
-	let obfuscator: SecretObfuscator | undefined;
-	if (allEntries.length > 0) {
-		obfuscator = new SecretObfuscator(allEntries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
+export async function buildSecretObfuscator({
+	cwd,
+	agentDir,
+	keyDir,
+	includeScanner,
+	namedSecrets,
+}: BuildSecretObfuscatorOptions): Promise<SecretObfuscator | undefined> {
+	const entries = includeScanner ? collectEnvSecrets() : [];
+	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir)));
+	const placeholderKey =
+		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
+			? await getSecretPlaceholderKey(keyDir)
+			: await getExistingSecretPlaceholderKey(keyDir);
+	if (includeScanner) entries.push(...builtinCredentialSecretEntries());
+	else if (entries.length === 0 && !namedSecrets?.length && placeholderKey !== undefined) {
+		entries.push({ type: "plain", mode: "replace", content: placeholderKey });
 	}
-	if (obfuscator?.hasSecrets() !== true && placeholderKey !== undefined) {
-		obfuscator = new SecretObfuscator([{ type: "plain", mode: "replace", content: placeholderKey }], placeholderKey);
-	}
+
+	if (entries.length === 0 && !namedSecrets?.length) return undefined;
+	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
+	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
 }
 
