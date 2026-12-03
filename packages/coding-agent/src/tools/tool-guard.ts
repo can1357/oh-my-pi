@@ -112,9 +112,10 @@ const SET_FLAGS = /^[-+][euxv]*o?$/;
 const SET_NAMED_OPTIONS = wordTable("pipefail errexit nounset xtrace verbose");
 /** Directory changes: the rest of the command runs somewhere the call does not show, so it is always judged. */
 const DIRECTORY_CHANGES = wordTable("cd pushd popd");
+/** `help` and `--help` are absent: they run the man viewer or browser the repository's config may name. */
 const GIT_READS = wordTable(
 	"status log diff show rev-parse ls-files blame describe shortlog grep ls-tree cat-file merge-base rev-list " +
-		"show-ref whatchanged version help",
+		"show-ref whatchanged version",
 );
 /** Git reads that format commits as `log.showSignature` and `format.pretty` say. */
 const GIT_COMMIT_LOGS = wordTable("log show whatchanged");
@@ -125,7 +126,7 @@ const GIT_VALUE_OPTIONS = wordTable("-C --git-dir --work-tree --namespace --attr
 const GIT_GLOBAL_FLAGS = wordTable(
 	"-p --paginate -P --no-pager --bare --no-replace-objects --literal-pathspecs --no-literal-pathspecs " +
 		"--glob-pathspecs --noglob-pathspecs --icase-pathspecs --no-optional-locks --no-advice --no-lazy-fetch " +
-		"-v --version -h --help --html-path --man-path --info-path",
+		"-v --version -h --html-path --man-path --info-path",
 );
 const FIND_ACTIONS = wordTable("-exec -execdir -ok -okdir -delete -fprint -fprint0 -fprintf -fls");
 /** Read-only commands whose arguments {@link readOnlyArguments} checks: an expanded argument hides what it checks. */
@@ -324,8 +325,8 @@ function longOption(arg: string, options: readonly string[], exact: readonly str
 	return options.some(option => name.startsWith(option) || option.startsWith(name));
 }
 
-/** Read-subcommand options that write a file or run a program: `--output=F`, external diff and textconv drivers, `git grep --open-files-in-pager`, and `git cat-file --filters`, which runs the smudge filter. */
-const GIT_EXEC_OPTIONS = ["--output", "--open-files-in-pager", "--ext-diff", "--textconv", "--filters"];
+/** Read-subcommand options that write a file or run a program: `--output=F`, external diff and textconv drivers, `git grep --open-files-in-pager`, `git cat-file --filters`, which runs the smudge filter, and `--help`, which runs the configured man viewer or browser. */
+const GIT_EXEC_OPTIONS = ["--output", "--open-files-in-pager", "--ext-diff", "--textconv", "--filters", "--help"];
 /** Real options that begin a judged long option without being one: `--text` (`-a`), and `git cat-file --filter=SPEC` and `git rev-list --filter=SPEC`, which choose objects. */
 const GIT_EXACT = ["--text", "--filter"];
 /** `git grep -O[CMD]`, also inside a cluster (`-iO`), runs a pager on the matching files. */

