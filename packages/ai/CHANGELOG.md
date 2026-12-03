@@ -11,6 +11,8 @@
 
 ### Added
 
+- The `chat-template` thinking format now sends `thinking` and `enable_thinking` together in `chat_template_kwargs` (both `false` to turn thinking off), so DeepSeek- and Qwen-style templates on vLLM/SGLang read the same switch; the template `reasoning_effort` is skipped when the model omits effort.
+- Thinking-off requests for chat-completions models marked `thinking.dialectUnverified` probe the off encodings concurrently: the resolved one, `reasoning_effort: "none"`, `chat_template_kwargs` `thinking`/`enable_thinking` false, top-level `enable_thinking: false`, and `reasoning: { enabled: false }`. The first encoding that is accepted without reasoning is cached and sent. Effort requests probe the on format within the model's known levels. Requests with `forceReasoningOff` never probe and use only cached results.
 - Export `ToolEffect` and `effectWaitsFor` so callers can determine which earlier tool calls in the same message must finish before a call can run.
 - `usage.reports()` now estimates quota status for providers without a usage endpoint. Accounts that hit a usage limit are shown as exhausted until the provider’s stated reset time; other accounts are shown at 0% used while a sibling account is blocked.
 

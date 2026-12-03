@@ -1249,7 +1249,10 @@ function encodeChatCompletionsDisabledReasoning(
 			params.chat_template_kwargs = { ...params.chat_template_kwargs, enable_thinking: false };
 			break;
 		case "chat-template-thinking-false":
-			params.chat_template_kwargs = { ...params.chat_template_kwargs, thinking: false };
+			// Engine chat-template dialect (vLLM/SGLang): DeepSeek templates read
+			// `thinking`, Qwen-style templates read `enable_thinking`; templates
+			// ignore kwargs they do not declare, so both ride together.
+			params.chat_template_kwargs = { ...params.chat_template_kwargs, thinking: false, enable_thinking: false };
 			break;
 		case "openrouter-enabled-false":
 		case "cline-enabled-false":
@@ -1297,7 +1300,7 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 		// `qwen` dialect rides the top-level field (the only place
 		// llama.cpp's `--jinja` hook AND Alibaba Cloud Model Studio's
 		// compatible-mode look) while the `qwen-chat-template` dialect
-		// (NVIDIA NIM, vLLM/SGLang's chat-template-kwargs path) MUST
+		// (NVIDIA NIM) and the vLLM/SGLang `chat-template` dialect MUST
 		// ride only the kwargs copy — NIM's request schema is
 		// `additionalProperties: false` and rejects every unknown
 		// top-level field, the very reason `enable_thinking` is
@@ -1337,8 +1340,8 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				// Twin emission mirrors `preserve_thinking` above: newer
 				// llama.cpp builds map the top-level OpenAI field into the
 				// template, older builds and Alibaba-style local servers read
-				// only the kwargs copy. The `qwen-chat-template` dialect (NIM,
-				// vLLM/SGLang) rides kwargs alone — NIM's request schema
+				// only the kwargs copy. The kwargs dialects (NIM `qwen-chat-template`,
+				// vLLM/SGLang `chat-template`) ride kwargs alone — NIM's request schema
 				// rejects unknown top-level fields (#2299).
 				if (policy.compat.qwenTemplateReasoningEffort && reasoning.wireEffort !== undefined) {
 					params.reasoning_effort = reasoning.wireEffort;
@@ -1364,7 +1367,10 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 				params.chat_template_kwargs = {
 					...params.chat_template_kwargs,
 					thinking: true,
-					...(reasoning.wireEffort !== undefined ? { reasoning_effort: reasoning.wireEffort } : {}),
+					enable_thinking: true,
+					...(!reasoning.omitReasoningEffort && reasoning.wireEffort !== undefined
+						? { reasoning_effort: reasoning.wireEffort }
+						: {}),
 				};
 				break;
 			case "openrouter-enabled-false":
