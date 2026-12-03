@@ -169,6 +169,7 @@ test("an HTML-form ask in a two-row dock keeps the composer on the last row", ()
 	);
 	try {
 		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-2)).toContain("Ask");
 		expect(term.screen().at(-1)).toBe(">");
 	} finally {
 		term.dispose();
@@ -188,6 +189,7 @@ test("a swipe-deck ask in a two-row dock keeps the composer on the last row", ()
 	);
 	try {
 		expect(term.screen().length).toBeLessThanOrEqual(2);
+		expect(term.screen().at(-2)).toContain("Ask");
 		expect(term.screen().at(-1)).toBe(">");
 	} finally {
 		term.dispose();
