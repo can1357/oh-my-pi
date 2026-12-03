@@ -51,6 +51,7 @@ export const CAPABILITIES: TerminalCapabilities = {
 	emoji: { vs16Wide: false, bareFits: false },
 	styledUnderlines: false,
 	italics: true,
+	glyphs: false,
 };
 
 type ResizeListener = (columns: number, rows: number) => void;
