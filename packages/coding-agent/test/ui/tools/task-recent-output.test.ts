@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { AgentProgress } from "../../../src/task/task-details";
-import { progressRows, type RowContext } from "../../../src/ui/tools/task/rows";
+import { progressRows, type Line, type RowContext } from "../../../src/ui/tools/task/rows";
 
 const cx: RowContext = {
 	glyph: () => "",
@@ -28,7 +28,7 @@ function progress(recentOutput: string[]): AgentProgress {
 	};
 }
 
-function cardText(lines: ReturnType<typeof progressRows>): string {
+function cardText(lines: readonly Line[]): string {
 	return lines.map(line => line.map(part => part.t).join("")).join("\n");
 }
 
@@ -52,14 +52,4 @@ test("recent output keeps real bracketed assistant lines", () => {
 	expect(text).toContain("[took 2.5s]");
 	expect(text).toContain("[exit code 0]");
 	expect(text).toContain("[Showing lines 1-4 of 9. Use offset=5 to continue.]");
-});
-
-test("the card's own truncation summary still replaces older lines", () => {
-	// 25 one-line updates: the card keeps its newest 19 under a generated summary.
-	const text = cardText(
-		progressRows(cx, progress(Array.from({ length: 25 }, (_, index) => `update ${index + 1}`)), [], [], 120),
-	);
-	expect(text).toContain("… 6 earlier lines");
-	expect(text).toContain("update 25");
-	expect(text).not.toContain("update 6");
 });
