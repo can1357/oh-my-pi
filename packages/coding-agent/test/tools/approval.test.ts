@@ -459,7 +459,7 @@ describe("bash critical patterns", () => {
 		expect(bashApproval("rm -rf '/>x'")).toBe("exec");
 	});
 
-	it.each(["pwd && nice rm -rf \"/\"", "pwd && nohup rm -rf '/'", "pwd && timeout 5 r\\m -rf /"])(
+	it.each(['pwd && nice rm -rf "/"', "pwd && nohup rm -rf '/'", "pwd && timeout 5 r\\m -rf /"])(
 		"keeps a quoted critical rm critical in a compound line: %s",
 		command => {
 			expect(bashApproval(command, { "bash.allowCompoundCommands": true })).toEqual({

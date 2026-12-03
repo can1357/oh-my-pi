@@ -273,7 +273,9 @@ function decodeAnsiCBody(body: string): string {
 			text += String.fromCharCode(Number.parseInt(digits, 8));
 			i += digits.length - 1;
 		} else if (next === "x" || next === "u" || next === "U") {
-			const digits = new RegExp(`^[0-9a-fA-F]{1,${next === "x" ? 2 : next === "u" ? 4 : 8}}`).exec(body.slice(i + 1));
+			const digits = new RegExp(`^[0-9a-fA-F]{1,${next === "x" ? 2 : next === "u" ? 4 : 8}}`).exec(
+				body.slice(i + 1),
+			);
 			if (digits) {
 				text += String.fromCharCode(Number.parseInt(digits[0], 16));
 				i += digits[0].length;
@@ -338,7 +340,8 @@ function tokenizeArgvWords(command: string): string[][] {
 	for (const token of lexShellCommand(withShellWordsResolved(command))) {
 		if (token.kind === "word") {
 			const redirect = unquotedRedirectIndex(token.raw);
-			const value = redirect < 0 ? token.value : (lexShellCommand(token.raw.slice(0, redirect))[0]?.value ?? "");
+			const first = redirect < 0 ? undefined : lexShellCommand(token.raw.slice(0, redirect))[0];
+			const value = redirect < 0 ? token.value : first?.kind === "word" ? first.value : "";
 			if (value.length > 0) current.push(value);
 		} else if (/[\n;&|()]/.test(token.raw) && current.length > 0) {
 			segments.push(current);
