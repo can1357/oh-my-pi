@@ -3,6 +3,7 @@ import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core"
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { getEnabledEvalPreludes, invokeEvalPrelude, noteEvalPreludesNamed } from "@oh-my-pi/pi-coding-agent/eval";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { rejectionOf } from "./helpers/rejection";
@@ -71,9 +72,17 @@ describe("eval prelude host invocation", () => {
 		expect(invoke).not.toHaveBeenCalled();
 	});
 
-	it("opens a prompted call on the session's approval broker, where an extension can answer it", async () => {
+	it("reports a prompted call through the session's broker, as events and journal records, and lets an extension answer it", async () => {
 		const { definition, invoke } = prelude({ approval: "exec" });
-		const broker = new ApprovalBroker();
+		const journal = SessionManager.inMemory();
+		const events: Array<{ type: string; by?: string; answerable?: boolean }> = [];
+		const broker = new ApprovalBroker({
+			hasHandlers: () => true,
+			emit: async event => {
+				events.push(event);
+			},
+			records: () => journal,
+		});
 		const opened = Promise.withResolvers<void>();
 		const notify = vi.fn();
 		const select = vi.fn(async (_title: string, _options: string[], dialog?: { signal?: AbortSignal }) => {
@@ -102,6 +111,18 @@ describe("eval prelude host invocation", () => {
 		expect(invoke).toHaveBeenCalledTimes(1);
 		expect(notify).toHaveBeenCalledWith("Approval for probe answered by extension", "info");
 		expect(broker.list()).toEqual([]);
+		// An event-driven client sees the prompt without polling; the journal keeps who answered.
+		expect(events).toMatchObject([
+			{ type: "tool_approval_requested", toolCallId: "call", answerable: true },
+			{ type: "tool_approval_resolved", toolCallId: "call", approved: true, by: "extension" },
+		]);
+		const records = journal
+			.getEntries()
+			.flatMap(entry => (entry.type === "custom" ? [{ type: entry.customType, data: entry.data }] : []));
+		expect(records).toMatchObject([
+			{ type: "tool_approval_requested", data: { toolCallId: "call", toolName: "probe" } },
+			{ type: "tool_approval_resolved", data: { toolCallId: "call", approved: true, by: "extension" } },
+		]);
 	});
 
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {

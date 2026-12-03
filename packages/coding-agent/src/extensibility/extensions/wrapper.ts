@@ -10,12 +10,10 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
-import { AbortError } from "@oh-my-pi/pi-utils/abortable";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
-	type ApprovalAnswerer,
 	type ApprovalOutcome,
 	approvalRestrictions,
 	denyError,
@@ -36,16 +34,9 @@ import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
-import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
-import type {
-	ExtensionAgentIdentity,
-	ExtensionApprovalPrompt,
-	RegisteredTool,
-	ToolApprovalRequestedEvent,
-	ToolCallEventResult,
-} from "./types";
+import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -473,17 +464,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const hasUI = this.runner.hasUI();
-			const hasApprovalHandlers =
-				this.runner.hasHandlers("tool_approval_requested") || this.runner.hasHandlers("tool_approval_resolved");
 			const safetyChecks = pendingSafetyChecks.length > 0;
-			// The prompt is rendered only for someone who reads it: the host's dialog, or approval handlers. It is
-			// built first: a tool's `formatApprovalDetails` may throw, or the call may abort while a directory
-			// grant's folder is listed; then no approval was requested, so nothing is recorded or reported and
-			// the preflight is cancelled.
-			let approvalPrompt: ExtensionApprovalPrompt | undefined;
-			if (hasUI || hasApprovalHandlers) {
-				try {
-					approvalPrompt = await untilAborted(signal, () =>
+			// The broker reports the approval to handlers and the journal and settles it; this applies the answer.
+			let outcome: ApprovalOutcome;
+			try {
+				outcome = await this.runner.approvalBroker.request(
+					hasUI ? this.runner.getUIContext() : undefined,
+					() =>
 						buildApprovalPrompt(this.tool, resolvedArgs, {
 							reason: approvalCheck.reason,
 							appendix: safetyChecks
@@ -492,91 +479,30 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							sessionSubject: sessionScope?.subject,
 							grants: cacheTargets,
 						}),
-					);
-				} catch (err) {
-					cancelPreflight();
-					throw err;
-				}
-			}
-
-			const sessionId = context?.sessionManager?.getSessionId() ?? "";
-			const approvalId = crypto.randomUUID();
-			await recordToolApprovalRequested(this.runner.approvalRecords, {
-				toolCallId,
-				...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-				toolName: this.tool.name,
-				approvalMode,
-				...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
-			});
-			const emitApprovalResolved = async (approved: boolean, by: ApprovalAnswerer, reason?: string) => {
-				await recordToolApprovalResolved(this.runner.approvalRecords, {
-					toolCallId,
-					toolName: this.tool.name,
-					approved,
-					...(reason ? { reason } : {}),
-					by,
-				});
-				if (!hasApprovalHandlers) return;
-				// Handlers are awaited, but an aborted call does not wait on them: they finish in the background
-				// while the call takes its abort path.
-				await untilAborted(
-					signal,
-					this.runner.emit({
-						type: "tool_approval_resolved",
-						sessionId,
-						approvalId,
-						toolName: this.tool.name,
-						toolCallId,
-						approved,
-						...(reason ? { reason } : {}),
-						by,
-					}),
-				).catch(error => {
-					if (!signal?.aborted) throw error;
-				});
-			};
-
-			let outcome: ApprovalOutcome | undefined;
-			try {
-				if (approvalPrompt) {
-					outcome = await this.runner.approvalBroker.request(
-						hasUI ? this.runner.getUIContext() : undefined,
-						approvalPrompt,
-						{
-							subject: {
-								sessionId,
-								approvalId,
-								toolName: this.tool.name,
-								toolCallId,
-								...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
-								approvalMode,
-								safetyChecks,
-							},
-							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
-							...(signal ? { signal } : {}),
-							// `tool_approval_requested` releases on the call's signal: a handler awaiting remote work
-							// never holds an aborted call.
-							...(hasApprovalHandlers && {
-								onOpen: async (event: ToolApprovalRequestedEvent) => {
-									await this.runner.emit(event);
-								},
-							}),
-							onDialog: () => context?.onApprovalPrompt?.(),
+					{
+						subject: {
+							sessionId: context?.sessionManager?.getSessionId() ?? "",
+							approvalId: crypto.randomUUID(),
+							toolName: this.tool.name,
+							toolCallId,
+							...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
+							...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+							approvalMode,
+							safetyChecks,
 						},
-					);
-				}
+						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
+						...(signal ? { signal } : {}),
+						onDialog: () => context?.onApprovalPrompt?.(),
+					},
+				);
 			} catch (err) {
-				await emitApprovalResolved(false, "local", err instanceof Error ? err.message : "approval aborted");
 				cancelPreflight();
 				throw err;
 			}
 
 			// Provider safety checks fail closed without an interactive prompt. Unlike
 			// ordinary tier approval, no setting, yolo mode or extension may bypass this gate.
-			// (With a UI the broker always answers, so `!outcome` only adds the type narrowing.)
-			if (!hasUI || !outcome) {
-				const reason = "no interactive UI available";
-				await emitApprovalResolved(false, "local", reason);
+			if (!hasUI) {
 				cancelPreflight();
 				if (safetyChecks) {
 					throw new Error(
@@ -600,21 +526,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const { answer, by } = outcome;
-			const approved = answer !== "deny";
+			if (answer === "deny") {
+				cancelPreflight();
+				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
+			}
 			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 			if (typeof answer === "object" && approvalGrants) {
 				recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
-			}
-			const answerer = by === "extension" ? "extension" : "user";
-			await emitApprovalResolved(approved, by, approved ? undefined : `denied by ${answerer}`);
-			if (!approved) {
-				cancelPreflight();
-				throw new Error(`Tool call denied by ${answerer}: ${this.tool.name}`);
-			}
-			// Recording the resolution and its handlers are awaited: an abort during them still stops the call.
-			if (signal?.aborted) {
-				cancelPreflight();
-				throw new AbortError(signal);
 			}
 			if (pendingSafetyChecks.length > 0) {
 				if (!context) {

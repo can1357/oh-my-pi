@@ -638,8 +638,12 @@ export class ExtensionRunner {
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
 	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
 	#sessionApprovals = new Set<string>();
-	/** Tool approvals open right now, answered by the host's dialog or by an extension. */
-	readonly approvalBroker = new ApprovalBroker();
+	/** Tool approvals open right now, answered by the host's dialog or by an extension, reported to handlers and the journal. */
+	readonly approvalBroker = new ApprovalBroker({
+		hasHandlers: type => this.hasHandlers(type),
+		emit: event => this.emit(event),
+		records: () => this.approvalRecords,
+	});
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;

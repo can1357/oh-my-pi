@@ -7,7 +7,7 @@
  * - format the generic approval prompt body.
  */
 import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
-import { AbortError } from "@oh-my-pi/pi-utils/abortable";
+import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
 import approvalFolderTemplate from "../prompts/tools/approval-folder.md" with { type: "text" };
@@ -26,7 +26,13 @@ import type {
 	ExtensionApprovalPrompt,
 	ExtensionUIContext,
 	ToolApprovalRequestedEvent,
+	ToolApprovalResolvedEvent,
 } from "../extensibility/extensions/types";
+import {
+	type ApprovalRecordSink,
+	recordToolApprovalRequested,
+	recordToolApprovalResolved,
+} from "../session/tool-approval-records";
 
 import {
 	type ApprovalGrantStore,
@@ -960,7 +966,10 @@ export type ApprovalAnswerer = "local" | "extension";
 export type ApprovalUI = Pick<ExtensionUIContext, "select" | "approve"> & Partial<Pick<ExtensionUIContext, "notify">>;
 
 /** What a request reports about its call; the broker adds the `prompt`, `answerable` and the live `signal`. */
-export type ApprovalRequestSubject = Omit<ToolApprovalRequestedEvent, "type" | "prompt" | "answerable" | "signal">;
+export type ApprovalRequestSubject = Omit<ToolApprovalRequestedEvent, "type" | "prompt" | "answerable" | "signal"> & {
+	/** Eval or kernel-defined tool invocation that dispatched the call, for the journal; absent for direct calls. */
+	parentToolCallId?: string;
+};
 
 export interface ApprovalRequestOptions {
 	subject: ApprovalRequestSubject;
@@ -968,8 +977,6 @@ export interface ApprovalRequestOptions {
 	answerable: boolean;
 	/** The call's abort signal: aborting rejects the request, closes the dialog and turns later answers away. */
 	signal?: AbortSignal;
-	/** Runs once the approval accepts answers, before the dialog opens; an extension may answer inside it. */
-	onOpen?: (event: ToolApprovalRequestedEvent) => Promise<void>;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
 	onDialog?: () => void;
 }
@@ -977,6 +984,14 @@ export interface ApprovalRequestOptions {
 export interface ApprovalOutcome {
 	answer: ExtensionApprovalAnswer;
 	by: ApprovalAnswerer;
+}
+
+/** Where a broker reports its approvals: the runner's event handlers and the session journal. */
+export interface ApprovalBrokerReporting {
+	hasHandlers(type: "tool_approval_requested" | "tool_approval_resolved"): boolean;
+	emit(event: ToolApprovalRequestedEvent | ToolApprovalResolvedEvent): Promise<unknown>;
+	/** The session journal the records go to; read per request, as the runner's session can change. */
+	records(): ApprovalRecordSink;
 }
 
 interface OpenApproval {
@@ -989,30 +1004,100 @@ interface OpenApproval {
 
 /**
  * The approvals open in one session (one per extension runner), answered by the host's dialog or by an
- * extension. Each request settles once, in one place: the first answer wins, closes the dialog when it is
- * not the dialog's, and turns every later answer away.
+ * extension. Every request, whoever asks, is reported the same way: `tool_approval_requested` and
+ * `tool_approval_resolved` to handlers, and both records to the session journal. Each settles once, in one
+ * place: the first answer wins, closes the dialog when it is not the dialog's, and turns every later answer away.
  */
 export class ApprovalBroker {
 	readonly #open = new Map<string, OpenApproval>();
 
+	constructor(private readonly reporting: ApprovalBrokerReporting) {}
+
 	/**
-	 * Ask for `prompt`: `onOpen` runs first, then the dialog opens on `ui` unless an extension already
+	 * Ask for the prompt `buildPrompt` renders. It is rendered only for a reader, the dialog on `ui` or approval
+	 * handlers; when it throws or the call aborts while it renders, nothing is requested or recorded. Then
+	 * `tool_approval_requested` handlers run (one may answer at once), and the dialog opens unless something
 	 * answered. Without `ui` nobody but an extension could answer, and none may: the request settles `deny`.
-	 * Rejects when the call is aborted, also when an answer lands in the same tick as the abort.
+	 * Rejects when the call is aborted, also when an answer lands in the same tick as the abort or while
+	 * `tool_approval_resolved` handlers run.
 	 */
 	async request(
 		ui: ApprovalUI | undefined,
-		prompt: ExtensionApprovalPrompt,
+		buildPrompt: () => Promise<ExtensionApprovalPrompt>,
 		options: ApprovalRequestOptions,
 	): Promise<ApprovalOutcome> {
 		const { subject, signal } = options;
+		const { reporting } = this;
+		const requestedHandlers = reporting.hasHandlers("tool_approval_requested");
+		const resolvedHandlers = reporting.hasHandlers("tool_approval_resolved");
 		if (signal?.aborted) throw new AbortError(signal);
+		const prompt = ui || requestedHandlers || resolvedHandlers ? await untilAborted(signal, buildPrompt) : undefined;
+		await recordToolApprovalRequested(reporting.records(), {
+			toolCallId: subject.toolCallId,
+			...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
+			toolName: subject.toolName,
+			approvalMode: subject.approvalMode,
+			...(subject.reason ? { reason: subject.reason } : {}),
+		});
+		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, reason?: string): Promise<void> => {
+			await recordToolApprovalResolved(reporting.records(), {
+				toolCallId: subject.toolCallId,
+				toolName: subject.toolName,
+				approved,
+				...(reason ? { reason } : {}),
+				by,
+			});
+			if (!resolvedHandlers) return;
+			// Handlers are awaited, but an aborted call does not wait on them: they finish in the background
+			// while the call takes its abort path.
+			await untilAborted(
+				signal,
+				reporting.emit({
+					type: "tool_approval_resolved",
+					sessionId: subject.sessionId,
+					approvalId: subject.approvalId,
+					toolCallId: subject.toolCallId,
+					toolName: subject.toolName,
+					approved,
+					...(reason ? { reason } : {}),
+					by,
+				}),
+			).catch(error => {
+				if (!signal?.aborted) throw error;
+			});
+		};
+		let outcome: ApprovalOutcome;
+		try {
+			outcome = await this.#settle(ui, prompt, options, requestedHandlers);
+		} catch (error) {
+			await reportResolved(false, "local", error instanceof Error ? error.message : "approval aborted");
+			throw error;
+		}
+		const approved = outcome.answer !== "deny";
+		const deniedBy = !ui
+			? "no interactive UI available"
+			: `denied by ${outcome.by === "extension" ? "extension" : "user"}`;
+		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy);
+		if (signal?.aborted) throw new AbortError(signal);
+		return outcome;
+	}
+
+	async #settle(
+		ui: ApprovalUI | undefined,
+		prompt: ExtensionApprovalPrompt | undefined,
+		options: ApprovalRequestOptions,
+		requestedHandlers: boolean,
+	): Promise<ApprovalOutcome> {
+		const { subject, signal } = options;
+		if (signal?.aborted) throw new AbortError(signal);
+		if (!prompt) return { answer: "deny", by: "local" };
 		const answerable = options.answerable && ui !== undefined;
 		const { promise, resolve, reject } = Promise.withResolvers<ApprovalOutcome>();
 		const dialog = new AbortController();
 		let settled = false;
 		// The one settle point. An approval leaves the open set as it settles, so nothing can answer it twice.
 		const finish = (outcome: ApprovalOutcome | Error): void => {
+			if (settled) return;
 			settled = true;
 			this.#open.delete(subject.approvalId);
 			signal?.removeEventListener("abort", onAbort);
@@ -1034,13 +1119,14 @@ export class ApprovalBroker {
 			});
 		}
 		void (async () => {
-			// Handlers get their own copy of the prompt: editing it (to redact, say) changes neither what the
-			// host shows nor which answers it accepts.
-			await options.onOpen?.(openEvent(subject, prompt, answerable, signal));
+			// `tool_approval_requested` releases on the call's signal: a handler awaiting remote work never holds
+			// an aborted call. Handlers get their own copy of the prompt: editing it (to redact, say) changes
+			// neither what the host shows nor which answers it accepts.
+			if (requestedHandlers) await this.reporting.emit(openEvent(subject, prompt, answerable, signal));
 			if (settled) return;
 			if (!ui) return finish({ answer: "deny", by: "local" });
 			options.onDialog?.();
-			// After an extension's answer or an abort the dialog closes and settles too; that settles nothing.
+			// After an extension's answer or an abort the dialog closes and returns too; that settles nothing.
 			finish({ answer: await presentApproval(ui, prompt, dialog.signal), by: "local" });
 		})().catch(error => finish(toError(error)));
 		const outcome = await promise;
@@ -1065,7 +1151,7 @@ export class ApprovalBroker {
 }
 
 function openEvent(
-	subject: ApprovalRequestSubject,
+	{ parentToolCallId: _parent, ...subject }: ApprovalRequestSubject,
 	prompt: ExtensionApprovalPrompt,
 	answerable: boolean,
 	signal: AbortSignal | undefined,
@@ -1080,11 +1166,12 @@ function openEvent(
 }
 
 /**
- * Ask the user to approve a call: {@link buildApprovalPrompt} shown by {@link presentApproval}, or through
- * `broker` so an extension may answer it too.
+ * Ask the user to approve a call: {@link buildApprovalPrompt} shown on `ui`. With a `broker` the approval is
+ * reported to extensions and the journal and may be answered by an extension; `broker: null` opts out
+ * explicitly and shows the dialog alone (`deny` without `ui`).
  */
 export async function requestApproval(
-	ui: ApprovalUI,
+	ui: ApprovalUI | undefined,
 	tool: ApprovalSubject,
 	args: unknown,
 	options: {
@@ -1093,13 +1180,12 @@ export async function requestApproval(
 		sessionSubject?: string;
 		grants?: boolean;
 		signal?: AbortSignal;
-		broker?: { broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable">;
-	} = {},
+		broker: ({ broker: ApprovalBroker } & Pick<ApprovalRequestOptions, "subject" | "answerable">) | null;
+	},
 ): Promise<ExtensionApprovalAnswer> {
-	const approvalPrompt = await buildApprovalPrompt(tool, args, options);
 	const { broker, signal } = options;
-	if (!broker) return presentApproval(ui, approvalPrompt, signal);
-	const { answer } = await broker.broker.request(ui, approvalPrompt, {
+	if (!broker) return ui ? presentApproval(ui, await buildApprovalPrompt(tool, args, options), signal) : "deny";
+	const { answer } = await broker.broker.request(ui, () => buildApprovalPrompt(tool, args, options), {
 		subject: broker.subject,
 		answerable: broker.answerable,
 		...(signal ? { signal } : {}),
