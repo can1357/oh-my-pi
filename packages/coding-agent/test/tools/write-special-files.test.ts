@@ -86,6 +86,13 @@ describe.skipIf(process.platform === "win32")("write on non-regular files", () =
 		expect(result.output).toContain("it is a FIFO");
 	}, 30_000);
 
+	it("does not offer an archive FIFO as an editor location", async () => {
+		const archive = path.join(testDir, "pipe.zip");
+		fs.renameSync(fifo, archive);
+		const tool = new WriteTool(createSession(testDir));
+		expect(await tool.permissionLocations({ path: `${archive}:member`, content: "data" })).toEqual([]);
+	});
+
 	it("rejects a FIFO used as a SQLite database without sniffing its header", async () => {
 		const sqlitePath = path.join(testDir, "database.db");
 		fs.renameSync(fifo, sqlitePath);

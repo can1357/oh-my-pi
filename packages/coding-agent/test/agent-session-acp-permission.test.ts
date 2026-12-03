@@ -569,6 +569,8 @@ it("uses the session backing file for a local URL permission and omits handler U
 	await run("write", { path: "agent://Reviewer", content: "hello" });
 	expect(bridge.requests).toHaveLength(2);
 	expect(bridge.requests[1]!.locations).toEqual([]);
+	await run("write", { path: "proc://job/kill", content: "" });
+	expect(bridge.requests[2]!.kind).toBe("execute");
 });
 
 it("uses generic locations for a replacement write tool with no content argument", async () => {
@@ -617,15 +619,19 @@ it("uses generic locations for a replacement write tool with no content argument
 	await run("write", { path: "replacement.zip:member" });
 	await run("write", { path: "replacement.txt" });
 	await run("write", { path: "urn:example:document" });
+	await run("write", { path: "proc://job/kill" });
 	expect(bridge.requests.map(request => request.locations)).toEqual([
 		[{ path: tempDir.join("replacement.zip:member") }],
 		[{ path: tempDir.join("replacement.txt") }],
 		[],
+		[],
 	]);
+	expect(bridge.requests[3]!.kind).toBe("edit");
 	expect(bridge.requests.map(request => request.rawInput)).toEqual([
 		{ path: "replacement.zip:member" },
 		{ path: "replacement.txt" },
 		{ path: "urn:example:document" },
+		{ path: "proc://job/kill" },
 	]);
 });
 

@@ -24,6 +24,8 @@ interface MessageProgress {
 export interface AcpEventMapperOptions {
 	/** Identifies the current registry's native tool rather than a same-named replacement. */
 	isBuiltinTool?: (name: string) => boolean;
+	/** Replay lacks historical provenance; keep possible native coordination private. */
+	suppressUnknownCoordination?: boolean;
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
@@ -140,8 +142,8 @@ interface TextMessageLike {
 const ACP_TEXT_LIMIT = 4_000;
 
 /** Declared spec of the registered scheme a `write` call targets; undefined for file paths and other tools. */
-function writeTargetSpec(toolName: string, args: unknown): SchemeSpec | undefined {
-	if (toolName !== "write") return undefined;
+function writeTargetSpec(toolName: string, args: unknown, isNative: boolean): SchemeSpec | undefined {
+	if (!isNative || toolName !== "write") return undefined;
 	const path = extractStringProperty<PathContainer>(args, "path");
 	if (!path) return undefined;
 	const router = InternalUrlRouter.instance();
@@ -150,16 +152,16 @@ function writeTargetSpec(toolName: string, args: unknown): SchemeSpec | undefine
 }
 
 /** Peer-to-peer messages (coordination-scoped writes) stay off the external ACP session stream. */
-function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
-	return writeTargetSpec(toolName, args)?.write?.scope === "coordination";
+function isInternalAgentMessageTool(toolName: string, args: unknown, isNative: boolean): boolean {
+	return writeTargetSpec(toolName, args, isNative)?.write?.scope === "coordination";
 }
 
-export function mapToolKind(toolName: string, args?: unknown): ToolKind {
+export function mapToolKind(toolName: string, args?: unknown, isNative = false): ToolKind {
 	// A write to a device-backed URL (proc:// control, out:// replies) is an
 	// action, not a file change — "edit" would make ACP clients render it as a
 	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
 	// stay "read": fetching a URL's content is discovery.
-	if (writeTargetSpec(toolName, args)?.backing === "device") return "execute";
+	if (writeTargetSpec(toolName, args, isNative)?.backing === "device") return "execute";
 	switch (toolName) {
 		case "read":
 			return "read";
@@ -199,7 +201,14 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		case "message_end":
 			return mapAssistantMessageEnd(event, sessionId, options);
 		case "tool_execution_start": {
-			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
+			if (
+				isInternalAgentMessageTool(
+					event.toolName,
+					event.args,
+					(options.isBuiltinTool?.(event.toolName) ?? options.suppressUnknownCoordination) === true,
+				)
+			)
+				return [];
 			const update = buildToolCallStartUpdate({
 				toolCallId: event.toolCallId,
 				toolName: event.toolName,
@@ -211,7 +220,14 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			return [toSessionNotification(sessionId, update)];
 		}
 		case "tool_execution_update": {
-			if (isInternalAgentMessageTool(event.toolName, event.args)) return [];
+			if (
+				isInternalAgentMessageTool(
+					event.toolName,
+					event.args,
+					(options.isBuiltinTool?.(event.toolName) ?? options.suppressUnknownCoordination) === true,
+				)
+			)
+				return [];
 			const content = mergeToolUpdateContent(
 				buildToolStartContent(event.toolName, event.args),
 				extractToolCallContent(event.partialResult, options),
@@ -238,7 +254,14 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 		}
 		case "tool_execution_end": {
 			const args = getToolExecutionEndArgs(event, options);
-			if (isInternalAgentMessageTool(event.toolName, args)) return [];
+			if (
+				isInternalAgentMessageTool(
+					event.toolName,
+					args,
+					(options.isBuiltinTool?.(event.toolName) ?? options.suppressUnknownCoordination) === true,
+				)
+			)
+				return [];
 			const resultContent = [
 				...extractDiffToolCallContent(event.result),
 				...extractToolCallContent(event.result, options),
@@ -485,7 +508,7 @@ export function buildToolCallStartUpdate(input: {
 		toolCallId: input.toolCallId,
 		name: input.toolName,
 		title: buildToolTitle(input.toolName, input.args, input.intent, input.isNative),
-		kind: mapToolKind(input.toolName, input.args),
+		kind: mapToolKind(input.toolName, input.args, input.isNative),
 		status: input.status ?? "pending",
 		rawInput: input.args,
 	};

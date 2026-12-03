@@ -584,7 +584,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 										: editTargets?.length
 											? `edit: ${editTargets.join(", ")}`
 											: buildToolTitle(this.tool.name, effectiveParams, undefined, isNative),
-									kind: mapToolKind(this.tool.name, effectiveParams),
+									kind: mapToolKind(this.tool.name, effectiveParams, isNative),
 									status: "pending",
 									rawInput: effectiveParams,
 									locations,

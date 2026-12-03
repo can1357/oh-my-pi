@@ -188,18 +188,40 @@ describe("ACP event mapper", () => {
 			progress("write", args, { content: [{ type: "text", text: "delivering" }] }),
 			end("write", { content: [{ type: "text", text: "Delivered to Scout." }] }),
 		];
-		expect(events.flatMap(event => map(event, { getToolArgs: () => args }))).toEqual([]);
+		expect(events.flatMap(event => map(event, { getToolArgs: () => args, isBuiltinTool: () => true }))).toEqual([]);
+		expect(
+			events.flatMap(event => map(event, { getToolArgs: () => args, suppressUnknownCoordination: true })),
+		).toEqual([]);
 	});
 
 	it("maps proc:// controls as execution and reads as resources, never editor file locations", () => {
-		expect(mapToolKind("write", { path: "proc://build-42/kill" })).toBe("execute");
+		expect(mapToolKind("write", { path: "proc://build-42/kill" }, true)).toBe("execute");
+		expect(mapToolKind("write", { path: "proc://build-42/kill" }, false)).toBe("edit");
 		for (const [toolName, args, kind] of [
 			["write", { path: "proc://web/mode", content: "persist" }, "execute"],
 			["read", { path: "proc://web" }, "read"],
 		] as const) {
-			const update = one(start(toolName, args), { cwd: "/tmp" });
+			const update = one(start(toolName, args), { cwd: "/tmp", isBuiltinTool: () => true });
 			expect(update.kind).toBe(kind);
 			expect(update).not.toHaveProperty("locations");
+		}
+	});
+
+	it("keeps replacement write calls visible and gives them a generic kind", () => {
+		const options = { isBuiltinTool: () => false };
+		const control = { path: "proc://job/kill" };
+		expect(one(start("write", control), options).kind).toBe("edit");
+		expect(one(progress("write", control, { content: [], details: {} }), options).sessionUpdate).toBe(
+			"tool_call_update",
+		);
+		const peer = { path: "agent://Scout", content: "public extension data" };
+		for (const event of [
+			start("write", peer),
+			progress("write", peer, { content: [] }),
+			end("write", { content: [] }),
+		]) {
+			expect(map(event, { ...options, getToolArgs: () => peer })).toHaveLength(1);
+			expect(map(event, { getToolArgs: () => peer })).toHaveLength(1);
 		}
 	});
 
@@ -523,6 +545,7 @@ describe("ACP event mapper", () => {
 			intent,
 			cwd: path.resolve("/repo"),
 			status: "completed",
+			isNative: true,
 		});
 		expectAcpStructure(arkSessionNotification, { sessionId: "session-1", update });
 		expect(update).toMatchObject({ sessionUpdate: "tool_call", status: "completed", ...expected });

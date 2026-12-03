@@ -523,7 +523,10 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const target = await resolveWriteTarget(rawPath, path => resolvePlanPath(this.session, path, signal));
 			const route = InternalUrlRouter.instance().writeTarget(target.path);
 			if (route && route.spec.write?.via !== "file") return [];
-			if (target.kind === "archive") return [{ path: target.archive.absolutePath }];
+			if (target.kind === "archive") {
+				const existing = await statIfExists(target.archive.absolutePath);
+				return existing && !existing.isFile() ? [] : [{ path: target.archive.absolutePath }];
+			}
 			if (target.kind === "sqlite") return target.sqlite.exists ? [{ path: target.sqlite.absolutePath }] : [];
 			const cleanContent =
 				route?.spec.write?.payload === "verbatim"
