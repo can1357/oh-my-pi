@@ -1013,6 +1013,8 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 		entries.length > 1
 			? [...new Set(entries.map(entry => path.basename(splitTarget(entry.path).path) || entry.path))].join(", ")
 			: callIntent(entries[0]?.args);
+	// A step whose every read failed read nothing.
+	const access = entries.some(entry => entry.status === "success" || entry.status === "warning") ? "read" : undefined;
 	if (compact) {
 		const compactRows = compact.rows ?? [];
 		return (
@@ -1028,7 +1030,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 				at={entries[0]?.timestamp}
 				took={took}
 				intent={intent}
-				access="read"
+				access={access}
 				target={compact.label ?? head.target}
 				targetKind={compact.label !== undefined ? "text" : head.targetKind}
 				href={compact.label !== undefined ? undefined : head.href}
@@ -1059,7 +1061,7 @@ function GroupNode(props: GroupNodeProps): JSXNode {
 			at={entries[0]?.timestamp}
 			took={took}
 			intent={intent}
-			access="read"
+			access={access}
 			target={head.target}
 			targetKind={head.targetKind}
 			href={head.href}

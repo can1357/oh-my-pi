@@ -487,7 +487,6 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const figure = writeFigure(args, undefined, state);
 		return {
 			head: fileHead(raw, content),
-			access: "write",
 			body: content ? [<Figure figure={figure} />, <Source path={raw} content={content} />] : undefined,
 			preview: figure ? FIGURE_PREVIEW : WRITE_PREVIEW,
 			term: {
@@ -530,7 +529,8 @@ export const writePresenter: ToolPresenter<WriteArgs, WriteDetails> = {
 		const figure = args ? writeFigure(args, result, state) : undefined;
 		return {
 			head,
-			access: "write",
+			// A progress update precedes the write: nothing is on disk until the final result.
+			...(partial ? {} : { access: "write" as const }),
 			body: [
 				partial && progress ? <text spans={[{ s: "muted", t: progress }]} truncate="end" /> : undefined,
 				<Figure figure={figure} />,

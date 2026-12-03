@@ -367,6 +367,7 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 			head,
 			...(suffix ? { tone: "warning" as const } : {}),
 			inline: true,
+			access: "read",
 			body: [
 				media ?? readPicture(image, shortenPath(suffix?.to ?? split.path) || "image"),
 				detail.length > 0 && <ansi text={detail} />,
@@ -389,6 +390,7 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 	return {
 		head,
 		inline: true,
+		access: "read",
 		body: [
 			media,
 			markdown ? (
@@ -422,7 +424,6 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 
 export const readPresenter: ToolPresenter<ReadArgs, ReadToolDetails> = {
 	merge: true,
-	access: "read",
 	activity: args => readActivity(args),
 	call(args, state): ToolView | undefined {
 		const rawPath = rawPathOf(args);

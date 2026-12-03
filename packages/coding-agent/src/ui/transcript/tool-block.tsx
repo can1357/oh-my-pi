@@ -287,13 +287,8 @@ export class ToolCall {
 				const outcome = presenter.result?.(shown, state, args);
 				view = presenter.merge ? (outcome ?? call) : combineViews(call, outcome);
 			}
-			if (!view) return view;
-			// A presenter's frameless default and filesystem access apply to views that do not say.
-			const inline = view.inline === undefined && presenter.inline === true;
-			const access = view.access === undefined ? presenter.access : undefined;
-			return inline || access !== undefined
-				? { ...view, ...(inline ? { inline } : {}), ...(access !== undefined ? { access } : {}) }
-				: view;
+			// A presenter's frameless default applies to views that do not say.
+			return view && view.inline === undefined && presenter.inline ? { ...view, inline: true } : view;
 		});
 	}
 

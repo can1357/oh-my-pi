@@ -17,7 +17,7 @@ import { nativeShell } from "./helpers/native-shell";
 import type { InteractiveModeContext, PendingTool } from "../src/modes/types";
 import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
-import { ToolCall } from "../src/ui/transcript/tool-block";
+import { type ToolCallResult, ToolCall } from "../src/ui/transcript/tool-block";
 import {
 	type ContextOverrides,
 	contextDisplay,
@@ -520,7 +520,11 @@ describe("Tern's own work fold", () => {
 		});
 		edit.setArgsComplete("e1");
 		edit.setExecutionStarted("e1");
-		edit.updateResult({ content: [{ type: "text", text: "ok" }], details: {} }, false, "e1");
+		edit.updateResult(
+			{ content: [{ type: "text", text: "ok" }], details: { diff: "-1│a\n+1│b", firstChangedLine: 1 } },
+			false,
+			"e1",
+		);
 		reads(ctx, "r1");
 		ctx.presentMessage(prompt("second"));
 		await using ui = await nativeShell(ctx.shell);
@@ -538,6 +542,84 @@ describe("Tern's own work fold", () => {
 			access: "write",
 		});
 		expect(tools.find(node => node.p.name === "read")!.p).toMatchObject({ access: "read" });
+	});
+
+	it("gets write access only from calls that changed files", async () => {
+		const ctx = createInteractiveModeContext();
+		ctx.presentMessage(prompt("change things"));
+		const settle = (id: string, name: string, args: unknown, result: ToolCallResult): void => {
+			const pending = ctx.presentToolCall({ name, args, tool: undefined, id, cwd: "/" });
+			pending.setArgsComplete(id);
+			pending.setExecutionStarted(id);
+			pending.updateResult(result, false, id);
+		};
+		const rewrite = { ops: [{ pat: "a($A)", out: "b($A)" }], paths: ["src/a.ts"] };
+		const rewritten = (applied: boolean): ToolCallResult => ({
+			content: [{ type: "text", text: "src/a.ts\n-1│a(x)\n+1│b(x)" }],
+			details: { applied, totalReplacements: 1, filesTouched: 1, displayContent: "src/a.ts\n-1│a(x)\n+1│b(x)" },
+		});
+		settle("proposed", "ast_edit", rewrite, rewritten(false));
+		settle("applied", "ast_edit", rewrite, rewritten(true));
+		settle(
+			"failed-edit",
+			"edit",
+			{ path: "src/a.ts" },
+			{
+				content: [{ type: "text", text: "oldText not found in src/a.ts" }],
+				details: { diff: "", errorKind: "no_match" },
+				isError: true,
+			},
+		);
+		settle(
+			"edited",
+			"edit",
+			{ path: "src/a.ts" },
+			{
+				content: [{ type: "text", text: "ok" }],
+				details: { diff: "-1│a(x)\n+1│b(x)", firstChangedLine: 1 },
+			},
+		);
+		settle(
+			"failed-write",
+			"write",
+			{ path: "src/b.ts", content: "b" },
+			{
+				content: [{ type: "text", text: "EACCES: permission denied" }],
+				isError: true,
+			},
+		);
+		settle("written", "write", { path: "src/b.ts", content: "b" }, { content: [{ type: "text", text: "ok" }] });
+		await using ui = await nativeShell(ctx.shell);
+		ui.surface();
+
+		const access = Object.fromEntries(
+			[...ui.tern.doc(ui.sf).nodes.values()]
+				.filter(node => node.k === "tool")
+				.map(node => [node.p.key, node.p.access ?? "none"]),
+		);
+		expect(access).toEqual({
+			proposed: "none",
+			applied: "write",
+			"failed-edit": "none",
+			edited: "write",
+			"failed-write": "none",
+			written: "write",
+		});
+	});
+
+	it("gets no read access from a step whose reads all failed", async () => {
+		const ctx = createInteractiveModeContext();
+		await using ui = await nativeShell(ctx.shell);
+		ctx.presentMessage(prompt("read a missing file"));
+		const group = ctx.presentReadGroup();
+		group.updateArgs({ path: "src/missing.ts" }, "rm");
+		group.updateResult({ content: [{ type: "text", text: "ENOENT" }], details: {}, isError: true }, false, "rm");
+		group.seal();
+		ui.surface();
+
+		const reads = [...ui.tern.doc(ui.sf).nodes.values()].filter(node => node.k === "tool");
+		expect(reads).toHaveLength(1);
+		expect(reads[0]!.p.access).toBeUndefined();
 	});
 
 	it("gets consecutive reads as one step naming their files, with their time and read access", async () => {
